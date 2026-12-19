@@ -30,7 +30,7 @@ describe('NAPI watch output publication', () => {
   let entry: string;
   let outdir: string;
   let handle: ReturnType<typeof watch> | undefined;
-  let rebuilt: PromiseWithResolvers<WatchRebuildEvent>;
+  let rebuilt: ReturnType<typeof Promise.withResolvers<WatchRebuildEvent>>;
 
   beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
   afterAll(() => close());
@@ -104,7 +104,7 @@ describe('NAPI watch output publication', () => {
   test('ready and rebuild callbacks see files already on disk', async () => {
     const ready = await start();
     expect(ready.outputError).toBeUndefined();
-    expect(ready.outputs?.toSorted()).toEqual(['app.css', 'bundle.js']);
+    expect(ready.outputs?.slice().sort()).toEqual(['app.css', 'bundle.js']);
     expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain('INITIAL');
     expect(readFileSync(join(outdir, 'app.css'), 'utf8')).toContain('tomato');
     expectPublished(await rebuild(source('RECOVERED')), 'bundle.js');
@@ -137,7 +137,7 @@ describe('NAPI watch output publication', () => {
     for (const file of ['bundle.js', 'app.css']) writeFileSync(join(outdir, file), 'PREBUILT');
     const ready = await start({ skipInitialOutput: true });
     expect(ready.outputError).toBeUndefined();
-    expect(ready.outputs?.toSorted()).toEqual(['app.css', 'bundle.js']);
+    expect(ready.outputs?.slice().sort()).toEqual(['app.css', 'bundle.js']);
     for (const file of ['bundle.js', 'app.css']) {
       expect(readFileSync(join(outdir, file), 'utf8')).toBe('PREBUILT');
     }

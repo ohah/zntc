@@ -279,9 +279,12 @@ async function runCmd(
   cmd: string[],
   options?: RunOptions,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const spawnOpts: Parameters<typeof spawn>[0] = { cmd, stdout: 'pipe', stderr: 'pipe' };
-  if (options?.env) spawnOpts.env = options.env as Record<string, string>;
-  const proc = spawn(spawnOpts);
+  const proc = spawn({
+    cmd,
+    stdout: 'pipe',
+    stderr: 'pipe',
+    ...(options?.env && { env: options.env }),
+  });
 
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),

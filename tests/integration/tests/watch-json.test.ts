@@ -58,78 +58,74 @@ test('split entry names cannot escape the requested output directory', async () 
 
 describe('--watch-json', () => {
   for (const dev of [false, true]) {
-    test(
-      `blocking diagnostics preserve the last published files and recover (dev=${dev})`,
-      { timeout: 30000 },
-      async () => {
-        const invalid = 'export const other = "NOT_EXPORTED";';
-        const { dir, cleanup } = await createFixture({
-          'entry.js': 'import { value } from "./dep.js"; console.log(value);',
-          'dep.js': invalid,
-          'out.js': 'PREVIOUS',
-          'out.js.map': 'PREVIOUS_MAP',
-          'meta.json': 'PREVIOUS_META',
-        });
-        const js = join(dir, 'out.js');
-        const meta = join(dir, 'meta.json');
-        const readOutputs = () => [js, js + '.map', meta].map((path) => readFileSync(path, 'utf8'));
-        const previous = readOutputs();
-        const events = join(dir, 'events.ndjson');
-        const proc = spawnWatchJson(
-          [
-            '--bundle',
-            join(dir, 'entry.js'),
-            '--watch-json',
-            '--format=esm',
-            '--sourcemap',
-            '--metafile=' + meta,
-            ...(dev ? ['--dev'] : []),
-            '-o',
-            js,
-          ],
-          events,
-        );
-        const tail = createNdjsonTail();
-        try {
-          const [ready] = await waitForNdjsonLines(events, 1, tail);
-          expect(ready).toMatchObject({ type: 'ready', bytes: 0, success: false });
-          expect(ready.error).toContain('No matching export "value"');
-          expect(readOutputs()).toEqual(previous);
-          const rebuild = async (index: number, source: string) => {
-            await Bun.sleep(60);
-            writeFileSync(join(dir, 'dep.js'), source);
-            return (await waitForNdjsonLines(events, index + 1, tail))[index];
-          };
-          const first = await rebuild(1, 'export const value = "FIRST";');
-          expect(first.success).toBe(true);
-          if (dev) expect(first.graph_changed).toBe(true);
-          const good = readOutputs();
-          expect(good[0]).toContain('FIRST');
-          expect(JSON.parse(good[1]).version).toBe(3);
-          expect(JSON.parse(good[2]).inputs).toBeDefined();
-          const failed = await rebuild(2, invalid);
-          expect(failed).toMatchObject({ type: 'rebuild', success: false });
-          expect(failed.error).toContain('No matching export "value"');
-          expect(readOutputs()).toEqual(good);
-          const recovered = await rebuild(3, 'export const value = "RECOVERED";');
-          expect(recovered.success).toBe(true);
-          expect(readOutputs()[0]).toContain('RECOVERED');
-          if (dev) {
-            expect(recovered.graph_changed).toBe(true);
-            expect(recovered.updates).toBeUndefined();
-            const next = await rebuild(4, 'export const value = "NEXT";');
-            expect(next.graph_changed).toBeUndefined();
-            expect(next.updates).toBeArray();
-          }
-        } finally {
-          await killAndWait(proc);
-          await cleanup();
+    test(`blocking diagnostics preserve the last published files and recover (dev=${dev})`, async () => {
+      const invalid = 'export const other = "NOT_EXPORTED";';
+      const { dir, cleanup } = await createFixture({
+        'entry.js': 'import { value } from "./dep.js"; console.log(value);',
+        'dep.js': invalid,
+        'out.js': 'PREVIOUS',
+        'out.js.map': 'PREVIOUS_MAP',
+        'meta.json': 'PREVIOUS_META',
+      });
+      const js = join(dir, 'out.js');
+      const meta = join(dir, 'meta.json');
+      const readOutputs = () => [js, js + '.map', meta].map((path) => readFileSync(path, 'utf8'));
+      const previous = readOutputs();
+      const events = join(dir, 'events.ndjson');
+      const proc = spawnWatchJson(
+        [
+          '--bundle',
+          join(dir, 'entry.js'),
+          '--watch-json',
+          '--format=esm',
+          '--sourcemap',
+          '--metafile=' + meta,
+          ...(dev ? ['--dev'] : []),
+          '-o',
+          js,
+        ],
+        events,
+      );
+      const tail = createNdjsonTail();
+      try {
+        const [ready] = await waitForNdjsonLines(events, 1, tail);
+        expect(ready).toMatchObject({ type: 'ready', bytes: 0, success: false });
+        expect(ready.error).toContain('No matching export "value"');
+        expect(readOutputs()).toEqual(previous);
+        const rebuild = async (index: number, source: string) => {
+          await Bun.sleep(60);
+          writeFileSync(join(dir, 'dep.js'), source);
+          return (await waitForNdjsonLines(events, index + 1, tail))[index];
+        };
+        const first = await rebuild(1, 'export const value = "FIRST";');
+        expect(first.success).toBe(true);
+        if (dev) expect(first.graph_changed).toBe(true);
+        const good = readOutputs();
+        expect(good[0]).toContain('FIRST');
+        expect(JSON.parse(good[1]).version).toBe(3);
+        expect(JSON.parse(good[2]).inputs).toBeDefined();
+        const failed = await rebuild(2, invalid);
+        expect(failed).toMatchObject({ type: 'rebuild', success: false });
+        expect(failed.error).toContain('No matching export "value"');
+        expect(readOutputs()).toEqual(good);
+        const recovered = await rebuild(3, 'export const value = "RECOVERED";');
+        expect(recovered.success).toBe(true);
+        expect(readOutputs()[0]).toContain('RECOVERED');
+        if (dev) {
+          expect(recovered.graph_changed).toBe(true);
+          expect(recovered.updates).toBeUndefined();
+          const next = await rebuild(4, 'export const value = "NEXT";');
+          expect(next.graph_changed).toBeUndefined();
+          expect(next.updates).toBeArray();
         }
-      },
-    );
+      } finally {
+        await killAndWait(proc);
+        await cleanup();
+      }
+    }, 30000);
   }
 
-  test('unresolved imports still publish external references', { timeout: 30000 }, async () => {
+  test('unresolved imports still publish external references', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.js': 'import { value } from "missing-watch-pkg"; console.log(value);',
     });
@@ -153,58 +149,54 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 
   for (const splitting of [false, true]) {
-    test(
-      `rebuild publishes new CSS and recovers from a failed asset write (splitting=${splitting})`,
-      { timeout: 30000 },
-      async () => {
-        const { dir, cleanup } = await createFixture({
-          'entry.ts': 'export const marker = "INITIAL";',
-          'style.css': '.added { color: tomato; }',
-        });
-        const entry = join(dir, 'entry.ts');
-        const dist = join(dir, 'dist');
-        const js = join(dist, 'entry.js');
-        const css = join(dist, 'entry.css');
-        const eventsFile = join(dir, 'events.ndjson');
-        const output = splitting ? ['--splitting', '--outdir', dist] : ['-o', js];
-        const proc = spawnWatchJson(
-          ['--bundle', entry, '--format=esm', '--watch-json', '--sourcemap', ...output],
-          eventsFile,
-        );
-        const tail = createNdjsonTail();
-        try {
-          const ready = await waitForNdjsonLines(eventsFile, 1, tail);
-          expect(ready[0].type).toBe('ready');
-          const rebuild = async (index: number, value: string) => {
-            await Bun.sleep(60);
-            writeFileSync(entry, `import "./style.css"; export const marker = "${value}";`);
-            return (await waitForNdjsonLines(eventsFile, index + 1, tail))[index];
-          };
-          expect((await rebuild(1, 'FIRST')).success).toBe(true);
-          expect(readFileSync(css, 'utf8')).toContain('tomato');
-          expect(readFileSync(js, 'utf8')).toContain('FIRST');
-          unlinkSync(css);
-          mkdirSync(css);
-          const failed = await rebuild(2, 'FAILED');
-          expect(failed.success).toBe(false);
-          expect(failed.error).toMatch(/\S/);
-          rmdirSync(css);
-          expect((await rebuild(3, 'RECOVERED')).success).toBe(true);
-          expect(readFileSync(css, 'utf8')).toContain('tomato');
-          expect(readFileSync(js, 'utf8')).toContain('RECOVERED');
-          expect(JSON.parse(readFileSync(js + '.map', 'utf8')).version).toBe(3);
-        } finally {
-          await killAndWait(proc);
-          await cleanup();
-        }
-      },
-    );
+    test(`rebuild publishes new CSS and recovers from a failed asset write (splitting=${splitting})`, async () => {
+      const { dir, cleanup } = await createFixture({
+        'entry.ts': 'export const marker = "INITIAL";',
+        'style.css': '.added { color: tomato; }',
+      });
+      const entry = join(dir, 'entry.ts');
+      const dist = join(dir, 'dist');
+      const js = join(dist, 'entry.js');
+      const css = join(dist, 'entry.css');
+      const eventsFile = join(dir, 'events.ndjson');
+      const output = splitting ? ['--splitting', '--outdir', dist] : ['-o', js];
+      const proc = spawnWatchJson(
+        ['--bundle', entry, '--format=esm', '--watch-json', '--sourcemap', ...output],
+        eventsFile,
+      );
+      const tail = createNdjsonTail();
+      try {
+        const ready = await waitForNdjsonLines(eventsFile, 1, tail);
+        expect(ready[0].type).toBe('ready');
+        const rebuild = async (index: number, value: string) => {
+          await Bun.sleep(60);
+          writeFileSync(entry, `import "./style.css"; export const marker = "${value}";`);
+          return (await waitForNdjsonLines(eventsFile, index + 1, tail))[index];
+        };
+        expect((await rebuild(1, 'FIRST')).success).toBe(true);
+        expect(readFileSync(css, 'utf8')).toContain('tomato');
+        expect(readFileSync(js, 'utf8')).toContain('FIRST');
+        unlinkSync(css);
+        mkdirSync(css);
+        const failed = await rebuild(2, 'FAILED');
+        expect(failed.success).toBe(false);
+        expect(failed.error).toMatch(/\S/);
+        rmdirSync(css);
+        expect((await rebuild(3, 'RECOVERED')).success).toBe(true);
+        expect(readFileSync(css, 'utf8')).toContain('tomato');
+        expect(readFileSync(js, 'utf8')).toContain('RECOVERED');
+        expect(JSON.parse(readFileSync(js + '.map', 'utf8')).version).toBe(3);
+      } finally {
+        await killAndWait(proc);
+        await cleanup();
+      }
+    }, 30000);
   }
 
-  test('initial build emits ready event with files and bytes', { timeout: 30000 }, async () => {
+  test('initial build emits ready event with files and bytes', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const hello = "world";`,
     });
@@ -234,40 +226,36 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 
-  test(
-    'stdout contains only valid NDJSON, no human-readable messages',
-    { timeout: 30000 },
-    async () => {
-      const { dir, cleanup } = await createFixture({
-        'entry.ts': `export const x = 42;`,
-      });
-      const outFile = join(dir, 'out.js');
-      const jsonOut = join(dir, 'ndjson.txt');
+  test('stdout contains only valid NDJSON, no human-readable messages', async () => {
+    const { dir, cleanup } = await createFixture({
+      'entry.ts': `export const x = 42;`,
+    });
+    const outFile = join(dir, 'out.js');
+    const jsonOut = join(dir, 'ndjson.txt');
 
-      const proc = spawnWatchJson(
-        ['--bundle', join(dir, 'entry.ts'), '-o', outFile, '--watch-json'],
-        jsonOut,
-      );
-      const tail = createNdjsonTail();
+    const proc = spawnWatchJson(
+      ['--bundle', join(dir, 'entry.ts'), '-o', outFile, '--watch-json'],
+      jsonOut,
+    );
+    const tail = createNdjsonTail();
 
-      try {
-        const events = await waitForNdjsonLines(jsonOut, 1, tail);
-        const ready = events[0];
+    try {
+      const events = await waitForNdjsonLines(jsonOut, 1, tail);
+      const ready = events[0];
 
-        // 첫 번째 stdout 라인이 valid JSON이어야 함
-        expect(ready.type).toBe('ready');
-        // "Bundled →" 같은 인간용 메시지가 없어야 함
-        expect(JSON.stringify(ready)).not.toContain('Bundled');
-      } finally {
-        await killAndWait(proc);
-        await cleanup();
-      }
-    },
-  );
+      // 첫 번째 stdout 라인이 valid JSON이어야 함
+      expect(ready.type).toBe('ready');
+      // "Bundled →" 같은 인간용 메시지가 없어야 함
+      expect(JSON.stringify(ready)).not.toContain('Bundled');
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 30000);
 
-  test('rebuild event emitted on file change', { timeout: 30000 }, async () => {
+  test('rebuild event emitted on file change', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const v = "initial";`,
     });
@@ -305,9 +293,9 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 
-  test('no raw bundle content on stdout without -o flag', { timeout: 30000 }, async () => {
+  test('no raw bundle content on stdout without -o flag', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const big = "${'x'.repeat(100)}";`,
     });
@@ -333,9 +321,9 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 
-  test('code splitting with --outdir emits ready event', { timeout: 30000 }, async () => {
+  test('code splitting with --outdir emits ready event', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `import("./lazy").then(m => m.default());`,
       'lazy.ts': `export default () => console.log("lazy");`,
@@ -368,9 +356,9 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 
-  test('--watch-folder: 그래프 밖 파일 변경도 rebuild 트리거', { timeout: 30000 }, async () => {
+  test('--watch-folder: 그래프 밖 파일 변경도 rebuild 트리거', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const v = "initial";`,
       'assets/config.json': `{"k":1}`,
@@ -410,5 +398,5 @@ describe('--watch-json', () => {
       await killAndWait(proc);
       await cleanup();
     }
-  });
+  }, 30000);
 });

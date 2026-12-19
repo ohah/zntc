@@ -1766,6 +1766,8 @@ export interface AstFunctionResult {
 }
 
 export interface BuildResult {
+  /** Dynamic imports deferred by lazy compilation, including their absolute source paths. */
+  lazySeeds?: NativeBuildResult['lazySeeds'];
   /** Unfiltered build failure status, including JS lifecycle failures. */
   hasErrors?: boolean;
   /** Unfiltered errors that invalidate output even if imports may stay external. */
