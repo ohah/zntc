@@ -54,7 +54,7 @@ API 를 오염시키지 말 것).
 | 의미 분석 | `src/semantic/{analyzer,checker,scope,symbol}_test.zig` | Reference flags, hoisting |
 | 트랜스포머 | `src/transformer/{transformer,minify,worklet*}_test.zig` | 다운레벨/미니파이 |
 | 코드젠 | `src/codegen/codegen_test/*.zig` + `mangler_test.zig`, `sourcemap_test.zig` | E2E 출력 어서션 |
-| 번들러 | `src/bundler/bundler_test/*.zig` + 모듈별 `*_test.zig` | 통합 + unit |
+| 번들러 | `src/bundler/tests/scenarios/*.zig` + 모듈별 `*_test.zig` | 통합 + unit |
 | 정규식 | `src/regexp/{parser,ast,flags,unicode_property}_test.zig` | regex AST/플래그 |
 | 서버 | `src/server/{dev_server,file_watcher,mime}_test.zig` | HTTP/HMR/MIME |
 | 회귀 | `src/test_regression.zig` | 라운드 1/2/4 광역 fuzz 영구 보존 |

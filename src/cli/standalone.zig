@@ -72,6 +72,7 @@ pub fn runTokenize(allocator: std.mem.Allocator, io: std.Io, input_file: ?[]cons
 }
 
 pub const ServeOptions = struct {
+    polyfills: []const []const u8 = &.{},
     is_bundle: bool,
     input_file: ?[]const u8,
     port: u16,
@@ -106,6 +107,7 @@ pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !v
         .host = opts.host,
         .open = opts.open,
         .entry_point = entry,
+        .polyfills = opts.polyfills,
         .proxy = opts.proxy,
         .cert_path = opts.cert_path,
         .key_path = opts.key_path,

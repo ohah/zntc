@@ -609,7 +609,7 @@ dual-package (CJS + ESM 동시 출시) 라이브러리에서 ZNTC 가 어떤 ent
 
 ### main fields
 
-기본값 (`--main-fields` 미지정 시) — `--platform` 별로 다르다 (`src/bundler/resolve_cache.zig` `defaultMainFieldsFor`):
+기본값 (`--main-fields` 미지정 시) — `--platform` 별로 다르다 (`src/bundler/domain/dependency/resolve_cache.zig` `defaultMainFieldsFor`):
 
 ```
 node / neutral : "module" → "main"            (ESM 우선)
@@ -617,7 +617,7 @@ browser        : "browser" → "module" → "main"
 react-native   : "react-native" → "browser" → "main"
 ```
 
-코드: `src/bundler/resolve_cache.zig` `defaultMainFieldsFor` + `resolver.zig` `resolveByMainFields`. `--main-fields=main,module` 처럼 명시 override 가능 (override 시에는 platform 분기 없이 지정한 목록 그대로 사용).
+코드: `src/bundler/domain/dependency/resolve_cache.zig` `defaultMainFieldsFor` + `resolver.zig` `resolveByMainFields`. `--main-fields=main,module` 처럼 명시 override 가능 (override 시에는 platform 분기 없이 지정한 목록 그대로 사용).
 
 ### exports conditions
 
@@ -627,7 +627,7 @@ react-native   : "react-native" → "browser" → "main"
 "import" → "module" → "browser" → "default"
 ```
 
-코드: `src/bundler/resolver.zig` `conditions` 기본값. `--conditions=source,...` 로 추가 condition 만 받고, `module` 등 기본값을 자동 제거하지 않는다 (esbuild 의 "커스텀 조건 시 module 자동 제거" 함정 회피 — `DECISIONS.md` D064).
+코드: `src/bundler/domain/dependency/resolver.zig` `conditions` 기본값. `--conditions=source,...` 로 추가 condition 만 받고, `module` 등 기본값을 자동 제거하지 않는다 (esbuild 의 "커스텀 조건 시 module 자동 제거" 함정 회피 — `DECISIONS.md` D064).
 
 ### platform=node 에서도 ESM 우선 — esbuild 와 차이
 

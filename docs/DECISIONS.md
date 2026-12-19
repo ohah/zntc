@@ -635,9 +635,9 @@
 
 ### D079: import 추출 방식
 - **결정(원안)**: 파싱 후 AST 순회 (방법 B), 파서에서 수집(A)은 배제
-- **현행화 (2026-06-15)**: 실제로는 **방법 A (파서 inline scan)** 로 전환됐다 (#919, AST 재순회 제거). `enable_scan=true` 일 때 파서가 파싱 중 `scan_import_records`/`scan_export_bindings` 를 채운다 (`parser/module.zig` + `bundler/import_scanner.zig` + `parser/scan_results.zig`). 원안의 "관심사 분리" 우려보다 별도 O(N) AST 재순회 제거 이득이 커서 의도적으로 변경됨. (ROADMAP "파서 inline scan ✅ 완료" 와 일치.)
+- **현행화 (2026-06-15)**: 실제로는 **방법 A (파서 inline scan)** 로 전환됐다 (#919, AST 재순회 제거). `enable_scan=true` 일 때 파서가 파싱 중 `scan_import_records`/`scan_export_bindings` 를 채운다 (`parser/module.zig` + `bundler/domain/dependency/import_scanner.zig` + `parser/scan_results.zig`). 원안의 "관심사 분리" 우려보다 별도 O(N) AST 재순회 제거 이득이 커서 의도적으로 변경됨. (ROADMAP "파서 inline scan ✅ 완료" 와 일치.)
 - **비교**: 파서에서 바로 수집(A, esbuild/Bun) vs 파싱 후 AST 순회(B, Rollup/Rolldown)
-- **참고**: `parser/scan_results.zig` (`ScanImportRecord`/`ScanExportBinding`), `bundler/import_scanner.zig`
+- **참고**: `parser/scan_results.zig` (`ScanImportRecord`/`ScanExportBinding`), `bundler/domain/dependency/import_scanner.zig`
 
 ### D080: 번들러 옵션 스펙 + 플러그인 훅 포인트
 - **결정**: Rollup/Rolldown 수준 옵션 세트. 플러그인 훅 포인트는 처음부터 설계에 포함.
@@ -901,7 +901,7 @@
   - NAPI bridge `pluginResolveId` (packages/core/src/napi/plugin_bridge.zig) — `buildOwnedFile/Virtual/Disabled` 헬퍼로 dupe+owner atomic 보장
   - `runtime_helper_modules.resolveIdHook` — borrow specifier → `.owner = .borrowed`
   - `clonePathRefIfNeeded` (module_store.zig) — `.interned` 만 store-owned 로 clone (others pass-through)
-  - `bundler/graph/resolve_imports.zig` (구 `bundler/resolve_imports.zig` 에서 이동) ~222/449행 `unreachable` → `std.debug.panic` (release UB → meaningful diagnostic)
+  - `bundler/domain/graph/resolve_imports.zig` (구 `bundler/resolve_imports.zig` 에서 이동) ~222/449행 `unreachable` → `std.debug.panic` (release UB → meaningful diagnostic)
 
 ### D105: 웹 CLI lazy 컴파일 = 접근 1(JS dev 서버 + 네이티브 프리미티브) (2026-05-31)
 - **결정**: 웹 CLI(`zntc dev`)의 lazy on-demand 컴파일은 **JS dev 서버(zntc.mjs)가 정본**으로 남고, lazy 의 어려운 로직(parse 지연·shared-off+export-all 결정론·경로해시 네이밍·IIFE registry)은 **네이티브(번들러)에 단일 진실**로 두며, **NAPI `build`/`watch` API 로 프리미티브를 노출**해 JS 가 그 위에 **얇게**(seed맵+청크캐시+라우트) 오케스트레이션한다. Zig DevServer(`startDevServer`)는 RN/임베더/no-JS 경로로 유지(웹 정본 아님). 접근 2(웹 CLI 를 네이티브 Zig 서버로 전환)는 **불채택**.

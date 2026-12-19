@@ -132,6 +132,16 @@ pub const TrackedFileSet = struct {
 
     /// 파일의 현재 내용 해시를 캐시와 비교. 내용이 바뀌었으면 캐시 갱신 후 true.
     /// 읽기 실패/크기 초과 시 false.
+    /// A missing file must invalidate its previous hash so restoring the
+    /// same bytes still constitutes a change.
+    pub fn markMissing(self: *Self, path: []const u8) bool {
+        const previous = self.hashes.getPtr(path) orelse return false;
+        const changed = previous.* != 0;
+        previous.* = 0;
+        self.watcher.notifyOnRecovery(path);
+        return changed;
+    }
+
     pub fn markIfChanged(self: *Self, path: []const u8) bool {
         const new_hash = wyhash.hashFileStreaming(self.io, path, self.max_bytes) orelse return false;
         const gop = self.hashes.getOrPut(self.allocator, path) catch return false;

@@ -38,8 +38,8 @@ test "generator class statement owner follows copied nested class identity" {
     const output = try t.visitNode(input);
     try t.registerGeneratedFunctionScopes(output, t.programScope());
     try @import("es2015_generator.zig").ES2015Generator(T).projectFunctionStorageCoordinates(&t, output);
-    const contexts = try @import("../bundler/statement_owner_projection.zig").collect(a, t.ast, output);
-    var expected: ?@import("../bundler/statement_owner_projection.zig").Context = null;
+    const contexts = try @import("../bundler/domain/linking/statement_owner_projection.zig").collect(a, t.ast, output);
+    var expected: ?@import("../bundler/domain/linking/statement_owner_projection.zig").Context = null;
     var owners: usize = 0;
     for (t.ast.nodes.items, 0..) |node, raw| {
         if (node.tag != .class_declaration and node.tag != .class_expression) continue;

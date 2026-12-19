@@ -23,8 +23,8 @@ const setStringProp = common.setStringProp;
 ///         transpile 시 file 당 5–10 fs syscall 절약. options.tsconfigPath 가 명시되면 무시.
 /// → { code: string, map?: string, errors?: string }
 pub fn napiTranspile(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
-    var argc: usize = 4;
-    var argv: [4]c.napi_value = undefined;
+    var argc: usize = 5;
+    var argv: [5]c.napi_value = undefined;
     if (c.napi_get_cb_info(env, info, &argc, &argv, null, null) != c.napi_ok) {
         return throwError(env, "failed to get arguments");
     }
@@ -67,6 +67,19 @@ pub fn napiTranspile(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
         if (tsconfig_cache_mod.unwrapTsconfigCache(env, argv[3])) |cache| {
             if (cache.findTsconfigPath(common.io(), filename)) |path| {
                 options.tsconfig_path = path;
+            }
+        }
+    }
+
+    // Only the CLI asks for the loader snapshot. The public result shape stays unchanged.
+    if (argc > 4 and options.config_inputs.len != 0) {
+        var is_array = false;
+        if (c.napi_is_array(env, argv[4], &is_array) == c.napi_ok and is_array) {
+            for (options.config_inputs, 0..) |name, i| {
+                var value: c.napi_value = undefined;
+                if (c.napi_create_string_utf8(env, name.ptr, name.len, &value) != c.napi_ok or
+                    c.napi_set_element(env, argv[4], @intCast(i), value) != c.napi_ok)
+                    return throwError(env, "failed to capture tsconfig inputs");
             }
         }
     }

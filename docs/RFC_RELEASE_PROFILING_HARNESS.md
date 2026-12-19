@@ -106,7 +106,7 @@ watch 모드 (dev_server / NAPI) 의 무한 loop 라 `defer profile.report` 가 
 
 **변경 없음.** 이미 build mode 무관 작동 — 검증만.
 
-### 3.2 `src/bundler/incremental.zig`
+### 3.2 `src/bundler/application/incremental.zig`
 
 `doBuild` 가 build 직후 profile snapshot 캡처 + RebuildResult 에 포함:
 

@@ -7,7 +7,7 @@ const NodeList = ast_mod.NodeList;
 const transformer_mod = @import("../transformer.zig");
 const Transformer = transformer_mod.Transformer;
 const Error = Transformer.Error;
-const AutoWorkletCallee = @import("../../bundler/plugin.zig").AutoWorkletCallee;
+const AutoWorkletCallee = @import("../../bundler/ports/plugin.zig").AutoWorkletCallee;
 const worklet_plugin = @import("../plugins/worklet_plugin.zig");
 
 /// call_expression의 callee가 auto-workletization 대상 함수인지 매칭.

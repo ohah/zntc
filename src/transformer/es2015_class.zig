@@ -137,12 +137,15 @@ pub fn ES2015Class(comptime Transformer: type) type {
             // assignment to that binding in strict code raises the intrinsic
             // TypeError even when user code shadows the global TypeError.
             const accessor_scope = if (self.semantic_edit_enabled) try self.reserveGeneratedFunctionScope(scope) else scope;
-            const setter_scope = if (self.semantic_edit_enabled) try self.reserveGeneratedFunctionScope(accessor_scope) else accessor_scope;
-            const setter_output_name = try es_helpers.resolveScopedSyntheticOutputName(self, "_classSelfReadonly", setter_scope);
+            // As with a parsed named function expression, the immutable name
+            // belongs to a separate environment immediately outside the body.
+            const name_scope = if (self.semantic_edit_enabled) try self.reserveGeneratedNameScope(accessor_scope) else accessor_scope;
+            const setter_scope = if (self.semantic_edit_enabled) try self.reserveGeneratedFunctionScope(name_scope) else name_scope;
+            const setter_output_name = try es_helpers.resolveScopedSyntheticOutputName(self, "_classSelfReadonly", name_scope);
             const setter_binding = try es_helpers.makeExactSyntheticBinding(self, setter_output_name.name);
             const setter_ref = try es_helpers.makeExactSyntheticRef(self, setter_output_name.name);
             const setter_id = if (self.semantic_edit_enabled)
-                try self.declareSyntheticInScope(setter_binding, span, .variable_const, setter_scope)
+                try self.declareSyntheticInScope(setter_binding, span, .function_decl, name_scope)
             else
                 null;
             if (setter_output_name.late) {

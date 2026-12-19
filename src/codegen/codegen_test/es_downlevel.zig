@@ -687,7 +687,7 @@ test "es2018: async generator 는 네이티브 유지 (#4628 과잉 변환 방�
 test "es2017: yield* 위임의 완료값이 plain/min 양쪽에서 보존된다 (#4700)" {
     // ⚠️ 헬퍼는 plain 과 MIN 두 벌이라 **한쪽만 고치면 minify 빌드만 조용히 깨진다**
     // (실제로 밟았다). 두 변종이 같은 규칙을 갖는지 상수 수준에서 본다.
-    const rt_mod = @import("../../bundler/runtime_helpers.zig");
+    const rt_mod = @import("../../bundler/domain/emission/runtime/runtime_helpers.zig");
     // 마커의 yield* 표시(`__await(p, 1)`)를 만드는 쪽
     try std.testing.expect(std.mem.indexOf(u8, rt_mod.YIELD_STAR_RUNTIME, "), 1) }") != null);
     try std.testing.expect(std.mem.indexOf(u8, rt_mod.YIELD_STAR_RUNTIME_MIN, "),1)}") != null);
@@ -706,7 +706,7 @@ test "es2017: async generator 는 yield 한 값을 await 하고 결과 키 순�
     // 그냥 settle 로 흘려보내면 `yield Promise.resolve(1)` 이 Promise 를 그대로
     // 내보내고, 거부되면 generator 안에서 잡을 수 없게 된다.
     // 동시에 IteratorResult 는 `{ value, done }` 순서여야 한다(CreateIterResultObject).
-    const rt_mod = @import("../../bundler/runtime_helpers.zig");
+    const rt_mod = @import("../../bundler/domain/emission/runtime/runtime_helpers.zig");
     try std.testing.expect(std.mem.indexOf(u8, rt_mod.ASYNC_GENERATOR_RUNTIME, "Promise.resolve(r.value).then(function(v) { settle(q[0][2], { value: v, done: r.done }); }, reject)") != null);
     try std.testing.expect(std.mem.indexOf(u8, rt_mod.ASYNC_GENERATOR_RUNTIME_MIN, "Promise.resolve(r.value).then(function(v){settle(q[0][2],{value:v,done:r.done})},reject)") != null);
     // 위임 재개값도 같은 키 순서.
@@ -1416,7 +1416,7 @@ test "ES5: generator with destructuring var hoisting" {
 }
 
 test "ES5: __async runtime ES5 compatibility" {
-    const rt = @import("../../bundler/runtime_helpers.zig");
+    const rt = @import("../../bundler/domain/emission/runtime/runtime_helpers.zig");
     // ES5 런타임 상수에 arrow function / rest params가 없어야 함
     try std.testing.expect(std.mem.indexOf(u8, rt.ASYNC_RUNTIME_ES5, "=>") == null);
     try std.testing.expect(std.mem.indexOf(u8, rt.ASYNC_RUNTIME_ES5, "...") == null);
@@ -5097,12 +5097,12 @@ fn expectPreparedOutputRuntimeWithPrelude(output: []const u8, source: []const u8
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rt = @import("../../bundler/runtime_helpers.zig");
+    const rt = @import("../../bundler/domain/emission/runtime/runtime_helpers.zig");
     const native_source = try std.fmt.allocPrint(a, "{s}\n{s}\n{s}", .{ prelude, source, driver });
     const lowered_source = try std.fmt.allocPrint(a, "{s}\n{s}\n{s}\n{s}", .{ rt.ASYNC_RUNTIME_ES5 ++ rt.GENERATOR_RUNTIME ++ rt.READ_RUNTIME ++ rt.VALUES_RUNTIME ++ rt.REST_RUNTIME ++ rt.TDZ_RUNTIME, prelude, output, driver });
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const files = @import("../../bundler/test_helpers.zig");
+    const files = @import("../../bundler/tests/test_helpers.zig");
     try files.writeFile(tmp.dir, "native.cjs", native_source);
     try files.writeFile(tmp.dir, "lowered.cjs", lowered_source);
     const native_path = try files.absPath(&tmp, "native.cjs");

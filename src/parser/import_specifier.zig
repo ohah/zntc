@@ -6,7 +6,7 @@
 //! #3025) 가 일관되게 동작한다. escape 가 없으면 raw slice 그대로 (fast path).
 
 const std = @import("std");
-const import_scanner = @import("../bundler/import_scanner.zig");
+const import_scanner = @import("../bundler/domain/dependency/import_scanner.zig");
 
 /// 따옴표 제거 + escape unescape 를 한 번에 처리한다.
 /// escape 가 없으면 raw slice (alloc 없음), 있으면 allocator 로 unescape 결과 buffer 반환.

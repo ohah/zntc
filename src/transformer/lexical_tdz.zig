@@ -616,7 +616,7 @@ test "legacy lexical TDZ ordinary function source cells preserve early closure r
 }
 
 test "legacy lexical TDZ runtime distinguishes initialized undefined and preserves checked write order" {
-    const runtime = @import("../bundler/runtime_helpers.zig");
+    const runtime = @import("../bundler/domain/emission/runtime/runtime_helpers.zig");
     const body =
         \\var events=[],cell=__tdz;
         \\function observe(fn){try{return fn()}catch(error){return error.name}}

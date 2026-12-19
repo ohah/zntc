@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const codegen = @import("../codegen/codegen.zig");
 const transformer = @import("../transformer/transformer.zig");
-const bundler_types = @import("../bundler/types.zig");
+const bundler_types = @import("../bundler/domain/types.zig");
 
 const DefineEntry = transformer.DefineEntry;
 const TransformOptions = transformer.TransformOptions;
@@ -58,6 +58,7 @@ pub const TranspileOptions = struct {
     /// tsconfig.json 경로 (파일 또는 디렉토리). 설정 시 로드해서 compilerOptions 적용.
     /// CLI `-p`/`--project` 의 프로그램적 등가물 — NAPI/WASM 경로에서 같은 동작을 JS 에 제공.
     tsconfig_path: ?[]const u8 = null,
+    config_inputs: []const []const u8 = &.{},
     drop_console: bool = false,
     drop_debugger: bool = false,
     /// React Fast Refresh transform — `$RefreshReg$` (component registration) emit.
@@ -334,7 +335,7 @@ test "validateMf: record 형태 + exposes/remotes 있으면 name 필수" {
 
 pub const TranspileOptionsDto = ConfigOptionsDto;
 
-/// `AliasDto` / `ManualChunkDto` 는 `bundler/types.zig` 의 entry 타입과 layout 동일 —
+/// `AliasDto` / `ManualChunkDto` 는 `bundler/domain/types.zig` 의 entry 타입과 layout 동일 —
 /// silent drift 방지용 직접 재사용 (별도 DTO 유지 시 두 정의 동기화 의무 발생).
 /// `LoaderDto` 만 string 표현 vs enum 차이로 별도 유지.
 pub const AliasDto = bundler_types.AliasEntry;
@@ -481,13 +482,14 @@ pub fn optionsFromJson(
                 break :find TsConfig.autodiscoverFromEntry(allocator, io, path);
             };
             if (resolved_path) |p| {
-                break :blk TsConfig.loadFromPath(allocator, io, p) catch TsConfig{};
+                break :blk TsConfig.loadForBuild(allocator, io, p) catch return error.InvalidOptions;
             }
         }
         break :blk TsConfig{};
     };
     // arena 가 ts._allocated_strings 도 reap — 개별 deinit 금지 (CLAUDE.md memory 가이드).
 
+    opts.config_inputs = ts.input_paths.items;
     const merged = tsconfig_merge.merge(&ts, .{
         .experimental_decorators = parsed.experimentalDecorators,
         .emit_decorator_metadata = parsed.emitDecoratorMetadata,

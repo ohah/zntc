@@ -33,13 +33,14 @@ fn wasmIo() std.Io {
 pub fn main() void {}
 
 /// Bundler ABI version. host 가 호환성 체크용.
+/// v8 — build_chunks carries assets and requested maps. Raw build rejects multi-file results.
 /// v7 — 에러 진단이 있으면 build / build_chunks 가 부분 출력 대신 0 을 반환 (#4645).
 ///      CLI 의 "에러 진단이 있으면 출력 생략 + exit 1" 과 같은 계약. 시그니처는 v6 동일.
 /// v6 — last_error_message_get 출력이 ZNTC 표준 진단 형식 (`× <message> [ZNTC####]
 /// + hint`). 새 ZNTC 에러 코드: splitting_requires_esm_format,
 /// preserve_modules_requires_esm_format, invalid_entry_path.
 export fn bundler_version() u32 {
-    return 7;
+    return 8;
 }
 
 /// JS 측이 entry path 등 입력 메모리 확보용.
@@ -274,9 +275,8 @@ fn applyOptionsJson(
 /// ZNTC 표준 형식: `× [path: ]<message> [<code>][\n  hint: <suggestion>]`.
 /// caller 가 직후 arena.deinit 해도 메시지는 wasm_alloc 으로 dupe 되어 안전.
 fn captureDiagnostic(result: *const BundleResult) void {
-    const diags = result.diagnostics orelse return;
-    for (diags) |d| {
-        if (d.severity != .@"error") continue;
+    if (bundler_mod.publication.primaryDiagnostic(result)) |diagnostic| {
+        const d = diagnostic.*;
         clearLastError();
         // CLI/app 진단과 동일하게 ZNTCxxxx 코드 노출(이전엔 enum tag 이름).
         const tag_name = if (zntc_lib.rich_diagnostic.bundlerErrorCode(d.code)) |zc| zc.format() else @tagName(d.code);
@@ -301,6 +301,33 @@ fn captureDiagnostic(result: *const BundleResult) void {
 ///
 /// 단일 파일 모드 전용 — code splitting / preserve modules 는 build_chunks 사용.
 export fn build(
+    entry_path_ptr: u32,
+    entry_path_len: u32,
+    options_json_ptr: u32,
+    options_json_len: u32,
+) u64 {
+    return buildResult(.single, entry_path_ptr, entry_path_len, options_json_ptr, options_json_len);
+}
+
+/// build_chunks() — multi-output 번들 결과를 JSON 배열로 반환.
+/// 형식: `[{"path":"<chunk-path>","code":"<chunk-content>"}, ...]`
+///
+/// `code_splitting=true` 또는 `preserve_modules=true` 옵션 시 result.outputs 의
+/// 모든 chunk 를 직렬화. 단일 파일 모드일 땐 result.output 한 개를 path="bundle.js"
+/// 로 wrap — caller (JS) 가 시그니처 분기 없이 항상 array 받도록.
+///
+/// ABI: 반환 packed u64 (ptr<<32 | len), 0 = error. caller dealloc 책임.
+export fn build_chunks(
+    entry_path_ptr: u32,
+    entry_path_len: u32,
+    options_json_ptr: u32,
+    options_json_len: u32,
+) u64 {
+    return buildResult(.files, entry_path_ptr, entry_path_len, options_json_ptr, options_json_len);
+}
+
+fn buildResult(
+    mode: enum { single, files },
     entry_path_ptr: u32,
     entry_path_len: u32,
     options_json_ptr: u32,
@@ -345,82 +372,10 @@ export fn build(
     // 앞뒤가 안 맞는 번들은 부분 출력을 성공처럼 돌려주지 않는다 (#4645).
     if (bundler_mod.publication.hasBlockingError(&result)) return 0;
 
-    // 단일 entry / 비-splitting 경로: result.output 사용 (outputs 는 code-splitting 시).
-    const code = result.output;
-    if (code.len == 0) {
-        if (last_error_msg == null) {
-            clearLastError();
-            last_error_msg = std.fmt.allocPrint(
-                wasm_alloc,
-                "× entry \"{s}\" 가 빈 출력을 반환했습니다",
-                .{entry_path},
-            ) catch null;
-        }
+    if (mode == .single and (result.outputs != null or bundler_mod.publication.needsAdditionalFiles(&result) or result.sourcemap != null)) {
+        setLastError("additional output files require build_chunks");
         return 0;
     }
-
-    // arena.deinit() 후에도 caller (JS) 가 읽도록 wasm_alloc 으로 별도 dupe.
-    const out = wasm_alloc.dupe(u8, code) catch {
-        setLastError("alloc 실패 (output dupe)");
-        return 0;
-    };
-    const out_ptr: u32 = @intCast(@intFromPtr(out.ptr));
-    const out_len: u32 = @intCast(out.len);
-    return (@as(u64, out_ptr) << 32) | @as(u64, out_len);
-}
-
-/// build_chunks() — multi-output 번들 결과를 JSON 배열로 반환.
-/// 형식: `[{"path":"<chunk-path>","code":"<chunk-content>"}, ...]`
-///
-/// `code_splitting=true` 또는 `preserve_modules=true` 옵션 시 result.outputs 의
-/// 모든 chunk 를 직렬화. 단일 파일 모드일 땐 result.output 한 개를 path="bundle.js"
-/// 로 wrap — caller (JS) 가 시그니처 분기 없이 항상 array 받도록.
-///
-/// ABI: 반환 packed u64 (ptr<<32 | len), 0 = error. caller dealloc 책임.
-export fn build_chunks(
-    entry_path_ptr: u32,
-    entry_path_len: u32,
-    options_json_ptr: u32,
-    options_json_len: u32,
-) u64 {
-    clearLastError();
-    if (entry_path_ptr == 0 or entry_path_len == 0) {
-        const code = ErrorCode.invalid_entry_path;
-        setLastErrorDiag(code.message(), code.format(), code.help());
-        return 0;
-    }
-    const entry_path: []const u8 = @as([*]const u8, @ptrFromInt(entry_path_ptr))[0..entry_path_len];
-
-    var arena = std.heap.ArenaAllocator.init(wasm_alloc);
-    defer arena.deinit();
-    const arena_alloc = arena.allocator();
-
-    const entry_dupe = arena_alloc.dupe(u8, entry_path) catch {
-        setLastError("alloc 실패 (entry path dupe)");
-        return 0;
-    };
-    const entry_points: []const []const u8 = &.{entry_dupe};
-
-    var options: BundleOptions = .{
-        .entry_points = entry_points,
-        .format = .esm,
-        .platform = .browser,
-    };
-    applyOptionsJson(arena_alloc, &options, options_json_ptr, options_json_len);
-
-    var bundler = Bundler.init(arena_alloc, options);
-    const result = bundler.bundle(wasmIo()) catch |err| {
-        setLastErrorFromZigError(err);
-        return 0;
-    };
-
-    captureDiagnostic(&result);
-
-    // build() 와 같은 계약.
-    if (bundler_mod.publication.hasBlockingError(&result)) return 0;
-
-    // The build_chunks ABI contains JS only. Bytes are borrowed until the
-    // final JSON buffer has been copied out of this arena.
     if (result.outputs == null and result.output.len == 0) {
         if (last_error_msg == null) {
             last_error_msg = std.fmt.allocPrint(wasm_alloc, "× entry \"{s}\" 가 빈 출력을 반환했습니다", .{entry_path}) catch null;
@@ -428,8 +383,8 @@ export fn build_chunks(
         return 0;
     }
     var json = ChunkJson{ .allocator = arena_alloc };
-    const bytes = json.encode(&result) catch {
-        setLastError("alloc 실패 (json buf)");
+    const bytes = if (mode == .single) result.output else json.encode(&result) catch |err| {
+        setLastErrorFromZigError(err);
         return 0;
     };
 
@@ -450,7 +405,7 @@ const ChunkJson = struct {
 
     fn encode(self: *ChunkJson, result: *const BundleResult) ![]const u8 {
         try self.buf.append(self.allocator, '[');
-        _ = try bundler_mod.publication.publish(self.allocator, result, .{ .assets = false, .maps = .none }, self);
+        _ = try bundler_mod.publication.publish(self.allocator, result, .{}, self);
         try self.buf.append(self.allocator, ']');
         return self.buf.items;
     }
@@ -461,7 +416,17 @@ const ChunkJson = struct {
         try self.buf.appendSlice(a, "{\"path\":");
         try appendJsonString(a, &self.buf, file.path);
         try self.buf.appendSlice(a, ",\"code\":");
-        try appendJsonString(a, &self.buf, file.contents);
+        if (file.kind == .asset and !std.unicode.utf8ValidateSlice(file.contents)) {
+            // The transport must preserve arbitrary bytes, including invalid UTF-8.
+            const encoder = std.base64.standard.Encoder;
+            const data = try a.alloc(u8, encoder.calcSize(file.contents.len));
+            try appendJsonString(a, &self.buf, encoder.encode(data, file.contents));
+            try self.buf.appendSlice(a, ",\"encoding\":\"base64\"");
+        } else {
+            try appendJsonString(a, &self.buf, file.contents);
+        }
+        if (file.kind == .asset) try self.buf.appendSlice(a, ",\"kind\":\"asset\"");
+        if (file.kind == .sourcemap) try self.buf.appendSlice(a, ",\"kind\":\"sourcemap\"");
         try self.buf.append(a, '}');
     }
 };

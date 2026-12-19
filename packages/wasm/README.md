@@ -62,9 +62,13 @@ const out = build('/src/main.ts', { format: 'esm', target: 'es2020' });
 if (out === null) throw new Error(bundlerLastErrorMessage());
 ```
 
-`build` is synchronous and returns `null` on failure — call `bundlerLastErrorMessage()` to read diagnostics.
+`initBundler()` requires bundler ABI 8. Use the JavaScript wrapper and `zntc-bundler.wasm` from the same package version. Older binaries can omit Workers and assets.
 
-Check diagnostics even when the result is not `null`. An unresolvable import is **treated as living outside the bundle**: output is still produced (the specifier stays as an external import) and only a diagnostic is reported — otherwise `jsx: 'automatic'` would be unusable whenever `react` is not in the VFS, which is the normal case. Output is withheld only when the bundle is internally inconsistent (conflicting, ambiguous, or missing exports).
+`build()` returns `{ code }` for a standalone bundle. If the entry needs Workers, assets or source maps, it also returns `files`. Save the entry as `bundle.js` and write each extra file at its relative `path`. Decode `code` as base64 only when `encoding === 'base64'`. Otherwise write UTF-8.
+
+Use `buildChunks(entryPath, options)` for `codeSplitting` or `preserveModules`. It returns all files with paths, including the entry. A dependency may appear first. Passing either option as `true` to `build()` returns `null`.
+
+Both calls are synchronous. Check `bundlerLastErrorMessage()` even on success. Unresolved imports remain external and produce a diagnostic. Blocking errors such as a missing export or failed Worker return `null`.
 
 A VFS holds files only; directories exist as path prefixes. To back it with a lazy source (network, IndexedDB), subclass `VirtualFileSystem` and override `get` / `has` / `paths` (and `listDir` / `isDir` if needed).
 

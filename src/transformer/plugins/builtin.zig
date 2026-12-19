@@ -4,7 +4,7 @@
 //! 새 내장 플러그인 추가 시 이 파일만 수정하면 된다.
 
 const std = @import("std");
-const Plugin = @import("../../bundler/plugin.zig").Plugin;
+const Plugin = @import("../../bundler/ports/plugin.zig").Plugin;
 const worklet_plugin = @import("worklet_plugin.zig");
 
 /// 내장 플러그인 수집 옵션.

@@ -4,7 +4,7 @@ const std = @import("std");
 const ast = @import("../parser/ast.zig");
 const symbol = @import("../semantic/symbol.zig");
 const state = @import("plugin_state.zig");
-const projection = @import("../bundler/statement_owner_projection.zig");
+const projection = @import("../bundler/domain/linking/statement_owner_projection.zig");
 
 pub fn register(self: anytype, factory: state.WorkletClassFactory, cloned: anytype, self_binding: ast.NodeIndex) !void {
     if (factory.ast_owner != self.ast or self.outputOwnedScope(factory.source_class) != factory.source_scope or

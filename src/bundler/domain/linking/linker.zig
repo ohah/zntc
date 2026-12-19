@@ -1,0 +1,8734 @@
+//! ZNTC Bundler — Linker
+//!
+//! 크로스 모듈 심볼 바인딩: 각 import를 대응하는 export에 연결한다.
+//! re-export 체인을 따라가서 canonical export를 찾는다.
+//!
+//! 설계:
+//!   - D059: Rolldown식 스코프 호이스팅
+//!   - 메타데이터 방식: AST 수정 없이 codegen에서 치환
+//!
+//! 참고:
+//!   - references/rolldown/crates/rolldown/src/stages/link_stage/bind_imports_and_exports.rs
+//!   - references/esbuild/internal/linker/linker.go
+
+const std = @import("std");
+const spin = @import("../../../util/spin_lock.zig");
+/// kill-switch: 보존-hit lNs 변경∪importer 한정 skip 을 끄고 전량 재계산(byte-identical 회귀
+/// 진단/대조용). 설정 시 populateNamespaceAccesses 가 carrier 와 무관하게 모든 모듈 재계산.
+const ns_access_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_NS_ACCESS_SKIP");
+/// kill-switch: 보존-hit lImp(populateImportSymbols) 변경∪importer 한정 skip 끄고 전량 재계산.
+const import_sym_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_IMPORT_SYM_SKIP");
+/// kill-switch: 보존-hit lReExp(populateReExportAliases) 변경∪importer 한정 skip 끄고 전량 재계산.
+const reexport_alias_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_REEXPORT_ALIAS_SKIP");
+/// RFC PR-4 kill-switch is now enforced by the SymbolId naming pass too.
+const cjs_wrap_mangle_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_CJS_WRAP_MANGLE");
+const types = @import("../types.zig");
+const ModuleIndex = types.ModuleIndex;
+const BundlerDiagnostic = types.BundlerDiagnostic;
+const Module = @import("../graph/module.zig").Module;
+// A TLA producer can materialize the analyzer's default facade under a
+// collision-free binding name. Accept only that actual source-owned identity;
+// a spelling or a scope-map row alone never selects its SymbolId.
+fn materializedDefaultFacadeName(module: *const Module, binding: ExportBinding, raw: u32) ?[]const u8 {
+    if (binding.kind != .local or binding.default_export_node != null or binding.has_default_export_facade or
+        !std.mem.eql(u8, binding.exported_name, "default")) return null;
+    const semantic = module.semantic orelse return null;
+    const ast = &(module.ast orelse return null);
+    if (raw >= semantic.symbols.items.len or module.exportBindingSemanticIndex(binding) != raw) return null;
+    const symbol = semantic.symbols.items[raw];
+    if (symbol.synthetic_kind != .default_export or !symbol.decl_flags.is_default_export or !symbol.decl_flags.is_exported or
+        symbol.scope_id.isNone() or symbol.origin_scope.isNone() or symbol.scope_id.toIndex() != 0 or symbol.origin_scope.toIndex() != 0 or
+        semantic.scope_maps.len == 0 or symbol.synthetic_name.len == 0 or
+        !std.mem.eql(u8, binding.local_name, symbol.synthetic_name) or
+        semantic.scope_maps[0].get(symbol.synthetic_name) != @as(?usize, raw)) return null;
+    const local = binding.local_symbol_node orelse return null;
+    if (@backingInt(local) >= semantic.symbol_ids.len or semantic.symbol_ids[@backingInt(local)] != raw or
+        @backingInt(local) >= ast.nodes.items.len) return null;
+    const leaf = ast.getNode(local);
+    if ((leaf.tag != .identifier_reference and leaf.tag != .binding_identifier) or
+        !std.mem.eql(u8, ast.getText(leaf.data.string_ref), symbol.synthetic_name)) return null;
+    var anchors: usize = 0;
+    for (semantic.references) |row| {
+        if (@backingInt(row.symbol_id) != raw or !row.flags.declare) continue;
+        const node = row.declaration_node_index;
+        if (node.isNone() or @backingInt(node) >= ast.nodes.items.len or @backingInt(node) >= semantic.symbol_ids.len or
+            semantic.symbol_ids[@backingInt(node)] != raw or row.scope_id != symbol.scope_id) return null;
+        const declaration = ast.getNode(node);
+        if (declaration.tag != .binding_identifier or !std.mem.eql(u8, ast.getText(declaration.data.string_ref), symbol.synthetic_name)) return null;
+        anchors += 1;
+    }
+    return if (anchors == 1) symbol.synthetic_name else null;
+}
+
+const EsmInteropRuntimeHelperSymbolIds = @import("../graph/module.zig").EsmInteropRuntimeHelperSymbolIds;
+const WrapperNameError = @import("../graph/module.zig").WrapperNameError;
+const ModuleSemanticData = @import("../graph/module.zig").ModuleSemanticData;
+const ModuleGraph = @import("../graph/graph.zig").ModuleGraph;
+const Scanner = @import("../../../lexer/scanner.zig").Scanner;
+const ast_mod = @import("../../../parser/ast.zig");
+const ast_walk = @import("../../../parser/ast_walk.zig");
+const NodeIndex = ast_mod.NodeIndex;
+pub const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
+const ExportBinding = @import("../symbol/binding_scanner.zig").ExportBinding;
+const Span = @import("../../../lexer/token.zig").Span;
+const Ast = @import("../../../parser/ast.zig").Ast;
+const semantic_symbol = @import("../../../semantic/symbol.zig");
+const SemanticScope = @import("../../../semantic/scope.zig").Scope;
+const SemanticScopeId = @import("../../../semantic/scope.zig").ScopeId;
+const bundler_symbol = @import("../symbol/symbol.zig");
+const rt = @import("../emission/runtime/runtime_helpers.zig");
+const unified_mangler = @import("../../../codegen/unified_mangler.zig");
+const profile = @import("../../../profile.zig");
+const debug_log = @import("../../../debug_log.zig");
+const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
+const rt_names = @import("../../../runtime_helper_names.zig");
+const preamble_writer = @import("preamble_writer.zig");
+const namespace_access = @import("namespace_access.zig");
+const shared_namespace = @import("shared_namespace.zig");
+pub const PreambleWriter = preamble_writer.PreambleWriter;
+pub const cjsImportNeedsToEsmInterop = preamble_writer.cjsImportNeedsToEsmInterop;
+pub const LinkingMetadata = @import("metadata_types.zig").LinkingMetadata;
+pub const PreservedRenames = bundler_symbol.PreservedRenames;
+pub const MangleReportCollector = @import("mangle_report.zig").MangleReportCollector;
+pub const MfStaticRemotes = @import("../federation/federation.zig").MfStaticRemotes;
+
+/// namespace 접근 패턴에서 생성되는 변수 prefix.
+/// metadata.zig, codegen.zig, emitter.zig에서 공유.
+pub const NS_VAR_PREFIX = "__ns_";
+const REQUIRE_SHIM_LOCAL_NAME = "createRequire";
+
+/// CJS named import의 expression rename 형태: `require_xxx().prop`.
+/// metadata.zig가 이 sentinel 형식으로 rename을 만들고 codegen이 substring 으로
+/// 식별하므로 양쪽이 동일한 marker를 참조해야 한다.
+pub const EXPR_RENAME_MARKER = "().";
+
+/// (#4510) 비-식별자 멤버명(`import { 'foo-bar' as x }`)의 expression rename 형태:
+/// `require_xxx()["foo-bar"]`. 점 접근이 문법 오류라 computed 접근으로 emit 되며,
+/// 이 경우 `EXPR_RENAME_MARKER`("().") 가 나타나지 않으므로 별도 marker 가 필요하다.
+pub const EXPR_RENAME_MARKER_COMPUTED = "()[";
+
+/// (#4510) CJS 모듈의 **namespace 객체**(`import * as ns from './x.cjs'`)를 cross-chunk 로
+/// 주고받을 때 쓰는 export 키. CJS 는 정적 export 가 없어 멤버별 키로는 ns 객체 전체를
+/// 표현할 수 없다. binding_scanner 가 namespace 바인딩에 쓰는 `*` 와 같은 값이다.
+/// (`import { '*' as x }` 의 멤버명은 따옴표를 포함한 `"'*'"` 라 이 키와 겹치지 않지만,
+/// 키 충돌은 값 오염으로 이어지므로 chunk.zig 가 방어적으로 한 번 더 제외한다.)
+pub const CJS_NS_EXPORT_NAME = "*";
+
+/// `__ns_N.prop` 형태의 namespace-access rename 인지 판정.
+pub inline fn isNamespaceRename(rename: []const u8) bool {
+    return std.mem.startsWith(u8, rename, NS_VAR_PREFIX);
+}
+
+/// import 선언을 body에서 다시 emit하지 않아도 되는 expression rename인지 판정.
+/// CJS named import는 `require_xxx().prop` 직접 참조로 치환되며, 별도 local
+/// binding을 만들지 않는다. dev/HMR payload에서 원본 import가 CJS require로
+/// 재출력되면 같은 binding을 중복 생성하므로 여기서 skip 대상으로 본다.
+pub inline fn isImportExpressionRename(rename: []const u8) bool {
+    return isNamespaceRename(rename) or
+        std.mem.indexOf(u8, rename, EXPR_RENAME_MARKER) != null or
+        std.mem.indexOf(u8, rename, EXPR_RENAME_MARKER_COMPUTED) != null;
+}
+
+/// Metro inlineRequires가 eager/non-inline로 유지하는 RN core specifier.
+/// 이 specifier들의 named CJS import는 `require_xxx().name` expression으로
+/// 치환하지 않고 outer binding var를 만든다. 링커의 collision 수집과 metadata
+/// preamble 생성이 같은 기준을 써야 한다.
+const METRO_NON_INLINED_REQUIRE_SPECIFIERS = std.StaticStringMap(void).initComptime(.{
+    .{ "React", {} },
+    .{ "react", {} },
+    .{ "react/jsx-dev-runtime", {} },
+    .{ "react/jsx-runtime", {} },
+    .{ "react-compiler-runtime", {} },
+    .{ "react-native", {} },
+});
+
+pub inline fn isMetroNonInlinedRequireSpecifier(specifier: []const u8) bool {
+    return METRO_NON_INLINED_REQUIRE_SPECIFIERS.has(specifier);
+}
+
+/// `Linker.collectUnifiedInput` 반환 컨테이너. unified_mangler.mangleAll 에
+/// 그대로 넘길 수 있는 형태.
+///
+/// 수명 주의: `bitsets[i]` 는 `modules[i].module_scope_symbols` 의 backing
+/// store. caller 는 `modules` 를 계속 사용하는 동안 `bitsets` 를 먼저
+/// 해제해서는 안 된다. `deinit()` 이 올바른 순서로 처리.
+pub const UnifiedCollect = struct {
+    top_level_candidates: []@import("../../../codegen/unified_mangler.zig").TopLevelCandidate,
+    modules: []@import("../../../codegen/unified_mangler.zig").ModuleMangleInput,
+    bitsets: []std.DynamicBitSet,
+    /// Phase A 의 base54 부여 시 회피해야 할 이름 (#2971): entry export name,
+    /// import binding local name 등. 짧은 (1-char) 이름이 candidate 에서 제외되더라도
+    /// reserved 에 들어가야 internal binding 의 mangle 결과가 동일 이름을 받지 않는다.
+    /// string 자체는 module source 가 소유 — slice 만 owned.
+    reserved_names: [][]const u8,
+    /// `modules[i].cross_module_imports` 의 backing slice 들. modules 가 borrowed
+    /// 라 별도 list 로 보관해 deinit 시 free.
+    import_ref_slices: [][]const @import("../../../codegen/unified_mangler.zig").ImportRef,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *UnifiedCollect) void {
+        self.allocator.free(self.top_level_candidates);
+        self.allocator.free(self.modules);
+        self.allocator.free(self.reserved_names);
+        for (self.import_ref_slices) |s| self.allocator.free(s);
+        self.allocator.free(self.import_ref_slices);
+        for (self.bitsets) |*b| b.deinit();
+        self.allocator.free(self.bitsets);
+    }
+
+    /// bitsets 소유권을 이전. 이후 `deinit` 이 bitsets 를 건드리지 않음.
+    /// caller 가 각 bitset 과 slice 자체를 해제해야 함.
+    pub fn takeBitsets(self: *UnifiedCollect) []std.DynamicBitSet {
+        const b = self.bitsets;
+        self.bitsets = &.{};
+        return b;
+    }
+};
+
+pub const SymbolRef = @import("../analysis/analysis_links.zig").SymbolRef;
+
+/// 해석된 import 바인딩. linker가 codegen에 전달.
+pub const ResolvedBinding = struct {
+    /// importer 모듈에서 사용하는 로컬 이름
+    local_name: []const u8,
+    /// 로컬 바인딩의 소스 위치 (rename 키)
+    local_span: Span,
+    /// 최종적으로 가리키는 export (re-export 체인 해결 후). synthetic 은 canonical.synthetic_member.
+    canonical: SymbolRef,
+};
+
+const ExportKey = @import("../symbol/symbol.zig").ExportKey;
+const ExportKeyContext = @import("../symbol/symbol.zig").ExportKeyContext;
+
+/// Generated factory parameter and its host global name for one UMD/AMD/IIFE
+/// external. `global_name` is used by the wrapper caller; `parameter_name` is
+/// the local binding consumed by rewritten imports.
+pub const ExternalParamNames = struct {
+    global_name: []const u8,
+    parameter_name: []const u8,
+};
+
+const HMR_RUNTIME_INTERNAL_ROWS = @import("../graph/module.zig").HMR_RUNTIME_INTERNAL_ROWS;
+
+pub const Linker = struct {
+    pub const analysisLinks = @import("shake_access.zig").bind;
+
+    pub const ConsumerImportRole = enum { binding, namespace_member_expression };
+    pub const ConsumerImportProducer = enum { pm_require_member, pm_require_default, split_require_member };
+    pub const ConsumerImportTarget = struct { text: []const u8, role: ConsumerImportRole, producer: ?ConsumerImportProducer = null };
+
+    allocator: std.mem.Allocator,
+    /// Canonical receipt storage belongs to the initial Linker allocation
+    /// domain, independently of optional query-memo fault/recovery policy.
+    canonical_export_allocator: std.mem.Allocator,
+    /// Module storage 접근 포인터 (#1779 PR #2). 기존 `[]const Module` slice
+    /// 필드를 대체. populate* 계열이 `moduleAtMut` 로 mutate 하므로 non-const.
+    /// SegmentedList 교체 (#1779 PR #3) 시 Linker 는 건드리지 않아도 된다.
+    graph: *ModuleGraph,
+    /// Build-scope import fanout, separate from the semantic graph's local
+    /// Reference rows. Only mangler priority consumes local + imported weight.
+    semantic_import_fanout: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, u32) = .empty,
+    /// 출력 포맷.
+    format: types.Format,
+
+    /// 모듈별 export 맵: (module_index, exported_name) → ExportEntry. 키는 name 을 borrow.
+    export_map: std.HashMapUnmanaged(ExportKey, ExportEntry, ExportKeyContext, 80) = .empty,
+    canonical_export_receipts: std.AutoHashMapUnmanaged(usize, @import("../symbol/canonical_export.zig").Receipt) = .empty,
+
+    /// import→export 바인딩 결과: (module_index, local_span_key) → ResolvedBinding
+    resolved_bindings: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
+
+    diagnostics: std.ArrayList(BundlerDiagnostic),
+    /// #1791 사용자 노출용 치명 진단 (예: IIFE 포맷에서 unresolved import).
+    /// 기존 `diagnostics` 는 내부/테스트 전용 — bundler 가 BundleResult 로 wire 하지
+    /// 않는다. 이 필드로 들어온 항목만 사용자에게 `build error` 로 노출된다.
+    /// message 는 allocator 소유 (allocPrint) — linker.deinit 에서 일괄 해제.
+    fatal_diagnostics: std.ArrayList(BundlerDiagnostic) = .empty,
+    /// #1791 emitter 가 `emitModuleThread` 로 병렬 emit 중 `LinkingMetadata.pending_diagnostics`
+    /// 를 linker 의 `fatal_diagnostics` 버퍼로 flush. 병렬 append 보호.
+    diagnostics_mutex: spin.SpinLock = .{},
+
+    /// rename_table value (최종 이름 string) 의 backing 저장소. linker가 소유 —
+    /// deinit에서 일괄 해제. AliasTable.canonical_name은 caller-owned (별도 모델).
+    canonical_strings: std.ArrayList([]const u8) = .empty,
+    /// 충돌 검사용 set. 리네임 후보가 기존 canonical로 사용 중인지 O(1) 확인.
+    /// 키는 canonical_strings가 소유 — 이 맵은 borrowed.
+    canonical_names_used: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// RFC #3940 — build-scope `SymbolID → 최종 이름` 테이블. canonical write 단일 sink
+    /// (`assignSymbolCanonical`) 가 기록한다. 값 string 은 borrow (canonical_strings 소유, 같은
+    /// slice). `clearCanonicalNames` 시 함께 clear, `deinit` 에서 map 해제. emit/facade/dedup
+    /// read 의 단일 출처 (L.5c 에서 `Symbol.canonical_name` field 제거 후 유일 rename store).
+    rename_table: bundler_symbol.RenameTable = .{},
+
+    /// 자동 수집된 예약 글로벌 이름. 모든 모듈의 unresolved references를 합친 것.
+    /// scope hoisting 시 모듈 top-level 변수가 이 이름을 shadowing하면 리네임.
+    reserved_globals: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// External factory parameters are generated wrapper bindings, not AST
+    /// symbols. Keep one planned local name per emitted external and reserve it
+    /// so source bindings cannot shadow the parameter.
+    external_param_names: std.StringHashMapUnmanaged(ExternalParamNames) = .empty,
+    external_param_strings: std.ArrayList([]u8) = .empty,
+
+    /// CJS factory is currently emitted from raw runtime text. The single-bundle
+    /// identity name comes from the normal rename pass; this cached spelling is
+    /// retained when the graph has no semantic owner and for stable split aliases.
+    cjs_factory_runtime_name: ?[]const u8 = null,
+    cjs_factory_runtime_symbol_id: ?bundler_symbol.SymbolID = null,
+    /// Shared output identity/name for the raw binary asset runtime helper.
+    to_binary_runtime_name: ?[]const u8 = null,
+    to_binary_runtime_symbol_id: ?bundler_symbol.SymbolID = null,
+    /// ESM factory has the same raw-preamble boundary as the CJS factory.
+    esm_factory_runtime_name: ?[]const u8 = null,
+    esm_factory_runtime_symbol_id: ?bundler_symbol.SymbolID = null,
+    /// Graph-wide names for the raw ESM interop preamble bindings.
+    esm_interop_runtime_names: ?rt_names.EsmInteropRuntimeNames = null,
+    esm_interop_runtime_names_owned: bool = false,
+    /// `graphMayNeedEsmInteropRuntime` is queried during serial emit setup,
+    /// then from every module metadata build. Keep the post-shake decision so
+    /// a no-interop graph does not get rescanned once per emitted module.
+    graph_esm_interop_runtime_needed: ?bool = null,
+    esm_interop_runtime_symbol_ids: [rt_names.ESM_INTEROP_RUNTIME_HELPERS.len]?bundler_symbol.SymbolID = @splat(null),
+    /// Parse-backed owner for lexical locals in raw ESM interop templates.
+    esm_interop_runtime_internal_owner: ?ModuleIndex = null,
+    /// Graph-wide exact names for top-level locals in raw HMR templates.
+    hmr_runtime_internal_names: ?rt_names.HmrRuntimeInternalNames = null,
+    hmr_runtime_internal_names_owned: bool = false,
+    hmr_runtime_internal_owner: ?ModuleIndex = null,
+
+    /// 외부에서 전달된 예약 전역 식별자 (--global-identifier).
+    /// RN의 polyfillGlobal()로 등록되는 이름(Performance, EventCounts 등)을
+    /// 모듈 변수로 사용하지 않도록 리네이밍.
+    global_identifiers: []const []const u8 = &.{},
+
+    /// RFC #3940 / 이슈 #4101 — cross-chunk 심볼 **전역 일관 네이밍**.
+    /// `module_index → (export_name → 전역 이름)`. cross-chunk 로 노출/소비되는 심볼은
+    /// provider/consumer 가 *같은* 이름을 써야 하는데, per-chunk `rename_table` 은 청크별로
+    /// clear 되어 소비자가 provider 의 deconflict 이름을 못 본다(소비자 본문 collapse, #B).
+    /// 이 맵은 cross-chunk 심볼만 **occupied 와 무관하게** 전역 deconflict 해(순환 끊기),
+    /// per-chunk pass 가 reserved 로 받고 metadata/emit 이 참조할 단일 출처다.
+    /// 값(전역 이름)은 이 맵이 소유(owned dupe) — borrowed-ptr UAF(#3933) 회피.
+    /// **Inc-1: 채우기만(비활성 read)** — 동작 변경 0, 후속 increment 가 wire.
+    cross_chunk_global_names: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged([]const u8)) = .empty,
+
+    /// (#4572) **per-chunk transient**. non-wrap ESM 동명 provider 는 전역명이 없어(#4559 owner
+    /// 한정) 소비자 import 블록(chunks.zig)이 `import { tag as tag$3 }` 로 소비자-로컬 deconflict
+    /// 하는데, provider public 명(`export { tag }`)은 유지된다(external API 계약). import 블록은
+    /// body codegen(effective_target) 보다 **먼저** 방출되므로, 그때 정한 소비자-로컬명을 여기
+    /// (`canonical module → export명 → 소비자 로컬명`)에 적어 두면 buildMetadataForAst 의
+    /// effective_target 이 읽어 body 참조를 같은 이름(`tag$3`)으로 맞춘다. 값은 이 맵 소유(dupe).
+    /// 청크마다 `clearConsumerImportLocal` 로 리셋(다른 소비자는 다른 deconflict).
+    consumer_import_local: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(ConsumerImportTarget)) = .empty,
+    /// Per consuming chunk. A forwarding function can invoke an ESM init,
+    /// but only the provider's own function identifies its lexical cells.
+    split_factory_reads: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, []const u8) = .empty,
+
+    /// computeRenames 동안만 사는 메모이즈: `module_index → 그 모듈의 nested scope(scope 0 제외)
+    /// 바인딩 이름 union set`. `hasNestedBinding` 이 후보(`name$N`)마다 모듈의 모든 scope_maps 를
+    /// 재스캔하던 것(rename당 O(scopes), cold lRen 의 ~83%)을 O(1) 멤버십으로 바꾼다. 키는 borrow
+    /// (scope_maps 소유, semantic 수명 = graph > Linker). 빌드는 단일스레드 computeRenames 에서만,
+    /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 원본 스캔 fallback → byte-identical.
+    nested_binding_cache: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(void)) = .empty,
+
+    /// (#4533) `resolveWrapperConsumerShadows` 가 **nested(scope 1+)** 소비자 바인딩을 개명한
+    /// **모듈 index 집합**. non-minify 에서 `buildMetadataForAst` 의 nested-scope rename_table
+    /// 스캔은 이 rename 만 반영하므로, 이 집합에 없는 모듈(절대다수)은 그 O(nested 바인딩) 스캔을
+    /// 통째로 건너뛴다. scope 0 개명은 module-scope self-rename 루프가 담당하므로 여기 무관.
+    nonminify_nested_shadow_modules: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    /// (#4120) `module_index → ChunkIndex` borrowed 슬라이스. `computeCrossChunkLinks` 직후
+    /// bundler 가 `chunk_graph.module_to_chunk` 를 빌려 세팅 — emit 동안만 유효(소유권 X, free 금지).
+    /// metadata 가 "consumer 모듈과 canonical CJS 모듈이 다른 청크인가"를 O(1) 판정해 cross-chunk
+    /// CJS-interop preamble 을 억제(provider 청크가 진짜 바인딩 export → 일반 import)하는 데 쓴다.
+    /// borrowed 라 finalize/단일번들 경로(splitting 아님)는 비워둔다(null) → 항상 same-chunk 취급.
+    module_to_chunk: ?[]const types.ChunkIndex = null,
+
+    /// dev mode: HMR용 모듈 참조를 __zntc_modules["id"].fn()으로 생성.
+    /// init_xxx() 대신 동적 lookup을 사용하여 new Function()에서도 접근 가능.
+    dev_mode: bool = false,
+    /// code splitting emit 경로 여부. dev_mode 의 단일번들 HMR lowering
+    /// (`__zntc_modules[dev_id]`)은 청크 경계를 넘지 못하므로(issue #4038),
+    /// splitting 시엔 dev lowering 을 끄고 프로덕션 init(`init_X()`)을 쓴다.
+    code_splitting: bool = false,
+
+    /// Metro inlineRequires 호환 경로. RN에서는 함수 내부에서만 읽히는 import의
+    /// module init을 top-level preamble에서 미루고, 참조 지점에서 lazy init한다.
+    inline_requires: bool = false,
+
+    /// 정적 import 평가 순서 보장. RN inlineRequires가 값 접근은 lazy로 유지해도
+    /// static import 대상 모듈의 factory는 importer 본문 전에 한 번 실행해야 한다.
+    strict_execution_order: bool = false,
+
+    /// `EmitOptions.entry_error_guard` propagate. preamble 의 module init 호출을
+    /// `__zntc_guarded(fn)` 으로 wrap 하여 outermost 에서 `ErrorUtils.reportFatalError`
+    /// 로 swallow. helper 자체는 emitter prologue 에 주입.
+    entry_error_guard: bool = false,
+
+    /// #1621: minify 시 preamble/metadata 에서 __toESM/__toCommonJS 등을
+    /// $tE/$tC 등 축약 이름으로 emit. bundler 가 `self.options.minify_whitespace`
+    /// 를 linker 생성 직후 설정한다. dev_mode 에서는 `__zntc_g.__xxx` 경로를
+    /// 사용하므로 이 플래그는 무시된다.
+    minify_whitespace: bool = false,
+    /// --keep-names emits its `__name` helper as raw preamble text; reserve
+    /// that spelling so a source binding of the same name is renamed.
+    keep_names: bool = false,
+    /// RN/Hermes: defineProperty 에 configurable:true 필요. G1-step2 의 ns arrow
+    /// `__export` helper 변형 선택에 사용 (minify_whitespace 와 동일하게 생성 직후 set).
+    configurable_exports: bool = false,
+
+    /// --shim-missing-exports: missing export에 대해 `var xxx = void 0;` shim 생성.
+    shim_missing_exports: bool = false,
+
+    /// #1791 Phase D: value 참조가 0 인 import binding 을 preamble 생성에서 elide할지.
+    /// tsconfig `verbatimModuleSyntax=true` 일 때는 transformer 와 동일하게 유지해
+    /// 사용자 의도 (원본 import 보존) 를 존중한다. bundler 가 init 후 설정.
+    verbatim_module_syntax: bool = false,
+
+    /// emitter 가 TreeShaker 와 함께 호출됐는지. true 면 metadata builder 가 모듈의
+    /// `is_included` 비트를 신뢰해 tree-shake 된 target 의 preamble emit 을 건너뛴다.
+    /// false (linker 단독 빌드 / unit test) 면 기존 동작 유지.
+    tree_shaker_active: bool = false,
+
+    /// 분석 결과의 읽기 전용 뷰. metadata
+    /// builder 의 namespace force_inline 결정이 `isExportUsed(mod, name)` 으로
+    /// transitively used 여부 확인. unused namespace re-export 는 X_ns inline
+    /// literal 생성 skip — namespace-heavy 라이브러리의 dead X_ns 제거.
+    /// bundler 가 tree_shake.analyze() 후 set, deinit 전에 null 로 clear.
+    reachability: ?@import("../analysis/reachability.zig").Reachability = null,
+
+    /// #1824 IIFE `--globals SPEC=GLOBAL` 매핑 (rollup `output.globals` 호환).
+    /// `format == .iife` 일 때만 의미 있음. 매핑된 external specifier 는 UMD/AMD 와
+    /// 동일한 factory-param preamble 경로로 처리되고, 매핑 안 된 external 은
+    /// 기존 IIFE unresolved 에러 경로를 탄다. bundler 가 init 후 설정 — borrowed.
+    iife_globals: []const types.GlobalEntry = &.{},
+
+    /// PR-1 (#3459): MF host `mf.remotes` KV. 정적 `import X from
+    /// "remote/x"` 의 unresolved external 을 metadata.zig 가 per-spec
+    /// seam 글로벌(`__mf_remote_<san>`)로 매핑해 IIFE 에러를 회피.
+    /// bundler 가 init 후 설정 — borrowed(opts.mf 소유). 비-MF 빌드는
+    /// 빈 슬라이스 → 동작·출력 불변(무회귀).
+    mf_remotes: []const types.MfBundleConfig.KV = &.{},
+
+    /// --mangle-report 수집기 (#1760). `null` 이면 instrumentation skip.
+    /// Bundler 가 생성 및 소유. Linker 는 참조만 보유.
+    mangle_report: ?*MangleReportCollector = null,
+
+    /// PR-2 (#3459): 정적 remote import specifier 수집기. metadata.zig
+    /// 가 remote seam 합성 시 append → bundler 가 emitHostInit 에 전달.
+    /// Bundler 소유, Linker 는 `?*` 참조(const-self 라도 pointee 변경 —
+    /// mangle_report 선례). null=비-MF/비수집(동작 불변).
+    mf_static_remotes: ?*MfStaticRemotes = null,
+
+    /// #1760 Step 3c: `computeMangling` 이 mangleAll 결과 전체를 보관.
+    /// `metadata.buildMetadataForAst` 이 현 모듈의 Phase B rename 을 여기서 조회.
+    /// Phase A 와 Phase B 구분은 `unified_module_scopes[module_index]` bitset.
+    unified_result: ?@import("../../../codegen/unified_mangler.zig").UnifiedMangleResult = null,
+    /// 각 모듈의 module scope symbol bitset. `unified_result.renames` 의 entry 가
+    /// Phase A (top-level) 인지 Phase B (nested) 인지 이 bitset 으로 판정.
+    unified_module_scopes: []std.DynamicBitSet = &.{},
+
+    /// resolveExportChain 메모이제이션 캐시.
+    /// 키: ModuleKey 형식 (4바이트 module_index + 0x00 + name).
+    /// Phase 1(fixpoint) + Phase 2(BFS) 간 중복 resolve를 제거.
+    /// re-export chain이 있을 때만 활성화 (단순 그래프에서는 오버헤드).
+    chain_cache: std.StringHashMapUnmanaged(ChainCacheEntry) = .empty,
+    chain_cache_enabled: bool = false,
+
+    /// namespace import export 수집 캐시 (metadata.register_ns_rewrites hot path).
+    /// 키: target_mod_idx. 같은 타겟을 여러 모듈이 namespace import 할 때
+    /// `collectExportsRecursive` DFS 를 한 번만 수행하도록 linker 전역 공유.
+    /// 값 slice 와 `owned=true` 인 local 문자열 모두 linker 소유 — deinit 에서 일괄 해제.
+    /// Invariant: metadata 단계에서 append-only (put 만, remove/replace 없음).
+    /// 슬라이스는 `allocator.dupe` 한 독립 할당이라 다른 키의 put 으로도 무효화되지 않음 —
+    /// lock 해제 후에도 안전하게 읽기 가능.
+    ns_export_cache: std.AutoHashMapUnmanaged(u32, []NsExportPair) = .empty,
+    /// buildInlineObjectStr 결과 캐시. 값 문자열 linker 소유.
+    /// 키: `(emitter 청크 << 32) | target_mod_idx` (#4502). 같은 target 이라도 리터럴을
+    /// **담는 청크가 다르면 getter 본문 이름이 달라진다** — 선언이 그 청크 안이면
+    /// chunk-local rename, 밖이면 cross-chunk 전역 공개명. target 단독 키로 캐싱하면
+    /// 먼저 만든 청크의 문자열이 다른 청크로 새어 나가 ReferenceError.
+    /// 청크 컨텍스트가 없으면(단일 번들 / preserve_modules) sentinel 청크로 단일 슬롯.
+    ns_inline_cache: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
+    /// target module 별 공유 namespace object var. namespace 를 값으로 쓰는 여러 importer 가
+    /// 같은 객체 선언을 중복 emit 하지 않도록 bundle/chunk preamble 에서 한 번만 쓴다.
+    ns_shared_inline_cache: std.AutoHashMapUnmanaged(u32, SharedNsInline) = .empty,
+    codegen_output_registry: @import("../emission/codegen_output_domain.zig").Registry = .{},
+    ns_shared_inline_order: std.ArrayListUnmanaged(u32) = .empty,
+    ns_shared_var_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Lazy cross-chunk public names for generated namespace objects. Values borrow the
+    /// corresponding `cross_chunk_global_names` entry; the module key is the exact namespace
+    /// object owner because `export * as ns` has no source semantic local SymbolId.
+    ns_shared_global_names: std.AutoHashMapUnmanaged(@import("../emission/codegen_output_domain.zig").Ref, []const u8) = .empty,
+    /// (#3966) shared namespace var 이름의 결정적 충돌 해소. 같은 sanitized
+    /// base (예: 서로 다른 디렉터리의 `core.js`) 를 갖는 모듈들 중 module_index
+    /// (renumber 후 path-sorted, 결정적) 순서의 rank. rank>0 인 모듈만 저장
+    /// (충돌 희소) — 부재 시 rank 0. 병렬 emit 의 first-come-first-served
+    /// 이름 claim 이 `core_ns`/`core_ns_2` 를 run 마다 뒤바꾸던 비결정 제거.
+    ns_base_rank: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    ns_base_rank_built: bool = false,
+    /// (#4545 hole 3) `import * as ns` 로 실제 namespace-import 되는 **target 모듈** 집합.
+    /// 이 모듈만 소비자 body 에 `{base}_ns` var 이 참조되므로, emitFingerprint 의 shared-ns
+    /// rank 접기(sharedNsRankHash)를 이 집합으로 게이트해 동명-base 지만 ns-target 아닌 모듈
+    /// (흔한 `index.ts` 무리)의 spurious 재emit 을 막는다. lazy 1회 build(ensureNsTargetSet).
+    ns_target_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    ns_target_set_built: bool = false,
+    /// computeCrossChunkLinks(메타데이터 前 실행, chunk graph 보유)가 채우는
+    /// "정의자 청크가 다른" namespace re-export target 집합. registerNamespace
+    /// Rewrites 는 metadata 시점에 chunk 정보가 없으므로 이 집합으로 shared
+    /// (cross-chunk, #3366) vs 비-shared(same-chunk self-contained, 타이밍
+    /// 무관) inline 경로를 가른다 (#3367). 비어 있으면(splitting off 등)
+    /// 전부 비-shared — 기존 단일번들 동작 유지.
+    ns_cross_chunk_targets: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    use_shared_ns_preamble: bool = false,
+    /// chunked(splitting) emit 경로 여부. 이 경로는 shared ns preamble 을
+    /// per-module metadata **이전**에 emit 하므로, same-chunk target 은 정의자
+    /// 청크 pre-materialize(#3366)가 닿지 않아 shared 가 타이밍상 빈다(#3367).
+    /// 단일번들 경로(metadata 後 emit)는 무관해 false. useSharedNsInline 이 이
+    /// 플래그로 경로를 가른다.
+    ns_preamble_chunked: bool = false,
+    /// ns_export_cache / ns_inline_cache 동시 접근 보호.
+    /// emitter 가 `emitModuleThread` 로 buildMetadataForAst 를 병렬 호출하므로 필수.
+    /// Fast path (get) → unlock → compute → lock → double-check → put 패턴으로
+    /// DFS 자체는 lock 밖에서 수행해 경합 최소화.
+    ns_cache_mutex: spin.SpinLock = .{},
+
+    const ChainCacheEntry = struct {
+        result: ?SymbolRef,
+    };
+
+    pub const SharedNsInline = struct {
+        output_ref: ?@import("../emission/codegen_output_domain.zig").Ref = null,
+        var_name: []const u8,
+        object_literal: []const u8,
+    };
+
+    const ExportEntry = struct {
+        binding: ExportBinding,
+        module_index: ModuleIndex,
+    };
+
+    /// Exact ordinary provider selected by the export resolver. The semantic
+    /// identity proves this is a binding rather than an interop/member value.
+    pub const CanonicalImportTarget = struct {
+        canonical: SymbolRef,
+        provider_symbol: bundler_symbol.SymbolRef,
+        provider: @import("../chunk/cross_chunk_export.zig").Provider,
+    };
+
+    /// namespace 객체 preamble 생성 시 사용하는 export 쌍.
+    pub const NsExportPair = struct {
+        exported: []const u8,
+        local: []const u8,
+        /// Canonical local declaration identity used by namespace tree-shaking. This may be
+        /// invalid for graphless/CJS/namespace-expression exports; those stay conservative.
+        binding_symbol: bundler_symbol.SymbolRef = bundler_symbol.SymbolRef.invalid,
+        canonical_import: ?CanonicalImportTarget = null,
+        /// buildInlineObjectStr에서 할당된 문자열인 경우 true.
+        /// exports ArrayList 해제 시 owned=true인 local만 free.
+        owned: bool = false,
+        /// `import * as ns from './barrel'` 값 사용 시 namespace getter가 실제
+        /// export source 모듈을 lazy init하기 위한 모듈 인덱스.
+        init_mod: ?u32 = null,
+        /// re_export_namespace (`export * as Foo from './src'`) / `import * as X; export {X}`
+        /// 패턴에서 source 모듈 인덱스. registerNamespaceRewrites 가 이 정보로
+        /// hoisted ns_var (예: `Foo_ns`) 를 한 번 declare 하고 inner_map 매핑을
+        /// 변수명으로 둔다 (per-access inline literal 중복 emit 방지, #1928).
+        ns_target_mod: ?u32 = null,
+        /// (#4120) re-export 의 canonical 이 CJS 모듈인 경우 그 (module, export) ref. default/named
+        /// 모두 런타임 interop 멤버라 진짜 로컬 바인딩이 없다(default=`_default` 미정의, named=
+        /// `require_X().m` 표현식). `buildFinalExports`(entry/dynamic)가 이 ref 로 `var <syn> =
+        /// <interop>;` materialize + 식별자 export 한다. 다른 caller(shared ns / fan-out)는 무시
+        /// (기존 `local` 사용) — 순수 additive.
+        cjs_interop: ?SymbolRef = null,
+    };
+
+    /// re-export 체인 순환 방지 깊이 제한.
+    const max_chain_depth = 100;
+
+    const BindingKey = struct {
+        module_index: u32,
+        span_key: u64,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, graph: *ModuleGraph, format: types.Format) Linker {
+        return initWithGlobalIdentifiers(allocator, graph, format, &.{});
+    }
+
+    pub fn initWithGlobalIdentifiers(allocator: std.mem.Allocator, graph: *ModuleGraph, format: types.Format, global_identifiers: []const []const u8) Linker {
+        return .{
+            .allocator = allocator,
+            .canonical_export_allocator = allocator,
+            .graph = graph,
+            .format = format,
+            .export_map = .empty,
+            .resolved_bindings = .empty,
+            .diagnostics = .empty,
+            .canonical_names_used = .empty,
+            .reserved_globals = .empty,
+            .global_identifiers = global_identifiers,
+        };
+    }
+
+    /// per-emit format-dependent state set. 같은 Linker 가 다른 format 으로 reemit 될 때
+    /// 매 emit 직전 호출. emit 루프 진입점에서 매 OutputConfig 마다 재호출 가능.
+    pub const SetEmitFormatOpts = struct {
+        iife_globals: []const types.GlobalEntry = &.{},
+        mf_remotes: []const types.MfBundleConfig.KV = &.{},
+        mf_static_remotes: ?*MfStaticRemotes = null,
+        inline_requires: bool = false,
+        entry_error_guard: bool = false,
+    };
+
+    pub fn setEmitFormat(self: *Linker, format: types.Format, opts: SetEmitFormatOpts) void {
+        self.format = format;
+        self.iife_globals = opts.iife_globals;
+        self.mf_remotes = opts.mf_remotes;
+        self.mf_static_remotes = opts.mf_static_remotes;
+        self.inline_requires = opts.inline_requires;
+        self.entry_error_guard = opts.entry_error_guard;
+    }
+
+    /// emit 경로별 transient state 초기화. splitting 경로가 set 한 ns_preamble_chunked /
+    /// use_shared_ns_preamble 를 다음 emit 진입 전 reset. 단일 → 단일 reemit 시 stale 영향 차단.
+    pub fn resetEmitTransients(self: *Linker) void {
+        self.use_shared_ns_preamble = false;
+        self.ns_preamble_chunked = false;
+    }
+
+    pub fn deinit(self: *Linker) void {
+        if (self.unified_result) |*ur| ur.deinit();
+        for (self.unified_module_scopes) |*b| b.deinit();
+        if (self.unified_module_scopes.len > 0) self.allocator.free(self.unified_module_scopes);
+
+        // 키 name 은 borrow(export_bindings 소유) → 개별 free 불필요.
+        self.export_map.deinit(self.allocator);
+        self.semantic_import_fanout.deinit(self.allocator);
+        self.canonical_export_receipts.deinit(self.canonical_export_allocator);
+        self.resolved_bindings.deinit(self.allocator);
+        for (self.canonical_strings.items) |s| self.allocator.free(s);
+        self.canonical_strings.deinit(self.allocator);
+        self.canonical_names_used.deinit(self.allocator);
+        self.rename_table.deinit(self.allocator);
+        self.reserved_globals.deinit(self.allocator);
+        self.external_param_names.deinit(self.allocator);
+        for (self.external_param_strings.items) |s| self.allocator.free(s);
+        self.external_param_strings.deinit(self.allocator);
+        if (self.cjs_factory_runtime_name) |name| self.allocator.free(name);
+        if (self.to_binary_runtime_name) |name| self.allocator.free(name);
+        if (self.esm_factory_runtime_name) |name| self.allocator.free(name);
+        if (self.esm_interop_runtime_names_owned) {
+            if (self.esm_interop_runtime_names) |names| {
+                for (names.names) |name| self.allocator.free(name);
+            }
+        }
+        if (self.hmr_runtime_internal_names_owned) {
+            if (self.hmr_runtime_internal_names) |names| {
+                inline for (@typeInfo(rt_names.HmrRuntimeInternalNames).@"struct".field_names) |name| {
+                    self.allocator.free(@field(names, name));
+                }
+            }
+        }
+        // nested-binding 캐시: inner set 해제(computeRenames 에러 경로 안전망; 정상 경로는 defer 가 이미 clear).
+        self.clearNestedBindingCache();
+        self.nested_binding_cache.deinit(self.allocator);
+        self.nonminify_nested_shadow_modules.deinit(self.allocator);
+        // cross-chunk 전역 이름(#4101): owned value 해제 + inner/outer 맵 deinit.
+        self.clearCrossChunkGlobalNames();
+        self.cross_chunk_global_names.deinit(self.allocator);
+        // (#4572) per-chunk consumer-local import 이름 맵.
+        self.clearConsumerImportLocal();
+        self.consumer_import_local.deinit(self.allocator);
+        self.split_factory_reads.deinit(self.allocator);
+        // chain_cache: 키는 allocator로 dupe됨
+        var cc_it = self.chain_cache.keyIterator();
+        while (cc_it.next()) |key| self.allocator.free(key.*);
+        self.chain_cache.deinit(self.allocator);
+        // ns_export_cache: 슬라이스 + owned local 해제
+        self.freeNsExportCacheEntries();
+        self.ns_export_cache.deinit(self.allocator);
+        // ns_inline_cache: 문자열 해제
+        var nic_it = self.ns_inline_cache.valueIterator();
+        while (nic_it.next()) |v| self.allocator.free(v.*);
+        self.ns_inline_cache.deinit(self.allocator);
+        var ns_shared_it = self.ns_shared_inline_cache.valueIterator();
+        while (ns_shared_it.next()) |v| {
+            // var_name borrows the registered codegen emission-name receipt.
+            self.allocator.free(v.object_literal);
+        }
+        self.ns_shared_inline_cache.deinit(self.allocator);
+        self.codegen_output_registry.deinit(self.allocator);
+        self.ns_shared_inline_order.deinit(self.allocator);
+        self.ns_shared_var_names.deinit(self.allocator);
+        var ns_global_values = self.ns_shared_global_names.valueIterator();
+        while (ns_global_values.next()) |name| self.allocator.free(name.*);
+        self.ns_shared_global_names.deinit(self.allocator);
+        self.ns_base_rank.deinit(self.allocator);
+        self.ns_target_set.deinit(self.allocator);
+        self.ns_cross_chunk_targets.deinit(self.allocator);
+        // #1791 fatal diag message 해제 (allocPrint owned)
+        for (self.fatal_diagnostics.items) |d| self.allocator.free(d.message);
+        self.fatal_diagnostics.deinit(self.allocator);
+        self.diagnostics.deinit(self.allocator);
+    }
+
+    /// 내부 단축 helper. `self.graph.getModule(ModuleIndex.fromUsize(idx))` 의 반복 방지.
+    pub inline fn getModule(self: *const Linker, idx: u32) ?*const Module {
+        return self.graph.getModule(ModuleIndex.fromUsize(idx));
+    }
+
+    /// mutate 필요한 경로용.
+    pub inline fn moduleAtMut(self: *const Linker, idx: u32) ?*Module {
+        return self.graph.moduleAtMut(ModuleIndex.fromUsize(idx));
+    }
+
+    /// importer 의 import_record 가 가리키는 resolved source 모듈. 인덱스
+    /// 범위 밖이거나 미해결이면 null.
+    fn importedModule(self: *const Linker, importer: *const Module, record_idx: u32) ?*const Module {
+        if (record_idx >= importer.import_records.len) return null;
+        const src_idx = importer.import_records[record_idx].resolved;
+        if (src_idx.isNone()) return null;
+        return self.graph.getModule(src_idx);
+    }
+
+    fn isCjsDefaultBinding(self: *const Linker, importer: *const Module, ib: ImportBinding) bool {
+        if (ib.kind != .default) return false;
+        const src = self.importedModule(importer, ib.import_record_index) orelse return false;
+        return src.wrap_kind == .cjs;
+    }
+
+    /// `import _ from './w'; _.foo()` 에서 source 가 `export default <named-local>`
+    /// (예: `var lib={}; lib.foo=…; export default lib`, lodash-es lodash.default.js)
+    /// 인 ESM default binding. CJS default 와 동일하게 scope-aware member 분석으로
+    /// `namespace_used_properties` 를 채워, wrapper-barrel mutation 의 prop 단위
+    /// 정밀 lazy 가 소비자 사용 prop 집합을 알 수 있게 한다.
+    ///
+    /// `is_wrapper_barrel` (=`export {default} from` re-export 형) 이 아니라
+    /// `default_export_named_local` 를 본다 — 실제 mutation 패턴은 default 가
+    /// 로컬 객체이고 `.local` export 라 `is_wrapper_barrel`/`isLazyBarrelCandidate`
+    /// 가 false 이기 때문 (실측 확정).
+    fn isEsmWrapperDefaultBinding(self: *const Linker, importer: *const Module, ib: ImportBinding) bool {
+        if (ib.kind != .default) return false;
+        const src = self.importedModule(importer, ib.import_record_index) orelse return false;
+        return src.wrap_kind != .cjs and src.default_export_named_local;
+    }
+
+    /// `populateNamespaceAccesses` 의 analyze 대상 판별 — 4 kind 중 하나.
+    /// PR #3737 의 `has_candidate` / `interest_set` / `should_analyze_binding` 가
+    /// 동일한 판별을 사용하도록 helper 추출 (drift 방지).
+    fn isNamespaceAnalysisCandidate(self: *const Linker, importer: *const Module, ib: ImportBinding) bool {
+        if (ib.kind == .namespace) return true;
+        if (ib.kind == .named and ib.namespace_used_properties == null) return true;
+        if (self.isCjsDefaultBinding(importer, ib)) return true;
+        if (self.isEsmWrapperDefaultBinding(importer, ib)) return true;
+        return false;
+    }
+
+    /// 링킹 실행: export 맵 구축 → import 바인딩 해결.
+    pub fn link(self: *Linker) !void {
+        self.semantic_import_fanout.clearRetainingCapacity();
+        try self.buildExportMap();
+
+        // re-export chain이 있으면 resolveExportChain 캐시 활성화.
+        // 단순 그래프(re-export 없음)에서는 캐시 오버헤드가 이득보다 크므로 비활성.
+        {
+            var scan_scope = profile.begin(.link_chain_cache_scan);
+            defer scan_scope.end();
+            var it = self.graph.modulesIterator();
+            while (it.next()) |m| {
+                for (m.export_bindings) |eb| {
+                    if (eb.kind.isAnyReExport()) {
+                        self.chain_cache_enabled = true;
+                        break;
+                    }
+                }
+                if (self.chain_cache_enabled) break;
+            }
+        }
+
+        try self.resolveImports();
+    }
+
+    /// Top-level owner enumeration keeps exact lexical identity separate from
+    /// the older preferred-spelling rule used by generated output owners.
+    const TopLevelOwnerIdentity = struct {
+        symbol_id: bundler_symbol.SymbolID,
+        preserve_preferred_spelling: bool = false,
+    };
+
+    /// 이름 충돌 감지 + 리네임에 사용하는 소유자 정보.
+    const NameOwner = struct {
+        module_index: u32,
+        exec_index: u32,
+        /// calculateRenames sort tie-break. exec_index 동률 시 path 사전순 (cross-chunk
+        /// marker 는 ""), worker race 비결정성 방지.
+        path: []const u8,
+        /// Exact semantic/output identity for this spelling.
+        symbol_id: ?bundler_symbol.SymbolID = null,
+        /// Existing output owners and ES5-hoisted block owners keep their
+        /// preferred spelling ahead of ordinary module-scope declarations.
+        /// Exact identity by itself does not imply that priority.
+        preserve_preferred_spelling: bool = false,
+    };
+
+    /// name_to_owners HashMap의 타입 별칭.
+    pub const NameToOwnersMap = std.StringHashMapUnmanaged(std.ArrayList(NameOwner));
+
+    /// name_to_owners에 (name, owner) 항목을 추가한다.
+    fn addNameOwner(
+        self: *const Linker,
+        name_to_owners: *NameToOwnersMap,
+        name: []const u8,
+        owner: NameOwner,
+    ) !void {
+        const entry = try name_to_owners.getOrPut(self.allocator, name);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .empty;
+        }
+        try entry.value_ptr.append(self.allocator, owner);
+    }
+
+    /// import binding 이 번들 top-level 변수를 생성하는지 — `forEachTopLevelOwnerName` 의
+    /// 충돌 후보 판정. 과거 inline 루프(local_name 으로 매칭한 *첫* binding 으로 판정)와 동일
+    /// 로직을 추출해 linear-scan 경로와 index-lookup 경로가 공유한다(드리프트 차단).
+    fn importBindingGeneratesTopLevelVar(self: *const Linker, m: *const Module, ib: ImportBinding) bool {
+        if (ib.local_role == .materialized_const) return false; // actual AST const owns this SID
+        if (self.importBindingIsExternalParam(m, ib)) return false;
+        if (ib.kind == .namespace) return true;
+        if (ib.import_record_index >= m.import_records.len) return false;
+        const rec = m.import_records[ib.import_record_index];
+        if (rec.resolved.isNone()) return !rec.is_lazy_resolved and !rec.ts_elided;
+        const target_idx = @backingInt(rec.resolved);
+        if (target_idx >= self.graph.moduleCount()) return m.wrap_kind == .esm;
+        const target_module = self.getModule(target_idx).?;
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+        if (helper_modules.isVirtualId(target_module.path)) return false;
+        const target_wrap = target_module.wrap_kind;
+        if (m.wrap_kind == .esm) {
+            // CJS named import 는 `require_xxx().prop` 직접 참조로 치환하므로 별도 top-level
+            // var 미생성. helper binding (JSX runtime 등) 은 call site 가 식별자라 var 할당 필요.
+            if (target_wrap == .cjs and ib.kind == .named and !ib.is_helper and
+                !isMetroNonInlinedRequireSpecifier(rec.specifier))
+            {
+                return false;
+            }
+            // __esm: scope-hoisted 타겟의 import 는 skip 되어 var 미생성.
+            return target_wrap != .none;
+        } else {
+            // non-esm: CJS 타겟만 require() preamble 에서 var 생성.
+            return target_wrap == .cjs;
+        }
+    }
+
+    /// UMD/AMD/IIFE factory 파라미터와 같은 이름의 default/namespace external import 는
+    /// 파라미터 그 자체다. metadata 가 `var React = React;` self-assign 을 생략하므로
+    /// top-level 이름을 점유하지 않는다. owner 로 등록하면 파라미터 예약 이름과 충돌한
+    /// 것으로 보여 `var React$1 = React;` 별칭이 생긴다(#5448).
+    fn importBindingIsExternalParam(self: *const Linker, m: *const Module, ib: ImportBinding) bool {
+        if (ib.kind != .namespace and !ib.importsDefault()) return false;
+        if (ib.import_record_index >= m.import_records.len) return false;
+        const rec = m.import_records[ib.import_record_index];
+        if (!rec.is_external) return false;
+        const names = self.externalParamNamesFor(rec.externalName()) orelse return false;
+        return std.mem.eql(u8, names.parameter_name, ib.local_name);
+    }
+
+    /// 모듈의 top-level owner 이름을 **단일 출처**로 열거한다 (perf/hmr-link-rename-reuse).
+    ///
+    /// `collectModuleNames`(deconflict 입력 수집) 와 `buildRenameSnapshot` 의 fingerprint
+    /// 빌더(G2 이름집합 해시) 가 *정확히 같은 필터* 를 봐야 한다 — 한쪽만 어떤 이름을
+    /// 등록하면 가드가 거짓 통과/실패한다(드리프트=정확성 버그). 그래서 필터 로직을
+    /// 여기 한 곳에 두고 양쪽이 호출한다.
+    ///
+    /// 등록 대상마다 이름을 전달하고, analyzer facade identity가 있는 경우에는 그
+    /// exact SymbolID도 함께 넘긴다. collision pass와 rename snapshot이 같은 입력을 쓴다.
+    /// ES5 output cannot keep block scoping: in a scope-hoisted module, block-level
+    /// `let`/`const`/`class` lower to `var`, and strict block functions are hoisted
+    /// by Annex B, all into the shared bundle scope. Enumerate those bindings with
+    /// their exact semantic symbol so cross-module names deconflict like top-level
+    /// declarations (#5454). Shared by collectModuleNames and the rename snapshot
+    /// fingerprint, like forEachTopLevelOwnerName.
+    fn forEachHoistedBlockOwner(
+        self: *Linker,
+        m: Module,
+        comptime Ctx: type,
+        ctx: Ctx,
+        comptime cb: fn (Ctx, []const u8, u32) anyerror!void,
+    ) !void {
+        if (!self.graph.transform_options_base.unsupported.block_scoping) return;
+        if (m.wrap_kind != .none) return;
+        const sem = m.semantic orelse return;
+        for (sem.scopes, 0..) |scope, scope_index| {
+            if (scope_index == 0 or scope_index >= sem.scope_maps.len) continue;
+            if (scope.kind != .block and scope.kind != .switch_block) continue;
+            if (scope.blocksMangling()) continue;
+            var parent = scope.parent;
+            var hops: usize = 0;
+            var hoists_to_module = false;
+            while (!parent.isNone() and hops < sem.scopes.len) : (hops += 1) {
+                const parent_scope = sem.scopes[parent.toIndex()];
+                if (parent_scope.kind.isVarScope()) {
+                    hoists_to_module = parent.toIndex() == 0;
+                    break;
+                }
+                parent = parent_scope.parent;
+            }
+            if (!hoists_to_module) continue;
+            var it = sem.scope_maps[scope_index].iterator();
+            while (it.next()) |entry| {
+                const symbol_index = entry.value_ptr.*;
+                // The map row is only a candidate index. Confirm the SID's
+                // declared spelling and lexical owner before filtering, so a
+                // poisoned row cannot disappear behind either a non-hoistable
+                // decoy kind or a same-name module binding.
+                try self.validateScopeMapOwnerIdentity(m, &sem, entry.key_ptr.*, scope_index, symbol_index);
+                const symbol = sem.symbols.items[symbol_index];
+                switch (symbol.kind) {
+                    .variable_let, .variable_const, .class_decl, .function_decl => {},
+                    else => continue,
+                }
+                // A same-module top-level binding of this name is resolved by the
+                // transformer's ES5 block rename (block_rename_table renames the
+                // block side). Only cross-module conflicts are left to the linker.
+                if (sem.scope_maps[0].contains(entry.key_ptr.*)) continue;
+                try cb(ctx, entry.key_ptr.*, @intCast(symbol_index));
+            }
+        }
+    }
+
+    fn forEachTopLevelOwnerName(
+        self: *Linker,
+        m: Module,
+        comptime Ctx: type,
+        ctx: Ctx,
+        comptime cb: fn (Ctx, []const u8, TopLevelOwnerIdentity) anyerror!void,
+    ) !void {
+        const sem = m.semantic orelse return;
+        if (sem.scope_maps.len == 0) return;
+        const module_scope = sem.scope_maps[0];
+
+        const DefaultLocalOwner = struct {
+            name: []const u8,
+            symbol_id: bundler_symbol.SymbolID,
+        };
+        var default_local_owner: ?DefaultLocalOwner = null;
+        var default_local_owner_map_rows: usize = 0;
+        for (m.export_bindings) |eb| {
+            if (eb.kind != .local or !std.mem.eql(u8, eb.exported_name, "default") or
+                eb.has_default_export_facade or eb.hasSyntheticDefault(sem.symbols.items)) continue;
+            const local = m.exportBindingLocalName(eb);
+            const symbol_id = (try self.exactLocalExportOwnerForName(m, &sem, local)) orelse
+                return error.MissingDefaultExportCompatibilityOwnerSymbolId;
+            if (default_local_owner) |previous| {
+                if (!Scanner.identifierNamesEqual(previous.name, local) or
+                    !bundler_symbol.SymbolID.eql(previous.symbol_id, symbol_id))
+                    return error.AmbiguousDefaultExportCompatibilityOwner;
+            } else {
+                default_local_owner = .{ .name = local, .symbol_id = symbol_id };
+            }
+        }
+
+        // 대형 fan-out(배럴/mega-entry): 아래 루프가 import 심볼마다 `import_bindings` 전체를
+        // local_name 으로 스캔하면 O(symbols×bindings)=O(N²). bindings 가 많을 때만 local_name→
+        // 첫 binding 인덱스를 1회 구축해 O(1) 조회로 전환. 작은 모듈은 맵 alloc 비용을 피하려
+        // 기존 linear-scan 유지(임계값 미만은 K² 가 어차피 저렴). 직렬(메인스레드) 단계라 로컬
+        // 맵으로 충분 — 동시성 무관.
+        const INDEX_THRESHOLD = 64;
+        // name_index 를 먼저 .empty 로 두고 그 안에 빌드 → defer 가 빌드 중 error(OOM 등)까지
+        // 커버해 누수 불가. ensureTotalCapacity 실패 시에도 .empty deinit 은 안전한 no-op.
+        var name_index: ?std.StringHashMapUnmanaged(u32) = null;
+        defer if (name_index) |*idx| idx.deinit(self.allocator);
+        if (m.import_bindings.len > INDEX_THRESHOLD) {
+            name_index = .empty;
+            const idx = &name_index.?;
+            try idx.ensureTotalCapacity(self.allocator, @intCast(m.import_bindings.len));
+            for (m.import_bindings, 0..) |ib, bi| {
+                const gop = idx.getOrPutAssumeCapacity(ib.local_name);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(bi); // 첫 binding 우선(루프와 동일)
+            }
+        }
+
+        var scope_it = module_scope.iterator();
+        while (scope_it.next()) |scope_entry| {
+            const sym_name = scope_entry.key_ptr.*;
+            const map_sym_idx = scope_entry.value_ptr.*;
+            const default_export_owner = if (default_local_owner) |default_owner| blk: {
+                if (!Scanner.identifierNamesEqual(sym_name, default_owner.name)) break :blk null;
+                default_local_owner_map_rows += 1;
+                break :blk default_owner;
+            } else null;
+            var sym_idx = map_sym_idx;
+            if (sym_idx >= sem.symbols.items.len) {
+                const exact_export = try self.exactLocalExportOwnerForName(m, &sem, sym_name) orelse
+                    return error.InvalidTopLevelOwnerSymbolIdentity;
+                sym_idx = @intCast(@backingInt(exact_export.inner));
+            } else self.validateTopLevelOwnerSpelling(m, &sem, sym_name, sym_idx) catch {
+                const exact_export = try self.exactLocalExportOwnerForName(m, &sem, sym_name) orelse
+                    return error.InvalidTopLevelOwnerSymbolIdentity;
+                sym_idx = @intCast(@backingInt(exact_export.inner));
+            };
+            const symbol = sem.symbols.items[sym_idx];
+            // Validate every map row's target and spelling before filtering so
+            // malformed entries cannot hide behind a skipped spelling. Exact
+            // local-export identities are the only permitted repair witness.
+            if (std.mem.eql(u8, sym_name, "default")) continue;
+
+            // `_default` 합성 심볼은 scope_maps에도 등록되지만 owner 등록은 export_bindings
+            // 경로(아래)에서 전담한다. 여기서도 등록하면 같은 모듈의 같은 이름이
+            // 이중 owner가 되어 collectModuleNames 충돌 처리가 `_default$1` 접미사를
+            // 생성한다 (#1598).
+            const synthetic_kind = symbol.synthetic_kind;
+            if (synthetic_kind == .default_export) continue;
+            if (m.wrap_kind == .cjs) {
+                // CJS 래퍼 내부의 사용자 로컬은 `__commonJS(function (...) { ... })`
+                // 안에 남으므로 번들 최상위 이름을 점유하지 않는다. 번들러가 직접
+                // 래퍼 밖에 emit하는 합성 심볼만 충돌 후보로 본다.
+                switch (synthetic_kind orelse continue) {
+                    .cjs_exports, .cjs_require, .esm_init => {},
+                    else => continue,
+                }
+            }
+
+            // import binding은 일반적으로 인라인되어 변수가 생성되지 않으므로 충돌 대상 아님.
+            // 단, CJS 모듈을 import하면 preamble에서 `var X = require_xxx().X`로 변수가 생성되므로
+            // 충돌 대상에 포함해야 한다.
+            if (symbol.decl_flags.is_import) {
+                // import binding이 top-level 변수를 생성하는 경우에만 충돌 대상에 포함:
+                // - CJS preamble: var X = require_xxx().X
+                // - __esm 호이스팅: var X; (래퍼 밖으로 호이스팅)
+                // - namespace import 의 inline ns_var (`var z = external_ns;`) 는
+                //   wrap_kind 에 무관하게 emit 되므로 collision detection 대상.
+                const generates_top_level_var = blk: {
+                    // index 경로: local_name → 첫 binding O(1) 조회 (대형 fan-out).
+                    if (name_index) |*idx| {
+                        const bi = idx.get(sym_name) orelse break :blk m.wrap_kind == .esm;
+                        break :blk self.importBindingGeneratesTopLevelVar(&m, m.import_bindings[bi]);
+                    }
+                    // linear 경로: local_name 으로 첫 매칭 binding 검색 (작은 모듈).
+                    for (m.import_bindings) |ib| {
+                        if (!std.mem.eql(u8, ib.local_name, sym_name)) continue;
+                        break :blk self.importBindingGeneratesTopLevelVar(&m, ib);
+                    }
+                    // import_bindings에 매칭 없음: __esm은 기본 호이스팅, 그 외는 미생성
+                    break :blk m.wrap_kind == .esm;
+                };
+                if (!generates_top_level_var) continue;
+            }
+
+            const identity: TopLevelOwnerIdentity = blk: {
+                if (default_export_owner) |default_owner| {
+                    const mapped_owner = self.topLevelOwnerIdentity(m, &sem, sym_name, map_sym_idx) catch {
+                        break :blk .{ .symbol_id = default_owner.symbol_id };
+                    };
+                    if (!bundler_symbol.SymbolID.eql(mapped_owner.symbol_id, default_owner.symbol_id))
+                        return error.InvalidTopLevelOwnerSymbolIdentity;
+                    break :blk .{ .symbol_id = default_owner.symbol_id };
+                }
+                break :blk self.topLevelOwnerIdentity(m, &sem, sym_name, map_sym_idx) catch {
+                    // An exact local-export SymbolId is an independent producer
+                    // witness. If the scope map was redirected to another name
+                    // or scope, discard that row and keep the exported source
+                    // binding as the owner for its actual spelling.
+                    const exact_export = try self.exactLocalExportOwnerForName(m, &sem, sym_name) orelse
+                        return error.InvalidTopLevelOwnerSymbolIdentity;
+                    break :blk .{ .symbol_id = exact_export };
+                };
+            };
+            // Escaped and cooked identifier spellings may both appear as root
+            // map keys for the same binding. Validate every row above, then
+            // register the exact default-export owner only once.
+            if (default_export_owner != null and default_local_owner_map_rows > 1) continue;
+            try cb(ctx, sym_name, identity);
+        }
+
+        // codegen이 현재 모듈에 `_default` 합성 변수를 만드는 모든 export를 수집.
+        // exact producer ID를 owner로 보존해 source의 동명 _default와 연결이 뒤바뀌지 않게 한다.
+        for (m.export_bindings) |eb| {
+            const is_default_export = std.mem.eql(u8, eb.exported_name, "default");
+            const expects_facade = is_default_export and eb.kind == .local and eb.has_default_export_facade;
+            const has_facade = eb.hasSyntheticDefault(m.semanticSymbols());
+            if (expects_facade and !has_facade) return error.MissingDefaultExportFacadeSymbol;
+            if (has_facade) {
+                const symbol_id = bundler_symbol.SymbolID.fromRef(eb.symbol) orelse
+                    return error.MissingDefaultExportFacadeSymbolId;
+                if (symbol_id.module != m.index) return error.InvalidDefaultExportFacadeModule;
+                const symbol_index = @backingInt(symbol_id.inner);
+                if (symbol_index >= sem.symbols.items.len) return error.InvalidDefaultExportFacadeSymbolId;
+                const facade = sem.symbols.items[symbol_index];
+                if (facade.synthetic_kind != .default_export) return error.InvalidDefaultExportFacadeSymbol;
+                const facade_name = if (std.mem.eql(u8, facade.synthetic_name, "_default"))
+                    "_default"
+                else
+                    materializedDefaultFacadeName(&m, eb, @intCast(symbol_index)) orelse return error.InvalidDefaultExportFacadeSymbol;
+                if (facade.scope_id.isNone() or facade.scope_id.toIndex() >= sem.scopes.len)
+                    return error.MissingDefaultExportFacadeOwnerScope;
+                if (facade.scope_id.toIndex() != 0)
+                    return error.InvalidDefaultExportFacadeOwnerScope;
+                try cb(ctx, facade_name, .{ .symbol_id = symbol_id, .preserve_preferred_spelling = true });
+                continue;
+            }
+            if (eb.kind == .local and std.mem.eql(u8, eb.exported_name, "default")) {
+                // export default function foo → foo 이름으로 등록
+                const local = m.exportBindingLocalName(eb);
+                if (default_local_owner_map_rows == 0) {
+                    const owner = default_local_owner orelse
+                        return error.MissingDefaultExportCompatibilityOwnerSymbolId;
+                    if (!Scanner.identifierNamesEqual(owner.name, local)) return error.AmbiguousDefaultExportCompatibilityOwner;
+                    try cb(ctx, local, .{ .symbol_id = owner.symbol_id });
+                }
+            }
+        }
+    }
+
+    /// Resolve the identity already selected by the module-scope map without
+    /// repeating its name lookup later during canonical assignment. Reject
+    /// ordinary source rows whose map key, symbol spelling, or lexical scope
+    /// disagree. Synthetic rows use their output spelling when no source span exists.
+    fn validateTopLevelOwnerSpelling(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        symbol_index: usize,
+    ) !void {
+        _ = self;
+        if (symbol_index >= sem.symbols.items.len) return error.InvalidTopLevelOwnerSymbolIdentity;
+        const symbol = sem.symbols.items[symbol_index];
+        // Enum IIFE parameters may have a distinct emitted name (for example
+        // `Self` becomes `_Self` when an enum member also uses `Self`). Scope
+        // maps still use the lexical source name, so validate this one role
+        // against its AST span; linker output naming continues to use its SID.
+        const actual_name = if (symbol.synthetic_kind == .enum_iife_parameter) blk: {
+            if (symbol.kind != .parameter or !symbol.decl_flags.is_parameter or symbol.scope_id.isNone() or
+                symbol.synthetic_name.len == 0)
+                return error.InvalidTopLevelOwnerSymbolIdentity;
+            const ast = if (m.ast) |*value| value else return error.InvalidTopLevelOwnerSymbolIdentity;
+            const span = symbol.name;
+            if ((span.start & ast_mod.Ast.STRING_TABLE_BIT) != 0) {
+                const start: usize = @intCast(span.start & ~ast_mod.Ast.STRING_TABLE_BIT);
+                const end: usize = @intCast(span.end & ~ast_mod.Ast.STRING_TABLE_BIT);
+                if ((span.end & ast_mod.Ast.STRING_TABLE_BIT) == 0 or end < start or end > ast.string_table.items.len)
+                    return error.InvalidTopLevelOwnerSymbolIdentity;
+            } else if ((span.end & ast_mod.Ast.STRING_TABLE_BIT) != 0 or span.end < span.start or span.end > ast.source.len) {
+                return error.InvalidTopLevelOwnerSymbolIdentity;
+            }
+            break :blk ast.getText(span);
+        } else if (symbol.synthetic_name.len > 0) symbol.synthetic_name else blk: {
+            const span = symbol.name;
+            if ((span.start & ast_mod.Ast.STRING_TABLE_BIT) != 0 or span.end < span.start)
+                return error.InvalidTopLevelOwnerSymbolIdentity;
+            const start: usize = @intCast(span.start);
+            const end: usize = @intCast(span.end);
+            if (end > m.source.len) return error.InvalidTopLevelOwnerSymbolIdentity;
+            break :blk m.source[start..end];
+        };
+        if (!Scanner.identifierNamesEqual(actual_name, name))
+            return error.InvalidTopLevelOwnerSymbolIdentity;
+    }
+
+    /// Validate a scope-map lookup before its index becomes a SymbolId write
+    /// target. Maps are useful indexes, not independent ownership witnesses.
+    fn validateScopeMapOwnerIdentity(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        scope_index: usize,
+        symbol_index: usize,
+    ) !void {
+        if (symbol_index >= sem.symbols.items.len) return error.InvalidTopLevelOwnerSymbolIdentity;
+        const symbol = sem.symbols.items[symbol_index];
+        if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() != scope_index)
+            return error.InvalidTopLevelOwnerSymbolIdentity;
+        self.validateTopLevelOwnerSpelling(m, sem, name, symbol_index) catch
+            return error.InvalidTopLevelOwnerSymbolIdentity;
+    }
+
+    fn topLevelOwnerIdentity(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        symbol_index: usize,
+    ) !TopLevelOwnerIdentity {
+        try self.validateTopLevelOwnerSpelling(m, sem, name, symbol_index);
+        const symbol = sem.symbols.items[symbol_index];
+        const symbol_id = bundler_symbol.SymbolID.make(m.index, @as(u32, @intCast(symbol_index)));
+
+        // Generated output symbols may not have a lexical ScopeId, or may be
+        // registered in a wrapper scope while also appearing in scope zero.
+        // The scope-map row still selects their exact semantic slot, so retain
+        // its SID instead of resolving the output spelling again later.
+        if (symbol.scope_id.isNone()) {
+            if (symbol.synthetic_kind == null) return error.InvalidTopLevelOwnerSymbolIdentity;
+            return .{ .symbol_id = symbol_id };
+        }
+        const scope_index = symbol.scope_id.toIndex();
+        if (scope_index >= sem.scopes.len or scope_index >= sem.scope_maps.len)
+            return error.InvalidTopLevelOwnerSymbolIdentity;
+        const scope_owner = sem.scope_maps[scope_index].get(name) orelse return error.InvalidTopLevelOwnerSymbolIdentity;
+        if (scope_owner != symbol_index) return error.InvalidTopLevelOwnerSymbolIdentity;
+        if (scope_index != 0) {
+            if (symbol.synthetic_kind == null) return error.InvalidTopLevelOwnerSymbolIdentity;
+        }
+        return .{ .symbol_id = symbol_id };
+    }
+
+    /// CJS `var`/function redeclarations can be the exact callback parameter
+    /// binding while retaining a source-owned, non-synthetic SymbolId. They
+    /// live in the wrapper scope but also have compatibility rows in scope 0,
+    /// so validate that narrow graph-finalization witness separately from
+    /// generated wrapper symbols.
+    fn isCjsWrapperSourceRootOwner(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        symbol_index: usize,
+    ) bool {
+        if (m.wrap_kind != .cjs or symbol_index >= sem.symbols.items.len or
+            sem.scopes.len == 0 or sem.scope_maps.len != sem.scopes.len)
+            return false;
+        const expected_id = if (Scanner.identifierNamesEqual(name, "exports"))
+            m.cjs_wrapper_exports_parameter_symbol
+        else if (Scanner.identifierNamesEqual(name, "module"))
+            m.cjs_wrapper_module_parameter_symbol
+        else
+            null;
+        const expected = expected_id orelse return false;
+        if (@as(usize, @backingInt(expected)) != symbol_index) return false;
+
+        const wrapper_scope = sem.scopes[0].parent;
+        if (wrapper_scope.isNone() or wrapper_scope.toIndex() >= sem.scopes.len or
+            sem.symbols.items[symbol_index].scope_id != wrapper_scope)
+            return false;
+        const symbol = sem.symbols.items[symbol_index];
+        if (symbol.synthetic_kind != null or
+            (symbol.kind != .variable_var and !symbol.kind.isFunctionLike()))
+            return false;
+        self.validateTopLevelOwnerSpelling(m, sem, name, symbol_index) catch return false;
+        if (sem.scope_maps[0].get(name) != symbol_index or
+            cjsWrapperParameterConflictsWithRoot(&m, symbol_index, name))
+            return false;
+
+        var wrapper_rows = sem.scope_maps[wrapper_scope.toIndex()].iterator();
+        while (wrapper_rows.next()) |entry| {
+            if (entry.value_ptr.* == symbol_index and Scanner.identifierNamesEqual(entry.key_ptr.*, name)) return true;
+        }
+        return false;
+    }
+
+    fn validateManglerRootMapOwner(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        symbol_index: usize,
+    ) !void {
+        _ = self.topLevelOwnerIdentity(m, sem, name, symbol_index) catch |err| {
+            if (self.isCjsWrapperSourceRootOwner(m, sem, name, symbol_index)) return;
+            return err;
+        };
+    }
+
+    /// Validate a scope-map row before metadata treats its value as a rename
+    /// SymbolId. Root rows share the narrow CJS wrapper-owner exception used by
+    /// the mangler; nested rows must belong to the exact map scope.
+    pub fn validateMetadataScopeMapOwnerIdentity(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+        scope_index: usize,
+        symbol_index: usize,
+    ) !void {
+        if (scope_index == 0) {
+            return self.validateManglerRootMapOwner(m, sem, name, symbol_index);
+        }
+        return self.validateScopeMapOwnerIdentity(m, sem, name, scope_index, symbol_index);
+    }
+
+    // Private identity capture and canonical sink need direct white-box coverage.
+    test "top-level owner spelling validates enum parameter source names" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        var linker = Linker.init(std.testing.allocator, &graph, .esm);
+        defer linker.deinit();
+
+        const source = "\\u0053elf;";
+        var ast = ast_mod.Ast.init(arena_allocator, source);
+        const string_table_name = try ast.addString("Self");
+        const other_string_table_name = try ast.addString("Other");
+        const source_name_span: Span = .{ .start = 0, .end = @intCast(source.len - 1) };
+        var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+        try symbols.append(arena_allocator, .{
+            .name = source_name_span,
+            .scope_id = @fromBackingInt(@as(u32, 1)),
+            .kind = .parameter,
+            .decl_flags = .{ .is_parameter = true },
+            .synthetic_kind = .enum_iife_parameter,
+            .synthetic_name = "_Self",
+            .output_name_hint = "_Self",
+            .declaration_span = .{ .start = 0, .end = @intCast(source.len - 1) },
+        });
+        const scopes = [_]SemanticScope{
+            .{ .parent = .none, .kind = .module, .is_strict = true },
+            .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = true },
+        };
+        const root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        var enum_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        try enum_scope_map.put(arena_allocator, "Self", 0);
+        const scope_maps = [_]std.StringHashMapUnmanaged(usize){ root_scope_map, enum_scope_map };
+        var semantic = ModuleSemanticData{
+            .symbols = symbols,
+            .scopes = &scopes,
+            .scope_maps = &scope_maps,
+            .exported_names = .empty,
+            .symbol_ids = &.{},
+            .unresolved_references = .empty,
+        };
+        var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+        module.source = source;
+        module.ast = ast;
+
+        try linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0);
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Other", 1, 0),
+        );
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 0, 0),
+        );
+
+        semantic.symbols.items[0].kind = .variable_let;
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+        semantic.symbols.items[0].kind = .parameter;
+
+        semantic.symbols.items[0].name = .{ .start = 0, .end = @intCast(source.len + 1) };
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+        semantic.symbols.items[0].name = source_name_span;
+
+        const saved_ast = module.ast;
+        module.ast = null;
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+        module.ast = saved_ast;
+
+        semantic.symbols.items[0].synthetic_kind = null;
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+        semantic.symbols.items[0].synthetic_kind = .enum_iife_parameter;
+
+        semantic.symbols.items[0].name = string_table_name;
+        try linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0);
+        semantic.symbols.items[0].name = other_string_table_name;
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+
+        semantic.symbols.items[0].name = .{
+            .start = ast_mod.Ast.STRING_TABLE_BIT | 99,
+            .end = ast_mod.Ast.STRING_TABLE_BIT | 100,
+        };
+        try std.testing.expectError(
+            error.InvalidTopLevelOwnerSymbolIdentity,
+            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+        );
+    }
+
+    test "synthetic top-level owners keep exact SIDs after scope-map redirection" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        var linker = Linker.init(std.testing.allocator, &graph, .esm);
+        defer linker.deinit();
+
+        var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+        try symbols.append(arena_allocator, .{
+            .name = Span.EMPTY,
+            .scope_id = .none,
+            .kind = .variable_var,
+            .declaration_span = Span.EMPTY,
+            .synthetic_kind = .standalone_generated_binding,
+            .synthetic_name = "synthetic_none",
+        });
+        try symbols.append(arena_allocator, .{
+            .name = Span.EMPTY,
+            .scope_id = @fromBackingInt(@intCast(1)),
+            .kind = .variable_var,
+            .declaration_span = Span.EMPTY,
+            .synthetic_kind = .standalone_generated_binding,
+            .synthetic_name = "synthetic_wrapper",
+        });
+        try symbols.append(arena_allocator, .{
+            .name = .{ .start = 0, .end = 14 },
+            .scope_id = @fromBackingInt(@intCast(0)),
+            .kind = .variable_const,
+            .declaration_span = .{ .start = 0, .end = 14 },
+        });
+        try symbols.append(arena_allocator, .{
+            .name = .{ .start = 15, .end = 32 },
+            .scope_id = @fromBackingInt(@intCast(0)),
+            .kind = .variable_const,
+            .declaration_span = .{ .start = 15, .end = 32 },
+        });
+
+        var root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        try root_scope_map.put(arena_allocator, "synthetic_none", 0);
+        try root_scope_map.put(arena_allocator, "synthetic_wrapper", 1);
+        var wrapper_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        try wrapper_scope_map.put(arena_allocator, "synthetic_wrapper", 1);
+        var scope_maps = [_]std.StringHashMapUnmanaged(usize){ root_scope_map, wrapper_scope_map };
+        const scopes = [_]SemanticScope{
+            .{ .parent = .none, .kind = .module, .is_strict = true },
+            .{ .parent = @fromBackingInt(0), .kind = .function, .is_strict = true },
+        };
+        const semantic = ModuleSemanticData{
+            .symbols = symbols,
+            .scopes = &scopes,
+            .scope_maps = &scope_maps,
+            .exported_names = .empty,
+            .symbol_ids = &.{},
+            .unresolved_references = .empty,
+        };
+        var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+        module.source = "synthetic_none synthetic_wrapper";
+        module.semantic = semantic;
+
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var owners_it = name_to_owners.valueIterator();
+            while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+            name_to_owners.deinit(std.testing.allocator);
+        }
+        try linker.collectModuleNames(module, 0, &name_to_owners);
+
+        const no_scope_owner = (name_to_owners.get("synthetic_none") orelse return error.MissingNoScopeSyntheticOwner).items[0];
+        const no_scope_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 0));
+        try std.testing.expectEqual(no_scope_id, no_scope_owner.symbol_id orelse return error.MissingNoScopeSyntheticOwnerId);
+        const wrapper_owner = (name_to_owners.get("synthetic_wrapper") orelse return error.MissingWrapperSyntheticOwner).items[0];
+        const wrapper_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 1));
+        try std.testing.expectEqual(wrapper_id, wrapper_owner.symbol_id orelse return error.MissingWrapperSyntheticOwnerId);
+
+        // The canonical write must use the captured owner ID even if the
+        // spelling map now points at a different, same-named source binding.
+        try scope_maps[0].put(arena_allocator, "synthetic_none", 2);
+        try scope_maps[0].put(arena_allocator, "synthetic_wrapper", 3);
+        try linker.putCanonicalNameForOwner(no_scope_owner, try std.testing.allocator.dupe(u8, "synthetic_none$1"));
+        try linker.putCanonicalNameForOwner(wrapper_owner, try std.testing.allocator.dupe(u8, "synthetic_wrapper$1"));
+
+        try std.testing.expectEqualStrings("synthetic_none$1", linker.rename_table.get(no_scope_id) orelse return error.MissingNoScopeSyntheticOwnerRename);
+        try std.testing.expectEqualStrings("synthetic_wrapper$1", linker.rename_table.get(wrapper_id) orelse return error.MissingWrapperSyntheticOwnerRename);
+        try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(module.index, @as(u32, 2))) == null);
+        try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(module.index, @as(u32, 3))) == null);
+    }
+
+    // Private default-export owner capture and canonical sink need direct coverage.
+    test "default-export compatibility owner keeps its exact SID without a root-map row" {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        var linker = Linker.init(std.testing.allocator, &graph, .esm);
+        defer linker.deinit();
+
+        const local_span = Span{ .start = 0, .end = 3 };
+        var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+        try symbols.append(arena_allocator, .{
+            .name = local_span,
+            .scope_id = @fromBackingInt(@intCast(0)),
+            .kind = .function_decl,
+            .declaration_span = local_span,
+        });
+        try symbols.append(arena_allocator, .{
+            .name = local_span,
+            .scope_id = @fromBackingInt(@intCast(0)),
+            .kind = .variable_const,
+            .declaration_span = local_span,
+        });
+
+        const root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        var scope_maps = [_]std.StringHashMapUnmanaged(usize){root_scope_map};
+        const scopes = [_]SemanticScope{.{ .parent = .none, .kind = .module, .is_strict = true }};
+        const semantic = ModuleSemanticData{
+            .symbols = symbols,
+            .scopes = &scopes,
+            .scope_maps = &scope_maps,
+            .exported_names = .empty,
+            .symbol_ids = &.{},
+            .unresolved_references = .empty,
+        };
+        var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+        module.source = "foo";
+        module.ast = ast_mod.Ast.init(arena_allocator, module.source);
+        module.semantic = semantic;
+        var export_bindings = [_]ExportBinding{.{
+            .exported_name = "default",
+            .local_name = "foo",
+            .local_span = local_span,
+            .kind = .local,
+            .symbol = bundler_symbol.SymbolRef.makeSemantic(module.index, @as(u32, 0)),
+        }};
+        module.export_bindings = &export_bindings;
+
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var owners_it = name_to_owners.valueIterator();
+            while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+            name_to_owners.deinit(std.testing.allocator);
+        }
+        try linker.collectModuleNames(module, 0, &name_to_owners);
+
+        const owners = (name_to_owners.get("foo") orelse return error.MissingDefaultExportOwner).items;
+        try std.testing.expectEqual(@as(usize, 1), owners.len);
+        const owner = owners[0];
+        const exact_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 0));
+        try std.testing.expectEqual(exact_id, owner.symbol_id orelse return error.MissingDefaultExportOwnerId);
+
+        // A late same-spelling map row must not redirect the captured export owner.
+        try scope_maps[0].put(arena_allocator, "foo", 1);
+        try linker.putCanonicalNameForOwner(owner, try std.testing.allocator.dupe(u8, "foo$1"));
+
+        try std.testing.expectEqualStrings("foo$1", linker.rename_table.get(exact_id) orelse return error.MissingDefaultExportOwnerRename);
+        const decoy_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 1));
+        try std.testing.expect(linker.rename_table.get(decoy_id) == null);
+    }
+
+    /// Recover a root owner only when the export scanner independently carries
+    /// the exact local SymbolId and both the export spelling and semantic symbol
+    /// identify the requested root binding. The scope map is deliberately not
+    /// consulted here because this path handles a poisoned map row.
+    fn exactLocalExportOwnerForName(
+        self: *const Linker,
+        m: Module,
+        sem: *const ModuleSemanticData,
+        name: []const u8,
+    ) !?bundler_symbol.SymbolID {
+        if (sem.scopes.len == 0 or sem.scope_maps.len == 0)
+            return error.InvalidTopLevelOwnerSymbolIdentity;
+        var exact_owner: ?bundler_symbol.SymbolID = null;
+        for (m.export_bindings) |binding| {
+            if (binding.kind != .local or binding.hasSyntheticDefault(sem.symbols.items)) continue;
+            if (!Scanner.identifierNamesEqual(binding.local_name, name)) continue;
+            const symbol_index = m.exportBindingSemanticIndex(binding) orelse continue;
+            const symbol = sem.symbols.items[symbol_index];
+            if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() != 0) continue;
+            self.validateTopLevelOwnerSpelling(m, sem, name, symbol_index) catch continue;
+
+            const symbol_id = bundler_symbol.SymbolID.make(m.index, symbol_index);
+            if (exact_owner) |previous| {
+                if (!bundler_symbol.SymbolID.eql(previous, symbol_id))
+                    return error.AmbiguousTopLevelOwnerExportIdentity;
+            } else {
+                exact_owner = symbol_id;
+            }
+        }
+        return exact_owner;
+    }
+
+    /// 단일 모듈의 top-level 심볼 이름을 name_to_owners에 수집한다.
+    /// 모듈 스코프의 모든 심볼 + export default 합성 _default 이름을 등록.
+    /// import binding은 다른 모듈의 심볼을 참조하므로 건너뛴다.
+    fn collectModuleNames(
+        self: *Linker,
+        m: Module,
+        module_index: u32,
+        name_to_owners: *NameToOwnersMap,
+    ) !void {
+        // The scheduler owns one exact output binding planned separately,
+        // before ordinary source names. An inactive candidate owns no output.
+        if (self.graph.dynamic_import_ast_provider) |provider| if (provider.module_index == m.index) return;
+        const Ctx = struct {
+            linker: *Linker,
+            map: *NameToOwnersMap,
+            owner: NameOwner,
+            fn add(c: @This(), name: []const u8, identity: TopLevelOwnerIdentity) anyerror!void {
+                var owner = c.owner;
+                owner.symbol_id = identity.symbol_id;
+                owner.preserve_preferred_spelling = identity.preserve_preferred_spelling;
+                try c.linker.addNameOwner(c.map, name, owner);
+            }
+        };
+        const owner: NameOwner = .{ .module_index = module_index, .exec_index = m.exec_index, .path = m.path };
+        try self.forEachTopLevelOwnerName(m, Ctx, .{
+            .linker = self,
+            .map = name_to_owners,
+            .owner = owner,
+        }, Ctx.add);
+        const HoistedCtx = struct {
+            linker: *Linker,
+            map: *NameToOwnersMap,
+            owner: NameOwner,
+            fn add(c: @This(), name: []const u8, symbol_index: u32) anyerror!void {
+                var block_owner = c.owner;
+                block_owner.symbol_id = bundler_symbol.SymbolID.make(@fromBackingInt(@intCast(c.owner.module_index)), symbol_index);
+                // Preserve the existing priority that exact hoisted-block
+                // owners already had before ordinary source owners gained IDs.
+                block_owner.preserve_preferred_spelling = true;
+                try c.linker.addNameOwner(c.map, name, block_owner);
+            }
+        };
+        try self.forEachHoistedBlockOwner(m, HoistedCtx, .{
+            .linker = self,
+            .map = name_to_owners,
+            .owner = owner,
+        }, HoistedCtx.add);
+    }
+
+    /// 후보 이름이 사용 가능한지 확인.
+    /// 예약어/글로벌, 다른 모듈의 top-level 이름, 해당 모듈의 중첩 스코프 바인딩과 충돌하면 불가.
+    pub fn isCandidateAvailable(
+        self: *const Linker,
+        candidate: []const u8,
+        module_index: u32,
+        name_to_owners: *const NameToOwnersMap,
+    ) bool {
+        if (self.isReservedOrGlobal(candidate)) return false;
+        if (name_to_owners.contains(candidate)) return false;
+        if (self.hasNestedBinding(module_index, candidate)) return false;
+        // canonical_names에 이미 이 이름으로 리네임된 다른 모듈이 있으면 충돌.
+        // resolveNestedShadowConflicts에서 target을 리네임할 때,
+        // calculateRenames가 이미 할당한 이름과 겹치지 않도록 확인.
+        if (self.isCanonicalNameTaken(candidate)) return false;
+        return true;
+    }
+
+    /// Assign producer-owned local output hints after the full semantic graph
+    /// is available. These names can shadow bindings used by generated code,
+    /// so check every source scope in the module before assigning a spelling.
+    fn resolvePostGraphOutputHintNames(
+        self: *Linker,
+        name_to_owners: *const NameToOwnersMap,
+        only: ?[]const ModuleIndex,
+    ) !void {
+        const count = if (only) |modules| modules.len else self.graph.moduleCount();
+        for (0..count) |i| {
+            const module_index = if (only) |modules| modules[i].toU32() else @as(u32, @intCast(i));
+            const module = self.getModule(module_index) orelse continue;
+            const semantic = module.semantic orelse continue;
+            for (semantic.symbols.items, 0..) |symbol, raw_symbol_id| {
+                const kind = symbol.synthetic_kind orelse continue;
+                // Runtime-helper imports share a spelling with generated call
+                // references and are emitted outside normal AST declarations.
+                // Give their exact SymbolId a collision-free linker name before
+                // identifier mangling too; the mangler can then shorten that
+                // already distinct identity. Other output-owned hints keep the
+                // existing mangle-first path.
+                if (self.manglerActive() and kind != .runtime_helper_import) continue;
+                const is_variable_local = switch (symbol.kind) {
+                    .variable_var, .variable_let, .variable_const => true,
+                    else => false,
+                };
+                switch (kind) {
+                    .namespace_iife_parameter => {
+                        if (symbol.kind != .parameter or symbol.scope_id.isNone() or symbol.output_name_hint.len == 0)
+                            return error.InvalidNamespaceIifeParameterOutputBinding;
+                        if (scopeChainBlocksOutputRenaming(semantic.scopes, symbol.scope_id)) continue;
+                    },
+                    .enum_iife_parameter => {
+                        if (symbol.kind != .parameter or symbol.scope_id.isNone() or symbol.output_name_hint.len == 0)
+                            return error.InvalidEnumIifeParameterOutputBinding;
+                        if (scopeChainBlocksOutputRenaming(semantic.scopes, symbol.scope_id)) continue;
+                    },
+                    .runtime_helper_import => {
+                        if (symbol.kind != .import_binding or symbol.scope_id.isNone() or
+                            symbol.output_name_hint.len == 0 or
+                            !std.mem.eql(u8, symbol.synthetic_name, symbol.output_name_hint))
+                            return error.InvalidRuntimeHelperImportOutputBinding;
+                    },
+                    .lexical_initialization_flag => {
+                        const source = symbol.synthetic_owner_id orelse return error.InvalidLexicalInitializationOutputBinding;
+                        if (!@import("../../../semantic/lexical_initialization.zig").validatePair(semantic.symbols.items, semantic.scopes, @backingInt(source)) or
+                            semantic.symbols.items[@backingInt(source)].lexical_initialization.flag != @as(semantic_symbol.SymbolId, @fromBackingInt(@as(u32, @intCast(raw_symbol_id)))) or
+                            !std.mem.eql(u8, symbol.output_name_hint, "__initialized"))
+                            return error.InvalidLexicalInitializationOutputBinding;
+                    },
+                    .worklet_factory_local => {
+                        if (symbol.output_name_hint.len == 0 or symbol.scope_id.isNone())
+                            return error.InvalidWorkletFactoryLocal;
+                    },
+                    .stage3_class_this_binding => {
+                        if (!is_variable_local or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_classThis"))
+                            return error.InvalidStage3ClassThisOutputBinding;
+                    },
+                    .stage3_metadata_binding => {
+                        if (!is_variable_local or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_metadata"))
+                            return error.InvalidStage3MetadataOutputBinding;
+                    },
+                    .stage3_class_decorator_binding => {
+                        const valid_hint = std.mem.eql(u8, symbol.output_name_hint, "_classDecorators") or
+                            std.mem.eql(u8, symbol.output_name_hint, "_classDescriptor") or
+                            std.mem.eql(u8, symbol.output_name_hint, "_classExtraInitializers");
+                        if (!is_variable_local or symbol.scope_id.isNone() or !valid_hint)
+                            return error.InvalidStage3ClassDecoratorOutputBinding;
+                    },
+                    .stage3_member_decorator_binding => {
+                        if (!is_variable_local or symbol.scope_id.isNone() or symbol.output_name_hint.len == 0)
+                            return error.InvalidStage3MemberDecoratorOutputBinding;
+                    },
+                    .optional_catch_binding => {
+                        if (symbol.kind != .catch_binding or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_unused"))
+                            return error.InvalidOptionalCatchOutputBinding;
+                    },
+                    .class_super_parameter => {
+                        if (symbol.kind != .parameter or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_super"))
+                            return error.InvalidClassSuperParameterOutputBinding;
+                    },
+                    .generator_state_parameter => {
+                        if (symbol.kind != .parameter or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_state"))
+                            return error.InvalidGeneratorStateOutputBinding;
+                    },
+                    .new_target_capture_binding => {
+                        const valid_kind = is_variable_local or symbol.kind == .parameter;
+                        if (!valid_kind or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_newTarget"))
+                            return error.InvalidNewTargetCaptureOutputBinding;
+                    },
+                    .this_capture_binding => {
+                        const valid_kind = is_variable_local or symbol.kind == .parameter;
+                        const valid_scope = !symbol.scope_id.isNone() and symbol.scope_id.toIndex() < semantic.scopes.len and
+                            (symbol.kind != .parameter or semantic.scopes[symbol.scope_id.toIndex()].kind == .function);
+                        if (!valid_kind or !valid_scope or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_this"))
+                            return error.InvalidThisCaptureOutputBinding;
+                    },
+                    .arguments_capture_binding => {
+                        if (!is_variable_local or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_arguments"))
+                            return error.InvalidArgumentsCaptureOutputBinding;
+                    },
+                    .object_super_home_binding => {
+                        if (symbol.kind != .parameter or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_obj"))
+                            return error.InvalidObjectSuperHomeOutputBinding;
+                    },
+                    .tagged_template_function_binding => {
+                        if (symbol.kind != .function_decl or symbol.scope_id.isNone() or
+                            !std.mem.eql(u8, symbol.output_name_hint, "_templateObject"))
+                            return error.InvalidTaggedTemplateOutputBinding;
+                    },
+                    else => continue,
+                }
+
+                const symbol_id = bundler_symbol.SymbolID.make(
+                    @fromBackingInt(@intCast(module_index)),
+                    @as(u32, @intCast(raw_symbol_id)),
+                );
+                const base = symbol.output_name_hint;
+                const selected = if (self.postGraphLocalNameAvailable(
+                    module_index,
+                    @intCast(raw_symbol_id),
+                    base,
+                    name_to_owners,
+                    kind == .runtime_helper_import,
+                ))
+                    try self.allocator.dupe(u8, base)
+                else blk: {
+                    var suffix: u32 = 1;
+                    break :blk try self.findAvailableCandidate(base, module_index, &suffix, name_to_owners);
+                };
+                try self.assignSymbolCanonical(symbol_id, selected);
+                if (!symbol.scope_id.isNone() and symbol.scope_id.toIndex() > 0)
+                    try self.nonminify_nested_shadow_modules.put(self.allocator, module_index, {});
+            }
+        }
+    }
+
+    fn scopeChainBlocksOutputRenaming(scopes: []const SemanticScope, start: SemanticScopeId) bool {
+        var scope = start;
+        var hops: usize = 0;
+        while (!scope.isNone()) : (hops += 1) {
+            if (hops >= scopes.len) return true;
+            const raw = scope.toIndex();
+            if (raw >= scopes.len) return true;
+            const current = scopes[raw];
+            if (current.blocksMangling()) return true;
+            scope = current.parent;
+        }
+        return false;
+    }
+
+    fn postGraphLocalNameAvailable(
+        self: *const Linker,
+        module_index: u32,
+        symbol_index: u32,
+        name: []const u8,
+        name_to_owners: *const NameToOwnersMap,
+        allow_same_module_owner: bool,
+    ) bool {
+        if (self.isReservedOrGlobal(name) or self.isCanonicalNameTaken(name)) return false;
+        if (name_to_owners.get(name)) |owners| {
+            for (owners.items) |owner| {
+                if (!allow_same_module_owner or owner.module_index != module_index) return false;
+            }
+        }
+        const module = self.getModule(module_index) orelse return false;
+        const semantic = module.semantic orelse return false;
+        for (semantic.scope_maps) |scope_map| {
+            if (scope_map.get(name)) |owner| {
+                if (owner != symbol_index) return false;
+            }
+        }
+        return true;
+    }
+
+    /// 충돌 없는 후보 이름을 찾아 반환. suffix를 증가시키며 검색.
+    /// 반환된 문자열은 allocator로 할당되었으므로 호출자가 소유.
+    fn findAvailableCandidate(
+        self: *const Linker,
+        base_name: []const u8,
+        module_index: u32,
+        suffix_ptr: *u32,
+        name_to_owners: *const NameToOwnersMap,
+    ) ![]const u8 {
+        var candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base_name, suffix_ptr.* });
+        while (!self.isCandidateAvailable(candidate, module_index, name_to_owners)) {
+            self.allocator.free(candidate);
+            suffix_ptr.* += 1;
+            candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base_name, suffix_ptr.* });
+        }
+        return candidate;
+    }
+
+    /// name_to_owners에서 충돌하는 이름을 찾아 리네임을 계산한다.
+    /// exec_index가 가장 낮은 소유자가 원본 이름 유지, 나머지는 $1, $2, ...
+    /// skip_max_module_index가 true이면 module_index == maxInt(u32)인 항목(cross-chunk
+    /// import 점유 마커)은 rename 대상에서 제외한다.
+    fn calculateRenames(
+        self: *Linker,
+        name_to_owners: *NameToOwnersMap,
+        skip_max_module_index: bool,
+    ) !void {
+        var nit = name_to_owners.iterator();
+        while (nit.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const owners = entry.value_ptr.items;
+
+            // 단일 소유자라도 예약어/글로벌을 shadowing하면 리네임 필요.
+            // scope hoisting 후 const/let 선언이 TDZ를 만들어 다른 모듈의 전역 참조가 실패.
+            if (owners.len == 1) {
+                // A cross-chunk marker reserves a spelling but never owns a
+                // semantic symbol, even when that spelling is otherwise reserved.
+                if (owners[0].module_index == std.math.maxInt(u32)) continue;
+                if (self.isReservedOrGlobal(name)) {
+                    const owner = owners[0];
+                    // 후보 이름도 예약어/다른 top-level/nested scope와 충돌할 수 있으므로 검증.
+                    var suffix: u32 = 1;
+                    const candidate = try self.findAvailableCandidate(name, owner.module_index, &suffix, name_to_owners);
+                    try self.putCanonicalNameForOwner(owner, candidate);
+                } else if (owners[0].preserve_preferred_spelling) {
+                    // Output-owned symbols need an explicit final name mapping
+                    // even when their preferred spelling stays unchanged.
+                    try self.putCanonicalNameForOwner(owners[0], try self.allocator.dupe(u8, name));
+                }
+                continue;
+            }
+
+            // exec_index 순으로 정렬 — 가장 낮은 게 원본 유지. 동률 (cross-chunk marker +
+            // 같은 entry barrel) 시 path 사전순 — worker race 비결정 차단.
+            std.mem.sort(NameOwner, entry.value_ptr.items, {}, struct {
+                fn lessThan(_: void, a: NameOwner, b: NameOwner) bool {
+                    // Cross-chunk import markers must keep their occupied name,
+                    // then output-owned symbols keep the preferred binding name
+                    // ahead of source declarations that can be renamed.
+                    const a_is_marker = a.module_index == std.math.maxInt(u32);
+                    const b_is_marker = b.module_index == std.math.maxInt(u32);
+                    if (a_is_marker != b_is_marker) return a_is_marker;
+                    if (a.preserve_preferred_spelling != b.preserve_preferred_spelling)
+                        return a.preserve_preferred_spelling;
+                    if (a.exec_index != b.exec_index) return a.exec_index < b.exec_index;
+                    return types.stringLessThan({}, a.path, b.path);
+                }
+            }.lessThan);
+
+            // 첫 번째는 원본 유지, 나머지는 $1, $2, ...
+            // 단, 예약어/글로벌은 첫 번째도 리네임해야 한다.
+            // 그렇지 않으면 scope hoisting 후 TDZ가 발생한다.
+            const name_is_reserved = self.isReservedOrGlobal(name);
+            var suffix: u32 = 1;
+            const start_idx: usize = if (name_is_reserved) 0 else 1;
+            for (owners[start_idx..]) |owner| {
+                // 점유 마커 (cross-chunk import)는 rename 대상이 아님
+                if (skip_max_module_index and owner.module_index == std.math.maxInt(u32)) continue;
+
+                // 충돌 없는 후보 이름 검색
+                const candidate = try self.findAvailableCandidate(name, owner.module_index, &suffix, name_to_owners);
+
+                try self.putCanonicalNameForOwner(owner, candidate);
+                suffix += 1;
+            }
+            if (!name_is_reserved and owners[0].preserve_preferred_spelling) {
+                // The runtime identity sorts ahead of source declarations for
+                // the same spelling and keeps the preferred name. Persist that
+                // unchanged spelling and reserve it for subsequent mangle.
+                try self.putCanonicalNameForOwner(owners[0], try self.allocator.dupe(u8, name));
+            }
+        }
+    }
+
+    /// 모든 모듈의 unresolved references를 수집하여 reserved_globals에 합친다.
+    /// Rolldown 방식: 하드코딩 목록 대신 실제 사용된 글로벌만 예약.
+    pub fn collectReservedGlobals(self: *Linker) !void {
+        self.reserved_globals.clearRetainingCapacity();
+        try self.reserveSplitLexicalGetterGlobal();
+        self.clearExternalParamNames();
+        var mit = self.graph.modulesIterator();
+        while (mit.next()) |m| {
+            if (self.graph.dynamic_import_ast_provider) |provider| if (provider.module_index == m.index and !provider.active) continue;
+            const sem = m.semantic orelse continue;
+            var it = sem.unresolved_references.iterator();
+            while (it.next()) |entry| {
+                try self.reserved_globals.put(self.allocator, entry.key_ptr.*, {});
+            }
+        }
+        // 외부 전달된 전역 식별자도 예약 (--global-identifier, RN polyfillGlobal 등)
+        for (self.global_identifiers) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+        }
+        if (self.keep_names) try self.reserved_globals.put(self.allocator, rt_names.helperName("__name", self.minify_whitespace), {});
+
+        // The CJS factory has a semantic SymbolId but is emitted as raw
+        // preamble text, outside source AST nodes. Reserve its selected output
+        // spelling so a scope-hoisted source binding cannot redeclare it.
+        var runtime_it = self.graph.modulesIterator();
+        while (runtime_it.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            if (m.wrap_kind != .cjs) continue;
+            try self.reserveCjsRuntimeName();
+            break;
+        }
+        var binary_runtime_it = self.graph.modulesIterator();
+        while (binary_runtime_it.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            if (m.loader != .binary or m.source.len == 0) continue;
+            try self.reserveToBinaryRuntimeName();
+            break;
+        }
+        var esm_runtime_it = self.graph.modulesIterator();
+        while (esm_runtime_it.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            if (m.wrap_kind != .esm) continue;
+            try self.reserveEsmRuntimeName();
+            break;
+        }
+        if (self.esm_interop_runtime_names != null or self.graphMayNeedEsmInteropRuntimeUncached()) {
+            try self.reserveEsmInteropRuntimeNames();
+        }
+        if (self.dev_mode) try self.reserveHmrRuntimeInternalNames();
+
+        // (#4530) **생성된 래퍼 심볼 이름도 예약**한다 — CJS `require_X`, ESM-wrap
+        // `init_X`/`exports_X`. 이들은 emitter 가 직접 찍는 top-level 선언인데
+        // `extendSymbol` 이 `scope_id = .none` 으로 만들어 **scope_maps 에 안 들어간다**
+        // → linker 의 rename 풀(`name_to_owners`)이 못 본다. 그래서 사용자 코드에
+        // `function require_legacy(){}` 가 있으면 **중복 선언**됐다
+        // (`SyntaxError: Identifier 'require_legacy' has already been declared`).
+        // **단일 번들에서도** 재현된다(번들 스코프에 모든 모듈의 top-level 이 호이스팅됨).
+        //
+        // ⚠️ 래퍼 쪽 이름을 바꾸는 걸로 풀면 안 된다 — graph finalize 의 `used_names` 와
+        // 여기 `$N` 할당기가 **서로를 못 보는 두 개의 독립 풀**이라 한 단계 위에서 다시
+        // 충돌한다(`require_legacy$2` 를 양쪽이 각각 발급). 예약해서 **사용자 심볼을
+        // 리네임**시키면 할당기가 하나로 모인다. 래퍼는 자연스러운 이름을 유지하므로
+        // size/warm-rebuild 안정성도 낫다(`computeRenames` 는 매 빌드 실행 → watch 도 커버).
+        var wit = self.graph.modulesIterator();
+        while (wit.next()) |m| try self.reserveWrapperNames(m);
+
+        // UMD/AMD/IIFE wrapper parameters share the factory scope with these
+        // generated bindings. Plan them after runtime and module wrapper names
+        // are known, before source renames and metadata generation.
+        try self.collectExternalParamNames();
+    }
+
+    /// 한 모듈의 래퍼 심볼 이름(`require_X`/`init_X`/`exports_X`)을 `reserved_globals` 에 예약한다 —
+    /// 사용자 심볼이 그 이름과 겹치면 리네임되도록(#4530/#4533).
+    /// `collectReservedGlobals`(전 모듈)와 `computeRenamesForModules`(청크)가 공유하는 단일 소스.
+    fn reserveWrapperNames(self: *Linker, m: *const Module) !void {
+        if (m.wrap_kind == .none) return;
+        if (m.getInitName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
+        if (m.getExportsName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
+        if (m.getRequireName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
+    }
+
+    /// Discover the graph-level runtime identity before emitted chunks are
+    /// prepared. Single-bundle naming happens in computeRenames. Split outputs
+    /// select their stable alias through that same pass with a graph-wide set of
+    /// source-visible names. Graph finalization must supply an exact factory
+    /// SymbolId before a wrapped CJS runtime can be emitted.
+    pub fn prepareCjsRuntimeName(self: *Linker) !void {
+        var has_included_cjs_runtime = false;
+        var runtime_it = self.graph.modulesIterator();
+        while (runtime_it.next()) |m| {
+            // Cached identity discovery is graph-wide because the module that
+            // originally owned it can stop being CJS after an incremental
+            // rebuild. It remains usable while any CJS wrapper is emitted.
+            if (self.cjs_factory_runtime_symbol_id == null) if (m.cjs_runtime_factory_symbol) |symbol_id| {
+                self.cjs_factory_runtime_symbol_id = bundler_symbol.SymbolID.make(m.index, @backingInt(symbol_id));
+            };
+            if (m.wrap_kind != .cjs) continue;
+            if ((!self.tree_shaker_active or m.is_included) and !has_included_cjs_runtime) {
+                has_included_cjs_runtime = true;
+            }
+        }
+        const graph_wide_alias = self.graph.code_splitting or self.graph.preserve_modules;
+        if (!has_included_cjs_runtime) return;
+        const symbol_id = self.cjs_factory_runtime_symbol_id orelse return error.CjsRuntimeFactoryIdentityMissing;
+        if (self.cjs_factory_runtime_name != null) {
+            try self.restoreCjsRuntimeInternalNames();
+            return;
+        }
+        if (graph_wide_alias) {
+            self.cjs_factory_runtime_name = try self.calculateGraphWideCjsRuntimeName(symbol_id);
+        }
+        try self.restoreCjsRuntimeInternalNames();
+    }
+
+    /// Code-split and preserve-modules emit each chunk in an independent rename
+    /// pass, but all emitted runtime preambles must use one name. Run the exact
+    /// runtime SymbolID through calculateRenames once against graph-wide source
+    /// globals and wrapper spellings, then cache that chosen output name for the
+    /// per-chunk passes to restore into rename_table.
+    fn calculateGraphWideCjsRuntimeName(self: *Linker, symbol_id: bundler_symbol.SymbolID) ![]const u8 {
+        const module_index = @backingInt(symbol_id.module);
+        const owner_module = self.getModule(module_index) orelse return error.CjsRuntimeFactoryOwnerMissing;
+
+        // A prior whole-graph pass may already have assigned this same output
+        // identity. Do not treat that old spelling as occupied by another
+        // symbol while selecting its stable graph-wide alias.
+        const previous_name = self.rename_table.get(symbol_id);
+        if (previous_name) |name| _ = self.canonical_names_used.fetchRemove(name);
+        errdefer if (previous_name) |name| self.canonical_names_used.put(self.allocator, name, {}) catch {};
+
+        const previous_reserved_globals = self.reserved_globals;
+        self.reserved_globals = .empty;
+        var restore_reserved_globals = true;
+        defer if (restore_reserved_globals) {
+            self.reserved_globals.deinit(self.allocator);
+            self.reserved_globals = previous_reserved_globals;
+        };
+
+        for (self.global_identifiers) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+        }
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (m.semantic) |sem| {
+                var unresolved = sem.unresolved_references.keyIterator();
+                while (unresolved.next()) |name| {
+                    try self.reserved_globals.put(self.allocator, name.*, {});
+                }
+            }
+            const wrapper_names = [_]?[]const u8{
+                m.getInitName(null),
+                m.getExportsName(null),
+                m.getRequireName(null),
+            };
+            for (wrapper_names) |name| {
+                if (name) |value| try self.reserved_globals.put(self.allocator, value, {});
+            }
+        }
+
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var owners_it = name_to_owners.valueIterator();
+            while (owners_it.next()) |owners| owners.deinit(self.allocator);
+            name_to_owners.deinit(self.allocator);
+        }
+
+        const base = if (self.minify_whitespace) rt_names.NAMES.CJS_FACTORY_MIN else "__commonJS";
+        try self.addNameOwner(&name_to_owners, base, .{
+            .module_index = module_index,
+            .exec_index = owner_module.exec_index,
+            .path = owner_module.path,
+            .symbol_id = symbol_id,
+            .preserve_preferred_spelling = true,
+        });
+        try self.calculateRenames(&name_to_owners, false);
+
+        const selected = self.rename_table.get(symbol_id) orelse return error.CjsRuntimeFactoryNameMissing;
+        const result = try self.allocator.dupe(u8, selected);
+        self.reserved_globals.deinit(self.allocator);
+        self.reserved_globals = previous_reserved_globals;
+        restore_reserved_globals = false;
+        return result;
+    }
+
+    /// Reserve the already selected spelling so a scope-hoisted user binding
+    /// cannot redeclare the raw-text runtime helper.
+    fn reserveCjsRuntimeName(self: *Linker) !void {
+        try self.prepareCjsRuntimeName();
+        if (self.cjs_factory_runtime_name) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+            if (self.cjs_factory_runtime_symbol_id) |symbol_id| {
+                try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, name));
+            }
+        }
+    }
+
+    /// Assign the output-local Node ESM `createRequire` import to one exact
+    /// detached semantic identity. Each bundle/chunk calls this with only its
+    /// own modules, so separate files may safely choose different aliases.
+    /// Semantic-less output units retain the old string-only fallback.
+    pub fn prepareRequireShimLocalName(
+        self: *Linker,
+        allocator: std.mem.Allocator,
+        modules: []const *const Module,
+    ) ![]const u8 {
+        var owner_index: ?ModuleIndex = null;
+        var owner_symbol: ?semantic_symbol.SymbolId = null;
+        var has_semantic_module = false;
+
+        // Reuse the typed row first. This keeps an output unit's identity
+        // stable if preparation is repeated or its convenience cache is lost.
+        for (modules) |module| {
+            const sem = module.semantic orelse continue;
+            has_semantic_module = true;
+            for (sem.symbols.items, 0..) |symbol, raw_id| {
+                if (symbol.synthetic_kind != .require_shim_local) continue;
+                if (symbol.kind != .import_binding or !std.mem.eql(u8, symbol.synthetic_name, REQUIRE_SHIM_LOCAL_NAME)) {
+                    return error.RequireShimLocalIdentityInvalid;
+                }
+                if (owner_symbol != null) return error.RequireShimLocalIdentityAmbiguous;
+                owner_index = module.index;
+                owner_symbol = @fromBackingInt(@intCast(raw_id));
+            }
+        }
+
+        if (owner_symbol == null) {
+            // Prefer the source module that introduced the external require;
+            // if it is semantic-less, use another parse-backed module in this
+            // output unit as the detached identity owner.
+            for (modules) |module| {
+                if (module.semantic == null or module.parse_arena == null) continue;
+                for (module.import_records) |record| {
+                    if (record.kind == .require and record.is_external) {
+                        owner_index = module.index;
+                        break;
+                    }
+                }
+                if (owner_index != null) break;
+            }
+            if (owner_index == null) {
+                for (modules) |module| {
+                    if (module.semantic != null and module.parse_arena != null) {
+                        owner_index = module.index;
+                        break;
+                    }
+                }
+            }
+            if (owner_index) |index| {
+                owner_symbol = try self.ensureRequireShimLocalSymbol(index);
+            } else if (has_semantic_module) {
+                // A semantic output must not silently fall back to a raw name
+                // when none of its modules can own the exact identity.
+                return error.RequireShimLocalOwnerMissing;
+            }
+        } else if (owner_index) |index| {
+            const owner = self.moduleAtMut(@backingInt(index)) orelse return error.RequireShimLocalOwnerMissing;
+            owner.require_shim_local_symbol = owner_symbol;
+        }
+
+        const candidate = try self.selectRequireShimLocalName(allocator, modules, owner_index, owner_symbol);
+        errdefer allocator.free(candidate);
+
+        if (owner_index) |module_index| {
+            const symbol_id = bundler_symbol.SymbolID.make(module_index, @backingInt(owner_symbol.?));
+            const linker_owned_name = try self.allocator.dupe(u8, candidate);
+            errdefer self.allocator.free(linker_owned_name);
+            try self.assignSymbolCanonical(symbol_id, linker_owned_name);
+        }
+        return candidate;
+    }
+
+    fn ensureRequireShimLocalSymbol(self: *Linker, module_index: ModuleIndex) !semantic_symbol.SymbolId {
+        const owner = self.moduleAtMut(@backingInt(module_index)) orelse return error.RequireShimLocalOwnerMissing;
+        const sem = if (owner.semantic) |*value| value else return error.RequireShimLocalOwnerMissing;
+        var recovered: ?semantic_symbol.SymbolId = null;
+        for (sem.symbols.items, 0..) |symbol, raw_id| {
+            if (symbol.synthetic_kind != .require_shim_local) continue;
+            if (symbol.kind != .import_binding or !std.mem.eql(u8, symbol.synthetic_name, REQUIRE_SHIM_LOCAL_NAME)) {
+                return error.RequireShimLocalIdentityInvalid;
+            }
+            if (recovered != null) return error.RequireShimLocalIdentityAmbiguous;
+            recovered = @fromBackingInt(@intCast(raw_id));
+        }
+        if (recovered == null) {
+            const arena = if (owner.parse_arena) |value| value.allocator() else return error.RequireShimLocalOwnerMissing;
+            recovered = try semantic_symbol.extendSymbol(
+                arena,
+                &sem.symbols,
+                .import_binding,
+                .require_shim_local,
+                REQUIRE_SHIM_LOCAL_NAME,
+                Span.EMPTY,
+            );
+        }
+        owner.require_shim_local_symbol = recovered;
+        return recovered.?;
+    }
+
+    fn selectRequireShimLocalName(
+        self: *Linker,
+        allocator: std.mem.Allocator,
+        modules: []const *const Module,
+        owner_index: ?ModuleIndex,
+        owner_symbol: ?semantic_symbol.SymbolId,
+    ) ![]const u8 {
+        var suffix: u32 = 0;
+        while (true) : (suffix += 1) {
+            const candidate = if (suffix == 0)
+                try allocator.dupe(u8, REQUIRE_SHIM_LOCAL_NAME)
+            else
+                try std.fmt.allocPrint(allocator, "{s}${d}", .{ REQUIRE_SHIM_LOCAL_NAME, suffix });
+            if (!self.requireShimNameInUse(candidate, modules, owner_index, owner_symbol)) return candidate;
+            allocator.free(candidate);
+            if (suffix == std.math.maxInt(u32)) return error.RequireShimAliasExhausted;
+        }
+    }
+
+    fn requireShimNameInUse(
+        self: *const Linker,
+        candidate: []const u8,
+        modules: []const *const Module,
+        owner_index: ?ModuleIndex,
+        owner_symbol: ?semantic_symbol.SymbolId,
+    ) bool {
+        const ignored_id: ?bundler_symbol.SymbolID = if (owner_index) |module_index|
+            if (owner_symbol) |inner| bundler_symbol.SymbolID.make(module_index, @backingInt(inner)) else null
+        else
+            null;
+        const ignored_name = if (ignored_id) |id| self.rename_table.get(id) else null;
+        if (self.reserved_globals.contains(candidate) or
+            (self.canonical_names_used.contains(candidate) and
+                !(ignored_name != null and std.mem.eql(u8, ignored_name.?, candidate)))) return true;
+        for (self.global_identifiers) |name| {
+            if (std.mem.eql(u8, name, candidate)) return true;
+        }
+        var renamed = self.rename_table.map.iterator();
+        while (renamed.next()) |entry| {
+            if (ignored_id) |id| {
+                if (entry.key_ptr.module == id.module and entry.key_ptr.inner == id.inner) continue;
+            }
+            if (std.mem.eql(u8, entry.value_ptr.*, candidate)) return true;
+        }
+        var cross_chunk = self.cross_chunk_global_names.valueIterator();
+        while (cross_chunk.next()) |names| {
+            var values = names.valueIterator();
+            while (values.next()) |name| {
+                if (std.mem.eql(u8, name.*, candidate)) return true;
+            }
+        }
+        var consumer_imports = self.consumer_import_local.valueIterator();
+        while (consumer_imports.next()) |names| {
+            var values = names.valueIterator();
+            while (values.next()) |name| {
+                if (std.mem.eql(u8, name.text, candidate)) return true;
+            }
+        }
+
+        for (modules) |module| {
+            const sem = module.semantic orelse continue;
+            if (sem.unresolved_references.contains(candidate)) return true;
+            for (sem.symbols.items, 0..) |symbol, raw_id| {
+                // These rows describe prior output-only imports and do not
+                // represent source bindings in the current emitted unit.
+                if (symbol.synthetic_kind == .require_shim_local) continue;
+                if (ignored_id) |id| {
+                    if (module.index == id.module and raw_id == @backingInt(id.inner)) continue;
+                }
+                if (std.mem.eql(u8, symbol.nameText(module.source), candidate)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn clearExternalParamNames(self: *Linker) void {
+        self.external_param_names.clearRetainingCapacity();
+        for (self.external_param_strings.items) |s| self.allocator.free(s);
+        self.external_param_strings.clearRetainingCapacity();
+    }
+
+    fn ownExternalParamString(self: *Linker, value: []const u8) ![]const u8 {
+        const owned = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(owned);
+        try self.external_param_strings.append(self.allocator, owned);
+        return owned;
+    }
+
+    fn collectExternalParamNames(self: *Linker) !void {
+        if (self.code_splitting) return;
+
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            for (m.import_records) |rec| {
+                if (!rec.is_external or rec.kind == .worker or rec.kind == .css_url) continue;
+                const external_name = rec.externalName();
+                if (self.external_param_names.contains(external_name)) continue;
+
+                const mapped = types.GlobalEntry.lookup(self.iife_globals, rec.specifier);
+                const global_name = switch (self.format) {
+                    .umd, .amd => mapped orelse try types.specifierToParamName(self.allocator, external_name),
+                    .iife => mapped orelse continue,
+                    else => continue,
+                };
+                defer if (mapped == null and (self.format == .umd or self.format == .amd)) self.allocator.free(global_name);
+
+                var parameter_name = global_name;
+                var parameter_name_temporary: ?[]u8 = null;
+                defer if (parameter_name_temporary) |temporary| self.allocator.free(temporary);
+                var suffix: u32 = 1;
+                while (self.externalParamNameIsUsed(parameter_name) or self.generatedLocalNameIsUsed(parameter_name)) {
+                    const candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ global_name, suffix });
+                    suffix += 1;
+                    if (self.reserved_globals.contains(candidate)) {
+                        self.allocator.free(candidate);
+                        continue;
+                    }
+                    if (self.externalParamNameIsUsed(candidate)) {
+                        self.allocator.free(candidate);
+                        continue;
+                    }
+                    parameter_name = candidate;
+                    parameter_name_temporary = candidate;
+                    break;
+                }
+
+                const owned_global = try self.ownExternalParamString(global_name);
+                const owned_parameter = if (std.mem.eql(u8, parameter_name, global_name))
+                    owned_global
+                else
+                    try self.ownExternalParamString(parameter_name);
+                if (parameter_name_temporary) |temporary| {
+                    self.allocator.free(temporary);
+                    parameter_name_temporary = null;
+                }
+                try self.external_param_names.put(self.allocator, external_name, .{
+                    .global_name = owned_global,
+                    .parameter_name = owned_parameter,
+                });
+                try self.reserved_globals.put(self.allocator, owned_parameter, {});
+            }
+        }
+    }
+
+    fn externalParamNameIsUsed(self: *const Linker, name: []const u8) bool {
+        var it = self.external_param_names.valueIterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, entry.parameter_name, name)) return true;
+        }
+        return false;
+    }
+
+    fn generatedLocalNameIsUsed(self: *const Linker, name: []const u8) bool {
+        const runtime_names = [_]?[]const u8{
+            self.cjs_factory_runtime_name,
+            self.to_binary_runtime_name,
+            self.esm_factory_runtime_name,
+        };
+        for (runtime_names) |runtime_name| {
+            if (runtime_name) |value| {
+                if (std.mem.eql(u8, value, name)) return true;
+            }
+        }
+        if (self.esm_interop_runtime_names) |interop_names| {
+            inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+                if (std.mem.eql(u8, interop_names.get(helper), name)) return true;
+            }
+        }
+
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            const wrapper_names = [_]?[]const u8{
+                m.getInitName(null),
+                m.getExportsName(null),
+                m.getRequireName(null),
+            };
+            for (wrapper_names) |wrapper_name| {
+                if (wrapper_name) |value| {
+                    if (std.mem.eql(u8, value, name)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn externalParamNamesFor(self: *const Linker, external_name: []const u8) ?ExternalParamNames {
+        return self.external_param_names.get(external_name);
+    }
+
+    fn hasIncludedCjsRuntime(self: *const Linker) bool {
+        var runtime_it = self.graph.modulesIterator();
+        while (runtime_it.next()) |m| {
+            if (m.wrap_kind != .cjs) continue;
+            if (self.tree_shaker_active and !m.is_included) continue;
+            return true;
+        }
+        return false;
+    }
+
+    fn addCjsRuntimeNameOwner(self: *Linker, name_to_owners: *NameToOwnersMap) !void {
+        try self.prepareCjsRuntimeName();
+        if (self.cjs_factory_runtime_name != null or !self.hasIncludedCjsRuntime()) return;
+        const symbol_id = self.cjs_factory_runtime_symbol_id orelse return;
+        const module_index = @backingInt(symbol_id.module);
+        const owner_module = self.getModule(module_index) orelse return;
+        const base = if (self.minify_whitespace) rt_names.NAMES.CJS_FACTORY_MIN else "__commonJS";
+        try self.addNameOwner(name_to_owners, base, .{
+            .module_index = module_index,
+            .exec_index = 0,
+            .path = owner_module.path,
+            .symbol_id = symbol_id,
+            .preserve_preferred_spelling = true,
+        });
+    }
+
+    pub fn cjsFactoryRuntimeName(self: *const Linker) ![]const u8 {
+        // HMR emits a template that can observe a CJS factory even in an
+        // ESM-only graph. Keep the optional template reference available, but
+        // require exact identity whenever an actual CJS wrapper is emitted.
+        if (!self.hasIncludedCjsRuntime()) {
+            return self.cjs_factory_runtime_name orelse if (self.minify_whitespace)
+                rt_names.NAMES.CJS_FACTORY_MIN
+            else
+                "__commonJS";
+        }
+        const symbol_id = self.cjs_factory_runtime_symbol_id orelse return error.CjsRuntimeFactoryIdentityMissing;
+        if (self.rename_table.get(symbol_id)) |name| return name;
+        return self.cjs_factory_runtime_name orelse error.CjsRuntimeFactoryNameMissing;
+    }
+
+    /// Resolve the graph-level binary helper name from its exact synthetic SID.
+    /// A semantic graph missing the identity or its rename entry is an invariant
+    /// failure; only fully semantic-less asset graphs use the fixed-name fallback.
+    pub fn toBinaryRuntimeName(self: *const Linker) ![]const u8 {
+        const symbol_id = try self.resolveToBinaryRuntimeSymbolId();
+        if (symbol_id) |id| {
+            if (self.rename_table.get(id)) |name| return name;
+            if (self.to_binary_runtime_name) |name| return name;
+            return error.ToBinaryRuntimeNameMissing;
+        }
+        var semantic_it = self.graph.modulesIterator();
+        while (semantic_it.next()) |module| {
+            if (module.semantic != null) return error.ToBinaryRuntimeIdentityMissing;
+        }
+        if (self.to_binary_runtime_name) |name| return name;
+        return rt_names.helperName("__toBinary", self.minify_whitespace);
+    }
+
+    /// Select one graph-wide spelling before split/preserve-modules chunks run
+    /// independent rename passes. Single-bundle builds leave the SID in the
+    /// normal NameToOwnersMap pass.
+    pub fn prepareToBinaryRuntimeName(self: *Linker) !void {
+        if (!self.hasIncludedToBinaryRuntime()) return;
+
+        const symbol_id = try self.resolveToBinaryRuntimeSymbolId();
+        if (symbol_id) |id| {
+            self.to_binary_runtime_symbol_id = id;
+        } else if (self.hasSemanticRuntimeGraph()) {
+            return error.ToBinaryRuntimeIdentityMissing;
+        }
+        if (self.to_binary_runtime_name != null) return;
+
+        const base = rt_names.helperName("__toBinary", self.minify_whitespace);
+        if (symbol_id) |exact_id| {
+            self.to_binary_runtime_name = try self.calculateGraphWideRuntimeHelperName(exact_id, base, null);
+            return;
+        }
+        self.to_binary_runtime_name = try self.allocator.dupe(u8, base);
+    }
+
+    fn resolveToBinaryRuntimeSymbolId(self: *const Linker) !?bundler_symbol.SymbolID {
+        var found: ?bundler_symbol.SymbolID = null;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const inner = module.to_binary_runtime_symbol orelse continue;
+            if (!isModuleRuntimeHelperSymbol(module, inner, "__toBinary"))
+                return error.ToBinaryRuntimeIdentityInvalid;
+            const candidate = bundler_symbol.SymbolID.make(module.index, @backingInt(inner));
+            if (found) |existing| {
+                if (!std.meta.eql(existing, candidate)) return error.ToBinaryRuntimeIdentityInvalid;
+            } else {
+                found = candidate;
+            }
+        }
+
+        if (found) |exact_id| {
+            if (self.to_binary_runtime_symbol_id) |cached| {
+                if (std.meta.eql(cached, exact_id)) return cached;
+            }
+            return exact_id;
+        }
+        if (self.to_binary_runtime_symbol_id != null) return error.ToBinaryRuntimeIdentityInvalid;
+        return null;
+    }
+
+    fn calculateGraphWideRuntimeHelperName(
+        self: *Linker,
+        symbol_id: bundler_symbol.SymbolID,
+        base: []const u8,
+        cross_chunk_export_name: ?[]const u8,
+    ) ![]const u8 {
+        // Only this new class helper requires static direct-eval name hygiene.
+        // Compare the already selected provider SID with its real export edge;
+        // do not broaden every helper's allocation policy.
+        const owner = self.getModule(@backingInt(symbol_id.module)) orelse return error.BundlerRuntimeHelperOwnerMissing;
+        const class_descriptor = std.mem.eql(u8, owner.path, @import("../../../runtime_helper_modules.zig").ID_PREFIX ++ "class-define-property") and
+            owner.findLocalExportSemanticIndex("__classDefineProperty") == @as(?u32, @backingInt(symbol_id.inner));
+        return self.calculateGraphWideRuntimeHelperNameImpl(symbol_id, base, cross_chunk_export_name, class_descriptor);
+    }
+
+    fn calculateGraphWideRuntimeHelperNameImpl(
+        self: *Linker,
+        symbol_id: bundler_symbol.SymbolID,
+        base: []const u8,
+        cross_chunk_export_name: ?[]const u8,
+        avoid_dynamic_eval: bool,
+    ) ![]const u8 {
+        var eval_names = std.heap.ArenaAllocator.init(self.allocator);
+        defer eval_names.deinit();
+        const module_index = @backingInt(symbol_id.module);
+        const owner_module = self.getModule(module_index) orelse return error.BundlerRuntimeHelperOwnerMissing;
+        const previous_name = self.rename_table.get(symbol_id);
+        if (previous_name) |name| _ = self.canonical_names_used.fetchRemove(name);
+        errdefer if (previous_name) |name| self.canonical_names_used.put(self.allocator, name, {}) catch {};
+
+        const previous_reserved_globals = self.reserved_globals;
+        self.reserved_globals = .empty;
+        var restore_reserved_globals = true;
+        defer if (restore_reserved_globals) {
+            self.reserved_globals.deinit(self.allocator);
+            self.reserved_globals = previous_reserved_globals;
+        };
+
+        for (self.global_identifiers) |name| try self.reserved_globals.put(self.allocator, name, {});
+        var cross_chunk_names = self.cross_chunk_global_names.iterator();
+        while (cross_chunk_names.next()) |module_entry| {
+            var export_names = module_entry.value_ptr.iterator();
+            while (export_names.next()) |export_entry| {
+                if (module_entry.key_ptr.* == module_index) {
+                    if (cross_chunk_export_name) |current_export| {
+                        if (std.mem.eql(u8, export_entry.key_ptr.*, current_export)) continue;
+                    }
+                }
+                try self.reserved_globals.put(self.allocator, export_entry.value_ptr.*, {});
+            }
+        }
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (m.semantic) |sem| {
+                if (avoid_dynamic_eval) {
+                    if (m.ast) |*ast| {
+                        const EvalNames = struct { allocator: std.mem.Allocator, ast: *const Ast, scopes: []const @import("../../../semantic/scope.zig").Scope, semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null };
+                        var source: EvalNames = .{ .allocator = eval_names.allocator(), .ast = ast, .scopes = sem.scopes };
+                        try @import("../../../transformer/es_helpers.zig").collectDynamicEvalReservedNames(&source, &self.reserved_globals, self.allocator);
+                    }
+                }
+                var unresolved = sem.unresolved_references.keyIterator();
+                while (unresolved.next()) |name| try self.reserved_globals.put(self.allocator, name.*, {});
+                // Runtime callsites can be injected into nested expressions
+                // (for example dynamic-import rewrites). Avoid every source
+                // binding, not only module-scope declarations, so direct eval
+                // and nested shadowing keep observing the source binding. Skip
+                // only the helper declaration currently receiving this name.
+                for (sem.scope_maps, 0..) |scope_map, scope_idx| {
+                    var scope_names = scope_map.iterator();
+                    while (scope_names.next()) |entry| {
+                        if (m.index == symbol_id.module and scope_idx == 0 and
+                            entry.value_ptr.* == @backingInt(symbol_id.inner)) continue;
+                        try self.reserved_globals.put(self.allocator, entry.key_ptr.*, {});
+                    }
+                }
+            }
+            const wrapper_names = [_]?[]const u8{
+                m.getInitName(null),
+                m.getExportsName(null),
+                m.getRequireName(null),
+            };
+            for (wrapper_names) |name| {
+                if (name) |value| try self.reserved_globals.put(self.allocator, value, {});
+            }
+        }
+
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var owners_it = name_to_owners.valueIterator();
+            while (owners_it.next()) |owners| owners.deinit(self.allocator);
+            name_to_owners.deinit(self.allocator);
+        }
+        try self.addNameOwner(&name_to_owners, base, .{
+            .module_index = module_index,
+            .exec_index = owner_module.exec_index,
+            .path = owner_module.path,
+            .symbol_id = symbol_id,
+            .preserve_preferred_spelling = true,
+        });
+        try self.calculateRenames(&name_to_owners, false);
+        const selected = self.rename_table.get(symbol_id) orelse return error.BundlerRuntimeHelperNameMissing;
+        const result = try self.allocator.dupe(u8, selected);
+        try self.reserved_globals.put(self.allocator, result, {});
+        self.reserved_globals.deinit(self.allocator);
+        self.reserved_globals = previous_reserved_globals;
+        restore_reserved_globals = false;
+        return result;
+    }
+
+    /// Cross-chunk runtime-helper names must be chosen before any chunk is emitted:
+    /// each chunk clears its local rename table, while provider exports and consumer
+    /// imports still need one shared SymbolId-derived public name. Reserve every source
+    /// scope so direct eval and nested bindings keep their source-visible spellings.
+    pub fn prepareCrossChunkRuntimeHelperNames(self: *Linker) !void {
+        if (self.graph.interop_ast_provider) |provider| {
+            // The same provider AST can be emitted in several chunk prologues.
+            // Keep its names stable across each chunk's clearCanonicalNames().
+            const bindings = try @import("../emission/runtime/runtime_interop_ast.zig").resolveBindings(self.graph);
+            if (self.esm_interop_runtime_names == null) {
+                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |_, i| {
+                    const binding = bindings[i] orelse return error.InvalidInteropIdentity;
+                    self.esm_interop_runtime_symbol_ids[i] = bundler_symbol.SymbolID.make(provider.module_index, @backingInt(binding.symbol_id));
+                }
+                try self.selectEsmInteropRuntimeNames();
+            }
+        }
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+        var seen: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, void) = .empty;
+        defer seen.deinit(self.allocator);
+
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            for (m.import_bindings) |ib| {
+                if (!ib.is_helper) continue;
+                const resolved = self.getResolvedBinding(m.index.toU32(), ib.local_span) orelse continue;
+                const helper_module_index: u32 = @intCast(@backingInt(resolved.canonical.module_index));
+                const helper_module = self.getModule(helper_module_index) orelse continue;
+                if (!helper_modules.isVirtualId(helper_module.path)) continue;
+                if (self.getCrossChunkGlobalName(helper_module_index, resolved.canonical.export_name) == null) continue;
+
+                const export_local = self.getExportLocalName(helper_module_index, resolved.canonical.export_name) orelse resolved.canonical.export_name;
+                const helper_inner = helper_module.findLocalExportSemanticIndex(resolved.canonical.export_name) orelse
+                    return error.BundlerRuntimeHelperIdentityMissing;
+                const helper_id = bundler_symbol.SymbolID.make(helper_module.index, helper_inner);
+                const seen_entry = try seen.getOrPut(self.allocator, helper_id);
+                if (seen_entry.found_existing) continue;
+                seen_entry.value_ptr.* = {};
+
+                const selected = try self.calculateGraphWideRuntimeHelperName(helper_id, export_local, resolved.canonical.export_name);
+                errdefer self.allocator.free(selected);
+                try self.putCrossChunkGlobalName(helper_module_index, resolved.canonical.export_name, selected);
+            }
+        }
+    }
+
+    fn reserveToBinaryRuntimeName(self: *Linker) !void {
+        try self.prepareToBinaryRuntimeName();
+        if (self.to_binary_runtime_name) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+            if (self.to_binary_runtime_symbol_id) |symbol_id| {
+                try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, name));
+            }
+        }
+    }
+
+    fn hasIncludedToBinaryRuntime(self: *const Linker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (m.loader != .binary or m.source.len == 0) continue;
+            if (self.tree_shaker_active and !m.is_included) continue;
+            return true;
+        }
+        return false;
+    }
+
+    fn isModuleRuntimeHelperSymbol(module: *const Module, symbol_id: semantic_symbol.SymbolId, name: []const u8) bool {
+        const semantic = module.semantic orelse return false;
+        const raw: usize = @backingInt(symbol_id);
+        if (raw >= semantic.symbols.items.len) return false;
+        const symbol = semantic.symbols.items[raw];
+        return symbol.synthetic_kind == .bundler_runtime_helper and
+            symbol.kind == .variable_var and
+            std.mem.eql(u8, symbol.synthetic_name, name);
+    }
+
+    /// Return the final names for lexical bindings in the raw CJS helper body.
+    /// With no emitted CJS wrapper, return fixed names for optional HMR template
+    /// references. When a wrapper is emitted, missing identities or mappings fail closed.
+    pub fn cjsFactoryRuntimeInternalNames(self: *const Linker) !rt_names.CjsRuntimeInternalNames {
+        if (!self.hasIncludedCjsRuntime()) return .{};
+        const factory_id = self.cjs_factory_runtime_symbol_id orelse return error.CjsRuntimeFactoryIdentityMissing;
+        const owner = self.getModule(@backingInt(factory_id.module)) orelse return error.CjsRuntimeFactoryOwnerMissing;
+        const ids = owner.cjs_runtime_internal_symbols orelse return error.CjsRuntimeInternalSymbolsMissing;
+        return .{
+            .callback_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.callback_parameter))) orelse return error.CjsRuntimeInternalNameMissing,
+            .module_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.module_parameter))) orelse return error.CjsRuntimeInternalNameMissing,
+            .catch_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.catch_parameter))) orelse return error.CjsRuntimeInternalNameMissing,
+            .require_function = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.require_function))) orelse return error.CjsRuntimeInternalNameMissing,
+        };
+    }
+
+    fn restoreCjsRuntimeInternalNames(self: *Linker) !void {
+        const factory_id = self.cjs_factory_runtime_symbol_id orelse return;
+        const owner = self.getModule(@backingInt(factory_id.module)) orelse return error.CjsRuntimeFactoryOwnerMissing;
+        const ids = owner.cjs_runtime_internal_symbols orelse return error.CjsRuntimeInternalSymbolsMissing;
+        const names: rt_names.CjsRuntimeInternalNames = .{};
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.callback_parameter)), names.callback_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.module_parameter)), names.module_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.catch_parameter)), names.catch_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.require_function)), names.require_function);
+    }
+
+    /// Recover helper-local IDs and fixed output names after a cached rename
+    /// reuse, where a fresh Linker may not have run `prepareCjsRuntimeName`.
+    pub fn prepareCjsRuntimeInternalNames(self: *Linker) !void {
+        if (self.cjs_factory_runtime_symbol_id) |cached| {
+            const owner = self.getModule(@backingInt(cached.module));
+            const semantic = if (owner) |module| module.semantic else null;
+            const raw: usize = @backingInt(cached.inner);
+            const current = if (owner) |module| module.cjs_runtime_factory_symbol else null;
+            const valid = if (semantic) |sem|
+                raw < sem.symbols.items.len and
+                    sem.symbols.items[raw].synthetic_kind == .cjs_runtime_factory and
+                    current == cached.inner
+            else
+                false;
+            if (!valid) self.cjs_factory_runtime_symbol_id = null;
+        }
+        if (self.cjs_factory_runtime_symbol_id == null) {
+            var module_it = self.graph.modulesIterator();
+            while (module_it.next()) |module| {
+                const sem = module.semantic orelse continue;
+                const cached_symbol_id: ?semantic_symbol.SymbolId = blk: {
+                    if (module.cjs_runtime_factory_symbol) |existing| {
+                        const raw: usize = @backingInt(existing);
+                        if (raw < sem.symbols.items.len and sem.symbols.items[raw].synthetic_kind == .cjs_runtime_factory) break :blk existing;
+                    }
+                    break :blk null;
+                };
+                const symbol_id = cached_symbol_id orelse if (module.wrap_kind == .cjs)
+                    (findCjsRuntimeFactorySymbol(&sem) orelse continue)
+                else
+                    continue;
+                self.cjs_factory_runtime_symbol_id = bundler_symbol.SymbolID.make(module.index, @backingInt(symbol_id));
+                break;
+            }
+        }
+        if (self.cjs_factory_runtime_symbol_id) |factory_id| {
+            const owner = self.moduleAtMut(@backingInt(factory_id.module)) orelse return error.CjsRuntimeFactoryOwnerMissing;
+            const sem = if (owner.semantic) |*value| value else return error.CjsRuntimeInternalSymbolsMissing;
+            if (sem.runtime_identities) |snapshot| {
+                owner.cjs_runtime_internal_symbols = snapshot.cjs_internal orelse return error.CjsRuntimeInternalSymbolsMissing;
+            }
+            var internal_ids_valid = false;
+            if (owner.cjs_runtime_internal_symbols) |ids| {
+                const names: rt_names.CjsRuntimeInternalNames = .{};
+                internal_ids_valid = isCjsRuntimeInternalSymbol(sem, ids.callback_parameter, names.callback_parameter, .parameter) and
+                    isCjsRuntimeInternalSymbol(sem, ids.module_parameter, names.module_parameter, .parameter) and
+                    isCjsRuntimeInternalSymbol(sem, ids.catch_parameter, names.catch_parameter, .catch_binding) and
+                    isCjsRuntimeInternalSymbol(sem, ids.require_function, names.require_function, .function_decl);
+            }
+            if (!internal_ids_valid) {
+                return error.CjsRuntimeInternalSymbolsMissing;
+            }
+        }
+        try self.restoreCjsRuntimeInternalNames();
+    }
+
+    fn findCjsRuntimeFactorySymbol(sem: *const ModuleSemanticData) ?semantic_symbol.SymbolId {
+        const snapshot = sem.runtime_identities orelse return null;
+        const id = snapshot.cjs_factory orelse return null;
+        const raw = @backingInt(id);
+        if (raw >= sem.symbols.items.len or sem.symbols.items[raw].synthetic_kind != .cjs_runtime_factory) return null;
+        return id;
+    }
+
+    fn isCjsRuntimeInternalSymbol(
+        sem: *const ModuleSemanticData,
+        symbol_id: semantic_symbol.SymbolId,
+        name: []const u8,
+        kind: semantic_symbol.SymbolKind,
+    ) bool {
+        const raw: usize = @backingInt(symbol_id);
+        if (raw >= sem.symbols.items.len) return false;
+        const symbol = sem.symbols.items[raw];
+        return symbol.synthetic_kind == .cjs_runtime_internal_local and
+            symbol.kind == kind and std.mem.eql(u8, symbol.synthetic_name, name);
+    }
+
+    /// The Module-owned producer ID is authoritative. The Linker copy is only
+    /// a per-pass cache and must match that ID; never reconstruct either one
+    /// from a synthetic spelling after semantic reanalysis.
+    fn resolveEsmFactoryRuntimeSymbolId(self: *const Linker) !?bundler_symbol.SymbolID {
+        var found: ?bundler_symbol.SymbolID = null;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const inner = module.esm_runtime_factory_symbol orelse continue;
+            if (!isModuleRuntimeHelperSymbol(module, inner, "__esm"))
+                return error.EsmRuntimeFactoryIdentityInvalid;
+            const candidate = bundler_symbol.SymbolID.make(module.index, @backingInt(inner));
+            if (found) |existing| {
+                if (!std.meta.eql(existing, candidate)) return error.EsmRuntimeFactoryIdentityInvalid;
+            } else {
+                found = candidate;
+            }
+        }
+
+        if (found) |exact_id| {
+            if (self.esm_factory_runtime_symbol_id) |cached| {
+                if (std.meta.eql(cached, exact_id)) return cached;
+            }
+            return exact_id;
+        }
+        if (self.esm_factory_runtime_symbol_id != null) return error.EsmRuntimeFactoryIdentityInvalid;
+        return null;
+    }
+
+    /// Resolve the graph-level ESM factory name from its exact synthetic SID.
+    /// Fully semantic-less graphs retain the historical string fallback.
+    pub fn esmFactoryRuntimeName(self: *const Linker) ![]const u8 {
+        if (!self.hasIncludedEsmRuntime()) {
+            return self.esm_factory_runtime_name orelse if (self.minify_whitespace)
+                rt_names.NAMES.ESM_FACTORY_MIN
+            else
+                "__esm";
+        }
+        const symbol_id = try self.resolveEsmFactoryRuntimeSymbolId();
+        if (symbol_id) |id| {
+            if (self.rename_table.get(id)) |name| return name;
+            if (self.esm_factory_runtime_name) |name| return name;
+            return error.EsmRuntimeFactoryNameMissing;
+        }
+        var semantic_it = self.graph.modulesIterator();
+        while (semantic_it.next()) |module| {
+            if (module.semantic != null) return error.EsmRuntimeFactoryIdentityMissing;
+        }
+        if (self.esm_factory_runtime_name) |name| return name;
+        return if (self.minify_whitespace) rt_names.NAMES.ESM_FACTORY_MIN else "__esm";
+    }
+
+    /// Select a graph-wide ESM factory name before chunk helper preambles emit.
+    pub fn prepareEsmRuntimeName(self: *Linker) !void {
+        if (self.esm_factory_runtime_name != null) {
+            if (self.hasIncludedEsmRuntime()) {
+                self.esm_factory_runtime_symbol_id = try self.resolveEsmFactoryRuntimeSymbolId();
+                if (self.esm_factory_runtime_symbol_id == null and self.hasSemanticRuntimeGraph())
+                    return error.EsmRuntimeFactoryIdentityMissing;
+            }
+            try self.prepareEsmRuntimeInternalNames();
+            return;
+        }
+        if (!self.hasIncludedEsmRuntime()) return;
+
+        const base = rt_names.helperName("__esm", self.minify_whitespace);
+        self.esm_factory_runtime_symbol_id = try self.resolveEsmFactoryRuntimeSymbolId();
+        if (self.esm_factory_runtime_symbol_id) |symbol_id| {
+            self.esm_factory_runtime_name = try self.calculateGraphWideRuntimeHelperName(symbol_id, base, null);
+            try self.prepareEsmRuntimeInternalNames();
+            return;
+        }
+        if (self.hasSemanticRuntimeGraph()) return error.EsmRuntimeFactoryIdentityMissing;
+        self.esm_factory_runtime_name = try self.allocRuntimeFactoryName(base);
+        try self.prepareEsmRuntimeInternalNames();
+    }
+
+    fn reserveEsmRuntimeName(self: *Linker) !void {
+        try self.prepareEsmRuntimeName();
+        if (self.esm_factory_runtime_name) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+            if (self.esm_factory_runtime_symbol_id) |symbol_id| {
+                try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, name));
+            }
+        }
+    }
+
+    /// Return the final names for lexical bindings in the raw ESM helper body.
+    /// Recover missing per-pass mappings from exact typed rows; graphs with no
+    /// semantic owner retain the fixed template spellings.
+    pub fn esmFactoryRuntimeInternalNames(self: *const Linker) !rt_names.EsmRuntimeInternalNames {
+        if (!self.hasIncludedEsmRuntime()) return .{};
+        // Chunk/dev emitters can arrive here after a rename-table reset that
+        // did not pass through the ordinary rename preparation path. Restore
+        // names from the exact semantic rows before giving them to the raw
+        // runtime-template emitter.
+        try @constCast(self).prepareEsmRuntimeInternalNames();
+        const factory_id = self.esm_factory_runtime_symbol_id orelse {
+            var module_it = self.graph.modulesIterator();
+            while (module_it.next()) |module| {
+                if (module.semantic != null) return error.EsmRuntimeFactoryIdentityMissing;
+            }
+            return .{};
+        };
+        const owner = self.getModule(@backingInt(factory_id.module)) orelse return error.EsmRuntimeFactoryOwnerMissing;
+        const ids = owner.esm_runtime_internal_symbols orelse return error.EsmRuntimeInternalSymbolsMissing;
+        return .{
+            .factory_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.factory_parameter))) orelse return error.EsmRuntimeInternalNameMissing,
+            .result_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.result_parameter))) orelse return error.EsmRuntimeInternalNameMissing,
+            .catch_parameter = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.catch_parameter))) orelse return error.EsmRuntimeInternalNameMissing,
+            .init_function = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.init_function))) orelse return error.EsmRuntimeInternalNameMissing,
+            .factory_local = self.rename_table.get(bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.factory_local))) orelse return error.EsmRuntimeInternalNameMissing,
+        };
+    }
+
+    fn restoreEsmRuntimeInternalNames(self: *Linker) !void {
+        const factory_id = self.esm_factory_runtime_symbol_id orelse return;
+        const owner = self.getModule(@backingInt(factory_id.module)) orelse return error.EsmRuntimeFactoryOwnerMissing;
+        const ids = owner.esm_runtime_internal_symbols orelse return error.EsmRuntimeInternalSymbolsMissing;
+        const names: rt_names.EsmRuntimeInternalNames = .{};
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.factory_parameter)), names.factory_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.result_parameter)), names.result_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.catch_parameter)), names.catch_parameter);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.init_function)), names.init_function);
+        try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(factory_id.module, @backingInt(ids.factory_local)), names.factory_local);
+    }
+
+    /// Recover cached ESM helper-local IDs, then restore their fixed spellings
+    /// after a rename-table reset (for example each split chunk pass).
+    pub fn prepareEsmRuntimeInternalNames(self: *Linker) !void {
+        if (!self.hasIncludedEsmRuntime()) return;
+
+        self.esm_factory_runtime_symbol_id = try self.resolveEsmFactoryRuntimeSymbolId();
+
+        const factory_id = self.esm_factory_runtime_symbol_id orelse {
+            if (self.hasSemanticRuntimeGraph()) return error.EsmRuntimeFactoryIdentityMissing;
+            return;
+        };
+        const owner = self.moduleAtMut(@backingInt(factory_id.module)) orelse return error.EsmRuntimeFactoryOwnerMissing;
+        const sem = if (owner.semantic) |*value| value else return error.EsmRuntimeInternalSymbolsMissing;
+        if (sem.runtime_identities) |snapshot| {
+            owner.esm_runtime_internal_symbols = snapshot.esm_internal orelse return error.EsmRuntimeInternalSymbolsMissing;
+        }
+        var ids_valid = false;
+        if (owner.esm_runtime_internal_symbols) |ids| {
+            const names: rt_names.EsmRuntimeInternalNames = .{};
+            ids_valid = isEsmRuntimeInternalSymbol(sem, ids.factory_parameter, names.factory_parameter, .parameter) and
+                isEsmRuntimeInternalSymbol(sem, ids.result_parameter, names.result_parameter, .parameter) and
+                isEsmRuntimeInternalSymbol(sem, ids.catch_parameter, names.catch_parameter, .catch_binding) and
+                isEsmRuntimeInternalSymbol(sem, ids.init_function, names.init_function, .function_decl) and
+                isEsmRuntimeInternalSymbol(sem, ids.factory_local, names.factory_local, .variable_var);
+        }
+        if (!ids_valid) {
+            return error.EsmRuntimeInternalSymbolsMissing;
+        }
+        try self.restoreEsmRuntimeInternalNames();
+    }
+
+    fn hasSemanticRuntimeGraph(self: *const Linker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            if (module.semantic != null) return true;
+        }
+        return false;
+    }
+
+    fn isEsmRuntimeInternalSymbol(
+        sem: *const ModuleSemanticData,
+        symbol_id: semantic_symbol.SymbolId,
+        name: []const u8,
+        kind: semantic_symbol.SymbolKind,
+    ) bool {
+        const raw: usize = @backingInt(symbol_id);
+        if (raw >= sem.symbols.items.len) return false;
+        const symbol = sem.symbols.items[raw];
+        return symbol.synthetic_kind == .esm_runtime_internal_local and
+            symbol.kind == kind and std.mem.eql(u8, symbol.synthetic_name, name);
+    }
+
+    const ESM_INTEROP_INTERNAL_ROWS = @import("../graph/module.zig").ESM_INTEROP_INTERNAL_ROWS;
+
+    fn validEsmInteropRuntimeHelperSymbol(
+        symbol_id: semantic_symbol.SymbolId,
+        symbols: []const semantic_symbol.Symbol,
+        helper: rt_names.EsmInteropRuntimeHelper,
+    ) bool {
+        if (symbol_id.isNone()) return false;
+        const raw: usize = @backingInt(symbol_id);
+        if (raw >= symbols.len) return false;
+        const symbol = symbols[raw];
+        return symbol.synthetic_kind == .bundler_runtime_helper and
+            symbol.kind == .variable_var and
+            std.mem.eql(u8, symbol.synthetic_name, rt_names.esmInteropRuntimeHelperBaseName(helper));
+    }
+
+    fn createEsmInteropRuntimeHelperSymbols(
+        arena: std.mem.Allocator,
+        semantic: *ModuleSemanticData,
+    ) !EsmInteropRuntimeHelperSymbolIds {
+        const rows_to_append: usize = rt_names.ESM_INTEROP_RUNTIME_HELPERS.len;
+        const max_symbol_count: usize = std.math.maxInt(u32);
+        if (semantic.symbols.items.len > max_symbol_count - rows_to_append)
+            return error.RuntimeHelperSymbolTableOverflow;
+        const start_len = semantic.symbols.items.len;
+        errdefer semantic.symbols.items.len = start_len;
+
+        var ids: EsmInteropRuntimeHelperSymbolIds = undefined;
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+            const inner = try semantic_symbol.extendSymbol(
+                arena,
+                &semantic.symbols,
+                .variable_var,
+                .bundler_runtime_helper,
+                rt_names.esmInteropRuntimeHelperBaseName(helper),
+                Span.EMPTY,
+            );
+            @field(ids, @tagName(helper)) = inner;
+        }
+        return ids;
+    }
+
+    /// Runtime prelude demand and import emission use the same exact binding
+    /// liveness. An unused import still evaluates its source, without creating
+    /// an interop namespace value.
+    pub fn isInteropImportLive(self: *const Linker, module: *const Module, binding: ImportBinding) bool {
+        if (self.graph.interop_ast_provider == null) return true;
+        if (binding.source_type_only == true) return false;
+        // The liveness queries consume a scalar SID. Derive its identity from
+        // the producer-owned source node so a missing cache does not force an
+        // unused interop helper import to stay live; contradictory cached refs
+        // remain conservative and cannot hide a real import use.
+        const identity = module.checkedImportBindingIdentity(binding) catch return true;
+        if (self.reachability) |shaker| return shaker.isImportSymbolLive(module.index.toU32(), identity.symbol);
+        if (identity.symbol.moduleIndex() != module.index) return true;
+        const id = identity.symbol.semanticIndex() orelse return true;
+        const semantic = module.semantic orelse return true;
+        if (id >= semantic.symbols.items.len) return true;
+        const infos = module.prebuilt_stmt_info orelse return true;
+        const ast = module.ast orelse return true;
+        for (infos.referencingStmts(id)) |statement| {
+            if (statement >= infos.stmts.len) return true;
+            const node = infos.stmts[statement].node_idx;
+            if (node >= ast.nodes.items.len or ast.nodes.items[node].tag != .import_declaration) return true;
+        }
+        return false;
+    }
+
+    /// Resolve all raw ESM interop helper bindings from graph-level synthetic
+    /// SymbolIDs. Fully semantic-less graphs retain the canonical template
+    /// names; a semantic graph must have a parse-backed owner for every helper.
+    pub fn esmInteropRuntimeNames(self: *const Linker) !rt_names.EsmInteropRuntimeNames {
+        if (self.graph.interop_ast_provider != null) return @import("../emission/runtime/runtime_interop_ast.zig").outputNames(self.graph, &self.rename_table);
+        const mutable = @constCast(self);
+        if (mutable.esm_interop_runtime_names == null) try mutable.prepareEsmInteropRuntimeNames();
+        return mutable.esm_interop_runtime_names orelse return error.EsmInteropRuntimeNamesMissing;
+    }
+
+    pub fn esmInteropRuntimeHelperName(self: *const Linker, helper: rt_names.EsmInteropRuntimeHelper) ![]const u8 {
+        const names = try self.esmInteropRuntimeNames();
+        return names.get(helper);
+    }
+
+    pub fn currentEsmInteropRuntimeNames(self: *const Linker) WrapperNameError!rt_names.EsmInteropRuntimeNames {
+        if (self.graph.interop_ast_provider == null and self.graph.path_to_module.contains(@import("../../../runtime_helper_modules.zig").interopId(.wrapped))) return error.MissingWrapperSymbol;
+        if (self.graph.interop_ast_provider != null) return @import("../emission/runtime/runtime_interop_ast.zig").outputNames(self.graph, &self.rename_table) catch return error.MissingWrapperSymbol;
+        return self.esm_interop_runtime_names orelse rt_names.defaultEsmInteropRuntimeNames(self.minify_whitespace);
+    }
+
+    /// Return exact output spellings for lexical locals in raw ESM interop
+    /// helper templates. A semantic graph must recover every output-owned ID;
+    /// only fully semantic-less low-level callers use fixed template names.
+    pub fn esmInteropRuntimeInternalNames(self: *const Linker) !rt_names.EsmInteropRuntimeInternalNames {
+        const mutable = @constCast(self);
+        try mutable.prepareEsmInteropRuntimeNames();
+        const owner_index = mutable.esm_interop_runtime_internal_owner orelse {
+            var modules = self.graph.modulesIterator();
+            while (modules.next()) |module| {
+                if (module.semantic != null) return error.EsmInteropRuntimeInternalIdentityMissing;
+            }
+            return .{};
+        };
+        const owner = self.getModule(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeInternalOwnerMissing;
+        const ids = owner.esm_interop_runtime_internal_symbols orelse return error.EsmInteropRuntimeInternalSymbolsMissing;
+        return .{
+            .copy_props_to = self.esmInteropInternalName(owner_index, ids.copy_props_to) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_from = self.esmInteropInternalName(owner_index, ids.copy_props_from) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_desc = self.esmInteropInternalName(owner_index, ids.copy_props_desc) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_keys = self.esmInteropInternalName(owner_index, ids.copy_props_keys) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_index = self.esmInteropInternalName(owner_index, ids.copy_props_index) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_key = self.esmInteropInternalName(owner_index, ids.copy_props_key) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_closure_key = self.esmInteropInternalName(owner_index, ids.copy_props_closure_key) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .to_esm_module = self.esmInteropInternalName(owner_index, ids.to_esm_module) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .to_esm_node_mode = self.esmInteropInternalName(owner_index, ids.to_esm_node_mode) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .to_esm_target = self.esmInteropInternalName(owner_index, ids.to_esm_target) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .export_target = self.esmInteropInternalName(owner_index, ids.export_target) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .export_all = self.esmInteropInternalName(owner_index, ids.export_all) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .export_name = self.esmInteropInternalName(owner_index, ids.export_name) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .to_common_js_module = self.esmInteropInternalName(owner_index, ids.to_common_js_module) orelse return error.EsmInteropRuntimeInternalNameMissing,
+        };
+    }
+
+    fn esmInteropInternalName(self: *const Linker, owner_index: ModuleIndex, inner: semantic_symbol.SymbolId) ?[]const u8 {
+        return self.rename_table.get(bundler_symbol.SymbolID.make(owner_index, @backingInt(inner)));
+    }
+
+    pub fn hmrRuntimeInternalNames(self: *const Linker) !rt_names.HmrRuntimeInternalNames {
+        const mutable = @constCast(self);
+        // Low-level emitter tests may enable HMR on EmitOptions while using a
+        // linker that has no dev graph state. Preserve the canonical template
+        // fallback for that legacy caller shape.
+        if (!mutable.dev_mode and mutable.hmr_runtime_internal_names == null) return .{};
+        try mutable.prepareHmrRuntimeInternalNames();
+        return mutable.hmr_runtime_internal_names orelse return error.HmrRuntimeInternalNamesMissing;
+    }
+
+    /// Current selected names for synchronous output helpers. Emit entry points
+    /// prepare this cache before building metadata or chunks.
+    pub fn currentHmrRuntimeInternalNames(self: *const Linker) rt_names.HmrRuntimeInternalNames {
+        return self.hmr_runtime_internal_names orelse .{};
+    }
+
+    /// Raw HMR templates declare locals in the output bundle's shared scope.
+    /// Give each declaration an exact graph SymbolId and choose its output name
+    /// against every source scope, unresolved global, and other generated name.
+    pub fn prepareHmrRuntimeInternalNames(self: *Linker) !void {
+        if (!self.dev_mode) return;
+
+        var semantic_owner: ?ModuleIndex = null;
+        var parse_backed_anchor: ?ModuleIndex = null;
+        var has_semantic_module = false;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const sem = module.semantic orelse continue;
+            has_semantic_module = true;
+            if (module.parse_arena != null and parse_backed_anchor == null) parse_backed_anchor = module.index;
+            const canonical = if (sem.runtime_identities) |roles| roles.hmr_internal else null;
+            if (canonical == null) {
+                if (module.hmr_runtime_internal_symbols != null or @import("../graph/module.zig").hasHmrRuntimeRows(sem.symbols.items))
+                    return error.HmrRuntimeInternalSymbolsMissing;
+                continue;
+            }
+            if (!@import("../graph/module.zig").validHmrRuntimeIds(canonical.?, sem.symbols.items))
+                return error.HmrRuntimeInternalSymbolsInvalid;
+            if (semantic_owner) |existing| {
+                if (existing != module.index) return error.HmrRuntimeInternalOwnerAmbiguous;
+            } else {
+                semantic_owner = module.index;
+            }
+        }
+
+        if (!has_semantic_module) {
+            if (self.hmr_runtime_internal_names == null) self.hmr_runtime_internal_names = .{};
+            return;
+        }
+
+        const owner_index = semantic_owner orelse parse_backed_anchor orelse return error.HmrRuntimeInternalOwnerMissing;
+        var owner = self.moduleAtMut(@backingInt(owner_index)) orelse return error.HmrRuntimeInternalOwnerMissing;
+        const sem = if (owner.semantic) |*value| value else return error.HmrRuntimeInternalSymbolsMissing;
+        const arena = if (owner.parse_arena) |value| value.allocator() else return error.HmrRuntimeInternalOwnerMissing;
+        const roles = try sem.ensureRuntimeIdentities(arena);
+        const ids = if (roles.hmr_internal) |existing| existing else blk: {
+            // A live Linker cannot lose its producer record and silently
+            // allocate a replacement group. A graphless default has no owner.
+            if (self.hmr_runtime_internal_names_owned or self.hmr_runtime_internal_owner != null)
+                return error.HmrRuntimeInternalSymbolsMissing;
+            const start_len = sem.symbols.items.len;
+            errdefer sem.symbols.items.len = start_len;
+            var created: [HMR_RUNTIME_INTERNAL_ROWS.len]?semantic_symbol.SymbolId = @splat(null);
+            inline for (HMR_RUNTIME_INTERNAL_ROWS, 0..) |row, index| {
+                created[index] = try semantic_symbol.extendSymbol(arena, &sem.symbols, row.kind, .hmr_runtime_internal_local, row.identity, Span.EMPTY);
+            }
+            const complete = hmrRuntimeIdsFromCreatedSlots(created);
+            roles.hmr_internal = complete;
+            break :blk complete;
+        };
+        if (!@import("../graph/module.zig").validHmrRuntimeIds(ids, sem.symbols.items)) return error.HmrRuntimeInternalSymbolsInvalid;
+        owner.hmr_runtime_internal_symbols = ids;
+        self.hmr_runtime_internal_owner = owner_index;
+
+        if (self.hmr_runtime_internal_names_owned) {
+            try self.restoreHmrRuntimeInternalNames();
+            return;
+        }
+
+        var names: rt_names.HmrRuntimeInternalNames = .{};
+        var selected_names: [HMR_RUNTIME_INTERNAL_ROWS.len]?[]const u8 = @splat(null);
+        errdefer for (selected_names) |selected| if (selected) |name| self.allocator.free(name);
+        inline for (HMR_RUNTIME_INTERNAL_ROWS, 0..) |row, row_index| {
+            const inner = @field(ids, row.field_name);
+            const symbol_id = bundler_symbol.SymbolID.make(owner_index, @backingInt(inner));
+            const selected = try self.calculateGraphWideRuntimeHelperName(symbol_id, row.emitted_name, null);
+            selected_names[row_index] = selected;
+            @field(names, row.field_name) = selected;
+        }
+        self.hmr_runtime_internal_names = names;
+        self.hmr_runtime_internal_names_owned = true;
+    }
+
+    fn restoreHmrRuntimeInternalNames(self: *Linker) !void {
+        const owner_index = self.hmr_runtime_internal_owner orelse return error.HmrRuntimeInternalOwnerMissing;
+        const owner = self.getModule(@backingInt(owner_index)) orelse return error.HmrRuntimeInternalOwnerMissing;
+        const sem = owner.semantic orelse return error.HmrRuntimeInternalSymbolsMissing;
+        const ids = (sem.runtime_identities orelse return error.HmrRuntimeInternalSymbolsMissing).hmr_internal orelse return error.HmrRuntimeInternalSymbolsMissing;
+        if (!@import("../graph/module.zig").validHmrRuntimeIds(ids, sem.symbols.items)) return error.HmrRuntimeInternalSymbolsInvalid;
+        const names = self.hmr_runtime_internal_names orelse return error.HmrRuntimeInternalNamesMissing;
+        inline for (HMR_RUNTIME_INTERNAL_ROWS) |row| {
+            const inner = @field(ids, row.field_name);
+            const symbol_id = bundler_symbol.SymbolID.make(owner_index, @backingInt(inner));
+            const selected = @field(names, row.field_name);
+            const already_assigned = if (self.rename_table.get(symbol_id)) |current|
+                std.mem.eql(u8, current, selected)
+            else
+                false;
+            if (!already_assigned) {
+                try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, selected));
+            }
+        }
+    }
+
+    fn reserveHmrRuntimeInternalNames(self: *Linker) !void {
+        try self.prepareHmrRuntimeInternalNames();
+        const names = self.hmr_runtime_internal_names orelse return error.HmrRuntimeInternalNamesMissing;
+        inline for (@typeInfo(rt_names.HmrRuntimeInternalNames).@"struct".field_names) |name| {
+            try self.reserved_globals.put(self.allocator, @field(names, name), {});
+        }
+    }
+
+    fn hmrRuntimeIdsFromCreatedSlots(ids: [HMR_RUNTIME_INTERNAL_ROWS.len]?semantic_symbol.SymbolId) @import("../graph/module.zig").HmrRuntimeInternalSymbolIds {
+        return .{
+            .global = ids[0] orelse unreachable,
+            .modules = ids[1] orelse unreachable,
+            .hot_callbacks = ids[2] orelse unreachable,
+            .hot_data = ids[3] orelse unreachable,
+            .schedule = ids[4] orelse unreachable,
+            .reload = ids[5] orelse unreachable,
+            .resolve_refresh = ids[6] orelse unreachable,
+            .refresh_boundary = ids[7] orelse unreachable,
+            .refresh_timer = ids[8] orelse unreachable,
+            .enqueue_update = ids[9] orelse unreachable,
+            .make_hot = ids[10] orelse unreachable,
+            .original_commonjs = ids[11] orelse unreachable,
+            .original_esm = ids[12] orelse unreachable,
+            .apply_update = ids[13] orelse unreachable,
+        };
+    }
+
+    pub fn prepareEsmInteropRuntimeNames(self: *Linker) !void {
+        if (self.graph.interop_ast_provider == null and self.graph.path_to_module.contains(@import("../../../runtime_helper_modules.zig").interopId(.wrapped))) return error.InvalidInteropIdentity;
+        if (self.graph.interop_ast_provider != null) {
+            _ = try @import("../emission/runtime/runtime_interop_ast.zig").resolveBindings(self.graph);
+            return;
+        }
+        var has_semantic_module = false;
+        var anchor_index: ?ModuleIndex = null;
+        var helper_owner_index: ?ModuleIndex = null;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            const sem = m.semantic orelse continue;
+            has_semantic_module = true;
+            if (m.parse_arena != null and anchor_index == null) anchor_index = m.index;
+            const roles = sem.runtime_identities;
+            const helpers = if (roles) |ids| ids.interop_helpers else null;
+            const internals = if (roles) |ids| ids.interop_internal else null;
+            if (helpers == null and (m.esm_interop_runtime_helper_symbols != null or
+                @import("../graph/module.zig").hasEsmInteropHelperRows(sem.symbols.items)))
+                return error.EsmInteropRuntimeIdentityMissing;
+            if (internals == null and (m.esm_interop_runtime_internal_symbols != null or
+                @import("../graph/module.zig").hasEsmInteropInternalRows(sem.symbols.items)))
+                return error.EsmInteropRuntimeInternalSymbolsMissing;
+            if (internals != null and helpers == null) return error.EsmInteropRuntimeIdentityMissing;
+            if (helpers != null) {
+                if (helper_owner_index) |existing| {
+                    if (existing != m.index) return error.EsmInteropRuntimeHelperOwnerAmbiguous;
+                } else helper_owner_index = m.index;
+            }
+        }
+
+        if (has_semantic_module) {
+            const helper_symbol_owner = helper_owner_index orelse anchor_index orelse return error.EsmInteropRuntimeOwnerMissing;
+            var helper_owner = self.moduleAtMut(@backingInt(helper_symbol_owner)) orelse return error.EsmInteropRuntimeOwnerMissing;
+            const helper_sem = if (helper_owner.semantic) |*value| value else return error.EsmInteropRuntimeOwnerMissing;
+            const arena = if (helper_owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeOwnerMissing;
+            const roles = try helper_sem.ensureRuntimeIdentities(arena);
+            const helper_ids = if (roles.interop_helpers) |ids| ids else blk: {
+                for (self.esm_interop_runtime_symbol_ids) |cached| {
+                    if (cached != null) return error.EsmInteropRuntimeIdentityMissing;
+                }
+                const created = try createEsmInteropRuntimeHelperSymbols(arena, helper_sem);
+                roles.interop_helpers = created;
+                break :blk created;
+            };
+            if (!@import("../graph/module.zig").validEsmInteropHelperIds(helper_ids, helper_sem.symbols.items))
+                return error.EsmInteropRuntimeIdentityInvalid;
+            helper_owner.esm_interop_runtime_helper_symbols = helper_ids;
+            inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+                const inner = @field(helper_ids, @tagName(helper));
+                if (!validEsmInteropRuntimeHelperSymbol(inner, helper_sem.symbols.items, helper))
+                    return error.EsmInteropRuntimeIdentityInvalid;
+                self.esm_interop_runtime_symbol_ids[@backingInt(helper)] = bundler_symbol.SymbolID.make(helper_symbol_owner, @backingInt(inner));
+            }
+
+            const owner_index = helper_symbol_owner;
+            self.esm_interop_runtime_internal_owner = owner_index;
+            try self.prepareEsmInteropRuntimeInternalSymbols(owner_index);
+            if (self.esm_interop_runtime_names != null) {
+                try self.restoreEsmInteropRuntimeInternalNames();
+                return;
+            }
+
+            return self.selectEsmInteropRuntimeNames();
+        }
+
+        // No semantic module exists at all. Preserve the existing low-level
+        // runtime template names as the explicitly supported fallback.
+        if (self.esm_interop_runtime_names == null) {
+            self.esm_interop_runtime_names = rt_names.defaultEsmInteropRuntimeNames(self.minify_whitespace);
+        }
+    }
+
+    fn selectEsmInteropRuntimeNames(self: *Linker) !void {
+        var names: rt_names.EsmInteropRuntimeNames = .{};
+        var owned_names: [rt_names.ESM_INTEROP_RUNTIME_HELPERS.len][]const u8 = undefined;
+        var owned_count: usize = 0;
+        errdefer for (owned_names[0..owned_count]) |name| self.allocator.free(name);
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+            const index = @backingInt(helper);
+            const symbol_id = self.esm_interop_runtime_symbol_ids[index] orelse return error.EsmInteropRuntimeIdentityMissing;
+            const base_name = rt_names.helperName(rt_names.esmInteropRuntimeHelperBaseName(helper), self.minify_whitespace);
+            const selected_name = try self.calculateGraphWideRuntimeHelperName(symbol_id, base_name, null);
+            owned_names[owned_count] = selected_name;
+            owned_count += 1;
+            names.set(helper, selected_name);
+        }
+        self.esm_interop_runtime_names = names;
+        self.esm_interop_runtime_names_owned = true;
+    }
+
+    fn prepareEsmInteropRuntimeInternalSymbols(self: *Linker, owner_index: ModuleIndex) !void {
+        var owner = self.moduleAtMut(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeInternalOwnerMissing;
+        const sem = if (owner.semantic) |*value| value else return error.EsmInteropRuntimeInternalSymbolsMissing;
+        const arena = if (owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeInternalOwnerMissing;
+        const roles = try sem.ensureRuntimeIdentities(arena);
+        if (roles.interop_helpers == null) return error.EsmInteropRuntimeIdentityMissing;
+        const ids = if (roles.interop_internal) |existing| existing else blk: {
+            if (self.esm_interop_runtime_names != null) return error.EsmInteropRuntimeInternalSymbolsMissing;
+            if (owner.esm_interop_runtime_internal_symbols != null or @import("../graph/module.zig").hasEsmInteropInternalRows(sem.symbols.items))
+                return error.EsmInteropRuntimeInternalSymbolsMissing;
+            const start_len = sem.symbols.items.len;
+            errdefer sem.symbols.items.len = start_len;
+            var created: [ESM_INTEROP_INTERNAL_ROWS.len]?semantic_symbol.SymbolId = @splat(null);
+            inline for (ESM_INTEROP_INTERNAL_ROWS, 0..) |row, row_index| {
+                created[row_index] = try semantic_symbol.extendSymbol(arena, &sem.symbols, row.kind, .esm_interop_runtime_internal_local, row.identity, Span.EMPTY);
+            }
+            const complete = recoveredToEsmInteropInternalIds(created);
+            roles.interop_internal = complete;
+            break :blk complete;
+        };
+        if (!@import("../graph/module.zig").validEsmInteropInternalIds(ids, sem.symbols.items))
+            return error.EsmInteropRuntimeInternalSymbolsInvalid;
+        owner.esm_interop_runtime_internal_symbols = ids;
+        try self.restoreEsmInteropRuntimeInternalNames();
+    }
+
+    fn recoveredToEsmInteropInternalIds(ids: [ESM_INTEROP_INTERNAL_ROWS.len]?semantic_symbol.SymbolId) @import("../graph/module.zig").EsmInteropRuntimeInternalSymbolIds {
+        return .{
+            .copy_props_to = ids[0] orelse unreachable,
+            .copy_props_from = ids[1] orelse unreachable,
+            .copy_props_desc = ids[2] orelse unreachable,
+            .copy_props_keys = ids[3] orelse unreachable,
+            .copy_props_index = ids[4] orelse unreachable,
+            .copy_props_key = ids[5] orelse unreachable,
+            .copy_props_closure_key = ids[6] orelse unreachable,
+            .to_esm_module = ids[7] orelse unreachable,
+            .to_esm_node_mode = ids[8] orelse unreachable,
+            .to_esm_target = ids[9] orelse unreachable,
+            .export_target = ids[10] orelse unreachable,
+            .export_all = ids[11] orelse unreachable,
+            .export_name = ids[12] orelse unreachable,
+            .to_common_js_module = ids[13] orelse unreachable,
+        };
+    }
+
+    fn restoreEsmInteropRuntimeInternalNames(self: *Linker) !void {
+        const owner_index = self.esm_interop_runtime_internal_owner orelse return error.EsmInteropRuntimeInternalOwnerMissing;
+        const owner = self.getModule(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeInternalOwnerMissing;
+        const ids = owner.esm_interop_runtime_internal_symbols orelse return error.EsmInteropRuntimeInternalSymbolsMissing;
+        const names: rt_names.EsmInteropRuntimeInternalNames = .{};
+        const values = .{
+            .{ ids.copy_props_to, names.copy_props_to },
+            .{ ids.copy_props_from, names.copy_props_from },
+            .{ ids.copy_props_desc, names.copy_props_desc },
+            .{ ids.copy_props_keys, names.copy_props_keys },
+            .{ ids.copy_props_index, names.copy_props_index },
+            .{ ids.copy_props_key, names.copy_props_key },
+            .{ ids.copy_props_closure_key, names.copy_props_closure_key },
+            .{ ids.to_esm_module, names.to_esm_module },
+            .{ ids.to_esm_node_mode, names.to_esm_node_mode },
+            .{ ids.to_esm_target, names.to_esm_target },
+            .{ ids.export_target, names.export_target },
+            .{ ids.export_all, names.export_all },
+            .{ ids.export_name, names.export_name },
+            .{ ids.to_common_js_module, names.to_common_js_module },
+        };
+        inline for (values) |value| {
+            try self.rename_table.put(self.allocator, bundler_symbol.SymbolID.make(owner_index, @backingInt(value[0])), value[1]);
+        }
+    }
+
+    pub fn prepareEsmInteropRuntimeNamesIfNeeded(self: *const Linker) !void {
+        const mutable = @constCast(self);
+        if (mutable.esm_interop_runtime_names != null or !mutable.graphMayNeedEsmInteropRuntime()) return;
+        try mutable.prepareEsmInteropRuntimeNames();
+    }
+
+    /// Emit setup runs before per-module workers start. Revalidate graph-owned
+    /// rows there even when the graph-wide helper names were cached earlier.
+    pub fn prepareEsmInteropRuntimeNamesForEmit(self: *const Linker) !void {
+        const mutable = @constCast(self);
+        if (!mutable.graphMayNeedEsmInteropRuntime()) return;
+        try mutable.prepareEsmInteropRuntimeNames();
+    }
+
+    fn reserveEsmInteropRuntimeNames(self: *Linker) !void {
+        if (self.graph.interop_ast_provider != null) {
+            if (self.esm_interop_runtime_names) |names| {
+                try self.reserved_globals.put(self.allocator, "Object", {});
+                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |helper, i| {
+                    const id = self.esm_interop_runtime_symbol_ids[i] orelse return error.InvalidInteropIdentity;
+                    try self.reserved_globals.put(self.allocator, names.get(helper), {});
+                    try self.assignSymbolCanonicalBorrowed(id, names.get(helper));
+                }
+            }
+            return;
+        }
+        // The raw interop output domain reads the global Object constructor.
+        // Reserve this fixed protocol global before naming hoisted source IDs,
+        // just as AST-backed helpers reserve their unresolved global reads.
+        try self.reserved_globals.put(self.allocator, "Object", {});
+        try self.prepareEsmInteropRuntimeNames();
+        const names = try self.currentEsmInteropRuntimeNames();
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+            const selected_name = names.get(helper);
+            try self.reserved_globals.put(self.allocator, selected_name, {});
+            const index = @backingInt(helper);
+            if (self.esm_interop_runtime_symbol_ids[index]) |symbol_id| {
+                if (self.rename_table.get(symbol_id)) |existing| {
+                    if (!std.mem.eql(u8, existing, selected_name)) {
+                        try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, selected_name));
+                    }
+                } else {
+                    try self.assignSymbolCanonical(symbol_id, try self.allocator.dupe(u8, selected_name));
+                }
+            }
+        }
+    }
+
+    fn moduleMayNeedEsmInteropRuntime(self: *const Linker, module: *const Module) bool {
+        if (module.wrap_kind == .esm) return true;
+        if (module.wrap_kind != .cjs and module.export_bindings.len != 0 and
+            ((self.format == .cjs and (module.is_entry_point or self.graph.preserve_modules)) or
+                self.graph.mayPublishSplitEntry(module, self.format))) return true;
+
+        for (module.import_bindings) |binding| {
+            if (binding.kind != .namespace and !binding.importsDefault()) continue;
+            if (binding.import_record_index >= module.import_records.len) continue;
+            const record = module.import_records[binding.import_record_index];
+            if (record.resolved.isNone()) continue;
+            const target = self.graph.getModule(record.resolved) orelse continue;
+            if (target.wrap_kind == .esm) return true;
+            if (target.wrap_kind != .cjs) continue;
+            if (binding.kind == .namespace or !module.canUseDirectCjsDefaultImport(target)) return true;
+        }
+
+        for (module.import_records) |record| {
+            if (Module.esmRecordWrapperUse(record.kind) == .init_and_namespace and !record.resolved.isNone()) {
+                const target = self.graph.getModule(record.resolved) orelse continue;
+                if (target.wrap_kind == .esm) return true;
+            }
+            if (record.kind == .dynamic_import and !record.resolved.isNone()) {
+                const target = self.graph.getModule(record.resolved) orelse continue;
+                if (target.wrap_kind == .cjs) return true;
+                if (target.wrap_kind == .esm) return true;
+            }
+            if (record.kind != .require_context) continue;
+            var context_modules = self.graph.modulesIterator();
+            while (context_modules.next()) |target| {
+                if (target.is_context_dep and target.wrap_kind != .none) return true;
+            }
+        }
+        return false;
+    }
+
+    fn graphMayNeedEsmInteropRuntime(self: *const Linker) bool {
+        if (self.graph_esm_interop_runtime_needed) |needed| return needed;
+
+        const needed = self.graphMayNeedEsmInteropRuntimeUncached();
+        @constCast(self).graph_esm_interop_runtime_needed = needed;
+        return needed;
+    }
+
+    /// The pre-shake rename pass may prepare helpers for modules that are later
+    /// excluded. Leave the emit cache untouched there so the serial pre-emit
+    /// check can record the final included-module result before workers start.
+    fn graphMayNeedEsmInteropRuntimeUncached(self: *const Linker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            if (self.tree_shaker_active and !module.is_included) continue;
+            if (self.moduleMayNeedEsmInteropRuntime(module)) return true;
+        }
+        return false;
+    }
+
+    fn chunkMayNeedEsmInteropRuntime(self: *const Linker, module_indices: []const ModuleIndex) bool {
+        for (module_indices) |module_index| {
+            const module = self.graph.getModule(module_index) orelse continue;
+            if (self.tree_shaker_active and !module.is_included) continue;
+            if (self.moduleMayNeedEsmInteropRuntime(module)) return true;
+        }
+        return false;
+    }
+
+    fn hasIncludedEsmRuntime(self: *const Linker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (m.wrap_kind != .esm) continue;
+            if (self.tree_shaker_active and !m.is_included) continue;
+            return true;
+        }
+        return false;
+    }
+
+    fn allocRuntimeFactoryName(self: *Linker, base: []const u8) ![]const u8 {
+        var suffix: u32 = 0;
+        while (true) : (suffix += 1) {
+            const candidate = if (suffix == 0)
+                try self.allocator.dupe(u8, base)
+            else
+                try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base, suffix });
+            if (!self.runtimeFactoryNameIsSourceVisible(candidate)) return candidate;
+            self.allocator.free(candidate);
+        }
+    }
+
+    fn runtimeFactoryNameIsSourceVisible(self: *const Linker, candidate: []const u8) bool {
+        for (self.global_identifiers) |name| {
+            if (std.mem.eql(u8, name, candidate)) return true;
+        }
+
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (m.semantic) |sem| {
+                var unresolved = sem.unresolved_references.keyIterator();
+                while (unresolved.next()) |name| {
+                    if (std.mem.eql(u8, name.*, candidate)) return true;
+                }
+            }
+            // Raw wrapper spellings are stable across per-chunk rename passes;
+            // using the transient rename table here could choose a different
+            // factory alias after a chunk preamble has already been emitted.
+            const wrapper_names = [_]?[]const u8{
+                m.getInitName(null),
+                m.getExportsName(null),
+                m.getRequireName(null),
+            };
+            for (wrapper_names) |name| {
+                if (name) |value| if (std.mem.eql(u8, value, candidate)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// 소비자 `m` 이 참조하는 **wrapped 대상 모듈**(일반 import + require.context 매치)을 하나씩
+    /// `cb(ctx, w, via_context)` 로 yield 한다. cb 가 true 를 반환하면 순회를 중단한다.
+    /// `via_context` = require.context 로 도달(주입 헬퍼가 다름 — `deconflictConsumerShadows` 참조).
+    ///
+    /// ⚠️ 이 대상 집합을 보는 **세 소비처가 정확히 일치**해야 정합한다: (1) `moduleFingerprint` 의
+    /// CJS scope-0 fold 게이트, (2) `resolveWrapperConsumerShadows` 의 shadow rename, (3)
+    /// `computeRenamesForModules` 의 per-chunk 래퍼 이름 예약(참조측). 단일 iterator 로 묶어
+    /// 드리프트를 막는다(emitter.zig 주입도 같은 context_resolved_paths→path_to_module 를 쓴다).
+    fn forEachWrapperImportTarget(
+        self: *Linker,
+        m: *const Module,
+        ctx: anytype,
+        comptime cb: fn (@TypeOf(ctx), *const Module, bool) anyerror!bool,
+    ) !void {
+        for (m.import_records) |rec| {
+            if (rec.is_external) continue;
+            if (rec.kind == .require_context) {
+                for (rec.context_resolved_paths) |abs_opt| {
+                    const abs = abs_opt orelse continue;
+                    const wi = self.graph.path_to_module.get(abs) orelse continue;
+                    const w = self.graph.getModule(wi) orelse continue;
+                    if (w.wrap_kind == .none) continue;
+                    if (try cb(ctx, w, true)) return;
+                }
+                continue;
+            }
+            if (rec.resolved.isNone()) continue;
+            const w = self.getModule(@backingInt(rec.resolved)) orelse continue;
+            if (w.wrap_kind == .none) continue;
+            if (try cb(ctx, w, false)) return;
+        }
+    }
+
+    /// 이 모듈(소비자)이 wrapped 모듈(또는 asset 래퍼)을 하나라도 import 하는가 —
+    /// 그래야 `require_x()`/`init_x()`/헬퍼가 이 모듈에 주입되고 scope 바인딩이 그걸 가릴 수 있다.
+    /// `moduleFingerprint` 의 CJS scope-0 fold 게이트 (#4538) — shadow 가 불가능한 모듈까지
+    /// 매 편집마다 warm reuse 를 잃지 않도록.
+    fn moduleImportsWrapped(self: *Linker, m: *const Module) !bool {
+        var found = false;
+        const C = struct {
+            fn cb(f: *bool, _: *const Module, _: bool) !bool {
+                f.* = true;
+                return true; // 하나 찾으면 중단
+            }
+        };
+        try self.forEachWrapperImportTarget(m, &found, C.cb);
+        return found;
+    }
+
+    /// 이름 충돌 감지 + 리네임 계산 (Rolldown renamer 패턴).
+    /// exec_index가 가장 낮은 모듈이 원본 이름 유지, 나머지는 $1, $2, ...
+    pub fn computeRenames(self: *Linker) !void {
+        var scope = profile.begin(.link_compute_renames);
+        defer scope.end();
+
+        self.nonminify_nested_shadow_modules.clearRetainingCapacity();
+
+        // 0. 모든 모듈의 미해결 참조를 수집 → reserved_globals
+        try self.collectReservedGlobals();
+
+        // 1. 모든 모듈의 top-level export 이름 수집
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var vit = name_to_owners.valueIterator();
+            while (vit.next()) |list| list.deinit(self.allocator);
+            name_to_owners.deinit(self.allocator);
+        }
+
+        for (0..self.graph.moduleCount()) |i| {
+            const m = self.getModule(@intCast(i)) orelse continue;
+            try self.collectModuleNames(m.*, @intCast(i), &name_to_owners);
+        }
+        try self.addCjsRuntimeNameOwner(&name_to_owners);
+
+        // 1.5. nested-binding 캐시 빌드 — 이후 calculateRenames/resolveNestedShadowConflicts 의
+        // hasNestedBinding O(scopes) 재스캔을 O(1) 로. owner 모듈만(질의 대상). 빌드 실패(OOM)는
+        // 캐시 비우고 전파 — 부분 캐시로 잘못된 멤버십 판정이 새지 않게(아래 build 가 보장).
+        try self.buildNestedBindingCache(&name_to_owners);
+        defer self.clearNestedBindingCache();
+
+        try self.resolvePostGraphOutputHintNames(&name_to_owners, null);
+
+        if (self.graph.dynamic_import_ast_provider) |provider| if (provider.active) {
+            const exact = try @import("../emission/runtime/runtime_dynamic_import_ast.zig").exactBinding(self.graph);
+            const owner = self.graph.getModule(exact.module) orelse return error.InvalidCallsiteTarget;
+            const selected = try self.calculateGraphWideRuntimeHelperNameImpl(exact, owner.symbolName(exact.inner) orelse return error.InvalidCallsiteTarget, null, true);
+            self.allocator.free(selected);
+            // Map keys borrow the canonical string owned until Linker deinit.
+            const output_name = self.rename_table.get(exact) orelse return error.InvalidCallsiteTarget;
+            try self.addNameOwner(&name_to_owners, output_name, .{
+                .module_index = exact.module.toU32(),
+                .exec_index = owner.exec_index,
+                .path = owner.path,
+                .symbol_id = exact,
+                .preserve_preferred_spelling = true,
+            });
+        };
+
+        // 2. 충돌하는 이름에 대해 리네임 계산
+        try self.calculateRenames(&name_to_owners, false);
+
+        if (self.graph.jsx_runtime == .preserve)
+            try self.resolvePreservedJsxImportNames(&name_to_owners);
+
+        // Generated explicit globals have no SymbolId to rename. If a nested
+        // source binding with the same spelling encloses one, rename that
+        // exact binding so the emitted global reference remains external.
+        try self.resolveExplicitGlobalShadows(&name_to_owners, null);
+
+        // 3. import binding의 canonical name이 해당 모듈의 중첩 스코프와 충돌하는지 확인.
+        // 충돌하면 target module의 canonical name을 한 단계 더 rename.
+        // 예: d3-color의 cubehelix와 d3-interpolate 내부의 function cubehelix 충돌.
+        try self.resolveNestedShadowConflicts(&name_to_owners, null);
+
+        // 4. 주입된 래퍼 참조(require_x())가 소비자의 스코프 바인딩에 가려지는 것 방지 (#4533).
+        try self.resolveWrapperConsumerShadows(&name_to_owners, null);
+        try self.preparePinnedClassDescriptorHelperNames();
+    }
+
+    /// A new descriptor helper must stay absent from statically named eval
+    /// observations even when no source binding collides with its spelling.
+    fn preparePinnedClassDescriptorHelperNames(self: *Linker) !void {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |provider| {
+            if (!std.mem.eql(u8, provider.path, @import("../../../runtime_helper_modules.zig").ID_PREFIX ++ "class-define-property")) continue;
+            const exported = provider.findExportBinding("__classDefineProperty") orelse return error.BundlerRuntimeHelperIdentityMissing;
+            const anchor = exported.local_symbol_node orelse return error.BundlerRuntimeHelperIdentityMissing;
+            const sem = provider.semantic orelse return error.BundlerRuntimeHelperIdentityMissing;
+            const raw = @backingInt(anchor);
+            if (raw >= sem.symbol_ids.len) return error.BundlerRuntimeHelperIdentityMissing;
+            const inner = sem.symbol_ids[raw] orelse return error.BundlerRuntimeHelperIdentityMissing;
+            if (inner >= sem.symbols.items.len or provider.findLocalExportSemanticIndex("__classDefineProperty") != @as(?u32, inner)) return error.BundlerRuntimeHelperIdentityMissing;
+            const identity = bundler_symbol.SymbolID.make(provider.index, inner);
+            const base = provider.symbolName(@fromBackingInt(inner)) orelse return error.BundlerRuntimeHelperIdentityMissing;
+            // TSoff can emit an unused provider declaration. Its actual export
+            // identity still must not become visible to statically named eval.
+            const selected = try self.calculateGraphWideRuntimeHelperNameImpl(identity, base, "__classDefineProperty", true);
+            self.allocator.free(selected);
+        }
+    }
+
+    /// A preserved JSX import can be written with an uppercase local alias while
+    /// its provider's source export is lowercase (`import { x as Component }`).
+    /// Scope hoisting emits the provider's canonical name in the JSX tag, so give
+    /// that exact provider SymbolId an uppercase-safe canonical spelling too.
+    /// ImportBinding.local_symbol is linker-derived and can be absent while the
+    /// scanner-owned local node still has an exact semantic SID. Read only that
+    /// source anchor here; do not recover identity from the local spelling.
+    fn preservedJsxImportRequiresUppercase(importer: *const Module, ib: ImportBinding) bool {
+        if (ib.kind == .namespace) return false;
+        const local = importer.checkedSourceImportLocalSymbol(ib) catch return false;
+        if (!local.isValid() or local.moduleIndex() != importer.index) return false;
+        const local_sid = local.semanticIndex() orelse return false;
+        const sem = importer.semantic orelse return false;
+        if (local_sid >= sem.symbols.items.len) return false;
+        return sem.symbols.items[local_sid].requires_uppercase_first_char;
+    }
+
+    fn resolvePreservedJsxImportNames(self: *Linker, name_to_owners: *const NameToOwnersMap) !void {
+        var importer_it = self.graph.modulesIterator();
+        while (importer_it.next()) |importer| {
+            for (importer.import_bindings) |ib| {
+                if (!preservedJsxImportRequiresUppercase(importer, ib)) continue;
+
+                const source: ?bundler_symbol.SymbolRef = blk: {
+                    if (ib.import_record_index < importer.import_records.len) {
+                        const target = importer.import_records[ib.import_record_index].resolved;
+                        if (!target.isNone()) {
+                            if (self.resolveSemanticExportSource(target, ib.imported_name)) |sr| break :blk sr;
+                        }
+                    }
+                    switch (ib.symbol) {
+                        .semantic => break :blk ib.symbol,
+                        .alias => |a| {
+                            if (a.module.isNone()) break :blk null;
+                            break :blk self.resolveSemanticExportSource(a.module, ib.imported_name);
+                        },
+                    }
+                };
+                const sr = source orelse continue;
+                if (sr != .semantic or sr.semantic.module.isNone() or sr.semantic.symbol.isNone()) continue;
+
+                const module_index = @backingInt(sr.semantic.module);
+                const symbol_index = @backingInt(sr.semantic.symbol);
+                const provider = self.getModule(module_index) orelse continue;
+                const provider_sem = provider.semantic orelse continue;
+                if (symbol_index >= provider_sem.symbols.items.len) continue;
+                const symbol_id = bundler_symbol.SymbolID.make(sr.semantic.module, symbol_index);
+                const current_name = self.rename_table.get(symbol_id) orelse
+                    provider_sem.symbols.items[symbol_index].preferredOutputName(provider.source);
+                if (current_name.len == 0 or !std.ascii.isLower(current_name[0])) continue;
+
+                const uppercase_name = try self.allocator.dupe(u8, current_name);
+                uppercase_name[0] = std.ascii.toUpper(uppercase_name[0]);
+                if (self.isCandidateAvailable(uppercase_name, module_index, name_to_owners)) {
+                    errdefer self.allocator.free(uppercase_name);
+                    try self.assignSymbolCanonical(symbol_id, uppercase_name);
+                } else {
+                    var suffix: u32 = 1;
+                    const selected = try self.findAvailableCandidate(uppercase_name, module_index, &suffix, name_to_owners);
+                    self.allocator.free(uppercase_name);
+                    errdefer self.allocator.free(selected);
+                    try self.assignSymbolCanonical(symbol_id, selected);
+                }
+            }
+        }
+    }
+
+    /// 소비자의 스코프 바인딩이 **주입된 래퍼 참조**를 가리는 걸 막는다 (#4533).
+    ///
+    /// `require("./x")` 는 emit 시 그 자리에서 `require_x()` 로 재작성되고, `init_x()` 호출도
+    /// 소비자 본문에 끼워진다. 그 지점의 스코프 체인에 래퍼 이름과 **동명 바인딩**이 있으면
+    /// 그게 래퍼를 가린다:
+    ///
+    ///     function load(){
+    ///       function require_legacy(){ ... }        // 소비자의 바인딩
+    ///       return require("./legacy.cjs").foo();   // → require_legacy().foo() → 가려짐
+    ///     }
+    ///     → TypeError (빌드 green · 파싱 green · 실행만 실패)
+    ///
+    /// **가리는 사용자 바인딩을 리네임**한다(래퍼 이름은 절대 안 건드림). 래퍼 이름은 cross-chunk
+    /// 전역명·preserve-modules 공개 export·mangler 등 **여러 서브시스템이 공유**하는 값이라 그걸
+    /// 바꾸면 파급이 크지만, 소비자의 지역 바인딩은 그 모듈 안에서만 참조되므로 리네임이
+    /// **로컬**하다(rename_table 한 entry + codegen 이 참조 치환 — mangler 가 nested local 을
+    /// 개명하는 것과 같은 경로).
+    ///
+    /// 소비자 자기 `import_records` 로 "무엇을 import 하는가" 를 본다(reverse 인접 불필요).
+    /// AST-less asset/disabled CJS 래퍼도 `require_symbol` 이름으로 같은 방식으로 커버된다 —
+    /// 리네임 대상은 래퍼가 아니라 **소비자의 바인딩**이다(#4536).
+    ///
+    /// `only` 가 주어지면 그 모듈들만 소비자로 본다(code-splitting per-chunk — 소비자 바인딩은
+    /// 그 소비자의 청크에서 rename_table 에 반영된다). `null` 이면 전 모듈.
+    fn resolveWrapperConsumerShadows(self: *Linker, name_to_owners: *const NameToOwnersMap, only: ?[]const ModuleIndex) !void {
+        // ⚠️ minify 는 skip — mangler 가 **모든** 바인딩을 유일 단문자명으로 개명하고 주입
+        // 참조는 래퍼의 mangled 이름을 쓰므로(`a().foo()`) 섀도가 원천 불가하다. 여기서 굳이
+        // 리네임하면 metadata 반영이 minify 에서 꺼져 있어(mergeUnifiedPhaseB 가 nested 담당)
+        // 헛일이 될 뿐이다.
+        if (self.manglerActive()) return;
+
+        const count = if (only) |o| o.len else self.graph.moduleCount();
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const ci: u32 = if (only) |o| o[i].toU32() else @intCast(i);
+            const c = self.getModule(ci) orelse continue;
+            const csem = if (c.semantic) |*s| s else continue;
+            if (csem.scope_maps.len == 0) continue;
+
+            // direct `eval`/`with` 이 있는 소비자는 개명하지 않는다 — 그 안의 동적 조회가
+            // 바인딩을 **이름 문자열**로 참조할 수 있어 리네임이 `ReferenceError` 를 낸다.
+            // mangler 도 같은 이유로 `blocksMangling()` 모듈을 통째로 skip 한다(#1258). 이
+            // 경우 shadow 는 남지만(매우 드문 eval+shadow 조합) 오컴파일보다 낫다.
+            if (csem.scopes.len > 0 and csem.scopes[0].blocksMangling()) continue;
+
+            // 소비자가 참조하는 각 wrapped 대상마다 그 자리 주입 이름과 동명인 바인딩을 개명.
+            const Ctx = struct { self: *Linker, ci: u32, c: *const Module, csem: *const ModuleSemanticData, nto: *const NameToOwnersMap };
+            const C = struct {
+                fn cb(x: Ctx, w: *const Module, via_context: bool) !bool {
+                    try x.self.deconflictConsumerShadows(x.ci, x.c, x.csem, w, x.nto, via_context);
+                    return false; // 계속
+                }
+            };
+            try self.forEachWrapperImportTarget(c, Ctx{ .self = self, .ci = ci, .c = c, .csem = csem, .nto = name_to_owners }, C.cb);
+        }
+    }
+
+    /// 소비자 `c`(index `ci`)가 참조하는 wrapped 모듈 `w` 하나에 대해, `w` 가 이 소비자 자리에
+    /// 주입하는 이름들과 동명인 소비자 스코프 바인딩을 개명한다. (require.context 처럼 한 소비자가
+    /// 여러 대상을 참조할 수 있어 대상 단위로 분리.)
+    fn deconflictConsumerShadows(self: *Linker, ci: u32, c: *const Module, csem: *const ModuleSemanticData, w: *const Module, name_to_owners: *const NameToOwnersMap, via_context: bool) !void {
+        // `w` 는 래퍼가 있는 대상임이 보장된다 — 유일 호출 경로인 `forEachWrapperImportTarget`
+        // 가 `.none && synthetic==null` 을 이미 걸러 yield 하므로(955/962), `.none` 판단은 그
+        // iterator 한 곳에만 둔다(여기서 재검사하면 드리프트 소지 — 이 PR 의 통합 목적과 상충).
+
+        // 래퍼가 이 소비자 자리에 주입하는 이름들(현재 확정 이름 — rename_table 반영).
+        // ⚠️ 이 목록은 `reserveWrapperNames`(4개 래퍼명)와 **동기화**해야 한다 — 슬롯을
+        // 한쪽에만 추가하면 미매칭(shadow) 또는 미예약(재선언)이 샌다.
+        // ESM-wrap 소비 interop 은 `(init_x(), <toCommonJS>(exports_x))` 를 끼우므로 런타임
+        // 헬퍼 이름도 가려질 수 있다. emit 은 `--minify-whitespace` 에서 축약명(`$tE`/`$tC`,
+        // NAMES.TOESM_MIN/TOCOMMONJS_MIN)을 쓰고 그 외엔 full 이름을 쓰므로 **둘 다** 넣는다.
+        //
+        // ⚠️ 주입 헬퍼가 소비 방식마다 다르다:
+        //   - 일반 import: `__toESM`(래핑된 대상 소비 시) / `__toCommonJS`(ESM-wrap 대상만).
+        //   - require.context(via_context): dev 단일번들 codegen 이 **대상 wrap 무관하게** 매치마다
+        //     `(__zntc_modules[id].fn(), __toCommonJS(__zntc_modules[id].exports))` 를 찍으므로
+        //     `__toCommonJS` 는 **항상** 주입된다. 반대로 `__toESM` 은 context 자리에 안 나온다.
+        const to_cjs = via_context or w.wrap_kind == .esm;
+        const to_esm = !via_context and w.wrap_kind != .none;
+        const names = [_]?[]const u8{
+            w.getRequireName(&self.rename_table),
+            w.getInitName(&self.rename_table),
+            w.getExportsName(&self.rename_table),
+            if (to_cjs) "__toCommonJS" else null,
+            if (to_cjs) rt.NAMES.TOCOMMONJS_MIN else null,
+            if (to_esm) "__toESM" else null,
+            if (to_esm) rt.NAMES.TOESM_MIN else null,
+        };
+        for (names) |maybe_n| {
+            const n = maybe_n orelse continue;
+            // 소비자의 **전 스코프**(0 포함)에서 n 을 찾아 리네임 (#4538). scope 0 은:
+            //   - CJS 소비자: `__commonJS` 클로저 안이라 번들 기준 중첩 → 래퍼도 가림.
+            //   - ESM 소비자: 래퍼 이름은 #4530 예약이 이미 개명(→ 아래 skip-guard 가 건너뜀)
+            //     하지만 **런타임 헬퍼 이름**(`__toESM` 등)은 예약 대상이 아니라 여기서 처리해야
+            //     scope-0 헬퍼 shadow 가 잡힌다.
+            // 같은 이름이 여러 스코프에 바인딩될 수 있으므로(함수마다 `function require_legacy(){}`)
+            // 전 스코프(0 포함) 순회 — renameConsumerScopeBindings 공용(#4566 self-TDZ 와 동일 기계).
+            try self.renameConsumerScopeBindings(ci, c, csem, n, name_to_owners, 0);
+        }
+    }
+
+    /// consumer `ci` 의 스코프(인덱스 `min_scope` 이상)에서 `name` 바인딩을 안전한 이름으로 리네임.
+    /// wrapper shadow(#4533, min_scope=0: CJS scope-0 클로저 포함)와 self-TDZ shadow(#4566,
+    /// min_scope=1: nested 만) 공용. 같은 이름이 여러 스코프에 있을 수 있어 전부 순회. 이미 리네임된
+    /// 심볼(#4530/중복 import)은 skip. scope 1+ 개명만 metadata nested 스캔 필요(scope 0 은 module-scope
+    /// 루프)라 `nonminify_nested_shadow_modules` 로 표시. ⚠️ eval/`with` 소비자는 caller 가 미리 걸러야
+    /// 한다(동적 이름 참조 → 리네임 시 ReferenceError).
+    fn renameConsumerScopeBindings(self: *Linker, ci: u32, c: *const Module, csem: *const ModuleSemanticData, name: []const u8, name_to_owners: *const NameToOwnersMap, min_scope: usize) !void {
+        for (csem.scope_maps, 0..) |scope_map, sidx| {
+            if (sidx < min_scope) continue;
+            const sym_idx = scope_map.get(name) orelse continue;
+            try self.validateScopeMapOwnerIdentity(c.*, csem, name, sidx, sym_idx);
+            const sid = bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(ci))), sym_idx);
+            if (self.rename_table.get(sid) != null) continue;
+            const cand = try self.pickConsumerShadowName(name, ci, c, name_to_owners);
+            try self.assignSymbolCanonical(sid, cand);
+            if (sidx >= 1) try self.nonminify_nested_shadow_modules.put(self.allocator, ci, {});
+        }
+    }
+
+    /// 소비자 바인딩 개명용 안전한 이름을 고른다. `findAvailableCandidate` 는 owner/reserved/
+    /// canonical/소비자 **중첩(scope 1+)** 바인딩을 피하지만, CJS 소비자의 **scope 0**(클로저
+    /// 안이라 owner 도 nested 스캔 대상도 아님)은 못 본다 → 그 이름과 겹치면 재선언/오컴파일
+    /// (#4533 리뷰). 여기서 scope 0 까지 추가로 검사해 정말 안전한 이름을 준다.
+    fn pickConsumerShadowName(self: *Linker, base: []const u8, module_index: u32, c: *const Module, name_to_owners: *const NameToOwnersMap) ![]const u8 {
+        const csem = c.semantic;
+        var suffix: u32 = 1;
+        while (true) {
+            const cand = try self.findAvailableCandidate(base, module_index, &suffix, name_to_owners);
+            // CJS 소비자의 scope 0(클로저 지역)과 충돌하는가? (findAvailableCandidate 미검사 영역)
+            const scope0_hit = blk: {
+                if (c.wrap_kind != .cjs) break :blk false;
+                const sem = csem orelse break :blk false;
+                if (sem.scope_maps.len == 0) break :blk false;
+                break :blk sem.scope_maps[0].get(cand) != null;
+            };
+            if (!scope0_hit) return cand;
+            self.allocator.free(cand);
+            suffix += 1; // 다음 후보로
+        }
+    }
+
+    /// (#4533) nested 심볼(scope 1+)의 `rename_table` 조회. `buildMetadataForAst` 의
+    /// module-scope self-rename 루프는 `scope_maps[0]` 만 보므로, `resolveWrapperConsumerShadows`
+    /// 가 nested 바인딩에 건 shadow-rename 은 여기로 조회해 metadata 에 반영한다(non-minify).
+    /// ⚠️ minify 빌드에선 mangler(Phase B, `mergeUnifiedPhaseB`)가 nested rename 을 담당하고
+    /// 애초에 scope-aware 라 shadow 를 자연히 피하므로, `manglerActive()` 로 게이트해서만 쓴다.
+    pub fn nestedRenameFor(self: *const Linker, module_index: u32, sym_idx: u32) ?[]const u8 {
+        return self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(module_index))), sym_idx));
+    }
+
+    /// unified mangler(Phase B nested rename)가 이번 빌드에 도는가.
+    pub fn manglerActive(self: *const Linker) bool {
+        return self.graph.minify_identifiers;
+    }
+
+    /// 이 모듈이 nested(scope 1+) 소비자 shadow-rename 을 받았는가 (#4533). `buildMetadataForAst`
+    /// 가 nested-scope rename_table 스캔을 이 모듈에만 돌리도록 게이트한다(영향 모듈에 비례).
+    pub fn moduleHasNestedShadow(self: *const Linker, module_index: u32) bool {
+        return self.nonminify_nested_shadow_modules.contains(module_index);
+    }
+
+    /// computeRenames 전용: owner 모듈마다 nested scope(scope 0 제외) 바인딩 이름 union set 을
+    /// 1회 빌드. 키는 borrow(scope_maps 소유). OOM 시 그 모듈의 부분 set 을 폐기하고 에러 전파
+    /// (부분 캐시는 false-negative 멤버십을 내 byte-difference 를 만들 수 있으므로 절대 사용 금지).
+    fn buildNestedBindingCache(self: *Linker, name_to_owners: *const NameToOwnersMap) !void {
+        var vit = name_to_owners.valueIterator();
+        while (vit.next()) |owners| {
+            for (owners.items) |owner| {
+                const gop = try self.nested_binding_cache.getOrPut(self.allocator, owner.module_index);
+                if (gop.found_existing) continue; // 같은 모듈 중복 빌드 방지
+                gop.value_ptr.* = .empty;
+                const m = self.getModule(owner.module_index) orelse continue; // 빈 set = nested 없음(스캔과 동일)
+                const sem = m.semantic orelse continue;
+                for (sem.scope_maps, 0..) |scope_map, scope_idx| {
+                    if (scope_idx == 0) continue; // top-level 제외(hasNestedBinding 스캔과 동일)
+                    var it = scope_map.iterator();
+                    while (it.next()) |e| {
+                        gop.value_ptr.put(self.allocator, e.key_ptr.*, {}) catch |err| {
+                            gop.value_ptr.deinit(self.allocator);
+                            _ = self.nested_binding_cache.remove(owner.module_index);
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    /// nested-binding 캐시 해제(inner set deinit + outer clear). computeRenames defer + deinit 양쪽 호출(멱등).
+    fn clearNestedBindingCache(self: *Linker) void {
+        var it = self.nested_binding_cache.valueIterator();
+        while (it.next()) |set| set.deinit(self.allocator);
+        self.nested_binding_cache.clearRetainingCapacity();
+    }
+
+    // ── HMR rename 보존/재사용 (perf/hmr-link-rename-reuse) ────────────────────
+
+    /// `computeRenames` 직후, 현재 `rename_table` + `reserved_globals` 를 owned
+    /// 스냅샷으로 박제한다. 다음 HMR rebuild 가 가드 통과 시 재주입해 computeRenames 를
+    /// skip 한다. fingerprint 도 한 번에 빌드 (scope_maps[0] 1-pass, import 스캔은
+    /// `forEachTopLevelOwnerName` 안에서만 — collectModuleNames 와 동일 비용).
+    ///
+    /// 모든 문자열은 스냅샷 arena 가 dupe 소유 — Linker.deinit 후에도 유효
+    /// (canonical_strings borrow 금지, RFC #3933 dangling 회피).
+    ///
+    /// Return null rather than capture a partial table when a cached ID is
+    /// invalid or a unique owner token cannot be assigned. The caller recomputes
+    /// instead of dropping renames or recovering their identities by spelling.
+    pub fn buildRenameSnapshot(self: *Linker, gpa: std.mem.Allocator) !?PreservedRenames {
+        var snap: PreservedRenames = .{
+            .arena = std.heap.ArenaAllocator.init(gpa),
+            .entries = &.{},
+            .reserved_globals = &.{},
+            .fingerprint = &.{},
+            .module_count = @intCast(self.graph.moduleCount()),
+        };
+        errdefer snap.arena.deinit();
+        const a = snap.arena.allocator();
+
+        // Capture exact IDs and owned output names. Spelling is never an
+        // identity key; nested and AST-less bindings need the same contract.
+        var entries: std.ArrayList(PreservedRenames.Entry) = .empty;
+        try entries.ensureTotalCapacity(a, self.rename_table.count());
+        var rit = self.rename_table.map.iterator();
+        while (rit.next()) |e| {
+            const id = e.key_ptr.*;
+            if (!self.hasCurrentSymbolId(id)) {
+                debug_log.print(.rename_reuse, "buildRenameSnapshot: invalid exact identity module={d} inner={d}; capture discarded\n", .{ @backingInt(id.module), @backingInt(id.inner) });
+                snap.arena.deinit();
+                return null;
+            }
+            entries.appendAssumeCapacity(.{
+                .id = id,
+                .canonical = try a.dupe(u8, e.value_ptr.*),
+            });
+        }
+        snap.entries = try entries.toOwnedSlice(a);
+
+        // 2. reserved_globals owned dupe.
+        var rg: std.ArrayList([]const u8) = .empty;
+        try rg.ensureTotalCapacity(a, self.reserved_globals.count());
+        var git = self.reserved_globals.keyIterator();
+        while (git.next()) |k| rg.appendAssumeCapacity(try a.dupe(u8, k.*));
+        snap.reserved_globals = try rg.toOwnedSlice(a);
+
+        // 3. per-index fingerprint 1-pass.
+        const mc = self.graph.moduleCount();
+        const fps = try a.alloc(PreservedRenames.ModuleFingerprint, mc);
+        for (0..mc) |i| {
+            const m = self.getModule(@intCast(i)) orelse {
+                fps[i] = .{
+                    .path_hash = 0,
+                    .exec_index = std.math.maxInt(u32),
+                    .toplevel_name_set_hash = 0,
+                    .unresolved_refs_hash = 0,
+                    .nested_name_set_hash = 0,
+                    .import_locals_wrap_hash = 0,
+                };
+                continue;
+            };
+            const mutable = self.graph.moduleAtMut(ModuleIndex.fromUsize(i)) orelse unreachable;
+            if (mutable.semantic) |*sem| {
+                if (sem.captureOwnerToken() == .unassigned) {
+                    snap.arena.deinit();
+                    return null;
+                }
+            }
+            fps[i] = try self.moduleFingerprint(m.*);
+        }
+        snap.fingerprint = fps;
+
+        return snap;
+    }
+
+    /// 재사용 안전성 가드 (G0~G4). 현재(fresh) 그래프가 스냅샷과 "rename deconflict
+    /// 결과가 동일하게 나오는" 형태인지 판정한다. **하나라도 불확실하면 false → 호출자가
+    /// full computeRenames** (기존 경로). fail-safe: 가드 버그의 최악은 perf 회귀이지
+    /// 정확성 사고가 아니다.
+    ///
+    /// All modules first undergo cheap token comparisons. Only changed modules
+    /// need the existing heavy name/namespace fingerprint calculation when the
+    /// preserved-topology carrier is present.
+    /// - G0 모듈 추가/삭제: module_count 불일치 → false.
+    /// - G1 index/exec_index: per-index path_hash + exec_index 비교.
+    /// - G2 변경 모듈 이름집합: per-index toplevel_name_set_hash 비교.
+    /// - G3 exact SID: every physical semantic owner must match the snapshot.
+    /// - G4 reserved_globals: per-index unresolved_refs_hash 비교.
+    /// - G5 nested shadow 입력: per-index nested_name_set_hash 비교
+    ///   (scope_maps[1..] 이름이 import canonical 을 shadow → 추가 rename 유발).
+    /// - G6 import local + wrap: per-index import_locals_wrap_hash 비교
+    ///   (import local_name 집합 / ESM↔CJS wrap flip 시 synthetic 이름 landscape 변동).
+    pub fn renameReuseGuard(self: *Linker, snap: *const PreservedRenames) bool {
+        const mc = self.graph.moduleCount();
+        // G0: 모듈 수 동일.
+        if (mc != snap.module_count) return false;
+        if (snap.fingerprint.len != mc) return false;
+        if (!self.snapshotOwnersMatch(snap)) return false;
+
+        // HMR 보존-hit(carrier changed_emit_paths non-null = 위상 보존)에서는 **변경 모듈만**
+        // full fingerprint 를 검사한다. 위의 O(modules) owner 비교는 항상 수행한다.
+        // unchanged 모듈은 #4174 renumber identity(위상 보존 시
+        // module_index 불변) + 물리 보존(path/exec_index/semantic 불변)으로 fingerprint 가 자명히
+        // snapshot 과 일치하기 때문. carrier 는 emit source-hash skip(#4172) / injectPreservedRenames
+        // 가 이미 정확성에 신뢰하는 동일 출처라, 가드가 carrier 를 신뢰하는 것은 새로운 trust 가
+        // 아니라 종전 #4173 의 per-unchanged G1 경량(redundant fail-safe)을 제거하는 것이다.
+        // (#4173 G1 이 막던 renumber non-identity 는 #4174 가 구조적으로 차단.)
+        // count(G0) 가 모듈 add/remove 를, carrier=null(위상 변경 시)이 fallback 전량 비교를 보장.
+        if (self.graph.changed_emit_paths) |ch| {
+            var it = ch.iterator();
+            while (it.next()) |e| {
+                const idx = self.graph.path_to_module.get(e.key_ptr.*) orelse return false;
+                const i = @backingInt(idx);
+                if (i >= mc) return false;
+                const m = self.getModule(@intCast(i)) orelse return false;
+                if (!self.fingerprintMatches(m.*, snap.fingerprint[i])) return false;
+            }
+            return true;
+        }
+
+        // carrier=null(fallback / 비보존): 전량 비교(종전).
+        for (0..mc) |i| {
+            const m = self.getModule(@intCast(i)) orelse return false;
+            if (!self.fingerprintMatches(m.*, snap.fingerprint[i])) return false;
+        }
+        return true;
+    }
+
+    /// 모듈의 현재 fingerprint(G1 path/exec + G2 toplevel + G4 unresolved + G5 nested +
+    /// G6 import-locals/wrap)가 snapshot 의 `old` 와 전부 일치하는지. OOM 은 fail-safe(false).
+    fn fingerprintMatches(self: *Linker, m: Module, old: PreservedRenames.ModuleFingerprint) bool {
+        const cur = self.moduleFingerprint(m) catch return false;
+        return cur.path_hash == old.path_hash and
+            cur.exec_index == old.exec_index and
+            cur.toplevel_name_set_hash == old.toplevel_name_set_hash and
+            cur.unresolved_refs_hash == old.unresolved_refs_hash and
+            cur.nested_name_set_hash == old.nested_name_set_hash and
+            cur.import_locals_wrap_hash == old.import_locals_wrap_hash;
+    }
+
+    /// A snapshot can contain only exact, in-range semantic identities.
+    fn hasCurrentSymbolId(self: *const Linker, id: bundler_symbol.SymbolID) bool {
+        const module = self.getModule(@backingInt(id.module)) orelse return false;
+        const sem = module.semantic orelse return false;
+        return !id.inner.isNone() and @backingInt(id.inner) < sem.symbols.items.len;
+    }
+
+    /// Cheap owner checks intentionally cover every module, including unchanged
+    /// carrier entries. Arena address reuse can never make a new owner match.
+    fn snapshotOwnersMatch(self: *const Linker, snap: *const PreservedRenames) bool {
+        if (snap.module_count != self.graph.moduleCount() or snap.fingerprint.len != self.graph.moduleCount()) return false;
+        for (snap.fingerprint, 0..) |fp, i| {
+            const module = self.getModule(@intCast(i)) orelse return false;
+            if (module.semantic) |sem| {
+                if (sem.owner_token == .unassigned or fp.owner_token == null or fp.owner_token.? != sem.owner_token) return false;
+            } else if (fp.owner_token != null) return false;
+        }
+        for (snap.entries) |entry| {
+            if (!self.hasCurrentSymbolId(entry.id)) return false;
+        }
+        return true;
+    }
+
+    /// 모듈의 fingerprint 계산. order-independent 해시(sum)로 이름집합/unresolved 비교 —
+    /// scope_maps iteration 순서(비결정)에 무관해야 가드가 안정적이다.
+    /// pub: linker_test.zig 가 per-field 게이트 동작을 직접 대조 (which-gate 검증).
+    pub fn moduleFingerprint(self: *Linker, m: Module) !PreservedRenames.ModuleFingerprint {
+        var fp: PreservedRenames.ModuleFingerprint = .{
+            .owner_token = if (m.semantic) |sem| sem.owner_token else null,
+            .path_hash = std.hash.Wyhash.hash(0x5a, m.path),
+            .exec_index = m.exec_index,
+            .toplevel_name_set_hash = 0,
+            .unresolved_refs_hash = 0,
+            .nested_name_set_hash = 0,
+            // wrap_kind 를 seed 로 접어 넣는다(빈 import 모듈도 wrap flip 을 감지).
+            .import_locals_wrap_hash = @backingInt(m.wrap_kind) +% 1,
+        };
+
+        // top-level owner 이름집합 (G2) — collectModuleNames 와 동일 필터 공유.
+        const Ctx = struct {
+            acc: *u64,
+            fn add(c: @This(), name: []const u8, identity: TopLevelOwnerIdentity) anyerror!void {
+                // order-independent: 각 이름 해시를 wrapping-add. 같은 집합 → 같은 합.
+                c.acc.* +%= std.hash.Wyhash.hash(0xc0, name);
+                c.acc.* +%= std.hash.Wyhash.hash(0xc2, std.mem.asBytes(&identity.symbol_id));
+            }
+        };
+        try self.forEachTopLevelOwnerName(m, Ctx, .{ .acc = &fp.toplevel_name_set_hash }, Ctx.add);
+        const HoistedCtx = struct {
+            acc: *u64,
+            fn add(c: @This(), name: []const u8, _: u32) anyerror!void {
+                c.acc.* +%= std.hash.Wyhash.hash(0xc0, name);
+            }
+        };
+        try self.forEachHoistedBlockOwner(m, HoistedCtx, .{ .acc = &fp.toplevel_name_set_hash }, HoistedCtx.add);
+
+        // nested binding 이름집합 (G5) — resolveNestedShadowConflicts/hasNestedBinding 입력.
+        // forEachNestedBindingName 으로 shadow pass 와 동일한 scope_maps[1..] 집합을 본다.
+        const NestedCtx = struct {
+            acc: *u64,
+            fn add(c: @This(), name: []const u8) anyerror!void {
+                c.acc.* +%= std.hash.Wyhash.hash(0xc0, name);
+            }
+        };
+        try forEachNestedBindingName(m, NestedCtx, .{ .acc = &fp.nested_name_set_hash }, NestedCtx.add);
+
+        // (#4538) CJS 로 래핑된 소비자의 **scope 0** 은 `__commonJS` 클로저 안이라 번들 기준
+        // 중첩이다 — `resolveWrapperConsumerShadows`(#4533)가 그 이름도 주입 래퍼와 대조해
+        // 개명한다. 그런데 G2(toplevel)는 CJS scope-0 사용자 로컬을 제외하므로, warm 재빌드에서
+        // scope-0 shadow 바인딩이 **새로 생겨도** fingerprint 가 안 바뀌어 stale snapshot 이
+        // 재사용되고 shadow 가 재출현한다. G5 에 CJS scope-0 이름을 접어 넣어 그 변화를 잡는다.
+        //
+        // ⚠️ scope-0 은 **다른 seed(0xc1)** 로 해시한다 — nested(scope 1+, 0xc0)와 같은 seed·같은
+        //   누산기면 이름이 scope-0↔nested 로 **이동**할 때 두 항이 상쇄돼 fingerprint 가 불변
+        //   (relocation miscompile). seed 를 나누면 이동도 변화로 잡힌다.
+        // ⚠️ 소비자가 **wrapped 모듈을 import 할 때만** 접는다 — 안 그러면 wrapped import 가 없어
+        //   scope-0 shadow 가 애초에 불가능한 CJS 모듈까지 매 scope-0 편집마다 reuse 를 잃는다(perf).
+        if (m.wrap_kind == .cjs and try self.moduleImportsWrapped(&m)) {
+            if (m.semantic) |sem| {
+                if (sem.scope_maps.len > 0) {
+                    var s0 = sem.scope_maps[0].keyIterator();
+                    while (s0.next()) |k| fp.nested_name_set_hash +%= std.hash.Wyhash.hash(0xc1, k.*);
+                }
+            }
+        }
+
+        // import binding local_name 집합 (G6) — nested shadow 비교의 다른 한쪽.
+        // 모든 binding 의 local_name 을 해시(namespace 포함, conservative superset).
+        for (m.import_bindings) |ib| {
+            fp.import_locals_wrap_hash +%= std.hash.Wyhash.hash(0xe0, ib.local_name);
+        }
+
+        // unresolved_references 집합 (G4) — collectReservedGlobals 입력.
+        if (m.semantic) |sem| {
+            var it = sem.unresolved_references.keyIterator();
+            while (it.next()) |k| fp.unresolved_refs_hash +%= std.hash.Wyhash.hash(0xd0, k.*);
+        }
+        return fp;
+    }
+
+    /// 보존 스냅샷을 현재(fresh) 그래프의 `rename_table`/`reserved_globals` 에 주입한다.
+    /// `renameReuseGuard` 통과 후에만 호출 — 이름집합/모듈순서 불변이 보장된 상태.
+    ///
+    /// Different semantic owners are rejected before any table is modified.
+    /// Same-owner IDs remain exact even if lookup maps contain another spelling.
+    pub fn injectPreservedRenames(self: *Linker, snap: *const PreservedRenames) !void {
+        // Validate before mutating tables, so direct callers cannot partially
+        // inject a snapshot from a different owner or with an invalid SID.
+        if (!self.snapshotOwnersMatch(snap)) return error.InvalidPreservedRenameIdentity;
+        // reserved_globals 복원 (collectReservedGlobals 를 skip 하므로 직접).
+        self.reserved_globals.clearRetainingCapacity();
+        for (snap.reserved_globals) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+        }
+        // 외부 전달 전역 식별자도 동일하게 예약 (collectReservedGlobals 와 parity).
+        for (self.global_identifiers) |name| {
+            try self.reserved_globals.put(self.allocator, name, {});
+        }
+
+        for (snap.entries) |entry| {
+            // 스냅샷 문자열 borrow — 매 빌드 N dupe(alloc) 제거(lInj 절감, RFC_PERSISTENT_LINKER
+            // Phase 1). `entry.canonical` 은 snap(=PreservedRenames, IncrementalBundler 수명)
+            // 소유라 emit 까지 유효하고, linker.deinit 가 free 하지 않는다.
+            try self.assignSymbolCanonicalBorrowed(entry.id, entry.canonical);
+        }
+    }
+
+    /// import binding의 canonical name이 importer 모듈의 중첩 스코프에 같은 이름이
+    /// 있으면 final SymbolId rename으로 shadowing 충돌을 해소한다. Generated helper
+    /// references are intentionally bound outside the lexical scope chain, so their local
+    /// spelling can equal a nested parameter even though ordinary source references cannot.
+    /// Shared runtime-helper exports keep one graph-wide name: with identifier mangling the
+    /// mangler renames consumer locals; without it, rename those exact nested SymbolIds here.
+    /// `only` non-null(#4563 per-chunk 경로): 그 모듈들의 import binding 만 검사하고, target(정의)이
+    /// **같은 청크**일 때만 rename 한다 — 다른 청크면 cross-chunk 네이밍이 담당(여기서 그 청크의
+    /// canonical 을 건드리면 그 청크 per-chunk rename 과 충돌). null(global computeRenames, 비-splitting)
+    /// 은 전 모듈·청크 무관(기존 동작).
+    fn resolveNestedShadowConflicts(self: *Linker, name_to_owners: *const NameToOwnersMap, only: ?[]const ModuleIndex) !void {
+        if (only) |mods| {
+            for (mods) |mi| try self.resolveNestedShadowForModule(mi.toU32(), name_to_owners, true);
+        } else {
+            for (0..self.graph.moduleCount()) |mod_i| try self.resolveNestedShadowForModule(@intCast(mod_i), name_to_owners, false);
+        }
+    }
+
+    /// Rename each actual enclosing binding that would capture a generated
+    /// explicit global after a nearer binding is renamed. `reserved_globals`
+    /// already handles the top-level case in `calculateRenames`; this also
+    /// covers nested bindings absent from `name_to_owners`.
+    fn resolveExplicitGlobalShadows(
+        self: *Linker,
+        name_to_owners: *const NameToOwnersMap,
+        only: ?[]const ModuleIndex,
+    ) !void {
+        if (self.manglerActive()) return;
+        if (only) |modules| {
+            for (modules) |module_index| try self.resolveExplicitGlobalShadowsInModule(
+                module_index.toU32(),
+                name_to_owners,
+            );
+        } else {
+            for (0..self.graph.moduleCount()) |module_index| try self.resolveExplicitGlobalShadowsInModule(
+                @intCast(module_index),
+                name_to_owners,
+            );
+        }
+    }
+
+    fn resolveExplicitGlobalShadowsInModule(
+        self: *Linker,
+        module_index: u32,
+        name_to_owners: *const NameToOwnersMap,
+    ) !void {
+        const module = self.getModule(module_index) orelse return;
+        const semantic = if (module.semantic) |*value| value else return;
+        const transform_cache = module.transform_cache orelse return;
+        if (transform_cache.explicit_global_ref_nodes.len == 0) return;
+        if (semantic.scopes.len == 0 or semantic.scope_maps.len == 0) return;
+
+        // Renaming a source binding visible to direct eval or `with` changes
+        // dynamic name lookup. Preserve the existing dynamic-scope boundary.
+        if (semantic.scopes[0].blocksMangling()) return;
+
+        const ast = if (module.ast) |*value| value else return;
+        const root = ast.transformed_root orelse if (ast.nodes.items.len > 0)
+            @as(NodeIndex, @fromBackingInt(@intCast(ast.nodes.items.len - 1)))
+        else
+            return;
+
+        const Frame = struct { node: NodeIndex, parent: ?u32 };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, .{ .node = root, .parent = null });
+
+        var reachable: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer reachable.deinit(self.allocator);
+        var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer parents.deinit(self.allocator);
+        var ambiguous: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer ambiguous.deinit(self.allocator);
+
+        while (stack.pop()) |frame| {
+            if (frame.node.isNone() or @backingInt(frame.node) >= ast.nodes.items.len) continue;
+            const raw = @backingInt(frame.node);
+            if (reachable.contains(raw)) {
+                if (frame.parent) |parent| {
+                    if (parents.get(raw)) |first_parent| {
+                        if (first_parent != parent) try ambiguous.put(self.allocator, raw, {});
+                    }
+                }
+                continue;
+            }
+            try reachable.put(self.allocator, raw, {});
+            if (frame.parent) |parent| try parents.put(self.allocator, raw, parent);
+
+            var children = ast_walk.children(ast, ast.getNode(frame.node));
+            while (children.next()) |child| {
+                if (!child.isNone()) try stack.append(self.allocator, .{ .node = child, .parent = raw });
+            }
+        }
+
+        var renamed_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer renamed_symbols.deinit(self.allocator);
+        for (transform_cache.explicit_global_ref_nodes) |raw| {
+            if (!reachable.contains(raw)) continue;
+            if (raw >= ast.nodes.items.len or ast.nodes.items[raw].tag != .identifier_reference) continue;
+            const name = ast.getText(ast.nodes.items[raw].data.string_ref);
+
+            var scope_cursor: ?u32 = null;
+            var node_cursor: ?u32 = raw;
+            var hops: usize = 0;
+            while (node_cursor) |node| : (hops += 1) {
+                if (hops > ast.nodes.items.len) return error.CyclicExplicitGlobalParent;
+                if (ambiguous.contains(node)) return error.AmbiguousExplicitGlobalParent;
+                if (semantic.scope_owner_map.get(node)) |scope| {
+                    scope_cursor = scope;
+                    break;
+                }
+                node_cursor = parents.get(node);
+            }
+
+            var scope = scope_cursor orelse continue;
+            var scope_hops: usize = 0;
+            while (true) : (scope_hops += 1) {
+                if (scope >= semantic.scopes.len or scope_hops >= semantic.scopes.len)
+                    return error.InvalidExplicitGlobalScope;
+                const scope_index: usize = @intCast(scope);
+                const binding = if (scope_index < semantic.scope_maps.len)
+                    semantic.scope_maps[scope_index].get(name)
+                else
+                    null;
+                if (binding) |symbol_index| {
+                    if (symbol_index >= semantic.symbols.items.len)
+                        return error.InvalidExplicitGlobalBinding;
+                    self.validateScopeMapOwnerIdentity(module.*, semantic, name, scope_index, symbol_index) catch
+                        return error.InvalidExplicitGlobalBinding;
+                    const symbol_raw: u32 = @intCast(symbol_index);
+                    const symbol_id = bundler_symbol.SymbolID.make(
+                        @fromBackingInt(@intCast(module_index)),
+                        symbol_index,
+                    );
+                    if (semantic.scopes[scope_index].blocksMangling()) break;
+                    const selected = self.rename_table.get(symbol_id);
+                    const already_renamed = renamed_symbols.contains(symbol_raw) or
+                        (selected != null and !std.mem.eql(u8, selected.?, name));
+                    if (!already_renamed) {
+                        const candidate = try self.pickConsumerShadowName(
+                            name,
+                            module_index,
+                            module,
+                            name_to_owners,
+                        );
+                        try self.assignSymbolCanonical(symbol_id, candidate);
+                        try renamed_symbols.put(self.allocator, symbol_raw, {});
+                        if (scope > 0)
+                            try self.nonminify_nested_shadow_modules.put(self.allocator, module_index, {});
+                    }
+                    // A renamed self name can uncover another same-spelling
+                    // source binding. Continue only this exact marker's chain.
+                }
+                const parent = semantic.scopes[scope_index].parent;
+                if (parent.isNone()) break;
+                scope = parent.toIndex();
+            }
+        }
+    }
+
+    /// Compiler import uses carry their foreign identity and actual read scope.
+    /// Plain deconfliction consumes that edge too, without changing semantic IDs.
+    fn resolveCallsiteReadShadows(self: *Linker, module: *const Module, binding: ImportBinding, name_to_owners: *const NameToOwnersMap) !void {
+        if (self.manglerActive()) return;
+        const target = binding.callsite_target orelse return;
+        const sem = if (module.semantic) |*value| value else return error.InvalidCallsiteBinding;
+        const ast = if (module.ast) |*value| value else return error.InvalidCallsiteBinding;
+        // This pass mutates rename state, so it enforces the same exact local
+        // declaration and source ownership contract as callsite construction.
+        if (binding.local_role != .import_binding or
+            binding.local_declaration_node != target.declaration or
+            binding.import_record_index >= module.import_records.len)
+            return error.InvalidCallsiteBinding;
+        const record = module.import_records[binding.import_record_index];
+        if (record.kind != .static_import or record.resolved != target.symbol.module or
+            !binding.symbol.eql(target.symbol.toRef()) or !module.importBindingOwnsSource(binding, ast))
+            return error.InvalidCallsiteBinding;
+        const local = module.checkedSourceImportLocalSymbol(binding) catch return error.InvalidCallsiteBinding;
+        // The source anchor may stand in for a missing cache, but not a stale one.
+        if (binding.local_symbol.isValid() and !local.eql(binding.local_symbol)) return error.InvalidCallsiteBinding;
+        const local_sid = local.semanticIndex() orelse return error.InvalidCallsiteBinding;
+        const name = if ((target.role == .tdz_helper or target.role == .keep_names_helper) and self.isCrossChunkConsumer(module.index.toU32(), target.symbol.module.toU32())) selected_helper: {
+            try @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(self.graph, target);
+            const published = self.getConsumerImportTarget(target.symbol.module.toU32(), binding.imported_name) orelse return error.MissingCallsiteImportDeclaration;
+            if (published.role != .binding) return error.InvalidCallsiteImportDeclaration;
+            break :selected_helper published.text;
+        } else try self.callsiteTargetName(target);
+        if (sem.scopes.len == 0 or sem.scopes[0].blocksMangling()) return;
+        for (sem.references) |reference| {
+            if (@backingInt(reference.symbol_id) != local_sid or !reference.isValueUse()) continue;
+            var scope = reference.scope_id;
+            var hops: usize = 0;
+            while (!scope.isNone()) : (hops += 1) {
+                if (hops >= sem.scopes.len or scope.toIndex() >= sem.scopes.len or scope.toIndex() >= sem.scope_maps.len) return error.InvalidCallsiteReference;
+                if (sem.scopes[scope.toIndex()].blocksMangling()) break;
+                if (sem.scope_maps[scope.toIndex()].get(name)) |shadow| {
+                    self.validateScopeMapOwnerIdentity(module.*, sem, name, scope.toIndex(), shadow) catch
+                        return error.InvalidCallsiteReference;
+                    if (shadow != local_sid) {
+                        const identity = bundler_symbol.SymbolID.make(module.index, shadow);
+                        const selected = self.rename_table.get(identity);
+                        if (selected == null or std.mem.eql(u8, selected.?, name)) {
+                            const replacement = try self.pickConsumerShadowName(name, module.index.toU32(), module, name_to_owners);
+                            try self.assignSymbolCanonical(identity, replacement);
+                            if (scope.toIndex() > 0) try self.nonminify_nested_shadow_modules.put(self.allocator, module.index.toU32(), {});
+                        }
+                    }
+                    break;
+                }
+                scope = sem.scopes[scope.toIndex()].parent;
+            }
+        }
+    }
+
+    /// `per_chunk`(#4563/#4566 splitting·preserve-modules per-chunk 경로): target 이 consumer 와
+    /// **같은 청크**면 target canonical 을 리네임(같은 청크라 안전, #4563), **다른 청크/파일경계**
+    /// (cross-chunk splitting·preserve-modules·미배정)면 target 을 못 건드리므로 대신 **consumer 의
+    /// nested(scope 1+) 바인딩**을 리네임(#4566). false(글로벌 computeRenames, 비-splitting)는 단일
+    /// 번들이라 항상 target-rename(기존 동작).
+    fn resolveNestedShadowForModule(self: *Linker, mod_i: u32, name_to_owners: *const NameToOwnersMap, per_chunk: bool) !void {
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+        const m = self.getModule(mod_i) orelse return;
+        for (m.import_bindings) |ib| {
+            if (ib.callsite_target != null) {
+                try self.resolveCallsiteReadShadows(m, ib, name_to_owners);
+                continue;
+            }
+            if (ib.kind == .namespace) continue;
+            const resolved = self.getResolvedBinding(mod_i, ib.local_span) orelse continue;
+            const cmod: u32 = @intCast(@backingInt(resolved.canonical.module_index));
+
+            // target 이 이 청크(리네임 가능)인가. (module_to_chunk==null 이면 chunkOfModule 이 .none 이라
+            // 아래 isNone 가드가 false → per_chunk 여도 same-chunk 아님.)
+            const target_same_chunk = per_chunk and blk: {
+                const cc = self.chunkOfModule(mod_i);
+                const pc = self.chunkOfModule(cmod);
+                break :blk !cc.isNone() and !pc.isNone() and cc == pc;
+            };
+            // 소비자 본문이 이 import 를 참조하는 **이름**: cross-chunk(다른 청크)면 전역 공개명(import 로
+            // 그 이름을 들여옴), same-chunk/글로벌이면 canonical **local**(같은 청크 참조는 로컬명). 이
+            // 이름과 동명인 nested 바인딩이 self-TDZ 를 낸다. ⚠️ same-chunk 에 전역명을 쓰면(local!=global)
+            // 로컬명 shadow 를 놓쳐 #4563 이 회귀(code-review).
+            const ref_name = (if (per_chunk and !target_same_chunk)
+                (self.getCrossChunkGlobalName(cmod, resolved.canonical.export_name) orelse self.resolveToLocalName(resolved.canonical))
+            else
+                self.resolveToLocalName(resolved.canonical)) orelse continue;
+
+            // Ordinary imports cannot retain a reference through a same-name nested binding,
+            // so equal local/canonical spellings need no repair for them. Generated helper
+            // references bypass lexical resolution by SymbolId and can be captured in output.
+            if (!ib.is_helper and std.mem.eql(u8, ib.local_name, ref_name)) continue;
+            if (!self.hasNestedBinding(mod_i, ref_name) and !self.helperFactoryScopeZeroShadow(m, ib, ref_name)) continue;
+
+            // (#4566 C) same-chunk 라도 target 이 **cross-chunk-export** 되면, dev-split 의 lazy override
+            // (computeRenamesForModules 2.5)가 target canonical 을 전역 공개명으로 되돌려 target-rename 이
+            // 무효화(shadow 부활 → self-TDZ)된다. 그 경우 target 대신 **consumer** 를 리네임(2.5 는 target
+            // 만 건드리므로 consumer-rename 은 안전). cross-chunk-export 여부 = 전역명 맵에 있는가.
+            const target_cross_exported = per_chunk and
+                self.getCrossChunkGlobalName(cmod, resolved.canonical.export_name) != null;
+            const use_target_rename = !per_chunk or (target_same_chunk and !target_cross_exported);
+
+            if (use_target_rename) {
+                // target canonical 을 한 단계 더 rename (글로벌 경로 / same-chunk splitting, #4563).
+                const target_module = self.getModule(cmod) orelse continue;
+                if (helper_modules.isVirtualId(target_module.path)) {
+                    // A runtime helper has one shared output SymbolId across all importers.
+                    // Choose its alias against every source scope so a user parameter (including
+                    // one visible to direct eval) keeps its spelling and cannot capture calls.
+                    const export_local = self.getExportLocalName(cmod, resolved.canonical.export_name) orelse resolved.canonical.export_name;
+                    const helper_inner = target_module.findLocalExportSemanticIndex(resolved.canonical.export_name) orelse continue;
+                    const helper_id = bundler_symbol.SymbolID.make(target_module.index, helper_inner);
+                    const helper_name = try self.calculateGraphWideRuntimeHelperName(helper_id, export_local, resolved.canonical.export_name);
+                    self.allocator.free(helper_name);
+                    continue;
+                }
+                // A CJS export is a runtime object property, not a lexical
+                // local carrying this public name. In a single bundle the
+                // property read cannot be captured by a consumer's nested
+                // binding, and the CJS module may contain an unrelated local
+                // with the same spelling. Never resolve a lexical SID from
+                // the public property name. Cross-chunk consumers take the
+                // other branch and rename their exact nested SID.
+                if (target_module.wrap_kind == .cjs) continue;
+                var suffix: u32 = 1;
+                const candidate = try self.findAvailableCandidate(ref_name, cmod, &suffix, name_to_owners);
+                if (try self.putCanonicalNameForLocalExport(cmod, resolved.canonical.export_name, candidate)) continue;
+                // A non-local export (for example `export * as math`) has no lexical
+                // provider SID. Do not recover one from its public spelling; free the
+                // unused candidate and rename the consumer's exact nested binding below.
+                self.allocator.free(candidate);
+            }
+
+            // (#4566) Cross-chunk/preserve-modules targets and non-local export aliases
+            // have no target lexical SID to rename. Rename the consumer's exact nested
+            // binding instead (same machine as resolveWrapperConsumerShadows). Minify
+            // supplies unique names; direct eval/`with` consumers keep dynamic spellings.
+            if (self.manglerActive()) continue;
+            const csem = if (m.semantic) |*s| s else continue;
+            if (csem.scopes.len > 0 and csem.scopes[0].blocksMangling()) continue;
+            try self.renameConsumerScopeBindings(mod_i, m, csem, ref_name, name_to_owners, 1);
+        }
+    }
+
+    /// A CJS factory emits source scope zero inside a function. Its user
+    /// bindings can capture a helper provider's canonical global spelling,
+    /// although they are deliberately outside hasNestedBinding's scope 1+ set.
+    /// A removed helper import itself is not a physical factory-local shadow.
+    fn checkedRuntimeHelperImportLocalSid(module: *const Module, binding: ImportBinding) ?u32 {
+        if (!binding.is_helper) return null;
+        const local = module.checkedSourceImportLocalSymbol(binding) catch return null;
+        if (!local.isValid() or local.moduleIndex() != module.index) return null;
+        const local_sid = local.semanticIndex() orelse return null;
+        const sem = module.semantic orelse return null;
+        if (local_sid >= sem.symbols.items.len or sem.symbols.items[local_sid].kind != .import_binding) return null;
+        return local_sid;
+    }
+
+    fn helperFactoryScopeZeroShadow(self: *const Linker, m: *const Module, binding: ImportBinding, name: []const u8) bool {
+        if (!binding.is_helper or m.wrap_kind != .cjs) return false;
+        const sem = if (m.semantic) |*value| value else return false;
+        const local = checkedRuntimeHelperImportLocalSid(m, binding);
+        const selected = if (sem.scope_maps.len > 0) sem.scope_maps[0].get(name) else null;
+        const id = selected orelse {
+            for (sem.symbols.items, 0..) |symbol, raw| {
+                if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() != 0) continue;
+                if (local) |local_id| if (@as(usize, local_id) == raw and symbol.kind == .import_binding) continue;
+                self.validateTopLevelOwnerSpelling(m.*, sem, name, raw) catch continue;
+                return true;
+            }
+            return false;
+        };
+        if (id >= sem.symbols.items.len) return true;
+        // This is a classification gate, not a rename sink. If a present row
+        // cannot prove the exact factory-local owner, treat it as a possible
+        // shadow so the helper receives a collision-free provider alias.
+        self.validateScopeMapOwnerIdentity(m.*, sem, name, 0, id) catch return true;
+        if (sem.symbols.items[id].kind == .import_binding)
+            if (local) |local_id| if (id == local_id) return false;
+        return true;
+    }
+
+    /// unified_mangler.mangleAll() 을 호출하기 위한 입력 수집. `(module_index,
+    /// symbol_id)` 단위 후보를 개별 생성한다 (이름별 집계 없음). 결과는
+    /// caller 가 `deinit` 해야 함.
+    /// `chunk_modules` 가 non-null 이면 그 집합에 포함된 모듈만 mangle candidate / Phase B
+    /// 대상으로 삼는다 (#4045 per-chunk mangle). 나머지 모듈은 빈 입력으로 skip (bitset 만
+    /// 보존해 `unified_module_scopes` 인덱싱 유지). `extra_reserved` 는 cross-chunk import 로
+    /// 이 청크에 도입되는 이름 — 청크 내부 mangle 이 그 이름을 재사용하지 않도록 reserved 에
+    /// 합친다. 전역 mangle(`computeMangling`)은 `(null, &.{})` 로 호출해 기존 동작 유지.
+    pub fn collectUnifiedInput(
+        self: *const Linker,
+        chunk_modules: ?*const std.AutoHashMapUnmanaged(ModuleIndex, void),
+        extra_reserved: []const []const u8,
+    ) !UnifiedCollect {
+        const um = @import("../../../codegen/unified_mangler.zig");
+        // helper module / dead module / sem-less module 모두 같은 빈 입력으로
+        // Phase B 를 skip 시킨다.
+        const emptyInput = struct {
+            fn make(source: []const u8, bitset: std.DynamicBitSet) um.ModuleMangleInput {
+                return .{
+                    .scopes = &.{},
+                    .symbols = &.{},
+                    .scope_maps = &.{},
+                    .references = &.{},
+                    .source = source,
+                    .module_scope_symbols = bitset,
+                };
+            }
+        }.make;
+
+        const mod_count = self.graph.moduleCount();
+        const modules = try self.allocator.alloc(um.ModuleMangleInput, mod_count);
+        errdefer self.allocator.free(modules);
+
+        const bitsets = try self.allocator.alloc(std.DynamicBitSet, mod_count);
+        var created: usize = 0;
+        errdefer {
+            for (bitsets[0..created]) |*b| b.deinit();
+            self.allocator.free(bitsets);
+        }
+
+        // modules[i].cross_module_imports 의 backing slice 들. 각 모듈마다 별도
+        // alloc — deinit 시 일괄 free. emptyInput 케이스는 default &.{} 라 미할당.
+        var import_ref_slices: std.ArrayListUnmanaged([]const um.ImportRef) = .empty;
+        errdefer {
+            for (import_ref_slices.items) |s| self.allocator.free(s);
+            import_ref_slices.deinit(self.allocator);
+        }
+
+        var candidates: std.ArrayListUnmanaged(um.TopLevelCandidate) = .empty;
+        errdefer candidates.deinit(self.allocator);
+        var jsx_component_sources: std.AutoHashMapUnmanaged(um.ModuleSymKey, void) = .empty;
+        defer jsx_component_sources.deinit(self.allocator);
+
+        // 두 set 을 한 module pass 로 채운다:
+        //   - exported: candidate 단계 skip filter (entry export + external import 만)
+        //   - reserved: Phase A base54 회피 set (위 + non-external import binding 까지)
+        // (#2971) zod 의 \`class z\` 가 entry import alias \`z\` 와 충돌한 root cause —
+        // inline 처리되어 var 가 안 만들어지더라도 entry source 의 reference 식별자는
+        // 그대로 emit 되므로 mangler 가 같은 이름을 다른 binding 의 short name 으로
+        // 부여하면 SyntaxError. is_external 무관하게 reserved 에 등록.
+        var exported: std.StringHashMapUnmanaged(void) = .empty;
+        defer exported.deinit(self.allocator);
+        var reserved: std.StringHashMapUnmanaged(void) = .empty;
+        defer reserved.deinit(self.allocator);
+
+        // #4045: cross-chunk import 로 이 청크에 바인딩되는 이름(import binding local /
+        // deconflict alias). 청크 내부 mangle 이 같은 이름을 다른 binding 의 short name 으로
+        // 부여하면 cross-chunk 참조가 깨진다 → reserved 로 회피.
+        for (extra_reserved) |name| {
+            try reserved.put(self.allocator, name, {});
+        }
+
+        // Scope-hoisted output shares one top-level lexical environment. If a
+        // minified top-level declaration reuses an unresolved global name
+        // (`Set`, `Promise`, app-provided globals, ...), the declaration is
+        // hoisted and shadows that global even in modules evaluated earlier.
+        var global_it = self.reserved_globals.keyIterator();
+        while (global_it.next()) |name| {
+            try reserved.put(self.allocator, name.*, {});
+        }
+
+        var mit = self.graph.modulesIterator();
+        while (mit.next()) |m| {
+            if (m.is_entry_point) {
+                for (m.export_bindings) |eb| {
+                    const exported_name = eb.exported_name;
+                    const local_name = m.exportBindingLocalName(eb);
+                    try exported.put(self.allocator, exported_name, {});
+                    try exported.put(self.allocator, local_name, {});
+                    try reserved.put(self.allocator, exported_name, {});
+                    try reserved.put(self.allocator, local_name, {});
+                }
+            }
+            for (m.import_bindings) |ib| {
+                if (ib.import_record_index >= m.import_records.len) continue;
+                // External import bindings may not have a semantic local symbol when the
+                // import is only preserved for output syntax. In that case the scanner
+                // local name is the external contract we must not mangle.
+                // Reservation consumes a spelling, not a SID. Use the exact
+                // scanner-backed identity when available; stale/missing identity
+                // falls back to the scanner spelling instead of entering the
+                // strict accessor's panic path or trusting a different SID.
+                const local_name = if (m.checkedImportBindingIdentity(ib)) |identity|
+                    identity.name
+                else |_|
+                    ib.local_name;
+                try reserved.put(self.allocator, local_name, {});
+                if (m.import_records[ib.import_record_index].is_external) {
+                    try exported.put(self.allocator, local_name, {});
+                }
+            }
+            // Phase B 는 1-char binding 을 literal 로 보존한다 (mangler.zig
+            // shouldSkip `name.len <= 1`). bare scope-hoist 는 전 모듈이 한 scope
+            // 라, *nested* scope 의 1-char local (예: `for (let i=0; ...)`) 도
+            // 그 위치에서 free-ref 되는 Phase A top-level 이름과 같으면 shadow
+            // → 잘못된 binding 참조 (effect: `pipe`→`i` 가 Hash.js `for(let i)`
+            // 안에서 shadow → `i is not a function`). 기존 #2965 처리는
+            // module scope(scope_maps[0]) 1-char 만 reserved 에 넣어 nested 를
+            // 놓쳤다. 모든 scope 의 1-char 식별자를 Phase A reserved 에 등록해
+            // Phase A 가 그 이름을 다른 top-level 에 부여하지 못하게 한다.
+            // bounded: 1-char 이름은 최대 ~64종.
+            if (m.semantic) |sem| {
+                for (sem.scope_maps) |smap| {
+                    var sm_it = smap.iterator();
+                    while (sm_it.next()) |e| {
+                        if (e.key_ptr.len <= 1) try reserved.put(self.allocator, e.key_ptr.*, {});
+                    }
+                }
+            }
+        }
+
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+
+        // (#4586) run_before_main 모듈 인덱스를 **루프 전 1회** 수집. 아래 per-symbol mangle
+        // 제외 판정이 매번 findModuleByPath(O(N))를 재계산하면 O(mod×sym×rbm×N)이 되므로
+        // (RN 번들에서 수백만 비교) 집합으로 O(1) 조회한다. run_before_main_files 는 폴리필
+        // merge(bundler.zig)까지 반영된 authoritative 리스트.
+        var rbm_module_indices: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
+        defer rbm_module_indices.deinit(self.allocator);
+        for (self.graph.run_before_main_files) |p| {
+            if (self.graph.findModuleByPath(p)) |rbm| {
+                try rbm_module_indices.put(self.allocator, rbm.index, {});
+            }
+        }
+
+        // Collect importer-side JSX component requirements before building Phase A
+        // candidates. Graph iteration order is not guaranteed to visit a provider
+        // after every importer, so discovering these while visiting candidates can
+        // leave an already-created provider candidate lowercase-safe by accident.
+        var jsx_importer_it = self.graph.modulesIterator();
+        while (jsx_importer_it.next()) |importer| {
+            if (self.graph.jsx_runtime != .preserve) break;
+            for (importer.import_bindings) |ib| {
+                if (!preservedJsxImportRequiresUppercase(importer, ib)) continue;
+
+                const source: ?bundler_symbol.SymbolRef = blk: {
+                    if (ib.import_record_index < importer.import_records.len) {
+                        const target = importer.import_records[ib.import_record_index].resolved;
+                        if (!target.isNone()) {
+                            if (self.resolveSemanticExportSource(target, ib.imported_name)) |sr| break :blk sr;
+                        }
+                    }
+                    switch (ib.symbol) {
+                        .semantic => break :blk ib.symbol,
+                        .alias => |a| {
+                            if (a.module.isNone()) break :blk null;
+                            break :blk self.resolveSemanticExportSource(a.module, ib.imported_name);
+                        },
+                    }
+                };
+                if (source) |sr| {
+                    if (sr == .semantic) {
+                        try jsx_component_sources.put(self.allocator, .{
+                            .module_index = @backingInt(sr.semantic.module),
+                            .symbol_id = @backingInt(sr.semantic.symbol),
+                        }, {});
+                    }
+                }
+            }
+        }
+
+        for (0..mod_count) |mi| {
+            const m = self.getModule(@intCast(mi)).?;
+            const sem_opt = m.semantic;
+
+            // #4045 per-chunk mangle: 이 청크에 속하지 않은 모듈은 candidate / Phase B
+            // 양쪽 제외 (emptyInput). 다른 청크 모듈의 심볼은 이 청크 mangle 에서 이름을
+            // 받지 않으며, cross-chunk 로 참조되는 이름은 extra_reserved 가 이미 보호한다.
+            // bitset 슬롯은 unified_module_scopes 인덱싱(metadata) 때문에 유지하되, 청크
+            // 비포함 모듈은 그 청크 emit 시 읽히지 않으므로 0-bit 로 할당 — 다청크 빌드에서
+            // 청크마다 전체 모듈 sym_count 만큼 bit storage 를 잡던 비용을 제거한다(#4 효율).
+            const in_chunk = if (chunk_modules) |cm| cm.contains(@as(ModuleIndex, @fromBackingInt(@intCast(mi)))) else true;
+            const sym_count = if (in_chunk) (if (sem_opt) |s| s.symbols.items.len else 0) else 0;
+            bitsets[created] = try std.DynamicBitSet.initEmpty(self.allocator, sym_count);
+            created += 1;
+
+            if (!in_chunk) {
+                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                continue;
+            }
+
+            // tree-shake 후 dead 로 판정된 모듈은 후보에서 제외 — 짧은 이름 풀이
+            // emit 안 될 binding 으로 잠식되는 회귀 방지. tree_shaker_active=false
+            // 일 땐 is_included 가 default false 라 잘못 skip 되므로 active 일 때만 가드.
+            if (self.tree_shaker_active and !m.is_included) {
+                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                continue;
+            }
+
+            // #1961 PR 1h: ZNTC runtime helper virtual module 의 top-level 식별자
+            // (`$aS` / `$gn` 등) 는 transformer 가 이미 축약 이름으로 emit 한 결과.
+            // mangler 가 추가 rename 하면 cross-module binding 이 깨진다 (main 의
+            // `$aS` import 호출 site 와 helper 의 var declaration 이 다른 이름).
+            // helper module 은 후보 / Phase B 양쪽 skip — modules[mi] 는 빈 entry 로 init.
+            const is_helper_module = helper_modules.isVirtualId(m.path);
+            if (is_helper_module) {
+                if (sem_opt) |sem| {
+                    if (sem.scopes.len == 0 or !sem.scopes[0].blocksMangling()) {
+                        for (sem.symbols.items, 0..) |*sym, si| {
+                            const sk = sym.synthetic_kind orelse continue;
+                            switch (sk) {
+                                .cjs_exports, .cjs_require, .esm_init => {},
+                                else => continue,
+                            }
+                            // (#4532 증상1 minify) preserve-modules 는 래퍼 심볼을 canonical 로 emit
+                            // (preserveModulesWrapperChunk) 하므로 mangle 후보에서 제외 — wrapped
+                            // 헬퍼 virtual module 도 자기 chunk 라 동일 규칙. 아래 line 1832 의 일반
+                            // synthetic 루프 가드와 대칭.
+                            if (self.graph.preserve_modules) continue;
+                            // RFC #3940 L.4c: dedup key 도 build-scope rename_table 경유. miss → synthetic_name.
+                            const key = self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(mi))), si)) orelse sym.preferredOutputName(m.source);
+                            if (key.len <= 1) continue;
+                            if (exported.contains(key)) continue;
+                            try candidates.append(self.allocator, .{
+                                .module_index = @intCast(mi),
+                                .symbol_id = @intCast(si),
+                                .name = key,
+                                .ref_count = @max(1, self.manglingReferenceCount(m.index, si, sym.reference_count)),
+                                .module_path = m.path,
+                                .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and sym.requires_uppercase_first_char,
+                            });
+                        }
+                    }
+                }
+                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                continue;
+            }
+
+            if (sem_opt) |sem| {
+                // Textual scope aliases can share one exact binding. Keep
+                // eligibility/reservation checks, but allocate its Phase A name
+                // only once, including the synthetic-symbol pass below.
+                var candidate_symbols = try std.DynamicBitSet.initEmpty(self.allocator, sym_count);
+                defer candidate_symbols.deinit();
+                const blocks = sem.scopes.len > 0 and sem.scopes[0].blocksMangling();
+                if (sem.scope_maps.len > 0) {
+                    var sit = sem.scope_maps[0].iterator();
+                    while (sit.next()) |entry| {
+                        const sym_name = entry.key_ptr.*;
+                        const sym_idx_usize = entry.value_ptr.*;
+                        // Root-map entries select the exact SID passed to the
+                        // mangler. Prove that the row spelling and semantic
+                        // owner agree before using it as a candidate or bitset
+                        // index; stale aliases must fail closed.
+                        try self.validateManglerRootMapOwner(m.*, &sem, sym_name, sym_idx_usize);
+                        if (sym_idx_usize >= sym_count) continue;
+                        const sym_idx: u32 = @intCast(sym_idx_usize);
+
+                        // Phase B 는 module scope 심볼 skip (Phase A 담당).
+                        bitsets[mi].set(sym_idx_usize);
+
+                        if (blocks) continue;
+                        // The CJS callback parameter and its body references
+                        // share one SymbolId. Keep that identity canonical for
+                        // Metro and for the existing wrapper-mangle kill switch.
+                        if (m.wrap_kind == .cjs and
+                            (self.graph.resolve_cache.platform == .react_native or cjs_wrap_mangle_disabled.enabled()) and
+                            (std.mem.eql(u8, sym_name, "exports") or std.mem.eql(u8, sym_name, "module")))
+                        {
+                            try reserved.put(self.allocator, sym_name, {});
+                            continue;
+                        }
+                        if (exported.contains(sym_name)) continue;
+                        const is_jsx_component = jsx_component_sources.contains(.{
+                            .module_index = @intCast(mi),
+                            .symbol_id = sym_idx,
+                        });
+                        if (sym_name.len <= 1 and !is_jsx_component) {
+                            // candidate skip 한 1-char binding 도 reserved 에 등록 (#2965).
+                            // entry deepEntry 의 \`const e = ...\` 같은 짧은 식별자는
+                            // mangle 안 되고 source 그대로 emit 되므로 internal binding 의
+                            // mangle 결과로 동일 이름 부여 시 충돌 — three 의 \`class e\` ↔
+                            // entry \`const e = new Euler(...)\` 가 그 케이스.
+                            try reserved.put(self.allocator, sym_name, {});
+                            continue;
+                        }
+                        if (std.mem.eql(u8, sym_name, "default")) continue;
+                        if (std.mem.eql(u8, sym_name, "arguments")) continue;
+
+                        const sym = &sem.symbols.items[sym_idx];
+                        if (sym.kind == .import_binding) continue;
+                        // synthetic default 는 아래 별도 루프가 처리 —
+                        // 같은 symbol 을 candidates 에 중복 추가하면
+                        // mangleAll 의 renames.put 이 이전 value 를 덮어써 leak.
+                        if (sym.synthetic_kind == .default_export) continue;
+                        // statement-level dead 가드 — esbuild Part.IsLive / rolldown
+                        // stmt_info_included 와 동일 효과. tree_shaker reconcile + namespace
+                        // getter dead-export skip 과 같은 진실의 원천.
+                        if (self.tree_shaker_active and !m.isStatementAliveBySym(sym_idx_usize)) continue;
+
+                        // RFC #3940 L.4c: dedup key 를 build-scope rename_table 경유 (parity 로 동치).
+                        const key = self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(mi))), sym_idx)) orelse sym_name;
+                        if (key.len <= 1 and !is_jsx_component) {
+                            // canonical_name 이 sym_name 과 다른 1-char 케이스도 reserve
+                            // (위 sym_name 분기와 대칭 — #2965).
+                            try reserved.put(self.allocator, key, {});
+                            continue;
+                        }
+                        if (exported.contains(key)) continue;
+
+                        if (candidate_symbols.isSet(sym_idx_usize)) continue;
+                        candidate_symbols.set(sym_idx_usize);
+                        try candidates.append(self.allocator, .{
+                            .module_index = @intCast(mi),
+                            .symbol_id = sym_idx,
+                            .name = key,
+                            .ref_count = self.manglingReferenceCount(m.index, sym_idx, sym.reference_count),
+                            .module_path = m.path,
+                            .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and
+                                (sym.requires_uppercase_first_char or is_jsx_component),
+                        });
+                    }
+                }
+
+                if (!blocks) {
+                    for (sem.symbols.items, 0..) |*sym, si| {
+                        const sk = sym.synthetic_kind orelse continue;
+                        switch (sk) {
+                            .implicit_arguments => continue,
+                            .default_export, .cjs_exports, .cjs_require, .esm_init, .namespace_iife_parameter, .enum_iife_parameter, .runtime_helper_preamble, .runtime_helper_import, .worklet_factory_local, .enum_iife_member, .cjs_wrapper_exports_parameter, .cjs_wrapper_module_parameter, .cjs_runtime_factory, .cjs_runtime_internal_local, .esm_runtime_internal_local, .esm_interop_runtime_internal_local, .hmr_runtime_internal_local, .bundler_runtime_helper, .require_shim_local, .optional_catch_binding, .stage3_metadata_binding, .stage3_class_this_binding, .stage3_class_decorator_binding, .stage3_member_decorator_binding, .generator_state_parameter, .class_super_parameter, .new_target_capture_binding, .this_capture_binding, .arguments_capture_binding, .class_self_write_binding, .class_self_alias_binding, .anonymous_class_export_binding, .anonymous_class_expression_binding, .block_scoping_loop_binding, .for_of_step_binding, .object_super_home_binding, .block_scoping_loop_ret_binding, .tagged_template_function_binding, .standalone_temp_binding, .standalone_generated_binding, .lexical_initialization_flag => {},
+                        }
+                        // Tagged-template caches are ordinary program-scope
+                        // function declarations and were already collected from
+                        // scope_maps[0] above. Their post-graph marker carries the
+                        // output-name hint; it must not add a second mangle
+                        // candidate for the same exact SymbolId.
+                        if (sk == .tagged_template_function_binding) continue;
+                        if (sk == .runtime_helper_import) {
+                            if (sym.kind != .import_binding or sym.scope_id.isNone() or
+                                sym.scope_id.toIndex() != 0 or sym.output_name_hint.len == 0 or
+                                !std.mem.eql(u8, sym.synthetic_name, sym.output_name_hint))
+                                return error.InvalidRuntimeHelperImportMangleBinding;
+                            // Generated helper import locals are owned by the program
+                            // scope even when a same-spelled user binding occupies the
+                            // scope map's single textual key. Include both exact IDs in
+                            // the minifier's module-scope candidate set.
+                            bitsets[mi].set(si);
+                        }
+                        if (sk == .enum_iife_member) continue;
+                        if (sk == .cjs_runtime_internal_local) continue;
+                        if (sk == .esm_runtime_internal_local) continue;
+                        if (sk == .esm_interop_runtime_internal_local) continue;
+                        if (sk == .hmr_runtime_internal_local) continue;
+                        // The graph-wide CJS runtime helper is emitted by the
+                        // preamble; reserveCjsRuntimeName assigns its selected
+                        // output spelling to the canonical helper SymbolId.
+                        if (sk == .cjs_runtime_factory) continue;
+                        // The graph-level binary helper is assigned explicitly
+                        // by reserveToBinaryRuntimeName, not a source scope map.
+                        if (sk == .bundler_runtime_helper) continue;
+                        // The createRequire import local is output-unit scoped
+                        // and receives its exact name during preamble emission.
+                        if (sk == .require_shim_local) continue;
+                        // Unshadowed CJS callback parameters have a compatibility
+                        // alias in the source root map and are candidates there.
+                        // A lexical conflict keeps its parameter in the virtual
+                        // callback scope and receives an explicit collision-free
+                        // rename in assignCjsWrapperParameterAliases above.
+                        if (sk == .cjs_wrapper_exports_parameter or sk == .cjs_wrapper_module_parameter) continue;
+                        if (sk == .namespace_iife_parameter or sk == .enum_iife_parameter or sk == .runtime_helper_preamble) {
+                            // Keep virtual output-owned binding names reserved
+                            // so another linked symbol cannot capture them.
+                            try reserved.put(self.allocator, sym.synthetic_name, {});
+                            continue;
+                        }
+                        // default_export 는 wrapper 와 달리 cross-module emit 보장이 없다 —
+                        // ref=0 이면 어디서도 import 하지 않아 codegen 이 binding 을 emit
+                        // 하지 않는다. 그런 candidate 는 mangle 풀에서 제외.
+                        if (sk == .default_export and self.manglingReferenceCount(m.index, si, sym.reference_count) == 0) continue;
+                        // (#4532 증상1 minify) preserve-modules 는 래퍼 심볼(exports_X/init_X/
+                        // require_X)을 **canonical(미-mangle) 이름**으로 emit 한다 —
+                        // `preserveModulesWrapperChunk`(chunks.zig #4528)가 wrapper export/declaration
+                        // 을 `wrapperNamesFor(em, null)`(rename_table 미사용)로 직접 찍는다. mangle
+                        // 하면 본문(codegen rename)은 `var n={}`·`__export(n,…)` 인데 wrapper export
+                        // 는 canonical `exports_b` 라 undefined → ReferenceError. splitting 은 wrapper
+                        // 를 rename_table 경유로 브리지하므로 mangle 해도 일관돼 제외하지 않는다.
+                        // default_export 는 canonical wrapper 경로가 아니라 일반 export 브리지라 제외 안 함.
+                        if (self.graph.preserve_modules and sk != .default_export) continue;
+                        // (#4586) run_before_main 모듈의 래퍼 init/require 는 entry 청크가 **cross-chunk**
+                        // 로 참조(emitRunBeforeMainCrossImports)하는데 per-chunk mangle 은 그걸 모른다.
+                        // mangle 하면 common 청크는 `exports.n`(mangled)인데 entry 는 canonical `init_X`
+                        // 를 참조 → `init_X is not a function`(#4579 계열 rename_table 타이밍). RBM 은
+                        // 드물어(RN) canonical 유지의 size 비용 무시 가능 → mangle 후보서 제외.
+                        if ((sk == .esm_init or sk == .cjs_require) and rbm_module_indices.contains(m.index)) continue;
+                        // RFC #3940 L.4c: dedup key 를 build-scope rename_table 경유 (parity 로 동치).
+                        const key = self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(mi))), si)) orelse sym.preferredOutputName(m.source);
+                        if (key.len <= 1) continue;
+                        if (exported.contains(key)) continue;
+
+                        // 래퍼 심볼(`init_<path>`, `exports_<path>`)은 소스 AST가 아니라
+                        // 번들러가 직접 emit하므로 semantic reference_count가 보통 0이다.
+                        // 그래도 선언과 cross-module 호출에 실제로 등장하고 RN 번들에서는
+                        // 매우 길어지므로, 작은 0이 아닌 가중치로 최상위 망글 후보에 남긴다.
+                        const weighted_count = self.manglingReferenceCount(m.index, si, sym.reference_count);
+                        const ref_count: u32 = if ((sk == .cjs_exports or sk == .cjs_require or sk == .esm_init) and weighted_count == 0)
+                            1
+                        else
+                            weighted_count;
+
+                        if (candidate_symbols.isSet(si)) continue;
+                        candidate_symbols.set(si);
+                        // Phase A owns this actual synthetic SID even when its
+                        // lexical scope is nested. Phase B must not rename it again.
+                        bitsets[mi].set(si);
+                        try candidates.append(self.allocator, .{
+                            .module_index = @intCast(mi),
+                            .symbol_id = @intCast(si),
+                            .name = key,
+                            .ref_count = ref_count,
+                            .module_path = m.path,
+                            .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and sym.requires_uppercase_first_char,
+                        });
+                    }
+                }
+
+                // cross_module_imports: 이 모듈이 import 한 cross-module symbol 의
+                // source 위치 (= per_mod_reserved 에 broadcast → Phase B nested 가
+                // 그 mangled 이름 회피). RFC #3288 (b): `.alias` (re-export chain
+                // 중간 노드) 도 resolveExportChain 으로 궁극 `.semantic` source 를
+                // 도출해 포함 — 누락 시 bare scope-hoist 후 nested 가 re-export
+                // source 이름을 재사용해 silent-broken (PR (a) collision assert 가
+                // 이 누락을 잡도록 설계됨). 미해결/순환은 외부·shim 이라 mangle
+                // 대상 아님 → skip 안전.
+                var ir_buf: std.ArrayListUnmanaged(um.ImportRef) = .empty;
+                errdefer ir_buf.deinit(self.allocator);
+                const appendSem = struct {
+                    fn f(la: std.mem.Allocator, buf: *std.ArrayListUnmanaged(um.ImportRef), graph: *const ModuleGraph, sr: bundler_symbol.SymbolRef) !void {
+                        if (sr != .semantic) return;
+                        const s = sr.semantic;
+                        if (s.module.isNone() or s.symbol.isNone()) return;
+                        try buf.append(la, .{
+                            .source_module_index = @backingInt(s.module),
+                            .source_symbol_id = @backingInt(s.symbol),
+                        });
+                        if (graph.getModule(s.module)) |provider| {
+                            if (provider.wrap_kind == .esm) {
+                                const initializer = try provider.esmInitSymbol();
+                                if (s.symbol != initializer.inner) try buf.append(la, .{
+                                    .source_module_index = @backingInt(initializer.module),
+                                    .source_symbol_id = @backingInt(initializer.inner),
+                                });
+                            }
+                        }
+                    }
+                }.f;
+                for (m.import_bindings) |ib| {
+                    if (ib.import_record_index < m.import_records.len) {
+                        const target = m.import_records[ib.import_record_index].resolved;
+                        if (!target.isNone()) if (self.getModule(@backingInt(target))) |provider| {
+                            if (provider.wrap_kind == .esm) {
+                                const init_ref = try provider.esmInitSymbol();
+                                try appendSem(self.allocator, &ir_buf, self.graph, init_ref.toRef());
+                                // Native environments project source named/default
+                                // reads through this exact provider namespace too.
+                                // Reserve its SID in consumer nested scopes before
+                                // selecting their final names, just like import *.
+                                if (ib.kind == .namespace or (ib.callsite_target == null and
+                                    @import("../emission/runtime/native_async_module_plan.zig").contains(self.graph, m) and
+                                    @import("../emission/runtime/native_async_module_plan.zig").contains(self.graph, provider)))
+                                    try appendSem(self.allocator, &ir_buf, self.graph, (try provider.esmNamespaceSymbol()).toRef());
+                            }
+                        };
+                    }
+                    if (self.usesCjsLiveWrapperNamespaces()) if (self.getResolvedBinding(@intCast(mi), ib.local_span)) |binding| {
+                        const owner_index = @backingInt(binding.canonical.module_index);
+                        if (self.isCrossChunkConsumer(@intCast(mi), owner_index)) if (self.getModule(owner_index)) |owner| {
+                            if (owner.wrap_kind == .esm)
+                                try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef());
+                        };
+                    };
+                    if (ib.kind == .namespace) {
+                        // import * as ns: codegen 이 ns.<prop> 를 target export 의
+                        // canonical 직접 참조로 rewrite (ns_member_rewrites). 그
+                        // source top-level 의 mangled 이름이 importer per_mod_reserved
+                        // 에 없으면 nested 가 재사용 → silent-broken (`.alias` 와
+                        // 평행, RFC #3288). namespace_used_properties 로 정밀 좁히고
+                        // null(동적 접근/탈출) 은 보수적 전체 export.
+                        if (ib.import_record_index >= m.import_records.len) continue;
+                        const tgt = m.import_records[ib.import_record_index].resolved;
+                        if (tgt.isNone()) continue;
+                        const tm = self.getModule(@backingInt(tgt)) orelse continue;
+                        if (ib.namespace_used_properties) |props| {
+                            for (props) |p| {
+                                if (self.resolveSemanticExportSource(tgt, p)) |sr|
+                                    try appendSem(self.allocator, &ir_buf, self.graph, sr);
+                            }
+                        } else {
+                            for (tm.export_bindings) |eb| {
+                                if (self.resolveSemanticExportSource(tgt, eb.exported_name)) |sr|
+                                    try appendSem(self.allocator, &ir_buf, self.graph, sr);
+                            }
+                        }
+                        continue;
+                    }
+                    // 일반 named import 도 codegen/metadata 는 resolveExportChain 결과
+                    // (최종 export source)를 직접 참조로 rewrite 할 수 있다. importer 의
+                    // Phase B local 이름이 그 최종 source 의 Phase A mangled 이름을
+                    // 재사용하면 bare scope-hoist 에서 `COLORS.white` → `local.white`
+                    // 같은 silent-broken 이 발생하므로, import record 의 resolved module
+                    // 기준으로 먼저 궁극 `.semantic` source 를 예약한다.
+                    if (ib.import_record_index < m.import_records.len) {
+                        const tgt = m.import_records[ib.import_record_index].resolved;
+                        if (!tgt.isNone()) {
+                            if (self.resolveSemanticExportSource(tgt, ib.imported_name)) |sr| {
+                                try appendSem(self.allocator, &ir_buf, self.graph, sr);
+                                continue;
+                            }
+                        }
+                    }
+                    // fallback: 미해결/순환/non-semantic 은 외부·shim 이라 mangle 대상이
+                    // 아니지만, populateImportSymbols 가 이미 source-side symbol 을 넣은
+                    // 단순 import 는 기존 경로로 보존한다.
+                    const sr: bundler_symbol.SymbolRef = switch (ib.symbol) {
+                        .semantic => ib.symbol,
+                        .alias => |a| blk: {
+                            if (a.module.isNone()) continue;
+                            break :blk self.resolveSemanticExportSource(a.module, ib.imported_name) orelse continue;
+                        },
+                    };
+                    try appendSem(self.allocator, &ir_buf, self.graph, sr);
+                }
+                for (m.import_records) |record| {
+                    const use = Module.esmRecordWrapperUse(record.kind);
+                    if (use == .none or record.resolved.isNone()) continue;
+                    const owner = self.getModule(@backingInt(record.resolved)) orelse continue;
+                    if (owner.wrap_kind != .esm or (self.tree_shaker_active and !owner.is_included)) continue;
+                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmInitSymbol()).toRef());
+                    if (use == .init_and_namespace)
+                        try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef());
+                }
+                for (m.export_bindings) |binding| {
+                    const source = m.esmReExportWrapperSource(binding) orelse continue;
+                    const owner = self.getModule(@backingInt(source)) orelse continue;
+                    if (owner.wrap_kind != .esm or (self.tree_shaker_active and !owner.is_included)) continue;
+                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmInitSymbol()).toRef());
+                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef());
+                }
+                const ir_owned = try ir_buf.toOwnedSlice(self.allocator);
+                try import_ref_slices.append(self.allocator, ir_owned);
+
+                modules[mi] = .{
+                    .scopes = sem.scopes,
+                    .symbols = sem.symbols.items,
+                    .scope_maps = sem.scope_maps,
+                    .references = sem.references,
+                    .source = m.source,
+                    .module_scope_symbols = bitsets[mi],
+                    .cross_module_imports = ir_owned,
+                    .wrapper_isolated = m.wrap_kind.isWrapped(),
+                    .preserve_jsx_components = self.graph.jsx_runtime == .preserve,
+                };
+            } else {
+                modules[mi] = emptyInput(m.source, bitsets[mi]);
+            }
+        }
+
+        for (candidates.items) |*candidate| {
+            if (jsx_component_sources.contains(.{
+                .module_index = candidate.module_index,
+                .symbol_id = candidate.symbol_id,
+            })) candidate.requires_uppercase_first_char = true;
+        }
+
+        // reserved 를 owned slice 로 직접 alloc — ArrayList 중간단계 생략.
+        // string 자체는 module source 가 소유, slice 만 새 array 로 복사.
+        const reserved_names = try self.allocator.alloc([]const u8, reserved.count());
+        errdefer self.allocator.free(reserved_names);
+        var ri: usize = 0;
+        var rit = reserved.iterator();
+        while (rit.next()) |entry| : (ri += 1) reserved_names[ri] = entry.key_ptr.*;
+
+        return .{
+            .top_level_candidates = try candidates.toOwnedSlice(self.allocator),
+            .modules = modules,
+            .bitsets = bitsets,
+            .reserved_names = reserved_names,
+            .import_ref_slices = try import_ref_slices.toOwnedSlice(self.allocator),
+            .allocator = self.allocator,
+        };
+    }
+
+    /// minify 활성화 시, scope hoisting 후 모든 top-level 이름을 짧은 이름으로 교체.
+    /// computeRenames 이후에 호출해야 함 (충돌 해결 완료 상태).
+    ///
+    /// #1760: unified `mangleAll()` 한 번의 호출로 top-level + nested 모두 결정.
+    /// Phase A 결과는 `rename_table` 에 주입, Phase B 결과는
+    /// linker 필드에 보관되어 `metadata.buildMetadataForAst` 가 조회 (Step 3c).
+    pub fn computeMangling(self: *Linker) !void {
+        var scope = profile.begin(.link_compute_mangling);
+        defer scope.end();
+        try self.collectReservedGlobals();
+        // 전역 mangle: 청크 필터 없음(null), cross-chunk 예약 없음.
+        try self.runUnifiedMangle(null, &.{});
+    }
+
+    /// `collectUnifiedInput` → `mangleAll` → Phase A 주입 → Phase B 보관 시퀀스.
+    /// 전역(`computeMangling`)과 per-chunk(`computeChunkMangling`)가 공유한다. 호출자가
+    /// `chunk_modules`/`extra_reserved` 와 `reserved_globals`(전역=collectReservedGlobals,
+    /// per-chunk=청크 unresolved)를 미리 세팅한다.
+    fn runUnifiedMangle(
+        self: *Linker,
+        chunk_modules: ?*const std.AutoHashMapUnmanaged(ModuleIndex, void),
+        extra_reserved: []const []const u8,
+    ) !void {
+        var collected = try self.collectUnifiedInput(chunk_modules, extra_reserved);
+        // bitsets 는 성공 시 takeBitsets 로 linker 이관, 그 전에 에러나면 여기서 해제
+        // (mangleAll / dupe OOM 누수 방지). takeBitsets 후엔 collected.bitsets=&.{} 라
+        // errdefer 가 실행돼도 빈 슬라이스 — 단, takeBitsets 뒤엔 try 가 없어 미실행.
+        errdefer {
+            for (collected.bitsets) |*b| b.deinit();
+            self.allocator.free(collected.bitsets);
+        }
+        // candidates/modules/reserved/import_refs 는 성공/실패 공통 해제.
+        defer {
+            self.allocator.free(collected.top_level_candidates);
+            self.allocator.free(collected.modules);
+            self.allocator.free(collected.reserved_names);
+            for (collected.import_ref_slices) |s| self.allocator.free(s);
+            self.allocator.free(collected.import_ref_slices);
+        }
+
+        var result = try unified_mangler.mangleAll(self.allocator, .{
+            .modules = collected.modules,
+            .top_level_candidates = collected.top_level_candidates,
+            .global_reserved = collected.reserved_names,
+        });
+        // result 소유권을 linker 로 이관 (deinit 은 linker.deinit 이 담당).
+        errdefer result.deinit();
+
+        try self.injectPhaseARenames(collected.top_level_candidates, &result);
+
+        // mangle_report / mangle_dump 진단은 *전역* mangle(chunk_modules==null)에서만 낸다.
+        // per-chunk(splitting)에서 내면 top_level 이 청크마다 덮어써지고 recordNested 가
+        // 모듈을 청크 수만큼 중복 기록한다 — 리팩터 전 computeChunkMangling 은 두 블록 다
+        // 없었으므로 동작 보존.
+        if (chunk_modules == null) {
+            if (self.mangle_report) |r| {
+                r.top_level = result.phase_a;
+                r.top_level_reserved_pool = result.phase_a.reserved_size;
+                for (result.phase_b_modules, 0..) |stats, mi| {
+                    const m = self.getModule(@intCast(mi)) orelse continue;
+                    try r.recordNested(m.path, stats);
+                }
+            }
+        }
+
+        if (chunk_modules == null and debug_log.enabled(.mangle_dump)) {
+            debug_log.print(.mangle_dump, "module\tsymbol_id\torig\tmangled\tref_count\tkind\tmod_included\n", .{});
+            for (collected.top_level_candidates) |cand| {
+                const key: unified_mangler.ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
+                const mangled = result.renames.get(key) orelse cand.name;
+                const cand_mod = self.getModule(cand.module_index) orelse continue;
+                const sem = cand_mod.semantic orelse continue;
+                if (cand.symbol_id >= sem.symbols.items.len) continue;
+                const sym = &sem.symbols.items[cand.symbol_id];
+                const kind_str = if (sym.synthetic_kind) |sk| @tagName(sk) else "user";
+                debug_log.print(.mangle_dump, "{s}\t{d}\t{s}\t{s}\t{d}\t{s}\t{}\n", .{
+                    cand_mod.path,
+                    cand.symbol_id,
+                    cand.name,
+                    mangled,
+                    cand.ref_count,
+                    kind_str,
+                    cand_mod.is_included,
+                });
+            }
+        }
+
+        self.unified_result = result;
+        self.unified_module_scopes = collected.takeBitsets();
+    }
+
+    /// `mangleAll` 의 Phase A(top-level) 결과를 `rename_table` 에 주입한다.
+    /// dup 는 canonical_strings 가 소유. result.renames 의 원본 문자열은 linker.deinit
+    /// 이 해제 — Phase A 값은 이중 보관이지만 단순성 우선.
+    fn injectPhaseARenames(
+        self: *Linker,
+        candidates: []const unified_mangler.TopLevelCandidate,
+        result: *const unified_mangler.UnifiedMangleResult,
+    ) !void {
+        for (candidates) |cand| {
+            const key: unified_mangler.ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
+            const mangled = result.renames.get(key) orelse continue;
+            const cand_mod = self.getModule(cand.module_index) orelse continue;
+            const sem = cand_mod.semantic orelse continue;
+            if (cand.symbol_id >= sem.symbols.items.len) continue;
+            const dup = try self.allocator.dupe(u8, mangled);
+            const id = bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(cand.module_index))), cand.symbol_id);
+            try self.assignSymbolCanonical(id, dup);
+        }
+    }
+
+    /// 다른 모듈의 리네임 대상으로 이미 할당된 이름인지 O(1) 확인.
+    fn isCanonicalNameTaken(self: *const Linker, name: []const u8) bool {
+        return self.canonical_names_used.contains(name);
+    }
+
+    // ── cross-chunk 전역 일관 네이밍(RFC #3940 / #4101) ─────────────────────────
+
+    /// `(canonical_module, export_name)` 의 cross-chunk 전역 이름을 등록. `global_name` 은
+    /// owned(caller 가 dupe 해 넘김) — 맵이 소유하고 `clearCrossChunkGlobalNames`/`deinit` 에서
+    /// 해제. `export_name` 키는 borrow(export binding 소유, bundle 수명 안정).
+    pub fn putCrossChunkGlobalName(self: *Linker, module_index: u32, export_name: []const u8, global_name: []const u8) !void {
+        const gop = try self.cross_chunk_global_names.getOrPut(self.allocator, module_index);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        // 같은 (mod, name) 재등록 시 이전 owned value 해제(leak 방지).
+        if (try gop.value_ptr.fetchPut(self.allocator, export_name, global_name)) |old| {
+            self.allocator.free(old.value);
+        }
+    }
+
+    /// cross-chunk 전역 이름 조회. 없으면 null(호출처는 기존 per-chunk fallback).
+    pub fn getCrossChunkGlobalName(self: *const Linker, module_index: u32, export_name: []const u8) ?[]const u8 {
+        const inner = self.cross_chunk_global_names.get(module_index) orelse return null;
+        return inner.get(export_name);
+    }
+
+    /// (#4572) per-chunk consumer-local import 이름 등록. `local_name` 을 맵이 dupe 소유.
+    /// key 는 `(canonical_module, export_name)` — import 블록이 그 sym 을 소비자-로컬로 deconflict
+    /// 한 이름(예 `tag$3`). `export_name` 키는 borrow(sym.name, bundle 수명).
+    pub fn putConsumerImportLocal(self: *Linker, module_index: u32, export_name: []const u8, local_name: []const u8) !void {
+        try self.putConsumerImportTarget(module_index, export_name, local_name, .binding, null);
+    }
+
+    /// Only the live-import producer builds this expression from its actual
+    /// namespace holder and export key; consumers do not infer roles from text.
+    /// property_value is an ECMAScript StringValue, never an identifier or
+    /// quoted-literal spelling. Backslashes and quote characters stay data.
+    pub fn putConsumerImportMember(self: *Linker, module_index: u32, export_name: []const u8, namespace_name: []const u8, property_value: []const u8) !void {
+        const names = @import("identifier_name.zig");
+        if (!try names.isBindingName(self.allocator, namespace_name, isReservedName) or
+            !std.unicode.utf8ValidateSlice(property_value)) return error.InvalidConsumerImportMember;
+        const access = if (std.mem.indexOfScalar(u8, property_value, '\\') == null and names.isIdentifierName(property_value))
+            try std.fmt.allocPrint(self.allocator, ".{s}", .{property_value})
+        else blk: {
+            const quoted_value = try std.json.Stringify.valueAlloc(self.allocator, property_value, .{});
+            defer self.allocator.free(quoted_value);
+            break :blk try std.fmt.allocPrint(self.allocator, "[{s}]", .{quoted_value});
+        };
+        defer self.allocator.free(access);
+        const expression = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ namespace_name, access });
+        defer self.allocator.free(expression);
+        try self.putConsumerImportTarget(module_index, export_name, expression, .namespace_member_expression, null);
+    }
+
+    /// The synchronous producer owns the physical require path and public
+    /// StringValue key. Read at reference time, even during importer reentry.
+    /// The comma removes the namespace receiver for imported calls and tags.
+    pub fn putConsumerImportRequireMember(self: *Linker, module_index: u32, export_name: []const u8, accessor: []const u8, key: []const u8, namespace: []const u8) !void {
+        const identifiers = @import("identifier_name.zig");
+        if (!try identifiers.isBindingName(self.allocator, accessor, isReservedName) or
+            !try identifiers.isBindingName(self.allocator, namespace, isReservedName)) return error.InvalidConsumerImportMember;
+        const quoted_key = try std.json.Stringify.valueAlloc(self.allocator, key, .{});
+        defer self.allocator.free(quoted_key);
+        const expression = try std.fmt.allocPrint(self.allocator, "(0,({s}||{s}())[{s}])", .{ namespace, accessor, quoted_key });
+        defer self.allocator.free(expression);
+        try self.putConsumerImportTarget(module_index, export_name, expression, .namespace_member_expression, if (self.graph.preserve_modules) .pm_require_member else .split_require_member);
+    }
+
+    /// Cross-chunk public names identify properties. For a mutable lexical
+    /// export the consumer must read the selected property on every access.
+    pub fn splitLexicalRead(self: *const Linker, consumer: u32, provider: u32, name: []const u8) ?[]const u8 {
+        if (self.format == .esm or self.graph.preserve_modules or !self.isCrossChunkConsumer(consumer, provider)) return null;
+        const target = self.getConsumerImportTarget(provider, name) orelse return null;
+        if (target.role != .namespace_member_expression or target.producer != .split_require_member) return null;
+        return target.text;
+    }
+
+    fn reserveSplitLexicalGetterGlobal(self: *Linker) !void {
+        if (self.format != .esm and self.graph.code_splitting and !self.graph.preserve_modules and self.graph.lexical_tdz_builtin != null)
+            try self.reserved_globals.put(self.allocator, "Object", {});
+    }
+
+    pub fn putConsumerImportRequireDefault(self: *Linker, module_index: u32, export_name: []const u8, accessor: []const u8) !void {
+        if (!try @import("identifier_name.zig").isBindingName(self.allocator, accessor, isReservedName)) return error.InvalidConsumerImportMember;
+        const expression = try std.fmt.allocPrint(self.allocator, "{s}()", .{accessor});
+        defer self.allocator.free(expression);
+        try self.putConsumerImportTarget(module_index, export_name, expression, .namespace_member_expression, .pm_require_default);
+    }
+
+    fn putConsumerImportTarget(self: *Linker, module_index: u32, export_name: []const u8, text: []const u8, role: ConsumerImportRole, producer: ?ConsumerImportProducer) !void {
+        const dup = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(dup);
+        const gop = try self.consumer_import_local.getOrPut(self.allocator, module_index);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        errdefer if (!gop.found_existing) {
+            gop.value_ptr.deinit(self.allocator);
+            _ = self.consumer_import_local.remove(module_index);
+        };
+        if (try gop.value_ptr.fetchPut(self.allocator, export_name, .{ .text = dup, .role = role, .producer = producer })) |old| {
+            self.allocator.free(old.value.text);
+        }
+    }
+
+    pub fn getConsumerImportTarget(self: *const Linker, module_index: u32, export_name: []const u8) ?ConsumerImportTarget {
+        const inner = self.consumer_import_local.get(module_index) orelse return null;
+        return inner.get(export_name);
+    }
+
+    /// Compatibility projection for existing import-emission callers.
+    pub fn getConsumerImportLocal(self: *const Linker, module_index: u32, export_name: []const u8) ?[]const u8 {
+        return if (self.getConsumerImportTarget(module_index, export_name)) |target| target.text else null;
+    }
+
+    /// (#4572) per-chunk 리셋 — 다음 청크 import 블록 전에 owned value 해제.
+    pub fn clearConsumerImportLocal(self: *Linker) void {
+        var reads = self.split_factory_reads.valueIterator();
+        while (reads.next()) |read| self.allocator.free(read.*);
+        self.split_factory_reads.clearRetainingCapacity();
+        var it = self.consumer_import_local.valueIterator();
+        while (it.next()) |inner| {
+            var vit = inner.valueIterator();
+            while (vit.next()) |v| self.allocator.free(v.text);
+            inner.deinit(self.allocator);
+        }
+        self.consumer_import_local.clearRetainingCapacity();
+    }
+
+    /// (#4120) consumer 모듈과 canonical 모듈이 *다른* 청크에 있는지. `module_to_chunk` 가
+    /// 세팅된 splitting emit 경로에서만 의미 있고, 미세팅(단일번들/finalize)이면 false(=same-chunk).
+    /// 둘 중 하나라도 청크 미배정(.none)이면 보수적으로 false(기존 same-chunk preamble 유지).
+    pub fn usesCjsLiveWrapperNamespaces(self: *const Linker) bool {
+        return self.format == .cjs and !self.graph.preserve_modules and !self.useDevModuleRegistry();
+    }
+
+    pub fn isCrossChunkConsumer(self: *const Linker, consumer_mod: u32, canonical_mod: u32) bool {
+        const m2c = self.module_to_chunk orelse return false;
+        if (consumer_mod >= m2c.len or canonical_mod >= m2c.len) return false;
+        const cc = m2c[consumer_mod];
+        const pc = m2c[canonical_mod];
+        if (cc.isNone() or pc.isNone()) return false;
+        return cc != pc;
+    }
+
+    /// (#4502) `module_index → ChunkIndex` raw 조회. 청크 컨텍스트가 없거나(단일 번들 /
+    /// preserve_modules) 미배정이면 `.none`. `ns_inline_cache` 의 emitter-청크 키 계산에 쓴다.
+    pub fn chunkOfModule(self: *const Linker, mod_idx: u32) types.ChunkIndex {
+        const m2c = self.module_to_chunk orelse return .none;
+        if (mod_idx >= m2c.len) return .none;
+        return m2c[mod_idx];
+    }
+
+    /// 전역 이름 맵 비우기 — owned value 해제 + inner 맵 deinit.
+    pub fn clearCrossChunkGlobalNames(self: *Linker) void {
+        // Namespace-global names borrow the owned values below. Remove their temporary
+        // reservation before freeing those values so no namespace-name key dangles.
+        var ns_it = self.ns_shared_global_names.iterator();
+        while (ns_it.next()) |entry| {
+            if (self.ns_shared_inline_cache.get(entry.key_ptr.module.toU32())) |shared| {
+                if (!std.mem.eql(u8, shared.var_name, entry.value_ptr.*)) _ = self.ns_shared_var_names.remove(entry.value_ptr.*);
+            } else _ = self.ns_shared_var_names.remove(entry.value_ptr.*);
+            self.allocator.free(entry.value_ptr.*);
+        }
+        self.ns_shared_global_names.clearRetainingCapacity();
+        var it = self.cross_chunk_global_names.valueIterator();
+        while (it.next()) |inner| {
+            var vit = inner.valueIterator();
+            while (vit.next()) |v| self.allocator.free(v.*);
+            inner.deinit(self.allocator);
+        }
+        self.cross_chunk_global_names.clearRetainingCapacity();
+    }
+
+    /// Assign an export's canonical spelling from its scanner-owned SymbolRef.
+    /// Return false only for a non-local export, whose alias identity is owned by
+    /// the export-chain path and may still use the legacy name contract.
+    fn putCanonicalNameForLocalExport(
+        self: *Linker,
+        module_index: u32,
+        exported_name: []const u8,
+        value: []const u8,
+    ) !bool {
+        const module = self.getModule(module_index) orelse return false;
+        const export_binding = module.findExportBinding(exported_name) orelse {
+            self.allocator.free(value);
+            return error.BundlerCanonicalExportBindingMissing;
+        };
+        if (export_binding.kind != .local) return false;
+        const symbol_index = module.findLocalExportSemanticIndex(exported_name) orelse {
+            self.allocator.free(value);
+            return error.BundlerLocalExportIdentityMissing;
+        };
+        const symbol_id = bundler_symbol.SymbolID.make(module.index, symbol_index);
+        try self.assignSymbolCanonical(symbol_id, value);
+        return true;
+    }
+
+    fn putCanonicalNameForOwner(self: *Linker, owner: NameOwner, value: []const u8) !void {
+        const symbol_id = owner.symbol_id orelse {
+            self.allocator.free(value);
+            return error.MissingCanonicalNameOwnerSymbolId;
+        };
+        try self.assignSymbolCanonical(symbol_id, value);
+        try self.reserved_globals.put(self.allocator, value, {});
+    }
+
+    /// SymbolID 에 최종 이름(canonical)을 할당하는 단일 write sink. value 소유권을
+    /// canonical_strings로 이전 (deinit까지 보관). 같은 id 에 이전 이름이 있으면
+    /// used set에서만 제거 후 `rename_table` 에 재기록한다.
+    ///
+    /// RFC #3940 Sub-PR-L.5c — `Symbol.canonical_name` field 제거 후 rename_table 이 유일 store.
+    /// 호출처(owner의 exact SymbolId/computeMangling)는 모두 valid id(`SymbolID.make(real,real)`).
+    fn assignSymbolCanonical(self: *Linker, id: bundler_symbol.SymbolID, value: []const u8) !void {
+        if (id.isValid()) {
+            if (self.rename_table.get(id)) |prior| _ = self.canonical_names_used.fetchRemove(prior);
+        }
+        try self.canonical_strings.append(self.allocator, value);
+        try self.canonical_names_used.put(self.allocator, value, {});
+        if (id.isValid()) try self.rename_table.put(self.allocator, id, value);
+    }
+
+    /// `assignSymbolCanonical` 의 reuse-hit 전용 변형 — emit 이 소비하는 `rename_table` 만
+    /// 채운다. 단일 호출처 = `injectPreservedRenames`(reuse-hit, `PreservedRenames` 스냅샷,
+    /// `IncrementalBundler.preserved_renames` 수명).
+    ///
+    /// 두 가지를 생략한다(reuse-hit 정밀화):
+    ///  1. `canonical_strings.append` — `value` 는 스냅샷 소유라 linker.deinit 가 free 하면
+    ///     안 됨(double-free/dangling 방지). rename_table/canonical_names_used 는 값 미소유라 put 안전.
+    ///  2. `canonical_names_used.put`/`fetchRemove` — `canonical_names_used` 는 deconflict 의
+    ///     `isCanonicalNameTaken`(=`findAvailableCandidate`) 만 읽는데, reuse-hit 은 computeRenames/
+    ///     deconflict 를 통째로 skip 한다 → 이 맵은 reuse-hit 에서 *write-only(dead)*. 매 entry 의
+    ///     put 은 낭비라 생략(lInj 절감). canonical_names_used 는 per-build(deinit) 라 다음 빌드에도
+    ///     영향 없음. (fresh rename_table 이라 prior 도 없어 fetchRemove 도 dead.)
+    fn assignSymbolCanonicalBorrowed(self: *Linker, id: bundler_symbol.SymbolID, value: []const u8) !void {
+        if (id.isValid()) try self.rename_table.put(self.allocator, id, value);
+    }
+
+    /// nested-scope binding(scope_maps[1..]) 의 모든 이름을 1-pass 로 순회한다.
+    /// `hasNestedBinding`(단일 lookup) 과 `moduleFingerprint`(G5 nested 이름집합)의 **공유
+    /// 입력 소스** — 둘이 보는 scope 1+ 집합이 정확히 같도록 단일 정의로 묶는다
+    /// (드리프트 = G5 가 shadow pass 가 실제로 보는 것과 어긋남 = 정확성 버그).
+    /// scope_maps[0](모듈 스코프)은 여기선 제외.
+    ///
+    /// ⚠️ 단, `moduleFingerprint` 는 이 함수의 출력에 더해 **CJS 소비자의 scope-0** 이름을 별도
+    /// seed(0xc1)로 추가 fold 한다(#4538 — CJS scope-0 도 `resolveWrapperConsumerShadows` 의
+    /// shadow 대상). 즉 CJS 모듈에선 G5 fingerprint 가 이 함수 출력의 **상위집합**이다 — 이건
+    /// 의도된 것이지 드리프트가 아니다(scope-0 은 별도 seed 라 상쇄 안 됨).
+    fn forEachNestedBindingName(
+        m: Module,
+        comptime Ctx: type,
+        ctx: Ctx,
+        comptime cb: fn (Ctx, []const u8) anyerror!void,
+    ) !void {
+        const sem = m.semantic orelse return;
+        for (sem.scope_maps, 0..) |scope_map, scope_idx| {
+            if (scope_idx == 0) continue;
+            var it = scope_map.iterator();
+            while (it.next()) |e| try cb(ctx, e.key_ptr.*);
+        }
+    }
+
+    /// 모듈의 중첩 스코프 (비-모듈 스코프) 에 해당 이름이 존재하는지 확인.
+    /// esbuild/rolldown/rollup 과 동일하게 semantic.scope_maps 직접 scan — scope 깊이는
+    /// 보통 1~10 정도라 별도 cache 없이 충분.
+    // pub: shared_namespace.zig (RFC #3399 PR-2) 가 동일 scan 을 재사용 (단일 소스 — 복제 제거).
+    // 순회하는 scope_maps[1..] 집합은 `forEachNestedBindingName` 과 동일해야 한다
+    // (moduleFingerprint G5 해시가 같은 집합을 본다). 여기는 early-return lookup 이라
+    // 별도 구현이지만 *순회 범위*(scope_idx != 0)는 한 군데서만 바뀌도록 주석으로 고정.
+    pub fn hasNestedBinding(self: *const Linker, module_index: u32, name: []const u8) bool {
+        // computeRenames 빌드한 union set 이 있으면 O(1) 멤버십. set 은 scope_maps[1..] 모든 키의
+        // 정확한 union 이라 아래 스캔과 *동일* 결과(byte-identical). 미존재(per-chunk/빌드 전)면 스캔.
+        if (self.nested_binding_cache.get(module_index)) |set| return set.contains(name);
+        const m = self.getModule(module_index) orelse return false;
+        const sem = m.semantic orelse return false;
+        for (sem.scope_maps, 0..) |scope_map, scope_idx| {
+            if (scope_idx == 0) continue;
+            if (scope_map.get(name) != null) return true;
+        }
+        return false;
+    }
+
+    pub fn preserveRuntimeHelperImportIsShadowed(
+        self: *const Linker,
+        consumer_module_index: u32,
+        helper_module_index: u32,
+        export_name: []const u8,
+        binding_name: []const u8,
+    ) bool {
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+        const helper_module = self.getModule(helper_module_index) orelse return false;
+        if (!helper_modules.isVirtualId(helper_module.path)) return false;
+        if (self.getCrossChunkGlobalName(helper_module_index, export_name) != null) return false;
+        if (self.hasNestedBinding(consumer_module_index, binding_name)) return true;
+        const consumer = self.getModule(consumer_module_index) orelse return false;
+        const provider_sid = helper_module.findLocalExportSemanticIndex(export_name) orelse return false;
+        const provider_sem = helper_module.semantic orelse return false;
+        if (provider_sid >= provider_sem.symbols.items.len) return false;
+        for (consumer.import_bindings) |binding| {
+            if (!binding.is_helper) continue;
+            const resolved = self.getResolvedBinding(consumer_module_index, binding.local_span) orelse continue;
+            if (resolved.canonical.module_index != helper_module.index or
+                !std.mem.eql(u8, resolved.canonical.export_name, export_name)) continue;
+            // The installed binding can be missing during graph reuse. Its exact
+            // scanner-owned node still authorizes this import's semantic SID;
+            // never use a stale stored SID or a same-spelling scope entry here.
+            _ = checkedRuntimeHelperImportLocalSid(consumer, binding) orelse continue;
+            if (self.helperFactoryScopeZeroShadow(consumer, binding, binding_name)) return true;
+        }
+        return false;
+    }
+
+    pub fn preserveRuntimeHelperImportAliasAvailable(self: *const Linker, consumer_module_index: u32, name: []const u8) bool {
+        if (self.isReservedOrGlobal(name) or self.isCanonicalNameTaken(name)) return false;
+        for (self.global_identifiers) |global| {
+            if (std.mem.eql(u8, global, name)) return false;
+        }
+        const module = self.getModule(consumer_module_index) orelse return false;
+        const sem = module.semantic orelse return false;
+        if (sem.unresolved_references.contains(name)) return false;
+        for (sem.scope_maps) |scope_map| {
+            if (scope_map.contains(name)) return false;
+        }
+        return true;
+    }
+
+    /// RFC #3399 PR-2: namespace `X.member` → exp.local 직접 재작성(ns-object
+    /// 제거) 이 shadow-safe 한 빌드 경로인가. 안전성은 측정 우연이 아니라
+    /// **mangler invariant**: `collectUnifiedInput` 이 namespace target export
+    /// 를 항상 importer 의 cross_module_imports 로 등록 → `unified_mangler` 가
+    /// 그 mangled 이름을 importer per-module reserved 에 넣어 nested local 이
+    /// 절대 같은 이름을 받지 않음 (Debug panic 으로 기계 증명). 단 이는
+    /// mangle 활성 시에만 성립 — 비-minify/dev/preserve-modules 는 exp.local
+    /// 이 source 이름 그대로라 importer nested binding 과 자기-shadow 충돌
+    /// 실재 → 보수적 shadow-skip 유지. 세 플래그 모두 graph 단일 출처에서
+    /// 읽어 dev_mode 출처 혼용을 방지한다.
+    pub fn nsMemberRewriteSafe(self: *const Linker) bool {
+        return self.graph.minify_identifiers and
+            !self.graph.preserve_modules and
+            !self.graph.dev_mode;
+    }
+
+    /// ECMAScript 예약어 + CJS 런타임 + 브라우저/Node 주요 글로벌인지 확인.
+    /// 브라우저 글로벌(window, document 등)은 unresolved_references 자동 수집의 안전망.
+    /// (해당 글로벌을 참조하지 않는 모듈에서 선언하면 unresolved에 안 잡히므로)
+    /// comptime StaticStringMap으로 O(1) 조회.
+    pub fn isReservedName(name: []const u8) bool {
+        const map = comptime std.StaticStringMap(void).initComptime(.{
+            // ECMAScript 예약어 (keywords + future reserved words)
+            .{ "break", {} },       .{ "case", {} },       .{ "catch", {} },      .{ "class", {} },
+            .{ "const", {} },       .{ "continue", {} },   .{ "debugger", {} },   .{ "default", {} },
+            .{ "delete", {} },      .{ "do", {} },         .{ "else", {} },       .{ "enum", {} },
+            .{ "export", {} },      .{ "extends", {} },    .{ "false", {} },      .{ "finally", {} },
+            .{ "for", {} },         .{ "function", {} },   .{ "if", {} },         .{ "import", {} },
+            .{ "in", {} },          .{ "instanceof", {} }, .{ "new", {} },        .{ "null", {} },
+            .{ "return", {} },      .{ "super", {} },      .{ "switch", {} },     .{ "this", {} },
+            .{ "throw", {} },       .{ "true", {} },       .{ "try", {} },        .{ "typeof", {} },
+            .{ "var", {} },         .{ "void", {} },       .{ "while", {} },      .{ "with", {} },
+            .{ "yield", {} },       .{ "let", {} },        .{ "static", {} },     .{ "implements", {} },
+            .{ "interface", {} },   .{ "package", {} },    .{ "private", {} },    .{ "protected", {} },
+            .{ "public", {} },      .{ "await", {} },
+            // ECMAScript 특수 식별자 (키워드는 아니지만 변수명으로 사용하면 문제)
+                 .{ "undefined", {} },  .{ "NaN", {} },
+            .{ "Infinity", {} },    .{ "arguments", {} },  .{ "eval", {} },
+            // CJS 런타임 식별자 — 번들러가 합성하는 __commonJS/__require에서 사용.
+            // semantic analyzer의 unresolved에 잡히지 않으므로 항상 예약.
+                  .{ "require", {} },
+            .{ "module", {} },      .{ "exports", {} },    .{ "__filename", {} }, .{ "__dirname", {} },
+            // 브라우저/Node 공통 글로벌 — scope hoisting에서 재선언 방지.
+            // unresolved_references에 잡히지 않는 경우를 대비한 안전망.
+            .{ "window", {} },      .{ "document", {} },   .{ "self", {} },       .{ "globalThis", {} },
+            .{ "location", {} },    .{ "navigator", {} },  .{ "console", {} },    .{ "setTimeout", {} },
+            .{ "setInterval", {} }, .{ "fetch", {} },      .{ "process", {} },    .{ "global", {} },
+        });
+        return map.has(name);
+    }
+
+    /// JS 예약어이거나 자동 수집된 글로벌 이름인지 확인.
+    /// scope hoisting 시 이름 충돌 판별에 사용. isReservedName(키워드) + reserved_globals(미해결 참조).
+    fn isReservedOrGlobal(self: *const Linker, name: []const u8) bool {
+        return isReservedName(name) or self.reserved_globals.contains(name);
+    }
+
+    /// export의 실제 local_name을 조회. default export에서 "default" → "greet" 등.
+    /// #1338 Phase 4c-1: linker.export_map 해시 대신 Module 레지스트리 사용.
+    /// 모듈당 export 선형 스캔 (< 20개 수준).
+    pub fn getExportLocalName(self: *const Linker, module_index: u32, exported_name: []const u8) ?[]const u8 {
+        const m = self.getModule(module_index) orelse return null;
+        const eb = m.findExportBinding(exported_name) orelse return null;
+        return m.exportBindingLocalName(eb.*);
+    }
+
+    /// #4535: 한 모듈의 **local** emit-영향 상태를 해시한다(자기 자신만; 전이성은 아래 deep-fold 가
+    /// 담당). `computeEmitFingerprints` 가 완성된 SCC dependency table 로 합성하고, 그 값을
+    /// `compiled_cache.computeInputHash` 가 각 resolved import 대상마다 접어, provider 의 wrap_kind
+    /// flip / 인라인 상수값 변경 / canonical 이름 변경이 **re-export barrel 을 통해서도** 소비자
+    /// 캐시 키에 반영되게 한다(증분 emit 캐시 stale 방지).
+    ///
+    /// ⚠️ **non-dev 전용** — dev 는 모듈을 registry(path-id)로 래핑해 provider 변경이 소비자
+    /// 바이트를 안 바꾸므로 stale 재사용이 정답이다. folding 은 emitter 가 `!dev_mode` 에서만 건넨다.
+    pub fn emitFingerprint(self: *const Linker, m: *const Module) u64 {
+        var h: u64 = 0x4535;
+        // 1. Module-level emit-영향 사실 (interop/wrap/reachability/TLA).
+        h = h *% 31 +% @as(u64, @backingInt(m.wrap_kind));
+        h = h *% 31 +% @as(u64, @backingInt(m.exports_kind));
+        h = h *% 31 +% @as(u64, @intFromBool(m.has_cjs_export_signal));
+        h = h *% 31 +% @as(u64, @intFromBool(m.can_skip_cjs_default_interop));
+        // ⚠️ is_included(tree-shaking)는 증분 경로에서 빌드 간 비결정적(store 재사용 시 stale)이라
+        // fingerprint 에서 제외 — provider dead/alive 는 소비자의 used_export_names(computeInputHash
+        // 가 이미 해시) + path-set clear(incremental.zig)로 커버된다.
+        h = h *% 31 +% @as(u64, @intFromBool(m.uses_top_level_await));
+        h = h *% 31 +% @as(u64, @intFromBool(m.isInCycle()));
+        // #4545 (hole 2): CJS provider 의 interop 모드(node `__toESM(...,1)` vs babel `__toESM(...)`)는
+        // `cjsInteropIsNode` = provider 의 **첫 importer def_format** 로 정해진다. 이건 **importer 방향**
+        // 의존이라 dep-방향 Merkle deep-fold 가 못 잡는다: 첫 importer 의 def_format(esm↔cjs) 이 flip
+        // 되면 이 CJS provider 를 소비하는 **다른 소비자**의 interop 식이 바뀌는데 그 소비자 source/fp 는
+        // 그대로라 stale-hit. provider 의 local fp 에 접으면 own-index fold 가 provider 자기 청크의
+        // materialize(writeCjsInteropMaterialize)를, per-record/deep fold 가 소비자를 invalidation 한다.
+        // ⚠️ 게이트/술어는 emit 이 실제 쓰는 `cjsInteropAccessExpr`(wrap_kind==.cjs 인 provider 에만
+        // 호출) + 동일 `cjsInteropIsNode` 라 over/under 없음. importers 는 emit 前 확정이라 fp 시점 호출 안전.
+        if (m.wrap_kind == .cjs) {
+            h = h *% 31 +% @as(u64, @intFromBool(self.cjsInteropIsNode(m)));
+        }
+        // #4545 code-review [1]: 소비자 **자기** def_format 기반 interop(`cjsInteropMode`, metadata.zig
+        // — `__toESM(require_P(),1)`↔`__toESM(require_P())`)는 per-module preamble 에 박혀 compiled_cache
+        // 로 캐시된다. `.js` 소비자의 def_format 은 package.json "type" 에서 파생되므로 source/mtime 이
+        // 불변인 채 "type"(module↔commonjs)만 바뀌면 interop 모드가 flip → default import 오바인딩
+        // (`module.exports` 전체 vs `.default`). def_format 을 자기 fp 에 접어 own-index fold 로 re-emit.
+        // (provider-side cjsInteropIsNode 는 cross-chunk/entry 경로용으로 위에서 별도 접음.) 단조 안전.
+        h = h *% 31 +% @as(u64, @backingInt(m.def_format));
+        // 2. 래퍼명(cross-chunk deconflict 결과 — 소비자 preamble 이 이 이름을 호출/참조).
+        if (m.getRequireName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x11, n);
+        if (m.getInitName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x12, n);
+        if (m.getExportsName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x13, n);
+        // 3. export 별: exported_name + 자기 canonical local + 자기 인라인 const 값.
+        //    ⚠️ **order-dependent 누산**(`h*31 +% eh`) — export 순서가 소비자의 inline namespace
+        //    object 속성 순서(`{a,b}` vs `{b,a}`)를 바꾸므로 재정렬도 감지해야 한다. export_bindings
+        //    는 파싱(binding_scanner) 소스 순서라 빌드 간 결정적. (re-export 의 origin 상태는 여기서
+        //    chain-resolve 하지 않는다 — deep-fold 가 origin.deep 을 접어 전이성을 담당.)
+        const mi: u32 = m.index.toU32();
+        for (m.export_bindings) |eb| {
+            var eh: u64 = std.hash.Wyhash.hash(0x21, eb.exported_name);
+            if (self.getCanonicalForExport(eb, mi)) |canonical| eh ^= std.hash.Wyhash.hash(0x22, canonical);
+            // 소비자가 인라인하는 const 값 — buildCrossModuleConstValues 의 provider-side read 와 동일.
+            if (m.semantic) |sem| {
+                if (self.getCanonicalForExport(eb, mi) != null) {
+                    if (m.exportBindingSemanticIndex(eb)) |sidx| {
+                        const sym = sem.symbols.items[sidx];
+                        eh ^= (@as(u64, @backingInt(sym.const_kind)) +% 1) *% 0x9e3779b1;
+                        eh ^= @as(u64, sym.write_count) *% 0x100000001b3;
+                        if (sym.const_kind == .number) {
+                            eh ^= std.hash.Wyhash.hash(0x24, sem.numericConstText(@intCast(sidx)));
+                        }
+                    }
+                }
+            }
+            h = h *% 31 +% eh;
+        }
+        // #4545 (hole 3): 이 모듈이 `import * as ns` 의 target 이면 합성 shared-ns var 이름
+        // (`t_ns`/`t_ns_2` …)이 소비자 body 의 `ns.member` 재작성에 박힌다. 그 이름은 전-모듈
+        // 동명-base 충돌 rank 로 결정되는데(makeUniqueSharedNsVarNameLocked) 이는 dep 방향이
+        // 아니라 **전역 collision 구성**(다른 모듈 추가/삭제)에 의존해 deep-fold 가 못 잡는다.
+        // build-variable 입력(rank)만 target 의 local fp 에 접어 deep-fold 로 소비자 invalidation.
+        // ns-target 게이트·rank-only·단조안전 근거는 `shared_namespace.sharedNsRankHash` 참조.
+        h = h *% 31 +% shared_namespace.sharedNsRankHash(self, mi);
+        return h;
+    }
+
+    /// Caller-owned complete ModuleIndex table. Acyclic folds retain their
+    /// existing values; cyclic members consume a complete SCC digest, never
+    /// an on-stack local fallback. Allocation failure publishes no table.
+    pub fn computeEmitFingerprints(self: *const Linker, allocator: std.mem.Allocator) ![]u64 {
+        return @import("emit_fingerprints.zig").compute(self, allocator);
+    }
+
+    /// Consume the export-map producer's actual source binding or alias receipt.
+    /// The public key selects an ExportBinding, never a lexical SymbolId.
+    /// Late canonical names remain owned by the known SID or original AliasId.
+    pub fn getCanonicalForExport(self: *const Linker, eb: ExportBinding, module_index: u32) ?[]const u8 {
+        const owner = self.getModule(module_index) orelse return null;
+        const actual = owner.findExportBinding(eb.exported_name) orelse return null;
+        if (!std.meta.eql(actual.*, eb)) return null;
+        const receipt = self.canonical_export_receipts.get(@intFromPtr(actual)) orelse {
+            // Split-entry guards are installed after the source export map.
+            // Their registered AST producer already owns an exact binding
+            // receipt; absence from this earlier map is not lexical authority.
+            if (self.graph.entry_guard_ast_provider) |provider| if (provider.module_index == owner.index) {
+                const known = @import("../symbol/canonical_export.zig").Receipt.capture(self, owner, actual) catch return null;
+                return known.localName(self) catch null;
+            };
+            // This compatibility branch has no analyzer or source AST and
+            // performs no lexical lookup, even when a spelling is reserved.
+            if (owner.ast == null and owner.semantic == null) return materializedPublicName(eb.local_name);
+            return null;
+        };
+        return receipt.localName(self) catch null;
+    }
+
+    /// SymbolRef 기반 canonical name 조회 facade. #1328 Phase 4c-3.
+    /// - alias: AliasTable이 canonical_name 소유 → 직접 반환 (별도 모델).
+    /// - semantic: build-scope `rename_table` 조회 (RFC #3940 — `Symbol.canonical_name` field 는
+    ///   L.5c 에서 제거됨). bounds 밖이면 null.
+    /// 리네임 안 됐으면 null — caller가 원본 이름으로 fallback.
+    pub fn getCanonicalByRef(self: *const Linker, ref: bundler_symbol.SymbolRef) ?[]const u8 {
+        if (!ref.isValid()) return null;
+        const m = self.graph.getModule(ref.moduleIndex()) orelse return null;
+        return switch (ref) {
+            .alias => |a| blk: {
+                const t = if (m.alias_table) |*at| at else break :blk null;
+                break :blk if (t.hasCanonicalName(a.symbol)) t.getCanonicalName(a.symbol) else null;
+            },
+            .semantic => |s| blk: {
+                const sem = m.semantic orelse break :blk null;
+                const idx: u32 = @backingInt(s.symbol);
+                if (idx >= sem.symbols.items.len) break :blk null;
+                break :blk self.rename_table.get(bundler_symbol.SymbolID.make(s.module, idx));
+            },
+        };
+    }
+
+    // ================================================================
+    // Metadata 빌드 — linker/metadata.zig로 위임
+    // ================================================================
+    const metadata_mod = @import("metadata.zig");
+    pub const buildSkipNodes = metadata_mod.buildSkipNodes;
+    pub const buildMetadataForAst = metadata_mod.buildMetadataForAst;
+    pub const buildMetadataForAstWithHolderReservations = metadata_mod.buildMetadataForAstWithHolderReservations;
+    pub const buildRequireRewrites = metadata_mod.buildRequireRewrites;
+    pub const buildFinalExports = metadata_mod.buildFinalExports;
+    pub const selectedFinalImportLocal = metadata_mod.selectedFinalImportLocal;
+    pub const ConstValuesProfile = metadata_mod.ConstValuesProfile;
+    pub const ConstProviderCollector = metadata_mod.ConstProviderCollector;
+    pub const buildCrossModuleConstValues = metadata_mod.buildCrossModuleConstValues;
+    pub const buildCrossModuleConstValuesProfiled = metadata_mod.buildCrossModuleConstValuesProfiled;
+    pub const finalizeNamespaceData = metadata_mod.finalizeNamespaceData;
+    pub const buildDevMetadataForAst = metadata_mod.buildDevMetadataForAst;
+    pub const buildMetadata = metadata_mod.buildMetadata;
+
+    fn buildExportMap(self: *Linker) !void {
+        var scope = profile.begin(.link_build_export_map);
+        defer scope.end();
+        self.canonical_export_receipts.clearRetainingCapacity();
+        self.export_map.clearRetainingCapacity();
+
+        for (0..self.graph.moduleCount()) |i| {
+            const m = self.getModule(@intCast(i)) orelse continue;
+            const mod_idx: ModuleIndex = @fromBackingInt(@intCast(@as(u32, @intCast(i))));
+            const actual = self.moduleAtMut(@intCast(i)) orelse return error.InvalidCrossChunkExport;
+            if (actual != m) return error.InvalidCrossChunkExport;
+            if (actual.semantic) |*sem| _ = sem.captureOwnerToken();
+            for (m.export_bindings) |*binding| {
+                const eb = binding.*;
+                if (std.mem.eql(u8, eb.exported_name, "*")) continue;
+                if (!m.ts_type_export_names.contains(eb.exported_name)) {
+                    const receipt = try @import("../symbol/canonical_export.zig").Receipt.capture(self, m, binding);
+                    try self.canonical_export_receipts.put(self.canonical_export_allocator, @intFromPtr(binding), receipt);
+                }
+                // 키는 name borrow → 중복 키는 put 이 value 만 덮어씀(free 불필요).
+                try self.export_map.put(self.allocator, .{ .module_index = @intCast(i), .name = eb.exported_name }, .{
+                    .binding = eb,
+                    .module_index = mod_idx,
+                });
+            }
+        }
+    }
+
+    pub const PreparedCanonicalExports = struct {
+        const Receipt = @import("../symbol/canonical_export.zig").Receipt;
+        const Update = struct { old_key: usize, source: Receipt, candidate_before: ExportBinding, value: Receipt };
+        linker: *Linker,
+        source: *const Module,
+        candidate: *const Module,
+        source_bindings: []const ExportBinding,
+        storage: []Update,
+        count: usize,
+        allocator: std.mem.Allocator,
+
+        pub fn deinit(self: *PreparedCanonicalExports) void {
+            self.allocator.free(self.storage);
+        }
+        pub fn isCurrent(self: *const PreparedCanonicalExports) bool {
+            if (self.linker.getModule(self.source.index.toU32()) != self.source or
+                self.source.export_bindings.ptr != self.source_bindings.ptr or self.source.export_bindings.len != self.source_bindings.len) return false;
+            for (self.storage[0..self.count]) |update| {
+                const actual = self.linker.canonical_export_receipts.get(update.old_key) orelse return false;
+                if (!std.meta.eql(actual, update.source) or !std.meta.eql(update.source.binding.*, update.source.before) or
+                    !std.meta.eql(update.value.binding.*, update.candidate_before)) return false;
+                if (self.source.semantic == null or self.source.semantic.?.owner_token != update.source.owner_token or
+                    self.candidate.semantic == null or self.candidate.semantic.?.owner_token != update.value.owner_token or
+                    self.candidate.index != self.source.index or self.candidate.codegen_output_owner != self.source.codegen_output_owner) return false;
+            }
+            return true;
+        }
+        /// Module publication has installed these exact prepared target rows.
+        pub fn publishAssumePrepared(self: *const PreparedCanonicalExports) void {
+            for (self.storage[0..self.count]) |update| std.debug.assert(self.linker.canonical_export_receipts.remove(update.old_key));
+            for (self.storage[0..self.count]) |update| {
+                std.debug.assert(@import("../chunk/cross_chunk_export.zig").registered(self.source, update.value.binding));
+                self.linker.canonical_export_receipts.putAssumeCapacity(@intFromPtr(update.value.binding), update.value);
+            }
+        }
+    };
+
+    /// Preserve export-map authority across the producer's detached COW rows.
+    /// Each target is paired by its original row position and exact carrier/SID;
+    /// public spelling is only compared, never used to rediscover an identity.
+    pub fn prepareCanonicalModulePublication(self: *Linker, source: *const Module, candidate: *const Module) !PreparedCanonicalExports {
+        if (self.getModule(source.index.toU32()) != source or source == candidate or candidate.index != source.index or
+            source.export_bindings.len != candidate.export_bindings.len or source.ast == null or candidate.ast == null or
+            source.ast.?.source.ptr != candidate.ast.?.source.ptr or source.ast.?.source.len != candidate.ast.?.source.len) return error.InvalidCrossChunkExport;
+        const allocator = self.canonical_export_allocator;
+        const storage = try allocator.alloc(PreparedCanonicalExports.Update, source.export_bindings.len);
+        errdefer allocator.free(storage);
+        var count: usize = 0;
+        for (source.export_bindings, candidate.export_bindings) |*before, *after| {
+            const key = @intFromPtr(before);
+            const receipt = self.canonical_export_receipts.get(key) orelse {
+                if (std.mem.eql(u8, before.exported_name, "*") or source.ts_type_export_names.contains(before.exported_name)) continue;
+                return error.InvalidCrossChunkExport;
+            };
+            if (receipt.owner != source or receipt.binding != before) return error.InvalidCrossChunkExport;
+            // A target row cannot take another registered carrier's address.
+            if (@intFromPtr(after) != key and self.canonical_export_receipts.contains(@intFromPtr(after))) return error.InvalidCrossChunkExport;
+            storage[count] = .{ .old_key = key, .source = receipt, .candidate_before = after.*, .value = try receipt.preparePublication(self, candidate, after, allocator) };
+            count += 1;
+        }
+        // Publication first removes these exact old keys, then inserts the
+        // same number of distinct target rows. Existing capacity is sufficient;
+        // preparation never reallocates or mutates the live receipt cache.
+        return .{ .linker = self, .source = source, .candidate = candidate, .source_bindings = source.export_bindings, .storage = storage, .count = count, .allocator = allocator };
+    }
+
+    /// Strict output lowering happens after the initial link. Publish only
+    /// its validated actual-role mutation into already captured source receipts.
+    pub fn publishCanonicalStrictFunctionReceipts(self: *Linker) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const Receipt = @import("../symbol/canonical_export.zig").Receipt;
+        const Update = struct { target: *Receipt, value: Receipt };
+        var pending: std.ArrayList(Update) = .empty;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |owner| {
+            const sem = owner.semantic orelse continue;
+            if (sem.strict_output_context.functions.len == 0) continue;
+            const ast = if (owner.ast) |*value| value else return error.InvalidCrossChunkExport;
+            try @import("strict_function_context.zig").validateContext(ast, sem, scratch.allocator());
+            var roles: std.AutoHashMapUnmanaged(@import("../../../semantic/symbol.zig").SymbolId, *const @import("strict_function_context.zig").Role) = .empty;
+            for (sem.strict_output_context.functions) |*role| {
+                const slot = try roles.getOrPut(scratch.allocator(), role.symbol);
+                if (slot.found_existing) return error.InvalidStrictFunctionRole;
+                slot.value_ptr.* = role;
+            }
+            for (owner.export_bindings) |*binding| {
+                if (binding.symbol.moduleIndex() != owner.index) continue;
+                const sid = binding.symbol.semanticIndex() orelse continue;
+                const role = roles.get(@fromBackingInt(sid)) orelse continue;
+                const receipt = self.canonical_export_receipts.getPtr(@intFromPtr(binding)) orelse continue;
+                if (receipt.owner != owner or receipt.binding != binding) return error.InvalidCrossChunkExport;
+                var prepared = receipt.*;
+                switch (receipt.role) {
+                    .local => |provider| {
+                        const original = switch (provider.role) {
+                            .semantic, .entry_guard => |known| known.original,
+                            else => return error.InvalidCrossChunkExport,
+                        };
+                        if (!std.meta.eql(receipt.before, original)) return error.InvalidCrossChunkExport;
+                        prepared.role = .{ .local = try provider.prepareStrictOutputFunction(self, role, scratch.allocator()) };
+                    },
+                    else => return error.InvalidCrossChunkExport,
+                }
+                prepared.before = binding.*;
+                try pending.append(scratch.allocator(), .{ .target = receipt, .value = prepared });
+            }
+        }
+        // All role/source checks and allocations precede the no-fail publish.
+        for (pending.items) |update| update.target.* = update.value;
+    }
+
+    /// 모든 모듈의 import 바인딩을 해석하여 canonical export에 연결.
+    fn resolveImports(self: *Linker) !void {
+        var scope = profile.begin(.link_resolve_imports);
+        defer scope.end();
+
+        for (0..self.graph.moduleCount()) |i| {
+            const m = self.getModule(@intCast(i)) orelse continue;
+            for (m.import_bindings) |ib| {
+                if (ib.callsite_target != null) continue;
+                if (ib.kind == .namespace) continue; // namespace import는 별도 처리 (후순위)
+
+                const source_record = if (ib.import_record_index < m.import_records.len)
+                    m.import_records[ib.import_record_index]
+                else
+                    continue;
+
+                if (source_record.resolved.isNone()) continue; // external 또는 미해석
+
+                // re-export 체인을 따라가서 canonical export 찾기. synthetic_named_exports(직접 import
+                // 또는 barrel re-export forwarding)는 resolveExportChain 이 canonical.synthetic_member 로
+                // 전달한다(한 곳 통합).
+                const canonical = self.resolveExportChain(
+                    source_record.resolved,
+                    ib.imported_name,
+                    0,
+                ) orelse {
+                    // export를 찾을 수 없음 — 내부 진단(self.diagnostics, 테스트/디버그용) 유지.
+                    self.addDiag(
+                        .missing_export,
+                        .@"error",
+                        m.path,
+                        ib.local_span,
+                        .link,
+                        "Imported name not found in module",
+                        ib.imported_name,
+                    );
+                    // (#3978) 사용자 노출(BundleResult)은 *진짜 누락*만. resolveExportChain
+                    // null 은 CJS 동적 exports / TS namespace·interface·const-enum / default-fn /
+                    // handled-elsewhere 등 false-null 이 대부분(계측: unit 137 중 ~133 false).
+                    // semantic.exported_names(analyzer 가 type-space 포함 *모든* export 이름 기록)를
+                    // chain-aware 로 조회해 진짜 누락만 가려낸다. CJS/helper/type-only/shim 은 제외.
+                    // esbuild/rolldown parity. (export_bindings 는 TS 구문 미기록이라 사용 불가.)
+                    const tgt_cjs = if (self.graph.getModule(source_record.resolved)) |t| t.wrap_kind == .cjs else true;
+                    var type_only = false;
+                    // Unknown/malformed exact identity cannot prove this import is
+                    // unused. Keep diagnostics conservative; never repair an analyzed
+                    // binding from its spelling or from a stale local_symbol.
+                    var value_used = true;
+                    if (m.semantic) |*sem| {
+                        const local = m.checkedSourceImportLocalSymbol(ib) catch bundler_symbol.SymbolRef.invalid;
+                        if (local.semanticIndex()) |sym_idx| {
+                            var exact_binding = ib;
+                            exact_binding.local_symbol = local;
+                            type_only = metadata_mod.isImportBindingTypeOnly(m, sem, exact_binding);
+                            value_used = false;
+                            for (sem.references) |r| {
+                                if (@backingInt(r.symbol_id) == sym_idx and r.isValueUse()) {
+                                    value_used = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // (#3982) ambiguous export*: 같은 이름이 2+ distinct star 소스에서
+                    // 도달하면 resolveExportChain 이 null 을 주지만 이는 *누락*이 아니라
+                    // *모호*다(ESM spec). named import 는 esbuild/rolldown/Node 처럼 build
+                    // error 로 surface. 값으로 쓰는 import 만(미사용/type-only 제외).
+                    if (value_used and !ib.is_helper and
+                        self.resolveStarExport(source_record.resolved, ib.imported_name, 0) == .ambiguous)
+                    {
+                        const msg = std.fmt.allocPrint(self.allocator, "Ambiguous import \"{s}\" — exported by multiple modules via \"export *\"", .{ib.imported_name}) catch {
+                            continue;
+                        };
+                        self.fatal_diagnostics.append(self.allocator, .{
+                            .code = .ambiguous_export,
+                            .severity = .@"error",
+                            .message = msg,
+                            .file_path = m.path,
+                            .span = ib.local_span,
+                            .step = .link,
+                            .suggestion = ib.imported_name,
+                        }) catch self.allocator.free(msg);
+                        continue;
+                    }
+                    const genuine = value_used and !ib.is_helper and !tgt_cjs and !type_only and
+                        !self.shim_missing_exports and
+                        !self.moduleHasExportName(source_record.resolved, ib.imported_name, 0);
+                    if (genuine) {
+                        const msg = std.fmt.allocPrint(self.allocator, "No matching export \"{s}\" in module", .{ib.imported_name}) catch {
+                            continue;
+                        };
+                        self.fatal_diagnostics.append(self.allocator, .{
+                            .code = .missing_export,
+                            .severity = .@"error",
+                            .message = msg,
+                            .file_path = m.path,
+                            .span = ib.local_span,
+                            .step = .link,
+                            .suggestion = ib.imported_name,
+                        }) catch self.allocator.free(msg);
+                    }
+                    continue;
+                };
+
+                const bk = BindingKey{
+                    .module_index = @intCast(i),
+                    .span_key = types.spanKey(ib.local_span),
+                };
+                try self.resolved_bindings.put(self.allocator, bk, .{
+                    .local_name = ib.local_name,
+                    .local_span = ib.local_span,
+                    .canonical = canonical,
+                });
+            }
+        }
+    }
+
+    /// re-export 체인을 따라가서 canonical export를 찾는다.
+    /// 깊이 제한 100 (순환 re-export 방지).
+    /// `(module, export_name)` → 그 export 가 궁극적으로 가리키는 declaring
+    /// 모듈의 `.semantic` SymbolRef. resolveExportChain 으로 re-export chain 을
+    /// 끝까지 따라간 뒤 declaring 모듈 export_bindings 에서 exported_name 매칭.
+    /// chain 미해결 / 매칭 없음 / non-semantic(외부·shim) 은 null.
+    /// `.alias` import 와 namespace member 접근이 공유하는 source 도출 (RFC #3288).
+    fn resolveSemanticExportSource(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?bundler_symbol.SymbolRef {
+        const chain = self.resolveExportChain(module_idx, name, 0) orelse return null;
+        const cm = self.getModule(@backingInt(chain.module_index)) orelse return null;
+        for (cm.export_bindings) |eb| {
+            if (std.mem.eql(u8, eb.exported_name, chain.export_name)) {
+                return if (eb.symbol == .semantic) eb.symbol else null;
+            }
+        }
+        return null;
+    }
+
+    /// (#5583) Whether `name` exported by `module_idx` ends at a TypeScript
+    /// type (`export interface T`, `export type U`) — through `export { T }`
+    /// of an imported name and `export { T } from`. Such an export has no
+    /// runtime value: tsc and esbuild drop it, and keeping it leaves a
+    /// dangling `export { T }` (SyntaxError).
+    pub fn exportIsTsType(self: *const Linker, module_idx: ModuleIndex, name: []const u8, depth: u32) bool {
+        if (depth > max_chain_depth) return false;
+        const m = self.graph.getModule(module_idx) orelse return false;
+        for (m.export_bindings) |eb| {
+            if (!std.mem.eql(u8, eb.exported_name, name)) continue;
+            switch (eb.kind) {
+                .re_export => {
+                    const target = resolvedRecordModule(m.import_records, eb.import_record_index) orelse return false;
+                    return self.exportIsTsType(@fromBackingInt(@intCast(target)), eb.local_name, depth + 1);
+                },
+                .local => {
+                    for (m.import_bindings) |ib| {
+                        if (ib.kind != .named or !@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, eb, ib)) continue;
+                        const target = resolvedRecordModule(m.import_records, ib.import_record_index) orelse return false;
+                        return self.exportIsTsType(@fromBackingInt(@intCast(target)), ib.imported_name, depth + 1);
+                    }
+                    return m.ts_type_export_names.contains(name);
+                },
+                else => return false,
+            }
+        }
+        return m.ts_type_export_names.contains(name);
+    }
+
+    /// (#3978) scanner-level export 존재 여부(chain-aware). resolveExportChain 은
+    /// 해석(rename/symbol) 까지 모델하느라 CJS 동적 exports·TS namespace/interface/
+    /// const-enum·default-function 등을 false-null 로 떨군다. 이 함수는 semantic
+    /// analyzer 가 기록한 *완전한* export-name 집합(exported_names — type-space 포함)을
+    /// 조회해 "export 가 선언돼 있는가" 만 본다. missing_export 진단을 진짜 누락에만
+    /// surface 하기 위한 보수적 게이트 — 불확실(모듈/semantic 부재·깊이초과·CJS)하면
+    /// "있음"(true)으로 처리해 false-positive 진단을 피한다.
+    pub fn moduleHasExportName(self: *const Linker, module_idx: ModuleIndex, name: []const u8, depth: u32) bool {
+        if (depth > max_chain_depth) return true; // 불확실 → 보수적
+        const m = self.graph.getModule(module_idx) orelse return true;
+        if (m.wrap_kind == .cjs) return true; // CJS: 동적 exports, 정적 확인 불가 → 있다고 가정
+        // A TypeScript type export is an export too (elided at the use, #5583).
+        if (m.ts_type_export_names.contains(name)) return true;
+        const sem = if (m.semantic) |*s| s else return true; // semantic 부재 → 보수적
+        // exported_names: analyzer 가 기록한 named/default/re-export 이름 집합.
+        if (sem.exported_names.contains(name)) return true;
+        // namespace / const-enum 등 exported_names 에 안 잡히는 export 는 module-scope
+        // 심볼의 is_exported 플래그로 추가 확인.
+        if (sem.scope_maps.len > 0) {
+            if (sem.scope_maps[0].get(name)) |sym_idx| {
+                // A map row is only a candidate owner. If it cannot prove the
+                // requested root spelling and exact semantic scope, the export
+                // inventory is uncertain; suppress a potentially false missing
+                // export diagnostic instead of trusting a decoy's flag.
+                _ = self.topLevelOwnerIdentity(m.*, sem, name, sym_idx) catch return true;
+                if (sem.symbols.items[sym_idx].decl_flags.is_exported) return true;
+            }
+        }
+        // export * from <src>: 구체 이름은 exported_names 에 없으므로 소스로 재귀
+        // (ESM spec: export * 는 default 제외).
+        if (!std.mem.eql(u8, name, "default")) {
+            for (m.export_bindings) |eb| {
+                if (eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*")) {
+                    const rec_idx = eb.import_record_index orelse continue;
+                    if (rec_idx >= m.import_records.len) continue;
+                    const src = m.import_records[rec_idx].resolved;
+                    if (!src.isNone() and self.moduleHasExportName(src, name, depth + 1)) return true;
+                }
+            }
+        }
+        // 여기 도달 = 이름 미발견. exported_names 가 *비어있으면* 이 모듈의 export 가
+        // semantic 에 캡처되지 않은 형태(TS namespace/const-enum, ESM-wrap/scope-hoist 등)
+        // → 모델 불완전이므로 보수적으로 "있음"(true) 처리해 false-positive 진단을 피한다.
+        // 비어있지 않으면(실제 export 가 캡처됨) 진짜 미발견 → false(genuine missing).
+        if (sem.exported_names.count() == 0) return true;
+        return false;
+    }
+
+    pub fn resolveExportChain(
+        self: *const Linker,
+        module_idx: ModuleIndex,
+        name: []const u8,
+        depth: u32,
+    ) ?SymbolRef {
+        if (depth > max_chain_depth) return null;
+
+        const mod_i = @backingInt(module_idx);
+        if (mod_i >= self.graph.moduleCount()) return null;
+
+        // 메모이제이션: chain_cache가 활성화된 경우에만 캐시 조회/저장.
+        // re-export chain이 없는 단순 그래프에서는 캐시 오버헤드가 이득보다 큼.
+        // depth=0에서만 캐시 (재귀 호출은 chain 내부라 캐시 불필요).
+        if (depth == 0 and self.chain_cache_enabled) {
+            var cache_mk: types.ModuleKey = .{};
+            defer cache_mk.deinit(self.allocator);
+            // 키 생성 실패(OOM)는 캐시를 우회하고 직접 계산 — 정확성에는 영향 없음.
+            const cache_key = cache_mk.make(self.allocator, @intCast(mod_i), name) catch
+                return self.resolveExportChainInner(module_idx, name, depth, true);
+            if (self.chain_cache.get(cache_key)) |entry| {
+                return entry.result;
+            }
+
+            const result = self.resolveExportChainInner(module_idx, name, depth, true);
+
+            const owned_key = self.allocator.dupe(u8, cache_key) catch return result;
+            const mutable_self: *Linker = @constCast(self);
+            mutable_self.chain_cache.put(self.allocator, owned_key, .{ .result = result }) catch {
+                self.allocator.free(owned_key);
+            };
+            return result;
+        }
+
+        return self.resolveExportChainInner(module_idx, name, depth, true);
+    }
+
+    /// resolveExportChain 의 **캐시 우회** 변형 (#4564). 캐싱 wrapper 는 depth==0 에서 chain_cache
+    /// 를 락 없이 `@constCast` put/get 한다 — 병렬 emit 스레드(buildMetadataForAst)에서 **cold key**
+    /// 로 호출하면 concurrent put/get 데이터 레이스(rehash-during-read → segfault, fast-only,
+    /// 비결정적)가 난다. `resolveExportChainInner` 는 chain_cache 를 안 건드리므로(재귀도
+    /// resolveOrCjsFallback→Inner 로 cache-free) 직접 호출해 레이스를 원천 차단. namespace 멤버
+    /// canonical 해석은 상위 ns_export_cache 가 이미 메모이즈해 캐시 손실 영향도 없다.
+    pub fn resolveExportChainUncached(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?SymbolRef {
+        return self.resolveExportChainInner(module_idx, name, 0, true);
+    }
+
+    /// resolveExportChain 내부 구현 (캐시 없이).
+    /// `allow_synthetic`: synthetic_named_exports fallback(#3664 P2)을 적용할지. 직접 named import·
+    /// named re-export forwarding 경로는 true, `export *`(re_export_all)는 false — Rollup 은 synthetic
+    /// 이름을 non-enumerable 로 보아 star 로 전파하지 않으며, true 면 임의 이름이 synthetic.member 로
+    /// 잘못 resolve 되어 missing_export 진단이 억제된다(code-review max 적발).
+    fn resolveExportChainInner(
+        self: *const Linker,
+        module_idx: ModuleIndex,
+        name: []const u8,
+        depth: u32,
+        allow_synthetic: bool,
+    ) ?SymbolRef {
+        if (depth > max_chain_depth) return null;
+
+        const mod_i = @backingInt(module_idx);
+        const m_any = self.graph.getModule(module_idx) orelse return null;
+
+        // 1. 직접 export 확인 — struct 키 (조회마다 문자열 빌드/해싱 없음).
+        if (self.export_map.get(.{ .module_index = @intCast(mod_i), .name = name })) |entry| {
+            if (entry.binding.kind == .re_export) {
+                // re-export: 소스 모듈로 재귀
+                if (entry.binding.import_record_index) |rec_idx| {
+                    const m = m_any;
+                    if (rec_idx < m.import_records.len) {
+                        const source_mod = m.import_records[rec_idx].resolved;
+                        if (!source_mod.isNone()) {
+                            // namespace re-export (import * as ns; export { ns }):
+                            // local_name이 "*"이면 소스 모듈에서 named export를 찾을 수 없으므로
+                            // 현재 모듈의 바인딩을 반환 (namespace 객체는 linker가 생성)
+                            if (std.mem.eql(u8, entry.binding.local_name, "*")) {
+                                return .{
+                                    .module_index = module_idx,
+                                    .export_name = name,
+                                };
+                            }
+                            // named re-export forwarding 은 synthetic 허용(barrel `export {foo} from synth`).
+                            if (self.resolveOrCjsFallback(source_mod, entry.binding.local_name, depth + 1, true)) |result| {
+                                return result;
+                            }
+                        }
+                    }
+                }
+                return null;
+            }
+            // .local export: binding_scanner가 named barrel re-export는 .re_export로
+            // 분류하지만, namespace barrel re-export는 .local로 유지한다.
+            // namespace import인 경우 현재 모듈의 바인딩을 반환.
+            const m_local = m_any;
+            for (m_local.import_bindings) |ib| {
+                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m_local, entry.binding, ib)) {
+                    if (ib.kind == .namespace) {
+                        return .{
+                            .module_index = module_idx,
+                            .export_name = name,
+                        };
+                    }
+                    // binding_scanner의 re_export 분류를 우회한 named barrel re-export fallback
+                    if (ib.import_record_index < m_local.import_records.len) {
+                        const source_mod = m_local.import_records[ib.import_record_index].resolved;
+                        if (!source_mod.isNone()) {
+                            return self.resolveExportChainInner(source_mod, ib.imported_name, depth + 1, true);
+                        }
+                    }
+                    break;
+                }
+            }
+            return .{
+                .module_index = module_idx,
+                .export_name = name,
+            };
+        }
+
+        // 2. export * 확인 (re_export_all). 모든 star 소스를 스캔해 동일 이름이
+        // 2개 이상의 서로 다른 canonical 에서 도달하면 ESM spec 상 ambiguous(접근 불가)
+        // → null 반환(#3982). diamond(같은 underlying 2경로)는 ambiguous 아님.
+        const m = m_any;
+        switch (self.resolveStarExport(module_idx, name, depth)) {
+            .resolved => |result| return result,
+            .ambiguous => return null,
+            .none => {},
+        }
+
+        // 3. #3664 P2: synthetic_named_exports — 정적/re-export/export* 어디서도 못 찾으면 fallback
+        // 대상(default/named) export 의 member 로 해석한다. target export 를 resolve 하고 synthetic_member
+        // 에 원래 이름을 담아 codegen 이 `{target local}.{member}` 로 rename 하게 한다. 이 한 곳에서
+        // 처리하므로 직접 named import 와 barrel re-export forwarding 이 통합되고 tree_shaker 도
+        // resolveExportChain 으로 자동 따라온다. target 자기 참조(default→default)는 가드 + depth 로
+        // bounded(무한 재귀 방지).
+        if (allow_synthetic) {
+            if (m.synthetic_named_exports) |target| {
+                if (!std.mem.eql(u8, target, name)) {
+                    if (self.resolveExportChainInner(module_idx, target, depth + 1, true)) |result| {
+                        // nested synthetic(target 자체가 또 synthetic 의 member)은 단일 member access
+                        // 로 표현 불가 → bail(missing). 단일 hop synthetic 만 지원.
+                        if (result.synthetic_member != null) return null;
+                        return .{
+                            .module_index = result.module_index,
+                            .export_name = result.export_name,
+                            .synthetic_member = name,
+                        };
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// resolveExportChain + CJS fallback. CJS 모듈은 정적 export가 없으므로
+    /// resolve 실패 시 CJS 모듈 자체를 반환하여 소비자가 require_xxx()로 접근.
+    fn resolveOrCjsFallback(self: *const Linker, source_mod: ModuleIndex, name: []const u8, depth: u32, allow_synthetic: bool) ?SymbolRef {
+        if (self.resolveExportChainInner(source_mod, name, depth, allow_synthetic)) |result| return result;
+        if (self.graph.getModule(source_mod)) |sm| {
+            if (sm.wrap_kind == .cjs and sm.has_cjs_export_signal) return .{ .module_index = source_mod, .export_name = name };
+        }
+        return null;
+    }
+
+    /// 두 SymbolRef 가 같은 canonical(동일 정의)을 가리키는지. diamond(같은 underlying
+    /// 모듈이 여러 경로로 re-export)는 ambiguous 가 아니므로 이 비교로 구별한다. #3982
+    fn sameCanonical(a: SymbolRef, b: SymbolRef) bool {
+        if (@backingInt(a.module_index) != @backingInt(b.module_index)) return false;
+        if (!std.mem.eql(u8, a.export_name, b.export_name)) return false;
+        const am = a.synthetic_member;
+        const bm = b.synthetic_member;
+        if (am == null and bm == null) return true;
+        if (am == null or bm == null) return false;
+        return std.mem.eql(u8, am.?, bm.?);
+    }
+
+    const StarResolve = union(enum) {
+        /// star 소스 어디에서도 못 찾음
+        none,
+        /// 정확히 하나의 canonical 로 해석(또는 diamond — 모두 같은 canonical)
+        resolved: SymbolRef,
+        /// 2개 이상의 서로 다른 canonical 에서 도달 — ESM spec ambiguous
+        ambiguous,
+    };
+
+    /// 모듈이 직접 export 하지 않으면서 2+ distinct `export *` 소스에서 같은 이름이
+    /// 도달하는지(ESM ambiguous). namespace 멤버 rewrite(shared_namespace.zig)가
+    /// ambiguous 멤버를 `void 0` 으로 매핑하기 위해 호출 — named 경로와 동일한
+    /// resolveStarExport 판정을 공유해 drift 를 막는다. #3982
+    /// 직접 export(또는 named re-export)면 그 정의가 우선이라 ambiguous 아님.
+    pub fn isAmbiguousStarExport(self: *const Linker, module_idx: ModuleIndex, name: []const u8) bool {
+        if (self.export_map.contains(.{ .module_index = module_idx.toU32(), .name = name })) return false;
+        return self.resolveStarExport(module_idx, name, 0) == .ambiguous;
+    }
+
+    /// `export * from` (exported_name=="*") re-export 개수. ambiguity 는 2+ star
+    /// 소스에서만 가능하므로, 흔한 0~1 star 모듈에서 ambiguity 스캔을 건너뛰는 게이트.
+    pub fn starReExportCount(self: *const Linker, module_idx: ModuleIndex) usize {
+        const m = self.graph.getModule(module_idx) orelse return 0;
+        var n: usize = 0;
+        for (m.export_bindings) |eb| {
+            if (eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*")) n += 1;
+        }
+        return n;
+    }
+
+    /// 모듈의 모든 `export *` 소스를 스캔해 `name` 의 해석 결과를 반환(#3982).
+    /// 첫 매칭에서 멈추지 않고 전 소스를 확인 — 2+ distinct canonical 이면 ambiguous.
+    /// resolveExportChainInner step2(named/re-export/tree-shake 경로)와 ambiguity
+    /// 진단(resolveImports)이 공유해 스캔 로직 drift 를 방지한다.
+    ///
+    /// plain `export * from`(exported_name=="*")만 따른다. `export * as ns from`
+    /// (re_export_namespace)은 단일 named export `ns`만 기여하고 소스의 *임의* 이름을
+    /// 현재 namespace 로 끌어오지 않는다 — 따라가면 그 inner 이름(예: coerce.string)이
+    /// plain star 소스의 동명 export(schemas.string)와 false-ambiguous 충돌해 정상
+    /// export 가 사라진다(zod `z.string`===undefined 회귀). isReExportAll() 단독은
+    /// 두 종류를 모두 포함하므로 exported_name=="*" 게이트를 함께 적용한다.
+    fn resolveStarExport(self: *const Linker, module_idx: ModuleIndex, name: []const u8, depth: u32) StarResolve {
+        const m = self.graph.getModule(module_idx) orelse return .none;
+        var found: ?SymbolRef = null;
+        var found_is_cjs = false;
+        for (m.export_bindings) |eb| {
+            if (!(eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*"))) continue;
+            const rec_idx = eb.import_record_index orelse continue;
+            if (rec_idx >= m.import_records.len) continue;
+            const source_mod = m.import_records[rec_idx].resolved;
+            if (source_mod.isNone()) continue;
+            // CJS fallback은 실제 `module.exports`/`exports.*` 소스에만 유효. synthetic 은
+            // star 전파 금지(allow_synthetic=false) — Rollup 동일.
+            const result = self.resolveOrCjsFallback(source_mod, name, depth + 1, false) orelse continue;
+            // resolveOrCjsFallback 은 CJS 소스에 대해 *임의의* 이름을 매칭(동적 exports)으로
+            // 반환한다. 따라서 CJS 결과는 그 이름을 정적으로 *정의한다고 증명할 수 없으므로*
+            // ambiguity 판정에서 제외한다 — 2+ CJS star 가 모든 이름을 거짓-ambiguous 로
+            // 만드는 것을 방지(#3975 다중 CJS star). 런타임에 __copyProps first-wins 로 병합.
+            // ESM 정적 export 끼리의 충돌만 진짜 ambiguous(#3982).
+            const result_is_cjs = if (self.graph.getModule(result.module_index)) |rm| rm.wrap_kind == .cjs else false;
+            if (found) |f| {
+                if (!result_is_cjs and !found_is_cjs and !sameCanonical(f, result)) return .ambiguous;
+                // 정적(ESM) 결과를 CJS 동적 결과보다 우선.
+                if (found_is_cjs and !result_is_cjs) {
+                    found = result;
+                    found_is_cjs = false;
+                }
+            } else {
+                found = result;
+                found_is_cjs = result_is_cjs;
+            }
+        }
+        return if (found) |f| .{ .resolved = f } else .none;
+    }
+
+    /// namespace 식별자가 member access 이외의 위치에서 사용되는지 판별.
+    /// `ns.prop`만 사용되면 false (직접 치환 가능), `console.log(ns)` 등이면 true (객체 필요).
+    pub fn isNamespaceUsedAsValue(allocator: std.mem.Allocator, ast: *const Ast, symbol_ids: []const ?u32, ns_sym_id: u32) bool {
+        return namespace_access.isNamespaceUsedAsValue(allocator, ast, symbol_ids, ns_sym_id);
+    }
+
+    /// namespace re-export (`import * as X; export { X };`) 가 cross-module 에서
+    /// transitively 사용되는지. metadata.zig 의 force_inline 결정 (3 caller) 이
+    /// 공유 — unused re-export 는 X_ns inline literal 생성 skip → effect 같은
+    /// namespace-heavy 라이브러리에서 dead X_ns elide.
+    /// tree_shaker 미활성 (단위 테스트) 이면 보수적 true (기존 동작 유지).
+    pub fn isNamespaceExportConsumed(self: *const Linker, module_index: u32, local_name: []const u8) bool {
+        const ts = self.reachability orelse return true;
+        return ts.isExportUsed(module_index, local_name);
+    }
+
+    pub const NamespaceAccess = namespace_access.NamespaceAccess;
+
+    /// namespace 심볼의 모든 참조를 스캔해 member-only 접근 여부와 접근된 프로퍼티 집합을 수집.
+    /// tree-shaker가 이 정보를 바탕으로 target 모듈의 `export` 중 실제 필요한 것만 live로 표시.
+    pub fn analyzeNamespaceAccess(
+        allocator: std.mem.Allocator,
+        ast: *const Ast,
+        symbol_ids: []const ?u32,
+        ns_sym_id: u32,
+        /// top-level statement의 source span. 전달하면 각 access의 owning stmt 인덱스를
+        /// `members[prop]`에 기록 (#1626 dead-scope gating). null이면 기록하지 않는다.
+        stmt_spans: ?[]const Span,
+    ) std.mem.Allocator.Error!NamespaceAccess {
+        return namespace_access.analyzeNamespaceAccess(allocator, ast, symbol_ids, ns_sym_id, stmt_spans);
+    }
+
+    /// SymbolRef를 scope hoisting 후 최종 로컬 이름으로 해결.
+    /// local export는 이름을 다시 찾지 않고 ExportBinding의 exact SymbolRef를 사용한다.
+    pub fn resolveToLocalName(self: *const Linker, ref: SymbolRef) ?[]const u8 {
+        const cmod = ref.module_index.toU32();
+        const m = self.getModule(cmod) orelse return null;
+        if (m.findExportBinding(ref.export_name)) |eb| return self.getCanonicalForExport(eb.*, cmod);
+        // A CJS member is materialized from the registered require runtime,
+        // not from a private lexical binding with the same public spelling.
+        if (m.wrap_kind == .cjs and m.getRequireName(&self.rename_table) != null)
+            return materializedPublicName(ref.export_name);
+        // Explicit graphless compatibility has no symbol authority to recover.
+        if (m.ast == null and m.semantic == null) return materializedPublicName(ref.export_name);
+        return null;
+    }
+
+    fn materializedPublicName(public_name: []const u8) []const u8 {
+        return if (std.mem.eql(u8, public_name, "default")) "_default" else public_name;
+    }
+
+    /// #1328 Phase 3b: 각 모듈의 `re_export_alias` 합성 심볼에 대해 체인 resolve를
+    /// 수행하고, 결과를 `canonical_name`에 저장한다. Phase 3c에서 emitter가 이 값을
+    /// 직접 읽어 문자열 기반 `resolveExportChain` 호출을 제거한다.
+    ///
+    /// link() 이후에 호출되어야 한다 — export_map과 canonical_names가 준비된 상태를 전제.
+    /// 보존-hit(carrier non-null = 위상 보존) 부분-skip 공용 recompute set =
+    /// **변경 모듈 ∪ 그 직접/dynamic importer**. AST-resident sink(lNs/lImp/lReExp)는 unchanged
+    /// 모듈의 직전 빌드 값이 보존되므로, 이 집합 밖 모듈은 재계산 skip 해도 byte-identical.
+    /// carrier=null(보존-hit 아님) / path 키 미스 / module 미존재(graph 불일치) / OOM → null
+    /// = 전량 재계산(fail-safe, false-skip 차단). 반환 set 은 caller 가 deinit.
+    fn carrierRecomputeSet(self: *const Linker) ?std.AutoHashMapUnmanaged(u32, void) {
+        const ch = self.graph.changed_emit_paths orelse return null;
+        var set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        const ok = blk: {
+            var it = ch.iterator();
+            while (it.next()) |e| {
+                const idx = self.graph.path_to_module.get(e.key_ptr.*) orelse break :blk false;
+                set.put(self.allocator, @backingInt(idx), {}) catch break :blk false;
+                const m = self.getModule(@backingInt(idx)) orelse break :blk false;
+                for (m.importers.items) |imp| set.put(self.allocator, @backingInt(imp), {}) catch break :blk false;
+                for (m.dynamic_importers.items) |imp| set.put(self.allocator, @backingInt(imp), {}) catch break :blk false;
+            }
+            break :blk true;
+        };
+        if (ok) return set;
+        set.deinit(self.allocator);
+        return null;
+    }
+
+    pub fn populateReExportAliases(self: *const Linker) void {
+        var scope = profile.begin(.link_populate_re_export_aliases);
+        defer scope.end();
+
+        // 보존-hit: lReExp 출력(m.alias_table canonical name)은 AST-resident 보존본. reuse-hit
+        // 가드 G2(변경 모듈 top-level 이름 안정)가 resolveExportChain 의 체인-끝 이름을 안정화
+        // → unchanged 모듈의 alias 는 직전 값 유효 → 변경 ∪ importer 만 재계산(byte-identical).
+        var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
+            if (!reexport_alias_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+        defer if (recompute) |*r| r.deinit(self.allocator);
+
+        const count = self.graph.moduleCount();
+        for (0..count) |idx| {
+            if (recompute) |r| if (!r.contains(@intCast(idx))) continue;
+            const m = self.moduleAtMut(@intCast(idx)) orelse continue;
+            const mod_idx: ModuleIndex = ModuleIndex.fromUsize(idx);
+            const table_ptr = if (m.alias_table) |*t| t else continue;
+            for (m.export_bindings) |eb| {
+                if (eb.kind != .re_export) continue;
+                const sym_id = switch (eb.symbol) {
+                    .alias => |a| blk: {
+                        if (a.module != mod_idx) break :blk null;
+                        if (a.symbol.isNone()) break :blk null;
+                        break :blk a.symbol;
+                    },
+                    else => null,
+                } orelse continue;
+
+                const ref = self.resolveExportChain(mod_idx, eb.exported_name, 0) orelse continue;
+                const name = self.resolveToLocalName(ref) orelse continue;
+                table_ptr.setCanonicalName(sym_id, name);
+            }
+        }
+    }
+
+    /// #1328 Phase 4d: 모든 모듈의 import_bindings를 훑어 source 모듈 export 심볼의
+    /// import fanout을 집계한다. semantic local Reference count는 바꾸지 않고
+    /// Linker 소유 SymbolID map에 기록한다. AliasTable의 별도 count 정책은 유지한다.
+    ///
+    /// 현재 tree_shaker가 statement-level reachability로 수행하는 분석과 별개로,
+    /// symbol 기반 usage 데이터를 축적한다. Phase 4e 이후 tree-shaker가 이 값을
+    /// 활용하도록 통합할 예정.
+    ///
+    /// link() + populateReExportAliases() 이후에 호출되어야 한다.
+    /// #1338 Phase 4c-2: ib.symbol로 직접 전환 — export_map 해시 lookup 제거.
+    pub fn populateSymbolRefCounts(self: *Linker) !void {
+        const count = self.graph.moduleCount();
+        // Reserve before clearing or incrementing either metric. Allocation
+        // failure leaves the previous fanout and alias counters unchanged.
+        var semantic_import_count: u32 = 0;
+        for (0..count) |i| {
+            const importer = self.getModule(@intCast(i)) orelse continue;
+            for (importer.import_bindings) |ib| {
+                if (ib.symbol.semanticIndex() != null) semantic_import_count += 1;
+            }
+        }
+        try self.semantic_import_fanout.ensureTotalCapacity(self.allocator, semantic_import_count);
+        self.semantic_import_fanout.clearRetainingCapacity();
+        for (0..count) |i| {
+            const importer = self.getModule(@intCast(i)) orelse continue;
+            for (importer.import_bindings) |ib| {
+                if (!ib.symbol.isValid()) continue;
+                const source = self.graph.moduleAtMut(ib.symbol.moduleIndex()) orelse continue;
+                switch (ib.symbol) {
+                    .alias => |a| {
+                        const table_ptr = if (source.alias_table) |*t| t else continue;
+                        // Cached import_binding 이 rebuild 된 source 의 새 alias_table 보다
+                        // 많은 alias id 를 가리킬 수 있어 (e.g. source 가 재파싱되며 re_export
+                        // 엔트리가 줄어든 경우) 경계 검사. 벗어난 참조는 이번 build 에서
+                        // stale — ref_count 증가 건너뜀.
+                        if (@backingInt(a.symbol) >= table_ptr.count()) continue;
+                        table_ptr.incRefCount(a.symbol);
+                    },
+                    .semantic => |s| {
+                        const sem_ptr = source.semantic orelse continue;
+                        const idx: u32 = @backingInt(s.symbol);
+                        if (idx >= sem_ptr.symbols.items.len) continue;
+                        const key = bundler_symbol.SymbolID.fromRef(ib.symbol).?;
+                        const fanout = self.semantic_import_fanout.getOrPutAssumeCapacity(key);
+                        if (!fanout.found_existing) fanout.value_ptr.* = 0;
+                        fanout.value_ptr.* += 1;
+                    },
+                }
+            }
+        }
+    }
+
+    fn manglingReferenceCount(self: *const Linker, module: ModuleIndex, symbol_index: anytype, physical_local_count: u32) u32 {
+        return physical_local_count + (self.semantic_import_fanout.get(bundler_symbol.SymbolID.make(module, symbol_index)) orelse 0);
+    }
+
+    /// 모든 모듈의 ImportBinding 심볼 필드를 채운다:
+    ///   - `symbol`: source 모듈의 export SymbolRef (cross-module redirect).
+    ///     invalid 유지는 source 모듈이 해당 export를 갖지 않는 경우.
+    ///   - `local_symbol`: 현재 모듈 semantic top-level 심볼 (current-side 조회용).
+    /// `populateReExportAliases` 이후에 호출되어야 alias canonical이 반영됨.
+    pub fn populateImportSymbols(self: *const Linker) void {
+        var scope = profile.begin(.link_populate_import_symbols);
+        defer scope.end();
+
+        // 보존-hit: lImp 출력(ib.symbol/ib.local_symbol)은 importer.import_bindings(AST-resident)
+        // 보존본. ib.symbol = *직접* source(import_record.resolved)의 export SymbolRef 복사라,
+        // source 재파싱(symbol id 변동) 시 importer 의 ib.symbol 이 stale → 변경 ∪ 직접 importer
+        // 만 재계산(이슈 #4176 위험#2). chain end 아닌 직접 source 만 읽어 직접 importer 로 충분.
+        var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
+            if (!import_sym_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+        defer if (recompute) |*r| r.deinit(self.allocator);
+
+        const count = self.graph.moduleCount();
+        for (0..count) |i| {
+            if (recompute) |r| if (!r.contains(@intCast(i))) continue;
+            const importer = self.moduleAtMut(@intCast(i)) orelse continue;
+
+            for (importer.import_bindings) |*ib| {
+                // Clear stale IDs before resolving this graph's exact anchor.
+                // Helper/user spelling collisions do not affect the node map.
+                ib.local_symbol = bundler_symbol.SymbolRef.invalid;
+                if (importer.semantic != null) {
+                    ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
+                }
+
+                // source-side: import_record 따라 source 모듈의 export 심볼 복사
+                // Cached bindings may lose their source/export or become namespace
+                // imports. Only a match in this graph can supply a current ref.
+                ib.symbol = bundler_symbol.SymbolRef.invalid;
+                if (ib.callsite_target) |target| {
+                    // Identity publication precedes output-name selection.
+                    // Validate the exact producer, not a not-yet-selected name.
+                    @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(self.graph, target) catch continue;
+                    ib.symbol = target.symbol.toRef();
+                    continue;
+                }
+                if (ib.import_record_index >= importer.import_records.len) continue;
+                const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
+                if (source_mod_idx.isNone()) continue;
+                const source = self.graph.getModule(source_mod_idx) orelse continue;
+                // namespace import는 개별 심볼이 아닌 모듈 전체를 가리킴 — skip.
+                if (ib.kind == .namespace) continue;
+                if (source.findExportBinding(ib.imported_name)) |eb| {
+                    ib.symbol = eb.symbol;
+                }
+            }
+        }
+    }
+
+    /// `ib`가 특정 re-export의 consumer인지 판별 (#1603 공용 predicate).
+    /// tree_shaker / emitter/chunks에서 "이 re-export를 통해 import한 .named 바인딩"을
+    /// 찾는 순회에 공통 사용.
+    pub fn isReExportNsConsumer(
+        consumer: Module,
+        ib: ImportBinding,
+        reexporter_idx: u32,
+        reexport_name: []const u8,
+    ) bool {
+        if (ib.kind != .named) return false;
+        if (ib.import_record_index >= consumer.import_records.len) return false;
+        const resolved = consumer.import_records[ib.import_record_index].resolved;
+        if (resolved == .none) return false;
+        if (@backingInt(resolved) != reexporter_idx) return false;
+        return std.mem.eql(u8, ib.imported_name, reexport_name);
+    }
+
+    /// 두 가지 post-link 정밀화를 수행한다 (#1616):
+    ///
+    /// 1. `.named` + virtual namespace (`import { M } from './idx'`가
+    ///    `export * as M from './src'`를 겨냥) — `collectNamespaceAccesses`가
+    ///    `.named` 바인딩을 namespace로 보지 않아 null로 남는 것을 채움.
+    ///
+    /// 2. `.namespace` 재정밀화 — `collectNamespaceAccesses`는 text-based
+    ///    identifier matching이라 함수 파라미터/로컬 선언에 의한 shadowing을
+    ///    감지 못해 false-positive escape로 null을 설정하는 경우가 많다
+    ///    (예: Effect `export const sort = dual(2, (self, O) => ...)` —
+    ///    파라미터 O가 `import * as O`를 shadow해도 text match로는 탈출).
+    ///    `analyzeNamespaceAccess`는 `semantic.symbol_ids` 기반이라 scope-aware.
+    ///    `.namespace` 바인딩은 collectNamespaceAccesses 결과를 신뢰하지 않고
+    ///    symbol-aware 판정으로 **덮어쓴다**.
+    fn namespaceAccessSymbolIndex(
+        module: *const Module,
+        semantic: *const ModuleSemanticData,
+        binding: ImportBinding,
+    ) ?u32 {
+        // Namespace analysis only runs for source-backed modules. Require its
+        // exact scanner/declaration anchor even when a cached SID is present;
+        // a same-module SID alone can belong to a sibling import.
+        const anchored = module.checkedImportBindingSourceSymbol(binding) catch return null;
+        if (!anchored.isValid() or anchored.moduleIndex() != module.index) return null;
+        if (binding.local_symbol.isValid() and !binding.local_symbol.eql(anchored)) return null;
+        const raw = anchored.semanticIndex() orelse return null;
+        if (raw >= semantic.symbols.items.len) return null;
+        return raw;
+    }
+
+    pub fn populateNamespaceAccesses(self: *const Linker) void {
+        var scope = profile.begin(.link_populate_namespace_accesses);
+        defer scope.end();
+
+        // 보존-hit(carrier non-null = 위상 보존): lNs 출력(ib.namespace_used_properties)은 모듈
+        // parse_arena 소유(AST-resident)라 unchanged 모듈은 직전 빌드 값이 보존된다 → **변경 ∪
+        // 직접 importer** 만 재계산하고 나머지는 skip(byte-identical). 변경 모듈=재파싱(fresh AST →
+        // 값 null)이라 재계산 필수, 변경 모듈을 import 하는 모듈=직접 source 의 게이팅(wrap_kind /
+        // default_export_named_local / re_export_namespace)이 바뀔 수 있어 재계산. per-importer
+        // 분석은 importer 자신의 AST + *직접* source 게이팅만 읽고 re-export 체인 끝은 안 보므로
+        // 직접 importer 로 충분(이슈 #4176 위험#4). carrier=null(fallback)/키 미스/OOM → 전량
+        // (recompute=null, fail-safe). RN 같은 namespace-heavy 앱의 warm lNs 절감(web 은 ~0%).
+        var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
+            if (!ns_access_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+        defer if (recompute) |*r| r.deinit(self.allocator);
+
+        const mod_count = self.graph.moduleCount();
+        for (0..mod_count) |i| {
+            if (recompute) |r| if (!r.contains(@intCast(i))) continue;
+            const importer = self.moduleAtMut(@intCast(i)) orelse continue;
+            const sem = importer.semantic orelse continue;
+            const ast = if (importer.ast) |*a| a else continue;
+            // 결과 슬라이스는 module.parse_arena가 소유 — 모듈 수명 동안 유효하고
+            // deinit 시 자동 해제. linker.allocator를 쓰면 누수 위험.
+            const arena = if (importer.parse_arena) |pa| pa.allocator() else continue;
+
+            if (sem.scope_maps.len == 0) continue;
+
+            // 분석 대상 (namespace, virtual-namespace named, 또는 CJS default) import 가 하나도 없으면
+            // index 구축 전에 outer skip — AST 전체 순회 비용 회피 (#1735).
+            // helper `isNamespaceAnalysisCandidate` 로 has_candidate / interest_set / 분석 loop 의
+            // predicate 통일 (PR #3737 drift 방지).
+            const has_candidate = blk: {
+                for (importer.import_bindings) |ib| {
+                    if (self.isNamespaceAnalysisCandidate(importer, ib)) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!has_candidate) continue;
+
+            // PR #3738 (C6 perf): transform_prepass 가 build 한 index 를 share — build 1회 절약.
+            // cache 가 없으면 (legacy / 비-JS / transform_prepass 미실행) 자체 build.
+            // cache 의 interest_set 은 *모든 import local* (transform_prepass 시점 resolve 미완료
+            // 라 보수적 over-include) — linker 의 4 kind candidate 는 그 superset 의 subset.
+            var owned_ns_index: ?namespace_access.NamespaceAccessIndex = null;
+            defer if (owned_ns_index) |*idx| idx.deinit(self.allocator);
+            const ns_index_ptr: *const namespace_access.NamespaceAccessIndex = blk: {
+                if (importer.namespace_access_index) |*cached| break :blk cached;
+                // Fallback: 4 kind candidate 의 local_name 만 색인.
+                var interest_set: std.StringHashMapUnmanaged(void) = .empty;
+                defer interest_set.deinit(self.allocator);
+                for (importer.import_bindings) |ib_pre| {
+                    if (!self.isNamespaceAnalysisCandidate(importer, ib_pre)) continue;
+                    if (ib_pre.local_name.len == 0) continue;
+                    interest_set.put(self.allocator, ib_pre.local_name, {}) catch {};
+                }
+                owned_ns_index = namespace_access.NamespaceAccessIndex.buildOpt(self.allocator, ast, false, &interest_set) catch continue;
+                break :blk &owned_ns_index.?;
+            };
+
+            // 모든 namespace import에 공통으로 쓰일 stmt span 배열을 importer당 1회 구축.
+            const stmt_spans_opt: ?[]const Span = if (importer.prebuilt_stmt_info) |*infos| spans_blk: {
+                const spans_buf = arena.alloc(Span, infos.stmts.len) catch break :spans_blk null;
+                for (infos.stmts, 0..) |s, si| spans_buf[si] = s.span;
+                break :spans_blk spans_buf;
+            } else null;
+
+            for (importer.import_bindings) |*ib| {
+                const is_namespace = ib.kind == .namespace;
+                const is_named_candidate = ib.kind == .named and ib.namespace_used_properties == null;
+                if (ib.import_record_index >= importer.import_records.len) continue;
+                const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
+                if (source_mod_idx.isNone()) continue;
+                const source = self.graph.getModule(source_mod_idx) orelse continue;
+                const is_cjs_default_candidate = ib.kind == .default and source.wrap_kind == .cjs;
+                const is_esm_wrapper_default_candidate = ib.kind == .default and
+                    !is_cjs_default_candidate and
+                    source.default_export_named_local;
+                const should_analyze_binding = is_namespace or is_named_candidate or
+                    is_cjs_default_candidate or is_esm_wrapper_default_candidate;
+                if (!should_analyze_binding) continue;
+
+                // `.named` 경로는 virtual namespace (re_export_namespace 타겟)일 때만 처리.
+                // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
+                // 사용 패턴을 export pruning으로 연결.
+                if (is_named_candidate) {
+                    var is_virtual_ns = false;
+                    for (source.export_bindings) |eb| {
+                        if (eb.kind == .re_export_namespace and std.mem.eql(u8, eb.exported_name, ib.imported_name)) {
+                            is_virtual_ns = true;
+                            break;
+                        }
+                    }
+                    if (!is_virtual_ns) continue;
+                }
+
+                // A missing SymbolRef can still use its retained scanner-owned
+                // anchor. With neither exact identity carrier, clear the result
+                // instead of reconstructing a SID from the source spelling.
+                const sym_idx = namespaceAccessSymbolIndex(importer, &sem, ib.*) orelse {
+                    ib.namespace_used_properties = null;
+                    ib.namespace_used_property_stmts = null;
+                    continue;
+                };
+
+                // 분석은 linker.allocator에서 임시로 (내부 HashMap 용), 결과 슬라이스만 arena.
+                var access = namespace_access.analyzeNamespaceAccessWithIndex(
+                    self.allocator,
+                    ast,
+                    sem.symbol_ids,
+                    sym_idx,
+                    stmt_spans_opt,
+                    sem.references,
+                    ns_index_ptr,
+                    ib.local_name,
+                ) catch continue;
+                defer access.deinit(self.allocator);
+
+                if (access.kind == .@"opaque") {
+                    // `.namespace`/CJS default/ESM wrapper default 는 opaque(동적
+                    // 접근·escape) 시 null 로 덮어써 전체 fallback — wrapper-barrel
+                    // 정밀 lazy 가 보수적(전체 링크)으로 떨어지는 안전 경로.
+                    // `.named` virtual ns 는 null 유지(기존 동작).
+                    if (is_namespace or is_cjs_default_candidate or is_esm_wrapper_default_candidate) {
+                        ib.namespace_used_properties = null;
+                        ib.namespace_used_property_stmts = null;
+                    }
+                    continue;
+                }
+
+                // 접근된 멤버를 namespace_used_properties에 복사.
+                // 문자열은 source buffer 참조 (ast.getText 결과) — module.parse_arena 수명 동안 유효.
+                // 슬라이스 자체도 arena로 할당해 deinit 시 자동 해제.
+                //
+                // counter$4 진짜 근본 fix: analyzer 가 *post-transform symbol_id* 로 namespace
+                // local 추적. transformer 가 namespace local 의 symbol_id 를 rebind (e.g.
+                // `metric` → `metric_ns` 같이 rename 후 다른 symbol) 하면 analyzer 가 access 못
+                // 잡아 access.members.count()=0 (empty). 이 empty 결과로 binding_scanner 의
+                // 1차 결과 (non-empty) 를 덮어쓰면 → tree-shake namespace import seed 0회 →
+                // namespace getter dangling (effect-ts `counter$4 is not defined`).
+                // 따라서 empty result 면 binding_scanner 결과 유지.
+                // #4600: **부분** 집합이 union 을 덮어쓰지 않게 기존 결과와 합친다.
+                //
+                // `count == 0` 만 막던 예전 가드는 "전부 놓친 경우" 만 막았다. symbol-aware
+                // 분석이 일부만 잡으면(예: `["other"]` 인데 `"counter"` 누락) union 에만 있던
+                // 멤버의 export 가 tree-shake 돼 dangling 이 된다 — `counter$4` 와 같은 증상이
+                // 부분 케이스에서 재발한다.
+                var merged = std.StringArrayHashMapUnmanaged(void).empty;
+                defer merged.deinit(self.allocator);
+                {
+                    var mit = access.members.iterator();
+                    while (mit.next()) |e| merged.put(self.allocator, e.key_ptr.*, {}) catch {};
+                    if (ib.namespace_used_properties) |prev| {
+                        for (prev) |name| merged.put(self.allocator, name, {}) catch {};
+                    }
+                }
+                const count = merged.count();
+                if (count == 0) continue;
+                const props = arena.alloc([]const u8, count) catch continue;
+                const prop_stmts: ?[][]const u32 = if (stmt_spans_opt != null)
+                    (arena.alloc([]const u32, count) catch null)
+                else
+                    null;
+
+                var prop_i: usize = 0;
+                var it = merged.iterator();
+                while (it.next()) |entry| : (prop_i += 1) {
+                    props[prop_i] = entry.key_ptr.*;
+                    if (prop_stmts) |ps| {
+                        // stmt span 은 symbol-aware 결과에만 있다. union 에서만 온 멤버는
+                        // span 이 없으므로 빈 슬라이스 — 소비자가 "이 멤버의 문장을 특정할 수
+                        // 없다" 로 보수적으로 처리한다.
+                        const src: []const u32 = if (access.members.get(entry.key_ptr.*)) |v| v.items else &.{};
+                        const dst = arena.alloc(u32, src.len) catch continue;
+                        @memcpy(dst, src);
+                        ps[prop_i] = dst;
+                    }
+                }
+                ib.namespace_used_properties = props;
+                ib.namespace_used_property_stmts = if (prop_stmts) |ps| ps else null;
+            }
+        }
+    }
+
+    pub const registerNamespaceRewrites = shared_namespace.registerNamespaceRewrites;
+    pub const ensureSharedNsVar = shared_namespace.ensureSharedNsVar;
+    pub const sharedNamespaceOutputRef = shared_namespace.sharedNamespaceOutputRef;
+    pub const sharedNamespaceOutputSymbol = shared_namespace.sharedNamespaceOutputSymbol;
+    pub const sharedNamespaceInitialName = shared_namespace.sharedNamespaceInitialName;
+    pub const sharedNamespaceEmittedName = shared_namespace.sharedNamespaceEmittedName;
+    pub const isSharedNamespaceVar = shared_namespace.isSharedNamespaceVar;
+    pub const isSharedNamespaceAssignment = shared_namespace.isSharedNamespaceAssignment;
+    pub const reserveSharedNamespaceVarNames = shared_namespace.reserveSharedNamespaceVarNames;
+    pub const assignSharedNamespaceGlobalName = shared_namespace.assignSharedNamespaceGlobalName;
+    pub const getSharedNamespaceGlobalName = shared_namespace.getSharedNamespaceGlobalName;
+    /// #4545 code-review [2]: OOM-latch 회귀 유닛(linker_test.zig) 전용 노출.
+    pub const ensureNsBaseRank = shared_namespace.ensureNsBaseRank;
+    /// (#3975) namespace 객체의 ESM-local getter literal 생성 (CJS star/inner 혼합 케이스의
+    /// per-module 런타임 구성에서 사용). buildInlineObjectStr 노출.
+    pub const buildNamespaceInlineObject = shared_namespace.buildInlineObjectStr;
+
+    /// computeCrossChunkLinks 가 cross-chunk namespace re-export target 마킹
+    /// (#3367). metadata 시점엔 chunk 정보 부재 — registerNamespaceRewrites 가
+    /// 이 마킹으로 shared(cross-chunk) vs 비-shared(same-chunk) 경로 선택.
+    /// **불변식**: computeCrossChunkLinks(단일스레드, emitChunks 前 완료)에서만
+    /// write. 이후 병렬 metadata 가 read-only 로 본다 — 그 뒤 write 시 데이터
+    /// 레이스.
+    pub fn markNsCrossChunk(self: *Linker, target: ModuleIndex) std.mem.Allocator.Error!void {
+        try self.ns_cross_chunk_targets.put(self.allocator, target.toU32(), {});
+    }
+
+    /// shared(정의자 청크 preamble) vs 비-shared(모듈 self-preamble) namespace
+    /// inline 경로 결정. 단일번들(metadata 後 emit, 다중 importer dedup #1940)·
+    /// chunked-cross-chunk(#3366)는 shared. chunked-same-chunk 만 비-shared
+    /// self-contained — chunked preamble 이 metadata 前이라 same-chunk
+    /// pre-materialize 부재(#3367).
+    pub fn useSharedNsInline(self: *const Linker, target_mod_idx: u32) bool {
+        return self.use_shared_ns_preamble and
+            (!self.ns_preamble_chunked or self.ns_cross_chunk_targets.contains(target_mod_idx));
+    }
+
+    /// dev 모듈 레지스트리(`__zntc_modules[dev_id].fn()`)로 모듈 참조를 lowering 할지.
+    /// 레지스트리는 청크 경계를 넘어 모듈을 주소화하므로 크로스청크 해석이 가능하다.
+    /// - 단일번들 dev(`dev and !splitting`): 레지스트리(기존 동작).
+    /// - dev_split(`dev and splitting and lazy`): PR-2(#4088)가 글로벌 `__zntc_modules` 를
+    ///   깔아 ESM(shared_namespace.zig:977)이 이미 쓰는 그 레지스트리로 CJS/require 도 통일 →
+    ///   크로스청크 공유 CJS 의존(react/jsx-runtime 등) ReferenceError 해소.
+    /// - 비-lazy splitting / production: lexical(`require_X`/`init_X`) 유지(레지스트리 substrate
+    ///   부재 / dev_mode=false → byte-identical).
+    ///
+    /// 적용 범위: linker metadata 의 참조 lowering(`import` 바인딩 CJS 참조 + `require()` 호출
+    /// rewrite). ⚠️ emitter 의 **re-export/`export *`/side-effect init** lowering
+    /// (esm_wrap.zig:842/1203/1309 — `options.dev_mode and !options.code_splitting` 게이트, EmitOptions
+    /// 에 lazy_compilation 부재라 미이전)은 아직 lexical 이라 dev_split 의 `export { x } from
+    /// './cjsdep'` 같은 크로스청크 re-export-from-CJS 는 별도 follow-up. 새 dev-registry 게이트를
+    /// 추가할 땐 이 predicate 를 쓸 것(raw `dev_mode and !code_splitting` 복사 금지).
+    pub fn useDevModuleRegistry(self: *const Linker) bool {
+        return self.dev_mode and (!self.code_splitting or self.graph.lazy_compilation);
+    }
+    pub const appendSharedNamespacePreamble = shared_namespace.appendSharedNamespacePreamble;
+    pub const appendSharedNamespacePreambleFiltered = shared_namespace.appendSharedNamespacePreambleFiltered;
+    pub const restoreSharedNamespaceDecls = shared_namespace.restoreSharedNamespaceDecls;
+    pub const collectSharedNamespaceDecls = shared_namespace.collectSharedNamespaceDecls;
+
+    /// "default"는 JS 예약어 — 값 위치에 식별자로 사용 불가.
+    /// codegen 합성 변수명(_default)의 canonical name으로 대체.
+    fn safeIdentifierName(_: *const Linker, name: []const u8, _: u32) []const u8 {
+        return materializedPublicName(name);
+    }
+
+    fn cjsNamespaceExportAccess(self: *const Linker, ref: SymbolRef) WrapperNameError!?[]const u8 {
+        const target = self.graph.getModule(ref.module_index) orelse return null;
+        if (target.wrap_kind != .cjs) return null;
+        if (std.mem.eql(u8, ref.export_name, "default")) return null;
+
+        const req_var = try target.allocRequireName(self.allocator, &self.rename_table);
+        defer self.allocator.free(req_var);
+        const access = try preamble_writer.allocMemberAccess(self.allocator, ref.export_name);
+        defer self.allocator.free(access);
+        return try std.fmt.allocPrint(self.allocator, "{s}(){s}", .{ req_var, access });
+    }
+
+    /// (#4120) CJS interop 멤버의 materialize RHS(`var <syn> = <RHS>`). cross-chunk(provider 청크,
+    /// chunks.zig) 와 entry/dynamic(buildFinalExports) 양쪽이 동일 형태를 써 단일번들 출력과 동형화.
+    ///   - `CJS_NS_EXPORT_NAME`("*", #4510 namespace): `__toESM(require_X()[, 1])`
+    ///   - "default" + `module.exports = X` shape(can_skip): `require_X()`
+    ///   - "default" 일반: `__toESM(require_X())[, 1)].default`
+    ///   - named: `require_X().<member>` (비-식별자 멤버명은 `require_X()["a-b"]`, #4510)
+    /// interop 모드(node `, 1` vs babel)는 CJS 모듈의 첫 importer def_format(없으면 babel)로 결정.
+    /// caller-owned 반환. allocator 는 caller 가 정한 수명(metadata=self.allocator, emit=청크 alloc).
+    pub fn cjsInteropAccessExpr(
+        self: *const Linker,
+        allocator: std.mem.Allocator,
+        cjs_mod: *const Module,
+        member: []const u8,
+        minify: bool,
+    ) ![]const u8 {
+        const req_var = try cjs_mod.allocRequireName(allocator, &self.rename_table);
+        defer allocator.free(req_var);
+        const toesm = try self.esmInteropRuntimeHelperName(.to_esm);
+        _ = minify;
+        // (#4510) namespace: `import * as ns from './x.cjs'` 의 ns 객체 = `__toESM(require_X())`.
+        // preamble writer 의 namespace 분기(writeCjsImportInner)와 **같은 식** — provider 가
+        // materialize 한 값을 소비자가 그대로 쓰므로 어긋나면 same-chunk/cross-chunk 동작이 갈린다.
+        if (std.mem.eql(u8, member, CJS_NS_EXPORT_NAME)) {
+            const suffix: []const u8 = if (self.cjsInteropIsNode(cjs_mod)) "(), 1)" else "())";
+            return std.fmt.allocPrint(allocator, "{s}({s}{s}", .{ toesm, req_var, suffix });
+        }
+        if (preamble_writer.isDefaultExportName(member)) {
+            if (cjs_mod.can_skip_cjs_default_interop) {
+                return std.fmt.allocPrint(allocator, "{s}()", .{req_var});
+            }
+            const suffix: []const u8 = if (self.cjsInteropIsNode(cjs_mod)) "(), 1)" else "())";
+            return std.fmt.allocPrint(allocator, "{s}({s}{s}.default", .{ toesm, req_var, suffix });
+        }
+        const access = try preamble_writer.allocMemberAccess(allocator, member);
+        defer allocator.free(access);
+        return std.fmt.allocPrint(allocator, "{s}(){s}", .{ req_var, access });
+    }
+
+    /// (#4120) CJS interop default 의 `__toESM` 2번째 인자(node 모드) 여부. consumer 의
+    /// cjsInteropMode 와 동형 — CJS 모듈 첫 importer 의 def_format(없으면 babel). RN 은 항상 babel.
+    /// 판정은 **`isNodeEsm`** — `"module"` 필드 해석분은 Node 기준 CJS 다 (#4659).
+    pub const cjsInteropIsNodeForCallsite = cjsInteropIsNode;
+
+    fn cjsInteropIsNode(self: *const Linker, cjs_mod: *const Module) bool {
+        if (self.graph.resolve_cache.platform == .react_native) return false;
+        for (cjs_mod.importers.items) |imp| {
+            const im = self.graph.getModule(imp) orelse continue;
+            return im.def_format.isNodeEsm();
+        }
+        return false;
+    }
+
+    /// CJS provider 를 import 하는 모듈들의 interop 모드가 **만장일치**면 그 값, 갈리면 null.
+    ///
+    /// `cjsInteropIsNode` 는 첫 importer 만 보는데, 그건 "이 provider 의 materialize 식 하나를
+    /// 무엇으로 쓸까" 라는 질문(청크 하나에 식 하나)이라 근사로 충분하다. 반면 re-export 체인의
+    /// 소비자별 preamble 은 **누가 그 import 문을 썼는가**를 정확히 물어야 한다.
+    fn cjsInteropImportersAgree(self: *const Linker, cjs_mod: *const Module) ?bool {
+        if (self.graph.resolve_cache.platform == .react_native) return false;
+        var seen: ?bool = null;
+        for (cjs_mod.importers.items) |imp| {
+            const im = self.graph.getModule(imp) orelse continue;
+            const v = im.def_format.isNodeEsm();
+            if (seen) |s| {
+                if (s != v) return null;
+            } else {
+                seen = v;
+            }
+        }
+        return seen;
+    }
+
+    /// re-export 간선을 따라가 `cjs_mod_idx` 를 **직접 import 한 모듈**을 찾는다 (#4659 파생).
+    ///
+    /// `resolveExportChainInner` 는 체인 끝의 canonical 만 돌려주고 중간 모듈을 버린다.
+    /// 그런데 CJS interop 모드는 "그 import 문을 누가 썼는가" 가 정하므로 마지막 홉이 필요하다.
+    /// 여기서는 그 한 가지만 좁게 답한다 — 찾지 못하면 null 을 돌려 호출자가 기존 근사로
+    /// 폴백하게 한다(정확도는 올리되 새로 틀릴 여지는 만들지 않는다).
+    fn findCjsImportOwner(
+        self: *const Linker,
+        module_idx: ModuleIndex,
+        name: []const u8,
+        cjs_mod_idx: u32,
+        depth: u32,
+    ) ?*const Module {
+        if (depth > max_chain_depth) return null;
+        const m = self.graph.getModule(module_idx) orelse return null;
+        const entry = self.export_map.get(.{
+            .module_index = @intCast(@backingInt(module_idx)),
+            .name = name,
+        }) orelse return null;
+
+        // re-export (`export { x as y } from './src'`) — 소스가 CJS 면 이 모듈이 주인이다.
+        if (entry.binding.kind == .re_export) {
+            const rec_idx = entry.binding.import_record_index orelse return null;
+            if (rec_idx >= m.import_records.len) return null;
+            const src = m.import_records[rec_idx].resolved;
+            if (src.isNone()) return null;
+            if (@backingInt(src) == cjs_mod_idx) return m;
+            return self.findCjsImportOwner(src, entry.binding.local_name, cjs_mod_idx, depth + 1);
+        }
+
+        // `import x from './src'; export { x }` — binding_scanner 가 .local 로 두는 형태.
+        for (m.import_bindings) |ib| {
+            if (!@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, entry.binding, ib)) continue;
+            if (ib.import_record_index >= m.import_records.len) return null;
+            const src = m.import_records[ib.import_record_index].resolved;
+            if (src.isNone()) return null;
+            if (@backingInt(src) == cjs_mod_idx) return m;
+            return self.findCjsImportOwner(src, ib.imported_name, cjs_mod_idx, depth + 1);
+        }
+        return null;
+    }
+
+    /// re-export 체인을 거쳐 온 CJS 바인딩의 interop 모드 (#4659 파생).
+    ///
+    /// `export { default as x } from '<CJS>'` 의 값은 **그 문장을 쓴 모듈**의 형식이 정한다.
+    /// 소비자는 이미 정해진 값을 읽을 뿐이다. 그런데 체인이 평탄화되면서 소비자 모듈이
+    /// 판정 주체로 들어가 있었다 — `.mjs` entry 가 `"module"` 필드 패키지의 re-export 를
+    /// 소비하면 Babel 이어야 할 자리에 Node 모드가 박혔다.
+    ///
+    /// importer 들이 갈리는 경우(같은 CJS 를 서로 다른 형식이 import)는 이 자리에서 고를 근거가
+    /// 없으므로 기존대로 소비자 기준으로 둔다 — 정확도를 올리되 새 모호함은 만들지 않는다.
+    pub fn reexportCjsInteropIsNode(
+        self: *const Linker,
+        cjs_mod: *const Module,
+        cjs_mod_idx: u32,
+        consumer: *const Module,
+        /// 소비자가 **직접** import 한 모듈 — 체인 탐색의 출발점. 소비자 자신에서 시작하면
+        /// 그 이름은 소비자의 export 가 아니라 import 라 `export_map` 에서 안 잡힌다.
+        chain_start: ModuleIndex,
+        imported_name: []const u8,
+    ) bool {
+        if (self.graph.resolve_cache.platform == .react_native) return false;
+        // ① 체인을 따라가 import 문의 주인을 정확히 찾는다.
+        if (self.findCjsImportOwner(chain_start, imported_name, cjs_mod_idx, 0)) |owner| {
+            return owner.def_format.isNodeEsm();
+        }
+        // ② 못 찾으면 importer 만장일치 — provider 를 한 형식만 소비하면 그게 답이다.
+        if (self.cjsInteropImportersAgree(cjs_mod)) |agreed| return agreed;
+        // ③ 그래도 모호하면 기존 동작(소비자 기준) 유지.
+        return consumer.def_format.isNodeEsm();
+    }
+
+    /// `import_records[idx].resolved` 가 valid 면 모듈 인덱스 반환, 아니면 null.
+    /// `collectExportsRecursive` 의 3개 분기에서 공유.
+    inline fn resolvedRecordModule(records: anytype, rec_idx_opt: ?u32) ?u32 {
+        const rec_idx = rec_idx_opt orelse return null;
+        if (rec_idx >= records.len) return null;
+        const src = records[rec_idx].resolved;
+        if (src.isNone()) return null;
+        return @backingInt(src);
+    }
+
+    /// 모듈의 모든 export를 재귀적으로 수집 (export * 체인 포함).
+    /// seen: export 이름 dedup, visited: 모듈 수준 dedup (diamond export * 방지).
+    pub fn ordinaryCanonicalImportTarget(self: *const Linker, canonical: SymbolRef) ?CanonicalImportTarget {
+        if (canonical.synthetic_member != null) return null;
+        const provider = self.graph.getModule(canonical.module_index) orelse return null;
+        if (provider.wrap_kind == .cjs) return null;
+        const binding = provider.findExportBinding(canonical.export_name) orelse return null;
+        if (binding.kind != .local or provider.exportBindingSemanticIndex(binding.*) == null) return null;
+        const sid = provider.exportBindingSemanticIndex(binding.*) orelse return null;
+        if (provider.semantic.?.symbols.items[sid].decl_flags.is_namespace_import) return null;
+        const synthetic_default = binding.hasSyntheticDefault(provider.semanticSymbols());
+        const witness = if (synthetic_default) facade: {
+            if (!self.graph.preserve_modules or !binding.has_default_export_facade or binding.default_export_node == null) return null;
+            // Local output publication accepts the actual Source facade, not
+            // the namespace-storage admission of an ordinary export.
+            const actual = @import("../chunk/cross_chunk_export.zig").Provider.captureLocal(self, provider, binding) catch return null;
+            actual.validate(self) catch return null;
+            break :facade actual;
+        } else @import("../chunk/cross_chunk_export.zig").Provider.capture(self, provider.index.toU32(), binding.exported_name, .ordinary_export) catch return null;
+        if (witness.role != .semantic and witness.role != .entry_guard) return null;
+        return .{ .canonical = canonical, .provider_symbol = binding.symbol, .provider = witness };
+    }
+
+    pub fn collectExportsRecursive(
+        self: *const Linker,
+        exports: *std.ArrayList(NsExportPair),
+        seen: *std.StringHashMapUnmanaged(void),
+        visited: *std.AutoHashMapUnmanaged(u32, void),
+        module_idx: ModuleIndex,
+        depth: u32,
+    ) WrapperNameError!void {
+        if (depth > max_chain_depth) return;
+        const mod_i = @backingInt(module_idx);
+        const m = self.graph.getModule(module_idx) orelse return;
+        // diamond export * 패턴에서 동일 모듈 재방문 방지
+        if (visited.contains(mod_i)) return;
+        try visited.put(self.allocator, mod_i, {});
+
+        // namespace import를 O(1) 조회용 맵으로 수집 (local_name → import_record_index)
+        var ns_imports: std.StringHashMapUnmanaged(u32) = .empty;
+        defer ns_imports.deinit(self.allocator);
+        for (m.import_bindings) |mib| {
+            if (mib.kind == .namespace) {
+                try ns_imports.put(self.allocator, mib.local_name, mib.import_record_index);
+            }
+        }
+
+        for (m.export_bindings) |eb| {
+            // 일반 export * from (exported_name == "*") → 재귀로 처리 (skip)
+            // export * as ns (exported_name != "*") → named export로 포함
+            if (eb.kind == .re_export_star) continue;
+            if (seen.contains(eb.exported_name)) continue;
+            try seen.put(self.allocator, eb.exported_name, {});
+            if (eb.kind != .re_export_namespace and self.exportIsTsType(module_idx, eb.exported_name, 0)) continue;
+
+            const eb_local = m.exportBindingLocalName(eb);
+            // ns_target_mod: hoisted ns_var 가 필요한 source 모듈 (registerNamespaceRewrites
+            // 가 처리). inline literal 을 직접 만들어 inner_map 에 넣으면 emitStaticMember
+            // 가 access site 마다 객체 literal 을 inline emit (#1928). 대신 source mod_idx
+            // 만 기록하고 ns_var 등록은 호출 site 가 일임.
+            var ns_target_mod: ?u32 = null;
+            var owns_actual_local = false;
+            var cjs_interop: ?SymbolRef = null;
+            var binding_symbol: bundler_symbol.SymbolRef = .invalid;
+            var canonical_import: ?CanonicalImportTarget = null;
+            var init_mod: ?u32 = if (m.wrap_kind == .esm) mod_i else null;
+            if (eb.kind == .local and m.exportBindingSemanticIndex(eb) != null) {
+                binding_symbol = eb.symbol;
+            }
+            const actual_local = if (try @import("../symbol/binding_scanner.zig").eagerNamespaceForExport(self.graph, m, eb)) |namespace| blk: {
+                const owner = self.graph.getModule(namespace.module) orelse return error.MissingWrapperSymbol;
+                binding_symbol = namespace.toRef();
+                init_mod = null;
+                break :blk owner.getExportsName(null) orelse return error.MissingWrapperSymbol;
+            } else if (eb.kind == .re_export_namespace) blk: {
+                ns_target_mod = resolvedRecordModule(m.import_records, eb.import_record_index);
+                break :blk eb_local;
+            } else if (eb.kind == .re_export) blk: {
+                if (self.resolveExportChain(module_idx, eb.exported_name, 0)) |canonical| {
+                    init_mod = if (self.graph.getModule(canonical.module_index)) |cmod|
+                        if (cmod.wrap_kind == .esm) @backingInt(canonical.module_index) else null
+                    else
+                        null;
+                    if (self.graph.getModule(canonical.module_index)) |cmod| {
+                        // `canonical.export_name` selects an export record, not a local spelling.
+                        // Carry its exact local SID only for ordinary semantic local exports;
+                        // synthetic members and interop expressions have no such binding.
+                        if (canonical.synthetic_member == null) {
+                            if (cmod.findExportBinding(canonical.export_name)) |canonical_binding| {
+                                if (canonical_binding.kind == .local and
+                                    cmod.exportBindingSemanticIndex(canonical_binding.*) != null)
+                                {
+                                    binding_symbol = canonical_binding.symbol;
+                                }
+                            }
+                        }
+                        for (cmod.export_bindings) |ceb| {
+                            if (ceb.kind.isReExportAll() and
+                                std.mem.eql(u8, ceb.exported_name, canonical.export_name) and
+                                !std.mem.eql(u8, ceb.exported_name, "*"))
+                            {
+                                if (resolvedRecordModule(cmod.import_records, ceb.import_record_index)) |src_mod| {
+                                    ns_target_mod = src_mod;
+                                }
+                            }
+                        }
+                    }
+                    if (ns_target_mod == null) {
+                        canonical_import = self.ordinaryCanonicalImportTarget(canonical);
+                        // (#4120) canonical 이 CJS 모듈이면 default/named 모두 런타임 interop 멤버라
+                        // 진짜 로컬 바인딩이 없다. cjs_interop 에 ref 만 *additive* 기록 →
+                        // buildFinalExports(entry/dynamic)가 ESM 은 `var <syn> = <interop>;` materialize +
+                        // 식별자 export, CJS/iife 는 expr 를 RHS 로 직접 사용(표현식 specifier·미정의
+                        // _default 회피, #4120 Bug A). `local` 자체는 기존대로 — shared ns / fan-out
+                        // caller 가 expr(named)/`_default`(default)를 그대로 쓰기 때문(회귀 방지).
+                        if (self.graph.getModule(canonical.module_index)) |cm| {
+                            if (cm.wrap_kind == .cjs) cjs_interop = canonical;
+                        }
+                        if (try self.cjsNamespaceExportAccess(canonical)) |expr| {
+                            owns_actual_local = true;
+                            init_mod = null;
+                            break :blk expr;
+                        }
+                        break :blk self.resolveToLocalName(canonical) orelse continue;
+                    }
+                    break :blk eb_local;
+                }
+                break :blk eb_local;
+            } else blk: {
+                // `import local; export {local}` owns an import SymbolId, not
+                // the provider's output spelling. Carry its exact direct edge.
+                if (self.graph.preserve_modules and eb.kind == .local) {
+                    if (m.exportBindingSemanticIndex(eb)) |local_sid| {
+                        const sem = m.semantic orelse return error.MissingWrapperSymbol;
+                        if (sem.symbols.items[local_sid].kind == .import_binding) {
+                            for (m.import_bindings) |imported| {
+                                if (!imported.local_symbol.eql(eb.symbol) or imported.kind == .namespace) continue;
+                                const tree = if (m.ast) |*value| value else return error.MissingWrapperSymbol;
+                                if (!m.importBindingOwnsSource(imported, tree) or imported.import_record_index >= m.import_records.len)
+                                    return error.MissingWrapperSymbol;
+                                const record = m.import_records[imported.import_record_index];
+                                if (record.is_external or record.resolved.isNone()) continue;
+                                const canonical = self.resolveExportChain(record.resolved, imported.imported_name, 0) orelse continue;
+                                canonical_import = self.ordinaryCanonicalImportTarget(canonical);
+                                break;
+                            }
+                        }
+                    }
+                }
+                ns_target_mod = resolvedRecordModule(m.import_records, ns_imports.get(eb_local));
+                if (ns_target_mod == null) break :blk self.getCanonicalByRef(eb.symbol) orelse eb_local;
+                break :blk eb_local;
+            };
+
+            const safe_local = if (owns_actual_local)
+                actual_local
+            else
+                self.safeIdentifierName(actual_local, @intCast(mod_i));
+
+            try exports.append(self.allocator, .{
+                .exported = eb.exported_name,
+                .local = safe_local,
+                .binding_symbol = binding_symbol,
+                .canonical_import = canonical_import,
+                .owned = owns_actual_local,
+                .init_mod = init_mod,
+                .ns_target_mod = ns_target_mod,
+                .cjs_interop = cjs_interop,
+            });
+        }
+
+        // export * 재귀 — export * as ns는 이미 첫 루프에서 인라인 객체로 처리됨.
+        // ESM 스펙: export *는 "default"를 제외 (ECMAScript 15.2.3.5).
+        // seen에 "default"를 추가하여 하위 모듈의 default export가 수집되지 않도록 함.
+        // 직접 선언된 export { default }는 위 첫 루프에서 이미 수집됨.
+        try seen.put(self.allocator, "default", {});
+        for (m.export_bindings) |eb| {
+            if (!eb.kind.isReExportAll()) continue;
+            if (!std.mem.eql(u8, eb.exported_name, "*")) continue; // export * as ns는 skip
+            if (eb.import_record_index) |rec_idx| {
+                if (rec_idx < m.import_records.len) {
+                    const source_mod = m.import_records[rec_idx].resolved;
+                    if (!source_mod.isNone()) {
+                        try self.collectExportsRecursive(exports, seen, visited, source_mod, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 특정 모듈+import에 대한 resolved binding 조회.
+    pub fn getResolvedBinding(self: *const Linker, module_index: u32, span: Span) ?ResolvedBinding {
+        const bk = BindingKey{
+            .module_index = module_index,
+            .span_key = types.spanKey(span),
+        };
+        return self.resolved_bindings.get(bk);
+    }
+
+    /// (#4494) **직접** import(`import x from './a.cjs'`)의 CJS canonical. CJS 가 아니면 null.
+    ///
+    /// CJS 는 정적 export 가 없어 `resolveExportChain` 이 null → `resolveImports` 가 resolved
+    /// binding 을 **등록하지 못한다**(re-export 포워딩만 `resolveOrCjsFallback` 로 등록됨).
+    /// 그래서 직접 import 는 import_record 의 target 이 곧 canonical 이고 export 이름은
+    /// `ib.imported_name`("default" 또는 멤버명)이다.
+    ///
+    /// 판정은 `wrap_kind == .cjs` 하나 — `resolveOrCjsFallback` 의 `has_cjs_export_signal` 는
+    /// 붙이지 않는다. 여기서 묻는 건 "이 import 가 `require_X()` 썽크를 거치는가"이고, 그 답은
+    /// 래핑 여부(=wrap_kind)로 결정된다. metadata 의 preamble 조건(`canonical.wrap_kind == .cjs`)
+    /// 과 정확히 같은 집합이어야 억제/등록이 lockstep 을 유지한다.
+    pub fn cjsDirectCanonical(self: *const Linker, m: *const Module, ib: ImportBinding) ?SymbolRef {
+        if (ib.import_record_index >= m.import_records.len) return null;
+        const target = m.import_records[ib.import_record_index].resolved;
+        if (target.isNone()) return null;
+        const tm = self.graph.getModule(target) orelse return null;
+        if (tm.wrap_kind != .cjs) return null;
+        return .{ .module_index = target, .export_name = ib.imported_name };
+    }
+
+    /// A classic checked read may install the existing typed guard provider.
+    /// Its exact final binding also owns every raw bootstrap call in this output.
+    pub fn classicEntryGuardRuntimeName(self: *const Linker) error{InvalidEntryGuardProvider}!?[]const u8 {
+        if (!self.inline_requires or self.code_splitting or self.graph.preserve_modules) return null;
+        const provider = self.graph.entry_guard_ast_provider orelse return null;
+        if (!provider.active) return null;
+        const target = try @import("../emission/runtime/runtime_entry_guard_ast.zig").exactBinding(self.graph);
+        const module = self.graph.getModule(target.module) orelse return error.InvalidEntryGuardProvider;
+        if (!module.is_included or module.semantic.?.owner_token != provider.owner) return error.InvalidEntryGuardProvider;
+        return self.getCrossChunkGlobalName(target.module.toU32(), module.export_bindings[0].exported_name) orelse
+            self.rename_table.get(target) orelse module.symbolName(target.inner) orelse error.InvalidEntryGuardProvider;
+    }
+
+    pub fn callsiteTargetName(self: *const Linker, target: anytype) ![]const u8 {
+        const module = self.graph.getModule(target.symbol.module) orelse return error.InvalidCallsiteTarget;
+        const sem = module.semantic orelse return error.InvalidCallsiteTarget;
+        const raw = @backingInt(target.symbol.inner);
+        if (target.owner == .unassigned or target.owner != sem.owner_token or raw >= sem.symbols.items.len) return error.InvalidCallsiteTarget;
+        try @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(self.graph, target);
+        if (target.role == .lexical_initialization_flag)
+            return self.rename_table.get(target.symbol) orelse error.MissingLexicalInitializationOutputName;
+        if (target.role == .entry_guard) {
+            if (self.getCrossChunkGlobalName(target.symbol.module.toU32(), module.export_bindings[0].exported_name)) |name| return name;
+        }
+        return self.rename_table.get(target.symbol) orelse module.symbolName(target.symbol.inner) orelse error.InvalidCallsiteTarget;
+    }
+
+    /// (#4510) **namespace** import(`import * as ns from './x.cjs'`)가 가리키는 CJS canonical.
+    /// CJS 가 아니면 null. export 키는 항상 `CJS_NS_EXPORT_NAME`("*") — ns 객체 전체를 뜻한다.
+    ///
+    /// CJS namespace 는 정적 멤버 해석이 불가능해 `var ns = __toESM(require_X())` preamble 로
+    /// 만들어진다. 그 `require_X` 는 CJS 모듈이 속한 청크에만 있으므로, 소비자가 *다른 청크* 면
+    /// provider 가 ns 객체를 전역명으로 materialize+export 하고 소비자는 그걸 import 해야 한다
+    /// (#4494 의 default/named 와 같은 기계, 키만 "*").
+    ///
+    /// metadata 의 `pureCjsStarTarget` redirect(단일 `export * from <CJS>` 만 있는 ESM 을 통한
+    /// 간접 ns import → underlying CJS 로 canonical 재지정, #3975)까지 동일하게 따라간다 —
+    /// chunk.zig(등록)와 metadata.zig(억제)가 **같은 canonical** 을 봐야 lockstep 이 유지된다.
+    pub fn cjsNamespaceCanonical(self: *const Linker, m: *const Module, ib: ImportBinding) ?SymbolRef {
+        if (ib.kind != .namespace) return null;
+        if (ib.import_record_index >= m.import_records.len) return null;
+        const target = m.import_records[ib.import_record_index].resolved;
+        if (target.isNone()) return null;
+        const tm = self.graph.getModule(target) orelse return null;
+        if (tm.wrap_kind == .cjs) return .{ .module_index = target, .export_name = CJS_NS_EXPORT_NAME };
+        const redirected = metadata_mod.pureCjsStarTarget(self, target.toU32()) orelse return null;
+        return .{ .module_index = @fromBackingInt(@intCast(redirected)), .export_name = CJS_NS_EXPORT_NAME };
+    }
+
+    /// (#4494) import 바인딩이 최종적으로 가리키는 **CJS canonical**(re-export 포워딩 + 직접
+    /// import 통합). CJS 가 아니면 null.
+    ///
+    /// chunk.zig 의 cross-chunk 심볼 등록과 metadata.zig 의 #4120 interop 억제 게이트가 *같은
+    /// 판정*을 써야 한다 — 어긋나면 한쪽만 발화해 `require_X is not defined` / 중복선언이 된다.
+    /// namespace(별도 ns 합성 경로)·helper 바인딩은 호출부에서 제외한다.
+    pub fn cjsCanonicalForBinding(
+        self: *const Linker,
+        module_index: u32,
+        m: *const Module,
+        ib: ImportBinding,
+    ) ?SymbolRef {
+        if (self.getResolvedBinding(module_index, ib.local_span)) |rb| {
+            const cm = self.graph.getModule(rb.canonical.module_index) orelse return null;
+            if (cm.wrap_kind != .cjs) return null;
+            return rb.canonical;
+        }
+        return self.cjsDirectCanonical(m, ib);
+    }
+
+    fn addDiag(
+        self: *Linker,
+        code: BundlerDiagnostic.ErrorCode,
+        severity: BundlerDiagnostic.Severity,
+        file_path: []const u8,
+        span: Span,
+        step: BundlerDiagnostic.Step,
+        message: []const u8,
+        suggestion: ?[]const u8,
+    ) void {
+        self.diagnostics.append(self.allocator, .{
+            .code = code,
+            .severity = severity,
+            .message = message,
+            .file_path = file_path,
+            .span = span,
+            .step = step,
+            .suggestion = suggestion,
+        }) catch {};
+    }
+
+    /// rename 결과를 초기화한다. canonical_strings 값을 해제하고 used set / rename_table 을 비운다.
+    /// per-chunk rename에서 이전 청크의 결과를 제거할 때 사용.
+    pub fn clearCanonicalNames(self: *Linker) void {
+        for (self.canonical_strings.items) |s| self.allocator.free(s);
+        self.canonical_strings.clearRetainingCapacity();
+        self.canonical_names_used.clearRetainingCapacity();
+        // 값이 방금 free 된 stale slice 를 가리키지 않도록 rename_table 도 함께 clear.
+        self.rename_table.clear();
+        // ns_export_cache 의 non-owned local 도 rename_table → canonical_strings 를 borrow 하므로
+        // (collectExportsRecursive "default" 경로) canonical_strings free 뒤엔 stale → 함께 무효화. #4297
+        self.freeNsExportCacheEntries();
+        self.ns_export_cache.clearRetainingCapacity();
+    }
+
+    /// ns_export_cache 의 모든 엔트리 해제(owned local + 슬라이스). 컨테이너 정리
+    /// (deinit vs clearRetainingCapacity)는 호출자가 한다. deinit/clearCanonicalNames 공용.
+    fn freeNsExportCacheEntries(self: *Linker) void {
+        var nec_it = self.ns_export_cache.iterator();
+        while (nec_it.next()) |entry| {
+            for (entry.value_ptr.*) |exp| {
+                if (exp.owned) self.allocator.free(exp.local);
+            }
+            self.allocator.free(entry.value_ptr.*);
+        }
+    }
+
+    /// RFC #3940 Sub-PR-L.5a — graph carry-over 가 `module.legacy_rename_oracle.renames` 에 stash 한 rename
+    /// (SymbolID→name) 을 build-scope `rename_table` 에 반영한다.
+    ///
+    /// tree-shake 단계 (link 후, `minify_identifiers=false` + const-materialization AST mutation)
+    /// 의 semantic resync 가 symbol idx 를 재배정하면, `transform_prepass.captureRenamesToPending`
+    /// 가 (tree_shaker 의 *const linker.rename_table 에서 읽어) new idx 로 module.legacy_rename_oracle.renames 에
+    /// 모았다. 여기서 mutable linker 가 적용 — mutated module 의 resync-전 stale entry 를 prune 후
+    /// pending 으로 완전 재선언 (구 `syncRenameTableFromCanonical` 의 clear-rebuild 시맨틱 보존).
+    /// 소비 후 pending 을 비운다 (value 는 canonical_strings borrow — build-scope, store round-trip 전 clear).
+    pub fn applyPendingRenamesForTest(self: *Linker) !void {
+        if (!@import("builtin").is_test) @compileError("rename correspondence is a test-only fresh-analysis oracle");
+        var mit = self.graph.modules.iterator(0);
+        while (mit.next()) |m| {
+            if (m.legacy_rename_oracle.renames.count() == 0) {
+                m.legacy_rename_oracle.capture_seen = false;
+                continue;
+            }
+            try self.rename_table.removeModule(self.allocator, m.index);
+            var it = m.legacy_rename_oracle.renames.map.iterator();
+            while (it.next()) |e| {
+                try self.rename_table.put(self.allocator, e.key_ptr.*, e.value_ptr.*);
+            }
+            m.legacy_rename_oracle.renames.clear();
+            m.legacy_rename_oracle.capture_seen = false;
+        }
+    }
+
+    /// unified mangling 산출물을 초기화한다. AST mutation 후 semantic을 재생성한 경우
+    /// old symbol id 기준 mangling 결과를 emit에 재사용하면 잘못된 rename이 적용된다.
+    pub fn clearMangling(self: *Linker) void {
+        if (self.unified_result) |*ur| {
+            ur.deinit();
+            self.unified_result = null;
+        }
+        for (self.unified_module_scopes) |*b| b.deinit();
+        if (self.unified_module_scopes.len > 0) self.allocator.free(self.unified_module_scopes);
+        self.unified_module_scopes = &.{};
+    }
+
+    /// link() 이후 호출 — rename / mangling / populate* 시퀀스를 한 번에 실행.
+    /// bundler 본 path / worker 청크 / tree-shake post-recompute 가 같은 시퀀스를
+    /// 호출하므로 단일 엔트리로 묶어 drift 방지.
+    pub fn finalize(self: *Linker, opts: struct {
+        compute_renames: bool,
+        compute_mangling: bool,
+        clear_first: bool = false,
+        populate_namespace_accesses: bool = true,
+        /// dev HMR reuse-hit 전용 — ref_count(populateSymbolRefCounts) populate 를 skip.
+        /// reuse-hit 는 computeRenames 도 skip 하고 capture_eligible 이 minify/splitting 을
+        /// 제외하므로 ref_count 가 어디서도 소비되지 않는다(아래 populate 가드 주석 참조).
+        skip_ref_counts: bool = false,
+    }) !void {
+        if (opts.clear_first) {
+            self.clearCanonicalNames();
+            self.clearMangling();
+        }
+        if (opts.compute_renames) {
+            try self.computeRenames();
+            if (opts.compute_mangling) try self.computeMangling();
+        }
+        if (self.cjs_factory_runtime_symbol_id != null or !opts.compute_renames) {
+            try self.prepareCjsRuntimeInternalNames();
+        }
+        try self.prepareEsmRuntimeInternalNames();
+        // Keep legacy whitespace-only aliases, and also give virtual
+        // parameters a collision-free exact name when a source lexical/import
+        // binding owns `exports` or `module` in the body scope.
+        try self.assignCjsWrapperParameterAliases(null);
+        self.populateReExportAliases();
+        self.populateImportSymbols();
+        if (opts.populate_namespace_accesses) self.populateNamespaceAccesses();
+        // ref_count(populateSymbolRefCounts)는 mangle candidate 우선순위(collectUnifiedInput)에서
+        // 소비된다 — 전역 computeMangling 뿐 아니라 code-splitting 의 per-chunk computeChunkMangling
+        // (computeRenamesForModules)도 소비하므로 `compute_renames=false` 라고 무조건 skip 하면
+        // splitting minified 출력의 짧은-이름 배정이 갈린다. 따라서 dev HMR reuse-hit
+        // (skip_ref_counts=true)만 안전하게 skip한다: reuse-hit 는 computeRenames 를 skip 하고
+        // capture_eligible 이 minify_identifiers/code_splitting 을 제외하므로 ref_count 가 어디서도
+        // 소비되지 않는다. 전체 모듈 import_bindings O(N) 순회 절약(lnk). 첫빌드/fallback/splitting
+        // (skip_ref_counts=false)은 종전대로 populate.
+        if (!opts.skip_ref_counts) try self.populateSymbolRefCounts();
+    }
+
+    fn assignCjsWrapperParameterAliases(self: *Linker, module_indices: ?[]const ModuleIndex) !void {
+        if (module_indices) |indices| {
+            for (indices) |module_index| {
+                const module = self.graph.getModule(module_index) orelse continue;
+                try self.assignCjsWrapperParameterAliasesForModule(module);
+            }
+            return;
+        }
+
+        var modules = self.graph.modules.iterator(0);
+        while (modules.next()) |module| try self.assignCjsWrapperParameterAliasesForModule(module);
+    }
+
+    fn assignCjsWrapperParameterAliasesForModule(self: *Linker, module: *const Module) !void {
+        const normal_aliasing = self.minify_whitespace and !self.graph.minify_identifiers and
+            self.graph.resolve_cache.platform != .react_native and !cjs_wrap_mangle_disabled.enabled();
+        if (module.wrap_kind != .cjs) return;
+        const sem = module.semantic orelse return;
+        const exports_preferred = rt_names.NAMES.CJS_WRAPPER_EXPORTS_MIN;
+        const module_preferred = rt_names.NAMES.CJS_WRAPPER_MODULE_MIN;
+        const blocks_mangling = sem.scopes.len == 0 or sem.scopes[0].blocksMangling();
+        const exports_id = module.cjs_wrapper_exports_parameter_symbol;
+        const module_id = module.cjs_wrapper_module_parameter_symbol;
+        const exports_sid = if (exports_id) |id| bundler_symbol.SymbolID.make(module.index, @backingInt(id)) else null;
+        const module_sid = if (module_id) |id| bundler_symbol.SymbolID.make(module.index, @backingInt(id)) else null;
+        var exports_name: ?[]const u8 = null;
+
+        if (exports_id) |id| {
+            const raw: usize = @backingInt(id);
+            if (raw >= sem.symbols.items.len) return error.InvalidCjsWrapperParameterSymbol;
+            const source_binding_conflict = cjsWrapperParameterConflictsWithRoot(module, raw, "exports");
+            const needs_alias = source_binding_conflict or (normal_aliasing and !blocks_mangling);
+            const sid = exports_sid.?;
+            if (needs_alias) {
+                const other = if (module_sid) |other_sid|
+                    try self.cjsWrapperParameterCurrentName(module, other_sid, @backingInt(module_id.?))
+                else
+                    null;
+                const selected = if (self.rename_table.get(sid)) |existing|
+                    (if (isCjsWrapperAlias(existing, exports_preferred) and
+                        (other == null or !std.mem.eql(u8, existing, other.?))) existing else try self.allocateCjsWrapperParamAlias(module, sid, exports_preferred, other))
+                else
+                    try self.allocateCjsWrapperParamAlias(module, sid, exports_preferred, other);
+                if (self.rename_table.get(sid) == null or !std.mem.eql(u8, self.rename_table.get(sid).?, selected))
+                    try self.assignCjsWrapperAlias(sid, selected);
+                exports_name = selected;
+            } else {
+                exports_name = try self.cjsWrapperParameterCurrentName(module, sid, raw);
+            }
+        }
+
+        if (module_id) |id| {
+            const raw: usize = @backingInt(id);
+            if (raw >= sem.symbols.items.len) return error.InvalidCjsWrapperParameterSymbol;
+            const source_binding_conflict = cjsWrapperParameterConflictsWithRoot(module, raw, "module");
+            const needs_alias = source_binding_conflict or (normal_aliasing and !blocks_mangling);
+            if (!needs_alias) return;
+
+            const sid = module_sid.?;
+            const selected = if (self.rename_table.get(sid)) |existing|
+                (if (isCjsWrapperAlias(existing, module_preferred) and
+                    (exports_name == null or !std.mem.eql(u8, existing, exports_name.?))) existing else try self.allocateCjsWrapperParamAlias(module, sid, module_preferred, exports_name))
+            else
+                try self.allocateCjsWrapperParamAlias(module, sid, module_preferred, exports_name);
+            if (self.rename_table.get(sid) == null or !std.mem.eql(u8, self.rename_table.get(sid).?, selected))
+                try self.assignCjsWrapperAlias(sid, selected);
+        }
+    }
+
+    fn cjsWrapperParameterConflictsWithRoot(module: *const Module, raw_symbol_id: usize, name: []const u8) bool {
+        if (module.ast == null) return false;
+        const sem = module.semantic orelse return true;
+        if (sem.scopes.len == 0 or sem.scope_maps.len == 0) return true;
+        if (sem.scope_maps[0].get(name) != raw_symbol_id) return true;
+
+        // A poisoned root row can point back to the wrapper parameter itself,
+        // hiding a distinct lexical declaration that still owns scope zero.
+        // Scan semantic owners only for this ambiguous equal-SID case so a
+        // genuine `var exports` redeclaration (which shares the wrapper SID)
+        // does not acquire an unnecessary alias.
+        for (sem.symbols.items, 0..) |symbol, symbol_index| {
+            if (symbol_index == raw_symbol_id) continue;
+            if (!symbol.scope_id.isNone()) {
+                const scope_index = symbol.scope_id.toIndex();
+                if (scope_index != 0 and scope_index < sem.scopes.len and scope_index < sem.scope_maps.len) continue;
+            }
+            if (symbolMayHaveSpelling(module, symbol_index, name)) return true;
+        }
+        return false;
+    }
+
+    fn symbolMayHaveSpelling(module: *const Module, symbol_index: usize, name: []const u8) bool {
+        const sem = module.semantic orelse return true;
+        if (symbol_index >= sem.symbols.items.len) return true;
+        const symbol = sem.symbols.items[symbol_index];
+        const actual_name = if (symbol.synthetic_name.len > 0) symbol.synthetic_name else blk: {
+            const span = symbol.name;
+            if ((span.start & ast_mod.Ast.STRING_TABLE_BIT) != 0 or span.end <= span.start)
+                return true;
+            const start: usize = @intCast(span.start);
+            const end: usize = @intCast(span.end);
+            if (end > module.source.len) return true;
+            break :blk module.source[start..end];
+        };
+        return Scanner.identifierNamesEqual(actual_name, name);
+    }
+
+    fn cjsWrapperParameterCurrentName(
+        self: *const Linker,
+        module: *const Module,
+        symbol_id: bundler_symbol.SymbolID,
+        raw_symbol_id: usize,
+    ) ![]const u8 {
+        if (self.rename_table.get(symbol_id)) |name| return name;
+        const sem = module.semantic orelse return error.MissingSemantic;
+        if (raw_symbol_id >= sem.symbols.items.len) return error.InvalidCjsWrapperParameterSymbol;
+        const symbol = sem.symbols.items[raw_symbol_id];
+        return symbol.preferredOutputName(module.source);
+    }
+
+    fn assignCjsWrapperAlias(self: *Linker, id: bundler_symbol.SymbolID, name: []const u8) !void {
+        if (self.rename_table.get(id)) |prior| _ = self.canonical_names_used.fetchRemove(prior);
+        try self.canonical_strings.append(self.allocator, name);
+        try self.rename_table.put(self.allocator, id, name);
+    }
+
+    fn allocateCjsWrapperParamAlias(
+        self: *Linker,
+        module: *const Module,
+        symbol_id: bundler_symbol.SymbolID,
+        preferred: []const u8,
+        other_param: ?[]const u8,
+    ) ![]const u8 {
+        if (!(try self.cjsWrapperParamAliasIsUsed(module, symbol_id, preferred)) and
+            (other_param == null or !std.mem.eql(u8, preferred, other_param.?)))
+        {
+            return try self.allocator.dupe(u8, preferred);
+        }
+
+        var suffix: usize = 2;
+        while (true) : (suffix += 1) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{ preferred, suffix });
+            if (!(try self.cjsWrapperParamAliasIsUsed(module, symbol_id, candidate)) and
+                (other_param == null or !std.mem.eql(u8, candidate, other_param.?)))
+            {
+                return candidate;
+            }
+            self.allocator.free(candidate);
+        }
+    }
+
+    fn cjsWrapperParamAliasIsUsed(
+        self: *const Linker,
+        module: *const Module,
+        ignored_id: bundler_symbol.SymbolID,
+        candidate: []const u8,
+    ) !bool {
+        const sem = module.semantic orelse return true;
+        const decode_scratch = try self.allocator.alloc(u8, candidate.len);
+        defer self.allocator.free(decode_scratch);
+        for (sem.symbols.items, 0..) |symbol, index| {
+            if (Scanner.identifierTextEqualsAscii(symbol.nameText(module.source), candidate, decode_scratch)) return true;
+            const id = bundler_symbol.SymbolID.make(module.index, @as(u32, @intCast(index)));
+            if (id != ignored_id) {
+                if (self.rename_table.get(id)) |renamed| {
+                    if (std.mem.eql(u8, renamed, candidate)) return true;
+                }
+            }
+        }
+
+        var unresolved = sem.unresolved_references.keyIterator();
+        while (unresolved.next()) |name| {
+            if (std.mem.eql(u8, name.*, candidate)) return true;
+        }
+
+        if (module.ast) |ast| {
+            for (ast.nodes.items) |node| {
+                const raw_name = switch (node.tag) {
+                    .binding_identifier, .identifier_reference, .assignment_target_identifier => ast.getText(node.data.string_ref),
+                    else => continue,
+                };
+                if (Scanner.identifierTextEqualsAscii(raw_name, candidate, decode_scratch)) return true;
+            }
+        }
+
+        for (rt_names.ALL_SHORT_NAMES) |name| {
+            if (std.mem.eql(u8, name, candidate) and
+                !std.mem.eql(u8, candidate, rt_names.NAMES.CJS_WRAPPER_EXPORTS_MIN) and
+                !std.mem.eql(u8, candidate, rt_names.NAMES.CJS_WRAPPER_MODULE_MIN)) return true;
+        }
+        return false;
+    }
+
+    fn isCjsWrapperAlias(name: []const u8, preferred: []const u8) bool {
+        if (!std.mem.startsWith(u8, name, preferred) or name.len <= preferred.len) return std.mem.eql(u8, name, preferred);
+        for (name[preferred.len..]) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        return true;
+    }
+
+    /// pre-shake AST mutation (cross-module const materialize) 직후, 후속 BFS 가
+    /// 읽는 populate* 만 좁게 재실행한다. rename/mangling/symbol_ref_counts 는
+    /// 의도적으로 제외:
+    ///   - rename/mangling: emit 단계 입력. 직후 numeric post-pass 가 또 mutation 할
+    ///     수 있어 bundler 가 모든 mutation 이 settle 된 뒤 한 번만 계산해야 한다
+    ///     (#2502: 두 번 호출되면 inner 결과가 outer `clear_first` 로 폐기 → 낭비).
+    ///   - populateSymbolRefCounts: semantic fanout은 재집계하지만 기존 alias
+    ///     증분 정책은 멱등하지 않음. inner에서 빼고 outer에서 한 번만 집계한다.
+    /// `*const Linker` 시그니처 — populate* 모두 const-self interior mutation 만 함.
+    pub fn refreshAfterAstMutation(self: *const Linker) void {
+        self.populateReExportAliases();
+        self.populateImportSymbols();
+        self.populateNamespaceAccesses();
+    }
+
+    /// 특정 모듈들만 대상으로 이름 충돌을 감지하고 리네임을 계산한다.
+    /// code splitting에서 사용 — 각 청크는 독립된 네임스페이스이므로
+    /// 같은 이름이 다른 청크에 있어도 충돌하지 않는다.
+    ///
+    /// 기존 canonical_names를 초기화한 뒤, module_indices에 포함된
+    /// 모듈의 top-level 심볼만 대상으로 충돌을 감지한다.
+    /// cross-chunk import 이름을 점유로 등록하면서 이름 충돌을 해결한다.
+    /// occupied_names: cross-chunk import로 이 청크에 도입되는 이름 목록.
+    /// 이 이름들은 import 문으로 유지되므로 로컬 심볼과 충돌하면 로컬을 rename해야 함.
+    /// The caller must own these bytes independently of canonical_strings:
+    /// this pass clears prior canonical names before reading the reservations.
+    pub fn computeRenamesForModules(
+        self: *Linker,
+        module_indices: []const ModuleIndex,
+        occupied_names: []const []const u8,
+    ) !void {
+        // 이전 청크의 리네임 결과 제거
+        self.clearCanonicalNames();
+
+        // 미해결 참조 수집 (해당 청크의 모듈만)
+        self.reserved_globals.clearRetainingCapacity();
+        try self.reserveSplitLexicalGetterGlobal();
+        var needs_cjs_runtime = false;
+        var needs_esm_runtime = false;
+        var needs_to_binary_runtime = false;
+        for (module_indices) |mod_idx| {
+            const m = self.graph.getModule(mod_idx) orelse continue;
+            if ((!self.tree_shaker_active or m.is_included) and m.wrap_kind == .cjs)
+                needs_cjs_runtime = true;
+            if ((!self.tree_shaker_active or m.is_included) and m.wrap_kind == .esm)
+                needs_esm_runtime = true;
+            if ((!self.tree_shaker_active or m.is_included) and m.loader == .binary and m.source.len > 0)
+                needs_to_binary_runtime = true;
+            const sem = m.semantic orelse continue;
+            var urit = sem.unresolved_references.iterator();
+            while (urit.next()) |entry| {
+                try self.reserved_globals.put(self.allocator, entry.key_ptr.*, {});
+            }
+        }
+        // (#4533) global-identifier + 래퍼 이름을 예약한다. 두 갈래를 모두 예약해야 한다:
+        //   (a) **선언측** — 이 청크에 놓이는 wrapped 모듈의 래퍼(`var require_X = __commonJS`)와
+        //       동명인 **사용자 top-level 심볼**이 이 청크에 있으면 중복 선언 SyntaxError(#4530).
+        //   (b) **참조측** — 이 청크의 소비자가 import 하는 래퍼. `pickConsumerShadowName` 후보가
+        //       형제 래퍼(`require_x$1`) 이름과 겹치면 오컴파일(#4533).
+        //
+        // ⚠️ **전 모듈 래퍼를 예약하면 안 된다**: reserved_globals 는 calculateRenames 도 쓰므로,
+        // 이 청크와 무관한 래퍼 이름까지 예약하면 그 이름과 동명인 **다른 청크의 사용자 심볼**이
+        // 불필요하게 리네임돼 content-hash 파일명이 흔들린다. (a)+(b) 로 청크 범위에 한정한다.
+        for (self.global_identifiers) |name| try self.reserved_globals.put(self.allocator, name, {});
+        for (module_indices) |mod_idx| {
+            const cm = self.graph.getModule(mod_idx) orelse continue;
+            try self.reserveWrapperNames(cm); // (a) 선언측
+            // (b) 참조측 — 이 청크가 참조하는 래퍼(일반 import + require.context)를 예약해
+            // pickConsumerShadowName 후보가 형제 래퍼와 안 겹치게. 단일 iterator 로 shadow/게이트와 정합.
+            const C = struct {
+                fn cb(l: *Linker, w: *const Module, _: bool) !bool {
+                    try l.reserveWrapperNames(w);
+                    return false;
+                }
+            };
+            try self.forEachWrapperImportTarget(cm, self, C.cb);
+        }
+        if (needs_cjs_runtime) try self.reserveCjsRuntimeName();
+        if (needs_esm_runtime) try self.reserveEsmRuntimeName();
+        if (needs_to_binary_runtime) try self.reserveToBinaryRuntimeName();
+        if ((self.graph.interop_ast_provider != null and self.esm_interop_runtime_names != null) or self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames();
+
+        // 1. 지정된 모듈의 top-level 심볼 이름 수집
+        var name_to_owners: NameToOwnersMap = .empty;
+        defer {
+            var vit = name_to_owners.valueIterator();
+            while (vit.next()) |list| list.deinit(self.allocator);
+            name_to_owners.deinit(self.allocator);
+        }
+
+        // cross-chunk import 이름을 "점유"로 등록 — exec_index=0 (가장 낮음)으로
+        // 등록하여 충돌 시 로컬 심볼이 rename됨 (import 이름이 우선 유지)
+        for (occupied_names) |name| {
+            if (std.mem.eql(u8, name, "default")) continue;
+            const entry = try name_to_owners.getOrPut(self.allocator, name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = .empty;
+            }
+            try entry.value_ptr.append(self.allocator, .{
+                .module_index = std.math.maxInt(u32), // 특수 마커 — 실제 모듈 아님
+                .exec_index = 0, // 가장 낮은 exec_index → 원본 이름 유지
+                .path = "", // marker — 항상 정렬 우선 (사전순 최상)
+            });
+        }
+
+        for (module_indices) |mod_idx| {
+            const m = self.graph.getModule(mod_idx) orelse continue;
+            try self.collectModuleNames(m.*, mod_idx.toU32(), &name_to_owners);
+        }
+        try self.addCjsRuntimeNameOwner(&name_to_owners);
+
+        // (#4563) nested-binding 캐시 — calculateRenames/resolveNestedShadowConflicts/
+        // resolveWrapperConsumerShadows 3 소비처 공용(글로벌 computeRenames 와 동일 위치). hasNestedBinding
+        // O(1). defer 로 에러 경로에서도 해제(code-review: non-defer clear 는 에러 시 populated 잔존).
+        try self.buildNestedBindingCache(&name_to_owners);
+        defer self.clearNestedBindingCache();
+
+        try self.resolvePostGraphOutputHintNames(&name_to_owners, module_indices);
+
+        // 2. 충돌하는 이름에 대해 리네임 계산 (cross-chunk 점유 마커는 skip)
+        try self.calculateRenames(&name_to_owners, true);
+
+        // The same generated-global deconflict must run for each chunk's own
+        // nested scopes before cross-chunk import shadow resolution.
+        try self.resolveExplicitGlobalShadows(&name_to_owners, module_indices);
+
+        // 2.05 (#4563/#4566) import binding 의 canonical(hoisted module-level)이 그 모듈의 nested 스코프
+        // 바인딩과 충돌하면(`const channels = channels.set(...)` self-TDZ = khroma rgba) 해소한다. 전역
+        // computeRenames(비-splitting)는 resolveNestedShadowConflicts 로 하는데 이 per-chunk 경로엔 빠져
+        // splitting/preserve-modules 서만 깨졌다. target 이 **같은 청크**면 target canonical 을 rename
+        // (#4563), **다른 청크/파일경계**(cross-chunk splitting·preserve-modules)면 target 을 못 건드리므로
+        // **consumer 의 nested 바인딩**을 rename(#4566) — resolveNestedShadowForModule 이 분기.
+        try self.resolveNestedShadowConflicts(&name_to_owners, module_indices);
+
+        // 2.1 주입된 래퍼 참조가 소비자 스코프 바인딩에 가려지는 것 방지 (#4533). code-splitting 은
+        // 이 per-chunk 경로만 타므로 여기서도 불러야 한다(전역 computeRenames 는 안 탄다). 소비자
+        // 바인딩을 리네임하는 방식이라 그 소비자가 이 청크에 있어야 반영된다 → module_indices 대상.
+        try self.resolveWrapperConsumerShadows(&name_to_owners, module_indices);
+        try self.preparePinnedClassDescriptorHelperNames();
+
+        // 2.5 #4101 cross-chunk 전역 네이밍 override — 이 청크가 export 하는 cross-chunk 심볼을
+        // 전역 이름으로 고정. calculateRenames 의 per-chunk deconflict 순서(exec_index)가 전역
+        // 순서(mod,name)와 어긋나면 어느 심볼이 `v`/`v$1` 을 갖는지 달라진다 → override 로 전역
+        // 맵과 일치시켜 provider/consumer 가 같은 이름을 본다. dupe → exact local export
+        // SymbolId가 확인된 경우에만 canonical_strings로 소유권 이전. (전역명==per-chunk 결과면 no-op. reserve 마커는 안 둔다
+        // — non-cross-chunk 동명 심볼(dup.v)까지 밀어내 `v$2` 가 되는 부작용 때문. calculateRenames
+        // 자연 순서가 cross-chunk owner 에게 preferred 를 주므로 override 는 divergence 만 교정.)
+        // ⚠️ **lazy(dev_split) 전용** — production 은 `export { local as public }` 브리지가
+        // public=전역명을 따로 노출(emit 측 처리)하므로 local 을 전역명으로 강제하면 안 된다
+        // (브리지가 mangle 된 local 을 전역 public 으로 보존; override 하면 그 분리가 깨짐).
+        // dev_split 은 emitLazyEntryExportAll 이 local 명을 그대로 노출하므로 local==전역명 필요.
+        if (self.graph.lazy_compilation) {
+            for (module_indices) |mod_idx| {
+                const inner = self.cross_chunk_global_names.get(mod_idx.toU32()) orelse continue;
+                // (#4494) CJS-wrapped owner 는 제외. CJS 전역명은 semantic local이 아니라 emitter가
+                // materialize하므로, export spelling으로 CJS 클로저 안의 동명 private SID를 찾지 않는다.
+                if (self.graph.getModule(mod_idx)) |om| {
+                    if (om.wrap_kind == .cjs) continue;
+                }
+                var git = inner.iterator();
+                while (git.next()) |e| {
+                    // `linkNamespaceCrossChunk` registers the generated namespace object under
+                    // its exact target module and local name. It has no source ExportBinding or
+                    // semantic SymbolId; its global alias was handed to the shared namespace
+                    // owner when cross-chunk names were assigned.
+                    if (self.isSharedNamespaceAssignment(mod_idx.toU32(), e.key_ptr.*, e.value_ptr.*)) continue;
+                    const dup = try self.allocator.dupe(u8, e.value_ptr.*);
+                    if (!try self.putCanonicalNameForLocalExport(mod_idx.toU32(), e.key_ptr.*, dup)) {
+                        // A re-export key is a public alias, not a lexical binding in this
+                        // module. Its canonical provider or generated namespace owner carries
+                        // the rename; using the public spelling in findSymbolIdx can select an
+                        // unrelated private local (for example `const math` beside
+                        // `export * as math`).
+                        self.allocator.free(dup);
+                    }
+                }
+            }
+        }
+
+        // 3. #4045: production code splitting + minify 시 deconflict 이후 청크 *내부*
+        // 로컬 식별자를 축약(mangle)한다. deconflict(calculateRenames)를 먼저 돌려
+        // 단일 번들의 computeRenames→computeMangling 순서를 그대로 재현 — 1-char
+        // cross-module 충돌 등 mangleAll 이 skip 하는 케이스가 먼저 해소된다.
+        // cross-chunk export 이름은 emit 의 `export { local as public }` 브리지가
+        // 보존하므로 별도 예약 불필요. import 경계 이름만 occupied_names 로 보호.
+        //
+        // (#4532 증상1 minify) preserve-modules 도 포함한다. preserve-modules 는 각 모듈이
+        // 별도 청크(파일)라, 전역명은 mangle **이후** chunk phase 에 negotiate 된다. 여기서
+        // per-chunk mangle 을 돌리면 occupied_names(= imports_from 의 crossChunkBindingName =
+        // 전역명 + 별칭)가 예약돼, mangled nested 로컬이 소비 전역명(예 `te`)을 shadow 하지
+        // 않는다(splitting 과 동일 메커니즘으로 통일). provider 는 `export { local as global }`
+        // (ESM)·forwarding read(CJS)로 브리지하므로 top-level 을 mangle 해도 파일 경계 참조가
+        // 유지된다. splitting+preserve 조합도 code_splitting 항으로 이미 포함됐다.
+        if (self.graph.minify_identifiers and (self.graph.code_splitting or self.graph.preserve_modules)) {
+            try self.computeChunkMangling(module_indices, occupied_names);
+        }
+
+        // clearCanonicalNames above also drops the graph-wide CJS callback
+        // aliases. Reassign the aliases for this chunk after its final rename
+        // and mangling pass so the emitter can resolve each callback parameter
+        // from its exact SymbolId, including when a root lexical binding owns
+        // the source spelling.
+        try self.assignCjsWrapperParameterAliases(module_indices);
+    }
+
+    /// 단일 청크(`module_indices`)의 top-level + nested 식별자를 mangle 한다.
+    /// `computeMangling`(전역)의 per-chunk 대응 — `collectUnifiedInput` 을 청크 필터로
+    /// 호출하고 결과 Phase A 를 `rename_table` 에, Phase B 를 `unified_result` 에 보관한다.
+    /// emit 루프는 청크 단위로 순차 실행되므로 청크마다 `unified_result` 를 덮어써도 안전
+    /// (metadata 가 Phase B 값을 dupe 해 소유 — borrowed slice UAF 없음).
+    fn computeChunkMangling(
+        self: *Linker,
+        module_indices: []const ModuleIndex,
+        occupied_names: []const []const u8,
+    ) !void {
+        // 이전 청크의 Phase B 산출물 해제 (다음 emit 전 fresh). 첫 청크는 null → no-op.
+        self.clearMangling();
+
+        // 청크 멤버 집합 — collectUnifiedInput candidate 필터.
+        var chunk_set: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
+        defer chunk_set.deinit(self.allocator);
+        try chunk_set.ensureUnusedCapacity(self.allocator, @intCast(module_indices.len));
+        for (module_indices) |mi| chunk_set.putAssumeCapacity(mi, {});
+
+        // deconflict 가 먼저 넣은 rename_table stale entry 는 injectPhaseARenames 의
+        // assignSymbolCanonical 이 used set 에서 제거 후 덮어쓴다. occupied_names 는
+        // cross-chunk import 경계 → collectUnifiedInput 이 reserved 로 보호.
+        try self.runUnifiedMangle(&chunk_set, occupied_names);
+    }
+};
+
+const HoistedBlockMapMutation = enum {
+    wrong_spelling_same_scope,
+    same_spelling_other_scope,
+    out_of_range_symbol,
+    max_symbol_index,
+    alias_only,
+    duplicate_alias,
+    root_shadow_hides_bad_row,
+    missing_symbol_scope,
+    invalid_symbol_scope,
+    invalid_symbol_span,
+};
+
+fn expectHoistedBlockMapMutationRejected(mutation: HoistedBlockMapMutation) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.unsupported.block_scoping = true;
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+
+    const spans = [_]Span{
+        .{ .start = 0, .end = 4 },
+        .{ .start = 5, .end = 9 },
+        .{ .start = 10, .end = 14 },
+        .{ .start = 15, .end = 19 },
+    };
+    var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+    try symbols.append(arena_allocator, .{ .name = spans[0], .scope_id = @fromBackingInt(1), .kind = .variable_const, .declaration_span = spans[0] });
+    try symbols.append(arena_allocator, .{ .name = spans[1], .scope_id = @fromBackingInt(1), .kind = .variable_const, .declaration_span = spans[1] });
+    try symbols.append(arena_allocator, .{ .name = spans[2], .scope_id = @fromBackingInt(2), .kind = .variable_const, .declaration_span = spans[2] });
+    try symbols.append(arena_allocator, .{ .name = spans[3], .scope_id = @fromBackingInt(0), .kind = .variable_const, .declaration_span = spans[3] });
+
+    var root_map: std.StringHashMapUnmanaged(usize) = .empty;
+    var first_block_map: std.StringHashMapUnmanaged(usize) = .empty;
+    try first_block_map.put(arena_allocator, "real", 0);
+    var second_block_map: std.StringHashMapUnmanaged(usize) = .empty;
+    try second_block_map.put(arena_allocator, "real", 2);
+    var scope_maps = [_]std.StringHashMapUnmanaged(usize){ root_map, first_block_map, second_block_map };
+    const scopes = [_]SemanticScope{
+        .{ .parent = .none, .kind = .module, .is_strict = true },
+        .{ .parent = @fromBackingInt(0), .kind = .block, .is_strict = true },
+        .{ .parent = @fromBackingInt(0), .kind = .block, .is_strict = true },
+    };
+    const semantic = ModuleSemanticData{
+        .symbols = symbols,
+        .scopes = &scopes,
+        .scope_maps = &scope_maps,
+        .exported_names = .empty,
+        .symbol_ids = &.{},
+        .unresolved_references = .empty,
+    };
+    var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+    module.source = "real evil real real";
+    module.semantic = semantic;
+
+    switch (mutation) {
+        .wrong_spelling_same_scope => try scope_maps[1].put(arena_allocator, "real", 1),
+        .same_spelling_other_scope => try scope_maps[1].put(arena_allocator, "real", 2),
+        .out_of_range_symbol => try scope_maps[1].put(arena_allocator, "real", symbols.items.len),
+        .max_symbol_index => try scope_maps[1].put(arena_allocator, "real", std.math.maxInt(usize)),
+        .alias_only => {
+            _ = scope_maps[1].remove("real");
+            try scope_maps[1].put(arena_allocator, "alias", 0);
+        },
+        .duplicate_alias => try scope_maps[1].put(arena_allocator, "alias", 0),
+        .root_shadow_hides_bad_row => {
+            try root_map.put(arena_allocator, "real", 3);
+            scope_maps[0] = root_map;
+            try scope_maps[1].put(arena_allocator, "real", 1);
+        },
+        .missing_symbol_scope => symbols.items[0].scope_id = .none,
+        .invalid_symbol_scope => symbols.items[0].scope_id = @fromBackingInt(@intCast(scopes.len + 1)),
+        .invalid_symbol_span => symbols.items[0].name.end = @intCast(module.source.len + 1),
+    }
+
+    const Ctx = struct {
+        fn add(_: @This(), _: []const u8, _: u32) anyerror!void {}
+    };
+    try std.testing.expectError(
+        error.InvalidTopLevelOwnerSymbolIdentity,
+        linker.forEachHoistedBlockOwner(module, Ctx, .{}, Ctx.add),
+    );
+}
+
+test "ES5 hoisted-block owner collection rejects ten hostile scope-map mutations" {
+    inline for (@typeInfo(HoistedBlockMapMutation).@"enum".field_values) |value| {
+        try expectHoistedBlockMapMutationRejected(@fromBackingInt(@intCast(value)));
+    }
+}
+
+test "ES5 hoisted-block owner keeps its exact SID in a cross-module collision" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "entry.mjs",
+        .data = "import './provider.mjs'; { const collision = 1; console.log(collision); }",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "provider.mjs",
+        .data = "export const collision = 2;",
+    });
+    const entry_path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer std.testing.allocator.free(entry_path);
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5);
+    try graph.build(std.testing.io, &.{entry_path});
+
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    try linker.computeRenames();
+
+    const entry_index = graph.path_to_module.get(entry_path) orelse return error.MissingEntryModule;
+    const provider = blk: {
+        var it = graph.modulesIterator();
+        while (it.next()) |module| {
+            if (std.mem.endsWith(u8, module.path, "/provider.mjs")) break :blk module;
+        }
+        return error.MissingProviderModule;
+    };
+    const entry = graph.getModule(entry_index) orelse return error.MissingEntryModule;
+    const entry_semantic = entry.semantic orelse return error.MissingEntrySemantic;
+    var block_owner: ?bundler_symbol.SymbolID = null;
+    for (entry_semantic.scopes, 0..) |scope, scope_index| {
+        if (scope_index == 0 or scope.kind != .block or scope_index >= entry_semantic.scope_maps.len) continue;
+        const symbol_index = entry_semantic.scope_maps[scope_index].get("collision") orelse continue;
+        if (symbol_index >= entry_semantic.symbols.items.len) return error.InvalidTopLevelOwnerSymbolIdentity;
+        const symbol = entry_semantic.symbols.items[symbol_index];
+        if (symbol.scope_id.toIndex() != scope_index or symbol.kind != .variable_const) continue;
+        if (block_owner != null) return error.AmbiguousHoistedBlockOwner;
+        block_owner = bundler_symbol.SymbolID.make(entry_index, @as(u32, @intCast(symbol_index)));
+    }
+    const block_id = block_owner orelse return error.MissingHoistedBlockOwner;
+    const provider_semantic = provider.semantic orelse return error.MissingProviderSemantic;
+    const provider_symbol = provider_semantic.scope_maps[0].get("collision") orelse return error.MissingProviderOwner;
+    const provider_id = bundler_symbol.SymbolID.make(provider.index, @as(u32, @intCast(provider_symbol)));
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    defer {
+        var owners_it = name_to_owners.valueIterator();
+        while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+        name_to_owners.deinit(std.testing.allocator);
+    }
+    try linker.collectModuleNames(entry.*, entry_index.toU32(), &name_to_owners);
+    try linker.collectModuleNames(provider.*, provider.index.toU32(), &name_to_owners);
+    const owners = (name_to_owners.get("collision") orelse return error.MissingCollisionOwners).items;
+    try std.testing.expectEqual(@as(usize, 2), owners.len);
+    var saw_block_owner = false;
+    var saw_provider_owner = false;
+    for (owners) |owner| {
+        const owner_id = owner.symbol_id orelse return error.MissingCollisionOwnerSymbolId;
+        saw_block_owner = saw_block_owner or bundler_symbol.SymbolID.eql(owner_id, block_id);
+        saw_provider_owner = saw_provider_owner or bundler_symbol.SymbolID.eql(owner_id, provider_id);
+    }
+    try std.testing.expect(saw_block_owner and saw_provider_owner);
+}
+
+test "consumer shadow renaming rejects a same-name SID from another scope" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "entry.mjs",
+        .data = "const target = 1; function nested() { const target = 2; return target; }",
+    });
+    const entry_path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer std.testing.allocator.free(entry_path);
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry_path});
+
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+    const module_index = graph.path_to_module.get(entry_path) orelse return error.MissingEntryModule;
+    const module = graph.getModule(module_index) orelse return error.MissingEntryModule;
+    const semantic = &(module.semantic orelse return error.MissingEntrySemantic);
+    if (semantic.scope_maps.len < 2) return error.MissingNestedTargetScope;
+    const root_symbol = semantic.scope_maps[0].get("target") orelse return error.MissingRootTarget;
+    var nested_symbol: ?usize = null;
+    for (semantic.scope_maps[1..]) |scope_map| {
+        const candidate = scope_map.get("target") orelse continue;
+        if (candidate < semantic.symbols.items.len and
+            semantic.symbols.items[candidate].scope_id.toIndex() > 0)
+        {
+            nested_symbol = candidate;
+            break;
+        }
+    }
+    const wrong_owner = nested_symbol orelse return error.MissingNestedTarget;
+    try std.testing.expect(root_symbol != wrong_owner);
+
+    // The root spelling still reads "target", but the row now points to the
+    // nested declaration's valid, same-spelling SymbolId.
+    try @constCast(&semantic.scope_maps[0]).put(std.testing.allocator, "target", wrong_owner);
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    try std.testing.expectError(
+        error.InvalidTopLevelOwnerSymbolIdentity,
+        linker.renameConsumerScopeBindings(
+            module_index.toU32(),
+            module,
+            semantic,
+            "target",
+            &name_to_owners,
+            0,
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
+}
+
+test "explicit-global shadow lookup rejects a same-name SID from another scope" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "entry.mjs",
+        .data = "function run(Object) { function nested(Object) { return Object; } class C { static value() { return 10; } } return [C.value(), Object, nested(3)]; }",
+    });
+    const entry_path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer std.testing.allocator.free(entry_path);
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5);
+    try graph.build(std.testing.io, &.{entry_path});
+
+    const module_index = graph.path_to_module.get(entry_path) orelse return error.MissingEntryModule;
+    const module = graph.moduleAtMut(module_index).?;
+    const semantic = &(module.semantic orelse return error.MissingEntrySemantic);
+    const ast = &(module.ast orelse return error.MissingEntryAst);
+    const transform_cache = module.transform_cache orelse return error.MissingExplicitGlobalTransformCache;
+    const root = ast.transformed_root orelse return error.MissingEntryRoot;
+    const Frame = struct { node: NodeIndex, parent: ?u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(std.testing.allocator);
+    try stack.append(std.testing.allocator, .{ .node = root, .parent = null });
+    var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer parents.deinit(std.testing.allocator);
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(std.testing.allocator);
+    while (stack.pop()) |frame| {
+        if (frame.node.isNone() or @backingInt(frame.node) >= ast.nodes.items.len) continue;
+        const raw = @backingInt(frame.node);
+        if (!visited.contains(raw)) {
+            try visited.put(std.testing.allocator, raw, {});
+            if (frame.parent) |parent| try parents.put(std.testing.allocator, raw, parent);
+            var children = ast_walk.children(ast, ast.getNode(frame.node));
+            while (children.next()) |child| {
+                if (!child.isNone()) try stack.append(std.testing.allocator, .{ .node = child, .parent = raw });
+            }
+        }
+    }
+    var owner_scope: ?usize = null;
+    var owner_symbol: ?usize = null;
+    for (transform_cache.explicit_global_ref_nodes) |raw| {
+        if (raw >= ast.nodes.items.len or ast.nodes.items[raw].tag != .identifier_reference) continue;
+        if (!std.mem.eql(u8, ast.getText(ast.nodes.items[raw].data.string_ref), "Object")) continue;
+        var node_cursor: ?u32 = raw;
+        var scope_cursor: ?u32 = null;
+        var node_hops: usize = 0;
+        while (node_cursor) |node| : (node_hops += 1) {
+            if (node_hops > ast.nodes.items.len) return error.CyclicExplicitGlobalParent;
+            if (semantic.scope_owner_map.get(node)) |scope| {
+                scope_cursor = scope;
+                break;
+            }
+            node_cursor = parents.get(node);
+        }
+        var scope = scope_cursor orelse continue;
+        var hops: usize = 0;
+        while (true) : (hops += 1) {
+            if (scope >= semantic.scopes.len or hops >= semantic.scopes.len) return error.InvalidExplicitGlobalScope;
+            const scope_index: usize = @intCast(scope);
+            if (scope_index < semantic.scope_maps.len) {
+                if (semantic.scope_maps[scope_index].get("Object")) |symbol_index| {
+                    owner_scope = scope_index;
+                    owner_symbol = symbol_index;
+                    break;
+                }
+            }
+            const parent = semantic.scopes[scope_index].parent;
+            if (parent.isNone()) break;
+            scope = parent.toIndex();
+        }
+        if (owner_scope != null) break;
+    }
+    const actual_scope = owner_scope orelse return error.MissingExplicitGlobalOwnerScope;
+    const actual_symbol = owner_symbol orelse return error.MissingExplicitGlobalOwnerSymbol;
+    if (actual_symbol >= semantic.symbols.items.len) return error.InvalidExplicitGlobalBinding;
+
+    var decoy_symbol: ?usize = null;
+    for (semantic.scope_maps, 0..) |scope_map, scope_index| {
+        if (scope_index == actual_scope) continue;
+        const candidate = scope_map.get("Object") orelse continue;
+        if (candidate >= semantic.symbols.items.len) continue;
+        const symbol = semantic.symbols.items[candidate];
+        if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() != scope_index) continue;
+        if (!bundler_symbol.SymbolID.eql(
+            bundler_symbol.SymbolID.make(module_index, @as(u32, @intCast(candidate))),
+            bundler_symbol.SymbolID.make(module_index, @as(u32, @intCast(actual_symbol))),
+        )) {
+            decoy_symbol = candidate;
+            break;
+        }
+    }
+    const wrong_owner = decoy_symbol orelse return error.MissingExplicitGlobalDecoy;
+    try std.testing.expect(semantic.symbols.items[wrong_owner].scope_id.toIndex() != actual_scope);
+
+    try @constCast(&semantic.scope_maps[actual_scope]).put(
+        module.parse_arena.?.allocator(),
+        "Object",
+        wrong_owner,
+    );
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    try std.testing.expectError(
+        error.InvalidExplicitGlobalBinding,
+        linker.resolveExplicitGlobalShadowsInModule(module_index.toU32(), &name_to_owners),
+    );
+    try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
+}
+
+test "default-export compatibility owner rejects a missing SID beside a same-named synthetic decoy" {
+    const local_module: ModuleIndex = @fromBackingInt(@as(u32, 0));
+    const foreign_module: ModuleIndex = @fromBackingInt(@as(u32, 1));
+    const invalid_export_refs = [_]bundler_symbol.SymbolRef{
+        .invalid,
+        .{ .alias = .{ .module = local_module, .symbol = @fromBackingInt(@as(u32, 1)) } },
+        .makeSemantic(local_module, @as(u32, 0)), // points at the unrelated synthetic decoy
+        .makeSemantic(foreign_module, @as(u32, 0)),
+        .makeSemantic(local_module, @as(u32, 99)),
+    };
+    for (invalid_export_refs) |export_ref| {
+        for ([_]bool{ false, true }) |has_root_map_row| {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const arena_allocator = arena.allocator();
+
+            var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+                .inputs = @import("../../tests/test_helpers.zig").inputs,
+            });
+            defer cache.deinit();
+            var graph = ModuleGraph.init(std.testing.allocator, &cache);
+            defer graph.deinit();
+            var linker = Linker.init(std.testing.allocator, &graph, .esm);
+            defer linker.deinit();
+
+            const local_span = Span{ .start = 0, .end = 3 };
+            var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+            try symbols.append(arena_allocator, .{
+                .name = Span.EMPTY,
+                .scope_id = .none,
+                .kind = .variable_var,
+                .declaration_span = Span.EMPTY,
+                .synthetic_kind = .standalone_generated_binding,
+                .synthetic_name = "foo",
+            });
+
+            var root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+            if (has_root_map_row) try root_scope_map.put(arena_allocator, "foo", 0);
+            var scope_maps = [_]std.StringHashMapUnmanaged(usize){root_scope_map};
+            const scopes = [_]SemanticScope{.{ .parent = .none, .kind = .module, .is_strict = true }};
+            const semantic = ModuleSemanticData{
+                .symbols = symbols,
+                .scopes = &scopes,
+                .scope_maps = &scope_maps,
+                .exported_names = .empty,
+                .symbol_ids = &.{},
+                .unresolved_references = .empty,
+            };
+            const module_index = try graph.addModule(std.testing.io, "entry.ts");
+            const module = graph.moduleAtMut(module_index) orelse return error.MissingGraphModule;
+            module.source = "foo";
+            module.semantic = semantic;
+            var export_bindings = [_]ExportBinding{.{
+                .exported_name = "default",
+                .local_name = "foo",
+                .local_span = local_span,
+                .kind = .local,
+                .symbol = export_ref,
+            }};
+            module.export_bindings = &export_bindings;
+
+            var name_to_owners: Linker.NameToOwnersMap = .empty;
+            defer {
+                var owners_it = name_to_owners.valueIterator();
+                while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+                name_to_owners.deinit(std.testing.allocator);
+            }
+
+            // The export spelling alone must not select the unrelated generated SID
+            // through findSymbolIdx's synthetic-name fallback, with or without a map row.
+            try std.testing.expectError(
+                error.MissingDefaultExportCompatibilityOwnerSymbolId,
+                linker.collectModuleNames(module.*, 0, &name_to_owners),
+            );
+            try std.testing.expect(name_to_owners.get("foo") == null);
+            try std.testing.expect(linker.rename_table.count() == 0);
+        }
+    }
+}
+
+test "default-export owner rejects an escaped root-map name redirected to a same-named synthetic SID" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const arena_allocator = arena.allocator();
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+
+    const local_span = Span{ .start = 0, .end = 8 };
+    var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+    try symbols.append(arena_allocator, .{
+        .name = Span.EMPTY,
+        .scope_id = .none,
+        .kind = .variable_var,
+        .declaration_span = Span.EMPTY,
+        .synthetic_kind = .standalone_generated_binding,
+        .synthetic_name = "foo",
+    });
+    try symbols.append(arena_allocator, .{
+        .name = local_span,
+        .scope_id = @fromBackingInt(@as(u32, 0)),
+        .kind = .function_decl,
+        .declaration_span = local_span,
+    });
+
+    var root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+    try root_scope_map.put(arena_allocator, "foo", 0);
+    var scope_maps = [_]std.StringHashMapUnmanaged(usize){root_scope_map};
+    const scopes = [_]SemanticScope{.{ .parent = .none, .kind = .module, .is_strict = true }};
+    const semantic = ModuleSemanticData{
+        .symbols = symbols,
+        .scopes = &scopes,
+        .scope_maps = &scope_maps,
+        .exported_names = .empty,
+        .symbol_ids = &.{},
+        .unresolved_references = .empty,
+    };
+    var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+    module.source = "f\\u006fo";
+    module.ast = ast_mod.Ast.init(arena_allocator, module.source);
+    module.semantic = semantic;
+    var export_bindings = [_]ExportBinding{.{
+        .exported_name = "default",
+        .local_name = "f\\u006fo",
+        .local_span = local_span,
+        .kind = .local,
+        .symbol = bundler_symbol.SymbolRef.makeSemantic(module.index, @as(u32, 1)),
+    }};
+    module.export_bindings = &export_bindings;
+
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    defer {
+        var owners_it = name_to_owners.valueIterator();
+        while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+        name_to_owners.deinit(std.testing.allocator);
+    }
+
+    try std.testing.expectError(
+        error.InvalidTopLevelOwnerSymbolIdentity,
+        linker.collectModuleNames(module, 0, &name_to_owners),
+    );
+    try std.testing.expect(name_to_owners.get("foo") == null);
+    const export_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 1));
+    const decoy_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 0));
+    try std.testing.expect(linker.rename_table.get(export_id) == null);
+    try std.testing.expect(linker.rename_table.get(decoy_id) == null);
+}
+
+test "default-export owner deduplicates equivalent root-map rows only for the exact export SID" {
+    for ([_]usize{ 0, 1 }) |duplicate_target| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const arena_allocator = arena.allocator();
+
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        var linker = Linker.init(std.testing.allocator, &graph, .esm);
+        defer linker.deinit();
+
+        const local_span = Span{ .start = 0, .end = 3 };
+        var symbols: std.ArrayList(semantic_symbol.Symbol) = .empty;
+        try symbols.append(arena_allocator, .{
+            .name = local_span,
+            .scope_id = @fromBackingInt(@as(u32, 0)),
+            .kind = .function_decl,
+            .declaration_span = local_span,
+        });
+        try symbols.append(arena_allocator, .{
+            .name = Span.EMPTY,
+            .scope_id = .none,
+            .kind = .variable_var,
+            .declaration_span = Span.EMPTY,
+            .synthetic_kind = .standalone_generated_binding,
+            .synthetic_name = "foo",
+        });
+
+        var root_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
+        try root_scope_map.put(arena_allocator, "foo", 0);
+        try root_scope_map.put(arena_allocator, "f\\u006fo", duplicate_target);
+        var scope_maps = [_]std.StringHashMapUnmanaged(usize){root_scope_map};
+        const scopes = [_]SemanticScope{.{ .parent = .none, .kind = .module, .is_strict = true }};
+        const semantic = ModuleSemanticData{
+            .symbols = symbols,
+            .scopes = &scopes,
+            .scope_maps = &scope_maps,
+            .exported_names = .empty,
+            .symbol_ids = &.{},
+            .unresolved_references = .empty,
+        };
+        var module = Module.init(@fromBackingInt(@as(u32, 0)), "entry.ts");
+        module.source = "foo";
+        module.ast = ast_mod.Ast.init(arena_allocator, module.source);
+        module.semantic = semantic;
+        var export_bindings = [_]ExportBinding{.{
+            .exported_name = "default",
+            .local_name = "foo",
+            .local_span = local_span,
+            .kind = .local,
+            .symbol = bundler_symbol.SymbolRef.makeSemantic(module.index, @as(u32, 0)),
+        }};
+        module.export_bindings = &export_bindings;
+
+        var name_to_owners: Linker.NameToOwnersMap = .empty;
+        defer {
+            var owners_it = name_to_owners.valueIterator();
+            while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+            name_to_owners.deinit(std.testing.allocator);
+        }
+
+        if (duplicate_target == 0) {
+            try linker.collectModuleNames(module, 0, &name_to_owners);
+            var matching_owners: usize = 0;
+            var exact_owner_found = false;
+            var names_it = name_to_owners.iterator();
+            while (names_it.next()) |entry| {
+                if (!Scanner.identifierNamesEqual(entry.key_ptr.*, "foo")) continue;
+                matching_owners += entry.value_ptr.items.len;
+                for (entry.value_ptr.items) |owner| {
+                    if (owner.symbol_id) |id| {
+                        if (bundler_symbol.SymbolID.eql(
+                            id,
+                            bundler_symbol.SymbolID.make(module.index, @as(u32, 0)),
+                        )) exact_owner_found = true;
+                    }
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), matching_owners);
+            try std.testing.expect(exact_owner_found);
+        } else {
+            try std.testing.expectError(
+                error.InvalidTopLevelOwnerSymbolIdentity,
+                linker.collectModuleNames(module, 0, &name_to_owners),
+            );
+        }
+        try std.testing.expect(linker.rename_table.count() == 0);
+    }
+}
+
+test "canonical owner sink rejects missing identity and reserved cross-chunk markers stay nonsemantic" {
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+
+    const spelling_only_owner: Linker.NameOwner = .{
+        .module_index = 0,
+        .exec_index = 0,
+        .path = "entry.ts",
+    };
+    try std.testing.expectError(
+        error.MissingCanonicalNameOwnerSymbolId,
+        linker.putCanonicalNameForOwner(
+            spelling_only_owner,
+            try std.testing.allocator.dupe(u8, "entry$1"),
+        ),
+    );
+    try std.testing.expect(linker.rename_table.count() == 0);
+
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    defer {
+        var owners_it = name_to_owners.valueIterator();
+        while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
+        name_to_owners.deinit(std.testing.allocator);
+    }
+    try linker.addNameOwner(&name_to_owners, "await", .{
+        .module_index = std.math.maxInt(u32),
+        .exec_index = 0,
+        .path = "",
+    });
+    try linker.calculateRenames(&name_to_owners, true);
+    try std.testing.expect(linker.rename_table.count() == 0);
+}
+
+/// CJS 모듈의 require_xxx 변수명을 캐시에서 가져오거나 새로 생성.
+pub fn getOrCreateRequireVar(
+    self: *const Linker,
+    cache: *std.AutoHashMapUnmanaged(u32, []const u8),
+    mod_idx: u32,
+) ![]const u8 {
+    if (cache.get(mod_idx)) |cached| return cached;
+    const target_mod = self.getModule(mod_idx).?;
+    const name = try target_mod.allocRequireName(self.allocator, &self.rename_table);
+    try cache.put(self.allocator, mod_idx, name);
+    return name;
+}
+
+test "materialized TLA default facade keeps its actual output owner and rejects foreign bindings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = "const _default='user';await 0;export default _default+'!';" });
+    const path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer std.testing.allocator.free(path);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2016);
+    graph.transform_options_base.tla_module_awaited = true;
+    try graph.build(std.testing.io, &.{path});
+    const index = graph.path_to_module.get(path).?;
+    const module = graph.modules.at(@backingInt(index));
+    var linker = Linker.init(std.testing.allocator, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    const binding = module.export_bindings[0];
+    const raw = module.exportBindingSemanticIndex(binding).?;
+    try std.testing.expectEqualStrings("_default2", materializedDefaultFacadeName(module, binding, raw).?);
+    const semantic = &module.semantic.?;
+    const original = semantic.symbols.items[raw];
+    defer semantic.symbols.items[raw] = original;
+    const user = semantic.scope_maps[0].get("_default").?;
+    var wrong = binding;
+    wrong.symbol = .{ .semantic = .{ .module = index, .symbol = @fromBackingInt(@intCast(user)) } };
+    try std.testing.expect(materializedDefaultFacadeName(module, wrong, raw) == null);
+    for (module.ast.?.nodes.items, 0..) |node, i| {
+        if (node.tag != .binding_identifier or i >= semantic.symbol_ids.len or semantic.symbol_ids[i] != @as(?u32, @intCast(user))) continue;
+        wrong = binding;
+        wrong.local_symbol_node = @fromBackingInt(@intCast(i));
+        try std.testing.expect(materializedDefaultFacadeName(module, wrong, raw) == null);
+        break;
+    }
+    semantic.symbols.items[raw].scope_id = .none;
+    try std.testing.expect(materializedDefaultFacadeName(module, binding, raw) == null);
+    semantic.symbols.items[raw] = original;
+    semantic.symbols.items[raw].decl_flags.is_default_export = false;
+    try std.testing.expect(materializedDefaultFacadeName(module, binding, raw) == null);
+    semantic.symbols.items[raw] = original;
+    try std.testing.expectEqualStrings("_default2", materializedDefaultFacadeName(module, binding, raw).?);
+}
+
+test "callsite shadow resolver rejects a scope map redirected to another valid SID" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "provider.mjs", .data = "export const value=7;" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = "import*as value from './provider.mjs';import*as ns from './provider.mjs';console.log(Reflect.get(ns,'value'),value===ns);" });
+    const entry = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    try @import("../emission/runtime/self_namespace_ast.zig").lower(&graph, .{ .format = .esm, .scope_hoist = true, .minify_syntax = false });
+
+    const importer = graph.moduleAtMut(ModuleIndex.fromUsize(0)).?;
+    var callsite_binding: ?ImportBinding = null;
+    for (importer.import_bindings) |binding| if (binding.callsite_target != null) {
+        callsite_binding = binding;
+        break;
+    };
+    const binding = callsite_binding orelse return error.MissingCallsiteBinding;
+    var semantic = &importer.semantic.?;
+    const value_shadow = semantic.scope_maps[0].get("value") orelse return error.MissingValueShadow;
+    const wrong_shadow = semantic.scope_maps[0].get("ns") orelse return error.MissingNamespaceShadow;
+    const value_sid: u32 = @intCast(value_shadow);
+    const wrong_sid: u32 = @intCast(wrong_shadow);
+    const local = @import("../symbol/binding_scanner.zig").resolveImportLocalSymbol(binding, .{
+        .module_index = importer.index,
+        .ast = &importer.ast.?,
+        .symbol_ids = semantic.symbol_ids,
+        .symbols = semantic.symbols.items,
+    });
+    const local_sid = local.semanticIndex() orelse return error.MissingCallsiteLocalSID;
+    try std.testing.expect(value_shadow != wrong_shadow);
+    try std.testing.expect(local_sid != wrong_shadow);
+    try std.testing.expectEqual(@as(usize, 2), semantic.scopes.len);
+
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    try @constCast(&semantic.scope_maps[0]).put(a, "value", wrong_shadow);
+    var name_to_owners: Linker.NameToOwnersMap = .empty;
+    defer name_to_owners.deinit(a);
+    try std.testing.expect(value_sid != wrong_sid);
+    try std.testing.expectError(
+        error.InvalidCallsiteReference,
+        linker.resolveCallsiteReadShadows(importer, binding, &name_to_owners),
+    );
+    try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
+
+    try @constCast(&semantic.scope_maps[0]).put(a, "value", value_shadow);
+    var missing_owner = binding;
+    missing_owner.local_declaration_node = null;
+    try std.testing.expectError(
+        error.InvalidCallsiteBinding,
+        linker.resolveCallsiteReadShadows(importer, missing_owner, &name_to_owners),
+    );
+    try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
+
+    var stale_cache = binding;
+    stale_cache.local_symbol = bundler_symbol.SymbolRef.makeSemantic(importer.index, wrong_sid);
+    try std.testing.expectError(
+        error.InvalidCallsiteBinding,
+        linker.resolveCallsiteReadShadows(importer, stale_cache, &name_to_owners),
+    );
+    try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
+
+    var missing_cache = binding;
+    missing_cache.local_symbol = bundler_symbol.SymbolRef.invalid;
+    try linker.resolveCallsiteReadShadows(importer, missing_cache, &name_to_owners);
+    try std.testing.expect(!missing_cache.local_symbol.isValid());
+    try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(importer.index, value_sid)) != null);
+
+    try linker.resolveCallsiteReadShadows(importer, binding, &name_to_owners);
+    try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(importer.index, value_sid)) != null);
+    try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(importer.index, wrong_sid)) == null);
+}

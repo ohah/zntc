@@ -1,7 +1,7 @@
 # RFC: Dev Server Incremental Rebuild 재설계 (emit/graph cache-aware path)
 
 상태: **DRAFT · 측정 기반 epic 시작** · 분류: dev UX / core 재설계
-관련: `incremental.zig`, `dev_server.zig`, `bundler.zig`, `bundler/graph/build_flow.zig`, `bundler/emitter.zig`
+관련: `incremental.zig`, `dev_server.zig`, `bundler.zig`, `bundler/domain/graph/build_flow.zig`, `bundler/domain/emission/emitter.zig`
 
 ## 1. 문제 (실측 확정)
 

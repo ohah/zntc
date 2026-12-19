@@ -2,7 +2,7 @@
 
 상태: **CLOSED · NO-GO (정확성 회귀, 재시도 금지)** · 분류: 결정 문서
 부모 RFC: [RFC_EMIT_INCREMENTAL_DEV_SERVER.md](./RFC_EMIT_INCREMENTAL_DEV_SERVER.md) PR-B 영역
-관련: `src/bundler/bundler.zig:1073`, `src/bundler/incremental.zig`, `src/bundler/graph.zig`, `src/bundler/graph/build_flow.zig`, `src/bundler/graph/resolve_imports.zig`
+관련: `src/bundler/composition.zig:1073`, `src/bundler/application/incremental.zig`, `src/bundler/domain/graph/graph.zig`, `src/bundler/domain/graph/build_flow.zig`, `src/bundler/domain/graph/resolve_imports.zig`
 
 ## 0. 종결 (Sub-PR-B.3 PoC 결과)
 
@@ -61,7 +61,7 @@ esbuild lodash in-process rebuild = 50ms. 격차 = ~6×. 진짜 root 는 graph �
 
 ### 1.1 replay 가 왜 매번 실행되는가
 
-`src/bundler/bundler.zig:1073`:
+`src/bundler/composition.zig:1073`:
 ```zig
 var graph = ModuleGraph.init(self.allocator, self.getResolveCache());
 ```
@@ -183,7 +183,7 @@ replay 가 *모듈 단위 cache* 의 graph state 측 반영. 단:
 
 ### Step 1 — ModuleGraph 의 reset/invalidate 의도 + scope 확정 (이번 세션)
 
-- `src/bundler/graph.zig` 의 fields 정밀 분석 — 어떤 state 가 module-local vs graph-global
+- `src/bundler/domain/graph/graph.zig` 의 fields 정밀 분석 — 어떤 state 가 module-local vs graph-global
 - `reset` / `invalidateModule` API 의 정확한 의미 정의
 
 ### Step 2 — Sub-PR-B.1 (next session)
@@ -224,6 +224,6 @@ RN HMR 의 path 검증 후 RN 회귀 가드 추가 — 측정 필요.
 - **PoC GO/NO-GO 기준**: Sub-PR-B.3 의 lodash 측정에서 graph 146→ ≤80ms (~45% 절약).
 - **GO 시**: Sub-PR-B.4/B.5 진행. production opt-in 으로 default true 전환.
 - **NO-GO 시**: 본 RFC 를 RFC_GRAPH_PERSISTENCE_CLOSED.md 로 변경. 측정 데이터 박제. `replay` 영역의 *부분 최적화* (예: requested_exports 자료구조 HashSet 화) 만 진행.
-- `src/bundler/bundler.zig:1073` 의 `ModuleGraph.init(self.allocator, ...)` 매번 새 instance 가 모든 추후 incremental 최적화의 *상한*. 본 RFC 가 그 상한 자체를 깨려는 시도.
+- `src/bundler/composition.zig:1073` 의 `ModuleGraph.init(self.allocator, ...)` 매번 새 instance 가 모든 추후 incremental 최적화의 *상한*. 본 RFC 가 그 상한 자체를 깨려는 시도.
 
 PoC 단일 큰 PR 시도 금지 — Sub-PR-B.1~B.3 까지가 *측정 전제 조건*. B.3 의 GO/NO-GO 후 본격 또는 종결.

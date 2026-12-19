@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import {
   mkdirSync,
   readFileSync,
+  realpathSync,
   readdirSync,
   rmdirSync,
   unlinkSync,
@@ -72,6 +73,7 @@ describe('NAPI watch output publication', () => {
       | 'format'
       | 'lazyCompilation'
       | 'polyfills'
+      | 'mf'
       | 'logLevel'
       | 'strictExecutionOrder'
     > = {},
@@ -211,6 +213,84 @@ describe('NAPI watch output publication', () => {
       );
     }, 10000);
   }
+
+  test('an edit only in a nested worker changes both parent URLs and forces a full reload', async () => {
+    const leaf = join(fixture.dir, 'leaf.js');
+    writeFileSync(entry, 'new Worker(new URL("./parent.js", import.meta.url));');
+    writeFileSync(
+      join(fixture.dir, 'parent.js'),
+      'new Worker(new URL("./leaf.js", import.meta.url));',
+    );
+    writeFileSync(leaf, 'self.postMessage("OLD");');
+    const ready = await start({ devMode: true, collectModuleCodes: true });
+    const initial = ready.outputs?.find((path) => path.startsWith('parent-'));
+    expect(initial).toBeDefined();
+    const event = await changeFile(leaf, 'self.postMessage("NEW");');
+    expect(event.success).toBe(true);
+    expect(event.graphChanged).toBe(true);
+    expect(event.changed).toContain(realpathSync(leaf));
+    const parent = event.assets?.find((path) => path.startsWith('parent-'));
+    const child = event.assets?.find((path) => path.startsWith('leaf-'));
+    expect(parent).toBeDefined();
+    expect(parent).not.toBe(initial);
+    expect(child).toBeDefined();
+    expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain(parent!);
+    expect(readFileSync(join(outdir, parent!), 'utf8')).toContain(child!);
+    expect(readFileSync(join(outdir, child!), 'utf8')).toContain('NEW');
+  }, 10000);
+
+  test('a missing nested worker is retried on creation and identical restoration', async () => {
+    const leaf = join(fixture.dir, 'leaf.js');
+    const code = 'self.postMessage("RESTORED");';
+    writeFileSync(entry, 'new Worker(new URL("./parent.js", import.meta.url));');
+    writeFileSync(
+      join(fixture.dir, 'parent.js'),
+      'new Worker(new URL("./leaf.js", import.meta.url));',
+    );
+    const ready = await start({ devMode: true, collectModuleCodes: true, logLevel: 'silent' });
+    expect(ready.hasBlockingErrors).toBe(true);
+    expect(ready.outputs ?? []).toEqual([]);
+    const created = await changeFile(leaf, code);
+    expect(created.success).toBe(true);
+    expect(created.graphChanged).toBe(true);
+    const output = join(outdir, 'bundle.js');
+    const published = readFileSync(output, 'utf8');
+    const deleted = await changeFile(leaf, null);
+    expect(deleted.success).toBe(false);
+    expect(deleted.outputError).toBeUndefined();
+    expect(deleted.outputs ?? []).toEqual([]);
+    expect(readFileSync(output, 'utf8')).toBe(published);
+    const restored = await changeFile(leaf, code);
+    expect(restored.success).toBe(true);
+    expect(restored.graphChanged).toBe(true);
+    expect(restored.outputs).toContain('bundle.js');
+    expect(readFileSync(output, 'utf8')).toBe(published);
+  }, 15000);
+
+  test('a missing MF manifest is watched through creation, rejection and repair', async () => {
+    const manifest = join(fixture.dir, 'mf-manifest.json');
+    writeFileSync(entry, 'import("app/Widget").then(console.log);');
+    const ready = await start({
+      splitting: true,
+      mf: { name: 'host', remotes: { app: 'app@' + manifest } },
+    });
+    expect(ready.errors ?? []).toEqual([]);
+    const output = join(outdir, 'app.js');
+    const published = readFileSync(output, 'utf8');
+    expect(published).toContain('__mfGuardedLoad');
+    const rejected = await changeFile(manifest, '{"name":"app","exposes":[],"shared":[]}');
+    expect(rejected.success).toBe(false);
+    expect(rejected.error).toContain('MfHostExposeMissing');
+    expect(readFileSync(output, 'utf8')).toBe(published);
+    const repaired = await changeFile(
+      manifest,
+      '{"name":"app","exposes":[{"name":"./Widget"}],"shared":[]}',
+    );
+    expect(repaired.success).toBe(true);
+    expect(repaired.graphChanged).toBe(true);
+    expect(repaired.changed).toContain(manifest);
+    expect(repaired.outputs).toContain('app.js');
+  }, 15000);
 
   function expectWriteFailure(event: WatchRebuildEvent) {
     expect(event.success).toBe(false);

@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -105,6 +113,36 @@ describe('createAppDevController', () => {
   function controller() {
     return createAppDevController({ logLevel: 'silent' }, dir, { mode: 'development' }, deps());
   }
+
+  test.skipIf(process.platform === 'win32')(
+    'a CSS alias cannot replace an application input or an earlier mirror',
+    async () => {
+      const source = touch('entry.js', 'console.log(42)');
+      touch('a.css', 'a {color:red}');
+      touch('b.css', 'b {color:blue}');
+      const first = touch('.zntc-dev/a.css', 'OLD');
+      linkSync(source, join(dir, '.zntc-dev/b.css'));
+      const c = controller();
+      await expect(c.afterBundle()).rejects.toThrow('overwrite input');
+      expect(readFileSync(source, 'utf8')).toBe('console.log(42)');
+      expect(readFileSync(first, 'utf8')).toBe('OLD');
+    },
+  );
+
+  test.skipIf(process.platform === 'win32')(
+    'generated CSS links are checked before publishing HTML',
+    async () => {
+      touch('index.html', '<script type="module" src="./src/main.ts"></script>');
+      touch('src/main.ts', 'import "./btn.module.css";');
+      touch('src/btn.module.css', '.btn { color: red }');
+      const html = touch('.zntc-dev/index.html', 'OLD HTML');
+      mkdirSync(join(dir, 'elsewhere'));
+      symlinkSync(join(dir, 'elsewhere'), join(dir, '.zntc-dev/src'), 'dir');
+      const c = controller();
+      await expect(c.prepare()).rejects.toThrow('escapes the output directory');
+      expect(readFileSync(html, 'utf8')).toBe('OLD HTML');
+    },
+  );
 
   test('base / outdir / root 가 정확히 노출', () => {
     const c = createAppDevController(

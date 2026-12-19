@@ -142,6 +142,11 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     const mode = ownStr(env, opts_obj, "mode", &owned_strings) orelse "production";
     const env_dir = ownStr(env, opts_obj, "envDir", &owned_strings);
 
+    const config_inputs = getObjectStringArray(env, opts_obj, "_configInputs", native_alloc);
+    defer if (config_inputs) |paths| {
+        for (paths) |name| native_alloc.free(name);
+        native_alloc.free(paths);
+    };
     const env_prefixes = getObjectStringArray(env, opts_obj, "envPrefixes", native_alloc);
     if (env_prefixes) |arr| {
         for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
@@ -247,6 +252,9 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
+        .clean = getObjectBool(env, opts_obj, "clean", false),
+        .allow_overwrite = getObjectBool(env, opts_obj, "allowOverwrite", false),
+        .config_inputs = config_inputs orelse &.{},
         .public_dir = public_dir,
         .base = base,
         .mode = mode,
@@ -336,6 +344,11 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     const mode = ownStr(env, opts_obj, "mode", &owned_strings) orelse "development";
     const env_dir = ownStr(env, opts_obj, "envDir", &owned_strings);
 
+    const config_inputs = getObjectStringArray(env, opts_obj, "_configInputs", native_alloc);
+    defer if (config_inputs) |paths| {
+        for (paths) |name| native_alloc.free(name);
+        native_alloc.free(paths);
+    };
     const env_prefixes = getObjectStringArray(env, opts_obj, "envPrefixes", native_alloc);
     if (env_prefixes) |arr| {
         for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
@@ -346,6 +359,9 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
+        .clean = getObjectBool(env, opts_obj, "clean", false),
+        .allow_overwrite = getObjectBool(env, opts_obj, "allowOverwrite", false),
+        .config_inputs = config_inputs orelse &.{},
         .public_dir = public_dir,
         .base = base,
         .mode = mode,

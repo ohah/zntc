@@ -1562,6 +1562,12 @@ test "#4819 ES5 class inner write keeps source IDs and binds accessor uses" {
             if (@backingInt(reference.symbol_id) != symbol_id or reference.node_index.isNone()) continue;
             const reference_raw = @backingInt(reference.node_index);
             try std.testing.expectEqual(@as(?u32, symbol_id), edited.symbol_ids[reference_raw]);
+            if (std.mem.eql(u8, symbol.synthetic_name, "_classSelfReadonly")) {
+                try std.testing.expect(symbol.kind.isFunctionLike());
+                try std.testing.expect(reference.flags.write);
+                try std.testing.expectEqual(symbol.scope_id, edited.scopes[reference.scope_id.toIndex()].parent);
+                try std.testing.expect(edited.scope_maps[reference.scope_id.toIndex()].get(symbol.synthetic_name) == null);
+            }
             var visible_scope = reference.scope_id;
             var is_visible = false;
             var hops: usize = 0;
@@ -4235,7 +4241,7 @@ test "ES5 default parameter class key authenticates only its source function bod
 }
 
 test "class wrapper output identity preserves native retained class declarations" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const cases = [_][]const u8{
         \\// static 필드 초기값 화살표의 this·super — 클래스 밖으로 옮겨도 클래스를 가리켜야 한다 (#4801)
         \\const out = [];
@@ -4337,7 +4343,7 @@ test "class wrapper output identity preserves native retained class declarations
             try helpers.writeFile(tmp.dir, "entry.mjs", source);
             const entry = try helpers.absPath(&tmp, "entry.mjs");
             defer std.testing.allocator.free(entry);
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(target), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(target), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
             defer bundler.deinit();
             attempted += 1;
             const result = bundler.bundle(std.testing.io) catch |err| {
@@ -4366,7 +4372,7 @@ test "class wrapper output identity preserves native retained class declarations
 }
 
 test "class wrapper fresh private self with public fields matches native evaluation" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const source = "const list=[class{static x=1;static #read(){return 42}static read(){return this.#read()+this.x-1}}];console.log(list[0].read());";
     const native = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "node", "-e", source } });
     defer std.testing.allocator.free(native.stdout);
@@ -4382,7 +4388,7 @@ test "class wrapper fresh private self with public fields matches native evaluat
         try helpers.writeFile(tmp.dir, "entry.mjs", source);
         const entry = try helpers.absPath(&tmp, "entry.mjs");
         defer std.testing.allocator.free(entry);
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(target), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(target), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
         defer bundler.deinit();
         const result = bundler.bundle(std.testing.io) catch |err| {
             std.debug.print("CLASS_WRAPPER_PRIVATE_MIXED target={s} min={any} error={s}\n", .{ @tagName(target), minify, @errorName(err) });
@@ -4404,7 +4410,7 @@ test "class wrapper fresh private self with public fields matches native evaluat
 }
 
 test "class wrapper receipt index preserves sibling and nested construction order" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4430,7 +4436,7 @@ test "class wrapper receipt index preserves sibling and nested construction orde
             try helpers.writeFile(tmp.dir, "entry.mjs", source);
             const entry = try helpers.absPath(&tmp, "entry.mjs");
             defer std.testing.allocator.free(entry);
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(.es2015), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .platform = .node, .unsupported = @import("compat.zig").fromESTarget(.es2015), .minify_syntax = minify, .minify_identifiers = minify, .minify_whitespace = minify });
             defer bundler.deinit();
             const result = try bundler.bundle(std.testing.io);
             defer result.deinit(std.testing.allocator);
@@ -4517,8 +4523,8 @@ test "class wrapper scope preparation preserves selected and enclosing self cell
 }
 
 fn expectClassLoopHeaderOriginRuntime(source: []const u8) !void {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const a = std.testing.allocator;
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", source } });
     defer a.free(native.stdout);

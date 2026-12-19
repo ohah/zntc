@@ -357,7 +357,7 @@ test "class key hoisting authenticates source membership and paired scopes" {
         }
     }
     try std.testing.expectEqual(@as(usize, 2), checked);
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const data: Data = .{
         .symbols = result.symbols,
         .scopes = result.scopes,
@@ -372,7 +372,7 @@ test "class key hoisting authenticates source membership and paired scopes" {
         .scope_history = result.scope_history,
         .source_owned_retirements = result.source_owned_retirements,
     };
-    const Codec = @import("../bundler/semantic_codec.zig");
+    const Codec = @import("../bundler/domain/cache/semantic_codec.zig");
     var wire: std.ArrayList(u8) = .empty;
     try Codec.serialize(&data, &wire, a);
     var decoded = try Codec.deserialize(wire.items, a);

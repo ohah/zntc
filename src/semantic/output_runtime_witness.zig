@@ -3,7 +3,7 @@
 //! a validation target and can never create this source authority.
 const std = @import("std");
 const ast_mod = @import("../parser/ast.zig");
-const module_mod = @import("../bundler/module.zig");
+const module_mod = @import("../bundler/domain/graph/module.zig");
 const symbol_mod = @import("symbol.zig");
 const scope_mod = @import("scope.zig");
 const coverage = @import("../transformer/symbol_coverage.zig");
@@ -102,7 +102,7 @@ pub const Wrapper = struct {
 };
 
 pub const Source = struct {
-    graph: *const @import("../bundler/graph.zig").ModuleGraph,
+    graph: *const @import("../bundler/domain/graph/graph.zig").ModuleGraph,
     module: *const module_mod.Module,
     ast: *const ast_mod.Ast,
     owner: module_mod.SemanticOwnerToken,
@@ -231,7 +231,7 @@ pub const Target = struct {
     }
 };
 
-fn ownerBelongsOnlyToModule(graph: *const @import("../bundler/graph.zig").ModuleGraph, module: *const module_mod.Module, owner: module_mod.SemanticOwnerToken) bool {
+fn ownerBelongsOnlyToModule(graph: *const @import("../bundler/domain/graph/graph.zig").ModuleGraph, module: *const module_mod.Module, owner: module_mod.SemanticOwnerToken) bool {
     const registered = graph.output_runtime_registry.lookup(module) orelse return false;
     return owner != .unassigned and registered.owner == owner;
 }
@@ -368,7 +368,7 @@ fn wrapperAgrees(m: *const module_mod.Module, w: Wrapper) bool {
     return true;
 }
 
-pub fn capture(a: std.mem.Allocator, graph: *const @import("../bundler/graph.zig").ModuleGraph, m: *const module_mod.Module) !?Source {
+pub fn capture(a: std.mem.Allocator, graph: *const @import("../bundler/domain/graph/graph.zig").ModuleGraph, m: *const module_mod.Module) !?Source {
     if (!graph.wrapper_symbols_registered or graph.getModule(m.index) != m or m.ast == null or m.semantic == null or !runtimeSnapshotAgrees(m)) return null;
     const ast = &m.ast.?;
     const sem = &m.semantic.?;

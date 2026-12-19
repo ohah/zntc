@@ -96,7 +96,7 @@ append 하는 흐름을 추적하는 데 사용. `transform_boundary` 는 parser
 
 ### `module_stats` 활용 (빌드 작업 분포 파악)
 
-`ZNTC_DEBUG=module_stats` 로 빌드하면 그래프에 들어온 모듈을 출처·wrap 종류·변환 feature·semantic 보유 여부로 분류한 멀티라인 블록을 빌드 끝에 stderr 로 출력한다 (`src/bundler/bundler.zig` 의 `dumpModuleStats`). 다른 카테고리와 달리 `[cat] key=val` 한 줄이 아니라 헤더 한 줄 + 들여쓴 본문.
+`ZNTC_DEBUG=module_stats` 로 빌드하면 그래프에 들어온 모듈을 출처·wrap 종류·변환 feature·semantic 보유 여부로 분류한 멀티라인 블록을 빌드 끝에 stderr 로 출력한다 (`src/bundler/composition.zig` 의 `dumpModuleStats`). 다른 카테고리와 달리 `[cat] key=val` 한 줄이 아니라 헤더 한 줄 + 들여쓴 본문.
 
 ```
 [module_stats] module stats

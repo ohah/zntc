@@ -63,13 +63,13 @@ const portableCompilerDirectories = [
 // Only these reviewed bundler helpers analyze in-memory AST/module data.
 // Adjacent graph/IO/thread helpers and new files still require every platform.
 const portableCompilerFiles = new Set([
-  'src/bundler/tree_shaker/cjs_patterns.zig',
-  'src/bundler/tree_shaker/module_effects.zig',
-  'src/bundler/tree_shaker/import_records.zig',
-  'src/bundler/tree_shaker/const_materialize.zig',
-  'src/bundler/tree_shaker/re_export_namespace.zig',
-  'src/bundler/graph/cycles.zig',
-  'src/bundler/graph/import_usage.zig',
+  'src/bundler/domain/tree_shaking/cjs_patterns.zig',
+  'src/bundler/domain/tree_shaking/module_effects.zig',
+  'src/bundler/domain/tree_shaking/import_records.zig',
+  'src/bundler/domain/tree_shaking/const_materialize.zig',
+  'src/bundler/domain/tree_shaking/re_export_namespace.zig',
+  'src/bundler/domain/graph/cycles.zig',
+  'src/bundler/domain/graph/import_usage.zig',
 ]);
 const representativeDirectories = [
   ...portableCompilerDirectories,

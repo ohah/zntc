@@ -903,7 +903,9 @@ pub const Transformer = struct {
     /// Exact synthetic generator `_loop` owners whose callback parent cannot
     /// be finalized until the generator loop body/parameter migration.
     deferred_generator_loop_owners: std.AutoHashMapUnmanaged(u32, DeferredGeneratorLoopOwner) = .empty,
-    extracted_loop_generator_sources: std.AutoHashMapUnmanaged(u32, @import("../semantic/generator_environment_transfer.zig").Source) = .empty,
+    /// Exact parser owner of an extracted loop or async generator body.
+    /// The inner generator consumes this entry when lowering its state machine.
+    generator_source_owners: std.AutoHashMapUnmanaged(u32, @import("../semantic/generator_environment_transfer.zig").Source) = .empty,
     /// Exact source-to-generated parameter identities for extracted generator
     /// loops, keyed by their generated function ScopeId until state binding.
     deferred_generator_loop_migrations: std.AutoHashMapUnmanaged(u32, DeferredGeneratorLoopMigration) = .empty,

@@ -285,9 +285,9 @@ pub fn prepare(a: std.mem.Allocator, tree: *const ast.Ast, index: anytype, entri
 // Append only after the producer's first positive proof is measured.
 test "lowered Worklet class exact bridge rejects foreign creator role and replay poisons" {
     const a = std.testing.allocator;
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
-    const ModuleGraph = @import("../bundler/graph.zig").ModuleGraph;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
+    const ModuleGraph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
     const history_mod = @import("scope_frame_history.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -552,7 +552,7 @@ test "lowered Worklet class exact bridge rejects foreign creator role and replay
     var ast_bytes: std.ArrayList(u8) = .empty;
     var semantic_bytes: std.ArrayList(u8) = .empty;
     const ast_codec = @import("../parser/ast_codec.zig");
-    const semantic_codec = @import("../bundler/semantic_codec.zig");
+    const semantic_codec = @import("../bundler/domain/cache/semantic_codec.zig");
     try ast_codec.serialize(tree, &ast_bytes, wire);
     try semantic_codec.serialize(sem, &semantic_bytes, wire);
     var decoded_tree = try ast_codec.deserialize(ast_bytes.items, wire);

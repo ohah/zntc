@@ -35,9 +35,9 @@ Class constructor 기본값은 별도의 `isSimpleParamsConstructorBodyGraphSafe
 | 경로 | 첫 분석과 admission | 실패 결과 | 재분석 분류 |
 | --- | --- | --- | --- |
 | standalone `transpile` | [입력 parser AST](../src/transpile.zig)에 `SemanticAnalyzer`가 최초 graph를 만든다. 변환기가 이 graph를 편집하고 `requireStandaloneOutputNormalForm`가 output identity를 이름 결정 전에 확인한다. | 불완전한 producer identity는 output gate에서 거부한다. | `ZNTC_DEBUG_SYMBOL_COVERAGE`와 minify가 함께 켜졌을 때만 output AST를 별도 분석하는 post-minify oracle이 돈다. 그 결과는 비교/진단에만 쓰고 producer SID/ScopeId를 대체하지 않는다. |
-| bundler source module | [`parseModule`](../src/bundler/graph/parse_module.zig)은 해당 입력 AST의 첫 graph를 만든다. [`runCandidate`](../src/bundler/graph/transform_prepass.zig)는 옵션·target·syntax·plugin 조건을 사전 검사한 뒤 제한된 lowerer를 실행하고, producer-owned graph를 exact output normal form으로 검사한다. | 준비된 후보에서 검사 실패는 `candidate_completed=false`로 끝나고 transaction이 후보 AST·semantic graph·module metadata를 게시하지 않는다. 입력 module snapshot은 유지된다. 명시적 증명 실패는 diagnostic과 함께 abort한다. | 같은 output AST를 재분석해 identity를 복구하는 production 경로는 없다. `resyncModuleGraphMetadataAfterAstMutation`은 import/export/module metadata를 재계산하며 `SemanticAnalyzer`를 다시 실행하지 않는다. |
-| JSON source module | [`parse`](../src/bundler/graph/json_module.zig)은 JSON module AST의 최초 graph를 만든다. | 해당 module domain 안에서만 사용한다. | 다른 AST에 대한 첫 분석이지 변환 output graph 복구가 아니다. |
-| AST mutation oracle | [`resyncAfterAstMutationForTest`](../src/bundler/graph/transform_prepass.zig)는 테스트 전용이며 non-test 빌드의 `compileError`로 막혀 있다. | 제품 호출은 컴파일되지 않는다. | 테스트 비교용 fresh graph다. |
+| bundler source module | [`parseModule`](../src/bundler/domain/graph/parse_module.zig)은 해당 입력 AST의 첫 graph를 만든다. [`runCandidate`](../src/bundler/domain/graph/transform_prepass.zig)는 옵션·target·syntax·plugin 조건을 사전 검사한 뒤 제한된 lowerer를 실행하고, producer-owned graph를 exact output normal form으로 검사한다. | 준비된 후보에서 검사 실패는 `candidate_completed=false`로 끝나고 transaction이 후보 AST·semantic graph·module metadata를 게시하지 않는다. 입력 module snapshot은 유지된다. 명시적 증명 실패는 diagnostic과 함께 abort한다. | 같은 output AST를 재분석해 identity를 복구하는 production 경로는 없다. `resyncModuleGraphMetadataAfterAstMutation`은 import/export/module metadata를 재계산하며 `SemanticAnalyzer`를 다시 실행하지 않는다. |
+| JSON source module | [`parse`](../src/bundler/domain/graph/json_module.zig)은 JSON module AST의 최초 graph를 만든다. | 해당 module domain 안에서만 사용한다. | 다른 AST에 대한 첫 분석이지 변환 output graph 복구가 아니다. |
+| AST mutation oracle | [`resyncAfterAstMutationForTest`](../src/bundler/domain/graph/transform_prepass.zig)는 테스트 전용이며 non-test 빌드의 `compileError`로 막혀 있다. | 제품 호출은 컴파일되지 않는다. | 테스트 비교용 fresh graph다. |
 
 Standalone의 `post_minify_analyzer`와 bundler의 test-only resync만 이 주요 source-to-output 경로에서 후행 분석을 한다. 앞의 것은 진단 oracle이고 뒤의 것은 테스트 oracle이다. 둘 다 output identity를 게시하지 않는다. 독립적으로 생성된 runtime wrapper/import/helper AST와 Worklet serialized payload는 각각 별도 AST domain이며 해당 AST의 최초 분석으로 분류한다.
 
@@ -49,7 +49,7 @@ Bundler에는 실행 트리거와 graph-retention admission이라는 두 단계�
 
 | 단계 | 실제 caller / 조건 | 결과 |
 | --- | --- | --- |
-| 실행 트리거 | cold parse의 [`parseModule`](../src/bundler/graph/parse_module.zig)와 disk-cache hit의 `tryDiskLoadHit`가 `shouldRunTransformerPrePass`를 호출하고 true일 때 `runTransformerPrePass`를 호출한다. | `shouldRun`은 transform이 필요한 module을 고를 뿐 retained graph를 승인하지 않는다. |
+| 실행 트리거 | cold parse의 [`parseModule`](../src/bundler/domain/graph/parse_module.zig)와 disk-cache hit의 `tryDiskLoadHit`가 `shouldRunTransformerPrePass`를 호출하고 true일 때 `runTransformerPrePass`를 호출한다. | `shouldRun`은 transform이 필요한 module을 고를 뿐 retained graph를 승인하지 않는다. |
 | `shouldRun` 조건 | JavaScript-like module, 이미 적용된 source plugin, 현재 AST에 적용 가능한 AST plugin hook, identifier minify, user-code React Refresh/style plugin import, JSX/decorator/TS namespace·enum/import-equals/export-equals flags, worklet signal, 또는 `requiresGraphPrePass` 옵션을 검사한다. | 조건이 모두 false이면 parser AST·graph를 그대로 사용한다. RN core worklet 제외와 `node_modules` plugin 적용 범위는 각 조건 안에서 결정한다. |
 | candidate 준비 | `run`은 설치된 module의 prepared snapshot으로 candidate를 만들고 `runCandidate`에 넘긴다. candidate 완료, export-owner 확인, source-current 확인이 모두 성공한 뒤에만 `prepared.publish`를 호출한다. | 후보의 AST/semantic/module metadata는 한 transaction으로 게시된다. 원본 module은 publish 전까지 유지된다. |
 
@@ -65,18 +65,18 @@ Bundler에는 실행 트리거와 graph-retention admission이라는 두 단계�
 | Import/export·dynamic scope | stable runtime import, supported top-level exports, mapped/TypeScript import subsets, direct-eval name lookup 사실을 source와 output에서 확인한다. statement deletion 후에는 statement owner/reference 좌표를 projection하고 tree-shaker `StmtInfo`를 같은 graph에서 다시 만든다. | 형태가 지원되지 않거나 dynamic lookup facts가 불완전하면 admission/output proof가 실패한다. |
 | Graph ownership | parser owner token, source scope-history prefix, generated scope owner/provenance, retirements, helper/class/namespace owner와 module metadata를 같은 candidate transaction에서 이어 간다. `completeGenericPrepassCandidate`는 exact output normal form을 통과해야 완료 표시를 한다. | 누락·불일치·OOM은 prepared candidate를 폐기한다. `run`은 특정 diagnostic이 없으면 transaction failure를 보고하고 원본 module을 유지한다. |
 
-`canKeepPrepassSemanticGraphPrepared`가 false이면 해당 shortcut/certificate를 사용하지 않는다. 이 경우에도 tracked semantic edit를 적용한 candidate가 공통 exact output normal form을 통과하면 게시될 수 있다. 예를 들어 NAPI `onAstFunction`의 생성 참조와 ES5 class-field lowering 조합은 exact graph proof와 실행 결과를 확인한다. 최종 proof, 필요한 certificate, export-owner 확인 또는 source-current 확인이 실패하면 output을 재분석하지 않고 `PreparedGenericPrepass` candidate를 폐기한다. 일부 오류는 명시적 diagnostic을 내고, 진단되지 않은 transaction 실패에는 generic failure diagnostic이 난다. [`refreshSemanticAndStmtInfoAfterAstMutation`](../src/bundler/graph/transform_prepass.zig)은 `resyncAfterAstMutationForTest` oracle 내부에서만 호출되며 non-test 빌드 compile fence가 있다.
+`canKeepPrepassSemanticGraphPrepared`가 false이면 해당 shortcut/certificate를 사용하지 않는다. 이 경우에도 tracked semantic edit를 적용한 candidate가 공통 exact output normal form을 통과하면 게시될 수 있다. 예를 들어 NAPI `onAstFunction`의 생성 참조와 ES5 class-field lowering 조합은 exact graph proof와 실행 결과를 확인한다. 최종 proof, 필요한 certificate, export-owner 확인 또는 source-current 확인이 실패하면 output을 재분석하지 않고 `PreparedGenericPrepass` candidate를 폐기한다. 일부 오류는 명시적 diagnostic을 내고, 진단되지 않은 transaction 실패에는 generic failure diagnostic이 난다. [`refreshSemanticAndStmtInfoAfterAstMutation`](../src/bundler/domain/graph/transform_prepass.zig)은 `resyncAfterAstMutationForTest` oracle 내부에서만 호출되며 non-test 빌드 compile fence가 있다.
 
 ### 그 외 production graph owner
 
 | 경로 | actual caller | identity 처리 |
 | --- | --- | --- |
-| cache restore | [`tryDiskLoadHit`](../src/bundler/graph/parse_module.zig) → `materializeFromCachedAst` | cache에 같이 저장된 parse AST와 semantic graph를 복원하고 graph-facing module metadata만 재구성한다. output AST를 새로 분석하지 않는다. |
-| cross-module const materialization | `TreeShaker.materializeFullPrepass`, `propagateNumericExportConstFacts`, `materializeNumericConstFactsWorklist` → [`prepareAndPublishConstFactsForIndex`](../src/bundler/tree_shaker/const_materialize.zig) | COW candidate에 exact materialized read receipt를 적용하고 semantic journal/editor로 같은 graph의 references·owners를 갱신한다. tracking이 불완전하거나 publication guard가 실패하면 candidate를 게시하지 않는다. |
-| CJS Node Buffer capability fold | `TreeShaker.applyNodeBufferCapabilityFacts` → `prepareNodeBufferCapabilityPlan` → [`prepareNodeBufferCapabilityFold`](../src/bundler/graph/transform_prepass.zig) | exact removed-node/retirement proof로 retained graph candidate를 만든다. 계획·graph·publication 증명 실패 시 원본 AST를 유지해 두 runtime branch를 남기며 analyzer fallback은 없다. |
-| const graph projection helper | [`resyncAfterConstMaterializationRetainingGraph`](../src/bundler/graph/transform_prepass.zig) | 현재 직접 호출은 unit-test path이며 graph API로 re-export된다. 이것을 production caller로 세지 않는다. |
+| cache restore | [`tryDiskLoadHit`](../src/bundler/domain/graph/parse_module.zig) → `materializeFromCachedAst` | cache에 같이 저장된 parse AST와 semantic graph를 복원하고 graph-facing module metadata만 재구성한다. output AST를 새로 분석하지 않는다. |
+| cross-module const materialization | `TreeShaker.materializeFullPrepass`, `propagateNumericExportConstFacts`, `materializeNumericConstFactsWorklist` → [`prepareAndPublishConstFactsForIndex`](../src/bundler/domain/tree_shaking/const_materialize.zig) | COW candidate에 exact materialized read receipt를 적용하고 semantic journal/editor로 같은 graph의 references·owners를 갱신한다. tracking이 불완전하거나 publication guard가 실패하면 candidate를 게시하지 않는다. |
+| CJS Node Buffer capability fold | `TreeShaker.applyNodeBufferCapabilityFacts` → `prepareNodeBufferCapabilityPlan` → [`prepareNodeBufferCapabilityFold`](../src/bundler/domain/graph/transform_prepass.zig) | exact removed-node/retirement proof로 retained graph candidate를 만든다. 계획·graph·publication 증명 실패 시 원본 AST를 유지해 두 runtime branch를 남기며 analyzer fallback은 없다. |
+| const graph projection helper | [`resyncAfterConstMaterializationRetainingGraph`](../src/bundler/domain/graph/transform_prepass.zig) | 현재 직접 호출은 unit-test path이며 graph API로 re-export된다. 이것을 production caller로 세지 않는다. |
 | legacy Buffer graph resync helper | `resyncLegacyBufferGraphForTest` | non-test compile fence가 있는 test helper다. production Buffer fold의 거부 복구 경로가 아니다. |
-| JSON source | [`parse`](../src/bundler/graph/json_module.zig) | JSON AST domain의 최초 분석이다. |
+| JSON source | [`parse`](../src/bundler/domain/graph/json_module.zig) | JSON AST domain의 최초 분석이다. |
 
 이 caller/decision 목록은 실제 함수 호출 경계를 모두 식별하지만 syntax × target × plugin × minify의 가능한 모든 cross-product가 실행되었다는 뜻은 아니다. 각 bounded 조합의 실행 분모와 hostile validation은 해당 구현 PR의 증거로 따로 기록한다.
 

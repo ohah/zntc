@@ -22,7 +22,7 @@
 
 const std = @import("std");
 const codegen_plugin = @import("../rn_codegen_plugin.zig");
-const plugin_mod = @import("../../../bundler/plugin.zig");
+const plugin_mod = @import("../../../bundler/ports/plugin.zig");
 
 const SNAPSHOTS_ROOT = "tests/codegen-snapshots";
 

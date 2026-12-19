@@ -5,7 +5,7 @@
 //! 위임한다.
 
 const std = @import("std");
-const matchGlob = @import("../bundler/resolve_cache.zig").matchGlob;
+const matchGlob = @import("../bundler/mod.zig").resolve_cache.matchGlob;
 
 pub const Filter = struct {
     /// 지정되면 최소 하나와 매칭되어야 통과. 비어있으면 모두 통과.

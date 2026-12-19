@@ -23,6 +23,7 @@ pub const Options = struct {
     host: []const u8 = "localhost",
     open: bool = false,
     clean: bool = false,
+    allow_overwrite: bool = false,
     minify: bool = false,
     sourcemap: bool = false,
     splitting: bool = true,
@@ -96,6 +97,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
             opts.open = true;
         } else if (std.mem.eql(u8, arg, "--clean")) {
             opts.clean = true;
+        } else if (std.mem.eql(u8, arg, "--allow-overwrite")) {
+            opts.allow_overwrite = true;
         } else if (std.mem.eql(u8, arg, "--minify")) {
             opts.minify = true;
         } else if (std.mem.eql(u8, arg, "--sourcemap")) {
@@ -195,7 +198,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var tsconfig = if (opts.command == .preview)
         lib.config.TsConfig{}
     else
-        (lib.config.TsConfig.load(allocator, io, root) catch lib.config.TsConfig{});
+        try lib.config.TsConfig.loadForBuild(allocator, io, root);
     defer tsconfig.deinit();
     const jsx_merged = lib.tsconfig_merge.merge(&tsconfig, .{
         .jsx_runtime = opts.jsx_runtime,
@@ -213,10 +216,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     switch (opts.command) {
         .build => {
             const outdir = opts.outdir orelse "dist";
-            if (opts.clean) try deleteOutput(allocator, io, root, outdir);
             const written = app_build.buildApp(allocator, io, .{
                 .root = root,
                 .outdir = outdir,
+                .clean = opts.clean,
+                .allow_overwrite = opts.allow_overwrite,
+                .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
                 .base = base,
@@ -238,10 +243,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         },
         .dev => {
             const dev_outdir = opts.outdir orelse ".zntc-dev";
-            if (opts.clean) try deleteOutput(allocator, io, root, dev_outdir);
             var prepared = app_build.prepareDev(allocator, io, .{
                 .root = root,
                 .outdir = dev_outdir,
+                .clean = opts.clean,
+                .allow_overwrite = opts.allow_overwrite,
+                .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
                 .base = base,
@@ -331,13 +338,6 @@ fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     try out.appendSlice(allocator, raw);
     if (out.items.len > 0 and out.items[out.items.len - 1] != '/') try out.append(allocator, '/');
     return try out.toOwnedSlice(allocator);
-}
-
-fn deleteOutput(allocator: std.mem.Allocator, io: std.Io, root: []const u8, outdir: []const u8) !void {
-    const path = try std.fs.path.resolve(allocator, &.{ root, outdir });
-    defer allocator.free(path);
-    std.Io.Dir.cwd().access(io, path, .{}) catch return;
-    try std.Io.Dir.cwd().deleteTree(io, path);
 }
 
 fn copyDefinesForBundler(allocator: std.mem.Allocator, app_defines: []const lib.app.env.DefineEntry) ![]lib.transformer.DefineEntry {

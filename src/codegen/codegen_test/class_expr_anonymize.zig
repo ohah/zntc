@@ -3,7 +3,7 @@
 //! 번들러 없이 scan → parse → semantic → transform → codegen 파이프라인을 직접 구성해
 //! 익명화 판정을 검증한다. semantic pass 가 없으면 reference_count 가 비어 익명화 자체가
 //! 조기 false 로 빠지므로 본 파일은 전용 헬퍼로 직접 semantic 을 돌린다.
-//! bundler 통합 테스트는 `src/bundler/bundler_test/minify_loader.zig` 에 별도 존재.
+//! bundler 통합 테스트는 `src/bundler/tests/scenarios/minify_loader.zig` 에 별도 존재.
 
 const std = @import("std");
 const helpers = @import("helpers.zig");

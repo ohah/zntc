@@ -7,16 +7,7 @@
  * Watch/Serve는 JS 레이어에서 구현.
  */
 
-import {
-  mkdirSync,
-  existsSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -29,7 +20,7 @@ import {
   matchFlagFromRegistry,
   normalizeFallback,
 } from './cli-flags.mjs';
-import { copyRnAssets } from './rn-asset-copy.mjs';
+import { planRnAssets } from './rn-asset-copy.mjs';
 import {
   buildRnBundleExtra,
   buildRnBundleOverride,
@@ -770,7 +761,6 @@ async function runAppBuild(opts, config, configEnv, _dotenvVars) {
   const web = await loadWebModule();
   const root = resolve(opts.appRoot ?? '.');
   const outdir = resolve(opts.outdir ?? join(root, 'dist'));
-  if (opts.clean) rmSync(outdir, { recursive: true, force: true });
   // RFC #3833 v3 D1a'' caller-side pre-warm — extractCssPostcssOverride helper 참조.
   const postcssOverride = extractCssPostcssOverride(appPlugins);
   // issue #3857 — css({root}) 단독 명시 시 findPostcssConfig search base
@@ -797,6 +787,14 @@ async function runAppBuild(opts, config, configEnv, _dotenvVars) {
     const result = buildAppSync({
       root: pipelineRoot ?? root,
       outdir,
+      clean: opts.clean,
+      allowOverwrite: opts.allowOverwrite,
+      _configInputs: [
+        ...(opts._configInputs ?? []),
+        join(root, opts.entryHtml ?? 'index.html'),
+        ...(pipeline?.sourceInputs ?? []),
+        ...(pipeline?.postcssDeps ?? []),
+      ],
       entryHtml: opts.entryHtml ?? 'index.html',
       publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
       base: normalizeBase(opts.base ?? opts.publicPath ?? '/'),
@@ -870,6 +868,8 @@ async function runAppDev(opts, config, configEnv, _dotenvVars) {
     { fallbackRequire: requireFromCli, cliNodeModules },
   );
   const prepared = await appDev.prepare();
+  opts._protectedInputs = prepared.protectedInputs;
+  opts.clean = false; // Only the initial prepare owns directory cleanup.
 
   opts.entryPoints = [prepared.entryPath];
   opts.serveDir = opts.outdir;
@@ -1025,54 +1025,58 @@ async function runRnBundle(opts, config) {
     override: buildRnBundleOverride({
       config: cfg,
       opts,
-      override: outfile && !callerWrite ? { outfile, write: true } : undefined,
+      override: {
+        ...(outfile ? { outfile } : {}),
+        write: false,
+        allowOverwrite: opts.allowOverwrite,
+        _configInputs: opts._configInputs,
+      },
     }),
   });
 
   printResultDiagnostics(result, opts.logLevel);
 
-  // caller-side write — bundle / sourcemap path 분리 + URL override 적용.
-  if (callerWrite && result.errors.length === 0 && result.outputFiles?.length) {
-    const bundlePath = resolve(outfile);
-    const mapPath = opts.sourcemapOutput ? resolve(opts.sourcemapOutput) : `${bundlePath}.map`;
-    const sourceMappingURL = opts.sourceMapUrl ?? basename(mapPath);
-    const encoding = opts.bundleEncoding ?? 'utf-8';
-    mkdirSync(dirname(bundlePath), { recursive: true });
-    let bundleCode = result.outputFiles[0].text;
-    // sourcemap 이 emit 됐으면 `//# sourceMappingURL=` 주석 append.
-    if (wantsSourcemap && result.outputFiles[1]) {
-      bundleCode = `${bundleCode}\n//# sourceMappingURL=${sourceMappingURL}`;
-    }
-    writeFileSync(bundlePath, bundleCode, encoding);
-    if (wantsSourcemap && result.outputFiles[1]) {
-      mkdirSync(dirname(mapPath), { recursive: true });
-      // ignoreList (DevTools) + path 옵션 한 패스. production bundle 의
-      // DevTools 디버깅 시 node_modules / zntc:runtime frame 자동 hide.
-      const mapJson = rn.postProcessSourceMap(result.outputFiles[1].text, {
-        sourceRoot: opts.sourcemapSourcesRoot,
-        useAbsolutePath: opts.sourcemapUseAbsolutePath === true,
-        projectRoot,
-      });
-      writeFileSync(mapPath, mapJson);
-    }
-  }
-
-  // production asset 복사 (`--assets-dest`) — dev=false + 명시 시. Metro 처럼
-  // bundle 에 등록된 AssetRegistry asset 만 복사한다. 미지정 시 skip (dev server 가 HTTP 서빙).
-  if (result.errors.length === 0 && !opts.devMode && opts.assetsDest) {
-    const assetsDestAbs = resolve(opts.assetsDest);
-    try {
-      const copied = await copyRnAssets({
-        assetsDest: assetsDestAbs,
-        rnPlatform,
-        assets: result.rnAssetMetadata ?? [],
-      });
-      if (opts.logLevel !== 'silent') {
-        console.error(`[bundle] copied ${copied} asset(s) to ${assetsDestAbs}`);
+  // Publish the RN bundle, map and registered assets as one checked layout.
+  if (!result.hasErrors && result.errors.length === 0) {
+    const files = outfile ? [...result.outputFiles] : [];
+    let mapFile;
+    if (callerWrite && files.length) {
+      const mapPath = opts.sourcemapOutput
+        ? resolve(opts.sourcemapOutput)
+        : `${resolve(outfile)}.map`;
+      const sourceMappingURL = opts.sourceMapUrl ?? basename(mapPath);
+      let bundleCode = files[0].text;
+      const mapIndex = wantsSourcemap
+        ? files.findIndex((file) => file.path === files[0].path + '.map')
+        : -1;
+      if (mapIndex !== -1) {
+        const [map] = files.splice(mapIndex, 1);
+        bundleCode = `${bundleCode}\n//# sourceMappingURL=${sourceMappingURL}`;
+        const mapJson = rn.postProcessSourceMap(map.text, {
+          sourceRoot: opts.sourcemapSourcesRoot,
+          useAbsolutePath: opts.sourcemapUseAbsolutePath === true,
+          projectRoot,
+        });
+        mapFile = { path: mapPath, contents: Buffer.from(mapJson) };
       }
-    } catch (err) {
-      process.stderr.write(`[zntc:rn-bundle] asset copy 실패: ${err?.message ?? err}\n`);
-      throw err;
+      files[0] = {
+        path: files[0].path,
+        contents: Buffer.from(bundleCode, opts.bundleEncoding ?? 'utf-8'),
+      };
+    }
+    const assetsDest = !opts.devMode && opts.assetsDest ? resolve(opts.assetsDest) : undefined;
+    const assets = planRnAssets({ assetsDest, rnPlatform, assets: result.rnAssetMetadata ?? [] });
+    writeOutputArtifacts(
+      files,
+      { ...opts, outfile },
+      files[0]?.path,
+      [...(result.modulePaths ?? []), ...(result.protectedInputs ?? [])],
+      mapFile,
+      assets,
+    );
+    if (assetsDest && opts.logLevel !== 'silent') {
+      const copied = assets.filter((file) => 'source' in file).length;
+      console.error(`[bundle] copied ${copied} asset(s) to ${assetsDest}`);
     }
   }
 
@@ -1157,7 +1161,9 @@ async function runTranspile(opts) {
     configureProfile(opts.profile, opts.profileLevel);
   }
 
+  const configInputs = [];
   const result = transpile(source, {
+    _configInputs: configInputs,
     filename: opts.stdin ? 'stdin.ts' : opts.entryPoints[0],
     sourcemap: opts.sourcemap,
     minify: opts.minify,
@@ -1203,7 +1209,7 @@ async function runTranspile(opts) {
     if (map) {
       outputFiles.push({ path: name + '.map', contents: Buffer.from(map) });
     }
-    writeOutputArtifacts(outputFiles, opts, name);
+    writeOutputArtifacts(outputFiles, opts, name, configInputs);
   } else {
     process.stdout.write(result.code);
   }
@@ -1307,6 +1313,15 @@ async function loadAutoConfig(opts) {
   // 그 파일이 단독 source — mode-specific 자동 탐색 안 함 (사용자 의도 존중).
   const modeConfigPath = noConfig || explicit ? null : findModeConfigPath(configSearchDir, mode);
 
+  opts._configInputs = [
+    configPath,
+    modeConfigPath,
+    ...['.env', '.env.local', `.env.${mode}`, `.env.${mode}.local`].map((name) =>
+      join(envDir, name),
+    ),
+    ...(opts.pluginPaths ?? []).map((name) => resolve(name)),
+    opts.project ? resolve(opts.project) : null,
+  ].filter((name) => name && existsSync(name));
   if (!configPath && !modeConfigPath) return { config: null, env, dotenvVars };
 
   try {
@@ -1567,6 +1582,8 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
 
   return {
     entryPoints: opts.entryPoints.map((e) => resolve(e)),
+    _configInputs: opts._configInputs,
+    _protectedInputs: opts._protectedInputs,
     // #3795/#3796 — watch handle 이 outdir 알아야 worker thread 의 createFile 가 정확한 위치에
     // 출력. `prepareNapiOptions` 가 build/buildSync 케이스에서 outdir 를 delete 하지만 watch()
     // wrapper (index.ts:3358) 가 명시 outdir 받아 NAPI 로 restore. 그러므로 BuildOptions 의
@@ -1723,26 +1740,36 @@ async function runBundle(opts, config) {
   // Native decides before log filtering. Keep compatibility with older bindings.
   const blocked =
     result.hasBlockingErrors ?? result.errors.some((e) => e.code !== 'unresolved_import');
-  if (opts.outfile || opts.outdir) {
-    if (!blocked && opts.clean && opts.outdir) {
-      rmSync(resolve(opts.outdir), { recursive: true, force: true });
+  const toDisk = opts.outfile || opts.outdir;
+  if (!blocked) {
+    if (
+      !toDisk &&
+      result.outputFiles.slice(1).some((file) => file.path !== result.outputFiles[0].path + '.map')
+    ) {
+      throw new Error(
+        'additional output files require an output path (-o or --outdir), stdout can only carry one file',
+      );
     }
-    if (!blocked) {
-      // With -o the first entry and only its own map take the requested name.
-      writeOutputArtifacts(result.outputFiles, opts, result.outputFiles[0]?.path);
+    const metadata =
+      opts.metafile && result.metafile && !opts.analyze
+        ? { path: opts.metafile, contents: Buffer.from(result.metafile) }
+        : undefined;
+    if (toDisk || metadata) {
+      writeOutputArtifacts(
+        toDisk ? result.outputFiles : [],
+        opts,
+        result.outputFiles[0]?.path,
+        [
+          ...(result.modulePaths ?? []),
+          ...(result.protectedInputs ?? []),
+          ...(result.lazySeeds ?? []).map((seed) => seed.path),
+        ],
+        metadata,
+      );
     }
-  } else if (!blocked && result.outputFiles.length > 0) {
-    process.stdout.write(result.outputFiles[0].text);
+    if (!toDisk && result.outputFiles.length) process.stdout.write(result.outputFiles[0].text);
   }
-
-  // metafile
-  if (opts.metafile && result.metafile) {
-    if (opts.analyze) {
-      console.error(result.metafile);
-    } else if (!blocked) {
-      writeFileSync(resolve(opts.metafile), result.metafile);
-    }
-  }
+  if (opts.metafile && result.metafile && opts.analyze) console.error(result.metafile);
 
   if (opts.profile.length > 0) {
     process.stderr.write(profileReport(opts.profileFormat ?? 'table'));
@@ -1782,6 +1809,7 @@ async function runWatch(opts, config) {
     try {
       const start = performance.now();
       const result = await runBundle(opts, config);
+      if (!result.hasBlockingErrors) opts.clean = false;
       const elapsed = Math.round(performance.now() - start);
       const files = result.outputFiles?.length ?? 0;
 
@@ -2716,6 +2744,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // handle 이 단독 처리 — 이 함수는 더 이상 JS 분기에서 호출되지 않는다.
     async function rebuildAppDevFull(dirtyPaths = null) {
       const prepared = await appDev.prepare(dirtyPaths);
+      opts._protectedInputs = prepared.protectedInputs;
       opts.entryPoints = [prepared.entryPath];
       const bundleResult = await runBundle(opts, config);
       if (bundleResult.errors.length > 0) {
@@ -2990,6 +3019,13 @@ async function runWorkspace(opts, workspacePath) {
 
   // 필터링된 entry 의 config 만 병렬 로드. root config 도 함께 await.
   const rootConfigPath = findConfigPath(rootDir);
+  opts._configInputs = [
+    resolve(workspacePath),
+    rootConfigPath,
+    ...ids.map((w) => join(w.cwd, 'package.json')),
+    ...filtered.map((w) => (w.source === 'inline' ? null : findConfigPath(w.cwd))),
+    ...opts.pluginPaths.map((path) => resolve(path)),
+  ].filter((path) => path && existsSync(path));
   const [rootConfig, ...entryConfigs] = await Promise.all([
     rootConfigPath ? loadConfig(rootConfigPath, env) : Promise.resolve(null),
     ...filtered.map((w) => loadIdentifiedConfig(w, env)),

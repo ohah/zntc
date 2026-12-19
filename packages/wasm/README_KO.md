@@ -62,9 +62,13 @@ const out = build('/src/main.ts', { format: 'esm', target: 'es2020' });
 if (out === null) throw new Error(bundlerLastErrorMessage());
 ```
 
-`build` 는 동기 함수이며 실패 시 `null` 을 반환합니다 — `bundlerLastErrorMessage()` 로 진단을 조회하세요.
+`initBundler()`는 번들러 ABI 8을 요구합니다. 같은 패키지 버전의 JavaScript 래퍼와 `zntc-bundler.wasm`을 사용하세요. 이전 바이너리는 Worker나 자산을 누락할 수 있습니다.
 
-`null` 이 아니어도 진단을 확인해야 합니다. 해석할 수 없는 import 는 **번들 바깥에 있는 것으로 취급**되어 출력은 만들어지고(그 지정자는 external 로 남습니다) 진단만 남습니다 — VFS 에 `react` 를 올리지 않는 게 정상인 상황에서 `jsx: 'automatic'` 을 쓸 수 있어야 하기 때문입니다. 출력을 아예 내지 않는 건 번들이 내부적으로 앞뒤가 안 맞을 때(export 충돌·모호·누락)뿐입니다.
+`build()`는 단일 번들이면 `{ code }`를 반환합니다. Worker, 자산, 소스맵이 있으면 `files`도 반환합니다. 진입 코드는 `bundle.js`로, 부속 파일은 각각의 상대 경로 `path`에 저장하세요. `encoding === 'base64'`일 때만 `code`를 base64로 디코딩하고, 그 외에는 UTF-8로 저장하세요.
+
+`codeSplitting`이나 `preserveModules`를 켜려면 `buildChunks(entryPath, options)`를 사용하세요. 진입 파일을 포함한 모든 파일과 경로를 반환하며 의존 모듈이 먼저 올 수 있습니다. `build()`에서 두 옵션 중 하나를 켜면 `null`을 반환합니다.
+
+두 함수 모두 동기식입니다. 성공해도 `bundlerLastErrorMessage()`로 진단을 확인하세요. 해석할 수 없는 import는 외부 참조로 남고 진단이 기록됩니다. export 누락이나 Worker 빌드 실패처럼 출력을 차단하는 오류가 발생하면 `null`을 반환합니다.
 
 VFS 는 파일만 등록하고 디렉토리는 경로 접두사로 존재합니다. 네트워크·IndexedDB 같은 lazy 백엔드를 쓰려면 `VirtualFileSystem` 을 상속해 `get` / `has` / `paths` (그리고 필요하면 `listDir` / `isDir`) 를 override 하세요.
 

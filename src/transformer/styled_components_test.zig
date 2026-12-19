@@ -3253,8 +3253,8 @@ test "styled cssProp preserves only its actual future import binding" {
 }
 
 test "styled cssProp real bundle executes the source import despite a same-name parameter" {
-    const io_helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const io_helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try io_helpers.writeFile(tmp.dir, "node_modules/styled-components/package.json", "{\"type\":\"module\",\"exports\":\"./index.js\"}");

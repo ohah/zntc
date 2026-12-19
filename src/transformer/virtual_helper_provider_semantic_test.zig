@@ -22,7 +22,7 @@ fn originalNode(t: anytype, node: NodeIndex) !NodeIndex {
 fn observe(a: std.mem.Allocator, id: []const u8, minify: bool, full_driver: bool) !void {
     const source_options: helpers.SourceOptions = .{ .es5 = true, .minify = minify };
     const plugin = helpers.makePlugin(&source_options);
-    var hook_context: @import("../bundler/plugin.zig").HookContext = .{};
+    var hook_context: @import("../bundler/ports/plugin.zig").HookContext = .{};
     const loaded = (try plugin.load.?(plugin.context, id, a, &hook_context)).?;
     var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, loaded.contents);
     scanner.is_module = true;
@@ -62,7 +62,7 @@ fn observe(a: std.mem.Allocator, id: []const u8, minify: bool, full_driver: bool
     t.unresolved_references = &analyzer.unresolved_references;
     t.unresolved_reference_nodes = &analyzer.unresolved_reference_nodes;
     t.semantic_edit_enabled = true;
-    var semantic: @import("../bundler/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
+    var semantic: @import("../bundler/domain/graph/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
     const certificate = @import("virtual_helper_provider_certificate.zig");
     const selected = try certificate.capture(a, &parser.ast, &semantic, hook_context.runtime_helper_source.?, loaded.contents, source_options, t.options, false);
     if (selected == null) {
@@ -399,7 +399,7 @@ test "virtual provider actual catalog initial after-visit and before-finish tupl
 }
 
 test "virtual provider actual builtin catalog ES5 prepass does not reanalyze RED" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     var total_resyncs: u32 = 0;
     for ([_][]const u8{ "public-field", "to-property-key", "keep-names", "wrap-regex" }) |short| {
         for ([_]bool{ false, true }) |minify| {
@@ -416,7 +416,7 @@ test "virtual provider actual builtin catalog ES5 prepass does not reanalyze RED
             defer profile.resetForTest();
             profile.setIoForTest(std.testing.io);
             profile.addFromCsv("graph.resync.semantic");
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_whitespace = minify });
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_whitespace = minify });
             defer bundler.deinit();
             const result = try bundler.bundle(std.testing.io);
             defer result.deinit(std.testing.allocator);
@@ -429,15 +429,15 @@ test "virtual provider actual builtin catalog ES5 prepass does not reanalyze RED
 }
 
 const ProofFixture = struct { proof: @import("../runtime_helper_source_origin.zig").Origin };
-fn staleNullLoad(ctx: ?*anyopaque, _: []const u8, _: std.mem.Allocator, hook: *@import("../bundler/plugin.zig").HookContext) @import("../bundler/plugin.zig").PluginError!?@import("../bundler/plugin.zig").LoadResult {
+fn staleNullLoad(ctx: ?*anyopaque, _: []const u8, _: std.mem.Allocator, hook: *@import("../bundler/ports/plugin.zig").HookContext) @import("../bundler/ports/plugin.zig").PluginError!?@import("../bundler/ports/plugin.zig").LoadResult {
     const fixture: *const ProofFixture = @ptrCast(@alignCast(ctx.?));
     hook.runtime_helper_source = fixture.proof;
     return null;
 }
-fn foreignWinner(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: *@import("../bundler/plugin.zig").HookContext) @import("../bundler/plugin.zig").PluginError!?@import("../bundler/plugin.zig").LoadResult {
+fn foreignWinner(_: ?*anyopaque, _: []const u8, _: std.mem.Allocator, _: *@import("../bundler/ports/plugin.zig").HookContext) @import("../bundler/ports/plugin.zig").PluginError!?@import("../bundler/ports/plugin.zig").LoadResult {
     return .{ .contents = "export var unrelated=42;" };
 }
-fn wrapperWinner(ctx: ?*anyopaque, path: []const u8, a: std.mem.Allocator, hook: *@import("../bundler/plugin.zig").HookContext) @import("../bundler/plugin.zig").PluginError!?@import("../bundler/plugin.zig").LoadResult {
+fn wrapperWinner(ctx: ?*anyopaque, path: []const u8, a: std.mem.Allocator, hook: *@import("../bundler/ports/plugin.zig").HookContext) @import("../bundler/ports/plugin.zig").PluginError!?@import("../bundler/ports/plugin.zig").LoadResult {
     const options: *const helpers.SourceOptions = @ptrCast(@alignCast(ctx.?));
     const builtin = helpers.makePlugin(options);
     return builtin.load.?(builtin.context, path, a, hook);
@@ -450,13 +450,13 @@ test "virtual provider constructor witness follows actual winning hook and sourc
     const options: helpers.SourceOptions = .{ .es5 = true };
     const builtin = helpers.makePlugin(&options);
     const id = helpers.ID_PREFIX ++ "public-field";
-    var seed_context: @import("../bundler/plugin.zig").HookContext = .{};
+    var seed_context: @import("../bundler/ports/plugin.zig").HookContext = .{};
     _ = (try builtin.load.?(builtin.context, id, a, &seed_context)).?;
     var fixture: ProofFixture = .{ .proof = seed_context.runtime_helper_source.? };
-    const Plugin = @import("../bundler/plugin.zig").Plugin;
-    const Runner = @import("../bundler/plugin.zig").PluginRunner;
+    const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
+    const Runner = @import("../bundler/ports/plugin.zig").PluginRunner;
     const first: Plugin = .{ .name = "stale-null", .context = @ptrCast(&fixture), .load = staleNullLoad };
-    var context: @import("../bundler/plugin.zig").HookContext = .{};
+    var context: @import("../bundler/ports/plugin.zig").HookContext = .{};
     const plugins = [_]Plugin{ first, builtin };
     const actual = (try Runner.init(&plugins).runLoadWithOrigin(id, a, &context)).?;
     try std.testing.expectEqual(@as(usize, 1), actual.plugin_index);
@@ -502,7 +502,7 @@ const public_cases = [_]PublicCase{
 };
 
 test "virtual provider ten public ES5 entries retain exact providers and runtime" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     var resync_totals: [3]u32 = .{ 0, 0, 0 };
     for (public_cases, 0..) |case, index| for (0..3) |mode| {
@@ -517,7 +517,7 @@ test "virtual provider ten public ES5 entries retain exact providers and runtime
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_whitespace = minify, .minify_identifiers = minify_ids });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_whitespace = minify, .minify_identifiers = minify_ids });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
@@ -537,22 +537,22 @@ test "virtual provider ten public ES5 entries retain exact providers and runtime
     try std.testing.expectEqual(@as(u32, 0), resync_totals[2]);
 }
 
-fn equalSourceTransform(_: ?*anyopaque, code: []const u8, id: []const u8, _: std.mem.Allocator, _: *@import("../bundler/plugin.zig").HookContext) @import("../bundler/plugin.zig").PluginError!?[]const u8 {
+fn equalSourceTransform(_: ?*anyopaque, code: []const u8, id: []const u8, _: std.mem.Allocator, _: *@import("../bundler/ports/plugin.zig").HookContext) @import("../bundler/ports/plugin.zig").PluginError!?[]const u8 {
     if (!std.mem.startsWith(u8, id, helpers.ID_PREFIX)) return null;
     return code;
 }
-fn copiedSourceTransform(_: ?*anyopaque, code: []const u8, id: []const u8, a: std.mem.Allocator, _: *@import("../bundler/plugin.zig").HookContext) @import("../bundler/plugin.zig").PluginError!?[]const u8 {
+fn copiedSourceTransform(_: ?*anyopaque, code: []const u8, id: []const u8, a: std.mem.Allocator, _: *@import("../bundler/ports/plugin.zig").HookContext) @import("../bundler/ports/plugin.zig").PluginError!?[]const u8 {
     if (!std.mem.startsWith(u8, id, helpers.ID_PREFIX)) return null;
     return try a.dupe(u8, code);
 }
-fn untouchedAst(_: ?*anyopaque, _: *@import("../bundler/plugin.zig").AstTransformCtx, _: NodeIndex) @import("../bundler/plugin.zig").PluginError!?NodeIndex {
+fn untouchedAst(_: ?*anyopaque, _: *@import("../bundler/ports/plugin.zig").AstTransformCtx, _: NodeIndex) @import("../bundler/ports/plugin.zig").PluginError!?NodeIndex {
     return null;
 }
 
 test "virtual provider actual source transform and AST hook retain the graph" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
-    const Plugin = @import("../bundler/plugin.zig").Plugin;
+    const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
     const controls = [_]Plugin{
         .{ .name = "equal-source-transform", .transform = equalSourceTransform },
         .{ .name = "copied-source-transform", .transform = copiedSourceTransform },
@@ -568,7 +568,7 @@ test "virtual provider actual source transform and AST hook retain the graph" {
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .plugins = &.{control} });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .plugins = &.{control} });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
@@ -585,7 +585,7 @@ test "virtual provider actual source transform and AST hook retain the graph" {
 }
 
 test "regexp helpers and syntax helper work retain their producer graph" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     const inputs = [_]PublicCase{
         .{ .source = "console.log(42);", .expected = "42\n" },
@@ -603,7 +603,7 @@ test "regexp helpers and syntax helper work retain their producer graph" {
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_syntax = index == 1 });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .minify_syntax = index == 1 });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
@@ -620,7 +620,7 @@ test "regexp helpers and syntax helper work retain their producer graph" {
 }
 
 test "ES5 regex literal variants compile with exact runtime output and no semantic resync" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     const Case = struct { source: []const u8, expected: []const u8 };
     const cases = [_]Case{
@@ -645,7 +645,7 @@ test "ES5 regex literal variants compile with exact runtime output and no semant
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
             .entry_points = &.{entry},
             .platform = .node,
             .format = .cjs,
@@ -669,7 +669,7 @@ test "ES5 regex literal variants compile with exact runtime output and no semant
 }
 
 test "regex-retained static imports keep normal tree shaking" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     defer profile.resetForTest();
     for ([_]bool{ false, true }) |minify_identifiers| {
@@ -682,7 +682,7 @@ test "regex-retained static imports keep normal tree shaking" {
         profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
             .entry_points = &.{entry},
             .platform = .node,
             .format = .cjs,
@@ -705,7 +705,7 @@ test "regex-retained static imports keep normal tree shaking" {
 }
 
 test "ES5 regex graph retention keeps static imports and rejects hostile combinations" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     defer profile.resetForTest();
     const Case = struct {
@@ -739,7 +739,7 @@ test "ES5 regex graph retention keeps static imports and rejects hostile combina
         profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
             .entry_points = &.{entry},
             .platform = .node,
             .format = .cjs,
@@ -771,7 +771,7 @@ test "ES5 regex graph retention keeps static imports and rejects hostile combina
 }
 
 test "virtual provider actual winning load disk source copy preserves current graph" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -786,7 +786,7 @@ test "virtual provider actual winning load disk source copy preserves current gr
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .disk_cache_dir = cache });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .unsupported = @import("compat.zig").fromESTarget(.es5), .disk_cache_dir = cache });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
@@ -798,7 +798,7 @@ test "virtual provider actual winning load disk source copy preserves current gr
     try std.testing.expectEqual(@as(u32, 0), counts[1]);
 }
 
-fn expectCachedCapture(a: std.mem.Allocator, current: *@import("../bundler/module.zig").Module, source_options: helpers.SourceOptions, expected: bool) !void {
+fn expectCachedCapture(a: std.mem.Allocator, current: *@import("../bundler/domain/graph/module.zig").Module, source_options: helpers.SourceOptions, expected: bool) !void {
     const options: @import("transformer.zig").TransformOptions = .{ .unsupported = @import("compat.zig").fromESTarget(.es5), .emit_runtime_helper_imports = true };
     const capture = try @import("virtual_helper_provider_certificate.zig").captureFromModule(a, current, source_options, options, false);
     try std.testing.expectEqual(expected, capture != null);
@@ -820,15 +820,15 @@ fn expectDiskCopyAuthority(comptime short: []const u8, minify: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Plugin = @import("../bundler/plugin.zig").Plugin;
-    const Runner = @import("../bundler/plugin.zig").PluginRunner;
-    const module_mod = @import("../bundler/module.zig");
+    const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
+    const Runner = @import("../bundler/ports/plugin.zig").PluginRunner;
+    const module_mod = @import("../bundler/domain/graph/module.zig");
     const certificate = @import("virtual_helper_provider_certificate.zig");
     const source_options: helpers.SourceOptions = .{ .es5 = true, .minify = minify };
     const plugins = [_]Plugin{helpers.makePlugin(&source_options)};
     const runner = Runner.init(&plugins);
     const id = helpers.ID_PREFIX ++ short;
-    var hook: @import("../bundler/plugin.zig").HookContext = .{};
+    var hook: @import("../bundler/ports/plugin.zig").HookContext = .{};
     const winning = (try runner.runLoadWithOrigin(id, a, &hook)).?;
     const origin = helpers.acceptWinningLoad(winning, &source_options).?;
     var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, winning.result.contents);
@@ -845,9 +845,9 @@ fn expectDiskCopyAuthority(comptime short: []const u8, minify: bool) !void {
     const semantic: module_mod.ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const cache_path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "cache");
+    const cache_path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "cache");
     defer std.testing.allocator.free(cache_path);
-    var store = try @import("../bundler/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_path);
+    var store = try @import("../bundler/adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_path);
     defer store.deinit();
     const key: u64 = 0x4819;
     try store.store(std.testing.io, std.testing.allocator, key, &parser.ast, &semantic);
@@ -904,7 +904,7 @@ fn expectDiskCopyAuthority(comptime short: []const u8, minify: bool) !void {
     try std.testing.expectEqual(saved_owner, current.semantic.?.owner_token);
     try expectCachedCapture(a, &current, source_options, true);
 
-    var foreign_hook: @import("../bundler/plugin.zig").HookContext = .{};
+    var foreign_hook: @import("../bundler/ports/plugin.zig").HookContext = .{};
     const foreign_winner = (try runner.runLoadWithOrigin(id, a, &foreign_hook)).?;
     var other = module_mod.Module.init(@fromBackingInt(@intCast(1)), id);
     other.module_type = .js;
@@ -921,7 +921,7 @@ fn expectDiskCopyAuthority(comptime short: []const u8, minify: bool) !void {
     const pending_pair = (try store.load(std.testing.io, std.testing.allocator, a, key)).?;
     var foreign_owner_pair = pending_pair;
     foreign_owner_pair.semantic.owner_token = other.semantic.?.owner_token;
-    var pending_hook: @import("../bundler/plugin.zig").HookContext = .{};
+    var pending_hook: @import("../bundler/ports/plugin.zig").HookContext = .{};
     const pending_winner = (try runner.runLoadWithOrigin(id, a, &pending_hook)).?;
     var pending = module_mod.Module.init(@fromBackingInt(@intCast(2)), id);
     pending.module_type = .js;
@@ -978,16 +978,16 @@ fn expectDiskCopyAuthority(comptime short: []const u8, minify: bool) !void {
 }
 
 test "virtual super-get provider preserves its actual initial graph without post-transform analysis" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try test_helpers.writeFile(tmp.dir, "entry.mjs", "var parent={value:7};var object={get ['value'](){return super.value}};Object.setPrototypeOf(object,parent);console.log(object.value);");
     const entry = try test_helpers.absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.minify_identifiers = true;
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
@@ -1022,7 +1022,7 @@ test "virtual super-set provider observes exact initial lexical external roles" 
         const a = arena.allocator();
         const options: helpers.SourceOptions = .{ .es5 = true, .minify = minify };
         const plugin = helpers.makePlugin(&options);
-        var hook: @import("../bundler/plugin.zig").HookContext = .{};
+        var hook: @import("../bundler/ports/plugin.zig").HookContext = .{};
         const loaded = (try plugin.load.?(plugin.context, helpers.ID_PREFIX ++ "super-set", a, &hook)).?;
         var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, loaded.contents);
         scanner.is_module = true;
@@ -1070,7 +1070,7 @@ test "virtual super-set provider observes exact initial lexical external roles" 
 }
 
 test "virtual super-set provider preserves its actual initial graph without post-transform analysis" {
-    const test_helpers = @import("../bundler/test_helpers.zig");
+    const test_helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     var counts: [2]u32 = undefined;
     for ([_]bool{ false, true }, 0..) |minify, i| {
@@ -1079,9 +1079,9 @@ test "virtual super-set provider preserves its actual initial graph without post
         try test_helpers.writeFile(tmp.dir, "entry.mjs", "var base={set value(v){this.seen=v}};var object={set['value'](v){super.value=v}};Object.setPrototypeOf(object,base);object.value=7;console.log(object.seen);");
         const entry = try test_helpers.absPath(&tmp, "entry.mjs");
         defer std.testing.allocator.free(entry);
-        var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+        var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
         defer cache.deinit();
-        var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+        var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
         graph.minify_identifiers = minify;
         graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);

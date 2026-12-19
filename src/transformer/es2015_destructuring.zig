@@ -2692,8 +2692,8 @@ test "lazy iterator binding declarations preserve default abrupt elision and nes
 }
 
 test "lazy iterator binding bundle keeps the parsed runtime provider and close order" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const source = "const log=[];const it={[Symbol.iterator](){log.push('open');return{next(){log.push('next');return{value:undefined,done:false}},return(){log.push('close');return{done:true}}}}};try{let[a=(()=>{log.push('default');throw Error('body')})(),b]=it}catch(e){log.push(e.message)}console.log(JSON.stringify(log));";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

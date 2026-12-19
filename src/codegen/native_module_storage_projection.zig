@@ -4,7 +4,7 @@ const std = @import("std");
 const ast = @import("../parser/ast.zig");
 const NodeIndex = ast.NodeIndex;
 const View = @import("native_module_using.zig").SourceView;
-const Wrapper = @import("../bundler/native_module_wrapper_program.zig").Program;
+const Wrapper = @import("../bundler/domain/emission/runtime/native_module_wrapper_program.zig").Program;
 pub const Error = error{InvalidNativeModuleStorageProjection};
 pub const Entry = struct { binding: NodeIndex, symbol: u32, slot: u32 };
 const Selected = struct { entry: Entry, anchor: usize, source_name: []const u8 };
@@ -14,7 +14,7 @@ pub const Context = struct {
     view: View,
     root: NodeIndex,
     wrapper: *const Wrapper,
-    environment: @import("../bundler/compiler_output_program.zig").Local,
+    environment: @import("../bundler/domain/emission/compiler_output_program.zig").Local,
     entries: []const Selected,
     uses: std.AutoHashMapUnmanaged(u32, Use),
     reference_count: usize,

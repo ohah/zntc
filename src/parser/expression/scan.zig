@@ -7,7 +7,7 @@ const NodeList = ast_mod.NodeList;
 const Span = @import("../../lexer/token.zig").Span;
 const Parser = @import("../parser.zig").Parser;
 const scan_results_mod = @import("../scan_results.zig");
-const import_scanner = @import("../../bundler/import_scanner.zig");
+const import_scanner = @import("../../bundler/domain/dependency/import_scanner.zig");
 const import_specifier_unescape = @import("../import_specifier.zig");
 
 /// require("specifier") 호출을 감지하여 CJS import record를 추가한다.

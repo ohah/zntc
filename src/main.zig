@@ -27,6 +27,7 @@ const TranspileOptions = struct {
     core: lib.transpile.TranspileOptions = .{},
     /// --allow-overwrite: 출력 파일이 입력 파일을 덮어쓰는 것을 허용
     allow_overwrite: bool = false,
+    config_inputs: []const []const u8 = &.{},
 };
 
 /// transpile.zig 에러 콜백: 파서/시맨틱 에러 발생 시 코드 프레임 출력
@@ -54,36 +55,6 @@ fn printErrors(source: []const u8, file_path: []const u8, scanner: *const Scanne
         renderer.render(stderr, rich, source_info, opts) catch {};
     }
     stderr.flush() catch {};
-}
-
-/// realpath 결과는 owned. 실패 (보통 출력 파일은 미존재) 시 caller-owned 인 raw
-/// 경로로 fallback — 분기해서 owned 만 free 한다. JS 측 (packages/core/bin/zntc.mjs)
-/// 도 같은 전략.
-fn checkAllowOverwrite(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    stderr: anytype,
-    allow_overwrite: bool,
-    entry_path: []const u8,
-    out_path: []const u8,
-) !void {
-    if (allow_overwrite) return;
-
-    const in_abs_owned = std.Io.Dir.cwd().realPathFileAlloc(io, entry_path, allocator) catch null;
-    defer if (in_abs_owned) |p| allocator.free(p);
-    const in_abs = in_abs_owned orelse entry_path;
-
-    const out_abs_owned = std.Io.Dir.cwd().realPathFileAlloc(io, out_path, allocator) catch null;
-    defer if (out_abs_owned) |p| allocator.free(p);
-    const out_abs = out_abs_owned orelse out_path;
-
-    if (std.mem.eql(u8, in_abs, out_abs)) {
-        try stderr.print(
-            "zntc: output file '{s}' would overwrite input file (use --allow-overwrite to permit)\n",
-            .{out_path},
-        );
-        return error.TranspileFailed;
-    }
 }
 
 /// 단일 파일을 트랜스파일한다.
@@ -156,38 +127,20 @@ fn transpileFile(
     defer result.deinit(allocator);
 
     if (output_path) |out_path| {
-        try checkAllowOverwrite(arena_alloc, io, stderr, options.allow_overwrite, file_path, out_path);
-    }
-
-    // 출력
-    if (output_path) |out_path| {
-        if (std.fs.path.dirname(out_path)) |dir| {
-            std.Io.Dir.cwd().createDirPath(io, dir) catch |err| {
-                // 0.16 createDirPath 는 경로의 최종 컴포넌트가 symlink-to-directory
-                // (예: macOS 의 `/tmp`→`/private/tmp`) 면 PathAlreadyExists 후 lstat
-                // 기반 kind 검사에서 `.sym_link` 를 보고 error.NotDir 를 던진다
-                // (dangling symlink 무한루프 방지 주석). 유효한 디렉토리로의 심링크는
-                // 정상이므로, 이미 디렉토리로 stat(심링크 follow) 되면 통과시킨다.
-                const already_dir = if (std.Io.Dir.cwd().statFile(io, dir, .{})) |st|
-                    st.kind == .directory
-                else |_|
-                    false;
-                if (!already_dir) {
-                    try stderr.print("zntc: cannot create directory '{s}': {}\n", .{ dir, err });
-                    return error.TranspileFailed;
-                }
-            };
-        }
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = result.code }) catch |err| {
-            try stderr.print("zntc: cannot write '{s}': {}\n", .{ out_path, err });
+        var disk = lib.app.DiskOutput.init(allocator, io, ".");
+        defer disk.deinit();
+        disk.allow_overwrite = options.allow_overwrite;
+        try disk.protect(file_path);
+        try disk.protectAll(options.config_inputs);
+        try disk.add(out_path, result.code, null);
+        if (result.sourcemap) |json| try disk.add(try std.fmt.allocPrint(arena_alloc, "{s}.map", .{out_path}), json, null);
+        disk.flush() catch |err| {
+            if (err == error.WouldOverwriteInput)
+                try stderr.print("zntc: output file '{s}' would overwrite input file (use --allow-overwrite to permit)\n", .{out_path})
+            else
+                try stderr.print("zntc: cannot write '{s}': {}\n", .{ out_path, err });
             return error.TranspileFailed;
         };
-        if (result.sourcemap) |sm_json| {
-            const map_path = try std.fmt.allocPrint(arena_alloc, "{s}.map", .{out_path});
-            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_path, .data = sm_json }) catch |err| {
-                try stderr.print("zntc: cannot write '{s}': {}\n", .{ map_path, err });
-            };
-        }
     } else {
         try stdout.writeAll(result.code);
     }
@@ -229,6 +182,12 @@ fn walkAndTranspile(
     };
     defer walker.deinit();
 
+    const Job = struct { input: []const u8, output: []const u8 };
+    var disk = lib.app.DiskOutput.init(allocator, io, output_dir);
+    defer disk.deinit();
+    disk.allow_overwrite = options.allow_overwrite;
+    try disk.protectAll(options.config_inputs);
+    var jobs: std.ArrayList(Job) = .empty;
     var file_count: usize = 0;
     var had_errors = false;
 
@@ -253,26 +212,18 @@ fn walkAndTranspile(
         // .d.ts 파일 건너뛰기
         if (std.mem.endsWith(u8, path, ".d.ts")) continue;
 
-        // 입력 파일의 전체 경로 구성
-        const input_path = try std.fs.path.join(allocator, &.{ input_dir, path });
-        defer allocator.free(input_path);
-
-        // 출력 경로 구성: 확장자를 .js로 변경
-        const basename_no_ext = if (is_tsx)
-            path[0 .. path.len - 4] // ".tsx" 제거
-        else
-            path[0 .. path.len - 3]; // ".ts" 제거
-        const output_rel = try std.fmt.allocPrint(allocator, "{s}.js", .{basename_no_ext});
-        defer allocator.free(output_rel);
-
-        const output_path = try std.fs.path.join(allocator, &.{ output_dir, output_rel });
-        defer allocator.free(output_path);
-
-        // 진행 상황 출력
-        try stdout.print("{s} → {s}\n", .{ input_path, output_path });
-
-        // 트랜스파일 실행
-        transpileFile(allocator, io, input_path, null, output_path, options) catch {
+        const a = disk.arena.allocator();
+        const input_path = try std.fs.path.join(a, &.{ input_dir, path });
+        const output_path = try watch_cli.planTranspileTarget(&disk, input_path, path, options.core.sourcemap);
+        try jobs.append(a, .{ .input = input_path, .output = output_path });
+    }
+    disk.validate() catch |err| {
+        try stderr.print("zntc: invalid directory output: {}\n", .{err});
+        return error.WalkFailed;
+    };
+    for (jobs.items) |job| {
+        try stdout.print("{s} → {s}\n", .{ job.input, job.output });
+        transpileFile(allocator, io, job.input, null, job.output, options) catch {
             had_errors = true;
             continue;
         };
@@ -307,20 +258,31 @@ fn publishBundle(
     phase: BuildPhase,
 ) !BundlePublication {
     if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
+    if (result.outputs == null and opts.output_file == null and publication.needsAdditionalFiles(result)) {
+        const message = "additional output files require an output path (-o or --outdir), stdout can only carry one file";
+        if (!opts.watch) {
+            try stderr.print("zntc: {s}\n", .{message});
+            try stderr.flush();
+        }
+        return .{ .failure = message };
+    }
     var report: ?lib.app.DiskOutput.Report = if (opts.mangle_report_path != null and publication.canPublishReport(result))
         .{ .path = opts.mangle_report_path.? }
     else
         null;
     const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase, if (report) |*r| r else null) catch |err| {
+        if (err == error.WouldOverwriteInput) {
+            const message = "output would overwrite input file (use --allow-overwrite to permit)";
+            if (!opts.watch) try stderr.print("zntc: {s}\n", .{message});
+            return .{ .failure = message };
+        }
         if (!opts.watch or err == error.OutOfMemory) return err;
         return .{ .failure = @errorName(err) };
     };
     // Publish optional instrumentation only after all mandatory writes.
-    if (report) |*r| {
-        // Signing input is read outside the module graph.
-        if (opts.mf_sign_key_path) |path| r.exclude(io, path);
+    if (report) |r| {
         const written = if (result.mangle_report_json) |json|
-            r.replace(io, json, result.module_paths orelse &.{})
+            r.replace(io, json)
         else
             error.ReportUnavailable;
         written catch |err| {
@@ -329,13 +291,6 @@ fn publishBundle(
         };
     }
     return .{ .bytes = bytes };
-}
-
-fn writeMetafile(io: std.Io, opts: *const cli_options.CliOptions, result: *const lib.bundler.BundleResult, report: ?*lib.app.DiskOutput.Report) !void {
-    const path = opts.metafile_path orelse return;
-    const json = result.metafile_json orelse return;
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
-    if (report) |r| r.exclude(io, path);
 }
 
 /// Both cold and incremental builds use the same file layout. Keep stdout
@@ -351,17 +306,28 @@ fn writeBundle(
     report: ?*lib.app.DiskOutput.Report,
 ) !usize {
     const split = result.outputs != null;
+    const outdir = if (split) opts.output_dir orelse "." else if (opts.output_file) |file| std.fs.path.dirname(file) orelse "." else ".";
+    var disk = lib.app.DiskOutput.init(allocator, io, outdir);
+    defer disk.deinit();
+    disk.allow_overwrite = opts.allow_overwrite;
+    disk.report = report;
+    disk.clean = opts.clean and phase == .initial and opts.output_dir != null and std.mem.eql(u8, opts.output_dir.?, outdir);
+    if (!split and opts.output_dir == null) disk.explicit_bundle_path = opts.output_file;
+    if (opts.input_file) |entry| try disk.protect(entry);
+    try disk.protectAll(opts.extra_inputs.items);
+    try disk.protectAll(result.module_paths orelse &.{});
+    try disk.protectAll(result.protected_inputs);
+    try disk.protectAll(result.lazy_seed_paths orelse &.{});
+    if (opts.metafile_path) |file| if (result.metafile_json) |json| try disk.add(file, json, null);
     if (!split and opts.output_file == null) {
+        try disk.flush();
         if (phase == .initial and !opts.watch_json) try stdout.writeAll(result.output);
-        try writeMetafile(io, opts, result, report);
         return result.output.len;
     }
-    const outdir = if (split) opts.output_dir orelse "." else std.fs.path.dirname(opts.output_file.?) orelse ".";
-    const disk: lib.app.DiskOutput = .{ .allocator = allocator, .io = io, .outdir = outdir, .report = report };
     const stats = try publication.publish(allocator, result, .{
-        .single_path = if (opts.output_file) |path| std.fs.path.basename(path) else null,
-    }, disk);
-    try writeMetafile(io, opts, result, report);
+        .single_path = disk.explicit_bundle_path orelse if (opts.output_file) |file| std.fs.path.basename(file) else null,
+    }, &disk);
+    try disk.flush();
     if (!opts.watch_json) {
         if (result.outputs) |chunks| {
             if (phase == .initial) {
@@ -519,6 +485,7 @@ pub fn main(init: std.process.Init) !void {
             .is_bundle = opts.is_bundle,
             .input_file = opts.input_file,
             .port = opts.serve_port,
+            .polyfills = opts.polyfill_list.items,
             .host = opts.serve_host,
             .open = opts.serve_open,
             .proxy = opts.proxy_list.items,
@@ -531,17 +498,13 @@ pub fn main(init: std.process.Init) !void {
     // 우선순위 (esbuild 동등): --tsconfig-raw inline JSON > --project/--tsconfig-path 경로
     //                       > entry 디렉토리에서 상위로 자동 탐색.
     // 머지 규칙은 `lib.tsconfig_merge.merge` 의 공용 helper — NAPI/transpile 진입점과 일관.
-    const entry_dir_start: []const u8 = if (opts.input_file) |inp|
-        if (!std.mem.eql(u8, inp, "-")) (std.fs.path.dirname(inp) orelse ".") else "."
-    else
-        ".";
     var autodiscovered_dir: ?[]const u8 = null;
     defer if (autodiscovered_dir) |d| allocator.free(d);
     // raw 가 있으면 file 기반 path 무시 (paths/baseUrl 도 base 디렉토리 미정이라 skip).
     const tsconfig_dir_for_paths: ?[]const u8 = blk: {
         if (opts.tsconfig_raw != null) break :blk null;
         if (opts.project_path) |pp| break :blk pp;
-        autodiscovered_dir = TsConfig.autodiscoverFromEntry(allocator, io, entry_dir_start);
+        autodiscovered_dir = TsConfig.autodiscoverFromEntry(allocator, io, opts.input_file orelse ".");
         break :blk autodiscovered_dir;
     };
     var tsconfig: TsConfig = blk: {
@@ -553,7 +516,7 @@ pub fn main(init: std.process.Init) !void {
             };
         }
         if (tsconfig_dir_for_paths) |p| {
-            break :blk TsConfig.loadFromPath(allocator, io, p) catch TsConfig{};
+            break :blk try TsConfig.loadForBuild(allocator, io, p);
         }
         break :blk TsConfig{};
     };
@@ -601,6 +564,9 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
+    const requested_outdir = opts.output_dir;
+    // A tsconfig outDir is not authorization to delete an existing directory.
+    if (requested_outdir == null) opts.clean = false;
     if (opts.output_dir == null) {
         if (tsconfig.out_dir) |od| {
             opts.output_dir = od;
@@ -634,8 +600,20 @@ pub fn main(init: std.process.Init) !void {
         try stderr.print("zntc: warning: --rn-version requires --bundle (ignored for single-file transpile)\n", .{});
     }
 
+    var config_inputs: std.ArrayList([]const u8) = .empty;
+    defer config_inputs.deinit(allocator);
+    try config_inputs.appendSlice(allocator, tsconfig.input_paths.items);
+    if (std.Io.Dir.cwd().access(io, "zntc.config.json", .{})) |_| {
+        try config_inputs.append(allocator, "zntc.config.json");
+    } else |_| {}
     // --bundle
     if (opts.is_bundle) {
+        const default_outfile = if (!opts.splitting and !opts.preserve_modules and opts.output_file == null and requested_outdir != null)
+            try std.fs.path.join(allocator, &.{ requested_outdir.?, "bundle.js" })
+        else
+            null;
+        defer if (default_outfile) |name| allocator.free(name);
+        if (default_outfile) |name| opts.output_file = name;
         const entry_file = opts.input_file orelse {
             try stderr.print("zntc: --bundle requires an entry file path\n", .{});
             std.process.exit(1);
@@ -816,6 +794,7 @@ pub fn main(init: std.process.Init) !void {
         // BundleOptions를 변수로 추출 — 초기 번들과 watch 재번들에서 재사용
         const bundle_opts: BundleOptions = .{
             .entry_points = entries_list.items,
+            .config_inputs = config_inputs.items,
             .format = opts.bundle_format,
             .platform = opts.platform,
             .external = opts.external_list.items,
@@ -1005,9 +984,6 @@ pub fn main(init: std.process.Init) !void {
 
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
-        if (opts.output_file) |out_path| {
-            try checkAllowOverwrite(allocator, io, stderr, opts.allow_overwrite, abs_entry, out_path);
-        }
 
         const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial);
         if (initial.failure) |message| {
@@ -1324,6 +1300,7 @@ pub fn main(init: std.process.Init) !void {
             .stop_after = opts.core_stop_after,
         },
         .allow_overwrite = opts.allow_overwrite,
+        .config_inputs = config_inputs.items,
     };
 
     const is_stdin = std.mem.eql(u8, input_path_str, "-");

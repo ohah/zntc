@@ -248,7 +248,7 @@ test "retained field arrow low-level graphless receiver and loop output stays ex
         var codegen = @import("../codegen/mod.zig").Codegen.init(a, t.ast);
         const body = try codegen.generate(root);
         var helper_code: std.ArrayList(u8) = .empty;
-        try @import("../bundler/runtime_helpers.zig").appendRuntimeHelpers(&helper_code, a, t.runtime_helpers, false, t.runtime_es5_compat);
+        try @import("../bundler/domain/emission/runtime/runtime_helpers.zig").appendRuntimeHelpers(&helper_code, a, t.runtime_helpers, false, t.runtime_es5_compat);
         const output = try std.fmt.allocPrint(a, "{s}{s}", .{ helper_code.items, body });
         const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", source }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", output }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });

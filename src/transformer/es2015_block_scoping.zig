@@ -1467,7 +1467,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 const function_scope = generator_function_scope orelse @panic("await loop has no actual generator function scope");
                 const source = @import("../semantic/generator_environment_transfer.zig").captureExtractedLoop(self.ast, source_loop, func_expr, function_scope, call_scope, self.scope_history, editor.scopeHistoryView()) orelse
                     @panic("await loop lost its actual source loop-to-function handoff");
-                try self.extracted_loop_generator_sources.put(self.allocator, @backingInt(func_expr), source);
+                try self.generator_source_owners.put(self.allocator, @backingInt(func_expr), source);
             }
             const output_function = if (await_driver or (is_generator and !self.options.unsupported.generator)) try self.visitNode(func_expr) else func_expr;
             const loop_decl = try es_helpers.makeDeclarator(self, loop_binding, output_function, span);

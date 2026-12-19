@@ -3,7 +3,7 @@
 //! ## 배경
 //!
 //! ES5 다운레벨링 등에서 사용되는 runtime helper (`__generator`, `__async` 등) 는
-//! 기존엔 `bundler/runtime_helpers.zig` 의 string 상수가 entry chunk preamble 에
+//! 기존엔 `bundler/domain/emission/runtime/runtime_helpers.zig` 의 string 상수가 entry chunk preamble 에
 //! prepend 되는 모델이었다. 단일 번들에선 helper 가 entry 한 곳에만 emit 되어 모든
 //! 모듈이 free identifier 로 참조 가능했지만, code splitting + dynamic import 시
 //! dynamic chunk 에 helper 정의가 없어 ReferenceError 발생 (#1961 의 `__generator`).
@@ -40,8 +40,8 @@
 //! fallback.
 
 const std = @import("std");
-const rt = @import("bundler/runtime_helpers.zig");
-const plugin_mod = @import("bundler/plugin.zig");
+const rt = @import("bundler/domain/emission/runtime/runtime_helpers.zig");
+const plugin_mod = @import("bundler/ports/plugin.zig");
 const names = @import("runtime_helper_names.zig");
 
 /// Internal virtual module ID prefix. NULL byte sentinel.
@@ -179,14 +179,14 @@ const MODULES = [_]HelperModule{
         .short = "native-async-module",
         .helpers = &.{ "__nativeAsyncModule", "__nativeAcquire", "__nativeDispose", "__nativeNamespace" },
         .body = .{
-            .plain = "var __nativeAsyncModule = " ++ @import("bundler/native_async_module_runtime.zig").FACTORY_EXPRESSION ++ ";\n" ++
-                "var __nativeAcquire = " ++ @import("bundler/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION ++ ";\n" ++
-                "var __nativeDispose = " ++ @import("bundler/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION ++ ";\n" ++
-                "var __nativeNamespace = " ++ @import("bundler/native_module_namespace_runtime.zig").NAMESPACE_EXPRESSION ++ ";\n",
-            .min = "var __nativeAsyncModule=" ++ @import("bundler/native_async_module_runtime.zig").FACTORY_EXPRESSION_MIN ++ ";" ++
-                "var __nativeAcquire=" ++ @import("bundler/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION_MIN ++ ";" ++
-                "var __nativeDispose=" ++ @import("bundler/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION_MIN ++ ";" ++
-                "var __nativeNamespace=" ++ @import("bundler/native_module_namespace_runtime.zig").NAMESPACE_EXPRESSION_MIN ++ ";",
+            .plain = "var __nativeAsyncModule = " ++ @import("bundler/domain/emission/runtime/native_async_module_runtime.zig").FACTORY_EXPRESSION ++ ";\n" ++
+                "var __nativeAcquire = " ++ @import("bundler/domain/emission/runtime/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION ++ ";\n" ++
+                "var __nativeDispose = " ++ @import("bundler/domain/emission/runtime/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION ++ ";\n" ++
+                "var __nativeNamespace = " ++ @import("bundler/domain/emission/runtime/native_module_namespace_runtime.zig").NAMESPACE_EXPRESSION ++ ";\n",
+            .min = "var __nativeAsyncModule=" ++ @import("bundler/domain/emission/runtime/native_async_module_runtime.zig").FACTORY_EXPRESSION_MIN ++ ";" ++
+                "var __nativeAcquire=" ++ @import("bundler/domain/emission/runtime/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION_MIN ++ ";" ++
+                "var __nativeDispose=" ++ @import("bundler/domain/emission/runtime/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION_MIN ++ ";" ++
+                "var __nativeNamespace=" ++ @import("bundler/domain/emission/runtime/native_module_namespace_runtime.zig").NAMESPACE_EXPRESSION_MIN ++ ";",
         },
     },
     .{
@@ -922,7 +922,7 @@ test "helper dependencies have exact import identities at initial analysis" {
     const Scanner = @import("lexer/scanner.zig").Scanner;
     const Parser = @import("parser/parser.zig").Parser;
     const Analyzer = @import("semantic/analyzer.zig").SemanticAnalyzer;
-    const import_scanner = @import("bundler/import_scanner.zig");
+    const import_scanner = @import("bundler/domain/dependency/import_scanner.zig");
     const inputs = [_]struct { module: []const u8, dependency: []const u8 }{
         .{ .module = "async-values", .dependency = "__values" },
         .{ .module = "async-generator", .dependency = "__await" },
@@ -992,8 +992,8 @@ test "all helper sources bind registered dependency references at initial analys
             var analyzer = Analyzer.init(allocator, &parser.ast);
             analyzer.is_module = true;
             try analyzer.analyze();
-            const import_scanner = @import("bundler/import_scanner.zig");
-            const binding_scanner = @import("bundler/binding_scanner.zig");
+            const import_scanner = @import("bundler/domain/dependency/import_scanner.zig");
+            const binding_scanner = @import("bundler/domain/symbol/binding_scanner.zig");
             const imports = try import_scanner.extractImports(allocator, &parser.ast);
             const exports = try binding_scanner.extractExportBindings(allocator, &parser.ast, imports, &.{});
             try std.testing.expectEqual(module.helpers.len, exports.len);
@@ -1023,8 +1023,8 @@ test "interop helper dependency aliases preserve exact initial import and provid
     const Scanner = @import("lexer/scanner.zig").Scanner;
     const Parser = @import("parser/parser.zig").Parser;
     const Analyzer = @import("semantic/analyzer.zig").SemanticAnalyzer;
-    const import_scanner = @import("bundler/import_scanner.zig");
-    const binding_scanner = @import("bundler/binding_scanner.zig");
+    const import_scanner = @import("bundler/domain/dependency/import_scanner.zig");
+    const binding_scanner = @import("bundler/domain/symbol/binding_scanner.zig");
     const variants = [_]SourceOptions{
         .{},                               .{ .minify = true },                               .{ .es5 = true }, .{ .es5 = true, .minify = true },
         .{ .configurable_exports = true }, .{ .configurable_exports = true, .minify = true },

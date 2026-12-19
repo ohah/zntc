@@ -1,6 +1,6 @@
 const std = @import("std");
-const helpers = @import("../bundler/test_helpers.zig");
-const bundler = @import("../bundler/bundler.zig");
+const helpers = @import("../bundler/tests/test_helpers.zig");
+const bundler = @import("../bundler/composition.zig");
 const profile = @import("../profile.zig");
 const File = struct { name: []const u8, source: []const u8 };
 const Case = struct { name: []const u8, entry: []const u8, files: []const File };
@@ -41,9 +41,9 @@ test "side effect entry graph preserves ten native entries independently of depe
         const actual = try std.process.run(arena.allocator(), std.testing.io, .{ .argv = &.{ "node", output } });
         try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
         try std.testing.expectEqualStrings(native.stdout, actual.stdout);
-        var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+        var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
         defer cache.deinit();
-        var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+        var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
         graph.minify_identifiers = minify;
         graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es2019);
@@ -62,7 +62,7 @@ test "side effect entry graph preserves ten native entries independently of depe
 }
 
 const ast_mod = @import("../parser/ast.zig");
-const module_mod = @import("../bundler/module.zig");
+const module_mod = @import("../bundler/domain/graph/module.zig");
 const Entry = @import("sideeffect_entry_graph.zig");
 const Transformer = @import("transformer.zig").Transformer;
 const Fixture = struct {
@@ -91,7 +91,7 @@ const Fixture = struct {
         analyzer.enable_stmt_info = true;
         try analyzer.analyze();
         m.semantic = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
-        const scan = try @import("../bundler/import_scanner.zig").extractImportsWithCjsDetection(a, &m.ast.?);
+        const scan = try @import("../bundler/domain/dependency/import_scanner.zig").extractImportsWithCjsDetection(a, &m.ast.?);
         m.import_records = scan.records;
         m.has_cjs_export_signal = scan.has_module_exports or scan.has_exports_dot;
         m.has_esmodule_marker = scan.has_esmodule_marker;
@@ -115,9 +115,9 @@ const Fixture = struct {
         if (try t.finishSemanticEdit()) |edit| sem.applyEdit(edit);
         m.ast = t.ast.*;
         // The real shared metadata routine, not a fabricated late snapshot.
-        var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(a, .{ .platform = .node });
-        var graph = @import("../bundler/graph.zig").ModuleGraph.init(a, &cache);
-        try @import("../bundler/graph/transform_prepass.zig").resyncModuleGraphMetadataAfterAstMutation(&graph, m, a);
+        var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
+        var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(a, &cache);
+        try @import("../bundler/domain/graph/transform_prepass.zig").resyncModuleGraphMetadataAfterAstMutation(&graph, m, a);
         try std.testing.expect(!try Entry.metadataRequirementSatisfied(&t, m, root));
         try std.testing.expect(try Entry.publishMetadataCompletion(&t, m, root));
         try std.testing.expect(try Entry.metadataRequirementSatisfied(&t, m, root));
@@ -137,7 +137,7 @@ test "side effect entry graph rejects foreign domains and incomplete import meta
     const original = f.t.entry_graph_source.?;
     const before_ids = try a.dupe(?u32, f.m.semantic.?.symbol_ids);
     const before_scope = f.m.semantic.?.scopes[0];
-    const before_records = try a.dupe(@import("../bundler/types.zig").ImportRecord, f.m.import_records);
+    const before_records = try a.dupe(@import("../bundler/domain/types.zig").ImportRecord, f.m.import_records);
     for (0..20) |mutation| {
         const saved_event = f.t.entry_graph_imports.items[0];
         const saved_record = f.m.import_records[0];
@@ -246,7 +246,7 @@ test "side effect entry graph preserves excluded source boundaries and requires 
     try std.testing.expect(!try Entry.afterMetadata(&f.t, f.m, f.root));
     index.* = saved_index;
     const source = f.t.entry_graph_source.?;
-    f.t.entry_graph_source.?.records = try a.dupe(@import("../bundler/types.zig").ImportRecord, source.records);
+    f.t.entry_graph_source.?.records = try a.dupe(@import("../bundler/domain/types.zig").ImportRecord, source.records);
     try std.testing.expect(!Entry.requirementSatisfied(&f.t, &f.prepared));
     f.t.entry_graph_source = source;
     const literal = source.imports[0].literal;
@@ -346,7 +346,7 @@ test "side effect entry graph allocation failure cannot supply a prepared admiss
     defer arena.deinit();
     const a = arena.allocator();
     const f = try Fixture.init(a);
-    const prepass = @import("../bundler/graph/transform_prepass.zig");
+    const prepass = @import("../bundler/domain/graph/transform_prepass.zig");
     // This fresh capture is from the actual current Module payload, rather than
     // reusing the original pre-publication input header as a late source.
     const valid = (try Entry.forModule(a, f.m, f.t.options)) orelse return error.MissingFreshEntrySource;

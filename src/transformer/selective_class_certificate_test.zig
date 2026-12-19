@@ -3,7 +3,7 @@ const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const Reference = @import("../semantic/symbol.zig").Reference;
-const ModuleSemanticData = @import("../bundler/module.zig").ModuleSemanticData;
+const ModuleSemanticData = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
 const Transformer = @import("transformer.zig").Transformer;
 const certificate = @import("selective_class_certificate.zig");
 const options: @import("transformer.zig").TransformOptions = .{ .strip_types = true, .emit_runtime_helper_imports = true, .unsupported = @import("compat.zig").fromESTarget(.es5) };

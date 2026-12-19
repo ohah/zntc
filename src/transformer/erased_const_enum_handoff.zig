@@ -180,7 +180,7 @@ test "erased const enum source handoff retains exact declaration witnesses acros
     const Parser = @import("../parser/parser.zig").Parser;
     const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "let Status={Ready:78};function first(){const enum Status{Ready=42}return typeof Status}function second(){const enum Status{Ready=43}return typeof Status}console.log(first(),second());";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -307,8 +307,8 @@ test "erased const enum source handoff retains exact declaration witnesses acros
         data.source_owned_retirements.getPtr(sid).?.* = plan.witness;
     }
     var wire: std.ArrayList(u8) = .empty;
-    try @import("../bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var restored = try @import("../bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var restored = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &restored, &analyzer.unresolved_reference_nodes, &transformer));
 }
 
@@ -645,7 +645,7 @@ test "erased const enum member birth rejects foreign keys reads flags and retire
     const Parser = @import("../parser/parser.zig").Parser;
     const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "function first(){const enum Kind{Left=3,Right=Left+4}return Kind.Right}function second(){const enum Kind{\"Left\"=3,Right=Left+4}return Kind.Right}console.log(first(),second());";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -750,8 +750,8 @@ test "erased const enum member birth rejects foreign keys reads flags and retire
     data.symbols.items[active_sid] = original;
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &data, &analyzer.unresolved_reference_nodes, &transformer));
     var encoded: std.ArrayList(u8) = .empty;
-    try @import("../bundler/semantic_codec.zig").serialize(&data, &encoded, a);
-    var decoded = try @import("../bundler/semantic_codec.zig").deserialize(encoded.items, a);
+    try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &encoded, a);
+    var decoded = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(encoded.items, a);
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &decoded, &analyzer.unresolved_reference_nodes, &transformer));
 }
 

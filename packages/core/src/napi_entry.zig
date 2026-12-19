@@ -88,6 +88,10 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) c.napi
     _ = c.napi_create_function(env, "createTsconfigCache", "createTsconfigCache".len, tsconfig_cache_mod.napiCreateTsconfigCache, null, &ctc_fn);
     _ = c.napi_set_named_property(env, exports, "createTsconfigCache", ctc_fn);
 
+    var validate_paths_fn: c.napi_value = undefined;
+    _ = c.napi_create_function(env, "validateOutputPaths", "validateOutputPaths".len, @import("napi/output_paths.zig").validateOutputPaths, null, &validate_paths_fn);
+    _ = c.napi_set_named_property(env, exports, "validateOutputPaths", validate_paths_fn);
+
     var build_sync_fn: c.napi_value = undefined;
     _ = c.napi_create_function(env, "buildSync", "buildSync".len, build_sync_entry.napiBuildSync, null, &build_sync_fn);
     _ = c.napi_set_named_property(env, exports, "buildSync", build_sync_fn);

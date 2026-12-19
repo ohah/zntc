@@ -4,7 +4,7 @@ const std = @import("std");
 const Ast = @import("../parser/ast.zig").Ast;
 const Node = @import("../parser/ast.zig").Node;
 const NodeIndex = @import("../parser/ast.zig").NodeIndex;
-const Owner = @import("../bundler/codegen_output_domain.zig").Owner;
+const Owner = @import("../bundler/domain/emission/codegen_output_domain.zig").Owner;
 pub const Error = error{InvalidCompilerStatementInsertion};
 
 pub const Emission = struct {
@@ -73,7 +73,7 @@ pub const Set = struct {
 };
 
 test {
-    _ = @import("../bundler/native_module_publication_program.zig");
-    _ = @import("../bundler/native_module_wrapper_program.zig");
-    _ = @import("../bundler/native_module_accessor_program.zig");
+    _ = @import("../bundler/domain/emission/runtime/native_module_publication_program.zig");
+    _ = @import("../bundler/domain/emission/runtime/native_module_wrapper_program.zig");
+    _ = @import("../bundler/domain/emission/runtime/native_module_accessor_program.zig");
 }

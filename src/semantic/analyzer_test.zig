@@ -4069,8 +4069,8 @@ test "generic owned name heap editor borrows namespace keys while analyzer owner
 }
 
 test "generic owned name parse arena result and ModuleStore transfer preserve known keys and SIDs" {
-    const module_mod = @import("../bundler/module.zig");
-    const Store = @import("../bundler/module_store.zig").PersistentModuleStore;
+    const module_mod = @import("../bundler/domain/graph/module.zig");
+    const Store = @import("../bundler/domain/graph/module_store.zig").PersistentModuleStore;
     const a = std.testing.allocator;
     var store = Store.init(a);
     defer store.deinit();
@@ -4658,7 +4658,7 @@ test "helper published name actual producer releases ownership at every allocati
 }
 
 test "namespace member actual destructuring producer key has a teardown owner" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const counters = @import("../profile.zig");
     const tree_mod = @import("../parser/ast.zig");
     const source = "namespace N{export const {a}={a:1}}namespace N{export const b=a}console.log(N.b);";
@@ -4667,9 +4667,9 @@ test "namespace member actual destructuring producer key has a teardown owner" {
     try helpers.writeFile(tmp.dir, "entry.ts", source);
     const entry = try helpers.absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("../transformer/compat.zig").fromESTarget(.es5);
     counters.resetForTest();

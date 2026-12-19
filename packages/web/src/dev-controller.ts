@@ -1,19 +1,22 @@
 import {
-  copyFileSync,
   cpSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
-  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { loadEnv, prepareAppDevSync } from '@zntc/core';
+import {
+  loadEnv,
+  prepareAppDevSync,
+  validateOutputArtifacts,
+  writeOutputArtifacts,
+} from '@zntc/core';
 
 import { applyHtmlEnvTokens } from './html-env.ts';
 
@@ -63,6 +66,10 @@ interface ConfigEnv {
 }
 
 export interface AppDevControllerOptions {
+  allowOverwrite?: boolean;
+  clean?: boolean;
+  /** @internal Config files loaded by the CLI. */
+  _configInputs?: string[];
   outdir?: string | undefined;
   base?: string | undefined;
   publicPath?: string | undefined;
@@ -102,6 +109,7 @@ export interface AppDevControllerDeps {
 }
 
 interface PipelineCache {
+  sourceInputs: string[];
   stylePipelineFiles: string[];
   styleSourceFiles: string[];
 }
@@ -137,6 +145,8 @@ export interface PrepareAppCssPipelineRootOptions {
 }
 
 export interface AppCssPipelineResult {
+  /** Original inputs, even when the native graph uses the prepared copies. */
+  sourceInputs: string[];
   tempRoot: string;
   generatedCssAbsPaths: string[];
   cache: PipelineCache;
@@ -153,7 +163,6 @@ function normalizeBase(base: string | undefined): string {
   return normalized;
 }
 
-/** 단일 파일 mirror — mkdir + cp 한 줄. dirty sync / pipeline outdir / scss fast-path 공용. */
 /**
  * (#4675) 심볼릭 링크를 푼 절대경로. 풀 수 없으면(아직 없는 파일 등) 원본 그대로.
  * macOS 의 `/var` → `/private/var` 처럼, 같은 위치를 가리키는 두 철자를 맞추는 데 쓴다.
@@ -164,32 +173,6 @@ function realPathOr(p: string): string {
   } catch {
     return p;
   }
-}
-
-function mirrorFile(srcAbs: string, dstAbs: string): void {
-  mkdirSync(dirname(dstAbs), { recursive: true });
-  // (#4682) `cpSync` 는 대상을 **교체**한다(inode 가 바뀐다). macOS 의 파일 감시는
-  // 경로가 아니라 inode 에 걸리므로, 그러면 우리가 우리 감시를 끊는다 — dev 가 CSS 한 번
-  // 저장하고 멎던 원인이다. `copyFileSync` 는 제자리에 덮어써 inode 를 유지한다.
-  copyFileSync(srcAbs, dstAbs);
-}
-
-/**
- * dev mode 의 sass / css-modules 컴파일 결과는 tempPipelineRoot 에만 있어 dev server
- * 가 서빙 못한다. 같은 rel path 로 outdir 에 복사해 `/<rel>` 로 fetch 가능하게.
- */
-function mirrorPipelineCssToOutdir(
-  pipelineRoot: string,
-  outdir: string,
-  absPaths: readonly string[],
-): string[] {
-  const rels: string[] = [];
-  for (const abs of absPaths) {
-    const rel = relative(pipelineRoot, abs);
-    mirrorFile(abs, join(outdir, rel));
-    rels.push(rel);
-  }
-  return rels;
 }
 
 /** Sass / CSS Modules 의 generated peer 산출물 path — 삭제된 source 의 stale orphan 정리용. */
@@ -212,19 +195,22 @@ function syncDirtyFilesIntoTempRoot(
   tempRoot: string,
   dirtyPaths: readonly string[],
 ): void {
+  const mirrors = [];
+  const removed = [];
   for (const abs of dirtyPaths) {
     const rel = relative(root, abs);
     if (!rel || rel.startsWith('..')) continue;
     const dst = join(tempRoot, rel);
     if (existsSync(abs)) {
-      mirrorFile(abs, dst);
+      mirrors.push({ path: rel, contents: readFileSync(abs) });
     } else if (existsSync(dst)) {
-      rmSync(dst, { force: true });
-      for (const peer of generatedPeerPaths(dst)) {
-        if (existsSync(peer)) rmSync(peer, { force: true });
-      }
+      removed.push(dst, ...generatedPeerPaths(dst));
     }
   }
+  // Preserve the watched inode on updates (#4682). Check the temporary copies
+  // too, since a symlink copied from the original tree may lead back to it.
+  writeOutputArtifacts(mirrors, { entryPoints: [...dirtyPaths], outdir: tempRoot });
+  for (const dst of removed) rmSync(dst, { force: true });
 }
 
 function registerPostcssTempRoot(tempRoot: string): void {
@@ -280,6 +266,7 @@ function copyAppRootForPostcss(
   outdir: string,
   phase: string,
   cliNodeModules: string,
+  sourceInputs: string[],
 ): string {
   const tempRoot = mkdtempSync(join(tmpdir(), `zntc-postcss-${phase}-`));
   registerPostcssTempRoot(tempRoot);
@@ -296,6 +283,7 @@ function copyAppRootForPostcss(
       for (const ignored of skip) {
         if (abs === ignored || abs.startsWith(`${ignored}${sep}`)) return false;
       }
+      sourceInputs.push(abs);
       return true;
     },
   });
@@ -388,7 +376,16 @@ export async function prepareAppCssPipelineRoot(
   if (!configPath && !needsSource && !postcssOverride) return null;
   // Incremental: existing tempRoot 가 있으면 dirty 파일만 sync (BACKLOG #70). 초기 빌드는
   // 전체 cpSync. dirtyPaths 가 null 이면 안전쪽 fallback 으로 간주해 full sync.
-  const tempRoot = existingTempRoot ?? copyAppRootForPostcss(root, outdir, phase, cliNodeModules);
+  const sourceInputs = cache?.sourceInputs ?? [];
+  const tempRoot =
+    existingTempRoot ?? copyAppRootForPostcss(root, outdir, phase, cliNodeModules, sourceInputs);
+  if (existingTempRoot && !cache)
+    sourceInputs.push(...collectAppFiles(root, { skipDirs: postcssExcludedDirs(root, outdir) }));
+  if (dirtyPaths?.length) {
+    const known = new Set(sourceInputs);
+    for (const p of dirtyPaths) if (!known.has(p) && existsSync(p)) sourceInputs.push(p);
+  }
+  if (configPath && !sourceInputs.includes(configPath)) sourceInputs.push(configPath);
   const isIncremental = existingTempRoot && dirtyPaths;
   if (isIncremental && dirtyPaths) {
     syncDirtyFilesIntoTempRoot(root, tempRoot, dirtyPaths);
@@ -447,6 +444,21 @@ export async function prepareAppCssPipelineRoot(
   //  3. CSS Modules: postcss 가 주입한 `.injected` 같은 selector 까지 scoping
   // 순서가 바뀌면 postcss 가 추가한 selector 가 scoped 안 되거나 sass 미컴파일 상태로
   // postcss 가 돌아 깨진다 — 통합 테스트 `Sass output flows through PostCSS before CSS Modules scoping` 참고.
+  // A copied link under a generated CSS or proxy name must never redirect a
+  // preprocessor write to the original application.
+  const peers = new Set<string>();
+  for (const file of stylePipelineFiles) {
+    for (const peer of generatedPeerPaths(file)) peers.add(relative(root, peer));
+    if (isCssModulePreprocessorFile(file)) {
+      peers.add(relative(root, cssModuleGeneratedCssPath(cssPreprocessorOutputPath(file))));
+    }
+  }
+  if (peers.size) {
+    validateOutputArtifacts(
+      Array.from(peers, (path) => ({ path, contents: new Uint8Array() })),
+      { entryPoints: sourceInputs, outdir: tempRoot },
+    );
+  }
   const sassOutputs = transformCssPreprocessors(
     tempRoot,
     preprocessorFiles.map(toTemp),
@@ -512,7 +524,8 @@ export async function prepareAppCssPipelineRoot(
   return {
     tempRoot,
     generatedCssAbsPaths,
-    cache: { stylePipelineFiles, styleSourceFiles },
+    sourceInputs,
+    cache: { stylePipelineFiles, styleSourceFiles, sourceInputs },
     postcssDeps,
     postcssDirDeps,
   };
@@ -520,6 +533,7 @@ export async function prepareAppCssPipelineRoot(
 
 export interface AppDevPrepareResult {
   entryPath: string;
+  protectedInputs: string[];
 }
 
 export interface AppDevController {
@@ -650,6 +664,8 @@ export function createAppDevController(
   // 출력되면 노이즈 — Set 으로 1회 limit.
   let htmlEnvCache: { mode: string; dir: string; env: Record<string, string> } | null = null;
   const warnedHtmlEnv = new Set<string>();
+  let sourceInputs: string[] = [];
+  let firstPrepare = true;
 
   return {
     root,
@@ -718,8 +734,30 @@ export function createAppDevController(
       }
       const prepareRoot = pipelineRoot ?? root;
       const envDir = opts.envDir ? resolve(opts.envDir) : prepareRoot;
+      sourceInputs = [
+        ...(opts._configInputs ?? []),
+        ...(pipeline?.sourceInputs ?? collectAppFiles(root, { skipDir: outdir })),
+        ...preparePostcssDeps,
+        join(root, opts.entryHtml ?? 'index.html'),
+      ];
+      const cssFiles = pipeline?.generatedCssAbsPaths ?? [];
+      const cssRels = cssFiles.map((file) => relative(prepareRoot, file));
+      // Check later CSS and bundle destinations before replacing HTML. The
+      // initial prepare does not yet have a graph, so include original inputs.
+      const outputNames = new Set(['index.html', 'bundle.js', ...cssRels]);
+      for (const path of sourceInputs) {
+        const rel = relative(root, path);
+        if (isCssFile(path) && !rel.startsWith('..')) outputNames.add(rel);
+      }
+      validateOutputArtifacts(
+        Array.from(outputNames, (path) => ({ path, contents: new Uint8Array() })),
+        { entryPoints: sourceInputs, outdir, allowOverwrite: opts.allowOverwrite },
+      );
       const prepared = prepareAppDevSync({
         root: prepareRoot,
+        _configInputs: sourceInputs,
+        allowOverwrite: opts.allowOverwrite,
+        clean: firstPrepare && opts.clean,
         outdir,
         entryHtml: opts.entryHtml ?? 'index.html',
         publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
@@ -728,6 +766,7 @@ export function createAppDevController(
         envDir,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
       });
+      firstPrepare = false;
       const htmlEnv =
         htmlEnvCache && htmlEnvCache.mode === configEnv.mode && htmlEnvCache.dir === envDir
           ? htmlEnvCache.env
@@ -757,9 +796,17 @@ export function createAppDevController(
           !reuseRoot ||
           (dirtyPaths !== null &&
             dirtyPaths.some((p) => isCssPreprocessorFile(p) || isCssModuleFile(p)));
-        const rels = sassOrModuleDirty
-          ? mirrorPipelineCssToOutdir(pipelineRoot, outdir, pipeline.generatedCssAbsPaths)
-          : pipeline.generatedCssAbsPaths.map((p) => relative(pipelineRoot ?? root, p));
+        const rels = cssRels;
+        if (sassOrModuleDirty) {
+          writeOutputArtifacts(
+            cssFiles.map((file, i) => ({ path: rels[i]!, contents: readFileSync(file) })),
+            {
+              entryPoints: [...sourceInputs, ...cssFiles],
+              outdir,
+              allowOverwrite: opts.allowOverwrite,
+            },
+          );
+        }
         injectAppDevPipelineCssLinks(outdir, base, rels);
         // (#4672) 파이프라인이 넣은 링크도 기억한다 — 이걸 빠뜨리면 CSS Modules / SCSS
         // 수정 시 `hrefFor` 가 소스 경로(`/s.module.css`)를 돌려주는데 링크는 생성 CSS
@@ -767,7 +814,7 @@ export function createAppDevController(
         pipelineCssHrefs = new Set(rels.map((rel) => joinUrl(base, rel.replaceAll(sep, '/'))));
         for (const h of pipelineCssHrefs) injectedCssHrefs.add(h);
       }
-      return prepared;
+      return { ...prepared, protectedInputs: sourceInputs };
     },
     syncDirty(dirtyPaths) {
       // issue #3861 follow-up — drain CSS incremental 의 PostCSS 재실행 회피.
@@ -789,6 +836,8 @@ export function createAppDevController(
       const skipPostcssRun = preparePostcssApplied && !changedPath;
       const result = await runPostcssForAppDev({
         root,
+        protectedInputs: sourceInputs.length > 0 ? sourceInputs : undefined,
+        allowOverwrite: opts.allowOverwrite,
         outdir,
         configEnv,
         logLevel: opts.logLevel,
@@ -826,7 +875,7 @@ export function createAppDevController(
       const keep = new Set<string>([...pipelineCssHrefs, ...graphCssHrefs, ...bundleCssHrefs]);
       pruneAppDevCssLinks(outdir, keep);
       // `hrefFor` 가 지워진 링크를 지목하지 않도록 누적본도 맞춘다.
-      for (const h of [...injectedCssHrefs]) {
+      for (const h of injectedCssHrefs) {
         if (!keep.has(h)) injectedCssHrefs.delete(h);
       }
     },
@@ -919,17 +968,24 @@ export function createAppDevController(
       // skip 됨) — full reload 로 fallback.
       if (findPostcssConfig(root)) return null;
       const srcTemp = join(pipelineRoot, relative(root, absPath));
-      mirrorFile(absPath, srcTemp);
+      syncDirtyFilesIntoTempRoot(root, pipelineRoot, [absPath]);
       const sass = loadSassCompiler(root, fallbackRequire);
       const result = compileSassFile(sass, srcTemp, pipelineRoot);
       // #71: 이 파일이 새로 @import 하게 된 partial 을 reverse-dep 에 반영 — 다음 그 partial 변경
       // 시 fast-path 박탈되어 이 root 가 재컴파일된다.
       if (result.loadedUrls) recordSassReverseDep(sassReverseDep, srcTemp, result.loadedUrls);
       const cssTempPath = cssPreprocessorOutputPath(srcTemp);
-      writeFileSync(cssTempPath, result.css);
       // 컴파일된 CSS 도 outdir 에 mirror 해서 dev server 가 서빙 가능하게.
       const cssRel = relative(pipelineRoot, cssTempPath);
-      mirrorFile(cssTempPath, join(outdir, cssRel));
+      const contents = Buffer.from(result.css);
+      writeOutputArtifacts(
+        [{ path: cssRel, contents }],
+        { entryPoints: [...sourceInputs, absPath], outdir, allowOverwrite: opts.allowOverwrite },
+        'bundle.js',
+        [],
+        undefined,
+        [{ root: pipelineRoot, dest: cssTempPath, contents }],
+      );
       return joinUrl(base, cssRel.replaceAll(sep, '/'));
     },
     hrefFor(absPath) {

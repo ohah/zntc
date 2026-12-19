@@ -31,8 +31,8 @@ const Mangler = @import("codegen/mod.zig").mangler;
 const module_parser = @import("parser/module.zig");
 const ts_auto_export = @import("parser/ts_auto_export.zig");
 const qualified_type_name = @import("transformer/qualified_type_name.zig");
-const LinkingMetadata = @import("bundler/linker.zig").LinkingMetadata;
-const rt = @import("bundler/runtime_helpers.zig");
+const LinkingMetadata = @import("bundler/domain/linking/linker.zig").LinkingMetadata;
+const rt = @import("bundler/domain/emission/runtime/runtime_helpers.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;
 const OwnedDiagnostic = @import("diagnostic.zig").OwnedDiagnostic;
 const string_list = @import("util/string_list.zig");
@@ -15881,7 +15881,7 @@ test "R1 standalone type import erasure externalizes the actual source value rea
         try analyzer.node_scope_provenance.put(a, global_read, source_origin);
         try std.testing.expect(try Validate.run(a, &transformer, &analyzer, output_root));
     }
-    var data: @import("bundler/module.zig").ModuleSemanticData = .{
+    var data: @import("bundler/domain/graph/module.zig").ModuleSemanticData = .{
         .symbols = analyzer.symbols,
         .scopes = analyzer.scopes.items,
         .scope_maps = analyzer.scope_maps.items,
@@ -15896,8 +15896,8 @@ test "R1 standalone type import erasure externalizes the actual source value rea
         .scope_history = analyzer.scope_history,
     };
     var wire: std.ArrayList(u8) = .empty;
-    try @import("bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var decoded = try @import("bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var decoded = try @import("bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     var repeated = try decoded.beginEdit(a, transformer.ast);
     decoded.applyEdit(try repeated.finish());
     try std.testing.expectEqual(.erased_import_binding, decoded.source_owned_retirements.get(source_sid).?.reason);
@@ -15970,7 +15970,7 @@ test "R1 lexical frame history replays actual temporary reparent epochs and reje
     }
 
     // The semantic cache and repeated COW editor retain the ordered epochs.
-    var data: @import("bundler/module.zig").ModuleSemanticData = .{
+    var data: @import("bundler/domain/graph/module.zig").ModuleSemanticData = .{
         .symbols = editor.symbols,
         .scopes = editor.scopes.items,
         .scope_maps = editor.scope_maps.items,
@@ -15983,8 +15983,8 @@ test "R1 lexical frame history replays actual temporary reparent epochs and reje
         .scope_history = history,
     };
     var wire: std.ArrayList(u8) = .empty;
-    try @import("bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var decoded = try @import("bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var decoded = try @import("bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     var repeated = try decoded.beginEdit(a, &parser.ast);
     decoded.applyEdit(try repeated.finish());
     var decoded_index = try History.validateAndIndex(a, &parser.ast, decoded.scopes, &decoded.scope_owner_map, &decoded.scope_history, null);
@@ -16209,10 +16209,10 @@ test "static capture alias retirement consumes actual producer journal and prese
     try std.testing.expect(Static.validateState(retired, t.ast, &live, editor.symbols.items, editor.symbol_ids.items, editor.scopes.items, &editor.scope_owner_map, editor.references.items));
     try std.testing.expect(try Retirement.validate(a, t.ast, &editor.source_owned_retirements, &live, editor.symbols.items, editor.symbol_ids.items, editor.scopes.items, editor.scope_maps.items, &editor.scope_owner_map, editor.references.items, &editor.helper_scope_map, .{ .node_scope_provenance = &editor.node_scope_provenance }));
     analyzer.applyEdit(try editor.finish());
-    var data: @import("bundler/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
+    var data: @import("bundler/domain/graph/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
     var wire: std.ArrayList(u8) = .empty;
-    try @import("bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var decoded = try @import("bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var decoded = try @import("bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     var cached_edit = try decoded.beginEdit(a, t.ast);
     decoded.applyEdit(try cached_edit.finish());
     try std.testing.expect(Static.validateState(decoded.source_owned_retirements.get(sid).?, t.ast, &live, decoded.symbols.items, decoded.symbol_ids, decoded.scopes, &decoded.scope_owner_map, decoded.references));
@@ -16478,10 +16478,10 @@ test "function name elision scope boundary rejects overstatement with journal hi
     try std.testing.expect(!overstated_boundary.hasCompleteOutputIdentityBeforeNames());
     for (generated_owner_nodes.items) |owner_node| try editor.scope_owner_map.put(a, owner_node, generated_scope);
     analyzer.applyEdit(try editor.finish());
-    var data: @import("bundler/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
+    var data: @import("bundler/domain/graph/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
     var wire: std.ArrayList(u8) = .empty;
-    try @import("bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var decoded = try @import("bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var decoded = try @import("bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     var cached_edit = try decoded.beginEdit(a, t.ast);
     decoded.applyEdit(try cached_edit.finish());
     try std.testing.expect(Names.validateState(decoded.source_owned_retirements.get(sid).?, t.ast, &live, decoded.symbols.items, decoded.symbol_ids, decoded.scopes, &decoded.scope_owner_map, decoded.references));
@@ -17137,8 +17137,8 @@ test "lazy iterator generated branch receipt rejects foreign graph tuples and su
         editor.source_owned_retirements.getPtr(sid).?.* = original;
     }
     analyzer.applyEdit(try editor.finish());
-    var data: @import("bundler/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
-    const codec = @import("bundler/semantic_codec.zig");
+    var data: @import("bundler/domain/graph/module.zig").ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .symbol_ids = analyzer.symbol_ids.items, .references = analyzer.references.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = analyzer.helper_scope_map, .node_scope_provenance = analyzer.node_scope_provenance, .source_owned_retirements = analyzer.source_owned_retirements, .scope_history = analyzer.scope_history };
+    const codec = @import("bundler/domain/cache/semantic_codec.zig");
     var wire: std.ArrayList(u8) = .empty;
     try codec.serialize(&data, &wire, a);
     const decoded = try codec.deserialize(wire.items, a);
@@ -17158,7 +17158,7 @@ test "lazy iterator generated branch receipt rejects foreign graph tuples and su
 
 test "artifact generator runtime shares its producer binding while preserving names and lexical cells" {
     const a = std.testing.allocator;
-    const helpers = @import("bundler/test_helpers.zig");
+    const helpers = @import("bundler/tests/test_helpers.zig");
     const source =
         "var __generator=7;" ++
         "function* frame(){yield {read:function(){return value},snapshot:function(){return snapshot},advance:function(){value++}};let value=1;const snapshot=value}" ++

@@ -346,10 +346,34 @@ function auditRetainedConstCandidateGate(source, label) {
     `${label}: non-OOM identity-check errors must abort the candidate`,
   );
   const incomplete = transaction.body.indexOf('if (!complete) return false;');
-  const publish = transaction.body.indexOf('prepared.publish();');
+  // The canonical-export owner calls Install.run synchronously. A stale
+  // registration must abort before the module or its runtime mirror changes.
+  const compact = transaction.body.replace(/\s+/g, '');
+  const checks = [
+    'if(!complete)returnfalse;',
+    'constpublication=(tryruntime_registration.preparePublication(self.graph.allocator,self.graph,m,candidate))orelsereturnfalse;',
+    'if(!publication.isCurrent())returnfalse;',
+    'constInstall=struct{',
+    'fnrun(context:*anyopaque)bool{',
+    'if(!install.registration.isCurrent())returnfalse;',
+    'install.prepared_module.publish();install.registration.publishAssumePrepared();returntrue;',
+    'varinstall=Install{.prepared_module=&prepared,.registration=publication};',
+    'if(!tryself.links.publishCanonicalModule(m,candidate,.{.context=&install,.install=Install.run}))returnfalse;',
+  ];
+  let cursor = 0;
+  for (const required of checks) {
+    const at = compact.indexOf(required, cursor);
+    requireCondition(
+      at >= 0,
+      `${label}: missing or misordered const publication check ${required}`,
+    );
+    cursor = at + required.length;
+  }
   requireCondition(
-    incomplete >= 0 && publish > incomplete,
-    `${label}: candidate publication must follow the skip-minify rejection barrier`,
+    incomplete >= 0 &&
+      (compact.match(/\.(?:publish|publishAssumePrepared|publishCanonicalModule)\(/g) ?? [])
+        .length === 3,
+    `${label}: unexpected extra const publication`,
   );
 }
 
@@ -468,7 +492,7 @@ function auditSingleInitialAnalysis(source, file, expectedCall, root) {
   );
 }
 
-function auditPrepass(source, label = 'src/bundler/graph/transform_prepass.zig') {
+function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepass.zig') {
   const code = maskZigNonCode(source);
   const productionSites = analyzerSitesReachableFrom(source, ['run'], label);
   const run = functionBody(code, 'run', label);
@@ -703,6 +727,7 @@ function auditPrepass(source, label = 'src/bundler/graph/transform_prepass.zig')
   );
 }
 
+let rejectedMutations = 0;
 function tryReject(fn, label) {
   let rejected = false;
   try {
@@ -711,6 +736,7 @@ function tryReject(fn, label) {
     rejected = true;
   }
   requireCondition(rejected, `${label} was not detected`);
+  rejectedMutations++;
 }
 
 // Independent compiler-owned output ASTs are a FIRST-analysis domain, not
@@ -718,7 +744,7 @@ function tryReject(fn, label) {
 // Keep this function standalone so current-main's stricter retained-graph
 // gates can receive this addition without replacing their older call sites.
 function auditCompilerOutputProgram(program, chunks, emitter) {
-  const label = 'src/bundler/compiler_output_program.zig';
+  const label = 'src/bundler/domain/emission/compiler_output_program.zig';
   const masked = maskZigNonCode(program);
   const scriptEntry = functionBody(masked, 'create', label).body.replace(/\s+/g, '');
   const moduleEntry = functionBody(masked, 'createModule', label).body.replace(/\s+/g, '');
@@ -801,9 +827,9 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
   // Both programs export a type named Program. Check the actual source
   // import at each live call site, so one program cannot stand in for another.
   const creators = [
-    ['makePublicEntryFacadeOutput', '../compiler_output_program.zig'],
-    ['rewriteDynamicImports', '../compiler_output_program.zig'],
-    ['emitSynchronousPmChunk', '../synchronous_module_wrapper_program.zig'],
+    ['makePublicEntryFacadeOutput', 'compiler_output_program.zig'],
+    ['rewriteDynamicImports', 'compiler_output_program.zig'],
+    ['emitSynchronousPmChunk', 'runtime/synchronous_module_wrapper_program.zig'],
   ];
   const calls = [...chunkCode.matchAll(/\bProgram\s*\.\s*create\s*\(/g)];
   requireCondition(
@@ -811,7 +837,7 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
     'compiler output programs: unexpected creation site count',
   );
   for (const [method, expected] of creators) {
-    const { start, end } = functionBody(chunkCode, method, 'emitter/chunks.zig');
+    const { start, end } = functionBody(chunkCode, method, 'domain/emission/chunks.zig');
     const sites = calls.filter(({ index }) => index >= start && index < end);
     requireCondition(
       sites.length === 1,
@@ -831,9 +857,9 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
 }
 
 function selfTestCompilerOutputProgram() {
-  const program = readFileSync(join(root, 'src/bundler/compiler_output_program.zig'), 'utf8');
-  const chunks = readFileSync(join(root, 'src/bundler/emitter/chunks.zig'), 'utf8');
-  const emitter = readFileSync(join(root, 'src/bundler/emitter.zig'), 'utf8');
+  const program = readFileSync(join(root, 'src/bundler/domain/emission/compiler_output_program.zig'), 'utf8');
+  const chunks = readFileSync(join(root, 'src/bundler/domain/emission/chunks.zig'), 'utf8');
+  const emitter = readFileSync(join(root, 'src/bundler/domain/emission/output_file.zig'), 'utf8');
   auditCompilerOutputProgram(program, chunks, emitter);
   const poisons = [
     [
@@ -875,13 +901,13 @@ function selfTestCompilerOutputProgram() {
     ],
     [
       'chunks',
-      '@import("../synchronous_module_wrapper_program.zig").Program.create',
-      '@import("../compiler_output_program.zig").Program.create',
+      '@import("runtime/synchronous_module_wrapper_program.zig").Program.create',
+      '@import("compiler_output_program.zig").Program.create',
     ],
     [
       'chunks',
-      '@import("../compiler_output_program.zig").Program.create',
-      '@import("../synchronous_module_wrapper_program.zig").Program.create',
+      '@import("compiler_output_program.zig").Program.create',
+      '@import("runtime/synchronous_module_wrapper_program.zig").Program.create',
     ],
     [
       'chunks',
@@ -916,7 +942,7 @@ function selfTestCompilerOutputProgram() {
     requireCondition(rejected, `compiler program self-test accepted ${target}: ${before}`);
   }
   console.log(
-    'independent compiler output program audit self-test PASS (15 hostile mutations rejected)',
+    `independent compiler output program audit self-test PASS (${poisons.length} hostile mutations rejected)`,
   );
 }
 
@@ -1010,7 +1036,13 @@ function selfTest() {
     `const identity_complete = retainedConstCandidateHasNormalForm() catch |err| { ` +
     `if (err == error.OutOfMemory) return err; break :blk false; }; ` +
     `if (!identity_complete) break :blk false; break :blk true; ` +
-    `} else true; if (!complete) return false; prepared.publish(); }\n`;
+    `} else true; if (!complete) return false; ` +
+    `const publication = (try runtime_registration.preparePublication(self.graph.allocator, self.graph, m, candidate)) orelse return false; ` +
+    `if (!publication.isCurrent()) return false; const Install = struct { ` +
+    `fn run(context: *anyopaque) bool { if (!install.registration.isCurrent()) return false; ` +
+    `install.prepared_module.publish(); install.registration.publishAssumePrepared(); return true; } }; ` +
+    `var install = Install{ .prepared_module = &prepared, .registration = publication }; ` +
+    `if (!try self.links.publishCanonicalModule(m, candidate, .{ .context = &install, .install = Install.run })) return false; }\n`;
   const retainedConst = retainedConstGateFixture + retainedConstTransactionFixture;
   auditRetainedConstCandidateGate(retainedConst, 'fixture/const_materialize.zig');
   const mutateScopeBoundary = (source, field, mutation) => {
@@ -1833,10 +1865,30 @@ function selfTest() {
     ],
     [
       retainedConst.replace(
-        'if (!complete) return false; prepared.publish();',
+        'if (!complete) return false;',
         'prepared.publish(); if (!complete) return false;',
       ),
       'retained const publication moved before the abort barrier',
+    ],
+    [
+      retainedConst.replace('if (!install.registration.isCurrent()) return false;', ''),
+      'stale runtime registration accepted',
+    ],
+    [
+      retainedConst.replace('install.registration.publishAssumePrepared();', ''),
+      'runtime registration omitted from canonical publication',
+    ],
+    [
+      retainedConst.replace('.prepared_module = &prepared', '.prepared_module = &foreign'),
+      'foreign module installed into a canonical transaction',
+    ],
+    [
+      retainedConst.replace('.install = Install.run', '.install = Other.run'),
+      'canonical publication skipped the validated callback',
+    ],
+    [
+      retainedConst.replace('if (!complete) return false;', 'if (!complete) return true;'),
+      'incomplete const candidate falsely reported as committed',
     ],
   ];
   for (const [mutant, label] of retainedMutants) {
@@ -1994,7 +2046,7 @@ function selfTest() {
     'analyzer hidden behind a qualified same-file helper call',
   );
   console.log(
-    'semantic reanalysis and output-gate audit self-test PASS (144 hostile mutations rejected)',
+    `semantic reanalysis and output-gate audit self-test PASS (${rejectedMutations} hostile mutations rejected)`,
   );
 }
 
@@ -2011,30 +2063,30 @@ if (process.argv.includes('--self-test')) {
 try {
   selfTest();
   const transpile = readFileSync(join(root, 'src/transpile.zig'), 'utf8');
-  const parseModule = readFileSync(join(root, 'src/bundler/graph/parse_module.zig'), 'utf8');
-  const jsonModule = readFileSync(join(root, 'src/bundler/graph/json_module.zig'), 'utf8');
-  const prepass = readFileSync(join(root, 'src/bundler/graph/transform_prepass.zig'), 'utf8');
+  const parseModule = readFileSync(join(root, 'src/bundler/domain/graph/parse_module.zig'), 'utf8');
+  const jsonModule = readFileSync(join(root, 'src/bundler/domain/graph/json_module.zig'), 'utf8');
+  const prepass = readFileSync(join(root, 'src/bundler/domain/graph/transform_prepass.zig'), 'utf8');
   const constMaterialize = readFileSync(
-    join(root, 'src/bundler/tree_shaker/const_materialize.zig'),
+    join(root, 'src/bundler/domain/tree_shaking/const_materialize.zig'),
     'utf8',
   );
-  const treeShaker = readFileSync(join(root, 'src/bundler/tree_shaker.zig'), 'utf8');
+  const treeShaker = readFileSync(join(root, 'src/bundler/domain/tree_shaking/tree_shaker.zig'), 'utf8');
 
   auditCompilerOutputProgram(
-    readFileSync(join(root, 'src/bundler/compiler_output_program.zig'), 'utf8'),
-    readFileSync(join(root, 'src/bundler/emitter/chunks.zig'), 'utf8'),
-    readFileSync(join(root, 'src/bundler/emitter.zig'), 'utf8'),
+    readFileSync(join(root, 'src/bundler/domain/emission/compiler_output_program.zig'), 'utf8'),
+    readFileSync(join(root, 'src/bundler/domain/emission/chunks.zig'), 'utf8'),
+    readFileSync(join(root, 'src/bundler/domain/emission/output_file.zig'), 'utf8'),
   );
   auditTranspile(transpile);
   auditSingleInitialAnalysis(
     parseModule,
-    'src/bundler/graph/parse_module.zig',
+    'src/bundler/domain/graph/parse_module.zig',
     'SemanticAnalyzer.init(arena_alloc, &parser.ast)',
     'parseModule',
   );
   auditSingleInitialAnalysis(
     jsonModule,
-    'src/bundler/graph/json_module.zig',
+    'src/bundler/domain/graph/json_module.zig',
     'SemanticAnalyzer.init(arena_alloc, &(module.ast.?))',
     'parse',
   );
@@ -2044,18 +2096,18 @@ try {
     functionBody(
       constMaterializeCode,
       'prepareJournalConstMinification',
-      'src/bundler/tree_shaker/const_materialize.zig',
+      'src/bundler/domain/tree_shaking/const_materialize.zig',
     ).body,
-    'src/bundler/tree_shaker/const_materialize.zig: minifying const gate',
+    'src/bundler/domain/tree_shaking/const_materialize.zig: minifying const gate',
   );
   auditRetainedConstCandidateGate(
     constMaterialize,
-    'src/bundler/tree_shaker/const_materialize.zig',
+    'src/bundler/domain/tree_shaking/const_materialize.zig',
   );
   auditAnalyzerFreePath(
     prepass,
     ['materializeFromCachedAst', 'prepareNodeBufferCapabilityFold'],
-    'src/bundler/graph/transform_prepass.zig retained graph owners',
+    'src/bundler/domain/graph/transform_prepass.zig retained graph owners',
   );
   auditAnalyzerFreePath(
     constMaterialize,
@@ -2064,12 +2116,12 @@ try {
       'propagateNumericExportConstFacts',
       'materializeNumericConstFactsWorklist',
     ],
-    'src/bundler/tree_shaker/const_materialize.zig',
+    'src/bundler/domain/tree_shaking/const_materialize.zig',
   );
   auditAnalyzerFreePath(
     treeShaker,
     ['applyNodeBufferCapabilityFacts'],
-    'src/bundler/tree_shaker.zig',
+    'src/bundler/domain/tree_shaking/tree_shaker.zig',
   );
   console.log('semantic reanalysis and output-gate audit PASS');
 } catch (error) {

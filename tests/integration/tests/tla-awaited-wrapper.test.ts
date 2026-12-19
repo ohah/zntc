@@ -29,6 +29,20 @@ const cases: Record<string, { dep: string; entry: string }> = {
     dep: 'const base = await Promise.resolve(10);\nclass Inner { v() { return base; } }\nexport class K { static s = 1; m() { return new Inner().v() + K.s; } }\nexport function make() { return new K().m(); }',
     entry: "import { make } from './dep.mjs';\nconsole.log(make());",
   },
+  'an exported class with no internal references survives minification': {
+    dep: 'await 0;\nexport class C {}',
+    entry: "import { C } from './dep.mjs';\nconsole.log(new C() instanceof C);",
+  },
+  'class methods retain their own binding when the export is reassigned': {
+    dep: 'await 0;\nexport class Original { static self() { return Original; } }\nexport const Saved = Original;\nOriginal = class Replacement {};',
+    entry:
+      "import { Original, Saved } from './dep.mjs';\nconsole.log(Saved.self() === Saved, Original !== Saved);",
+  },
+  'the class self binding cannot be reassigned from a method': {
+    dep: 'await 0;\nclass Inner { static replace() { Inner = null; } }\nexport function replace() { Inner.replace(); }',
+    entry:
+      "import { replace } from './dep.mjs';\ntry { replace(); } catch (e) { console.log(e.name); }",
+  },
   'a live binding assigned after the await': {
     dep: 'export let n = 0;\nn = await Promise.resolve(5);\nexport function inc() { n++; }',
     entry: "import { n, inc } from './dep.mjs';\nconsole.log(n); inc(); console.log(n);",
@@ -42,7 +56,7 @@ const cases: Record<string, { dep: string; entry: string }> = {
     entry: "import d from './dep.mjs';\nconsole.log('entry', d);",
   },
   'inferred names of exported values': {
-    dep: 'await 0;\nexport const fn = () => {};\nexport const fe = function () {};\nexport class Cls {}\nexport function get() { return [fn.name, fe.name, Cls.name]; }',
+    dep: 'await 0;\nexport const fn = () => {};\nexport const fe = function () {};\nexport class Cls {}\nexport const Anon = class {};\nexport function get() { return [fn.name, fe.name, Cls.name, Anon.name]; }',
     entry: "import { get } from './dep.mjs';\nconsole.log(JSON.stringify(get()));",
   },
   'a function reading a nested var stays in the wrapper': {
@@ -64,6 +78,37 @@ describe('a lowered top-level-await module runs in order inside its wrapper (#55
 
   for (const target of ['es2016', 'es2015', 'es5']) {
     for (const minify of [false, true]) {
+      test(`class heritage sees the uninitialized self binding, ${target}${minify ? ', minify' : ''}`, async () => {
+        const created = await createFixture({
+          'dep.mjs': 'await 0;\nexport class Derived extends Derived {}',
+          'entry.mjs': "import { Derived } from './dep.mjs';\nconsole.log(Derived);",
+        });
+        cleanup = created.cleanup;
+        const result = await runZntc([
+          '--bundle',
+          join(created.dir, 'entry.mjs'),
+          '--format=esm',
+          `--target=${target}`,
+          ...(minify ? ['--minify'] : []),
+          '-o',
+          join(created.dir, 'out.mjs'),
+        ]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        for (const file of ['entry.mjs', 'out.mjs']) {
+          const run = spawnSync(
+            'node',
+            [
+              '--input-type=module',
+              '-e',
+              `await import('./${file}').catch(e => console.log(e.name));`,
+            ],
+            { cwd: created.dir, encoding: 'utf8' },
+          );
+          expect(run.status, run.stderr).toBe(0);
+          expect(run.stdout).toBe('ReferenceError\n');
+        }
+      });
+
       for (const [name, { dep, entry }] of Object.entries(cases)) {
         // Minification renames the values whose `name` the case prints.
         if (minify && name === 'inferred names of exported values') continue;

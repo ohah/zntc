@@ -17,7 +17,7 @@ const std = @import("std");
 const Span = @import("lexer/token.zig").Span;
 const diag_mod = @import("diagnostic.zig");
 const Diagnostic = diag_mod.Diagnostic;
-const BundlerDiagnostic = @import("bundler/types.zig").BundlerDiagnostic;
+const BundlerDiagnostic = @import("bundler/domain/types.zig").BundlerDiagnostic;
 const error_codes = @import("error_codes.zig");
 
 pub const Label = diag_mod.Label;

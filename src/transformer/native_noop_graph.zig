@@ -4,7 +4,7 @@ const ast = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const symbols = @import("../semantic/symbol.zig");
 const scope = @import("../semantic/scope.zig");
-const module = @import("../bundler/module.zig");
+const module = @import("../bundler/domain/graph/module.zig");
 const Options = @import("transformer.zig").TransformOptions;
 const N = ast.NodeIndex;
 pub const Owner = struct { node: N, scope: u32 };
@@ -19,7 +19,7 @@ pub const Metadata = struct {
         return .{ .typescript = tree.is_typescript, .jsx = tree.has_jsx, .jsx_key_after_spread = tree.has_jsx_key_after_spread, .decorators = tree.has_decorator, .flow_enum = tree.has_flow_enum_declaration, .flow_runtime_transform = tree.has_flow_runtime_transform };
     }
 };
-pub const ModuleFrame = struct { pointer: *const module.Module, index: @import("../bundler/types.zig").ModuleIndex };
+pub const ModuleFrame = struct { pointer: *const module.Module, index: @import("../bundler/domain/types.zig").ModuleIndex };
 pub const Source = struct {
     ast: *const ast.Ast,
     output: ?*const ast.Ast = null,
@@ -319,7 +319,7 @@ pub fn beforeBinder(self: anytype, root: N) !bool {
     defer owners.deinit(self.allocator);
     for (source.owners) |owner| try owners.put(self.allocator, @backingInt(mapped(self, owner.node) orelse owner.node), owner.scope);
     const view = .{ .symbols = .{ .items = syms }, .scopes = scopes, .references = refs, .symbol_ids = self.symbol_ids.items, .scope_owner_map = owners, .class_self_symbol_map = self.class_self_symbol_map };
-    const projected = (try @import("../bundler/statement_owner_projection.zig").project(self.allocator, self.ast, root, &view)) orelse return false;
+    const projected = (try @import("../bundler/domain/linking/statement_owner_projection.zig").project(self.allocator, self.ast, root, &view)) orelse return false;
     defer self.allocator.free(projected);
     return equal(symbols.Reference, source.references, projected);
 }

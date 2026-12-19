@@ -358,13 +358,36 @@ describe('Bundler (minimal)', () => {
     await initBundler(bundlerFixtureVfs, wasmBytes);
   });
 
-  test('bundlerVersion = ABI v7 (에러 진단 시 부분 출력 미공개)', () => {
-    expect(bundlerVersion()).toBe(7);
+  test('bundlerVersion = ABI v8 (청크와 추가 파일 함께 반환)', () => {
+    expect(bundlerVersion()).toBe(8);
+  });
+
+  test('a stale WASM binary is rejected before initialization and a retry can succeed', () => {
+    // A fresh process isolates the singleton from the initialized fixture.
+    const run = Bun.spawnSync(
+      [
+        process.execPath,
+        '-e',
+        `import { initBundler, bundlerVersion, VirtualFileSystem } from './index.ts';
+         import assert from 'node:assert/strict';
+         // (module (func (export "bundler_version") (result i32) i32.const 7))
+         const stale = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,7,19,1,15,
+           ...new TextEncoder().encode('bundler_version'),0,0,10,6,1,4,0,65,7,11]);
+         const vfs = new VirtualFileSystem();
+         await assert.rejects(initBundler(vfs, stale), /expected bundler ABI 8, got 7/);
+         assert.throws(bundlerVersion, /not initialized/);
+         await initBundler(vfs, await Bun.file('../../zig-out/bin/zntc-bundler.wasm').arrayBuffer());
+         assert.equal(bundlerVersion(), 8);`,
+      ],
+      { cwd: import.meta.dir },
+    );
+    expect(run.exitCode, run.stderr.toString()).toBe(0);
   });
 
   test('build: 단일 entry → bundle 코드 (TS 어노테이션 strip + 모듈 wrap)', () => {
     const result = build('/index.ts');
     expect(result).not.toBeNull();
+    expect(Object.keys(result!)).toEqual(['code']);
     // 번들러는 entry 모듈을 wrap 해서 single bundle 로 emit.
     // 정확한 wrap 형식은 bundler 구현에 종속 — 핵심 시맨틱만 검증.
     expect(result?.code).toContain('const x = 42;');
@@ -632,6 +655,138 @@ describe('Bundler (minimal)', () => {
     bundlerFixtureVfs.set('/missing2/entry.ts', `export { nope } from './gone';`);
     expect(buildChunks('/missing2/entry.ts')).not.toBeNull();
     expect(bundlerLastErrorMessage()).toContain('ZNTC0100');
+  });
+
+  test('Worker files are returned once with executable paths by both bundler APIs', () => {
+    const vfs = bundlerFixtureVfs;
+    const entry = '/worker-output/main.js';
+    vfs.set(entry, 'new Worker(new URL("./job.js", import.meta.url), {type:"module"});');
+    vfs.set('/worker-output/job.js', 'console.log("job ran");');
+    const result = build(entry);
+    const files = buildChunks(entry);
+    expect(result?.files).toHaveLength(1);
+    expect(files).toEqual([{ path: 'bundle.js', code: result!.code }, ...result!.files!]);
+    expect(bundlerLastErrorMessage()).toBe('');
+    const worker = result!.files![0];
+    expect(worker.kind).toBe('asset');
+    expect(result!.code).toContain('./' + worker.path);
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-wasm-worker-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
+      for (const file of files!) writeFileSync(join(dir, file.path), file.code);
+      writeFileSync(
+        join(dir, 'launch.mjs'),
+        'import { Worker } from "node:worker_threads"; globalThis.Worker = Worker; await import("./bundle.js");',
+      );
+      const run = Bun.spawnSync(['node', join(dir, 'launch.mjs')]);
+      expect(run.exitCode, run.stderr.toString()).toBe(0);
+      expect(run.stdout.toString().trim()).toBe('job ran');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a failed Worker blocks both APIs and the next build can recover with maps', () => {
+    const vfs = bundlerFixtureVfs;
+    const entry = '/worker-recovery/main.js';
+    vfs.set(entry, 'new Worker(new URL("./job.js", import.meta.url), {type:"module"});');
+    const options = { sourcemap: true };
+    for (const api of [build, buildChunks]) {
+      expect(api(entry, options)).toBeNull();
+      expect(bundlerLastErrorMessage()).toContain('ZNTC0100');
+    }
+    vfs.set('/worker-recovery/job.js', 'import {task} from "./dep.js"; console.log(task);');
+    vfs.set('/worker-recovery/dep.js', 'export const another = 1;');
+    for (const api of [build, buildChunks]) {
+      expect(api(entry, options)).toBeNull();
+      expect(bundlerLastErrorMessage()).toContain('ZNTC0101');
+    }
+    vfs.set('/worker-recovery/dep.js', 'export const task = 1;');
+    const result = build(entry, options)!;
+    expect(bundlerLastErrorMessage()).toBe('');
+    const worker = result.files!.find((file) => file.path.endsWith('.js'))!;
+    expect(result.code).toContain('./' + worker.path);
+    expect(result.files!.map((file) => file.path).sort()).toEqual([
+      'bundle.js.map',
+      worker.path,
+      worker.path + '.map',
+    ]);
+    expect(buildChunks(entry, options)).toEqual([
+      { path: 'bundle.js', code: result.code },
+      ...result.files!,
+    ]);
+    expect(bundlerLastErrorMessage()).toBe('');
+  });
+
+  test('a blocking export error is visible even after an externalized unresolved import', () => {
+    const entry = '/mixed-errors/main.js';
+    bundlerFixtureVfs.set(
+      entry,
+      'import "not-in-vfs"; import {gone} from "./dep.js"; console.log(gone)',
+    );
+    bundlerFixtureVfs.set('/mixed-errors/dep.js', 'export const kept = 1;');
+    for (const api of [build, buildChunks]) {
+      expect(api(entry)).toBeNull();
+      expect(bundlerLastErrorMessage()).toContain('ZNTC0101');
+      expect(api('/index.ts')).not.toBeNull();
+      expect(bundlerLastErrorMessage()).toBe('');
+    }
+  });
+
+  test('a requested sourcemap follows its owning file', () => {
+    const files = buildChunks('/index.ts', { sourcemap: true });
+    expect(files?.map((f) => f.path)).toEqual(['bundle.js', 'bundle.js.map']);
+    expect(files![1].kind).toBe('sourcemap');
+    expect(JSON.parse(files![1].code).version).toBe(3);
+    expect(build('/index.ts', { sourcemap: true })).toEqual({
+      code: files![0].code,
+      files: [files![1]],
+    });
+  });
+
+  test('assets round-trip arbitrary bytes and valid UTF-8 with a BOM and control characters', () => {
+    const entry = '/assets/main.js';
+    bundlerFixtureVfs.set(entry, 'import img from "./pic.png"; export const url = img;');
+    for (const [bytes, encoding] of [
+      [Uint8Array.from({ length: 8192 }, (_, i) => i % 256), 'base64'],
+      [new TextEncoder().encode('\uFEFF\x00\x01☃🎄\\\n\r"'.repeat(512)), undefined],
+    ] as const) {
+      bundlerFixtureVfs.set('/assets/pic.png', bytes);
+      const result = build(entry)!;
+      expect(result.files).toHaveLength(1);
+      const [asset] = result.files!;
+      expect(asset.kind).toBe('asset');
+      expect(asset.encoding).toBe(encoding);
+      expect(result.code).toContain(asset.path);
+      expect(new Uint8Array(Buffer.from(asset.code, asset.encoding))).toEqual(bytes);
+      expect(buildChunks(entry)).toEqual([{ path: 'bundle.js', code: result.code }, asset]);
+    }
+  });
+
+  test('build never mistakes a preserved dependency or split chunk for the entry', () => {
+    const entry = '/multiple/main.js';
+    bundlerFixtureVfs.set('/multiple/dep.js', 'export const value = 31;');
+    bundlerFixtureVfs.set('/multiple/lazy.js', 'export const deferred = 2;');
+    bundlerFixtureVfs.set(
+      entry,
+      'import {value} from "./dep.js"; export const main = value; export const load = () => import("./lazy.js");',
+    );
+    for (const mode of [{ preserveModules: true }, { codeSplitting: true }]) {
+      const options = { ...mode, sourcemap: true };
+      expect(build(entry, options)).toBeNull();
+      expect(bundlerLastErrorMessage()).toContain('build_chunks');
+      const files = buildChunks(entry, options)!;
+      expect(bundlerLastErrorMessage()).toBe('');
+      const chunks = files.filter((file) => !file.kind);
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.find((file) => file.path === 'main.js')?.code).toContain('main');
+      expect(chunks.some((file) => file.code.includes('deferred'))).toBe(true);
+      for (const chunk of chunks) {
+        const map = files.find((file) => file.path === chunk.path + '.map');
+        expect(map?.kind).toBe('sourcemap');
+        expect(JSON.parse(map!.code).file).toBe(chunk.path);
+      }
+    }
   });
 
   test('buildChunks: codeSplitting → 동적 import 가 별도 chunk 로 분리', () => {

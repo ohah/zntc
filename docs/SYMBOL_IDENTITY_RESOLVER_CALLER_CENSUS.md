@@ -6,7 +6,7 @@ This is the live semantic-name caller census for [#6003](https://github.com/ohah
 
 - [`Codegen.finalSymbolName`](../src/codegen/codegen.zig#L441) resolves a name from an exact `SymbolId`.
 - Standalone late names are collected by [`buildStandaloneLateOutputNameOverrides`](../src/transpile.zig#L1212). It accepts only bindings registered for late output naming; dynamic scopes keep an early spelling.
-- Bundler output hints are finalized by [`resolvePostGraphOutputHintNames`](../src/bundler/linker.zig#L3044), then the linker renames the exact graph symbol.
+- Bundler output hints are finalized by [`resolvePostGraphOutputHintNames`](../src/bundler/domain/linking/linker.zig#L3044), then the linker renames the exact graph symbol.
 - Graphless and semantic-less paths have no `SymbolId`; they choose an early spelling and keep collision checks. They are not missing identity handoffs on the semantic path.
 
 ## Semantic resolver callers

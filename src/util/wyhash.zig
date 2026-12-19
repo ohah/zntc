@@ -2,7 +2,7 @@
 //!
 //! `std.hash.Wyhash`의 반복 패턴을 한 곳에 모은다 — 64-bit one-shot,
 //! 8자리 hex 요약(content hash placeholder), 파일 스트리밍 해시.
-//! 스트리밍 스킵 해싱(`bundler/emitter/chunks.zig`)처럼 특수한 경우는
+//! 스트리밍 스킵 해싱(`bundler/domain/emission/chunks.zig`)처럼 특수한 경우는
 //! 여기에 넣지 않는다.
 
 const std = @import("std");

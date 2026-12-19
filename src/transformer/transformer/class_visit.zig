@@ -64,7 +64,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
         !lower_public_fields)
     {
         const raw_name_idx = self.readNodeIdx(e, ast_mod.ClassExtra.name);
-        var new_name = if (shouldDropClassExprName(self, node.tag, raw_name_idx))
+        var new_name = if (shouldDropClassExprName(self, source_idx, node.tag, raw_name_idx))
             ast_mod.NodeIndex.none
         else
             try self.visitNode(raw_name_idx);
@@ -843,11 +843,16 @@ pub fn prepareClassExprWrapperScope(self: *Transformer, source_idx: NodeIndex, s
     return wrapper_scope;
 }
 
-pub fn shouldDropClassExprName(self: *Transformer, tag: Tag, name_idx: NodeIndex) bool {
+pub fn shouldDropClassExprName(self: *Transformer, source_idx: NodeIndex, tag: Tag, name_idx: NodeIndex) bool {
     if (!self.options.minify_syntax) return false;
     if (self.options.keep_names) return false;
     if (tag != .class_expression) return false;
     if (name_idx.isNone()) return false;
+    // A wrapper can revisit a declaration lowered to a named expression.
+    // Its new name is the physical anchor of the declaration's inner SID.
+    if (self.scope_owner_origins.get(@backingInt(source_idx))) |origin| {
+        if (self.ast.nodes.items[origin].tag == .class_declaration) return false;
+    }
     const node_i = @backingInt(name_idx);
     if (node_i >= self.symbol_ids.items.len) return false;
     const sym_id = self.symbol_ids.items[node_i] orelse return false;

@@ -10,7 +10,7 @@ thread 에서 병렬로 일어나지만 그래프 자체는 한 번 빌드된 �
 ## 1. Storage
 
 ```zig
-// src/bundler/module_list.zig 의 커스텀 자료구조 (graph/state.zig 정의).
+// src/bundler/domain/graph/module_list.zig 의 커스텀 자료구조 (graph/state.zig 정의).
 pub const ModuleList = StableSegmentedList(Module);
 pub const ModuleGraph = struct {
     modules: ModuleList = .{},
@@ -29,7 +29,7 @@ append 가 절대 realloc 을 일으키지 않는다. 결과로 **한 번 등록
 > thread 가 `at(i)` 로 그 shelf 배열을 읽는 중이면 stale pointer → segfault
 > (CI Stress 테스트에서 재현된 race). 그래서 커스텀 `StableSegmentedList`
 > (shelf 배열을 고정 크기 `[MAX_SHELVES]?[*]T` 로 선언) 로 교체됐다. 배경은
-> `src/bundler/module_list.zig` / `src/bundler/graph.zig` 헤더 참조.
+> `src/bundler/domain/graph/module_list.zig` / `src/bundler/domain/graph/graph.zig` 헤더 참조.
 
 비교로 더 이전의 `std.ArrayList(Module)` 은 capacity 초과 시 realloc → memcpy 가
 일어나서, worker 가 capture 한 포인터를 dangling 으로 만들었다.
@@ -206,7 +206,7 @@ try graph.linkDependency(from_idx, to_idx);
 
 ## 8. 테스트 helper
 
-`src/bundler/chunk_test.zig` 의 `TestGraph` 는 slice 기반 테스트 데이터를
+`src/bundler/tests/chunk_test.zig` 의 `TestGraph` 는 slice 기반 테스트 데이터를
 `ModuleGraph` 로 wrap 하는 **owning wrapper**. 동작:
 
 ```zig
@@ -241,9 +241,9 @@ caller 는 `defer for (&modules) |*m| m.deinit(alloc);` 금지 (double-free).
 - `#1779` 에픽 PR: `#1780` (accessor 뼈대), `#1781` (call site 교체),
   `#1782` (slice API 제거), `#1783` (segmented storage 도입), `#1784` (ModuleList 상수).
   이후 `std.SegmentedList` 의 shelf pointer 배열 unstable 문제가 발견돼 커스텀
-  `StableSegmentedList` 로 교체됐다 (`src/bundler/module_list.zig`).
-- `src/bundler/graph.zig` — storage + read/mutation 진입점
-- `src/bundler/graph/accessors.zig` — `moduleAtMut` 등 storage owner 내부 헬퍼
-- `src/bundler/phase.zig` — `ModulePhase` 정의
-- `src/bundler/module.zig` — Module struct + 메서드
+  `StableSegmentedList` 로 교체됐다 (`src/bundler/domain/graph/module_list.zig`).
+- `src/bundler/domain/graph/graph.zig` — storage + read/mutation 진입점
+- `src/bundler/domain/graph/accessors.zig` — `moduleAtMut` 등 storage owner 내부 헬퍼
+- `src/bundler/domain/phase.zig` — `ModulePhase` 정의
+- `src/bundler/domain/graph/module.zig` — Module struct + 메서드
 - 비교: rolldown (Rust borrow checker), esbuild (Go GC + SoA), Bun (수동 invariant)

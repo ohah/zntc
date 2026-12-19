@@ -243,8 +243,8 @@ const original_runtime_cases = [_][]const u8{
 };
 
 test "object builtin producer original ten runtime plain and identifiers" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     for (original_runtime_cases, 0..) |source, index| {
         for ([_]bool{ false, true }) |minify| {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -281,8 +281,8 @@ test "object builtin producer original ten runtime plain and identifiers" {
 }
 
 test "object home wrappers move named function environments with live parameter frames" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const sources = [_][]const u8{
         "const p={value:3};const o={__proto__:p,get['x'](){return super.value},f:function Named(value=7){return[Named.name,value]}};console.log(o.x,JSON.stringify(o.f()))",
         "const p={value:3};const o={__proto__:p,get['x'](){return super.value},f:function Named(value=()=>Named){return[value()===Named,Named.name]}};console.log(o.x,JSON.stringify(o.f()))",

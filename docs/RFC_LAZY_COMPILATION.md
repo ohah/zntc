@@ -1,7 +1,7 @@
 # RFC: Lazy Compilation — dev 서버 온디맨드 청크 컴파일 (A안: parse 지연)
 
 상태: **DRAFT · A안 재설계 · PR-1/PR-2 완료, PR-3+ 재정렬** · 분류: dev UX / bundler
-관련: `src/server/dev_server.zig`, `src/bundler/bundler.zig`, `src/bundler/chunk.zig`, `src/bundler/emitter/chunks.zig`, `src/bundler/graph/build_flow.zig`, `src/bundler/incremental.zig`, `src/bundler/linker.zig`, `src/bundler/runtime_helpers.zig`
+관련: `src/server/dev_server.zig`, `src/bundler/composition.zig`, `src/bundler/domain/chunk/chunk.zig`, `src/bundler/domain/emission/chunks.zig`, `src/bundler/domain/graph/build_flow.zig`, `src/bundler/application/incremental.zig`, `src/bundler/domain/linking/linker.zig`, `src/bundler/domain/emission/runtime/runtime_helpers.zig`
 
 > **개정 이력**: 본 RFC 의 1차안(MVP)은 "parse eager, transform/codegen/emit 만 지연"이었다.
 > 측정(§1.3) 결과 parse 가 dev 빌드의 **81~93%** 를 차지해 MVP 의 cold-start 이득이 ~20% 에 그침이

@@ -18,7 +18,7 @@ const regex_lower = @import("regex_lower.zig");
 /// `parser.scan_results.DefineEntry` 와 동일 정의 — parser 의 inline scan 도 같은 entries 사용.
 pub const DefineEntry = define_mod.DefineEntry;
 
-pub const Plugin = @import("../bundler/plugin.zig").Plugin;
+pub const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
 
 const ArrowCaptureScanItem = struct {
     node: ast_mod.NodeIndex,

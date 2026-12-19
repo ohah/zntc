@@ -27,7 +27,7 @@ const flow = @import("flow.zig");
 const diagnostic = @import("../diagnostic.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
 const scan_results_mod = @import("scan_results.zig");
-const import_scanner = @import("../bundler/import_scanner.zig");
+const import_scanner = @import("../bundler/domain/dependency/import_scanner.zig");
 pub const scan_results = scan_results_mod;
 
 /// 재귀 함수용 명시적 에러 타입.

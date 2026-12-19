@@ -11,7 +11,7 @@ pub const Proof = struct {
         return self.target.source.wrapper;
     }
 
-    pub fn moduleIndex(self: Proof) ?@import("../bundler/types.zig").ModuleIndex {
+    pub fn moduleIndex(self: Proof) ?@import("../bundler/domain/types.zig").ModuleIndex {
         if (!self.target.validatesContext(self.context)) return null;
         return self.target.module.index;
     }

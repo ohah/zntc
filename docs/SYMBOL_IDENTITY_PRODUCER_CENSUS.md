@@ -290,3 +290,16 @@ storage 전체를 열거하는 검사가 아니며 그 실제 owner/SID/receipt 
 
 이 목록의 지문은 `48e03fc4923d041c69236c69cbbbc3f1e6947fed46976c07a024a3d72c81d19d`다.
 번들 출력 경계 변경 전후의 호출 목록과 지문이 일치한다.
+
+## 최상위 await 뒤의 클래스 선언 (2026-12-20)
+
+`12c5a3e4b` 이후 [`splitWrappedClass`](../src/transformer/es2022_tla.zig)에서
+`makeExactSyntheticBindingFromSpan`을 한 번 더 호출한다. 이 생성자는 36곳에서
+호출하며, 전체 목록은 **149개 호출, 97개 함수, 47개 파일**이다.
+
+`class C {}`를 `C = class C {}`로 변환할 때 바깥 선언에는 원래의 모듈 심볼 ID가 남는다.
+클래스 표현식의 이름 노드에는 `bindClassSelfStorage`로 기존 클래스 스코프의 내부 심볼 ID를
+연결한다. 바깥 변수를 다시 대입해도 메서드의 `C`는 원래 클래스를 가리키고,
+`class C extends C {}`는 초기화 전 접근 오류를 유지한다.
+
+이 목록의 지문은 `921fa48b717b8bfcf52d1852eac114834095e802434414fcc8e611416750d6b8`다.

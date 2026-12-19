@@ -363,7 +363,7 @@ fn detachLiveUses(self: anytype, editor: anytype, live: *const std.AutoHashMapUn
 
 test "explicit statement drop retirement keeps source proofs across codec and heap capture OOM" {
     const Scanner = @import("../lexer/scanner.zig").Scanner;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -487,8 +487,8 @@ test "explicit statement drop retirement keeps source proofs across codec and he
     roots[statement_index] = before_root;
     try std.testing.expect(try Check.run(a, transformer.ast, root, count, &data, &analyzer.unresolved_reference_nodes, &transformer));
     var encoded: std.ArrayList(u8) = .empty;
-    try @import("../bundler/semantic_codec.zig").serialize(&data, &encoded, a);
-    var decoded = try @import("../bundler/semantic_codec.zig").deserialize(encoded.items, a);
+    try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &encoded, a);
+    var decoded = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(encoded.items, a);
     try std.testing.expectEqual(@as(u32, 2), decoded.source_owned_retirements.count());
     try std.testing.expect(try Check.run(a, transformer.ast, root, count, &decoded, &analyzer.unresolved_reference_nodes, &transformer));
 }

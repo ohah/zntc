@@ -18,7 +18,7 @@ const Kind = token_mod.Kind;
 const Span = token_mod.Span;
 const Parser = @import("parser.zig").Parser;
 const ParseError2 = @import("parser.zig").ParseError2;
-const import_scanner = @import("../bundler/import_scanner.zig");
+const import_scanner = @import("../bundler/domain/dependency/import_scanner.zig");
 const profile = @import("../profile.zig");
 
 /// 소스 전체를 파싱하여 AST를 반환한다.

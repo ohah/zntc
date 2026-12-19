@@ -518,7 +518,16 @@ export async function initBundler(
   };
   const instance = await instantiateWasm(source, imports);
 
-  bundler = instance.exports as unknown as BundlerExports;
+  // ABI 7 silently omits Workers, binary assets and maps from build_chunks.
+  // Check before installing the singleton so a caller can retry with the right binary.
+  const exports = instance.exports as unknown as BundlerExports;
+  const version = exports.bundler_version?.();
+  if (version !== 8) {
+    throw new Error(
+      `zntc-wasm: expected bundler ABI 8, got ${version ?? 'no version'}. Load zntc-bundler.wasm from the same package.`,
+    );
+  }
+  bundler = exports;
   bundlerMemory = memory;
   bundlerVfs = vfs;
 }
@@ -533,6 +542,8 @@ export function bundlerVersion(): number {
 
 export interface BundleResult {
   code: string;
+  /** Additional files relative to the entry, including Workers, assets and requested maps. */
+  files?: OutputChunk[];
 }
 
 /// build() / buildChunks() 가 받는 옵션. ZNTC bundler 의 BundleOptions subset.
@@ -600,8 +611,7 @@ function encodeBundleOptions(options?: BundleOptionsInput): { ptr: number; len: 
 /// 직전 build / buildChunks 호출의 진단을 가져온다. 없으면 빈 문자열.
 ///
 /// ⚠️ **`null` 이 아니어도 확인해야 한다.** 해석 불가 import 처럼 번들 자체는 만들어지지만
-/// 에러 진단이 있는 경우가 있다 (그 지정자는 external 로 취급돼 출력에 남는다). 출력을
-/// 아예 내지 않는 건 번들이 내부적으로 앞뒤가 안 맞을 때뿐이다 (export 충돌/모호/누락).
+/// 에러 진단이 있는 경우가 있다 (그 지정자는 external 로 취급돼 출력에 남는다).
 export function bundlerLastErrorMessage(): string {
   if (!bundler || !bundlerMemory) return '';
   const packed = bundler.last_error_message_get();
@@ -613,49 +623,47 @@ export function bundlerLastErrorMessage(): string {
   return decoder.decode(view.slice());
 }
 
-/// VFS entry path + 옵션으로 bundler 호출 후 단일 파일 번들 코드 반환.
+/// 단일 진입 코드와 부속 파일을 반환한다. 코드 분할·모듈 보존은 buildChunks() 전용.
 /// 옵션 미전달 시 esm/browser 기본. 빈 출력 또는 실패 시 null.
 /// 성공했더라도 진단이 있을 수 있으니 `bundlerLastErrorMessage()` 를 함께 확인할 것.
 export function build(entryPath: string, options?: BundleOptionsInput): BundleResult | null {
-  if (!bundler || !bundlerMemory) {
-    throw new Error('zntc-wasm: bundler not initialized. Call initBundler() first.');
+  if (options?.codeSplitting || options?.preserveModules) {
+    // A preserved dependency may precede the entry. Let the single-output ABI
+    // reject a chunked result and keep the original diagnostic for invalid options.
+    const code = invokeBundler('build', entryPath, options);
+    return code === null ? null : { code };
   }
-
-  const entryBytes = encoder.encode(entryPath);
-  const entryPtr = bundler.alloc(entryBytes.length);
-  if (entryPtr === 0) throw new Error('zntc-wasm: bundler alloc failed');
-  new Uint8Array(bundlerMemory.buffer, entryPtr, entryBytes.length).set(entryBytes);
-
-  const { ptr: optsPtr, len: optsLen } = encodeBundleOptions(options);
-
-  try {
-    const packed = bundler.build(entryPtr, entryBytes.length, optsPtr, optsLen);
-    if (packed === 0n) return null;
-
-    const outPtr = Number(packed >> 32n);
-    const outLen = Number(packed & 0xffffffffn);
-    // SharedArrayBuffer view 는 TextDecoder.decode 가 거부 — .slice() 로 복사.
-    const view = new Uint8Array(bundlerMemory.buffer, outPtr, outLen);
-    const code = decoder.decode(view.slice());
-    bundler.dealloc(outPtr, outLen);
-    return { code };
-  } finally {
-    bundler.dealloc(entryPtr, entryBytes.length);
-    if (optsPtr) bundler.dealloc(optsPtr, optsLen);
+  const files = buildChunks(entryPath, options);
+  if (!files?.length) return null;
+  const [entry, ...extra] = files;
+  if (entry.kind || entry.path !== 'bundle.js' || extra.some((file) => !file.kind)) {
+    throw new Error('zntc-wasm: unexpected multi-chunk output. Use buildChunks() instead.');
   }
+  return extra.length ? { code: entry.code, files: extra } : { code: entry.code };
 }
 
-/// 번들 결과의 단일 chunk. multi-output (code splitting / preserve modules) 시 여러 개,
-/// 단일 파일 모드 시 한 개 (path="bundle.js" 로 wrap).
+/// Worker scripts and other files have paths relative to the emitted entry.
+/// Binary data that cannot round-trip through UTF-8 uses base64.
 export interface OutputChunk {
   path: string;
   code: string;
+  kind?: 'asset' | 'sourcemap';
+  encoding?: 'base64';
 }
 
 /// VFS entry path + 옵션으로 bundler 호출 후 multi-output 결과 반환.
-/// `codeSplitting=true` 또는 `preserveModules=true` 시 multi-chunk, 그 외엔 단일 chunk.
-/// 실패 시 null. 빈 array 는 정상 (entry 가 빈 출력).
+/// JS 청크와 해당 소스맵, Worker와 자산을 출력 순서대로 반환한다.
+/// 실패 시 null. 첫 항목이 진입 파일이라는 보장은 없다.
 export function buildChunks(entryPath: string, options?: BundleOptionsInput): OutputChunk[] | null {
+  const json = invokeBundler('build_chunks', entryPath, options);
+  return json === null ? null : (JSON.parse(json) as OutputChunk[]);
+}
+
+function invokeBundler(
+  mode: 'build' | 'build_chunks',
+  entryPath: string,
+  options?: BundleOptionsInput,
+): string | null {
   if (!bundler || !bundlerMemory) {
     throw new Error('zntc-wasm: bundler not initialized. Call initBundler() first.');
   }
@@ -665,18 +673,20 @@ export function buildChunks(entryPath: string, options?: BundleOptionsInput): Ou
   if (entryPtr === 0) throw new Error('zntc-wasm: bundler alloc failed');
   new Uint8Array(bundlerMemory.buffer, entryPtr, entryBytes.length).set(entryBytes);
 
-  const { ptr: optsPtr, len: optsLen } = encodeBundleOptions(options);
-
+  let optsPtr = 0;
+  let optsLen = 0;
   try {
-    const packed = bundler.build_chunks(entryPtr, entryBytes.length, optsPtr, optsLen);
+    ({ ptr: optsPtr, len: optsLen } = encodeBundleOptions(options));
+    const packed = bundler[mode](entryPtr, entryBytes.length, optsPtr, optsLen);
     if (packed === 0n) return null;
 
     const outPtr = Number(packed >> 32n);
     const outLen = Number(packed & 0xffffffffn);
-    const view = new Uint8Array(bundlerMemory.buffer, outPtr, outLen);
-    const json = decoder.decode(view.slice());
-    bundler.dealloc(outPtr, outLen);
-    return JSON.parse(json) as OutputChunk[];
+    try {
+      return readBundlerString(outPtr, outLen);
+    } finally {
+      bundler.dealloc(outPtr, outLen);
+    }
   } finally {
     bundler.dealloc(entryPtr, entryBytes.length);
     if (optsPtr) bundler.dealloc(optsPtr, optsLen);

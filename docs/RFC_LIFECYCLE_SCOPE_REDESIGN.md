@@ -44,7 +44,7 @@ emit 영역 작은 fix (Phase 1.5 parallel / CSS short-circuit / dev_codes modul
 > **Audit 보정 (Sub-PR-L.1 완료, [RFC_LIFECYCLE_SCOPE_AUDIT](./RFC_LIFECYCLE_SCOPE_AUDIT.md)):**
 > 위 표는 dangling 후보를 `canonical_name` 1개 + `alias_table`/`export_index_by_name`/
 > `namespace_access_index` 로 추정했으나, audit 결과 **실제 cross-build dangling 은 4종**으로 확정:
-> (1) `Symbol.canonical_name`, (2) `Alias.canonical_name` (`bundler/symbol.zig:90`, 은닉 vector),
+> (1) `Symbol.canonical_name`, (2) `Alias.canonical_name` (`bundler/domain/symbol/symbol.zig:90`, 은닉 vector),
 > (3) `Module.reachable_stmts` + (4) `Module.symbol_to_stmt` (`module.zig:365-368`, TreeShaker
 > borrowed mirror — **신규 발견, cache-hit reset 누락**). `export_index_by_name`/`namespace_access_index`
 > 는 `parse_arena`/`graph.allocator` 소유라 **안전**(dangling 아님)으로 정정. 상세는 audit §4.
@@ -110,7 +110,7 @@ pub const RenameTable = struct {
 > 의 BFS 재배정으로 모듈 추가/삭제 시 동일 모듈이 다른 index 를 받는다. 따라서 L.2 에서 SymbolID 를
 > 정의할 때 **"build-local RenameTable 키 (build 내 안정한 ModuleIndex 사용 가능)"** 와
 > **"cross-build path-stable id (`Module.path` 기반, graph persistence 용)"** 를 구분해야 한다.
-> 한편 `SymbolRef.semantic = {module, symbol}` (`bundler/symbol.zig:32`) 이 이미 integer pair 라
+> 한편 `SymbolRef.semantic = {module, symbol}` (`bundler/domain/symbol/symbol.zig:32`) 이 이미 integer pair 라
 > raw material 은 존재한다. 상세는 audit §5.
 
 ## 3. 측정 목표
@@ -275,12 +275,12 @@ RFC #3939 의 영역 재시도. graph persistent + module cache → ChunkEmitCac
 
 | 영역 | 영향 |
 |---|---|
-| `src/bundler/symbol.zig` | Symbol struct big-bang 변경 (Phase 2) |
-| `src/bundler/linker.zig` | RenameTable 도입, canonical_name 의존 제거 |
-| `src/bundler/emitter.zig` | RenameTable lookup 으로 전환 |
-| `src/bundler/graph.zig` | persistent lifecycle 추가 (Phase 3) |
-| `src/bundler/compiled_cache.zig` | cache-scope ownership 명확화 |
-| `src/bundler/incremental.zig` | persistent graph + chunk cache wire-up |
+| `src/bundler/domain/symbol/symbol.zig` | Symbol struct big-bang 변경 (Phase 2) |
+| `src/bundler/domain/linking/linker.zig` | RenameTable 도입, canonical_name 의존 제거 |
+| `src/bundler/domain/emission/emitter.zig` | RenameTable lookup 으로 전환 |
+| `src/bundler/domain/graph/graph.zig` | persistent lifecycle 추가 (Phase 3) |
+| `src/bundler/domain/cache/compiled_cache.zig` | cache-scope ownership 명확화 |
+| `src/bundler/application/incremental.zig` | persistent graph + chunk cache wire-up |
 | `src/server/dev_server.zig` | scope v2 path 활용 |
 | `packages/core/src/napi/watch.zig` | 동일 |
 | 모든 test | corpus regression suite 강화 |

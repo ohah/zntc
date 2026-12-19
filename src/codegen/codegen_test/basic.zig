@@ -19,7 +19,7 @@ const Ast = @import("../../parser/ast.zig").Ast;
 const NodeIndex = @import("../../parser/ast.zig").NodeIndex;
 const SemanticAnalyzer = @import("../../semantic/analyzer.zig").SemanticAnalyzer;
 const Symbol = @import("../../semantic/symbol.zig").Symbol;
-const LinkingMetadata = @import("../../bundler/linker.zig").LinkingMetadata;
+const LinkingMetadata = @import("../../bundler/domain/linking/linker.zig").LinkingMetadata;
 
 fn expectNamespaceDeclarationSymbolId(
     parent_allocator: std.mem.Allocator,

@@ -129,6 +129,9 @@ const WatchAsyncData = struct {
     /// false 로 보내 rebuild 경로의 디스크 I/O 를 완전히 제거할 수 있다. CLI 빌드는
     /// 기본 true 유지.
     emit_disk_sourcemap: bool = true,
+    allow_overwrite: bool = false,
+    has_outfile: bool = false,
+    protected_inputs: []const []const u8 = &.{},
 
     /// watch 디바운스(ms) — 첫 이벤트 후 idle 대기 윈도우(연속 저장 병합). JS `watchDelay`
     /// 옵션으로 override(기본 `watch_debounce_ms`=16). 0 이면 디바운스 없이 즉시 rebuild.
@@ -479,14 +482,14 @@ const PendingPolyfill = struct {
             for (opts.polyfills) |path| {
                 // Borrow from the watch options, not the transient result.
                 if (std.mem.eql(u8, d.file_path, path))
-                    return .{ .path = path, .stat = bundler_mod.fs.statFile(common.io(), path) catch null };
+                    return .{ .path = path, .stat = opts.filesystem.statFile(common.io(), path) catch null };
             }
         }
         return null;
     }
 
-    fn changed(self: PendingPolyfill) bool {
-        const current = bundler_mod.fs.statFile(common.io(), self.path) catch null;
+    fn changed(self: PendingPolyfill, filesystem: bundler_mod.FileSystem) bool {
+        const current = filesystem.statFile(common.io(), self.path) catch null;
         return !std.meta.eql(self.stat, current);
     }
 };
@@ -990,7 +993,7 @@ fn collectErrorsFromResult(
 /// primary and asset names, incremental events only need asset names.
 /// Maps are sidecars, never part of either event's paths or byte count.
 const WatchOutput = struct {
-    disk: zntc_lib.app.DiskOutput,
+    disk: *zntc_lib.app.DiskOutput,
     phase: Phase,
     primary_count: usize = 0,
     skip_write: bool,
@@ -1001,7 +1004,7 @@ const WatchOutput = struct {
     pub fn write(self: *WatchOutput, file: publication.Artifact) !void {
         if (!self.skip_write) try self.disk.write(file);
         if (file.kind == .sourcemap or (self.phase == .rebuild and file.kind != .asset)) return;
-        const allocator = self.disk.allocator;
+        const allocator = native_alloc;
         const path = try allocator.dupe(u8, file.path);
         errdefer allocator.free(path);
         try self.paths.append(allocator, path);
@@ -1021,12 +1024,18 @@ const WatchOutput = struct {
     };
 
     fn collect(self: *WatchOutput, result: *const bundler_mod.BundleResult, options: publication.Options) !Report {
-        const allocator = self.disk.allocator;
+        const allocator = native_alloc;
         errdefer {
             for (self.paths.items) |path| allocator.free(path);
             self.paths.deinit(allocator);
         }
         const stats = try publication.publish(allocator, result, options, self);
+        if (!self.skip_write) {
+            try self.disk.protectAll(result.module_paths orelse &.{});
+            try self.disk.protectAll(result.protected_inputs);
+            try self.disk.protectAll(result.lazy_seed_paths orelse &.{});
+            try self.disk.flush();
+        }
         return .{
             .bytes = stats.code_bytes + stats.asset_bytes,
             .primary_count = self.primary_count,
@@ -1037,13 +1046,13 @@ const WatchOutput = struct {
     fn send(data: *WatchAsyncData, result: *bundler_mod.BundleResult, opts: *const BundleOptions, phase: Phase) Report {
         if (publication.hasBlockingError(result)) return .{ .blocked = true };
         const skip_write = phase == .ready and opts.skip_initial_output;
+        var disk = zntc_lib.app.DiskOutput.init(native_alloc, common.io(), opts.outdir);
+        defer disk.deinit();
+        disk.allow_overwrite = data.allow_overwrite;
+        disk.protectAll(data.protected_inputs) catch |err| return .{ .failure = err };
+        if (result.outputs == null and data.has_outfile) disk.explicit_bundle_path = opts.output_filename;
         var output: WatchOutput = .{
-            .disk = .{
-                .allocator = native_alloc,
-                .io = common.io(),
-                .outdir = opts.outdir,
-                .explicit_bundle_path = if (result.outputs == null) opts.output_filename else null,
-            },
+            .disk = &disk,
             .phase = phase,
             .skip_write = skip_write,
         };
@@ -1223,6 +1232,8 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         }
     }
 
+    for (result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
+
     // watchFolders: 번들 그래프 밖 루트를 재귀 스캔해 tracked에 추가
     for (async_data.watch_roots) |root| {
         addWatchRootFiles(
@@ -1316,7 +1327,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         }
         collectTouched(&touched, allocator, first_events);
         if (pending_polyfill) |pending| {
-            if (pending.changed()) {
+            if (pending.changed(bundle_opts.filesystem)) {
                 collectTouched(&touched, allocator, &.{.{ .path = pending.path, .kind = .modified }});
             }
         }
@@ -1394,11 +1405,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             // The content hash cannot describe a deletion, or a file
             // restored with the same bytes as the last successful build.
             const changed = tracked.markIfChanged(pkey.*) or blk: {
+                const stat = bundle_opts.filesystem.statFile(common.io(), pkey.*) catch break :blk tracked.markMissing(pkey.*);
                 if (!bundle_opts.isPolyfill(pkey.*)) break :blk false;
                 if (pending_polyfill) |pending| {
-                    if (std.mem.eql(u8, pending.path, pkey.*)) break :blk pending.changed();
+                    if (std.mem.eql(u8, pending.path, pkey.*)) break :blk pending.changed(bundle_opts.filesystem);
                 }
-                const stat = bundler_mod.fs.statFile(common.io(), pkey.*) catch break :blk true;
                 break :blk stat.kind != .file or stat.size >= watch_hash_max_bytes;
             };
             if (changed) {
@@ -1475,6 +1486,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         defer rebundler.deinit();
 
         var rebuild_result = rebundler.bundle(common.io()) catch |err| {
+            retry_output = true;
+            if (preserved_renames) |*pr| pr.deinit();
+            preserved_renames = null;
             // 재빌드 실패
             const event = allocator.create(WatchRebuildEvent) catch continue;
             const err_name: [:0]const u8 = @errorName(err);
@@ -1793,6 +1807,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             if (tracked.contains(pkey.*)) continue;
             _ = tracked.addPath(pkey.*, false);
         }
+        for (rebuild_result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
     }
 
     // 스레드 종료: TSFN 해제
@@ -1991,6 +2006,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
 
     // watchFolders/watchInclude/watchExclude 파싱 (parseBuildOptions 바깥에서 수집)
     inline for (.{
+        .{ "_protectedInputs", "protected_inputs" },
         .{ "watchFolders", "watch_roots" },
         .{ "watchInclude", "watch_include" },
         .{ "watchExclude", "watch_exclude" },
@@ -2076,6 +2092,8 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     async_data.options = opts;
     // `emitDiskSourcemap` 옵션 (기본 true) — bungae 등 lazy 라우트를 갖춘 dev server 는
     // false 로 보내 rebuild 경로의 `.map` 디스크 I/O 를 완전히 제거한다.
+    async_data.allow_overwrite = getObjectBool(env, argv[0], "allowOverwrite", false);
+    async_data.has_outfile = getNamedProperty(env, argv[0], "outfile") != null;
     async_data.emit_disk_sourcemap = getObjectBool(env, argv[0], "emitDiskSourcemap", true);
     // watch 디바운스(ms) — `watchDelay` 옵션(CLI `--watch-delay` 와 동명). 기본 16ms(연속
     // 저장 병합 윈도우 — 단일 편집 latency 절감, override 가능). 0 이면 디바운스 drain skip → 즉시 rebuild(저지연, 빠른 저장 다중 rebuild).

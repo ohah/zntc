@@ -30,15 +30,15 @@ ZNTC는 AST tag 자동 생성을 아직 도입하지 않았기 때문에 (oxc는
 
 ## 2. 번들러 통합 (대부분 노드에 필요)
 
-### 2.1 `src/bundler/binding_scanner.zig`
+### 2.1 `src/bundler/domain/symbol/binding_scanner.zig`
 - [ ] 노드가 **선언**(binding)을 만들면 scope에 등록
 - [ ] 노드가 **참조**(reference)를 가지면 use-graph에 추가
 
-### 2.2 `src/bundler/tree_shaker.zig`
+### 2.2 `src/bundler/domain/tree_shaking/tree_shaker.zig`
 - [ ] statement-level 노드면 side-effect 분류 (pure / has-side-effects / unknown)
 - [ ] DCE 안전성 확인
 
-### 2.3 `src/bundler/statement_shaker.zig`
+### 2.3 `src/bundler/domain/tree_shaking/statement_shaker.zig`
 - [ ] 새 statement면 statement-level shake 규칙 추가
 
 ## 3. 플러그인/외부 노출

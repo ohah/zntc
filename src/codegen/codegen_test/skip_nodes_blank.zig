@@ -10,7 +10,7 @@ const Codegen = helpers.Codegen;
 const Scanner = helpers.Scanner;
 const Parser = helpers.Parser;
 const Transformer = helpers.Transformer;
-const LinkingMetadata = @import("../../bundler/linker.zig").LinkingMetadata;
+const LinkingMetadata = @import("../../bundler/domain/linking/linker.zig").LinkingMetadata;
 const Ast = @import("../../parser/ast.zig").Ast;
 
 /// 소스를 파싱/트랜스폼 후 지정한 substring으로 시작하는 statement를 skip_nodes에 마킹하고

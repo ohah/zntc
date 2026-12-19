@@ -1,7 +1,7 @@
 //! Public codegen option types.
 
 const std = @import("std");
-const types = @import("../bundler/types.zig");
+const types = @import("../bundler/domain/types.zig");
 
 /// 모듈 출력 형식
 pub const ModuleFormat = enum {
@@ -30,7 +30,7 @@ pub const IndentChar = enum {
 
 /// 번들러 linker가 생성하는 per-module 메타데이터.
 /// codegen이 import 스킵 + 식별자 리네임에 사용.
-pub const LinkingMetadata = @import("../bundler/linker.zig").LinkingMetadata;
+pub const LinkingMetadata = @import("../bundler/domain/linking/linker.zig").LinkingMetadata;
 
 pub const QuoteStyle = enum {
     double, // " (기본, esbuild/oxc/SWC 호환)

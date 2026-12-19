@@ -652,9 +652,23 @@ pub fn parseBuildOptions(
     if (tsconfig_raw) |raw| {
         tsconfig_holder = TsConfig.parseFromString(native_alloc, raw) catch TsConfig{};
     } else if (tsconfig_path_opt) |p| {
-        tsconfig_holder = TsConfig.loadFromPath(native_alloc, common.io(), p) catch TsConfig{};
+        tsconfig_holder = TsConfig.loadForBuild(native_alloc, common.io(), p) catch return null;
     }
     defer tsconfig_holder.deinit();
+
+    // Preserve the actual loader inputs before the temporary config is released.
+    const extra_inputs = getObjectStringArray(env, opts_obj, "_configInputs", native_alloc) orelse &.{};
+    defer if (extra_inputs.len > 0) native_alloc.free(extra_inputs);
+    const config_inputs = native_alloc.alloc([]const u8, tsconfig_holder.input_paths.items.len + extra_inputs.len) catch return null;
+    if (!trackArr(owned_string_arrays, config_inputs)) return null;
+    for (tsconfig_holder.input_paths.items, 0..) |name, i| {
+        config_inputs[i] = native_alloc.dupe(u8, name) catch return null;
+        if (!trackStr(owned_strings, config_inputs[i])) return null;
+    }
+    for (extra_inputs, tsconfig_holder.input_paths.items.len..) |name, i| {
+        config_inputs[i] = name;
+        if (!trackStr(owned_strings, name)) return null;
+    }
 
     const merged_tsconfig = tsconfig_merge.merge(&tsconfig_holder, .{
         .experimental_decorators = getObjectBoolOptional(env, opts_obj, "experimentalDecorators"),
@@ -827,6 +841,7 @@ pub fn parseBuildOptions(
     const minify = getObjectBool(env, opts_obj, "minify", false);
     return .{
         .entry_points = entries,
+        .config_inputs = config_inputs,
         .format = format,
         .platform = platform,
         .rn_version_matrix = rn_version_matrix,

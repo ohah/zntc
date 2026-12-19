@@ -169,7 +169,7 @@ pub fn prepareFacades(self: anytype, plan: anytype) !void {
             continue;
         }
         const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
-        const sid = (@import("../bundler/default_facade_identity.zig").symbolAt(self.ast, source, self.symbol_ids.items, symbols) catch
+        const sid = (@import("../bundler/domain/symbol/default_facade_identity.zig").symbolAt(self.ast, source, self.symbol_ids.items, symbols) catch
             @panic("module initialization default facade lost its exact source role")) orelse continue;
         if (@import("parameter_environment.zig").functionRoot(self, declaration.data.unary.operand)) |function| {
             // The new physical facade assignment must not infer its private
@@ -343,7 +343,7 @@ pub fn appendDeclarations(self: anytype, source_body: NodeIndex, output: *std.Ar
 }
 
 test "legacy lexical TDZ module initialization flags retain ten exact source ownership checks" {
-    _ = &@import("../bundler/emitter/legacy_lexical_getter.zig").expression;
+    _ = &@import("../bundler/domain/emission/legacy_lexical_getter.zig").expression;
     const source = "export const first=41,second=42;export let empty;export const[left=first,right=second]=[];export function keep(){let local=1;return local}";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -404,7 +404,7 @@ test "legacy lexical TDZ module initialization flags retain ten exact source own
         }
     }
     try std.testing.expect(!foreign_scope.isNone());
-    const sem: @import("../bundler/module.zig").ModuleSemanticData = .{
+    const sem: @import("../bundler/domain/graph/module.zig").ModuleSemanticData = .{
         .symbols = edited.symbols,
         .scopes = edited.scopes,
         .scope_maps = edited.scope_maps,
@@ -418,7 +418,7 @@ test "legacy lexical TDZ module initialization flags retain ten exact source own
         .exported_names = analyzer.exported_names,
         .unresolved_references = analyzer.unresolved_references,
     };
-    const codec = @import("../bundler/semantic_codec.zig");
+    const codec = @import("../bundler/domain/cache/semantic_codec.zig");
     var encoded: std.ArrayList(u8) = .empty;
     try codec.serialize(&sem, &encoded, a);
     var fresh = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -429,7 +429,7 @@ test "legacy lexical TDZ module initialization flags retain ten exact source own
     try std.testing.expectError(error.UnsupportedVersion, codec.deserialize(previous_format, a));
     const restored = try codec.deserialize(encoded.items, fresh.allocator());
     try std.testing.expect(valid(restored.symbols.items, restored.scopes));
-    try std.testing.expectEqual(@import("../bundler/module.zig").SemanticOwnerToken.unassigned, restored.owner_token);
+    try std.testing.expectEqual(@import("../bundler/domain/graph/module.zig").SemanticOwnerToken.unassigned, restored.owner_token);
     for (edited.symbols.items, restored.symbols.items) |before, after| {
         try std.testing.expectEqualDeep(before.lexical_initialization, after.lexical_initialization);
         try std.testing.expectEqual(before.binding_instantiation.lexical_initialization, after.binding_instantiation.lexical_initialization);
@@ -562,8 +562,8 @@ test "legacy lexical TDZ default facades retain source identity during actual ma
 }
 
 test "legacy lexical TDZ TS export equals class snapshot keeps its actual CommonJS owner" {
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
-    const helpers_test = @import("../bundler/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
+    const helpers_test = @import("../bundler/tests/test_helpers.zig");
     for ([_]bool{ false, true }) |minify| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -621,7 +621,7 @@ test "native default function projection consumes only its exact producer copy" 
     try std.testing.expect(copy.source == source and copy.source_value == source_value);
     try std.testing.expect(copy.output != source and copy.output_value != source_value);
     try std.testing.expectEqual(source_value, parser.ast.getNode(source).data.unary.operand);
-    const Metadata = @import("../bundler/linker/metadata_types.zig").LinkingMetadata;
+    const Metadata = @import("../bundler/domain/linking/metadata_types.zig").LinkingMetadata;
     var metadata: Metadata = .{
         .skip_nodes = try std.DynamicBitSet.initEmpty(a, transformer.ast.nodes.items.len),
         .final_exports = null,

@@ -4,7 +4,7 @@ const ast_mod = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
-const module_mod = @import("../bundler/module.zig");
+const module_mod = @import("../bundler/domain/graph/module.zig");
 const Options = @import("transformer.zig").TransformOptions;
 
 pub const Field = struct {
@@ -276,8 +276,8 @@ const runtime_cases = [_]RuntimeCase{
 };
 
 test "legacy scalar assignment fields retain completed native owners and runtime order" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const bundler_mod = @import("../bundler/bundler.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const bundler_mod = @import("../bundler/composition.zig");
     const profile = @import("../profile.zig");
     for (runtime_cases, 0..) |case, index| {
         for ([_]@import("compat.zig").ESTarget{ .esnext, .es2022 }) |target| {

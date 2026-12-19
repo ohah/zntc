@@ -35,7 +35,7 @@ const srcRoot = join(root, 'src');
 // "<relpath>::<fn>" → { class, note }. class ∈ {iterative_safe, one_level, bounded_recursive, recursive_tracked}.
 // 파일 경로로 스코프해 동명 walker 가 분류를 상속하는 false-negative 를 차단.
 const ALLOWLIST = {
-  'src/bundler/native_async_module_plan.zig::hasOnlyProgramAsyncResources': {
+  'src/bundler/domain/emission/runtime/native_async_module_plan.zig::hasOnlyProgramAsyncResources': {
     class: 'iterative_safe',
     note: 'explicit heap node stack with visited set; function bodies are pruned while checking physical program-level async resource statements',
   },
@@ -79,11 +79,11 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit node stack and reachable set prove memo membership in the actual completed IIFE body',
   },
-  'src/bundler/native_async_disposal_publication.zig::retainedDeclaration': {
+  'src/bundler/domain/emission/runtime/native_async_disposal_publication.zig::retainedDeclaration': {
     class: 'iterative_safe',
     note: 'explicit node stack and visited set scan selected module statements; function bodies are pruned and exact declaration SID/scope anchors authenticate the retained native resource',
   },
-  'src/bundler/lowered_tla_publication.zig::hasSuspension': {
+  'src/bundler/domain/emission/runtime/lowered_tla_publication.zig::hasSuspension': {
     class: 'iterative_safe',
     note: 'explicit work stack and visited set over the selected owned initializer; source function boundaries are skipped',
   },
@@ -108,31 +108,31 @@ const ALLOWLIST = {
     note: 'explicit heap Work stack tracks actual generated state-case ownership without recursive descent',
   },
   // Exact main1f417 audit: actual function bodies reviewed; inline tests tracked separately.
-  'src/bundler/graph/transform_prepass.zig::methodSuperUsesOnlyBodyOrSyncArrowChain': {
+  'src/bundler/domain/graph/transform_prepass.zig::methodSuperUsesOnlyBodyOrSyncArrowChain': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
-  'src/bundler/graph/transform_prepass.zig::reachableDirectEvalCallsHaveScopeFacts': {
+  'src/bundler/domain/graph/transform_prepass.zig::reachableDirectEvalCallsHaveScopeFacts': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
-  'src/bundler/self_namespace_ast.zig::source': {
+  'src/bundler/domain/emission/runtime/self_namespace_ast.zig::source': {
     class: 'one_level',
     note: 'flat direct-child edge scan over reachable from the iterative reachable-node collector',
   },
-  'src/bundler/self_namespace_ast.zig::foreignSource': {
+  'src/bundler/domain/emission/runtime/self_namespace_ast.zig::foreignSource': {
     class: 'one_level',
     note: 'flat direct-child edge scan over reachable from the iterative reachable-node collector',
   },
-  'src/bundler/static_import_callsite.zig::lower': {
+  'src/bundler/domain/emission/runtime/static_import_callsite.zig::lower': {
     class: 'one_level',
     note: 'flat direct-child edge scan over live from the iterative reachable-node collector',
   },
-  'src/bundler/tree_shaker/cjs_patterns.zig::nodeBufferCapabilityValuesAreStable': {
+  'src/bundler/domain/tree_shaking/cjs_patterns.zig::nodeBufferCapabilityValuesAreStable': {
     class: 'iterative_safe',
     note: 'explicit pending/stack heap worklist enqueues children without recursive descent',
   },
-  'src/bundler/tree_shaker/cjs_patterns.zig::fallbackFunctionGraphIsStable': {
+  'src/bundler/domain/tree_shaking/cjs_patterns.zig::fallbackFunctionGraphIsStable': {
     class: 'one_level',
     note: 'flat direct-child edge scan over reachable_nodes from the iterative reachable-node collector',
   },
@@ -444,15 +444,15 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'sanctioned child-collection entry point for iterative worklists (#4123 PR-2c)',
   },
-  'src/bundler/stmt_info.zig::mapReachableNodesToStmts': {
+  'src/bundler/domain/analysis/stmt_info.zig::mapReachableNodesToStmts': {
     class: 'iterative_safe',
     note: 'explicit node stack per top-level statement; each node visited once (#5446)',
   },
-  'src/bundler/emitter/dead_store.zig::stmtBreaksFlow': {
+  'src/bundler/domain/emission/dead_store.zig::stmtBreaksFlow': {
     class: 'iterative_safe',
     note: '명시 스택(worklist)으로 서브트리 순회 — 두 store 사이 statement 가 바깥 흐름을 끊는지 판정 (#4503). 재귀 없음.',
   },
-  'src/bundler/linker.zig::resolveExplicitGlobalShadowsInModule': {
+  'src/bundler/domain/linking/linker.zig::resolveExplicitGlobalShadowsInModule': {
     class: 'iterative_safe',
     note: 'NodeIndex work stack expands each AST node once; children() is only used to enqueue direct children.',
   },
@@ -493,7 +493,7 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'heap-backed ClosureScopeFrame array; frame.nodes worklist handles ordinary descent; nested function/arrow/method pushes a frame and finished child references merge into the parent without native recursion',
   },
-  'src/bundler/tree_shaker/const_materialize.zig::anyReachableNode': {
+  'src/bundler/domain/tree_shaking/const_materialize.zig::anyReachableNode': {
     class: 'iterative_safe',
     note: 'numeric_dfs_stack',
   },
@@ -589,39 +589,39 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack scans discriminant descendants and returns on an exact lowered-name match',
   },
-  'src/bundler/graph/transform_prepass.zig::methodSuperUsesOnlyDirectMethodBody': {
+  'src/bundler/domain/graph/transform_prepass.zig::methodSuperUsesOnlyDirectMethodBody': {
     class: 'iterative_safe',
     note: 'explicit work stack tracks nested-function boundaries while scanning method parameters/body',
   },
-  'src/bundler/graph/transform_prepass.zig::methodSuperUsesOnlyArrowScopes': {
+  'src/bundler/domain/graph/transform_prepass.zig::methodSuperUsesOnlyArrowScopes': {
     class: 'iterative_safe',
     note: 'explicit scoped work stack tracks arrow depth/owner and validates parameter/body nodes',
   },
-  'src/bundler/graph/transform_prepass.zig::isRetainableDirectSuperPropertyAccess': {
+  'src/bundler/domain/graph/transform_prepass.zig::isRetainableDirectSuperPropertyAccess': {
     class: 'iterative_safe',
     note: 'pending NodeIndex stack + seen set validates the property subtree without recursion',
   },
-  'src/bundler/graph/transform_prepass.zig::collectRetainedPreflightParents': {
+  'src/bundler/domain/graph/transform_prepass.zig::collectRetainedPreflightParents': {
     class: 'iterative_safe',
     note: 'explicit enter/exit DFS stack records parent edges and detects cycles',
   },
-  'src/bundler/graph/transform_prepass.zig::collectMinifiedStatementContexts': {
+  'src/bundler/domain/graph/transform_prepass.zig::collectMinifiedStatementContexts': {
     class: 'iterative_safe',
     note: 'explicit statement-context stack enqueues direct children; repeated nodes are checked for consistent context without recursion',
   },
-  'src/bundler/graph/transform_prepass.zig::es5AsyncArrowLexicalCaptures': {
+  'src/bundler/domain/graph/transform_prepass.zig::es5AsyncArrowLexicalCaptures': {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack collects lexical captures while respecting function boundaries',
   },
-  'src/bundler/graph/transform_prepass.zig::methodSuperUsesInAsyncArrowScopesOrDirectBody': {
+  'src/bundler/domain/graph/transform_prepass.zig::methodSuperUsesInAsyncArrowScopesOrDirectBody': {
     class: 'iterative_safe',
     note: 'explicit scoped work stack tracks method-body and async-arrow context',
   },
-  'src/bundler/tree_shaker/cjs_patterns.zig::appendSubtreeNodes': {
+  'src/bundler/domain/tree_shaking/cjs_patterns.zig::appendSubtreeNodes': {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack + seen bitset appends each reachable node once',
   },
-  'src/bundler/emitter/esm_wrap.zig::collectNestedVarDecls': {
+  'src/bundler/domain/emission/esm_wrap.zig::collectNestedVarDecls': {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack skips function/class boundaries and collects module-scope var declarations',
   },
@@ -699,19 +699,19 @@ const ALLOWLIST = {
   },
 
   // --- 직계 1단계만 (재귀 없음) ---
-  'src/bundler/runtime_polyfills.zig::markSkippedIdentifiers': {
+  'src/bundler/domain/graph/polyfill_plan.zig::markSkippedIdentifiers': {
     class: 'one_level',
     note: 'import/export specifiers only, flat outer loop',
   },
-  'src/bundler/constant_facts.zig::markMinifySensitiveIdentifierRefs': {
+  'src/bundler/domain/tree_shaking/constant_facts.zig::markMinifySensitiveIdentifierRefs': {
     class: 'one_level',
     note: 'one level, flat outer for',
   },
-  'src/bundler/graph/transform_prepass.zig::hasDirectSpreadElement': {
+  'src/bundler/domain/graph/transform_prepass.zig::hasDirectSpreadElement': {
     class: 'one_level',
     note: 'only checks direct child tags for spread_element; caller loops over an iteratively collected reachable-node list',
   },
-  'src/bundler/graph/transform_prepass.zig::isRetainableAssignmentTarget': {
+  'src/bundler/domain/graph/transform_prepass.zig::isRetainableAssignmentTarget': {
     class: 'iterative_safe',
     note: 'NodeIndex worklist + visited set checks every descendant without recursion',
   },

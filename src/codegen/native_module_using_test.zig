@@ -4,7 +4,7 @@ const Parser = @import("../parser/parser.zig").Parser;
 const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
 const Codegen = @import("codegen.zig").Codegen;
 const Context = @import("native_module_using.zig").Context;
-const Wrapper = @import("../bundler/native_module_wrapper_program.zig").Program;
+const Wrapper = @import("../bundler/domain/emission/runtime/native_module_wrapper_program.zig").Program;
 
 const Fixture = struct {
     parser: Parser,
@@ -105,9 +105,9 @@ test "native module using compares direct acquisition lexical names errors and s
         const generated = try codegen.generateStatements(f.root, f.parser.ast.extra_data.items[root.data.list.start..][0..root.data.list.len]);
         const inserted = try std.fmt.allocPrint(a, "yield{{namespace:{{}},hasTLA:true}};{s}", .{generated});
         const wrapper = try shell.emitValue(a, inserted, minify);
-        const factory = @import("../bundler/native_async_module_runtime.zig").FACTORY_EXPRESSION;
-        const acquire = @import("../bundler/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION;
-        const dispose = @import("../bundler/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION;
+        const factory = @import("../bundler/domain/emission/runtime/native_async_module_runtime.zig").FACTORY_EXPRESSION;
+        const acquire = @import("../bundler/domain/emission/runtime/native_async_disposal_runtime.zig").ACQUIRE_EXPRESSION;
+        const dispose = @import("../bundler/domain/emission/runtime/native_async_disposal_runtime.zig").DISPOSE_GENERATOR_EXPRESSION;
         const native = try std.fmt.allocPrint(a, "{s}async function run(){{{s}}}try{{await run()}}catch(e){{record(shape(e))}}console.log(JSON.stringify(events));", .{ prelude, body });
         const model = try std.fmt.allocPrint(a, "{s}const init=({s})({s},()=>[],[{s},{s}]);try{{await init()}}catch(e){{record(shape(e))}}console.log(JSON.stringify(events));", .{ prelude, factory, wrapper, acquire, dispose });
         const expected = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "--input-type=module", "-e", native }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });

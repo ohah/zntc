@@ -3,7 +3,7 @@
 상태: **DRAFT · measure-first · GO/NO-GO 게이트制** · 분류: dev HMR perf / core
 선행(완료): [RFC_LIFECYCLE_SCOPE_REDESIGN](./RFC_LIFECYCLE_SCOPE_REDESIGN.md) L.1~L.5c (`Symbol.canonical_name` 제거 → rename cross-build dangling 구조적 종결)
 선행(NO-GO, 참조): [RFC_GRAPH_PERSISTENCE](./RFC_GRAPH_PERSISTENCE.md) (graph instance persist = canonical_name dangling 으로 segfault), L.6 persistent ModuleGraph (graph-persist 상한 = dev HMR wall 17%, 진짜 레버 = emit/linker 트랙)
-관련: 이슈 #4176, PR #4177(측정 인프라), `src/bundler/{bundler,linker}.zig`, `src/bundler/symbol.zig`(PreservedRenames)
+관련: 이슈 #4176, PR #4177(측정 인프라), `src/bundler/{bundler,linker}.zig`, `src/bundler/domain/symbol/symbol.zig`(PreservedRenames)
 예상 작업량: Phase 1 = S~M, Phase 2 = L (lifecycle scoping 의존)
 
 ---

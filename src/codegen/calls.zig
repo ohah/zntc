@@ -5,8 +5,8 @@ const ast_mod = @import("../parser/ast.zig");
 const Ast = ast_mod.Ast;
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
-const dev = @import("../bundler/emitter/dev.zig");
-const ImportRecord = @import("../bundler/types.zig").ImportRecord;
+const dev = @import("../bundler/domain/emission/dev.zig");
+const ImportRecord = @import("../bundler/domain/types.zig").ImportRecord;
 const precedence = @import("precedence.zig");
 const Level = precedence.Level;
 const ExprFlags = precedence.ExprFlags;
@@ -512,12 +512,17 @@ fn tryEmitWorkerURL(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, a
 
     const filename = worker_map.get(spec) orelse return false;
 
-    try self.write("new URL(\"./");
-    try self.write(filename);
+    try self.write("new URL(\"");
+    if (!std.mem.startsWith(u8, filename, "../") and !std.mem.startsWith(u8, filename, "./")) try self.write("./");
+    try writeJsStringContent(self, filename);
     try self.write("\", ");
     // Worker filenames are relative to the emitted artifact. A wrapper can
     // use CJS declaration lowering inside an ESM file without changing its URL.
-    try writeImportMetaUrlWithMode(self, self.options.replace_import_meta and !self.options.native_module_import_meta);
+    const replace = self.options.replace_import_meta and !self.options.native_module_import_meta;
+    if (replace and self.options.platform == .browser) {
+        // Classic scripts have no import.meta. Nested workers run without a document.
+        try self.write("(globalThis.document&&((globalThis.document.currentScript&&globalThis.document.currentScript.src)||globalThis.document.baseURI))||globalThis.location.href");
+    } else try writeImportMetaUrlWithMode(self, replace);
     try self.writeByte(')');
     return true;
 }
@@ -575,7 +580,13 @@ pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
     if (node.data.none == 2) {
         const metadata = self.options.linking_metadata orelse return error.InvalidModuleRuntimeIdentity;
         if (!metadata.compiler_module_meta_nodes.contains(@backingInt(index)) or !std.mem.eql(u8, self.ast.getText(node.span), "import.meta")) return error.InvalidModuleRuntimeIdentity;
-        if (metadata.compiler_module_meta_cjs) {
+        if (metadata.compiler_module_meta_registry) {
+            const overrides = self.options.compiler_literal_overrides orelse return error.InvalidModuleRuntimeIdentity;
+            const quoted = overrides.get(@backingInt(index)) orelse return error.InvalidModuleRuntimeIdentity;
+            try self.write("({url:");
+            try self.write(quoted);
+            try self.write("})");
+        } else if (metadata.compiler_module_meta_cjs) {
             if (self.options.cjs_module_name.len == 0) return error.InvalidModuleRuntimeIdentity;
             try self.write("({url:");
             try self.write(self.options.cjs_module_name);

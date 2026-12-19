@@ -55,8 +55,8 @@ Step 2 (parser_arena 이른 deinit):
 | caller | path | 원본 보존 필요? |
 | --- | --- | --- |
 | `transpile.zig:1295` | 단일 transpile | **❌ 없음** — transpile 종료 시 arena 통째 free |
-| `bundler/emitter.zig:1432` | graph emit (init 분기) | ✅ 필수 — graph module cache, HMR re-process |
-| `bundler/graph/transform_prepass.zig:130` | graph pre-pass | ✅ 필수 — pre-pass 후 emit transformer 가 borrow |
+| `bundler/domain/emission/emitter.zig:1432` | graph emit (init 분기) | ✅ 필수 — graph module cache, HMR re-process |
+| `bundler/domain/graph/transform_prepass.zig:130` | graph pre-pass | ✅ 필수 — pre-pass 후 emit transformer 가 borrow |
 
 → **transpile path 만 ownership transfer 가능**.
 
@@ -317,6 +317,6 @@ transformer-ownership 레버는 종결.
 - `src/parser/ast.zig:1147` cloneForTransformer
 - `src/transformer/transformer/lifecycle.zig` Transformer.init / initBorrow / initFromOwnedAst
 - `src/transpile.zig` transpile path 의 `initFromOwnedAst` 호출 (PR-2)
-- `src/bundler/emitter.zig:1431-1432` bundler path (clone 유지)
+- `src/bundler/domain/emission/emitter.zig:1431-1432` bundler path (clone 유지)
 - `scripts/gen-synthetic-87mb.ts` / `scripts/measure-rss.ts` — 측정 재현 도구 (PR-3 재사용)
 - 메모리 박제: `project_arraylist_prewarm_session_2026_05_28.md` 의 Step 2 NO-GO 분석

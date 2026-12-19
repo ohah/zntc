@@ -43,7 +43,7 @@ test "legacy static field block initializer is born in its actual output scope" 
     t.unresolved_references = &analyzer.unresolved_references;
     t.unresolved_reference_nodes = &analyzer.unresolved_reference_nodes;
     t.semantic_edit_enabled = true;
-    var semantic = @import("../bundler/module.zig").ModuleSemanticData{
+    var semantic = @import("../bundler/domain/graph/module.zig").ModuleSemanticData{
         .symbols = analyzer.symbols,
         .scopes = analyzer.scopes.items,
         .scope_maps = analyzer.scope_maps.items,
@@ -159,7 +159,7 @@ test "legacy static field block initializer is born in its actual output scope" 
 }
 
 test "legacy static field block initializer is born with real helper import assembly" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try helpers.writeFile(tmp.dir, "entry.js", "// @flow\nconst events=[];function decorate(target:any,key?:string):void{events.push('decor:'+key);}class Box{static field:number=events.push('field');static{events.push('block');}@decorate method():void{}}console.log(Box.field,events.join(','));");
@@ -171,7 +171,7 @@ test "legacy static field block initializer is born with real helper import asse
         defer profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
-        var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .flow = true, .experimental_decorators = true, .minify_identifiers = minify });
+        var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .flow = true, .experimental_decorators = true, .minify_identifiers = minify });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
@@ -207,7 +207,7 @@ const completed_cases = [_]CompletedCase{
 };
 
 test "legacy static field block completed certificate retains eleven public inputs and native order" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const header = "const events=[];function decorate(target,key){events.push('decor:'+key);}class Box{";
     for (completed_cases, 0..) |case, case_index| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -234,7 +234,7 @@ test "legacy static field block completed certificate retains eleven public inpu
             defer profile.resetForTest();
             profile.setIoForTest(std.testing.io);
             profile.addFromCsv("graph.resync.semantic");
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .flow = true, .experimental_decorators = true, .minify_identifiers = minify });
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .flow = true, .experimental_decorators = true, .minify_identifiers = minify });
             defer bundler.deinit();
             const result = try bundler.bundle(std.testing.io);
             defer result.deinit(std.testing.allocator);

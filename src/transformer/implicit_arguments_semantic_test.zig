@@ -279,7 +279,7 @@ test "implicit arguments codec23 preserves exact native owner scope and rejects 
     var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
     analyzer.enable_exact_declaration_anchors = true;
     try analyzer.analyze();
-    const sem = @import("../bundler/module.zig").ModuleSemanticData{
+    const sem = @import("../bundler/domain/graph/module.zig").ModuleSemanticData{
         .symbols = analyzer.symbols,
         .scopes = analyzer.scopes.items,
         .scope_maps = analyzer.scope_maps.items,
@@ -292,7 +292,7 @@ test "implicit arguments codec23 preserves exact native owner scope and rejects 
         .numeric_const_texts = analyzer.numeric_const_texts,
         .helper_scope_map = analyzer.helper_scope_map,
     };
-    const codec = @import("../bundler/semantic_codec.zig");
+    const codec = @import("../bundler/domain/cache/semantic_codec.zig");
     var bytes: std.ArrayList(u8) = .empty;
     try codec.serialize(&sem, &bytes, a);
     const loaded = try codec.deserialize(bytes.items, a);

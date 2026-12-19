@@ -9,7 +9,7 @@ const std = @import("std");
 const tt = @import("transformer_test.zig");
 const transformer_mod = @import("transformer.zig");
 const TransformOptions = transformer_mod.TransformOptions;
-const Plugin = @import("../bundler/plugin.zig").Plugin;
+const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
 const worklet_plugin_mod = @import("plugins/worklet_plugin.zig");
 const compat = @import("compat.zig");
 
@@ -2428,8 +2428,8 @@ test "worklet class clone native wrapper storage preserves exact creator tuple" 
 }
 
 test "worklet public class factory source witnesses preserve collision and long-name inputs" {
-    const io_helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const io_helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const cases = [_]struct { source: []const u8, probe: []const u8, expected: []const u8 }{
         .{ .source = "const __zntcWorkletClass\\u0046actory = 75;\nconst Clazz__classFactory = 73;\nconst Other__classFactory = 74;\nclass Clazz { __workletClass = true; static capturedFactoryName() { return Clazz__classFactory; } static capturedStagingName() { return __zntcWorkletClass\\u0046actory; } value() { return 1; } }\nclass Other { __workletClass = true; value() { return 2; } }\nconst __zntcWorkletClosure0 = 88;\nexport function capturedName() {\n  \"worklet\";\n  const other = new Other();\n  const instance = new Clazz();\n  return [other.value(), instance.value(), Clazz__classFactory, Other__classFactory, __zntcWorkletClosure0];\n}\nexport function plainName() {\n  \"worklet\";\n  return Clazz__classFactory;\n}\nexport function localName() {\n  \"worklet\";\n  const Clazz__classFactory = 19;\n  const instance = new Clazz();\n  return [instance.value(), Clazz__classFactory];\n}\nglobalThis.__zntcWorkletClassFactoryResult = () => ({ closureMatchesSource: Clazz.Clazz__classFactory.__closure.Clazz__classFactory === 73, stagingCaptureValue: Clazz.Clazz__classFactory().capturedStagingName(), name: Clazz.Clazz__classFactory.name });", .probe = "(() => { const r = globalThis.__zntcWorkletClassFactoryResult(); if (process.argv[1] !== 'true' && r.name !== 'Clazz__classFactory$1') throw Error('unexpected plain factory name: ' + r.name); if (r.name.includes('__zntcWorkletClassFactory')) throw Error('staging name exposed'); console.log(JSON.stringify({closureMatchesSource:r.closureMatchesSource, stagingCaptureValue:r.stagingCaptureValue})); })();", .expected = "{\"closureMatchesSource\":true,\"stagingCaptureValue\":75}\n" },
         .{ .source = "class LongAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA { __workletClass = true; value() { return 42; } }\nconst Recreated = LongAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.LongAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA__classFactory();\nglobalThis.__zntcLongWorkletClassFactory = new Recreated().value();", .probe = "console.log(globalThis.__zntcLongWorkletClassFactory);", .expected = "42\n" },
@@ -2510,8 +2510,8 @@ test "Worklet closure analysis preserves capture through 20000 nested scopes" {
 }
 
 test "worklet public direct-eval factory class keeps exact prepass identity" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // Exact first case of the committed public NAPI factory-name witness.
@@ -2552,7 +2552,7 @@ test "worklet external class clone has typed replay cache and hostile receipts" 
     const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
     const H = @import("../semantic/scope_frame_history.zig");
     const External = @import("../semantic/source_external_origin.zig");
-    const codec = @import("../bundler/semantic_codec.zig");
+    const codec = @import("../bundler/domain/cache/semantic_codec.zig");
     const NodeIndex = @import("../parser/ast.zig").NodeIndex;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2587,7 +2587,7 @@ test "worklet external class clone has typed replay cache and hostile receipts" 
     const root = try t.transform();
     t.ast.transformed_root = root;
     const completed = (try t.finishSemanticEdit()).?;
-    const sem: @import("../bundler/module.zig").ModuleSemanticData = .{
+    const sem: @import("../bundler/domain/graph/module.zig").ModuleSemanticData = .{
         .symbols = completed.symbols,
         .scopes = completed.scopes,
         .scope_maps = completed.scope_maps,
@@ -2688,8 +2688,8 @@ test "worklet external class clone has typed replay cache and hostile receipts" 
 }
 
 test "worklet computed class composition preserves exact owners" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const cases = [_]struct { source: []const u8, probe: []const u8, expected: []const u8 }{
         .{ .source = "class Clazz{__workletClass=true;[Symbol.iterator](){return [42][Symbol.iterator]()}}", .probe = "Array.from(new C())", .expected = "[42]\n" },
         .{ .source = "class Clazz{__workletClass=true;static[Symbol.iterator](){return [42][Symbol.iterator]()}}", .probe = "Array.from(C)", .expected = "[42]\n" },
@@ -2744,8 +2744,8 @@ test "worklet computed class composition preserves exact owners" {
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 test "worklet recreated class retains evaluated heritage without repeating source effects" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const source =
         "let calls=0;class First{value(){return 42}}class Later{value(){return 99}}" ++
         "let selected=First;function choose(){calls++;return selected}" ++
@@ -2937,8 +2937,8 @@ test "runtime Worklet clone records actual eval and with frame flags before owne
 }
 
 test "worklet serialized class payload retains evaluated heritage and computed Symbol keys" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const a = std.testing.allocator;
     const prefix =
         "let calls=0;const _a=73;const _b=74;class First{value(){return 42}}class Later{value(){return 99}}" ++
@@ -2994,8 +2994,8 @@ test "worklet serialized class payload retains evaluated heritage and computed S
 }
 
 test "worklet computed global heritage keeps exact output lookup scopes" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const a = std.testing.allocator;
     const expressions = [_][]const u8{
         "globalThis.Base",
@@ -3056,8 +3056,8 @@ test "worklet computed global heritage keeps exact output lookup scopes" {
 }
 
 test "worklet heritage direct eval rejects sloppy ES5 publication and preserves native class strictness" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const a = std.testing.allocator;
     const sources = [_][]const u8{
         "delete globalThis.__heritageLeak;globalThis.Base=class{};try{class Clazz extends eval('(__heritageLeak=1,globalThis.Base)'){__workletClass=true};const C=Clazz.Clazz__classFactory();console.log(JSON.stringify(['success',typeof globalThis.__heritageLeak,new C() instanceof globalThis.Base]));}catch(error){console.log(JSON.stringify([error.name,typeof globalThis.__heritageLeak]));}",

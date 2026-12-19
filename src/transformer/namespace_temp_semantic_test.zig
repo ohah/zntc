@@ -7,7 +7,7 @@ const TransformOptions = @import("transformer.zig").TransformOptions;
 const ast_walk = @import("../parser/ast_walk.zig");
 const Reference = @import("../semantic/symbol.zig").Reference;
 const Codegen = @import("../codegen/codegen.zig").Codegen;
-const LinkingMetadata = @import("../bundler/linker.zig").LinkingMetadata;
+const LinkingMetadata = @import("../bundler/domain/linking/linker.zig").LinkingMetadata;
 
 test "#4819 namespace variable uses become member AST nodes with the exact IIFE parameter SymbolId" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

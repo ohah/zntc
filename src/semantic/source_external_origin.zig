@@ -454,7 +454,7 @@ test "static block external handoff preserves actual owners and rejects foreign 
     const Scanner = @import("../lexer/scanner.zig").Scanner;
     const Analyzer = @import("analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("../transformer/transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "class First{static{globalThis.first=Object.keys({a:7}).length}}class Second{static{globalThis.second=Object.keys({b:8}).length}}console.log(globalThis.first,globalThis.second);";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -621,8 +621,8 @@ test "static block external handoff preserves actual owners and rejects foreign 
     transformer.ast.extra_data.items[body_slot] = actual_body;
     for (saved.items) |before| try data.node_scope_provenance.put(a, before.node, before.entry);
     var wire: std.ArrayList(u8) = .empty;
-    try @import("../bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var restored = try @import("../bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var restored = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_node_count, &restored, &analyzer.unresolved_reference_nodes, &transformer));
     const Trial = struct {
         fn build(alloc: std.mem.Allocator, input: []const u8) !@import("../transpile.zig").TranspileResult {
@@ -718,7 +718,7 @@ test "generator and heritage source witnesses preserve immutable edges and rejec
     const Scanner = @import("../lexer/scanner.zig").Scanner;
     const Analyzer = @import("analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("../transformer/transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "class A extends Promise{}class B extends Promise{}async function first(){const One=class extends(await pendingCtor){};return One}async function second(){const Two=class extends(await pendingCtor){};return Two}class Nested extends(class extends Promise{}){}";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -983,8 +983,8 @@ test "generator and heritage source witnesses preserve immutable edges and rejec
     try std.testing.expect(!validClassHeritage(transformer.ast, &frame_index, paired_origin, paired_origin.execution_scope, null, paired_move, paired, parser_node_count));
     transformer.ast.extra_data.items[super_slot] = old_super;
     var wire: std.ArrayList(u8) = .empty;
-    try @import("../bundler/semantic_codec.zig").serialize(&data, &wire, a);
-    var restored = try @import("../bundler/semantic_codec.zig").deserialize(wire.items, a);
+    try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+    var restored = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_node_count, &restored, &analyzer.unresolved_reference_nodes, &transformer));
     var repeated = try restored.beginEdit(a, transformer.ast);
     restored.applyEdit(try repeated.finish());
@@ -997,7 +997,7 @@ test "static initializer factory authenticates source carriers and rejects paire
     const Scanner = @import("../lexer/scanner.zig").Scanner;
     const Analyzer = @import("analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("../transformer/transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "class First{static value=(console.log(1),7)}class Second{static value=(console.log(2),8)}console.log(First.value,Second.value);";
     for ([_]@import("../transformer/compat.zig").ESTarget{ .es2021, .es5 }) |target| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1120,7 +1120,7 @@ test "static initializer factory authenticates source carriers and rejects paire
         try data.node_scope_provenance.put(a, chosen.node, replay);
         try std.testing.expect(!try Check.run(a, transformer.ast, root, parser_node_count, &data, &analyzer.unresolved_reference_nodes, &transformer));
         try data.node_scope_provenance.put(a, chosen.node, chosen.entry);
-        const Codec = @import("../bundler/semantic_codec.zig");
+        const Codec = @import("../bundler/domain/cache/semantic_codec.zig");
         var bytes: std.ArrayList(u8) = .empty;
         try Codec.serialize(&data, &bytes, a);
         var decoded = try Codec.deserialize(bytes.items, a);
@@ -1158,7 +1158,7 @@ test "generator loop handoffs authenticate actual source bodies births and compu
     const Scanner = @import("../lexer/scanner.zig").Scanner;
     const Analyzer = @import("analyzer.zig").SemanticAnalyzer;
     const Transformer = @import("../transformer/transformer.zig").Transformer;
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const source = "async function first(){const all=[];for(let i=0;i<2;i++){all.push(class{[await Promise.resolve(\"read\"+i)]=()=>this})}return all}async function second(){const all=[];while(all.length<2){class C{[await Promise.resolve(\"other\"+all.length)]=()=>this}all.push(C)}return all}";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1273,7 +1273,7 @@ test "generator loop handoffs authenticate actual source bodies births and compu
     }
     try data.node_scope_provenance.put(a, chosen.node, chosen.entry);
     const H = @import("scope_frame_history.zig");
-    const Codec = @import("../bundler/semantic_codec.zig");
+    const Codec = @import("../bundler/domain/cache/semantic_codec.zig");
     var wire: std.ArrayList(u8) = .empty;
     try Codec.serialize(&data, &wire, a);
     var decoded = try Codec.deserialize(wire.items, a);
@@ -1368,10 +1368,10 @@ test "JSX component conversion retains the exact initial lookup and rejects forg
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), count);
-    const Data = @import("../bundler/module.zig").ModuleSemanticData;
+    const Data = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
     const data: Data = .{ .symbols = result.symbols, .scopes = result.scopes, .scope_maps = result.scope_maps, .scope_owner_map = result.scope_owner_map, .symbol_ids = result.symbol_ids, .references = result.references, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .helper_scope_map = result.helper_scope_map, .node_scope_provenance = result.node_scope_provenance, .scope_history = result.scope_history, .source_owned_retirements = result.source_owned_retirements };
     var wire: std.ArrayList(u8) = .empty;
-    const Codec = @import("../bundler/semantic_codec.zig");
+    const Codec = @import("../bundler/domain/cache/semantic_codec.zig");
     try Codec.serialize(&data, &wire, a);
     const decoded = try Codec.deserialize(wire.items, a);
     const decoded_index = try H.validateAndIndex(a, t.ast, decoded.scopes, &decoded.scope_owner_map, &decoded.scope_history, null);

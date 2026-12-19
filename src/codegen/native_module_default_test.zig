@@ -5,7 +5,7 @@ const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
 const Codegen = @import("codegen.zig").Codegen;
 const Context = @import("native_module_using.zig").Context;
 const View = @import("native_module_using.zig").SourceView;
-const Wrapper = @import("../bundler/native_module_wrapper_program.zig").Program;
+const Wrapper = @import("../bundler/domain/emission/runtime/native_module_wrapper_program.zig").Program;
 
 const Fixture = struct {
     scanner: *Scanner,

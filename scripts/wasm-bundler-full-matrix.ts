@@ -98,7 +98,6 @@ const cases: Case[] = [
       label: `${format} + split=true`,
       entry: "/main.ts",
       opts: { format, codeSplitting: true },
-      expectFailMatch: format === "esm" ? undefined : /CodeSplittingRequiresESM/,
     }),
   ),
 
@@ -283,6 +282,16 @@ for (const c of cases) {
       status = STATUS.OK;
     }
 
+    // The fixture imports a lazy module and shares a dependency with it.
+    // Extra assets or maps must not count as JavaScript chunks.
+    if (c.opts.codeSplitting) {
+      const scripts = chunks.filter((chunk) => !chunk.kind && chunk.code.length > 0);
+      if (new Set(scripts.map((chunk) => chunk.path)).size < 3) {
+        ok = false;
+        notes.push("MISSING: entry, lazy or shared chunk");
+      }
+    }
+
     // 모든 chunk 합쳐서 패턴 검증
     const all = chunks.map((c) => c.code).join("\n\n");
     if (c.expectIncludes) {
@@ -306,6 +315,7 @@ for (const c of cases) {
     notes.push(`${chunks.length}chunk(${chunks.map((c) => `${c.path}=${c.code.length}b`).join(",")})`);
   }
 
+  if (!ok && status === STATUS.OK) status = STATUS.FAIL;
   results.push({ group: c.group, label: c.label, ok, status, notes });
 }
 

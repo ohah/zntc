@@ -4270,7 +4270,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             // even when their nodes carry the associated local SID.
             const value_nodes = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, root);
             for (value_nodes) |node| try self.generator_function_statement_value_nodes.put(self.allocator, @backingInt(node), {});
-            const projection = @import("../bundler/statement_owner_projection.zig");
+            const projection = @import("../bundler/domain/linking/statement_owner_projection.zig");
             const contexts = projection.collect(self.allocator, self.ast, root) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 @panic("generator storage has ambiguous statement containment");
@@ -4640,7 +4640,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         const BoundGeneratorTransfer = struct { proof: @import("../semantic/generator_environment_transfer.zig").Transfer, heritages: []const @import("../semantic/generator_environment_transfer.zig").HeritageRead };
         pub fn captureGeneratorSource(self: *Transformer, owner: NodeIndex) Transformer.Error!?@import("../semantic/generator_environment_transfer.zig").Capture {
             if (!self.semantic_edit_enabled) return null;
-            const source = if (self.extracted_loop_generator_sources.fetchRemove(@backingInt(owner))) |known|
+            const source = if (self.generator_source_owners.fetchRemove(@backingInt(owner))) |known|
                 known.value
             else
                 @import("../semantic/generator_environment_transfer.zig").capture(self.ast, owner, self.scope_history) orelse return null;
@@ -6471,11 +6471,13 @@ test "TLA revisited native var header retains one physical storage and its exact
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = "await 0;for(var i=(globalThis.__init=(globalThis.__init||0)+1)-1;i<3;i++){}function local(){return i;}console.log(local(),globalThis.__init);" });
-    const path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    const path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(path);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{});
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../bundler/tests/test_helpers.zig").inputs,
+    });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
     graph.transform_options_base.tla_module_awaited = true;
@@ -6586,11 +6588,13 @@ test "TLA multi-var source header normalizes to ordered writes with one storage 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = "const events=[];await 0;for(var i=(events.push('i'),0),j=(events.push('j'),1);i<2;i++){events.push(i+j);}function read(){return[i,j,events.join()];}console.log(JSON.stringify(read()));" });
-    const path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    const path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(path);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{});
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../bundler/tests/test_helpers.zig").inputs,
+    });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
     graph.transform_options_base.tla_module_awaited = true;
@@ -6703,11 +6707,13 @@ test "nested for-of declaration handoff leaves one physical storage per generate
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = "await 0;var events=[];for(var value of [1,2]){for(var inner of [3]){events.push(value+inner);}}function read(){return[value,inner,events.join()];}console.log(JSON.stringify(read()));" });
-    const path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    const path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(path);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{});
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../bundler/tests/test_helpers.zig").inputs,
+    });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
     graph.transform_options_base.tla_module_awaited = true;
@@ -7079,7 +7085,7 @@ test "suspension binding patterns retain graphless physical storage across resum
     var codegen = @import("../codegen/codegen.zig").Codegen.init(allocator, transformer.ast);
     const generated = try codegen.generate(root);
     var output: std.ArrayList(u8) = .empty;
-    try @import("../bundler/runtime_helpers.zig").appendRuntimeHelpers(&output, allocator, transformer.runtime_helpers, false, true);
+    try @import("../bundler/domain/emission/runtime/runtime_helpers.zig").appendRuntimeHelpers(&output, allocator, transformer.runtime_helpers, false, true);
     try output.appendSlice(allocator, generated);
     const native = try std.process.run(allocator, std.testing.io, .{ .argv = &.{ "node", "-e", source } });
     const actual = try std.process.run(allocator, std.testing.io, .{ .argv = &.{ "node", "-e", output.items } });

@@ -26,38 +26,51 @@ Entry Points
 
 ### 번들러의 포트와 어댑터
 
-CLI·N-API·WASM은 같은 [Bundler](../src/bundler/bundler.zig)를 호출한다.
-[application.zig](../src/bundler/application.zig)가 그래프 탐색, 링크, 이름 재사용,
+CLI·N-API·WASM과 개발 서버는 [공개 API](../src/bundler/mod.zig)를 통해 빌드한다.
+[조립 지점](../src/bundler/composition.zig)이 기본 파일시스템과 내장 플러그인, 캐시 구현을
+선택한다. [빌드](../src/bundler/application/build.zig)는 이 설정을 받아 실행한다.
+호출자는 `BundleOptions.filesystem`과 `module_cache`로 개별 빌드의 구현을 교체할 수 있다.
+해석기·모듈 그래프·Worker는 같은 입력 제공자를 사용한다. 외부 해석기의 파일시스템이
+다르거나 외부 그래프가 다른 해석기의 캐시를 사용하면 실행 전에 오류를 반환한다.
+직접 `ResolveCache.init`을 호출할 때는 `.inputs = bundler.default_inputs`로 기본 구성을
+선택할 수 있다. 증분 빌드에서 파일시스템을 바꾸려면 먼저 `IncrementalBundler.reset()`을
+호출한다. 이때 그래프가 빌린 경로를 해제한 뒤 해석기와 모듈 캐시를 비운다.
+
+[phases.zig](../src/bundler/application/phases.zig)가 그래프 탐색, 링크, 이름 재사용,
 트리 셰이킹과 출력 준비 순서를 관리한다. 증분 빌드는 변경된 모듈의 ID를 복사한 뒤
 그래프가 할당한 인덱스를 반환한다. 일반 빌드와 Worker는 그래프 설정, 시작 모듈 순서,
 링커 설정과 ES5 초기화 처리를 공유한다. Worker는 단일 파일을 생성하며 부모의 청크
 분할, 개발 서버, 진입점 오류 처리 설정은 적용하지 않는다.
 
-심볼과 청크의 소유권은 컴파일러에서 검증한다. [wrapper_edge.zig](../src/bundler/wrapper_edge.zig)는
+심볼과 청크의 소유권은 컴파일러에서 검증한다. [wrapper_edge.zig](../src/bundler/domain/analysis/wrapper_edge.zig)는
 정의 모듈과 시맨틱 분석의 소유권 토큰, 심볼 ID를 대조한다. 트리 셰이커는
-[링커 어댑터](../src/bundler/linker/shake_access.zig)를 통해 내보내기와 상수를 조회한다.
-링커에는 분석 결과의 [읽기 전용 뷰](../src/bundler/reachability.zig)를 빌려주고
-분석기 해제 전에 연결을 끊는다. 이름을 다시 계산하는 조건은
-[finalization.zig](../src/bundler/finalization.zig)에서 관리한다.
+[링커 어댑터](../src/bundler/domain/linking/shake_access.zig)를 통해 내보내기와 상수를 조회한다.
+링커에는 분석 결과의 [읽기 전용 뷰](../src/bundler/domain/analysis/reachability.zig)를 빌려주고
+분석기 해제 전에 연결을 끊는다. 링크 후 런타임 코드를 추가할 때는
+[문장 갱신 인터페이스](../src/bundler/domain/analysis/statement_updates.zig)로 같은 그래프의
+문장 정보와 도달성만 갱신한다. 이름을 다시 계산하는 조건은
+[finalization.zig](../src/bundler/domain/finalization.zig)에서 관리한다.
 
 | 경계 | 코어가 정하는 계약 | 어댑터 |
 | --- | --- | --- |
-| 입력 | [fs.zig](../src/bundler/fs.zig)의 `Implementation`으로 읽기, 크기 제한, 파일 유무 확인 | Native의 `RealFS`, WASM 호스트의 `VirtualFS` |
-| 모듈 캐시 | [ModuleCache](../src/bundler/ports/module_cache.zig)의 load와 store | 호스트가 주입한 구현 또는 [디스크 캐시](../src/bundler/adapters/module_cache.zig). 읽기 실패 시 재파싱하고 저장 실패는 빌드에 영향을 주지 않는다. |
-| 플러그인 | [Plugin](../src/bundler/plugin.zig)과 [ModuleLookup](../src/bundler/types.zig) | 네이티브 훅과 N-API 브리지. manualChunks의 모듈 조회는 콜백이 끝나면 만료된다. |
-| 진단 | [diagnostic_policy.zig](../src/bundler/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정 | CLI 진단, JS 오류 객체, WASM 오류 메시지 |
-| 번들 출력 | [publication.zig](../src/bundler/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/app/disk_output.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
+| 입력 | [FileSystem](../src/bundler/ports/filesystem.zig)으로 읽기, 크기 제한, 파일 유무 확인 | [Native의 `RealFS`와 WASM 호스트의 `VirtualFS`](../src/bundler/adapters/filesystem/filesystem.zig) |
+| 모듈 캐시 | [ModuleCache](../src/bundler/ports/module_cache.zig)의 load와 store | 호스트가 주입한 구현 또는 [디스크 캐시](../src/bundler/adapters/cache/module_cache.zig). 읽기 실패 시 재파싱하고 저장 실패는 빌드에 영향을 주지 않는다. |
+| 플러그인 | [Plugin](../src/bundler/ports/plugin.zig)과 [ModuleLookup](../src/bundler/domain/types.zig) | 네이티브 훅과 N-API 브리지. manualChunks의 모듈 조회는 콜백이 끝나면 만료된다. |
+| 진단 | [diagnostic_policy.zig](../src/bundler/domain/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정 | CLI 진단, JS 오류 객체, WASM 오류 메시지 |
+| 번들 출력 | [publication.zig](../src/bundler/application/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/bundler/adapters/output/disk.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
 | JS 파일 저장 | `writeOutputArtifacts`가 출력 경로와 입력 덮어쓰기를 검사하고 청크의 상대 경로 유지 | JS CLI와 `build`, `buildSync`가 공유 |
 
 `Artifact`의 바이트와 청크 정보는 호출 중에 빌려 쓴다. 호출 뒤에도 보관할
-데이터는 어댑터가 복사한다. WASM의 `build_chunks`는 기존 ABI에 따라 코드만
-전달한다. HMR의 `module_delta`는 기존 전체 번들을 교체하지 않는다.
+데이터는 어댑터가 복사한다. WASM ABI 8의 `build_chunks`는 Worker와 자산, 요청한 소스맵까지 전달한다.
+단일 파일용 JS `build()`는 추가 산출물을 `files`로 반환한다. 분할 및 모듈 보존 빌드에는
+`buildChunks()`를 사용한다. HMR의 `module_delta`는 기존 전체 번들을 교체하지 않는다.
 
 출력 가능 여부는 로그 필터를 적용하기 전 진단으로 판단한다. CLI는 해석되지 않은
 import를 외부 참조로 남기고 오류 종료할 수 있다. Worker 스크립트를 생성하지
 못했다면 그 Worker를 참조하는 부모 번들도 저장하지 않는다. JS API의 파일 쓰기와 앱 빌드는
 오류가 하나라도 있으면 중단한다. 감시 모드에서 저장 실패는 컴파일 진단과 별도로
-보고한다. N-API는 `outputError`를 전달하고 다음 변경에서 전체 출력을 다시 시도한다.
+보고한다. 저장 전에 원본 입력, 디렉터리 탈출, 같은 경로를 가리키는 출력, 정리 대상과의
+충돌을 검사한다. `allowOverwrite`는 입력 파일 덮어쓰기만 허용한다. N-API는 `outputError`를 전달하고 다음 변경에서 전체 출력을 다시 시도한다.
 저장에 성공해야 디버거의 소스맵도 바뀐다. 디스크 쓰기가 중간에 실패하면 남은
 쓰기를 중단하며 이미 쓴 파일은 되돌리지 않는다.
 

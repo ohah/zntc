@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, join, relative, resolve } from 'node:path';
 
+import { writeOutputArtifacts } from '@zntc/core';
 import { joinUrl } from '../url.ts';
 import { collectAppFiles, type NodeRequire, requireFromAppRoot } from './loader.ts';
 
@@ -222,7 +223,7 @@ export async function runPostcssIfConfigured(
   }
   if (!loaded) return { deps, dirDeps };
   const cssFiles = collectAppFiles(cssDir, { skipDir, predicate: isCssFile });
-  await Promise.all(
+  const outputs = await Promise.all(
     cssFiles.map(async (file) => {
       const input = readFileSync(file, 'utf8');
       const result = await loaded.postcss(loaded.plugins).process(input, {
@@ -230,18 +231,25 @@ export async function runPostcssIfConfigured(
         from: file,
         to: file,
       });
-      writeFileSync(file, result.css);
-      if (result.map) writeFileSync(`${file}.map`, result.map.toString());
       // issue #3850 — PostCSS message 의 deps/dirDeps 수집. tailwind @source
       // 등 dir-dep watch trigger 정합.
       collectPostcssMessages(result.messages, deps, dirDeps);
+      const path = relative(cssDir, file);
+      const css = { path, contents: Buffer.from(result.css) };
+      return result.map
+        ? [css, { path: path + '.map', contents: Buffer.from(result.map.toString()) }]
+        : [css];
     }),
   );
+  // Preprocessing mutates only the private working tree, including maps.
+  writeOutputArtifacts(outputs.flat(), { entryPoints: [], outdir: cssDir });
   logPostcssProcessed(logLevel, cssFiles.length, loaded.configFile);
   return { deps, dirDeps };
 }
 
 export interface AppDevPostcssOptions {
+  protectedInputs?: readonly string[];
+  allowOverwrite?: boolean;
   root: string;
   outdir: string;
   configEnv: ConfigEnv;
@@ -313,10 +321,24 @@ export async function runPostcssForAppDev(
   const mirrorRoot = sourceRoot ?? root;
   // (#4679) temp root 가 실제로 따로 있는가. 아래 write-back 의 안전 가드이자,
   // "어느 트리를 미러하나" 질문의 단일 답이다.
-  const hasTempRoot = resolve(mirrorRoot) !== resolve(root);
+  const hasTempRoot =
+    resolve(mirrorRoot) !== resolve(root) && realpathSync(mirrorRoot) !== realpathSync(root);
   const deps = new Set<string>();
   const dirDeps = new Set<string>();
   let primaryHref: string | null = null;
+  // Validate the whole mirror before replacing any stylesheet. Temporary inputs
+  // and their original paths can refer to different inodes.
+  const protectedInputs = options.protectedInputs ?? collectAppFiles(root, { skipDir: outdir });
+  function mirror(files: readonly string[]): void {
+    writeOutputArtifacts(
+      files.map((file) => ({ path: relative(mirrorRoot, file), contents: readFileSync(file) })),
+      {
+        entryPoints: [...protectedInputs, ...files],
+        outdir,
+        allowOverwrite: options.allowOverwrite,
+      },
+    );
+  }
   // issue #3847 — controller 의 prepare 가 이미 PostCSS 처리 (auto-discover
   // 또는 override) 했음을 caller 가 알린 경우 redundant PostCSS pass 차단.
   // 단 file mirror 는 유지 — 기존 runPostcssForAppDev 가 outdir 에 emit 하는
@@ -326,14 +348,7 @@ export async function runPostcssForAppDev(
     // 미적용 (이미 prepare 가 처리한 결과). raw root 와 path 다른 경우 (caller
     // 가 pipelineRoot 명시) tempRoot 의 처리된 결과를 outdir 로 copy.
     const mirrorCssFiles = collectAppFiles(mirrorRoot, { skipDir: outdir, predicate: isCssFile });
-    mkdirSync(outdir, { recursive: true });
-    for (const f of mirrorCssFiles) {
-      const outputRel = relative(mirrorRoot, f);
-      const outputPath = join(outdir, outputRel);
-      mkdirSync(dirname(outputPath), { recursive: true });
-      const input = readFileSync(f, 'utf8');
-      writeFileSync(outputPath, input);
-    }
+    mirror(mirrorCssFiles);
     // cssDeps: raw root 의 .css path — watch trigger 정합 (사용자 file edit 감지).
     const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
     for (const f of watchCssFiles) deps.add(resolve(f));
@@ -360,13 +375,7 @@ export async function runPostcssForAppDev(
     const targets = changedRel
       ? allCssFiles.filter((p) => p === changedPath || relative(mirrorBase, p) === changedRel)
       : allCssFiles;
-    mkdirSync(outdir, { recursive: true });
-    for (const file of targets) {
-      const outputRel = relative(mirrorBase, file);
-      const outputPath = join(outdir, outputRel);
-      mkdirSync(dirname(outputPath), { recursive: true });
-      writeFileSync(outputPath, readFileSync(file, 'utf8'));
-    }
+    mirror(targets);
     // cssDeps: raw root 의 .css path — watch trigger 정합 (사용자 file edit 감지).
     const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
     for (const f of watchCssFiles) deps.add(resolve(f));
@@ -426,13 +435,7 @@ export async function runPostcssForAppDev(
     const targets = changedRel
       ? allCssFiles.filter((p) => relative(mirrorBase, p) === changedRel)
       : allCssFiles;
-    mkdirSync(outdir, { recursive: true });
-    for (const file of targets) {
-      const outputRel = relative(mirrorBase, file);
-      const outputPath = join(outdir, outputRel);
-      mkdirSync(dirname(outputPath), { recursive: true });
-      writeFileSync(outputPath, readFileSync(file, 'utf8'));
-    }
+    mirror(targets);
     const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
     for (const f of watchCssFiles) deps.add(resolve(f));
     if (watchCssFiles[0]) primaryHref = joinUrl(base, relative(root, watchCssFiles[0]));
@@ -441,45 +444,48 @@ export async function runPostcssForAppDev(
   if (loaded.configFile) deps.add(resolve(loaded.configFile));
   else if (configPath) deps.add(resolve(configPath));
 
-  mkdirSync(outdir, { recursive: true });
   const allCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
   const targets =
     changedPath && changedPath.endsWith('.css') && allCssFiles.includes(changedPath)
       ? [changedPath]
       : allCssFiles;
 
-  await Promise.all(
+  const outputs = await Promise.all(
     targets.map(async (file) => {
       const outputRel = relative(root, file);
       const outputPath = join(outdir, outputRel);
-      mkdirSync(dirname(outputPath), { recursive: true });
       const input = readFileSync(file, 'utf8');
       const result = await loaded.postcss(loaded.plugins).process(input, {
         ...loaded.options,
         from: file,
         to: outputPath,
       });
-      writeFileSync(outputPath, result.css);
-      if (result.map) writeFileSync(`${outputPath}.map`, result.map.toString());
-      // (#4679) dev 에서는 **번들러의 입력 트리가 이 temp root** 다(`prepareRoot =
-      // pipelineRoot ?? root`). CSS 를 고치면 `syncDirtyFilesIntoTempRoot` 가 원본을
-      // temp root 에 덮어쓰므로, 처리 결과를 여기 되돌려 놓지 않으면 번들 CSS
-      // (`main.css`) 에서 PostCSS 변환이 통째로 빠진다 — Tailwind 면 `@tailwind base;`
-      // 가 그대로 나간다. outdir 만 고치면 `/plain.css` 만 맞고 번들은 틀린 채 남는다.
-      // ⚠️ 경로 철자가 아니라 **해석된 경로**로 비교한다. `/app` 과 `/app/`, macOS 의
-      // `/var/...` 와 `/private/var/...` 는 같은 디렉토리인데 문자열로는 다르다 —
-      // 그대로 통과시키면 `tempPath` 가 **사용자의 원본 파일**을 가리켜 PostCSS 출력으로
-      // 덮어쓴다(비멱등 플러그인이면 저장할 때마다 불어난다).
-      if (hasTempRoot) {
-        const tempPath = join(mirrorRoot, outputRel);
-        writeFileSync(tempPath, result.css);
-        // 지도도 같이 옮긴다 — CSS 만 옮기면 번들러가 읽는 트리에서
-        // `sourceMappingURL` 이 없는 파일을 가리킨다.
-        if (result.map) writeFileSync(`${tempPath}.map`, result.map.toString());
-      }
       deps.add(resolve(file));
       collectPostcssMessages(result.messages, deps, dirDeps);
+      const css = { path: outputRel, contents: Buffer.from(result.css) };
+      return result.map
+        ? [css, { path: outputRel + '.map', contents: Buffer.from(result.map.toString()) }]
+        : [css];
     }),
+  );
+  const files = outputs.flat();
+  const entryPoints = [...protectedInputs, ...allCssFiles, ...deps];
+  // (#4679) The bundler reads the processed temporary tree after an edit.
+  // Include both destinations in one layout so a link back into the real app
+  // cannot overwrite source or leave the public mirror partially updated.
+  writeOutputArtifacts(
+    files,
+    { entryPoints, outdir, allowOverwrite: options.allowOverwrite },
+    'bundle.js',
+    [],
+    undefined,
+    hasTempRoot
+      ? files.map((file) => ({
+          root: resolve(mirrorRoot),
+          dest: resolve(mirrorRoot, file.path),
+          contents: file.contents,
+        }))
+      : [],
   );
   if (allCssFiles.length > 0) primaryHref = joinUrl(base, relative(root, allCssFiles[0]!));
 

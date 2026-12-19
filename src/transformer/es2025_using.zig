@@ -1115,7 +1115,7 @@ test "using class expression handoff preserves distinct source outer and actual 
 
 test "using class expression handoff preserves module disposal exports and runtime self reads" {
     const compat = @import("compat.zig");
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     for ([_]compat.ESTarget{ .es2015, .es2017 }) |target| {
         for ([_]bool{ false, true }) |minify| {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1127,7 +1127,7 @@ test "using class expression handoff preserves module disposal exports and runti
             try helpers.writeFile(tmp.dir, "lib.mjs", "const log=(globalThis.LOG=[]);const resource=(value)=>({[Symbol.dispose](){log.push('d'+value);}});export function read(){return 'g'+number;}using active=resource(1);export const number=1;export class Item{static value=2;static self(){return Item;}}export default 7;");
             const entry = try helpers.absPath(&tmp, "entry.mjs");
             defer std.testing.allocator.free(entry);
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
                 .entry_points = &.{entry},
                 .format = .iife,
                 .platform = .node,

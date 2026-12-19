@@ -1,6 +1,6 @@
 const std = @import("std");
-const helpers = @import("../bundler/test_helpers.zig");
-const bundler_mod = @import("../bundler/bundler.zig");
+const helpers = @import("../bundler/tests/test_helpers.zig");
+const bundler_mod = @import("../bundler/composition.zig");
 const profile = @import("../profile.zig");
 const decorate = "// @flow\nfunction decorate(target:any,key?:string,descriptor?:any):any{return descriptor;}";
 const Case = struct { source: []const u8, expected: []const u8 };
@@ -44,9 +44,9 @@ test "legacy native private certificate keeps source entry graph and scalar runt
         // Inspect immediately after Graph.build, before linker/mangler can
         // capture unrelated owner tokens. Full semantic fallback resets this
         // exact no-import source's token; the completed source plan owns it.
-        var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+        var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
         defer cache.deinit();
-        var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+        var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
         graph.flow = true;
         graph.minify_identifiers = minify;
@@ -88,7 +88,7 @@ test "legacy native private certificate keeps source entry graph and scalar runt
 
 const ast_mod = @import("../parser/ast.zig");
 const Cert = @import("native_private_field_certificate.zig");
-const module_mod = @import("../bundler/module.zig");
+const module_mod = @import("../bundler/domain/graph/module.zig");
 const Transformer = @import("transformer.zig").Transformer;
 const Fixture = struct {
     t: Transformer,

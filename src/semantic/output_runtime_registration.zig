@@ -2,9 +2,9 @@
 //! one graph handoff; transactional edits prepare their next domain before
 //! publication. Queries never scan the other modules or reconstruct ownership.
 const std = @import("std");
-const mod = @import("../bundler/module.zig");
+const mod = @import("../bundler/domain/graph/module.zig");
 const Ast = @import("../parser/ast.zig").Ast;
-const Graph = @import("../bundler/graph.zig").ModuleGraph;
+const Graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
 const Owner = mod.SemanticOwnerToken;
 const Module = mod.Module;
 

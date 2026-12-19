@@ -241,7 +241,7 @@ fn checkControl(source: []const u8, native_source: []const u8) !void {
     }
     var codegen = @import("../codegen/codegen.zig").Codegen.init(a, t.ast);
     const output = try codegen.generate(root);
-    const executable = try std.fmt.allocPrint(a, "{s}\n{s}", .{ @import("../bundler/runtime_helpers.zig").DERIVED_CONSTRUCTOR_RUNTIME, output });
+    const executable = try std.fmt.allocPrint(a, "{s}\n{s}", .{ @import("../bundler/domain/emission/runtime/runtime_helpers.zig").DERIVED_CONSTRUCTOR_RUNTIME, output });
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", native_source } });
     const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", executable } });
     if (actual.term != .exited or actual.term.exited != 0) std.debug.print("native constructor guard output:\n{s}\nstderr:{s}\n", .{ executable, actual.stderr });

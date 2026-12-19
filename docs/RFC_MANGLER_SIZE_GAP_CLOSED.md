@@ -26,7 +26,7 @@ ZNTC mangler 2-phase:
 - **Phase A** (`src/codegen/unified_mangler.zig`): cross-module top-level, 전역 counter + reserved, 빈도순 base54.
 - **Phase B** (`src/codegen/mangler.zig`): per-module nested, flat per-module mangle.
 
-bare scope-hoist 에서 Phase A internal(zod 86% / three 99% / effect 94%) 이 전역 54개 1-char 풀을 선점 → 같은 모듈 nested + 타 모듈 전부 2-char fallback. 보수책으로 `src/bundler/linker.zig:799-816` 이 *모든 scope* 의 1-char 식별자를 Phase A reserved 에 등록(nested `for(let i)` shadow 안전) → 1-char 풀이 구조적으로 고갈된다. 경쟁사(esbuild/oxc/SWC/Terser)는 전부 "안정된 단일 scope-tree 위 mangle"로 1-char 를 공격적으로 재사용한다.
+bare scope-hoist 에서 Phase A internal(zod 86% / three 99% / effect 94%) 이 전역 54개 1-char 풀을 선점 → 같은 모듈 nested + 타 모듈 전부 2-char fallback. 보수책으로 `src/bundler/domain/linking/linker.zig:799-816` 이 *모든 scope* 의 1-char 식별자를 Phase A reserved 에 등록(nested `for(let i)` shadow 안전) → 1-char 풀이 구조적으로 고갈된다. 경쟁사(esbuild/oxc/SWC/Terser)는 전부 "안정된 단일 scope-tree 위 mangle"로 1-char 를 공격적으로 재사용한다.
 
 근본은 알고리즘이 아니라 **mangler 가 받는 입력(scope 추적·빈도 집계 단위·reserved 분포)이 esbuild 와 다르다**는 것. ZNTC 가 2-phase + 보수적 reserved 를 택한 건 병렬·증분 빌드의 의도적 지름길이며, 성능은 얻고 압축률을 구조적으로 양보했다.
 

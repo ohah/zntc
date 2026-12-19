@@ -1,7 +1,7 @@
 # RFC: Lazy dev — 요청된 seed 를 watch 그래프에서 materialize (깊은 편집 HMR + warm 재빌드)
 
 상태: **DRAFT · 타당성 검증 완료(force-parse 누적 경로) · 미착수** · 분류: dev UX / bundler / NAPI
-관련: `packages/core/src/napi/watch.zig`, `packages/core/bin/zntc.mjs`, `packages/core/index.ts`, `src/bundler/graph/resolve_imports.zig`, `src/bundler/emitter/chunks.zig`, `src/bundler/chunk.zig`, `src/bundler/bundler.zig`
+관련: `packages/core/src/napi/watch.zig`, `packages/core/bin/zntc.mjs`, `packages/core/index.ts`, `src/bundler/domain/graph/resolve_imports.zig`, `src/bundler/domain/emission/chunks.zig`, `src/bundler/domain/chunk/chunk.zig`, `src/bundler/composition.zig`
 선행: `RFC_LAZY_COMPILATION.md`(A안 완결, #4053~4080) · 이슈 #4079
 
 ## 1. 배경 — 무엇이 남았나

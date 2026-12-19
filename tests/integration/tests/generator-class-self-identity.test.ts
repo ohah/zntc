@@ -46,6 +46,10 @@ const cases = [
     'async generator',
     'async function* run() { class D extends (yield await Promise.resolve(Base)) { read() { return super.read() + 1; } } return new D().read(); } var g = run(); g.next().then(first => g.next(first.value)).then(last => console.log(last.value));',
   ],
+  [
+    'nested async generator expression with suspended computed key',
+    'function run() { return async function* run() { class D { [await Promise.resolve("read")]() { return 42; } } return new D().read(); }; } run()().next().then(last => console.log(last.value));',
+  ],
 ] as const;
 
 describe('copied generator class self identities (#4819)', () => {

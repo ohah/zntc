@@ -1,6 +1,6 @@
 const std = @import("std");
 const app_env = @import("env.zig");
-const DiskOutput = @import("disk_output.zig");
+const DiskOutput = @import("mod.zig").DiskOutput;
 const bundler_mod = @import("../bundler/mod.zig");
 const rich_diagnostic = @import("../rich_diagnostic.zig");
 const transformer_mod = @import("../transformer/transformer.zig");
@@ -24,6 +24,9 @@ pub const JsxConfig = struct {
 };
 
 pub const AppBuildOptions = struct {
+    config_inputs: []const []const u8 = &.{},
+    clean: bool = false,
+    allow_overwrite: bool = false,
     root: []const u8 = ".",
     outdir: []const u8 = "dist",
     entry_html: []const u8 = "index.html",
@@ -87,6 +90,9 @@ pub const AppBuildOptions = struct {
 };
 
 pub const AppDevPrepareOptions = struct {
+    config_inputs: []const []const u8 = &.{},
+    clean: bool = false,
+    allow_overwrite: bool = false,
     root: []const u8 = ".",
     outdir: []const u8 = ".zntc-dev",
     entry_html: []const u8 = "index.html",
@@ -136,15 +142,23 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     defer html_entry.deinit(allocator);
     if (html_entry.module_scripts.items.len == 0) return error.MissingModuleScript;
 
-    try std.Io.Dir.cwd().createDirPath(io, outdir);
+    var disk = DiskOutput.init(allocator, io, outdir);
+    defer disk.deinit();
+    disk.allow_overwrite = opts.allow_overwrite;
+    disk.clean = opts.clean;
+    try disk.protect(html_path);
+    try disk.protectAll(opts.config_inputs);
+    try protectAppConfig(&disk, root, opts.env_dir orelse root, opts.mode);
 
     const entry_points = try allocator.alloc([]const u8, html_entry.module_scripts.items.len);
+    var valid_entries: usize = 0;
     defer {
-        for (entry_points) |p| allocator.free(p);
+        for (entry_points[0..valid_entries]) |p| allocator.free(p);
         allocator.free(entry_points);
     }
     for (html_entry.module_scripts.items, 0..) |src, i| {
         entry_points[i] = (try resolveHtmlRef(allocator, root, html_dir, src)) orelse return error.UnsupportedEntryUrl;
+        valid_entries += 1;
     }
 
     var env_map = try app_env.loadEnv(allocator, io, .{
@@ -235,8 +249,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
 
     var emitted_css: std.ArrayList([]const u8) = .empty;
     defer emitted_css.deinit(allocator);
+    try disk.protectAll(result.module_paths orelse &.{});
+    try disk.protectAll(result.protected_inputs);
     var sink = AppOutput{
-        .disk = .{ .allocator = allocator, .io = io, .outdir = outdir },
+        .disk = &disk,
+        .allocator = allocator,
         .reserved = &reserved,
         .reserved_keys = &reserved_keys,
         .emitted_css = &emitted_css,
@@ -281,6 +298,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     for (html_entry.stylesheets.items) |href| {
         if (try resolveHtmlRef(allocator, root, html_dir, href)) |style_path| {
             defer allocator.free(style_path);
+            try disk.protect(style_path);
             const rel = try stylesheetRelFromRoot(allocator, root, style_path);
             defer allocator.free(rel);
             const href_parts = splitUrl(href);
@@ -288,9 +306,9 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
             if (!already_emitted) {
                 const contents = try std.Io.Dir.cwd().readFileAlloc(io, style_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
                 defer allocator.free(contents);
-                const rewritten_css = try rewriteCssUrls(allocator, io, contents, style_path, outdir, base, &reserved, &reserved_keys, &output_count, &emitted_assets);
+                const rewritten_css = try rewriteCssUrls(allocator, io, contents, style_path, &disk, base, &reserved, &reserved_keys, &output_count, &emitted_assets);
                 defer allocator.free(rewritten_css);
-                try writeOutput(allocator, io, outdir, rel, rewritten_css);
+                try disk.writeFile(rel, rewritten_css);
                 try addReserved(allocator, &reserved, &reserved_keys, rel);
                 output_count += 1;
             }
@@ -322,12 +340,12 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
             defer allocator.free(root_asset_path);
             std.Io.Dir.cwd().access(io, root_asset_path, .{}) catch break :blk parts.path[1..];
             rel_owned = true;
-            break :blk try copyAssetFile(allocator, io, root_asset_path, outdir, &reserved, &reserved_keys, &output_count, &emitted_assets);
+            break :blk try copyAssetFile(allocator, io, root_asset_path, &disk, &reserved, &reserved_keys, &output_count, &emitted_assets);
         } else blk: {
             const asset_path = (try resolveHtmlRef(allocator, root, html_dir, ref)) orelse continue;
             defer allocator.free(asset_path);
             rel_owned = true;
-            break :blk try copyAssetFile(allocator, io, asset_path, outdir, &reserved, &reserved_keys, &output_count, &emitted_assets);
+            break :blk try copyAssetFile(allocator, io, asset_path, &disk, &reserved, &reserved_keys, &output_count, &emitted_assets);
         };
         defer if (rel_owned) allocator.free(rel_for_url);
         if (rel_for_url.len > 0) {
@@ -342,10 +360,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     if (opts.public_dir) |public_dir| {
         const public_abs = try std.fs.path.resolve(allocator, &.{ root, public_dir });
         defer allocator.free(public_abs);
-        try copyPublicDir(allocator, io, public_abs, outdir, &reserved, &output_count);
+        try copyPublicDir(allocator, io, public_abs, &disk, &reserved, &output_count);
     }
 
-    try writeOutput(allocator, io, outdir, "index.html", html);
+    try disk.writeFile("index.html", html);
+    try disk.flush();
     output_count += 1;
     return output_count;
 }
@@ -378,7 +397,13 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     });
     defer app_env.deinitMap(&env_map, allocator);
 
-    try std.Io.Dir.cwd().createDirPath(io, outdir);
+    var disk = DiskOutput.init(allocator, io, outdir);
+    defer disk.deinit();
+    disk.allow_overwrite = opts.allow_overwrite;
+    disk.clean = opts.clean;
+    try disk.protect(html_path);
+    try disk.protectAll(opts.config_inputs);
+    try protectAppConfig(&disk, root, opts.env_dir orelse root, opts.mode);
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     defer reserved.deinit(allocator);
     var reserved_keys: std.ArrayList([]const u8) = .empty;
@@ -399,6 +424,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     }
     try addReserved(allocator, &reserved, &reserved_keys, "index.html");
     try addReserved(allocator, &reserved, &reserved_keys, "bundle.js");
+    try disk.protect(entry_path);
 
     var html: []const u8 = try allocator.dupe(u8, raw_html);
     defer allocator.free(html);
@@ -419,6 +445,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     for (html_entry.stylesheets.items) |href| {
         if (try resolveHtmlRef(allocator, root, html_dir, href)) |style_path| {
             defer allocator.free(style_path);
+            try disk.protect(style_path);
             const rel = try stylesheetRelFromRoot(allocator, root, style_path);
             defer allocator.free(rel);
             const href_parts = splitUrl(href);
@@ -426,9 +453,9 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
             if (!already_emitted) {
                 const contents = try std.Io.Dir.cwd().readFileAlloc(io, style_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
                 defer allocator.free(contents);
-                const rewritten_css = try rewriteCssUrls(allocator, io, contents, style_path, outdir, base, &reserved, &reserved_keys, &output_count, &emitted_assets);
+                const rewritten_css = try rewriteCssUrls(allocator, io, contents, style_path, &disk, base, &reserved, &reserved_keys, &output_count, &emitted_assets);
                 defer allocator.free(rewritten_css);
-                try writeOutput(allocator, io, outdir, rel, rewritten_css);
+                try disk.writeFile(rel, rewritten_css);
                 try addReserved(allocator, &reserved, &reserved_keys, rel);
                 output_count += 1;
             }
@@ -442,9 +469,10 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     if (opts.public_dir) |public_dir| {
         const public_abs = try std.fs.path.resolve(allocator, &.{ root, public_dir });
         defer allocator.free(public_abs);
-        try copyPublicDir(allocator, io, public_abs, outdir, &reserved, &output_count);
+        try copyPublicDir(allocator, io, public_abs, &disk, &reserved, &output_count);
     }
-    try writeOutput(allocator, io, outdir, "index.html", html);
+    try disk.writeFile("index.html", html);
+    try disk.flush();
     output_count += 1;
 
     return .{ .entry_path = entry_path, .output_count = output_count };
@@ -574,23 +602,27 @@ fn stylesheetRelFromRoot(allocator: std.mem.Allocator, root: []const u8, style_p
 }
 
 const AppOutput = struct {
-    disk: DiskOutput,
+    disk: *DiskOutput,
+    allocator: std.mem.Allocator,
     reserved: *std.StringHashMapUnmanaged(void),
     reserved_keys: *std.ArrayList([]const u8),
     emitted_css: *std.ArrayList([]const u8),
 
     pub fn write(self: *AppOutput, file: bundler_mod.publication.Artifact) !void {
         try self.disk.write(file);
-        try addReserved(self.disk.allocator, self.reserved, self.reserved_keys, file.path);
+        try addReserved(self.allocator, self.reserved, self.reserved_keys, file.path);
         // Asset names are borrowed from BundleResult until HTML rewriting finishes.
         if (file.kind == .asset and std.mem.endsWith(u8, file.path, ".css"))
-            try self.emitted_css.append(self.disk.allocator, file.path);
+            try self.emitted_css.append(self.allocator, file.path);
     }
 };
 
-fn writeOutput(allocator: std.mem.Allocator, io: std.Io, outdir: []const u8, rel_path: []const u8, contents: []const u8) !void {
-    const disk = DiskOutput{ .allocator = allocator, .io = io, .outdir = outdir };
-    try disk.writeFile(rel_path, contents);
+fn protectAppConfig(disk: *DiskOutput, root: []const u8, env_dir: []const u8, mode: []const u8) !void {
+    const a = disk.arena.allocator();
+    for ([_][]const u8{ "tsconfig.json", "zntc.config.json", "package.json" }) |name|
+        try disk.protect(try std.fs.path.join(a, &.{ root, name }));
+    for ([_][]const u8{ ".env", ".env.local", try std.fmt.allocPrint(a, ".env.{s}", .{mode}), try std.fmt.allocPrint(a, ".env.{s}.local", .{mode}) }) |name|
+        try disk.protect(try std.fs.path.join(a, &.{ env_dir, name }));
 }
 
 fn replaceEnvTokens(allocator: std.mem.Allocator, html_in: []const u8, env_map: *const app_env.EnvMap, mode: []const u8, base: []const u8) ![]const u8 {
@@ -793,7 +825,7 @@ fn copyAssetFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     asset_path: []const u8,
-    outdir: []const u8,
+    disk: *DiskOutput,
     reserved: *std.StringHashMapUnmanaged(void),
     reserved_keys: *std.ArrayList([]const u8),
     output_count: *usize,
@@ -802,6 +834,7 @@ fn copyAssetFile(
     // 같은 원본을 두 번 참조 → 첫 결정을 그대로 재사용 (재읽기/재기록 없음).
     if (emitted.get(asset_path)) |name| return try allocator.dupe(u8, name);
 
+    try disk.protect(asset_path);
     const contents = try std.Io.Dir.cwd().readFileAlloc(io, asset_path, allocator, std.Io.Limit.limited(100 * 1024 * 1024));
     defer allocator.free(contents);
 
@@ -820,7 +853,7 @@ fn copyAssetFile(
 
     // 해시까지 붙였는데도 이미 있다면 = 같은 내용이 이미 기록된 것. 재기록 불필요.
     if (!reserved.contains(name)) {
-        try writeOutput(allocator, io, outdir, name, contents);
+        try disk.writeFile(name, contents);
         try addReserved(allocator, reserved, reserved_keys, name);
         output_count.* += 1;
     }
@@ -853,7 +886,7 @@ fn rewriteCssUrls(
     io: std.Io,
     css: []const u8,
     style_path: []const u8,
-    outdir: []const u8,
+    disk: *DiskOutput,
     base: []const u8,
     reserved: *std.StringHashMapUnmanaged(void),
     reserved_keys: *std.ArrayList([]const u8),
@@ -880,7 +913,7 @@ fn rewriteCssUrls(
             .relative => blk: {
                 const asset_path = try std.fs.path.resolve(allocator, &.{ style_dir, u.specifier });
                 defer allocator.free(asset_path);
-                break :blk copyAssetFile(allocator, io, asset_path, outdir, reserved, reserved_keys, output_count, emitted) catch |err| switch (err) {
+                break :blk copyAssetFile(allocator, io, asset_path, disk, reserved, reserved_keys, output_count, emitted) catch |err| switch (err) {
                     // 참조 대상이 없어도 빌드를 세우지 않는다 — 배포 스크립트가
                     // 나중에 넣는 자산이 흔하다 (번들러 CSS 경로와 동일한 정책).
                     error.FileNotFound => continue,
@@ -923,7 +956,7 @@ fn copyPublicDir(
     allocator: std.mem.Allocator,
     io: std.Io,
     public_dir: []const u8,
-    outdir: []const u8,
+    disk: *DiskOutput,
     reserved: *std.StringHashMapUnmanaged(void),
     output_count: *usize,
 ) !void {
@@ -932,7 +965,7 @@ fn copyPublicDir(
         else => return err,
     };
     defer dir.close(io);
-    try copyPublicDirInner(allocator, io, public_dir, "", outdir, reserved, output_count);
+    try copyPublicDirInner(allocator, io, public_dir, "", disk, reserved, output_count);
 }
 
 fn copyPublicDirInner(
@@ -940,7 +973,7 @@ fn copyPublicDirInner(
     io: std.Io,
     public_dir: []const u8,
     rel_dir: []const u8,
-    outdir: []const u8,
+    disk: *DiskOutput,
     reserved: *std.StringHashMapUnmanaged(void),
     output_count: *usize,
 ) !void {
@@ -953,14 +986,15 @@ fn copyPublicDirInner(
         const rel = if (rel_dir.len == 0) try allocator.dupe(u8, entry.name) else try std.fs.path.join(allocator, &.{ rel_dir, entry.name });
         defer allocator.free(rel);
         switch (entry.kind) {
-            .directory => try copyPublicDirInner(allocator, io, public_dir, rel, outdir, reserved, output_count),
+            .directory => try copyPublicDirInner(allocator, io, public_dir, rel, disk, reserved, output_count),
             .file => {
                 if (reserved.contains(rel)) return error.PublicDirCollision;
                 const src = try std.fs.path.join(allocator, &.{ public_dir, rel });
                 defer allocator.free(src);
                 const contents = try std.Io.Dir.cwd().readFileAlloc(io, src, allocator, std.Io.Limit.limited(100 * 1024 * 1024));
                 defer allocator.free(contents);
-                try writeOutput(allocator, io, outdir, rel, contents);
+                try disk.protect(src);
+                try disk.writeFile(rel, contents);
                 output_count.* += 1;
             },
             else => {},

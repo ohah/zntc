@@ -29,7 +29,7 @@ const ROOT_NODE_MODULES = join(PROJECT_ROOT, 'node_modules');
 //
 // 수정: `export default <identifier_reference>` 는 codegen 의 합성 변수 할당이
 // 외부 모듈에 관찰 가능한 binding establishment 라 항상 has_side_effects=true 로
-// 분류 (`src/bundler/purity.zig`).
+// 분류 (`src/bundler/domain/analysis/purity.zig`).
 
 /** 번들에 `_default$N = _default$M;` 어셈블리가 있다면 RHS 가 같은 파일에 var 선언돼야. */
 function expectNoDanglingDefaultRefs(bundleSrc: string) {

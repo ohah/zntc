@@ -257,7 +257,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     self.generator_state_refs.deinit(self.allocator);
     self.generator_state_semantic_refs.deinit(self.allocator);
     self.deferred_generator_loop_owners.deinit(self.allocator);
-    self.extracted_loop_generator_sources.deinit(self.allocator);
+    self.generator_source_owners.deinit(self.allocator);
     var loop_migrations = self.deferred_generator_loop_migrations.valueIterator();
     while (loop_migrations.next()) |migration| {
         self.allocator.free(migration.header_symbol_ids);

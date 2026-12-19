@@ -65,6 +65,8 @@ pub const TsConfig = struct {
     /// allocator로 할당된 문자열들을 해제하기 위한 참조.
     /// load()에서 내부적으로 사용하며, deinit() 시 해제된다.
     _allocator: ?std.mem.Allocator = null,
+    /// Files read by loadFile, including the entire extends chain.
+    input_paths: std.ArrayList([]const u8) = .empty,
     /// 할당된 문자열 목록. deinit() 시 모두 free된다.
     _allocated_strings: ?std.ArrayList([]const u8) = null,
 
@@ -101,6 +103,9 @@ pub const TsConfig = struct {
                 }
                 list.deinit(allocator);
             }
+            for (self.input_paths.items) |name| allocator.free(name);
+            self.input_paths.deinit(allocator);
+            self.input_paths = .empty;
             freePathsContainers(allocator, self.paths);
         }
         self.paths = &.{};
@@ -119,19 +124,44 @@ pub const TsConfig = struct {
     /// tsconfig.json이 없으면 기본값 TsConfig를 반환한다 (에러 아님).
     /// 파일 내용이 유효하지 않은 JSON이면 에러를 반환한다.
     pub fn load(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !TsConfig {
-        return loadFile(allocator, io, dir_path, "tsconfig.json", 0);
+        return loadRoot(allocator, io, dir_path, "tsconfig.json", false);
     }
 
     /// 파일 경로 또는 디렉토리 경로에서 tsconfig를 로드한다.
     /// 경로 끝이 `.json`이면 파일로 취급, 아니면 디렉토리로 취급해 그 안의 `tsconfig.json`을 읽는다.
     /// NAPI/빌드 API 에서 사용자가 "./tsconfig.json" 또는 "./project-dir" 어느 쪽을 줘도 동작.
     pub fn loadFromPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !TsConfig {
+        return loadPath(allocator, io, path, false);
+    }
+
+    /// An ambient config error falls back to defaults, but every file opened
+    /// before the error remains an input for output collision checks.
+    pub fn loadForBuild(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !TsConfig {
+        return loadPath(allocator, io, path, true);
+    }
+
+    fn loadPath(allocator: std.mem.Allocator, io: std.Io, path: []const u8, tolerant: bool) !TsConfig {
         if (std.mem.endsWith(u8, path, ".json")) {
             const dir = std.fs.path.dirname(path) orelse ".";
             const file = std.fs.path.basename(path);
-            return loadFile(allocator, io, dir, file, 0);
+            return loadRoot(allocator, io, dir, file, tolerant);
         }
-        return loadFile(allocator, io, path, "tsconfig.json", 0);
+        return loadRoot(allocator, io, path, "tsconfig.json", tolerant);
+    }
+
+    fn loadRoot(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, file: []const u8, tolerant: bool) !TsConfig {
+        var paths: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (paths.items) |name| allocator.free(name);
+            paths.deinit(allocator);
+        }
+        var config = loadFile(allocator, io, dir, file, 0, &paths) catch |err| blk: {
+            if (!tolerant or err == error.OutOfMemory) return err;
+            break :blk TsConfig{};
+        };
+        config._allocator = allocator;
+        config.input_paths = paths;
+        return config;
     }
 
     /// `start_dir` 에서 시작해 상위 디렉토리로 올라가며 첫 `tsconfig.json` 을 찾는다.
@@ -174,6 +204,7 @@ pub const TsConfig = struct {
         dir_path: []const u8,
         file_name: []const u8,
         depth: u32,
+        paths: *std.ArrayList([]const u8),
     ) !TsConfig {
         // 무한 extends 체인 방지
         if (depth > 10) {
@@ -192,6 +223,8 @@ pub const TsConfig = struct {
             return err;
         };
         defer allocator.free(raw_source);
+        try paths.ensureUnusedCapacity(allocator, 1);
+        paths.appendAssumeCapacity(try allocator.dupe(u8, file_path));
 
         // JSONC → JSON: 주석 제거
         const source = try stripJsonComments(allocator, raw_source);
@@ -239,7 +272,7 @@ pub const TsConfig = struct {
                 const base_dir = std.fs.path.dirname(resolved) orelse dir_path;
                 const base_file = std.fs.path.basename(resolved);
 
-                var base_config = try loadFile(allocator, io, base_dir, base_file, depth + 1);
+                var base_config = try loadFile(allocator, io, base_dir, base_file, depth + 1, paths);
                 defer base_config.deinit();
 
                 // base의 값을 config에 복사 (현재 config는 아직 기본값)

@@ -123,70 +123,42 @@ src/
       function_map.zig      #     sourcemap names 보존
       import_attributes.zig #     ES2024 with {...}
       skip_nodes_blank.zig  #     skip-node 빈 블록 처리
-  bundler/                  # Phase 6a: 번들러 ✅
-    mod.zig                 #   번들러 엔트리 + 오케스트레이션
-    bundler.zig             #   번들러 메인 로직
-    resolver.zig            #   모듈 경로 해석 (node_modules, package.json, tsconfig)
-    graph.zig               #   모듈 그래프 (DFS, exec_index, 순환 감지)
-    module.zig              #   모듈 데이터 (AST, import/export, 심볼, def_format, interop)
-    module_list.zig         #   증분 빌드 안전한 안정 인덱스 모듈 컨테이너
-    module_store.zig        #   PersistentModuleStore (증분 빌드 파싱 캐시)
-    linker.zig              #   스코프 호이스팅 + 이름 충돌 해결 + CJS↔ESM Interop
-    linker/                 #   linker 서브 모듈
-      metadata.zig          #     per-module LinkingMetadata 빌드
-    tree_shaker.zig         #   Tree-shaking (export 추적, @__PURE__, sideEffects, 도달성)
-    statement_shaker.zig    #   Statement-level DCE (span 기반 폴백)
-    stmt_info.zig           #   StmtInfo (rolldown 방식 심볼 기반 statement 도달성 분석)
-    purity.zig              #   순수성 분석 (expression/statement/varDecl/class 공유)
-    constant_facts.zig      #   상수 사실 추적 (inline 가능 여부)
-    chunk.zig               #   Code splitting (BitSet, 공통 청크, cross-chunk)
-    emitter.zig             #   출력 생성 (exec_index 순서, ESM/CJS/IIFE)
-    emitter/                #   emitter 서브 모듈
-      dev.zig               #     dev mode 유틸 (addModuleMappings/makeModuleId — 프로덕션도 사용). HMR register 런타임은 bundler/runtime_helpers.zig
-      chunks.zig            #     code splitting + hash/naming
-      esm_wrap.zig          #     __esm 래퍼 + export getter
-      cjs_wrap.zig          #     __commonJS 래퍼
-      external_imports.zig  #     external 의존성 import 헤더
-    css_scanner.zig         #   CSS @import 추출기 (경량 상태 머신)
-    css_emitter.zig         #   CSS 번들 생성 (@import strip + 연결 + 파일명 패턴)
-    types.zig               #   번들러 자료 구조 (Interop, ModuleDefFormat, ExportsKind 등)
-    symbol.zig              #   번들러 전용 심볼 테이블 (cross-module rename)
-    package_json.zig        #   package.json 읽기 (exports, browser, sideEffects)
-    resolve_cache.zig       #   해석 결과 캐싱 (import kind별)
-    import_scanner.zig      #   import/export 문 추출
-    binding_scanner.zig     #   심볼 바인딩 추적
-    plugin.zig              #   Zig builtin 플러그인 (함수 포인터 기반, 내부 전용)
-    json_to_esm.zig         #   JSON → ESM AST 변환 (export default <value>)
-    asset_meta.zig          #   asset 로더 메타 (file/dataurl/text/binary/copy)
-    block_list.zig          #   resolver blockList — 해석 단계 경로 차단 패턴 (Metro/webpack blocklist 호환)
-    fs.zig                  #   번들러 fs 추상화 (in-mem fixture 지원)
-    phase.zig               #   파이프라인 phase 정의 (scan/resolve/link/emit)
-    mpsc_channel.zig        #   MPSC 채널 (Producer-Consumer 파이프라인)
-    incremental.zig         #   증분 빌드 로직 (watch/serve 리빌드)
-    compiled_module.zig     #   transform/codegen 결과 캐시 단위
-    compiled_cache.zig      #   compiled module 캐시 매핑
-    runtime_helpers.zig     #   런타임 헬퍼 (__esm, __commonJS, __export 등)
-    test_helpers.zig        #   번들러 통합 테스트 헬퍼
-    bundler_test/           #   번들러 통합 테스트 (분리 모음)
-      basic.zig             #     기본 번들링, 링커, re-export, scope hoist
-      typescript_format.zig #     TypeScript, format, edge, complex
-      compat.zig            #     Rollup/esbuild/Bun/Rolldown/Webpack 호환
-      default_deconflict.zig #    default export, deconflict, assignment
-      patterns.zig          #     real-world 패턴, error, mixed
-      expressions.zig       #     expression, class, control flow, async
-      jsx.zig               #     JSX 컴포넌트, deconflict
-      resolution.zig        #     package.json, extension, dynamic import
-      tree_shake.zig        #     tree shaking, pure, sideEffects
-      cjs_esm.zig           #     CJS interop, ESM wrap, TLA
-      splitting_dev.zig     #     code splitting, dev mode
-      minify_loader.zig     #     minify, asset loader
-      plugin_misc.zig       #     plugin, worker, JSX auto, RN
-      manual_chunks.zig     #     Rollup manualChunks 호환
-      function_map.zig      #     sourcemap function 매핑
-      exports_name_dedup.zig #    export 이름 중복 제거
-      lowering_rename_leak.zig # 다운레벨/rename 누수 가드
-      ns_member_shadow.zig  #     namespace member shadowing
-      virtual_ns_treeshake.zig # virtual namespace tree-shake
+  bundler/                  # 번들러
+    mod.zig                 #   외부에 노출하는 Zig API와 테스트 등록
+    composition.zig         #   호스트별 파일시스템·플러그인·캐시 연결
+    domain/                 #   컴파일 규칙과 상태
+      dependency/           #     경로 해석, package.json, 의존성 스캔
+      graph/                #     모듈 그래프, 파싱·변환, 런타임 폴리필
+      symbol/               #     심볼, 내보내기 식별자, 바인딩
+      analysis/             #     문장 정보, 순수성, 도달성과 소유권 검사
+      linking/              #     링킹, 이름 할당, 스코프 호이스팅
+      tree_shaking/         #     참조 추적과 불필요한 코드 제거
+      chunk/                #     청크 분할, 청크 간 내보내기
+      emission/             #     JS·CSS 생성, 출력 파일과 소스맵 관리
+        runtime/            #       런타임 헬퍼와 래퍼 생성
+      federation/           #     Module Federation 계약·매니페스트
+      cache/                #     캐시 키, 모듈 직렬화, 컴파일 결과
+    application/            #   빌드 실행과 결과 전달
+      build.zig             #     일반 빌드와 옵션·결과 수명
+      phases.zig            #     탐색·링크·분석·출력 준비 순서
+      worker.zig            #     Worker 하위 그래프와 결과 수집
+      incremental.zig       #     변경 파일에 따른 증분 빌드
+      lifecycle.zig         #     플러그인 시작·종료
+      publication.zig       #     진단 확인과 산출물 전달
+    ports/                  #   호스트와 코어가 공유하는 계약
+      inputs.zig            #     해석기와 하위 빌드의 입력 제공자
+      filesystem.zig        #     읽기·경로 해석·파일 정보 조회
+      plugin.zig            #     플러그인 훅과 호출 규약
+      module_cache.zig      #     모듈 캐시 읽기와 저장
+      diagnostic.zig        #     그래프보다 오래 유지되는 진단 정보
+      output.zig            #     출력 파일·자산·소스맵 전달 형식
+    adapters/               #   호스트 기능 구현
+      filesystem/           #     Native 파일시스템과 WASM 가상 파일시스템
+      cache/                #     디스크 캐시와 모듈 저장소
+      plugin/               #     내장 플러그인 생성
+      output/               #     디스크 경로 충돌 검사와 파일 쓰기
+    tests/                  #   포트 계약, 모듈 단위 테스트, 공통 도구
+      scenarios/            #     번들링 통합 시나리오
   server/                   # Phase 6b: 개발 서버 + HMR ✅
     mod.zig                 #   서버 엔트리 + re-export
     dev_server.zig          #   HTTP + WebSocket 서버 (HMR, Fast Refresh, SSE, Control API)

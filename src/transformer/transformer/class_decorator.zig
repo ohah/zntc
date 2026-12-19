@@ -624,7 +624,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     // #1596: fast path (#1587) 와 동일 최적화를 non-fast-path 에도 적용.
     // class name 이 runtime 에 참조되는 경우 — static field (`Foo.x=...`),
     // static block 다운레벨 (`this` 치환), decorator 중 하나라도 있으면 보존.
-    if (shouldDropClassExprName(self, node.tag, raw_name_idx)) {
+    if (shouldDropClassExprName(self, source_idx, node.tag, raw_name_idx)) {
         const has_static_extras = static_field_assignments.items.len > 0 or
             static_block_iifes.items.len > 0;
         if (!has_any_decorator and !has_static_extras) {

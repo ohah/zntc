@@ -3,7 +3,7 @@
 const std = @import("std");
 const ast = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
-const module = @import("../bundler/module.zig");
+const module = @import("../bundler/domain/graph/module.zig");
 const symbol = @import("../semantic/symbol.zig");
 const coordinates = @import("../semantic/statement_coordinates.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -261,7 +261,7 @@ fn validate(self: anytype, sem: *const module.ModuleSemanticData, root: NodeInde
 pub fn publishPositions(self: anytype, sem: *module.ModuleSemanticData, root: NodeIndex) !bool {
     if (self.optional_nullish_published_root) |published| return published == root and try complete(self, sem, root);
     if (!try validate(self, sem, root, false)) return false;
-    const projected = (try @import("../bundler/statement_owner_projection.zig").project(self.allocator, self.ast, root, sem)) orelse return false;
+    const projected = (try @import("../bundler/domain/linking/statement_owner_projection.zig").project(self.allocator, self.ast, root, sem)) orelse return false;
     // All validation and allocations precede either publication.
     sem.references = projected;
     self.references = projected;

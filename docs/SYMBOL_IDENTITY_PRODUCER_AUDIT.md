@@ -10,7 +10,7 @@
 - 다섯 fallback/delegation constructor call은 semantic-less spelling fallback이거나 이미 caller가 보유한 exact binding ID를 재사용하는 경로다. `lists.zig::buildVarDecl`은 owner/SID를 호출자가 반환된 binding NodeIndex에 붙이는 공통 생성기다. 이 caller handoff도 각각 대조했다.
 - Worklet 직렬화 AST의 두 binding call은 bounded 분모에 포함된다. 이 payload는 outer module graph와 분리된 SemanticAnalyzer graph로 이름과 reference를 연결하며, payload 안에서는 identifier minification을 실행하지 않는다.
 
-`SymbolId` 보유 여부와 final spelling의 선택 시점은 별도 축이다. 비-minify 출력은 producer가 선택한 spelling을 유지할 수 있고, standalone late-name path와 bundler post-graph path는 해당 기능을 허용하는 symbol만 exact ID로 이름을 선택한다. Dynamic-scope/eval 제약이나 graphless transformer에서는 안전한 early spelling을 쓴다. 공통 소비자는 [`Codegen.finalSymbolName`](../src/codegen/codegen.zig#L441), standalone override 선택은 [`buildStandaloneLateOutputNameOverrides`](../src/transpile.zig#L1212), bundler는 [`resolvePostGraphOutputHintNames`](../src/bundler/linker.zig#L3044) 뒤 rename/mangle을 수행한다.
+`SymbolId` 보유 여부와 final spelling의 선택 시점은 별도 축이다. 비-minify 출력은 producer가 선택한 spelling을 유지할 수 있고, standalone late-name path와 bundler post-graph path는 해당 기능을 허용하는 symbol만 exact ID로 이름을 선택한다. Dynamic-scope/eval 제약이나 graphless transformer에서는 안전한 early spelling을 쓴다. 공통 소비자는 [`Codegen.finalSymbolName`](../src/codegen/codegen.zig#L441), standalone override 선택은 [`buildStandaloneLateOutputNameOverrides`](../src/transpile.zig#L1212), bundler는 [`resolvePostGraphOutputHintNames`](../src/bundler/domain/linking/linker.zig#L3044) 뒤 rename/mangle을 수행한다.
 
 이 결과는 112개 AST binding-constructor index에 한정된다. reference-only 예약, plugin/linker-owned output binding, 별도 serialized payload 경계, semantic-less 실행 자체를 빠진 exact ID로 세지 않았다. Name/span/scope 재검색과 resolver/collision 및 다른 producer family는 #6004, #6003, #5952, #5954 등 기존 이슈의 범위다.
 

@@ -491,7 +491,10 @@ describe('Zig collector ↔ TS feature module table sync', () => {
   test('every feature emitted by runtime_polyfills.zig has a matching core-js module entry', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const repoRoot = resolve(here, '..', '..', '..');
-    const zigSource = readFileSync(resolve(repoRoot, 'src/bundler/runtime_polyfills.zig'), 'utf-8');
+    const zigSource = readFileSync(
+      resolve(repoRoot, 'src/bundler/domain/graph/polyfill_plan.zig'),
+      'utf-8',
+    );
 
     const zigFeatures = new Set<string>();
     const featureRegex =

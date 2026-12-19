@@ -49,6 +49,21 @@ pub fn watchFile(
     }
 }
 
+const DiskOutput = @import("zntc_lib").app.DiskOutput;
+
+/// Directory transpilation checks every destination, including unmodified files
+/// during watch, before compiling the first changed file.
+pub fn planTranspileTarget(disk: *DiskOutput, path: []const u8, relative: []const u8, source_map: bool) ![]const u8 {
+    const a = disk.arena.allocator();
+    const stem = relative[0 .. relative.len - std.fs.path.extension(relative).len];
+    const output_rel = try std.fmt.allocPrint(a, "{s}.js", .{stem});
+    const dest = try std.fs.path.join(a, &.{ disk.outdir, output_rel });
+    try disk.protect(path);
+    try disk.add(dest, "", disk.outdir);
+    if (source_map) try disk.add(try std.fmt.allocPrint(a, "{s}.map", .{dest}), "", disk.outdir);
+    return dest;
+}
+
 /// 디렉토리를 폴링 방식으로 감시한다 (D048).
 /// 매 `delay_ms`(--watch-delay, 기본 16ms)마다 디렉토리를 재순회하여 .ts/.tsx 파일의
 /// mtime을 확인하고, 변경된 파일만 재트랜스파일한다.
@@ -96,44 +111,34 @@ pub fn watchDirectory(
 
         collectMtimes(allocator, io, input_dir, &current_mtimes) catch continue;
 
-        // 변경된 파일 찾기
         var it = current_mtimes.iterator();
         while (it.next()) |entry| {
+            if (mtime_map.get(entry.key_ptr.*) != entry.value_ptr.*) break;
+        } else continue;
+
+        const Job = struct { path: []const u8, dest: []const u8 };
+        var disk = DiskOutput.init(allocator, io, output_dir);
+        defer disk.deinit();
+        disk.allow_overwrite = options.allow_overwrite;
+        try disk.protectAll(options.config_inputs);
+        var changes: std.ArrayList(Job) = .empty;
+        it = current_mtimes.iterator();
+        while (it.next()) |entry| {
             const path = entry.key_ptr.*;
-            const current_mtime = entry.value_ptr.*;
-
-            const old_mtime = mtime_map.get(path);
-            if (old_mtime == null or old_mtime.? != current_mtime) {
-                try stdout.print("[watch] File changed: {s}\n", .{path});
-
-                // 출력 경로 계산
-                // path는 input_dir/relative 형태이므로 input_dir 접두사를 제거
-                const rel_path = if (std.mem.startsWith(u8, path, input_dir))
-                    path[input_dir.len + 1 ..] // +1 for path separator
-                else
-                    path;
-
-                const is_tsx = std.mem.endsWith(u8, rel_path, ".tsx");
-                const basename_no_ext = if (is_tsx)
-                    rel_path[0 .. rel_path.len - 4]
-                else
-                    rel_path[0 .. rel_path.len - 3];
-                const output_rel = try std.fmt.allocPrint(allocator, "{s}.js", .{basename_no_ext});
-                defer allocator.free(output_rel);
-                const out_path = try std.fs.path.join(allocator, &.{ output_dir, output_rel });
-                defer allocator.free(out_path);
-
-                transpileFn(allocator, io, path, null, out_path, options) catch |err| {
+            const rel = std.mem.trimStart(u8, path[input_dir.len..], if (std.fs.path.sep == '/') "/" else "/\\");
+            const dest = try planTranspileTarget(&disk, path, rel, options.core.sourcemap);
+            if (mtime_map.get(path) == entry.value_ptr.*) continue;
+            try stdout.print("[watch] File changed: {s}\n", .{path});
+            try changes.append(disk.arena.allocator(), .{ .path = path, .dest = dest });
+        }
+        if (disk.validate()) |_| {
+            for (changes.items) |job| {
+                transpileFn(allocator, io, job.path, null, job.dest, options) catch |err| {
                     try stderr.print("zntc: watch re-transpile error: {}\n", .{err});
                 };
-
-                // mtime 맵 업데이트 - 키를 복제하여 저장
-                const owned_key = try allocator.dupe(u8, path);
-                if (mtime_map.fetchPut(allocator, owned_key, current_mtime) catch null) |old| {
-                    allocator.free(old.key);
-                }
             }
-        }
+        } else |err| try stderr.print("zntc: watch output validation failed: {}\n", .{err});
+        std.mem.swap(std.StringHashMapUnmanaged(i128), &mtime_map, &current_mtimes);
     }
 }
 

@@ -171,16 +171,8 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
         _ = c.napi_set_named_property(env, js_result, "moduleCodes", js_codes);
     }
 
-    if (result.module_paths) |paths| {
-        var js_paths: c.napi_value = undefined;
-        _ = c.napi_create_array_with_length(env, paths.len, &js_paths);
-        for (paths, 0..) |p, i| {
-            var js_p: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, p.ptr, p.len, &js_p);
-            _ = c.napi_set_element(env, js_paths, @intCast(i), js_p);
-        }
-        _ = c.napi_set_named_property(env, js_result, "modulePaths", js_paths);
-    }
+    if (result.module_paths) |paths| sink.strings(js_result, "modulePaths", paths) catch return null;
+    if (result.protected_inputs.len != 0) sink.strings(js_result, "protectedInputs", result.protected_inputs) catch return null;
 
     // D105 PR-A: lazySeeds — lazy 빌드의 미파싱 seed 를 `{ pathHash, path }` 로 노출.
     // 빌더는 common.buildLazySeedsJs 공용(watch() 이벤트와 Wyhash 공식 단일 소스).

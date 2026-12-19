@@ -2,8 +2,8 @@
 //! workers. Decoded modules must live in the supplied per-module arena.
 const std = @import("std");
 const Ast = @import("../../parser/ast.zig").Ast;
-const Semantic = @import("../module.zig").ModuleSemanticData;
-const Decoded = @import("../module_codec.zig").DeserializedModule;
+const Semantic = @import("../domain/graph/module.zig").ModuleSemanticData;
+const Decoded = @import("../domain/cache/module_codec.zig").DeserializedModule;
 const Allocator = std.mem.Allocator;
 
 pub const ModuleCache = struct {

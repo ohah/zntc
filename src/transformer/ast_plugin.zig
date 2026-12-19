@@ -1264,7 +1264,7 @@ test "plugin injected direct eval publishes exact dynamic scope history" {
     const State = struct {
         code: []const u8,
         insertion: ScopeId = .none,
-        fn inject(context: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) @import("../bundler/plugin.zig").PluginError!void {
+        fn inject(context: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) @import("../bundler/ports/plugin.zig").PluginError!void {
             if (!std.mem.eql(u8, info.name orelse return, "marker")) return;
             const state: *@This() = @ptrCast(@alignCast(context.?));
             state.insertion = api.insertion_scope;
@@ -1338,7 +1338,7 @@ fn injectIdentityFixtureTrailingCode(
     ctx: ?*anyopaque,
     api: *AstTransformCtx,
     func: FunctionInfo,
-) @import("../bundler/plugin.zig").PluginError!void {
+) @import("../bundler/ports/plugin.zig").PluginError!void {
     const name = func.name orelse return;
     if (!std.mem.startsWith(u8, name, "marker")) return;
     const index = std.fmt.parseInt(usize, name["marker".len..], 10) catch return error.PluginFailed;
@@ -1546,7 +1546,7 @@ fn injectObjectPropertyReferenceFixture(
     ctx: ?*anyopaque,
     api: *AstTransformCtx,
     func: FunctionInfo,
-) @import("../bundler/plugin.zig").PluginError!void {
+) @import("../bundler/ports/plugin.zig").PluginError!void {
     if (func.name == null or !std.mem.eql(u8, func.name.?, "marker")) return;
     const state: *ObjectPropertyInjectedReferenceState = @ptrCast(@alignCast(ctx orelse return error.PluginFailed));
     const statements = try api.parseAndInjectStatements(
@@ -1654,7 +1654,7 @@ fn injectStaticMemberReferenceFixture(
     ctx: ?*anyopaque,
     api: *AstTransformCtx,
     func: FunctionInfo,
-) @import("../bundler/plugin.zig").PluginError!void {
+) @import("../bundler/ports/plugin.zig").PluginError!void {
     if (func.name == null or !std.mem.eql(u8, func.name.?, "marker")) return;
     const state: *StaticMemberInjectedReferenceState = @ptrCast(@alignCast(ctx orelse return error.PluginFailed));
     const statements = try api.parseAndInjectStatements(
@@ -1761,7 +1761,7 @@ fn injectVarRedeclarationFixture(
     ctx: ?*anyopaque,
     api: *AstTransformCtx,
     func: FunctionInfo,
-) @import("../bundler/plugin.zig").PluginError!void {
+) @import("../bundler/ports/plugin.zig").PluginError!void {
     const state: *VarRedeclarationFixtureState = @ptrCast(@alignCast(ctx orelse return error.PluginFailed));
     const code = if (func.name) |name| blk: {
         if (std.mem.eql(u8, name, "marker")) {

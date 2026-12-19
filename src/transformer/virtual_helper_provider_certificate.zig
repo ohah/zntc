@@ -7,7 +7,7 @@ const walk = @import("../parser/ast_walk.zig");
 const refs_walk = @import("../semantic/reference_walk.zig");
 const sym = @import("../semantic/symbol.zig");
 const scopes_mod = @import("../semantic/scope.zig");
-const module = @import("../bundler/module.zig");
+const module = @import("../bundler/domain/graph/module.zig");
 const origin_mod = @import("../runtime_helper_source_origin.zig");
 const helpers = @import("../runtime_helper_modules.zig");
 const NodeIndex = ast.NodeIndex;
@@ -189,7 +189,7 @@ fn eligible(tree: *const ast.Ast, nodes: []const u32, options: @import("transfor
 
 /// Record only the exact pair just installed by tryDiskLoadHit. The decoder
 /// result's stack object is used to prove backing identity, never retained.
-pub fn recordInstalledDiskSource(current: *module.Module, restored: *const @import("../bundler/module_codec.zig").DeserializedModule, options: helpers.SourceOptions) bool {
+pub fn recordInstalledDiskSource(current: *module.Module, restored: *const @import("../bundler/domain/cache/module_codec.zig").DeserializedModule, options: helpers.SourceOptions) bool {
     if (current.runtime_helper_cache_source != null) return false;
     const loaded = current.runtime_helper_source orelse return false;
     const arena = current.parse_arena orelse return false;

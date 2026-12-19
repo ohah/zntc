@@ -23,10 +23,10 @@ RFC #3940 Phase 2 의 big-bang (`Sub-PR-L.5`: `Symbol.canonical_name` field 제�
 
 | 영역 | 대상 파일 | 관점 |
 |---|---|---|
-| Symbol 정의 | `src/semantic/symbol.zig`, `src/bundler/symbol.zig`, `src/bundler/module.zig` | struct field 의 owner / dangling 후보 |
-| Linker (write) | `src/bundler/linker.zig`, `linker/metadata*.zig` | canonical_name *write* sink + lifetime |
-| Emitter (read) | `src/bundler/emitter.zig`, `emitter/{esm_wrap,chunks}.zig`, `src/codegen/` | canonical_name *read* + RenameTable readiness |
-| Graph/Module | `src/bundler/graph.zig`, `graph/{build_flow,transform_prepass}.zig`, `module_store.zig` | parse_arena ownership + ModuleIndex 안정성 |
+| Symbol 정의 | `src/semantic/symbol.zig`, `src/bundler/domain/symbol/symbol.zig`, `src/bundler/domain/graph/module.zig` | struct field 의 owner / dangling 후보 |
+| Linker (write) | `src/bundler/domain/linking/linker.zig`, `linker/metadata*.zig` | canonical_name *write* sink + lifetime |
+| Emitter (read) | `src/bundler/domain/emission/emitter.zig`, `emitter/{esm_wrap,chunks}.zig`, `src/codegen/` | canonical_name *read* + RenameTable readiness |
+| Graph/Module | `src/bundler/domain/graph/graph.zig`, `graph/{build_flow,transform_prepass}.zig`, `module_store.zig` | parse_arena ownership + ModuleIndex 안정성 |
 | Cache | `src/bundler/{compiled_cache,compiled_module,chunk_emit_cache,incremental}.zig` | cache-scope 청정성 + invalidate |
 
 ## 3. 3-Scope 분류 결과
@@ -54,10 +54,10 @@ graph-scope 메모리가 build-scope 메모리를 reference 하는 후보. **big
 | # | 후보 | 정의 | owner (build-scope) | write 사이트 | 현재 cache-hit reset | 비고 |
 |---|---|---|---|---|---|---|
 | 1 | `Symbol.canonical_name` | `src/semantic/symbol.zig:295` (`[]const u8`) | `Linker.canonical_strings` (`linker.zig:165`) | `assignSymbolCanonical` (`linker.zig:1269`) — 단일 sink | ✅ `build_flow.zig:775` `= ""` | RFC #3933 segfault 의 확정 root |
-| 2 | `Alias.canonical_name` | `src/bundler/symbol.zig:90` (`[]const u8`) | `Linker` (`AliasTable.setCanonicalName` 호출처 `linker.zig:1759`) | `populateReExportAliases` (`linker.zig:1737`) | ❌ **reset 안 됨** | 은닉된 2번째 vector. `setCanonicalName` 은 `AliasTable` 메서드. `clearCanonicalNames` 가 alias 는 안 비움 → re-emit 시 stale 잔존 가능 |
-| 3 | `Module.reachable_stmts` | `src/bundler/module.zig:365` (`?*const DynamicBitSet`) | `TreeShaker.reachable_stmts` (borrowed mirror) | tree_shake 단계 mirror set | ❌ **reset 안 됨** | **audit 신규 발견.** 주석(`module.zig:360-362`)이 "tree_shaker.deinit 후 dangling" 명시. store 환원 시 stale ptr |
-| 4 | `Module.symbol_to_stmt` | `src/bundler/module.zig:368` (`?[]const ?u32`) | `TreeShaker` (borrowed mirror, #3 과 짝) | 동상 | ❌ **reset 안 됨** | **audit 신규 발견.** #3 과 항상 동반 (둘 다 null 또는 둘 다 set) |
-| — | `ModuleIndex` 의미 | `src/bundler/module.zig:170` (`enum(u32)`) | (값 type, dangling 아님) | `graph/renumber.zig:90` BFS 재배정 | — | **cross-build 의미 불안정.** 모듈 추가/삭제 시 동일 모듈이 다른 index. SymbolID 의 source_index 로 직접 사용 불가 |
+| 2 | `Alias.canonical_name` | `src/bundler/domain/symbol/symbol.zig:90` (`[]const u8`) | `Linker` (`AliasTable.setCanonicalName` 호출처 `linker.zig:1759`) | `populateReExportAliases` (`linker.zig:1737`) | ❌ **reset 안 됨** | 은닉된 2번째 vector. `setCanonicalName` 은 `AliasTable` 메서드. `clearCanonicalNames` 가 alias 는 안 비움 → re-emit 시 stale 잔존 가능 |
+| 3 | `Module.reachable_stmts` | `src/bundler/domain/graph/module.zig:365` (`?*const DynamicBitSet`) | `TreeShaker.reachable_stmts` (borrowed mirror) | tree_shake 단계 mirror set | ❌ **reset 안 됨** | **audit 신규 발견.** 주석(`module.zig:360-362`)이 "tree_shaker.deinit 후 dangling" 명시. store 환원 시 stale ptr |
+| 4 | `Module.symbol_to_stmt` | `src/bundler/domain/graph/module.zig:368` (`?[]const ?u32`) | `TreeShaker` (borrowed mirror, #3 과 짝) | 동상 | ❌ **reset 안 됨** | **audit 신규 발견.** #3 과 항상 동반 (둘 다 null 또는 둘 다 set) |
+| — | `ModuleIndex` 의미 | `src/bundler/domain/graph/module.zig:170` (`enum(u32)`) | (값 type, dangling 아님) | `graph/renumber.zig:90` BFS 재배정 | — | **cross-build 의미 불안정.** 모듈 추가/삭제 시 동일 모듈이 다른 index. SymbolID 의 source_index 로 직접 사용 불가 |
 
 ### 4.1 검증된 안전 항목 (dangling 아님)
 
@@ -86,7 +86,7 @@ graph persistence (Phase 3) 도입 시 이 reset 누락이 그대로 노출된�
 - `inner_index` 후보: `SymbolId = enum(u32)` (`semantic/symbol.zig:18`) — `symbols[]` 배열 위치.
   `extendSymbol` 이 `@intCast(list.items.len)` 으로 발급 (`symbol.zig:338`)
 - **이미 사실상 SymbolID 가 존재**: `SymbolRef.semantic = { module: ModuleIndex, symbol: SemanticSymbolId }`
-  (`bundler/symbol.zig:32-36`) 가 정확히 `(source_index, inner_index)` integer pair. `makeSemantic`
+  (`bundler/domain/symbol/symbol.zig:32-36`) 가 정확히 `(source_index, inner_index)` integer pair. `makeSemantic`
   헬퍼(`symbol.zig:41`)도 있다. cross-module 참조는 *이미* 이 integer 식별을 쓴다.
 
 ### 5.2 ★ 설계 보정 — ModuleIndex 는 SymbolID 의 안정 키로 부적합
@@ -214,10 +214,10 @@ audit 으로 후속 PR 의 정확한 touch surface 가 확정됨:
 
 | PR | 작업 | 확정된 touch surface | 난이도 |
 |---|---|---|---|
-| **L.2** | `SymbolID` 정의 (build-local 키 + path-stable id 구분) | `bundler/symbol.zig` (이미 `SymbolRef.semantic` 존재), `module_id.zig`(path-stable) | 낮음 (인프라 존재) |
+| **L.2** | `SymbolID` 정의 (build-local 키 + path-stable id 구분) | `bundler/domain/symbol/symbol.zig` (이미 `SymbolRef.semantic` 존재), `module_id.zig`(path-stable) | 낮음 (인프라 존재) |
 | **L.3** | `RenameTable` 신규 + Linker write | `linker.zig` 5개 함수(§7), 병행 path | 중간 |
 | **L.4** | emitter RenameTable lookup 전환 | `metadata.renames` 승격 + chunks/esm_wrap 3 site(§6.1) | 중간 (95% 완료) |
-| **L.5** | big-bang: `canonical_name` 제거 + #2/#3/#4 처리 | `semantic/symbol.zig`, `bundler/symbol.zig`, `module.zig`(reachable_stmts), build_flow reset | **높음 (risk)** |
+| **L.5** | big-bang: `canonical_name` 제거 + #2/#3/#4 처리 | `semantic/symbol.zig`, `bundler/domain/symbol/symbol.zig`, `module.zig`(reachable_stmts), build_flow reset | **높음 (risk)** |
 | **L.6+** | graph persistence (selective invalidate wire-up 동반) | `incremental.zig:289`, `compiled_cache.invalidate` | 높음 |
 
 ### 결론

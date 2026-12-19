@@ -467,7 +467,7 @@ test "minifier actual local inline retirement survives fresh AST semantic codec 
     const f = actual.fixture;
     try actual.journal.retireInlinedBindings(&f.editor, f.root, actual.receipt);
     try std.testing.expect(try inlineStateValid(a, &f.parser.ast, f.root, &f.editor));
-    const sem = @import("../../bundler/module.zig").ModuleSemanticData{
+    const sem = @import("../../bundler/domain/graph/module.zig").ModuleSemanticData{
         .symbols = f.editor.symbols,
         .scopes = f.editor.scopes.items,
         .scope_maps = f.editor.scope_maps.items,
@@ -483,8 +483,8 @@ test "minifier actual local inline retirement survives fresh AST semantic codec 
         .scope_history = f.editor.scopeHistoryView(),
     };
     var bytes: std.ArrayList(u8) = .empty;
-    try @import("../../bundler/semantic_codec.zig").serialize(&sem, &bytes, a);
-    const restored = try @import("../../bundler/semantic_codec.zig").deserialize(bytes.items, a);
+    try @import("../../bundler/domain/cache/semantic_codec.zig").serialize(&sem, &bytes, a);
+    const restored = try @import("../../bundler/domain/cache/semantic_codec.zig").deserialize(bytes.items, a);
     var fresh = try ast_mod.Ast.cloneForTransformer(&f.parser.ast, a);
     try std.testing.expect(&fresh != &f.parser.ast);
     var editor = try restored.beginEdit(a, &fresh);

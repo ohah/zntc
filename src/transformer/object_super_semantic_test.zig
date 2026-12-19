@@ -543,8 +543,8 @@ test "class key hoisting preserves exact external lookup provenance" {
 }
 
 test "computed class key short circuit preserves frozen SelfKey source lookup" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const sources = [_][]const u8{
         "var SelfKey=class SelfKey{static[false&&SelfKey]=1};console.log(SelfKey.false);",
         "var SelfKey=class SelfKey{static[true||SelfKey]=2};console.log(SelfKey.true);",
@@ -725,7 +725,7 @@ test "spread helper identities do not call same-named user bindings" {
 }
 
 test "spread helper source aliases preserve external export names and ESM live values" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const sources = [_][]const u8{
         "export default function Object(){}export const Reflect={};export const output={...{a:1},get x(){return 42}};",
         "export const Object={};export const Reflect={};export const output={...{a:1},get x(){return 42}};",

@@ -3,8 +3,7 @@
 // metadata (result.rnAssetMetadata) 를 직접 받아 release 산출물을 자동 prune.
 // `runRnBundle` 이 dev=false + `--assets-dest` 명시 시 호출.
 
-import { copyFile, mkdir, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 
 /** iOS 가 native 로 인식하는 scale set. 그 외 (`@4x` 등) 는 production bundle 에서 제외. */
 export const IOS_SCALES = new Set([1, 2, 3]);
@@ -66,86 +65,51 @@ function sourceFileForScale(asset, scale) {
   return join(asset.fileSystemLocation, `${asset.name}${suffix}.${asset.type}`);
 }
 
-async function copyRegisteredAssetFile(src, destPath) {
-  try {
-    await copyFile(src, destPath);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      throw new Error(`registered RN asset file not found: ${src}`);
-    }
-    throw err;
-  }
-}
-
-export async function copyRegisteredAssetsForIos(assets, assetsDest) {
-  const tasks = [];
-  const dirs = new Set();
-  for (const asset of assets) {
-    for (const scale of asset.scales) {
-      if (!IOS_SCALES.has(scale)) continue;
-      const src = sourceFileForScale(asset, scale);
-      const destPath = join(
-        assetsDest,
-        asset.httpServerLocation.slice(1).replace(/\.\.\//g, '_'),
-        basename(src),
-      );
-      dirs.add(dirname(destPath));
-      tasks.push({ src, destPath });
-    }
-  }
-  await Promise.all([...dirs].map((d) => mkdir(d, { recursive: true })));
-  await Promise.all(tasks.map(({ src, destPath }) => copyRegisteredAssetFile(src, destPath)));
-  return tasks.length;
-}
-
-export async function copyRegisteredAssetsForAndroid(assets, assetsDest) {
-  const keepRefs = new Set();
-  const dirs = new Set();
-  const tasks = [];
-
-  for (const asset of assets) {
-    const isDrawable = DRAWABLE_EXT_RE.test(`.${asset.type}`);
-    const resourceName = getAndroidResourceIdentifier(asset);
-    for (const scale of asset.scales) {
-      const folder = isDrawable ? getAndroidDrawableFolder(scale) : 'raw';
-      const targetDir = join(assetsDest, folder);
-      dirs.add(targetDir);
-      tasks.push({
-        src: sourceFileForScale(asset, scale),
-        destPath: join(targetDir, `${resourceName}.${asset.type}`),
-      });
-    }
-    keepRefs.add(`@${isDrawable ? 'drawable' : 'raw'}/${resourceName}`);
-  }
-
-  const keepDir = keepRefs.size > 0 ? join(assetsDest, 'raw') : null;
-  if (keepDir) dirs.add(keepDir);
-
-  await Promise.all([...dirs].map((d) => mkdir(d, { recursive: true })));
-  await Promise.all(tasks.map(({ src, destPath }) => copyRegisteredAssetFile(src, destPath)));
-
-  if (keepDir) {
-    await writeFile(join(keepDir, 'keep.xml'), buildKeepXml([...keepRefs].sort()));
-  }
-
-  return tasks.length;
-}
-
-/**
- * Production asset 복사 entry — caller (runRnBundle) 에서 dev=false + assetsDest
- * 명시 시 호출. Bundler 가 emit 한 `result.rnAssetMetadata` 를 그대로 받아
- * Metro 호환 경로로 복사.
- *
- * @returns 복사된 파일 수.
- */
-export async function copyRnAssets({ assetsDest, rnPlatform, assets }) {
-  if (!assetsDest) return 0;
-  if (!Array.isArray(assets)) {
+/** Plan the release files before writing the bundle or any of its siblings. */
+export function planRnAssets({ assetsDest, rnPlatform, assets }) {
+  if (!assetsDest) return [];
+  if (!Array.isArray(assets))
     throw new Error('RN release asset copy requires assets metadata array');
+  const root = resolve(assetsDest);
+  const files = [];
+  const keepRefs = new Set();
+  for (const asset of assets) {
+    for (const scale of asset.scales) {
+      const source = sourceFileForScale(asset, scale);
+      if (rnPlatform === 'android') {
+        const isDrawable = DRAWABLE_EXT_RE.test(`.${asset.type}`);
+        const resourceName = getAndroidResourceIdentifier(asset);
+        const folder = isDrawable ? getAndroidDrawableFolder(scale) : 'raw';
+        files.push({ source, root, dest: join(root, folder, `${resourceName}.${asset.type}`) });
+        keepRefs.add(`@${isDrawable ? 'drawable' : 'raw'}/${resourceName}`);
+      } else if (IOS_SCALES.has(scale)) {
+        const dir = asset.httpServerLocation.slice(1).replace(/\.\.\//g, '_');
+        files.push({ source, root, dest: join(root, dir, basename(source)) });
+      }
+    }
   }
-  if (assets.length === 0) return 0;
-  if (rnPlatform === 'android') {
-    return copyRegisteredAssetsForAndroid(assets, assetsDest);
+  if (keepRefs.size) {
+    files.push({
+      root,
+      dest: join(root, 'raw', 'keep.xml'),
+      contents: Buffer.from(buildKeepXml([...keepRefs].sort())),
+    });
   }
-  return copyRegisteredAssetsForIos(assets, assetsDest);
+  return files;
+}
+
+export async function copyRnAssets(options) {
+  const files = planRnAssets(options);
+  if (!files.length) return 0;
+  const { writeOutputArtifacts } = await import('../dist/index.js');
+  writeOutputArtifacts([], { entryPoints: [] }, undefined, [], undefined, files);
+  return files.filter((file) => 'source' in file).length;
+}
+
+export function copyRegisteredAssetsForIos(assets, assetsDest) {
+  return copyRnAssets({ assets, assetsDest, rnPlatform: 'ios' });
+}
+
+export function copyRegisteredAssetsForAndroid(assets, assetsDest) {
+  return copyRnAssets({ assets, assetsDest, rnPlatform: 'android' });
 }

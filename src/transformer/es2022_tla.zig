@@ -431,18 +431,22 @@ fn splitWrappedDeclaration(comptime Transformer: type, self: *Transformer, decl_
     if (kept.items.len > 0) try body.append(self.allocator, try es_helpers.makeVarDeclaration(self, kept.items, kind, decl.span));
 }
 
-/// `class C {}` → `C = class {}` with `C` declared ahead of the wrapper (the
-/// assignment names the class). False when the class keeps its declaration.
+/// `class C {}` → `C = class C {}`. The outer declaration is mutable, but
+/// heritage and methods must still see the class's own lexical binding.
 fn splitWrappedClass(comptime Transformer: type, self: *Transformer, class_idx: NodeIndex, exported: bool, program_scope: ScopeId, bindings: *WrappedBindings, body: *std.ArrayList(NodeIndex)) Transformer.Error!bool {
     const class = self.ast.getNode(class_idx);
     var slots: [8]u32 = undefined;
     for (0..slots.len) |slot| slots[slot] = self.ast.extra_data.items[class.data.extra + slot];
     const name: NodeIndex = @fromBackingInt(@intCast(slots[ast_mod.ClassExtra.name]));
     if (!isProgramBinding(Transformer, self, name, program_scope)) return false;
-    slots[ast_mod.ClassExtra.name] = @backingInt(NodeIndex.none);
+    const class_scope = self.outputOwnedScope(class_idx) orelse return false;
+    const inner = try es_helpers.makeExactSyntheticBindingFromSpan(self, self.ast.getNode(name).data.string_ref);
+    if (!try self.bindClassSelfStorage(class_idx, inner, class_scope)) return false;
+    slots[ast_mod.ClassExtra.name] = @backingInt(inner);
     const expr_extra = try self.ast.addExtras(&slots);
     const expr = try self.ast.addNode(.{ .tag = .class_expression, .span = class.span, .data = .{ .extra = expr_extra } });
-    if (self.semantic_edit_enabled) try self.remapCopiedScopeOwner(class_idx, expr);
+    try self.remapCopiedScopeOwner(class_idx, expr);
+    try self.class_self_symbol_map.put(self.allocator, @backingInt(expr), self.getSymbolIdAt(inner).?);
     const assign = try es_helpers.makeAssignExpr(self, try bindingWriteTarget(Transformer, self, name), expr, class.span, 0);
     try body.append(self.allocator, try es_helpers.makeExprStmt(self, assign, class.span));
     try bindings.list(exported).append(self.allocator, name);

@@ -146,8 +146,8 @@ test "class heritage eval preflight preserves syntax boundaries before editing" 
 }
 
 test "class heritage eval healthy runtime controls preserve their source behavior" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const compat = @import("compat.zig");
     const a = std.testing.allocator;
     const cases = [_][]const u8{

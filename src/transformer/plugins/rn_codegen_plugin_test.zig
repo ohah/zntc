@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const codegen_plugin = @import("rn_codegen_plugin.zig");
-const plugin_mod = @import("../../bundler/plugin.zig");
+const plugin_mod = @import("../../bundler/ports/plugin.zig");
 
 fn callTransform(alloc: std.mem.Allocator, code: []const u8, id: []const u8) !?[]const u8 {
     const plugin = codegen_plugin.plugin();

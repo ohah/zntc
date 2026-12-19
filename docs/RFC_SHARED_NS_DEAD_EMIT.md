@@ -50,10 +50,10 @@ ReleaseFast `--minify` 실측 분해 (rolldown 최소 기준):
 
 `import * as X; export { X };` (배럴 re-export 체인) 에서:
 
-1. `src/bundler/linker/metadata.zig:620-622` — `force_inline = isNamespaceUsedAsValue(...) or (exported_locals.contains(local_name) and isNamespaceExportConsumed(...))`.
-2. `force_inline` → `src/bundler/linker/shared_namespace.zig:43-204 registerNamespaceRewrites` 가 `var X={}; $x(X,{a:()=>localA, ...})` getter 테이블 materialize (`shared_namespace.zig:724-740`).
+1. `src/bundler/domain/linking/metadata.zig:620-622` — `force_inline = isNamespaceUsedAsValue(...) or (exported_locals.contains(local_name) and isNamespaceExportConsumed(...))`.
+2. `force_inline` → `src/bundler/domain/linking/shared_namespace.zig:43-204 registerNamespaceRewrites` 가 `var X={}; $x(X,{a:()=>localA, ...})` getter 테이블 materialize (`shared_namespace.zig:724-740`).
 3. getter 클로저 `()=>localA` 가 `localA` 의 `reference_count` 를 올림 → 트리셰이커가 테이블 전체를 live 로 오판. 개별 dead getter 는 `isLocalBindingAlive` (line 704-705) 로 skip 되나, **namespace 자체가 어떤 최종 consumer 에도 참조되지 않는데 re-export 스캐폴딩이 `isNamespaceExportConsumed` 를 통해 keep** 하면 객체 전체가 dead-emit 으로 잔존.
-4. cross-chunk 경로 `src/bundler/chunk.zig:1139` 는 metadata 전에 `ensureSharedNsVar` 로 **무조건 pre-materialize** (consumer 가 ns 값을 쓰든 안 쓰든).
+4. cross-chunk 경로 `src/bundler/domain/chunk/chunk.zig:1139` 는 metadata 전에 `ensureSharedNsVar` 로 **무조건 pre-materialize** (consumer 가 ns 값을 쓰든 안 쓰든).
 
 esbuild 는 이 지점에 정밀 gate 가 있음 — `references/esbuild/internal/js_parser/js_parser.go:17359-17364, 17419-17458`:
 

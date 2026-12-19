@@ -1845,7 +1845,7 @@ pub fn generateCode(r: *TestResult) ![]const u8 {
 // Visitor hooks infrastructure tests (Plugin.visitor)
 // ================================================================
 
-const plugin_mod = @import("../bundler/plugin.zig");
+const plugin_mod = @import("../bundler/ports/plugin.zig");
 const VisitorPlugin = plugin_mod.Plugin;
 const AstTransformCtx = plugin_mod.AstTransformCtx;
 const PluginError = plugin_mod.PluginError;

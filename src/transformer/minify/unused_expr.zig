@@ -13,7 +13,7 @@ const NodeIndex = ast_mod.NodeIndex;
 const Ast = ast_mod.Ast;
 const Span = @import("../../lexer/token.zig").Span;
 const Kind = @import("../../lexer/token.zig").Kind;
-const purity = @import("../../bundler/purity.zig");
+const purity = @import("../../bundler/domain/analysis/purity.zig");
 
 /// 전체 노드 치환 + fixed-point 신호. 이 모듈 안에서만 쓰는 작은 mutation helper.
 inline fn replaceNode(ast: *Ast, idx: u32, new_node: Node, changed: *bool) void {
@@ -729,7 +729,7 @@ fn appendTemplateElement(ast: *Ast, elem_span: Span) u32 {
 /// expression 이 **statement 자리에서 안전히 삭제 가능한지** 판정.
 ///
 /// 실제 규칙은 `purity.isRemovableAtStmtPos` 가 소유한다 (#4514 — dead-store 제거 패스
-/// `bundler/emitter/dead_store.zig` 도 같은 술어를 써야 해서 공용 모듈로 옮겼다).
+/// `bundler/domain/emission/dead_store.zig` 도 같은 술어를 써야 해서 공용 모듈로 옮겼다).
 /// 여기서는 `MinifyCtx` → `purity.StmtRemovalCtx` 어댑터 역할만 한다.
 ///
 /// **호출 site contract**: statement 자리 또는 sequence_expression 원소 자리 전용.

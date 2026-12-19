@@ -31,23 +31,23 @@
 //! 실패 케이스 (cross-file type, complex spec 등) 는 RN 런타임의 lazy 등록 path 로
 //! fallback (대부분의 라이브러리는 정상 작동, race condition 컴포넌트만 위험).
 //!
-//! Plugin 훅: `transform` (`bundler/graph.zig:1397` "소스 읽기 후, 파싱 전").
+//! Plugin 훅: `transform` (`bundler/domain/graph/graph.zig:1397` "소스 읽기 후, 파싱 전").
 
 const std = @import("std");
-const Plugin = @import("../../bundler/plugin.zig").Plugin;
-const PluginError = @import("../../bundler/plugin.zig").PluginError;
+const Plugin = @import("../../bundler/ports/plugin.zig").Plugin;
+const PluginError = @import("../../bundler/ports/plugin.zig").PluginError;
 const Scanner = @import("../../lexer/scanner.zig").Scanner;
 const Parser = @import("../../parser/parser.zig").Parser;
 const ast_mod = @import("../../parser/ast.zig");
 const es_helpers = @import("../es_helpers.zig");
 const NodeIndex = ast_mod.NodeIndex;
-const stripQuotes = @import("../../bundler/import_scanner.zig").stripQuotes;
+const stripQuotes = @import("../../bundler/domain/dependency/import_scanner.zig").stripQuotes;
 
 const codegen = @import("rn_codegen/mod.zig");
 const type_index_mod = codegen.type_index;
 const schema_builder = codegen.schema_builder;
 const view_config_emitter = codegen.view_config_emitter;
-const stmt_info = @import("../../bundler/stmt_info.zig");
+const stmt_info = @import("../../bundler/domain/analysis/stmt_info.zig");
 
 // `@react-native/codegen` (`parsers-commons.js:689,968,1048` + `parsers-primitives.js:538`)
 // 와 `babel-plugin-codegen/index.js:74-149` 가 marker 이름을 inline literal 로 직접 비교.
@@ -65,7 +65,7 @@ fn onTransform(
     code: []const u8,
     id: []const u8,
     alloc: std.mem.Allocator,
-    _: *@import("../../bundler/plugin.zig").HookContext,
+    _: *@import("../../bundler/ports/plugin.zig").HookContext,
 ) PluginError!?[]const u8 {
     _ = ctx;
 

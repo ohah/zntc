@@ -133,7 +133,7 @@ pub const Context = struct {
 };
 const Anchor = struct { declaration: NodeIndex, specifier: NodeIndex, namespace: bool, key: ?[]const u8 };
 fn canonicalKey(a: std.mem.Allocator, key: []const u8) ![]const u8 {
-    if (@import("../bundler/linker/preamble_writer.zig").isQuotedName(key)) return @import("../string_escape.zig").decodeJsStringLiteral(a, key) catch return error.InvalidNativeModuleImportProjection;
+    if (@import("../bundler/domain/linking/preamble_writer.zig").isQuotedName(key)) return @import("../string_escape.zig").decodeJsStringLiteral(a, key) catch return error.InvalidNativeModuleImportProjection;
     return @import("../lexer/scanner.zig").Scanner.decodeIdentifierEscapesAlloc(a, key);
 }
 fn importAnchor(domain: *const ast.Ast, root: NodeIndex, binding: NodeIndex) Error!Anchor {

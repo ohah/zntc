@@ -3,8 +3,8 @@
 //! names or an arbitrary current ancestor. Buffer/const queries never use it.
 const std = @import("std");
 const ast = @import("../parser/ast.zig");
-const Module = @import("../bundler/module.zig").Module;
-const Semantic = @import("../bundler/module.zig").ModuleSemanticData;
+const Module = @import("../bundler/domain/graph/module.zig").Module;
+const Semantic = @import("../bundler/domain/graph/module.zig").ModuleSemanticData;
 const History = @import("scope_frame_history.zig");
 const Worklet = @import("lowered_worklet_class.zig");
 const N = ast.NodeIndex;
@@ -19,10 +19,10 @@ pub const Source = struct {
 pub const Receipt = struct {
     input: *const Module,
     candidate: *const Module,
-    candidate_owner: @import("../bundler/module.zig").SemanticOwnerToken,
+    candidate_owner: @import("../bundler/domain/graph/module.zig").SemanticOwnerToken,
     input_ast: *const ast.Ast,
     input_semantic: *const Semantic,
-    owner: @import("../bundler/codegen_output_domain.zig").Owner,
+    owner: @import("../bundler/domain/emission/codegen_output_domain.zig").Owner,
     tree: *const ast.Ast,
     semantic: *const Semantic,
     nodes: []const ast.Node,
@@ -488,8 +488,8 @@ pub fn prepare(a: std.mem.Allocator, module: *const Module, source: Source, rece
 }
 
 test "class sidecar actual source and Worklet pipelines retain ten shapes and two self reads" {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     const compat = @import("../transformer/compat.zig");
     const cases = [_]struct { source: []const u8, worklet: bool = false }{
         .{ .source = "class A{read(){return 42}}console.log(new A().read());" },

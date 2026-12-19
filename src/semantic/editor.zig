@@ -5633,7 +5633,7 @@ test "source function retirement includes only its actual named expression self 
                 const repeated = try analyzer.beginEdit();
                 try std.testing.expectEqualDeep(witness.before, repeated.source_owned_retirements.get(sid).?.before);
                 try std.testing.expect(try retirement.validate(a, &parser.ast, &repeated.source_owned_retirements, &live, repeated.symbols.items, repeated.symbol_ids.items, repeated.scopes.items, repeated.scope_maps.items, &repeated.scope_owner_map, repeated.references.items, &repeated.helper_scope_map, .{ .node_scope_provenance = &repeated.node_scope_provenance }));
-                var data: @import("../bundler/module.zig").ModuleSemanticData = .{
+                var data: @import("../bundler/domain/graph/module.zig").ModuleSemanticData = .{
                     .symbols = analyzer.symbols,
                     .scopes = analyzer.scopes.items,
                     .scope_maps = analyzer.scope_maps.items,
@@ -5647,8 +5647,8 @@ test "source function retirement includes only its actual named expression self 
                     .source_owned_retirements = analyzer.source_owned_retirements,
                 };
                 var wire: std.ArrayList(u8) = .empty;
-                try @import("../bundler/semantic_codec.zig").serialize(&data, &wire, a);
-                var decoded = try @import("../bundler/semantic_codec.zig").deserialize(wire.items, a);
+                try @import("../bundler/domain/cache/semantic_codec.zig").serialize(&data, &wire, a);
+                var decoded = try @import("../bundler/domain/cache/semantic_codec.zig").deserialize(wire.items, a);
                 var cached_edit = try decoded.beginEdit(a, &parser.ast);
                 decoded.applyEdit(try cached_edit.finish());
                 try std.testing.expect(retirement.equalSymbol(witness.before, decoded.source_owned_retirements.get(sid).?.before));

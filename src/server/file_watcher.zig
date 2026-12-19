@@ -62,6 +62,14 @@ pub const FileWatcher = struct {
         try self.backend.addPath(self.allocator, path);
     }
 
+    /// A build explicitly observed absence. Notify only those consumers on
+    /// recovery, without turning every editor inode replacement into a rebuild.
+    pub fn notifyOnRecovery(self: *FileWatcher, path: []const u8) void {
+        if (Backend == KqueueBackend) {
+            if (self.backend.watch_fds.getPtr(path)) |entry| entry.notify_recovery = true;
+        }
+    }
+
     /// 감시 대상에서 파일 제거.
     pub fn removePath(self: *FileWatcher, path: []const u8) void {
         self.backend.removePath(self.allocator, path);
@@ -105,6 +113,7 @@ const KqueueBackend = struct {
         /// 열린 파일 디스크립터. `stale_fd` = 경로는 지켜보지만 지금은 붙들고 있는
         /// 파일이 없다는 뜻 (#4682).
         fd: i32,
+        notify_recovery: bool = false,
     };
 
     /// (#4682) "이 경로는 지금 열 수 없다" 는 표시. 재등록에 실패하면 옛 fd 를 **즉시
@@ -301,15 +310,10 @@ const KqueueBackend = struct {
                 continue;
             };
             e.value_ptr.fd = new_fd;
-            // ⚠️ 여기서 `.modified` 를 실어 보내지 **않는다**. 보내 봤더니 통합 스위트의
-            // lazy dev-server 테스트가 3회 중 2회 깨졌다(main 은 3/3 통과). JS dev 서버
-            // 경로는 이벤트를 내용 해시로 거르지 않아, 재등록 통지가 그대로 추가 재빌드가
-            // 되어 lazy 청크 캐시 무효화와 경쟁한다.
-            //
-            // 남는 틈: 감시가 끊겨 있던 동안의 쓰기는 커널이 알려 주지 않으므로, 파일이
-            // 사라졌다 돌아오는 사이의 변경 **한 번**은 통지되지 않을 수 있다. 실측한
-            // dev 시나리오(제자리/rename/삭제 후 즉시 재생성)는 모두 이후 이벤트로
-            // 복구됐다. 정확히 메우려면 소비자 쪽이 내용 해시로 거르도록 맞춰야 한다.
+            if (e.value_ptr.notify_recovery) {
+                self.result_buf.append(allocator, .{ .path = path, .kind = .modified }) catch continue;
+                e.value_ptr.notify_recovery = false;
+            }
         }
     }
 
@@ -670,7 +674,10 @@ const MtimeBackend = struct {
             var it = self.paths.iterator();
             while (it.next()) |entry| {
                 const stat = std.Io.Dir.cwd().statFile(self.io, entry.key_ptr.*, .{}) catch {
-                    try self.result_buf.append(allocator, .{ .path = entry.key_ptr.*, .kind = .deleted });
+                    if (entry.value_ptr.* != 0) {
+                        entry.value_ptr.* = 0;
+                        try self.result_buf.append(allocator, .{ .path = entry.key_ptr.*, .kind = .deleted });
+                    }
                     continue;
                 };
                 if (stat.mtime.toNanoseconds() != entry.value_ptr.*) {

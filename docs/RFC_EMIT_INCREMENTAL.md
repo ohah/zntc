@@ -2,7 +2,7 @@
 
 상태: **CLOSED · NO-GO (모든 작은 fix 가 noise / 회귀, 재시도 금지)** · 분류: 결정 문서
 부모 RFC: [RFC_EMIT_INCREMENTAL_DEV_SERVER.md](./RFC_EMIT_INCREMENTAL_DEV_SERVER.md) PR-C 영역
-관련: `src/bundler/emitter.zig:563` (emit_module_pass), `:670` (skip_bundle_concat), `src/bundler/compiled_cache.zig`
+관련: `src/bundler/domain/emission/emitter.zig:563` (emit_module_pass), `:670` (skip_bundle_concat), `src/bundler/domain/cache/compiled_cache.zig`
 선행: [RFC_GRAPH_PERSISTENCE](./RFC_GRAPH_PERSISTENCE.md) NO-GO
 
 ## 0. 종결 (Sub-PR-C 시도 결과)
@@ -50,7 +50,7 @@ dev_server HMR 의 진짜 architectural 개선은 **`RFC_LIFECYCLE_SCOPE_REDESIG
 - chunk-level dirty marking 단순 wire-up (정확한 ChunkEmitCache hit 시나리오 부재)
 
 **자산 보존 (호출자 없음, 영향 0):**
-- `src/bundler/chunk_emit_cache.zig` (Sub-PR-C.1, #3938) — 향후 lifecycle redesign 시 활용 가능
+- `src/bundler/domain/chunk/chunk_emit_cache.zig` (Sub-PR-C.1, #3938) — 향후 lifecycle redesign 시 활용 가능
 - 단위 테스트 9건
 
 **대안 영역:**
@@ -133,7 +133,7 @@ esbuild 50ms 까지 closer 가지만 graph 146ms 가 architectural lock 이라 *
 ### 2.4 변경 영역
 
 **A) `ChunkEmitCache` 신규**
-- 위치: `src/bundler/chunk_emit_cache.zig` (신규)
+- 위치: `src/bundler/domain/chunk/chunk_emit_cache.zig` (신규)
 - key = `(chunk_id, sorted modules hash)`, value = `EmittedChunk { bytes, sourcemap_segments, modules: []ModuleEmitInfo }`
 - `tryHit(chunk_id, modules)` / `put(chunk_id, modules, emitted)`
 - `IncrementalBundler` 가 owner (graph 외부)

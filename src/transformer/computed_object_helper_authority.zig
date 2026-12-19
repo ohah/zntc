@@ -3,7 +3,7 @@
 const std = @import("std");
 const ast_mod = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
-const module = @import("../bundler/module.zig");
+const module = @import("../bundler/domain/graph/module.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const NodeIndex = ast_mod.NodeIndex;
 const Capture = @import("es_helpers.zig").TempIdentityCapture;
@@ -417,7 +417,7 @@ test "computed object helper authority refuses unrecorded class helper demand at
 }
 
 test "computed object helper authority retains ten actual bundler applications without resync" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     const profile = @import("../profile.zig");
     const expected_catalog_providers = [_]usize{ 2, 2, 3, 2, 1, 1, 2, 2, 2, 2 };
     for (inputs, 0..) |text, index| {
@@ -434,9 +434,9 @@ test "computed object helper authority retains ten actual bundler applications w
             // module this witnesses the computed source producer; a full resync
             // resets it to .unassigned. Provider witnesses are checked separately.
             // This is bounded ownership evidence, not a general equivalence.
-            var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+            var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
             defer cache.deinit();
-            var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+            var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
             defer graph.deinit();
             graph.minify_identifiers = minify;
             graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
@@ -483,7 +483,7 @@ test "computed object helper authority retains ten actual bundler applications w
             defer profile.resetForTest();
             profile.setIoForTest(std.testing.io);
             profile.addFromCsv("graph.resync.semantic");
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
                 .entry_points = &.{entry},
                 .platform = .node,
                 .format = .cjs,
@@ -577,15 +577,15 @@ test "computed object helper authority super wrapper explicitly hands off the ca
 }
 
 test "computed accessor super authority retains actual getter scope and home references" {
-    const helpers = @import("../bundler/test_helpers.zig");
+    const helpers = @import("../bundler/tests/test_helpers.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try helpers.writeFile(tmp.dir, "entry.mjs", "var base={value:7};var object={get ['value'](){return super.value}};Object.setPrototypeOf(object,base);console.log(object.value);");
     const entry = try helpers.absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .platform = .node });
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{ .inputs = @import("../bundler/tests/test_helpers.zig").inputs, .platform = .node });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es5);
     try graph.build(std.testing.io, &.{entry});

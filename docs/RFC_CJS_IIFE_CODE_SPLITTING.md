@@ -9,7 +9,7 @@
 
 ## 1. 배경 & 현재 제약
 
-`src/bundler/emitter/chunks.zig:65-73`:
+`src/bundler/domain/emission/chunks.zig:65-73`:
 
 ```zig
 if (options.format != .esm) {
@@ -112,7 +112,7 @@ __zntc_load_chunk("chunk-<hash>.js").then(function(){ return __zntc_require("<en
 - 청크 경계/preserve-modules 모듈에만 결정적 ID 부여. 내부 호이스팅 모듈은 ID 없음.
 - **스킴 확정(§7): relative-path 기반** — root(공통 조상 또는 preserve-modules-root) 상대경로, posix 정규화, 소스 확장자→논리 `.js` 치환(출력 포맷/확장자 무관 안정 → MF 계약 핀 안정). content-hash 대비 디버깅·스택트레이스 가독성·MF expose 키 자연 호환 우위.
 - **MF RFC §4.1 "연합 경계 안정 모듈 ID"와 동일 메커니즘** — 한 번 구현해 양쪽이 사용.
-- **구현: `src/bundler/module_id.zig`** (P3-B PR1, emit 비의존 하위 인프라). `moduleId(abs_path, root)` + `commonAncestorDir(paths)`. MF P1 container 가 이 위에 얹힌다(중복 구현 금지).
+- **구현: `src/bundler/domain/graph/module_id.zig`** (P3-B PR1, emit 비의존 하위 인프라). `moduleId(abs_path, root)` + `commonAncestorDir(paths)`. MF P1 container 가 이 위에 얹힌다(중복 구현 금지).
 
 ---
 
@@ -185,9 +185,9 @@ P3 는 단일 PR 기능이 아니라 **MF 런타임 레지스트리와 같은 �
 
 ## 부록: 참고 코드
 
-- 제약: `src/bundler/emitter/chunks.zig:65-73`
+- 제약: `src/bundler/domain/emission/chunks.zig:65-73`
 - 동적 import 재작성: `chunks.zig:961-1071` / cross-chunk import: `chunks.zig:222-321`
-- 런타임 헬퍼: `src/bundler/runtime_helpers.zig`, `src/runtime_helper_modules.zig`
-- Format enum: `src/bundler/types.zig` (Format), `src/main.zig` --format
+- 런타임 헬퍼: `src/bundler/domain/emission/runtime/runtime_helpers.zig`, `src/runtime_helper_modules.zig`
+- Format enum: `src/bundler/domain/types.zig` (Format), `src/main.zig` --format
 - 비교/원칙: `docs/design/CODE_SPLITTING.md:46,227,313,434`
 - MF 통합: `docs/RFC_MODULE_FEDERATION.md` §4.1, §6.1, §7

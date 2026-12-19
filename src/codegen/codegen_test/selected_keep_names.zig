@@ -73,7 +73,7 @@ test "selected statement keepNames prologues honor ten source order and DCE cont
 }
 
 test "selected statement keepNames restores wrapped ESM defaults before source reads" {
-    const helpers = @import("../../bundler/test_helpers.zig");
+    const helpers = @import("../../bundler/tests/test_helpers.zig");
     for ([_]bool{ false, true }) |minify| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

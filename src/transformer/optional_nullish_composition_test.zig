@@ -1,6 +1,6 @@
 const std = @import("std");
-const helpers = @import("../bundler/test_helpers.zig");
-const bundler = @import("../bundler/bundler.zig");
+const helpers = @import("../bundler/tests/test_helpers.zig");
+const bundler = @import("../bundler/composition.zig");
 const profile = @import("../profile.zig");
 const inputs = [_][]const u8{
     "const obj={value:3};const result=(obj?.value ?? 7);console.log(result);",
@@ -46,7 +46,7 @@ test "optional nullish composition retains exact member graph and native effects
 }
 
 const ast_mod = @import("../parser/ast.zig");
-const sem_mod = @import("../bundler/module.zig");
+const sem_mod = @import("../bundler/domain/graph/module.zig");
 const symbol = @import("../semantic/symbol.zig");
 const Cert = @import("optional_nullish_composition.zig");
 const Transformer = @import("transformer.zig").Transformer;
@@ -78,7 +78,7 @@ const Fixture = struct {
         var sem: sem_mod.ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
         _ = sem.captureOwnerToken();
         const options: @import("transformer.zig").TransformOptions = .{ .unsupported = @import("compat.zig").fromESTarget(.es2019), .defer_runtime_helper_name_resolution = late_names, .emit_runtime_helper_imports = !late_names };
-        var source = (try @import("../bundler/graph/transform_prepass.zig").optionalNullishSource(a, input_ast, &sem, options)) orelse return error.MissingCompositionSource;
+        var source = (try @import("../bundler/domain/graph/transform_prepass.zig").optionalNullishSource(a, input_ast, &sem, options)) orelse return error.MissingCompositionSource;
         var t = try Transformer.init(a, input_ast, options);
         try t.initSymbolIds(sem.symbol_ids);
         t.symbols = sem.symbols.items;
@@ -355,7 +355,7 @@ test "optional nullish composition keeps ordinary controls and mixed unsafe sour
         try analyzer.analyze();
         const sem: sem_mod.ModuleSemanticData = .{ .symbols = analyzer.symbols, .scopes = analyzer.scopes.items, .scope_maps = analyzer.scope_maps.items, .scope_owner_map = analyzer.scope_owner_map, .node_scope_provenance = analyzer.node_scope_provenance, .symbol_ids = analyzer.symbol_ids.items, .exported_names = analyzer.exported_names, .unresolved_references = analyzer.unresolved_references, .references = analyzer.references.items, .class_self_symbol_map = analyzer.class_self_symbol_map, .helper_scope_map = analyzer.helper_scope_map };
         const options: @import("transformer.zig").TransformOptions = .{ .unsupported = @import("compat.zig").fromESTarget(.es2019) };
-        const plan = try @import("../bundler/graph/transform_prepass.zig").optionalNullishSource(a, &parser.ast, &sem, options);
+        const plan = try @import("../bundler/domain/graph/transform_prepass.zig").optionalNullishSource(a, &parser.ast, &sem, options);
         try std.testing.expect(plan == null);
     }
 }
@@ -606,7 +606,7 @@ test "native no-op graph native hardening keeps module domains metadata and copy
     try std.testing.expect(!try Native.complete(&f.t, &f.sem, f.root));
     f.t.native_noop_source.?.module_frame = frame;
     const original_records = original_module.import_records;
-    const record = try a.alloc(@import("../bundler/types.zig").ImportRecord, 1);
+    const record = try a.alloc(@import("../bundler/domain/types.zig").ImportRecord, 1);
     record[0] = .{ .source_node = .none, .specifier = "./foreign.cjs", .kind = .require, .span = .{ .start = 0, .end = 0 } };
     original_module.import_records = record;
     try std.testing.expect((try Native.forModule(a, original_module, f.t.options)) == null);
@@ -645,7 +645,7 @@ test "native no-op graph native failed source allocation supplies no admission a
     const prepared = (try Native.forModule(std.testing.allocator, m, fixture.t.options)) orelse return error.MissingNativeSource;
     defer prepared.deinit(std.testing.allocator);
     try std.testing.expect(Native.preparedMatches(&prepared, m));
-    const prepass = @import("../bundler/graph/transform_prepass.zig");
+    const prepass = @import("../bundler/domain/graph/transform_prepass.zig");
     try std.testing.expect(prepass.nativeNoopPreparedAdmissionForTest(m, fixture.t.options, &prepared));
     try std.testing.expect(!prepass.nativeNoopPreparedAdmissionForTest(m, fixture.t.options, null));
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });

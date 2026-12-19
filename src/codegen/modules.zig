@@ -6,8 +6,8 @@ const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const module_parser = @import("../parser/module.zig");
-const rt = @import("../bundler/runtime_helpers.zig");
-const linker_mod = @import("../bundler/linker.zig");
+const rt = @import("../bundler/domain/emission/runtime/runtime_helpers.zig");
+const linker_mod = @import("../bundler/domain/linking/linker.zig");
 
 pub fn emitImport(self: anytype, node: Node) !void {
     try self.addSourceMapping(node.span);

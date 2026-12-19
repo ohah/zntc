@@ -2234,7 +2234,7 @@ fn makeIdentifierRef(self: anytype, name: []const u8) !NodeIndex {
 /// `runtime_helper_names.helperName` 화이트리스트에 등록된 이름만 처리한다. 등록되지
 /// 않은 이름을 넘기면 minify 모드에서도 원본 그대로 반환 → 동작은 정상이지만 축약 효과 없음.
 ///
-/// transformer → bundler 역의존을 피하기 위해 `bundler/runtime_helpers.zig` 가 아니라
+/// transformer → bundler 역의존을 피하기 위해 `bundler/domain/emission/runtime/runtime_helpers.zig` 가 아니라
 /// 공용 모듈 `../runtime_helper_names.zig` 를 import 한다.
 /// A private-member mapping stores its class name as a slice; a generated name
 /// lives in the AST string table, which later `addString` calls may move.

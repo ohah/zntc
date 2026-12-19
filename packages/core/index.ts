@@ -14,7 +14,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'module';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join, dirname, resolve, isAbsolute, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { PLATFORMS, formatSupportedPlatforms, subPackageName } from './src/platforms.ts';
@@ -185,11 +185,19 @@ export interface TokenizeOptions {
 }
 
 interface NativeModule {
+  validateOutputPaths?(layout: {
+    inputs: string[];
+    outputs: string[];
+    roots: string[];
+    allowOverwrite: boolean;
+    cleanRoot?: string;
+  }): void;
   transpile(
     source: string,
     filename: string,
     optionsJson: string,
     cache?: NativeTsconfigCacheHandle,
+    configInputs?: string[],
   ): { code: string; map?: string; errors?: string };
   tokenize(source: string, filename: string): TokenizeToken[];
   configureProfile(
@@ -557,6 +565,7 @@ export function transpile(
     options.filename ?? 'input.js',
     optionsJson,
     options.cache ? TsconfigCache._unwrap(options.cache) : undefined,
+    (options as { _configInputs?: string[] })._configInputs,
   );
 }
 
@@ -1768,6 +1777,10 @@ export interface AstFunctionResult {
 }
 
 export interface BuildResult {
+  /** Files read by the build, including worker and configuration inputs. */
+  modulePaths?: string[];
+  /** Additional resolver inputs protected from output writes. */
+  protectedInputs?: string[];
   /** Dynamic imports deferred by lazy compilation, including their absolute source paths. */
   lazySeeds?: NativeBuildResult['lazySeeds'];
   /** Unfiltered build failure status, including JS lifecycle failures. */
@@ -1792,6 +1805,10 @@ export interface BuildResult {
  * Options for building a Vite-style browser application from an HTML entry.
  */
 export interface AppBuildOptions {
+  /** Permit intentional replacement of input files. */
+  allowOverwrite?: boolean;
+  /** Remove prior output only after validating every destination. */
+  clean?: boolean;
   /** Application root directory used to resolve index.html, public/, and env files. */
   root?: string;
   /** Output directory for the production app build. Defaults to "dist". */
@@ -1847,6 +1864,12 @@ export interface AppBuildOptions {
  * Options for preparing a Vite-style application for the development server.
  */
 export interface AppDevPrepareOptions {
+  /** @internal Source files behind the web adapter's temporary working tree. */
+  _configInputs?: readonly string[];
+  /** Permit intentional replacement of input files. */
+  allowOverwrite?: boolean;
+  /** Remove prior output only after validating every destination. */
+  clean?: boolean;
   /** Application root directory used to resolve index.html, public/, and env files. */
   root?: string;
   /** Temporary output directory used by the dev server. Defaults to ".zntc-dev". */
@@ -2783,7 +2806,6 @@ function prepareNapiOptions(options: BuildOptions): {
   delete napiOptions.write;
   delete napiOptions.outdir;
   delete napiOptions.plugins;
-  delete napiOptions.allowOverwrite;
   // Array 형태 alias 는 plugin 으로 위임. NAPI 로 전달하면 Zig 가
   // Record 형태만 받으므로 type mismatch — 명시 삭제.
   if (Array.isArray(napiOptions.alias)) delete napiOptions.alias;
@@ -2990,59 +3012,152 @@ function writeOutputFiles(result: BuildResult, options: BuildOptions): void {
   const shouldWrite = options.write ?? (options.outdir != null || options.outfile != null);
   if (!shouldWrite) return;
 
-  writeOutputArtifacts(result.outputFiles, options);
+  writeOutputArtifacts(result.outputFiles, options, 'bundle.js', buildInputs(result));
 }
 
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    // A destination may not exist yet.
-    return resolve(path);
-  }
+function buildInputs(result: BuildResult): string[] {
+  return [
+    ...(result.modulePaths ?? []),
+    ...(result.protectedInputs ?? []),
+    ...(result.lazySeeds ?? []).map((s) => s.path),
+  ];
 }
 
-/** Shared disk adapter for the JS CLI and the build API. @internal */
-export function writeOutputArtifacts(
+type OutputSettings = Pick<
+  BuildOptions,
+  'entryPoints' | 'outfile' | 'outdir' | 'allowOverwrite'
+> & {
+  clean?: boolean;
+  _configInputs?: string[];
+  _protectedInputs?: string[];
+};
+type PendingFile = { dest: string; root: string } & ({ contents: Uint8Array } | { source: string });
+type OutputBatch = {
+  files: PendingFile[];
+  inputs: string[];
+  allowOverwrite: boolean;
+  cleanRoot?: string;
+};
+
+function planOutputs(
   files: readonly Pick<OutputFile, 'path' | 'contents'>[],
-  options: Pick<BuildOptions, 'entryPoints' | 'outfile' | 'outdir' | 'allowOverwrite'>,
-  primaryPath = 'bundle.js',
-): void {
+  options: OutputSettings,
+  primaryPath: string,
+  inputs: readonly string[],
+  metadata?: { path: string; contents: Uint8Array },
+): OutputBatch {
   const { outfile, outdir } = options;
   if (outfile?.endsWith('/') || outfile?.endsWith(sep)) {
     throw new Error(`@zntc/core: expected an output file, got directory '${outfile}'`);
   }
   const outfileResolved = outfile ? resolve(outfile) : null;
   const root = outdir ? resolve(outdir) : outfileResolved ? dirname(outfileResolved) : resolve('.');
-  const entries = options.allowOverwrite ? null : new Set(options.entryPoints.map(canonicalPath));
-  // Check all destinations before the first write, including maps and nested assets.
-  const destinations = files.map(({ path }) => {
+  const pending = files.map(({ path, contents }) => {
     const dest = resolveOutputPath(path, { outfileResolved, outdir, primaryPath });
-    if (!outfileResolved || (path !== primaryPath && path !== `${primaryPath}.map`)) {
+    const explicit = outfileResolved && (path === primaryPath || path === `${primaryPath}.map`);
+    if (!explicit) {
       const rel = relative(root, dest);
-      if (isAbsolute(path) || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+      if (
+        !rel ||
+        isAbsolute(path) ||
+        isAbsolute(rel) ||
+        rel === '..' ||
+        rel.startsWith('..' + sep)
+      ) {
         throw new Error(`@zntc/core: output path '${path}' escapes the output directory`);
       }
     }
-    if (entries?.has(canonicalPath(dest))) {
-      throw new Error(
-        `@zntc/core: output file '${dest}' would overwrite input file (set allowOverwrite: true or use --allow-overwrite to permit)`,
-      );
-    }
-    return dest;
+    return { dest, root: explicit ? '-' : root, contents };
   });
+  if (metadata) {
+    if (metadata.path.endsWith('/') || metadata.path.endsWith(sep))
+      throw new Error('expected a metafile path');
+    pending.push({ dest: resolve(metadata.path), root: '-', contents: metadata.contents });
+  }
+  return {
+    files: pending,
+    inputs: [
+      ...new Set(
+        [
+          ...options.entryPoints,
+          ...inputs,
+          ...(options._configInputs ?? []),
+          ...(options._protectedInputs ?? []),
+        ].filter((p) => p && !p.includes('\0')),
+      ),
+    ],
+    allowOverwrite: options.allowOverwrite === true,
+    cleanRoot: options.clean && outdir ? resolve(outdir) : undefined,
+  };
+}
+
+function diskNative() {
+  const binding = ensureNative();
+  if (typeof binding.validateOutputPaths !== 'function') {
+    throw new Error(
+      '@zntc/core: disk writes require a matching native addon with validateOutputPaths',
+    );
+  }
+  return binding as NativeModule & Required<Pick<NativeModule, 'validateOutputPaths'>>;
+}
+
+function validateOutputs(batch: OutputBatch): void {
+  const { files, inputs, allowOverwrite, cleanRoot } = batch;
+  if (!files.length) return;
+  diskNative().validateOutputPaths({
+    inputs,
+    outputs: files.map((f) => f.dest),
+    roots: files.map((f) => f.root),
+    allowOverwrite,
+    cleanRoot,
+  });
+}
+
+/** @internal Check a web adapter's pending outputs without creating directories. */
+export function validateOutputArtifacts(
+  files: readonly Pick<OutputFile, 'path' | 'contents'>[],
+  options: OutputSettings,
+): void {
+  validateOutputs(planOutputs(files, options, 'bundle.js', []));
+}
+
+function publishOutputs(batch: OutputBatch): void {
+  const { files, cleanRoot } = batch;
+  if (!files.length) return;
+  validateOutputs(batch);
+  if (cleanRoot) rmSync(cleanRoot, { recursive: true, force: true });
   const createdDirs = new Set<string>();
-  for (const [i, file] of files.entries()) {
-    const outPath = destinations[i];
-    const dir = dirname(outPath);
+  for (const file of files) {
+    const { dest } = file;
+    const dir = dirname(dest);
     if (!createdDirs.has(dir)) {
       mkdirSync(dir, { recursive: true });
       createdDirs.add(dir);
     }
-    // file.contents 는 Uint8Array (NAPI buffer copy). Node fs.writeFileSync 는
-    // Uint8Array/Buffer 를 그대로 syscall 로 전달 — utf-8 encode 비용 없음.
-    writeFileSync(outPath, file.contents);
+    if ('source' in file) copyFileSync(file.source, dest);
+    else writeFileSync(dest, file.contents);
   }
+}
+
+/** Shared disk adapter for the JS CLI and the build API. @internal */
+export function writeOutputArtifacts(
+  files: readonly Pick<OutputFile, 'path' | 'contents'>[],
+  options: OutputSettings,
+  primaryPath = 'bundle.js',
+  inputs: readonly string[] = [],
+  metadata?: { path: string; contents: Uint8Array },
+  auxiliary: readonly PendingFile[] = [],
+): void {
+  const batch = planOutputs(files, options, primaryPath, inputs, metadata);
+  for (const file of auxiliary) {
+    if ('source' in file) {
+      if (!existsSync(file.source))
+        throw new Error(`registered RN asset file not found: ${file.source}`);
+      batch.inputs.push(file.source);
+    }
+    batch.files.push(file);
+  }
+  publishOutputs(batch);
 }
 
 /**
@@ -3056,7 +3171,7 @@ export function writeOutputArtifacts(
  * `closeBundle` is called only on a successful write.
  */
 export async function build(options: BuildOptions): Promise<BuildResult> {
-  const n = ensureNative();
+  ensureNative();
   if (!options.entryPoints?.length) throw new Error('@zntc/core: entryPoints is required');
   validateTsConfigRaw(options.tsconfigRaw);
   warnIfWatchOnlyOption(options, 'build');
@@ -3065,6 +3180,14 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     return buildMultiFormat(options);
   }
 
+  return buildSingle(options);
+}
+
+async function buildSingle(
+  options: BuildOptions,
+  afterWrite?: Array<(result: BuildResult) => Promise<void>>,
+): Promise<BuildResult> {
+  const n = ensureNative();
   const { napiOptions, cleanup } = prepareNapiOptions(options);
   const dispatcher = resolveDispatcher(options);
   if (dispatcher) napiOptions._pluginDispatcher = dispatcher;
@@ -3083,8 +3206,12 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
     writeOutputFiles(result, options);
 
     if (dispatcher) {
-      await dispatcher('closeBundle', undefined, null);
-      collectPluginDiagnostics(result, dispatcher);
+      const close = async (target: BuildResult) => {
+        await dispatcher('closeBundle', undefined, null);
+        collectPluginDiagnostics(target, dispatcher);
+      };
+      if (afterWrite) afterWrite.push(close);
+      else await close(result);
     }
     return result;
   } finally {
@@ -3196,8 +3323,21 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
     outputsByFormat: [],
   };
 
+  const batch: OutputBatch = {
+    files: [],
+    inputs: [],
+    allowOverwrite: options.allowOverwrite === true,
+  };
+  const afterWrite: Array<(result: BuildResult) => Promise<void>> = [];
   for (const cfg of outputs) {
-    const r = await build(mergeOutput(baseOpts as BuildOptions, cfg));
+    const merged = mergeOutput(baseOpts as BuildOptions, cfg);
+    const r = await buildSingle({ ...merged, write: false }, afterWrite);
+    batch.inputs.push(...buildInputs(r));
+    if (merged.write ?? (merged.outdir != null || merged.outfile != null)) {
+      const plan = planOutputs(r.outputFiles, merged, 'bundle.js', []);
+      batch.files.push(...plan.files);
+      batch.inputs.push(...plan.inputs);
+    }
     aggregated.hasErrors ||= r.hasErrors === true || r.errors.length > 0;
     aggregated.hasBlockingErrors ||=
       r.hasBlockingErrors ?? r.errors.some((e) => e.code !== 'unresolved_import');
@@ -3209,6 +3349,8 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
     });
   }
 
+  if (!aggregated.hasErrors) publishOutputs(batch);
+  for (const close of afterWrite) await close(aggregated);
   // backward-compat: 첫 entry 의 결과를 outputFiles 에 alias.
   if (aggregated.outputsByFormat!.length > 0) {
     aggregated.outputFiles = aggregated.outputsByFormat![0].outputFiles;
@@ -3218,7 +3360,7 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
 }
 
 export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
-  const n = ensureNative();
+  const n = diskNative();
 
   // plugins 는 JS-only — napi 로 spread 시 closure marshalling 비용/타입 mismatch
   // 잠재. 명시 strip (prepareNapiOptions 와 동일 정책).
@@ -3296,7 +3438,7 @@ function buildCompilerNapiFields(compiler: AppBuildOptions['compiler']): Record<
 }
 
 export function prepareAppDevSync(options: AppDevPrepareOptions = {}): AppDevPrepareResult {
-  const n = ensureNative();
+  const n = diskNative();
   const { publicDir, ...rest } = options;
   return n.prepareAppDevSync({
     ...rest,
@@ -3844,7 +3986,7 @@ export function vitePlugin(rollupPlugin: RollupPlugin): ZntcPlugin {
  * callback or it throws.
  */
 export function watch(options: BuildOptions): WatchHandle {
-  const n = ensureNative();
+  const n = diskNative();
 
   const { napiOptions: nativeOpts, cleanup } = prepareNapiOptions(options);
   // #3795 — `prepareNapiOptions` 가 `outdir` 를 delete 함 (build/buildSync 케이스는 JS-side

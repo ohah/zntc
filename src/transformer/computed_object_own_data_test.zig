@@ -1,6 +1,6 @@
 const std = @import("std");
-const helpers = @import("../bundler/test_helpers.zig");
-const bundler = @import("../bundler/bundler.zig");
+const helpers = @import("../bundler/tests/test_helpers.zig");
+const bundler = @import("../bundler/composition.zig");
 const compat = @import("compat.zig");
 
 const cases = [_][]const u8{

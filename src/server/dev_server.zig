@@ -146,9 +146,10 @@ pub const DevServer = struct {
     /// asset 옵션 — `zntc dev` 도 build 와 동일하게 `--loader:.ext=type` /
     /// `--asset-names` / `--asset-inline-limit` 을 존중해야 한다 (#4466). 안 그러면
     /// dev 와 build 가 서로 다른 자산을 만들어 "dev 에선 되는데 build 하면 깨진다".
-    loader_overrides: []const @import("../bundler/types.zig").LoaderOverride = &.{},
+    loader_overrides: []const lib.bundler.types.LoaderOverride = &.{},
+    polyfills: []const []const u8 = &.{},
     asset_names: []const u8 = "[name]-[hash]",
-    asset_inline_limit: u32 = @import("../bundler/types.zig").default_asset_inline_limit,
+    asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
     jsx_runtime: @import("../codegen/codegen.zig").JsxRuntime = .classic,
     jsx_import_source: []const u8 = "react",
     jsx_factory: []const u8 = "React.createElement",
@@ -327,9 +328,10 @@ pub const DevServer = struct {
         proxy: []const ProxyRule = &.{},
         base_path: []const u8 = "/",
         define: []const @import("../transformer/transformer.zig").DefineEntry = &.{},
-        loader_overrides: []const @import("../bundler/types.zig").LoaderOverride = &.{},
+        loader_overrides: []const lib.bundler.types.LoaderOverride = &.{},
+        polyfills: []const []const u8 = &.{},
         asset_names: []const u8 = "[name]-[hash]",
-        asset_inline_limit: u32 = @import("../bundler/types.zig").default_asset_inline_limit,
+        asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
         jsx_runtime: @import("../codegen/codegen.zig").JsxRuntime = .classic,
         jsx_import_source: []const u8 = "react",
         jsx_factory: []const u8 = "React.createElement",
@@ -442,6 +444,7 @@ pub const DevServer = struct {
             .base_path = options.base_path,
             .define = options.define,
             .loader_overrides = options.loader_overrides,
+            .polyfills = options.polyfills,
             .asset_names = options.asset_names,
             .asset_inline_limit = options.asset_inline_limit,
             .jsx_runtime = options.jsx_runtime,
@@ -996,6 +999,7 @@ pub const DevServer = struct {
             .plugins = self.plugins,
             .define = self.define,
             .loader_overrides = self.loader_overrides,
+            .polyfills = self.polyfills,
             .asset_names = self.asset_names,
             .asset_inline_limit = self.asset_inline_limit,
             .jsx_runtime = self.jsx_runtime,
@@ -1012,7 +1016,7 @@ pub const DevServer = struct {
             .success => |r| r.paths,
             .build_error => |err_msg| blk: {
                 self.error_state.setOwned(self.io, self.allocator, err_msg);
-                break :blk fallback_paths[0..];
+                break :blk inc_bundler.last_paths orelse fallback_paths[0..];
             },
             .fatal => return,
         };
@@ -1023,6 +1027,7 @@ pub const DevServer = struct {
 
         for (initial_paths) |p| {
             watcher.addPath(p) catch {};
+            if (initial == .build_error) watcher.notifyOnRecovery(p);
         }
 
         // root_dir의 CSS 파일을 watch 대상에 추가
@@ -1237,7 +1242,7 @@ pub const DevServer = struct {
             // 와 동일 패턴. emit_concat (~38ms) + emit_sourcemap_finalize (~19ms) 절감.
             // 0.16: std.time.nanoTimestamp 제거 → Io.Timestamp(awake 단조시계).
             const build_start_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
-            const rebuild_result = inc_bundler.rebuildWithChanges(self.io, &changed_set) catch continue;
+            const rebuild_result = inc_bundler.rebuildWithChanges(self.io, &changed_set) catch IncrementalBundler.RebuildResult.fatal;
             const build_duration_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(self.io, .awake).toNanoseconds() - build_start_ns)) / std.time.ns_per_ms;
             switch (rebuild_result) {
                 .success => |result| {
@@ -1331,6 +1336,12 @@ pub const DevServer = struct {
                 },
                 .build_error => |err_msg| {
                     defer self.allocator.free(err_msg);
+                    if (inc_bundler.last_paths) |paths| {
+                        for (paths) |path| {
+                            watcher.addPath(path) catch {};
+                            watcher.notifyOnRecovery(path);
+                        }
+                    }
                     self.error_state.setCopy(self.io, self.allocator, err_msg) catch {};
                     self.ws_clients.broadcast(self.io, err_msg);
                     self.routineLog("  [watch] build error, overlay sent\n", .{});
@@ -1341,7 +1352,11 @@ pub const DevServer = struct {
                         self.publishEvent(EventType.bundle_build_failed, json);
                     } else |_| {}
                 },
-                .fatal => {},
+                .fatal => {
+                    const message = "{\"type\":\"error\",\"errors\":[{\"file\":\"\",\"message\":\"Bundle rebuild failed\"}]}";
+                    self.error_state.setCopy(self.io, self.allocator, message) catch {};
+                    self.ws_clients.broadcast(self.io, message);
+                },
             }
         }
     }
@@ -1625,6 +1640,7 @@ pub const DevServer = struct {
             .plugins = self.plugins,
             .define = self.define,
             .loader_overrides = self.loader_overrides,
+            .polyfills = self.polyfills,
             .asset_names = self.asset_names,
             .asset_inline_limit = self.asset_inline_limit,
             .jsx_runtime = self.jsx_runtime,
@@ -1818,6 +1834,7 @@ pub const DevServer = struct {
             .plugins = self.plugins,
             .define = self.define,
             .loader_overrides = self.loader_overrides,
+            .polyfills = self.polyfills,
             .asset_names = self.asset_names,
             .asset_inline_limit = self.asset_inline_limit,
             .jsx_runtime = self.jsx_runtime,
@@ -1839,6 +1856,7 @@ pub const DevServer = struct {
         defer result.deinit(self.allocator);
 
         if (result.hasErrors()) return self.respondBuildError(request, &result, abs_entry);
+        self.cacheAssetOutputs(&result);
         self.error_state.clear(self.io, self.allocator);
         self.ws_clients.broadcast(self.io, "{\"type\":\"clear-error\"}");
 
@@ -1985,6 +2003,7 @@ pub const DevServer = struct {
             .plugins = self.plugins,
             .define = self.define,
             .loader_overrides = self.loader_overrides,
+            .polyfills = self.polyfills,
             .asset_names = self.asset_names,
             .asset_inline_limit = self.asset_inline_limit,
             .jsx_runtime = self.jsx_runtime,
@@ -2003,6 +2022,7 @@ pub const DevServer = struct {
         defer result.deinit(self.allocator);
 
         if (result.hasErrors()) return error.LazyChunkBuildFailed;
+        self.cacheAssetOutputs(&result);
         const outputs = result.outputs orelse return error.LazyChunkNoOutputs;
         const chunk_idx = findChunkContaining(outputs, seed_path) orelse return error.LazyChunkNotFound;
 

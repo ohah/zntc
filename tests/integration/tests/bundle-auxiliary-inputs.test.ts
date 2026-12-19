@@ -1,0 +1,231 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { createFixture, runNode, runZntcInDir, ZNTC_BIN } from './helpers';
+
+describe('bundle inputs outside the parent module registry', () => {
+  let fixture: Awaited<ReturnType<typeof createFixture>>;
+  afterEach(async () => fixture?.cleanup());
+
+  for (const mode of ['--splitting', '--preserve-modules']) {
+    for (const format of ['esm', 'cjs']) {
+      test(`${mode} ${format} runs the polyfill before static dependencies, once`, async () => {
+        fixture = await createFixture({
+          'entry.js': 'import "./dep.js"; console.log("entry", globalThis.count);',
+          'dep.js': 'console.log("dep", globalThis.count);',
+          'poly.js': 'globalThis.count = (globalThis.count || 0) + 1;',
+          'package.json': JSON.stringify({ type: format === 'esm' ? 'module' : 'commonjs' }),
+        });
+        const { dir } = fixture;
+        const result = await runZntcInDir(dir, [
+          '--bundle',
+          'entry.js',
+          mode,
+          '--outdir',
+          'dist',
+          '--format=' + format,
+          '--polyfill=' + join(dir, 'poly.js'),
+        ]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect((await runNode(join(dir, 'dist', 'entry.js'))).stdout).toBe('dep 1\nentry 1');
+      });
+    }
+    test(`${mode} validates the MF manifest and rewrites a dynamic remote before publication`, async () => {
+      fixture = await createFixture({
+        'host.js': 'import("app/Widget").then(m => console.log(m.answer));',
+        'run.mjs': `globalThis.__mf_runtime = {
+          init(o) { if (o.name !== "host") throw Error("wrong host"); },
+          loadRemote: async spec => ({answer: spec})
+        }; await import("./dist/host.js");`,
+        'package.json': '{"type":"module"}',
+      });
+      const { dir } = fixture;
+      const manifest = join(dir, 'mf-manifest.json');
+      writeFileSync(
+        join(dir, 'zntc.config.json'),
+        JSON.stringify({
+          mf: { name: 'host', remotes: { app: 'app@' + manifest } },
+        }),
+      );
+      const args = ['--bundle', 'host.js', '--format=esm', mode, '--outdir', 'dist'];
+      writeFileSync(manifest, '{"name":"app","exposes":[],"shared":[]}');
+      const invalid = await runZntcInDir(dir, args);
+      expect(invalid.exitCode).not.toBe(0);
+      expect(invalid.stderr).toContain('MfHostExposeMissing');
+      expect(existsSync(join(dir, 'dist', 'host.js'))).toBe(false);
+      const good = '{"name":"app","exposes":[{"name":"./Widget"}],"shared":[]}';
+      writeFileSync(manifest, good);
+      const valid = await runZntcInDir(dir, args);
+      expect(valid.exitCode, valid.stderr).toBe(0);
+      expect((await runNode(join(dir, 'run.mjs'))).stdout).toBe('app/Widget');
+      const overwrite = await runZntcInDir(dir, [...args, '--mangle-report=' + manifest]);
+      expect(overwrite.exitCode).toBe(0);
+      expect(overwrite.stderr).toContain('OutputPathCollision');
+      expect(readFileSync(manifest, 'utf8')).toBe(good);
+    });
+  }
+
+  test('split IIFE preloads a static remote after collecting its actual bindings', async () => {
+    fixture = await createFixture({
+      'entry.ts': 'import Widget from "app/Widget"; console.log(Widget);',
+      'run.mjs': `globalThis.__mf_runtime = { init() {}, loadRemote: async spec => ({ default: spec }) };
+        await import("./dist/entry.js");`,
+      'mf-manifest.json': '{"name":"app","exposes":[{"name":"./Widget"}],"shared":[]}',
+      'zntc.config.json': '{"mf":{"name":"host","remotes":{"app":"app@./mf-manifest.json"}}}',
+    });
+    const { dir } = fixture;
+    const args = ['--bundle', 'entry.ts', '--format=iife', '--splitting', '--outdir', 'dist'];
+    const result = await runZntcInDir(dir, args);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect((await runNode(join(dir, 'run.mjs'))).stdout).toBe('app/Widget');
+    writeFileSync(join(dir, 'mf-manifest.json'), '{"name":"app","exposes":[],"shared":[]}');
+    const invalid = await runZntcInDir(dir, args);
+    expect(invalid.exitCode).not.toBe(0);
+    expect(invalid.stderr).toContain('MfHostExposeMissing');
+  });
+
+  test('a static remote referenced solely in a lazy IIFE chunk is validated before startup', async () => {
+    fixture = await createFixture({
+      'entry.ts': 'import("./lazy.ts").then(m => m.run());',
+      'lazy.ts': 'import Widget from "app/Widget"; export function run(){console.log(Widget)}',
+      'run.mjs': `import vm from 'node:vm';
+        import fs from 'node:fs';
+        globalThis.__mf_runtime = { init() {}, loadRemote: async spec => ({ default: spec }) };
+        globalThis.importScripts = url => vm.runInThisContext(fs.readFileSync(new URL("./dist/" + url, import.meta.url), "utf8"));
+        await import("./dist/entry.js");`,
+      'mf-manifest.json': '{"name":"app","exposes":[],"shared":[]}',
+      'zntc.config.json': '{"mf":{"name":"host","remotes":{"app":"app@./mf-manifest.json"}}}',
+    });
+    const { dir } = fixture;
+    const args = ['--bundle', 'entry.ts', '--format=iife', '--splitting', '--outdir', 'dist'];
+    const invalid = await runZntcInDir(dir, args);
+    expect(invalid.exitCode).not.toBe(0);
+    expect(invalid.stderr).toContain('MfHostExposeMissing');
+    writeFileSync(
+      join(dir, 'mf-manifest.json'),
+      '{"name":"app","exposes":[{"name":"./Widget"}],"shared":[]}',
+    );
+    const valid = await runZntcInDir(dir, args);
+    expect(valid.exitCode, valid.stderr).toBe(0);
+    expect((await runNode(join(dir, 'run.mjs'))).stdout).toBe('app/Widget');
+  });
+
+  test('split workers resolve from the final entry directory', async () => {
+    fixture = await createFixture({
+      'entry.js': 'new Worker(new URL("./worker.js", import.meta.url), {type:"module"});',
+      'worker.js': 'console.log("WORKER_EXECUTED");',
+      'package.json': '{"type":"module"}',
+      'run.mjs': `globalThis.Worker = function (url) { return import(url); };
+        await import("./dist/js/entry.js");`,
+    });
+    const { dir } = fixture;
+    const result = await runZntcInDir(dir, [
+      '--bundle',
+      'entry.js',
+      '--format=esm',
+      '--splitting',
+      '--entry-names=js/[name]',
+      '--outdir',
+      'dist',
+    ]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect((await runNode(join(dir, 'run.mjs'))).stdout).toBe('WORKER_EXECUTED');
+  });
+
+  test('nested browser workers resolve against their actual script URL', async () => {
+    fixture = await createFixture({
+      'entry.js':
+        'function launch(document) { new Worker(new URL("./parent.js", import.meta.url)); } launch(42);',
+      'parent.js': 'new Worker(new URL("./child.js", import.meta.url));',
+      'child.js': 'self.postMessage("CHILD");',
+      'check.mjs': `
+        import fs from 'node:fs';
+        import vm from 'node:vm';
+        const run = (url, env) => vm.runInNewContext(
+          fs.readFileSync(new URL('./dist/' + url.pathname.split('/').pop(), import.meta.url), 'utf8'),
+          { URL, Worker, self: {postMessage: console.log}, ...env }
+        );
+        function Worker(url) {
+          if (!url.href.startsWith('https://cdn.test/js/')) throw Error(url.href);
+          run(url, { location: url });
+        }
+        const src = 'https://cdn.test/js/entry.js';
+        run(new URL(src), { document: { currentScript: { src }, baseURI: 'https://site.test/' }, location: { href: 'https://site.test/page/' } });
+      `,
+    });
+    const { dir } = fixture;
+    const result = await runZntcInDir(dir, [
+      '--bundle',
+      'entry.js',
+      '--format=iife',
+      '--platform=browser',
+      '-o',
+      join(fixture.dir, 'dist', 'entry.js'),
+    ]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const files = readdirSync(join(dir, 'dist'));
+    expect(files.some((p) => /^child-.*\.js$/.test(p))).toBe(true);
+    expect((await runNode(join(dir, 'check.mjs'))).stdout).toBe('CHILD');
+  });
+
+  test('a cycle in the worker graph is a diagnostic and publishes no output', async () => {
+    fixture = await createFixture({
+      'entry.js': 'new Worker(new URL("./a.js", import.meta.url));',
+      'a.js': 'new Worker(new URL("./b.js", import.meta.url));',
+      'b.js': 'new Worker(new URL("./a.js", import.meta.url));',
+    });
+    const result = await runZntcInDir(fixture.dir, [
+      '--bundle',
+      'entry.js',
+      '--format=esm',
+      '-o',
+      join(fixture.dir, 'dist', 'entry.js'),
+    ]);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain('Cyclic worker dependency');
+    expect(existsSync(join(fixture.dir, 'dist', 'entry.js'))).toBe(false);
+  });
+
+  test('standalone serve rejects a missing prelude and serves its repaired contents', async () => {
+    fixture = await createFixture({ 'entry.js': 'console.log(globalThis.MARKER);' });
+    const { dir } = fixture;
+    const poly = join(dir, 'prelude.js');
+    const listener = createServer();
+    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
+    const address = listener.address();
+    if (!address || typeof address === 'string') throw new Error('Missing ephemeral port');
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    const proc = Bun.spawn({
+      cmd: [
+        ZNTC_BIN,
+        '--serve',
+        '--bundle',
+        join(dir, 'entry.js'),
+        '--port',
+        String(address.port),
+        '--polyfill=' + poly,
+      ],
+      cwd: dir,
+      stdout: 'ignore',
+      stderr: 'pipe',
+    });
+    const url = 'http://127.0.0.1:' + address.port + '/bundle.js';
+    try {
+      let first: Response | undefined;
+      for (let i = 0; i < 60 && !first; i++) {
+        await Bun.sleep(50);
+        first = await fetch(url).catch(() => undefined);
+      }
+      expect(first?.status).toBe(500);
+      expect(await first!.text()).toContain('prelude.js');
+      writeFileSync(poly, 'globalThis.MARKER = "SERVED_PRELUDE";');
+      const repaired = await fetch(url);
+      expect(repaired.status).toBe(200);
+      expect(await repaired.text()).toContain('SERVED_PRELUDE');
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+  }, 10000);
+});

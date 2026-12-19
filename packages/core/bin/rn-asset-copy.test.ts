@@ -197,3 +197,21 @@ describe('copyRnAssets — guards', () => {
     );
   });
 });
+
+test('two registered assets cannot silently replace the same Android output', async () => {
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src/a-b.png'), 'one');
+  writeFileSync(join(dir, 'src/ab.png'), 'two');
+  const assets = ['a-b', 'ab'].map((name) => ({
+    name,
+    scales: [1],
+    type: 'png',
+    httpServerLocation: '/assets/src',
+    fileSystemLocation: join(dir, 'src'),
+  }));
+  await expect(copyRnAssets({ assetsDest: dest, rnPlatform: 'android', assets })).rejects.toThrow(
+    'OutputPathCollision',
+  );
+  expect(existsSync(join(dest, 'drawable-mdpi/src_ab.png'))).toBe(false);
+  expect(existsSync(join(dest, 'raw/keep.xml'))).toBe(false);
+});

@@ -192,8 +192,8 @@ test "NFE name environment rejects valid sibling identities wrong anchors and fo
 }
 
 fn runtimeComparison(source: []const u8, minify: bool, module_input: bool) !void {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -277,11 +277,11 @@ test "NFE name environment actual marked two and three ancestors and sibling con
 // Actual marked reference -> actual AST parent -> actual semantic scope chain.
 // The same function also verifies the existing dynamic-scope rename veto.
 fn checkAncestorGraph(source: []const u8, expected_bindings: usize, dynamic: bool, sibling_control: bool) !void {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
-    const Graph = @import("../bundler/graph.zig").ModuleGraph;
-    const Linker = @import("../bundler/linker.zig").Linker;
-    const SymbolID = @import("../bundler/symbol.zig").SymbolID;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
+    const Graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
+    const Linker = @import("../bundler/domain/linking/linker.zig").Linker;
+    const SymbolID = @import("../bundler/domain/symbol/symbol.zig").SymbolID;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try helpers.writeFile(tmp.dir, "entry.cjs", source);
@@ -447,10 +447,10 @@ test "object accessor pinned eval uses actual descriptor provider and preserves 
 }
 
 fn checkObjectAccessorDescriptorProvider() !void {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
-    const Graph = @import("../bundler/graph.zig").ModuleGraph;
-    const Linker = @import("../bundler/linker.zig").Linker;
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
+    const Graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
+    const Linker = @import("../bundler/domain/linking/linker.zig").Linker;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -527,10 +527,10 @@ test "object accessor pinned eval publishes exact helper import provider and use
     try checkObjectAccessorDescriptorProvider();
 }
 
-fn checkNativeAccessorBoundary(source: []const u8, code: @FieldType(@import("../bundler/types.zig").BundlerDiagnostic, "code")) !void {
-    const helpers = @import("../bundler/test_helpers.zig");
-    const Bundler = @import("../bundler/bundler.zig").Bundler;
-    const Graph = @import("../bundler/graph.zig").ModuleGraph;
+fn checkNativeAccessorBoundary(source: []const u8, code: @FieldType(@import("../bundler/domain/types.zig").BundlerDiagnostic, "code")) !void {
+    const helpers = @import("../bundler/tests/test_helpers.zig");
+    const Bundler = @import("../bundler/composition.zig").Bundler;
+    const Graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

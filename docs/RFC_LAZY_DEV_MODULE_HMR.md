@@ -1,7 +1,7 @@
 # RFC: Lazy dev — split 청크 모듈별 HMR (리로드 없이 상태 보존, #4038 재해결)
 
 상태: **DRAFT · 설계 · 미착수** · 분류: dev UX / bundler / HMR
-관련: `src/bundler/runtime_helpers.zig`, `src/bundler/graph/finalize.zig`, `src/bundler/linker.zig`, `src/bundler/linker/metadata.zig`, `src/bundler/emitter.zig`, `src/bundler/emitter/chunks.zig`, `src/bundler/types.zig`, `src/bundler/bundler.zig`, `src/bundler/incremental.zig`, `packages/web/runtime/dev-overlay-client.raw.js`
+관련: `src/bundler/domain/emission/runtime/runtime_helpers.zig`, `src/bundler/domain/graph/finalize.zig`, `src/bundler/domain/linking/linker.zig`, `src/bundler/domain/linking/metadata.zig`, `src/bundler/domain/emission/emitter.zig`, `src/bundler/domain/emission/chunks.zig`, `src/bundler/domain/types.zig`, `src/bundler/composition.zig`, `src/bundler/application/incremental.zig`, `packages/web/runtime/dev-overlay-client.raw.js`
 선행: `RFC_LAZY_DEV_MATERIALIZE.md`(materialize 완결) · 이슈 #4038 · #4079
 
 ## 1. 배경 — 무엇이 남았나

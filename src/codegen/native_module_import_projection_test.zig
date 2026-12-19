@@ -131,7 +131,7 @@ test "native module import projection matches live reads receiver readonly RHS d
         const context = try Projection.Context.create(a, &f.parser.ast, f.root, SourceView.fromAnalyzer(&f.analysis), f.plans);
         var codegen = Codegen.initWithOptions(a, &f.parser.ast, .{ .module_format = .cjs, .skip_cjs_exports = true, .module_await_as_yield = true, .native_module_import_projection = &context, .semantic_symbol_ids = f.analysis.symbol_ids.items, .semantic_symbols = f.analysis.symbols.items, .minify_whitespace = minify, .minify_syntax = minify });
         const generated = try codegen.generateStatements(f.root, f.statements);
-        const factory = @import("../bundler/native_async_module_runtime.zig").FACTORY_EXPRESSION;
+        const factory = @import("../bundler/domain/emission/runtime/native_async_module_runtime.zig").FACTORY_EXPRESSION;
         var imports: std.ArrayList(u8) = .empty;
         try imports.appendSlice(a, "[");
         for (context.entries, 0..) |entry, i| {
@@ -178,7 +178,7 @@ test "native module import projection cached runtime binds getter identity witho
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const runtime = @import("../bundler/native_async_module_runtime.zig");
+        const runtime = @import("../bundler/domain/emission/runtime/native_async_module_runtime.zig");
         const factory = if (minify) runtime.FACTORY_EXPRESSION_MIN else runtime.FACTORY_EXPRESSION;
         const program = try std.fmt.allocPrint(a, "const create=({s});{s}", .{ factory, checks });
         const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "--input-type=module", "-e", program }, .stdout_limit = .limited(16384), .stderr_limit = .limited(32768) });

@@ -73,36 +73,36 @@ ZNTC 에는 여러 측정 도구가 독립적으로 존재한다:
 | `parse` | Parser AST build | `src/parser/parser.zig` |
 | `parse.ast_build` | AST 노드 구축 (detailed) | ibid |
 | `semantic` | Semantic analyzer (scope/symbol) | `src/semantic/analyzer.zig` |
-| `resolve` | Dependency resolution | `src/bundler/graph.zig` |
-| `graph` | Module graph build (resolve + parse + semantic 상위) | `src/bundler/graph.zig` |
-| `link` | Linker (scope hoisting) | `src/bundler/linker.zig` |
-| `shake` | Tree shaker | `src/bundler/tree_shaker.zig` |
-| `shake.setup` | Tree shaker setup and initial seeds | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass` | Cross-module const materialize / numeric propagation before shake | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.full_materialize` | Minify-mode full const materialize pass | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.numeric_propagate` | Non-minify numeric const propagation driver | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.numeric_seed_scan` | Numeric export seed scan and initial importer queue | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.numeric_queue` | Numeric importer queue processing | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.build_facts` | Imported binding to inlineable const fact map build | `src/bundler/linker/metadata.zig` |
-| `shake.const_prepass.candidate_gate` | Per-module materialize eligibility checks | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.materialize` | Const fact materialization into AST | `src/bundler/constant_facts.zig` |
-| `shake.const_prepass.forbidden` | Forbidden inline-site bitset build | `src/bundler/constant_facts.zig` |
-| `shake.const_prepass.reachable` | Reachable AST node collection for materialize | `src/bundler/constant_facts.zig` |
-| `shake.const_prepass.replace` | Identifier-to-literal replacement scan | `src/bundler/constant_facts.zig` |
-| `shake.const_prepass.minify_resync` | Minify plus graph metadata resync after mutation | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.node_buffer` | Node Buffer capability fact application | `src/bundler/tree_shaker.zig` |
-| `shake.const_prepass.link_refresh` | Linker metadata refresh after pre-shake AST mutation | `src/bundler/tree_shaker.zig` |
-| `shake.purity` | Automatic side-effect purity classification | `src/bundler/tree_shaker.zig` |
-| `shake.stmt_info` | Statement reachability info build | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint` | Tree shaker fixpoint loop total | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint.sym_to_ib` | Symbol-to-import-binding map build | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint.bfs` | Cross-module statement reachability BFS | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint.process_imports` | Included-module import processing | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint.re_exports` | Re-export source inclusion | `src/bundler/tree_shaker.zig` |
-| `shake.fixpoint.eval_deps` | Evaluation dependency preservation | `src/bundler/tree_shaker.zig` |
-| `shake.prune` | Unused sideEffects=false module pruning | `src/bundler/tree_shaker.zig` |
-| `shake.numeric_postpass` | Numeric const materialize after reachability | `src/bundler/tree_shaker.zig` |
-| `shake.mirror` | Final `Module.isIncluded` mirror | `src/bundler/tree_shaker.zig` |
+| `resolve` | Dependency resolution | `src/bundler/domain/graph/graph.zig` |
+| `graph` | Module graph build (resolve + parse + semantic 상위) | `src/bundler/domain/graph/graph.zig` |
+| `link` | Linker (scope hoisting) | `src/bundler/domain/linking/linker.zig` |
+| `shake` | Tree shaker | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.setup` | Tree shaker setup and initial seeds | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass` | Cross-module const materialize / numeric propagation before shake | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.full_materialize` | Minify-mode full const materialize pass | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.numeric_propagate` | Non-minify numeric const propagation driver | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.numeric_seed_scan` | Numeric export seed scan and initial importer queue | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.numeric_queue` | Numeric importer queue processing | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.build_facts` | Imported binding to inlineable const fact map build | `src/bundler/domain/linking/metadata.zig` |
+| `shake.const_prepass.candidate_gate` | Per-module materialize eligibility checks | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.materialize` | Const fact materialization into AST | `src/bundler/domain/tree_shaking/constant_facts.zig` |
+| `shake.const_prepass.forbidden` | Forbidden inline-site bitset build | `src/bundler/domain/tree_shaking/constant_facts.zig` |
+| `shake.const_prepass.reachable` | Reachable AST node collection for materialize | `src/bundler/domain/tree_shaking/constant_facts.zig` |
+| `shake.const_prepass.replace` | Identifier-to-literal replacement scan | `src/bundler/domain/tree_shaking/constant_facts.zig` |
+| `shake.const_prepass.minify_resync` | Minify plus graph metadata resync after mutation | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.node_buffer` | Node Buffer capability fact application | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.const_prepass.link_refresh` | Linker metadata refresh after pre-shake AST mutation | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.purity` | Automatic side-effect purity classification | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.stmt_info` | Statement reachability info build | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint` | Tree shaker fixpoint loop total | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint.sym_to_ib` | Symbol-to-import-binding map build | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint.bfs` | Cross-module statement reachability BFS | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint.process_imports` | Included-module import processing | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint.re_exports` | Re-export source inclusion | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.fixpoint.eval_deps` | Evaluation dependency preservation | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.prune` | Unused sideEffects=false module pruning | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.numeric_postpass` | Numeric const materialize after reachability | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
+| `shake.mirror` | Final `Module.isIncluded` mirror | `src/bundler/domain/tree_shaking/tree_shaker.zig` |
 | `transform` | Transformer 전체 | `src/transformer/transformer.zig` |
 | `transform.ts_strip` | TS 타입 스트리핑 (detailed) | ibid |
 | `transform.jsx` | JSX lowering (detailed) | ibid |
@@ -112,12 +112,12 @@ ZNTC 에는 여러 측정 도구가 독립적으로 존재한다:
 | `codegen` | Codegen emit | `src/codegen/codegen.zig` |
 | `codegen.walk` | AST walk (detailed) | ibid |
 | `codegen.sourcemap` | Source map construction (detailed) | ibid |
-| `metadata` | Linker metadata build | `src/bundler/emitter.zig` |
-| `emit` | `transform + codegen + metadata` 상위 | `src/bundler/emitter.zig` |
+| `metadata` | Linker metadata build | `src/bundler/domain/emission/emitter.zig` |
+| `emit` | `transform + codegen + metadata` 상위 | `src/bundler/domain/emission/emitter.zig` |
 | `hmr` | HMR watch loop 전체 | `packages/core/src/napi_entry.zig` |
 | `hmr.detect` | File watcher debounce (detailed) | ibid |
 | `hmr.delta` | HMR payload build (detailed) | ibid |
-| `cache` | compiled_cache hit/miss events | `src/bundler/compiled_module.zig` |
+| `cache` | compiled_cache hit/miss events | `src/bundler/domain/cache/compiled_module.zig` |
 | `all` | 위 모든 category 합집합 (키워드) | — |
 | `none` | 비활성 (기본값) | — |
 

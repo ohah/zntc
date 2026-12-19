@@ -9,7 +9,7 @@
 //! - `helperName(base, minify)`: transformer 가 AST identifier 이름 결정 시 호출.
 //! - `ALL_SHORT_NAMES`: mangler 예약 / 테스트 iterate 용.
 //!
-//! 실제 preamble 문자열 템플릿 (`CJS_RUNTIME_MIN` 등) 은 `bundler/runtime_helpers.zig`
+//! 실제 preamble 문자열 템플릿 (`CJS_RUNTIME_MIN` 등) 은 `bundler/domain/emission/runtime/runtime_helpers.zig`
 //! 에 유지된다 — bundler-only concern. 이 모듈은 **이름만** 담당.
 
 const std = @import("std");

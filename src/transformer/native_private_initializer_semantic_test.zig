@@ -27,7 +27,7 @@ const cases = [_]Case{
 };
 
 fn runCase(case: Case, index: usize, minify: bool, target: @import("compat.zig").ESTarget) !void {
-    const io_helpers = @import("../bundler/test_helpers.zig");
+    const io_helpers = @import("../bundler/tests/test_helpers.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -41,7 +41,7 @@ fn runCase(case: Case, index: usize, minify: bool, target: @import("compat.zig")
     defer std.testing.allocator.free(entry);
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", native_path } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
-    var b = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .experimental_decorators = true, .unsupported = @import("compat.zig").fromESTarget(target), .minify_identifiers = minify });
+    var b = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .node, .format = .cjs, .experimental_decorators = true, .unsupported = @import("compat.zig").fromESTarget(target), .minify_identifiers = minify });
     defer b.deinit();
     const result = try b.bundle(std.testing.io);
     defer result.deinit(std.testing.allocator);

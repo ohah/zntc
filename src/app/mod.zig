@@ -1,4 +1,4 @@
-pub const DiskOutput = @import("disk_output.zig");
+pub const DiskOutput = @import("../bundler/adapters/output/disk.zig");
 pub const env = @import("env.zig");
 pub const build = @import("build.zig");
 

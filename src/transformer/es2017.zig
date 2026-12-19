@@ -427,6 +427,15 @@ pub fn ES2017(comptime Transformer: type) type {
             });
             const source_scope = self.originalFunctionScope(source_owner);
             const inner_scope = try self.addGeneratedFunctionScope(source_scope, inner_func);
+            // The generated inner function owns the state machine, but its body
+            // still comes from the source async generator. Preserve that exact
+            // boundary for external reads suspended in class headers.
+            if (self.semantic_edit_enabled and self.options.unsupported.generator) {
+                if (@import("../semantic/generator_environment_transfer.zig").capture(self.ast, source_owner, self.scope_history)) |source| {
+                    if (source.scope == source_scope and source.body == body_idx and source.parameters == params_idx)
+                        try self.generator_source_owners.put(self.allocator, @backingInt(inner_func), source);
+                }
+            }
             try moveAsyncGeneratorBodyScopes(self, body_idx, source_scope, inner_scope);
             // for-await 를 먼저 제자리 풀이한다 — 그래야 풀이가 만든 await 도 아래 패스에서
             // 사용자 await 와 함께 `yield __await(…)` 가 된다 (#4746 3단계, #4707 대체).
@@ -1474,11 +1483,13 @@ fn checkAsyncMergedParameterVarCell(input: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.mjs", .data = input });
-    const path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "entry.mjs");
+    const path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(path);
-    var cache = @import("../bundler/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{});
+    var cache = @import("../bundler/domain/dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../bundler/tests/test_helpers.zig").inputs,
+    });
     defer cache.deinit();
-    var graph = @import("../bundler/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    var graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
     graph.transform_options_base.unsupported = @import("compat.zig").fromESTarget(.es2015);
     graph.transform_options_base.tla_module_awaited = true;
@@ -1532,7 +1543,7 @@ fn checkAsyncMergedParameterVarCell(input: []const u8) !void {
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
     for ([_]@import("compat.zig").ESTarget{ .es5, .es2015, .es2017 }) |target| {
         for ([_]bool{ false, true }) |minify_identifiers| {
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
                 .entry_points = &.{path},
                 .platform = .node,
                 .format = .esm,
@@ -1544,7 +1555,7 @@ fn checkAsyncMergedParameterVarCell(input: []const u8) !void {
             defer result.deinit(std.testing.allocator);
             try std.testing.expect(!result.hasErrors());
             try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.mjs", .data = result.output });
-            const output_path = try @import("../bundler/test_helpers.zig").absPath(&tmp, "output.mjs");
+            const output_path = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "output.mjs");
             defer std.testing.allocator.free(output_path);
             const actual = try std.process.run(runtime_allocator, std.testing.io, .{ .argv = &.{ "node", output_path } });
             if (actual.term != .exited or actual.term.exited != 0 or !std.mem.eql(u8, native.stdout, actual.stdout))
@@ -1612,7 +1623,7 @@ test "async merged parameter var explicit strict wrapper keeps CJS arguments unm
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "entry.cjs", .data = source });
-    const entry = try @import("../bundler/test_helpers.zig").absPath(&tmp, "entry.cjs");
+    const entry = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "entry.cjs");
     defer std.testing.allocator.free(entry);
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", entry } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
@@ -1625,7 +1636,7 @@ test "async merged parameter var explicit strict wrapper keeps CJS arguments unm
     };
     for (targets) |target| {
         for ([_]bool{ false, true }) |minify| {
-            var bundler = @import("../bundler/bundler.zig").Bundler.init(std.testing.allocator, .{
+            var bundler = @import("../bundler/composition.zig").Bundler.init(std.testing.allocator, .{
                 .entry_points = &.{entry},
                 .platform = .node,
                 .format = .cjs,
@@ -1639,7 +1650,7 @@ test "async merged parameter var explicit strict wrapper keeps CJS arguments unm
             defer result.deinit(std.testing.allocator);
             try std.testing.expect(!result.hasErrors());
             try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "output.cjs", .data = result.output });
-            const output = try @import("../bundler/test_helpers.zig").absPath(&tmp, "output.cjs");
+            const output = try @import("../bundler/tests/test_helpers.zig").absPath(&tmp, "output.cjs");
             defer std.testing.allocator.free(output);
             const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", output } });
             if (actual.term != .exited or actual.term.exited != 0 or !std.mem.eql(u8, native.stdout, actual.stdout))

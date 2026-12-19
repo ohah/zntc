@@ -348,7 +348,7 @@ The biggest change. Current emitter produces one `[]const u8`. New emitter:
 - Unit tests: BitSet assignment for simple cases
 
 ### PR 2: Chunk Data Structures (~150 lines)
-- New file: `src/bundler/chunk.zig` with `Chunk`, `ChunkIndex`, `ChunkGraph`
+- New file: `src/bundler/domain/chunk/chunk.zig` with `Chunk`, `ChunkIndex`, `ChunkGraph`
 - `computeChunks()` function: group modules by identical EntryBits
 - `module_to_chunk` mapping
 - Unit tests: chunk grouping for various dependency patterns

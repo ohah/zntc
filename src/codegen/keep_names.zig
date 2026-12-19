@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const ast_mod = @import("../parser/ast.zig");
-const rt = @import("../bundler/runtime_helpers.zig");
+const rt = @import("../bundler/domain/emission/runtime/runtime_helpers.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Level = @import("precedence.zig").Level;
 const ExprFlags = @import("precedence.zig").ExprFlags;
