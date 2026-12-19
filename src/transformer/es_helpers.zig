@@ -485,30 +485,39 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
     if (pm.class_name == null and (pm.func_outer_binding_node.isNone() or pm.func_outer_symbol_id == null))
         std.debug.panic("captured private instance method has no outer closure identity", .{});
 
-    var capture_counter: u32 = 0;
-    const capture_name = try uniqueSyntheticNameAvoidingAnyDynamicEval(self, "__zntc_class_self_value", &capture_counter);
-    const capture_name_span = try self.ast.addString(capture_name);
-    const capture_binding = try makeExactSyntheticBindingFromSpan(self, capture_name_span);
-    const capture_symbol = try self.declareSyntheticInScope(capture_binding, span, .parameter, factory_scope) orelse
-        std.debug.panic("static private method capture parameter has no SymbolId", .{});
-
-    const class_alias_name_span = try self.ast.addString(self.ast.getText(class_name_span));
-    const class_alias_binding = try makeExactSyntheticBindingFromSpan(self, class_alias_name_span);
-    const class_alias_symbol = try self.declareSyntheticInScope(class_alias_binding, span, if (self.options.unsupported.class) .variable_var else .variable_const, factory_scope) orelse
-        std.debug.panic("static private method class alias has no SymbolId", .{});
-    const capture_ref = try makeExactSyntheticRefFromSpan(self, capture_name_span);
-    try self.addSyntheticRefInScope(capture_ref, capture_symbol, factory_scope, .{ .read = true });
-    const class_alias_decl = try makeVarDeclaration(
-        self,
-        &.{try makeDeclarator(self, class_alias_binding, capture_ref, span)},
-        if (self.options.unsupported.class) .@"var" else .@"const",
-        span,
-    );
-    if (!self.options.unsupported.class)
-        try self.ast.preserve_lexical_declaration_indices.append(self.allocator, @backingInt(class_alias_decl));
-
     try self.reparentGeneratedScope(if (parameter_scope.isNone()) function_scope else parameter_scope, factory_scope);
-    for (references.items) |reference| try self.rebindOutputReference(reference, @backingInt(class_alias_symbol));
+
+    // The reserved function still needs its factory owner after class-self
+    // writes become setter calls. Only remaining reads or direct eval need
+    // the original class name, parameter and argument in that factory.
+    const needs_capture = references.items.len != 0 or has_direct_eval;
+    var capture_binding: NodeIndex = .none;
+    var class_alias_decl: NodeIndex = .none;
+    if (needs_capture) {
+        var capture_counter: u32 = 0;
+        const capture_name = try uniqueSyntheticNameAvoidingAnyDynamicEval(self, "__zntc_class_self_value", &capture_counter);
+        const capture_name_span = try self.ast.addString(capture_name);
+        capture_binding = try makeExactSyntheticBindingFromSpan(self, capture_name_span);
+        const capture_symbol = try self.declareSyntheticInScope(capture_binding, span, .parameter, factory_scope) orelse
+            std.debug.panic("static private method capture parameter has no SymbolId", .{});
+
+        const class_alias_name_span = try self.ast.addString(self.ast.getText(class_name_span));
+        const class_alias_binding = try makeExactSyntheticBindingFromSpan(self, class_alias_name_span);
+        const class_alias_symbol = try self.declareSyntheticInScope(class_alias_binding, span, if (self.options.unsupported.class) .variable_var else .variable_const, factory_scope) orelse
+            std.debug.panic("static private method class alias has no SymbolId", .{});
+        const capture_ref = try makeExactSyntheticRefFromSpan(self, capture_name_span);
+        try self.addSyntheticRefInScope(capture_ref, capture_symbol, factory_scope, .{ .read = true });
+        class_alias_decl = try makeVarDeclaration(
+            self,
+            &.{try makeDeclarator(self, class_alias_binding, capture_ref, span)},
+            if (self.options.unsupported.class) .@"var" else .@"const",
+            span,
+        );
+        if (!self.options.unsupported.class)
+            try self.ast.preserve_lexical_declaration_indices.append(self.allocator, @backingInt(class_alias_decl));
+
+        for (references.items) |reference| try self.rebindOutputReference(reference, @backingInt(class_alias_symbol));
+    }
 
     const function_ref = try makePrivateExactSyntheticRefAtScope(self, pm.func_name, pm.func_symbol_id, factory_scope);
     const return_stmt = try self.ast.addNode(.{
@@ -516,14 +525,17 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         .span = span,
         .data = .{ .unary = .{ .operand = function_ref, .flags = 0 } },
     });
-    const factory_body_list = try self.ast.addNodeList(&.{ class_alias_decl, function_node, return_stmt });
+    const factory_body_list = try self.ast.addNodeList(if (needs_capture)
+        &.{ class_alias_decl, function_node, return_stmt }
+    else
+        &.{ function_node, return_stmt });
     const factory_body = try self.ast.addNode(.{
         .tag = .block_statement,
         .span = span,
         .data = .{ .list = factory_body_list },
     });
     try @import("class_strict_context.zig").prependDirective(self, factory_body);
-    const params = try self.ast.addFormalParameters(try self.ast.addNodeList(&.{capture_binding}), span);
+    const params = try self.ast.addFormalParameters(try self.ast.addNodeList(if (needs_capture) &.{capture_binding} else &.{}), span);
     const none = @backingInt(NodeIndex.none);
     const factory_extra = try self.ast.addExtras(&.{ none, @backingInt(params), @backingInt(factory_body), 0, none });
     const factory = try self.ast.addNode(.{
@@ -533,6 +545,7 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
     });
     try self.bindReservedFunctionOwner(factory_scope, factory);
 
+    if (!needs_capture) return try makeCallExpr(self, factory, &.{}, span);
     const class_ref = try self.makeUserRefNamedAtScope(class_name, class_name_node, output_scope);
     return try makeCallExpr(self, factory, &.{class_ref}, span);
 }

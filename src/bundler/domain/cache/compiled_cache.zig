@@ -100,7 +100,7 @@ pub const InputHasher = struct {
 ///   emit_module_pass 의 per-module 결과 (dev_codes / compiled_cache entry) 는 동일하므로
 ///   module-level cache key 에 영향 없음. dev_mode incremental rebuild 가 first=false 만
 ///   set 해도 first build 의 entry 와 동일 input_hash → cache hit.
-const expected_emit_options_field_count: usize = 68;
+const expected_emit_options_field_count: usize = 69;
 const intentionally_unhashed_fields = [_][]const u8{
     "skip_bundle_output",
     // PR-3b-i: 어느 청크를 outputs 로 쓸지(chunk 선택)만 거르고 per-module 컴파일 결과는
@@ -311,6 +311,7 @@ pub fn hashEmitOptions(h: *InputHasher, options: *const EmitOptions) void {
     // ⚠️ 게이트에 위 셋이 아닌 입력(예: `options.output.len`)을 추가하면 그 입력을
     //    반드시 여기 함께 넣어야 한다. 안 그러면 두 빌드가 같은 키를 공유한다.
 
+    h.addOptStr(options.browser_worker_base);
     // worker_map_per_module: HashMap iteration 순서 무관하게 결정적 hash. entry 별 sub-hash
     // 를 XOR aggregate. outer key (module 절대 경로) 가 entry 마다 unique 라 XOR 충돌 가능성
     // 없음 (서로 다른 sub-hash 가 같은 값일 확률만 존재 → 64-bit 에서 무시).
@@ -707,6 +708,16 @@ test "public entry compiler path literals exclude module caching and hash their 
     try std.testing.expectEqual(computeOptionsHash(&first), computeOptionsHash(&second));
     try right.put(a, 7, "\"./other.js\"");
     try std.testing.expect(computeOptionsHash(&first) != computeOptionsHash(&second));
+}
+
+test "worker base name changes invalidate previously printed worker URLs" {
+    var options: EmitOptions = .{};
+    const plain = computeOptionsHash(&options);
+    options.browser_worker_base = "__zntcWorkerBase";
+    const original = computeOptionsHash(&options);
+    try std.testing.expect(original != plain);
+    options.browser_worker_base = "__zntcWorkerBase2";
+    try std.testing.expect(computeOptionsHash(&options) != original);
 }
 
 test "native default self-import paths exclude module caching and hash physical content" {

@@ -383,6 +383,11 @@ asset Module (loader = .file, inline-limit 무시)
   }
   ```
 
+  브라우저용 ESM은 `import.meta.url`을 유지한다. 클래식 스크립트는 각 출력 파일을
+  실행할 때 `document.currentScript.src`를 저장해 두고, 이벤트 처리 중에 Worker를
+  만들어도 같은 주소를 기준으로 경로를 계산한다. 현재 스크립트 주소가 없으면
+  `document.baseURI`를 쓰고, 문서가 없는 중첩 Worker에서는 `location.href`를 쓴다.
+
 - **`Module.diskPath()`**: `path` 는 query 를 유지하므로 파일 열기 / basename / 확장자 계산에는
   query 를 뗀 경로를 써야 한다. 이걸 빼먹으면 `icon.png?url` 의 확장자가 `.png?url` 이 된다.
 - **알려지지 않은 query 는 건드리지 않는다** — `?vue&type=style&lang.css` 는 플러그인이 가상

@@ -58,6 +58,29 @@ Counter = null;
 console.log(new Saved().read() === Saved);
 `;
 
+const writeOnlySource = `
+class Counter {
+  static #write() { Counter = null; }
+  static run() {
+    try { this.#write(); } catch (error) { return error instanceof TypeError; }
+    return false;
+  }
+}
+const Saved = Counter;
+Counter = null;
+console.log(Saved.run(), Counter === null);
+`;
+
+const directEvalSource = `
+class Counter {
+  static #read() { return eval("Counter"); }
+  static run() { return this.#read(); }
+}
+const Saved = Counter;
+Counter = null;
+console.log(Saved.run() === Saved);
+`;
+
 describe('extracted private methods retain class self identity (#4819)', () => {
   let cleanup: (() => Promise<void>) | undefined;
   afterEach(async () => {
@@ -140,6 +163,8 @@ describe('extracted private methods retain class self identity (#4819)', () => {
     for (const [label, input] of [
       ['static', source],
       ['instance', instanceSource],
+      ['write-only static', writeOnlySource],
+      ['direct eval static', directEvalSource],
     ] as const) {
       test(`bundled and minified ${label} helper preserves class self identity (${target})`, async () => {
         const fixture = await createFixture({

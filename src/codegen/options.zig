@@ -226,6 +226,8 @@ pub const CodegenOptions = struct {
     /// Metro x_facebook_sources function map emit 활성화.
     /// --platform=react-native 시 자동 활성화 (PR#3).
     sourcemap_function_map: bool = false,
+    /// Selected by the classic browser output before module printers run.
+    browser_worker_base: ?[]const u8 = null,
     /// `new Worker(new URL("./worker.ts", import.meta.url))` 의 specifier->worker chunk filename
     /// 매핑 (per-module). emitNew 가 이 맵을 보고 매칭되면 filename + import.meta.url polyfill
     /// 로 직접 emit. bundler 가 모듈별로 sub-map 을 추출해 주입한다 (graph.worker_entries 에서

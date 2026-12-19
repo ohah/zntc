@@ -33,6 +33,7 @@ const ALL_EXPORTS_SENTINEL = @import("../analysis/reachability.zig").ALL_EXPORTS
 const statement_shaker = @import("../tree_shaking/statement_shaker.zig");
 const ExportBinding = @import("../symbol/binding_scanner.zig").ExportBinding;
 const parent = @import("emitter.zig");
+const worker_base = @import("runtime/browser_worker_base.zig");
 const format_wrapper = @import("format_wrapper.zig");
 const plugin_mod = @import("../../ports/plugin.zig");
 const external_imports = @import("external_imports.zig");
@@ -336,6 +337,13 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     var output: std.ArrayList(u8) = .empty;
     try output.appendSlice(a, "\"use strict\";\n");
     if (module.is_entry_point) try parent.appendPolyfills(&output, a, options, null);
+    var module_options = options.*;
+    module_options.browser_worker_base = null;
+    if (worker_base.needed(options, &.{module})) {
+        try holders.seed(l);
+        for (occupied.items) |name| try holders.reserve(name);
+        module_options.browser_worker_base = try worker_base.emit(a, &output, &holders, options.minify_whitespace);
+    }
     var interop_emitted = false;
     try emitChunkRuntimeHelpers(&output, a, chunk, graph, l, options, null, &interop_emitted);
     try output.appendSlice(a, helper_imports.items);
@@ -377,7 +385,6 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
             try appendLexicalRegistryModulePath(a, graph, chunk_graph, chunk, options, &.{}, module, receipt.plan.module, key, &compiler_literals);
         };
     }
-    var module_options = options.*;
     if (compiler_literals.count() != 0) module_options.compiler_literal_overrides = &compiler_literals;
     module_options.synchronous_module_environment = .{ .environment_name = environment.final_name, .dependencies = dependencies, .prefix = prefix.items };
     var body_mappings: ?[]const SourceMap.Mapping = null;
@@ -3402,6 +3409,8 @@ fn emitChunksWithoutFacades(
         if (linker) |l| try holder_reservations.seed(l);
         for (occupied.items) |name| try holder_reservations.reserve(name);
 
+        var browser_worker_base: ?[]const u8 = null;
+        defer if (browser_worker_base) |name| allocator.free(name);
         // Helper-import aliases must agree with body references after this
         // chunk's final names are selected. Generate the ESM import block now,
         // then place it at its original prologue offset before the saved
@@ -3423,6 +3432,9 @@ fn emitChunksWithoutFacades(
                 linker,
                 options.minify_whitespace,
             );
+            if (worker_base.needed(options, chunk_mods.items)) {
+                browser_worker_base = try worker_base.emit(allocator, &imports_output, &holder_reservations, options.minify_whitespace);
+            }
             if (imports_output.items.len > 0) {
                 try chunk_output.insertSlice(allocator, external_imports_pos, imports_output.items);
                 pm_definition_pos += imports_output.items.len;
@@ -3656,6 +3668,7 @@ fn emitChunksWithoutFacades(
             }
         }
         var literal_emit_options = base_module_emit_options.*;
+        literal_emit_options.browser_worker_base = browser_worker_base;
         var native_self_specifier: ?[]const u8 = null;
         defer if (native_self_specifier) |specifier| allocator.free(specifier);
         if (options.preserve_modules and options.format == .esm and chunk.modules.items.len == 1) {

@@ -520,8 +520,7 @@ fn tryEmitWorkerURL(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, a
     // use CJS declaration lowering inside an ESM file without changing its URL.
     const replace = self.options.replace_import_meta and !self.options.native_module_import_meta;
     if (replace and self.options.platform == .browser) {
-        // Classic scripts have no import.meta. Nested workers run without a document.
-        try self.write("(globalThis.document&&((globalThis.document.currentScript&&globalThis.document.currentScript.src)||globalThis.document.baseURI))||globalThis.location.href");
+        try self.write(self.options.browser_worker_base orelse return error.InvalidModuleRuntimeIdentity);
     } else try writeImportMetaUrlWithMode(self, replace);
     try self.writeByte(')');
     return true;

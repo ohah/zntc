@@ -1106,28 +1106,45 @@ test "worker absolute failure diagnostics follow the actual injected resolver ho
 test "build ports tolerate cache failures and detach borrowed state across rebuilds" {
     const helpers = @import("test_helpers.zig");
     const a = std.testing.allocator;
+    // #4438 deliberately bypasses cache reads for import.meta. Give both
+    // worker launchers a separate, cacheable dependency and check by source
+    // and key so helper modules cannot accidentally satisfy the assertion.
+    const sources = [_][]const u8{
+        "import './main-dep.js'; new Worker(new URL('./worker.js', import.meta.url));",
+        "import './worker-dep.js'; new Worker(new URL('./leaf.js', import.meta.url));",
+        "console.log(49281);",
+        "self.postMessage(49282);",
+        "self.postMessage(42);",
+    };
+    const State = struct {
+        reads: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        written: [sources.len]?u64 = @splat(null),
+        calls: usize = 0,
+    };
     const Fake = struct {
-        reads: *usize,
-        writes: *usize,
-        pub fn load(self: *const @This(), _: std.Io, _: std.mem.Allocator, _: std.mem.Allocator, _: u64) !?@import("../domain/cache/module_codec.zig").DeserializedModule {
-            self.reads.* += 1;
+        state: *State,
+        pub fn load(self: *const @This(), _: std.Io, _: std.mem.Allocator, _: std.mem.Allocator, key: u64) !?@import("../domain/cache/module_codec.zig").DeserializedModule {
+            self.state.calls += 1;
+            try self.state.reads.put(std.testing.allocator, key, {});
             return error.CacheReadFailed;
         }
-        pub fn store(self: *const @This(), _: std.Io, _: std.mem.Allocator, _: u64, _: *const @import("../../parser/ast.zig").Ast, _: *const @import("../domain/graph/module.zig").ModuleSemanticData) !void {
-            self.writes.* += 1;
+        pub fn store(self: *const @This(), _: std.Io, _: std.mem.Allocator, key: u64, ast: *const @import("../../parser/ast.zig").Ast, _: *const @import("../domain/graph/module.zig").ModuleSemanticData) !void {
+            self.state.calls += 1;
+            for (sources, 0..) |source, i| {
+                if (std.mem.eql(u8, source, ast.source)) self.state.written[i] = key;
+            }
             return error.CacheWriteFailed;
         }
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try helpers.writeFile(tmp.dir, "entry.mjs", "console.log(49281);new Worker(new URL('./worker.js', import.meta.url));");
-    try helpers.writeFile(tmp.dir, "worker.js", "new Worker(new URL('./leaf.js', import.meta.url));");
-    try helpers.writeFile(tmp.dir, "leaf.js", "self.postMessage(42);");
+    for ([_][]const u8{ "entry.mjs", "worker.js", "main-dep.js", "worker-dep.js", "leaf.js" }, sources) |path, source|
+        try helpers.writeFile(tmp.dir, path, source);
     const entry = try helpers.absPath(&tmp, "entry.mjs");
     defer a.free(entry);
-    var reads: usize = 0;
-    var writes: usize = 0;
-    const fake = Fake{ .reads = &reads, .writes = &writes };
+    var state: State = .{};
+    defer state.reads.deinit(a);
+    const fake = Fake{ .state = &state };
     const options = BundleOptions{ .entry_points = &.{entry}, .format = .esm, .legal_comments = .none, .max_threads = 1 };
     var rc = Bundler.initResolveCacheFromOptions(a, options);
     defer rc.deinit();
@@ -1135,8 +1152,7 @@ test "build ports tolerate cache failures and detach borrowed state across rebui
     defer graph.deinit();
     graph.disk_options_hash = 123;
     graph.disk_compiler_build_id = 456;
-    var first_reads: usize = 0;
-    var first_writes: usize = 0;
+    var first_calls: usize = 0;
     for ([_]bool{ true, false }) |use_cache| {
         var bundler = Bundler.initWithGraph(a, options, &rc, &graph);
         defer bundler.deinit();
@@ -1149,12 +1165,13 @@ test "build ports tolerate cache failures and detach borrowed state across rebui
         try std.testing.expectEqual(@as(u64, 123), graph.disk_options_hash);
         try std.testing.expectEqual(@as(u64, 456), graph.disk_compiler_build_id);
         if (use_cache) {
-            try std.testing.expect(reads >= 3 and writes >= 3);
-            first_reads = reads;
-            first_writes = writes;
+            for (state.written, 0..) |key, i| {
+                const stored = key orelse return error.MissingModuleCacheWrite;
+                try std.testing.expectEqual(i >= 2, state.reads.contains(stored));
+            }
+            first_calls = state.calls;
         } else {
-            try std.testing.expectEqual(first_reads, reads);
-            try std.testing.expectEqual(first_writes, writes);
+            try std.testing.expectEqual(first_calls, state.calls);
         }
     }
 }

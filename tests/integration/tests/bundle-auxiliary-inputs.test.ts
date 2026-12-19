@@ -136,7 +136,7 @@ describe('bundle inputs outside the parent module registry', () => {
   test('nested browser workers resolve against their actual script URL', async () => {
     fixture = await createFixture({
       'entry.js':
-        'function launch(document) { new Worker(new URL("./parent.js", import.meta.url)); } launch(42);',
+        'function launch(document, globalThis, __zntcWorkerBase) { new Worker(new URL("./parent.js", import.meta.url)); } queueMicrotask(() => launch(42, null, "https://wrong.test/"));',
       'parent.js': 'new Worker(new URL("./child.js", import.meta.url));',
       'child.js': 'self.postMessage("CHILD");',
       'check.mjs': `
@@ -144,14 +144,16 @@ describe('bundle inputs outside the parent module registry', () => {
         import vm from 'node:vm';
         const run = (url, env) => vm.runInNewContext(
           fs.readFileSync(new URL('./dist/' + url.pathname.split('/').pop(), import.meta.url), 'utf8'),
-          { URL, Worker, self: {postMessage: console.log}, ...env }
+          { URL, Worker, queueMicrotask, self: {postMessage: console.log}, ...env }
         );
         function Worker(url) {
           if (!url.href.startsWith('https://cdn.test/js/')) throw Error(url.href);
           run(url, { location: url });
         }
         const src = 'https://cdn.test/js/entry.js';
-        run(new URL(src), { document: { currentScript: { src }, baseURI: 'https://site.test/' }, location: { href: 'https://site.test/page/' } });
+        const document = { currentScript: { src }, baseURI: 'https://site.test/' };
+        run(new URL(src), { document, location: { href: 'https://site.test/page/' } });
+        document.currentScript = null;
       `,
     });
     const { dir } = fixture;

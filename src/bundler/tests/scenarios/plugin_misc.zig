@@ -1093,13 +1093,15 @@ test "Worker: minified bundle preserves worker URL replacement" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "./worker.ts") == null);
 }
 
-test "Worker: platform browser cjs uses empty-string url polyfill" {
+test "Worker: browser CJS resolves a delayed worker against its original script" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     try writeFile(tmp.dir, "entry.ts",
-        \\const w = new Worker(new URL("./worker.ts", import.meta.url));
-        \\w.postMessage("x");
+        \\function launch(globalThis, __zntcWorkerBase) {
+        \\  new Worker(new URL("./worker.ts", import.meta.url));
+        \\}
+        \\queueMicrotask(() => launch(null, "https://wrong.test/"));
     );
     try writeFile(tmp.dir, "worker.ts", "self.onmessage = (e) => self.postMessage('ok');");
 
@@ -1117,11 +1119,31 @@ test "Worker: platform browser cjs uses empty-string url polyfill" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // browser+cjs/replace_import_meta: import.meta.url polyfill = "". codegen 의
-    // writeImportMetaUrl 이 platform 분기 단일 source.
     try std.testing.expect(std.mem.indexOf(u8, result.output, "new Worker(new URL(\"./worker-") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\", \"\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "import.meta") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "pathToFileURL") == null);
+    const assets = result.asset_outputs orelse return error.MissingWorker;
+    try std.testing.expectEqual(1, assets.len);
+    const a = std.testing.allocator;
+    const harness =
+        \\globalThis.Worker = class { constructor(url) { console.log(url.href); } };
+        \\globalThis.location = { href: "https://worker.test/nested/worker.js" };
+        \\const doc = {baseURI: "https://page.test/app/", currentScript: {src:"https://cdn.test/js/main.js"}};
+        \\const run = new Function(process.argv[1]);
+        \\globalThis.document = doc;
+        \\run();
+        \\doc.currentScript = null;
+        \\run();
+        \\delete globalThis.document;
+        \\run();
+    ;
+    const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", harness, result.output } });
+    defer a.free(actual.stdout);
+    defer a.free(actual.stderr);
+    try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
+    const expected = try std.fmt.allocPrint(a, "https://cdn.test/js/{0s}\nhttps://page.test/app/{0s}\nhttps://worker.test/nested/{0s}\n", .{assets[0].path});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, actual.stdout);
 }
 
 // ============================================================

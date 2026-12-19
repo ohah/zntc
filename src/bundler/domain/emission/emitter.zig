@@ -427,6 +427,8 @@ pub const EmitOptions = struct {
     /// null 이거나 모듈의 `mtime == 0` 이면 cache 비활성 — 항상 emit.
     compiled_cache: ?*CompiledOutputCache = null,
 
+    /// Selected by the classic browser output before module printers run.
+    browser_worker_base: ?[]const u8 = null,
     /// `new Worker(new URL("./worker.ts", import.meta.url))` 를 위한 per-module
     /// specifier→worker chunk filename 매핑. outer key = 모듈 절대 경로,
     /// inner key = import_record specifier, value = emit 된 worker chunk filename.
@@ -937,6 +939,13 @@ pub fn emitWithTreeShaking(
             try output.appendSlice(allocator, header);
         }
     }
+    const worker_base = @import("runtime/browser_worker_base.zig");
+    selected_options.browser_worker_base = null;
+    if (worker_base.needed(options, sorted.items)) {
+        if (linker) |l| try holder_reservations.seed(l);
+        selected_options.browser_worker_base = try worker_base.emit(allocator, &output, &holder_reservations, options.minify_whitespace);
+    }
+    defer if (selected_options.browser_worker_base) |name| allocator.free(name);
     var single_module_options = options.*;
     single_module_options.native_module_publication = native_publication;
     if (options.defer_async_entry_exports == null and options.format != .esm) {
@@ -1002,7 +1011,9 @@ pub fn emitWithTreeShaking(
     const active_compiled_cache = if (cache_mod.canCacheModule(per_module_options)) options.compiled_cache else null;
     std.debug.assert(per_module_options.compiler_literal_overrides == null or active_compiled_cache == null);
     const options_hash: u64 = if (active_compiled_cache != null) blk: {
-        if (linker) |l| try holder_reservations.seed(l);
+        if (options.browser_worker_base == null) {
+            if (linker) |l| try holder_reservations.seed(l);
+        }
         const base_hash = cache_mod.computeOptionsHash(options);
         const seed_hash = holder_reservations.initialFingerprint();
         const publication_hash: u64 = if (native_publication) |plan| plan.fingerprint() else 0;
@@ -3118,6 +3129,7 @@ pub fn emitModuleWithHolderReservations(
         .require_context_init_refs = rc_init_refs,
         .import_records = module.import_records,
         .worker_map = options.workerMapFor(module.path),
+        .browser_worker_base = options.browser_worker_base,
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
     // 소스맵용: line_offsets와 소스 파일 등록

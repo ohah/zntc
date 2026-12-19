@@ -670,6 +670,7 @@ pub fn emitEsmWrappedModule(
     if (hoisted_stmts.items.len > 0) {
         var hoist_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
             .worker_map = worker_map,
+            .browser_worker_base = options.browser_worker_base,
             .compiler_literal_overrides = options.compiler_literal_overrides,
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,
@@ -1002,6 +1003,7 @@ pub fn emitEsmWrappedModule(
     var func_preamble_lines: u32 = 0;
     var body_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
         .worker_map = worker_map,
+        .browser_worker_base = options.browser_worker_base,
         .compiler_literal_overrides = options.compiler_literal_overrides,
         .minify_whitespace = options.minify_whitespace,
         .minify_syntax = options.minify_syntax,
@@ -1040,6 +1042,7 @@ pub fn emitEsmWrappedModule(
     if (body_func_stmts.items.len > 0) {
         var func_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
             .worker_map = worker_map,
+            .browser_worker_base = options.browser_worker_base,
             .compiler_literal_overrides = options.compiler_literal_overrides,
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,
