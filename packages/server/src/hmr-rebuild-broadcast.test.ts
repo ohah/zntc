@@ -79,7 +79,40 @@ describe('broadcastRebuildEvent', () => {
     expect(outcome).toBe('error');
     const msgs = parsed(client);
     expect(msgs[0].type).toBe(HMR_MSG.Error);
-    expect(msgs[0].errors[0].message).toBe('Unknown build error');
+    expect(msgs[0].errors).toEqual([{ file: '', message: 'Unknown build error' }]);
+  });
+
+  test('출력 실패와 컴파일 진단을 같은 오류 메시지에 한 번씩 보낸다', () => {
+    const { ch, client } = attach();
+    const outcome = broadcastRebuildEvent(ch, {
+      success: false,
+      error: 'NotDir',
+      outputError: 'NotDir',
+      errors: [{ file: '/src/app.ts', message: 'Cannot resolve module' }],
+      graphChanged: true,
+    });
+    expect(outcome).toBe('error');
+    const messages = parsed(client);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].type).toBe(HMR_MSG.Error);
+    expect(messages[0].errors).toEqual([
+      { file: '/src/app.ts', message: 'Cannot resolve module' },
+      { file: '', message: 'Output failed: NotDir' },
+    ]);
+
+    const fresh = makeClient();
+    ch.addBunClient(fresh);
+    expect(parsed(fresh).at(-1)?.errors).toEqual(messages[0].errors);
+    expect(broadcastRebuildEvent(ch, { success: true, graphChanged: true })).toBe('full-reload');
+    const recovered = makeClient();
+    ch.addBunClient(recovered);
+    expect(parsed(recovered).map((event) => event.type)).toEqual([HMR_MSG.Connected]);
+  });
+
+  test('저장 오류만 있으면 호환용 error 문자열과 중복해서 표시하지 않는다', () => {
+    const { ch, client } = attach();
+    broadcastRebuildEvent(ch, { success: false, error: 'IsDir', outputError: 'IsDir' });
+    expect(parsed(client)[0].errors).toEqual([{ file: '', message: 'Output failed: IsDir' }]);
   });
 
   test('graphChanged=true → FullReload broadcast (clearError 동반)', () => {
@@ -179,6 +212,6 @@ describe('broadcastRebuildEvent', () => {
     broadcastRebuildEvent(ch, event);
     const update = parsed(client).find((m) => m.type === HMR_MSG.Update);
     expect(update?.modules).toEqual([{ id: '/x.ts', code: 'c' }]);
-    expect((update?.modules as Array<Record<string, unknown>>)[0]).not.toHaveProperty('map');
+    expect(update?.modules).not.toHaveProperty('0.map');
   });
 });

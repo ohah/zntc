@@ -14,11 +14,48 @@ const LogFilterOptions = options_mod.LogFilterOptions;
 /// `TextDecoder` 로 디코드한다 (esbuild OutputFile shape 와 동등). 진정한 zero-copy
 /// (external_buffer + finalizer) 는 BundleResult arena lifetime audit 후 별도 epic.
 pub fn setContentsBuffer(env: c.napi_env, js_file: c.napi_value, bytes: []const u8) void {
+    copyContents(env, js_file, bytes) catch return;
+}
+
+fn copyContents(env: c.napi_env, js_file: c.napi_value, bytes: []const u8) !void {
     var js_contents: c.napi_value = undefined;
     var data_ptr: ?*anyopaque = null;
-    _ = c.napi_create_buffer_copy(env, bytes.len, bytes.ptr, &data_ptr, &js_contents);
-    _ = c.napi_set_named_property(env, js_file, "contents", js_contents);
+    if (c.napi_create_buffer_copy(env, bytes.len, bytes.ptr, &data_ptr, &js_contents) != c.napi_ok) return error.BufferCopy;
+    if (c.napi_set_named_property(env, js_file, "contents", js_contents) != c.napi_ok) return error.SetContents;
 }
+
+const JsOutput = struct {
+    env: c.napi_env,
+    files: c.napi_value,
+    index: u32 = 0,
+
+    fn strings(self: *JsOutput, object: c.napi_value, key: [*:0]const u8, values: []const []const u8) !void {
+        var array: c.napi_value = undefined;
+        if (c.napi_create_array_with_length(self.env, values.len, &array) != c.napi_ok) return error.CreateArray;
+        for (values, 0..) |value, i| {
+            var item: c.napi_value = undefined;
+            if (c.napi_create_string_utf8(self.env, value.ptr, value.len, &item) != c.napi_ok) return error.CreateString;
+            if (c.napi_set_element(self.env, array, @intCast(i), item) != c.napi_ok) return error.SetElement;
+        }
+        if (c.napi_set_named_property(self.env, object, key, array) != c.napi_ok) return error.SetProperty;
+    }
+
+    pub fn write(self: *JsOutput, file: bundler_mod.publication.Artifact) !void {
+        var object: c.napi_value = undefined;
+        if (c.napi_create_object(self.env, &object) != c.napi_ok) return error.CreateObject;
+        var path: c.napi_value = undefined;
+        if (c.napi_create_string_utf8(self.env, file.path.ptr, file.path.len, &path) != c.napi_ok) return error.CreateString;
+        if (c.napi_set_named_property(self.env, object, "path", path) != c.napi_ok) return error.SetProperty;
+        try copyContents(self.env, object, file.contents);
+        if (file.chunk) |chunk| {
+            try self.strings(object, "moduleIds", chunk.module_ids);
+            try self.strings(object, "exports", chunk.exports);
+            try self.strings(object, "imports", chunk.imports);
+        }
+        if (c.napi_set_element(self.env, self.files, self.index, object) != c.napi_ok) return error.SetElement;
+        self.index += 1;
+    }
+};
 
 pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) c.napi_value {
     var js_result: c.napi_value = undefined;
@@ -29,98 +66,15 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
     _ = c.napi_get_boolean(env, result.hasErrors(), &js_has_errors);
     _ = c.napi_set_named_property(env, js_result, "hasErrors", js_has_errors);
 
+    var blocked: c.napi_value = undefined;
+    if (c.napi_get_boolean(env, bundler_mod.publication.hasBlockingError(result), &blocked) != c.napi_ok) return null;
+    if (c.napi_set_named_property(env, js_result, "hasBlockingErrors", blocked) != c.napi_ok) return null;
+
     var js_outputs: c.napi_value = undefined;
-    _ = c.napi_create_array(env, &js_outputs);
-
-    if (result.outputs) |outputs| {
-        for (outputs, 0..) |out, i| {
-            var js_file: c.napi_value = undefined;
-            _ = c.napi_create_object(env, &js_file);
-
-            var js_path: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, out.path.ptr, out.path.len, &js_path);
-            _ = c.napi_set_named_property(env, js_file, "path", js_path);
-
-            setContentsBuffer(env, js_file, out.contents);
-
-            var js_ids: c.napi_value = undefined;
-            _ = c.napi_create_array(env, &js_ids);
-            for (out.module_ids, 0..) |id, k| {
-                var s: c.napi_value = undefined;
-                _ = c.napi_create_string_utf8(env, id.ptr, id.len, &s);
-                _ = c.napi_set_element(env, js_ids, @intCast(k), s);
-            }
-            _ = c.napi_set_named_property(env, js_file, "moduleIds", js_ids);
-
-            var js_exports: c.napi_value = undefined;
-            _ = c.napi_create_array(env, &js_exports);
-            for (out.exports, 0..) |ex, k| {
-                var s: c.napi_value = undefined;
-                _ = c.napi_create_string_utf8(env, ex.ptr, ex.len, &s);
-                _ = c.napi_set_element(env, js_exports, @intCast(k), s);
-            }
-            _ = c.napi_set_named_property(env, js_file, "exports", js_exports);
-
-            var js_imports: c.napi_value = undefined;
-            _ = c.napi_create_array(env, &js_imports);
-            for (out.imports, 0..) |im, k| {
-                var s: c.napi_value = undefined;
-                _ = c.napi_create_string_utf8(env, im.ptr, im.len, &s);
-                _ = c.napi_set_element(env, js_imports, @intCast(k), s);
-            }
-            _ = c.napi_set_named_property(env, js_file, "imports", js_imports);
-
-            _ = c.napi_set_element(env, js_outputs, @intCast(i), js_file);
-        }
-    } else {
-        var js_file: c.napi_value = undefined;
-        _ = c.napi_create_object(env, &js_file);
-
-        var js_path: c.napi_value = undefined;
-        _ = c.napi_create_string_utf8(env, "bundle.js", "bundle.js".len, &js_path);
-        _ = c.napi_set_named_property(env, js_file, "path", js_path);
-
-        setContentsBuffer(env, js_file, result.output);
-
-        _ = c.napi_set_element(env, js_outputs, 0, js_file);
-
-        if (result.sourcemap) |sm| {
-            var js_sm_file: c.napi_value = undefined;
-            _ = c.napi_create_object(env, &js_sm_file);
-
-            var js_sm_path: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, "bundle.js.map", "bundle.js.map".len, &js_sm_path);
-            _ = c.napi_set_named_property(env, js_sm_file, "path", js_sm_path);
-
-            setContentsBuffer(env, js_sm_file, sm);
-
-            _ = c.napi_set_element(env, js_outputs, 1, js_sm_file);
-        }
-    }
-
-    // asset_outputs (CSS bundle / worker chunks / file-loader 산출물 등) 도 outputFiles
-    // 배열에 합쳐 JS 의 `writeOutputFiles` 가 dist 에 write 하도록 한다. native 만
-    // 별도 storage 라 path/contents 외 metadata (module_ids/exports/imports) 는 없다.
-    // (#3022 — vue/svelte SFC 의 `?vue&type=style&lang.css` sub-import 의 CSS bundle 이
-    // dist 에 누락되던 회귀 해소.)
-    if (result.asset_outputs) |assets| {
-        var current_len: u32 = 0;
-        _ = c.napi_get_array_length(env, js_outputs, &current_len);
-        for (assets, 0..) |asset, i| {
-            var js_asset: c.napi_value = undefined;
-            _ = c.napi_create_object(env, &js_asset);
-
-            var js_path: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, asset.path.ptr, asset.path.len, &js_path);
-            _ = c.napi_set_named_property(env, js_asset, "path", js_path);
-
-            setContentsBuffer(env, js_asset, asset.contents);
-
-            _ = c.napi_set_element(env, js_outputs, current_len + @as(u32, @intCast(i)), js_asset);
-        }
-    }
-
-    _ = c.napi_set_named_property(env, js_result, "outputFiles", js_outputs);
+    if (c.napi_create_array(env, &js_outputs) != c.napi_ok) return null;
+    var sink = JsOutput{ .env = env, .files = js_outputs };
+    _ = bundler_mod.publication.publish(common.nativeAlloc(), result, .{}, &sink) catch return null;
+    if (c.napi_set_named_property(env, js_result, "outputFiles", js_outputs) != c.napi_ok) return null;
 
     var js_errors: c.napi_value = undefined;
     _ = c.napi_create_array(env, &js_errors);

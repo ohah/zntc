@@ -539,6 +539,8 @@ pub const OutputFile = struct {
 
 /// 번들 출력 결과. output + 소스맵.
 pub const EmitResult = struct {
+    /// HMR omitted the module bodies. Remaining runtime bytes are not a bundle.
+    module_delta: bool = false,
     /// 번들 코드. allocator 소유.
     output: []const u8,
     /// Eager 소스맵 JSON (V3). null 이면 소스맵 미생성 혹은 lazy 경로. allocator 소유.
@@ -1728,6 +1730,7 @@ pub fn emitWithTreeShaking(
     } else null;
     return .{
         .output = output_slice,
+        .module_delta = skip_bundle_concat,
         .sourcemap = sourcemap_json,
         .sourcemap_builder = builder_to_return,
         .module_codes = module_codes_slice,

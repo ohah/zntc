@@ -1,5 +1,6 @@
 const std = @import("std");
 const app_env = @import("env.zig");
+const DiskOutput = @import("disk_output.zig");
 const bundler_mod = @import("../bundler/mod.zig");
 const rich_diagnostic = @import("../rich_diagnostic.zig");
 const transformer_mod = @import("../transformer/transformer.zig");
@@ -232,43 +233,16 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     }
     try addReserved(allocator, &reserved, &reserved_keys, "index.html");
 
-    var output_count: usize = 0;
-    if (result.outputs) |outs| {
-        for (outs) |out| {
-            try writeOutput(allocator, io, outdir, out.path, out.contents);
-            try addReserved(allocator, &reserved, &reserved_keys, out.path);
-            output_count += 1;
-            // chunk 별 sourcemap — eager / lazy 두 분기 모두 OutputFile.getSourceMapJSON
-            // 로 통합 처리 (caller 소유 slice 반환, free 책임).
-            if (try out.getSourceMapJSON(allocator)) |sm| {
-                defer allocator.free(sm);
-                const map_path = try std.fmt.allocPrint(allocator, "{s}.map", .{out.path});
-                defer allocator.free(map_path);
-                try writeOutput(allocator, io, outdir, map_path, sm);
-                try addReserved(allocator, &reserved, &reserved_keys, map_path);
-                output_count += 1;
-            }
-        }
-    } else {
-        try writeOutput(allocator, io, outdir, "bundle.js", result.output);
-        try addReserved(allocator, &reserved, &reserved_keys, "bundle.js");
-        output_count += 1;
-        if (result.sourcemap) |sm| {
-            try writeOutput(allocator, io, outdir, "bundle.js.map", sm);
-            try addReserved(allocator, &reserved, &reserved_keys, "bundle.js.map");
-            output_count += 1;
-        }
-    }
     var emitted_css: std.ArrayList([]const u8) = .empty;
     defer emitted_css.deinit(allocator);
-    if (result.asset_outputs) |outs| {
-        for (outs) |out| {
-            try writeOutput(allocator, io, outdir, out.path, out.contents);
-            try addReserved(allocator, &reserved, &reserved_keys, out.path);
-            if (std.mem.endsWith(u8, out.path, ".css")) try emitted_css.append(allocator, out.path);
-            output_count += 1;
-        }
-    }
+    var sink = AppOutput{
+        .disk = .{ .allocator = allocator, .io = io, .outdir = outdir },
+        .reserved = &reserved,
+        .reserved_keys = &reserved_keys,
+        .emitted_css = &emitted_css,
+    };
+    const stats = try bundler_mod.publication.publish(allocator, &result, .{}, &sink);
+    var output_count = stats.files;
 
     var html: []const u8 = try allocator.dupe(u8, raw_html);
     defer allocator.free(html);
@@ -599,13 +573,24 @@ fn stylesheetRelFromRoot(allocator: std.mem.Allocator, root: []const u8, style_p
     return rel;
 }
 
+const AppOutput = struct {
+    disk: DiskOutput,
+    reserved: *std.StringHashMapUnmanaged(void),
+    reserved_keys: *std.ArrayList([]const u8),
+    emitted_css: *std.ArrayList([]const u8),
+
+    pub fn write(self: *AppOutput, file: bundler_mod.publication.Artifact) !void {
+        try self.disk.write(file);
+        try addReserved(self.disk.allocator, self.reserved, self.reserved_keys, file.path);
+        // Asset names are borrowed from BundleResult until HTML rewriting finishes.
+        if (file.kind == .asset and std.mem.endsWith(u8, file.path, ".css"))
+            try self.emitted_css.append(self.disk.allocator, file.path);
+    }
+};
+
 fn writeOutput(allocator: std.mem.Allocator, io: std.Io, outdir: []const u8, rel_path: []const u8, contents: []const u8) !void {
-    const path = try std.fs.path.join(allocator, &.{ outdir, rel_path });
-    defer allocator.free(path);
-    if (std.fs.path.dirname(path)) |dir| try std.Io.Dir.cwd().createDirPath(io, dir);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, contents);
+    const disk = DiskOutput{ .allocator = allocator, .io = io, .outdir = outdir };
+    try disk.writeFile(rel_path, contents);
 }
 
 fn replaceEnvTokens(allocator: std.mem.Allocator, html_in: []const u8, env_map: *const app_env.EnvMap, mode: []const u8, base: []const u8) ![]const u8 {

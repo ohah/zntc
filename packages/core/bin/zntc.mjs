@@ -88,6 +88,7 @@ const {
   profileReport,
   validateTsConfigRaw,
   warnUnknownKeys,
+  writeOutputArtifacts,
 } = coreModule;
 
 export { KNOWN_FLAGS };
@@ -549,21 +550,6 @@ function safeRealpath(p) {
 }
 
 /**
- * 산출물 방출을 막아야 하는 에러인지.
- *
- * `unresolved_import` 는 **막지 않는다.** 해석 못 한 지정자는 번들 바깥에 있는 것으로
- * 취급돼 포맷에 맞는 external import 로 남고(그래서 산출물 자체는 유효하다), 없는 패키지는
- * 런타임에 제 이름으로 실패한다 — rolldown·rspack 도 이 경우 산출물을 낸다. 나머지
- * (export 충돌·모호·누락)는 번들이 내부적으로 앞뒤가 안 맞는 상태라 부분 산출물이 위험하다.
- *
- * ⚠️ 방출 여부와 **exit code 는 별개다.** 어느 쪽이든 에러가 있으면 exit 1 이다.
- * WASM 의 `hasPublishBlockingError` 와 같은 규칙 — 표면마다 답이 갈리지 않게 한다.
- */
-function hasPublishBlockingError(errors) {
-  return (errors ?? []).some((e) => e.code !== 'unresolved_import');
-}
-
-/**
  * BuildResult / NAPI diag 의 errors / warnings 를 stderr 로 출력.
  * `logLevel === 'silent'` 면 출력 안 함, `'error'` 면 errors 만.
  * `err.specifier` 는 NAPI 가 diag suggestion 으로 노출하는 import specifier.
@@ -581,52 +567,6 @@ function printResultDiagnostics(result, logLevel, logLimit) {
     for (const warn of visible(result.warnings)) {
       const detail = warn.specifier ? ` (${warn.specifier})` : '';
       console.error(`warning: ${warn.text}${detail}`);
-    }
-  }
-}
-
-function assertCanWriteOutput(outPath, resolvedEntries) {
-  if (!resolvedEntries) return;
-  if (resolvedEntries.has(safeRealpath(outPath))) {
-    throw new Error(
-      `zntc: output file '${outPath}' would overwrite input file (use --allow-overwrite to permit)`,
-    );
-  }
-}
-
-function writeOutputFiles(outputFiles, outfile, outdir, entryPoints, allowOverwrite) {
-  const resolvedEntries = allowOverwrite ? null : new Set(entryPoints.map(safeRealpath));
-  if (outfile) {
-    const outPath = resolve(outfile);
-    const outDirAbs = dirname(outPath);
-    assertCanWriteOutput(outPath, resolvedEntries);
-    mkdirSync(outDirAbs, { recursive: true });
-    // 첫 entry 는 main bundle/transpile output → outfile. 나머지는 path 로 분기 —
-    // `.map` 으로 끝나면 sourcemap (`outfile.map`), 아니면 asset (CSS bundle / worker
-    // chunk 등) 으로 outfile 의 dirname 안에 basename. 옛 코드가 `[1]` slot 을 무조건
-    // sourcemap 으로 가정해 asset 이 함께 emit 될 때 asset 이 `.map` 자리에 잘못
-    // write 되던 회귀 해소.
-    // file.contents 는 Uint8Array — Node fs 가 그대로 syscall 로 전달 (utf-8 encode
-    // 비용 없음). transpile path 가 만든 임시 outputFiles 도 `{ path, contents }` 형식
-    // (자세히: line 912 참고).
-    writeFileSync(outPath, outputFiles[0].contents);
-    for (let i = 1; i < outputFiles.length; i++) {
-      const file = outputFiles[i];
-      if (file.path.endsWith('.map')) {
-        writeFileSync(outPath + '.map', file.contents);
-      } else {
-        const assetPath = join(outDirAbs, basename(file.path));
-        assertCanWriteOutput(assetPath, resolvedEntries);
-        writeFileSync(assetPath, file.contents);
-      }
-    }
-  } else if (outdir) {
-    const outDirAbs = resolve(outdir);
-    mkdirSync(outDirAbs, { recursive: true });
-    for (const file of outputFiles) {
-      const outPath = join(outDirAbs, basename(file.path));
-      assertCanWriteOutput(outPath, resolvedEntries);
-      writeFileSync(outPath, file.contents);
     }
   }
 }
@@ -1254,7 +1194,7 @@ async function runTranspile(opts) {
     // 맵이 놓일 자리 — sources 를 그 자리 기준으로 적어야 브라우저가 원본을 찾는다.
     const outPath = opts.outfile ? resolve(opts.outfile) : join(resolve(opts.outdir), name);
     const { code, map } = finishTranspileSourcemap(result, outPath, opts.sourcemapMode);
-    // transpile result.code / result.map 은 string — writeOutputFiles 는 contents
+    // transpile result.code / result.map 은 string — writeOutputArtifacts 는 contents
     // (Uint8Array) 를 받으므로 `Buffer.from` 으로 한 번 변환. 같은 메모리 backing 의
     // utf-8 byte view 라 추가 copy 없음.
     const outputFiles = [{ path: name, contents: Buffer.from(code) }];
@@ -1263,7 +1203,7 @@ async function runTranspile(opts) {
     if (map) {
       outputFiles.push({ path: name + '.map', contents: Buffer.from(map) });
     }
-    writeOutputFiles(outputFiles, opts.outfile, opts.outdir, opts.entryPoints, opts.allowOverwrite);
+    writeOutputArtifacts(outputFiles, opts, name);
   } else {
     process.stdout.write(result.code);
   }
@@ -1760,7 +1700,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
 
 async function runBundle(opts, config) {
   const buildOpts = await buildBundleOptions(opts, config);
-  // 디스크 기록은 **JS 한 곳**(아래 writeOutputFiles)에서만 한다. 네이티브 기본값이
+  // 디스크 기록은 **JS 한 곳**(아래 writeOutputArtifacts)에서만 한다. 네이티브 기본값이
   // `write: true` 라 그대로 두면 아래의 "발행 차단 에러면 산출물 보류" 게이트를 건너뛰고
   // 네이티브가 먼저 파일을 써 버린다(stdout 경로는 보류, --outfile 만 기록되는 불일치).
   buildOpts.write = false;
@@ -1780,19 +1720,16 @@ async function runBundle(opts, config) {
   // 출력 — 파일/stdout 양쪽 **같은 게이트**. 번들이 내부적으로 앞뒤가 안 맞을 때만
   // (export 충돌·모호·누락) 산출물을 내지 않는다. 해석 불가 import 는 막지 않는다.
   // exit code 는 이와 별개로 에러가 있으면 1 이다 (dispatchBuild → main).
-  const blocked = hasPublishBlockingError(result.errors);
+  // Native decides before log filtering. Keep compatibility with older bindings.
+  const blocked =
+    result.hasBlockingErrors ?? result.errors.some((e) => e.code !== 'unresolved_import');
   if (opts.outfile || opts.outdir) {
     if (!blocked && opts.clean && opts.outdir) {
       rmSync(resolve(opts.outdir), { recursive: true, force: true });
     }
     if (!blocked) {
-      writeOutputFiles(
-        result.outputFiles,
-        opts.outfile,
-        opts.outdir,
-        opts.entryPoints,
-        opts.allowOverwrite,
-      );
+      // With -o the first entry and only its own map take the requested name.
+      writeOutputArtifacts(result.outputFiles, opts, result.outputFiles[0]?.path);
     }
   } else if (!blocked && result.outputFiles.length > 0) {
     process.stdout.write(result.outputFiles[0].text);
@@ -2430,14 +2367,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     watchBuildOpts.onReady = async (event) => {
       try {
-        // #3799 root-cause — initial build 의 diagnostics 의 error 도 reportError.
-        if (event && event.errors && event.errors.length > 0) {
-          hmr.reportError(
-            event.errors.map((e) => ({ text: e.message, location: { file: e.file } })),
-          );
-        } else {
-          hmr.clearError();
-        }
+        const errors = (event?.errors ?? []).map((e) => ({
+          text: e.message,
+          location: { file: e.file },
+        }));
+        if (event?.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
+        if (errors.length) hmr.reportError(errors);
+        else hmr.clearError();
+        if (event?.outputError || event?.hasBlockingErrors) return;
         captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
         // #3796 — event.outputs (path 목록) 를 BundleResult shape 으로 변환해 injectBundleCssLinks.
         const mockResult = {
@@ -2500,7 +2437,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
               console.error('[serve] css graph link reconcile failed:', cssErr);
             }
           }
-          if (event && event.success && event.graphChanged) {
+          // A recovery already published the complete bundle using the watch options.
+          if (event && event.success && event.graphChanged && !event.outputs?.length) {
             try {
               const r = await runBundle(opts, config);
               if (r.errors.length === 0) appDev.injectBundleCssLinks(r);

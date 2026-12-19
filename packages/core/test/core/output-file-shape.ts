@@ -17,7 +17,10 @@ import {
   afterAll,
   build,
   buildSync,
+  existsSync,
   mkdtempSync,
+  readFileSync,
+  symlinkSync,
   writeFileSync,
   rmSync,
   join,
@@ -95,6 +98,66 @@ describe('OutputFile shape contract — contents (Uint8Array) + lazy text getter
     expect(smFile!.contents).toBeInstanceOf(Uint8Array);
     const map = JSON.parse(smFile!.text);
     expect(map.version).toBe(3);
+  });
+
+  for (const compile of [buildSync, build]) {
+    test(`${compile.name}: 분할 출력의 소스맵과 청크 메타데이터를 구분한다`, async () => {
+      const entry = join(dir, 'split.ts');
+      writeFileSync(entry, 'import("./lazy").then(m => console.log(m.name));');
+      writeFileSync(join(dir, 'lazy.ts'), 'export const name = "lazy";');
+      const result = await compile({
+        entryPoints: [entry],
+        format: 'esm',
+        splitting: true,
+        entryNames: 'entries/[name]',
+        chunkNames: 'chunks/[name]-[hash]',
+        sourcemap: true,
+      });
+      expect(result.hasBlockingErrors).toBe(false);
+      const files = result.outputFiles;
+      expect(files).toHaveLength(4);
+      for (const i of [0, 2]) {
+        const chunk = files[i];
+        const map = files[i + 1];
+        expect(chunk.moduleIds).toHaveLength(1);
+        expect(map.path).toBe(chunk.path + '.map');
+        expect(map.moduleIds).toBeUndefined();
+        expect(JSON.parse(map.text).file).toBe(chunk.path);
+        expect(map.contents).toBeInstanceOf(Uint8Array);
+      }
+    });
+  }
+
+  test('입력 파일을 가리키는 소스맵 링크가 있으면 첫 파일 쓰기 전 중단한다', () => {
+    const entry = join(dir, 'protected.ts');
+    const outfile = join(dir, 'protected.js');
+    const source = 'console.log("source");';
+    writeFileSync(entry, source);
+    symlinkSync(entry, outfile + '.map');
+    expect(() => buildSync({ entryPoints: [entry], outfile, sourcemap: true })).toThrow(
+      'would overwrite input file',
+    );
+    expect(existsSync(outfile)).toBe(false);
+    expect(readFileSync(entry, 'utf8')).toBe(source);
+  });
+
+  test('로그 필터와 다중 포맷을 거쳐도 오류 종류와 쓰기 정책이 유지된다', async () => {
+    const entry = join(dir, 'diagnostics.ts');
+    const outfile = join(dir, 'diagnostics.js');
+    for (const blocked of [false, true]) {
+      const specifier = blocked ? './entry' : 'missing-package-zz';
+      writeFileSync(entry, `import { absent } from "${specifier}"; console.log(absent);`);
+      const options = { entryPoints: [entry], logLevel: 'silent' as const };
+      const result = buildSync({ ...options, outfile });
+      expect(result.errors).toEqual([]);
+      expect(result.hasErrors).toBe(true);
+      expect(result.hasBlockingErrors).toBe(blocked);
+      expect(existsSync(outfile)).toBe(false);
+      const multi = await build({ ...options, output: [{ format: 'esm' }, { format: 'cjs' }] });
+      expect(multi.errors).toEqual([]);
+      expect(multi.hasErrors).toBe(true);
+      expect(multi.hasBlockingErrors).toBe(blocked);
+    }
   });
 
   test('write: false 면 outputFiles 만 반환 (디스크 write 없음)', () => {

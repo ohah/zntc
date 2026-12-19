@@ -520,6 +520,8 @@ pub const BundleOptions = struct {
 };
 
 pub const BundleResult = struct {
+    /// Only module updates and assets are publishable when the emitter skipped concatenation.
+    module_delta: bool = false,
     /// 번들 출력 내용 (단일 파일). code_splitting=false일 때 사용. allocator 소유.
     output: []const u8,
     /// 소스맵 JSON (V3). null이면 소스맵 미생성 혹은 lazy 경로. allocator 소유.
@@ -607,6 +609,7 @@ pub const BundleResult = struct {
 
     /// 문자열 필드를 소유하는 diagnostic (graph 해제 후에도 유효).
     pub const OwnedDiagnostic = struct {
+        blocks_output: bool = false,
         /// Optional byte span; EMPTY producer spans keep the legacy file-only shape.
         span: ?@import("../lexer/token.zig").Span = null,
         /// Human-readable one-based line and zero-based byte column.
@@ -799,6 +802,7 @@ fn copyDiagnostics(
         const suggestion = if (d.suggestion) |text| try allocator.dupe(u8, text) else null;
         errdefer if (suggestion) |text| allocator.free(text);
         dest[filled.*] = .{
+            .blocks_output = d.blocks_output,
             .span = validated_span,
             .line = line,
             .column = column,
@@ -1222,16 +1226,23 @@ pub const Bundler = struct {
         var fatal = false;
         diagnostics: for (items) |diagnostic| {
             fatal = fatal or diagnostic.severity == .@"error";
-            for (parent.diagnostics.items) |existing| {
+            for (parent.diagnostics.items) |*existing| {
                 if (existing.code == diagnostic.code and existing.severity == diagnostic.severity and
                     existing.step == diagnostic.step and std.meta.eql(existing.span, diagnostic.span) and
                     std.mem.eql(u8, existing.file_path, diagnostic.file_path) and
                     std.mem.eql(u8, existing.message, diagnostic.message) and
                     ((existing.suggestion == null and diagnostic.suggestion == null) or
                         (existing.suggestion != null and diagnostic.suggestion != null and
-                            std.mem.eql(u8, existing.suggestion.?, diagnostic.suggestion.?)))) continue :diagnostics;
+                            std.mem.eql(u8, existing.suggestion.?, diagnostic.suggestion.?))))
+                {
+                    // A shared dependency can fail in both the parent and
+                    // the worker. Deduplication must retain the stricter policy.
+                    if (diagnostic.severity == .@"error") existing.blocks_output = true;
+                    continue :diagnostics;
+                }
             }
             var owned = diagnostic;
+            if (diagnostic.severity == .@"error") owned.blocks_output = true;
             if (child.path_to_module.get(diagnostic.file_path)) |index| {
                 const module = child.modules.at(index.toU32());
                 if (diagnosticSpanBelongsToSource(diagnostic.span, module.source.len)) {
@@ -1402,8 +1413,9 @@ pub const Bundler = struct {
         worker_linker.inline_requires = self.options.platform == .react_native;
         if (self.options.mf) |*m| worker_linker.mf_remotes = m.remotes; // PR-1 (#3459) 일관
         defer worker_linker.deinit();
-        worker_linker.link() catch |err| {
+        linkAndLowerLegacy(&worker_linker) catch |err| {
             if (err == error.OutOfMemory) return err;
+            _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
             _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
             return err;
         };
@@ -2033,7 +2045,7 @@ pub const Bundler = struct {
                 .entry_error_guard = self.options.entry_error_guard,
             });
             if (mangle_report_enabled) l.mangle_report = &mangle_collector;
-            l = try linkGraphAndLegacy(l, graph);
+            l = try linkAndLowerLegacyOwned(l);
             errdefer l.deinit();
             if (self.options.code_splitting and !self.options.preserve_modules and !self.options.dev_mode and
                 self.options.entry_error_guard and (self.options.format == .esm or self.options.format == .cjs))
@@ -2501,6 +2513,7 @@ pub const Bundler = struct {
         };
 
         // dev mode용 per-module codes + sourcemap
+        var module_delta = false;
         var module_dev_codes_from_emit: ?[]const types.ModuleDevCode = null;
         var dev_sourcemap: ?[]const u8 = null;
         // Lazy sourcemap builder (Issue #1727) — emit 단계에서 JSON 생성을 skip 하고 builder 를
@@ -2557,6 +2570,7 @@ pub const Bundler = struct {
                 null, // dev mode: tree-shaking 비활성
             );
             output = emit_result.output;
+            module_delta = emit_result.module_delta;
             module_dev_codes_from_emit = emit_result.module_codes;
             dev_sourcemap = emit_result.sourcemap;
             dev_sourcemap_builder = emit_result.sourcemap_builder;
@@ -3280,6 +3294,7 @@ pub const Bundler = struct {
 
         return .{
             .output = output,
+            .module_delta = module_delta,
             .sourcemap = dev_sourcemap,
             .sourcemap_builder = dev_sourcemap_builder,
             .outputs = outputs,
@@ -3688,14 +3703,20 @@ test "worker parser diagnostic final copy releases every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkWorkerParserDiagnosticFinalCopy, .{});
 }
 
-// This is the actual pre-optional ownership transfer. An error releases the
-// populated linker here; a success transfers it to Bundle's existing defers.
-fn linkGraphAndLegacy(input: Linker, graph: *ModuleGraph) !Linker {
+// Both entry and worker graphs need resolved imports before legacy lowering
+// and the resulting helper bindings before final naming. The caller owns the
+// linker so a worker can forward diagnostics even when lowering fails.
+fn linkAndLowerLegacy(linker: *Linker) !void {
+    try linker.link();
+    _ = try @import("graph/legacy_lexical_reads.zig").lower(linker.graph, linker);
+    _ = try @import("graph/legacy_default_names.zig").lower(linker.graph);
+}
+
+// Release a failed main-graph linker before ownership can transfer to Bundle.
+fn linkAndLowerLegacyOwned(input: Linker) !Linker {
     var linker = input;
     errdefer linker.deinit();
-    try linker.link();
-    _ = try @import("graph/legacy_lexical_reads.zig").lower(graph, &linker);
-    _ = try @import("graph/legacy_default_names.zig").lower(graph);
+    try linkAndLowerLegacy(&linker);
     return linker;
 }
 
@@ -3722,7 +3743,7 @@ test "legacy lexical TDZ module identity rejects ten crossed receipts and cleans
     graph.preserve_modules = true;
     graph.transform_options_base = bundler.buildTransformOptionsBase(.esm);
     try graph.build(std.testing.io, &.{entry});
-    var initial = try linkGraphAndLegacy(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{}), &graph);
+    var initial = try linkAndLowerLegacyOwned(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{}));
     defer initial.deinit();
     const module = graph.moduleAtMut(graph.path_to_module.get(dep).?).?;
     const foreign = graph.getModule(graph.path_to_module.get(entry).?).?;
@@ -3758,10 +3779,10 @@ test "legacy lexical TDZ module identity rejects ten crossed receipts and cleans
     var broken = original;
     broken.owner = .unassigned;
     module.legacy_module_identity = broken;
-    try std.testing.expectError(error.InvalidLexicalModuleIdentity, linkGraphAndLegacy(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{}), &graph));
+    try std.testing.expectError(error.InvalidLexicalModuleIdentity, linkAndLowerLegacyOwned(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{})));
     module.legacy_module_identity = original;
     try Identity.validate(module);
-    var restored = try linkGraphAndLegacy(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{}), &graph);
+    var restored = try linkAndLowerLegacyOwned(Linker.initWithGlobalIdentifiers(std.testing.allocator, &graph, .esm, &.{}));
     defer restored.deinit();
 }
 
@@ -4361,6 +4382,7 @@ test "worker child diagnostics retain source ownership and deduplicate shared fa
     try std.testing.expect(std.mem.endsWith(u8, diagnostics[0].file_path, "shared.mjs"));
     try std.testing.expectEqualStrings("./absent.mjs", diagnostics[0].suggestion.?);
     try std.testing.expectEqual(@as(?u32, 1), diagnostics[0].line);
+    try std.testing.expect(@import("publication.zig").hasBlockingError(&result));
 }
 
 test "worker diagnostic ownership is atomic on allocation failure" {
@@ -4385,6 +4407,13 @@ test "worker diagnostic ownership is atomic on allocation failure" {
             try std.testing.expect(try Bundler.forwardWorkerDiagnostics(&parent, &child, &.{diagnostic}));
             try std.testing.expectEqual(@as(usize, 1), parent.diagnostics.items.len);
             try std.testing.expectEqualStrings("./absent.mjs", parent.diagnostics.items[0].suggestion.?);
+            try std.testing.expect(parent.diagnostics.items[0].blocks_output);
+            // The same error may already have been collected as an ordinary
+            // external import by the parent graph.
+            parent.diagnostics.items[0].blocks_output = false;
+            try std.testing.expect(try Bundler.forwardWorkerDiagnostics(&parent, &child, &.{diagnostic}));
+            try std.testing.expectEqual(@as(usize, 1), parent.diagnostics.items.len);
+            try std.testing.expect(parent.diagnostics.items[0].blocks_output);
         }
     }.run, .{});
 }

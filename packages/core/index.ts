@@ -13,8 +13,8 @@
  */
 
 import { createRequire } from 'module';
-import { existsSync, mkdirSync, writeFileSync } from 'fs';
-import { join, dirname, resolve } from 'path';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { join, dirname, resolve, isAbsolute, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { PLATFORMS, formatSupportedPlatforms, subPackageName } from './src/platforms.ts';
 
@@ -1428,6 +1428,13 @@ export type BuildOptions =
     });
 
 export interface WatchReadyEvent {
+  /** Compiler diagnostics prevented publication. The watcher remains active. */
+  hasBlockingErrors?: boolean;
+  /** Initial output could not be written. The watcher remains active. */
+  outputError?: string;
+  /** Compiler diagnostics are independent of disk I/O. */
+  errors?: Array<{ file: string; message: string }>;
+  cssModules?: string[];
   files: number;
   bytes: number;
   /**
@@ -1450,6 +1457,13 @@ export interface WatchReadyEvent {
 }
 
 export interface WatchRebuildEvent {
+  /** Primary and asset paths on the first full build after publication failed. */
+  outputs?: string[];
+  /** Failed write. Also reported in error with success=false. */
+  outputError?: string;
+  /** Asset paths from a successfully published rebuild. */
+  assets?: string[];
+  cssModules?: string[];
   success: boolean;
   /** Single error tag from native `@errorName(err)` (catch path). */
   error?: string;
@@ -1754,6 +1768,8 @@ export interface AstFunctionResult {
 export interface BuildResult {
   /** Unfiltered build failure status, including JS lifecycle failures. */
   hasErrors?: boolean;
+  /** Unfiltered errors that invalidate output even if imports may stay external. */
+  hasBlockingErrors?: boolean;
   outputFiles: OutputFile[];
   errors: Diagnostic[];
   warnings: Diagnostic[];
@@ -1932,6 +1948,15 @@ function pluginFailureToDiagnostic(failure: PluginFailureResult): Diagnostic {
       ? { location: { file: failure.file, line: failure.line, column: failure.column } }
       : {}),
   };
+}
+
+function collectPluginDiagnostics(result: BuildResult, dispatcher: PluginDispatcherLifecycle) {
+  for (const failure of dispatcher.takeLifecycleFailures()) {
+    result.errors.push(pluginFailureToDiagnostic(failure));
+    result.hasErrors = true;
+    result.hasBlockingErrors = true;
+  }
+  for (const warning of dispatcher.takePluginWarnings()) result.warnings.push(warning);
 }
 
 function serializePluginSourceMap(map: unknown): string | null {
@@ -2942,17 +2967,17 @@ function postProcessCssOutputs(result: BuildResult, options: BuildOptions): void
  * outfile 모드에선 메인 번들(`bundle.js`)을 outfile 로, 그 짝 sourcemap(`bundle.js.map`)을
  * `outfile.map` 으로 보낸다. **메인 map 에만 특정**(`=== 'bundle.js.map'`) — 과거 `endsWith('.map')`
  * 광범위 매칭은 메인이 아닌 map(다중 청크 등)도 같은 `outfile.map` 으로 보내 덮어썼다. 그 외
- * 파일은 outdir 가 있으면 그 아래로, 없으면 cwd 기준으로 해석.
+ * 파일은 outdir 또는 outfile 옆에 상대 경로를 유지한다. 둘 다 없으면 cwd 기준이다.
  *
  * @internal
  */
 export function resolveOutputPath(
   filePath: string,
-  opts: { outfileResolved: string | null; outdir?: string },
+  opts: { outfileResolved: string | null; outdir?: string; primaryPath?: string },
 ): string {
-  const { outfileResolved, outdir } = opts;
-  if (outfileResolved && filePath === 'bundle.js') return outfileResolved;
-  if (outfileResolved && filePath === 'bundle.js.map') return `${outfileResolved}.map`;
+  const { outfileResolved, outdir, primaryPath = 'bundle.js' } = opts;
+  if (outfileResolved && filePath === primaryPath) return outfileResolved;
+  if (outfileResolved && filePath === `${primaryPath}.map`) return `${outfileResolved}.map`;
   if (outdir) return join(resolve(outdir), filePath);
   // Worker URLs and other sibling assets are relative to the emitted entry.
   if (outfileResolved) return resolve(dirname(outfileResolved), filePath);
@@ -2967,23 +2992,50 @@ function writeOutputFiles(result: BuildResult, options: BuildOptions): void {
   const shouldWrite = options.write ?? (options.outdir != null || options.outfile != null);
   if (!shouldWrite) return;
 
-  // allowOverwrite 체크: 입력 파일과 동일 경로에 출력 방지
-  if (!options.allowOverwrite && options.outfile) {
-    const outResolved = resolve(options.outfile);
-    for (const entry of options.entryPoints) {
-      if (resolve(entry) === outResolved) {
-        throw new Error(
-          `@zntc/core: output file '${options.outfile}' would overwrite input file (set allowOverwrite: true to permit)`,
-        );
+  writeOutputArtifacts(result.outputFiles, options);
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    // A destination may not exist yet.
+    return resolve(path);
+  }
+}
+
+/** Shared disk adapter for the JS CLI and the build API. @internal */
+export function writeOutputArtifacts(
+  files: readonly Pick<OutputFile, 'path' | 'contents'>[],
+  options: Pick<BuildOptions, 'entryPoints' | 'outfile' | 'outdir' | 'allowOverwrite'>,
+  primaryPath = 'bundle.js',
+): void {
+  const { outfile, outdir } = options;
+  if (outfile?.endsWith('/') || outfile?.endsWith(sep)) {
+    throw new Error(`@zntc/core: expected an output file, got directory '${outfile}'`);
+  }
+  const outfileResolved = outfile ? resolve(outfile) : null;
+  const root = outdir ? resolve(outdir) : outfileResolved ? dirname(outfileResolved) : resolve('.');
+  const entries = options.allowOverwrite ? null : new Set(options.entryPoints.map(canonicalPath));
+  // Check all destinations before the first write, including maps and nested assets.
+  const destinations = files.map(({ path }) => {
+    const dest = resolveOutputPath(path, { outfileResolved, outdir, primaryPath });
+    if (!outfileResolved || (path !== primaryPath && path !== `${primaryPath}.map`)) {
+      const rel = relative(root, dest);
+      if (isAbsolute(path) || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) {
+        throw new Error(`@zntc/core: output path '${path}' escapes the output directory`);
       }
     }
-  }
-
+    if (entries?.has(canonicalPath(dest))) {
+      throw new Error(
+        `@zntc/core: output file '${dest}' would overwrite input file (set allowOverwrite: true or use --allow-overwrite to permit)`,
+      );
+    }
+    return dest;
+  });
   const createdDirs = new Set<string>();
-  const outfileResolved = options.outfile ? resolve(options.outfile) : null;
-
-  for (const file of result.outputFiles) {
-    const outPath = resolveOutputPath(file.path, { outfileResolved, outdir: options.outdir });
+  for (const [i, file] of files.entries()) {
+    const outPath = destinations[i];
     const dir = dirname(outPath);
     if (!createdDirs.has(dir)) {
       mkdirSync(dir, { recursive: true });
@@ -3026,13 +3078,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
   try {
     const result: BuildResult = wrapOutputFiles(await n.build(napiOptions));
     if (dispatcher) {
-      for (const failure of dispatcher.takeLifecycleFailures()) {
-        result.errors.push(pluginFailureToDiagnostic(failure));
-        result.hasErrors = true;
-      }
-      for (const warning of dispatcher.takePluginWarnings()) {
-        result.warnings.push(warning);
-      }
+      collectPluginDiagnostics(result, dispatcher);
     }
 
     postProcessCssOutputs(result, options);
@@ -3040,13 +3086,7 @@ export async function build(options: BuildOptions): Promise<BuildResult> {
 
     if (dispatcher) {
       await dispatcher('closeBundle', undefined, null);
-      for (const failure of dispatcher.takeLifecycleFailures()) {
-        result.errors.push(pluginFailureToDiagnostic(failure));
-        result.hasErrors = true;
-      }
-      for (const warning of dispatcher.takePluginWarnings()) {
-        result.warnings.push(warning);
-      }
+      collectPluginDiagnostics(result, dispatcher);
     }
     return result;
   } finally {
@@ -3071,25 +3111,13 @@ export function buildSync(options: BuildOptions): BuildResult {
   try {
     const result: BuildResult = wrapOutputFiles(n.buildSync(napiOptions));
     if (dispatcher) {
-      for (const failure of dispatcher.takeLifecycleFailures()) {
-        result.errors.push(pluginFailureToDiagnostic(failure));
-        result.hasErrors = true;
-      }
-      for (const warning of dispatcher.takePluginWarnings()) {
-        result.warnings.push(warning);
-      }
+      collectPluginDiagnostics(result, dispatcher);
     }
     postProcessCssOutputs(result, options);
     writeOutputFiles(result, options);
     if (dispatcher) {
       dispatcher('closeBundle', undefined, null);
-      for (const failure of dispatcher.takeLifecycleFailures()) {
-        result.errors.push(pluginFailureToDiagnostic(failure));
-        result.hasErrors = true;
-      }
-      for (const warning of dispatcher.takePluginWarnings()) {
-        result.warnings.push(warning);
-      }
+      collectPluginDiagnostics(result, dispatcher);
     }
     return result;
   } finally {
@@ -3163,6 +3191,7 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
 
   const aggregated: BuildResult = {
     hasErrors: false,
+    hasBlockingErrors: false,
     outputFiles: [],
     errors: [],
     warnings: [],
@@ -3172,6 +3201,8 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
   for (const cfg of outputs) {
     const r = await build(mergeOutput(baseOpts as BuildOptions, cfg));
     aggregated.hasErrors ||= r.hasErrors === true || r.errors.length > 0;
+    aggregated.hasBlockingErrors ||=
+      r.hasBlockingErrors ?? r.errors.some((e) => e.code !== 'unresolved_import');
     aggregated.errors.push(...r.errors);
     aggregated.warnings.push(...r.warnings);
     aggregated.outputsByFormat!.push({
@@ -3217,21 +3248,9 @@ export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   // 의 closeBundle hook 이 동작).
   const result: BuildResult = wrapOutputFiles(n.buildAppSync(napiOptions));
   if (dispatcher) {
-    for (const failure of dispatcher.takeLifecycleFailures()) {
-      result.errors.push(pluginFailureToDiagnostic(failure));
-      result.hasErrors = true;
-    }
-    for (const warning of dispatcher.takePluginWarnings()) {
-      result.warnings.push(warning);
-    }
+    collectPluginDiagnostics(result, dispatcher);
     dispatcher('closeBundle', undefined, null);
-    for (const failure of dispatcher.takeLifecycleFailures()) {
-      result.errors.push(pluginFailureToDiagnostic(failure));
-      result.hasErrors = true;
-    }
-    for (const warning of dispatcher.takePluginWarnings()) {
-      result.warnings.push(warning);
-    }
+    collectPluginDiagnostics(result, dispatcher);
   }
   return result;
 }

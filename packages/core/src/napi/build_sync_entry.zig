@@ -99,7 +99,7 @@ pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
     };
     defer result.deinit(native_alloc);
 
-    return buildResultToJS(env, &result, parseLogFilterOptions(env, argv[0]));
+    return buildResultToJS(env, &result, parseLogFilterOptions(env, argv[0])) orelse return throwError(env, "failed to create result");
 }
 
 pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {

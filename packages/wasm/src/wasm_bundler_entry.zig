@@ -292,26 +292,6 @@ fn captureDiagnostic(result: *const BundleResult) void {
     }
 }
 
-/// publish 를 막을 만큼 치명적인 진단인지.
-///
-/// `unresolved_import` 는 **제외한다.** VFS/플레이그라운드에서 `react` 같은 bare import 는
-/// 애초에 VFS 밖에 있는 게 정상이고 (jsx:automatic 이 런타임 import 를 주입하면 항상 발생),
-/// 참조 번들러 3사 중 2사가 이 경우 출력을 낸다 — rolldown 은 external 로 취급해 warning,
-/// rspack 은 error 를 내면서도 emit. 출력을 막는 건 esbuild 뿐이다. 진단 자체는 그대로
-/// `last_error_message_get` 으로 나가므로 호출부는 여전히 실패를 감지할 수 있다.
-///
-/// 나머지(export 충돌/모호/누락)는 번들이 내부적으로 앞뒤가 안 맞는 상태라 부분 출력이
-/// 위험하므로 계속 막는다.
-fn hasPublishBlockingError(result: *const BundleResult) bool {
-    const diags = result.diagnostics orelse return false;
-    for (diags) |d| {
-        if (d.severity != .@"error") continue;
-        if (d.code == .unresolved_import) continue;
-        return true;
-    }
-    return false;
-}
-
 /// build() — VFS entry path + 옵션 JSON 으로 bundler.bundle() 호출.
 /// options_json_ptr=0 이면 기본 옵션 (esm/browser).
 ///
@@ -363,7 +343,7 @@ export fn build(
     captureDiagnostic(&result);
 
     // 앞뒤가 안 맞는 번들은 부분 출력을 성공처럼 돌려주지 않는다 (#4645).
-    if (hasPublishBlockingError(&result)) return 0;
+    if (bundler_mod.publication.hasBlockingError(&result)) return 0;
 
     // 단일 entry / 비-splitting 경로: result.output 사용 (outputs 는 code-splitting 시).
     const code = result.output;
@@ -437,77 +417,24 @@ export fn build_chunks(
     captureDiagnostic(&result);
 
     // build() 와 같은 계약.
-    if (hasPublishBlockingError(&result)) return 0;
+    if (bundler_mod.publication.hasBlockingError(&result)) return 0;
 
-    // 단일 파일 모드 / 비-splitting 시엔 result.output 한 개를 wrap. code splitting /
-    // preserve modules 시엔 result.outputs 의 모든 chunk.
-    const Pair = struct { path: []const u8, code: []const u8 };
-    var chunks: []Pair = undefined;
-    if (result.outputs) |outs| {
-        chunks = arena_alloc.alloc(Pair, outs.len) catch {
-            setLastError("alloc 실패 (chunks array)");
-            return 0;
-        };
-        for (outs, 0..) |o, i| chunks[i] = .{ .path = o.path, .code = o.contents };
-    } else {
-        if (result.output.len == 0) {
-            if (last_error_msg == null) {
-                clearLastError();
-                last_error_msg = std.fmt.allocPrint(
-                    wasm_alloc,
-                    "× entry \"{s}\" 가 빈 출력을 반환했습니다",
-                    .{entry_path},
-                ) catch null;
-            }
-            return 0;
+    // The build_chunks ABI contains JS only. Bytes are borrowed until the
+    // final JSON buffer has been copied out of this arena.
+    if (result.outputs == null and result.output.len == 0) {
+        if (last_error_msg == null) {
+            last_error_msg = std.fmt.allocPrint(wasm_alloc, "× entry \"{s}\" 가 빈 출력을 반환했습니다", .{entry_path}) catch null;
         }
-        chunks = arena_alloc.alloc(Pair, 1) catch {
-            setLastError("alloc 실패 (chunks array)");
-            return 0;
-        };
-        chunks[0] = .{ .path = "bundle.js", .code = result.output };
-    }
-
-    // JSON 직렬화 — std.json.Stringify 의 *Io.Writer 요구가 ArrayList writer 와 호환
-    // 안 돼 직접 escape 처리 (간단한 schema라 외부 의존 회피).
-    var buf: std.ArrayList(u8) = .empty;
-    buf.append(arena_alloc, '[') catch {
-        setLastError("alloc 실패 (json buf)");
         return 0;
-    };
-    for (chunks, 0..) |c, i| {
-        if (i != 0) buf.append(arena_alloc, ',') catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
-        buf.appendSlice(arena_alloc, "{\"path\":") catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
-        appendJsonString(arena_alloc, &buf, c.path) catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
-        buf.appendSlice(arena_alloc, ",\"code\":") catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
-        appendJsonString(arena_alloc, &buf, c.code) catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
-        buf.append(arena_alloc, '}') catch {
-            setLastError("alloc 실패 (json buf)");
-            return 0;
-        };
     }
-    buf.append(arena_alloc, ']') catch {
+    var json = ChunkJson{ .allocator = arena_alloc };
+    const bytes = json.encode(&result) catch {
         setLastError("alloc 실패 (json buf)");
         return 0;
     };
 
     // arena.deinit() 후에도 caller 가 읽도록 wasm_alloc 으로 dupe.
-    const out = wasm_alloc.dupe(u8, buf.items) catch {
+    const out = wasm_alloc.dupe(u8, bytes) catch {
         setLastError("alloc 실패 (output dupe)");
         return 0;
     };
@@ -515,3 +442,26 @@ export fn build_chunks(
     const out_len: u32 = @intCast(out.len);
     return (@as(u64, out_ptr) << 32) | @as(u64, out_len);
 }
+
+/// Write directly into the response instead of retaining a second chunk list.
+const ChunkJson = struct {
+    allocator: std.mem.Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn encode(self: *ChunkJson, result: *const BundleResult) ![]const u8 {
+        try self.buf.append(self.allocator, '[');
+        _ = try bundler_mod.publication.publish(self.allocator, result, .{ .assets = false, .maps = .none }, self);
+        try self.buf.append(self.allocator, ']');
+        return self.buf.items;
+    }
+
+    pub fn write(self: *ChunkJson, file: bundler_mod.publication.Artifact) !void {
+        const a = self.allocator;
+        if (self.buf.items.len > 1) try self.buf.append(a, ',');
+        try self.buf.appendSlice(a, "{\"path\":");
+        try appendJsonString(a, &self.buf, file.path);
+        try self.buf.appendSlice(a, ",\"code\":");
+        try appendJsonString(a, &self.buf, file.contents);
+        try self.buf.append(a, '}');
+    }
+};

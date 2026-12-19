@@ -24,6 +24,31 @@ Entry Points
   → Output (bundle.js + chunks + .map)
 ```
 
+### 번들러의 포트와 어댑터
+
+번들러는 파일을 읽고 결과를 전달하는 경계에 헥사고날 아키텍처를 적용한다.
+파싱, 심볼 바인딩, 트리 셰이킹은 컴파일러 내부 단계로 유지한다. 일반 번들과
+Worker는 `linkAndLowerLegacy`를 함께 호출해 링크 후 ES5의 초기화 전 접근과
+익명 기본 내보내기 이름을 같은 순서로 처리한다.
+
+| 경계 | 코어가 정하는 계약 | 어댑터 |
+| --- | --- | --- |
+| 입력 | [fs.zig](../src/bundler/fs.zig)의 `Implementation`으로 읽기, 크기 제한, 파일 유무 확인 | Native의 `RealFS`, WASM 호스트의 `VirtualFS` |
+| 번들 출력 | [publication.zig](../src/bundler/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/app/disk_output.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
+| JS 파일 저장 | `writeOutputArtifacts`가 출력 경로와 입력 덮어쓰기를 검사하고 청크의 상대 경로 유지 | JS CLI와 `build`, `buildSync`가 공유 |
+
+`Artifact`의 바이트와 청크 정보는 호출 중에 빌려 쓴다. 호출 뒤에도 보관할
+데이터는 어댑터가 복사한다. WASM의 `build_chunks`는 기존 ABI에 따라 코드만
+전달한다. HMR의 `module_delta`는 기존 전체 번들을 교체하지 않는다.
+
+출력 가능 여부는 로그 필터를 적용하기 전 진단으로 판단한다. CLI는 해석되지 않은
+import를 외부 참조로 남기고 오류 종료할 수 있다. Worker 스크립트를 생성하지
+못했다면 그 Worker를 참조하는 부모 번들도 저장하지 않는다. JS API의 파일 쓰기와 앱 빌드는
+오류가 하나라도 있으면 중단한다. 감시 모드에서 저장 실패는 컴파일 진단과 별도로
+보고한다. N-API는 `outputError`를 전달하고 다음 변경에서 전체 출력을 다시 시도한다.
+저장에 성공해야 디버거의 소스맵도 바뀐다. 디스크 쓰기가 중간에 실패하면 남은
+쓰기를 중단하며 이미 쓴 파일은 되돌리지 않는다.
+
 ## 메모리 관리 (파일당 Arena)
 ```
 Per-File Arena (단일 할당자, 파일 처리 후 한 번에 해제)

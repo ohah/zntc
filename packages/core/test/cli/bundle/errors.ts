@@ -212,6 +212,23 @@ describe('CLI: bundle diagnostics do not weaken publication', () => {
     });
   });
 
+  test('silent missing worker blocks the parent even with an ordinary unresolved import', () => {
+    fixture((dir) => {
+      writeFileSync(
+        join(dir, 'entry.js'),
+        'import "./missing.js"; new Worker(new URL("./missing-worker.js", import.meta.url));',
+      );
+      writeFileSync(join(dir, 'output.js'), 'previous');
+      const result = runCli(
+        ['--bundle', 'entry.js', '--outfile', 'output.js', '--log-level=silent'],
+        { cwd: dir },
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toBe('');
+      expect(readFileSync(join(dir, 'output.js'), 'utf8')).toBe('previous');
+    });
+  });
+
   test('silent unresolved import still publishes but exits with failure', () => {
     fixture((dir) => {
       writeFileSync(join(dir, 'entry.js'), 'import "./missing.js"; console.log(42);\n');

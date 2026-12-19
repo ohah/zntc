@@ -50,6 +50,7 @@ pub const symbol = @import("symbol.zig");
 pub const asset_meta = @import("asset_meta.zig");
 pub const block_list = @import("block_list.zig");
 pub const fs = @import("fs.zig");
+pub const publication = @import("publication.zig");
 
 // 공개 타입 re-export
 pub const ModuleIndex = types.ModuleIndex;
@@ -100,6 +101,7 @@ pub const ChunkEmitCache = chunk_emit_cache.ChunkEmitCache;
 
 test {
     _ = @import("native_module_namespace_runtime.zig");
+    _ = publication;
     _ = json_to_esm;
     _ = types;
     _ = import_scanner;

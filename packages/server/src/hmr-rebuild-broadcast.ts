@@ -15,6 +15,8 @@ export interface RebuildEventLike {
   readonly success: boolean;
   /** Single error tag (catch path) — multi-error 가 있으면 errors 우선. */
   readonly error?: string;
+  /** 디스크 저장 실패는 컴파일 진단과 함께 발생할 수 있다. */
+  readonly outputError?: string;
   /**
    * #3799 — Multiple bundler diagnostics (success-but-errors path). file/message 둘 다 보존
    * 해 overlay 가 다중 error + location 정보 표시. 빈 배열이거나 미정의면 `error` fallback.
@@ -43,13 +45,13 @@ export function broadcastRebuildEvent(
   event: RebuildEventLike,
 ): RebuildBroadcastOutcome {
   if (!event.success) {
-    // catch path (bundle() throw) — error tag 단일 string. multi-error 가 있어도 build 가
-    // 진행 못 한 상태라 reportError 로 통일.
-    if (event.errors && event.errors.length > 0) {
-      hmr.reportError(event.errors.map((e) => ({ text: e.message, location: { file: e.file } })));
-    } else {
-      hmr.reportError([{ text: event.error ?? 'Unknown build error' }]);
-    }
+    // reportError replaces the latched overlay, so publish both causes in one message.
+    const errors: Array<{ text: string; location?: { file: string } }> = (event.errors ?? []).map(
+      (e) => ({ text: e.message, location: { file: e.file } }),
+    );
+    if (event.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
+    if (!errors.length) errors.push({ text: event.error ?? 'Unknown build error' });
+    hmr.reportError(errors);
     return 'error';
   }
   // #3799 root-cause — success=true + errors 는 partial build (missing import 같은 diagnostic

@@ -2,6 +2,7 @@ const std = @import("std");
 const zntc_lib = @import("zntc_lib");
 
 const bundler_mod = zntc_lib.bundler;
+const publication = bundler_mod.publication;
 const Bundler = bundler_mod.Bundler;
 const TrackedFileSet = zntc_lib.server.TrackedFileSet;
 const profile_mod = zntc_lib.profile;
@@ -267,6 +268,8 @@ const LazySourceMapCache = struct {
 
 /// onReady 콜백에 전달할 이벤트 데이터
 const WatchReadyEvent = struct {
+    blocked: bool = false,
+    output_error: ?anyerror = null,
     files: usize,
     bytes: usize,
     /// #3796 — initial 빌드의 output 파일 path 목록. caller (`runServe`) 가 outdir scan 없이
@@ -380,6 +383,7 @@ const PhaseDurations = struct {
 
 /// onRebuild 콜백에 전달할 이벤트 데이터
 const WatchRebuildEvent = struct {
+    output_error: ?anyerror = null,
     success: bool,
     // 성공 시
     changed: ?[]const []const u8 = null,
@@ -404,7 +408,9 @@ const WatchRebuildEvent = struct {
     /// dev 서버가 `<link rel="stylesheet">` 를 맞추는 데 쓴다. outdir 을 통째로 스캔하면
     /// dev 서빙용으로 미러된 **소스 CSS** 까지 잡혀 링크가 중복되므로, 번들러가 실제로
     /// 낸 목록을 그대로 전달한다.
-    assets: ?[]const []const u8 = null,
+    paths: ?[]const []const u8 = null,
+    // A recovery also carries primary paths so lazy routes can find the entry.
+    primary_count: usize = 0,
     /// (#4675) ready 이벤트의 `css_modules` 와 같은 의미 — 이번 rebuild 기준 목록.
     /// JS 가 새로 import 한 CSS 에도 링크를 걸 수 있게 매 rebuild 마다 실어 보낸다.
     css_modules: ?[]const []const u8 = null,
@@ -427,7 +433,7 @@ const WatchRebuildEvent = struct {
             for (cm) |s| native_alloc.free(s);
             native_alloc.free(cm);
         }
-        if (self.assets) |as| {
+        if (self.paths) |as| {
             for (as) |s| native_alloc.free(s);
             native_alloc.free(as);
         }
@@ -485,17 +491,15 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
     _ = c.napi_create_int64(env, @intCast(event.bytes), &js_bytes);
     _ = c.napi_set_named_property(env, js_event, "bytes", js_bytes);
 
-    // #3796 — outputs: Array<string> (initial 빌드의 output 파일 path 목록).
-    if (event.outputs) |paths| {
-        var js_outputs: c.napi_value = undefined;
-        _ = c.napi_create_array_with_length(env, paths.len, &js_outputs);
-        for (paths, 0..) |p, idx| {
-            var js_str: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, p.ptr, p.len, &js_str);
-            _ = c.napi_set_element(env, js_outputs, @intCast(idx), js_str);
-        }
-        _ = c.napi_set_named_property(env, js_event, "outputs", js_outputs);
+    if (event.blocked) {
+        var blocked: c.napi_value = undefined;
+        _ = c.napi_get_boolean(env, true, &blocked);
+        _ = c.napi_set_named_property(env, js_event, "hasBlockingErrors", blocked);
     }
+    if (event.output_error) |err| common.setStringProp(env, js_event, "outputError", @errorName(err));
+
+    // #3796 — outputs: Array<string> (initial 빌드의 output 파일 path 목록).
+    if (event.outputs) |paths| setStringArrayProp(env, js_event, "outputs", paths);
 
     // D105 PR-B-1: lazySeeds: Array<{pathHash, path}> — lazy 빌드일 때만. build() 결과와
     // 동일 빌더(common.buildLazySeedsJs)라 pathHash 공식 단일 소스.
@@ -589,15 +593,10 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
         }
 
         // (#4660) assets?: string[] — 이번 rebuild 의 asset 산출 경로(CSS bundle 등).
-        if (event.assets) |paths| {
-            var js_assets: c.napi_value = undefined;
-            _ = c.napi_create_array_with_length(env, paths.len, &js_assets);
-            for (paths, 0..) |path, i| {
-                var js_p: c.napi_value = undefined;
-                _ = c.napi_create_string_utf8(env, path.ptr, path.len, &js_p);
-                _ = c.napi_set_element(env, js_assets, @intCast(i), js_p);
-            }
-            _ = c.napi_set_named_property(env, js_event, "assets", js_assets);
+        if (event.paths) |paths| {
+            if (event.primary_count != 0) setStringArrayProp(env, js_event, "outputs", paths);
+            const assets = paths[event.primary_count..];
+            if (assets.len > 0) setStringArrayProp(env, js_event, "assets", assets);
         }
         // (#4675) cssModules — ready 와 같은 의미. 새로 import 된 CSS 도 링크되도록.
         if (event.css_modules) |paths| {
@@ -699,7 +698,10 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
         }
     } else {
         // error: string (catch 분기 — bundle() 자체가 throw 한 케이스)
-        if (event.error_msg) |msg| {
+        if (event.output_error) |err| {
+            common.setStringProp(env, js_event, "outputError", @errorName(err));
+            common.setStringProp(env, js_event, "error", @errorName(err));
+        } else if (event.error_msg) |msg| {
             var js_err: c.napi_value = undefined;
             _ = c.napi_create_string_utf8(env, msg.ptr, msg.len, &js_err);
             _ = c.napi_set_named_property(env, js_event, "error", js_err);
@@ -923,9 +925,6 @@ fn rescanWatchRootDirty(
     }
 }
 
-/// 단일 파일 빌드 산출물의 `.map` 을 디스크에 기록. lazy 경로 (`sourcemap_json == null`)
-/// 이거나 `enabled == false` 이면 no-op. 실패는 silently ignore — dev server 경로에서
-/// disk I/O 장애가 빌드 흐름을 막으면 안 됨.
 /// #3799 — `bundler.bundle()` 가 성공했지만 result.diagnostics 에 error severity 가 있으면
 /// `WatchRebuildEvent.errors` 로 변환. throw 케이스 (catch 분기) 는 별도 `error_msg` 사용.
 /// caller 가 entries 를 deinit 책임. 실패 (OOM 등) 시 null 반환.
@@ -968,44 +967,82 @@ fn collectErrorsFromResult(
     return entries;
 }
 
-fn writeSourcemapFile(
-    allocator: std.mem.Allocator,
-    output_filename: []const u8,
-    sourcemap_json: ?[]const u8,
-    enabled: bool,
-) void {
-    if (!enabled) return;
-    const sm = sourcemap_json orelse return;
-    const map_path = std.fmt.allocPrint(allocator, "{s}.map", .{output_filename}) catch return;
-    defer allocator.free(map_path);
-    // 0.16: createFile+writeAll+close → Io.Dir.writeFile (one-shot).
-    std.Io.Dir.cwd().writeFile(common.io(), .{ .sub_path = map_path, .data = sm }) catch {};
-}
+/// Only copy names retained by the callback. Ready and full recovery need
+/// primary and asset names, incremental events only need asset names.
+/// Maps are sidecars, never part of either event's paths or byte count.
+const WatchOutput = struct {
+    disk: zntc_lib.app.DiskOutput,
+    phase: Phase,
+    primary_count: usize = 0,
+    skip_write: bool,
+    paths: std.ArrayList([]const u8) = .empty,
 
-/// #3795 — `o.path` 를 outdir 와 결합해 최종 path 를 반환. outdir 가 빈 문자열이면 o_path
-/// 그대로 (caller-allocated). o_path 가 이미 absolute 면 outdir 무시 (esbuild 동일). caller
-/// 가 alloc 된 결과를 free 해야 함.
-fn resolveOutdirPath(allocator: std.mem.Allocator, outdir: []const u8, o_path: []const u8) ![]u8 {
-    if (outdir.len == 0) return try allocator.dupe(u8, o_path);
-    if (std.fs.path.isAbsolute(o_path)) return try allocator.dupe(u8, o_path);
-    return try std.fs.path.join(allocator, &.{ outdir, o_path });
-}
+    const Phase = enum { ready, rebuild, recover };
 
-/// #3795 — output 한 개를 outdir+path 로 결합해 write. dirname makePath + createFile +
-/// writeAll. 실패는 swallow (worker thread 가 다음 output 으로 계속 진행). bundler/emitter 가
-/// outdir 를 모르므로 path 가 entry-relative 라도 outdir 명시 시 정확한 디스크 위치로 결합.
-fn writeOutputToOutdir(
-    allocator: std.mem.Allocator,
-    outdir: []const u8,
-    o_path: []const u8,
-    contents: []const u8,
-) void {
-    const full_path = resolveOutdirPath(allocator, outdir, o_path) catch return;
-    defer allocator.free(full_path);
-    // 0.16: makePath→createDirPath, createFile+writeAll+close → Io.Dir.writeFile.
-    if (std.fs.path.dirname(full_path)) |dir| std.Io.Dir.cwd().createDirPath(common.io(), dir) catch {};
-    std.Io.Dir.cwd().writeFile(common.io(), .{ .sub_path = full_path, .data = contents }) catch {};
-}
+    pub fn write(self: *WatchOutput, file: publication.Artifact) !void {
+        if (!self.skip_write) try self.disk.write(file);
+        if (file.kind == .sourcemap or (self.phase == .rebuild and file.kind != .asset)) return;
+        const allocator = self.disk.allocator;
+        const path = try allocator.dupe(u8, file.path);
+        errdefer allocator.free(path);
+        try self.paths.append(allocator, path);
+        if (file.kind != .asset) self.primary_count += 1;
+    }
+
+    const Report = struct {
+        bytes: usize = 0,
+        paths: ?[]const []const u8 = null,
+        primary_count: usize = 0,
+        failure: ?anyerror = null,
+        blocked: bool = false,
+
+        fn failed(self: Report) bool {
+            return self.blocked or self.failure != null;
+        }
+    };
+
+    fn collect(self: *WatchOutput, result: *const bundler_mod.BundleResult, options: publication.Options) !Report {
+        const allocator = self.disk.allocator;
+        errdefer {
+            for (self.paths.items) |path| allocator.free(path);
+            self.paths.deinit(allocator);
+        }
+        const stats = try publication.publish(allocator, result, options, self);
+        return .{
+            .bytes = stats.code_bytes + stats.asset_bytes,
+            .primary_count = self.primary_count,
+            .paths = if (self.paths.items.len > 0) try self.paths.toOwnedSlice(allocator) else null,
+        };
+    }
+
+    fn send(data: *WatchAsyncData, result: *bundler_mod.BundleResult, opts: *const BundleOptions, phase: Phase) Report {
+        if (publication.hasBlockingError(result)) return .{ .blocked = true };
+        const skip_write = phase == .ready and opts.skip_initial_output;
+        var output: WatchOutput = .{
+            .disk = .{
+                .allocator = native_alloc,
+                .io = common.io(),
+                .outdir = opts.outdir,
+                .explicit_bundle_path = if (result.outputs == null) opts.output_filename else null,
+            },
+            .phase = phase,
+            .skip_write = skip_write,
+        };
+        const report = output.collect(result, .{
+            .single_path = if (opts.output_filename.len == 0) null else opts.output_filename,
+            .maps = if (data.emit_disk_sourcemap and !skip_write and !opts.sourcemap.lazy) .eager else .none,
+        }) catch |err| return .{ .failure = err };
+
+        // Expose maps only for a published generation. swap takes ownership
+        // and clears the transferred module builders before result.deinit.
+        if (opts.sourcemap.lazy) {
+            const codes: []types_mod.ModuleDevCode = if (result.module_dev_codes) |items| @constCast(items) else &.{};
+            data.sm_cache.swap(native_alloc, result.sourcemap_builder, codes);
+            result.sourcemap_builder = null;
+        }
+        return report;
+    }
+};
 
 /// 워커 스레드의 모든 종료 경로 공통 처리. 종료를 알리는 `stop_complete` 를 먼저 set 한 뒤
 /// worker 의 ref 를 내린다. set 은 unref 보다 먼저여야 한다 — unref 가 마지막이면 async_data
@@ -1131,18 +1168,6 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         }
     }
 
-    // Lazy sourcemap (Issue #1727 Phase B): initial build 의 builder 들을 handle 로 이관.
-    // `swapSourceMapCache` 가 각 `mc.sm_builder` 를 null 로 되돌리므로 `result.deinit` 의
-    // `ModuleDevCode.freeAll` 이 이중 해제하지 않는다. bundle builder 도 같은 규칙.
-    if (initial_opts.sourcemap.lazy) {
-        const mut_codes: []types_mod.ModuleDevCode = if (result.module_dev_codes) |codes|
-            @constCast(codes)
-        else
-            &.{};
-        async_data.sm_cache.swap(native_alloc, result.sourcemap_builder, mut_codes);
-        result.sourcemap_builder = null;
-    }
-
     // persistent_resolve_cache 는 Phase B 보존 graph 와 함께 worker 초입(persistent_store 직후)
     // 에서 선언됐다 — 초기 빌드도 같은 cache 를 쓰도록 앞당겼다(과거엔 여기서 별도 선언).
 
@@ -1196,98 +1221,14 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         addWatchRootDirs(allocator, root, &tracked, &initial_watch_count);
     }
 
-    // 초기 빌드 결과를 파일에 쓰기 (onReady 전에 완료해야 서버가 읽을 수 있음).
-    // #3779 follow-up — `skip_initial_output=true` 면 caller 가 별도 `build()` 로 이미
-    // outdir 를 채워둔 상태이므로 출력 skip. bytes 카운트는 onReady event 메타용이라
-    // outputs 가 있으면 계속 합산한다 (bytes 자체는 출력 여부와 무관).
-    const write_initial = !bundle_opts.skip_initial_output;
-    var initial_bytes: usize = 0;
-    if (result.outputs) |outputs| {
-        for (outputs) |o| initial_bytes += o.contents.len;
-        if (write_initial) {
-            // code splitting: 각 output의 path 로 직접 쓰기 (#3795 — outdir 가 명시되면 결합).
-            for (outputs) |o| {
-                writeOutputToOutdir(allocator, bundle_opts.outdir, o.path, o.contents);
-            }
-        }
-        // (#4660) CSS bundle · worker chunk · file-loader 산출물은 `outputs` 가 아니라
-        // `asset_outputs` 에 담긴다. 일반 `build()` 경로(napi/result.zig)는 이것을
-        // `outputFiles` 에 합치는데 watch 경로만 빠져 있었다 — 그래서 dev 서버가
-        // CSS 를 `<link>` 로 붙이지 못했다. 아래 ready 이벤트의 path 목록도 같이 채운다.
-    } else {
-        initial_bytes = result.output.len;
-        // 단일 파일: output_filename으로 쓰기 (skip_initial_output 활성 시 skip).
-        // #3795 — outdir 명시 시 output_filename 도 outdir-relative 로 처리.
-        if (write_initial and bundle_opts.output_filename.len > 0) {
-            writeOutputToOutdir(allocator, bundle_opts.outdir, bundle_opts.output_filename, result.output);
-            const final_path = resolveOutdirPath(allocator, bundle_opts.outdir, bundle_opts.output_filename) catch null;
-            if (final_path) |p| {
-                defer allocator.free(p);
-                writeSourcemapFile(allocator, p, result.sourcemap, async_data.emit_disk_sourcemap);
-            }
-            // 빈 placeholder if 분기 — 기존 else 패턴 호환 (sourcemap helper 호출 후).
-        }
-    }
-
-    // (#4660) asset 산출물 — `outputs`/`output` 과 **별도 저장소**라 위 분기 어디에도
-    // 안 걸린다. 단일파일 모드(`outputs == null`)에서도 CSS 는 여기 들어온다.
-    if (result.asset_outputs) |assets| {
-        for (assets) |a| initial_bytes += a.contents.len;
-        if (write_initial) {
-            for (assets) |a| writeOutputToOutdir(allocator, bundle_opts.outdir, a.path, a.contents);
-        }
-    }
-
-    // ready 이벤트 전송
+    // onReady means the watcher is active. Disk failure is reported separately
+    // so a repaired destination can recover without restarting the watcher.
+    var retry_output = false;
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
-        // #3796 — outputs path 목록 복사 (initial 빌드의 산출 path). single-file 경로
-        // (`output_filename`) 도 same shape 으로 일관 노출 → caller (`runServe`) 가 통일 처리.
-        //
-        // (#4660) `asset_outputs`(CSS bundle 등)도 같은 목록에 넣는다. caller 가 이 목록으로
-        // dev HTML 의 `<link rel="stylesheet">` 를 주입하므로, 빠지면 CSS 가 디스크에는
-        // 있는데 페이지에 연결되지 않는다.
-        var outputs_copy: ?[]const []const u8 = null;
-        {
-            const asset_count: usize = if (result.asset_outputs) |a| a.len else 0;
-            const base_count: usize = if (result.outputs) |o|
-                o.len
-            else if (bundle_opts.output_filename.len > 0) 1 else 0;
-            const total = base_count + asset_count;
-            if (total > 0) {
-                const arr = allocator.alloc([]const u8, total) catch null;
-                if (arr) |paths| {
-                    var fill: usize = 0;
-                    if (result.outputs) |outputs| {
-                        for (outputs) |o| {
-                            paths[fill] = allocator.dupe(u8, o.path) catch break;
-                            fill += 1;
-                        }
-                    } else if (bundle_opts.output_filename.len > 0) {
-                        if (allocator.dupe(u8, bundle_opts.output_filename)) |dup| {
-                            paths[fill] = dup;
-                            fill += 1;
-                        } else |_| {}
-                    }
-                    if (fill == base_count) {
-                        if (result.asset_outputs) |assets| {
-                            for (assets) |a| {
-                                paths[fill] = allocator.dupe(u8, a.path) catch break;
-                                fill += 1;
-                            }
-                        }
-                    }
-                    if (fill == total) {
-                        outputs_copy = paths;
-                    } else {
-                        // partial alloc 실패 — cleanup
-                        for (paths[0..fill]) |p| allocator.free(p);
-                        allocator.free(paths);
-                    }
-                }
-            }
-        }
-        // D105 PR-B-1: lazy seed 경로 사본 (outputs_copy 와 동일 패턴 — partial alloc 실패 시 정리).
+        const report = WatchOutput.send(async_data, &result, &initial_opts, .ready);
+        retry_output = report.failed();
+        // D105 PR-B-1: lazy seed 경로 사본 (partial alloc 실패 시 정리).
         var lazy_seeds_copy: ?[]const []const u8 = null;
         if (result.lazy_seed_paths) |lsp| {
             const arr = allocator.alloc([]const u8, lsp.len) catch null;
@@ -1308,8 +1249,10 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         }
         ready_event.* = .{
             .files = initial_watch_count,
-            .bytes = initial_bytes,
-            .outputs = outputs_copy,
+            .bytes = report.bytes,
+            .outputs = report.paths,
+            .blocked = report.blocked,
+            .output_error = report.failure,
             .lazy_seeds = lazy_seeds_copy,
             .css_modules = copyCssModulePaths(allocator, result.module_paths),
             // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
@@ -1460,14 +1403,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         // 다시 concat 할 필요가 없다 — RN HMR client 는 dev_codes 만 사용. wall 시간이
         // emit_concat (~38ms) + emit_sourcemap_finalize (~19ms) 를 절감한다.
         if (bundle_opts.dev_mode and bundle_opts.collect_module_codes) incremental_opts.skip_bundle_output = true;
-        // #3802 — `skip_initial_output=true` 가 caller 가 outdir 단독 owner 임을 명시한 케이스.
-        // dev_mode 가 false 인 등의 이유로 위 조건이 false 라도, initial-skip 의 invariant
-        // "caller 가 outdir 의 owner" 가 incremental rebuild 부터 갑자기 깨지면 사용자 mental
-        // model 위반. skip_initial_output=true 면 incremental 도 출력 skip (즉 강제 emit_concat
-        // skip). caller 가 outdir 를 단독으로 관리. 단 dev_mode=false + skip_initial_output=true
-        // 조합은 incremental rebuild 시 module_dev_codes 도 비어있어 HMR client 가 받을 데이터 없음
-        // — 그 조합은 그 자체로 비정상 사용 (caller responsibility).
-        if (bundle_opts.skip_initial_output) incremental_opts.skip_bundle_output = true;
+        // A failed publication never reached the client. Recreate a complete
+        // bundle on the next build and force a reload instead of a stale delta.
+        if (retry_output) incremental_opts.skip_bundle_output = false;
         // perf/hmr-link-rename-reuse — 보존 스냅샷 주입(incremental.zig:251~256 와 동형).
         // reuse_renames=true 로 bundler 의 capture/reuse 게이트에 참여시키고, 보존본이 있으면
         // borrow 로 넘긴다. rebuild 는 위에서 dev_mode + collect_module_codes + skip_bundle_output
@@ -1543,87 +1481,24 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             }
         }
 
-        // #3799 root-cause fix — rebuild_result.hasErrors() 면 이전 코드는 별도 early-event +
-        // continue 였다. 그러나 그러면 module_code_cache / file output / lazy sourcemap swap 등
-        // state update path 가 skip 돼 다음 rebuild 가 stale base 위에서 시작. 정확한 design:
-        // *success=true 유지* + event.errors 별도 노출 → consumer 가 reportError + Update broadcast
-        // 동시 처리. 정상 흐름 그대로 진행.
-
+        // Keep compiler state and dependency tracking current even on a failed write.
         async_data.compiled_cache.logStats("");
-
-        // 출력 파일 쓰기 + 바이트 수 계산 (#3795 — outdir 명시 시 결합).
-        var output_bytes: usize = 0;
-        // (#4660) asset 산출 경로 — 아래 rebuild 이벤트에 실어 보낸다.
-        var asset_paths_copy: ?[]const []const u8 = null;
-        if (rebuild_result.outputs) |outputs| {
-            for (outputs) |o| output_bytes += o.contents.len;
-            for (outputs) |o| {
-                writeOutputToOutdir(allocator, bundle_opts.outdir, o.path, o.contents);
-            }
-        } else {
-            output_bytes = rebuild_result.output.len;
-            if (bundle_opts.output_filename.len > 0) {
-                writeOutputToOutdir(allocator, bundle_opts.outdir, bundle_opts.output_filename, rebuild_result.output);
-                const sm_path = resolveOutdirPath(allocator, bundle_opts.outdir, bundle_opts.output_filename) catch null;
-                if (sm_path) |p| {
-                    defer allocator.free(p);
-                    // lazy 는 `rebuild_result.sourcemap == null` 이라 helper 안에서 자동 skip.
-                    // eager + `emit_disk_sourcemap=false` 도 skip — bungae 처럼 dev server 가
-                    // 직접 lazy 라우트를 제공하는 경우.
-                    writeSourcemapFile(allocator, p, rebuild_result.sourcemap, async_data.emit_disk_sourcemap);
-                }
-                // sourcemap helper 호출 후 — 빈 placeholder if 분기 (기존 else 패턴 호환).
-                if (false) {}
-            }
-        }
-
-        // (#4660) rebuild 도 asset 산출물을 써야 한다 — initial 만 고치면 "실행 중 JS 에
-        // CSS import 를 추가" 하는 흐름에서 파일이 안 생긴다. caller 는 rebuild 후
-        // 소비자가 outdir 을 스캔해 `<link>` 를 붙이던 시절의 전제라,
-        // 여기서 쓰지 않으면 스캔할 대상 자체가 없다.
-        if (rebuild_result.asset_outputs) |assets| {
-            for (assets) |a| output_bytes += a.contents.len;
-            for (assets) |a| {
-                writeOutputToOutdir(allocator, bundle_opts.outdir, a.path, a.contents);
-            }
-            // 이벤트로도 실어 보낸다 — caller 가 이 목록으로만 `<link>` 를 맞춘다.
-            // (이벤트 객체는 아래에서 만들어지므로 여기선 지역 변수에 모아 둔다.)
-            if (allocator.alloc([]const u8, assets.len)) |arr| {
-                var fill: usize = 0;
-                for (assets) |a| {
-                    arr[fill] = allocator.dupe(u8, a.path) catch break;
-                    fill += 1;
-                }
-                if (fill == assets.len) {
-                    asset_paths_copy = arr;
-                } else {
-                    for (arr[0..fill]) |pth| allocator.free(pth);
-                    allocator.free(arr);
-                }
-            } else |_| {}
-        }
-
-        // Lazy sourcemap (Issue #1727): rebuild 산출 builder 들을 handle 로 swap.
-        // 이전 rebuild 의 builder 는 `swapSourceMapCache` 내부에서 free.
-        if (incremental_opts.sourcemap.lazy) {
-            const mut_codes: []types_mod.ModuleDevCode = if (rebuild_result.module_dev_codes) |codes|
-                @constCast(codes)
-            else
-                &.{};
-            async_data.sm_cache.swap(native_alloc, rebuild_result.sourcemap_builder, mut_codes);
-            rebuild_result.sourcemap_builder = null;
-        }
 
         // rebuild 이벤트 생성
         const event = allocator.create(WatchRebuildEvent) catch continue;
+        const recovering = retry_output;
+        const report = WatchOutput.send(async_data, &rebuild_result, &incremental_opts, if (recovering) .recover else .rebuild);
+        retry_output = report.failed();
         event.* = .{
-            .success = true,
-            .bytes = output_bytes,
-            // #3799 root-cause — rebuild_result.diagnostics 의 error severity 를 같이 노출.
-            // success=true 유지 (output / module_code_cache 모두 정상). consumer 가 reportError
-            // + Update broadcast 둘 다 처리.
+            .success = !report.failed(),
+            .graph_changed = recovering,
+            .error_msg = if (report.blocked) allocator.dupe(u8, "BundleFailed") catch null else null,
+            .output_error = report.failure,
+            .bytes = report.bytes,
+            // Compilation diagnostics and filesystem errors can coexist (#3799).
             .errors = if (rebuild_result.hasErrors()) collectErrorsFromResult(allocator, &rebuild_result) else null,
-            .assets = asset_paths_copy,
+            .paths = report.paths,
+            .primary_count = report.primary_count,
             .css_modules = copyCssModulePaths(native_alloc, rebuild_result.module_paths),
         };
 
@@ -1669,7 +1544,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         var delta_timer: ?IoTimer = IoTimer.start(common.io());
         if (rebuild_result.module_dev_codes) |dev_codes| {
             // 모듈 ID 집합 비교 — graph 변경 감지
-            const graph_changed_flag = blk: {
+            const graph_changed_flag = recovering or blk: {
                 if (dev_codes.len != module_code_cache.count()) break :blk true;
                 for (dev_codes) |dc| {
                     if (!module_code_cache.contains(dc.id)) break :blk true;

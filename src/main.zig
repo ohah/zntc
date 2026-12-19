@@ -9,7 +9,7 @@ const Codegen = lib.codegen.Codegen;
 const TsConfig = lib.config.TsConfig;
 const Bundler = lib.bundler.Bundler;
 const BundleOptions = lib.bundler.BundleOptions;
-const emitter = lib.bundler.emitter;
+const publication = lib.bundler.publication;
 const app_command = @import("cli/app.zig");
 const bench_command = @import("cli/bench.zig");
 const standalone_modes = @import("cli/standalone.zig");
@@ -197,29 +197,6 @@ fn transpileFile(
 }
 
 /// 디렉토리를 재귀 순회하며 .ts/.tsx 파일을 찾아 트랜스파일한다.
-/// Asset 파일(file/copy 로더)을 출력 디렉토리에 쓴다.
-fn writeChunkSourceMap(allocator: std.mem.Allocator, io: std.Io, output: emitter.OutputFile, full_path: []const u8) !void {
-    const json = try output.getSourceMapJSON(allocator) orelse return;
-    defer allocator.free(json);
-    const map_path = try std.fmt.allocPrint(allocator, "{s}.map", .{full_path});
-    defer allocator.free(map_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_path, .data = json });
-}
-
-fn writeAssetOutputs(allocator: std.mem.Allocator, io: std.Io, asset_outputs: ?[]const emitter.OutputFile, base_dir: []const u8) !void {
-    const assets = asset_outputs orelse return;
-    for (assets) |a| {
-        const asset_path = try std.fs.path.join(allocator, &.{ base_dir, a.path });
-        defer allocator.free(asset_path);
-        if (std.fs.path.dirname(asset_path)) |dir| {
-            std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-        }
-        const af = try std.Io.Dir.cwd().createFile(io, asset_path, .{});
-        defer af.close(io);
-        try af.writeStreamingAll(io, a.contents);
-    }
-}
-
 /// input_dir: 입력 디렉토리 경로, output_dir: 출력 디렉토리 경로
 /// .d.ts 파일과 node_modules 디렉토리는 건너뛴다.
 fn walkAndTranspile(
@@ -311,23 +288,76 @@ fn walkAndTranspile(
     if (had_errors) return error.WalkFailed;
 }
 
-/// 산출물 방출을 막아야 하는 에러인지.
-///
-/// `unresolved_import` 는 막지 않는다 — 해석 못 한 지정자는 번들 바깥에 있는 것으로 취급돼
-/// 포맷에 맞는 external import 로 남으므로 산출물 자체는 유효하고, 없는 패키지는 런타임에
-/// 제 이름으로 실패한다 (rolldown·rspack 도 이 경우 산출물을 낸다). 나머지(export 충돌·
-/// 모호·누락)는 번들이 내부적으로 앞뒤가 안 맞아 부분 산출물이 위험하다.
-///
-/// ⚠️ 방출 여부와 exit code 는 별개다 — 어느 쪽이든 에러가 있으면 exit 1.
-/// `bin/zntc.mjs` · `packages/wasm/src/wasm_bundler_entry.zig` 의 동명 함수와 같은 규칙.
-fn hasPublishBlockingError(result: anytype) bool {
-    const diags = result.diagnostics orelse return false;
-    for (diags) |d| {
-        if (d.severity != .@"error") continue;
-        if (d.code == .unresolved_import) continue;
-        return true;
+const BundlePublication = struct {
+    bytes: usize = 0,
+    failure: ?[]const u8 = null,
+};
+
+const BuildPhase = enum { initial, rebuild };
+
+/// Check the whole result before touching any output, including the metafile.
+/// Diagnostics borrow from result until the watch event has been written.
+fn publishBundle(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: *const cli_options.CliOptions,
+    result: *const lib.bundler.BundleResult,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    phase: BuildPhase,
+) !BundlePublication {
+    if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
+    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase) catch |err| {
+        if (!opts.watch or err == error.OutOfMemory) return err;
+        return .{ .failure = @errorName(err) };
+    };
+    return .{ .bytes = bytes };
+}
+
+fn writeMetafile(io: std.Io, opts: *const cli_options.CliOptions, result: *const lib.bundler.BundleResult) !void {
+    const path = opts.metafile_path orelse return;
+    const json = result.metafile_json orelse return;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
+}
+
+/// Both cold and incremental builds use the same file layout. Keep stdout
+/// (including the NDJSON channel) and human-readable status in the CLI.
+fn writeBundle(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: *const cli_options.CliOptions,
+    result: *const lib.bundler.BundleResult,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    phase: BuildPhase,
+) !usize {
+    const split = result.outputs != null;
+    if (!split and opts.output_file == null) {
+        if (phase == .initial and !opts.watch_json) try stdout.writeAll(result.output);
+        try writeMetafile(io, opts, result);
+        return result.output.len;
     }
-    return false;
+    const outdir = if (split) opts.output_dir orelse "." else std.fs.path.dirname(opts.output_file.?) orelse ".";
+    const disk: lib.app.DiskOutput = .{ .allocator = allocator, .io = io, .outdir = outdir };
+    const stats = try publication.publish(allocator, result, .{
+        .single_path = if (opts.output_file) |path| std.fs.path.basename(path) else null,
+    }, disk);
+    try writeMetafile(io, opts, result);
+    if (!opts.watch_json) {
+        if (result.outputs) |chunks| {
+            if (phase == .initial) {
+                for (chunks) |chunk| {
+                    const path = try std.fs.path.join(allocator, &.{ outdir, chunk.path });
+                    defer allocator.free(path);
+                    try stdout.print("  {s} ({d} bytes)\n", .{ path, chunk.contents.len });
+                }
+                try stdout.print("Bundled → {d} chunks in {s}/\n", .{ chunks.len, outdir });
+            } else try stderr.print("[watch] Rebuilt → {d} chunks\n", .{chunks.len});
+        } else if (phase == .initial) {
+            try stdout.print("Bundled → {s} ({d} bytes)\n", .{ opts.output_file.?, stats.code_bytes });
+        } else try stderr.print("[watch] Rebuilt → {s} ({d} bytes)\n", .{ opts.output_file.?, stats.code_bytes });
+    }
+    return stats.code_bytes;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -607,6 +637,15 @@ pub fn main(init: std.process.Init) !void {
         if (opts.preserve_modules and opts.output_dir == null) {
             try stderr.print("zntc: --preserve-modules requires --outdir\n", .{});
             std.process.exit(1);
+        }
+
+        // Validate the request before a failed initial build can hide the
+        // single-file layout. basename would drop the separator in "file.js/".
+        if (opts.output_file) |out_path| {
+            if (out_path.len == 0 or std.fs.path.isSep(out_path[out_path.len - 1])) {
+                try stderr.print("zntc: expected a file path for -o, got '{s}'\n", .{out_path});
+                std.process.exit(1);
+            }
         }
 
         // --preserve-modules-root를 절대 경로로 resolve (symlink 해결)
@@ -945,89 +984,17 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 에러 진단이 있으면 exit 1 (watch 모드는 다음 변경 대기).
-        //
-        // 다만 **출력 생략은 `unresolved_import` 를 제외한 에러에 대해서만** 한다.
-        // 해석 못 한 지정자는 번들 바깥에 있는 것으로 취급돼 포맷에 맞는 external import 로
-        // 남으므로 산출물 자체는 유효하고, 없는 패키지는 런타임에 제 이름으로 실패한다 —
-        // rolldown·rspack 도 이 경우 산출물을 낸다. 나머지(export 충돌·모호·누락)는 번들이
-        // 내부적으로 앞뒤가 안 맞아 부분 산출물이 위험하다.
-        //
-        // JS CLI(`bin/zntc.mjs`)의 `hasPublishBlockingError` · WASM 진입점의 동명 함수와
-        // **같은 규칙**이다. 표면마다 답이 갈리지 않게 한 곳의 판정을 세 곳이 공유한다.
+        // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
-        if (fail_after_output and hasPublishBlockingError(&result)) std.process.exit(1);
-
         if (opts.output_file) |out_path| {
             try checkAllowOverwrite(allocator, io, stderr, opts.allow_overwrite, abs_entry, out_path);
         }
 
-        // 출력
-        // --watch-json 모드에서는 stdout이 NDJSON 전용이므로
-        // 상태 메시지와 raw 번들 출력은 억제
-        var initial_bytes: usize = 0;
-        if (result.outputs) |outputs| {
-            // Code splitting: 다중 파일 출력 → --outdir 필수
-            const out_dir = opts.output_dir orelse ".";
-            std.Io.Dir.cwd().createDirPath(io, out_dir) catch {};
-            for (outputs) |o| {
-                initial_bytes += o.contents.len;
-                const full_path = try std.fs.path.join(allocator, &.{ out_dir, o.path });
-                defer allocator.free(full_path);
-                // naming 패턴에 디렉토리가 포함된 경우 (예: chunks/[name]-[hash])
-                // 하위 디렉토리를 생성해야 함
-                if (std.fs.path.dirname(full_path)) |dir| {
-                    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-                }
-                const file = try std.Io.Dir.cwd().createFile(io, full_path, .{});
-                defer file.close(io);
-                try file.writeStreamingAll(io, o.contents);
-                try writeChunkSourceMap(allocator, io, o, full_path);
-                if (!opts.watch_json) {
-                    try stdout.print("  {s} ({d} bytes)\n", .{ full_path, o.contents.len });
-                }
-            }
-            if (!opts.watch_json) {
-                try stdout.print("Bundled → {d} chunks in {s}/\n", .{ outputs.len, out_dir });
-            }
-            try writeAssetOutputs(allocator, io, result.asset_outputs, out_dir);
-        } else if (opts.output_file) |out_path| {
-            // 단일 파일 출력
-            if (std.fs.path.dirname(out_path)) |dir| {
-                std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-            }
-            const file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
-            defer file.close(io);
-            try file.writeStreamingAll(io, result.output);
-            initial_bytes = result.output.len;
-            if (!opts.watch_json) {
-                try stdout.print("Bundled → {s} ({d} bytes)\n", .{ out_path, result.output.len });
-            }
-            try writeAssetOutputs(allocator, io, result.asset_outputs, std.fs.path.dirname(out_path) orelse ".");
-
-            // 소스맵 파일 출력
-            if (result.sourcemap) |sm_json| {
-                const map_path = try std.fmt.allocPrint(allocator, "{s}.map", .{out_path});
-                defer allocator.free(map_path);
-                std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_path, .data = sm_json }) catch |err| {
-                    try stderr.print("zntc: cannot write '{s}': {}\n", .{ map_path, err });
-                };
-            }
-        } else {
-            // --watch-json: stdout은 NDJSON 전용이므로 raw 번들 출력 억제
-            if (!opts.watch_json) {
-                try stdout.print("{s}", .{result.output});
-            }
-            initial_bytes = result.output.len;
-        }
-
-        // metafile 출력
-        if (opts.metafile_path) |mf_path| {
-            if (result.metafile_json) |mf| {
-                const file = try std.Io.Dir.cwd().createFile(io, mf_path, .{});
-                defer file.close(io);
-                try file.writeStreamingAll(io, mf);
-            }
+        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial);
+        if (initial.failure) |message| {
+            if (!opts.watch) std.process.exit(1);
+            if (!opts.watch_json and !publication.hasBlockingError(&result))
+                try stderr.print("[watch] Output failed: {s}\n", .{message});
         }
 
         // analyze 출력 (stderr)
@@ -1059,7 +1026,8 @@ pub fn main(init: std.process.Init) !void {
             }
 
             // 초기 빌드의 module_dev_codes로 캐시 초기화 (첫 rebuild부터 HMR diff 가능)
-            if (result.module_dev_codes) |codes| {
+            var recovering = initial.failure != null;
+            if (if (recovering) null else result.module_dev_codes) |codes| {
                 for (codes) |c| {
                     const id_copy = allocator.dupe(u8, c.id) catch continue;
                     const code_copy = allocator.dupe(u8, c.code) catch {
@@ -1110,7 +1078,12 @@ pub fn main(init: std.process.Init) !void {
             }
 
             if (opts.watch_json) {
-                try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}}}\n", .{ mtime_map.count(), initial_bytes });
+                try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ mtime_map.count(), initial.bytes });
+                if (initial.failure) |message| {
+                    try stdout.writeAll(",\"success\":false,\"error\":");
+                    try watch_cli.writeJsonString(stdout, message);
+                }
+                try stdout.writeAll("}\n");
             } else {
                 try stderr.print("[watch] Watching {d} files for changes...\n", .{mtime_map.count()});
             }
@@ -1151,6 +1124,7 @@ pub fn main(init: std.process.Init) !void {
                 defer rebundler.deinit(); // resolve_cache는 외부 소유이므로 해제 안 됨
 
                 const rebuild_result = rebundler.bundle(io) catch |err| {
+                    recovering = true;
                     if (opts.watch_json) {
                         try stdout.print("{{\"type\":\"rebuild\",\"success\":false,\"error\":\"{}\"}}\n", .{err});
                     } else {
@@ -1160,44 +1134,21 @@ pub fn main(init: std.process.Init) !void {
                 };
                 defer rebuild_result.deinit(allocator);
 
-                // 출력 파일 다시 쓰기
-                var output_bytes: usize = 0;
-                if (rebuild_result.outputs) |outputs| {
-                    const out_dir = opts.output_dir orelse ".";
-                    for (outputs) |o| {
-                        output_bytes += o.contents.len;
-                        const full_path = std.fs.path.join(allocator, &.{ out_dir, o.path }) catch continue;
-                        defer allocator.free(full_path);
-                        if (std.fs.path.dirname(full_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-                        const file = std.Io.Dir.cwd().createFile(io, full_path, .{}) catch continue;
-                        defer file.close(io);
-                        file.writeStreamingAll(io, o.contents) catch continue;
-                        writeChunkSourceMap(allocator, io, o, full_path) catch continue;
-                    }
-                    if (!opts.watch_json) {
-                        try stderr.print("[watch] Rebuilt → {d} chunks\n", .{outputs.len});
-                    }
-                } else if (opts.output_file) |out_path| {
-                    output_bytes = rebuild_result.output.len;
-                    if (std.fs.path.dirname(out_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch {};
-                    const file = std.Io.Dir.cwd().createFile(io, out_path, .{}) catch continue;
-                    defer file.close(io);
-                    file.writeStreamingAll(io, rebuild_result.output) catch continue;
-                    // rebuild 시에도 소스맵 갱신
-                    if (rebuild_result.sourcemap) |sm_json| {
-                        const map_path = try std.fmt.allocPrint(allocator, "{s}.map", .{out_path});
-                        defer allocator.free(map_path);
-                        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_path, .data = sm_json }) catch |err| {
-                            try stderr.print("zntc: cannot write '{s}': {}\n", .{ map_path, err });
-                        };
-                    }
-                    if (!opts.watch_json) {
-                        try stderr.print("[watch] Rebuilt → {s} ({d} bytes)\n", .{ out_path, rebuild_result.output.len });
+                // A failed write must not advance the delivered HMR baseline. Still
+                // refresh the watch set below so new dependencies can trigger a retry.
+                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild);
+                if (published.failure) |message| {
+                    if (opts.watch_json) {
+                        try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
+                        try watch_cli.writeJsonString(stdout, message);
+                        try stdout.writeAll("}\n");
+                    } else {
+                        try stderr.print("[watch] Rebuild failed: {s}\n", .{message});
                     }
                 }
 
                 // --watch-json: 재번들 성공 JSON 이벤트를 stdout에 NDJSON으로 출력
-                if (opts.watch_json) {
+                if (opts.watch_json and published.failure == null) {
                     try stdout.print("{{\"type\":\"rebuild\",\"success\":true,\"changed\":[", .{});
                     for (changed_files.items, 0..) |path, i| {
                         if (i > 0) try stdout.print(",", .{});
@@ -1208,7 +1159,7 @@ pub fn main(init: std.process.Init) !void {
                     // --dev 모드: 캐시 대비 diff → 변경된 모듈만 updates로 출력
                     if (rebuild_result.module_dev_codes) |dev_codes| {
                         // 모듈 ID 집합 비교 — 카운트만 비교하면 false positive 가능 (#951)
-                        const graph_changed_flag = blk: {
+                        const graph_changed_flag = recovering or blk: {
                             if (dev_codes.len != module_code_cache.count()) break :blk true;
                             for (dev_codes) |dc| {
                                 if (!module_code_cache.contains(dc.id)) break :blk true;
@@ -1286,8 +1237,9 @@ pub fn main(init: std.process.Init) !void {
                         try stdout.print("]", .{});
                     }
 
-                    try stdout.print(",\"bytes\":{d}}}\n", .{output_bytes});
+                    try stdout.print(",\"bytes\":{d}}}\n", .{published.bytes});
                 }
+                recovering = published.failure != null;
 
                 // watch 대상 재구축 — 삭제된 모듈 제거 + 새 모듈 추가
                 {

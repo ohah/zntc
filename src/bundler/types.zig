@@ -931,6 +931,9 @@ pub const BundlerDiagnostic = struct {
         column: u32,
     };
     captured_location: ?CapturedLocation = null,
+    /// The producer could not supply a required output (e.g. a Worker
+    /// script). Even an unresolved_import cannot be left external then.
+    blocks_output: bool = false,
 
     /// 에러 코드 (프로그래밍적 처리용)
     code: ErrorCode,
