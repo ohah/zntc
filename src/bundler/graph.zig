@@ -70,6 +70,14 @@ pub const TlaReadinessAll = struct {
 };
 
 pub const ModuleGraph = struct {
+    /// Before chunks exist, reserve the output bindings for every possible
+    /// entry factory. The chunk's actual entry decides whether to emit them.
+    pub fn mayPublishSplitEntry(self: *const ModuleGraph, module: *const Module, format: types.Format) bool {
+        return self.code_splitting and !self.preserve_modules and format != .esm and
+            (module.is_entry_point or module.is_federation_expose or module.is_emitted_chunk_entry or
+                (!self.inline_dynamic_imports and module.dynamic_importers.items.len != 0));
+    }
+
     pub const matchSideEffectsPatterns = graph_package_side_effects.matchPatterns;
     const configureParserForModule = graph_parse_helpers.configureParserForModule;
     const isFlowPath = graph_parse_helpers.isFlowPath;

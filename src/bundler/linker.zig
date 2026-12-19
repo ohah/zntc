@@ -2626,6 +2626,18 @@ pub const Linker = struct {
     /// imports still need one shared SymbolId-derived public name. Reserve every source
     /// scope so direct eval and nested bindings keep their source-visible spellings.
     pub fn prepareCrossChunkRuntimeHelperNames(self: *Linker) !void {
+        if (self.graph.interop_ast_provider) |provider| {
+            // The same provider AST can be emitted in several chunk prologues.
+            // Keep its names stable across each chunk's clearCanonicalNames().
+            const bindings = try @import("runtime_interop_ast.zig").resolveBindings(self.graph);
+            if (self.esm_interop_runtime_names == null) {
+                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |_, i| {
+                    const binding = bindings[i] orelse return error.InvalidInteropIdentity;
+                    self.esm_interop_runtime_symbol_ids[i] = bundler_symbol.SymbolID.make(provider.module_index, @backingInt(binding.symbol_id));
+                }
+                try self.selectEsmInteropRuntimeNames();
+            }
+        }
         const helper_modules = @import("../runtime_helper_modules.zig");
         var seen: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, void) = .empty;
         defer seen.deinit(self.allocator);
@@ -3297,22 +3309,7 @@ pub const Linker = struct {
                 return;
             }
 
-            var names: rt_names.EsmInteropRuntimeNames = .{};
-            var owned_names: [rt_names.ESM_INTEROP_RUNTIME_HELPERS.len][]const u8 = undefined;
-            var owned_count: usize = 0;
-            errdefer for (owned_names[0..owned_count]) |name| self.allocator.free(name);
-            inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
-                const index = @backingInt(helper);
-                const symbol_id = self.esm_interop_runtime_symbol_ids[index] orelse return error.EsmInteropRuntimeIdentityMissing;
-                const base_name = rt_names.helperName(rt_names.esmInteropRuntimeHelperBaseName(helper), self.minify_whitespace);
-                const selected_name = try self.calculateGraphWideRuntimeHelperName(symbol_id, base_name, null);
-                owned_names[owned_count] = selected_name;
-                owned_count += 1;
-                names.set(helper, selected_name);
-            }
-            self.esm_interop_runtime_names = names;
-            self.esm_interop_runtime_names_owned = true;
-            return;
+            return self.selectEsmInteropRuntimeNames();
         }
 
         // No semantic module exists at all. Preserve the existing low-level
@@ -3320,6 +3317,24 @@ pub const Linker = struct {
         if (self.esm_interop_runtime_names == null) {
             self.esm_interop_runtime_names = rt_names.defaultEsmInteropRuntimeNames(self.minify_whitespace);
         }
+    }
+
+    fn selectEsmInteropRuntimeNames(self: *Linker) !void {
+        var names: rt_names.EsmInteropRuntimeNames = .{};
+        var owned_names: [rt_names.ESM_INTEROP_RUNTIME_HELPERS.len][]const u8 = undefined;
+        var owned_count: usize = 0;
+        errdefer for (owned_names[0..owned_count]) |name| self.allocator.free(name);
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+            const index = @backingInt(helper);
+            const symbol_id = self.esm_interop_runtime_symbol_ids[index] orelse return error.EsmInteropRuntimeIdentityMissing;
+            const base_name = rt_names.helperName(rt_names.esmInteropRuntimeHelperBaseName(helper), self.minify_whitespace);
+            const selected_name = try self.calculateGraphWideRuntimeHelperName(symbol_id, base_name, null);
+            owned_names[owned_count] = selected_name;
+            owned_count += 1;
+            names.set(helper, selected_name);
+        }
+        self.esm_interop_runtime_names = names;
+        self.esm_interop_runtime_names_owned = true;
     }
 
     fn prepareEsmInteropRuntimeInternalSymbols(self: *Linker, owner_index: ModuleIndex) !void {
@@ -3408,7 +3423,17 @@ pub const Linker = struct {
     }
 
     fn reserveEsmInteropRuntimeNames(self: *Linker) !void {
-        if (self.graph.interop_ast_provider != null) return;
+        if (self.graph.interop_ast_provider != null) {
+            if (self.esm_interop_runtime_names) |names| {
+                try self.reserved_globals.put(self.allocator, "Object", {});
+                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |helper, i| {
+                    const id = self.esm_interop_runtime_symbol_ids[i] orelse return error.InvalidInteropIdentity;
+                    try self.reserved_globals.put(self.allocator, names.get(helper), {});
+                    try self.assignSymbolCanonicalBorrowed(id, names.get(helper));
+                }
+            }
+            return;
+        }
         // The raw interop output domain reads the global Object constructor.
         // Reserve this fixed protocol global before naming hoisted source IDs,
         // just as AST-backed helpers reserve their unresolved global reads.
@@ -3433,8 +3458,9 @@ pub const Linker = struct {
 
     fn moduleMayNeedEsmInteropRuntime(self: *const Linker, module: *const Module) bool {
         if (module.wrap_kind == .esm) return true;
-        if (self.format == .cjs and module.wrap_kind != .cjs and module.export_bindings.len != 0 and
-            (module.is_entry_point or self.graph.preserve_modules)) return true;
+        if (module.wrap_kind != .cjs and module.export_bindings.len != 0 and
+            ((self.format == .cjs and (module.is_entry_point or self.graph.preserve_modules)) or
+                self.graph.mayPublishSplitEntry(module, self.format))) return true;
 
         for (module.import_bindings) |binding| {
             if (binding.kind != .namespace and !binding.importsDefault()) continue;
@@ -7780,7 +7806,7 @@ pub const Linker = struct {
         if (needs_cjs_runtime) try self.reserveCjsRuntimeName();
         if (needs_esm_runtime) try self.reserveEsmRuntimeName();
         if (needs_to_binary_runtime) try self.reserveToBinaryRuntimeName();
-        if (self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames();
+        if ((self.graph.interop_ast_provider != null and self.esm_interop_runtime_names != null) or self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames();
 
         // 1. 지정된 모듈의 top-level 심볼 이름 수집
         var name_to_owners: NameToOwnersMap = .empty;

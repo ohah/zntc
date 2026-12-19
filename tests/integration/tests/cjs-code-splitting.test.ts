@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { join } from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { createFixture, runNode, byContent, writeOutputs } from './helpers';
 import { init, close, build } from '../../../packages/core/index';
 
@@ -112,15 +113,57 @@ describe('cjs + code splitting (P3-B)', () => {
     const outs = result.outputFiles!;
     writeOutputs(fixture.dir, outs);
     const page = outs.find((o) => o.path.includes('page') && o.path.endsWith('.js'))!;
-    // dynamic 청크는 CJS interop: exports.default + __esModule, ESM export 없음
-    expect(page.text).toContain('exports.default');
-    expect(page.text).toContain('__esModule');
+    // 실제 CJS 소비자가 받는 default getter와 비열거 마커를 확인한다.
+    const probe = join(fixture.dir, 'check.cjs');
+    writeFileSync(
+      probe,
+      `
+      const page = require(${JSON.stringify('./' + page.path)});
+      const def = Object.getOwnPropertyDescriptor(page, 'default');
+      const marker = Object.getOwnPropertyDescriptor(page, '__esModule');
+      console.log([typeof def.get, def.enumerable, marker.value, marker.enumerable].join(','));
+    `,
+    );
+    expect((await runNode(probe)).stdout).toBe('function,true,true,false');
     expect(page.text).not.toMatch(/^\s*export[\s{]/m);
 
     const entry = outs.find((o) => o.path.includes('index') && o.path.endsWith('.js'))!;
     const { stdout } = await runNode(join(fixture.dir, entry.path));
     expect(stdout).toBe('st:1|def:D2|tag:PG|again:D3');
   });
+
+  for (const minify of [false, true]) {
+    for (const dynamic of [false, true]) {
+      test(`분할 CJS 공개 바인딩이 사용자 Object와 헬퍼 이름을 보존한다 (dynamic=${dynamic}, minify=${minify})`, async () => {
+        const fixture = await createFixture({
+          'entry.js': 'import("./page").then(m => console.log(m.read(), m.bump(), m.value));',
+          'page.js': `
+            const Object = 15, __defProp = 17, $dp = 10;
+            export let value = 0;
+            export function read(){ return Object + __defProp + $dp; }
+            export function bump(){ return ++value; }
+          `,
+        });
+        cleanup = fixture.cleanup;
+        const result = await build({
+          entryPoints: [join(fixture.dir, dynamic ? 'entry.js' : 'page.js')],
+          format: 'cjs',
+          splitting: true,
+          minify,
+          outdir: join(fixture.dir, 'dist'),
+        });
+        expect(result.errors).toHaveLength(0);
+        const driver = join(fixture.dir, 'run.cjs');
+        writeFileSync(
+          driver,
+          dynamic
+            ? 'require("./dist/entry.js");'
+            : 'const m = require("./dist/page.js"); console.log(m.read(), m.bump(), m.value);',
+        );
+        expect((await runNode(driver)).stdout).toBe('42 1 1');
+      });
+    }
+  }
 
   test('회귀: esm + splitting 은 native import() 그대로', async () => {
     const fixture = await createFixture({

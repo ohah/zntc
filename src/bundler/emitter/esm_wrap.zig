@@ -780,7 +780,7 @@ pub fn emitEsmWrappedModule(
                         if (std.mem.eql(u8, name, "default")) continue;
                         if (direct_exports.contains(name)) continue;
 
-                        const getter_val = (try makeStarGetterValue(allocator, l, src_mod, src_i, name, options)) orelse continue;
+                        const getter_val = (try makeStarGetterValue(allocator, l, module, src_mod, src_i, name, options)) orelse continue;
                         try star_owned.append(allocator, getter_val);
                         try star_entries.append(allocator, .{
                             .name = name,
@@ -886,7 +886,7 @@ pub fn emitEsmWrappedModule(
                                         // default interop 은 현재 모듈 local binding 을 만들기 때문에
                                         // 기존 경로를 유지해야 한다.
                                         if (src_mod.wrap_kind != .cjs) {
-                                            const getter_val = (try makeStarGetterValue(allocator, l, src_mod, si, ib.imported_name, options)) orelse continue;
+                                            const getter_val = (try makeStarGetterValue(allocator, l, module, src_mod, si, ib.imported_name, options)) orelse continue;
                                             try star_owned.append(allocator, getter_val);
                                             break :blk getter_val;
                                         }
@@ -894,7 +894,7 @@ pub fn emitEsmWrappedModule(
                                     }
                                 }
 
-                                const getter_val = (try makeStarGetterValue(allocator, l, src_mod, si, local_name, options)) orelse continue;
+                                const getter_val = (try makeStarGetterValue(allocator, l, module, src_mod, si, local_name, options)) orelse continue;
                                 try star_owned.append(allocator, getter_val);
                                 break :blk getter_val;
                             }
@@ -914,7 +914,7 @@ pub fn emitEsmWrappedModule(
                                     const src_i = @backingInt(src_idx);
                                     const src_mod = l.graph.getModule(src_idx) orelse break :imported_local;
                                     if (src_mod.wrap_kind == .cjs) break :imported_local;
-                                    const getter_val = (try makeStarGetterValue(allocator, l, src_mod, src_i, ib.imported_name, options)) orelse continue;
+                                    const getter_val = (try makeStarGetterValue(allocator, l, module, src_mod, src_i, ib.imported_name, options)) orelse continue;
                                     try star_owned.append(allocator, getter_val);
                                     break :blk getter_val;
                                 }
@@ -1767,6 +1767,29 @@ fn makeNamespaceGetterValue(
     return makeLazyEsmGetterValue(allocator, src_mod, ev, options, rename_tbl, hmr_names);
 }
 
+/// The imported name determines default interop, regardless of the public alias.
+/// Keep the direct module.exports fast path in sync with runtime helper selection.
+fn makeCjsExportGetterValue(
+    allocator: std.mem.Allocator,
+    l: *const Linker,
+    importer: *const Module,
+    source: *const Module,
+    name: []const u8,
+    options: *const EmitOptions,
+) ![]const u8 {
+    const call = try allocCjsRequireCall(allocator, source, options, &l.rename_table, l.currentHmrRuntimeInternalNames());
+    if (std.mem.eql(u8, name, "default") and importer.canUseDirectCjsDefaultImport(source)) return call;
+    defer allocator.free(call);
+    if (std.mem.eql(u8, name, "default")) {
+        const helper = try l.esmInteropRuntimeHelperName(.to_esm);
+        const mode = if (cjsInteropMode(options, importer) == .node) ", 1" else "";
+        return std.fmt.allocPrint(allocator, "{s}({s}{s}).default", .{ helper, call, mode });
+    }
+    const access = try @import("../linker/preamble_writer.zig").allocMemberAccess(allocator, name);
+    defer allocator.free(access);
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ call, access });
+}
+
 /// star re-export의 getter 값을 소스 모듈 wrap_kind에 따라 생성한다.
 /// - .none (scope-hoisted): canonical 로컬 변수 이름 (linker rename 반영)
 /// - .esm: "exports_source.name" (exports 객체 프로퍼티 접근)
@@ -1774,6 +1797,7 @@ fn makeNamespaceGetterValue(
 fn makeStarGetterValue(
     allocator: std.mem.Allocator,
     l: *const Linker,
+    importer: *const Module,
     src_mod: *const Module,
     src_i: u32,
     name: []const u8,
@@ -1791,7 +1815,7 @@ fn makeStarGetterValue(
                 if (!std.mem.eql(u8, src_eb.exported_name, name)) continue;
                 if (isReExportLike(src_eb)) {
                     const target = resolveReExportTarget(l, src_mod, src_eb) orelse return null;
-                    return try makeStarGetterValue(allocator, l, target.mod, target.index, target.name, options);
+                    return try makeStarGetterValue(allocator, l, src_mod, target.mod, target.index, target.name, options);
                 }
                 const local = l.getCanonicalForExport(src_eb, src_i) orelse return error.InvalidCrossChunkExport;
                 return try allocator.dupe(u8, local);
@@ -1809,9 +1833,7 @@ fn makeStarGetterValue(
                     return try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ev, resolved.export_name });
                 }
                 if (canonical_mod.wrap_kind == .cjs) {
-                    const rv = try allocCjsRequireCall(allocator, canonical_mod, options, rename_tbl, hmr_names);
-                    defer allocator.free(rv);
-                    return try std.fmt.allocPrint(allocator, "{s}.{s}", .{ rv, resolved.export_name });
+                    return try makeCjsExportGetterValue(allocator, l, src_mod, canonical_mod, resolved.export_name, options);
                 }
                 // .none: canonical 로컬 변수
                 for (canonical_mod.export_bindings) |ceb| {
@@ -1827,11 +1849,7 @@ fn makeStarGetterValue(
         .esm => {
             return try makeEsmExportGetterValue(allocator, src_mod, name, options, rename_tbl, hmr_names);
         },
-        .cjs => {
-            const rv = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
-            defer allocator.free(rv);
-            return try std.fmt.allocPrint(allocator, "{s}.{s}", .{ rv, name });
-        },
+        .cjs => return try makeCjsExportGetterValue(allocator, l, importer, src_mod, name, options),
     }
 }
 

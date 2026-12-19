@@ -91,6 +91,11 @@ pub fn cjsEntryDescriptorCandidate(graph: *const ModuleGraph, module: *const Mod
     }
     if (format != .cjs or mode == .none or mode == .default_ or module.wrap_kind == .cjs or
         (!module.is_entry_point and !graph.preserve_modules) or module.export_bindings.len == 0) return false;
+    return hasNamedOutput(graph, module, mode);
+}
+
+fn hasNamedOutput(graph: *const ModuleGraph, module: *const Module, mode: @import("../bundler.zig").OutputExports) !bool {
+    if (mode == .none or mode == .default_ or module.export_bindings.len == 0) return false;
     if (mode == .named) return true;
     for (module.export_bindings) |binding| {
         const keys = @import("../public_export_key.zig");
@@ -101,7 +106,15 @@ pub fn cjsEntryDescriptorCandidate(graph: *const ModuleGraph, module: *const Mod
     return false;
 }
 
-pub fn activateSingleBundleInterop(graph: *ModuleGraph, linker: *Linker, shaker: ?*@import("../tree_shaker.zig").TreeShaker, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !void {
+/// IIFE, UMD and AMD registries expose the same CJS properties as a CJS file.
+/// Dynamic entries need not be user entry points in the source graph.
+pub fn splitDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !bool {
+    if (try cjsEntryDescriptorCandidate(graph, module, format, mode)) return true;
+    if (module.wrap_kind != .none or !graph.mayPublishSplitEntry(module, format)) return false;
+    return hasNamedOutput(graph, module, mode);
+}
+
+pub fn activateBundleInterop(graph: *ModuleGraph, linker: *Linker, shaker: ?*@import("../tree_shaker.zig").TreeShaker, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !void {
     const provider = graph.interop_ast_provider orelse return;
     const old_shaker = linker.tree_shaker;
     linker.tree_shaker = shaker;
@@ -133,13 +146,15 @@ pub fn activateSingleBundleInterop(graph: *ModuleGraph, linker: *Linker, shaker:
         const module_needs = module_wrapped or moduleNeedsToEsmInterop(module, graph, linker) or
             moduleReExportsCjsDefaultNeedsToEsm(module, graph, linker) or live_dynamic or
             try asyncReadyMarkerCandidate(graph, module);
-        const descriptor = try cjsEntryDescriptorCandidate(graph, module, format, mode);
+        const descriptor = try splitDescriptorCandidate(graph, module, format, mode);
         if (!module_needs and !descriptor) continue;
         needs = true;
         needs_interop = needs_interop or module_needs;
         needs_descriptor = needs_descriptor or descriptor;
         wrapped = wrapped or module_wrapped;
-        try graph.linkDependency(module.index, provider.module_index);
+        // A split provider is rendered in each consumer's prologue. Linking
+        // it as a source dependency would also emit its entire module body.
+        if (!graph.code_splitting) try graph.linkDependency(module.index, provider.module_index);
     }
     if (needs) try @import("../runtime_interop_ast.zig").activateForConsumers(graph, wrapped, needs_interop, needs_descriptor, shaker);
 }
@@ -541,7 +556,10 @@ pub fn emitChunkRuntimeHelpers(
         const m = graph.getModule(mod_idx) orelse continue;
         if (m.wrap_kind == .cjs) needs_cjs_runtime = true;
         if (m.wrap_kind == .esm) needs_esm_wrap_runtime = true;
-        if (try cjsEntryDescriptorCandidate(graph, m, options.format, options.output_exports)) needs_to_esm_runtime = true;
+        if (try cjsEntryDescriptorCandidate(graph, m, options.format, options.output_exports) or
+            (!options.preserve_modules and options.format != .esm and chunk.kind == .entry_point and
+                chunk.kind.entry_point.module == m.index and m.wrap_kind == .none and
+                try hasNamedOutput(graph, m, options.output_exports))) needs_to_esm_runtime = true;
         if (moduleNeedsToEsmInterop(m, graph, linker)) needs_to_esm_runtime = true;
         for (m.import_records) |record| {
             if (Module.esmRecordWrapperUse(record.kind) != .init_and_namespace or record.resolved.isNone()) continue;

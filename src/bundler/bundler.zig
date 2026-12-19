@@ -1985,7 +1985,7 @@ pub const Bundler = struct {
             var candidates = graph.modulesIterator();
             while (candidates.next()) |candidate| {
                 if (!try @import("emitter/runtime_helpers.zig").asyncReadyMarkerCandidate(graph, candidate) and
-                    !try @import("emitter/runtime_helpers.zig").cjsEntryDescriptorCandidate(graph, candidate, self.options.format, self.options.output_exports)) continue;
+                    !try @import("emitter/runtime_helpers.zig").splitDescriptorCandidate(graph, candidate, self.options.format, self.options.output_exports)) continue;
                 try @import("runtime_interop_ast.zig").installCandidate(graph, io, .{
                     .minify = self.options.minify_whitespace,
                     .es5 = self.options.unsupported.arrow,
@@ -2155,7 +2155,7 @@ pub const Bundler = struct {
             // plug. post-shake finalize 보다 먼저 켜 두어야 collectUnifiedInput 가드가
             // 활성화된다.
             if (linker) |*l| l.tree_shaker_active = true;
-            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateSingleBundleInterop(graph, l, &s, self.options.format, self.options.output_exports);
+            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateBundleInterop(graph, l, &s, self.options.format, self.options.output_exports);
             try @import("pm_dynamic_namespace.zig").lower(graph, self.options.format);
             if (linker) |*l| try @import("interop_callsite.zig").lower(graph, l, &s);
             if (linker) |*l| try @import("static_import_callsite.zig").lower(graph, l);
@@ -2207,7 +2207,7 @@ pub const Bundler = struct {
             if (linker) |*l| facade_guard_demand = try emitter.needsPreservedDefaultFacadeGuard(graph, l, self.options, null);
             if (graph.entry_guard_invocations.items.len != 0 or facade_guard_demand)
                 try @import("runtime_entry_guard_ast.zig").activate(graph, null);
-            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateSingleBundleInterop(graph, l, null, self.options.format, self.options.output_exports);
+            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateBundleInterop(graph, l, null, self.options.format, self.options.output_exports);
             if (linker) |*l| {
                 try @import("pm_dynamic_namespace.zig").lower(graph, self.options.format);
                 try @import("interop_callsite.zig").lower(graph, l, null);

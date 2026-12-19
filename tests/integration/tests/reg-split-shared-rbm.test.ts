@@ -60,7 +60,7 @@ async function build(
 }
 
 const ESM_SETUP = {
-  'setup.js': 'globalThis.__setup = "SETUP_DONE";',
+  'setup.js': 'globalThis.__setup = globalThis.__setup ? "DUPLICATE" : "SETUP_DONE";',
   'a.js': 'import "./setup.js";\nconsole.log("a:" + globalThis.__setup);',
   'b.js': 'import "./setup.js";\nconsole.log("b:" + globalThis.__setup);',
 };
@@ -126,7 +126,8 @@ describe('#4555: reg_split/cjs multi-entry 공유 run-before-main', () => {
       writeFileSync(join(outDir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
       const a = readFileSync(join(outDir, 'a.js'), 'utf8');
       expect(a).not.toMatch(/import\s*\{\s*init_/);
-      expect(a).toContain('=require(');
+      expect(a).toContain(`require("./${findChunk(outDir)}")`);
+      expect((await runNode(join(outDir, 'b.js'))).stdout.trim()).toBe('b:SETUP_DONE');
       expect((await runNode(join(outDir, 'a.js'))).stdout.trim()).toBe('a:SETUP_DONE');
     } finally {
       await cleanup();

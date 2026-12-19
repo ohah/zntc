@@ -2484,7 +2484,7 @@ fn emitChunksWithoutFacades(
                 graph,
                 chunk_graph,
                 chunk,
-                options.run_before_main,
+                options,
                 if (linker) |l| &l.rename_table else null,
             );
             try emitRunBeforeMainCrossImports(
@@ -3778,7 +3778,7 @@ fn emitChunksWithoutFacades(
                 graph,
                 chunk_graph,
                 chunk,
-                options.run_before_main,
+                options,
                 if (linker) |l| &l.rename_table else null,
             );
         }
@@ -4694,19 +4694,29 @@ fn collectRunBeforeMainCrossImports(
     graph: *const ModuleGraph,
     chunk_graph: *const ChunkGraph,
     current_chunk: *const Chunk,
-    run_before_main: []const []const u8,
+    options: *const EmitOptions,
     rename_tbl: ?*const RenameTable,
 ) !void {
-    for (run_before_main) |rbm_path| {
+    rbm_loop: for (options.run_before_main) |rbm_path| {
         const rbm = graph.findModuleByPath(rbm_path) orelse continue;
         const source_chunk = chunk_graph.getModuleChunk(rbm.index);
         if (source_chunk == .none or source_chunk == current_chunk.index) continue;
+        // The regular cross-chunk import already owns this exact initializer.
+        // Registry factories without async dependencies still need the RBM import.
+        if (rbm.wrap_kind == .esm and !options.preserve_modules and
+            (!options.format.isWrappedFormat() or firstAsyncChunkModule(chunk_graph.getChunk(source_chunk), graph) != null))
+        {
+            if (current_chunk.esm_wrapper_cross_imports.get(@backingInt(source_chunk))) |imports| {
+                const init = try rbm.esmInitSymbol();
+                for (imports.items) |id| if (id.eql(init)) continue :rbm_loop;
+            }
+        }
         // (#4555 리뷰 [3]) cjs-wrap RBM 을 **이 청크의 어떤 모듈이 raw-require** 하면 skip. 그 경우
         // 메인 cross-chunk import 블록(#4541)이 cjs-wrap 썽크를 forwarding decl(`const require_X =
         // function(){…}`)로 이미 바인딩하므로, 여기서 또 `const {require_X}=require()` 를 내면 **이중
         // 선언 SyntaxError**. RBM 호출부(require_X())는 메인 바인딩을 참조한다. 아무도 raw-require 안
         // 하면(run_before_main 으로만 참조) 메인이 require_X 를 안 바인딩하므로 cross-import 를 유지해
-        // 바인딩한다. esm-wrap 은 메인이 side-effect require 라 init_X 미바인딩 → 항상 유지.
+        // 바인딩한다. ESM 초기화 함수는 위에서 실제 심볼로 판정한다.
         if (rbm.wrap_kind == .cjs) {
             var chunk_raw_requires_rbm = false;
             outer: for (current_chunk.modules.items) |mod_idx| {
@@ -4825,13 +4835,15 @@ fn collectRunBeforeMainExportNames(
     graph: *const ModuleGraph,
     chunk_graph: *const ChunkGraph,
     current_chunk: *const Chunk,
-    run_before_main: []const []const u8,
+    options: *const EmitOptions,
     rename_tbl: ?*const RenameTable,
 ) !void {
-    for (run_before_main) |rbm_path| {
+    for (options.run_before_main) |rbm_path| {
         const rbm = graph.findModuleByPath(rbm_path) orelse continue;
         const source_chunk = chunk_graph.getModuleChunk(rbm.index);
         if (source_chunk == .none or source_chunk != current_chunk.index) continue;
+        if (rbm.wrap_kind == .esm and !options.preserve_modules and !options.format.isWrappedFormat() and
+            current_chunk.esm_wrapper_cross_exports.contains(try rbm.esmInitSymbol())) continue;
         const name = try runBeforeMainCallName(allocator, rbm, rename_tbl) orelse continue;
         errdefer allocator.free(name);
         const id = switch (rbm.wrap_kind) {

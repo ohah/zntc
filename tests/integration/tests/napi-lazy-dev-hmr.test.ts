@@ -54,7 +54,9 @@ describe('NAPI lazy dev split HMR runtime (RFC_LAZY_DEV_MODULE_HMR PR-2)', () =>
     expect(r.errors ?? []).toHaveLength(0);
     const entryChunk = (r.outputFiles ?? []).find((o) => o.path.endsWith('entry.js'));
     const lazyPrefix = lazyFile.replace(/\.tsx?$/, '') + '-';
-    const lazyChunk = (r.outputFiles ?? []).find((o) => o.path.includes(lazyPrefix));
+    const lazyChunk = (r.outputFiles ?? []).find(
+      (o) => o.path.includes(lazyPrefix) && o.path.endsWith('.js'),
+    );
     expect(entryChunk && lazyChunk).toBeTruthy();
     // 예약어 축약 destructuring(`const { default }`) 이 없어야 한다(SyntaxError 원인).
     expect(/const\s*\{[^}]*\bdefault\b(?!\$)[^}:]*\}\s*=/.test(lazyChunk!.text)).toBe(false);
@@ -640,6 +642,34 @@ g.__zntc_apply_update([{
     );
     expect(exports.default).toBe('ALIASED');
   });
+
+  for (const esmMarker of [false, true]) {
+    test(`CJS re-export uses the imported key for default interop (marker=${esmMarker})`, async () => {
+      const { exports } = await loadDevSplitLazy(
+        {
+          'cjslib.js': [
+            'globalThis.evaluations = (globalThis.evaluations || 0) + 1;',
+            esmMarker
+              ? 'Object.defineProperty(exports, "__esModule", { value: true }); exports.default = () => "MARKED";'
+              : 'module.exports = () => "RAW"; module.exports.default = () => "WRONG";',
+            'module.exports.named = 9;',
+          ].join('\n'),
+          'Route.ts': `
+            export { default as action, named as default } from './cjslib.js';
+            export function observations(){ return [globalThis.evaluations, globalThis.E]; }
+          `,
+          'entry.ts':
+            "import lib from './cjslib.js'; globalThis.E = lib; globalThis.load = () => import('./Route');",
+        },
+        'Route.ts',
+      );
+      const [count, original] = (exports.observations as () => [number, unknown])();
+      expect(exports.action).toBe(original);
+      expect((exports.action as () => string)()).toBe(esmMarker ? 'MARKED' : 'RAW');
+      expect(exports.default).toBe(9);
+      expect(count).toBe(1);
+    });
+  }
 
   // 혼합: 같은 lazy 청크에서 cross-chunk re-export(default+named) + 자체 local export 공존.
   // 예약어 default 바인딩과 일반 심볼이 한 destructuring/네임스페이스에 섞여도 정확.
