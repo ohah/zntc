@@ -34,20 +34,19 @@ const testOnlyHelpers = new Set([
 const constructorHelpers = new Set(constructors);
 
 const expected = {
-  // Base-plus-feature source label, not a claim that the base commit contains it.
-  revision: '3099bd3c24ff51d7abc84ef085bd83b224a938c3+legacy-lexical-tdz',
-  total: 145,
+  revision: '3731b52bbec7fd95ef7d83e75d22ac27ff99a99f',
+  total: 148,
   files: 47,
-  functions: 95,
+  functions: 96,
   byConstructor: {
-    makeSyntheticBinding: 54,
+    makeSyntheticBinding: 55,
     makeExactSyntheticBinding: 43,
-    makeExactSyntheticBindingFromSpan: 33,
+    makeExactSyntheticBindingFromSpan: 35,
     createSyntheticTempBinding: 9,
     makeUsingBinding: 4,
     createSyntheticTempBindingWithIdentity: 2,
   },
-  fingerprint: 'cb8d54a87f3196be5b996e1103c349aeb529dad252ac118b1bc58a0114a0d552',
+  fingerprint: '48e03fc4923d041c69236c69cbbbc3f1e6947fed46976c07a024a3d72c81d19d',
 };
 
 const historicalBaseline = {

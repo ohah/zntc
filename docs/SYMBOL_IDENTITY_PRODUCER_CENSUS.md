@@ -277,3 +277,16 @@ constructor 한 행과 TDZ의 세 행을 모두 보존한 합집합은 **145 exp
 위 142/144 자료는 각 과거 소스 분모로 유지하며 통합 결과로 소급하지 않는다.
 이 constructor 색인은 직접 SemanticEditor.declare를 사용하는 module identity
 storage 전체를 열거하는 검사가 아니며 그 실제 owner/SID/receipt 검사는 별도다.
+
+## 기본 매개변수 변환 후 생성 지점 (2026-12-19)
+
+`f828a9d06`과 `3731b52bb`의 생성자 호출을 비교했다. [매개변수 변환](../src/transformer/es2015_params.zig)에서
+`9c544a3db`가 추가한 세 호출을 포함해 **148개 호출, 96개 함수, 47개 파일**이다.
+삭제된 호출은 없다.
+
+- `loweredInputSlotBinding`은 화살표 함수의 매개변수임을 검사한 뒤 생성한 바인딩에 기존 심볼 ID를 연결한다.
+- `lowerParamsImpl`은 나머지 인수를 저장할 임시 변수를 만들 때 심볼 ID를 등록하고 그 ID로 값을 읽는다.
+- 같은 함수에서 매개변수와 `arguments`의 이름이 충돌하면 출력 별칭에 기존 ID를 연결하고 선언 위치를 옮긴다.
+
+이 목록의 지문은 `48e03fc4923d041c69236c69cbbbc3f1e6947fed46976c07a024a3d72c81d19d`다.
+번들 출력 경계 변경 전후의 호출 목록과 지문이 일치한다.
