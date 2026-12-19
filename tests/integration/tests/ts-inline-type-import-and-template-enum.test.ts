@@ -33,6 +33,16 @@ describe('inline type-only imports are dropped (#5665)', () => {
       entry: "import { type T, v } from './t';\nconst a: T = v;\nconsole.log('main', a);",
       expected: 't evaluated\nmain 1\n',
     },
+    'erasing a type retains the lexical parent of a shorthand default': {
+      entry: `import { type T, v } from './t';
+        async function read(opts: {x?: T}) {
+          await 0;
+          const { x = v } = opts;
+          return x;
+        }
+        Promise.all([read({}), read({x: 7})]).then(values => console.log(...values));`,
+      expected: 't evaluated\n1 7\n',
+    },
     'an empty import stays a side-effect import': {
       entry: "import {} from './t';\nconsole.log('main');",
       expected: 't evaluated\nmain\n',

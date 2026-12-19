@@ -5940,9 +5940,20 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
     defer parents.deinit(self.allocator);
     var live_nodes = live.keyIterator();
     while (live_nodes.next()) |raw| {
-        var children = ast_walk.children(self.ast, self.ast.nodes.items[raw.*]);
+        const parent = self.ast.nodes.items[raw.*];
+        var children = ast_walk.children(self.ast, parent);
         while (children.next()) |child| {
             if (child.isNone()) continue;
+            // parseBindingProperty shares the identifier in `{ x = value }`
+            // between the static key and the assignment pattern's binding.
+            // Only the latter edge is a lexical parent. Keep checking all
+            // other edges, including computed keys and the default value.
+            if (parent.tag == .binding_property and parent.data.binary.left == child and
+                self.ast.getNode(child).tag == .binding_identifier and !parent.data.binary.right.isNone())
+            {
+                const value = self.ast.getNode(parent.data.binary.right);
+                if (value.tag == .assignment_pattern and value.data.binary.left == child) continue;
+            }
             const slot = try parents.getOrPut(self.allocator, @backingInt(child));
             if (slot.found_existing and slot.value_ptr.* != raw.*)
                 std.debug.panic("erased import output has ambiguous lexical parent", .{});
