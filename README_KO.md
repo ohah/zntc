@@ -209,7 +209,7 @@ export default defineConfig({
 
 ## Contributing
 
-ZNTC 의 핵심은 Zig 로 작성되어 있습니다. 소스에서 빌드하려면 Zig 0.17.0 가 필요합니다 (mise 권장).
+ZNTC 의 핵심은 Zig 로 작성되어 있습니다. 소스에서 빌드하려면 Zig 0.17.1이 필요합니다 (mise 권장).
 
 ```bash
 git clone https://github.com/ohah/zntc.git

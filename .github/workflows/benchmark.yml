@@ -36,7 +36,6 @@ jobs:
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: benchmark
 
       - name: Setup Bun

@@ -90,7 +90,6 @@ jobs:
 
       - uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: release-${{ matrix.zig_target }}
 
       # 명시적 macOS 타깃의 mimalloc 빌드에 시스템 CommonCrypto 헤더가 필요하다.
@@ -304,7 +303,6 @@ jobs:
 
       - uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           # NAPI는 artifact를 사용하고 WASM은 기존 release 검사/hook에서 빌드한다.
           cache-key: release-publish
 

@@ -38,6 +38,5 @@ jobs:
       - uses: ./.github/actions/checkout-build-deps
       - uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: release-${{ matrix.optimize }}
       - run: zig build -Doptimize=${{ matrix.optimize }}

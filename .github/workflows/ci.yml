@@ -86,7 +86,6 @@ jobs:
         if: ${{ !cancelled() && steps.plan.outputs.core == 'true' }}
         uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           # zig fmt --check 만 실행 — 빌드 캐시 미생성. 캐싱은 순수 오버헤드이고,
           # 이 job에서는 캐시 복원/저장 자체를 생략한다.
           use-cache: false
@@ -198,7 +197,6 @@ jobs:
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: debug
 
       - name: Build (Debug)
@@ -243,7 +241,6 @@ jobs:
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: release-${{ matrix.optimize }}
 
       # Windows GitHub runner (7GB RAM) 는 Debug LLVM 메모리 상한에 걸림
@@ -582,7 +579,6 @@ jobs:
         if: matrix.platform != 'linux-x64-gnu'
         uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: napi-smoke-${{ matrix.platform }}
 
       - name: Setup Node.js
@@ -708,7 +704,6 @@ jobs:
 
       - uses: ./.github/actions/setup-zig
         with:
-          version: 0.17.0
           cache-key: wasm
       - uses: ./.github/actions/install-deps
         with:
