@@ -41,6 +41,7 @@ pub const plugin = @import("plugin.zig");
 pub const module_store = @import("module_store.zig");
 pub const semantic_codec = @import("semantic_codec.zig");
 pub const module_codec = @import("module_codec.zig");
+pub const ModuleCache = @import("ports/module_cache.zig").ModuleCache;
 pub const disk_cache = @import("disk_cache.zig");
 pub const cache_key = @import("cache_key.zig");
 pub const disk_module_store = @import("disk_module_store.zig");
@@ -100,6 +101,9 @@ pub const chunk_emit_cache = @import("chunk_emit_cache.zig");
 pub const ChunkEmitCache = chunk_emit_cache.ChunkEmitCache;
 
 test {
+    _ = @import("application.zig");
+    _ = @import("diagnostic_policy.zig");
+    _ = @import("finalization.zig");
     _ = @import("native_module_namespace_runtime.zig");
     _ = publication;
     _ = json_to_esm;

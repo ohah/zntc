@@ -48,7 +48,7 @@ pub fn pmInternalNamedProvider(graph: *const ModuleGraph, module: *const Module)
 
 /// Public ESM-backed named namespaces need own live properties even when
 /// there is no import interop or async wrapper in the output.
-pub fn cjsEntryDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !bool {
+pub fn cjsEntryDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../types.zig").OutputExports) !bool {
     // Registry factories also publish this compiler provider as named CJS,
     // irrespective of their IIFE/UMD/AMD outer library format.
     // The compiler readiness provider is its own named CJS output even when
@@ -94,7 +94,7 @@ pub fn cjsEntryDescriptorCandidate(graph: *const ModuleGraph, module: *const Mod
     return hasNamedOutput(graph, module, mode);
 }
 
-fn hasNamedOutput(graph: *const ModuleGraph, module: *const Module, mode: @import("../bundler.zig").OutputExports) !bool {
+fn hasNamedOutput(graph: *const ModuleGraph, module: *const Module, mode: @import("../types.zig").OutputExports) !bool {
     if (mode == .none or mode == .default_ or module.export_bindings.len == 0) return false;
     if (mode == .named) return true;
     for (module.export_bindings) |binding| {
@@ -108,17 +108,17 @@ fn hasNamedOutput(graph: *const ModuleGraph, module: *const Module, mode: @impor
 
 /// IIFE, UMD and AMD registries expose the same CJS properties as a CJS file.
 /// Dynamic entries need not be user entry points in the source graph.
-pub fn splitDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !bool {
+pub fn splitDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../types.zig").OutputExports) !bool {
     if (try cjsEntryDescriptorCandidate(graph, module, format, mode)) return true;
     if (module.wrap_kind != .none or !graph.mayPublishSplitEntry(module, format)) return false;
     return hasNamedOutput(graph, module, mode);
 }
 
-pub fn activateBundleInterop(graph: *ModuleGraph, linker: *Linker, shaker: ?*@import("../tree_shaker.zig").TreeShaker, format: @import("../types.zig").Format, mode: @import("../bundler.zig").OutputExports) !void {
+pub fn activateBundleInterop(graph: *ModuleGraph, linker: *Linker, shaker: ?*@import("../tree_shaker.zig").TreeShaker, format: @import("../types.zig").Format, mode: @import("../types.zig").OutputExports) !void {
     const provider = graph.interop_ast_provider orelse return;
-    const old_shaker = linker.tree_shaker;
-    linker.tree_shaker = shaker;
-    defer linker.tree_shaker = old_shaker;
+    const old_shaker = linker.reachability;
+    linker.reachability = if (shaker) |active| try active.reachability(graph) else null;
+    defer linker.reachability = old_shaker;
     var needs = false;
     var needs_interop = false;
     var needs_descriptor = false;
@@ -440,7 +440,7 @@ fn moduleReExportsCjsDefaultNeedsToEsm(m: *const Module, graph: *const ModuleGra
     for (m.export_bindings) |eb| {
         if (eb.kind != .re_export) continue;
         if (graph.interop_ast_provider != null) {
-            if (l.tree_shaker) |shaker| if (!shaker.isExportUsed(m.index.toU32(), eb.exported_name)) continue;
+            if (l.reachability) |shaker| if (!shaker.isExportUsed(m.index.toU32(), eb.exported_name)) continue;
         }
         const canon = l.resolveExportChain(m.index, eb.exported_name, 0) orelse continue;
         if (!std.mem.eql(u8, canon.export_name, "default")) continue;

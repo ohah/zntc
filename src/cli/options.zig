@@ -1066,14 +1066,12 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             };
         } else if (std.mem.startsWith(u8, arg, "--watch-folder=")) {
             const raw = arg["--watch-folder=".len..];
-            // 0.16: realPathFileAlloc 는 [:0]u8(N+1 바이트). []const u8 리스트에 담아 free 하면
-            // sentinel 누락 → DebugAllocator size-mismatch. 정확 길이 dupe (fs.realpath 패턴).
-            const abs_z = std.Io.Dir.cwd().realPathFileAlloc(io, raw, allocator) catch {
+            const abs = lib.bundler.fs.realpath(io, allocator, raw) catch {
                 try stderr.print("zntc: cannot resolve --watch-folder path: {s}\n", .{raw});
                 std.process.exit(1);
             };
-            defer allocator.free(abs_z);
-            try opts.watch_roots_list.append(allocator, try allocator.dupe(u8, abs_z));
+            errdefer allocator.free(abs);
+            try opts.watch_roots_list.append(allocator, abs);
         } else if (std.mem.startsWith(u8, arg, "--watch-include=")) {
             try opts.watch_include_list.append(allocator, arg["--watch-include=".len..]);
         } else if (std.mem.startsWith(u8, arg, "--watch-exclude=")) {
@@ -1091,22 +1089,30 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             std.mem.startsWith(u8, arg, "--polyfill="))
         {
             // 경로 기반 옵션 공통 처리: 값 추출 → 절대 경로 변환 → 대상 리스트에 추가
-            const sep_pos = std.mem.indexOfScalar(u8, arg, ':') orelse std.mem.indexOfScalar(u8, arg, '=').?;
+            const sep_pos = if (std.mem.startsWith(u8, arg, "--inject:")) "--inject".len else std.mem.indexOfScalar(u8, arg, '=').?;
             const option_name = arg[0 .. sep_pos + 1];
             const raw_path = arg[sep_pos + 1 ..];
-            // 0.16: realPathFileAlloc [:0]u8 → []const u8 리스트 free size-mismatch 방지 dupe.
-            const abs_z = std.Io.Dir.cwd().realPathFileAlloc(io, raw_path, allocator) catch {
+            const abs = lib.bundler.fs.realpath(io, allocator, raw_path) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                // Keep missing polyfills as inputs. The bundler owns their
+                // diagnostic and a watcher can recover once they appear.
+                if (raw_path.len != 0 and std.mem.eql(u8, option_name, "--polyfill=")) {
+                    if (std.fs.path.isAbsolute(raw_path)) break :blk try allocator.dupe(u8, raw_path);
+                    const cwd = try lib.bundler.fs.realpath(io, allocator, ".");
+                    defer allocator.free(cwd);
+                    break :blk try std.fs.path.resolve(allocator, &.{ cwd, raw_path });
+                }
                 try stderr.print("zntc: cannot resolve {s} path: {s}\n", .{ option_name, raw_path });
                 std.process.exit(1);
             };
-            defer allocator.free(abs_z);
+            errdefer allocator.free(abs);
             const target_list = if (std.mem.startsWith(u8, arg, "--inject:"))
                 &opts.inject_list
             else if (std.mem.startsWith(u8, arg, "--run-before-main="))
                 &opts.run_before_main_list
             else
                 &opts.polyfill_list;
-            try target_list.append(allocator, try allocator.dupe(u8, abs_z));
+            try target_list.append(allocator, abs);
         } else if (std.mem.startsWith(u8, arg, "--global-identifier=")) {
             const name = arg["--global-identifier=".len..];
             if (name.len > 0) {

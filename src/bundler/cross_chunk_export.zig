@@ -10,6 +10,7 @@ const Span = @import("../lexer/token.zig").Span;
 const parser_module = @import("../parser/module.zig");
 const Linker = @import("linker.zig").Linker;
 const SymbolID = @import("symbol.zig").SymbolID;
+const wrapper_edge = @import("wrapper_edge.zig");
 const Symbol = @import("../semantic/symbol.zig").Symbol;
 const SemanticOwnerToken = @import("module.zig").SemanticOwnerToken;
 
@@ -377,12 +378,8 @@ pub const Provider = struct {
             return make(owner, name, .graphless);
         }
         if (owner.wrap_kind == .cjs) {
-            const sid = owner.require_symbol orelse return error.InvalidCrossChunkExport;
-            const sem = owner.semantic orelse return error.InvalidCrossChunkExport;
-            if (@backingInt(sid) >= sem.symbols.items.len or
-                sem.symbols.items[@backingInt(sid)].synthetic_kind != .cjs_require or
-                owner.getRequireName(null) == null) return error.InvalidCrossChunkExport;
-            return make(owner, name, .{ .cjs_member = SymbolID.make(owner.index, @backingInt(sid)) });
+            const id = wrapper_edge.requireSymbol(owner) catch return error.InvalidCrossChunkExport;
+            return make(owner, name, .{ .cjs_member = id });
         }
         const binding = owner.findExportBinding(name) orelse return error.InvalidCrossChunkExport;
         if (l.graph.entry_guard_ast_provider) |guard| if (guard.module_index == owner.index) {
@@ -414,12 +411,8 @@ pub const Provider = struct {
         switch (self.role) {
             .semantic, .entry_guard => |known| try self.validateKnown(known),
             .cjs_member => |known| {
-                const sid = self.owner.require_symbol orelse return error.InvalidCrossChunkExport;
-                const sem = self.owner.semantic orelse return error.InvalidCrossChunkExport;
-                if (self.owner.wrap_kind != .cjs or known.module != self.owner.index or
-                    @backingInt(known.inner) != @backingInt(sid) or @backingInt(sid) >= sem.symbols.items.len or
-                    sem.symbols.items[@backingInt(sid)].synthetic_kind != .cjs_require or
-                    self.owner.getRequireName(null) == null) return error.InvalidCrossChunkExport;
+                const actual = wrapper_edge.requireSymbol(self.owner) catch return error.InvalidCrossChunkExport;
+                if (!actual.eql(known)) return error.InvalidCrossChunkExport;
             },
             .shared_namespace => |known| {
                 if (known.reference.module != self.owner.index) return error.InvalidCrossChunkExport;

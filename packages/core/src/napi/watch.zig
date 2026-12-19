@@ -465,12 +465,31 @@ const WatchRebuildEvent = struct {
     }
 };
 
-/// 파일의 mtime을 가져온다.
-fn getFileMtime(path: []const u8) !i128 {
-    // 0.16: std.fs.cwd 제거 → Io.Dir.cwd + io; stat.mtime 은 Io.Timestamp.
-    const stat = try std.Io.Dir.cwd().statFile(common.io(), path, .{});
-    return stat.mtime.toNanoseconds();
-}
+/// kqueue re-arms a missing file without sending a creation event. Only
+/// poll the failed input, and wait for a real state change before retrying
+/// (a directory or an oversized file may remain unreadable indefinitely).
+const PendingPolyfill = struct {
+    path: []const u8,
+    stat: ?bundler_mod.fs.FileStat,
+
+    fn failed(opts: *const BundleOptions, result: *const bundler_mod.BundleResult) ?PendingPolyfill {
+        if (opts.polyfills.len == 0) return null;
+        for (result.getDiagnostics()) |d| {
+            if (!d.blocks_output or d.code != .read_error) continue;
+            for (opts.polyfills) |path| {
+                // Borrow from the watch options, not the transient result.
+                if (std.mem.eql(u8, d.file_path, path))
+                    return .{ .path = path, .stat = bundler_mod.fs.statFile(common.io(), path) catch null };
+            }
+        }
+        return null;
+    }
+
+    fn changed(self: PendingPolyfill) bool {
+        const current = bundler_mod.fs.statFile(common.io(), self.path) catch null;
+        return !std.meta.eql(self.stat, current);
+    }
+};
 
 /// onReady TSFN 콜백 — 메인 스레드에서 실행
 fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
@@ -1224,6 +1243,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     // onReady means the watcher is active. Disk failure is reported separately
     // so a repaired destination can recover without restarting the watcher.
     var retry_output = false;
+    var pending_polyfill = PendingPolyfill.failed(&bundle_opts, &result);
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
         const report = WatchOutput.send(async_data, &result, &initial_opts, .ready);
@@ -1295,6 +1315,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             touched.deinit();
         }
         collectTouched(&touched, allocator, first_events);
+        if (pending_polyfill) |pending| {
+            if (pending.changed()) {
+                collectTouched(&touched, allocator, &.{.{ .path = pending.path, .kind = .modified }});
+            }
+        }
 
         // #4079 PR-2 — requestLazySeed 가 set 한 dirty 면 파일 변경 없이도 rebuild 한다(누적
         // force-parse 집합을 그래프에 반영). poll tick(≤200ms)마다 swap-검사라 별도 wakeup fd
@@ -1365,7 +1390,18 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         defer changed_files.deinit(allocator);
         var tkit = touched.keyIterator();
         while (tkit.next()) |pkey| {
-            if (tracked.markIfChanged(pkey.*)) {
+            if (deleted.contains(pkey.*)) continue;
+            // The content hash cannot describe a deletion, or a file
+            // restored with the same bytes as the last successful build.
+            const changed = tracked.markIfChanged(pkey.*) or blk: {
+                if (!bundle_opts.isPolyfill(pkey.*)) break :blk false;
+                if (pending_polyfill) |pending| {
+                    if (std.mem.eql(u8, pending.path, pkey.*)) break :blk pending.changed();
+                }
+                const stat = bundler_mod.fs.statFile(common.io(), pkey.*) catch break :blk true;
+                break :blk stat.kind != .file or stat.size >= watch_hash_max_bytes;
+            };
+            if (changed) {
                 changed_files.append(allocator, pkey.*) catch {};
             }
         }
@@ -1403,8 +1439,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         // 다시 concat 할 필요가 없다 — RN HMR client 는 dev_codes 만 사용. wall 시간이
         // emit_concat (~38ms) + emit_sourcemap_finalize (~19ms) 를 절감한다.
         if (bundle_opts.dev_mode and bundle_opts.collect_module_codes) incremental_opts.skip_bundle_output = true;
-        // A failed publication never reached the client. Recreate a complete
-        // bundle on the next build and force a reload instead of a stale delta.
+        // A failed publication never reached the client.
         if (retry_output) incremental_opts.skip_bundle_output = false;
         // perf/hmr-link-rename-reuse — 보존 스냅샷 주입(incremental.zig:251~256 와 동형).
         // reuse_renames=true 로 bundler 의 capture/reuse 게이트에 참여시키고, 보존본이 있으면
@@ -1486,12 +1521,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
 
         // rebuild 이벤트 생성
         const event = allocator.create(WatchRebuildEvent) catch continue;
-        const recovering = retry_output;
-        const report = WatchOutput.send(async_data, &rebuild_result, &incremental_opts, if (recovering) .recover else .rebuild);
+        pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
+        const full_reload = retry_output or rebuild_result.requiresFullReload(changed_files.items);
+        const report = WatchOutput.send(async_data, &rebuild_result, &incremental_opts, if (full_reload) .recover else .rebuild);
         retry_output = report.failed();
         event.* = .{
             .success = !report.failed(),
-            .graph_changed = recovering,
+            .graph_changed = full_reload and !report.failed(),
             .error_msg = if (report.blocked) allocator.dupe(u8, "BundleFailed") catch null else null,
             .output_error = report.failure,
             .bytes = report.bytes,
@@ -1544,7 +1580,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         var delta_timer: ?IoTimer = IoTimer.start(common.io());
         if (rebuild_result.module_dev_codes) |dev_codes| {
             // 모듈 ID 집합 비교 — graph 변경 감지
-            const graph_changed_flag = recovering or blk: {
+            const graph_changed_flag = full_reload or blk: {
                 if (dev_codes.len != module_code_cache.count()) break :blk true;
                 for (dev_codes) |dc| {
                     if (!module_code_cache.contains(dc.id)) break :blk true;

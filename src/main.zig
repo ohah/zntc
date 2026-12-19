@@ -307,17 +307,35 @@ fn publishBundle(
     phase: BuildPhase,
 ) !BundlePublication {
     if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
-    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase) catch |err| {
+    var report: ?lib.app.DiskOutput.Report = if (opts.mangle_report_path != null and publication.canPublishReport(result))
+        .{ .path = opts.mangle_report_path.? }
+    else
+        null;
+    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase, if (report) |*r| r else null) catch |err| {
         if (!opts.watch or err == error.OutOfMemory) return err;
         return .{ .failure = @errorName(err) };
     };
+    // Publish optional instrumentation only after all mandatory writes.
+    if (report) |*r| {
+        // Signing input is read outside the module graph.
+        if (opts.mf_sign_key_path) |path| r.exclude(io, path);
+        const written = if (result.mangle_report_json) |json|
+            r.replace(io, json, result.module_paths orelse &.{})
+        else
+            error.ReportUnavailable;
+        written catch |err| {
+            if (opts.log_level != .silent and opts.log_level != .@"error")
+                try stderr.print("warning: --mangle-report: cannot write '{s}': {s}\n", .{ r.path, @errorName(err) });
+        };
+    }
     return .{ .bytes = bytes };
 }
 
-fn writeMetafile(io: std.Io, opts: *const cli_options.CliOptions, result: *const lib.bundler.BundleResult) !void {
+fn writeMetafile(io: std.Io, opts: *const cli_options.CliOptions, result: *const lib.bundler.BundleResult, report: ?*lib.app.DiskOutput.Report) !void {
     const path = opts.metafile_path orelse return;
     const json = result.metafile_json orelse return;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
+    if (report) |r| r.exclude(io, path);
 }
 
 /// Both cold and incremental builds use the same file layout. Keep stdout
@@ -330,19 +348,20 @@ fn writeBundle(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     phase: BuildPhase,
+    report: ?*lib.app.DiskOutput.Report,
 ) !usize {
     const split = result.outputs != null;
     if (!split and opts.output_file == null) {
         if (phase == .initial and !opts.watch_json) try stdout.writeAll(result.output);
-        try writeMetafile(io, opts, result);
+        try writeMetafile(io, opts, result, report);
         return result.output.len;
     }
     const outdir = if (split) opts.output_dir orelse "." else std.fs.path.dirname(opts.output_file.?) orelse ".";
-    const disk: lib.app.DiskOutput = .{ .allocator = allocator, .io = io, .outdir = outdir };
+    const disk: lib.app.DiskOutput = .{ .allocator = allocator, .io = io, .outdir = outdir, .report = report };
     const stats = try publication.publish(allocator, result, .{
         .single_path = if (opts.output_file) |path| std.fs.path.basename(path) else null,
     }, disk);
-    try writeMetafile(io, opts, result);
+    try writeMetafile(io, opts, result, report);
     if (!opts.watch_json) {
         if (result.outputs) |chunks| {
             if (phase == .initial) {
@@ -844,7 +863,7 @@ pub fn main(init: std.process.Init) !void {
             .asset_registry = opts.asset_registry,
             .loader_overrides = opts.loader_list.items,
             .metafile = opts.metafile_path != null or opts.analyze,
-            .mangle_report_path = opts.mangle_report_path,
+            .mangle_report = opts.mangle_report_path != null,
             .mf_sign_key_path = opts.mf_sign_key_path,
             .analyze = opts.analyze,
             .legal_comments = opts.legal_comments,
@@ -1056,7 +1075,7 @@ pub fn main(init: std.process.Init) !void {
 
             // 엔트리 파일도 감시 대상에 추가
             const entry_dupe = try allocator.dupe(u8, abs_entry);
-            const entry_mtime = watch_cli.getFileMtime(io, abs_entry) catch 0;
+            const entry_mtime = watch_cli.bundleInputMtime(io, abs_entry);
             try mtime_map.put(allocator, entry_dupe, entry_mtime);
 
             if (result.module_paths) |paths| {
@@ -1102,7 +1121,7 @@ pub fn main(init: std.process.Init) !void {
 
                 var mit = mtime_map.iterator();
                 while (mit.next()) |entry| {
-                    const current_mtime = watch_cli.getFileMtime(io, entry.key_ptr.*) catch continue;
+                    const current_mtime = watch_cli.bundleInputMtime(io, entry.key_ptr.*);
                     if (current_mtime != entry.value_ptr.*) {
                         if (!opts.watch_json) {
                             try stderr.print("[watch] Changed: {s}\n", .{entry.key_ptr.*});
@@ -1159,7 +1178,7 @@ pub fn main(init: std.process.Init) !void {
                     // --dev 모드: 캐시 대비 diff → 변경된 모듈만 updates로 출력
                     if (rebuild_result.module_dev_codes) |dev_codes| {
                         // 모듈 ID 집합 비교 — 카운트만 비교하면 false positive 가능 (#951)
-                        const graph_changed_flag = recovering or blk: {
+                        const graph_changed_flag = recovering or rebuild_result.requiresFullReload(changed_files.items) or blk: {
                             if (dev_codes.len != module_code_cache.count()) break :blk true;
                             for (dev_codes) |dc| {
                                 if (!module_code_cache.contains(dc.id)) break :blk true;

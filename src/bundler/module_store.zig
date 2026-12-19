@@ -115,10 +115,12 @@ pub const PersistentModuleStore = struct {
         self.allocator.free(cached.const_providers);
     }
 
-    /// 캐시에서 모듈을 조회. mtime이 일치하면 캐시 히트.
+    /// A cache hit moves the parse arena into the graph. If a build aborts
+    /// before transferModulesToStore, the remaining record owns only metadata.
+    /// Never replay its borrowed AST or semantic pointers, even at the same mtime.
     pub fn getIfFresh(self: *PersistentModuleStore, path: []const u8, current_mtime: i128) ?*CachedModule {
         const cached = self.modules.getPtr(path) orelse return null;
-        if (cached.pm_cjs_module_environments != self.pm_cjs_module_environments) {
+        if (cached.module.parse_arena == null or cached.pm_cjs_module_environments != self.pm_cjs_module_environments) {
             self.evict(path);
             return null;
         }
@@ -460,6 +462,7 @@ test "PersistentModuleStore: alias_table ownership 왕복 (rebuild 2회)" {
 
     // build 1: graph 가 새 module 을 만든다
     var module = Module.init(@fromBackingInt(@intCast(0)), "/virtual/mod.ts");
+    module.parse_arena = Module_mod.createParseArena(allocator) orelse return error.OutOfMemory;
     module.alias_table = symbol_mod.AliasTable.init(allocator);
     _ = try module.alias_table.?.declare("foo");
     _ = try module.alias_table.?.declare("bar");

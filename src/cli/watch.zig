@@ -165,6 +165,12 @@ pub fn getFileMtime(io: std.Io, path: []const u8) !i128 {
     return stat.mtime.toNanoseconds();
 }
 
+/// Keep unavailable bundle inputs in the polling set. A separate sentinel
+/// detects both deletion and recreation, including files timestamped at epoch.
+pub fn bundleInputMtime(io: std.Io, path: []const u8) i128 {
+    return getFileMtime(io, path) catch std.math.minInt(i128);
+}
+
 /// path → mtime upsert. 키 충돌 시 std.HashMap.put 이 기존 키 유지 +
 /// 값만 갱신하는 동작 때문에 무조건 dupe 후 put 하면 두 번째 dupe 가 leak.
 /// getPtr 로 존재 확인 후 새 entry 일 때만 dupe.
@@ -174,7 +180,7 @@ pub fn upsertMtimePath(
     map: *std.StringHashMapUnmanaged(i128),
     path: []const u8,
 ) void {
-    const mt = getFileMtime(io, path) catch return;
+    const mt = bundleInputMtime(io, path);
     if (map.getPtr(path)) |existing| {
         existing.* = mt;
         return;

@@ -15,6 +15,7 @@
 //! 신뢰 모델·캐시·HTTP 다운로드는 P4(RN 보안 모델)/후속. 에러 명명은
 //! `mf_integrity.zig` 의 `MfSig*` 선례를 답습(`MfContract*`).
 const std = @import("std");
+const fs = @import("fs.zig");
 const mf_integrity = @import("mf_integrity.zig"); // P3-3 computeSri/verifySidecar 재사용
 
 pub const MfContractError = error{
@@ -140,6 +141,14 @@ pub fn resolveManifestPath(
     return std.fs.path.join(gpa, &.{ dir, "mf-manifest.json" });
 }
 
+fn readManifest(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return fs.readBytes(io, gpa, path, 4 * 1024 * 1024) catch |err| switch (err) {
+        error.NotFound => error.MfContractManifestNotFound,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.MfContractMalformed,
+    };
+}
+
 /// resolveManifestPath → 파일 읽기 → parseContract 의 편의 결합.
 /// local/file only. manifest 최대 4MiB(표준 manifest 는 수 KB).
 pub fn loadContract(
@@ -150,11 +159,7 @@ pub fn loadContract(
 ) !RemoteContract {
     const path = try resolveManifestPath(gpa, cwd, entry);
     defer gpa.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, std.Io.Limit.limited(4 * 1024 * 1024)) catch |e| switch (e) {
-        error.FileNotFound => return error.MfContractManifestNotFound, // 부재 ≠ 결함
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.MfContractMalformed, // 읽기 실패(권한·IO 등)
-    };
+    const bytes = try readManifest(io, gpa, path);
     defer gpa.free(bytes);
     return parseContract(gpa, bytes);
 }
@@ -192,16 +197,12 @@ fn sidecarFileSri(gpa: std.mem.Allocator, sidecar_bytes: []const u8, name: []con
 pub fn verifyIntegrity(io: std.Io, gpa: std.mem.Allocator, cwd: ?[]const u8, entry: []const u8) !void {
     const path = try resolveManifestPath(gpa, cwd, entry);
     defer gpa.free(path);
-    const manifest = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, std.Io.Limit.limited(4 * 1024 * 1024)) catch |e| switch (e) {
-        error.FileNotFound => return error.MfContractManifestNotFound,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.MfContractMalformed,
-    };
+    const manifest = try readManifest(io, gpa, path);
     defer gpa.free(manifest);
 
     const sc_path = try std.fmt.allocPrint(gpa, "{s}.integrity.json", .{path});
     defer gpa.free(sc_path);
-    const sidecar = std.Io.Dir.cwd().readFileAlloc(io, sc_path, gpa, std.Io.Limit.limited(4 * 1024 * 1024)) catch |e| switch (e) {
+    const sidecar = fs.readBytes(io, gpa, sc_path, 4 * 1024 * 1024) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return, // sidecar 부재/읽기불가 = 검증 불가 ≠ 위반 → skip
     };
@@ -217,7 +218,7 @@ pub fn verifyIntegrity(io: std.Io, gpa: std.mem.Allocator, cwd: ?[]const u8, ent
     // Ed25519: `.sig`(opt-in) 있으면 sidecar 서명 검증.
     const sig_path = try std.fmt.allocPrint(gpa, "{s}.sig", .{sc_path});
     defer gpa.free(sig_path);
-    const sig = std.Io.Dir.cwd().readFileAlloc(io, sig_path, gpa, std.Io.Limit.limited(64 * 1024)) catch |e| switch (e) {
+    const sig = fs.readBytes(io, gpa, sig_path, 64 * 1024) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return, // 미서명(P2-3 opt-in) = 검증 불가 ≠ 위반 → skip
     };
@@ -361,6 +362,32 @@ test "sidecarFileSri: 변조 manifest → SRI 불일치 탐지" {
     const tampered = try mf_integrity.computeSri(a, "TAMPERED");
     defer a.free(tampered);
     try std.testing.expect(!std.mem.eql(u8, expected, tampered)); // verifyIntegrity 의 mismatch 핵심
+}
+
+test "input port: manifest reads distinguish missing, malformed and owned bytes up to the size limit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const helpers = @import("test_helpers.zig");
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const path = try helpers.absPath(&td, "mf-manifest.json");
+    defer a.free(path);
+    try std.testing.expectError(error.MfContractManifestNotFound, verifyIntegrity(io, a, null, path));
+    const text =
+        \\{"name":"remote","exposes":[],"shared":[]}
+    ;
+    const bytes = try a.alloc(u8, 4 * 1024 * 1024);
+    defer a.free(bytes);
+    @memcpy(bytes[0..text.len], text);
+    @memset(bytes[text.len..], ' ');
+    try helpers.writeFile(td.dir, "mf-manifest.json", bytes[0 .. bytes.len - 1]);
+    var contract = try loadContract(io, a, null, path);
+    defer contract.deinit();
+    try std.testing.expectEqualStrings("remote", contract.name);
+    try verifyIntegrity(io, a, null, path);
+    try helpers.writeFile(td.dir, "mf-manifest.json", bytes);
+    try std.testing.expectError(error.MfContractMalformed, loadContract(io, a, null, path));
+    try std.testing.expectError(error.MfContractMalformed, verifyIntegrity(io, a, null, path));
 }
 
 test "loadContract: 부재 → MfContractManifestNotFound, 디렉터리(IsDir) → MfContractMalformed" {

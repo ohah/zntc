@@ -5,7 +5,7 @@ const wyhash = @import("../../util/wyhash.zig");
 const fs = @import("../fs.zig");
 const Module = @import("../module.zig").Module;
 const types = @import("../types.zig");
-const mime = @import("../../server/mime.zig");
+const mime = @import("../../util/mime.zig");
 const asset_meta = @import("../asset_meta.zig");
 
 /// JS 문자열 리터럴용 이스케이프. \ " \n \r \0 \u2028 \u2029 를 처리한다.

@@ -29,6 +29,7 @@
   "scripts": {
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true",
     "test": "bun run test:integration",
+    "audit:bundler": "zig run scripts/audit-bundler-boundaries.zig",
     "test:integration": "bun run --cwd tests/integration test",
     "test:runtime-polyfills:coverage": "bun run scripts/check-runtime-polyfill-coverage.mjs",
     "test:publish-smoke": "bun scripts/publish-smoke-test.ts",

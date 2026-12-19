@@ -364,7 +364,7 @@ pub const EmitOptions = struct {
     /// --pure:CALLEE 목록. transformed AST의 call/new에 기존 pure flag를 부여한다.
     pure: []const []const u8 = &.{},
     /// CJS / UMD entry export 출력 형식 (#2159). ESM 에서는 무시.
-    output_exports: @import("bundler.zig").OutputExports = .auto,
+    output_exports: @import("types.zig").OutputExports = .auto,
     /// JSX 런타임 모드
     jsx_runtime: @import("../codegen/codegen.zig").JsxRuntime = .classic,
     /// classic 모드 JSX factory
@@ -447,6 +447,13 @@ pub const EmitOptions = struct {
     };
 
     pub const Format = types.Format;
+
+    /// Every source body, including statements in an ESM wrapper, uses the
+    /// worker filenames selected for its own importing module.
+    pub fn workerMapFor(self: *const EmitOptions, path: []const u8) ?*const std.StringHashMapUnmanaged([]const u8) {
+        const maps = self.worker_map_per_module orelse return null;
+        return maps.getPtr(path);
+    }
 
     /// dev 모듈 레지스트리(`__zntc_modules[dev_id].fn()`)로 모듈 *init* 참조를 lowering 할지.
     /// `Linker.useDevModuleRegistry()` 와 동치 — 단일번들 dev + dev_split 에서 true. esm_wrap 의
@@ -1991,7 +1998,7 @@ pub fn checkedReadinessAllProvider(graph: *const ModuleGraph, linker: *const Lin
     return .{ .module = module, .binding = binding, .local_name = local };
 }
 
-pub fn readyEntryMarkerName(allocator: std.mem.Allocator, entries: []const LinkingMetadata.FinalExportEntry, cjs: bool, mode: @import("bundler.zig").OutputExports, linker: ?*const Linker) !?[]const u8 {
+pub fn readyEntryMarkerName(allocator: std.mem.Allocator, entries: []const LinkingMetadata.FinalExportEntry, cjs: bool, mode: @import("types.zig").OutputExports, linker: ?*const Linker) !?[]const u8 {
     if (!try entry_exports.readyNamespaceNeedsMarker(allocator, entries, cjs, mode)) return null;
     const owner = linker orelse return error.MissingAsyncEntryMarkerIdentity;
     return try owner.esmInteropRuntimeHelperName(.def_prop);
@@ -3167,7 +3174,7 @@ pub fn emitModuleWithHolderReservations(
         .require_context_module_id_root = options.root_dir,
         .require_context_init_refs = rc_init_refs,
         .import_records = module.import_records,
-        .worker_map = if (options.worker_map_per_module) |outer| outer.getPtr(module.path) else null,
+        .worker_map = options.workerMapFor(module.path),
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
     // 소스맵용: line_offsets와 소스 파일 등록

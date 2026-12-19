@@ -414,7 +414,7 @@ pub const Linker = struct {
     /// transitively used 여부 확인. unused namespace re-export 는 X_ns inline
     /// literal 생성 skip — namespace-heavy 라이브러리의 dead X_ns 제거.
     /// bundler 가 tree_shake.analyze() 후 set, deinit 전에 null 로 clear.
-    tree_shaker: ?*const @import("tree_shaker.zig").TreeShaker = null,
+    reachability: ?@import("reachability.zig").Reachability = null,
 
     /// #1824 IIFE `--globals SPEC=GLOBAL` 매핑 (rollup `output.globals` 호환).
     /// `format == .iife` 일 때만 의미 있음. 매핑된 external specifier 는 UMD/AMD 와
@@ -3032,7 +3032,7 @@ pub const Linker = struct {
         // unused interop helper import to stay live; contradictory cached refs
         // remain conservative and cannot hide a real import use.
         const identity = module.checkedImportBindingIdentity(binding) catch return true;
-        if (self.tree_shaker) |shaker| return shaker.isImportSymbolLive(module.index.toU32(), identity.symbol);
+        if (self.reachability) |shaker| return shaker.isImportSymbolLive(module.index.toU32(), identity.symbol);
         if (identity.symbol.moduleIndex() != module.index) return true;
         const id = identity.symbol.semanticIndex() orelse return true;
         const semantic = module.semantic orelse return true;
@@ -6433,7 +6433,7 @@ pub const Linker = struct {
     /// namespace-heavy 라이브러리에서 dead X_ns elide.
     /// tree_shaker 미활성 (단위 테스트) 이면 보수적 true (기존 동작 유지).
     pub fn isNamespaceExportConsumed(self: *const Linker, module_index: u32, local_name: []const u8) bool {
-        const ts = self.tree_shaker orelse return true;
+        const ts = self.reachability orelse return true;
         return ts.isExportUsed(module_index, local_name);
     }
 

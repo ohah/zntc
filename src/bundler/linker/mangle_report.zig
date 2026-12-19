@@ -58,7 +58,7 @@ pub const MangleReportCollector = struct {
         for (self.nested.items, 0..) |entry, i| {
             try writer.writeAll(if (i == 0) "\n    " else ",\n    ");
             try writer.writeAll("{\"module_path\": ");
-            try writeJsonString(writer, entry.module_path);
+            try std.json.Stringify.encodeJsonString(entry.module_path, .{}, writer);
             try writer.writeAll(", \"stats\": ");
             try writeStatsJson(writer, entry.stats);
             try writer.writeAll("}");
@@ -78,17 +78,19 @@ pub const MangleReportCollector = struct {
             .{ s.slot_count, s.slot_name_length_sum, s.name_counter_final, s.reserved_size, s.renamed_symbol_count },
         );
     }
-
-    fn writeJsonString(writer: anytype, s: []const u8) !void {
-        try writer.writeByte('"');
-        for (s) |c| switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => try writer.writeByte(c),
-        };
-        try writer.writeByte('"');
-    }
 };
+
+test "mangle report JSON preserves control characters in module paths" {
+    const allocator = std.testing.allocator;
+    var collector = MangleReportCollector.init(allocator);
+    defer collector.deinit();
+    const path = "dir/\"name\\\x01\n.js";
+    try collector.recordNested(path, .{});
+    var buffer = std.Io.Writer.Allocating.init(allocator);
+    defer buffer.deinit();
+    try collector.writeJson(&buffer.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buffer.written(), .{});
+    defer parsed.deinit();
+    const entry = parsed.value.object.get("nested").?.array.items[0];
+    try std.testing.expectEqualStrings(path, entry.object.get("module_path").?.string);
+}

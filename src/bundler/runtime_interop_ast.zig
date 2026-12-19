@@ -705,7 +705,7 @@ test "interop AST provider cache and owner corruption fail closed across ten inp
         var shaker = try @import("tree_shaker.zig").TreeShaker.init(std.testing.allocator, &graph, &linker);
         defer shaker.deinit();
         try shaker.analyze(&.{entry});
-        linker.tree_shaker = &shaker;
+        linker.reachability = try shaker.reachability(linker.graph);
         const source_infos = shaker.getModuleStmtInfos(source_owner.index.toU32()) orelse return error.MissingSourceStmtInfos;
         const unused_sid = source_semantic.scope_maps[0].get("unusedDecoy") orelse return error.MissingUnusedDecoySID;
         const unused_stmt = source_infos.declaredStmtBySymbol(@intCast(unused_sid)) orelse return error.MissingUnusedDecoyStmt;

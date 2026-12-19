@@ -1,14 +1,6 @@
-//! ZNTC Bundler FileSystem 추상화 (#1885 epic — Phase 1 PR 1).
-//!
-//! comptime polymorphism 으로 빌드 타겟별 fs 구현 선택. NAPI/CLI 빌드는
-//! `RealFS` (호스트 std.fs.cwd() wrapping), WASM 빌드는 `VirtualFS`
-//! (host JS callback 위임 — Phase 2 PR 6 에서 구현).
-//!
-//! Plugin layer (PR 4) 도입 시 `ModuleLoadResult` union(enum) 을 위에 얹어
-//! "plugin first → fs fallback" 흐름 구성.
-//!
-//! 호출처는 PR 2/3 (graph.zig, resolver.zig) 에서 std.fs.cwd() 직접 호출을
-//! `Implementation.readFile/iterDir/...` 로 점진 마이그레이션.
+//! Bundler input filesystem. CLI and N-API use RealFS, WASM uses the
+//! host's VirtualFS. Module resolution and auxiliary inputs share the
+//! same implementation, error vocabulary and allocation rules.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -98,6 +90,12 @@ pub const Implementation = if (is_wasm_build) VirtualFS else RealFS;
 /// fs.Implementation 인스턴스 필드로 보유하는 패턴으로 전환.
 pub fn readFile(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError!LoadedModule {
     return Implementation.init().readFile(io, alloc, path, max_bytes);
+}
+
+/// Non-module inputs (polyfills, manifests, sidecars and keys). The caller
+/// owns the bytes. Both adapters reject size >= max_bytes without truncating.
+pub fn readBytes(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError![]const u8 {
+    return (try readFile(io, alloc, path, max_bytes)).contents;
 }
 
 pub fn readFileWithStat(io: std.Io, alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError!LoadedModuleWithStat {

@@ -191,7 +191,7 @@ pub const ModuleGraph = struct {
     /// #4438 디스크 캐시(parse/semantic 영속화). null 이면 비활성(기본). bundler 가 BundleOptions
     /// 의 store 인스턴스를 주입. parseModule 이 이 store 가 있을 때만 모듈별 키를 계산해
     /// `module.disk_cache_key` 에 캡처한다(store/load 호출은 후속 단계).
-    disk_cache: ?*@import("disk_module_store.zig").DiskModuleStore = null,
+    disk_cache: ?@import("ports/module_cache.zig").ModuleCache = null,
     /// 디스크 캐시 키의 옵션 dimension(보수 전략 = `computeDiskOptionsHash` — plugin 을 포인터가
     /// 아니라 이름+훅으로 해시해 프로세스 간 안정). bundler 주입.
     disk_options_hash: u64 = 0,
@@ -422,6 +422,10 @@ pub const ModuleGraph = struct {
 
     // Construction/teardown — graph/lifecycle.zig로 위임
     const graph_lifecycle = @import("graph/lifecycle.zig");
+    pub fn bindModuleCache(self: *ModuleGraph, backend: anytype) void {
+        self.disk_cache = @import("ports/module_cache.zig").ModuleCache.init(backend);
+    }
+
     pub const init = graph_lifecycle.init;
     pub const deinit = graph_lifecycle.deinit;
     /// RFC_GRAPH_PERSISTENCE Sub-PR-B.1 — graph-global state reset (modules 보존).
@@ -777,7 +781,7 @@ fn expectColdAndCachedVisitorMutationRetainsGraph(kind: ColdParseVisitorKind, so
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x5678;
         graph.disk_compiler_build_id = 0xEF01;
@@ -801,7 +805,7 @@ fn expectColdAndCachedVisitorMutationRetainsGraph(kind: ColdParseVisitorKind, so
     defer warm_cache.deinit();
     var warm_graph = ModuleGraph.init(std.testing.allocator, &warm_cache);
     defer warm_graph.deinit();
-    warm_graph.disk_cache = &disk;
+    warm_graph.bindModuleCache(&disk);
     warm_graph.disk_load_enabled = true;
     warm_graph.disk_options_hash = 0x5678;
     warm_graph.disk_compiler_build_id = 0xEF01;
@@ -926,7 +930,7 @@ fn expectColdAndCachedTrackedDirectEvalGraph() !void {
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x9234;
         graph.disk_compiler_build_id = 0xABFE;
@@ -950,7 +954,7 @@ fn expectColdAndCachedTrackedDirectEvalGraph() !void {
     defer warm_cache.deinit();
     var warm_graph = ModuleGraph.init(std.testing.allocator, &warm_cache);
     defer warm_graph.deinit();
-    warm_graph.disk_cache = &disk;
+    warm_graph.bindModuleCache(&disk);
     warm_graph.disk_load_enabled = true;
     warm_graph.disk_options_hash = 0x9234;
     warm_graph.disk_compiler_build_id = 0xABFE;
@@ -1129,7 +1133,7 @@ fn expectColdAndCachedTrackedInjectedBindingGraph(source: []const u8, expected_m
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0xB17D;
         graph.disk_compiler_build_id = 0xCACE;
@@ -1155,7 +1159,7 @@ fn expectColdAndCachedTrackedInjectedBindingGraph(source: []const u8, expected_m
     defer warm_cache.deinit();
     var warm_graph = ModuleGraph.init(std.testing.allocator, &warm_cache);
     defer warm_graph.deinit();
-    warm_graph.disk_cache = &disk;
+    warm_graph.bindModuleCache(&disk);
     warm_graph.disk_load_enabled = true;
     warm_graph.disk_options_hash = 0xB17D;
     warm_graph.disk_compiler_build_id = 0xCACE;
@@ -1639,7 +1643,7 @@ fn expectTypeScriptEnumModuleGraph(
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = disk;
+    graph.bindModuleCache(disk);
     graph.disk_load_enabled = true;
     graph.disk_options_hash = 0x6193_4819;
     graph.disk_compiler_build_id = 0x4819;
@@ -2632,7 +2636,7 @@ fn expectNestedImportEqualsGraphColdAndCached(
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -3034,7 +3038,7 @@ fn expectAutomaticJsxModuleGraph(
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = disk;
+    graph.bindModuleCache(disk);
     graph.disk_load_enabled = true;
     graph.disk_options_hash = 0x6193_4819;
     graph.disk_compiler_build_id = 0x4819;
@@ -3079,7 +3083,7 @@ fn expectClassicJsxModuleGraph(
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = disk;
+    graph.bindModuleCache(disk);
     graph.disk_load_enabled = true;
     graph.disk_options_hash = 0x6193_4819;
     graph.disk_compiler_build_id = 0x4819;
@@ -3130,7 +3134,7 @@ fn expectBuiltInTransformGraph(
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = disk;
+    graph.bindModuleCache(disk);
     graph.disk_load_enabled = true;
     graph.disk_options_hash = 0x6193;
     graph.disk_compiler_build_id = 0x4819;
@@ -4043,7 +4047,7 @@ test "graph TypeScript caller: merged namespace keeps exact identities on cold/c
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -4094,7 +4098,7 @@ test "graph TypeScript caller: local import-equals keeps exact identities on col
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -4144,7 +4148,7 @@ test "graph TypeScript caller: external require import-equals preserves CJS grap
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -4197,7 +4201,7 @@ test "graph TypeScript caller: qualified local import-equals keeps exact identit
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -4257,7 +4261,7 @@ test "graph TypeScript caller: exported namespace require import-equals keeps id
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819;
@@ -4357,7 +4361,7 @@ test "graph TypeScript caller: namespace local require import-equals keeps captu
                 defer cache.deinit();
                 var graph = ModuleGraph.init(std.testing.allocator, &cache);
                 defer graph.deinit();
-                graph.disk_cache = &disk;
+                graph.bindModuleCache(&disk);
                 graph.disk_load_enabled = true;
                 graph.disk_options_hash = 0x6193_4819 ^ (@as(u64, @intCast(target_index)) << 8) ^ @as(u64, @intCast(mode_index));
                 graph.disk_compiler_build_id = 0x4819;
@@ -4460,7 +4464,7 @@ fn expectVisitorMinifyGraphBuild(
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = disk;
+    graph.bindModuleCache(disk);
     graph.disk_load_enabled = true;
     graph.disk_options_hash = 0x6193_6878 ^ @as(u64, @intFromBool(es5_target));
     graph.disk_compiler_build_id = 0x4819;
@@ -4833,7 +4837,7 @@ test "graph visitor caller: cached AST load reruns every hook on the restored gr
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x1234;
         graph.disk_compiler_build_id = 0xABCD;
@@ -4856,7 +4860,7 @@ test "graph visitor caller: cached AST load reruns every hook on the restored gr
     defer warm_cache.deinit();
     var warm_graph = ModuleGraph.init(std.testing.allocator, &warm_cache);
     defer warm_graph.deinit();
-    warm_graph.disk_cache = &disk;
+    warm_graph.bindModuleCache(&disk);
     warm_graph.disk_load_enabled = true;
     warm_graph.disk_options_hash = 0x1234;
     warm_graph.disk_compiler_build_id = 0xABCD;
@@ -4891,7 +4895,7 @@ fn expectCachedAstVisitorDoesNotMatch(kind: ColdParseVisitorKind, source: []cons
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x1234;
         graph.disk_compiler_build_id = 0xABCD;
@@ -4912,7 +4916,7 @@ fn expectCachedAstVisitorDoesNotMatch(kind: ColdParseVisitorKind, source: []cons
     defer warm_cache.deinit();
     var warm_graph = ModuleGraph.init(std.testing.allocator, &warm_cache);
     defer warm_graph.deinit();
-    warm_graph.disk_cache = &disk;
+    warm_graph.bindModuleCache(&disk);
     warm_graph.disk_load_enabled = true;
     warm_graph.disk_options_hash = 0x1234;
     warm_graph.disk_compiler_build_id = 0xABCD;
@@ -5255,7 +5259,7 @@ test "graph Flow caller: match and ref-component identities survive cold and cac
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x4819_6193;
         graph.disk_compiler_build_id = 0x4819_6876;
@@ -5403,7 +5407,7 @@ test "graph Flow caller: enum identities and runtime import survive cold and cac
         defer resolve_cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &resolve_cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819_6925;
@@ -5486,7 +5490,7 @@ test "graph Flow caller: enum runtime links one package module on cold and cache
         defer resolve_cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &resolve_cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819;
         graph.disk_compiler_build_id = 0x4819_6928;
@@ -5648,7 +5652,7 @@ fn expectES5DefaultParameterGraphCacheIdentity(
             .ast_graph_contract = .identity_preserving_visitor_edits,
         }};
         if (options.with_identity_plugin) graph.plugins = &identity_plugins;
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x6193_4819 ^ 0xA770_0001;
         graph.disk_compiler_build_id = 0x4819_6930;
@@ -5938,7 +5942,7 @@ test "Flow ref-component identity survives minify modes on cold and cached ASTs"
             defer cache.deinit();
             var graph = ModuleGraph.init(std.testing.allocator, &cache);
             defer graph.deinit();
-            graph.disk_cache = &disk;
+            graph.bindModuleCache(&disk);
             graph.disk_load_enabled = true;
             graph.disk_options_hash = 0x4819_6877 ^ (@as(u64, @intCast(mode_index)) << 8);
             graph.disk_compiler_build_id = 0x4819;
@@ -6072,7 +6076,7 @@ test "Flow match identities survive ES5 lowering and syntax minification on cold
         defer cache.deinit();
         var graph = ModuleGraph.init(std.testing.allocator, &cache);
         defer graph.deinit();
-        graph.disk_cache = &disk;
+        graph.bindModuleCache(&disk);
         graph.disk_load_enabled = true;
         graph.disk_options_hash = 0x4819_6923;
         graph.disk_compiler_build_id = 0x4819_6924;

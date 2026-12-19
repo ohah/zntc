@@ -171,7 +171,7 @@ inline fn shouldEmitSyntheticDefaultReExport(l: ?*const Linker, m: *const Module
     const linker = l orelse return true;
     if (!linker.tree_shaker_active) return true;
     if (shouldSkipTreeShakenReExportSource(linker, m, eb)) return false;
-    const shaker = linker.tree_shaker orelse return true;
+    const shaker = linker.reachability orelse return true;
     const module_index = m.index.toU32();
     return shaker.isExportUsed(module_index, "default") or
         shaker.isExportUsed(module_index, tree_shaker_mod.ALL_EXPORTS_SENTINEL);
@@ -243,6 +243,7 @@ pub fn emitEsmWrappedModule(
     options: anytype,
 ) !EsmEmitResult {
     const basename = module.wrapperId();
+    const worker_map = options.workerMapFor(module.path);
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
     const esm_factory_name = if (linker) |l|
@@ -669,6 +670,7 @@ pub fn emitEsmWrappedModule(
     var hoist_preamble_lines: u32 = 0;
     if (hoisted_stmts.items.len > 0) {
         var hoist_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
+            .worker_map = worker_map,
             .compiler_literal_overrides = options.compiler_literal_overrides,
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,
@@ -1000,6 +1002,7 @@ pub fn emitEsmWrappedModule(
     var func_names: []const []const u8 = &.{};
     var func_preamble_lines: u32 = 0;
     var body_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
+        .worker_map = worker_map,
         .compiler_literal_overrides = options.compiler_literal_overrides,
         .minify_whitespace = options.minify_whitespace,
         .minify_syntax = options.minify_syntax,
@@ -1037,6 +1040,7 @@ pub fn emitEsmWrappedModule(
     var func_code: []const u8 = "";
     if (body_func_stmts.items.len > 0) {
         var func_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
+            .worker_map = worker_map,
             .compiler_literal_overrides = options.compiler_literal_overrides,
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,

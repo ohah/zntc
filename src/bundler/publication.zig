@@ -28,14 +28,19 @@ pub const Stats = struct {
 /// Ordinary unresolved imports remain external. A failed worker build has
 /// no script to reference. Hosts may also impose a stricter policy.
 pub fn firstBlockingError(result: *const BundleResult) ?[]const u8 {
-    for (result.getDiagnostics()) |d| {
-        if (d.severity == .@"error" and (d.blocks_output or d.code != .unresolved_import)) return d.message;
-    }
-    return null;
+    const diagnostics = result.getDiagnostics();
+    const index = @import("diagnostic_policy.zig").firstError(diagnostics, .blocking) orelse return null;
+    return diagnostics[index].message;
 }
 
 pub fn hasBlockingError(result: *const BundleResult) bool {
     return firstBlockingError(result) != null;
+}
+
+/// A measurement describes one complete, successful build. An unresolved
+/// external may still produce usable JS, but cannot replace a good report.
+pub fn canPublishReport(result: *const BundleResult) bool {
+    return !result.module_delta and !result.hasErrors();
 }
 
 fn writeMap(allocator: std.mem.Allocator, sink: anytype, path: []const u8, json: []const u8) !void {
@@ -130,12 +135,19 @@ test "publication checks all unfiltered diagnostics" {
     const result: BundleResult = .{ .output = "", .diagnostics = &diags };
     try std.testing.expect(result.hasErrors());
     try std.testing.expect(!hasBlockingError(&result));
+    try std.testing.expect(!canPublishReport(&result));
     diags[0].blocks_output = true;
     try std.testing.expect(hasBlockingError(&result));
     diags[0].blocks_output = false;
     diags[1].severity = .@"error";
     try std.testing.expect(hasBlockingError(&result));
     try std.testing.expectEqualStrings(diags[1].message, firstBlockingError(&result).?);
+    diags[0].severity = .warning;
+    diags[1].severity = .warning;
+    try std.testing.expect(canPublishReport(&result));
+    var delta = result;
+    delta.module_delta = true;
+    try std.testing.expect(!canPublishReport(&delta));
 }
 
 test "publication generates lazy chunk maps only when a host requests them" {
@@ -160,4 +172,41 @@ test "publication generates lazy chunk maps only when a host requests them" {
     try std.testing.expectEqual(0, sink.maps);
     _ = try publish(std.testing.allocator, &result, .{}, &sink);
     try std.testing.expectEqual(1, sink.maps);
+}
+
+test "mangle report is opt-in BundleResult data and the core never writes a legacy path" {
+    const helpers = @import("test_helpers.zig");
+    const Bundler = @import("bundler.zig").Bundler;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.js", "function compute(value) { return value+1; } console.log(compute(1));");
+    try helpers.writeFile(tmp.dir, "report.json", "PREVIOUS");
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer allocator.free(entry);
+    const path = try helpers.absPath(&tmp, "report.json");
+    defer allocator.free(path);
+    for (0..3) |mode| {
+        const result = blk: {
+            var bundler = Bundler.init(allocator, .{
+                .entry_points = &.{entry},
+                .minify_identifiers = true,
+                .mangle_report = mode == 1,
+                .mangle_report_path = if (mode == 2) path else null,
+            });
+            defer bundler.deinit();
+            break :blk try bundler.bundle(std.testing.io);
+        };
+        defer result.deinit(allocator);
+        try std.testing.expect(canPublishReport(&result));
+        try std.testing.expectEqual(mode != 0, result.mangle_report_json != null);
+        if (result.mangle_report_json) |json| {
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(i64, @intCast(result.output.len)), parsed.value.object.get("bundle_size_bytes").?.integer);
+        }
+        const saved = try tmp.dir.readFileAlloc(std.testing.io, "report.json", allocator, .limited(4096));
+        defer allocator.free(saved);
+        try std.testing.expectEqualStrings("PREVIOUS", saved);
+    }
 }

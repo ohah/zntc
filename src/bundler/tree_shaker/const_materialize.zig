@@ -82,6 +82,7 @@ const ModuleIndex = types.ModuleIndex;
 const module_mod = @import("../module.zig");
 const Module = module_mod.Module;
 const ModuleSemanticData = module_mod.ModuleSemanticData;
+const Links = @import("../linker/shake_access.zig").Links;
 const Linker = @import("../linker.zig").Linker;
 const ast_mod = @import("../../parser/ast.zig");
 const Ast = ast_mod.Ast;
@@ -1208,14 +1209,14 @@ fn captureMaterializedReads(
 /// Empty providers on an already baked module mean unknown dependencies, not
 /// an empty complete set. Unknown is absorbing across later successful bakes.
 /// Allocation failure retains the existing conservative store-eviction policy.
-fn prepareConstProviderPaths(m: *const Module, collector: *const Linker.ConstProviderCollector) []const []const u8 {
+fn prepareConstProviderPaths(m: *const Module, collector: *const Links.ConstProviderCollector) []const []const u8 {
     if (collector.incomplete or (m.const_baked and m.const_providers.len == 0)) return &.{};
     const arena = m.parse_arena orelse return &.{};
     const a = arena.allocator();
     return prepareConstProviderPathsWithAllocator(a, m, collector);
 }
 
-fn prepareConstProviderPathsWithAllocator(a: std.mem.Allocator, m: *const Module, collector: *const Linker.ConstProviderCollector) []const []const u8 {
+fn prepareConstProviderPathsWithAllocator(a: std.mem.Allocator, m: *const Module, collector: *const Links.ConstProviderCollector) []const []const u8 {
     if (collector.incomplete or (m.const_baked and m.const_providers.len == 0)) return &.{};
     const old = if (m.const_baked) m.const_providers else &.{};
     const capacity = std.math.add(usize, old.len, collector.paths.count()) catch return &.{};
@@ -1264,29 +1265,29 @@ fn prepareAndPublishConstFactsForIndex(
     const m = moduleAtMut(self, @intCast(module_index)) orelse return false;
     // Numeric indices are local to one graph. Facts from a different graph
     // cannot authorize this module even when both graphs use the same slots.
-    if (self.linker.graph != self.graph or m.index.toU32() != module_index) return false;
-    if (self.linker.graph.getModule(m.index) != m) return false;
+    if (!self.links.belongsTo(self.graph) or m.index.toU32() != module_index) return false;
+    if (self.graph.getModule(m.index) != m) return false;
     if (m.import_bindings.len == 0) return false;
     const sem = m.semantic orelse return false;
     const ast = &(m.ast orelse return false);
     // (#4557 B-precise) provider 경로 수집기. GPA(self.allocator)로 만들고 함수 끝 deinit.
     // buildCrossModuleConstValuesProfiled 가 체인 전체를 채운 뒤, bake 확정 시 parse_arena 로 dupe 해
     // module 에 기록. collector.incomplete(다단 체인 미추적)면 crude-b 폴백.
-    var collector: Linker.ConstProviderCollector = .{};
-    defer collector.paths.deinit(self.linker.allocator);
+    var collector: Links.ConstProviderCollector = .{};
+    defer collector.paths.deinit(self.links.allocator());
     var const_values = blk: {
         var build_scope = profile.beginMaybe(const_profile.build_facts);
         defer build_scope.end();
         const build_profile = if (const_profile.build_facts != null)
-            Linker.ConstValuesProfile{
+            Links.ConstValuesProfile{
                 .resolve = const_profile.build_facts_resolve,
                 .lookup = const_profile.build_facts_lookup,
             }
         else
-            Linker.ConstValuesProfile{};
-        break :blk try self.linker.buildCrossModuleConstValuesProfiled(m, sem, build_profile, &collector);
+            Links.ConstValuesProfile{};
+        break :blk try self.links.buildCrossModuleConstValuesProfiled(m, sem, build_profile, &collector);
     };
-    defer const_values.deinit(self.linker.allocator);
+    defer const_values.deinit(self.links.allocator());
     // Validate only imports that contributed an actual scalar fact. The
     // scanner-owned declaration/specifier relation is independent of its
     // matching SID and local-node pair; imported properties are not SID names.
@@ -1402,7 +1403,7 @@ fn prepareAndPublishConstFactsForIndex(
         new_scratch = try Scratch.init(self.allocator, self.graph.moduleCount());
     const publication = (try runtime_registration.preparePublication(self.graph.allocator, self.graph, m, candidate)) orelse return false;
     if (!publication.isCurrent()) return false;
-    var exports_publication = self.linker.prepareCanonicalModulePublication(m, candidate) catch |err| {
+    var exports_publication = self.links.prepareCanonicalModulePublication(m, candidate) catch |err| {
         if (err == error.OutOfMemory) return err;
         return false;
     };
@@ -3036,7 +3037,7 @@ test "const whole transaction provider collection OOM publishes only conservativ
         var module = Module.init(@fromBackingInt(@as(u32, 0)), "provider-oom.mjs");
         module.const_baked = true;
         module.const_providers = &.{"first.mjs"};
-        var collector: Linker.ConstProviderCollector = .{};
+        var collector: Links.ConstProviderCollector = .{};
         try collector.paths.put(a, "second.mjs", {});
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = offset });
         const prepared = prepareConstProviderPathsWithAllocator(failing.allocator(), &module, &collector);
@@ -3162,6 +3163,8 @@ fn expectConstWholeAuthorityRejected(poison: ConstAuthorityPoison) !void {
     defer a.free(before);
     var shaker = try TreeShaker.init(a, &graph, if (poison == .foreign_linker) &foreign_linker else &linker);
     defer shaker.deinit();
+    try std.testing.expectError(error.ForeignReachabilityGraph, shaker.reachability(&foreign));
+    if (poison == .foreign_linker) try std.testing.expectError(error.ForeignReachabilityGraph, shaker.reachability(&graph));
     const changed = try materializeCrossModuleConstFactsForIndex(&shaker, index.toU32(), .all, prepassProfile());
     try std.testing.expect(!changed);
     try std.testing.expectEqualSlices(u8, before, std.mem.asBytes(module));
@@ -3439,7 +3442,7 @@ test "const whole transaction restored-source receipt survives refusal and retir
         defer cache.deinit();
         var graph = Graph.init(a, &cache);
         defer graph.deinit();
-        graph.disk_cache = &store;
+        graph.bindModuleCache(&store);
         graph.disk_options_hash = 0x5c0;
         graph.disk_compiler_build_id = 0x4819;
         graph.disk_load_enabled = true;
@@ -3452,7 +3455,7 @@ test "const whole transaction restored-source receipt survives refusal and retir
     defer cache.deinit();
     var graph = Graph.init(a, &cache);
     defer graph.deinit();
-    graph.disk_cache = &store;
+    graph.bindModuleCache(&store);
     graph.disk_options_hash = 0x5c0;
     graph.disk_compiler_build_id = 0x4819;
     graph.disk_load_enabled = true;
@@ -3501,7 +3504,7 @@ test "const whole transaction actual disk namespace receipt preserves registered
     defer cache.deinit();
     var cold = Graph.init(a, &cache);
     defer cold.deinit();
-    cold.disk_cache = &store;
+    cold.bindModuleCache(&store);
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
     cold.disk_load_enabled = true;
@@ -3511,7 +3514,7 @@ test "const whole transaction actual disk namespace receipt preserves registered
     try std.testing.expectEqual(@as(usize, 1), cold.self_namespace_holders.count());
     var warm = Graph.init(a, &cache);
     defer warm.deinit();
-    warm.disk_cache = &store;
+    warm.bindModuleCache(&store);
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
     warm.disk_load_enabled = true;

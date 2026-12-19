@@ -5,7 +5,7 @@ const Span = @import("../../lexer/token.zig").Span;
 const linker_mod = @import("../linker.zig");
 const Linker = linker_mod.Linker;
 const LinkingMetadata = linker_mod.LinkingMetadata;
-const OutputExports = @import("../bundler.zig").OutputExports;
+const OutputExports = @import("../types.zig").OutputExports;
 const FinalExportEntry = LinkingMetadata.FinalExportEntry;
 
 fn appendEntryKey(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, entry: FinalExportEntry) !void {

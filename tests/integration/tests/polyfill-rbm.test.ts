@@ -102,7 +102,10 @@ describe('--polyfill', () => {
       'entry.js',
       `--polyfill=/nonexistent/polyfill.js`,
     ]);
-    expect(result.stderr).toContain('cannot resolve');
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain('Cannot read polyfill file');
+    expect(result.stderr).toContain('polyfill.js');
+    expect(result.stdout).toBe('');
   });
 });
 
@@ -149,7 +152,10 @@ describe('--run-before-main', () => {
 
     // 엔트리 코드(__ENTRY_RAN__) 직전에 run-before-main 실행 코드가 있어야 함.
     // 래핑 모듈이면 require_xxx()/init_xxx() 호출, scope-hoisted 모듈이면 본문 코드가 직접 배치된다.
-    const entryLineIdx = lines.findLastIndex((l) => l.includes('__ENTRY_RAN__'));
+    const entryLineIdx = lines.reduce(
+      (last, line, index) => (line.includes('__ENTRY_RAN__') ? index : last),
+      -1,
+    );
     expect(entryLineIdx).toBeGreaterThan(0);
 
     // 엔트리 이전 20줄 이내에 init-core 모듈의 호출 또는 본문이 있어야 함.

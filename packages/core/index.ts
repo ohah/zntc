@@ -12,6 +12,7 @@
  * ```
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'module';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
 import { join, dirname, resolve, isAbsolute, relative, sep } from 'path';
@@ -745,6 +746,7 @@ export interface ManualChunksModuleInfo {
 /** The second argument of the `manualChunks` callback — module graph topology lookup. */
 export interface ManualChunksMeta {
   /** Look up module info by `id`. null if not found. */
+  /** Available during this assignment callback. Retained lookups return null after it exits. */
   getModuleInfo(id: string): ManualChunksModuleInfo | null;
 }
 
@@ -2266,12 +2268,6 @@ function lifecycleHookSpec(
   }
 }
 
-/**
- * plugin hook 콜백의 `this` 로 바인딩할 context 를 plugin 이름별로 캐시해 반환.
- * `this.warn(...)` 은 `reg.pluginWarnings` 로 수집되고, `this.error(...)` 는 throw 되어
- * 기존 driveDispatch* 의 normalizePluginFailure 경로를 그대로 탄다. resolve/emitFile 는 아직
- * placeholder(throw), getModuleInfo 는 surface 미추가 — 후속 PR(#1880 PR3~5)에서 채운다.
- */
 type NativeResolveFn = (
   source: string,
   importer?: string | null,
@@ -2292,31 +2288,37 @@ type NativeEmitFileFn = (file: {
 // #1880 PR6: native getFileName 콜백. reference id → 최종 출력 파일명(미등록이면 null).
 type NativeGetFileNameFn = (referenceId: string) => string | null;
 
-function getPluginContext(
-  reg: PluginRegistry,
-  pluginName: string,
-  getModuleInfo?: ((id: string) => ManualChunksModuleInfo | null) | undefined,
-  resolve?: NativeResolveFn | undefined,
-  emitFile?: NativeEmitFileFn | undefined,
-  getFileName?: NativeGetFileNameFn | undefined,
-): RollupPluginContext {
+type NativeHookPorts = {
+  getModuleInfo?: (id: string) => ManualChunksModuleInfo | null;
+  resolve?: NativeResolveFn;
+  emitFile?: NativeEmitFileFn;
+  getFileName?: NativeGetFileNameFn;
+};
+
+type HookScope = {
+  context?: RollupPluginContext;
+  viteContext?: RollupPluginContext;
+  ports?: NativeHookPorts;
+};
+
+// The JS context is stable across calls. Native handles are borrowed from
+// one invocation and must also expire in tasks spawned by that invocation.
+const hookScope = new AsyncLocalStorage<HookScope>();
+
+function nativePorts(context: unknown, allowVite = false): NativeHookPorts | undefined {
+  const scope = hookScope.getStore();
+  if (!scope || !context) return;
+  if (scope.context === context || (allowVite && scope.viteContext === context)) return scope.ports;
+}
+
+function getPluginContext(reg: PluginRegistry, pluginName: string): RollupPluginContext {
   let ctx = reg.contexts.get(pluginName);
   if (!ctx) {
     ctx = createRollupPluginContext(pluginName, (d) => reg.pluginWarnings.push(d));
     reg.contexts.set(pluginName, ctx);
   }
-  // this.getModuleInfo (PR3) / this.resolve (PR4) / this.emitFile (PR5) / this.getFileName (PR6):
-  // native 가 hook 별로 넘긴 fn 을 매번 갱신(undefined 포함) — stale 슬롯 방지.
-  const slot = ctx as {
-    __getModuleInfo?: (id: string) => ManualChunksModuleInfo | null;
-    __resolve?: NativeResolveFn;
-    __emitFile?: NativeEmitFileFn;
-    __getFileName?: NativeGetFileNameFn;
-  };
-  slot.__getModuleInfo = getModuleInfo;
-  slot.__resolve = resolve;
-  slot.__emitFile = emitFile;
-  slot.__getFileName = getFileName;
+  const scope = hookScope.getStore();
+  if (scope) scope.context = ctx;
   return ctx;
 }
 
@@ -2340,10 +2342,6 @@ function* dispatchHook(
   hookName: string,
   arg1: unknown,
   arg2: string | null,
-  getModuleInfo?: (id: string) => ManualChunksModuleInfo | null,
-  resolve?: NativeResolveFn,
-  emitFile?: NativeEmitFileFn,
-  getFileName?: NativeGetFileNameFn,
 ): Generator<HookCall, unknown, DispatchedHookResult> {
   // astFunction: arg1 이 JSON 직렬화된 FunctionInfo. 첫 매칭 plugin 의 non-null 반환을 채택.
   if (hookName === 'astFunction') {
@@ -2357,11 +2355,7 @@ function* dispatchHook(
     for (const h of reg.astFunctionHooks) {
       if (!h.filter.test(info.sourcePath)) continue;
       const result = yield {
-        callback: () =>
-          h.callback.call(
-            getPluginContext(reg, h.pluginName, getModuleInfo, resolve, emitFile, getFileName),
-            info,
-          ),
+        callback: () => h.callback.call(getPluginContext(reg, h.pluginName), info),
         pluginName: h.pluginName,
         hookName: 'astFunction',
         fallbackFile: info.sourcePath,
@@ -2392,11 +2386,7 @@ function* dispatchHook(
     for (const h of reg.hooks.resolveContext) {
       if (!h.filter.test(args.dir)) continue;
       const result = yield {
-        callback: () =>
-          h.callback.call(
-            getPluginContext(reg, h.pluginName, getModuleInfo, resolve, emitFile, getFileName),
-            args,
-          ),
+        callback: () => h.callback.call(getPluginContext(reg, h.pluginName), args),
         pluginName: h.pluginName,
         hookName: 'resolveContext',
         fallbackFile: args.importer,
@@ -2417,11 +2407,7 @@ function* dispatchHook(
       let firstFailure: PluginFailureResult | null = null;
       for (const { pluginName, callback } of spec.callbacks) {
         const result = yield {
-          callback: () =>
-            callback.call(
-              getPluginContext(reg, pluginName, getModuleInfo, resolve, emitFile, getFileName),
-              spec.arg,
-            ),
+          callback: () => callback.call(getPluginContext(reg, pluginName), spec.arg),
           pluginName,
           hookName,
         };
@@ -2452,11 +2438,7 @@ function* dispatchHook(
           ? { code: currentCode, path: arg2 }
           : { code: currentCode, chunk: arg2 };
       const result = yield {
-        callback: () =>
-          h.callback.call(
-            getPluginContext(reg, h.pluginName, getModuleInfo, resolve, emitFile, getFileName),
-            cbArgs,
-          ),
+        callback: () => h.callback.call(getPluginContext(reg, h.pluginName), cbArgs),
         pluginName: h.pluginName,
         hookName,
         fallbackFile: arg2,
@@ -2514,11 +2496,7 @@ function* dispatchHook(
     if (!h.filter.test(filterTarget)) continue;
     const fallbackFile = hookName === 'resolveId' ? arg2 : filterTarget;
     const result = yield {
-      callback: () =>
-        h.callback.call(
-          getPluginContext(reg, h.pluginName, getModuleInfo, resolve, emitFile, getFileName),
-          cbArgs,
-        ),
+      callback: () => h.callback.call(getPluginContext(reg, h.pluginName), cbArgs),
       pluginName: h.pluginName,
       hookName,
       fallbackFile,
@@ -2559,15 +2537,20 @@ function* dispatchHook(
 /** async runner — callback 을 await 하고 throw 는 normalize 한다. */
 async function driveDispatchAsync(
   gen: Generator<HookCall, unknown, DispatchedHookResult>,
+  ports: NativeHookPorts,
 ): Promise<unknown> {
   let r = gen.next();
   while (!r.done) {
     const call = r.value;
+    const scope: HookScope = { ports };
     let value: DispatchedHookResult;
     try {
-      value = await call.callback();
+      value = await hookScope.run(scope, call.callback);
     } catch (err) {
       value = normalizePluginFailure(call.pluginName, call.hookName, err, call.fallbackFile);
+    } finally {
+      scope.ports = undefined;
+      scope.context = scope.viteContext = undefined;
     }
     r = gen.next(value);
   }
@@ -2575,13 +2558,17 @@ async function driveDispatchAsync(
 }
 
 /** sync runner — Promise/thenable 반환은 plugin_error 로 즉시 변환. */
-function driveDispatchSync(gen: Generator<HookCall, unknown, DispatchedHookResult>): unknown {
+function driveDispatchSync(
+  gen: Generator<HookCall, unknown, DispatchedHookResult>,
+  ports: NativeHookPorts,
+): unknown {
   let r = gen.next();
   while (!r.done) {
     const call = r.value;
+    const scope: HookScope = { ports };
     let value: DispatchedHookResult;
     try {
-      const raw = call.callback();
+      const raw = hookScope.run(scope, call.callback);
       if (isPromiseLike(raw)) {
         silenceUnsupportedSyncPromise(raw);
         value = syncPluginPromiseFailure(call.pluginName, call.hookName, call.fallbackFile);
@@ -2590,6 +2577,9 @@ function driveDispatchSync(gen: Generator<HookCall, unknown, DispatchedHookResul
       }
     } catch (err) {
       value = normalizePluginFailure(call.pluginName, call.hookName, err, call.fallbackFile);
+    } finally {
+      scope.ports = undefined;
+      scope.context = scope.viteContext = undefined;
     }
     r = gen.next(value);
   }
@@ -2613,9 +2603,12 @@ function createPluginDispatcher(plugins: ZntcPlugin[]): PluginDispatcher {
     emitFile?: NativeEmitFileFn,
     getFileName?: NativeGetFileNameFn,
   ) {
-    return driveDispatchAsync(
-      dispatchHook(reg, hookName, arg1, arg2, getModuleInfo, resolve, emitFile, getFileName),
-    );
+    return driveDispatchAsync(dispatchHook(reg, hookName, arg1, arg2), {
+      getModuleInfo,
+      resolve,
+      emitFile,
+      getFileName,
+    });
   } as PluginDispatcher;
   dispatcher.takeLifecycleFailures = () => reg.lifecycleFailures.splice(0);
   dispatcher.takePluginWarnings = () => reg.pluginWarnings.splice(0);
@@ -2642,9 +2635,12 @@ function createSyncPluginDispatcher(plugins: ZntcPlugin[]): SyncPluginDispatcher
     emitFile?: NativeEmitFileFn,
     getFileName?: NativeGetFileNameFn,
   ) {
-    return driveDispatchSync(
-      dispatchHook(reg, hookName, arg1, arg2, getModuleInfo, resolve, emitFile, getFileName),
-    );
+    return driveDispatchSync(dispatchHook(reg, hookName, arg1, arg2), {
+      getModuleInfo,
+      resolve,
+      emitFile,
+      getFileName,
+    });
   } as SyncPluginDispatcher;
   dispatcher.takeLifecycleFailures = () => reg.lifecycleFailures.splice(0);
   dispatcher.takePluginWarnings = () => reg.pluginWarnings.splice(0);
@@ -2691,9 +2687,9 @@ function arrayAliasToPlugin(
           // 안에서 치환 후 일반 해석을 이어가므로 이 문제가 없었다.
           //
           // native 해석기를 한 번 더 태운다 — `@rollup/plugin-alias` 가 `this.resolve()`
-          // 로 하는 것과 같은 패턴이다. hook 컨텍스트에 주입되는 `__resolve` 는 순수 path
+          // 로 하는 것과 같은 패턴이다. hook 컨텍스트에 주입되는 `resolve` 는 순수 path
           // resolution 이라 plugin resolveId 를 다시 타지 않는다 (무한 재귀 없음).
-          const nativeResolve = (this as { __resolve?: NativeResolveFn } | undefined)?.__resolve;
+          const nativeResolve = nativePorts(this)?.resolve;
           if (typeof nativeResolve === 'function') {
             const resolved = nativeResolve(rewritten, args.importer ?? null);
             if (resolved?.id) return { path: resolved.id, external: resolved.external };
@@ -3573,10 +3569,10 @@ function createRollupPluginContext(
       // surface 필요.
     },
     resolve(source, importer, _options): Promise<{ id: string; external?: boolean } | null> {
-      // native resolver(순수 path resolution) 가 hook 별로 __resolve 슬롯에 주입됨 (#1880 PR4).
+      // native resolver(순수 path resolution) 가 hook 별로 resolve 슬롯에 주입됨 (#1880 PR4).
       // sync native fn 을 Promise 로 감싸 Rollup async 시그니처에 맞춘다. skipSelf 는 native-only
       // scope 에서 자명 충족(native resolver 는 plugin resolveId 를 타지 않음).
-      const fn = (ctx as { __resolve?: NativeResolveFn }).__resolve;
+      const fn = nativePorts(ctx)?.resolve;
       if (typeof fn !== 'function') {
         throw new Error(
           `@zntc/core [${pluginName}]: this.resolve() 는 async build() 의 resolveId/load/transform hook 에서만 사용 가능합니다 (#1880 PR4).`,
@@ -3585,9 +3581,9 @@ function createRollupPluginContext(
       return Promise.resolve(fn(source, importer));
     },
     emitFile(file: unknown): string {
-      // native 가 hook 별로 __emitFile 슬롯에 주입 (#1880 PR5/6). type:'asset' 만 — 명시 fileName
+      // native 가 hook 별로 emitFile 슬롯에 주입 (#1880 PR5/6). type:'asset' 만 — 명시 fileName
       // 또는 name(source hash 파일명 자동 생성) 중 하나 필요. 검증은 여기서, native 는 store append.
-      const fn = (ctx as { __emitFile?: NativeEmitFileFn }).__emitFile;
+      const fn = nativePorts(ctx, true)?.emitFile;
       if (typeof fn !== 'function') {
         throw new Error(
           `@zntc/core [${pluginName}]: this.emitFile() 는 async build() 의 resolveId/load/transform hook 에서만 사용 가능합니다 (#1880 PR5).`,
@@ -3677,9 +3673,9 @@ function createRollupPluginContext(
       return referenceId;
     },
     getFileName(referenceId: string): string {
-      // native 가 hook 별로 __getFileName 슬롯에 주입 (#1880 PR6/2c). reference id → 최종 출력 파일명.
+      // native 가 hook 별로 getFileName 슬롯에 주입 (#1880 PR6/2c). reference id → 최종 출력 파일명.
       // asset 은 resolveId/load/transform 에서 즉시; chunk 는 청킹 후라 generateBundle 에서 확정.
-      const fn = (ctx as { __getFileName?: NativeGetFileNameFn }).__getFileName;
+      const fn = nativePorts(ctx, true)?.getFileName;
       if (typeof fn !== 'function') {
         throw new Error(
           `@zntc/core [${pluginName}]: this.getFileName() 는 resolveId/load/transform/generateBundle hook 에서만 사용 가능합니다 (#1880 PR6/2c).`,
@@ -3694,9 +3690,8 @@ function createRollupPluginContext(
       return name;
     },
     getModuleInfo(id: string): ManualChunksModuleInfo | null {
-      // native 가 transform hook 에 한해 graph-bound fn 을 __getModuleInfo 슬롯에 주입 (#1880 PR3).
-      const fn = (ctx as { __getModuleInfo?: (id: string) => ManualChunksModuleInfo | null })
-        .__getModuleInfo;
+      // native 가 transform hook 에 한해 graph-bound fn 을 getModuleInfo 슬롯에 주입 (#1880 PR3).
+      const fn = nativePorts(ctx)?.getModuleInfo;
       if (typeof fn !== 'function') {
         throw new Error(
           `@zntc/core [${pluginName}]: this.getModuleInfo() 는 async build() 의 transform hook 에서만 사용 가능합니다 (#1880 PR3).`,
@@ -3719,18 +3714,11 @@ function createDropWarner(context: RollupPluginContext): (reason: string) => voi
   };
 }
 
-/** vitePlugin 어댑터는 자체 `context` 를 만들어 핸들러를 `.call(context, ...)` 로 호출하므로,
- *  native 디스패처가 hook 별로 주입하는 emit 슬롯(`this.__emitFile`/`__getFileName`)이 어댑터
- *  context 에 닿지 않는다(#1880 PR7). 핸들러를 일반 함수로 두고 native `this` 의 슬롯을 어댑터
- *  context 로 전달해 vite plugin 에서도 this.emitFile/getFileName 이 동작하게 한다. native this 가
- *  슬롯을 안 가진 hook(renderChunk 등)·buildSync 에선 undefined 가 전달돼 그대로 throw — 지원 매트릭스 유지. */
+// The Rollup adapter has its own stable context. It may borrow only the
+// current emit functions, including across an awaited callback.
 function forwardEmitContext(nativeThis: unknown, viteCtx: RollupPluginContext): void {
-  const from = nativeThis as
-    | { __emitFile?: NativeEmitFileFn; __getFileName?: NativeGetFileNameFn }
-    | undefined;
-  const to = viteCtx as { __emitFile?: NativeEmitFileFn; __getFileName?: NativeGetFileNameFn };
-  to.__emitFile = from?.__emitFile;
-  to.__getFileName = from?.__getFileName;
+  const scope = hookScope.getStore();
+  if (scope && scope.context === nativeThis) scope.viteContext = viteCtx;
 }
 
 export function vitePlugin(rollupPlugin: RollupPlugin): ZntcPlugin {

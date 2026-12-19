@@ -27,6 +27,7 @@ const linker_mod = @import("linker.zig");
 const Linker = linker_mod.Linker;
 const SymbolRef = linker_mod.SymbolRef;
 const SymbolID = @import("symbol.zig").SymbolID;
+const wrapper = @import("wrapper_edge.zig");
 const metadata_mod = @import("linker/metadata.zig");
 const preamble_writer = @import("linker/preamble_writer.zig");
 
@@ -269,19 +270,9 @@ pub const Chunk = struct {
     /// Exact source-owned provider edges, before output spelling negotiation.
     exports_to_bindings: std.ArrayListUnmanaged(CrossChunkSym) = .empty,
 
-    /// (#4541) raw `require("./x.cjs")` 로 **다른 청크**의 CJS 모듈을 참조하면 그 `require_X` 썽크를
-    /// cross-chunk export/import 해야 한다(esbuild/rolldown 동형: provider `export{require_X}`,
-    /// 소비자 `import{require_X}` 후 `require_X()`). import binding 이 없는 raw require 라 기존
-    /// exports_to/imports_from(심볼 export명 키) 기계가 못 봐 별도 트랙으로 둔다(래퍼는 scope_id
-    /// =.none 이라 rename 풀에도 없음, canonical 이름은 reserveWrapperNames 로 전역 유일).
-    /// wrapper_cross_exports = 이 청크가 썽크로 export 해야 할 (CJS wrap) 모듈 index 집합.
-    wrapper_cross_exports: std.AutoHashMapUnmanaged(u32, void),
-    /// src_chunk_index → 이 청크가 그 청크에서 import 해야 할 wrapper(CJS) 모듈 index 목록.
-    wrapper_cross_imports: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(u32)),
-
-    /// Exact ESM wrapper identities consumed by generated cross-chunk references.
-    esm_wrapper_cross_exports: std.AutoHashMapUnmanaged(SymbolID, void),
-    esm_wrapper_cross_imports: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(SymbolID)),
+    /// Exact cross-chunk wrapper declarations, including startup calls.
+    /// Public export names never serve as wrapper identities.
+    wrappers: wrapper.Ledger = .{},
 
     /// 기본값으로 Chunk를 생성한다.
     pub fn init(index: ChunkIndex, kind: ChunkKind, bits: BitSet) Chunk {
@@ -297,10 +288,6 @@ pub const Chunk = struct {
             .cross_chunk_dynamic_imports = .empty,
             .imports_from = .empty,
             .exports_to = .empty,
-            .wrapper_cross_exports = .empty,
-            .wrapper_cross_imports = .empty,
-            .esm_wrapper_cross_exports = .empty,
-            .esm_wrapper_cross_imports = .empty,
         };
     }
 
@@ -318,14 +305,7 @@ pub const Chunk = struct {
         self.imports_from.deinit(allocator);
         self.exports_to.deinit(allocator);
         self.exports_to_bindings.deinit(allocator);
-        self.wrapper_cross_exports.deinit(allocator);
-        var wit = self.wrapper_cross_imports.iterator();
-        while (wit.next()) |entry| entry.value_ptr.deinit(allocator);
-        self.wrapper_cross_imports.deinit(allocator);
-        self.esm_wrapper_cross_exports.deinit(allocator);
-        var eit = self.esm_wrapper_cross_imports.valueIterator();
-        while (eit.next()) |list| list.deinit(allocator);
-        self.esm_wrapper_cross_imports.deinit(allocator);
+        self.wrappers.deinit(allocator);
         // PR B-1: name_dir 은 sanitizeNameDir 의 결과 — chunk 가 owning.
         // doc 의 "빌림" 표현은 부정확 — 실제로는 chunk lifetime 와 일치하므로
         // 여기서 free 한다(일반 source rel_dir 와 달리 항상 alloc 된 메모리).
@@ -351,6 +331,8 @@ pub const Chunk = struct {
 /// 모든 청크와 모듈→청크 매핑을 관리한다.
 /// code splitting 알고리즘의 결과를 저장하는 자료구조.
 pub const ChunkGraph = struct {
+    /// Borrowed for the same scope as the graph used to generate these chunks.
+    shaker: ?*const TreeShaker = null,
     allocator: std.mem.Allocator,
     /// 모든 청크 목록
     chunks: std.ArrayListUnmanaged(Chunk),
@@ -414,6 +396,19 @@ pub const ChunkGraph = struct {
         if (mi < self.module_to_chunk.len) {
             self.module_to_chunk[mi] = chunk_idx;
         }
+    }
+
+    /// Both import and export emission consume the original provider receipt.
+    /// Chunk indexes remain stable across the shallow PM filename view.
+    pub fn wrapperPublication(self: *const ChunkGraph, graph: *const ModuleGraph, source: ChunkIndex, id: SymbolID) !wrapper.Publication {
+        if (source.isNone() or @backingInt(source) >= self.chunks.items.len or
+            self.getModuleChunk(id.module) != source) return error.InvalidWrapperEdge;
+        const producer = self.getChunk(source);
+        if (producer.index != source) return error.InvalidWrapperEdge;
+        const publication = producer.wrappers.exports.get(id) orelse return error.InvalidWrapperEdge;
+        const owner = graph.getModule(id.module) orelse return error.InvalidWrapperEdge;
+        try publication.binding.validate(owner, id);
+        return publication;
     }
 
     /// 모듈이 속한 청크의 인덱스를 반환한다.
@@ -886,6 +881,7 @@ pub fn generateChunks(
     var resolver_assignments: ?[]?usize = null;
     defer if (resolver_assignments) |ra| allocator.free(ra);
     if (manual_resolver) |fn_ptr| {
+        const lookup = @import("graph/module_lookup.zig").init(graph);
         const ra = try allocator.alloc(?usize, module_count);
         resolver_assignments = ra;
         @memset(ra, null);
@@ -894,7 +890,7 @@ pub fn generateChunks(
         while (it.next()) |m| : (mi += 1) {
             if (m.is_external) continue;
             if (dynamic_entry_modules.contains(@intCast(mi))) continue;
-            if (fn_ptr(manual_resolver_ctx, m.path, @ptrCast(graph))) |chunk_name| {
+            if (fn_ptr(manual_resolver_ctx, m.path, &lookup)) |chunk_name| {
                 // (#4553) user entry 는 manual 로 안 옮긴다 — resolver 는 **호출하되**(getModuleInfo
                 // 등 hook 부작용 보존) 배정 결과만 무시하고 warn. resolver 를 아예 안 부르면 inspection
                 // hook 을 쓰는 소비자가 깨진다.
@@ -914,6 +910,7 @@ pub fn generateChunks(
 
     // ChunkGraph 생성 — 모듈→청크 매핑 배열을 module_count 크기로 할당.
     var chunk_graph = try ChunkGraph.init(allocator, module_count);
+    chunk_graph.shaker = shaker;
     errdefer chunk_graph.deinit();
 
     // 모듈별 도달 가능성 BitSet — splitting_info[module_index]는
@@ -1313,6 +1310,7 @@ pub fn generatePreserveModulesChunks(
 ) !ChunkGraph {
     const module_count = graph.moduleCount();
     var chunk_graph = try ChunkGraph.init(allocator, module_count);
+    chunk_graph.shaker = shaker;
     errdefer chunk_graph.deinit();
     // (#4494) cross-chunk CJS-interop 배선 금지 표식 — 이 모드는 전역명/xchunk export 를 안 쓴다.
     chunk_graph.preserve_modules = true;
@@ -1473,7 +1471,7 @@ fn crossChunkExportIsShaken(
     export_name: []const u8,
 ) bool {
     const m = lnk.getModule(canonical_module) orelse return false;
-    const is_star_target = if (lnk.tree_shaker) |s| s.isReExportStarTarget(canonical_module) else false;
+    const is_star_target = if (lnk.reachability) |s| s.isReExportStarTarget(canonical_module) else false;
     const src_ci = @backingInt(src_chunk_idx);
     const is_chunk_entry = blk: {
         if (src_ci >= chunk_graph.chunks.items.len) break :blk true; // 알 수 없으면 보수적(=유지 쪽)
@@ -1491,43 +1489,33 @@ fn crossChunkExportIsShaken(
     );
 }
 
-/// 각 청크의 크로스 청크 의존성을 계산한다.
-///
-/// 청크 A의 모듈이 청크 B의 모듈을 정적 import하면 A.cross_chunk_imports에 B가 추가된다.
-/// 청크 A의 모듈이 청크 B의 모듈을 동적 import하면 A.cross_chunk_dynamic_imports에 B가 추가된다.
-/// 같은 청크 내의 의존성은 무시하고, 중복 청크 인덱스도 제거한다.
-///
-/// linker가 있으면 심볼 수준 크로스 청크 바인딩도 추적한다:
-///   - chunk.imports_from[source_chunk] = 해당 청크에서 가져올 심볼 이름 목록
-///   - source_chunk.exports_to에 해당 심볼 이름 추가
-/// linker가 null이면 청크 수준 의존성만 계산 (side-effect import).
-///
-/// 이 함수는 generateChunks 이후에 호출한다.
+/// Register the dependency and both endpoints of its wrapper transfer.
+fn addWrapperCrossSymbol(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    source_chunk: ChunkIndex,
+    owner: *const Module,
+    role: wrapper.Role,
+    startup: bool,
+) !void {
+    const source = @backingInt(source_chunk);
+    if (source_chunk.isNone() or source >= chunk_graph.chunks.items.len or source_chunk == chunk.index or
+        chunk_graph.chunks.items[source].index != source_chunk or chunk_graph.getModuleChunk(owner.index) != source_chunk)
+        return error.InvalidWrapperEdge;
+    const binding = try wrapper.Binding.capture(owner, role);
+    const seen = try seen_static.getOrPut(allocator, source);
+    if (!seen.found_existing) try chunk.cross_chunk_imports.append(allocator, source_chunk);
+    try chunk.wrappers.link(allocator, &chunk_graph.chunks.items[source].wrappers, source_chunk, binding, startup);
+}
+
 /// cross-chunk 심볼(src 청크 + export 이름)을 chunk.imports_from +
 /// src.exports_to + chunk.cross_chunk_imports 에 등록. import_bindings 경로와
 /// re-export 경로가 **동일 로직**을 쓰도록 단일화 — 두 경로 divergence 가 곧
 /// 이 버그였다(#3321 후속). `seen_static` 로 cross_chunk_imports dedup.
 /// imports_from 중복 검사는 O(n) 선형(소스별 심볼 수 작음, import_bindings
 /// 기존 패턴과 동일 — 프로파일 시 set 전환은 양 경로 공동 과제).
-fn addEsmWrapperCrossSymbol(
-    allocator: std.mem.Allocator,
-    chunk_graph: *ChunkGraph,
-    chunk: *Chunk,
-    seen_static: *std.AutoHashMapUnmanaged(u32, void),
-    source_chunk: ChunkIndex,
-    identity: SymbolID,
-) !void {
-    const source = @backingInt(source_chunk);
-    const seen = try seen_static.getOrPut(allocator, source);
-    if (!seen.found_existing) try chunk.cross_chunk_imports.append(allocator, source_chunk);
-    try chunk_graph.chunks.items[source].esm_wrapper_cross_exports.put(allocator, identity, {});
-    const entry = try chunk.esm_wrapper_cross_imports.getOrPut(allocator, source);
-    if (!entry.found_existing) entry.value_ptr.* = .empty;
-    for (entry.value_ptr.items) |existing| {
-        if (existing.eql(identity)) break;
-    } else try entry.value_ptr.append(allocator, identity);
-}
-
 fn addCrossChunkSymbol(
     allocator: std.mem.Allocator,
     chunk_graph: *ChunkGraph,
@@ -1557,8 +1545,8 @@ fn addCrossChunkSymbol(
     if (lnk.usesCjsLiveWrapperNamespaces()) {
         if (lnk.getModule(canonical_module)) |provider| {
             if (provider.wrap_kind == .esm) {
-                try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, try provider.esmInitSymbol());
-                try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, try provider.esmNamespaceSymbol());
+                try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .esm_init, false);
+                try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .esm_namespace, false);
                 return;
             }
         }
@@ -1584,7 +1572,7 @@ fn addCrossChunkSymbol(
     } else try exports.append(allocator, symbol);
     if (lnk.getModule(canonical_module)) |provider| {
         if (provider.wrap_kind == .esm) {
-            try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, try provider.esmInitSymbol());
+            try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .esm_init, false);
         }
     }
 }
@@ -1830,10 +1818,10 @@ pub fn computeCrossChunkGlobalNames(
     // Wrapper bindings and ordinary value exports share the JS export namespace.
     // Reserve only actual typed cross-edge bindings before choosing value aliases.
     for (chunk_graph.chunks.items) |*chunk| {
-        var wrappers = chunk.esm_wrapper_cross_exports.keyIterator();
-        while (wrappers.next()) |identity| {
-            const owner = lnk.getModule(@backingInt(identity.module)) orelse return error.InvalidEsmInitOwner;
-            try used.put(allocator, try owner.esmWrapperName(identity.*, null), {});
+        var wrappers = chunk.wrappers.exports.keyIterator();
+        while (wrappers.next()) |id| {
+            const publication = try chunk_graph.wrapperPublication(lnk.graph, chunk.index, id.*);
+            try used.put(allocator, try publication.binding.name(null), {});
         }
     }
     var lazy_symbol_globals: std.AutoHashMapUnmanaged(SymbolID, []const u8) = .empty;
@@ -2082,6 +2070,18 @@ fn cjsCrossChunkProviderOk(
     return canon;
 }
 
+/// 각 청크의 크로스 청크 의존성을 계산한다.
+///
+/// 청크 A의 모듈이 청크 B의 모듈을 정적 import하면 A.cross_chunk_imports에 B가 추가된다.
+/// 청크 A의 모듈이 청크 B의 모듈을 동적 import하면 A.cross_chunk_dynamic_imports에 B가 추가된다.
+/// 같은 청크 내의 의존성은 무시하고, 중복 청크 인덱스도 제거한다.
+///
+/// linker가 있으면 심볼 수준 크로스 청크 바인딩도 추적한다:
+///   - chunk.imports_from[source_chunk] = 해당 청크에서 가져올 심볼 이름 목록
+///   - source_chunk.exports_to에 해당 심볼 이름 추가
+/// linker가 null이면 청크 수준 의존성만 계산 (side-effect import).
+///
+/// 이 함수는 generateChunks 이후에 호출한다.
 pub fn computeCrossChunkLinks(
     chunk_graph: *ChunkGraph,
     graph: *const ModuleGraph,
@@ -2101,19 +2101,16 @@ pub fn computeCrossChunkLinks(
         }
         chunk.exports_to.clearAndFree(allocator);
         chunk.exports_to_bindings.clearAndFree(allocator);
-        // (#4541) 재실행(HMR re-link) 멱등 — 새 wrapper 맵도 초기화(안 하면 stale export/import).
-        chunk.esm_wrapper_cross_exports.clearAndFree(allocator);
-        {
-            var eit = chunk.esm_wrapper_cross_imports.valueIterator();
-            while (eit.next()) |list| list.deinit(allocator);
-            chunk.esm_wrapper_cross_imports.clearAndFree(allocator);
-        }
-        chunk.wrapper_cross_exports.clearAndFree(allocator);
-        {
-            var wit = chunk.wrapper_cross_imports.iterator();
-            while (wit.next()) |entry| entry.value_ptr.deinit(allocator);
-            chunk.wrapper_cross_imports.clearAndFree(allocator);
-        }
+        chunk.wrappers.deinit(allocator);
+    }
+
+    // Startup roots are graph dependencies even without a Source import.
+    // Resolve paths once, then join the same wrapper ledger as raw requires.
+    var startup: std.ArrayList(*const Module) = .empty;
+    defer startup.deinit(allocator);
+    for (graph.run_before_main_files) |path| {
+        const module = graph.findModuleByPath(path) orelse continue;
+        if (module.wrap_kind.isWrapped()) try startup.append(allocator, module);
     }
 
     for (chunk_graph.chunks.items) |*chunk| {
@@ -2135,6 +2132,16 @@ pub fn computeCrossChunkLinks(
         // 합성이 누락된다(code-review). 별도 set 으로 격리 — fanOut 은 seen_static 으로 멱등이라 안전.
         var seen_ns_fanout: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_ns_fanout.deinit(allocator);
+
+        if (chunk.kind == .entry_point and !chunk.kind.entry_point.is_dynamic) {
+            const entry = graph.getModule(chunk.kind.entry_point.module) orelse return error.InvalidEntryModule;
+            if (entry.is_entry_point) for (startup.items) |owner| {
+                const source = chunk_graph.getModuleChunk(owner.index);
+                if (source.isNone() or source == chunk.index) continue;
+                const role: wrapper.Role = if (owner.wrap_kind == .cjs) .cjs_require else .esm_init;
+                try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source, owner, role, true);
+            };
+        }
 
         for (chunk.modules.items) |mod_idx| {
             // 청크에 포함된 모듈은 반드시 graph 범위 내에 있어야 함
@@ -2186,9 +2193,9 @@ pub fn computeCrossChunkLinks(
                             if (provider.wrap_kind == .esm and !source_chunk.isNone() and source_chunk != chunk.index and
                                 !(lnk.tree_shaker_active and !provider.is_included))
                             {
-                                try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmInitSymbol());
+                                try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_init, false);
                                 if (ib.kind == .namespace)
-                                    try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmNamespaceSymbol());
+                                    try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                             }
                         };
                     }
@@ -2239,11 +2246,17 @@ pub fn computeCrossChunkLinks(
                     if (use == .none or record.resolved.isNone()) continue;
                     const provider = graph.getModule(record.resolved) orelse continue;
                     const source_chunk = chunk_graph.getModuleChunk(record.resolved);
-                    if (provider.wrap_kind != .esm or source_chunk.isNone() or source_chunk == chunk.index or
-                        (lnk.tree_shaker_active and !provider.is_included)) continue;
-                    try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmInitSymbol());
+                    if (source_chunk.isNone() or source_chunk == chunk.index) continue;
+                    // Raw require and bare imports have no binding to drive the
+                    // ordinary export path. Transfer a thunk, never its value.
+                    if (provider.wrap_kind == .cjs) {
+                        try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
+                        continue;
+                    }
+                    if (provider.wrap_kind != .esm or (lnk.tree_shaker_active and !provider.is_included)) continue;
+                    try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_init, false);
                     if (use == .init_and_namespace)
-                        try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmNamespaceSymbol());
+                        try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                 }
 
                 for (m.export_bindings) |binding| {
@@ -2252,8 +2265,8 @@ pub fn computeCrossChunkLinks(
                     const source_chunk = chunk_graph.getModuleChunk(source);
                     if (provider.wrap_kind != .esm or source_chunk.isNone() or source_chunk == chunk.index or
                         (lnk.tree_shaker_active and !provider.is_included)) continue;
-                    try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmInitSymbol());
-                    try addEsmWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, try provider.esmNamespaceSymbol());
+                    try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_init, false);
+                    try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                 }
 
                 // named re-export (`export { x } from "./y"`): import_binding 이
@@ -2341,35 +2354,6 @@ pub fn computeCrossChunkLinks(
                 }
                 if (has_star)
                     try fanOutModuleExports(allocator, chunk_graph, chunk, &seen_static, lnk, mod_idx, module_count);
-
-                // Binding-less require/bare-import records call the actual CJS wrapper.
-                // (#4541) raw `require("./x.cjs")` 로 **다른 청크**의 CJS 를 참조: import binding 이
-                // 없어 위 심볼 루프가 못 보고 chunk-level 의존 edge(side-effect import)만 생긴다.
-                // 그 결과 소비자가 provider 청크에만 있는 `require_X()` 썽크를 미-import 참조 →
-                // ReferenceError(#4541). 여기서 provider 는 썽크를 export, 소비자는 import 하도록
-                // 표시한다(esbuild/rolldown 동형). ⚠️ require_X 는 **lazy**(호출 시점 평가)라 provider
-                // 에서 eager materialize(default$X=require_X())하지 않고 썽크 자체를 넘긴다.
-                for (m.import_records) |rec| {
-                    if (rec.kind != .require and rec.kind != .side_effect) continue;
-                    if (rec.resolved.isNone()) continue;
-                    const tmod = graph.getModule(rec.resolved) orelse continue;
-                    if (tmod.wrap_kind != .cjs) continue; // require_X 썽크(CJS)만 — ESM-wrap 은 후속
-                    const target_chunk = chunk_graph.getModuleChunk(rec.resolved);
-                    if (target_chunk.isNone() or target_chunk == chunk.index) continue;
-                    const ti = @backingInt(rec.resolved);
-                    const tci = @backingInt(target_chunk);
-                    try chunk_graph.chunks.items[tci].wrapper_cross_exports.put(allocator, ti, {});
-                    const wgop = try chunk.wrapper_cross_imports.getOrPut(allocator, tci);
-                    if (!wgop.found_existing) wgop.value_ptr.* = .empty;
-                    for (wgop.value_ptr.items) |e| {
-                        if (e == ti) break;
-                    } else try wgop.value_ptr.append(allocator, ti);
-                    // cross_chunk_imports 보장: 위 정적-의존 루프(m.dependencies)가 보통 이미 이
-                    // provider 를 추가하지만(raw require = 의존 edge), 그 edge 가 없는 경우를 대비해
-                    // seen_static dedup 으로 방어적 append(중복 없음 — 소비자 import emit 이 이 목록 순회).
-                    const sgop = try seen_static.getOrPut(allocator, tci);
-                    if (!sgop.found_existing) try chunk.cross_chunk_imports.append(allocator, target_chunk);
-                }
             }
 
             // 동적 의존성 → cross_chunk_dynamic_imports
@@ -2385,6 +2369,9 @@ pub fn computeCrossChunkLinks(
                 }
             }
         }
+        // Finalize once. Output formats can render the same immutable plan.
+        var lists = chunk.wrappers.imports.valueIterator();
+        while (lists.next()) |list| std.mem.sort(SymbolID, list.items, {}, wrapper.lessThan);
     }
 }
 

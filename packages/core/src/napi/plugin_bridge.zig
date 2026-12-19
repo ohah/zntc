@@ -1175,8 +1175,17 @@ pub const NapiManualChunksResolver = struct {
         return result;
     }
 
-    /// JS `meta.getModuleInfo(id)` 구현. napi function 의 data 슬롯에 graph 포인터를
-    /// 담아 전달받는다. 동일 bundle() 안에서 모든 resolver 호출이 같은 graph 를 공유.
+    // JS may retain the function after the native chunk planner has returned.
+    // Revoke the borrowed lookup before waking the worker. Only the small
+    // handle itself survives until the JS function is collected.
+    const LookupHandle = struct {
+        lookup: ?*const anyopaque,
+        fn finalize(_: c.napi_env, data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const handle: *@This() = @ptrCast(@alignCast(data.?));
+            native_alloc.destroy(handle);
+        }
+    };
+
     fn getModuleInfoCallback(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
         var js_null: c.napi_value = undefined;
         _ = c.napi_get_null(env, &js_null);
@@ -1190,7 +1199,8 @@ pub const NapiManualChunksResolver = struct {
         const id = getStringArg(env, argv[0], native_alloc) orelse return js_null;
         defer native_alloc.free(id);
 
-        const graph: ?*const anyopaque = @ptrCast(data);
+        const handle: *const LookupHandle = @ptrCast(@alignCast(data orelse return js_null));
+        const graph = handle.lookup orelse return js_null;
         const mod_info = types_mod.getModuleInfo(graph, id) orelse return js_null;
 
         var js_obj: c.napi_value = undefined;
@@ -1270,17 +1280,19 @@ pub const NapiManualChunksResolver = struct {
 
         var js_meta: c.napi_value = undefined;
         _ = c.napi_create_object(env, &js_meta);
+        var borrowed: ?*LookupHandle = null;
         if (ctx.graph) |g| {
-            var js_get_mod_info: c.napi_value = undefined;
-            _ = c.napi_create_function(
-                env,
-                "getModuleInfo",
-                "getModuleInfo".len,
-                getModuleInfoCallback,
-                @constCast(g),
-                &js_get_mod_info,
-            );
-            _ = c.napi_set_named_property(env, js_meta, "getModuleInfo", js_get_mod_info);
+            const handle = native_alloc.create(LookupHandle) catch return signalResult(ctx, null);
+            handle.* = .{ .lookup = g };
+            var fn_value: c.napi_value = undefined;
+            if (c.napi_create_function(env, "getModuleInfo", "getModuleInfo".len, getModuleInfoCallback, handle, &fn_value) != c.napi_ok or
+                c.napi_add_finalizer(env, fn_value, handle, LookupHandle.finalize, null, null) != c.napi_ok)
+            {
+                native_alloc.destroy(handle);
+                return signalResult(ctx, null);
+            }
+            borrowed = handle;
+            _ = c.napi_set_named_property(env, js_meta, "getModuleInfo", fn_value);
         }
 
         var js_undefined: c.napi_value = undefined;
@@ -1288,7 +1300,9 @@ pub const NapiManualChunksResolver = struct {
 
         var js_result: c.napi_value = undefined;
         const args = [_]c.napi_value{ js_id, js_meta };
-        if (c.napi_call_function(env, js_undefined, js_callback, 2, &args, &js_result) != c.napi_ok) {
+        const status = c.napi_call_function(env, js_undefined, js_callback, 2, &args, &js_result);
+        if (borrowed) |handle| handle.lookup = null;
+        if (status != c.napi_ok) {
             // JS exception 은 uncaught 로 전파되기 전에 clear — 번들 중단 방지.
             // manualChunks 가 throw 하면 해당 모듈은 null (auto 분배) 로 취급.
             var is_pending: bool = false;

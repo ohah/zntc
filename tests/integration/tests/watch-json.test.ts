@@ -3,12 +3,21 @@ import {
   createFixture,
   createNdjsonTail,
   killAndWait,
+  runNode,
   runZntc,
   spawnWatchJson,
   waitForNdjsonLines,
 } from './helpers';
 import { join } from 'node:path';
-import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 
 /**
  * --watch-json 통합 테스트
@@ -57,6 +66,108 @@ test('split entry names cannot escape the requested output directory', async () 
 });
 
 describe('--watch-json', () => {
+  test('wrapped JS uses the published worker URL on initial build and after a worker-only edit', async () => {
+    const { dir, cleanup } = await createFixture({
+      'package.json': '{"type":"module"}',
+      'entry.js': `
+        function launch() { new Worker(new URL("./worker.js", import.meta.url), { type: "module" }); }
+        launch();
+        new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+        console.log(new URL("./worker.js", "https://cdn.example/").href);
+      `,
+      'launch.mjs': `
+        import { Worker } from "node:worker_threads";
+        globalThis.Worker = Worker;
+        await import("./dist/bundle.js");
+      `,
+      'worker.js': 'import { value } from "./nested.js"; console.log(value);',
+      'nested.js': 'export const value = "INITIAL";',
+    });
+    const output = join(dir, 'dist', 'bundle.js');
+    const dep = join(dir, 'nested.js');
+    const events = join(dir, 'events.ndjson');
+    const proc = spawnWatchJson(
+      [
+        '--bundle',
+        join(dir, 'entry.js'),
+        '--watch-json',
+        '--dev',
+        '--format=esm',
+        '--platform=browser',
+        '-o',
+        output,
+      ],
+      events,
+    );
+    const tail = createNdjsonTail();
+    const execute = async (token: string) => {
+      const { stdout } = await runNode(join(dir, 'launch.mjs'));
+      expect(stdout.split('\n').sort()).toEqual(
+        [token, token, 'https://cdn.example/worker.js'].sort(),
+      );
+    };
+    try {
+      const [ready] = await waitForNdjsonLines(events, 1, tail);
+      expect(ready.type).toBe('ready');
+      await execute('INITIAL');
+      writeFileSync(dep, 'export const value = "UPDATED";');
+      const [, rebuilt] = await waitForNdjsonLines(events, 2, tail);
+      expect(rebuilt).toMatchObject({ success: true, graph_changed: true });
+      expect(rebuilt.changed).toContain(realpathSync(dep));
+      await execute('UPDATED');
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 30000);
+
+  test('polyfill-only edits and restoration after deletion republish the full bundle', async () => {
+    const { dir, cleanup } = await createFixture({
+      'entry.js': 'console.log("ENTRY");',
+      'bundle.js': 'LAST_GOOD',
+    });
+    const polyfill = join(dir, 'prelude.js');
+    const output = join(dir, 'bundle.js');
+    const events = join(dir, 'events.ndjson');
+    const proc = spawnWatchJson(
+      [
+        '--bundle',
+        join(dir, 'entry.js'),
+        '--polyfill=' + polyfill,
+        '--watch-json',
+        '--dev',
+        '--log-level=silent',
+        '-o',
+        output,
+      ],
+      events,
+    );
+    const tail = createNdjsonTail();
+    const read = async (index: number) =>
+      (await waitForNdjsonLines(events, index + 1, tail))[index];
+    try {
+      const ready = await read(0);
+      expect(ready).toMatchObject({ type: 'ready', success: false, bytes: 0 });
+      expect(ready.error).toContain('polyfill');
+      expect(readFileSync(output, 'utf8')).toBe('LAST_GOOD');
+      for (const [index, token] of ['CREATED', 'EDITED'].entries()) {
+        writeFileSync(polyfill, `globalThis.token = "${token}";`);
+        expect(await read(index + 1)).toMatchObject({ success: true, graph_changed: true });
+        expect(readFileSync(output, 'utf8')).toContain(token);
+      }
+      const lastGood = readFileSync(output, 'utf8');
+      unlinkSync(polyfill);
+      expect((await read(3)).success).toBe(false);
+      expect(readFileSync(output, 'utf8')).toBe(lastGood);
+      writeFileSync(polyfill, 'globalThis.token = "RESTORED";');
+      expect(await read(4)).toMatchObject({ success: true, graph_changed: true });
+      expect(readFileSync(output, 'utf8')).toContain('RESTORED');
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 30000);
+
   for (const dev of [false, true]) {
     test(`blocking diagnostics preserve the last published files and recover (dev=${dev})`, async () => {
       const invalid = 'export const other = "NOT_EXPORTED";';

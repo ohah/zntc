@@ -12,6 +12,8 @@
 //!   defer result.deinit(allocator);
 
 const std = @import("std");
+const application = @import("application.zig");
+const linkAndLowerLegacyOwned = application.linkAndLowerLegacyOwned;
 const plugin_mod = @import("plugin.zig");
 const types = @import("types.zig");
 const fs = @import("fs.zig");
@@ -35,21 +37,6 @@ const module_store = @import("module_store.zig");
 const runtime_polyfills = @import("runtime_polyfills.zig");
 const transpile_mod = @import("../transpile.zig");
 const compat = @import("../transformer/transformer.zig").TransformOptions.compat;
-
-/// These transforms intentionally retain their source on failure. Their graph
-/// diagnostics must become API errors before linking/emitting any partial AST.
-fn rejectUnsupportedLoopPublication(graph: *const ModuleGraph) !void {
-    for (graph.diagnostics.items) |diagnostic| {
-        if (diagnostic.severity != .@"error") continue;
-        switch (diagnostic.code) {
-            .loop_dynamic_scope => return error.LoopDynamicScope,
-            .class_heritage_eval => return error.ClassHeritageEval,
-            .generator_native_lexical_resume => return error.GeneratorNativeLexicalResume,
-            .generator_native_lexical_nesting => return error.GeneratorNativeLexicalNesting,
-            else => {},
-        }
-    }
-}
 
 /// `--platform=react-native` 프리셋 부울 플래그.
 /// CLI(main.zig)와 NAPI(napi_entry.zig) 양쪽에서 단일 소스로 참조되어
@@ -79,31 +66,8 @@ pub const RN_DEFAULT_BLOCK_LIST: []const []const u8 = &.{
     "\\/__fixtures__\\/",
 };
 
-/// CJS / UMD 출력 시 entry export 형식 — Rollup `output.exports` 호환 (#2159).
-///
-///  - `auto` (default): default-only → `module.exports = X` 단일, named-only → `exports.X = X`,
-///                       mixed → 양쪽 + `__esModule` flag (interop)
-///  - `named`         : 항상 named (`exports.X = X` + `__esModule` flag if has default)
-///  - `default_`      : `module.exports = X` 단일 — default-only 일 때만, named 섞이면 에러
-///  - `none`          : export 출력 안 함
-///
-/// ESM 출력에서는 무시 (`export { ... }` 그대로 emit). `default_` trailing underscore 는 Zig keyword 회피.
-pub const OutputExports = enum {
-    auto,
-    named,
-    default_,
-    none,
-
-    /// CLI / NAPI string 입력을 enum 으로 변환. invalid 면 null.
-    /// `default` ↔ `.default_` 매핑은 Zig keyword 회피 (`SourceMapMode.inline_` 동일 패턴).
-    pub fn fromString(s: []const u8) ?OutputExports {
-        if (std.mem.eql(u8, s, "auto")) return .auto;
-        if (std.mem.eql(u8, s, "named")) return .named;
-        if (std.mem.eql(u8, s, "default")) return .default_;
-        if (std.mem.eql(u8, s, "none")) return .none;
-        return null;
-    }
-};
+pub const OutputExports = types.OutputExports;
+pub const ModuleCache = @import("ports/module_cache.zig").ModuleCache;
 
 /// Module Federation 번들 옵션 (#3318 P1-1). 정의는 `types.zig`
 /// (federation.zig ↔ bundler.zig circular import 회피, types 는 양쪽 공통).
@@ -372,8 +336,10 @@ pub const BundleOptions = struct {
     legal_comments: types.LegalComments = .default,
     /// metafile JSON 생성 (--metafile)
     metafile: bool = false,
-    /// `--mangle-report=<path>` — mangler property 측정 JSON 저장 (#1760).
-    /// `minify_identifiers=true` 일 때만 의미 있음 (그 외에는 빈 report).
+    /// Collect mangling statistics as owned JSON on BundleResult (#1760).
+    mangle_report: bool = false,
+    /// Compatibility for Zig callers. A non-null path requests collection only.
+    /// The host owns the destination and decides whether to publish the report.
     mangle_report_path: ?[]const u8 = null,
     /// #3423 P2-3: MF 무결성 sidecar Ed25519 서명 키(raw 32B seed base64
     /// 파일). null=서명 미산출(opt-in).
@@ -460,7 +426,9 @@ pub const BundleOptions = struct {
     compiled_cache: ?*@import("compiled_cache.zig").CompiledOutputCache = null,
     /// #4438 디스크 캐시 모듈 store(parse/semantic 영속화) — 테스트/직접 주입용 포인터(caller 소유).
     /// 일반 경로는 아래 `disk_cache_dir` 로 bundler 가 내부 store(`owned_disk_cache`)를 생성/소유한다.
-    disk_module_cache: ?*@import("disk_module_store.zig").DiskModuleStore = null,
+    disk_module_cache: ?*@import("adapters/module_cache.zig").DiskStore = null,
+    /// Borrowed, host-supplied cache. Takes precedence over disk configuration.
+    module_cache: ?ModuleCache = null,
     /// #4438 디스크 캐시 디렉토리(opt-in, 정식 표면). non-null 이면 bundler 가 그 경로에
     /// DiskModuleStore 를 생성해 parse/semantic 을 영속화 → 다음 cold build 가 parse 스킵(hit).
     /// CLI `--disk-cache`(기본 node_modules/.cache/zntc) / `--cache-dir <path>`, config·NAPI `cache`.
@@ -516,6 +484,10 @@ pub const BundleOptions = struct {
     /// null이면 엔트리 포인트들의 공통 부모 디렉토리를 자동 계산.
     preserve_modules_root: ?[]const u8 = null,
 
+    pub fn isPolyfill(self: *const BundleOptions, path: []const u8) bool {
+        return @import("../util/string_list.zig").contains(self.polyfills, path);
+    }
+
     pub const AliasEntry = types.AliasEntry;
 };
 
@@ -540,8 +512,10 @@ pub const BundleResult = struct {
     outputs_by_format: ?[]types.FormatOutput = null,
     /// 빌드 중 발생한 진단 메시지들. deep copy — 내부 문자열도 allocator 소유.
     diagnostics: ?[]OwnedDiagnostic,
-    /// 번들에 포함된 모든 모듈의 절대 경로. allocator 소유. dev server watch용.
+    /// Watch inputs, including worker subgraphs and explicit polyfills. Allocator owned.
     module_paths: ?[]const []const u8 = null,
+    /// Aliases the suffix of module_paths outside the parent's HMR registry.
+    full_reload_inputs: []const []const u8 = &.{},
     /// PR-3b-iii (lazy compilation): 이 빌드에서 미파싱 lazy seed 로 남은 동적 import
     /// 타겟들의 절대 경로(`graph.lazy_seeds[].path`). `lazy_compilation` 빌드에서만 채워짐
     /// (아니면 null). dev server 가 on-demand 라우트의 *역참조* 에 쓴다 — 요청된 청크 이름
@@ -560,6 +534,8 @@ pub const BundleResult = struct {
     rn_asset_metadata: ?[]RnAssetMetadata = null,
     /// metafile JSON (--metafile). allocator 소유.
     metafile_json: ?[]const u8 = null,
+    /// Optional statistics, never part of JS output files or asset byte counts.
+    mangle_report_json: ?[]const u8 = null,
     /// 파이프라인 단계별 타이밍 (ns). 항상 측정 — 워치 모드 관측성용.
     timings: BundleTimings = .{},
     /// 증분 빌드에서 실제로 재파싱된 모듈 수.
@@ -675,6 +651,7 @@ pub const BundleResult = struct {
             allocator.free(metas);
         }
         if (self.metafile_json) |mf| allocator.free(mf);
+        if (self.mangle_report_json) |json| allocator.free(json);
         if (self.rename_snapshot) |snap| {
             // arena 소유 — caller 가 move 하지 않았으면 여기서 해제. const-self 라 로컬
             // 복사본에 대고 deinit (arena 핸들은 값이라 복사돼도 같은 backing 을 가리킴).
@@ -683,12 +660,15 @@ pub const BundleResult = struct {
         }
     }
 
-    pub fn hasErrors(self: *const BundleResult) bool {
-        const diags = self.diagnostics orelse return false;
-        for (diags) |d| {
-            if (d.severity == .@"error") return true;
+    pub fn requiresFullReload(self: *const BundleResult, changed: []const []const u8) bool {
+        for (changed) |path| {
+            if (@import("../util/string_list.zig").contains(self.full_reload_inputs, path)) return true;
         }
         return false;
+    }
+
+    pub fn hasErrors(self: *const BundleResult) bool {
+        return @import("diagnostic_policy.zig").firstError(self.getDiagnostics(), .all) != null;
     }
 
     pub fn getDiagnostics(self: *const BundleResult) []const OwnedDiagnostic {
@@ -817,6 +797,57 @@ fn copyDiagnostics(
     }
 }
 
+/// A failed input still needs diagnostics and a complete watch set so that
+/// the graph can be rebuilt once the file appears. Both outlive the graph.
+fn snapshotInputs(
+    allocator: std.mem.Allocator,
+    graph: *ModuleGraph,
+    linker: ?*const Linker,
+    polyfills: []const []const u8,
+    worker_inputs: *std.ArrayList([]const u8),
+) !BundleResult {
+    var snapshot: BundleResult = .{ .output = "", .diagnostics = null };
+    errdefer snapshot.deinit(allocator);
+    const link_diags = if (linker) |l| l.fatal_diagnostics.items else &.{};
+    const total = graph.diagnostics.items.len + link_diags.len;
+    if (total > 0) {
+        const diags = try allocator.alloc(BundleResult.OwnedDiagnostic, total);
+        errdefer allocator.free(diags);
+        var filled: usize = 0;
+        errdefer for (diags[0..filled]) |d| {
+            allocator.free(d.message);
+            allocator.free(d.file_path);
+            if (d.suggestion) |s| allocator.free(s);
+        };
+        try copyDiagnostics(allocator, diags, graph.diagnostics.items, &filled, graph);
+        try copyDiagnostics(allocator, diags, link_diags, &filled, graph);
+        snapshot.diagnostics = diags;
+    }
+    const count = graph.moduleCount() + polyfills.len + worker_inputs.items.len;
+    if (count > 0) {
+        const paths = try allocator.alloc([]const u8, count);
+        errdefer allocator.free(paths);
+        var filled: usize = 0;
+        errdefer for (paths[0..filled]) |p| allocator.free(p);
+        var it = graph.modulesIterator();
+        while (it.next()) |m| {
+            // Strip ?raw and ?url so the watcher sees the disk path (#4467).
+            paths[filled] = try allocator.dupe(u8, m.diskPath());
+            filled += 1;
+        }
+        const reload_start = filled;
+        for (polyfills) |path| {
+            paths[filled] = try allocator.dupe(u8, path);
+            filled += 1;
+        }
+        @memcpy(paths[filled..], worker_inputs.items);
+        worker_inputs.clearRetainingCapacity();
+        snapshot.module_paths = paths;
+        snapshot.full_reload_inputs = paths[reload_start..];
+    }
+    return snapshot;
+}
+
 /// `ZNTC_DEBUG=module_stats` 진단: 모듈 분류 히스토그램 (docs/DEBUG.md §1).
 /// node_modules dep 중 JSX/decorator/TS-feature 없는 모듈이 얼마나 되고 그 중 semantic 데이터를
 /// 들고 있는지 = 모듈당 작업(semantic/metadata)이 어디 쏠려있는지 파악용.
@@ -916,7 +947,7 @@ pub const Bundler = struct {
     mf_eff_globals: ?[]const types.GlobalEntry = null,
     /// #4438 `disk_cache_dir` 가 주어지면 bundler 가 생성/소유하는 DiskModuleStore. graph 에
     /// 포인터로 주입되고 deinit 가 유일 free 지점. `disk_module_cache`(직접 주입)보다 우선.
-    owned_disk_cache: ?@import("disk_module_store.zig").DiskModuleStore = null,
+    owned_disk_cache: ?@import("adapters/module_cache.zig").DiskStore = null,
 
     /// platform=react-native → Hermes unsupported matrix로 덮어쓰기.
     /// 사용자가 --target으로 지정한 값은 무시된다 (Hermes는 ES 버전으로 표현 불가능한
@@ -1284,7 +1315,7 @@ pub const Bundler = struct {
     }
 
     /// Worker 파일을 별도 번들로 빌드한다.
-    fn buildWorker(self: *Bundler, io: std.Io, worker_path: []const u8, format: EmitOptions.Format, parent_graph: *ModuleGraph, explicit_run_before_main: []const []const u8, inline_polyfills: []const EmitOptions.PolyfillEntry) !?WorkerBuildResult {
+    fn buildWorker(self: *Bundler, io: std.Io, worker_path: []const u8, format: EmitOptions.Format, parent_graph: *ModuleGraph, explicit_run_before_main: []const []const u8, inline_polyfills: []const EmitOptions.PolyfillEntry, worker_inputs: *std.ArrayList([]const u8)) !?WorkerBuildResult {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const arena_alloc = arena.allocator();
@@ -1325,58 +1356,10 @@ pub const Bundler = struct {
         var worker_graph = ModuleGraph.init(arena_alloc, &worker_resolve_cache);
         // Dependency scanning evaluates require.context arguments and dead branches
         // before the transform applies defines (#4603).
-        worker_graph.defines = self.options.define;
-        // Inject roots execute independently in each worker realm (#4603).
+        application.configureGraph(&worker_graph, &worker_context.options, worker_context.buildTransformOptionsBase(format));
         worker_graph.inject_files = parent_graph.inject_files;
-        // Parent automatic polyfill roots belong to its own usage plan.
         worker_graph.run_before_main_files = explicit_run_before_main;
         worker_graph.runtime_polyfills = parent_graph.runtime_polyfills;
-        worker_graph.loader_overrides = self.options.loader_overrides;
-        worker_graph.public_path = self.options.public_path;
-        // asset 관련 옵션이 worker graph 에 빠져 있으면 worker 번들만 ModuleGraph 의
-        // 하드코딩 기본값으로 되돌아간다 — `--asset-inline-limit=0` 을 줘도 worker
-        // 안에서는 인라인되고, `--asset-names` 패턴도 무시된다 (#4466).
-        worker_graph.asset_names = self.options.asset_names;
-        worker_graph.asset_inline_limit = self.options.asset_inline_limit;
-        worker_graph.asset_registry = self.options.asset_registry;
-        worker_graph.project_root = self.options.project_root;
-        worker_graph.pure = self.options.pure;
-        worker_graph.ignore_annotations = self.options.ignore_annotations;
-        worker_graph.plugins = self.options.plugins;
-        worker_graph.max_threads = self.options.max_threads;
-        worker_graph.flow = self.options.flow;
-        worker_graph.jsx_in_js = self.options.jsx_in_js;
-        worker_graph.jsx_runtime = self.options.jsx_runtime;
-        worker_graph.jsx_import_source = self.options.jsx_import_source;
-        // #1961: worker 모듈도 transformer pre-pass 가 동일 옵션 사용 — drift 방지.
-        worker_graph.worklet_transform = self.options.worklet_transform;
-        worker_graph.codegen_transform = self.options.codegen_transform;
-        worker_graph.preserve_safe_plugins = self.options.preserve_safe_plugins;
-        worker_graph.react_refresh = self.options.react_refresh;
-        worker_graph.styled_components = self.options.styled_components;
-        worker_graph.styled_components_ssr = self.options.styled_components_ssr;
-        worker_graph.styled_components_minify = self.options.styled_components_minify;
-        worker_graph.styled_components_file_name = self.options.styled_components_file_name;
-        worker_graph.styled_components_pure = self.options.styled_components_pure;
-        worker_graph.styled_components_namespace = self.options.styled_components_namespace;
-        worker_graph.styled_components_meaningless_file_names = self.options.styled_components_meaningless_file_names;
-        worker_graph.styled_components_top_level_import_paths = self.options.styled_components_top_level_import_paths;
-        worker_graph.styled_components_css_prop = self.options.styled_components_css_prop;
-        worker_graph.emotion = self.options.emotion;
-        worker_graph.emotion_auto_label = self.options.emotion_auto_label;
-        worker_graph.emotion_source_map = self.options.emotion_source_map;
-        worker_graph.emotion_label_format = self.options.emotion_label_format;
-        worker_graph.emotion_extra_css_sources = self.options.emotion_extra_css_sources;
-        worker_graph.emotion_extra_styled_sources = self.options.emotion_extra_styled_sources;
-        worker_graph.code_splitting = worker_context.options.code_splitting;
-        worker_graph.preserve_modules = worker_context.options.preserve_modules;
-        worker_graph.pm_cjs_module_environments = worker_context.options.preserve_modules and format == .cjs;
-        worker_graph.pm_cjs_default_bindings = worker_context.options.preserve_modules and format == .cjs and
-            (worker_context.options.output_exports == .auto or worker_context.options.output_exports == .default_);
-        worker_graph.inline_dynamic_imports = worker_context.options.inline_dynamic_imports;
-        worker_graph.minify_identifiers = self.options.minify_identifiers;
-        // #4598: worker 는 자기 자신의 방출 format(`workerFormat()`) 으로 판정해야 한다.
-        worker_graph.transform_options_base = worker_context.buildTransformOptionsBase(format);
         defer worker_graph.deinit();
 
         const entry_path = try arena_alloc.dupe(u8, worker_path);
@@ -1386,34 +1369,23 @@ pub const Bundler = struct {
             _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
             return err;
         };
-        try rejectUnsupportedLoopPublication(&worker_graph);
+        // The parent watches these paths even when a worker diagnostic blocks
+        // publication. Copy them before the worker arena goes away.
+        try worker_inputs.ensureUnusedCapacity(self.allocator, worker_graph.moduleCount());
+        var worker_modules = worker_graph.modulesIterator();
+        while (worker_modules.next()) |module| {
+            worker_inputs.appendAssumeCapacity(try self.allocator.dupe(u8, module.diskPath()));
+        }
+        try @import("diagnostic_policy.zig").rejectUnsupportedTransforms(worker_graph.diagnostics.items);
         if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items)) return null;
 
-        const worker_run_before_main = if (worker_graph.runtime_polyfill_roots.items.len == 0)
-            explicit_run_before_main
-        else blk: {
-            const roots = worker_graph.runtime_polyfill_roots.items;
-            const merged = try arena_alloc.alloc([]const u8, roots.len + explicit_run_before_main.len);
-            @memcpy(merged[0..roots.len], roots);
-            @memcpy(merged[roots.len..], explicit_run_before_main);
-            break :blk merged;
-        };
+        const worker_run_before_main = try application.startupOrder(arena_alloc, worker_graph.runtime_polyfill_roots.items, explicit_run_before_main);
         worker_graph.run_before_main_files = worker_run_before_main;
 
         // 링킹
-        var worker_linker = Linker.initWithGlobalIdentifiers(arena_alloc, &worker_graph, format, worker_context.options.global_identifiers);
-        // #1621: worker 청크도 minify 시 preamble 축약 이름 사용.
-        worker_linker.minify_whitespace = self.options.minify_whitespace;
-        worker_linker.keep_names = self.options.keep_names;
-        worker_linker.configurable_exports = self.options.configurable_exports;
-        worker_linker.iife_globals = worker_context.options.globals;
-        worker_linker.shim_missing_exports = worker_context.options.shim_missing_exports or worker_context.options.platform == .react_native;
-        worker_linker.strict_execution_order = worker_context.options.strict_execution_order;
-        worker_linker.verbatim_module_syntax = worker_context.options.verbatim_module_syntax;
-        worker_linker.inline_requires = self.options.platform == .react_native;
-        if (self.options.mf) |*m| worker_linker.mf_remotes = m.remotes; // PR-1 (#3459) 일관
+        var worker_linker = application.initLinker(arena_alloc, &worker_graph, &worker_context.options, .worker, null);
         defer worker_linker.deinit();
-        linkAndLowerLegacy(&worker_linker) catch |err| {
+        application.linkAndLowerLegacy(&worker_linker) catch |err| {
             if (err == error.OutOfMemory) return err;
             _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
             _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
@@ -1547,20 +1519,11 @@ pub const Bundler = struct {
         var t_shake: u64 = 0;
         var t_emit: u64 = 0;
 
-        // Plugin lifecycle (#2156): buildStart 즉시, buildEnd 는 정상 path 끝 또는 errdefer.
-        // closeBundle 은 NAPI 경유 시 JS layer (writeOutputFiles 후) 가 dispatch — Rollup
-        // 의미 ("write 완료 후") 보존. native Plugin 의 closeBundle 만 여기서 호출.
-        // watch 모드 (incremental) 는 매 rebuild 마다 bundle() 재호출 → 자연스럽게 매번 dispatch.
-        // errdefer 를 buildStart 호출 *전* 에 등록 — buildStart 가 throw 해도 cleanup 경로 실행.
-        const lifecycle_runner = plugin_mod.PluginRunner.init(self.options.plugins);
-        // catastrophic error path — build_error 추출 불가하므로 null 전달.
-        errdefer {
-            lifecycle_runner.runBuildEnd(null);
-            lifecycle_runner.runCloseBundle();
-        }
+        var lifecycle = application.Lifecycle.init(self.options.plugins);
+        defer lifecycle.finish(null);
         var build_start_ctx: plugin_mod.HookContext = .{};
         defer build_start_ctx.deinit();
-        try lifecycle_runner.runBuildStart(&build_start_ctx);
+        try lifecycle.start(&build_start_ctx);
 
         // 타이머는 항상 동작 (watch 관측성용 — HMR phaseDurations 에 노출).
         // 추가로 `profile` 모듈 activation 시 같은 구간에 .graph/.link/.shake/.emit scope 가 기록된다.
@@ -1651,7 +1614,7 @@ pub const Bundler = struct {
         // --mangle-report (#1760) property harness. main linker path 에만 연결.
         // mangle_report_enabled=false 여도 storage 는 만들어 두지만 deinit/연결 skip.
         var mangle_collector: MangleReportCollector = .init(self.allocator);
-        const mangle_report_enabled = self.options.mangle_report_path != null;
+        const mangle_report_enabled = self.options.mangle_report or self.options.mangle_report_path != null;
         defer if (mangle_report_enabled) mangle_collector.deinit();
 
         // PR-2 (#3459): 정적 remote import specifier 수집(metadata.zig 가
@@ -1724,32 +1687,38 @@ pub const Bundler = struct {
         // 복사되어 final_asset_outputs 에 합쳐지고, store 는 scratch 라 bundle() 종료 시 해제.
         var emit_store = EmitStore.init(self.allocator, self.options.asset_names);
         defer emit_store.deinit();
+        const previous_rbm = graph.run_before_main_files;
+        const previous_emit_store = graph.emit_store;
         graph.emit_store = @ptrCast(&emit_store);
+        defer if (has_external_graph) {
+            graph.emit_store = previous_emit_store;
+            graph.run_before_main_files = previous_rbm;
+        };
         graph.dev_mode = self.options.dev_mode;
         graph.incremental_mode = self.options.module_store != null or
             self.options.changed_files != null or
             self.options.compiled_cache != null;
-        // #4438 디스크 캐시: store 주입 시 키 dimension(옵션 해시·빌드 식별자)을 graph 에 배선.
-        // 디스크 키는 source_hash 기반(mtime 무관)이라 incremental_mode(=fstat) 를 켜지 않는다.
-        // 옵션 해시는 disk 전용(plugin 포인터 대신 이름+훅 — 프로세스 간 안정) 사용.
-        // disk_cache_dir(문자열, 정식 opt-in) 우선 — bundler 가 store 를 생성/소유(owned_disk_cache).
-        // 없으면 disk_module_cache(테스트 직접 주입). 둘 다 없으면 비활성.
-        const disk_cache_ptr: ?*@import("disk_module_store.zig").DiskModuleStore = blk: {
-            if (self.options.disk_cache_dir) |dir| {
-                // #4438: dirty 빌드(zts 바이너리가 dirty tree 에서 컴파일됨)는 build_id 가 변경
-                // 내용을 구분 못 해(<sha>-dirty 고정) stale 재사용 위험 → disk cache 비활성(정확성
-                // 우선, 캐시는 perf-only). 릴리스(클린) 바이너리 사용자는 무관(항상 false).
-                if (@import("../build_id.zig").isDirty()) break :blk null;
-                if (self.owned_disk_cache == null) {
-                    // build_id 네임스페이스(버전별 격리)+옛 버전 dir best-effort GC(디스크 bloat 방지).
-                    self.owned_disk_cache = @import("disk_module_store.zig").DiskModuleStore.initVersioned(self.allocator, io, dir, @import("../build_id.zig").current()) catch null;
-                }
-                if (self.owned_disk_cache) |*s| break :blk s;
-            }
-            break :blk self.options.disk_module_cache;
+        const selected_cache = @import("adapters/module_cache.zig").select(
+            self.allocator,
+            io,
+            self.options.module_cache,
+            self.options.disk_cache_dir,
+            self.options.disk_module_cache,
+            &self.owned_disk_cache,
+        );
+        const previous_cache = graph.disk_cache;
+        const previous_hash = graph.disk_options_hash;
+        const previous_id = graph.disk_compiler_build_id;
+        const previous_load = graph.disk_load_enabled;
+        defer if (has_external_graph) {
+            graph.disk_cache = previous_cache;
+            graph.disk_options_hash = previous_hash;
+            graph.disk_compiler_build_id = previous_id;
+            graph.disk_load_enabled = previous_load;
         };
-        if (disk_cache_ptr) |dc| {
-            graph.disk_cache = dc;
+        graph.disk_cache = selected_cache;
+        graph.disk_load_enabled = false;
+        if (selected_cache != null) {
             const eo = self.makeEmitOptions(self.options.format);
             graph.disk_options_hash = @import("compiled_cache.zig").computeDiskOptionsHash(&eo);
             graph.disk_compiler_build_id = @import("../build_id.zig").current();
@@ -1759,150 +1728,21 @@ pub const Bundler = struct {
             const lc = self.options.legal_comments.resolveDefault(self.options.minify_whitespace);
             graph.disk_load_enabled = lc == .@"inline" or lc == .none;
         }
-        graph.inline_dynamic_imports = self.options.inline_dynamic_imports;
-        // require.context 등 parser inline scan 의 build-time 정적 평가에 사용 (#1579 Phase 2.6)
-        graph.defines = self.options.define;
-        // #1961 PR 1f: minify_whitespace 는 graph.transform_options_base 에서 단일 source.
-        // (#1621: binary loader 의 `$tb(...)` 축약 등 graph 자체 사용처도 base 에서 read)
-        graph.loader_overrides = self.options.loader_overrides;
-        graph.public_path = self.options.public_path;
-        graph.project_root = self.options.project_root;
-        graph.asset_names = self.options.asset_names;
-        graph.asset_inline_limit = self.options.asset_inline_limit;
-        graph.asset_registry = self.options.asset_registry;
-        graph.inject_files = self.options.inject;
-        graph.run_before_main_files = self.options.run_before_main;
-        graph.runtime_polyfills = self.options.runtime_polyfills;
-        graph.pure = self.options.pure;
-        graph.ignore_annotations = self.options.ignore_annotations;
-        graph.plugins = self.options.plugins;
-        graph.max_threads = self.options.max_threads;
-        graph.flow = self.options.flow;
-        graph.jsx_in_js = self.options.jsx_in_js;
-        graph.jsx_runtime = self.options.jsx_runtime;
-        graph.jsx_import_source = self.options.jsx_import_source;
-
-        // #1961: transformer pre-pass 옵션 — graph 와 emitter 가 동일한 base 사용
-        // (drift hot spot 단일화). graph 가 직접 사용하는 일부 (worklet_transform /
-        // react_refresh / code_splitting) 만 별도 mirror.
-        graph.worklet_transform = self.options.worklet_transform;
-        graph.codegen_transform = self.options.codegen_transform;
-        graph.preserve_safe_plugins = self.options.preserve_safe_plugins;
-        graph.react_refresh = self.options.react_refresh;
-        graph.styled_components = self.options.styled_components;
-        graph.styled_components_ssr = self.options.styled_components_ssr;
-        graph.styled_components_minify = self.options.styled_components_minify;
-        graph.styled_components_file_name = self.options.styled_components_file_name;
-        graph.styled_components_pure = self.options.styled_components_pure;
-        graph.styled_components_namespace = self.options.styled_components_namespace;
-        graph.styled_components_meaningless_file_names = self.options.styled_components_meaningless_file_names;
-        graph.styled_components_top_level_import_paths = self.options.styled_components_top_level_import_paths;
-        graph.styled_components_css_prop = self.options.styled_components_css_prop;
-        graph.emotion = self.options.emotion;
-        graph.emotion_auto_label = self.options.emotion_auto_label;
-        graph.emotion_source_map = self.options.emotion_source_map;
-        graph.emotion_label_format = self.options.emotion_label_format;
-        graph.emotion_extra_css_sources = self.options.emotion_extra_css_sources;
-        graph.emotion_extra_styled_sources = self.options.emotion_extra_styled_sources;
-        graph.code_splitting = self.options.code_splitting;
-        graph.preserve_modules = self.options.preserve_modules;
-        graph.pm_cjs_module_environments = self.options.preserve_modules and self.options.format == .cjs;
-        if (self.options.module_store) |store| {
-            store.pm_cjs_module_environments = graph.pm_cjs_module_environments;
-        }
-        graph.pm_cjs_default_bindings = self.options.preserve_modules and self.options.format == .cjs and
-            (self.options.output_exports == .auto or self.options.output_exports == .default_);
-        graph.minify_identifiers = self.options.minify_identifiers;
-        // PR-3a: dev lazy compilation — discovery 가 동적 import 경계 정지(seed 등록).
+        application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format));
+        if (self.options.module_store) |store| store.pm_cjs_module_environments = graph.pm_cjs_module_environments;
         graph.lazy_compilation = self.options.lazy_compilation;
         graph.lazy_force_parse = self.options.lazy_force_parse;
-        graph.transform_options_base = self.buildTransformOptionsBase(self.options.format);
         // RFC #3933 Sub-PR-B.2: external_graph 면 deinit skip (caller 보존).
         defer if (!has_external_graph) graph.deinit();
 
-        // graph.build() 또는 buildIncremental() 호출.
-        // reparsed_count: 증분 경로(=store 전달)일 때만 set — null은 전체 파싱을 의미.
-        // reparsed_paths_out: 재파싱된 모듈의 경로 (self.allocator 소유).
-        //   HMR 페이로드 필터링용 — cache-hit 모듈은 canonical-name 비결정성으로
-        //   rebuild 간 emit 이 달라져도 HMR update 에서 제외.
-        var reparsed_count: ?usize = null;
-        var reparsed_paths_out: ?[]const []const u8 = null;
-        errdefer if (reparsed_paths_out) |paths| {
-            for (paths) |path| self.allocator.free(path);
-            self.allocator.free(paths);
-        };
-        {
-            var gb_scope = profile.begin(.graph_build);
-            defer gb_scope.end();
-            if (self.options.module_store) |store| {
-                // Phase B: preserve_topology(+external_graph) 면 위상 보존 증분 빌드(edge-reuse).
-                // 아니면 기존 buildIncremental(store cache-hit 기반). external_graph 없이
-                // preserve_topology 만 켜는 건 무의미(graph 보존이 없으면 매 빌드 cold) — 그
-                // 경우 owned graph 라 buildIncrementalPreserved 의 cold 분기가 full 로 처리.
-                const inc_result = if (self.options.preserve_topology and has_external_graph)
-                    try graph.buildIncrementalPreserved(io, self.options.entry_points, store, self.options.changed_files)
-                else
-                    try graph.buildIncremental(io, self.options.entry_points, store, self.options.changed_files);
-                // 파싱을 건너뛴 모듈의 `def_format` 을 다시 구한다 — 입력이 소스가 아니라
-                // 파일시스템 상태(package.json `"type"`)라 cache-hit 이어도 바뀔 수 있다 (#4665).
-                @import("graph/package_info.zig").refreshDefFormats(graph, io, inc_result.reparsed_indices);
-                reparsed_count = inc_result.reparsed_indices.len;
-                if (inc_result.reparsed_indices.len > 0) {
-                    const list = try self.allocator.alloc([]const u8, inc_result.reparsed_indices.len);
-                    for (inc_result.reparsed_indices, 0..) |mod_idx, i| {
-                        // HMR diff 의 source-of-truth — emit 의 `ModuleDevCode.id` (=
-                        // `makeModuleId(m.path, root_dir)`) 와 동일 형식으로 채워야 napi_entry
-                        // 의 `reparsed_set.contains(dc.id)` 필터가 매칭된다. root_dir 옵션이
-                        // 적용된 후엔 절대 경로 (`m.path`) 와 module ID (`dc.id`) 가 달라져
-                        // 모든 update 가 silent drop → "no code change" 로 관측됨.
-                        const src = if (graph.getModule(mod_idx)) |m|
-                            emitter.makeModuleId(m.path, self.options.root_dir)
-                        else
-                            "";
-                        list[i] = try self.allocator.dupe(u8, src);
-                    }
-                    reparsed_paths_out = list;
-                }
-                self.allocator.free(inc_result.reparsed_indices);
-            } else if (if (self.options.mf) |*mf| mf.exposes.len > 0 else false) {
-                // P1-3: exposes 있는 remote → exposes 를 그래프 루트에 합류
-                // (독립 루트). chunk gen entry_points 는 불변(exposes 는
-                // 동적 lazy 청크로만). host(exposes 없음)는 경로 불변.
-                const fed = @import("federation.zig");
-                const mf = &self.options.mf.?;
-                const be = try fed.entryWithExposes(io, self.allocator, mf, self.options.entry_points);
-                defer fed.freeStrList(self.allocator, be);
-                try graph.build(io, be);
-            } else {
-                try graph.build(io, self.options.entry_points);
-            }
-        }
-
-        try rejectUnsupportedLoopPublication(graph);
-
-        // Module Federation 연합 경계 식별 (#3318 P1-1). mf!=null 일 때만 —
-        // 비-MF 빌드 영향 0. 표시·안정 ID 만(분석); wrap_kind/출력 불변.
-        if (self.options.mf) |*mf| {
-            const fed = @import("federation.zig");
-            try fed.markBoundary(
-                io,
-                graph,
-                mf,
-                self.allocator,
-                self.options.entry_points,
-                self.options.preserve_modules_root,
-            );
-            // P3-4 (#3439): 소유권 경계 린트 — 경계 모듈이 host-owned
-            // store/Provider 자체 생성 시 비-차단 경고. markBoundary 직후
-            // (경계 플래그 완료, 동일 graph 순회). 빌드 영향 0(경고만).
-            fed.lintOwnershipBoundary(graph);
-        }
+        const discovery = try application.discover(self.allocator, io, graph, &self.options, has_external_graph);
+        const reparsed_count = discovery.count;
+        const reparsed_paths_out = discovery.paths;
+        errdefer discovery.deinit(self.allocator);
 
         if (graph.runtime_polyfill_roots.items.len > 0) {
             const current_rbm = self.options.run_before_main;
-            const merged = try self.allocator.alloc([]const u8, graph.runtime_polyfill_roots.items.len + current_rbm.len);
-            @memcpy(merged[0..graph.runtime_polyfill_roots.items.len], graph.runtime_polyfill_roots.items);
-            @memcpy(merged[graph.runtime_polyfill_roots.items.len..], current_rbm);
+            const merged = try application.startupOrder(self.allocator, graph.runtime_polyfill_roots.items, current_rbm);
             if (current_rbm.len > 0 and current_rbm.ptr != original_rbm.ptr) {
                 self.allocator.free(current_rbm);
             }
@@ -1916,6 +1756,11 @@ pub const Bundler = struct {
         }
 
         // Worker 별도 빌드: new Worker(new URL(...)) 패턴에서 수집된 worker 경로를 독립 IIFE로 빌드
+        var worker_inputs: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (worker_inputs.items) |path| self.allocator.free(path);
+            worker_inputs.deinit(self.allocator);
+        }
         var worker_output_map: std.StringHashMapUnmanaged([]const u8) = .empty;
         defer {
             var it = worker_output_map.valueIterator();
@@ -2020,107 +1865,13 @@ pub const Bundler = struct {
         var rename_snapshot_invalidated = false;
         var link_scope = profile.begin(.link);
         var linker: ?Linker = if (self.options.scope_hoist or self.options.dev_mode) blk: {
-            var l = Linker.initWithGlobalIdentifiers(self.allocator, graph, self.options.format, self.options.global_identifiers);
-            // Metro+Babel은 named import를 CommonJS property access로 낮추므로, export가
-            // 실제로 없어도 런타임 값은 ReferenceError가 아니라 undefined가 된다.
-            l.shim_missing_exports = self.options.shim_missing_exports or self.options.platform == .react_native;
-            l.dev_mode = self.options.dev_mode;
-            l.code_splitting = self.options.code_splitting;
-            l.entry_error_guard = self.options.entry_error_guard;
-            l.inline_requires = self.options.platform == .react_native;
-            l.strict_execution_order = self.options.strict_execution_order;
-            // #1621: preamble/metadata 가 __toESM/__toCommonJS 를 축약 이름으로 emit.
-            l.minify_whitespace = self.options.minify_whitespace;
-            l.keep_names = self.options.keep_names;
-            l.configurable_exports = self.options.configurable_exports;
-            // #1791 Phase D: value-ref 0 binding elision 정책을 transformer 와 동기화.
-            l.verbatim_module_syntax = self.options.verbatim_module_syntax;
-            // per-emit format-dependent state — setter 일원화로 emit 루프에서 매 format 마다 재호출 가능.
-            const mf_opt = self.options.mf;
-            l.setEmitFormat(self.options.format, .{
-                .iife_globals = self.options.globals,
-                .mf_remotes = if (mf_opt) |*m| m.remotes else &.{},
-                .mf_static_remotes = if (mf_opt) |_| &mf_static_remotes else null,
-                .inline_requires = self.options.platform == .react_native,
-                .entry_error_guard = self.options.entry_error_guard,
-            });
+            var l = application.initLinker(self.allocator, graph, &self.options, .entry, &mf_static_remotes);
             if (mangle_report_enabled) l.mangle_report = &mangle_collector;
             l = try linkAndLowerLegacyOwned(l);
             errdefer l.deinit();
-            if (self.options.code_splitting and !self.options.preserve_modules and !self.options.dev_mode and
-                self.options.entry_error_guard and (self.options.format == .esm or self.options.format == .cjs))
-                try @import("runtime_entry_guard_calls.zig").prepare(graph, io);
-            if (self.options.preserve_modules and !self.options.dev_mode and
-                self.options.entry_error_guard and (self.options.format == .esm or self.options.format == .cjs))
-                try @import("runtime_entry_guard_calls.zig").prepareProvider(graph, io);
-
-            try @import("guarded_import_callsite.zig").prepareClassicProvider(graph, &l, io);
-
-            // perf/hmr-link-rename-reuse: HMR-incremental 경로에서 가드 통과 시
-            // computeRenames 를 skip 하고 초기 빌드 rename_table 을 재주입한다.
-            //
-            // - capture_eligible: 스냅샷을 *만들* 수 있는 빌드(초기 dev 빌드 포함). 초기
-            //   빌드는 `skip_bundle_output=false`(full output 필요)라 capture 는 여기서 허용하되
-            //   reuse(inject)는 막는다. minify(prod-deconflict→mangle)는 rename_table 의미가
-            //   달라 제외 — dev_mode 는 minify 비활성이라 실질 무관.
-            // - reuse_eligible: 스냅샷을 *주입* 할 수 있는 빌드(skip_bundle_output=HMR-incremental).
-            // 비-dev/splitting/RN prod 는 `reuse_renames=false` 라 두 경로 모두 비활성 →
-            // 기존 computeRenames 경로 byte-identical(회귀 0).
-            const capture_eligible = self.options.reuse_renames and
-                self.options.dev_mode and
-                self.options.collect_module_codes and
-                !self.options.code_splitting and
-                !self.options.minify_identifiers;
-            const reuse_eligible = capture_eligible and self.options.skip_bundle_output;
-            var can_reuse = false;
-            if (reuse_eligible) {
-                if (self.options.preserved_renames) |snap| {
-                    const guard_ok = blk_guard: {
-                        var g = profile.begin(.link_rename_reuse_guard);
-                        defer g.end();
-                        break :blk_guard l.renameReuseGuard(snap);
-                    };
-                    if (guard_ok) {
-                        var inj = profile.begin(.link_inject_renames);
-                        defer inj.end();
-                        try l.injectPreservedRenames(snap);
-                        can_reuse = true;
-                    }
-                }
-            }
-
-            // Phase 3b (#1328): populateReExportAliases 가 canonical_name 을 채우려면
-            // computeRenames 이후여야 한다. populateImportSymbols / NamespaceAccesses /
-            // SymbolRefCounts (tree-shaking companion metric) 까지 한 번에 묶어 emit.
-            // 재사용 시 compute_renames=false — injectPreservedRenames 가 이미 rename_table 을
-            // 채웠고, populate* 는 fresh graph 대상으로 그대로 실행(cross-module 이름 생성에 필요).
-            const did_compute_renames = !self.options.code_splitting and !can_reuse;
-            try l.finalize(.{
-                .compute_renames = did_compute_renames,
-                // (#4532 증상1 minify) preserve-modules 는 per-chunk computeChunkMangling(모든
-                // 모듈이 자기 청크)이 mangle 을 전담하므로 finalize 의 전역 mangle 은 중복
-                // (rename_table 을 청크마다 clear·재계산). code_splitting 이 did_compute_renames
-                // 로 전역 pass 를 통째로 건너뛰는 것과 같은 이유 — 여기선 computeRenames 는 유지하고
-                // (일부 populate* 가 canonical 을 참조) 낭비되는 mangle 만 끈다.
-                .compute_mangling = self.options.minify_identifiers and !will_tree_shake and
-                    !self.options.preserve_modules,
-                // reuse-hit 만 ref_count populate skip. splitting(can_reuse=false)은 per-chunk
-                // mangling 이 ref_count 를 소비하므로 반드시 populate(byte-identical 보존).
-                .skip_ref_counts = can_reuse,
-            });
-
-            // computeRenames 가 실제 실행됐을 때만 스냅샷 박제(초기/fallback). 재사용-hit 는
-            // 새 deconflict 가 없으니 caller 의 기존 스냅샷을 유지(여기 null).
-            // F5: buildRenameSnapshot 이 null 을 반환하면(불완전 스냅샷 폐기) capture 실패다.
-            // 이때 rename_snapshot_out 은 null 로 두되 invalidated 플래그를 켜, caller 가
-            // reuse-hit(=유지)과 구분해 stale preserved 를 drop 하게 한다.
-            if (did_compute_renames and capture_eligible) {
-                if (try l.buildRenameSnapshot(self.allocator)) |snap| {
-                    rename_snapshot_out = snap;
-                } else {
-                    rename_snapshot_invalidated = true;
-                }
-            }
+            const names = try application.prepareNames(self.allocator, io, &l, &self.options, will_tree_shake);
+            rename_snapshot_out = names.snapshot;
+            rename_snapshot_invalidated = names.invalidated;
             break :blk l;
         } else null;
         defer if (linker) |*l| l.deinit();
@@ -2134,101 +1885,19 @@ pub const Bundler = struct {
         // 2.5. Tree-shaking (scope_hoist + tree_shaking 둘 다 켜져 있을 때)
         // dev_mode에서는 tree-shaking 스킵 (개발 중 모든 코드 필요)
         var shake_scope = profile.begin(.shake);
-        var shaker: ?TreeShaker = if (will_tree_shake) blk: {
-            var s = blk_init: {
-                var init_scope = profile.begin(.shake_init);
-                defer init_scope.end();
-                break :blk_init try TreeShaker.init(self.allocator, graph, &(linker.?));
-            };
-            {
-                var analyze_scope = profile.begin(.shake_analyze);
-                defer analyze_scope.end();
-                try s.analyze(self.options.entry_points);
-            }
-            var facade_guard_demand = false;
-            if (linker) |*l| facade_guard_demand = try emitter.needsPreservedDefaultFacadeGuard(graph, l, self.options, &s);
-            if (graph.entry_guard_invocations.items.len != 0 or facade_guard_demand)
-                try @import("runtime_entry_guard_ast.zig").activate(graph, &s);
-
-            // metadata builder + collectUnifiedInput 가 `Module.is_included` 를 신뢰해
-            // tree-shake 된 모듈의 preamble emit + mangle candidate 를 건너뛸 수 있도록
-            // plug. post-shake finalize 보다 먼저 켜 두어야 collectUnifiedInput 가드가
-            // 활성화된다.
-            if (linker) |*l| l.tree_shaker_active = true;
-            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateBundleInterop(graph, l, &s, self.options.format, self.options.output_exports);
-            try @import("pm_dynamic_namespace.zig").lower(graph, self.options.format);
-            if (linker) |*l| try @import("interop_callsite.zig").lower(graph, l, &s);
-            if (linker) |*l| try @import("static_import_callsite.zig").lower(graph, l);
-            if (linker) |*l| try @import("guarded_import_callsite.zig").lower(graph, l, &s);
-            if (!self.options.code_splitting and self.options.format != .esm) {
-                if (try @import("strict_function_context.zig").lower(graph, &s)) s.ast_mutated_after_link = true;
-                if (linker) |*l| try l.publishCanonicalStrictFunctionReceipts();
-            }
-
-            // ast mutation 이 있었거나 mangle 을 일부러 미뤘던 경우 (will_tree_shake)
-            // tree-shake 결과 (`is_included`) 를 반영해 한 번만 mangle 한다.
-            const need_post_shake_finalize = !self.options.code_splitting and
-                (s.ast_mutated_after_link or will_tree_shake);
-            if (need_post_shake_finalize) {
-                var post_link_scope = profile.begin(.shake_post_link_finalize);
-                defer post_link_scope.end();
-                if (self.options.minify_identifiers) {
-                    // Mangling ranks depend on fresh semantic symbol IDs and ref counts.
-                    try (&(linker.?)).finalize(.{
-                        .compute_renames = true,
-                        .compute_mangling = true,
-                        .clear_first = true,
-                        .populate_namespace_accesses = false,
-                    });
-                } else if (graph.dynamic_import_ast_provider != null and graph.dynamic_import_ast_provider.?.active) {
-                    try (&(linker.?)).finalize(.{ .compute_renames = true, .compute_mangling = false, .clear_first = true });
-                } else if (s.ast_mutated_after_link) {
-                    // Tree-shake constant folding only removes/replaces references. Graph
-                    // resync preserves existing canonical names, so emit only needs import
-                    // and re-export metadata refreshed for the final AST snapshot.
-                    const l = &(linker.?);
-                    l.populateReExportAliases();
-                    l.populateImportSymbols();
-                    // Producer edits preserve the same semantic IDs; there
-                    // is no post-analysis rename correspondence to apply.
-                    // Semantic refresh can reassign graph-owned CJS runtime
-                    // SymbolIds. Re-discover the factory and restore its
-                    // helper-local rename entries after stale module entries
-                    // have been replaced.
-                    try l.prepareCjsRuntimeInternalNames();
-                    // The ESM factory identity moves the same way (#5629).
-                    try l.prepareEsmRuntimeName();
-                }
-            }
-            break :blk s;
-        } else null;
-        if (!will_tree_shake) {
-            var facade_guard_demand = false;
-            if (linker) |*l| facade_guard_demand = try emitter.needsPreservedDefaultFacadeGuard(graph, l, self.options, null);
-            if (graph.entry_guard_invocations.items.len != 0 or facade_guard_demand)
-                try @import("runtime_entry_guard_ast.zig").activate(graph, null);
-            if (linker) |*l| try @import("emitter/runtime_helpers.zig").activateBundleInterop(graph, l, null, self.options.format, self.options.output_exports);
-            if (linker) |*l| {
-                try @import("pm_dynamic_namespace.zig").lower(graph, self.options.format);
-                try @import("interop_callsite.zig").lower(graph, l, null);
-                try @import("static_import_callsite.zig").lower(graph, l);
-                try @import("guarded_import_callsite.zig").lower(graph, l, null);
-                const strict_changed = if (!self.options.code_splitting and self.options.format != .esm) try @import("strict_function_context.zig").lower(graph, null) else false;
-                try l.publishCanonicalStrictFunctionReceipts();
-                if (strict_changed or (graph.dynamic_import_ast_provider != null and graph.dynamic_import_ast_provider.?.active)) try l.finalize(.{ .compute_renames = true, .compute_mangling = self.options.minify_identifiers, .clear_first = true });
-            }
-        }
-        // tree_shaker pointer 를 linker 로 전달 — namespace force_inline 결정 (3 caller
-        // in metadata.zig) 이 `isExportUsed` 로 transitively used 검사. unused
-        // namespace re-export 의 X_ns inline literal 생성 skip.
-        // clear defer 가 LIFO 로 shaker.deinit 보다 먼저 실행돼 dangling 방지.
+        var shaker: ?TreeShaker = null;
+        defer if (shaker) |*active| active.deinit();
         defer if (linker) |*l| {
-            l.tree_shaker = null;
+            l.reachability = null;
         };
-        defer if (shaker) |*s| s.deinit();
-        if (linker) |*l| if (shaker) |*s| {
-            l.tree_shaker = s;
-        };
+        if (will_tree_shake) {
+            shaker = try application.analyze(self.allocator, graph, &linker.?, self.options.entry_points);
+        }
+        if (linker) |*l| {
+            try application.prepareEmission(graph, l, &self.options, if (shaker) |*active| active else null);
+        } else if (graph.entry_guard_invocations.items.len != 0) {
+            try @import("runtime_entry_guard_ast.zig").activate(graph, null);
+        }
 
         if (timer_last) |last| {
             t_shake = @intCast(@max(0, last.untilNow(io, .awake).toNanoseconds()));
@@ -2268,10 +1937,31 @@ pub const Bundler = struct {
             polyfill_entries.deinit(self.allocator);
         }
         var polyfill_scope = profile.begin(.emit_polyfill);
+        errdefer polyfill_scope.end();
         for (self.options.polyfills) |poly_path| {
-            const raw = std.Io.Dir.cwd().readFileAlloc(io, poly_path, self.allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
-                std.log.err("zntc: cannot read polyfill file '{s}': {}", .{ poly_path, err });
-                continue;
+            const raw = fs.readBytes(io, self.allocator, poly_path, 10 * 1024 * 1024) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                const message = try std.fmt.allocPrint(self.allocator, "Cannot read polyfill file '{s}' ({s})", .{ poly_path, @errorName(err) });
+                defer self.allocator.free(message);
+                try graph.addOwnedDiagnostic(.{
+                    .code = .read_error,
+                    .severity = .@"error",
+                    .blocks_output = true,
+                    .file_path = poly_path,
+                    .span = @import("../lexer/token.zig").Span.EMPTY,
+                    .step = .emit,
+                    .message = message,
+                });
+                // No worker, script or asset may be emitted with a missing prelude.
+                var failure = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, self.options.polyfills, &worker_inputs);
+                failure.outputs = &.{};
+                failure.reparsed_modules = reparsed_count;
+                failure.reparsed_paths = reparsed_paths_out;
+                failure.rename_snapshot_invalidated = true;
+                if (rename_snapshot_out) |*snapshot| snapshot.deinit();
+                polyfill_scope.end();
+                lifecycle.finish(&graph.diagnostics.items[graph.diagnostics.items.len - 1]);
+                return failure;
             };
             const basename = std.fs.path.basename(poly_path);
             // 폴리필은 모듈 그래프를 우회해 여기서 직접 읽어 prepend 된다. Flow strip 과
@@ -2309,17 +1999,19 @@ pub const Bundler = struct {
                     break :blk raw;
                 };
                 self.allocator.free(raw);
-                // result.code 를 content 로 인계. TranspileResult.deinit 은 code 까지 free 하므로
-                // code 를 복사해 content 로 쓰고 result 전체를 deinit 한다 — sourcemap/diagnostics/
-                // line_offsets 누수 방지(#3649 후속). 직접 필드 free 는 누락 위험이 있어 deinit 에 일임.
-                const code = self.allocator.dupe(u8, result.code) catch break :blk result.code;
+                // Move code and release the remaining transpile metadata (#3649).
+                const code = result.code;
+                result.code = "";
                 result.deinit(self.allocator);
                 break :blk code;
             } else raw;
+            errdefer self.allocator.free(content);
+            const path = try self.allocator.dupe(u8, poly_path);
+            errdefer self.allocator.free(path);
             try polyfill_entries.append(self.allocator, .{
                 .name = basename,
                 .content = content,
-                .path = try self.allocator.dupe(u8, poly_path),
+                .path = path,
             });
         }
         polyfill_scope.end();
@@ -2377,7 +2069,7 @@ pub const Bundler = struct {
                 // 같은 worker 파일이 여러 곳에서 참조되면 한 번만 빌드
                 if (!worker_output_map.contains(we.resolved_path)) {
                     const worker_format = self.workerFormatFor(!classic_workers.contains(we.resolved_path));
-                    const worker_result = try self.buildWorker(io, we.resolved_path, worker_format, graph, original_rbm, polyfill_entries.items) orelse {
+                    const worker_result = try self.buildWorker(io, we.resolved_path, worker_format, graph, original_rbm, polyfill_entries.items, &worker_inputs) orelse {
                         try failed_worker_paths.put(self.allocator, we.resolved_path, {});
                         continue;
                     };
@@ -2440,11 +2132,11 @@ pub const Bundler = struct {
                 // fs.realpath / fs.readFile 통과 → wasm VirtualFS 호환 (#1885 Phase 2).
                 if (fs.realpath(io, self.allocator, full_path)) |real| {
                     defer self.allocator.free(real);
-                    if (fs.readFile(io, self.allocator, real, 1024 * 1024)) |r| break :blk2 r.contents else |_| {}
+                    if (fs.readBytes(io, self.allocator, real, 1024 * 1024)) |bytes| break :blk2 bytes else |_| {}
                 } else |_| {}
                 if (fs.realpath(io, self.allocator, dev_path)) |real| {
                     defer self.allocator.free(real);
-                    if (fs.readFile(io, self.allocator, real, 1024 * 1024)) |r| break :blk2 r.contents else |_| {}
+                    if (fs.readBytes(io, self.allocator, real, 1024 * 1024)) |bytes| break :blk2 bytes else |_| {}
                 } else |_| {}
                 std.log.warn("zntc: react-refresh not found — install react-refresh for HMR", .{});
                 break :blk;
@@ -2461,8 +2153,9 @@ pub const Bundler = struct {
                 "__g.__REACT_REFRESH_RUNTIME__ = __r;" ++
                 "if (__r.injectIntoGlobalHook) __r.injectIntoGlobalHook(__g);" ++
                 "})();\n";
+            defer self.allocator.free(raw);
             const wrapped = std.mem.concat(self.allocator, u8, &.{ preamble, raw, epilogue }) catch break :blk;
-            self.allocator.free(raw);
+            errdefer self.allocator.free(wrapped);
             try polyfill_entries.append(self.allocator, .{
                 .name = "react-refresh-runtime",
                 .content = wrapped,
@@ -2540,6 +2233,18 @@ pub const Bundler = struct {
             dev_emit_opts.react_refresh = self.options.react_refresh;
             dev_emit_opts.collect_module_codes = self.options.collect_module_codes;
             dev_emit_opts.skip_bundle_output = self.options.skip_bundle_output;
+            // An inline prelude or a worker URL cannot be delivered as a
+            // per-module HMR update. They need a complete parent bundle.
+            if (self.options.changed_files) |changed| {
+                for ([_][]const []const u8{ self.options.polyfills, worker_inputs.items }) |paths| {
+                    for (paths) |path| {
+                        if (changed.contains(path)) {
+                            dev_emit_opts.skip_bundle_output = false;
+                            break;
+                        }
+                    }
+                }
+            }
             dev_emit_opts.polyfills = polyfill_entries.items;
             dev_emit_opts.run_before_main = self.options.run_before_main;
             dev_emit_opts.worker_map_per_module = &worker_map_per_module;
@@ -2880,44 +2585,9 @@ pub const Bundler = struct {
         // 이 `t_graph/t_link/t_shake/t_emit` 은 `BundleResult.timings` 를 채워
         // NAPI `WatchRebuildEvent.phaseDurations` 로 노출 (HMR 관측성).
 
-        // 4. 진단 메시지 deep copy (graph.deinit 후에도 문자열 유효하도록).
-        // graph.diagnostics + linker.fatal_diagnostics (IIFE unresolved 등, #1791) 병합.
-        const link_diag_len = if (linker) |*l| l.fatal_diagnostics.items.len else 0;
-        const diagnostics: ?[]BundleResult.OwnedDiagnostic = if (graph.diagnostics.items.len > 0 or link_diag_len > 0) blk: {
-            const total = graph.diagnostics.items.len + link_diag_len;
-            const diags = try self.allocator.alloc(BundleResult.OwnedDiagnostic, total);
-            errdefer self.allocator.free(diags);
-            // M1 수정: 부분 할당 후 OOM 시 이미 복사한 문자열 해제
-            var filled: usize = 0;
-            errdefer for (diags[0..filled]) |d| {
-                self.allocator.free(d.message);
-                self.allocator.free(d.file_path);
-                if (d.suggestion) |s| self.allocator.free(s);
-            };
-            try copyDiagnostics(self.allocator, diags, graph.diagnostics.items, &filled, graph);
-            if (linker) |*l| {
-                try copyDiagnostics(self.allocator, diags, l.fatal_diagnostics.items, &filled, graph);
-            }
-            break :blk diags;
-        } else null;
-
-        // 5. 모듈 경로 수집 (dev server watch용)
-        const module_paths: ?[]const []const u8 = if (graph.moduleCount() > 0) blk: {
-            const paths = try self.allocator.alloc([]const u8, graph.moduleCount());
-            errdefer self.allocator.free(paths);
-            var path_count: usize = 0;
-            errdefer for (paths[0..path_count]) |p| self.allocator.free(p);
-            var it = graph.modulesIterator();
-            while (it.next()) |m| {
-                // watcher 가 실제로 stat/감시할 **디스크 경로** 여야 한다 (#4467).
-                // `?raw` / `?url` 모듈의 path 는 `/abs/x.txt?raw` 라 디스크에 없는
-                // 이름이다 — 그대로 넘기면 watcher 가 존재하지 않는 파일을 감시하고
-                // 진짜 `/abs/x.txt` 는 아무도 안 봐서, 편집해도 rebuild 가 안 걸린다.
-                paths[path_count] = try self.allocator.dupe(u8, m.diskPath());
-                path_count += 1;
-            }
-            break :blk paths;
-        } else null;
+        // 4–5. Snapshot diagnostics and watch inputs before releasing the graph.
+        const inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, self.options.polyfills, &worker_inputs);
+        errdefer inputs.deinit(self.allocator);
 
         // PR-3b-iii: lazy seed 경로 스냅샷 — dev server on-demand 역참조용. lazy_compilation
         // 빌드에서만 채운다(graph 가 deinit 되기 전 dupe). seed 가 없으면 null.
@@ -3128,7 +2798,7 @@ pub const Bundler = struct {
                 var psig: ?[]const u8 = null;
 
                 if (self.options.mf_sign_key_path) |keypath| {
-                    const key_txt = std.Io.Dir.cwd().readFileAlloc(io, keypath, self.allocator, std.Io.Limit.limited(4096)) catch
+                    const key_txt = fs.readBytes(io, self.allocator, keypath, 4096) catch
                         return error.MfSignKeyRead;
                     defer self.allocator.free(key_txt);
                     const trimmed = std.mem.trim(u8, key_txt, " \t\r\n");
@@ -3193,33 +2863,22 @@ pub const Bundler = struct {
             break :blk compact;
         } else asset_outputs;
 
-        // --mangle-report (#1760): 번들 크기 집계 후 JSON 파일 기록.
-        if (mangle_report_enabled) {
+        // The collector borrows module paths. Snapshot them before the graph
+        // transfers its modules to the incremental store. A report is optional
+        // instrumentation, so allocation failure cannot invalidate the bundle.
+        const mangle_report_json: ?[]const u8 = if (mangle_report_enabled and !module_delta and !inputs.hasErrors()) report: {
             var total_bytes: usize = output.len;
             if (outputs) |outs| {
                 total_bytes = 0;
                 for (outs) |o| total_bytes += o.contents.len;
             }
             mangle_collector.bundle_size_bytes = total_bytes;
-
-            if (self.options.mangle_report_path) |path| write_blk: {
-                const file = std.Io.Dir.cwd().createFile(io, path, .{}) catch |err| {
-                    std.log.warn("--mangle-report: cannot create '{s}': {s}", .{ path, @errorName(err) });
-                    break :write_blk;
-                };
-                defer file.close(io);
-                // 0.16: deprecatedWriter 제거 → File.writer(io, buffer) + flush.
-                var report_buf: [4096]u8 = undefined;
-                var report_fw = file.writer(io, &report_buf);
-                if (mangle_collector.writeJson(&report_fw.interface)) {
-                    report_fw.interface.flush() catch |err| {
-                        std.log.warn("--mangle-report: flush failed ({s}): {s}", .{ path, @errorName(err) });
-                    };
-                } else |err| {
-                    std.log.warn("--mangle-report: write failed ({s}): {s}", .{ path, @errorName(err) });
-                }
-            }
-        }
+            var buffer = std.Io.Writer.Allocating.init(self.allocator);
+            defer buffer.deinit();
+            mangle_collector.writeJson(&buffer.writer) catch break :report null;
+            break :report buffer.toOwnedSlice() catch null;
+        } else null;
+        errdefer if (mangle_report_json) |json| self.allocator.free(json);
 
         // 증분 빌드: graph.deinit() 전에 모듈을 store로 이전.
         // putModule이 parse_arena 소유권을 store로 가져가므로
@@ -3237,20 +2896,11 @@ pub const Bundler = struct {
             }
         }
 
-        var first_err: ?*const types.BundlerDiagnostic = null;
-        if (linker) |*l| {
-            if (l.fatal_diagnostics.items.len > 0) first_err = &l.fatal_diagnostics.items[0];
-        }
-        if (first_err == null) {
-            for (graph.diagnostics.items) |*d| {
-                if (d.severity == .@"error") {
-                    first_err = d;
-                    break;
-                }
-            }
-        }
-        lifecycle_runner.runBuildEnd(first_err);
-        lifecycle_runner.runCloseBundle();
+        const first_err = @import("diagnostic_policy.zig").buildError(
+            if (linker) |*l| l.fatal_diagnostics.items else &.{},
+            graph.diagnostics.items,
+        );
+        lifecycle.finish(first_err);
 
         // #3318 P1-6: host(mf.remotes) — 단일파일 출력에 init prelude +
         // 원격 동적 import→loadRemote 재작성. split 경로(output="" — host
@@ -3299,13 +2949,15 @@ pub const Bundler = struct {
             .sourcemap_builder = dev_sourcemap_builder,
             .outputs = outputs,
             .outputs_by_format = outputs_by_format,
-            .diagnostics = diagnostics,
-            .module_paths = module_paths,
+            .diagnostics = inputs.diagnostics,
+            .module_paths = inputs.module_paths,
+            .full_reload_inputs = inputs.full_reload_inputs,
             .lazy_seed_paths = lazy_seed_paths,
             .module_dev_codes = module_dev_codes,
             .asset_outputs = final_asset_outputs,
             .rn_asset_metadata = rn_asset_metadata_out,
             .metafile_json = metafile_json,
+            .mangle_report_json = mangle_report_json,
             .timings = .{
                 .graph_ns = t_graph,
                 .link_ns = t_link,
@@ -3703,23 +3355,6 @@ test "worker parser diagnostic final copy releases every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkWorkerParserDiagnosticFinalCopy, .{});
 }
 
-// Both entry and worker graphs need resolved imports before legacy lowering
-// and the resulting helper bindings before final naming. The caller owns the
-// linker so a worker can forward diagnostics even when lowering fails.
-fn linkAndLowerLegacy(linker: *Linker) !void {
-    try linker.link();
-    _ = try @import("graph/legacy_lexical_reads.zig").lower(linker.graph, linker);
-    _ = try @import("graph/legacy_default_names.zig").lower(linker.graph);
-}
-
-// Release a failed main-graph linker before ownership can transfer to Bundle.
-fn linkAndLowerLegacyOwned(input: Linker) !Linker {
-    var linker = input;
-    errdefer linker.deinit();
-    try linkAndLowerLegacy(&linker);
-    return linker;
-}
-
 test "legacy lexical TDZ module identity rejects ten crossed receipts and cleans a failed linker transfer" {
     const helpers = @import("test_helpers.zig");
     const Identity = @import("graph/legacy_module_identity.zig");
@@ -3949,6 +3584,93 @@ test "worker registers explicit run before main roots" {
     try std.testing.expectEqual(@as(usize, 1), outputs.len);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "beforeCount") != null);
     try std.testing.expect(std.mem.indexOf(u8, outputs[0].contents, "beforeCount") != null);
+}
+
+test "input port: a missing explicit polyfill blocks worker, assets and all JS but preserves watch inputs" {
+    const helpers = @import("test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.mjs", "import './style.css';new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});");
+    try helpers.writeFile(tmp.dir, "worker.mjs", "self.postMessage(1);");
+    try helpers.writeFile(tmp.dir, "style.css", ".marker { color: tomato }");
+    try helpers.writeFile(tmp.dir, "first.js", "globalThis.marker = true;");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    const first = try helpers.absPath(&tmp, "first.js");
+    defer a.free(first);
+    const missing = try helpers.absPath(&tmp, "missing.js");
+    defer a.free(missing);
+    for ([_]bool{ false, true }) |dev| {
+        var bundler = Bundler.init(a, .{
+            .entry_points = &.{entry},
+            .polyfills = &.{ first, missing },
+            .format = .esm,
+            .dev_mode = dev,
+            .collect_module_codes = dev,
+            .reuse_renames = dev,
+            .minify_whitespace = !dev,
+            .metafile = true,
+        });
+        defer bundler.deinit();
+        const result = try bundler.bundle(std.testing.io);
+        defer result.deinit(a);
+        try std.testing.expect(@import("publication.zig").hasBlockingError(&result));
+        try std.testing.expectEqual(1, result.getDiagnostics().len);
+        const diagnostic = result.getDiagnostics()[0];
+        try std.testing.expectEqual(BundlerDiagnostic.ErrorCode.read_error, diagnostic.code);
+        try std.testing.expect(diagnostic.blocks_output);
+        try std.testing.expectEqualStrings(missing, diagnostic.file_path);
+        try std.testing.expect(result.output.len == 0 and result.outputs.?.len == 0);
+        try std.testing.expect(result.asset_outputs == null and result.metafile_json == null);
+        try std.testing.expect(result.module_dev_codes == null and result.rename_snapshot == null);
+        for ([_][]const u8{ entry, first, missing }) |expected| {
+            for (result.module_paths.?) |path| {
+                if (std.mem.eql(u8, expected, path)) break;
+            } else return error.MissingWatchPath;
+        }
+    }
+}
+
+test "input port: aborted warm polyfill build cannot replay a consumed module from the store" {
+    const helpers = @import("test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.mjs", "const value = globalThis.token; console.log(value);");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    const polyfill = try helpers.absPath(&tmp, "polyfill.js");
+    defer a.free(polyfill);
+    var store = module_store.PersistentModuleStore.init(a);
+    defer store.deinit();
+    // The entry's mtime never changes. Success warms the store, failure consumes
+    // that entry, then recovery must reparse before normal cache hits can resume.
+    for ([_]usize{ 1, 0, 1, 0 }, 0..) |expected_reparsed, step| {
+        switch (step) {
+            0, 2 => try helpers.writeFile(tmp.dir, "polyfill.js", "globalThis.token = 42;"),
+            1 => try tmp.dir.deleteFile(std.testing.io, "polyfill.js"),
+            else => {},
+        }
+        var bundler = Bundler.init(a, .{
+            .entry_points = &.{entry},
+            .polyfills = &.{polyfill},
+            .format = .iife,
+            .dev_mode = true,
+            .module_store = &store,
+        });
+        defer bundler.deinit();
+        const result = try bundler.bundle(std.testing.io);
+        defer result.deinit(a);
+        try std.testing.expectEqual(expected_reparsed, result.reparsed_modules.?);
+        try std.testing.expectEqual(step == 1, @import("publication.zig").hasBlockingError(&result));
+        if (step == 1) {
+            try std.testing.expect(result.output.len == 0 and result.outputs.?.len == 0);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, result.output, "console.log") != null);
+            try std.testing.expect(std.mem.indexOf(u8, result.output, "globalThis.token") != null);
+        }
+    }
 }
 
 test "worker emits explicit inline polyfill files" {
@@ -4450,6 +4172,60 @@ test "worker absolute failure diagnostics follow the actual injected resolver ho
         } else {
             try std.testing.expect(result.diagnostics == null);
             try std.testing.expect(std.mem.indexOf(u8, result.output, missing) != null);
+        }
+    }
+}
+
+test "build ports tolerate cache failures and detach borrowed state across rebuilds" {
+    const helpers = @import("test_helpers.zig");
+    const a = std.testing.allocator;
+    const Fake = struct {
+        reads: *usize,
+        writes: *usize,
+        pub fn load(self: *const @This(), _: std.Io, _: std.mem.Allocator, _: std.mem.Allocator, _: u64) !?@import("module_codec.zig").DeserializedModule {
+            self.reads.* += 1;
+            return error.CacheReadFailed;
+        }
+        pub fn store(self: *const @This(), _: std.Io, _: std.mem.Allocator, _: u64, _: *const @import("../parser/ast.zig").Ast, _: *const @import("module.zig").ModuleSemanticData) !void {
+            self.writes.* += 1;
+            return error.CacheWriteFailed;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.mjs", "console.log(49281);");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var reads: usize = 0;
+    var writes: usize = 0;
+    const fake = Fake{ .reads = &reads, .writes = &writes };
+    const options = BundleOptions{ .entry_points = &.{entry}, .format = .esm, .legal_comments = .none, .max_threads = 1 };
+    var rc = Bundler.initResolveCacheFromOptions(a, options);
+    defer rc.deinit();
+    var graph = ModuleGraph.init(a, &rc);
+    defer graph.deinit();
+    graph.disk_options_hash = 123;
+    graph.disk_compiler_build_id = 456;
+    var first_reads: usize = 0;
+    var first_writes: usize = 0;
+    for ([_]bool{ true, false }) |use_cache| {
+        var bundler = Bundler.initWithGraph(a, options, &rc, &graph);
+        defer bundler.deinit();
+        if (use_cache) bundler.options.module_cache = ModuleCache.init(&fake);
+        const result = try bundler.bundle(std.testing.io);
+        defer result.deinit(a);
+        try std.testing.expect(!result.hasErrors());
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "49281") != null);
+        try std.testing.expect(graph.emit_store == null and graph.disk_cache == null and !graph.disk_load_enabled);
+        try std.testing.expectEqual(@as(u64, 123), graph.disk_options_hash);
+        try std.testing.expectEqual(@as(u64, 456), graph.disk_compiler_build_id);
+        if (use_cache) {
+            try std.testing.expect(reads > 0 and writes > 0);
+            first_reads = reads;
+            first_writes = writes;
+        } else {
+            try std.testing.expectEqual(first_reads, reads);
+            try std.testing.expectEqual(first_writes, writes);
         }
     }
 }

@@ -1685,7 +1685,7 @@ test "graph: 디스크 캐시 키 캡처 — 활성 시 모듈별 키 (#4438)" {
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = &store;
+    graph.bindModuleCache(&store);
     graph.disk_options_hash = 0x1234;
     graph.disk_compiler_build_id = 0xABCD;
 
@@ -1738,7 +1738,7 @@ test "graph: 디스크 캐시 store — build 시 모듈 영속화 + load round-
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);
     defer graph.deinit();
-    graph.disk_cache = &store;
+    graph.bindModuleCache(&store);
     graph.disk_options_hash = 0x1234;
     graph.disk_compiler_build_id = 0xABCD;
 
@@ -2020,7 +2020,7 @@ test "graph: load hit — 복원 module 이 cold parse 와 동등 + parse 스킵
         defer c1.deinit();
         var g1 = ModuleGraph.init(std.testing.allocator, &c1);
         defer g1.deinit();
-        g1.disk_cache = &store1;
+        g1.bindModuleCache(&store1);
         g1.disk_options_hash = 0x1234;
         g1.disk_compiler_build_id = 0xABCD;
         g1.disk_load_enabled = true;
@@ -2040,7 +2040,7 @@ test "graph: load hit — 복원 module 이 cold parse 와 동등 + parse 스킵
     defer c2.deinit();
     var g2 = ModuleGraph.init(std.testing.allocator, &c2);
     defer g2.deinit();
-    g2.disk_cache = &store2;
+    g2.bindModuleCache(&store2);
     g2.disk_options_hash = 0x1234; // 1st 와 같은 키 dimension → hit
     g2.disk_compiler_build_id = 0xABCD;
     g2.disk_load_enabled = true;
@@ -2067,7 +2067,7 @@ fn buildTsTypeFacts(entry: []const u8, cache_root: []const u8, expect_hit: bool)
     defer c.deinit();
     var g = ModuleGraph.init(std.testing.allocator, &c);
     defer g.deinit();
-    g.disk_cache = &store;
+    g.bindModuleCache(&store);
     g.disk_compiler_build_id = 0xABCD;
     g.disk_load_enabled = true;
     try g.build(std.testing.io, &.{entry});
@@ -2309,7 +2309,7 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
         defer c1.deinit();
         var g1 = ModuleGraph.init(std.testing.allocator, &c1);
         defer g1.deinit();
-        g1.disk_cache = &s1;
+        g1.bindModuleCache(&s1);
         g1.disk_compiler_build_id = 0xABCD;
         g1.disk_load_enabled = true;
         try g1.build(std.testing.io, &.{entry});
@@ -2322,7 +2322,7 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
     defer c2.deinit();
     var g2 = ModuleGraph.init(std.testing.allocator, &c2);
     defer g2.deinit();
-    g2.disk_cache = &s2;
+    g2.bindModuleCache(&s2);
     g2.disk_compiler_build_id = 0xABCD;
     g2.disk_load_enabled = true;
     try g2.build(std.testing.io, &.{entry});
@@ -2352,7 +2352,7 @@ test "graph: load hit 게이트 — import.meta 모듈은 load OFF (#4438 ON==OF
         defer c1.deinit();
         var g1 = ModuleGraph.init(std.testing.allocator, &c1);
         defer g1.deinit();
-        g1.disk_cache = &s1;
+        g1.bindModuleCache(&s1);
         g1.disk_compiler_build_id = 0xABCD;
         g1.disk_load_enabled = true;
         try g1.build(std.testing.io, &.{entry});
@@ -2364,7 +2364,7 @@ test "graph: load hit 게이트 — import.meta 모듈은 load OFF (#4438 ON==OF
     defer c2.deinit();
     var g2 = ModuleGraph.init(std.testing.allocator, &c2);
     defer g2.deinit();
-    g2.disk_cache = &s2;
+    g2.bindModuleCache(&s2);
     g2.disk_compiler_build_id = 0xABCD;
     g2.disk_load_enabled = true;
     try g2.build(std.testing.io, &.{entry});
@@ -2397,7 +2397,7 @@ test "graph: 진단 낸 모듈은 store skip → cache ON 2nd build 도 진단 �
         defer c1.deinit();
         var g1 = ModuleGraph.init(std.testing.allocator, &c1);
         defer g1.deinit();
-        g1.disk_cache = &s1;
+        g1.bindModuleCache(&s1);
         g1.disk_compiler_build_id = 0xABCD;
         g1.disk_load_enabled = true;
         try g1.build(std.testing.io, &.{entry});
@@ -2415,7 +2415,7 @@ test "graph: 진단 낸 모듈은 store skip → cache ON 2nd build 도 진단 �
     defer c2.deinit();
     var g2 = ModuleGraph.init(std.testing.allocator, &c2);
     defer g2.deinit();
-    g2.disk_cache = &s2;
+    g2.bindModuleCache(&s2);
     g2.disk_compiler_build_id = 0xABCD;
     g2.disk_load_enabled = true;
     try g2.build(std.testing.io, &.{entry});

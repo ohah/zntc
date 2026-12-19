@@ -27,6 +27,39 @@ const cases = [
   },
 ];
 
+test('a native async module starts its worker from the emitted artifact directory', async () => {
+  const { dir, cleanup } = await createFixture({
+    'main.mjs': 'import { value } from "./lib.mjs"; console.log(value);',
+    'lib.mjs': `
+      await using resource = { async [Symbol.asyncDispose]() { await 0; } };
+      new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+      export const value = 42;
+    `,
+    'worker.js': 'console.log("WORKER");',
+    'launch.mjs': `
+      import { Worker } from "node:worker_threads";
+      globalThis.Worker = Worker;
+      await import("./dist/bundle.mjs");
+    `,
+  });
+  try {
+    const result = await runZntc([
+      '--bundle',
+      join(dir, 'main.mjs'),
+      '--format=esm',
+      '--target=esnext',
+      '--platform=node',
+      '-o',
+      join(dir, 'dist', 'bundle.mjs'),
+    ]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const { stdout } = await runNode(join(dir, 'launch.mjs'));
+    expect(stdout.split('\n').sort()).toEqual(['42', 'WORKER']);
+  } finally {
+    await cleanup();
+  }
+});
+
 describe('ES5 module worker post-link lowering', () => {
   for (const { name, worker, dependency, expected } of cases) {
     for (const minify of [false, true]) {

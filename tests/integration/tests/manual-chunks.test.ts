@@ -316,6 +316,33 @@ describe('manualChunks NAPI bridge', () => {
     }
   });
 
+  test('retained lookups expire on normal return and exceptions, including between calls', async () => {
+    const fixture = await createFixture({
+      'entry.ts': 'import { a } from "./lib"; console.log(a);',
+      'lib.ts': 'export const a = 1;',
+    });
+    cleanup = fixture.cleanup;
+    const retained: Array<() => ManualChunksModuleInfo | null> = [];
+    const observations: boolean[] = [];
+    for (const fail of [false, true]) {
+      await build({
+        entryPoints: [join(fixture.dir, 'entry.ts')],
+        splitting: true,
+        manualChunks(id, meta) {
+          observations.push(retained.every((get) => get() === null));
+          const get = meta.getModuleInfo;
+          observations.push(get(id)?.id === id);
+          retained.push(() => get(id));
+          if (fail) throw new Error('intentionally rejected assignment');
+          return null;
+        },
+      });
+      expect(retained.every((get) => get() === null)).toBe(true);
+    }
+    expect(retained.length).toBeGreaterThanOrEqual(4);
+    expect(observations.every(Boolean)).toBe(true);
+  });
+
   test('meta.getModuleInfo: resolver 안 다회 호출 안전 (NAPI reentrance)', async () => {
     const fixture = await createFixture({
       'entry.ts': 'import { a } from "./lib"; console.log(a);',

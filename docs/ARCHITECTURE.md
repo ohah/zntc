@@ -26,14 +26,26 @@ Entry Points
 
 ### 번들러의 포트와 어댑터
 
-번들러는 파일을 읽고 결과를 전달하는 경계에 헥사고날 아키텍처를 적용한다.
-파싱, 심볼 바인딩, 트리 셰이킹은 컴파일러 내부 단계로 유지한다. 일반 번들과
-Worker는 `linkAndLowerLegacy`를 함께 호출해 링크 후 ES5의 초기화 전 접근과
-익명 기본 내보내기 이름을 같은 순서로 처리한다.
+CLI·N-API·WASM은 같은 [Bundler](../src/bundler/bundler.zig)를 호출한다.
+[application.zig](../src/bundler/application.zig)가 그래프 탐색, 링크, 이름 재사용,
+트리 셰이킹과 출력 준비 순서를 관리한다. 증분 빌드는 변경된 모듈의 ID를 복사한 뒤
+그래프가 할당한 인덱스를 반환한다. 일반 빌드와 Worker는 그래프 설정, 시작 모듈 순서,
+링커 설정과 ES5 초기화 처리를 공유한다. Worker는 단일 파일을 생성하며 부모의 청크
+분할, 개발 서버, 진입점 오류 처리 설정은 적용하지 않는다.
+
+심볼과 청크의 소유권은 컴파일러에서 검증한다. [wrapper_edge.zig](../src/bundler/wrapper_edge.zig)는
+정의 모듈과 시맨틱 분석의 소유권 토큰, 심볼 ID를 대조한다. 트리 셰이커는
+[링커 어댑터](../src/bundler/linker/shake_access.zig)를 통해 내보내기와 상수를 조회한다.
+링커에는 분석 결과의 [읽기 전용 뷰](../src/bundler/reachability.zig)를 빌려주고
+분석기 해제 전에 연결을 끊는다. 이름을 다시 계산하는 조건은
+[finalization.zig](../src/bundler/finalization.zig)에서 관리한다.
 
 | 경계 | 코어가 정하는 계약 | 어댑터 |
 | --- | --- | --- |
 | 입력 | [fs.zig](../src/bundler/fs.zig)의 `Implementation`으로 읽기, 크기 제한, 파일 유무 확인 | Native의 `RealFS`, WASM 호스트의 `VirtualFS` |
+| 모듈 캐시 | [ModuleCache](../src/bundler/ports/module_cache.zig)의 load와 store | 호스트가 주입한 구현 또는 [디스크 캐시](../src/bundler/adapters/module_cache.zig). 읽기 실패 시 재파싱하고 저장 실패는 빌드에 영향을 주지 않는다. |
+| 플러그인 | [Plugin](../src/bundler/plugin.zig)과 [ModuleLookup](../src/bundler/types.zig) | 네이티브 훅과 N-API 브리지. manualChunks의 모듈 조회는 콜백이 끝나면 만료된다. |
+| 진단 | [diagnostic_policy.zig](../src/bundler/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정 | CLI 진단, JS 오류 객체, WASM 오류 메시지 |
 | 번들 출력 | [publication.zig](../src/bundler/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/app/disk_output.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
 | JS 파일 저장 | `writeOutputArtifacts`가 출력 경로와 입력 덮어쓰기를 검사하고 청크의 상대 경로 유지 | JS CLI와 `build`, `buildSync`가 공유 |
 
@@ -48,6 +60,19 @@ import를 외부 참조로 남기고 오류 종료할 수 있다. Worker 스크�
 보고한다. N-API는 `outputError`를 전달하고 다음 변경에서 전체 출력을 다시 시도한다.
 저장에 성공해야 디버거의 소스맵도 바뀐다. 디스크 쓰기가 중간에 실패하면 남은
 쓰기를 중단하며 이미 쓴 파일은 되돌리지 않는다.
+
+JS 플러그인의 컨텍스트 객체는 같은 빌드에서 유지된다. 모듈 조회, 경로 해석, 파일
+등록과 이름 조회는 호출 중인 훅에만 연결된다. 비동기 훅이 끝나면 그 훅에서 만든
+후속 작업도 네이티브 핸들을 사용할 수 없다. 증분 캐시는 파싱 메모리를 그래프에 넘긴
+항목을 재사용하지 않는다. 중간에 실패한 경우에는 다음 빌드에서 다시 파싱한다.
+
+이름 축약 보고서는 빌드 결과의 JSON으로 전달한다. CLI가 파일 경로 충돌과
+진단을 확인한 뒤 저장한다. 코어에서 보고서 파일을 열지 않는다.
+
+변경을 푸시하기 전과 CI에서 `bun run audit:bundler`와 같은 검사를 실행한다.
+[검사기](../scripts/audit-bundler-boundaries.zig)는 Zig 구문 트리에서 테스트 전용
+선언을 구분하고 호스트 역참조, 직접 파일 접근, 링커와 트리 셰이커 사이의 직접 의존,
+훅 수명주기 중복 호출을 검사한다. 실행 시 동작과 포인터 수명은 별도 테스트로 확인한다.
 
 ## 메모리 관리 (파일당 Arena)
 ```

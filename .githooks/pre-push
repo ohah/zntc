@@ -22,6 +22,11 @@ if ! zig fmt --check src/; then
     exit 1
 fi
 
+echo "[pre-push] Checking bundler boundaries..."
+if ! zig run scripts/audit-bundler-boundaries.zig; then
+    exit 1
+fi
+
 if [ -n "$SKIP_TESTS" ]; then
     echo "[pre-push] SKIP_TESTS=1 → zig build test 건너뜀"
 else

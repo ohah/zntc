@@ -1,5 +1,7 @@
+import { realpathSync } from 'node:fs';
 import {
   build,
+  buildSync,
   describe,
   expect,
   join,
@@ -18,6 +20,82 @@ import type { RollupPluginContext } from '../../../index';
 // (transform 시점 다른 모듈은 graph 미완성이라 어차피 무의미). 완전한 graph 조회는
 // manualChunks(splitting, frozen) getModuleInfo 영역.
 describe('@zntc/core build + plugins - ModuleInfo.meta / this.getModuleInfo (self-only)', () => {
+  test('native hook functions expire after an awaited transform, including retained tasks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-expired-ports-'));
+    const entry = join(dir, 'main.ts');
+    let resume!: () => void;
+    const later = new Promise<void>((done) => {
+      resume = done;
+    });
+    const tasks: Promise<void>[] = [];
+    const contexts = new Set<RollupPluginContext>();
+    const observations: string[] = [];
+    const plugin: ZntcPlugin = {
+      name: 'borrowed-context',
+      setup(api) {
+        api.onTransform({ filter: /\.ts$/ }, async function (this: RollupPluginContext, args) {
+          contexts.add(this);
+          await Promise.resolve();
+          const result = this.getModuleInfo(args.path);
+          if (result?.id === args.path) observations.push(args.path);
+          tasks.push(
+            later.then(() => {
+              expect(() => this.getModuleInfo(args.path)).toThrow();
+              expect(() =>
+                this.emitFile({ type: 'asset', fileName: 'late.txt', source: 'x' }),
+              ).toThrow();
+              expect(() => this.getFileName('asset-1')).toThrow();
+              expect(() => this.resolve('./dep', args.path)).toThrow();
+            }),
+          );
+          return null;
+        });
+      },
+    };
+    try {
+      writeFileSync(entry, 'import "./dep"; console.log(1);');
+      writeFileSync(join(dir, 'dep.ts'), 'console.log(2);');
+      const result = await build({ entryPoints: [entry], plugins: [plugin] });
+      expect(result.errors).toHaveLength(0);
+      expect(observations.sort()).toEqual(
+        [realpathSync(join(dir, 'dep.ts')), realpathSync(entry)].sort(),
+      );
+      expect(contexts.size).toBe(1);
+      resume();
+      await Promise.all(tasks);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a rejected synchronous hook cannot use its resolver after returning', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-expired-sync-'));
+    const entry = join(dir, 'main.ts');
+    const retained: RollupPluginContext[] = [];
+    try {
+      writeFileSync(entry, 'console.log(1);');
+      const result = buildSync({
+        entryPoints: [entry],
+        plugins: [
+          {
+            name: 'throwing-context',
+            setup(api) {
+              api.onTransform({ filter: /main\.ts$/ }, function (this: RollupPluginContext) {
+                retained.push(this);
+                throw new Error('stop now');
+              });
+            },
+          },
+        ],
+      });
+      expect(result.errors.length).toBeGreaterThan(0);
+      expect(retained).toHaveLength(1);
+      expect(() => retained[0].resolve('./late', entry)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   // PR2 write + PR3 read: load 가 set 한 meta 를 transform 의 this.getModuleInfo(self).meta 로 본다.
   test('load hook 의 meta 가 transform 의 this.getModuleInfo(self).meta 로 노출된다', async () => {
     let metaInTransform: Record<string, unknown> | null = null;

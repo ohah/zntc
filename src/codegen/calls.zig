@@ -454,7 +454,11 @@ pub fn shouldReplaceImportMeta(self: anytype) bool {
 }
 
 pub fn writeImportMetaUrl(self: anytype) !void {
-    if (shouldReplaceImportMeta(self)) {
+    try writeImportMetaUrlWithMode(self, shouldReplaceImportMeta(self));
+}
+
+fn writeImportMetaUrlWithMode(self: anytype, replace: bool) !void {
+    if (replace) {
         if (self.options.platform == .node) {
             try self.write(IMPORT_META_URL_NODE);
             return;
@@ -511,7 +515,9 @@ fn tryEmitWorkerURL(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, a
     try self.write("new URL(\"./");
     try self.write(filename);
     try self.write("\", ");
-    try writeImportMetaUrl(self);
+    // Worker filenames are relative to the emitted artifact. A wrapper can
+    // use CJS declaration lowering inside an ESM file without changing its URL.
+    try writeImportMetaUrlWithMode(self, self.options.replace_import_meta and !self.options.native_module_import_meta);
     try self.writeByte(')');
     return true;
 }

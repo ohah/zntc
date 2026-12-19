@@ -9415,7 +9415,7 @@ test "foreign namespace holder admits exact one-symbol provider from disk receip
 
     var cold = ModuleGraph.init(a, &resolve);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
@@ -9424,7 +9424,7 @@ test "foreign namespace holder admits exact one-symbol provider from disk receip
 
     var warm = ModuleGraph.init(a, &resolve);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
@@ -10010,7 +10010,7 @@ fn checkSelfNamespaceDiskReceipt(source_text: []const u8, attack: ?SelfNamespace
     defer resolve.deinit();
     var cold = ModuleGraph.init(a, &resolve);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
@@ -10020,7 +10020,7 @@ fn checkSelfNamespaceDiskReceipt(source_text: []const u8, attack: ?SelfNamespace
     const cold_module = cold.moduleAtMut(index).?;
     var warm = ModuleGraph.init(a, &resolve);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
@@ -10146,7 +10146,7 @@ test "self namespace restored source receipt OOM keeps the actual installed pair
     defer resolve.deinit();
     var cold = ModuleGraph.init(a, &resolve);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
@@ -10155,7 +10155,7 @@ test "self namespace restored source receipt OOM keeps the actual installed pair
     var failing = std.testing.FailingAllocator.init(a, .{});
     var warm = ModuleGraph.init(failing.allocator(), &resolve);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
@@ -10237,14 +10237,14 @@ test "self namespace restored source receipt is not transferred into ModuleStore
     defer resolve.deinit();
     var cold = ModuleGraph.init(a, &resolve);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
     try cold.build(std.testing.io, &.{entry});
     var warm = ModuleGraph.init(a, &resolve);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
@@ -10404,7 +10404,7 @@ test "foreign namespace holder proof keeps a consumed provider out of Store afte
     defer store.deinit();
     var cold = ModuleGraph.init(a, &cache);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
@@ -10413,7 +10413,7 @@ test "foreign namespace holder proof keeps a consumed provider out of Store afte
     try std.testing.expect(store.modules.contains(provider_path));
     var warm = ModuleGraph.init(a, &cache);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;
@@ -11429,7 +11429,7 @@ fn selfTwoWarmAllocationFailure(offset: usize) !bool {
     defer resolve.deinit();
     var cold = ModuleGraph.init(a, &resolve);
     defer cold.deinit();
-    cold.disk_cache = &disk;
+    cold.bindModuleCache(&disk);
     cold.disk_load_enabled = true;
     cold.disk_options_hash = 17;
     cold.disk_compiler_build_id = 31;
@@ -11437,7 +11437,7 @@ fn selfTwoWarmAllocationFailure(offset: usize) !bool {
     var failing = std.testing.FailingAllocator.init(a, .{});
     var warm = ModuleGraph.init(failing.allocator(), &resolve);
     defer warm.deinit();
-    warm.disk_cache = &disk;
+    warm.bindModuleCache(&disk);
     warm.disk_load_enabled = true;
     warm.disk_options_hash = 17;
     warm.disk_compiler_build_id = 31;

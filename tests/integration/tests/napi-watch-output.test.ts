@@ -1,7 +1,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import {
+  build,
+  buildSync,
   close,
   init,
   watch,
@@ -62,6 +71,9 @@ describe('NAPI watch output publication', () => {
       | 'emitDiskSourcemap'
       | 'format'
       | 'lazyCompilation'
+      | 'polyfills'
+      | 'logLevel'
+      | 'strictExecutionOrder'
     > = {},
   ) {
     const ready = Promise.withResolvers<WatchReadyEvent>();
@@ -78,10 +90,126 @@ describe('NAPI watch output publication', () => {
     return waitFor(ready.promise, 'onReady');
   }
 
-  function rebuild(code: string) {
+  function changeFile(path: string, code: string | null) {
     rebuilt = Promise.withResolvers<WatchRebuildEvent>();
-    writeFileSync(entry, code);
+    if (code === null) unlinkSync(path);
+    else writeFileSync(path, code);
     return waitFor(rebuilt.promise, 'onRebuild');
+  }
+
+  function rebuild(code: string) {
+    return changeFile(entry, code);
+  }
+
+  for (const logLevel of ['warning', 'silent'] as const) {
+    test(`missing polyfill blocks N-API sync and async worker output (${logLevel})`, async () => {
+      const polyfill = join(fixture.dir, 'missing.js');
+      writeFileSync(
+        entry,
+        source('INITIAL') + 'new Worker(new URL("./worker.js", import.meta.url));',
+      );
+      writeFileSync(join(fixture.dir, 'worker.js'), 'self.postMessage(42);');
+      mkdirSync(outdir);
+      writeFileSync(join(outdir, 'bundle.js'), 'LAST_GOOD');
+      const options: BuildOptions = {
+        entryPoints: [entry],
+        outdir,
+        format: 'esm',
+        write: true,
+        sourcemap: true,
+        polyfills: [polyfill],
+        logLevel,
+      };
+      for (const result of [buildSync(options), await build(options)]) {
+        expect(result.hasErrors).toBe(true);
+        expect(result.hasBlockingErrors).toBe(true);
+        expect(result.outputFiles).toEqual([]);
+        if (logLevel === 'silent') expect(result.errors).toEqual([]);
+        else {
+          expect(result.errors).toHaveLength(1);
+          expect(result.errors[0]).toMatchObject({
+            code: 'read_error',
+            location: { file: polyfill },
+          });
+        }
+      }
+      expect(readdirSync(outdir)).toEqual(['bundle.js']);
+      expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toBe('LAST_GOOD');
+    });
+  }
+
+  test('polyfill creation, edits, deletion and identical restoration require a full reload', async () => {
+    const polyfill = join(fixture.dir, 'prelude.js');
+    const output = join(outdir, 'bundle.js');
+    mkdirSync(outdir);
+    writeFileSync(output, 'LAST_GOOD');
+    const ready = await start({
+      polyfills: [polyfill],
+      devMode: true,
+      collectModuleCodes: true,
+      logLevel: 'silent',
+    });
+    expect(ready.hasBlockingErrors).toBe(true);
+    expect(ready.errors?.some((e) => e.file === polyfill)).toBe(true);
+    expect(ready.outputs ?? []).toEqual([]);
+    expect(ready.outputError).toBeUndefined();
+    expect(readFileSync(output, 'utf8')).toBe('LAST_GOOD');
+    const publish = async (token: string) => {
+      const event = await changeFile(polyfill, `globalThis.prelude = "${token}";`);
+      expect(event.success).toBe(true);
+      expect(event.graphChanged).toBe(true);
+      expect(event.changed).toContain(polyfill);
+      expect(event.outputs).toContain('bundle.js');
+      expect(event.updates).toBeUndefined();
+      expect(readFileSync(output, 'utf8')).toContain(token);
+    };
+    await publish('CREATED');
+    await publish('EDITED');
+    const good = readFileSync(output, 'utf8');
+    const removed = await changeFile(polyfill, null);
+    expect(removed.success).toBe(false);
+    expect(removed.errors?.some((e) => e.file === polyfill)).toBe(true);
+    expect(removed.outputError).toBeUndefined();
+    expect(removed.outputs ?? []).toEqual([]);
+    expect(removed.assets).toBeUndefined();
+    expect(readFileSync(output, 'utf8')).toBe(good);
+    await publish('EDITED');
+  }, 20000);
+
+  for (const extension of ['js', 'ts']) {
+    test(`a worker-only dependency edit updates the emitted URL in app.${extension}`, async () => {
+      entry = join(fixture.dir, 'app.' + extension);
+      const dep = join(fixture.dir, 'dep.js');
+      writeFileSync(dep, 'export const value = "WORKER_OLD";');
+      writeFileSync(
+        join(fixture.dir, 'worker.js'),
+        'import {value} from "./dep.js"; self.postMessage(value);',
+      );
+      const launch = 'new Worker(new URL("./worker.js", import.meta.url), {type:"module"});';
+      // Cover the strict function body in a JS wrapper and an unwrapped TS entry.
+      const strictExecutionOrder = extension === 'js';
+      writeFileSync(
+        entry,
+        strictExecutionOrder ? `export function launch(){ ${launch} } launch();` : launch,
+      );
+      const ready = await start({ devMode: true, collectModuleCodes: true, strictExecutionOrder });
+      const oldWorker = ready.outputs?.find((path) => path.endsWith('.js') && path !== 'bundle.js');
+      expect(oldWorker).toBeDefined();
+      expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain(
+        `new URL("./${oldWorker}", import.meta.url)`,
+      );
+      const event = await changeFile(dep, 'export const value = "WORKER_NEW";');
+      expect(event.success).toBe(true);
+      expect(event.graphChanged).toBe(true);
+      expect(event.outputs).toContain('bundle.js');
+      const newWorker = event.assets?.find((path) => path.endsWith('.js'));
+      expect(newWorker).toBeDefined();
+      expect(newWorker).not.toBe(oldWorker);
+      expect(readFileSync(join(outdir, newWorker!), 'utf8')).toContain('WORKER_NEW');
+      expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain(
+        `new URL("./${newWorker}", import.meta.url)`,
+      );
+    }, 10000);
   }
 
   function expectWriteFailure(event: WatchRebuildEvent) {

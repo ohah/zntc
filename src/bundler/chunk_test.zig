@@ -1,5 +1,6 @@
 const std = @import("std");
 const chunk_mod = @import("chunk.zig");
+const wrapper_edge = @import("wrapper_edge.zig");
 const BitSet = chunk_mod.BitSet;
 const BitSetContext = chunk_mod.BitSetContext;
 const Chunk = chunk_mod.Chunk;
@@ -1418,6 +1419,65 @@ test "empty runtime clauses retain the actual shared CJS wrapper edge" {
     try checkBindinglessCjsEdges("export{}from'./shared.cjs';", .side_effect);
 }
 
+test "shared CJS wrapper runs once across startup, raw require and bare import in all split formats" {
+    const a = std.testing.allocator;
+    var src = std.testing.tmpDir(.{});
+    defer src.cleanup();
+    try test_helpers.writeFile(src.dir, "setup.cjs", "globalThis.runs=(globalThis.runs||0)+1;module.exports=42;");
+    // Observe the state *before* the raw call. Loading the provider chunk
+    // must not evaluate its CJS thunk unless startup explicitly requests it.
+    try test_helpers.writeFile(src.dir, "a.js", "console.log('before',globalThis.runs||0);console.log('value',require('./setup.cjs'));");
+    try test_helpers.writeFile(src.dir, "b.js", "import './setup.cjs';console.log('after',globalThis.runs);");
+    const first = try test_helpers.absPath(&src, "a.js");
+    defer a.free(first);
+    const second = try test_helpers.absPath(&src, "b.js");
+    defer a.free(second);
+    const setup = try test_helpers.absPath(&src, "setup.cjs");
+    defer a.free(setup);
+
+    for ([_]types.Format{ .esm, .cjs, .iife, .umd, .amd }) |format| {
+        for ([_]bool{ false, true }) |startup| for ([_]bool{ false, true }) |minify| {
+            var bundler = @import("bundler.zig").Bundler.init(a, .{
+                .entry_points = &.{ first, second },
+                .run_before_main = if (startup) &.{setup} else &.{},
+                .code_splitting = true,
+                .platform = .node,
+                .format = format,
+                .minify_identifiers = minify,
+                .minify_syntax = minify,
+                .minify_whitespace = minify,
+            });
+            defer bundler.deinit();
+            const result = try bundler.bundle(std.testing.io);
+            defer result.deinit(a);
+            try std.testing.expect(!result.hasErrors());
+            var out = std.testing.tmpDir(.{});
+            defer out.cleanup();
+            try test_helpers.writeFile(out.dir, "package.json", if (format == .esm) "{\"type\":\"module\"}" else "{\"type\":\"commonjs\"}");
+            var script: std.ArrayList(u8) = .empty;
+            defer script.deinit(a);
+            if (format == .amd) try script.appendSlice(a, "globalThis.define=function(deps,fn){fn()};\n");
+            for (result.outputs.?) |file| {
+                try test_helpers.writeFile(out.dir, file.path, file.contents);
+                if (format.isWrappedFormat() and std.mem.startsWith(u8, file.path, "chunk-"))
+                    try script.print(a, "require('./{s}');\n", .{file.path});
+            }
+            try script.appendSlice(a, "(async()=>{await import('./a.js');await import('./b.js')})().catch(e=>{console.error(e);process.exitCode=1});");
+            try test_helpers.writeFile(out.dir, "observe.cjs", script.items);
+            const runner = try test_helpers.absPath(&out, "observe.cjs");
+            defer a.free(runner);
+            const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", runner } });
+            defer a.free(actual.stdout);
+            defer a.free(actual.stderr);
+            const want = if (startup) "before 1\nvalue 42\nafter 1\n" else "before 0\nvalue 42\nafter 1\n";
+            if (actual.term != .exited or actual.term.exited != 0 or !std.mem.eql(u8, want, actual.stdout))
+                std.debug.print("format={t} startup={} minify={} stdout={s} stderr={s}\n", .{ format, startup, minify, actual.stdout, actual.stderr });
+            try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
+            try std.testing.expectEqualStrings(want, actual.stdout);
+        };
+    }
+}
+
 fn checkBindinglessCjsEdges(source: []const u8, expected_kind: types.ImportKind) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1458,19 +1518,41 @@ fn checkBindinglessCjsEdges(source: []const u8, expected_kind: types.ImportKind)
         const consumer_chunk = chunks.getModuleChunk(m.index);
         try std.testing.expect(consumer_chunk != provider_chunk);
         const consumer = chunks.getChunk(consumer_chunk);
-        const imported = consumer.wrapper_cross_imports.get(@backingInt(provider_chunk));
+        const imported = consumer.wrappers.imports.get(provider_chunk);
         try std.testing.expect(imported != null);
-        try std.testing.expectEqualSlices(u32, &.{owner.index.toU32()}, imported.?.items);
+        const id = try wrapper_edge.requireSymbol(owner);
+        try std.testing.expectEqualSlices(@import("symbol.zig").SymbolID, &.{id}, imported.?.items);
+        const publication = try chunks.wrapperPublication(&graph, provider_chunk, id);
+        try std.testing.expectEqual(wrapper_edge.Role.cjs_require, publication.binding.role);
+        try std.testing.expect(!publication.run_before_main);
     }
-    try std.testing.expect(chunks.getChunk(provider_chunk).wrapper_cross_exports.contains(owner.index.toU32()));
+    const id = try wrapper_edge.requireSymbol(owner);
+    const published = chunks.getChunkMut(provider_chunk).wrappers.exports.getPtr(id).?;
+    const saved = published.*;
+    published.binding.token = .unassigned;
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, provider_chunk, id));
+    published.* = saved;
+    published.binding.role = .esm_init;
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, provider_chunk, id));
+    published.* = saved;
+    published.binding.symbol.inner = .none;
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, provider_chunk, id));
+    published.* = saved;
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, .none, id));
+    const other_chunk = chunks.getModuleChunk(graph.findModuleByPath(a).?.index);
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, other_chunk, id));
+    chunks.assignModuleToChunk(owner.index, other_chunk);
+    try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, provider_chunk, id));
+    chunks.assignModuleToChunk(owner.index, provider_chunk);
+    _ = try chunks.wrapperPublication(&graph, provider_chunk, id);
     try chunk_mod.computeCrossChunkLinks(&chunks, &graph, alloc, &linker);
-    try std.testing.expectEqual(@as(usize, 1), chunks.getChunk(provider_chunk).wrapper_cross_exports.count());
+    try std.testing.expectEqual(@as(usize, 1), chunks.getChunk(provider_chunk).wrappers.exports.count());
     var single = try chunk_mod.generateChunks(alloc, &graph, &.{a}, .{});
     defer single.deinit();
     try chunk_mod.computeCrossChunkLinks(&single, &graph, alloc, &linker);
     for (single.chunks.items) |chunk| {
-        try std.testing.expectEqual(@as(usize, 0), chunk.wrapper_cross_exports.count());
-        try std.testing.expectEqual(@as(usize, 0), chunk.wrapper_cross_imports.count());
+        try std.testing.expectEqual(@as(usize, 0), chunk.wrappers.exports.count());
+        try std.testing.expectEqual(@as(usize, 0), chunk.wrappers.imports.count());
     }
 }
 
@@ -1586,13 +1668,17 @@ test "ESM initializer cross-chunk edges retain graph owner and equal-number Symb
     _ = try first_owner.esmWrapperName(namespace_identity, null);
     try chunk_mod.computeCrossChunkLinks(&chunks, &graph, alloc, &linker);
     const consumer = chunks.getChunk(chunks.getModuleChunk(importer));
-    try std.testing.expectEqual(@as(usize, 0), consumer.wrapper_cross_imports.count());
     for (identities) |identity| {
         const provider_index = chunks.getModuleChunk(identity.module);
         const provider = chunks.getChunk(provider_index);
-        try std.testing.expectEqual(@as(usize, 0), provider.wrapper_cross_exports.count());
-        try std.testing.expect(provider.esm_wrapper_cross_exports.contains(identity));
-        const imports = consumer.esm_wrapper_cross_imports.get(@backingInt(provider_index)) orelse return error.TestUnexpectedResult;
+        const receipt = try chunks.wrapperPublication(&graph, provider_index, identity);
+        try std.testing.expect(receipt.binding.role == .esm_init);
+        try std.testing.expect(provider.wrappers.exports.contains(identity));
+        const other = if (identity.eql(identities[0])) identities[1] else identities[0];
+        const other_receipt = try chunks.wrapperPublication(&graph, provider_index, other);
+        try std.testing.expectError(error.InvalidWrapperEdge, receipt.binding.validate(other_receipt.binding.owner, identity));
+        try std.testing.expectError(error.InvalidWrapperEdge, receipt.binding.validate(receipt.binding.owner, other));
+        const imports = consumer.wrappers.imports.get(provider_index) orelse return error.TestUnexpectedResult;
         var present = false;
         for (imports.items) |imported| if (imported.eql(identity)) {
             present = true;
@@ -1602,16 +1688,16 @@ test "ESM initializer cross-chunk edges retain graph owner and equal-number Symb
     // Recomputing must not keep stale edges or duplicate an initializer use.
     try chunk_mod.computeCrossChunkLinks(&chunks, &graph, alloc, &linker);
     const provider_index = chunks.getModuleChunk(identities[0].module);
-    try std.testing.expectEqual(@as(usize, 2), chunks.getChunk(provider_index).esm_wrapper_cross_exports.count());
-    try std.testing.expectEqual(@as(usize, 2), chunks.getChunk(chunks.getModuleChunk(importer)).esm_wrapper_cross_imports.get(@backingInt(provider_index)).?.items.len);
+    try std.testing.expectEqual(@as(usize, 2), chunks.getChunk(provider_index).wrappers.exports.count());
+    try std.testing.expectEqual(@as(usize, 2), chunks.getChunk(chunks.getModuleChunk(importer)).wrappers.imports.get(provider_index).?.items.len);
 
     var single = try chunk_mod.generateChunks(alloc, &graph, &.{a}, .{});
     defer single.deinit();
     // A one-entry graph has no foreign chunk edge for these same identities.
     try chunk_mod.computeCrossChunkLinks(&single, &graph, alloc, &linker);
     for (single.chunks.items) |chunk| {
-        try std.testing.expectEqual(@as(usize, 0), chunk.esm_wrapper_cross_exports.count());
-        try std.testing.expectEqual(@as(usize, 0), chunk.esm_wrapper_cross_imports.count());
+        try std.testing.expectEqual(@as(usize, 0), chunk.wrappers.exports.count());
+        try std.testing.expectEqual(@as(usize, 0), chunk.wrappers.imports.count());
     }
 }
 

@@ -722,8 +722,14 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
   const masked = maskZigNonCode(program);
   const scriptEntry = functionBody(masked, 'create', label).body.replace(/\s+/g, '');
   const moduleEntry = functionBody(masked, 'createModule', label).body.replace(/\s+/g, '');
-  requireCondition(scriptEntry === 'returncreateWithMode(allocator,source,false);', `${label}: script entry must select the owned script constructor`);
-  requireCondition(moduleEntry === 'returncreateWithMode(allocator,source,true);', `${label}: module entry must select the owned module constructor`);
+  requireCondition(
+    scriptEntry === 'returncreateWithMode(allocator,source,false);',
+    `${label}: script entry must select the owned script constructor`,
+  );
+  requireCondition(
+    moduleEntry === 'returncreateWithMode(allocator,source,true);',
+    `${label}: module entry must select the owned module constructor`,
+  );
   const create = functionBody(masked, 'createWithMode', label).body.replace(/\s+/g, '');
   const initSites = analyzerInitSites(program, true).sites;
   requireCondition(initSites.length === 1, `${label}: expected one independent first analyzer`);
@@ -792,16 +798,28 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
       requireCondition(body.includes(exact), `${label}:${method}: missing owned consumer ${exact}`);
   }
   const chunkCode = maskZigNonCode(chunks);
+  // Both programs export a type named Program. Check the actual source
+  // import at each live call site, so one program cannot stand in for another.
+  const creators = [
+    ['makePublicEntryFacadeOutput', '../compiler_output_program.zig'],
+    ['rewriteDynamicImports', '../compiler_output_program.zig'],
+    ['emitSynchronousPmChunk', '../synchronous_module_wrapper_program.zig'],
+  ];
+  const calls = [...chunkCode.matchAll(/\bProgram\s*\.\s*create\s*\(/g)];
   requireCondition(
-    [...chunkCode.matchAll(/\bProgram\s*\.\s*create\s*\(/g)].length === 2,
-    'compiler output programs: expected exactly facade and dynamic callback production creation sites',
+    calls.length === creators.length,
+    'compiler output programs: unexpected creation site count',
   );
-  for (const method of ['makePublicEntryFacadeOutput', 'rewriteDynamicImports']) {
-    const body = functionBody(chunkCode, method, 'emitter/chunks.zig').body;
+  for (const [method, expected] of creators) {
+    const { start, end } = functionBody(chunkCode, method, 'emitter/chunks.zig');
+    const sites = calls.filter(({ index }) => index >= start && index < end);
     requireCondition(
-      /\bProgram\s*\.\s*create\s*\(/.test(body),
-      `compiler output programs: missing actual creator ${method}`,
+      sites.length === 1,
+      'compiler output programs: invalid creation count in ' + method,
     );
+    const prefix = chunks.slice(start, sites[0].index);
+    const owner = /@import\s*\(\s*"([^"]+)"\s*\)\s*\.\s*$/.exec(prefix);
+    requireCondition(owner?.[1] === expected, 'compiler output programs: wrong owner in ' + method);
   }
   const outputCode = maskZigNonCode(emitter).replace(/\s+/g, '');
   requireCondition(
@@ -849,6 +867,26 @@ function selfTestCompilerOutputProgram() {
       'program',
       '.semantic_symbol_name_overrides = &self.names,',
       '.semantic_symbol_name_overrides = null,',
+    ],
+    [
+      'chunks',
+      'Program.create(allocator, foreign.items)',
+      'Program.missing(allocator, foreign.items)',
+    ],
+    [
+      'chunks',
+      '@import("../synchronous_module_wrapper_program.zig").Program.create',
+      '@import("../compiler_output_program.zig").Program.create',
+    ],
+    [
+      'chunks',
+      '@import("../compiler_output_program.zig").Program.create',
+      '@import("../synchronous_module_wrapper_program.zig").Program.create',
+    ],
+    [
+      'chunks',
+      'Program.create(allocator, source)',
+      'Program.create(allocator, source); _ = Program.create(allocator, source)',
     ],
     ['chunks', 'Program.create(allocator, raw_code)', 'Program.missing(allocator, raw_code)'],
     ['emitter', 'if (self.compiler_output_program) |program| program.destroy();', 'if (false) {}'],

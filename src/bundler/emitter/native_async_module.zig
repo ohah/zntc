@@ -129,6 +129,7 @@ pub fn emit(
     const initializer = try module.allocInitName(arena, &linker.rename_table);
 
     var codegen = Codegen.initWithOptions(arena, tree, .{
+        .worker_map = options.workerMapFor(module.path),
         .compiler_literal_overrides = options.compiler_literal_overrides,
         .module_format = .cjs,
         .skip_cjs_exports = true,

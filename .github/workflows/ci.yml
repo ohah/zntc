@@ -86,9 +86,11 @@ jobs:
         if: ${{ !cancelled() && steps.plan.outputs.core == 'true' }}
         uses: ./.github/actions/setup-zig
         with:
-          # zig fmt --check 만 실행 — 빌드 캐시 미생성. 캐싱은 순수 오버헤드이고,
-          # 이 job에서는 캐시 복원/저장 자체를 생략한다.
           use-cache: false
+
+      - name: Verify bundler ports and dependency direction
+        if: ${{ !cancelled() && steps.plan.outputs.core == 'true' }}
+        run: zig run scripts/audit-bundler-boundaries.zig
 
       - name: Check formatting
         if: ${{ !cancelled() && steps.plan.outputs.core == 'true' }}

@@ -42,17 +42,10 @@ const OutputFile = parent.OutputFile;
 const emitChunkRuntimeHelpers = parent.emitChunkRuntimeHelpers;
 const emitModule = parent.emitModule;
 const appendRunBeforeMainCalls = parent.appendRunBeforeMainCalls;
-const isRunBeforeMainPath = parent.isRunBeforeMainPath;
+const wrapper_edge = @import("../wrapper_edge.zig");
 const shouldInsertRunBeforeMainBefore = parent.shouldInsertRunBeforeMainBefore;
 const collectRunBeforeMainClosure = parent.collectRunBeforeMainClosure;
 const util = @import("../../util/mod.zig");
-
-const RunBeforeMainCrossImport = struct {
-    source_chunk: ChunkIndex,
-    name: []const u8,
-};
-
-const RunBeforeMainExport = struct { owner: *const Module, symbol: SymbolID };
 
 fn checkedEdgeProvider(l: *const Linker, sym: chunk_mod.CrossChunkSym) !cross_export.Provider {
     const provider = sym.provider orelse return error.MissingCrossChunkProvider;
@@ -389,7 +382,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     module_options.synchronous_module_environment = .{ .environment_name = environment.final_name, .dependencies = dependencies, .prefix = prefix.items };
     var body_mappings: ?[]const SourceMap.Mapping = null;
     var body_names: []const []const u8 = &.{};
-    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, l.tree_shaker, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
+    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.shaker, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
     var emission: ?@import("../../codegen/compiler_statement_insertions.zig").Emission = null;
     const frame = try wrapper.emitValueTracked(a, body, options.minify_whitespace, &emission);
     const own_key = try helperRelativeArtifactKey(a, chunk_graph, helper.module, chunk, options);
@@ -1382,7 +1375,6 @@ pub fn emitChunks(
     options: *const EmitOptions,
     linker: ?*Linker,
 ) ![]OutputFile {
-    if (linker) |l| if (l.graph != graph) return error.InvalidChunkGraphOwner;
     return emitChunksImpl(null, allocator, graph, chunk_graph, options, linker);
 }
 
@@ -1901,6 +1893,7 @@ fn emitChunksImpl(
     options: *const EmitOptions,
     linker: ?*Linker,
 ) ![]OutputFile {
+    if (linker) |l| if (l.graph != graph) return error.InvalidChunkGraphOwner;
     var facades: std.ArrayListUnmanaged(PublicEntryFacade) = .empty;
     defer {
         for (facades.items) |facade| facade.deinit(allocator);
@@ -2127,9 +2120,9 @@ fn emitChunksWithoutFacades(
     // 포함된 모듈 안의 미사용 export(예: 사용 안 한 `export function`) 와 그 종속
     // top-level 선언은 emit 까지 살아남는다. 그 미사용 export 가 모듈 단위로 이미
     // 제거된 cross-module import(예: default import)를 참조하면 `X is not defined`
-    // 런타임 크래시가 난다. shaker(=linker.tree_shaker)와 per-module used_export_names
+    // 런타임 크래시가 난다. chunk_graph.shaker와 per-module used_export_names
     // 를 emitModule 에 전달해 emitter.zig 의 statement_shaker 게이트를 활성화한다.
-    const shaker: ?*const TreeShaker = if (linker) |l| l.tree_shaker else null;
+    const shaker: ?*const TreeShaker = chunk_graph.shaker;
     var used_names_by_modidx: []UsedNamesEntry = &.{};
     defer if (used_names_by_modidx.len > 0) {
         for (used_names_by_modidx) |un| allocator.free(un.names);
@@ -2179,7 +2172,8 @@ fn emitChunksWithoutFacades(
     // IIFE splitting(P3-B PR3): 런타임 레지스트리 활성화. 안정 모듈 ID 의
     // root = preserve_modules_root ?? 모든 entry-point 청크 모듈 절대경로의
     // 공통 조상(module_id, 결정적). 루프 1회 전 계산해 모든 청크가 공유.
-    const reg_split = options.format.isWrappedFormat() and !options.preserve_modules;
+    const wrapper_mode = wrapper_edge.Mode.select(options.format, options.preserve_modules, options.dev_mode and graph.lazy_compilation);
+    const reg_split = wrapper_mode.isRegistry();
     var iife_id_root: ?[]const u8 = null;
     defer if (iife_id_root) |r| allocator.free(r);
     if (reg_split) {
@@ -2344,7 +2338,7 @@ fn emitChunksWithoutFacades(
         // RFC_LAZY_DEV_MODULE_HMR PR-2: dev_split(=dev+code_splitting+lazy)의 reg(IIFE/UMD/AMD)
         // 청크는 글로벌 __zntc_modules 등록 prelude + wrapped 모듈 init 트리거를 받는다.
         // bundler.zig:1622 / finalize.zig 의 dev_split 게이트와 같은 의미(여기선 reg_split 한정).
-        const dev_split_chunk = reg_split and options.dev_mode and graph.lazy_compilation;
+        const dev_split_chunk = wrapper_mode == .dev_registry;
 
         // banner 삽입 (각 청크 출력 앞)
         if (banner_js) |banner| {
@@ -2471,33 +2465,6 @@ fn emitChunksWithoutFacades(
             (if (l.use_shared_ns_preamble) chunk_output.items.len else null)
         else
             null;
-
-        var rbm_cross_imports: std.ArrayList(RunBeforeMainCrossImport) = .empty;
-        defer {
-            for (rbm_cross_imports.items) |imp| allocator.free(imp.name);
-            rbm_cross_imports.deinit(allocator);
-        }
-        if (chunk_is_user_entry and options.run_before_main.len > 0) {
-            try collectRunBeforeMainCrossImports(
-                allocator,
-                &rbm_cross_imports,
-                graph,
-                chunk_graph,
-                chunk,
-                options,
-                if (linker) |l| &l.rename_table else null,
-            );
-            try emitRunBeforeMainCrossImports(
-                &chunk_output,
-                allocator,
-                rbm_cross_imports.items,
-                chunk,
-                chunk_graph,
-                options,
-                ext,
-                reg_ids,
-            );
-        }
 
         // 크로스 청크 import deconfliction:
         // 여러 청크에서 같은 이름의 심볼을 import할 때 충돌 방지.
@@ -2667,6 +2634,7 @@ fn emitChunksWithoutFacades(
             const reg_like = cjs_require or reg_split;
             // iife 의 결합 인자는 dep_id, 그 외는 resolved_path.
             const bind_arg = if (reg_split) dep_id else resolved_path;
+            const async_dep = if (!options.preserve_modules and options.format != .esm) firstAsyncChunkModule(dep_chunk, graph) else null;
 
             // imports_from에서 이 청크→dep_chunk로 가져오는 심볼 목록 조회
             const symbols = chunk.imports_from.get(dep_ci);
@@ -2904,96 +2872,47 @@ fn emitChunksWithoutFacades(
                 }
             }
 
-            // (#4541) 이 dep 청크에서 raw-require 한 CJS 썽크(require_X)를 named import 로 가져온다.
-            // esm: `import { require_X } from "…"` / cjs·iife: `const { require_X } = require/__zntc_require`.
-            // require_X 는 canonical(reserveWrapperNames 로 전역 유일)이라 rename_table 불요 — provider
-            // export·소비자 import·본문 `require_X()` 3자가 같은 이름을 쓴다(#4524 계약과 동일).
-            // ⚠️ esm/cjs 포맷만 — reg_split(iife/umd/amd)은 registry 모델이라 별도(후속).
-            // ⚠️ preserve-modules 는 #4524 가 자체 wrapper thunk export/import 를 담당하므로 제외.
+            // The ledger already joined execution roots, direct wrapper uses and
+            // namespace demands. Select one physical declaration for each SID.
             var wrapper_import_emitted = false;
-            if (!reg_split and !options.preserve_modules) {
-                if (chunk.wrapper_cross_imports.get(dep_ci)) |wlist| {
-                    if (wlist.items.len > 0) {
-                        const min = options.minify_whitespace;
-                        std.mem.sort(u32, wlist.items, {}, comptime std.sort.asc(u32));
-                        if (cjs_require) {
-                            // (#4526) ⚠️ cjs 는 **구조분해 금지**(`const{require_X}=require(...)`는 로드
-                            // 시점 값 스냅샷 → CJS↔CJS cross-chunk 순환에서 provider 의 `exports.require_X`
-                            // 가 아직 미할당이라 undefined 박제 → TypeError). require_X 는 함수라 **호출
-                            // 시점 조회(lazy forwarding)**로 지연을 복원한다(require 는 node memoize).
-                            try chunk_output.appendSlice(allocator, "require(\"");
-                            try chunk_output.appendSlice(allocator, bind_arg);
-                            try chunk_output.appendSlice(allocator, if (min) "\");" else "\");\n");
-                            for (wlist.items) |wm| {
-                                const tmod = graph.getModule(@fromBackingInt(@intCast(wm))) orelse continue;
-                                const wn = try wrapperNamesFor(allocator, tmod, null);
-                                defer wn.deinit(allocator);
-                                try chunk_output.appendSlice(allocator, "var ");
-                                try chunk_output.appendSlice(allocator, wn.a);
-                                try chunk_output.appendSlice(allocator, if (min) "=function(){return require(\"" else " = function() { return require(\"");
-                                try chunk_output.appendSlice(allocator, bind_arg);
-                                try chunk_output.appendSlice(allocator, "\").");
-                                try chunk_output.appendSlice(allocator, wn.a);
-                                try chunk_output.appendSlice(allocator, if (min) ".apply(this,arguments)};" else ".apply(this, arguments); };\n");
+            if (chunk.wrappers.imports.get(dep_chunk_idx)) |imports| {
+                const load = if (reg_split) "__zntc_require" else "require";
+                var readiness_started = false;
+                var required = false;
+                for (imports.items) |id| {
+                    const publication = try chunk_graph.wrapperPublication(graph, dep_chunk_idx, id);
+                    const route = wrapper_mode.route(publication, async_dep != null);
+                    if (route == .none) continue;
+                    const name = try publication.binding.name(null);
+                    try used_locals.put(allocator, name, {});
+                    switch (route) {
+                        .none => unreachable,
+                        .native => try chunk_output.print(allocator, "import {{ {s} }} from \"{s}\";\n", .{ name, bind_arg }),
+                        .forward => {
+                            // Resolve functions at call time. Copying a partially
+                            // evaluated CJS namespace would freeze undefined.
+                            if (!required and publication.binding.role == .cjs_require) {
+                                try chunk_output.print(allocator, "{s}(\"{s}\");\n", .{ load, bind_arg });
+                                required = true;
                             }
-                        } else {
-                            // esm: live binding 이라 named import 로 충분(순환도 안전).
-                            try chunk_output.appendSlice(allocator, if (min) "import{" else "import { ");
-                            for (wlist.items, 0..) |wm, wi| {
-                                const tmod = graph.getModule(@fromBackingInt(@intCast(wm))) orelse continue;
-                                const wn = try wrapperNamesFor(allocator, tmod, null);
-                                defer wn.deinit(allocator);
-                                try chunk_output.appendSlice(allocator, wn.a);
-                                if (wi + 1 < wlist.items.len)
-                                    try chunk_output.appendSlice(allocator, if (min) "," else ", ");
+                            try chunk_output.print(allocator, "var {s}=function(){{return {s}(\"{s}\").{s}.apply(this,{s}arguments)}};\n", .{ name, load, bind_arg, name, if (options.minify_whitespace) "" else " " });
+                        },
+                        .namespace => try chunk_output.print(allocator, "var {s}={s}(\"{s}\").{s};\n", .{ name, load, bind_arg, name }),
+                        .readiness => {
+                            if (!readiness_started) {
+                                try chunk_output.appendSlice(allocator, if (split_async_import_depth == 0) (if (split_assign_host) "module.exports = " else "") else "return ");
+                                try chunk_output.print(allocator, "{s}(\"{s}\").then(function() {{\n", .{ load, bind_arg });
+                                split_async_import_depth += 1;
+                                readiness_started = true;
                             }
-                            try chunk_output.appendSlice(allocator, if (min) "}from\"" else " } from \"");
-                            try chunk_output.appendSlice(allocator, bind_arg);
-                            try chunk_output.appendSlice(allocator, if (min) "\";" else "\";\n");
-                        }
-                        wrapper_import_emitted = true;
-                    }
-                }
-            }
-
-            if (!options.preserve_modules and (!reg_split or firstAsyncChunkModule(dep_chunk, graph) != null)) {
-                if (chunk.esm_wrapper_cross_imports.get(dep_ci)) |initializers| {
-                    std.mem.sort(SymbolID, initializers.items, {}, esmInitLessThan);
-                    const ready_holder: ?[]const u8 = if ((cjs_require or reg_split) and initializers.items.len != 0 and firstAsyncChunkModule(dep_chunk, graph) != null) blk: {
-                        const actual = graph.getModule(initializers.items[0].module) orelse return error.InvalidEsmInitOwner;
-                        const base = try types.makeNsVarName(allocator, actual.path);
-                        try alias_strs.append(allocator, base);
-                        const holder = try mintConsumerLocal(allocator, base, &used_locals, &natural_bindings, &alias_strs);
-                        try chunk_output.appendSlice(allocator, if (split_async_import_depth == 0) (if (split_assign_host) "module.exports = " else "") else "return ");
-                        try chunk_output.print(allocator, "{s}(\"{s}\").then(function({s}) {{\n", .{ if (reg_split) "__zntc_require" else "require", bind_arg, holder });
-                        split_async_import_depth += 1;
-                        break :blk holder;
-                    } else null;
-                    for (initializers.items) |init| {
-                        const name = try esmWrapperNameFor(allocator, graph, init, null);
-                        defer allocator.free(name);
-                        if (ready_holder) |holder| {
-                            // The exact wrapper export ledger is part of this
-                            // provider's completed namespace. Never read its
-                            // Promise as if it already were that namespace.
                             const quoted = try std.json.Stringify.valueAlloc(allocator, name, .{});
                             defer allocator.free(quoted);
-                            _ = holder;
                             const helper = try readinessHelperExpression(allocator, graph, chunk_graph, chunk, options, linker orelse return error.MissingTlaReadinessHelper, reg_ids);
                             defer allocator.free(helper);
-                            try chunk_output.print(allocator, "var {s}={s}.state({s}(\"{s}\")).internals[{s}];\n", .{ name, helper, if (reg_split) "__zntc_require" else "require", bind_arg, quoted });
-                        } else if (cjs_require) {
-                            const provider = graph.getModule(init.module) orelse return error.InvalidEsmInitOwner;
-                            if ((try provider.esmInitSymbol()).eql(init)) {
-                                try chunk_output.print(allocator, "var {s}=function(){{return require(\"{s}\").{s}.apply(this,arguments)}};\n", .{ name, bind_arg, name });
-                            } else {
-                                try chunk_output.print(allocator, "var {s}=require(\"{s}\").{s};\n", .{ name, bind_arg, name });
-                            }
-                        } else {
-                            try chunk_output.print(allocator, "import {{ {s} }} from \"{s}\";\n", .{ name, bind_arg });
-                        }
-                        wrapper_import_emitted = true;
+                            try chunk_output.print(allocator, "var {s}={s}.state({s}(\"{s}\")).internals[{s}];\n", .{ name, helper, load, bind_arg, quoted });
+                        },
                     }
+                    wrapper_import_emitted = true;
                 }
             }
 
@@ -3077,7 +2996,7 @@ fn emitChunksWithoutFacades(
                 }
 
                 if (!options.preserve_modules and options.format != .esm) {
-                    if (firstAsyncChunkModule(dep_chunk, graph)) |async_provider| {
+                    if (async_dep) |async_provider| {
                         try emitPmCjsLiveImport(allocator, &chunk_output, linker, graph, async_provider, import_symbols, bind_arg, lazy_local_keys, options.minify_whitespace, options.transform_options_base.unsupported.block_scoping or options.transform_options_base.unsupported.destructuring, &used_locals, &natural_bindings, &alias_strs, true, &split_async_import_depth, if (reg_split) "__zntc_require" else "require", split_assign_host, &holder_reservations, importer_identity);
                         continue;
                     }
@@ -3201,7 +3120,7 @@ fn emitChunksWithoutFacades(
                 // 심볼 정보 없음 → side-effect (실행/등록 순서 보장용)
                 // ⚠️ 래퍼 분기(preserve-modules) 또는 #4541 wrapper named import 가 이미 결합을
                 // 냈으면 여기서 또 내면 중복이다.
-                if (!options.preserve_modules and options.format != .esm and firstAsyncChunkModule(dep_chunk, graph) != null) {
+                if (async_dep != null) {
                     try chunk_output.appendSlice(allocator, if (split_async_import_depth == 0) (if (split_assign_host) "module.exports = " else "") else "return ");
                     try chunk_output.appendSlice(allocator, if (reg_split) "__zntc_require(\"" else "require(\"");
                     try chunk_output.appendSlice(allocator, bind_arg);
@@ -3287,9 +3206,6 @@ fn emitChunksWithoutFacades(
         }
         {
             try snapshotConsumerLocals(allocator, &used_locals, &occupied);
-            for (rbm_cross_imports.items) |imp| {
-                try appendOwnedOccupied(allocator, &occupied, imp.name);
-            }
             // CJS member edges create chunk locals outside source lexical
             // scopes. Reserve their negotiated output names before renaming.
             if (linker) |l| {
@@ -3386,26 +3302,29 @@ fn emitChunksWithoutFacades(
             }
         };
 
+        // Both publication phases consume the same ordered typed identities.
+        var wrapper_ids: std.ArrayList(SymbolID) = .empty;
+        defer wrapper_ids.deinit(allocator);
+        const provider_is_async = !options.preserve_modules and options.format != .esm and firstAsyncChunkModule(chunk, graph) != null;
+        var wrapper_keys = chunk.wrappers.exports.keyIterator();
+        while (wrapper_keys.next()) |id| {
+            const publication = try chunk_graph.wrapperPublication(graph, chunk.index, id.*);
+            if (wrapper_mode.route(publication, provider_is_async) != .none) try wrapper_ids.append(allocator, id.*);
+        }
+        std.mem.sort(SymbolID, wrapper_ids.items, {}, wrapper_edge.lessThan);
+
         // Namespace allocation is an instantiation step, before dependency evaluation.
-        // Its output position is planned directly, using only actual cross-edge SIDs.
-        if (options.format == .cjs and !options.preserve_modules and linker != null and linker.?.usesCjsLiveWrapperNamespaces()) {
+        if (wrapper_mode == .cjs and linker != null and linker.?.usesCjsLiveWrapperNamespaces()) {
             var prefix: std.ArrayList(u8) = .empty;
             defer prefix.deinit(allocator);
-            var namespaces: std.ArrayListUnmanaged(SymbolID) = .empty;
-            defer namespaces.deinit(allocator);
-            var identities = chunk.esm_wrapper_cross_exports.keyIterator();
-            while (identities.next()) |identity| {
-                const owner = graph.getModule(identity.module) orelse return error.InvalidEsmInitOwner;
-                if (identity.eql(try owner.esmNamespaceSymbol())) try namespaces.append(allocator, identity.*);
-            }
-            std.mem.sort(SymbolID, namespaces.items, {}, esmInitLessThan);
-            for (namespaces.items) |identity| {
-                const local = try esmWrapperNameFor(allocator, graph, identity, linker);
-                defer allocator.free(local);
-                const public = try esmWrapperNameFor(allocator, graph, identity, null);
-                defer allocator.free(public);
+            for (wrapper_ids.items) |id| {
+                const publication = try chunk_graph.wrapperPublication(graph, chunk.index, id);
+                const binding = publication.binding;
+                if (binding.role != .esm_namespace) continue;
+                const local = try binding.name(&linker.?.rename_table);
+                const public = try binding.name(null);
                 try prefix.print(allocator, "var {s}={{}};exports.{s}={s};\n", .{ local, public, local });
-                try initialized_namespaces.put(allocator, identity, {});
+                try initialized_namespaces.put(allocator, id, {});
             }
             if (prefix.items.len > 0) try chunk_output.insertSlice(allocator, external_imports_pos, prefix.items);
         }
@@ -3415,7 +3334,8 @@ fn emitChunksWithoutFacades(
             .entry_point => |info| @backingInt(info.module),
             .common, .manual => null,
         };
-        const emit_top_level_rbm = chunk_is_user_entry and options.run_before_main.len > 0;
+        const emit_top_level_rbm = chunk_is_user_entry and options.run_before_main.len > 0 and
+            (graph.getModule(chunk.kind.entry_point.module) orelse return error.InvalidEntryModule).is_entry_point;
         var run_before_main_closure: ?std.DynamicBitSet = null;
         defer if (run_before_main_closure) |*closure| closure.deinit();
         if (emit_top_level_rbm) {
@@ -3478,7 +3398,7 @@ fn emitChunksWithoutFacades(
         defer if (split_deferred_exports.value) |value| allocator.free(value);
         var split_emit_options = if (reg_split) iife_emit_opts else options.*;
         const split_needs_readiness = !options.preserve_modules and options.format != .esm and
-            (split_async_import_depth > 0 or firstAsyncChunkModule(chunk, graph) != null);
+            (split_async_import_depth > 0 or provider_is_async);
         const split_contexts = try allocator.alloc(parent.DeferredAsyncEntryExports, if (split_needs_readiness) module_count else 0);
         defer allocator.free(split_contexts);
         for (split_contexts, 0..) |*context, index| context.* = .{ .module_index = @intCast(index), .cjs_value = !chunk_is_user_entry or options.format == .cjs };
@@ -3763,26 +3683,6 @@ fn emitChunksWithoutFacades(
         // RSC 디렉티브 충돌 검증 (Next.js 스펙).
         warnRscDirectiveConflict(hoisted_directives.items, chunk.rel_dir orelse "<chunk>");
 
-        var rbm_export_names: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (rbm_export_names.items) |name| allocator.free(name);
-            rbm_export_names.deinit(allocator);
-        }
-        var rbm_export_bindings: std.StringHashMapUnmanaged(RunBeforeMainExport) = .empty;
-        defer rbm_export_bindings.deinit(allocator);
-        if (options.run_before_main.len > 0) {
-            try collectRunBeforeMainExportNames(
-                allocator,
-                &rbm_export_names,
-                &rbm_export_bindings,
-                graph,
-                chunk_graph,
-                chunk,
-                options,
-                if (linker) |l| &l.rename_table else null,
-            );
-        }
-
         // dev_split (RFC_LAZY_DEV_MODULE_HMR PR-2): 청크의 hoisted wrapped 모듈 init 트리거.
         // production 은 모듈이 wrap 안 돼 청크 factory 실행 = 즉시 init 이지만, dev wrap-all 은
         // 모듈을 `init_X = __esm({...})` 로 lazy wrap. 청크 factory 가 init 을 안 부르면 아래
@@ -3983,7 +3883,7 @@ fn emitChunksWithoutFacades(
             const em = graph.getModule(mi) orelse break :blk false;
             break :blk em.wrap_kind == .esm;
         };
-        if ((chunk.exports_to.count() > 0 or rbm_export_names.items.len > 0 or lazy_reg_entry) and
+        if ((chunk.exports_to.count() > 0 or lazy_reg_entry) and
             (!options.preserve_modules or pm_wrapped_esm_provider))
         xchunk_exports: {
             // 결정론적 출력을 위해 이름을 정렬
@@ -3992,9 +3892,6 @@ fn emitChunksWithoutFacades(
             var eit = chunk.exports_to.iterator();
             while (eit.next()) |entry| {
                 try appendUniqueName(&export_names, allocator, entry.key_ptr.*);
-            }
-            for (rbm_export_names.items) |name| {
-                try appendUniqueName(&export_names, allocator, name);
             }
             std.mem.sort([]const u8, export_names.items, {}, types.stringLessThan);
 
@@ -4156,19 +4053,8 @@ fn emitChunksWithoutFacades(
                     }
                 }
                 if (!emitted_any) {
-                    const local_name = if (linker) |l| blk: {
-                        // Run-before-main exports are exact registered wrapper
-                        // identities. They have no ordinary value-export carrier.
-                        const known = rbm_export_bindings.get(name) orelse return error.MissingCrossChunkProvider;
-                        if (l.getModule(known.owner.index.toU32()) != known.owner or known.symbol.module != known.owner.index) return error.InvalidCrossChunkExport;
-                        const actual = switch (known.owner.wrap_kind) {
-                            .cjs => if (known.owner.require_symbol == known.symbol.inner) known.owner.getRequireName(&l.rename_table) else null,
-                            .esm => try known.owner.esmWrapperName(known.symbol, &l.rename_table),
-                            .none => null,
-                        } orelse return error.MissingWrapperSymbol;
-                        if (!std.mem.eql(u8, actual, name)) return error.InvalidCrossChunkExport;
-                        break :blk actual;
-                    } else name; // Explicit graphless emitter API.
+                    if (linker != null) return error.MissingCrossChunkProvider;
+                    const local_name = name; // Explicit graphless emitter API.
                     if (cjs_x) {
                         try appendCjsExportBinding(allocator, &chunk_output, name, null, local_name, pm_wrapped_esm_provider, options.minify_whitespace);
                     } else {
@@ -4193,69 +4079,21 @@ fn emitChunksWithoutFacades(
             }
         }
 
-        if (!options.preserve_modules and (!reg_split or split_needs_readiness) and chunk.esm_wrapper_cross_exports.count() > 0) {
-            var initializers: std.ArrayListUnmanaged(SymbolID) = .empty;
-            defer initializers.deinit(allocator);
-            var init_iterator = chunk.esm_wrapper_cross_exports.keyIterator();
-            while (init_iterator.next()) |init| try initializers.append(allocator, init.*);
-            std.mem.sort(SymbolID, initializers.items, {}, esmInitLessThan);
-            for (initializers.items) |init| {
-                const local = try esmWrapperNameFor(allocator, graph, init, linker);
-                try alias_strs.append(allocator, local);
-                const public = try esmWrapperNameFor(allocator, graph, init, null);
-                try alias_strs.append(allocator, public);
-                if (split_needs_readiness) try split_bridge_entries.append(allocator, .{ .local = local, .exported = public });
-                if (initialized_namespaces.contains(init)) continue;
-                if (options.format == .cjs or reg_split) {
-                    try chunk_output.print(allocator, "exports.{s}={s};\n", .{ public, local });
-                } else if (std.mem.eql(u8, local, public)) {
+        for (wrapper_ids.items) |id| {
+            const publication = try chunk_graph.wrapperPublication(graph, chunk.index, id);
+            const binding = publication.binding;
+            const local = try binding.name(if (linker) |l| &l.rename_table else null);
+            const public = try binding.name(null);
+            if (split_needs_readiness) try split_bridge_entries.append(allocator, .{ .local = local, .exported = public });
+            if (initialized_namespaces.contains(id)) continue;
+            if (wrapper_mode == .esm) {
+                if (std.mem.eql(u8, local, public)) {
                     try chunk_output.print(allocator, "export {{ {s} }};\n", .{local});
                 } else {
                     try chunk_output.print(allocator, "export {{ {s} as {s} }};\n", .{ local, public });
                 }
-            }
-        }
-
-        // (#4541) 다른 청크가 raw-require 한 이 청크의 CJS 썽크(require_X)를 export 한다.
-        // esm: `export { require_X };` / cjs: `exports.require_X = require_X;`. require_X 는 이 청크
-        // 본문에 `var require_X = __commonJS(...)` 로 이미 선언(모듈 region) → 여기선 참조만.
-        // canonical 이름(reserveWrapperNames 전역 유일)이라 소비자 import·본문 `require_X()` 와 일치.
-        // ⚠️ esm/cjs 만(reg_split 은 registry 모델, 후속). preserve-modules 는 #4524 담당 → 제외.
-        if (!reg_split and !options.preserve_modules and chunk.wrapper_cross_exports.count() > 0) {
-            const min = options.minify_whitespace;
-            const cjs_out = options.format == .cjs;
-            var wids: std.ArrayListUnmanaged(u32) = .empty;
-            defer wids.deinit(allocator);
-            var wit = chunk.wrapper_cross_exports.keyIterator();
-            while (wit.next()) |k| try wids.append(allocator, k.*);
-            std.mem.sort(u32, wids.items, {}, comptime std.sort.asc(u32));
-            for (wids.items) |wm| {
-                const tmod = graph.getModule(@fromBackingInt(@intCast(wm))) orelse continue;
-                // ⚠️ 공개명(canonical, 소비자 import 키)과 provider 청크의 **실제 로컬명**을 분리한다.
-                // --minify 는 provider 본문의 `var require_X = __commonJS(...)` 선언을 mangle(`r`)하는데
-                // (rename_table 은 청크별), 소비자는 canonical `require_X` 로 import·호출한다. 따라서
-                // provider 는 `export { <로컬 r> as require_X }`(esm) / `exports.require_X = r`(cjs)로
-                // 로컬→공개 aliasing 해야 3자(export·import·본문)가 일치한다.
-                const wn_local = try wrapperNamesFor(allocator, tmod, linker);
-                defer wn_local.deinit(allocator);
-                const wn_pub = try wrapperNamesFor(allocator, tmod, null);
-                defer wn_pub.deinit(allocator);
-                const same = std.mem.eql(u8, wn_local.a, wn_pub.a);
-                if (cjs_out) {
-                    try chunk_output.appendSlice(allocator, "exports.");
-                    try chunk_output.appendSlice(allocator, wn_pub.a);
-                    try chunk_output.appendSlice(allocator, if (min) "=" else " = ");
-                    try chunk_output.appendSlice(allocator, wn_local.a);
-                    try chunk_output.appendSlice(allocator, if (min) ";" else ";\n");
-                } else {
-                    try chunk_output.appendSlice(allocator, if (min) "export{" else "export { ");
-                    try chunk_output.appendSlice(allocator, wn_local.a);
-                    if (!same) {
-                        try chunk_output.appendSlice(allocator, " as ");
-                        try chunk_output.appendSlice(allocator, wn_pub.a);
-                    }
-                    try chunk_output.appendSlice(allocator, if (min) "};" else " };\n");
-                }
+            } else {
+                try chunk_output.print(allocator, "exports.{s}={s};\n", .{ public, local });
             }
         }
 
@@ -4618,10 +4456,9 @@ fn emitChunksWithoutFacades(
                     }
                 }
             };
-            if (!options.preserve_modules) {
-                for (rbm_export_names.items) |name| {
-                    try appendOwnedUniqueExportName(allocator, &names, name);
-                }
+            for (wrapper_ids.items) |id| {
+                const publication = try chunk_graph.wrapperPublication(graph, chunk.index, id);
+                try appendOwnedUniqueExportName(allocator, &names, try publication.binding.name(null));
             }
             // hashmap 순회는 비결정 — 출력 결정성 위해 사전순 정렬 (line 654 와 일관).
             std.mem.sort([]const u8, names.items, {}, types.stringLessThan);
@@ -4688,65 +4525,6 @@ fn emitChunksWithoutFacades(
     return outputs.toOwnedSlice(allocator);
 }
 
-fn collectRunBeforeMainCrossImports(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(RunBeforeMainCrossImport),
-    graph: *const ModuleGraph,
-    chunk_graph: *const ChunkGraph,
-    current_chunk: *const Chunk,
-    options: *const EmitOptions,
-    rename_tbl: ?*const RenameTable,
-) !void {
-    rbm_loop: for (options.run_before_main) |rbm_path| {
-        const rbm = graph.findModuleByPath(rbm_path) orelse continue;
-        const source_chunk = chunk_graph.getModuleChunk(rbm.index);
-        if (source_chunk == .none or source_chunk == current_chunk.index) continue;
-        // The regular cross-chunk import already owns this exact initializer.
-        // Registry factories without async dependencies still need the RBM import.
-        if (rbm.wrap_kind == .esm and !options.preserve_modules and
-            (!options.format.isWrappedFormat() or firstAsyncChunkModule(chunk_graph.getChunk(source_chunk), graph) != null))
-        {
-            if (current_chunk.esm_wrapper_cross_imports.get(@backingInt(source_chunk))) |imports| {
-                const init = try rbm.esmInitSymbol();
-                for (imports.items) |id| if (id.eql(init)) continue :rbm_loop;
-            }
-        }
-        // (#4555 리뷰 [3]) cjs-wrap RBM 을 **이 청크의 어떤 모듈이 raw-require** 하면 skip. 그 경우
-        // 메인 cross-chunk import 블록(#4541)이 cjs-wrap 썽크를 forwarding decl(`const require_X =
-        // function(){…}`)로 이미 바인딩하므로, 여기서 또 `const {require_X}=require()` 를 내면 **이중
-        // 선언 SyntaxError**. RBM 호출부(require_X())는 메인 바인딩을 참조한다. 아무도 raw-require 안
-        // 하면(run_before_main 으로만 참조) 메인이 require_X 를 안 바인딩하므로 cross-import 를 유지해
-        // 바인딩한다. ESM 초기화 함수는 위에서 실제 심볼로 판정한다.
-        if (rbm.wrap_kind == .cjs) {
-            var chunk_raw_requires_rbm = false;
-            outer: for (current_chunk.modules.items) |mod_idx| {
-                const m = graph.getModule(mod_idx) orelse continue;
-                for (m.import_records) |rec| {
-                    if (rec.resolved == rbm.index) {
-                        chunk_raw_requires_rbm = true;
-                        break :outer;
-                    }
-                }
-            }
-            if (chunk_raw_requires_rbm) continue;
-        }
-        const name = try runBeforeMainCallName(allocator, rbm, rename_tbl) orelse continue;
-
-        var duplicate = false;
-        for (out.items) |existing| {
-            if (existing.source_chunk == source_chunk and std.mem.eql(u8, existing.name, name)) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate) {
-            allocator.free(name);
-            continue;
-        }
-        try out.append(allocator, .{ .source_chunk = source_chunk, .name = name });
-    }
-}
-
 fn findLastRunBeforeMainPosition(sorted_mods: []const ModuleIndex, closure: *const std.DynamicBitSet) ?usize {
     var last: ?usize = null;
     for (sorted_mods, 0..) |mod_idx, i| {
@@ -4754,120 +4532,6 @@ fn findLastRunBeforeMainPosition(sorted_mods: []const ModuleIndex, closure: *con
         if (module_idx < closure.capacity() and closure.isSet(module_idx)) last = i;
     }
     return last;
-}
-
-fn emitRunBeforeMainCrossImports(
-    output: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    imports: []const RunBeforeMainCrossImport,
-    current_chunk: *const Chunk,
-    chunk_graph: *const ChunkGraph,
-    options: *const EmitOptions,
-    ext: []const u8,
-    /// reg_split(iife/umd/amd) 일 때 dep 청크의 레지스트리 id 조회용. reg_split 아니면 미사용.
-    reg_ids: []const []const u8,
-) !void {
-    // (#4555) 공유 RBM 이 common 청크로 가면 cross-chunk 로 그 init 을 가져와야 한다. 결합 형태는
-    // 포맷별로 달라야 유효하다(메인 import 블록과 동일):
-    //   · reg_split(iife/umd/amd) → `const { init_X } = __zntc_require("<reg_id>");` (ESM import 는
-    //     factory 함수 안이라 SyntaxError 였다 — #4555)
-    //   · cjs → `const { init_X } = require("<path>");` (cjs 에 ESM import 는 무효)
-    //   · esm → `import { init_X } from "<path>";` (기존)
-    const reg_split = options.format.isWrappedFormat() and !options.preserve_modules;
-    const min = options.minify_whitespace;
-    // 결합 형태는 청크 전체가 같은 포맷이라 loop-invariant — 루프 밖에서 한 번 계산.
-    const open = if (reg_split or options.format == .cjs)
-        (if (min) "const{" else "const { ")
-    else
-        (if (min) "import{" else "import { ");
-    const mid = if (reg_split)
-        (if (min) "}=__zntc_require(\"" else " } = __zntc_require(\"")
-    else if (options.format == .cjs)
-        (if (min) "}=require(\"" else " } = require(\"")
-    else
-        (if (min) "}from\"" else " } from \"");
-    const close = if (reg_split or options.format == .cjs)
-        (if (min) "\");" else "\");\n")
-    else
-        (if (min) "\";" else "\";\n");
-
-    var dep_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer dep_buf.deinit(allocator);
-    // importer_dir 는 경로 계산(비-reg_split)에만 쓰인다 — reg_split 은 reg_id 라 스킵.
-    var importer_buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer importer_buf.deinit(allocator);
-    const importer_dir = if (reg_split) "" else blk: {
-        try appendChunkOutputPath(current_chunk, &importer_buf, allocator, options);
-        break :blk std.fs.path.dirname(importer_buf.items) orelse "";
-    };
-    for (imports) |imp| {
-        // reg_split 은 레지스트리 id, 그 외는 상대 경로.
-        const bind_arg: []const u8 = if (reg_split)
-            reg_ids[@backingInt(imp.source_chunk)]
-        else blk_path: {
-            const dep_chunk = chunk_graph.getChunk(imp.source_chunk);
-            // explicit_file_name(plugin emitFile verbatim)을 preserve_modules 보다 **먼저** — 메인
-            // cross-chunk 블록(chunks.zig ~738)·파일명 생성부와 동일 순서라야 import 경로가 실제
-            // 출력 파일명과 일치(#4555 리뷰 [4]).
-            if (dep_chunk.explicit_file_name) |efn| break :blk_path try computeRelativePath(allocator, importer_dir, efn, "");
-            if (options.preserve_modules) {
-                const dep_path = try computePreserveModulesPath(allocator, dep_chunk.rel_dir orelse "./", ext, options.preserve_modules_root);
-                defer allocator.free(dep_path);
-                break :blk_path try computeRelativePath(allocator, importer_dir, dep_path, "");
-            }
-            try chunkPlaceholderStem(dep_chunk, &dep_buf, allocator, options);
-            break :blk_path try computeRelativePath(allocator, importer_dir, dep_buf.items, ext);
-        };
-        defer if (!reg_split) allocator.free(bind_arg);
-
-        try output.appendSlice(allocator, open);
-        try output.appendSlice(allocator, imp.name);
-        try output.appendSlice(allocator, mid);
-        try output.appendSlice(allocator, bind_arg);
-        try output.appendSlice(allocator, close);
-    }
-}
-
-fn collectRunBeforeMainExportNames(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList([]const u8),
-    bindings: *std.StringHashMapUnmanaged(RunBeforeMainExport),
-    graph: *const ModuleGraph,
-    chunk_graph: *const ChunkGraph,
-    current_chunk: *const Chunk,
-    options: *const EmitOptions,
-    rename_tbl: ?*const RenameTable,
-) !void {
-    for (options.run_before_main) |rbm_path| {
-        const rbm = graph.findModuleByPath(rbm_path) orelse continue;
-        const source_chunk = chunk_graph.getModuleChunk(rbm.index);
-        if (source_chunk == .none or source_chunk != current_chunk.index) continue;
-        if (rbm.wrap_kind == .esm and !options.preserve_modules and !options.format.isWrappedFormat() and
-            current_chunk.esm_wrapper_cross_exports.contains(try rbm.esmInitSymbol())) continue;
-        const name = try runBeforeMainCallName(allocator, rbm, rename_tbl) orelse continue;
-        errdefer allocator.free(name);
-        const id = switch (rbm.wrap_kind) {
-            .cjs => SymbolID.make(rbm.index, @backingInt(rbm.require_symbol orelse return error.MissingWrapperSymbol)),
-            .esm => try rbm.esmInitSymbol(),
-            .none => unreachable,
-        };
-        if (bindings.get(name)) |known| {
-            if (known.owner != rbm or !std.meta.eql(known.symbol, id)) return error.DuplicateRunBeforeMainExport;
-            allocator.free(name);
-            continue;
-        }
-        try bindings.put(allocator, name, .{ .owner = rbm, .symbol = id });
-        errdefer _ = bindings.remove(name);
-        try out.append(allocator, name);
-    }
-}
-
-fn runBeforeMainCallName(allocator: std.mem.Allocator, module: *const Module, rename_tbl: ?*const RenameTable) !?[]const u8 {
-    if (!module.wrap_kind.isWrapped()) return null;
-    return if (module.wrap_kind == .cjs)
-        try module.allocRequireName(allocator, rename_tbl)
-    else
-        try module.allocInitName(allocator, rename_tbl);
 }
 
 fn appendUniqueName(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, name: []const u8) !void {
@@ -5671,16 +5335,6 @@ fn appendCjsExportBinding(
 }
 
 /// (#4524) 위 청크가 export/import 해야 할 **래퍼 심볼 이름들**. caller 가 free.
-fn esmInitLessThan(_: void, a: SymbolID, b: SymbolID) bool {
-    if (a.module != b.module) return @backingInt(a.module) < @backingInt(b.module);
-    return @backingInt(a.inner) < @backingInt(b.inner);
-}
-
-fn esmWrapperNameFor(allocator: std.mem.Allocator, graph: *const ModuleGraph, id: SymbolID, linker: ?*const Linker) ![]const u8 {
-    const module = graph.getModule(id.module) orelse return error.InvalidEsmInitOwner;
-    return allocator.dupe(u8, try module.esmWrapperName(id, if (linker) |l| &l.rename_table else null));
-}
-
 const WrapperNames = struct {
     a: []const u8,
     b: ?[]const u8 = null,
@@ -9010,7 +8664,7 @@ test "public entry raw CJS facade preserves source values lexical keys and inter
     const a = std.testing.allocator;
     const helpers = @import("../test_helpers.zig");
     const compat = @import("../../transformer/compat.zig");
-    const OutputExports = @import("../bundler.zig").OutputExports;
+    const OutputExports = @import("../types.zig").OutputExports;
     const sources = [_][]const u8{
         "globalThis.__rawProviderEvaluations4746=(globalThis.__rawProviderEvaluations4746||0)+1;module.exports=42;",
         "globalThis.__rawProviderEvaluations4746=(globalThis.__rawProviderEvaluations4746||0)+1;module.exports=null;",
