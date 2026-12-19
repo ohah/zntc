@@ -430,10 +430,12 @@ function createBundlerImports(memory: () => WebAssembly.Memory) {
   return {
     ...wasi,
     zntc_fs: {
-      readFile(pathPtr: number, pathLen: number, _maxBytes: number): bigint {
+      readFile(pathPtr: number, pathLen: number, maxBytes: number): bigint {
         const path = readBundlerString(pathPtr, pathLen);
         const data = bundlerVfs?.get(path);
-        if (!data) return 0n;
+        // Zig passes an exclusive u32 byte limit as a signed WebAssembly i32.
+        const limit = maxBytes >>> 0;
+        if (!data || data.byteLength >= limit) return 0n;
         return packBytes(data);
       },
 

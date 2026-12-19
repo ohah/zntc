@@ -300,7 +300,8 @@ pub const VirtualReadFileCache = struct {
         path: []const u8,
         max_bytes: usize,
     ) FsError!LoadedModule {
-        return Implementation.init().readFile(io, content_allocator, path, max_bytes);
+        // RealReadFileCache uses Reader.allocRemaining, whose limit is inclusive.
+        return Implementation.init().readFile(io, content_allocator, path, max_bytes +| 1);
     }
 
     pub fn readFileWithStat(
@@ -430,6 +431,7 @@ pub const RealFS = struct {
 ///
 /// ABI:
 /// - readFile(path_ptr, path_len, max_bytes) → packed u64: (data_ptr<<32) | data_len.
+///   Like Dir.readFileAlloc, reject size >= max_bytes without truncating.
 ///   0 = error (NotFound/IoError 통합). caller (Zig) 가 데이터 dupe 후 hostFreeBytes 호출.
 /// - statFile(path_ptr, path_len, out_size, out_kind, out_mtime_lo, out_mtime_hi) → status u32.
 ///   0 = ok. EntryKind: 0=file, 1=directory, 2=symlink, 3=other.
@@ -457,10 +459,15 @@ inline fn decodePacked(packed_val: u64) ?struct { ptr: u32, len: u32 } {
 }
 
 /// host packed bytes → caller 소유 dupe + hostFreeBytes. readFile/realpath 공통.
-fn readPackedBytes(allocator: std.mem.Allocator, packed_val: u64) FsError![]u8 {
+fn readPackedBytes(allocator: std.mem.Allocator, packed_val: u64, limit: ?usize) FsError![]u8 {
     const decoded = decodePacked(packed_val) orelse return FsError.NotFound;
-    const bytes_ptr: [*]u8 = @ptrFromInt(decoded.ptr);
     defer wasm_imports.hostFreeBytes(decoded.ptr, decoded.len);
+    // Older or third-party hosts can ignore max_bytes. Release their buffer
+    // even on rejection, before copying any oversized input into the arena.
+    if (limit) |max_bytes| {
+        if (decoded.len >= max_bytes) return FsError.IoError;
+    }
+    const bytes_ptr: [*]u8 = @ptrFromInt(decoded.ptr);
     return allocator.dupe(u8, bytes_ptr[0..decoded.len]) catch FsError.OutOfMemory;
 }
 
@@ -471,9 +478,16 @@ pub const VirtualFS = struct {
     }
 
     // io 는 host callback 위임이라 미사용 — RealFS 와 comptime 시그니처 일치를 위해 받는다.
-    pub fn readFile(_: VirtualFS, _: std.Io, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError!LoadedModule {
+    pub fn readFile(self: VirtualFS, io: std.Io, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError!LoadedModule {
         const packed_result = wasm_imports.readFile(@intCast(@intFromPtr(path.ptr)), @intCast(path.len), @intCast(max_bytes));
-        const dupe = try readPackedBytes(allocator, packed_result);
+        // The existing ABI uses 0 for both missing and unreadable files. Only a
+        // missing package.json permits resolving index.js, so distinguish them
+        // on failure without an extra host call for successful reads.
+        if (packed_result == 0) {
+            try self.access(io, path);
+            return FsError.IoError;
+        }
+        const dupe = try readPackedBytes(allocator, packed_result, max_bytes);
         return .{
             .contents = dupe,
             .path = path,
@@ -482,8 +496,11 @@ pub const VirtualFS = struct {
     }
 
     pub fn readFileWithStat(self: VirtualFS, io: std.Io, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) FsError!LoadedModuleWithStat {
+        // RealFS.readFileWithStat also uses Reader.allocRemaining.
+        const loaded = try self.readFile(io, allocator, path, max_bytes +| 1);
+        errdefer allocator.free(loaded.contents);
         return .{
-            .loaded = try self.readFile(io, allocator, path, max_bytes),
+            .loaded = loaded,
             .stat = try self.statFile(io, path),
         };
     }
@@ -510,7 +527,7 @@ pub const VirtualFS = struct {
 
     pub fn realpath(_: VirtualFS, _: std.Io, allocator: std.mem.Allocator, path: []const u8) FsError![]const u8 {
         const packed_result = wasm_imports.realpath(@intCast(@intFromPtr(path.ptr)), @intCast(path.len));
-        return readPackedBytes(allocator, packed_result);
+        return readPackedBytes(allocator, packed_result, null);
     }
 
     /// host 의 `zntc_fs.listDir` JSON (`[{"name":"a","kind":0}, ...]`) 을 DirEntry 로.
@@ -523,7 +540,7 @@ pub const VirtualFS = struct {
     pub fn listDir(_: VirtualFS, _: std.Io, allocator: std.mem.Allocator, path: []const u8) FsError![]DirEntry {
         const packed_result = wasm_imports.listDir(@intCast(@intFromPtr(path.ptr)), @intCast(path.len));
         // host 0 = 디렉토리 없음. RealFS 의 openDir 실패와 같은 NotFound 로 맞춘다.
-        const json = try readPackedBytes(allocator, packed_result);
+        const json = try readPackedBytes(allocator, packed_result, null);
         defer allocator.free(json);
 
         const HostEntry = struct { name: []const u8, kind: u8 };

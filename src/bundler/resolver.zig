@@ -1176,7 +1176,7 @@ pub const Resolver = struct {
     /// mobx-style cjs main shim 의 최대 size. 일반적인 production conditional require shim 은
     /// `if (process.env.NODE_ENV === 'production') module.exports = require(...)` 형태로
     /// 200 byte 미만. 1KB 면 충분한 여유 — 큰 cjs main (graphql full bundle 등) 즉시 reject.
-    const CJS_SHIM_MAX_SIZE: u64 = 1024;
+    const CJS_SHIM_MAX_SIZE: usize = 1024;
 
     /// mobx-style cjs main shim 검출. cjs main file 이 *작고* (< CJS_SHIM_MAX_SIZE)
     /// `process.env.NODE_ENV` 와 `require(...)` 를 모두 포함하면 production conditional
@@ -1199,10 +1199,10 @@ pub const Resolver = struct {
             resolved_path = ext_result.path;
         }
 
-        // file size 검사 + read 를 한 번에 — shim 은 작음. 0.16 의 readFileAlloc 는 Limit
-        // 초과(큰 cjs main, graphql 등) 시 StreamTooLong → null 로 즉시 reject (구 stat-size
-        // 검사 대체). 작은 파일은 그대로 읽어 substring scan.
-        const content = std.Io.Dir.cwd().readFileAlloc(self.io, resolved_path, self.allocator, std.Io.Limit.limited(CJS_SHIM_MAX_SIZE)) catch return null;
+        // Use the same filesystem as package.json and the module loader. A failed
+        // probe (including a file of 1024 bytes or more) keeps normal field order.
+        const loaded = fs.readFile(self.io, self.allocator, resolved_path, CJS_SHIM_MAX_SIZE) catch return null;
+        const content = loaded.contents;
         defer self.allocator.free(content);
 
         // production conditional require shim 패턴: `process.env.NODE_ENV` + `require(` 둘 다 등장.

@@ -494,6 +494,78 @@ describe('Bundler (minimal)', () => {
     expect(result?.code).toContain('const bar = 7;');
   });
 
+  for (const [bytes, conditional, chooseMain] of [
+    [140, false, false],
+    [140, true, true],
+    [1023, true, true],
+    [1024, true, false],
+    [1025, true, false],
+  ] as const) {
+    test(`build: CJS main shim ${bytes} bytes, conditional=${conditional}`, () => {
+      const root = `/shim-${bytes}-${conditional}`;
+      const pkg = `${root}/node_modules/probe`;
+      const entry = `${root}/entry.js`;
+      bundlerFixtureVfs.set(entry, 'import value from "probe"; record(value);');
+      bundlerFixtureVfs.set(`${pkg}/package.json`, '{"main":"./main.cjs","module":"./esm.js"}');
+      bundlerFixtureVfs.set(`${pkg}/esm.js`, 'export default "esm";');
+      bundlerFixtureVfs.set(`${pkg}/prod.cjs`, 'module.exports="prod";');
+      bundlerFixtureVfs.set(`${pkg}/dev.cjs`, 'module.exports="dev";');
+      // UTF-8 길이로 검사한다. 1024바이트 입력도 JS 문자열 길이는 1024 미만이다.
+      const source = conditional
+        ? '/*가*/module.exports=process.env.NODE_ENV==="production"?require("./prod.cjs"):require("./dev.cjs");'
+        : 'module.exports=require("./prod.cjs");';
+      const padding = bytes - new TextEncoder().encode(source).byteLength;
+      bundlerFixtureVfs.set(`${pkg}/main.cjs`, source + ' '.repeat(padding));
+
+      const result = build(entry);
+      expect(bundlerLastErrorMessage()).toBe('');
+      expect(result).not.toBeNull();
+      const run = new Function('process', 'record', result!.code);
+      const recorded: string[] = [];
+      for (const NODE_ENV of ['production', 'development']) {
+        run({ env: { NODE_ENV } }, (value: string) => recorded.push(value));
+      }
+      expect(recorded).toEqual(chooseMain ? ['prod', 'dev'] : ['esm', 'esm']);
+    });
+  }
+
+  test('build: oversized package.json must not fall back to index.js as a missing file', () => {
+    const entry = '/manifest-limit/entry.js';
+    const pkg = '/manifest-limit/node_modules/pkg';
+    bundlerFixtureVfs.set(entry, 'import value from "pkg"; record(value);');
+    bundlerFixtureVfs.set(`${pkg}/esm.js`, 'export default "selected-module";');
+    bundlerFixtureVfs.set(`${pkg}/index.js`, 'export default "missing-manifest";');
+    expect(build(entry)?.code).toContain('missing-manifest');
+    const manifest = `${pkg}/package.json`;
+    const bytes = 1024 * 1024;
+    try {
+      bundlerFixtureVfs.set(manifest, '{"module":"./esm.js"}'.padEnd(bytes - 1));
+      expect(build(entry)?.code).toContain('selected-module');
+      bundlerFixtureVfs.set(manifest, '{"module":"./esm.js"}'.padEnd(bytes));
+      expect(build(entry)?.code).toContain('from "pkg"');
+      expect(bundlerLastErrorMessage()).toContain('ZNTC0100');
+    } finally {
+      bundlerFixtureVfs.delete(manifest);
+    }
+  });
+
+  test('build: JSON source reads accept the exact 10 MiB reader limit without truncating', () => {
+    const entry = '/source-limit/entry.js';
+    const json = '/source-limit/data.json';
+    bundlerFixtureVfs.set(entry, 'import value from "./data.json"; record(value);');
+    const bytes = new Uint8Array(10 * 1024 * 1024 + 1).fill(0x20);
+    bytes.set(new TextEncoder().encode('"json-source"'));
+    try {
+      bundlerFixtureVfs.set(json, bytes.subarray(0, -1));
+      expect(build(entry)?.code).toContain('json-source');
+      bundlerFixtureVfs.set(json, bytes);
+      expect(build(entry)).toBeNull();
+      expect(bundlerLastErrorMessage()).toContain('ZNTC0200');
+    } finally {
+      bundlerFixtureVfs.delete(json);
+    }
+  });
+
   test('build: 하위 디렉토리 체인 (entry → 컴포넌트 → util) 전부 포함', () => {
     bundlerFixtureVfs.set('/chain/util/scale.ts', 'export const scale = (n: number) => n * 2;');
     bundlerFixtureVfs.set(

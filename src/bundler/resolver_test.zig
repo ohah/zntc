@@ -267,6 +267,38 @@ test "resolve: bare specifier with module field" {
     try std.testing.expect(pathEndsWith(result.path, "esm-pkg/esm/index.js"));
 }
 
+test "resolve: CJS main shim requires both markers and less than 1024 bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+
+    try writeFile(tmp.dir, "node_modules/probe/package.json",
+        \\{"main":"./main.cjs","module":"./esm.js"}
+    );
+    try createFile(tmp.dir, "node_modules/probe/esm.js");
+    var resolver = Resolver.init(std.testing.allocator);
+    const shim =
+        \\module.exports=process.env.NODE_ENV==="production"?require("./prod.cjs"):require("./dev.cjs");
+    ;
+    var padded: [1025]u8 = @splat(' ');
+    @memcpy(padded[0..shim.len], shim);
+    const Case = struct { source: []const u8, select_main: bool };
+    for ([_]Case{
+        .{ .source = "module.exports=require('./prod.cjs');", .select_main = false },
+        .{ .source = "module.exports=process.env.NODE_ENV;", .select_main = false },
+        .{ .source = padded[0..1023], .select_main = true },
+        .{ .source = padded[0..1024], .select_main = false },
+        .{ .source = padded[0..1025], .select_main = false },
+    }) |case| {
+        try writeFile(tmp.dir, "node_modules/probe/main.cjs", case.source);
+        const result = try resolver.resolve(std.testing.io, root, "probe");
+        defer std.testing.allocator.free(result.path);
+        try std.testing.expect(pathEndsWith(result.path, if (case.select_main) "probe/main.cjs" else "probe/esm.js"));
+        try std.testing.expectEqual(!case.select_main, result.is_module_field);
+    }
+}
+
 test "resolve: bare specifier with exports field" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
