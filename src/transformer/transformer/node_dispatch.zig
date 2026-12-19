@@ -615,6 +615,8 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         .function_expression,
         => {
             const e = node.data.extra;
+            // Async and generator lowering also require an actual function scope.
+            if (self.ast.isTypeOnlySignature(node)) return .none;
             const flags = self.readU32(e, ast_mod.FunctionExtra.flags);
             const is_async = (flags & ast_mod.FunctionFlags.is_async) != 0;
             const is_generator = (flags & ast_mod.FunctionFlags.is_generator) != 0;
@@ -727,8 +729,8 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             const replacement_idx = try self.dispatchVisitor(.on_class_declaration, idx);
             var target_node_idx = replacement_idx orelse idx;
             var target_node = self.ast.getNode(target_node_idx);
-            const plain_accessors = try @import("stage3_decorator_transform.zig").lowerPlainAutoAccessors(self, target_node_idx, idx);
-            if (plain_accessors) |lowered| {
+            const prepared_class = try @import("stage3_decorator_transform.zig").prepareRuntimeClass(self, target_node_idx, idx);
+            if (prepared_class) |lowered| {
                 target_node_idx = lowered;
                 target_node = self.ast.getNode(lowered);
             }
@@ -753,7 +755,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                 defer self.pending_deferred_super_class_plan = previous_plan;
                 return self.lowerClassWithPrehoistedKeys(idx, target_node, es2015_class.ES2015Class(Transformer).lowerClassDeclaration);
             }
-            if (target_node_idx != pre_legacy_hoist_idx or plain_accessors != null) return self.visitClass(idx, target_node);
+            if (target_node_idx != pre_legacy_hoist_idx or prepared_class != null) return self.visitClass(idx, target_node);
             if (replacement_idx) |r| return r;
             return self.visitClass(idx, node);
         },
@@ -777,8 +779,8 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             const replacement_idx = try self.dispatchVisitor(.on_class_expression, idx);
             var target_node_idx = replacement_idx orelse idx;
             var target_node = self.ast.getNode(target_node_idx);
-            const plain_accessors = try @import("stage3_decorator_transform.zig").lowerPlainAutoAccessors(self, target_node_idx, idx);
-            if (plain_accessors) |lowered| {
+            const prepared_class = try @import("stage3_decorator_transform.zig").prepareRuntimeClass(self, target_node_idx, idx);
+            if (prepared_class) |lowered| {
                 target_node_idx = lowered;
                 target_node = self.ast.getNode(lowered);
             }
@@ -798,7 +800,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                 defer self.pending_deferred_super_class_plan = previous_plan;
                 return self.lowerClassWithPrehoistedKeys(idx, target_node, es2015_class.ES2015Class(Transformer).lowerClassExpression);
             }
-            if (target_node_idx != pre_legacy_hoist_idx or plain_accessors != null) return self.visitClass(idx, target_node);
+            if (target_node_idx != pre_legacy_hoist_idx or prepared_class != null) return self.visitClass(idx, target_node);
             if (replacement_idx) |r| return r;
             return self.visitClass(idx, node);
         },

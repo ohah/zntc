@@ -711,6 +711,8 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
         // TS type-only default export (interface) → 전체 제거
         if (decl.isNone()) return NodeIndex.none;
 
+        if (self.ast.isTypeOnlySignature(self.ast.getNode(decl))) return decl;
+
         const export_flags: u16 = if (defaultExportNeedsFacade(&self.ast, decl, 0)) 0 else EXPORT_DEFAULT_NAMED_DECLARATION;
         const export_node = try self.ast.addNode(.{
             .tag = .export_default_declaration,
@@ -1024,7 +1026,8 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
     // program 에서 도달 불가능 (orphan) 하게 만들어 codegen 의 type_index 가 NativeProps
     // 등을 못 찾는 원인이었음 (#2348 Phase 2, react-native-svg 의 Fe* spec 7개 영향).
     if (decl.isNone()) return NodeIndex.none;
-    if (self.ast.getNode(decl).tag.isTypeOnlyDeclaration()) return decl;
+    const decl_node = self.ast.getNode(decl);
+    if (decl_node.tag.isTypeOnlyDeclaration() or self.ast.isTypeOnlySignature(decl_node)) return decl;
 
     // Inline scan: export var/let/const/function/class
     const first_export_binding = self.scan_export_bindings.items.len;

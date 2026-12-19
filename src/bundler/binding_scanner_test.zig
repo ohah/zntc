@@ -175,6 +175,103 @@ test "export binding: export const" {
     try std.testing.expectEqual(ExportBinding.Kind.local, r.export_bindings[0].kind);
 }
 
+test "TypeScript overloads keep their syntax but only implementations own export and parameter symbols" {
+    const source =
+        \\export function format(signatureOnly: number): number;
+        \\export function format(value: number) { return value; }
+        \\export default function call(signatureOnly: number): number;
+        \\export default function call(value: number) { return format(value); }
+        \\class C { m(signatureOnly: number): number; m(input: number) { return input; } }
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var scanner = try Scanner.init(alloc, source);
+    var parser = Parser.init(alloc, &scanner);
+    parser.configureFromExtension(".ts");
+    parser.is_module = true;
+    parser.enable_scan = true;
+    scanner.is_module = true;
+    const root = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var analyzer = SemanticAnalyzer.init(alloc, &parser.ast);
+    analyzer.is_ts = true;
+    analyzer.is_module = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    try analyzer.analyze();
+    try std.testing.expectEqual(@as(usize, 0), analyzer.errors.items.len);
+
+    const reachable = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(alloc, &parser.ast, root);
+    var signatures: usize = 0;
+    var erased_params: usize = 0;
+    for (reachable) |raw| {
+        const node = parser.ast.nodes.items[raw];
+        if (node.tag == .binding_identifier and std.mem.eql(u8, parser.ast.getText(node.span), "signatureOnly")) {
+            try std.testing.expect(analyzer.symbol_ids.items[raw] == null);
+            erased_params += 1;
+        }
+        if (node.tag != .function_declaration and node.tag != .method_definition) continue;
+        if (parser.ast.functionBodyBlock(node) != null) {
+            try std.testing.expect(analyzer.scope_owner_map.contains(raw));
+            continue;
+        }
+        try std.testing.expect(!analyzer.scope_owner_map.contains(raw));
+        if (node.tag == .function_declaration) {
+            const name = parser.ast.readExtraNode(node.data.extra, @import("../parser/ast.zig").FunctionExtra.name);
+            try std.testing.expect(analyzer.symbol_ids.items[@backingInt(name)] == null);
+        }
+        signatures += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), signatures);
+    try std.testing.expectEqual(@as(usize, 3), erased_params);
+
+    const records = try import_scanner.extractImports(alloc, &parser.ast);
+    const imports = try extractImportBindings(alloc, &parser.ast, records, null);
+    const exports = try extractExportBindings(alloc, &parser.ast, records, imports);
+    try std.testing.expectEqual(@as(usize, 2), exports.len);
+    try std.testing.expectEqual(exports.len, parser.scan_export_bindings.items.len);
+    for (exports, parser.scan_export_bindings.items) |binding, scanned| {
+        try std.testing.expectEqualStrings(binding.exported_name, scanned.exported_name);
+        const local = binding.local_symbol_node orelse return error.MissingImplementation;
+        try std.testing.expectEqual(@as(?u32, @backingInt(local)), scanned.local_symbol_node_index);
+        try std.testing.expect(analyzer.symbol_ids.items[@backingInt(local)] != null);
+    }
+}
+
+test "TypeScript ambient function exports retain their declaration metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var scanner = try Scanner.init(alloc, "declare function external(x: number): number; export { external };");
+    var parser = Parser.init(alloc, &scanner);
+    parser.configureFromExtension(".ts");
+    parser.is_module = true;
+    scanner.is_module = true;
+    parser.enable_scan = true;
+    _ = try parser.parse();
+    try std.testing.expect(parser.ast.type_only_binding_names.contains("external"));
+    try ts_auto_export.markAutoTypeOnlyExportSpecifiers(alloc, &parser.ast, &parser.scan_export_bindings);
+    try std.testing.expectEqual(@as(usize, 0), parser.scan_export_bindings.items.len);
+
+    var dts_scanner = try Scanner.init(alloc, "export function external(x: number): number;");
+    var dts = Parser.init(alloc, &dts_scanner);
+    dts.configureFromExtension(".ts");
+    dts.configureAmbientFromPath("types.d.ts");
+    dts.is_module = true;
+    dts_scanner.is_module = true;
+    dts.enable_scan = true;
+    const root = try dts.parse();
+    try std.testing.expectEqual(@as(usize, 0), dts.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 0), dts.scan_export_bindings.items.len);
+    const statements = dts.ast.getNode(root).data.list;
+    try std.testing.expectEqual(@as(u32, 1), statements.len);
+    const wrapper = dts.ast.nodes.items[dts.ast.extra_data.items[statements.start]];
+    try std.testing.expect(wrapper.tag == .export_named_declaration);
+    const decl = @import("../parser/module.zig").readExportNamedExtras(&dts.ast, wrapper.data.extra).decl;
+    try std.testing.expect(dts.ast.getNode(decl).tag == .function_declaration);
+}
+
 test "#4819 namespace member exports are not module exports" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

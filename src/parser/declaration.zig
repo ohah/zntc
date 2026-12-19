@@ -90,6 +90,7 @@ fn parseFunctionDeclarationWithFlags(self: *Parser, extra_flags: u32) ParseError
 
     // generator: function* name()
     var flags = extra_flags;
+    if (self.ctx.in_ambient) flags |= FunctionFlags.is_ambient;
     if (had_no_side_effects) flags |= FunctionFlags.no_side_effects;
     if (try self.eat(.star)) {
         flags |= FunctionFlags.is_generator;
@@ -198,6 +199,7 @@ fn parseFunctionDeclarationWithFlagsOptionalName(self: *Parser, extra_flags: u32
     try self.advance(); // skip 'function'
 
     var flags = extra_flags;
+    if (self.ctx.in_ambient) flags |= FunctionFlags.is_ambient;
     if (had_no_side_effects) flags |= FunctionFlags.no_side_effects;
     if (try self.eat(.star)) {
         flags |= FunctionFlags.is_generator;
@@ -845,6 +847,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
         self.restoreScratch(param_top);
         const params_node = try self.wrapAsFormalParametersFromList(param_list, .{ .start = 0, .end = 0 });
 
+        if (self.ctx.in_ambient) flags |= ast_mod.MethodFlags.is_ambient;
         // method_definition: extra = [key(0), params(1), body(2), flags(3), deco_start(4), deco_len(5)]
         const extra_start = try self.ast.addExtras(&.{
             @backingInt(key),

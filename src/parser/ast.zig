@@ -1567,6 +1567,20 @@ pub const Ast = struct {
         return body_idx;
     }
 
+    /// A non-ambient TypeScript signature stays in the source AST for type
+    /// consumers, but owns no runtime export, declaration or parameter scope.
+    pub fn isTypeOnlySignature(self: *const Ast, node: Node) bool {
+        if (!self.is_typescript) return false;
+        const ambient_mask: u32 = switch (node.tag) {
+            .function_declaration => FunctionFlags.is_ambient,
+            .method_definition => MethodFlags.is_ambient,
+            else => return false,
+        };
+        return self.hasExtra(node.data.extra, FunctionExtra.flags) and
+            self.functionBodyBlock(node) == null and
+            self.readExtra(node.data.extra, FunctionExtra.flags) & ambient_mask == 0;
+    }
+
     /// 함수형 노드의 파라미터 슬라이스를 반환한다 (각 element는 NodeIndex의 raw u32).
     /// 지원 태그: function_declaration / function_expression / function /
     /// arrow_function_expression / method_definition.
@@ -1944,6 +1958,7 @@ pub const FunctionFlags = struct {
     /// A transform emitted a scoped NamedEvaluation helper for this declaration.
     /// Codegen must not append another helper using the later emitted alias.
     pub const name_preserved: u32 = 0x08;
+    pub const is_ambient: u32 = 0x10;
 };
 
 /// function_declaration / function_expression extras 레이아웃: [name, params, body, flags, return_type].
@@ -1976,6 +1991,7 @@ pub const MethodFlags = struct {
     pub const is_generator: u32 = 0x10;
     pub const is_abstract: u32 = 0x20;
     pub const is_declare: u32 = 0x40;
+    pub const is_ambient: u32 = 0x80;
 };
 
 /// JS numeric literal 텍스트 → f64. `0x` / `0o` / `0b` prefix 와 십진/지수 모두 처리.

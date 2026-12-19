@@ -2199,6 +2199,7 @@ pub const SemanticAnalyzer = struct {
                 const extra_start = node.data.extra;
                 const extras = self.ast.extra_data.items;
                 if (extra_start + 2 < extras.len) {
+                    if (self.ast.isTypeOnlySignature(node)) return;
                     // key 순회 — computed property ([expr])만 순회한다.
                     // non-computed key는 단순한 이름이므로 순회하지 않는다.
                     // 순회하면 identifier_reference로 방문되어 namespace import 이름이
@@ -3305,6 +3306,7 @@ pub const SemanticAnalyzer = struct {
 
     /// function_declaration의 이름만 등록.
     fn predeclareFuncDecl(self: *SemanticAnalyzer, node: Node) AllocError!void {
+        if (self.ast.isTypeOnlySignature(node)) return;
         const extra_start = node.data.extra;
         const extras = self.ast.extra_data.items;
         if (extra_start + 4 >= extras.len) return;
@@ -4017,6 +4019,7 @@ pub const SemanticAnalyzer = struct {
     }
 
     fn visitFunctionDeclaration(self: *SemanticAnalyzer, node: Node) AllocError!void {
+        if (self.ast.isTypeOnlySignature(node)) return;
         // extra: [name, params, body, flags, return_type]
         const extra_start = node.data.extra;
         const extras = self.ast.extra_data.items;
@@ -4609,6 +4612,7 @@ pub const SemanticAnalyzer = struct {
             const node = self.ast.getNode(idx);
             switch (node.tag) {
                 .method_definition => {
+                    if (self.ast.isTypeOnlySignature(node)) continue;
                     const extra_start = node.data.extra;
                     if (extra_start >= self.ast.extra_data.items.len) continue;
                     const key_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[extra_start + ast_mod.MethodExtra.key]));
@@ -5998,6 +6002,7 @@ pub const SemanticAnalyzer = struct {
                 }
             },
             .function_declaration => {
+                if (self.ast.isTypeOnlySignature(statement)) return;
                 // Sloppy ordinary block functions permit the nested Annex B
                 // var binding of the same name. Other lexical functions and
                 // erased/strict declarations retain their existing barrier.
@@ -6056,6 +6061,7 @@ pub const SemanticAnalyzer = struct {
             // Annex B B.3.3.1: outer var scope 에 같은 이름의 lexical 이 있으면
             // hoist skip (var binding 이 early error 를 만들 상황엔 extension 미적용).
             .function_declaration => {
+                if (self.ast.isTypeOnlySignature(node)) return;
                 // Strict code gives nested block functions only their lexical block binding.
                 // Only declarations directly in a function body's statement list are
                 // predeclared in its var scope; recursive Annex B hoisting is sloppy-only.

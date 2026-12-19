@@ -1948,27 +1948,30 @@ fn isPlainAutoAccessor(self: *Transformer, member_idx: NodeIndex) bool {
     return self.readU32(pe, ast_mod.PropertyExtra.deco_len) == 0;
 }
 
-/// `accessor x = 1` → `#_x_accessor_storage = 1; get x() {…} set x(value) {…}`
-/// for targets without auto-accessors (every one but esnext, as esbuild does)
-/// (#5695). Runs before the class is visited, so the decorated-class path and
-/// private lowering see ordinary members; ES5 lowers accessors itself. A
-/// runtime computed key is evaluated once, like a decorated member's. Returns
-/// the rewritten class, or null when it has no undecorated accessor.
-pub fn lowerPlainAutoAccessors(self: *Transformer, class_idx: NodeIndex, source_idx: NodeIndex) Error!?NodeIndex {
-    if (!self.options.unsupported.decorator_auto_accessor or self.options.unsupported.class) return null;
+/// Prepare the member list before decorator, computed-key, private-member
+/// and constructor lowering. Signatures keep their source AST, but own no
+/// runtime keys or function scopes. ES5 lowers auto-accessors itself (#5695).
+pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx: NodeIndex) Error!?NodeIndex {
+    const lower_accessors = self.options.unsupported.decorator_auto_accessor and !self.options.unsupported.class;
+    if (!lower_accessors and !self.ast.is_typescript) return null;
     const node = self.ast.getNode(class_idx);
     const body_idx = self.readNodeIdx(node.data.extra, ast_mod.ClassExtra.body);
     if (body_idx.isNone()) return null;
     const body_list = self.ast.getNode(body_idx).data.list;
-    const has_accessor = for (self.ast.extra_data.items[body_list.start .. body_list.start + body_list.len]) |raw| {
-        if (isPlainAutoAccessor(self, @fromBackingInt(@intCast(raw)))) break true;
-    } else false;
-    if (!has_accessor) return null;
+    var has_signature = false;
+    var has_accessor = false;
+    for (self.ast.extra_data.items[body_list.start .. body_list.start + body_list.len]) |raw| {
+        if (self.ast.isTypeOnlySignature(self.ast.nodes.items[raw])) has_signature = true;
+        if (lower_accessors and isPlainAutoAccessor(self, @fromBackingInt(raw))) {
+            has_accessor = true;
+            break;
+        }
+    }
+    if (!has_accessor and !has_signature) return null;
 
-    const zero_span = Span{ .start = 0, .end = 0 };
-    var private_name_allocator = try es_helpers.PrivateNameAllocator.init(self.allocator, self.ast);
-    defer private_name_allocator.deinit();
-    const class_scope = if (self.semantic_edit_enabled)
+    var private_name_allocator = if (has_accessor) try es_helpers.PrivateNameAllocator.init(self.allocator, self.ast) else null;
+    defer if (private_name_allocator) |*names| names.deinit();
+    const class_scope = if (has_accessor and self.semantic_edit_enabled)
         self.outputOwnedScope(source_idx) orelse return null
     else
         self.current_scope;
@@ -1978,7 +1981,8 @@ pub fn lowerPlainAutoAccessors(self: *Transformer, class_idx: NodeIndex, source_
     var i: u32 = 0;
     while (i < body_list.len) : (i += 1) {
         const member_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[body_list.start + i]));
-        if (!isPlainAutoAccessor(self, member_idx)) {
+        if (self.ast.isTypeOnlySignature(self.ast.getNode(member_idx))) continue;
+        if (!has_accessor or !isPlainAutoAccessor(self, member_idx)) {
             try members.append(self.allocator, member_idx);
             continue;
         }
@@ -1997,7 +2001,7 @@ pub fn lowerPlainAutoAccessors(self: *Transformer, class_idx: NodeIndex, source_
         };
         const storage_base = try std.fmt.allocPrint(self.allocator, "_{s}_accessor_storage", .{key_text});
         defer self.allocator.free(storage_base);
-        const storage_local = try private_name_allocator.makeUniqueName(storage_base);
+        const storage_local = try private_name_allocator.?.makeUniqueName(storage_base);
         defer self.allocator.free(storage_local);
         const storage_name = try std.fmt.allocPrint(self.allocator, "#{s}", .{storage_local});
         defer self.allocator.free(storage_name);
@@ -2034,7 +2038,6 @@ pub fn lowerPlainAutoAccessors(self: *Transformer, class_idx: NodeIndex, source_
         }
         try members.append(self.allocator, setter.method);
     }
-    _ = zero_span;
 
     const new_body = try self.ast.addNode(.{ .tag = .class_body, .span = self.ast.getNode(body_idx).span, .data = .{ .list = try self.ast.addNodeList(members.items) } });
     var slots: [8]u32 = undefined;

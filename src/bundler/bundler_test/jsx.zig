@@ -655,6 +655,85 @@ test "TypeScript: type guard function" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "val is string") == null);
 }
 
+test "TypeScript overloads survive CJS semantic refresh through imported implementations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.ts",
+        \\import call, { format } from './format';
+        \\console.log(call(format(42)));
+    );
+    // Nested await selects the CJS prepass even though it is not top-level.
+    try writeFile(tmp.dir, "format.ts",
+        \\async function trigger() { await 1; }
+        \\export function format(signatureOnly: number): number;
+        \\export function format(value: number) { return value; }
+        \\export default function call(signatureOnly: number): number;
+        \\export default function call(value: number) {
+        \\  class C {
+        \\    m(signatureOnly: number): number;
+        \\    m(input: number) { return input; }
+        \\  }
+        \\  return new C().m(value);
+        \\}
+    );
+    const entry = try absPath(&tmp, "entry.ts");
+    defer std.testing.allocator.free(entry);
+    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .cjs, .platform = .node });
+    defer b.deinit();
+    const result = try b.bundle(std.testing.io);
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(!result.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "signatureOnly") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.output, "function format("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.output, "function call("));
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "return input;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "call(format(42))") != null);
+}
+
+test "TypeScript overloads are erased before ES2015 async, private method and constructor lowering" {
+    const compat = @import("../../transformer/transformer.zig").TransformOptions.compat;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.ts",
+        \\export default async function run(signatureOnly: number): Promise<number>;
+        \\export default async function run(value: number) { return value; }
+        \\class Read {
+        \\  #x = 0;
+        \\  #read(signatureOnly: number): number;
+        \\  #read(value: number) { return value; }
+        \\  constructor(signatureOnly: number);
+        \\  constructor(value: number) { this.#x = value; }
+        \\  get() { return this.#read(this.#x); }
+        \\}
+        \\run(42).then(x => console.log(new Read(x).get()));
+    );
+    const entry = try absPath(&tmp, "entry.ts");
+    defer std.testing.allocator.free(entry);
+    var b = Bundler.init(std.testing.allocator, .{
+        .entry_points = &.{entry},
+        .format = .cjs,
+        .platform = .node,
+        .unsupported = compat.fromESTarget(.es2015),
+    });
+    defer b.deinit();
+    const result = try b.bundle(std.testing.io);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(!result.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "signatureOnly") == null);
+
+    const actual = std.process.run(std.testing.allocator, std.testing.io, .{
+        .argv = &.{ "node", "-e", result.output },
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer std.testing.allocator.free(actual.stdout);
+    defer std.testing.allocator.free(actual.stderr);
+    try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
+    try std.testing.expectEqualStrings("42", std.mem.trim(u8, actual.stdout, " \r\n"));
+}
+
 test "TypeScript: overloaded function stripped" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
