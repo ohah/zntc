@@ -105,6 +105,15 @@ describe('@zntc/wasm', () => {
     expect(() => transpile('const = ;')).toThrow(/\[ZNTC\d{4}\]/);
   });
 
+  test('다운레벨 진단은 콜백의 코드 프레임과 콜백 없는 오류 코드를 보존한다', () => {
+    const options = { filename: 'input.cjs', target: 'es5' } as const;
+    expect(() => transpile('class Box { static read = eval(source); }', options)).toThrow(
+      /ZNTC1505/,
+    );
+    expect(() => transpile("for(let i=0;i<2;i++){eval('i=9')}", options)).toThrow(/\[ZNTC1509\]/);
+    expect(transpile('const ok = 1;', options).errors).toBeUndefined();
+  });
+
   test('Flow 스트리핑', () => {
     const result = transpile('// @flow\nfunction foo(x: string): number { return 1; }', {
       flow: true,

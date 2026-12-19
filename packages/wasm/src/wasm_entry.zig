@@ -150,14 +150,7 @@ export fn transpile(
         // formatErrors 콜백이 이미 상세 메시지를 last_error_buf에 저장했을 수 있음.
         // 콜백이 호출되지 않았거나 메시지가 비어있으면 에러 종류만 표시.
         if (last_error_buf == null) {
-            const msg: []const u8 = switch (err) {
-                error.ParseError => "ParseError",
-                error.SemanticError => "SemanticError",
-                error.TransformError => "TransformError",
-                error.CodegenError => "CodegenError",
-                error.OutOfMemory => "OutOfMemory",
-            };
-            setError(msg);
+            setError(transpile_mod.transpileErrorMessage(err));
         }
         return 0;
     };

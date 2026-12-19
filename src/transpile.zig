@@ -133,6 +133,23 @@ pub const TranspileError = error{
     OutOfMemory,
 };
 
+/// Stable fallback for hosts without a rendered source diagnostic.
+pub fn transpileErrorMessage(err: TranspileError) [:0]const u8 {
+    return switch (err) {
+        error.ParseError => "ParseError",
+        error.SemanticError => "SemanticError",
+        error.TransformError, error.InvalidArtifactGeneratorRuntime => "TransformError",
+        error.StaticInitializerDynamicScope => "ZNTC1505: class initializer or extracted private method cannot preserve its dynamic class lexical environment",
+        error.ClassHeritageEval => "ZNTC1512: class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context",
+        error.LoopDynamicScope => "ZNTC1509: direct eval observes a loop lexical environment requiring lowering",
+        error.GeneratorNativeLexicalResume => "ZNTC1510: retained class lexical cell cannot be preserved in the generated state callback",
+        error.GeneratorNativeLexicalNesting => "ZNTC1511: distinct source lexical cells collide in generated state storage",
+        error.ArrowPrivateDynamicScope => "ZNTC1506: retained dynamic capture contains private syntax requiring lowering for the target",
+        error.CodegenError => "CodegenError",
+        error.OutOfMemory => "OutOfMemory",
+    };
+}
+
 /// 에러 발생 시 호출되는 콜백. scanner와 source가 유효한 동안 호출됨.
 /// main.zig에서 코드 프레임 출력용으로 사용.
 pub const ErrorCallback = *const fn (

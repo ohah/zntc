@@ -306,14 +306,7 @@ pub const SemanticOwnerToken = enum(u64) { unassigned = 0, _ };
 var semantic_owner_sequence = std.atomic.Value(u64).init(1);
 
 fn nextSemanticOwnerToken(sequence: *std.atomic.Value(u64)) SemanticOwnerToken {
-    var next = sequence.load(.monotonic);
-    while (next != 0 and next != std.math.maxInt(u64)) {
-        if (sequence.cmpxchgWeak(next, next + 1, .monotonic, .monotonic)) |actual| {
-            next = actual;
-        } else return @fromBackingInt(@intCast(next));
-    }
-    // Saturate forever instead of wrapping into zero or reusing an old token.
-    return .unassigned;
+    return @fromBackingInt(@import("owner_sequence.zig").next(sequence));
 }
 
 /// Semantic analyzer 결과 또는 AST 없는 그래프 생성 심볼의 저장소.

@@ -8,13 +8,7 @@ var owner_sequence: std.atomic.Value(u64) = .init(1);
 
 /// The actual Module constructor calls this independently of semantic analysis.
 pub fn newOwner() Owner {
-    var current = owner_sequence.load(.monotonic);
-    while (current != 0 and current != std.math.maxInt(u64)) {
-        if (owner_sequence.cmpxchgWeak(current, current + 1, .monotonic, .monotonic)) |actual| {
-            current = actual;
-        } else return @fromBackingInt(@intCast(current));
-    }
-    return .unassigned;
+    return @fromBackingInt(@import("owner_sequence.zig").next(&owner_sequence));
 }
 
 pub const SymbolId = enum(u32) {

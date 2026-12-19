@@ -73,20 +73,7 @@ pub fn napiTranspile(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
 
     // 트랜스파일 실행
     var result = transpile_mod.transpile(native_alloc, source, filename, options) catch |err| {
-        const msg: [*:0]const u8 = switch (err) {
-            error.ParseError => "ParseError",
-            error.SemanticError => "SemanticError",
-            error.TransformError, error.InvalidArtifactGeneratorRuntime => "TransformError",
-            error.StaticInitializerDynamicScope => "ZNTC1505: class initializer or extracted private method cannot preserve its dynamic class lexical environment",
-            error.ClassHeritageEval => "ZNTC1512: class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context",
-            error.LoopDynamicScope => "ZNTC1509: direct eval observes a loop lexical environment requiring lowering",
-            error.GeneratorNativeLexicalResume => "ZNTC1510: retained class lexical cell cannot be preserved in the generated state callback",
-            error.GeneratorNativeLexicalNesting => "ZNTC1511: distinct source lexical cells collide in generated state storage",
-            error.ArrowPrivateDynamicScope => "ZNTC1506: retained dynamic capture contains private syntax requiring lowering for the target",
-            error.CodegenError => "CodegenError",
-            error.OutOfMemory => "OutOfMemory",
-        };
-        return throwError(env, msg);
+        return throwError(env, transpile_mod.transpileErrorMessage(err).ptr);
     };
     defer result.deinit(native_alloc);
 
