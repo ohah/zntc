@@ -119,11 +119,20 @@ describe('NAPI lazy dev split HMR runtime (RFC_LAZY_DEV_MODULE_HMR PR-2)', () =>
     });
     expect(r.errors ?? []).toHaveLength(0); // 무음 에러 false-pass 방지
     const outs = (r.outputFiles ?? []).map((o) => ({ path: basename(o.path), text: o.text }));
-    expect(outs.length).toBeGreaterThanOrEqual(3); // a.js, b.js, chunk-<shared>.js
+    // 개발 모드의 각 청크는 외부 맵을 참조한다. 맵도 기록하되 Node에는 JS만 로드한다.
+    const scripts = outs.filter((o) => o.path.endsWith('.js'));
+    const maps = outs.filter((o) => o.path.endsWith('.js.map'));
+    expect(maps).toHaveLength(scripts.length);
+    for (const script of scripts) {
+      const url = script.text.match(/^\/\/# sourceMappingURL=(.+)$/m)?.[1];
+      expect(url).toBe(script.path + '.map');
+      const map = maps.find((o) => o.path === url);
+      expect(map).toBeDefined();
+      expect(JSON.parse(map!.text).file).toBe(script.path);
+    }
 
-    // 청크 종류 분리: entry(a.js/b.js) vs shared(chunk-*.js).
-    const entries = outs.filter((o) => o.path === 'a.js' || o.path === 'b.js');
-    const shared = outs.filter((o) => o.path.startsWith('chunk-'));
+    const entries = scripts.filter((o) => o.path === 'a.js' || o.path === 'b.js');
+    const shared = scripts.filter((o) => o.path.startsWith('chunk-'));
     expect(entries.length).toBe(2);
     expect(shared.length).toBeGreaterThanOrEqual(1);
 
@@ -234,7 +243,10 @@ g.__zntc_apply_update([{
 
     // Counter 는 2 entry 가 정적 공유 → 별도 chunk-*.js (비-entry).
     const shared = outs.find(
-      (o) => o.path.startsWith('chunk-') && o.text.includes('function Counter'),
+      (o) =>
+        o.path.startsWith('chunk-') &&
+        o.path.endsWith('.js') &&
+        o.text.includes('function Counter'),
     );
     expect(shared).toBeDefined();
     const entries = outs.filter((o) => o.path === 'a.js' || o.path === 'b.js');
