@@ -408,7 +408,9 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         // 재선언·중복 export·미선언 private 등은 코드가 아예 실행되지 않는 SyntaxError 라,
         // 번들이 조용히 통과시키면 의미가 바뀐 코드가 나온다 (#5807, #5820 — esbuild/rolldown/
         // webpack 도 번들에서 에러). TLA 진단만 타겟 조건부.
+        var invalid_local_export = false;
         for (analyzer.errors.items) |sem_err| {
+            if (sem_err.code == .export_not_defined) invalid_local_export = true;
             if (sem_err.code == .assign_to_import) {
                 const m = if (sem_err.message.len > 0) sem_err.message else "Cannot assign to or delete an imported binding";
                 self.addDiag(.assign_to_import, .@"error", module.path, sem_err.span, .link, m, null);
@@ -422,6 +424,15 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
                 self.addDiag(.parse_error, .@"error", module.path, sem_err.span, .parse, m, null);
                 emitted_error_diag = true; // #4438 ON==OFF: 진단 발행 → store skip
             }
+        }
+
+        // An undeclared local export has no binding for the linker to own.
+        // Keep the source diagnostic, as for a fatal parser error, instead
+        // of handing an invalid export record to cross-chunk validation.
+        if (invalid_local_export) {
+            module.line_offsets = scanner.line_offsets.items;
+            module.state = .ready;
+            return;
         }
 
         // OOM 시 semantic = null로 유지 (부분 데이터로 linker가 오동작하는 것 방지)
