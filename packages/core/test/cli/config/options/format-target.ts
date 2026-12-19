@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   writeFileSync,
   rmSync,
+  spawnSync,
   tmpdir,
   join,
   runCli,
@@ -28,12 +29,18 @@ describe('CLI: zntc.config BuildOptions > format and target', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-cfg-target-'));
     writeFileSync(
       join(dir, 'entry.ts'),
-      'const arr = [1, 2, 3];\nconst [a, ...rest] = arr;\nconsole.log(a, rest);',
+      'const arr = [1, 2, 3];\nconst [a, ...rest] = arr;\nconsole.log(JSON.stringify([a, rest]));',
     );
     writeFileSync(join(dir, 'zntc.config.json'), JSON.stringify({ target: 'es5' }));
     const { stdout, exitCode } = runCli(['--bundle', join(dir, 'entry.ts')], { cwd: dir });
     expect(exitCode).toBe(0);
-    expect(stdout).toContain('.slice(');
+    // ES5 has neither array binding patterns nor rest syntax. The helper
+    // used to consume the iterable is an implementation detail.
+    expect(stdout).not.toMatch(/\b(?:const|let|var)\s*\[/);
+    expect(stdout).not.toContain('...rest');
+    const run = spawnSync('node', ['-e', stdout], { encoding: 'utf8' });
+    expect(run.status, run.stderr).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual([1, [2, 3]]);
     rmSync(dir, { recursive: true, force: true });
   });
 });

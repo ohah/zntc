@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import {
   describe,
   expect,
@@ -20,7 +21,7 @@ describe('CLI: Vite-style app builder > env and options > env object', () => {
     writeFileSync(join(dir, 'index.html'), '<script type="module" src="/src/main.ts"></script>');
     writeFileSync(
       join(dir, 'src', 'main.ts'),
-      'console.log(import.meta.env.VITE_TITLE, import.meta.env.BASE_URL, import.meta.env.MODE, import.meta.env);',
+      'console.log(JSON.stringify([import.meta.env.VITE_TITLE, import.meta.env.BASE_URL, import.meta.env.MODE, import.meta.env]));',
     );
     writeFileSync(join(dir, '.env.production'), 'VITE_TITLE=Object Env\n');
 
@@ -31,12 +32,20 @@ describe('CLI: Vite-style app builder > env and options > env object', () => {
     expect(exitCode).toBe(0);
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
     const scriptPath = scriptPathFromHtml(html);
-    const js = readFileSync(join(outdir, scriptPath.replace('/app/', '')), 'utf8');
-    expect(js).toContain('"Object Env"');
-    expect(js).toContain('"/app/"');
-    expect(js).toContain('"production"');
-    expect(js).toContain('"VITE_TITLE":"Object Env"');
-    expect(js).not.toContain('import.meta.env');
+    const script = join(outdir, scriptPath.replace('/app/', ''));
+    expect(readFileSync(script, 'utf8')).not.toContain('import.meta.env');
+    const run = spawnSync('node', [script], { encoding: 'utf8' });
+    expect(run.status, run.stderr).toBe(0);
+    const [title, base, mode, env] = JSON.parse(run.stdout);
+    expect([title, base, mode]).toEqual(['Object Env', '/app/', 'production']);
+    expect(env).toMatchObject({
+      VITE_TITLE: title,
+      BASE_URL: base,
+      MODE: mode,
+      PROD: true,
+      DEV: false,
+      SSR: false,
+    });
     rmSync(dir, { recursive: true, force: true });
   });
 });
