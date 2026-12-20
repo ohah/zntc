@@ -1699,6 +1699,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     runBeforeMain: opts.runBeforeMain?.length
       ? opts.runBeforeMain.map((p) => resolve(p))
       : undefined,
+    watchDelay: opts.watchDelay,
     watchFolders: opts.watchFolders?.length ? opts.watchFolders.map((p) => resolve(p)) : undefined,
     watchInclude: opts.watchInclude?.length ? opts.watchInclude : undefined,
     watchExclude: opts.watchExclude?.length ? opts.watchExclude : undefined,
@@ -1732,7 +1733,10 @@ async function runBundle(opts, config) {
     (Array.isArray(buildOpts.plugins) && buildOpts.plugins.length > 0) ||
     Array.isArray(buildOpts.alias);
   const result = needsAsync ? await build(buildOpts) : buildSync(buildOpts);
+  return publishBundleResult(opts, result);
+}
 
+function publishBundleResult(opts, result) {
   printResultDiagnostics(result, opts.logLevel, opts.logLimit);
 
   // 출력 — 파일/stdout 양쪽 **같은 게이트**. 번들이 내부적으로 앞뒤가 안 맞을 때만
@@ -1764,7 +1768,8 @@ async function runBundle(opts, config) {
         metadata,
       );
     }
-    if (!toDisk && result.outputFiles.length) process.stdout.write(result.outputFiles[0].text);
+    if (!toDisk && !opts.watchJson && result.outputFiles.length)
+      process.stdout.write(result.outputFiles[0].text);
   }
   if (opts.metafile && result.metafile && opts.analyze) console.error(result.metafile);
 
@@ -1789,87 +1794,80 @@ function applySingleFileDynamicImportDefault(opts) {
 
 // ─── Watch 모드 ───
 
-async function runWatch(opts, config) {
-  const { watch } = await import('node:fs');
-
-  let building = false;
-  let pendingRebuild = false;
-  let debounceTimer = null;
-
-  async function rebuild() {
-    if (building) {
-      pendingRebuild = true;
-      return;
-    }
-    building = true;
-
-    try {
+// Use the same native graph, invalidation rules and subscriptions as the API.
+// Return exactly the writes that made it past preflight, even on partial failure.
+async function watchBundle(opts, config, onInitial) {
+  const buildOpts = await buildBundleOptions(opts, config);
+  let initial = true;
+  return watch({
+    ...buildOpts,
+    logLevel: 'warning',
+    logLimit: 0,
+    _cliResult(result) {
+      const written = [];
+      let retry = true;
       const start = performance.now();
-      const result = await runBundle(opts, config);
-      if (!result.hasBlockingErrors) opts.clean = false;
-      const elapsed = Math.round(performance.now() - start);
-      const files = result.outputFiles?.length ?? 0;
-
-      if (opts.watchJson) {
-        const event =
-          result.errors.length > 0
+      try {
+        if (!result?.outputFiles) throw new Error(result?.error ?? 'watch build failed');
+        const publishOpts = buildOpts.watchFolders?.length
+          ? { ...opts, _onWrite: (dest) => written.push(safeRealpath(dest)) }
+          : opts;
+        publishBundleResult(publishOpts, result);
+        retry = !!result.hasBlockingErrors;
+        if (!retry) opts.clean = false;
+        const ms = result.elapsedMs + Math.round(performance.now() - start);
+        if (opts.watchJson) {
+          const event = result.errors.length
             ? { type: 'rebuild', success: false, error: result.errors[0]?.text }
-            : { type: 'rebuild', success: true, files, ms: elapsed };
-        console.log(JSON.stringify(event));
-      } else if (opts.logLevel !== 'silent') {
-        if (result.errors.length === 0) {
-          console.error(`[watch] rebuilt in ${elapsed}ms`);
+            : { type: 'rebuild', success: true, files: result.outputFiles.length, ms };
+          console.log(JSON.stringify(event));
+        } else if (!result.errors.length && opts.logLevel !== 'silent' && !opts.serve) {
+          console.error('[watch] rebuilt in ' + ms + 'ms');
+        }
+      } catch (err) {
+        if (opts.watchJson) {
+          console.log(JSON.stringify({ type: 'rebuild', success: false, error: String(err) }));
+        } else if (opts.logLevel !== 'silent') {
+          console.error('[watch] error: ' + err);
+        }
+      } finally {
+        if (initial) {
+          initial = false;
+          onInitial();
         }
       }
-    } catch (err) {
-      if (opts.watchJson) {
-        console.log(JSON.stringify({ type: 'rebuild', success: false, error: String(err) }));
-      } else if (opts.logLevel !== 'silent') {
-        console.error(`[watch] error: ${err}`);
-      }
-    } finally {
-      building = false;
-      if (pendingRebuild) {
-        pendingRebuild = false;
-        rebuild();
-      }
-    }
-  }
+      return { written, retry };
+    },
+  });
+}
 
-  // 초기 빌드
-  await rebuild();
+function skipWatchPath(filename) {
+  return (
+    !filename ||
+    filename
+      .split(sep)
+      .some((part) => part === 'node_modules' || part === '.git' || part.startsWith('.zntc-'))
+  );
+}
 
-  // 파일 감시
-  const watchDirs = new Set();
-  for (const entry of opts.entryPoints) {
-    watchDirs.add(safeRealpath(dirname(resolve(entry))));
-  }
-  // config/.env 파일 변경 감지를 위해 cwd / envDir / config 디렉토리 추가.
+async function runWatch(opts, config) {
+  const { watch: fsWatch } = await import('node:fs');
+  const handle = await watchBundle(opts, config, () => {
+    if (opts.watchJson) console.log(JSON.stringify({ type: 'ready' }));
+    else if (opts.logLevel !== 'silent') console.error('[watch] watching for changes...');
+  });
+
+  // Only config and environment changes require restarting the JS process.
   const restartTriggers = computeRestartTriggers(opts);
-  for (const dir of restartTriggers.dirs) watchDirs.add(safeRealpath(dir));
-
-  for (const dir of watchDirs) {
-    const watcher = watch(dir, { recursive: true }, (_event, filename) => {
-      if (!filename) return;
-      // node_modules, .git, 출력 디렉토리 무시
-      if (filename.includes('node_modules') || filename.includes('.git')) return;
-      if (opts.outdir && filename.startsWith(basename(resolve(opts.outdir)))) return;
-
-      if (restartTriggers.matches(filename)) {
-        emitRestart(opts, 'config 또는 .env 파일 변경 감지');
-        return;
+  const dirs = new Set(opts.entryPoints.map((entry) => safeRealpath(dirname(resolve(entry)))));
+  for (const dir of restartTriggers.dirs) dirs.add(safeRealpath(dir));
+  for (const dir of dirs) {
+    const watcher = fsWatch(dir, (_event, filename) => {
+      if (!skipWatchPath(filename) && restartTriggers.matches(filename)) {
+        void emitRestartAfter(opts, 'config 또는 .env 파일 변경 감지', () => handle.stop());
       }
-
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(rebuild, opts.watchDelay ?? 16);
     });
     attachWatcherErrorHandler(watcher, dir, opts.logLevel);
-  }
-
-  if (opts.watchJson) {
-    console.log(JSON.stringify({ type: 'ready' }));
-  } else if (opts.logLevel !== 'silent') {
-    console.error('[watch] watching for changes...');
   }
 }
 
@@ -1935,17 +1933,24 @@ function attachWatcherErrorHandler(watcher, dir, logLevel) {
   });
 }
 
-function emitRestart(opts, reason) {
-  return emitRestartAfter(opts, reason, null);
-}
-
+// One edit may yield multiple OS events. Once a child owns the restart,
+// subsequent changes belong to its new watch session.
+let restarting = false;
 async function emitRestartAfter(opts, reason, beforeSpawn) {
+  if (restarting) return;
+  restarting = true;
   if (opts.watchJson) {
     console.log(JSON.stringify({ type: 'restart', reason }));
   } else if (opts.logLevel !== 'silent') {
     console.error(`[watch] ${reason} — restarting CLI...`);
   }
-  if (beforeSpawn) await beforeSpawn();
+  try {
+    await beforeSpawn();
+  } catch (err) {
+    restarting = false;
+    console.error('[watch] failed to close before restart:', err);
+    return;
+  }
   // 자식 프로세스 spawn 후 종료 — 새 프로세스가 fresh config/env 로 시작.
   // stdio inherit 으로 부모의 출력 스트림을 그대로 이어받는다.
   const { spawn } = await import('node:child_process');
@@ -2046,7 +2051,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     return reactRefreshPreamble;
   };
   let serverHandle = null;
-  // #3779 follow-up — restart 시 stop 호출용. opts.bundle+watch+appDev+hmr 분기 안에서만 할당.
+  // Both serving modes must stop the previous writer before restarting.
   let nativeWatchHandle = null;
   // #4062 — JS dev 서버 lazy on-demand 라우트. 게이트 = `--lazy` CLI 플래그(PR-C-3) 또는
   // env `ZNTC_LAZY=1`(동치 fallback). D105 접근1: native lazy 프리미티브(#4069/#4070, watch
@@ -2101,8 +2106,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
   }
 
-  // #3796 — watch.onReady 까지 HTTP listen 이 wait 할 수 있게 promise. appDev + hmr 모드만
-  // 의미 — 그 외 모드는 markWatchReady 즉시 호출 → promise 가 처음부터 resolved.
+  // Both app dev and plain bundle serving publish before accepting requests.
+  const watchBundleOnServe = opts.bundle && opts.watch && opts.entryPoints.length > 0;
   let watchReadyResolve;
   const watchReadyPromise = new Promise((r) => {
     watchReadyResolve = r;
@@ -2114,7 +2119,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       watchReadyResolve();
     }
   };
-  if (!(opts.bundle && opts.watch && appDev && hmr)) markWatchReady();
+  if (!watchBundleOnServe) markWatchReady();
 
   const serveDir = resolve(opts.outdir || opts.serveDir);
   const base = normalizeBase(opts.base ?? '/');
@@ -2337,7 +2342,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
   // #3796/#3798 root-cause — watch handle 을 HTTP listen 전에 띄움. cold-start runBundle 제거
   // 후 watch worker 가 outdir 출력 + appDev hooks 담당. HTTP listen 은 watchReadyPromise 까지
   // wait → server listen 시점에 outdir 채워진 상태 (race-free).
-  if (opts.bundle && opts.watch && appDev && hmr) {
+  if (watchBundleOnServe && !(appDev && hmr)) {
+    nativeWatchHandle = await watchBundle(opts, config, markWatchReady);
+  } else if (watchBundleOnServe) {
     // app dev path (appDev 활성) — caller-pre-warm 으로 prepare 가 처리한
     // css plugin 을 dispatcher 에서 제거 필요. bundle 모드 (appDev=null) 는
     // filter false (사용자 명시 css() 가 dispatcher 에 정상 전달).
@@ -2345,6 +2352,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
       filterCallerPreWarmCss: true,
     });
     watchBuildOpts.devMode = true;
+    // Serve a complete bundle after every edit. Native dev watch still
+    // compares module codes for HMR. Delta-only consumers opt in separately.
+    watchBuildOpts.collectModuleCodes = false;
     // #4062 PR-B-2 — lazy on-demand 활성화. lazy 동적 청크는 (a) code splitting 으로 분리되고
     // (b) IIFE registry(`__zntc_require`/`__zntc_load_chunk`) 로 로드되어야 한다. dev 단일파일
     // 기본(applySingleFileDynamicImportDefault 가 splitting 미설정 시 inlineDynamicImports=true)
@@ -2424,9 +2434,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
       }
     };
     watchBuildOpts.onRebuild = (event) => {
-      // dev_mode + collect_module_codes 인 incremental rebuild 는 skip_bundle_output 자동
-      // 활성이라 outdir 갱신 안 함. graphChanged 시 추가 runBundle 호출 (plugin.setup 2회
-      // 시점 — cold-start 는 watch 1회만).
+      // A worker initialization error arrives here without an onReady event.
+      if (!watchReadyResolved && event?.success === false) markWatchReady();
       void (async () => {
         try {
           // #4062 PR-C-1 — rebuild 마다 lazy 상태 갱신: seed 맵을 event.lazySeeds 로 다시 채우고
@@ -2441,7 +2450,6 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // "processed N" 회귀 (dev-hmr/postcss test fail). drain 단일 처리로 통합.
           // graph 외 .css ADD case (#3858 핵심) 는 drain 의 fs.watch (recursive)
           // 가 신규 add event 받아 처리 — native 의 cssChanges 분기 redundant.
-          // 단 graphChanged 시 outdir 갱신은 아래 runBundle 분기가 cover.
           // issue #3858 — 매 rebuild 마다 outdir reconcile (raw root .css diff
           // 후 사라진 path 만 outdir unlink). closure factory 의 prev/current
           // diff 로 outdir 의 sass/.module/.chunk emit 영향 0.
@@ -2449,9 +2457,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
             reconcileOutdir();
           }
           // (#4675) 매 rebuild 마다 갱신 — JS 가 CSS import 를 새로 추가해도 링크가 붙는다.
-          // appDev 가 없는 순수 dev 서버 경로도 이 핸들러를 탄다 — 가드 없이 부르면
-          // 매 rebuild 마다 throw 한다(try/catch 가 삼키지만 로그만 시끄러워진다).
-          if (appDev && event && event.success) {
+          if (event?.success) {
             try {
               // cssModules 가 비어 오면(= import 된 CSS 가 하나도 없음) 주입은 건너뛰되
               // 정리는 해야 한다 — 마지막 CSS import 를 지운 경우가 정확히 그 모양이다.
@@ -2462,15 +2468,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
               console.error('[serve] css graph link reconcile failed:', cssErr);
             }
           }
-          // A recovery already published the complete bundle using the watch options.
-          if (event && event.success && event.graphChanged && !event.outputs?.length) {
-            try {
-              const r = await runBundle(opts, config);
-              if (r.errors.length === 0) appDev.injectBundleCssLinks(r);
-            } catch (cssErr) {
-              console.error('[serve] graph-change outdir rebuild failed:', cssErr);
-            }
-          } else if (event && event.success && event.assets && event.assets.length > 0) {
+          // Graph changes have already been published by this watch session.
+          if (event && event.success && event.assets && event.assets.length > 0) {
             // #4660 — JS 가 새로 CSS 를 import 해도 `graphChanged` 는 켜지지 않는다.
             // 그 플래그는 **JS 모듈 ID 집합** 변화로만 판정하는데, CSS import 추가는
             // 집합 크기를 바꾸지 않기 때문이다.
@@ -2523,8 +2522,16 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
   }
 
-  // #3796 — HTTP listen 을 watch.onReady 까지 wait (5초 timeout 으로 deadlock 방어).
-  await Promise.race([watchReadyPromise, new Promise((r) => setTimeout(r, 5000))]);
+  // The native callbacks are unref'ed. Keep Node alive during a slow first
+  // build and clear the timer immediately when the initial result arrives.
+  if (watchBundleOnServe) {
+    const keepAlive = setInterval(() => {}, 60000);
+    try {
+      await watchReadyPromise;
+    } finally {
+      clearInterval(keepAlive);
+    }
+  }
 
   if (isBun) {
     // Bun.serve
@@ -2767,24 +2774,23 @@ async function runServe(opts, config, { appDev = null } = {}) {
         while (dirty.size > 0) {
           const paths = Array.from(dirty);
           dirty.clear();
-          if (!appDev) {
-            await runBundle(opts, config);
-            if (opts.logLevel !== 'silent') console.error('[serve] rebuilt');
+          // A JS save and stylesheet creation can arrive in one fs.watch batch.
+          // Keep the source mirror current even when native HMR handles the JS.
+          const styles = paths.filter((p) => appDev.isCssLikeChange(p));
+          const modules = paths.filter(
+            (p) => !appDev.isCssLikeChange(p) && /\.[cm]?[jt]sx?$/.test(p),
+          );
+          if (styles.some((p) => !appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p))) {
+            await rebuildAppDevFull([...styles, ...modules]);
             continue;
           }
-          // 변경된 path 들이 모두 CSS-only 면 incremental 처리, 그 외엔 full reload.
-          const allCssOnly = paths.every(
-            (p) => appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p),
-          );
-          if (allCssOnly) {
-            // postcss config 변경이 섞이면 changedPath 미지정 → 전체 재처리.
-            const cssChanges = paths.filter(
-              (p) => p.endsWith('.css') && !appDev.isPostcssConfig(p),
-            );
+          if (modules.length) appDev.syncDirty(modules);
+          if (styles.length) {
+            const cssChanges = styles.filter((p) => p.endsWith('.css'));
             // 단일 non-module `.scss/.sass` 변경 → 그 파일만 재컴파일하고 outdir mirror
             // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild + cpSync 회피.
-            if (paths.length === 1 && appDev.isSassOnlyChange(paths[0])) {
-              const href = await appDev.rebuildScssIncremental(paths[0]);
+            if (styles.length === 1 && appDev.isSassOnlyChange(styles[0])) {
+              const href = await appDev.rebuildScssIncremental(styles[0]);
               if (href) {
                 hmr?.clearError();
                 hmr?.broadcast({ type: HMR_MSG.CssUpdate, href, timestamp: Date.now() });
@@ -2792,48 +2798,26 @@ async function runServe(opts, config, { appDev = null } = {}) {
               } else {
                 await rebuildAppDevFull();
               }
-            } else if (paths.some((p) => p.endsWith('.scss') || p.endsWith('.sass'))) {
+            } else if (styles.some((p) => p.endsWith('.scss') || p.endsWith('.sass'))) {
               // #71: sass 변경인데 fast-path 자격 없음(다른 root scss 가 @import 하는 partial,
               // 또는 다중 sass 변경) → full pipeline rebuild 로 dirty 의 transitive dependents 까지
               // 재컴파일. CSS-only 분기(afterBundle = postcss only)는 sass 를 재컴파일하지 않아
               // partial 변경 시 root scss 가 stale 로 남는다(code-review max 적발).
-              await rebuildAppDevFull(paths);
-            } else if (cssChanges.length === 1 && paths.length === 1) {
+              await rebuildAppDevFull(styles);
+            } else if (cssChanges.length === 1 && styles.length === 1) {
               await rebuildAppDevCss(cssChanges[0]);
             } else {
-              await appDev.afterBundle();
+              appDev.syncDirty(cssChanges);
+              for (const css of cssChanges) await appDev.afterBundle({ changedPath: css });
               hmr?.clearError();
               hmr?.broadcast({ type: HMR_MSG.CssUpdate, timestamp: Date.now() });
               if (opts.logLevel !== 'silent') console.error('[serve] css updated');
             }
-          } else {
-            // #3797 — paths 의 종류에 따라 3분기:
-            // - 전부 CSS-derived (CSS Module / Sass Module / postcss): native watch 의 module
-            //   graph 밖이라 incremental update 트리거 안 됨 → full pipeline + FullReload.
-            // - JS module (.ts/.tsx/.js 등) 섞임: native watch 가 단독 처리. drain noop
-            //   (중복 컴파일/output race 회피).
-            // - 그 외 (HTML / JSON / static asset 등 native watch graph 밖 + non-CSS): fallback
-            //   FullReload broadcast. pre-#3779 의 unconditional rebuildAppDevFull 회귀 가드.
-            // #3801 — appDev 의 isCssLikeChange 가 단일 진실 소스. inline literal endsWith
-            // 가 `.less` (미지원) 포함하거나 `.styl/.pcss` 누락하던 drift 회귀 방지.
-            const isJsModule = (p) =>
-              p.endsWith('.ts') ||
-              p.endsWith('.tsx') ||
-              p.endsWith('.js') ||
-              p.endsWith('.jsx') ||
-              p.endsWith('.mjs') ||
-              p.endsWith('.cjs');
-            const allCssDerived = paths.every((p) => appDev.isCssLikeChange(p));
-            const hasJs = paths.some(isJsModule);
-            if (allCssDerived) {
-              await rebuildAppDevFull(paths);
-            } else if (!hasJs) {
-              // HTML/JSON/asset 변경 — native watch 가 안 보는 변경에 대한 reload 신호.
-              hmr?.clearError();
-              hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
-              if (opts.logLevel !== 'silent') console.error('[serve] file changed, full reload');
-            }
-            // hasJs=true: native watch handle 의 onRebuild 가 단독 broadcast. drain noop.
+          }
+          if (paths.length > styles.length + modules.length) {
+            hmr?.clearError();
+            hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
+            if (opts.logLevel !== 'silent') console.error('[serve] file changed, full reload');
           }
         }
       } catch (err) {
@@ -2857,14 +2841,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
     for (const dir of restartTriggers.dirs) watchDirs.add(dir);
 
     for (const dir of watchDirs) {
-      const watcher = fsWatch(dir, { recursive: true }, (_event, filename) => {
-        if (!filename || filename.includes('node_modules') || filename.includes('.git')) return;
+      const watcher = fsWatch(dir, { recursive: !!appDev }, (_event, filename) => {
+        if (restarting || skipWatchPath(filename)) return;
         const absPath = resolve(dir, filename);
         if (outdirAbs && (absPath === outdirAbs || absPath.startsWith(outdirPrefix))) return;
         if (restartTriggers.matches(filename)) {
           void emitRestartAfter(opts, 'config 또는 .env 파일 변경 감지', closeServerForRestart);
           return;
         }
+        if (!appDev) return;
         dirty.add(absPath);
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(drain, opts.watchDelay ?? 16);

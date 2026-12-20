@@ -81,6 +81,15 @@ fn collectTouched(
 // ─── watch() 비동기 (콜백 기반) ───
 
 const WatchAsyncData = struct {
+    /// The JS CLI owns its stdout, post-processing and atomic output preflight.
+    cli_result: bool = false,
+    // Only one CLI delivery in flight. JS reports actual writes, including
+    // any successful prefix of a failed publication, before folder rescan.
+    cli_done: std.Io.Event = .unset,
+    cli_pending: ?bundler_mod.BundleResult = null,
+    cli_elapsed_ms: u32 = 0,
+    cli_writes: []const []const u8 = &.{},
+    cli_retry: bool = false,
     env: c.napi_env,
     // 소유된 옵션 (워커 스레드에서 유효해야 하므로 복사)
     options: BundleOptions,
@@ -145,6 +154,48 @@ const WatchAsyncData = struct {
     /// poll tick(≤200ms)에서 swap-검사. 별도 wakeup fd 불필요(timeout poll 재사용).
     lazy_force_dirty: std.atomic.Value(bool) = .init(false),
 
+    fn clearDelivery(self: *WatchAsyncData) void {
+        for (self.cli_writes) |path| native_alloc.free(path);
+        self.cli_writes = &.{};
+        if (self.cli_pending) |pending| pending.deinit(native_alloc);
+        self.cli_pending = null;
+    }
+
+    fn beginDelivery(self: *WatchAsyncData, result: *bundler_mod.BundleResult, timer: IoTimer) *WatchAsyncData {
+        self.ref();
+        self.cli_pending = result.*;
+        self.cli_elapsed_ms = @intCast(timer.read() / std.time.ns_per_ms);
+        self.cli_retry = true;
+        result.* = .{ .output = "", .diagnostics = null };
+        return self;
+    }
+
+    fn finishDelivery(self: *WatchAsyncData) void {
+        self.cli_done.set(common.io());
+        self.unref();
+    }
+
+    fn awaitDelivery(self: *WatchAsyncData, outputs: *watch_scan.Outputs, tracked: *TrackedFileSet) bool {
+        const io = common.io();
+        while (!self.cli_done.isSet()) {
+            // stop() runs on the JS thread. Leave cleanup to the last ref
+            // if teardown races the callback instead of blocking that thread.
+            if (self.stop_flag.load(.acquire)) return true;
+            self.cli_done.waitTimeout(io, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(100), .clock = .awake } }) catch continue;
+        }
+        self.cli_done.reset();
+        defer self.clearDelivery();
+        for (self.cli_writes) |path| {
+            outputs.record(io, path);
+            if (!tracked.contains(path)) continue;
+            // Drop existing folder-only destinations. Graph inputs win.
+            for (self.cli_pending.?.module_paths orelse &.{}) |input| {
+                if (std.mem.eql(u8, path, input)) break;
+            } else tracked.removePath(path);
+        }
+        return self.cli_retry;
+    }
+
     fn ref(self: *WatchAsyncData) void {
         _ = self.refs.fetchAdd(1, .acq_rel);
     }
@@ -171,6 +222,7 @@ const WatchAsyncData = struct {
         self.napi_plugins.deinit(native_alloc);
         self.zig_plugins.deinit(native_alloc);
         if (self.napi_manual_chunks) |mc| mc.deinit();
+        self.clearDelivery();
         self.sm_cache.deinit(native_alloc);
         // #4079 PR-2 — requestLazySeed 누적 force-parse 경로(owned dupe)와 컨테이너 해제.
         for (self.lazy_force_accum.items) |s| native_alloc.free(s);
@@ -267,6 +319,7 @@ const LazySourceMapCache = struct {
 
 /// onReady 콜백에 전달할 이벤트 데이터
 const WatchReadyEvent = struct {
+    cli: ?*WatchAsyncData = null,
     blocked: bool = false,
     output_error: ?anyerror = null,
     files: usize,
@@ -281,7 +334,7 @@ const WatchReadyEvent = struct {
     /// `success` 는 watch lifecycle 자체에 보존, errors 는 별도 노출. consumer (runServe) 가
     /// reportError 호출.
     errors: ?[]const WatchRebuildEvent.ErrorEntry = null,
-    /// D105 PR-B-1: lazy 빌드의 미파싱 seed 절대경로 목록(`result.lazy_seed_paths` 사본).
+    /// D105 PR-B-1: lazy 빌드의 미파싱 seed 절대경로 목록(`result.lazy_seed_paths` 소유권 이관).
     /// onReady 이벤트가 `lazySeeds: [{pathHash, path}]` 로 노출 → JS dev 서버 lazy 라우팅의 토대.
     /// null/빈 = lazy 아님. (rebuild 시 seed 변경 갱신은 PR-B-2 범위 — onReady 만 노출.)
     lazy_seeds: ?[]const []const u8 = null,
@@ -291,6 +344,7 @@ const WatchReadyEvent = struct {
     css_modules: ?[]const []const u8 = null,
 
     fn deinit(self: *WatchReadyEvent, allocator: std.mem.Allocator) void {
+        if (self.cli) |cli| cli.finishDelivery();
         if (self.css_modules) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
@@ -382,6 +436,7 @@ const PhaseDurations = struct {
 
 /// onRebuild 콜백에 전달할 이벤트 데이터
 const WatchRebuildEvent = struct {
+    cli: ?*WatchAsyncData = null,
     output_error: ?anyerror = null,
     success: bool,
     // 성공 시
@@ -398,7 +453,7 @@ const WatchRebuildEvent = struct {
     /// (`error_msg`) 와 달리 file path + message 둘 다 보존. caller (broadcastRebuildEvent)
     /// 가 우선 사용, 없으면 error_msg fallback.
     errors: ?[]const ErrorEntry = null,
-    /// D105 PR-C-1: rebuild 의 lazy seed 절대경로 목록(`rebuild_result.lazy_seed_paths` 사본).
+    /// D105 PR-C-1: rebuild 의 lazy seed 절대경로 목록(`rebuild_result.lazy_seed_paths` 소유권 이관).
     /// onRebuild 이벤트가 `lazySeeds: [{pathHash, path}]` 로 노출 → dev 서버가 rebuild 중 새로
     /// 추가/제거된 동적 import seed 집합을 갱신(onReady 한정이던 PR-B-1 의 확장). onReady 와
     /// 동일 빌더(common.buildLazySeedsJs)라 pathHash 공식 단일 소스.
@@ -421,6 +476,7 @@ const WatchRebuildEvent = struct {
     };
 
     fn deinit(self: *WatchRebuildEvent) void {
+        if (self.cli) |cli| cli.finishDelivery();
         if (self.css_modules) |cm| {
             for (cm) |s| native_alloc.free(s);
             native_alloc.free(cm);
@@ -476,12 +532,32 @@ const PendingPolyfill = struct {
     }
 };
 
+/// Transfer the complete result only for the JS CLI. The worker has already
+/// synchronized subscriptions before the callback can consume its payload.
+fn sendCliResult(env: c.napi_env, callback: c.napi_value, data: *WatchAsyncData) void {
+    const result = &data.cli_pending.?;
+    const value = @import("result.zig").buildResultToJS(env, result, .{
+        .filter = .{ .allow_errors = true, .allow_warnings = true },
+        .limit = 0,
+    });
+    var receiver: c.napi_value = undefined;
+    _ = c.napi_get_undefined(env, &receiver);
+    var args = [_]c.napi_value{value orelse receiver};
+    if (value != null) common.setUint32Prop(env, value, "elapsedMs", data.cli_elapsed_ms);
+    var receipt: c.napi_value = undefined;
+    if (c.napi_call_function(env, receiver, callback, 1, &args, &receipt) != c.napi_ok) return;
+    data.cli_retry = getObjectBool(env, receipt, "retry", true);
+    if (data.watch_roots.len != 0)
+        data.cli_writes = getObjectStringArray(env, receipt, "written", native_alloc) orelse &.{};
+}
+
 /// onReady TSFN 콜백 — 메인 스레드에서 실행
 fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
     const event: *WatchReadyEvent = @ptrCast(@alignCast(data.?));
     defer event.deinit(native_alloc);
 
     if (js_func == null) return;
+    if (event.cli) |cli| return sendCliResult(env, js_func, cli);
 
     // {files: N, bytes: N, outputs?: string[]} 객체 생성
     var js_event: c.napi_value = undefined;
@@ -565,6 +641,7 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
     defer event.deinit();
 
     if (js_func == null) return;
+    if (event.cli) |cli| return sendCliResult(env, js_func, cli);
 
     var js_event: c.napi_value = undefined;
     if (c.napi_create_object(env, &js_event) != c.napi_ok) return;
@@ -994,9 +1071,10 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
     }
     const allocator = native_alloc;
-    var session = bundler_mod.IncrementalBundler.initWatch(allocator, async_data.options, .live);
+    var session = bundler_mod.IncrementalBundler.initWatch(allocator, async_data.options, if (async_data.cli_result) .disk else .live);
     defer session.deinit();
     const bundle_opts = session.options;
+    const initial_timer = IoTimer.start(common.io());
     var result = session.build(common.io(), .{}) catch |err| {
         // 초기 빌드 실패 — rebuild 이벤트로 에러 전달
         const event = allocator.create(WatchRebuildEvent) catch return;
@@ -1039,44 +1117,33 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     var pending_polyfill = PendingPolyfill.failed(&bundle_opts, &result);
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
-        const report = WatchOutput.send(async_data, &result, &bundle_opts, .ready, &outputs);
+        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &result, &bundle_opts, .ready, &outputs);
         const scanner: FolderScan = .{ .tracked = &tracked };
         for (async_data.watch_roots) |root| scanner.scan(root, async_data, &outputs) catch {};
         retry_output = report.failed();
-        // D105 PR-B-1: lazy seed 경로 사본 (partial alloc 실패 시 정리).
-        var lazy_seeds_copy: ?[]const []const u8 = null;
-        if (result.lazy_seed_paths) |lsp| {
-            const arr = allocator.alloc([]const u8, lsp.len) catch null;
-            if (arr) |paths| {
-                var fill: usize = 0;
-                for (lsp) |p| {
-                    const dup = allocator.dupe(u8, p) catch break;
-                    paths[fill] = dup;
-                    fill += 1;
-                }
-                if (fill == lsp.len) {
-                    lazy_seeds_copy = paths;
-                } else {
-                    for (paths[0..fill]) |p| allocator.free(p);
-                    allocator.free(paths);
-                }
-            }
+        if (async_data.cli_result) {
+            ready_event.* = .{ .files = tracked.watcher.watchCount(), .bytes = 0, .cli = async_data.beginDelivery(&result, initial_timer) };
+        } else {
+            ready_event.* = .{
+                .files = tracked.watcher.watchCount(),
+                .bytes = report.bytes,
+                .outputs = report.paths,
+                .blocked = report.blocked,
+                .output_error = report.failure,
+                .lazy_seeds = result.lazy_seed_paths,
+                .css_modules = takeCssModulePaths(&result),
+                // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
+                // success/lifecycle 영향 없음, consumer (runServe onReady) 가 reportError 처리.
+                .errors = if (result.hasErrors()) collectErrorsFromResult(allocator, &result) else null,
+            };
+            result.lazy_seed_paths = null;
         }
-        ready_event.* = .{
-            .files = tracked.watcher.watchCount(),
-            .bytes = report.bytes,
-            .outputs = report.paths,
-            .blocked = report.blocked,
-            .output_error = report.failure,
-            .lazy_seeds = lazy_seeds_copy,
-            .css_modules = takeCssModulePaths(&result),
-            // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
-            // success/lifecycle 영향 없음, consumer (runServe onReady) 가 reportError 처리.
-            .errors = if (result.hasErrors()) collectErrorsFromResult(allocator, &result) else null,
-        };
         if (c.napi_call_threadsafe_function(async_data.ready_tsfn, @ptrCast(ready_event), c.napi_tsfn_blocking) != c.napi_ok) {
             ready_event.deinit(allocator);
             retry_output = true;
+        }
+        if (async_data.cli_result) {
+            retry_output = async_data.awaitDelivery(&outputs, &tracked);
         } else if (!retry_output) {
             if (result.module_dev_codes) |codes| session.acceptOutput(codes);
         }
@@ -1215,6 +1282,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             force_snapshot_buf = snap;
             break :blk snap;
         };
+        const rebuild_timer = IoTimer.start(common.io());
         var rebuild_result = session.build(common.io(), .{
             .changed_files = &touched.unmanaged,
             .changed_paths = changed_files.items,
@@ -1236,15 +1304,59 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         };
         defer rebuild_result.deinit(allocator);
 
+        const full_reload = session.full_reload;
+        pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
+        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild, &outputs);
+        retry_output = report.failed();
+
+        // Issue #1223 Phase 1: diff 기반 재-싱크.
+        // 모듈 경로가 변하지 않으면 kqueue/inotify 갱신 없이 기존 상태 재사용.
+        // 삭제된 모듈의 content_hash 엔트리도 함께 정리하여 무한 증가 방지.
+        var desired: std.StringHashMap(void) = .init(allocator);
+        defer desired.deinit();
+        for (bundle_opts.entry_points) |entry| desired.put(entry, {}) catch {};
+        if (rebuild_result.module_paths) |paths| {
+            for (paths) |p| desired.put(p, {}) catch {};
+        }
+
+        // stale 엔트리 제거 — 워처와 해시 캐시 양쪽에서.
+        {
+            var stale: std.ArrayList([]const u8) = .empty;
+            defer stale.deinit(allocator);
+            var hit = tracked.keyIterator();
+            while (hit.next()) |k| {
+                if (desired.contains(k.*)) continue;
+                for (async_data.watch_roots) |root| {
+                    if (!outputs.paths.contains(k.*) and watch_scan.includesPath(root, k.*, .{
+                        .include = async_data.watch_include,
+                        .exclude = async_data.watch_exclude,
+                    })) break;
+                } else stale.append(allocator, k.*) catch {};
+            }
+            for (stale.items) |k| tracked.removePath(k);
+        }
+
+        // 추가된 경로만 addPath + 해시. 기존 경로는 kqueue/inotify에 이미 등록됨.
+        var dit = desired.keyIterator();
+        while (dit.next()) |pkey| {
+            if (tracked.contains(pkey.*)) continue;
+            _ = tracked.addPath(pkey.*, false);
+        }
+        for (rebuild_result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
+
         // No callback means the next build must include all output.
         const event = allocator.create(WatchRebuildEvent) catch {
             retry_output = true;
             continue;
         };
-        pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
-        const full_reload = session.full_reload;
-        const report = WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild, &outputs);
-        retry_output = report.failed();
+        if (async_data.cli_result) {
+            event.* = .{ .success = true, .cli = async_data.beginDelivery(&rebuild_result, rebuild_timer) };
+            if (c.napi_call_threadsafe_function(async_data.rebuild_tsfn, @ptrCast(event), c.napi_tsfn_blocking) != c.napi_ok) {
+                event.deinit();
+            }
+            retry_output = async_data.awaitDelivery(&outputs, &tracked);
+            continue;
+        }
         event.* = .{
             .success = !report.failed(),
             .graph_changed = full_reload and !report.failed(),
@@ -1275,26 +1387,8 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             }
         }
 
-        // D105 PR-C-1: lazy seed 경로 사본 (onReady 의 lazy_seeds_copy 와 동일 패턴 —
-        // partial alloc 실패 시 정리). onRebuild 가 lazySeeds 를 노출해 dev 서버가 rebuild 마다
-        // 신규/제거된 동적 import seed 집합을 갱신할 수 있게 한다.
-        if (rebuild_result.lazy_seed_paths) |lsp| {
-            const arr = allocator.alloc([]const u8, lsp.len) catch null;
-            if (arr) |paths| {
-                var fill: usize = 0;
-                for (lsp) |p| {
-                    const dup = allocator.dupe(u8, p) catch break;
-                    paths[fill] = dup;
-                    fill += 1;
-                }
-                if (fill == lsp.len) {
-                    event.lazy_seeds = paths;
-                } else {
-                    for (paths[0..fill]) |p| allocator.free(p);
-                    allocator.free(paths);
-                }
-            }
-        }
+        event.lazy_seeds = rebuild_result.lazy_seed_paths;
+        rebuild_result.lazy_seed_paths = null;
 
         // dev mode: HMR diff
         var delta_timer: ?IoTimer = IoTimer.start(common.io());
@@ -1384,41 +1478,6 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         } else if (!retry_output) {
             if (rebuild_result.module_dev_codes) |codes| session.acceptOutput(codes);
         }
-
-        // Issue #1223 Phase 1: diff 기반 재-싱크.
-        // 모듈 경로가 변하지 않으면 kqueue/inotify 갱신 없이 기존 상태 재사용.
-        // 삭제된 모듈의 content_hash 엔트리도 함께 정리하여 무한 증가 방지.
-        var desired: std.StringHashMap(void) = .init(allocator);
-        defer desired.deinit();
-        for (bundle_opts.entry_points) |entry| desired.put(entry, {}) catch {};
-        if (rebuild_result.module_paths) |paths| {
-            for (paths) |p| desired.put(p, {}) catch {};
-        }
-
-        // stale 엔트리 제거 — 워처와 해시 캐시 양쪽에서.
-        {
-            var stale: std.ArrayList([]const u8) = .empty;
-            defer stale.deinit(allocator);
-            var hit = tracked.keyIterator();
-            while (hit.next()) |k| {
-                if (desired.contains(k.*)) continue;
-                for (async_data.watch_roots) |root| {
-                    if (!outputs.paths.contains(k.*) and watch_scan.includesPath(root, k.*, .{
-                        .include = async_data.watch_include,
-                        .exclude = async_data.watch_exclude,
-                    })) break;
-                } else stale.append(allocator, k.*) catch {};
-            }
-            for (stale.items) |k| tracked.removePath(k);
-        }
-
-        // 추가된 경로만 addPath + 해시. 기존 경로는 kqueue/inotify에 이미 등록됨.
-        var dit = desired.keyIterator();
-        while (dit.next()) |pkey| {
-            if (tracked.contains(pkey.*)) continue;
-            _ = tracked.addPath(pkey.*, false);
-        }
-        for (rebuild_result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
     }
 }
 
@@ -1702,6 +1761,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     async_data.options = opts;
     // `emitDiskSourcemap` 옵션 (기본 true) — bungae 등 lazy 라우트를 갖춘 dev server 는
     // false 로 보내 rebuild 경로의 `.map` 디스크 I/O 를 완전히 제거한다.
+    async_data.cli_result = getObjectBool(env, argv[0], "_cliResult", false);
     async_data.allow_overwrite = getObjectBool(env, argv[0], "allowOverwrite", false);
     async_data.has_outfile = getNamedProperty(env, argv[0], "outfile") != null;
     async_data.emit_disk_sourcemap = getObjectBool(env, argv[0], "emitDiskSourcemap", true);

@@ -19,6 +19,56 @@ import {
 } from '../helpers';
 
 describe('CLI: Vite-style app builder > styles > dev', () => {
+  test('a mixed JS and CSS save serves new styles without linking worker styles', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-css-mixed-'));
+    const main = join(dir, 'main.js');
+    const initial = 'import "./page.css";new Worker(new URL("./worker.js",import.meta.url));';
+    writeFileSync(join(dir, 'index.html'), '<script type="module" src="/main.js"></script>');
+    writeFileSync(main, initial);
+    writeFileSync(join(dir, 'page.css'), '.page{color:red}');
+    writeFileSync(join(dir, 'worker.js'), 'import "./worker.css";self.postMessage(1);');
+    writeFileSync(join(dir, 'worker.css'), '.worker{color:blue}');
+    const port = await findFreePort();
+    const proc = spawn(RUNTIME, [CLI, 'dev', dir, `--port=${port}`, '--watch-delay=100'], {
+      cwd: dir,
+    });
+    const url = `http://localhost:${port}`;
+    async function check(expected: string[]) {
+      let actual: string[] = [];
+      let served: string[] = [];
+      for (let i = 0; i < 50; i++) {
+        const html = await fetch(url).then((r) => r.text());
+        actual = [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)]
+          .map((m) => m[1])
+          .sort();
+        served = [];
+        for (const href of actual) {
+          const css = await fetch(url + href);
+          if (css.ok && (await css.text()).includes('color')) served.push(href);
+        }
+        if (JSON.stringify(served) === JSON.stringify(expected)) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(actual).toEqual(expected);
+      expect(served).toEqual(expected);
+    }
+    try {
+      await waitForServer(port);
+      await check(['/page.css']);
+      writeFileSync(join(dir, 'added.css'), '.extra{color:green}');
+      writeFileSync(main, 'import "./added.css";' + initial);
+      await check(['/added.css', '/page.css']);
+      writeFileSync(main, initial);
+      await check(['/page.css']);
+    } finally {
+      proc.kill();
+      if (proc.exitCode === null && proc.signalCode === null) {
+        await new Promise<void>((done) => proc.once('exit', () => done()));
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 25000);
+
   /**
    * #4660 — JS 가 import 한 plain CSS 가 dev HTML 에 연결되지 않던 회귀.
    *

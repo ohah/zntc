@@ -31,16 +31,22 @@ describe('CLI: watch', () => {
 
     await waitForEvent(logPath, (e) => e.type === 'ready', 10000, errPath);
 
-    writeFileSync(join(dir, '.env'), 'VITE_K=changed');
-
     try {
+      for (let i = 0; i < 5; i++) writeFileSync(join(dir, '.env'), 'VITE_K=changed' + i);
       await waitForEvent(logPath, (e) => e.type === 'restart', 10000, errPath);
+      for (
+        let i = 0;
+        i < 70 && readEvents(logPath).filter((e) => e.type === 'ready').length < 2;
+        i++
+      )
+        await new Promise((r) => setTimeout(r, 60));
+      expect(readEvents(logPath).filter((e) => e.type === 'ready')).toHaveLength(2);
     } finally {
       await stopSpawnedProcess(proc);
     }
 
     const events = readEvents(logPath);
-    expect(events.some((e) => e.type === 'restart')).toBe(true);
+    expect(events.filter((e) => e.type === 'restart')).toHaveLength(1);
 
     rmSync(dir, { recursive: true, force: true });
   }, 15000);

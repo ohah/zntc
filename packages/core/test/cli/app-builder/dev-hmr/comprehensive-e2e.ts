@@ -36,6 +36,64 @@ async function sleep(ms: number) {
 }
 
 describe('CLI: Vite-style app builder > dev HMR > 종합 E2E (#3779 → #3826)', () => {
+  test('dev publishes graph additions and removals once per edit with one plugin setup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-dev-graph-'));
+    const app = join(dir, 'app');
+    mkdirSync(app);
+    const main = join(app, 'main.js');
+    writeFileSync(join(app, 'index.html'), '<script type="module" src="/main.js"></script>');
+    writeFileSync(main, 'console.log("INITIAL_APP");');
+    writeFileSync(join(app, 'dep.js'), 'console.log("ADDED_IMPORT");');
+    // The hook log must live outside the watched folder.
+    writeFileSync(
+      join(app, 'zntc.config.mjs'),
+      [
+        'import { appendFileSync } from "node:fs";',
+        'const log = name => appendFileSync("../hooks", name + "\\n");',
+        'export default { plugins: [{ name: "watch-count", setup(build) {',
+        '  log("setup");',
+        '  build.onBuildStart(() => log("start"));',
+        '  build.onBuildEnd(() => log("end"));',
+        '} }] };',
+      ].join('\n'),
+    );
+    const port = await findFreePort();
+    const proc = spawn(RUNTIME, [CLI, 'dev', app, `--port=${port}`], { cwd: app });
+    async function published(marker: string) {
+      let js = '';
+      for (let i = 0; i < 60; i++) {
+        js = await fetch(`http://localhost:${port}/bundle.js`).then((r) => r.text());
+        if (js.includes(marker)) return js;
+        await sleep(75);
+      }
+      throw new Error('missing bundle marker ' + marker);
+    }
+    try {
+      await waitForServer(port);
+      await published('INITIAL_APP');
+      writeFileSync(main, 'import "./dep.js"; console.log("SECOND_APP");');
+      await published('ADDED_IMPORT');
+      writeFileSync(main, 'console.log("FINAL_APP");');
+      expect(await published('FINAL_APP')).not.toContain('ADDED_IMPORT');
+      await sleep(250);
+      expect(readFileSync(join(dir, 'hooks'), 'utf8').trim().split('\n')).toEqual([
+        'setup',
+        'start',
+        'end',
+        'start',
+        'end',
+        'start',
+        'end',
+      ]);
+    } finally {
+      proc.kill();
+      if (proc.exitCode === null && proc.signalCode === null) {
+        await new Promise<void>((done) => proc.once('exit', () => done()));
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
   test('cold-start + JS incremental + graph change + HTML fallback 의 시퀀스', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-e2e-comprehensive-'));
     mkdirSync(join(dir, 'src'), { recursive: true });

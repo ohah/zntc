@@ -1282,15 +1282,14 @@ interface BuildOptionsCommon {
   rootDir?: string;
   /** Enable React Fast Refresh. */
   reactRefresh?: boolean;
-  /** Collect dev mode per-module codes (for HMR rebuilds). */
+  /**
+   * Collect dev-mode per-module code. In dev watch mode, opt into delta-only
+   * rebuilds when the client can apply HMR without a fresh bundle on disk.
+   */
   collectModuleCodes?: boolean;
   /**
-   * `watch()` 가 *initial* 빌드 결과를 outdir 에 쓰지 않는다 (#3779 follow-up).
-   * caller 가 이미 별도 `build()` / `buildSync()` 로 outdir 를 채워 둔 상태에서
-   * watch handle 만 띄울 때 사용 — `runServe` 가 `runBundle` 1회 후 `watch()` 를
-   * 띄우는 패턴. caller 가 outdir 를 미리 준비하지 않으면 dev server 가 404 — 위험은
-   * caller 책임. incremental rebuild 의 출력 동작은 watch handle 이 자동으로 별도
-   * 제어. 기본 false (RN dev 등 기존 단독 watch 사용자 호환).
+   * Skip the initial disk write when the caller already supplied the outputs.
+   * Defaults to false. Subsequent rebuilds follow the normal watch policy.
    */
   skipInitialOutput?: boolean;
   /** Add configurable: true to Object.defineProperty (RN/Hermes-compatible). */
@@ -3037,6 +3036,7 @@ type OutputSettings = Pick<
   clean?: boolean;
   _configInputs?: string[];
   _protectedInputs?: string[];
+  _onWrite?: (dest: string) => void;
 };
 type PendingFile = { dest: string; root: string } & ({ contents: Uint8Array } | { source: string });
 type OutputBatch = {
@@ -3131,7 +3131,7 @@ export function validateOutputArtifacts(
   validateOutputs(planOutputs(files, options, 'bundle.js', []));
 }
 
-function publishOutputs(batch: OutputBatch): void {
+function publishOutputs(batch: OutputBatch, onWrite?: (dest: string) => void): void {
   const { files, cleanRoot } = batch;
   if (!files.length) return;
   validateOutputs(batch);
@@ -3146,6 +3146,7 @@ function publishOutputs(batch: OutputBatch): void {
     }
     if ('source' in file) copyFileSync(file.source, dest);
     else writeFileSync(dest, file.contents);
+    onWrite?.(dest);
   }
 }
 
@@ -3167,7 +3168,7 @@ export function writeOutputArtifacts(
     }
     batch.files.push(file);
   }
-  publishOutputs(batch);
+  publishOutputs(batch, options._onWrite);
 }
 
 /**
@@ -4006,22 +4007,40 @@ export function watch(options: BuildOptions): WatchHandle {
   if (options.outdir !== undefined) nativeOpts.outdir = options.outdir;
   const dispatcher = resolveDispatcher(options);
 
-  if (dispatcher) {
-    nativeOpts._pluginDispatcher = dispatcher;
-
+  const cli = typeof nativeOpts._cliResult === 'function' ? nativeOpts._cliResult : undefined;
+  if (cli) {
+    // The CLI must acknowledge writes synchronously, before the next scan.
+    // Public watch callbacks continue to receive the compact HMR events.
+    nativeOpts._cliResult = true;
+    const publish = (result: BuildResult) => {
+      try {
+        if (result?.outputFiles) {
+          wrapOutputFiles(result);
+          if (dispatcher) collectPluginDiagnostics(result, dispatcher);
+          postProcessCssOutputs(result, options);
+        }
+        return cli(result);
+      } finally {
+        dispatchCloseBundle();
+      }
+    };
+    nativeOpts.onReady = nativeOpts.onRebuild = publish;
+  } else {
+    delete nativeOpts._cliResult;
+  }
+  function dispatchCloseBundle() {
+    if (!dispatcher) return;
+    void dispatcher('closeBundle', undefined, null)
+      .catch(() => {})
+      .finally(() => {
+        for (const w of dispatcher.takePluginWarnings()) console.warn(w.text);
+      });
+  }
+  if (dispatcher) nativeOpts._pluginDispatcher = dispatcher;
+  if (dispatcher && !cli) {
     // native 측은 onReady/onRebuild 결과 promise 를 await 하지 않으므로 모든 rejection 을
     // swallow — 그렇지 않으면 user callback throw 와 closeBundle dispatch 실패가
     // unhandledRejection 으로 샌다. build() 는 await 가능해 이 래핑이 필요 없다.
-    const dispatchCloseBundle = () => {
-      void dispatcher('closeBundle', undefined, null)
-        .catch(() => {})
-        .finally(() => {
-          // watch 는 BuildResult 가 없어 plugin 의 this.warn 을 result.warnings 로 옮길 곳이 없다.
-          // drain 하지 않으면 reg.pluginWarnings 가 rebuild 마다 무한 누적(누수)되고, onWarn sink
-          // 때문에 console 에도 안 뜬다. rebuild 마다 비우면서 console 로 surfacing 한다.
-          for (const w of dispatcher.takePluginWarnings()) console.warn(w.text);
-        });
-    };
     const wrapWatchCallback =
       <T>(callback?: (event: T) => void | Promise<void>) =>
       (event: T) => {

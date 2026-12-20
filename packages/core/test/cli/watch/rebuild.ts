@@ -3,6 +3,9 @@ import {
   expect,
   join,
   mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  unlinkSync,
   readEvents,
   rmSync,
   spawnWatchJson,
@@ -14,6 +17,124 @@ import {
 } from '../helpers';
 
 describe('CLI: watch', () => {
+  test('JS watch follows an external polyfill and filtered folder without publishing its own output twice', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-watch-outside-'));
+    const app = join(dir, 'app');
+    const data = join(dir, 'data');
+    mkdirSync(app);
+    mkdirSync(data);
+    const entry = join(app, 'index.js');
+    const polyfill = join(dir, 'startup.js');
+    const outfile = join(app, 'build.js');
+    const meta = join(app, 'meta.json');
+    const log = join(dir, 'watch.log');
+    const errors = join(dir, 'watch.err');
+    writeFileSync(entry, 'console.log("APP");');
+    writeFileSync(polyfill, 'console.log("ORIGINAL");');
+    // Existing outputs are initially eligible for the explicit folder scan.
+    writeFileSync(outfile, 'old');
+    writeFileSync(meta, '{}');
+    const proc = spawnWatchJson(
+      [
+        '--bundle',
+        entry,
+        '--outfile',
+        outfile,
+        '--sourcemap',
+        '--metafile=' + meta,
+        `--polyfill=${polyfill}`,
+        `--watch-folder=${data}`,
+        '--watch-folder=' + app,
+        '--watch-include=*.js',
+        '--watch-include=*.json',
+        '--watch-include=*.map',
+      ],
+      app,
+      log,
+      errors,
+    );
+    const rebuilds = () => readEvents(log).filter((e) => e.type === 'rebuild');
+    async function change(count: number, success: boolean) {
+      for (let i = 0; i < 70 && rebuilds().length < count; i++)
+        await new Promise((r) => setTimeout(r, 60));
+      expect(rebuilds()).toHaveLength(count);
+      expect(rebuilds().at(-1)?.success).toBe(success);
+    }
+    try {
+      await waitForEvent(log, (e) => e.type === 'ready', 5000, errors);
+      expect(readFileSync(outfile, 'utf8')).toContain('ORIGINAL');
+      writeFileSync(join(data, 'ignored.txt'), 'ignore');
+      await new Promise((r) => setTimeout(r, 300));
+      await change(1, true);
+      unlinkSync(polyfill);
+      await change(2, false);
+      expect(readFileSync(outfile, 'utf8')).toContain('ORIGINAL');
+      writeFileSync(polyfill, 'console.log("RESTORED");');
+      await change(3, true);
+      expect(readFileSync(outfile, 'utf8')).toContain('RESTORED');
+      expect(JSON.parse(readFileSync(outfile + '.map', 'utf8')).version).toBe(3);
+      expect(JSON.parse(readFileSync(meta, 'utf8')).inputs).toBeDefined();
+      writeFileSync(join(data, 'external.json'), '{}');
+      await change(4, true);
+      await new Promise((r) => setTimeout(r, 300));
+      await change(4, true);
+    } finally {
+      await stopSpawnedProcess(proc);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test('JS watch protects auxiliary inputs before writing the bundle or its metadata', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-watch-preflight-'));
+    const entry = join(dir, 'index.js');
+    const polyfill = join(dir, 'startup.js');
+    const outfile = join(dir, 'out.js');
+    const log = join(dir, 'watch.log');
+    const errors = join(dir, 'watch.err');
+    writeFileSync(entry, 'console.log("app");');
+    writeFileSync(polyfill, 'console.log("protected");');
+    writeFileSync(outfile, 'previous bundle');
+    const proc = spawnWatchJson(
+      ['--bundle', entry, '--outfile', outfile, '--polyfill=' + polyfill, '--metafile=' + polyfill],
+      dir,
+      log,
+      errors,
+    );
+    try {
+      await waitForEvent(log, (e) => e.type === 'ready', 5000, errors);
+      expect(readEvents(log)[0]).toMatchObject({ type: 'rebuild', success: false });
+      expect(readEvents(log)[0].error).toContain('overwrite input');
+      expect(readFileSync(polyfill, 'utf8')).toBe('console.log("protected");');
+      expect(readFileSync(outfile, 'utf8')).toBe('previous bundle');
+    } finally {
+      await stopSpawnedProcess(proc);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  test('JS watch JSON keeps bundle bytes off stdout without an output path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-watch-stdout-'));
+    const entry = join(dir, 'index.js');
+    const log = join(dir, 'watch.log');
+    const errors = join(dir, 'watch.err');
+    writeFileSync(entry, 'console.log("BUNDLE_BYTES");');
+    const proc = spawnWatchJson(['--bundle', entry], dir, log, errors);
+    try {
+      await waitForEvent(log, (e) => e.type === 'ready', 5000, errors);
+      const events = readFileSync(log, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      expect(events).toEqual([
+        expect.objectContaining({ type: 'rebuild', success: true }),
+        { type: 'ready' },
+      ]);
+    } finally {
+      await stopSpawnedProcess(proc);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 10000);
+
   test('--watch-json: 일반 entry 파일 변경은 rebuild (restart 아님)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-watch-rebuild-not-restart-'));
     writeFileSync(join(dir, 'index.ts'), 'export const x = 1;');
