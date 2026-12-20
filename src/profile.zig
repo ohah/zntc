@@ -30,7 +30,6 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const env_flag = @import("env_flag.zig");
 
 /// counters(`totals_ns` 등)를 atomic 으로 갱신할지 여부 (comptime).
 ///
@@ -492,7 +491,7 @@ var wall_start: ?std.Io.Timestamp = null;
 
 /// Zig 0.16: monotonic clock 측정이 io 를 요구한다. profile 은 instrumentation
 /// 전역 모듈이라 hot path (`begin`/`end`) 마다 io 를 파라미터로 끌어들이지 않고
-/// `initFromEnv(allocator, io)` 에서 1회 저장한 모듈-전역 io 를 쓴다. 미설정(null)
+/// `init(io, categories, level_name)` 에서 1회 저장한 모듈-전역 io 를 쓴다. 미설정(null)
 /// 이면 타이밍은 no-op (profile 비활성 또는 init 전).
 var prof_io: ?std.Io = null;
 
@@ -572,15 +571,12 @@ pub fn addCategories(names: []const []const u8) void {
     markActivated();
 }
 
-/// `ZNTC_PROFILE` / `ZNTC_PROFILE_LEVEL` env 를 읽어 활성화. 미설정 시 no-op.
-/// CLI main / NAPI entry 양쪽에서 호출 — 중복 호출 해도 idempotent.
-pub fn initFromEnv(io: std.Io) void {
+/// The host provides a clock and optional settings before starting workers.
+pub fn init(io: std.Io, categories: ?[]const u8, level_name: ?[]const u8) void {
     prof_io = io;
-    // Zig 0.16: std.process.getEnvVarOwned 제거 → libc getenv 기반 env_flag.get
-    // (borrowed slice, allocator 불필요).
-    if (env_flag.get("ZNTC_PROFILE")) |v| addFromCsv(v);
-    if (env_flag.get("ZNTC_PROFILE_LEVEL")) |v| {
-        if (Level.fromString(v)) |lv| setLevel(lv);
+    if (categories) |csv| addFromCsv(csv);
+    if (level_name) |name| {
+        if (Level.fromString(name)) |lv| setLevel(lv);
     }
 }
 
@@ -607,7 +603,7 @@ pub fn resetForTest() void {
 }
 
 /// 0.16: begin() 의 timing/count 는 prof_io 가 set 돼야 동작(Io.Timestamp 필요).
-/// 프로덕션은 initFromEnv(io) 가 set 하지만, profiling 을 검증하는 테스트는
+/// 프로덕션은 init(io, categories, level_name) 가 set 하지만, profiling 을 검증하는 테스트는
 /// 이 헬퍼로 std.testing.io 를 주입해야 한다 (resetForTest 는 prof_io 를 건드리지 않음).
 pub fn setIoForTest(io: std.Io) void {
     prof_io = io;
@@ -1492,4 +1488,16 @@ test "snapshotToJson: min_ms_threshold 이상만 포함" {
     // parse 만 포함 (>= 1ms), emit 은 skip
     try testing.expect(std.mem.indexOf(u8, json, "\"parse_ms\":") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"emit_ms\":") == null);
+}
+
+test "profile uses the injected clock and settings without consulting the host" {
+    resetForTest();
+    defer resetForTest();
+    init(testing.io, "parse", "detailed");
+    try testing.expect(enabled(.parse));
+    try testing.expect(!enabled(.codegen));
+    try testing.expectEqual(Level.detailed, level());
+    var scope = begin(.parse);
+    scope.end();
+    try testing.expectEqual(@as(u32, 1), count(.parse));
 }

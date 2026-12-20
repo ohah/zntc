@@ -33,6 +33,12 @@ pub const profile = @import("profile.zig");
 pub const env_flag = @import("env_flag.zig");
 pub const bench = @import("bench.zig");
 
+/// Initialize host diagnostics after capturing the environment, before workers run.
+pub fn initDiagnostics(io: std.Io) void {
+    debug_log.initFromEnv(io);
+    profile.init(io, env_flag.get("ZNTC_PROFILE"), env_flag.get("ZNTC_PROFILE_LEVEL"));
+}
+
 test {
     _ = lexer;
     _ = parser;

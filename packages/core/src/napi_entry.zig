@@ -50,13 +50,8 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) c.napi
     common.captureEnvironFromLibc();
     const io = common.io();
 
-    // ZNTC_DEBUG env 를 프로세스 시작 시 1회 파싱해 mask 초기화.
-    // 개별 build/watch 호출마다 BundleOptions.debug 로 카테고리 추가 가능.
-    @import("zntc_lib").debug_log.initFromEnv(io);
-
-    // ZNTC_PROFILE / ZNTC_PROFILE_LEVEL 도 동일하게 1회 파싱. 개별 build 호출마다
-    // `BundleOptions.profile` / `profileLevel` 로 추가 가능.
-    profile_mod.initFromEnv(io);
+    // Host settings are read once. Per-build options may add categories.
+    zntc_lib.initDiagnostics(io);
 
     // BUNGAE_HMR_PROFILE=1 호환 — 번개의 기존 HMR profile 토글을 새 인프라로 매핑.
     // 내부적으로 ZNTC_PROFILE=hmr 과 동등. 0.16: getEnvVarOwned 제거 → env_flag.get

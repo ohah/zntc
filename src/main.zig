@@ -420,8 +420,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_state = std.Io.File.stderr().writer(io, &.{});
     const stderr = &stderr_state.interface;
 
-    lib.debug_log.initFromEnv(io);
-    lib.profile.initFromEnv(io);
+    lib.initDiagnostics(io);
 
     // CLI 인자 파싱 (0.16: argsAlloc 제거 → Init.minimal.args 이터레이터 수집).
     // initAllocator 는 cross-platform (Windows/Wasi 는 내부 파싱 buffer 를 deinit 에서 해제).

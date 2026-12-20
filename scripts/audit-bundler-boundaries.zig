@@ -149,7 +149,7 @@ fn checkMember(source: File, name: []const u8) ?Rule {
         if (source.owner == .host and eq(name, "ResolveCache")) return .incremental;
         return null;
     }
-    if (source.core() and among(name, &.{ "log", "getCpuCount", "env_flag", "debug", "debug_log" })) return .host;
+    if (source.core() and among(name, &.{ "log", "getCpuCount", "env_flag", "debug", "debug_log", "initFromEnv", "captureEnviron", "initDiagnostics" })) return .host;
     if (!diskAccess(file) and among(name, &.{ "posix", "process", "getenv" })) return .host;
     if (!diskAccess(file) and among(name, &.{
         "Dir",                  "File",                      "cwd",            "readFileAlloc",      "readFileAllocOptions", "writeFile",         "writeFileAbsolute", "createFileAtomic",  "openFile",            "openFileAbsolute",
@@ -398,6 +398,9 @@ fn verifyRules(a: Allocator) !usize {
         .{ "mod.zig", "const a = @import(\"composition.zig\");", null },
         .{ "domain/linking/analyze.zig", "const t = @import(\"../analysis/purity.zig\");", null },
         .{ "domain/tree_shaking/a.zig", "const t = @import(\"../analysis/heritage_authority.zig\");", null },
+        .{ "domain/a.zig", "const read = profile.initFromEnv;", .host },
+        .{ "application/a.zig", "const setup = host.initDiagnostics;", .host },
+        .{ "ports/runtime.zig", "const setup = @field(host, \"captureEnviron\");", .host },
         .{ "domain/a.zig", "const t = @import(\"std\").Thread; const cpu = t.getCpuCount;", .host },
         .{ "application/a.zig", "const cpu = @field(std.Thread, (\"getCpu\" ++ \"Count\"));", .host },
         .{ "ports/a.zig", "const env = @import(\"../../util/../env_flag.zig\");", .host },

@@ -198,15 +198,16 @@ if (debug_log.enabled(.compiled_cache)) {
 
 ## 초기화 시점
 
-- **CLI (`src/main.zig`)**: `pub fn main()` 진입 직후 `debug_log.initFromEnv(allocator)` 호출
-- **NAPI (`packages/core/src/napi_entry.zig`)**: `napi_register_module_v1` 에서 1회 호출
-- **BundleOptions**: `Bundler.init` / `Bundler.initWithResolveCache` 가 `opts.debug` 리스트를 `addCategories` 로 merge
-
-모든 진입점이 `addFromCsv` / `addCategories` 로 **합집합**을 갱신하므로 중복 호출 안전.
+CLI와 N-API는 환경 변수를 확보한 뒤 워커를 시작하기 전에
+[`initDiagnostics(io)`](../src/root.zig)를 호출한다. 여기에서 디버그 로그와 프로파일러를
+초기화한다. 프로파일러에는 시계와 `ZNTC_PROFILE`, `ZNTC_PROFILE_LEVEL` 값을 전달한다.
+번들러는 `BundleOptions.debug`에 지정한 범주를 런타임 포트에 전달한다.
 
 ## 스레드 안전성
 
-`enabled_mask` 는 단일 `u64`. `initFromEnv` / `addCategories` 는 프로세스 시작 직후 또는 `Bundler.init` 시점에만 호출된다고 가정하며, 로그 호출 시점에는 **read-only** 로 사용된다. 일반적인 ZNTC 호출 흐름에서는 mask 변경과 `enabled` 조회가 교차하지 않아 별도 동기화는 두지 않는다.
+기본 런타임은 `enabled_mask`를 `std.atomic.Value(usize)`로 보관한다. 여러 워커가
+범주를 추가할 때 비트 OR 연산을 원자적으로 수행한다. wasm32에서는 32비트를 사용하며
+범주 수가 한 워드에 들어가는지 컴파일 시 검사한다. 각 그래프는 구성 시점의 마스크를 사용한다.
 
 ## 장기 확장
 
