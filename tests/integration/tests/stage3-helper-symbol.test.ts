@@ -4,6 +4,19 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createFixture, runZntcInDir, ZNTC_BIN } from './helpers';
 
+function expectRetainedInput(stderr: string) {
+  const lines = stderr.split(/\r?\n/);
+  const modes = lines.filter((line) =>
+    /symbol-identity-prepass-mode .*[/\\]input\.ts: /.test(line),
+  );
+  expect(modes, stderr).toHaveLength(1);
+  expect(modes[0]).toMatch(/: semantic_graph=retained$/);
+  const reports = lines.filter((line) => /symbol-identity-prepass .*[/\\]input\.ts: /.test(line));
+  expect(reports, stderr).toHaveLength(1);
+  expect(reports[0]).toMatch(/\bunclassified_reference=0(?:\s|$)/);
+  expect(reports[0]).toMatch(/\bclean=1(?:\s|$)/);
+}
+
 describe('Stage 3 decorator runtime helper symbols (#4819)', () => {
   let cleanup: (() => Promise<void>) | undefined;
 
@@ -174,11 +187,7 @@ console.log(_metadata, _classThis, new Example().value, new Example().method());
         },
       );
       expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-      expect(result.stderr).toContain(
-        `semantic_graph=${target === 'esnext' ? 'retained' : 'reanalyzed'}`,
-      );
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*unclassified_reference=0/);
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*clean=1(?:\s|$)/);
+      expectRetainedInput(result.stderr);
 
       const runtime = spawnSync('node', [output], { encoding: 'utf8' });
       expect(runtime.status, runtime.stderr).toBe(0);
@@ -220,11 +229,7 @@ console.log(_classDecorators, _classDescriptor, _classExtraInitializers, new Exa
         },
       );
       expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-      expect(result.stderr).toContain(
-        `semantic_graph=${target === 'esnext' ? 'retained' : 'reanalyzed'}`,
-      );
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*unclassified_reference=0/);
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*clean=1(?:\s|$)/);
+      expectRetainedInput(result.stderr);
 
       const runtime = spawnSync('node', [output], { encoding: 'utf8' });
       expect(runtime.status, runtime.stderr).toBe(0);
@@ -284,11 +289,7 @@ console.log(
         },
       );
       expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-      expect(result.stderr).toContain(
-        `semantic_graph=${target === 'esnext' ? 'retained' : 'reanalyzed'}`,
-      );
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*unclassified_reference=0/);
-      expect(result.stderr).toMatch(/symbol-identity-prepass .*clean=1(?:\s|$)/);
+      expectRetainedInput(result.stderr);
 
       const runtime = spawnSync('node', [output], { encoding: 'utf8' });
       expect(runtime.status, runtime.stderr).toBe(0);
