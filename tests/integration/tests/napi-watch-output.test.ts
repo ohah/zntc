@@ -77,6 +77,9 @@ describe('NAPI watch output publication', () => {
       | 'polyfills'
       | 'mf'
       | 'logLevel'
+      | 'jsxFactory'
+      | 'tsconfigPath'
+      | 'tsconfigRaw'
       | 'strictExecutionOrder'
     > = {},
   ) {
@@ -104,6 +107,78 @@ describe('NAPI watch output publication', () => {
   function rebuild(code: string) {
     return changeFile(entry, code);
   }
+
+  test('tsconfig watch switches aliases, prefers nearer files and restores the parent after deletion', async () => {
+    const root = realpathSync(fixture.dir);
+    const src = join(root, 'src');
+    mkdirSync(src);
+    entry = join(src, 'index.ts');
+    writeFileSync(entry, 'import { value } from "alias"; console.log(value);');
+    for (const name of ['parent', 'first', 'second'])
+      writeFileSync(join(root, name + '.ts'), 'export const value = "CONFIG_' + name + '";');
+    const alias = (file: string) =>
+      JSON.stringify({ compilerOptions: { paths: { alias: [file + '.ts'] } } });
+    const child = join(src, 'tsconfig.json');
+    writeFileSync(join(root, 'tsconfig.json'), alias('./parent'));
+    const output = () => readFileSync(join(outdir, 'bundle.js'), 'utf8');
+    await start({ devMode: true, collectModuleCodes: true });
+    expect(output()).toContain('CONFIG_parent');
+    for (const [name, data] of [
+      ['first', alias('../first')],
+      ['second', alias('../second')],
+      ['parent', null],
+      ['first', alias('../first')],
+    ] as const) {
+      const event = await changeFile(child, data);
+      expect(event).toMatchObject({ success: true, graphChanged: true });
+      expect(event.changed).toContain(child);
+      expect(output()).toContain('CONFIG_' + name);
+    }
+  }, 30000);
+
+  test('tsconfig watch tracks missing extends files, removes stale dependencies and preserves explicit JSX', async () => {
+    const root = realpathSync(fixture.dir);
+    const project = join(root, 'custom.json');
+    const base = join(root, 'base.json');
+    const other = join(root, 'other.json');
+    const config = (factory: string) =>
+      JSON.stringify({ compilerOptions: { jsxFactory: factory } });
+    writeFileSync(project, '{"extends":"./base.json"}');
+    entry = join(root, 'x.tsx');
+    writeFileSync(entry, 'console.log(<section />);');
+    const output = () => readFileSync(join(outdir, 'bundle.js'), 'utf8');
+    await start({ tsconfigPath: project });
+    expect(output()).toContain('React.createElement');
+    await changeFile(base, config('firstFactory'));
+    expect(output()).toContain('firstFactory');
+    await changeFile(base, null);
+    expect(output()).toContain('React.createElement');
+    await changeFile(base, config('secondFactory'));
+    expect(output()).toContain('secondFactory');
+    writeFileSync(other, config('otherFactory'));
+    await changeFile(project, '{"extends":"./other.json"}');
+    expect(output()).toContain('otherFactory');
+    rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+    writeFileSync(base, config('inactiveFactory'));
+    expect(await Promise.race([rebuilt.promise, Bun.sleep(250).then(() => null)])).toBeNull();
+    const active = await changeFile(other, config('activeFactory'));
+    expect(active.changed).not.toContain(base);
+    expect(output()).toContain('activeFactory');
+    handle?.stop();
+    await start({ tsconfigPath: project, jsxFactory: 'customFactory' });
+    expect(output()).toContain('customFactory');
+    await changeFile(other, config('ignoredFactory'));
+    expect(output()).toContain('customFactory');
+    handle?.stop();
+    await start({ tsconfigPath: project, tsconfigRaw: config('inlineFactory') });
+    expect(output()).toContain('inlineFactory');
+    writeFileSync(project, config('fileFactory'));
+    expect(await Promise.race([rebuilt.promise, Bun.sleep(250).then(() => null)])).toBeNull();
+    const edit = await rebuild('console.log(<footer />);');
+    expect(edit.success).toBe(true);
+    expect(output()).toContain('inlineFactory');
+    expect(output()).toContain('footer');
+  }, 30000);
 
   for (const logLevel of ['warning', 'silent'] as const) {
     test(`missing polyfill blocks N-API sync and async worker output (${logLevel})`, async () => {

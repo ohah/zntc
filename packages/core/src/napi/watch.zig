@@ -38,7 +38,7 @@ const getNamedProperty = common.getNamedProperty;
 const getObjectBool = common.getObjectBool;
 const getObjectUint32 = common.getObjectUint32;
 const getObjectStringArray = common.getObjectStringArray;
-const parseBuildOptions = options_mod.parseBuildOptions;
+const watch_config = zntc_lib.server.watch_config;
 const freeOptionsTypedSlices = options_mod.freeOptionsTypedSlices;
 const NapiPlugin = plugin_bridge.NapiPlugin;
 const Plugin = bundler_mod.plugin.Plugin;
@@ -93,6 +93,7 @@ const WatchAsyncData = struct {
     env: c.napi_env,
     // 소유된 옵션 (워커 스레드에서 유효해야 하므로 복사)
     options: BundleOptions,
+    config_source: ?watch_config.Source = null,
     // options 가 parseBuildOptions 결과로 채워졌는지. 에러 경로에서 undefined-options 의
     // freeOptionsTypedSlices 크래시를 막는 가드 (#4277).
     options_set: bool = false,
@@ -1071,11 +1072,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
     }
     const allocator = native_alloc;
+    var config = watch_config.State.init(allocator, async_data.config_source);
+    defer config.deinit();
     var session = bundler_mod.IncrementalBundler.initWatch(allocator, async_data.options, if (async_data.cli_result) .disk else .live);
     defer session.deinit();
-    const bundle_opts = session.options;
+    const bundle_opts = &session.options;
     const initial_timer = IoTimer.start(common.io());
-    var result = session.build(common.io(), .{}) catch |err| {
+    var result = config.build(common.io(), &session, .{}) catch |err| {
         // 초기 빌드 실패 — rebuild 이벤트로 에러 전달
         const event = allocator.create(WatchRebuildEvent) catch return;
         const err_name: [:0]const u8 = @errorName(err);
@@ -1114,10 +1117,10 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     // onReady means the watcher is active. Disk failure is reported separately
     // so a repaired destination can recover without restarting the watcher.
     var retry_output = false;
-    var pending_polyfill = PendingPolyfill.failed(&bundle_opts, &result);
+    var pending_polyfill = PendingPolyfill.failed(bundle_opts, &result);
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
-        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &result, &bundle_opts, .ready, &outputs);
+        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &result, bundle_opts, .ready, &outputs);
         const scanner: FolderScan = .{ .tracked = &tracked };
         for (async_data.watch_roots) |root| scanner.scan(root, async_data, &outputs) catch {};
         retry_output = report.failed();
@@ -1283,7 +1286,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             break :blk snap;
         };
         const rebuild_timer = IoTimer.start(common.io());
-        var rebuild_result = session.build(common.io(), .{
+        var rebuild_result = config.build(common.io(), &session, .{
             .changed_files = &touched.unmanaged,
             .changed_paths = changed_files.items,
             .lazy_force_parse = lazy_force_parse,
@@ -1305,8 +1308,8 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         defer rebuild_result.deinit(allocator);
 
         const full_reload = session.full_reload;
-        pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
-        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild, &outputs);
+        pending_polyfill = PendingPolyfill.failed(bundle_opts, &rebuild_result);
+        const report = if (async_data.cli_result) WatchOutput.Report{} else WatchOutput.send(async_data, &rebuild_result, bundle_opts, if (full_reload) .recover else .rebuild, &outputs);
         retry_output = report.failed();
 
         // Issue #1223 Phase 1: diff 기반 재-싱크.
@@ -1697,7 +1700,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     }
 
     // 옵션 파싱
-    var opts = parseBuildOptions(env, argv[0], &async_data.owned_strings, &async_data.owned_string_arrays) orelse {
+    var opts = options_mod.parseOptions(env, argv[0], &async_data.owned_strings, &async_data.owned_string_arrays, &async_data.config_source) orelse {
         async_data.unref();
         return throwError(env, "invalid watch options");
     };

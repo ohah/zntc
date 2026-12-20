@@ -272,7 +272,10 @@ describe('bundle inputs outside the parent module registry', () => {
 
   test('auxiliary input triggers a live server reload with updated Refresh bytes', async () => {
     fixture = await createFixture({
-      'entry.js': 'console.log("ENTRY_UNCHANGED");',
+      'entry.js': 'import "alias"; console.log("ENTRY_UNCHANGED");',
+      'tsconfig.json': '{"compilerOptions":{"paths":{"alias":["./a.js"]}}}',
+      'a.js': 'console.log("SERVER_A");',
+      'b.js': 'console.log("SERVER_B");',
       [refresh]: 'exports.tag = "FIRST_RUNTIME";',
     });
     const { dir } = fixture;
@@ -307,12 +310,23 @@ describe('bundle inputs outside the parent module registry', () => {
       const rebuilt = await fetch(url);
       expect(rebuilt.status).toBe(200);
       const code = await rebuilt.text();
+      expect(code).toContain('SERVER_A');
       expect(code).toContain('SECOND_RUNTIME');
       expect(code).not.toContain('FIRST_RUNTIME');
       // A full reload re-registers the graph. The root directory must still
       // report a stylesheet that didn't exist during either compilation.
       for (let i = 0; i < 200 && log.split('[watch] watching').length < 3; i++) await Bun.sleep(25);
       expect(log.split('[watch] watching').length).toBeGreaterThanOrEqual(3);
+      messages.length = 0;
+      writeFileSync(
+        join(dir, 'tsconfig.json'),
+        '{"compilerOptions":{"paths":{"alias":["./b.js"]}}}',
+      );
+      await waitFor('full-reload');
+      const updated = await (await fetch(url)).text();
+      expect(updated).toContain('SERVER_B');
+      expect(updated).not.toContain('SERVER_A');
+      for (let i = 0; i < 200 && log.split('[watch] watching').length < 4; i++) await Bun.sleep(25);
       writeFileSync(join(dir, 'late.css'), 'body { color: blue; }');
       await waitFor('css-update');
     } finally {

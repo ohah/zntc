@@ -272,6 +272,17 @@ pub fn freeOptionsTypedSlices(opts: *const BundleOptions) void {
     }
 }
 
+// tsconfig_holder is released before the build or worker starts.
+fn copyConfigString(owned: *std.ArrayList([]const u8), value: []const u8, default: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, value, default)) return default;
+    const copy = native_alloc.dupe(u8, value) catch return null;
+    owned.append(native_alloc, copy) catch {
+        native_alloc.free(copy);
+        return null;
+    };
+    return copy;
+}
+
 /// 옵션 파싱 함수. owned_strings/owned_string_arrays에 할당된 메모리를 추적.
 /// 반환된 BundleOptions의 문자열은 owned 리스트가 소유.
 pub fn parseBuildOptions(
@@ -279,6 +290,16 @@ pub fn parseBuildOptions(
     opts_obj: c.napi_value,
     owned_strings: *std.ArrayList([]const u8),
     owned_string_arrays: *std.ArrayList([]const []const u8),
+) ?BundleOptions {
+    return parseOptions(env, opts_obj, owned_strings, owned_string_arrays, null);
+}
+
+pub fn parseOptions(
+    env: c.napi_env,
+    opts_obj: c.napi_value,
+    owned_strings: *std.ArrayList([]const u8),
+    owned_string_arrays: *std.ArrayList([]const []const u8),
+    watch_source: ?*?zntc_lib.server.watch_config.Source,
 ) ?BundleOptions {
     // 문자열 소유권 추적 헬퍼 (OOM 시 false 반환)
     const trackStr = struct {
@@ -643,7 +664,7 @@ pub fn parseBuildOptions(
     var tsconfig_holder: TsConfig = .{};
     var autodiscovered_dir: ?[]const u8 = null;
     defer if (autodiscovered_dir) |d| native_alloc.free(d);
-    const tsconfig_path_opt: ?[]const u8 = if (tsconfig_raw != null) null else tsconfig_path_js orelse blk: {
+    const tsconfig_path_opt: ?[]const u8 = if (tsconfig_raw != null or watch_source != null) null else tsconfig_path_js orelse blk: {
         // entry 가 하나라도 있으면 그 dirname 기준, 없으면 cwd ("." → dirname → ".") 부터 탐색.
         const start_path: []const u8 = if (entries.len > 0) entries[0] else ".";
         autodiscovered_dir = TsConfig.autodiscoverFromEntry(native_alloc, common.io(), start_path);
@@ -670,7 +691,7 @@ pub fn parseBuildOptions(
         if (!trackStr(owned_strings, name)) return null;
     }
 
-    const merged_tsconfig = tsconfig_merge.merge(&tsconfig_holder, .{
+    const explicit: tsconfig_merge.ExplicitFlags = .{
         .experimental_decorators = getObjectBoolOptional(env, opts_obj, "experimentalDecorators"),
         .emit_decorator_metadata = getObjectBoolOptional(env, opts_obj, "emitDecoratorMetadata"),
         .use_define_for_class_fields = getObjectBoolOptional(env, opts_obj, "useDefineForClassFields"),
@@ -679,15 +700,23 @@ pub fn parseBuildOptions(
         .jsx_factory = jsx_factory,
         .jsx_fragment = jsx_fragment,
         .jsx_import_source = jsx_import_source,
-    });
+    };
+    if (watch_source) |out| {
+        if (tsconfig_raw == null) out.* = .{
+            .project = tsconfig_path_js,
+            .explicit = explicit,
+            .extra_inputs = config_inputs,
+        };
+    }
+    const merged_tsconfig = tsconfig_merge.merge(&tsconfig_holder, explicit);
     const experimental_decorators_eff = merged_tsconfig.experimental_decorators;
     const emit_decorator_metadata_eff = merged_tsconfig.emit_decorator_metadata;
     const use_define_for_class_fields_eff = merged_tsconfig.use_define_for_class_fields;
     const verbatim_module_syntax_eff = merged_tsconfig.verbatim_module_syntax;
     const jsx_runtime_eff = merged_tsconfig.jsx_runtime;
-    const jsx_factory_eff = merged_tsconfig.jsx_factory;
-    const jsx_fragment_eff = merged_tsconfig.jsx_fragment;
-    const jsx_import_source_eff = merged_tsconfig.jsx_import_source;
+    const jsx_factory_eff = jsx_factory orelse (copyConfigString(owned_strings, merged_tsconfig.jsx_factory, "React.createElement") orelse return null);
+    const jsx_fragment_eff = jsx_fragment orelse (copyConfigString(owned_strings, merged_tsconfig.jsx_fragment, "React.Fragment") orelse return null);
+    const jsx_import_source_eff = jsx_import_source orelse (copyConfigString(owned_strings, merged_tsconfig.jsx_import_source, "react") orelse return null);
 
     const alias_entries: []const bundler_mod.types.AliasEntry = alias_list.toOwnedSlice(native_alloc) catch return null;
     // #4616: `alias` 와 **같은 소유권 계약**을 쓴다 — `toOwnedSlice` 로 넘기고

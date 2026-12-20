@@ -258,6 +258,7 @@ fn syncBundlePaths(
     // of their files. An edit while a build is running must remain observable.
     var desired: std.StringHashMapUnmanaged(void) = .empty;
     defer desired.deinit(allocator);
+    try desired.put(allocator, cli_config_path, {});
     for (entries) |entry| try desired.put(allocator, entry, {});
     for (paths orelse &.{}) |path| try desired.put(allocator, path, {});
     var previous = mtimes.iterator();
@@ -460,8 +461,40 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var opts = try cli_options.parseCliArguments(args, allocator, io) orelse return;
-    defer opts.deinit(allocator);
+    var outputs: WatchOutputs = .{ .allocator = allocator };
+    defer outputs.deinit();
+    var reload = false;
+    while (true) {
+        runCliSession(allocator, &threaded, args, stdout, stderr, &outputs, reload) catch |err| switch (err) {
+            error.ReloadWatchConfig => {
+                reload = true;
+                continue;
+            },
+            else => return err,
+        };
+        return;
+    }
+}
+
+const cli_config_path = "zntc.config.json";
+
+/// CLI config can change both compilation and publication. Reparse from the
+/// original arguments so removed settings disappear and CLI overrides still win.
+/// Keep the process, output exclusion set and NDJSON stream across generations.
+fn runCliSession(
+    allocator: std.mem.Allocator,
+    threaded: *std.Io.Threaded,
+    args: []const []const u8,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+    watch_outputs: *WatchOutputs,
+    reload: bool,
+) !void {
+    const io = threaded.io();
+    var options_arena = std.heap.ArenaAllocator.init(allocator);
+    defer options_arena.deinit();
+    const option_allocator = options_arena.allocator();
+    var opts = try cli_options.parseCliArguments(args, option_allocator, io) orelse return;
 
     // #4004: --jobs → io async_limit. 여기부터의 bundle/transpile(graph discover·emit
     // 의 Io.Group)이 반영받는다. --jobs=1 → .nothing(inline 순차, 디버깅/재현).
@@ -502,6 +535,8 @@ pub fn main(init: std.process.Init) !void {
         .target = if (opts.es_target) |t| @tagName(t) else null,
     });
 
+    defer lib.crash_handler.clearContext();
+
     // --test262
     if (opts.is_test262) {
         return standalone_modes.runTest262(allocator, io, opts.test262_dir);
@@ -512,6 +547,29 @@ pub fn main(init: std.process.Init) !void {
         return standalone_modes.runTokenize(allocator, io, opts.input_file);
     }
 
+    // ExplicitFlags 빌드 — `?bool` 필드는 직접 forward, `bool` 필드 (sourcemap /
+    // emit_decorator_metadata) 는 truthy 일 때만 explicit 으로 전달 (default false 와 explicit false
+    // 구분 불가 — 기존 manual merge 의 한계 그대로 보존). jsx_factory/fragment/import_source 의
+    // default 문자열 ("React.createElement" 등) 도 explicit 미설정으로 간주.
+    const explicit: lib.tsconfig_merge.ExplicitFlags = .{
+        .experimental_decorators = opts.experimental_decorators,
+        .emit_decorator_metadata = if (opts.emit_decorator_metadata) true else null,
+        .use_define_for_class_fields = opts.use_define_for_class_fields,
+        .verbatim_module_syntax = opts.verbatim_module_syntax,
+        .sourcemap = if (opts.sourcemap) true else null,
+        .es_target = opts.es_target,
+        .unsupported = if (opts.unsupported.hasAny()) opts.unsupported else null,
+        .jsx_runtime = opts.jsx_runtime,
+        .jsx_factory = if (std.mem.eql(u8, opts.jsx_factory, "React.createElement")) null else opts.jsx_factory,
+        .jsx_fragment = if (std.mem.eql(u8, opts.jsx_fragment, "React.Fragment")) null else opts.jsx_fragment,
+        .jsx_import_source = if (std.mem.eql(u8, opts.jsx_import_source, "react")) null else opts.jsx_import_source,
+    };
+    const config_source: ?lib.server.watch_config.Source = if (opts.tsconfig_raw == null) .{
+        .project = opts.project_path,
+        .explicit = explicit,
+        .cli_defaults = true,
+    } else null;
+
     // --serve (정적 서버 또는 --bundle과 조합하여 번들 서빙)
     if (opts.is_serve) {
         // standalone --serve 는 브라우저 전용 dev 서버(platform=browser 고정)다. RN dev 는
@@ -520,6 +578,7 @@ pub fn main(init: std.process.Init) !void {
             try stderr.print("zntc: warning: --rn-version ignored by standalone --serve (browser-only); use `zntc dev` for React Native\n", .{});
         }
         return standalone_modes.runServe(allocator, io, .{
+            .config_source = config_source orelse .{ .raw = opts.tsconfig_raw, .explicit = explicit, .cli_defaults = true },
             .is_bundle = opts.is_bundle,
             .input_file = opts.input_file,
             .port = opts.serve_port,
@@ -536,11 +595,15 @@ pub fn main(init: std.process.Init) !void {
     // 우선순위 (esbuild 동등): --tsconfig-raw inline JSON > --project/--tsconfig-path 경로
     //                       > entry 디렉토리에서 상위로 자동 탐색.
     // 머지 규칙은 `lib.tsconfig_merge.merge` 의 공용 helper — NAPI/transpile 진입점과 일관.
+    const watch_bundle = opts.is_bundle and opts.watch;
+    var watch_config = lib.server.watch_config.State.init(allocator, if (watch_bundle) config_source else null);
+    defer watch_config.deinit();
     var autodiscovered_dir: ?[]const u8 = null;
     defer if (autodiscovered_dir) |d| allocator.free(d);
     // raw 가 있으면 file 기반 path 무시 (paths/baseUrl 도 base 디렉토리 미정이라 skip).
     const tsconfig_dir_for_paths: ?[]const u8 = blk: {
         if (opts.tsconfig_raw != null) break :blk null;
+        if (watch_bundle) break :blk try watch_config.discover(io, opts.input_file orelse ".");
         if (opts.project_path) |pp| break :blk pp;
         autodiscovered_dir = TsConfig.autodiscoverFromEntry(allocator, io, opts.input_file orelse ".");
         break :blk autodiscovered_dir;
@@ -565,23 +628,7 @@ pub fn main(init: std.process.Init) !void {
     var resolved_paths: lib.config.ResolvedPaths = .{ .entries = &.{}, .owned_strings = &.{} };
     defer resolved_paths.deinit(allocator);
 
-    // ExplicitFlags 빌드 — `?bool` 필드는 직접 forward, `bool` 필드 (sourcemap /
-    // emit_decorator_metadata) 는 truthy 일 때만 explicit 으로 전달 (default false 와 explicit false
-    // 구분 불가 — 기존 manual merge 의 한계 그대로 보존). jsx_factory/fragment/import_source 의
-    // default 문자열 ("React.createElement" 등) 도 explicit 미설정으로 간주.
-    const merged = lib.tsconfig_merge.merge(&tsconfig, .{
-        .experimental_decorators = opts.experimental_decorators,
-        .emit_decorator_metadata = if (opts.emit_decorator_metadata) true else null,
-        .use_define_for_class_fields = opts.use_define_for_class_fields,
-        .verbatim_module_syntax = opts.verbatim_module_syntax,
-        .sourcemap = if (opts.sourcemap) true else null,
-        .es_target = opts.es_target,
-        .unsupported = if (opts.unsupported.hasAny()) opts.unsupported else null,
-        .jsx_runtime = opts.jsx_runtime,
-        .jsx_factory = if (std.mem.eql(u8, opts.jsx_factory, "React.createElement")) null else opts.jsx_factory,
-        .jsx_fragment = if (std.mem.eql(u8, opts.jsx_fragment, "React.Fragment")) null else opts.jsx_fragment,
-        .jsx_import_source = if (std.mem.eql(u8, opts.jsx_import_source, "react")) null else opts.jsx_import_source,
-    });
+    const merged = lib.tsconfig_merge.merge(&tsconfig, explicit);
     opts.experimental_decorators = merged.experimental_decorators;
     opts.emit_decorator_metadata = merged.emit_decorator_metadata;
     opts.use_define_for_class_fields = merged.use_define_for_class_fields;
@@ -641,9 +688,9 @@ pub fn main(init: std.process.Init) !void {
     var config_inputs: std.ArrayList([]const u8) = .empty;
     defer config_inputs.deinit(allocator);
     try config_inputs.appendSlice(allocator, tsconfig.input_paths.items);
-    if (std.Io.Dir.cwd().access(io, "zntc.config.json", .{})) |_| {
-        try config_inputs.append(allocator, "zntc.config.json");
-    } else |_| {}
+    // Watch creation too. Even a failed build with no module list must recover.
+    const config_present = if (watch_bundle) true else if (std.Io.Dir.cwd().access(io, cli_config_path, .{})) |_| true else |_| false;
+    if (config_present) try config_inputs.append(allocator, cli_config_path);
     // --bundle
     if (opts.is_bundle) {
         const default_outfile = if (!opts.splitting and !opts.preserve_modules and opts.output_file == null and requested_outdir != null)
@@ -742,19 +789,19 @@ pub fn main(init: std.process.Init) !void {
                 };
                 switch (opts.rn_platform) {
                     .ios => {
-                        try opts.resolve_extensions_list.appendSlice(allocator, &.{
+                        try opts.resolve_extensions_list.appendSlice(option_allocator, &.{
                             ".ios.ts", ".ios.tsx", ".ios.js", ".ios.jsx",
                         });
-                        try opts.resolve_extensions_list.appendSlice(allocator, native_and_base);
+                        try opts.resolve_extensions_list.appendSlice(option_allocator, native_and_base);
                     },
                     .android => {
-                        try opts.resolve_extensions_list.appendSlice(allocator, &.{
+                        try opts.resolve_extensions_list.appendSlice(option_allocator, &.{
                             ".android.ts", ".android.tsx", ".android.js", ".android.jsx",
                         });
-                        try opts.resolve_extensions_list.appendSlice(allocator, native_and_base);
+                        try opts.resolve_extensions_list.appendSlice(option_allocator, native_and_base);
                     },
                     .none => {
-                        try opts.resolve_extensions_list.appendSlice(allocator, &.{ ".ts", ".tsx", ".js", ".jsx", ".json" });
+                        try opts.resolve_extensions_list.appendSlice(option_allocator, &.{ ".ts", ".tsx", ".js", ".jsx", ".json" });
                     },
                 }
             }
@@ -771,7 +818,7 @@ pub fn main(init: std.process.Init) !void {
                 opts.asset_registry = lib.bundler.RN_DEFAULT_ASSET_REGISTRY;
             }
             // RN blockList 기본 패턴을 사용자 목록 앞에 prepend (Metro 동작과 동일).
-            try opts.block_list.insertSlice(allocator, 0, lib.bundler.RN_DEFAULT_BLOCK_LIST);
+            try opts.block_list.insertSlice(option_allocator, 0, lib.bundler.RN_DEFAULT_BLOCK_LIST);
             // Metro는 automatic JSX transform 사용 — 사용자가 명시하지 않았으면 자동 설정
             if (opts.jsx_runtime == null) {
                 opts.jsx_runtime = .automatic;
@@ -804,7 +851,7 @@ pub fn main(init: std.process.Init) !void {
                     if (std.mem.eql(u8, existing.ext, ext)) break true;
                 } else false;
                 if (!user_set) {
-                    try opts.loader_list.append(allocator, .{ .ext = ext, .loader = .file });
+                    try opts.loader_list.append(option_allocator, .{ .ext = ext, .loader = .file });
                 }
             }
         }
@@ -952,9 +999,13 @@ pub fn main(init: std.process.Init) !void {
             if (dir.len > 0) initial_opts.disk_cache_dir = dir;
         }
 
+        if (watch_config.source) |*source| {
+            source.extra_inputs = config_inputs.items[tsconfig.input_paths.items.len..];
+            try watch_config.track(io, &tsconfig, &initial_opts);
+        }
         var session = lib.bundler.IncrementalBundler.initWatch(allocator, initial_opts, .disk);
         defer session.deinit();
-        const result = (if (opts.watch) session.build(io, .{}) else blk: {
+        const result = (if (opts.watch) watch_config.build(io, &session, .{}) else blk: {
             var bundler = Bundler.init(allocator, initial_opts);
             defer bundler.deinit();
             break :blk bundler.bundle(io);
@@ -1024,9 +1075,8 @@ pub fn main(init: std.process.Init) !void {
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
 
-        var watch_outputs: WatchOutputs = .{ .allocator = allocator };
-        defer watch_outputs.deinit();
-        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial, &watch_outputs);
+        const phase: BuildPhase = if (reload) .rebuild else .initial;
+        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, phase, watch_outputs);
         if (initial.failure) |message| {
             if (!opts.watch) std.process.exit(1);
             if (!opts.watch_json and !publication.hasBlockingError(&result))
@@ -1057,13 +1107,13 @@ pub fn main(init: std.process.Init) !void {
                 mtime_map.deinit(allocator);
             }
 
-            try syncBundlePaths(allocator, io, &opts, &mtime_map, &watch_outputs, bundle_opts.entry_points, result.module_paths);
+            try syncBundlePaths(allocator, io, &opts, &mtime_map, watch_outputs, bundle_opts.entry_points, result.module_paths);
 
             var folders: watch_cli.WatchFolders = .{
                 .allocator = allocator,
                 .io = io,
                 .files = &mtime_map,
-                .outputs = &watch_outputs,
+                .outputs = watch_outputs,
             };
             defer folders.deinit();
             const filter: lib.server.watch_scan.Filter = .{
@@ -1073,7 +1123,12 @@ pub fn main(init: std.process.Init) !void {
             try folders.refresh(opts.watch_roots_list.items, filter, stderr);
 
             if (opts.watch_json) {
-                try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ mtime_map.count(), initial.bytes });
+                if (reload) {
+                    try stdout.writeAll("{\"type\":\"rebuild\",\"changed\":[\"" ++ cli_config_path ++ "\"],\"graph_changed\":true");
+                    if (!recovering) try stdout.writeAll(",\"success\":true");
+                } else {
+                    try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ mtime_map.count(), initial.bytes });
+                }
                 if (initial.failure) |message| {
                     try stdout.writeAll(",\"success\":false,\"error\":");
                     try watch_cli.writeJsonString(stdout, message);
@@ -1103,6 +1158,7 @@ pub fn main(init: std.process.Init) !void {
                         if (!opts.watch_json) {
                             try stderr.print("[watch] Changed: {s}\n", .{entry.key_ptr.*});
                         }
+                        if (std.mem.eql(u8, entry.key_ptr.*, cli_config_path)) return error.ReloadWatchConfig;
                         entry.value_ptr.* = current_mtime;
                         changed = true;
                         try changed_files.append(allocator, entry.key_ptr.*);
@@ -1111,7 +1167,7 @@ pub fn main(init: std.process.Init) !void {
 
                 if (!changed) continue;
 
-                const rebuild_result = session.build(io, .{
+                const rebuild_result = watch_config.build(io, &session, .{
                     .changed_paths = changed_files.items,
                     .retry_output = recovering,
                 }) catch |err| {
@@ -1127,7 +1183,7 @@ pub fn main(init: std.process.Init) !void {
 
                 // A failed write must not advance the delivered HMR baseline. Still
                 // refresh the watch set below so new dependencies can trigger a retry.
-                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild, &watch_outputs);
+                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
                 if (published.failure) |message| {
                     if (opts.watch_json) {
                         try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
@@ -1188,7 +1244,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 recovering = published.failure != null;
 
-                try syncBundlePaths(allocator, io, &opts, &mtime_map, &watch_outputs, bundle_opts.entry_points, rebuild_result.module_paths);
+                try syncBundlePaths(allocator, io, &opts, &mtime_map, watch_outputs, bundle_opts.entry_points, rebuild_result.module_paths);
             }
         }
 

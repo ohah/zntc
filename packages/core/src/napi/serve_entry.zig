@@ -197,6 +197,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         .host = host.?,
         .open = open,
         .entry_point = entry,
+        .config_source = .{},
         .cert_path = cert_path,
         .key_path = key_path,
         .quiet = quiet,

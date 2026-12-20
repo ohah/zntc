@@ -390,11 +390,12 @@ export async function runNode(file: string): Promise<{ stdout: string; stderr: s
 export function spawnWatchJson(
   args: string[],
   jsonOutPath: string,
+  cwd?: string,
 ): import('node:child_process').ChildProcess {
   const { spawn: spawnChild } = require('node:child_process');
   const fd = openSync(jsonOutPath, 'w');
   try {
-    return spawnChild(ZNTC_BIN, args, { stdio: ['ignore', fd, 'ignore'] });
+    return spawnChild(ZNTC_BIN, args, { cwd, stdio: ['ignore', fd, 'ignore'] });
   } finally {
     // child 가 fd duplicate 를 들고 있으므로 부모는 즉시 닫아도 안전.
     closeSync(fd);

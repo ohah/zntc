@@ -10,6 +10,7 @@ const Bundler = lib.bundler.Bundler;
 const BundleOptions = lib.bundler.BundleOptions;
 const BundleResult = lib.bundler.BundleResult;
 const IncrementalBundler = lib.bundler.IncrementalBundler;
+const watch_config = @import("watch_config.zig");
 const plugin_mod = lib.bundler.plugin;
 const server_events = @import("events.zig");
 
@@ -150,6 +151,7 @@ pub const DevServer = struct {
     polyfills: []const []const u8 = &.{},
     asset_names: []const u8 = "[name]-[hash]",
     asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
+    config_source: ?watch_config.Source = null,
     jsx_runtime: @import("../codegen/codegen.zig").JsxRuntime = .classic,
     jsx_import_source: []const u8 = "react",
     jsx_factory: []const u8 = "React.createElement",
@@ -332,6 +334,7 @@ pub const DevServer = struct {
         polyfills: []const []const u8 = &.{},
         asset_names: []const u8 = "[name]-[hash]",
         asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
+        config_source: ?watch_config.Source = null,
         jsx_runtime: @import("../codegen/codegen.zig").JsxRuntime = .classic,
         jsx_import_source: []const u8 = "react",
         jsx_factory: []const u8 = "React.createElement",
@@ -447,6 +450,7 @@ pub const DevServer = struct {
             .polyfills = options.polyfills,
             .asset_names = options.asset_names,
             .asset_inline_limit = options.asset_inline_limit,
+            .config_source = options.config_source,
             .jsx_runtime = options.jsx_runtime,
             .jsx_import_source = options.jsx_import_source,
             .jsx_factory = options.jsx_factory,
@@ -990,23 +994,13 @@ pub const DevServer = struct {
         const abs_entry = self.abs_entry orelse return;
 
         // 증분 번들러 초기화 (모듈 캐싱 + 변경 감지)
-        var inc_bundler = IncrementalBundler.init(self.allocator, .{
-            .entry_points = &.{abs_entry},
-            .platform = .browser,
-            .dev_mode = true,
-            .react_refresh = true,
-            .collect_module_codes = true,
-            .plugins = self.plugins,
-            .define = self.define,
-            .loader_overrides = self.loader_overrides,
-            .polyfills = self.polyfills,
-            .asset_names = self.asset_names,
-            .asset_inline_limit = self.asset_inline_limit,
-            .jsx_runtime = self.jsx_runtime,
-            .jsx_import_source = self.jsx_import_source,
-            .jsx_factory = self.jsx_factory,
-            .jsx_fragment = self.jsx_fragment,
-        });
+        var config = watch_config.State.init(self.allocator, self.config_source);
+        defer config.deinit();
+        const entries = [_][]const u8{abs_entry};
+        var options = self.bundleOptions(&entries);
+        options.collect_module_codes = true;
+        config.apply(self.io, &options) catch return;
+        var inc_bundler = IncrementalBundler.init(self.allocator, options);
         defer inc_bundler.deinit();
 
         // 초기 번들
@@ -1234,7 +1228,10 @@ pub const DevServer = struct {
 
             // The shared session checks auxiliary inputs before applying graph hints.
             const build_start_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
-            const rebuild_result = inc_bundler.rebuildWithChanges(self.io, &changed_set) catch IncrementalBundler.RebuildResult.fatal;
+            const rebuild_result = blk: {
+                config.refresh(self.io, &inc_bundler, changed_paths.items) catch break :blk IncrementalBundler.RebuildResult.fatal;
+                break :blk inc_bundler.rebuildWithChanges(self.io, &changed_set) catch IncrementalBundler.RebuildResult.fatal;
+            };
             const build_duration_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(self.io, .awake).toNanoseconds() - build_start_ns)) / std.time.ns_per_ms;
             switch (rebuild_result) {
                 .success => |result| {
@@ -1619,14 +1616,9 @@ pub const DevServer = struct {
         };
     }
 
-    fn serveBundle(self: *DevServer, request: *http.Server.Request) !void {
-        const abs_entry = self.abs_entry orelse unreachable;
-
-        // PR-3b-iii: lazy 모드는 dev_split(code_splitting+lazy)로 빌드해 entry 청크만 서빙.
-        if (self.lazy_compilation) return self.serveBundleLazy(request);
-
-        var bundler = Bundler.init(self.allocator, .{
-            .entry_points = &.{abs_entry},
+    fn bundleOptions(self: *const DevServer, entries: []const []const u8) BundleOptions {
+        return .{
+            .entry_points = entries,
             .platform = .browser,
             .dev_mode = true,
             .root_dir = self.root_path,
@@ -1641,7 +1633,21 @@ pub const DevServer = struct {
             .jsx_import_source = self.jsx_import_source,
             .jsx_factory = self.jsx_factory,
             .jsx_fragment = self.jsx_fragment,
-        });
+        };
+    }
+
+    fn serveBundle(self: *DevServer, request: *http.Server.Request) !void {
+        const abs_entry = self.abs_entry orelse unreachable;
+
+        // PR-3b-iii: lazy 모드는 dev_split(code_splitting+lazy)로 빌드해 entry 청크만 서빙.
+        if (self.lazy_compilation) return self.serveBundleLazy(request);
+
+        const entries = [_][]const u8{abs_entry};
+        var config = watch_config.State.init(self.allocator, self.config_source);
+        defer config.deinit();
+        var options = self.bundleOptions(&entries);
+        try config.apply(self.io, &options);
+        var bundler = Bundler.init(self.allocator, options);
         defer bundler.deinit();
 
         var result = try bundler.bundle(self.io);
@@ -1819,31 +1825,16 @@ pub const DevServer = struct {
         const abs_entry = self.abs_entry orelse unreachable;
         const entries = [_][]const u8{abs_entry};
 
-        var bundler = Bundler.init(self.allocator, .{
-            .entry_points = &entries,
-            .platform = .browser,
-            .dev_mode = true,
-            .root_dir = self.root_path,
-            .react_refresh = true,
-            .plugins = self.plugins,
-            .define = self.define,
-            .loader_overrides = self.loader_overrides,
-            .polyfills = self.polyfills,
-            .asset_names = self.asset_names,
-            .asset_inline_limit = self.asset_inline_limit,
-            .jsx_runtime = self.jsx_runtime,
-            .jsx_import_source = self.jsx_import_source,
-            .jsx_factory = self.jsx_factory,
-            .jsx_fragment = self.jsx_fragment,
-            .code_splitting = true,
-            .lazy_compilation = true,
-            // IIFE registry 모델: cross-chunk 참조가 `__zntc_require("entry.js")` 런타임
-            // 조회(네트워크 fetch 아님) → entry 를 /bundle.js 로 서빙해도 정합. 동적 청크는
-            // `__zntc_load_chunk("<stem>-<pathhash>.js")` 로 lazy 라우트를 fetch. (PR-3b-ii
-            // node e2e 로 검증된 모델 — ESM 기본값은 `import "./entry.js"` 로 /entry.js 를
-            // fetch 하려 해 깨짐.)
-            .format = .iife,
-        });
+        var config = watch_config.State.init(self.allocator, self.config_source);
+        defer config.deinit();
+        var options = self.bundleOptions(&entries);
+        try config.apply(self.io, &options);
+        options.code_splitting = true;
+        options.lazy_compilation = true;
+        // The IIFE chunk registry resolves lazy imports by ID even when
+        // the entry is served as /bundle.js.
+        options.format = .iife;
+        var bundler = Bundler.init(self.allocator, options);
         defer bundler.deinit();
 
         var result = try bundler.bundle(self.io);
@@ -1988,28 +1979,17 @@ pub const DevServer = struct {
         const entries = [_][]const u8{abs_entry};
         const force_parse = [_][]const u8{seed_path};
 
-        var bundler = Bundler.init(self.allocator, .{
-            .entry_points = &entries,
-            .platform = .browser,
-            .dev_mode = true,
-            .root_dir = self.root_path,
-            .react_refresh = true,
-            .plugins = self.plugins,
-            .define = self.define,
-            .loader_overrides = self.loader_overrides,
-            .polyfills = self.polyfills,
-            .asset_names = self.asset_names,
-            .asset_inline_limit = self.asset_inline_limit,
-            .jsx_runtime = self.jsx_runtime,
-            .jsx_import_source = self.jsx_import_source,
-            .jsx_factory = self.jsx_factory,
-            .jsx_fragment = self.jsx_fragment,
-            .code_splitting = true,
-            .lazy_compilation = true,
-            .lazy_force_parse = &force_parse,
-            // serveBundleLazy 와 동일 IIFE registry 모델(위 주석 참조).
-            .format = .iife,
-        });
+        var config = watch_config.State.init(self.allocator, self.config_source);
+        defer config.deinit();
+        var options = self.bundleOptions(&entries);
+        try config.apply(self.io, &options);
+        options.code_splitting = true;
+        options.lazy_compilation = true;
+        // The IIFE chunk registry resolves lazy imports by ID even when
+        // the entry is served as /bundle.js.
+        options.format = .iife;
+        options.lazy_force_parse = &force_parse;
+        var bundler = Bundler.init(self.allocator, options);
         defer bundler.deinit();
 
         var result = try bundler.bundle(self.io);

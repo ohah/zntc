@@ -66,6 +66,79 @@ test('split entry names cannot escape the requested output directory', async () 
 });
 
 describe('--watch-json', () => {
+  test('does not create a missing watch config as its own output', async () => {
+    const { dir, cleanup } = await createFixture({ 'entry.js': 'console.log(42);' });
+    try {
+      for (const name of ['tsconfig.json', 'zntc.config.json']) {
+        const events = join(dir, name + '.ndjson');
+        const proc = spawnWatchJson(
+          ['--bundle', 'entry.js', '--watch-json', '-o', name],
+          events,
+          dir,
+        );
+        try {
+          const [ready] = await waitForNdjsonLines(events, 1, createNdjsonTail());
+          expect(ready).toMatchObject({ type: 'ready', success: false, bytes: 0 });
+          expect(ready.error).toContain('overwrite input file');
+          expect(existsSync(join(dir, name))).toBe(false);
+        } finally {
+          await killAndWait(proc);
+        }
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('reloads zntc.config.json without repeating ready or cleaning the output directory', async () => {
+    const { dir, cleanup } = await createFixture({ 'entry.js': 'console.log(42);' });
+    const config = join(dir, 'zntc.config.json');
+    const output = join(dir, 'dist', 'bundle.js');
+    const keep = join(dir, 'dist', 'keep.txt');
+    const events = join(dir, 'events.ndjson');
+    const proc = spawnWatchJson(
+      [
+        '--bundle',
+        'entry.js',
+        '--watch-json',
+        '--clean',
+        '--outdir',
+        'dist',
+        '--footer:js=/*cli*/',
+      ],
+      events,
+      dir,
+    );
+    const tail = createNdjsonTail();
+    try {
+      expect((await waitForNdjsonLines(events, 1, tail))[0].type).toBe('ready');
+      writeFileSync(keep, 'preserve');
+      for (const [index, banner] of ['first', 'second', null, 'third'].entries()) {
+        if (banner === null) unlinkSync(config);
+        else
+          writeFileSync(
+            config,
+            JSON.stringify({ banner: '/*config-' + banner + '*/', footer: '/*file*/' }),
+          );
+        const lines = await waitForNdjsonLines(events, index + 2, tail);
+        expect(lines[index + 1]).toMatchObject({
+          type: 'rebuild',
+          success: true,
+          graph_changed: true,
+        });
+        const contents = readFileSync(output, 'utf8');
+        if (banner === null) expect(contents).not.toContain('/*config-');
+        else expect(contents).toContain('/*config-' + banner + '*/');
+        expect(contents).toContain('/*cli*/');
+        expect(contents).not.toContain('/*file*/');
+        expect(readFileSync(keep, 'utf8')).toBe('preserve');
+      }
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 30000);
+
   test('wrapped JS uses the published worker URL on initial build and after a worker-only edit', async () => {
     const { dir, cleanup } = await createFixture({
       'package.json': '{"type":"module"}',
@@ -120,6 +193,39 @@ describe('--watch-json', () => {
       await cleanup();
     }
   }, 30000);
+
+  test('tsconfig watch reloads inherited paths and observes the replacement module', async () => {
+    const config = (file: string) =>
+      JSON.stringify({ compilerOptions: { paths: { alias: [file] } } });
+    const { dir, cleanup } = await createFixture({
+      'entry.ts': 'import "alias";',
+      'tsconfig.json': '{"extends":"./base.json"}',
+      'base.json': config('./a.ts'),
+      'a.ts': 'console.log("ALIAS_BEFORE");',
+      'b.ts': 'console.log("ALIAS_AFTER");',
+    });
+    const output = join(dir, 'bundle.js');
+    const log = join(dir, 'watch.ndjson');
+    const proc = spawnWatchJson(
+      ['--bundle', join(dir, 'entry.ts'), '--watch-json', '-o', output],
+      log,
+    );
+    const tail = createNdjsonTail();
+    const read = async (index: number) => (await waitForNdjsonLines(log, index + 1, tail))[index];
+    try {
+      await read(0);
+      expect(readFileSync(output, 'utf8')).toContain('ALIAS_BEFORE');
+      writeFileSync(join(dir, 'base.json'), config('./b.ts'));
+      expect((await read(1)).success).toBe(true);
+      expect(readFileSync(output, 'utf8')).toContain('ALIAS_AFTER');
+      writeFileSync(join(dir, 'b.ts'), 'console.log("ALIAS_UPDATED");');
+      expect((await read(2)).success).toBe(true);
+      expect(readFileSync(output, 'utf8')).toContain('ALIAS_UPDATED');
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 25000);
 
   test('polyfill-only edits and restoration after deletion republish the full bundle', async () => {
     const { dir, cleanup } = await createFixture({

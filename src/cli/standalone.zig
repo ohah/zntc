@@ -72,6 +72,7 @@ pub fn runTokenize(allocator: std.mem.Allocator, io: std.Io, input_file: ?[]cons
 }
 
 pub const ServeOptions = struct {
+    config_source: ?lib.server.watch_config.Source = null,
     polyfills: []const []const u8 = &.{},
     is_bundle: bool,
     input_file: ?[]const u8,
@@ -103,6 +104,7 @@ pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !v
 
     var dev_server = lib.server.DevServer.init(allocator, io, .{
         .root_dir = serve_dir,
+        .config_source = opts.config_source,
         .port = opts.port,
         .host = opts.host,
         .open = opts.open,

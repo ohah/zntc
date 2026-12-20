@@ -4,6 +4,7 @@ pub const ChangeEvent = @import("file_watcher.zig").ChangeEvent;
 pub const ChangeKind = @import("file_watcher.zig").ChangeKind;
 pub const TrackedFileSet = @import("tracked_file_set.zig").TrackedFileSet;
 pub const mime = @import("mime.zig");
+pub const watch_config = @import("watch_config.zig");
 pub const watch_scan = @import("watch_scan.zig");
 pub const events = @import("events.zig");
 pub const boringssl = @import("boringssl.zig");

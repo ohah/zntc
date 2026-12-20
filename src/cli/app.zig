@@ -200,12 +200,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     else
         try lib.config.TsConfig.loadForBuild(allocator, io, root);
     defer tsconfig.deinit();
-    const jsx_merged = lib.tsconfig_merge.merge(&tsconfig, .{
+    const jsx_explicit: lib.tsconfig_merge.ExplicitFlags = .{
         .jsx_runtime = opts.jsx_runtime,
         .jsx_factory = opts.jsx_factory,
         .jsx_fragment = opts.jsx_fragment,
         .jsx_import_source = opts.jsx_import_source,
-    });
+    };
+    const jsx_merged = lib.tsconfig_merge.merge(&tsconfig, jsx_explicit);
     const jsx_config = app_build.JsxConfig{
         .runtime = jsx_merged.jsx_runtime,
         .import_source = jsx_merged.jsx_import_source,
@@ -278,6 +279,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
 
             var dev_server = lib.server.DevServer.init(allocator, io, .{
                 .root_dir = dev_outdir_abs,
+                .config_source = .{ .project = root, .explicit = jsx_explicit },
                 .port = opts.port,
                 .host = opts.host,
                 .open = opts.open,

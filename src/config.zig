@@ -65,7 +65,7 @@ pub const TsConfig = struct {
     /// allocator로 할당된 문자열들을 해제하기 위한 참조.
     /// load()에서 내부적으로 사용하며, deinit() 시 해제된다.
     _allocator: ?std.mem.Allocator = null,
-    /// Files read by loadFile, including the entire extends chain.
+    /// Files consulted by loadFile, including missing extends targets.
     input_paths: std.ArrayList([]const u8) = .empty,
     /// 할당된 문자열 목록. deinit() 시 모두 free된다.
     _allocated_strings: ?std.ArrayList([]const u8) = null,
@@ -168,22 +168,30 @@ pub const TsConfig = struct {
     /// 찾으면 해당 디렉토리를 `allocator.dupe` 로 반환 (caller 가 free). 없으면 null.
     /// esbuild/vite 등 zero-config 번들러의 기본 탐색 동작. fs 루트(`/`) 까지 올라가고 종료.
     pub fn findTsconfigUpward(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8) !?[]const u8 {
+        return findTsconfigTracking(allocator, io, start_dir, null);
+    }
+
+    /// A watch session also needs every nearer path tried before a match.
+    /// Appended names belong to the caller, just like the returned directory.
+    pub fn findTsconfigTracking(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8, missing: ?*std.ArrayList([]const u8)) !?[]const u8 {
         const cwd = std.Io.Dir.cwd();
-        var current = try std.fs.path.resolve(allocator, &.{start_dir});
+        const current = try std.fs.path.resolve(allocator, &.{start_dir});
         defer allocator.free(current);
+        var dir: []const u8 = current;
 
         while (true) {
-            const candidate = try std.fs.path.join(allocator, &.{ current, "tsconfig.json" });
+            const candidate = try std.fs.path.join(allocator, &.{ dir, "tsconfig.json" });
             defer allocator.free(candidate);
             if (cwd.access(io, candidate, .{})) |_| {
-                return try allocator.dupe(u8, current);
+                return try allocator.dupe(u8, dir);
             } else |_| {}
-
-            const parent = std.fs.path.dirname(current) orelse return null;
-            if (std.mem.eql(u8, parent, current)) return null; // 루트 도달
-            const parent_owned = try allocator.dupe(u8, parent);
-            allocator.free(current);
-            current = parent_owned;
+            if (missing) |list| {
+                try list.ensureUnusedCapacity(allocator, 1);
+                list.appendAssumeCapacity(try allocator.dupe(u8, candidate));
+            }
+            const parent = std.fs.path.dirname(dir) orelse return null;
+            if (std.mem.eql(u8, parent, dir)) return null;
+            dir = parent;
         }
     }
 
@@ -215,6 +223,11 @@ pub const TsConfig = struct {
         const file_path = try std.fs.path.join(allocator, &.{ dir_path, file_name });
         defer allocator.free(file_path);
 
+        // Keep the attempted path even when a referenced base is temporarily
+        // missing. Both watch recovery and preflight need that dependency.
+        try paths.ensureUnusedCapacity(allocator, 1);
+        paths.appendAssumeCapacity(try allocator.dupe(u8, file_path));
+
         // 파일 읽기 (없으면 기본값 반환)
         const raw_source = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
             if (err == error.FileNotFound) {
@@ -223,8 +236,6 @@ pub const TsConfig = struct {
             return err;
         };
         defer allocator.free(raw_source);
-        try paths.ensureUnusedCapacity(allocator, 1);
-        paths.appendAssumeCapacity(try allocator.dupe(u8, file_path));
 
         // JSONC → JSON: 주석 제거
         const source = try stripJsonComments(allocator, raw_source);

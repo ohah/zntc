@@ -162,12 +162,20 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self.rebuild_count = 0;
         }
 
-        pub fn reset(self: *IncrementalBundler) void {
-            self.clearCache();
+        /// Release compiler state borrowing the old options before the host
+        /// replaces its configuration storage. Retain the delivered baseline
+        /// until the new build and publication both succeed.
+        pub fn reconfigure(self: *IncrementalBundler, options: BundleOptions) void {
             self.clearAuxiliary();
             self.resetCompiler();
+            self.options = options;
             self.needs_full_rebuild = true;
             self.full_reload = true;
+        }
+
+        pub fn reset(self: *IncrementalBundler) void {
+            self.clearCache();
+            self.reconfigure(self.options);
         }
 
         fn clearAuxiliary(self: *IncrementalBundler) void {
