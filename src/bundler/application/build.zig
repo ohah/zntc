@@ -1127,7 +1127,6 @@ pub fn Build(comptime Host: type) type {
             pub fn init(allocator: std.mem.Allocator, options: BundleOptions) Bundler {
                 var opts = options;
                 applyPlatformPreset(&opts);
-                opts.runtime.addCategories(opts.debug);
                 return .{
                     .allocator = allocator,
                     .options = opts,
@@ -1140,7 +1139,6 @@ pub fn Build(comptime Host: type) type {
             pub fn initWithResolveCache(allocator: std.mem.Allocator, options: BundleOptions, rc: *ResolveCache) Bundler {
                 var opts = options;
                 applyPlatformPreset(&opts);
-                opts.runtime.addCategories(opts.debug);
                 return .{
                     .allocator = allocator,
                     .options = opts,
@@ -1277,7 +1275,7 @@ pub fn Build(comptime Host: type) type {
             /// format 으로 방출하므로 다르다 — 그 경우 이 인자는 그래프 기준값을 그대로 넘기고
             /// `emit_opts.format` 만 덮어쓴다. #4598 게이트가 그래프의 변환 결과를 따라가야 하기
             /// 때문이다 (emit 만 다른 값으로 계산하면 변환된 모듈과 어긋난다).
-            pub fn makeEmitOptions(self: *const Bundler, format: EmitOptions.Format) EmitOptions {
+            pub fn makeEmitOptions(self: *const Bundler, format: EmitOptions.Format, graph: *ModuleGraph) EmitOptions {
                 const base = self.buildTransformOptionsBase(format);
                 return .{
                     .transform_options_base = base,
@@ -1285,6 +1283,8 @@ pub fn Build(comptime Host: type) type {
                     // transformer-mirror 필드는 base 에서 derived (single source).
                     .minify_whitespace = base.minify_whitespace,
                     .minify_syntax = base.minify_syntax,
+                    .decl_coalesce_disabled = graph.runtime.flags.decl_coalesce_disabled,
+                    .dead_toplevel_audit = graph.deadToplevelAudit(),
                     .define = base.define,
                     .experimental_decorators = base.experimental_decorators,
                     .emit_decorator_metadata = base.emit_decorator_metadata,
@@ -1562,6 +1562,8 @@ pub fn Build(comptime Host: type) type {
                 graph.incremental_mode = self.options.module_store != null or
                     self.options.changed_files != null or
                     self.options.compiled_cache != null;
+                const runtime = self.options.runtime.snapshotForBuild(self.options.max_threads, self.options.debug);
+                application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format), runtime);
                 const selected_cache = self.cache_binding.select(self.allocator, io, &self.options);
                 const previous_cache = graph.disk_cache;
                 const previous_hash = graph.disk_options_hash;
@@ -1576,7 +1578,7 @@ pub fn Build(comptime Host: type) type {
                 graph.disk_cache = selected_cache;
                 graph.disk_load_enabled = false;
                 if (selected_cache != null) {
-                    const eo = self.makeEmitOptions(self.options.format);
+                    const eo = self.makeEmitOptions(self.options.format, graph);
                     graph.disk_options_hash = @import("../domain/cache/compiled_cache.zig").computeDiskOptionsHash(&eo);
                     graph.disk_compiler_build_id = @import("../../build_id.zig").current();
                     // load hit 게이트: effective legal_comments 가 load-안전(inline/none)일 때만 load 활성.
@@ -1585,12 +1587,12 @@ pub fn Build(comptime Host: type) type {
                     const lc = self.options.legal_comments.resolveDefault(self.options.minify_whitespace);
                     graph.disk_load_enabled = lc == .@"inline" or lc == .none;
                 }
-                application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format));
                 if (self.options.module_store) |store| store.pm_cjs_module_environments = graph.pm_cjs_module_environments;
                 graph.lazy_compilation = self.options.lazy_compilation;
                 graph.lazy_force_parse = self.options.lazy_force_parse;
                 // RFC #3933 Sub-PR-B.2: external_graph 면 deinit skip (caller 보존).
                 defer if (!has_external_graph) graph.deinit();
+                defer if (graph.deadToplevelAudit()) |audit| audit.dump();
 
                 const discovery = try application.discover(self.allocator, io, graph, &self.options, has_external_graph);
                 const reparsed_count = discovery.count;
@@ -1753,7 +1755,7 @@ pub fn Build(comptime Host: type) type {
 
                 // Only the post-shake selected, retained initializer can require a
                 // waiter. Preserve the normal diagnostic result and emit no partial JS.
-                var tla_publication_options = self.makeEmitOptions(self.options.format);
+                var tla_publication_options = self.makeEmitOptions(self.options.format, graph);
                 // makeEmitOptions leaves PM selection to the physical chunk caller.
                 // Publication must use that same selected layout before emission too.
                 tla_publication_options.preserve_modules = self.options.preserve_modules;
@@ -1828,13 +1830,13 @@ pub fn Build(comptime Host: type) type {
                     const is_console = std.mem.eql(u8, basename, "console.js");
                     const should_transpile = (self.options.flow or minify_ws) and (!is_console or minify_ws);
                     const content = if (should_transpile) blk: {
-                        var result = transpile_mod.transpile(self.allocator, raw, poly_path, .{
+                        var result = transpile_mod.transpileWithRuntime(self.allocator, raw, poly_path, .{
                             .flow = self.options.flow,
                             .jsx_in_js = self.options.jsx_in_js,
                             // 폴리필도 verbatim 규칙을 따라야 함 — 그래야 번들 본체와 동일한 import 처리 정책.
                             .verbatim_module_syntax = self.options.verbatim_module_syntax,
                             .minify_whitespace = minify_ws,
-                        }) catch |err| {
+                        }, graph.runtime) catch |err| {
                             // 트랜스파일 실패 시 원본 사용 — 단 진단 없이 조용히 넘어가면 minify 번들에
                             // 원본 주석/들여쓰기가 다시 새는 것을 알아챌 수 없으므로 경고를 남긴다(#3649 후속).
                             graph.runtime.diagnostics.emit(.warn, "zntc: polyfill '{s}' 트랜스파일 실패 ({s}), 원본 사용", .{ poly_path, @errorName(err) });
@@ -1970,7 +1972,7 @@ pub fn Build(comptime Host: type) type {
                     outputs = try self.allocator.alloc(OutputFile, 0);
                 } else if (self.options.dev_mode and !dev_split) {
                     // Dev mode: 프로덕션 파이프라인 재사용 (__commonJS/__esm 래핑 + HMR 런타임).
-                    var dev_emit_opts = self.makeEmitOptions(self.options.format);
+                    var dev_emit_opts = self.makeEmitOptions(self.options.format, graph);
                     dev_emit_opts.sourcemap.enable = true;
                     dev_emit_opts.dev_mode = true;
                     // 단일번들 dev 는 code_splitting=false 라 useDevModuleRegistry 가 lazy 와 무관히 true 지만,
@@ -2095,7 +2097,7 @@ pub fn Build(comptime Host: type) type {
                         }
                     }
 
-                    var emit_opts = self.makeEmitOptions(self.options.format);
+                    var emit_opts = self.makeEmitOptions(self.options.format, graph);
                     emit_opts.preserve_modules = self.options.preserve_modules;
                     emit_opts.preserve_modules_root = self.options.preserve_modules_root;
                     emit_opts.polyfills = polyfill_entries.items;
@@ -2273,7 +2275,7 @@ pub fn Build(comptime Host: type) type {
                         }
                         // 그래프는 `self.options.format` 기준으로 **한 번** 변환됐다. 게이트는 그
                         // 변환을 따라가야 하므로 인자는 그래프 기준값, 방출 format 만 덮어쓴다.
-                        var emit_opts = self.makeEmitOptions(self.options.format);
+                        var emit_opts = self.makeEmitOptions(self.options.format, graph);
                         emit_opts.format = cfg.format;
                         emit_opts.polyfills = polyfill_entries.items;
                         emit_opts.worker_map_per_module = &worker_map_per_module;
@@ -2306,7 +2308,7 @@ pub fn Build(comptime Host: type) type {
                     outputs_by_format = by;
                 } else {
                     // 단일 파일 경로 (tree shaking + 소스맵 지원)
-                    var emit_opts = self.makeEmitOptions(self.options.format);
+                    var emit_opts = self.makeEmitOptions(self.options.format, graph);
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
                     if (self.options.sourcemap.enable) emit_opts.sourcemap.enable = true;

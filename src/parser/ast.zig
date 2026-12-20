@@ -1064,6 +1064,10 @@ pub const Node = struct {
 /// AST 전체를 저장하는 구조체.
 /// 모든 노드는 nodes 배열에, 가변 길이 데이터는 extra_data에 저장.
 pub const Ast = struct {
+    /// Only temporary parser/transformer instances may borrow a build sink.
+    /// Clones and cached ASTs always start detached.
+    trace: ?*const @import("../bundler/ports/runtime.zig").Trace = null,
+
     /// 노드 배열 (24바이트 × N)
     nodes: std.ArrayList(Node),
 
@@ -1248,14 +1252,19 @@ pub const Ast = struct {
         self.deinitStringInterns();
     }
 
+    pub fn emitDiagnostic(self: *const Ast, level: @import("../bundler/ports/runtime.zig").Level, comptime fmt: []const u8, args: anytype) void {
+        const trace = self.trace orelse return;
+        trace.diagnostics.emit(level, fmt, args);
+    }
+
     pub fn dumpStringInternStatsIfEnabled(self: *const Ast) void {
-        const debug_log = @import("../debug_log.zig");
-        if (!debug_log.enabled(.string_intern)) return;
+        const trace = self.trace orelse return;
+        if (!trace.enabled(.string_intern)) return;
         const total = self.string_intern_hits + self.string_intern_misses;
         if (total == 0) return;
         const hit_pct: f32 = @as(f32, @floatFromInt(self.string_intern_hits)) * 100.0 /
             @as(f32, @floatFromInt(total));
-        debug_log.print(
+        trace.print(
             .string_intern,
             "hits={d} misses={d} hit%={d:.1} saved={d}B overhead={d}B entries={d}\n",
             .{
@@ -1352,9 +1361,8 @@ pub const Ast = struct {
     pub fn addNode(self: *Ast, node: Node) !NodeIndex {
         const index: u32 = @intCast(self.nodes.items.len);
         try self.nodes.append(self.allocator, node);
-        const debug_log = @import("../debug_log.zig");
-        if (debug_log.enabled(.ast_mutation)) {
-            debug_log.print(
+        if (self.trace) |trace| {
+            trace.print(
                 .ast_mutation,
                 "addNode idx={d} tag={s} (total={d}, boundary={?})\n",
                 .{ index, @tagName(node.tag), self.nodes.items.len, self.transform_boundary },

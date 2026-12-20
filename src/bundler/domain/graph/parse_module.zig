@@ -308,6 +308,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     {
         var parse_scope = profile.begin(.graph_discover_pm_parse);
         defer parse_scope.end();
+        parser.ast.trace = &self.runtime.trace;
         _ = parser.parse() catch {
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Parse failed", null);
             module.state = .ready;
@@ -486,6 +487,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     var post_scope = profile.begin(.graph_discover_pm_post);
     defer post_scope.end();
 
+    // The published AST may outlive the diagnostic context (watch, cache).
+    parser.ast.trace = null;
     module.ast = parser.ast;
     module.line_offsets = scanner.line_offsets.items;
 

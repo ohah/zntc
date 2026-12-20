@@ -466,3 +466,26 @@ test "function expression owned payload full program visitor runtime ten" {
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, execution.term);
     }
 }
+
+test "AST clones and disk cache entries never retain a build diagnostic sink" {
+    const port = @import("../bundler/ports/runtime.zig");
+    const runtime: port.Runtime = .{};
+    const trace = runtime.traceForBuild(&.{"ast_mutation"});
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "let value = 1;");
+    var parser = Parser.init(a, &scanner);
+    parser.ast.trace = &trace;
+    _ = try parser.parse();
+    const cloned = try parser.ast.cloneForTransformer(a);
+    try testing.expect(cloned.trace == null);
+    var traced: std.ArrayList(u8) = .empty;
+    try codec.serialize(&parser.ast, &traced, a);
+    const restored = try codec.deserialize(traced.items, a);
+    try testing.expect(restored.trace == null);
+    parser.ast.trace = null;
+    var plain: std.ArrayList(u8) = .empty;
+    try codec.serialize(&parser.ast, &plain, a);
+    try testing.expectEqualSlices(u8, plain.items, traced.items);
+}

@@ -215,7 +215,12 @@ function coverageDiagnosticGuardRanges(code) {
     const conditionClose = matchingDelimiter(code, conditionOpen, '(', ')');
     if (conditionClose < 0) continue;
     const condition = code.slice(conditionOpen + 1, conditionClose);
-    if (!/\b(?:symbol_coverage_env|synthetic_coverage_env)\b/.test(condition)) continue;
+    if (
+      !/\b(?:symbol_coverage_env|synthetic_coverage_env|debug_symbol_coverage|debug_synthetic_coverage)\b/.test(
+        condition,
+      )
+    )
+      continue;
 
     let bodyStart = skipWhitespace(code, conditionClose + 1);
     if (code[bodyStart] === '|') {
@@ -384,7 +389,7 @@ function requireCondition(condition, message) {
 function auditTranspile(source, label = 'src/transpile.zig') {
   const code = maskZigNonCode(source);
   const sites = analyzerSitesReachableFrom(source, ['transpile'], label);
-  const transpile = functionBody(code, 'transpileWithCallbackInternal', label);
+  const transpile = functionBody(code, 'transpileConfigured', label);
   const standaloneNormalForm = functionBody(code, 'standaloneOutputNormalForm', label);
   auditOutputNormalFormAdmissionOptions(standaloneNormalForm.body, `${label}: standalone gate`);
   const body = code.slice(transpile.start, transpile.end);
@@ -421,14 +426,17 @@ function auditTranspile(source, label = 'src/transpile.zig') {
   const lateNameSelection = body.indexOf('buildStandaloneLateOutputNameOverrides(');
   const codegen = body.indexOf('Codegen.initWithOptions(');
   const guard =
-    'if (symbol_coverage_env.enabled() and (options.minify_syntax or options.minify_identifiers))';
+    'if (snapshot.flags.debug_symbol_coverage and (options.minify_syntax or options.minify_identifiers))';
   const guardStart = body.indexOf(guard);
   const guardOpen = guardStart === -1 ? -1 : body.indexOf('{', guardStart + guard.length);
   const guardClose = guardOpen === -1 ? -1 : matchingBrace(body, guardOpen);
   const oracleCall = body.indexOf('SemanticAnalyzer.init(arena_alloc, transformer.ast);');
   const oracleAnalyze = body.indexOf('post_minify_analyzer.analyze()', oracleCall);
   const oracleReport = body.indexOf('checkPostMinifyWithNativeOwners(', oracleCall);
-  const oraclePrint = body.indexOf('post_minify_coverage.printPostMinify(', oracleCall);
+  const oraclePrint = body.indexOf(
+    'snapshot.diagnostics.compilerAudit(file_path, .{ .post_minify = &post_minify_report });',
+    oracleCall,
+  );
 
   requireCondition(
     semanticBranches.length === 1 &&
@@ -857,7 +865,10 @@ function auditCompilerOutputProgram(program, chunks, emitter) {
 }
 
 function selfTestCompilerOutputProgram() {
-  const program = readFileSync(join(root, 'src/bundler/domain/emission/compiler_output_program.zig'), 'utf8');
+  const program = readFileSync(
+    join(root, 'src/bundler/domain/emission/compiler_output_program.zig'),
+    'utf8',
+  );
   const chunks = readFileSync(join(root, 'src/bundler/domain/emission/chunks.zig'), 'utf8');
   const emitter = readFileSync(join(root, 'src/bundler/domain/emission/output_file.zig'), 'utf8');
   auditCompilerOutputProgram(program, chunks, emitter);
@@ -957,19 +968,19 @@ function selfTest() {
   selfTestCompilerOutputProgram();
   const transpile =
     standaloneGateFixture +
-    `fn transpile() { transpileWithCallbackInternal(); }\n` +
-    `fn transpileWithCallbackInternal() {\n` +
+    `fn transpile() { transpileConfigured(); }\n` +
+    `fn transpileConfigured() {\n` +
     `  if (transform_plan.semantic == .full) {\n` +
     `${sourceInit}\n` +
     `    var analyzer = &analyzer_storage.?;\n` +
     `${sourceAnalyze}\n` +
     `  }\n` +
     `${sourceGraphGate}\n` +
-    `  if (symbol_coverage_env.enabled() and (options.minify_syntax or options.minify_identifiers)) {\n` +
+    `  if (snapshot.flags.debug_symbol_coverage and (options.minify_syntax or options.minify_identifiers)) {\n` +
     `    var post_minify_analyzer = SemanticAnalyzer.init(arena_alloc, transformer.ast);\n` +
     `    post_minify_analyzer.analyze() catch return error.SemanticError;\n` +
     `    checkPostMinifyWithNativeOwners();\n` +
-    `    post_minify_coverage.printPostMinify(file_path, report);\n` +
+    `    snapshot.diagnostics.compilerAudit(file_path, .{ .post_minify = &post_minify_report });\n` +
     `  }\n` +
     `  buildStandaloneLateOutputNameOverrides();\n` +
     `  Codegen.initWithOptions();\n` +
@@ -1084,7 +1095,7 @@ function selfTest() {
     () =>
       auditTranspile(
         transpile.replace(
-          'if (symbol_coverage_env.enabled() and (options.minify_syntax or options.minify_identifiers)) {\n    var post_minify_analyzer',
+          'if (snapshot.flags.debug_symbol_coverage and (options.minify_syntax or options.minify_identifiers)) {\n    var post_minify_analyzer',
           'var post_minify_analyzer',
         ),
       ),
@@ -1094,7 +1105,7 @@ function selfTest() {
     () =>
       auditTranspile(
         transpile.replace(
-          'symbol_coverage_env.enabled() and (options.minify_syntax or options.minify_identifiers)',
+          'snapshot.flags.debug_symbol_coverage and (options.minify_syntax or options.minify_identifiers)',
           'true',
         ),
       ),
@@ -1141,59 +1152,51 @@ function selfTest() {
     () => auditTranspile(transpile.replace('.require_declaration_anchors = true', '')),
     'standalone output gate stopped explicitly pinning declaration anchors',
   );
-  for (const [index, env] of ['symbol_coverage_env', 'synthetic_coverage_env'].entries()) {
+  for (const [index, env] of [
+    'symbol_coverage_env.enabled()',
+    'synthetic_coverage_env.enabled()',
+    'snapshot.flags.debug_symbol_coverage',
+    'snapshot.flags.debug_synthetic_coverage',
+  ].entries()) {
     tryReject(
       () =>
-        auditTranspile(
-          transpile.replace(sourceInit, `    if (${env}.enabled()) { ${sourceInit.trim()} }`),
-        ),
+        auditTranspile(transpile.replace(sourceInit, `    if (${env}) { ${sourceInit.trim()} }`)),
       `source analyzer initialization gated by ${env} (${index + 1})`,
     );
     tryReject(
-      () =>
-        auditTranspile(
-          transpile.replace(sourceInit, `    if (${env}.enabled()) ${sourceInit.trim()}`),
-        ),
+      () => auditTranspile(transpile.replace(sourceInit, `    if (${env}) ${sourceInit.trim()}`)),
       `source analyzer initialization inline-gated by ${env} (${index + 1})`,
     );
     tryReject(
       () =>
         auditTranspile(
-          transpile.replace(sourceAnalyze, `    if (${env}.enabled()) { ${sourceAnalyze.trim()} }`),
+          transpile.replace(sourceAnalyze, `    if (${env}) { ${sourceAnalyze.trim()} }`),
         ),
       `source analyzer execution gated by ${env} (${index + 1})`,
     );
     tryReject(
       () =>
-        auditTranspile(
-          transpile.replace(sourceAnalyze, `    if (${env}.enabled()) ${sourceAnalyze.trim()}`),
-        ),
+        auditTranspile(transpile.replace(sourceAnalyze, `    if (${env}) ${sourceAnalyze.trim()}`)),
       `source analyzer execution inline-gated by ${env} (${index + 1})`,
     );
     tryReject(
       () =>
         auditTranspile(
-          transpile.replace(
-            sourceAnalyze,
-            `    if (${env}.enabled()) {} else ${sourceAnalyze.trim()}`,
-          ),
+          transpile.replace(sourceAnalyze, `    if (${env}) {} else ${sourceAnalyze.trim()}`),
         ),
       `source analyzer execution moved into ${env} else branch (${index + 1})`,
     );
     tryReject(
       () =>
         auditTranspile(
-          transpile.replace(
-            sourceGraphGate,
-            `  if (${env}.enabled()) {\n    ${sourceGraphGate.trim()}\n  }`,
-          ),
+          transpile.replace(sourceGraphGate, `  if (${env}) {\n    ${sourceGraphGate.trim()}\n  }`),
         ),
       `output identity gate gated by ${env} (${index + 1})`,
     );
     tryReject(
       () =>
         auditTranspile(
-          transpile.replace(sourceGraphGate, `  if (${env}.enabled()) ${sourceGraphGate.trim()}`),
+          transpile.replace(sourceGraphGate, `  if (${env}) ${sourceGraphGate.trim()}`),
         ),
       `output identity gate inline-gated by ${env} (${index + 1})`,
     );
@@ -2065,12 +2068,18 @@ try {
   const transpile = readFileSync(join(root, 'src/transpile.zig'), 'utf8');
   const parseModule = readFileSync(join(root, 'src/bundler/domain/graph/parse_module.zig'), 'utf8');
   const jsonModule = readFileSync(join(root, 'src/bundler/domain/graph/json_module.zig'), 'utf8');
-  const prepass = readFileSync(join(root, 'src/bundler/domain/graph/transform_prepass.zig'), 'utf8');
+  const prepass = readFileSync(
+    join(root, 'src/bundler/domain/graph/transform_prepass.zig'),
+    'utf8',
+  );
   const constMaterialize = readFileSync(
     join(root, 'src/bundler/domain/tree_shaking/const_materialize.zig'),
     'utf8',
   );
-  const treeShaker = readFileSync(join(root, 'src/bundler/domain/tree_shaking/tree_shaker.zig'), 'utf8');
+  const treeShaker = readFileSync(
+    join(root, 'src/bundler/domain/tree_shaking/tree_shaker.zig'),
+    'utf8',
+  );
 
   auditCompilerOutputProgram(
     readFileSync(join(root, 'src/bundler/domain/emission/compiler_output_program.zig'), 'utf8'),

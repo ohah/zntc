@@ -21869,8 +21869,8 @@ fn genericPreparedOutputHasNormalForm(
     const valid = report.hasCompleteOutputIdentityBeforeNames();
     if (valid and runtime.flags.debug_symbol_coverage) published_exact.* = report.exact;
     if (@import("builtin").is_test and !valid) {
-        report_mod.printExactRejectedOutput(module.path, report.exact);
-        report_mod.printStrict(module.path, &report.strict);
+        runtime.diagnostics.audit(.rejected_output, module.path, &report.exact);
+        runtime.diagnostics.compilerAudit(module.path, .{ .strict = &report.strict });
         runtime.diagnostics.emit(.raw, "GENERIC_NORMAL_FORM_REJECT file={s} retirement_state_mismatch={d} scope_boundary_missing={d} scope_boundary_mismatch={d}\n", .{ module.path, report.retirement_state_mismatch, report.scope_boundary_missing, report.scope_boundary_mismatch });
     }
     return valid;
@@ -22411,6 +22411,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const pre_transform_scope_history_event_count = if (pre_transform_has_scope_history) module.semantic.?.scope_history.events.len else 0;
 
     var transformer = Transformer.init(arena_alloc, ast_ptr, opts) catch return;
+    transformer.ast.trace = &self.runtime.trace;
     transformer.native_module_using_boundary = !opts.unsupported.using;
     transformer.legacy_default_name_instantiation = opts.unsupported.block_scoping and !self.preserve_modules and !self.code_splitting and !self.dev_mode;
     if (can_keep_semantic_graph) {
@@ -22861,6 +22862,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // transformer 가 새 ast (clone) 에 transform 결과를 보유. module.ast 를 그 새 ast 로
     // swap. arena_alloc 가 owner 라 backing 은 안전. emit 단계 transformer 가 module.ast
     // 를 clone 시 transformed_root 까지 복사되어 cache hit 분기 즉시 return.
+    transformer.ast.trace = null;
     module.ast = transformer.ast.*;
 
     // Validate the producer's sealed handles before transferring the node-ID

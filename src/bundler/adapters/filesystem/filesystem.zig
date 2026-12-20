@@ -5,7 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const profile = @import("../../../profile.zig");
-const debug_log = @import("../../../debug_log.zig");
+const Trace = @import("../../ports/runtime.zig").Trace;
 const spin = @import("../../../util/spin_lock.zig");
 
 const is_wasm_build = builtin.target.cpu.arch == .wasm32;
@@ -58,11 +58,12 @@ pub const RealReadFileCache = struct {
         content_allocator: std.mem.Allocator,
         path: []const u8,
         max_bytes: usize,
+        trace: *const Trace,
     ) FsError!LoadedModule {
         const file = blk: {
             var scope = profile.begin(.graph_discover_pm_setup_read_open);
             defer scope.end();
-            break :blk self.openFile(io, cache_allocator, path) catch |err| return mapFsError(err);
+            break :blk self.openFile(io, cache_allocator, path, trace) catch |err| return mapFsError(err);
         };
         defer {
             var close_scope = profile.begin(.graph_discover_pm_setup_read_close);
@@ -93,6 +94,7 @@ pub const RealReadFileCache = struct {
         content_allocator: std.mem.Allocator,
         path: []const u8,
         max_bytes: usize,
+        trace: *const Trace,
     ) FsError!LoadedModuleWithStat {
         var with_stat_scope = profile.begin(.graph_discover_pm_setup_read_with_stat);
         defer with_stat_scope.end();
@@ -100,7 +102,7 @@ pub const RealReadFileCache = struct {
         const file = blk: {
             var scope = profile.begin(.graph_discover_pm_setup_read_open);
             defer scope.end();
-            break :blk self.openFile(io, cache_allocator, path) catch |err| return mapFsError(err);
+            break :blk self.openFile(io, cache_allocator, path, trace) catch |err| return mapFsError(err);
         };
         defer {
             var close_scope = profile.begin(.graph_discover_pm_setup_read_close);
@@ -147,12 +149,12 @@ pub const RealReadFileCache = struct {
         _ = self.getOrOpenDir(io, allocator, dir_path) catch {};
     }
 
-    fn openFile(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !std.Io.File {
+    fn openFile(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8, trace: *const Trace) !std.Io.File {
         const dir_path = std.fs.path.dirname(path) orelse ".";
         const file_name = std.fs.path.basename(path);
         if (file_name.len == 0) return error.FileNotFound;
 
-        var audit = debug_log.auditScope(.graph_io_audit);
+        const audit = trace.auditScope(.graph_io_audit);
         const dir_cache_hit: bool = if (audit.on) blk: {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -160,7 +162,7 @@ pub const RealReadFileCache = struct {
         } else false;
         const dir = try self.getOrOpenDir(io, allocator, dir_path);
         const f = try dir.openFile(io, file_name, .{});
-        if (audit.on) debug_log.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(dir_cache_hit), audit.elapsedNs() });
+        if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(dir_cache_hit), audit.elapsedNs() });
         return f;
     }
 

@@ -94,6 +94,12 @@ JS CLI의 `--watch`와 `--bundle --serve`도 같은 세션을 사용한다. 네�
 | 번들 출력 | [publication.zig](../src/bundler/application/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/bundler/adapters/output/disk.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
 | JS 파일 저장 | `writeOutputArtifacts`가 출력 경로와 입력 덮어쓰기를 검사하고 청크의 상대 경로 유지 | JS CLI와 `build`, `buildSync`가 공유 |
 
+빌드마다 호스트의 환경 설정과 요청한 디버그 범주를 합쳐 그래프에 보관한다.
+워커와 내부 트랜스파일은 같은 설정을 사용한다. 선언 병합처럼 출력이 바뀌는 옵션은
+메모리와 디스크 캐시 키에 포함한다. 진단 수집기는 빌드가 끝날 때까지 빌려 쓰며
+AST 직렬화에서 제외한다. 심볼 검사 결과를 stderr에 쓰는 코드는
+[심볼 보고서 어댑터](../src/bundler/adapters/symbol_reports.zig)에 있다.
+
 `Artifact`의 바이트와 청크 정보는 호출 중에 빌려 쓴다. 호출 뒤에도 보관할
 데이터는 어댑터가 복사한다. WASM ABI 8의 `build_chunks`는 Worker와 자산, 요청한 소스맵까지 전달한다.
 단일 파일용 JS `build()`는 추가 산출물을 `files`로 반환한다. 분할 및 모듈 보존 빌드에는

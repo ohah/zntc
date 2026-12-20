@@ -12,7 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const mangler = @import("mangler.zig");
-const debug_log = @import("../debug_log.zig");
+const runtime = @import("../bundler/ports/runtime.zig");
 const Scope = @import("../semantic/scope.zig").Scope;
 const Symbol = @import("../semantic/symbol.zig").Symbol;
 const Reference = @import("../semantic/symbol.zig").Reference;
@@ -82,6 +82,7 @@ fn candidateLessThan(_: void, a: TopLevelCandidate, b: TopLevelCandidate) bool {
 }
 
 pub const UnifiedMangleInput = struct {
+    trace: runtime.Trace = .{},
     modules: []const ModuleMangleInput,
     top_level_candidates: []const TopLevelCandidate,
     /// 런타임 헬퍼 이름 등 외부 예약어. Phase A 초기 reserved set 에 포함.
@@ -189,7 +190,7 @@ pub fn mangleAll(
     // 적용은 후속 step (bare scope-hoist vs wrapper 격리 분류 정확성 선결 필요).
     // mangle_audit 비활성 시 set build + per-candidate lookup 전부 skip
     // (production hot path 낭비 회피).
-    const audit_enabled = debug_log.enabled(.mangle_audit);
+    const audit_enabled = input.trace.enabled(.mangle_audit);
     var cross_module_ref_set: std.AutoHashMapUnmanaged(ModuleSymKey, void) = .empty;
     defer cross_module_ref_set.deinit(allocator);
     if (audit_enabled) {
@@ -335,7 +336,7 @@ pub fn mangleAll(
         take.deinit(allocator);
     }
 
-    if (debug_log.enabled(.mangle_audit)) {
+    if (audit_enabled) {
         var sum_b_slots: usize = 0;
         var sum_b_skips_1char: usize = 0;
         var sum_b_counter: u32 = 0;
@@ -346,7 +347,7 @@ pub fn mangleAll(
         }
         const phase_a_skips: usize = phase_a.name_counter_final - phase_a.slot_count;
         const sum_b_skips: usize = @as(usize, sum_b_counter) - sum_b_slots;
-        debug_log.print(.mangle_audit, "PhaseA: slot={d} counter={d} skips={d} skips_1char={d} reserved_size={d} cross_module={d} internal={d} internal_wrapped={d}\n", .{
+        input.trace.print(.mangle_audit, "PhaseA: slot={d} counter={d} skips={d} skips_1char={d} reserved_size={d} cross_module={d} internal={d} internal_wrapped={d}\n", .{
             phase_a.slot_count,
             phase_a.name_counter_final,
             phase_a_skips,
@@ -356,7 +357,7 @@ pub fn mangleAll(
             phase_a_internal,
             phase_a_internal_wrapped,
         });
-        debug_log.print(.mangle_audit, "PhaseB[total]: modules={d} slot_sum={d} counter_sum={d} skips_sum={d} skips_1char_sum={d}\n", .{
+        input.trace.print(.mangle_audit, "PhaseB[total]: modules={d} slot_sum={d} counter_sum={d} skips_sum={d} skips_1char_sum={d}\n", .{
             phase_b_stats.len,
             sum_b_slots,
             sum_b_counter,
@@ -369,7 +370,7 @@ pub fn mangleAll(
             if (s.reserved_skips_1char == 0) continue;
             const xmi: usize = if (i < input.modules.len) input.modules[i].cross_module_imports.len else 0;
             const scopes_len: usize = if (i < input.modules.len) input.modules[i].scopes.len else 0;
-            debug_log.print(.mangle_audit, "  PhaseB[{d}]: slots={d} skips_1char={d} reserved={d} xmi={d} scopes={d}\n", .{
+            input.trace.print(.mangle_audit, "  PhaseB[{d}]: slots={d} skips_1char={d} reserved={d} xmi={d} scopes={d}\n", .{
                 i,
                 s.slot_count,
                 s.reserved_skips_1char,
@@ -553,4 +554,27 @@ test "mangleAll: identity rename (name already equals base54 head) — no rename
     try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(result.renames.count())));
     try std.testing.expectEqual(@as(usize, 1), result.phase_a.slot_count);
     try std.testing.expectEqual(@as(usize, 0), result.phase_a.renamed_symbol_count);
+}
+
+test "mangle audit respects each invocation's category mask and sink" {
+    const Probe = struct {
+        writer: std.Io.Writer,
+        fn emit(ctx: ?*anyopaque, _: runtime.Level, message: runtime.Message) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writer.print("{f}", .{message}) catch unreachable;
+        }
+    };
+    var bytes: [1024]u8 = undefined;
+    var probe: Probe = .{ .writer = .fixed(&bytes) };
+    const host: runtime.Runtime = .{ .diagnostics = .{ .context = &probe, .emitFn = Probe.emit } };
+    for ([_]runtime.Trace{ host.trace(), host.traceForBuild(&.{"mangle_audit"}), host.trace() }) |trace| {
+        var result = try mangleAll(std.testing.allocator, .{
+            .modules = &.{},
+            .top_level_candidates = &.{},
+            .trace = trace,
+        });
+        defer result.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "[mangle_audit] PhaseA:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "[mangle_audit] PhaseB[total]:"));
 }

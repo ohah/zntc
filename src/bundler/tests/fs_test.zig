@@ -232,3 +232,38 @@ test "LoadedModule default 값" {
     try testing.expectEqual(fs.Namespace.file, m.namespace);
     try testing.expectEqual(@import("../domain/types.zig").ModuleType.unknown, m.module_type);
 }
+
+test "cached source reads use the current build's graph_io_audit sink" {
+    const port = @import("../ports/runtime.zig");
+    const Probe = struct {
+        writer: std.Io.Writer,
+        fn emit(ctx: ?*anyopaque, _: port.Level, message: port.Message) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writer.print("{f}", .{message}) catch unreachable;
+        }
+    };
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "input.js", .data = "const x=1;" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "input.js", a);
+    defer a.free(path);
+    var bytes: [512]u8 = undefined;
+    var probe: Probe = .{ .writer = .fixed(&bytes) };
+    const host: port.Runtime = .{ .diagnostics = .{ .context = &probe, .emitFn = Probe.emit } };
+    const active = host.traceForBuild(&.{"graph_io_audit"});
+    const quiet = host.trace();
+    const real = fs.RealFS.init();
+    const cache = real.newCache(a) orelse return error.OutOfMemory;
+    defer cache.deinit(a);
+    const fresh = try cache.readFile(testing.io, a, a, path, 1024, &active);
+    defer a.free(fresh.contents);
+    const silent = try cache.readFileWithStat(testing.io, a, a, path, 1024, &quiet);
+    defer a.free(silent.loaded.contents);
+    const repeated = try cache.readFileWithStat(testing.io, a, a, path, 1024, &active);
+    defer a.free(repeated.loaded.contents);
+    try testing.expectEqualStrings(fresh.contents, repeated.loaded.contents);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, probe.writer.buffered(), "[graph_io_audit] open"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "dir_cache_hit=0"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "dir_cache_hit=1"));
+}

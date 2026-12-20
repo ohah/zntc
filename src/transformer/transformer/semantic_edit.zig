@@ -1465,7 +1465,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             }
             const publication = try @import("../native_arrow_statement_publication.zig").agree(self, @backingInt(reference.node), try @import("../class_initializer_publication.zig").agree(self, @backingInt(reference.node), try @import("../worklet_class_clone.zig").agreePublication(self, @backingInt(reference.node), constructor_publication orelse arguments_publication, reference.flags), reference.flags), reference.flags);
             if (publication == null and self.generator_function_statement_value_nodes.contains(@backingInt(reference.node)) and try generatorStatementScopeParticipates(self, reference.scope)) {
-                std.debug.print("missing generator statement publication node={d} name={s} sid={d} scope={d} hasrow={any} rowscope={d}\n", .{ @backingInt(reference.node), outputReferenceName(self.ast, reference.node) orelse "", reference.raw_id, @backingInt(reference.scope), maybe_reference != null, if (maybe_reference) |row| @backingInt(row.scope_id) else std.math.maxInt(u32) });
+                self.ast.emitDiagnostic(.raw, "missing generator statement publication node={d} name={s} sid={d} scope={d} hasrow={any} rowscope={d}\n", .{ @backingInt(reference.node), outputReferenceName(self.ast, reference.node) orelse "", reference.raw_id, @backingInt(reference.scope), maybe_reference != null, if (maybe_reference) |row| @backingInt(row.scope_id) else std.math.maxInt(u32) });
                 return error.InvalidNode;
             }
             if (publication) |known| {
@@ -1551,7 +1551,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         const prior_publication = try @import("../native_arrow_statement_publication.zig").agree(self, @backingInt(reference.node), try @import("../class_initializer_publication.zig").agree(self, @backingInt(reference.node), try @import("../worklet_class_clone.zig").agreePublication(self, @backingInt(reference.node), constructor_publication orelse arguments_publication, reference.flags), reference.flags), reference.flags);
         const publication = try @import("../native_noop_graph.zig").agree(self, reference.node, resolved_id, reference.scope, reference.flags, prior_publication);
         if (publication == null and self.generator_function_statement_value_nodes.contains(@backingInt(reference.node)) and try generatorStatementScopeParticipates(self, reference.scope)) {
-            std.debug.print("missing generator statement publication node={d} name={s} sid={d} scope={d} hasrow={any} rowscope={d}\n", .{ @backingInt(reference.node), outputReferenceName(self.ast, reference.node) orelse "", reference.raw_id, @backingInt(reference.scope), maybe_reference != null, if (maybe_reference) |row| @backingInt(row.scope_id) else std.math.maxInt(u32) });
+            self.ast.emitDiagnostic(.raw, "missing generator statement publication node={d} name={s} sid={d} scope={d} hasrow={any} rowscope={d}\n", .{ @backingInt(reference.node), outputReferenceName(self.ast, reference.node) orelse "", reference.raw_id, @backingInt(reference.scope), maybe_reference != null, if (maybe_reference) |row| @backingInt(row.scope_id) else std.math.maxInt(u32) });
             return error.InvalidNode;
         }
         if (publication) |known| {

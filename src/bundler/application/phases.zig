@@ -8,7 +8,7 @@ const Linker = @import("../domain/linking/linker.zig").Linker;
 const TreeShaker = @import("../domain/tree_shaking/tree_shaker.zig").TreeShaker;
 const profile = @import("../../profile.zig");
 
-pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../../transformer/transformer.zig").TransformOptions) void {
+pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../../transformer/transformer.zig").TransformOptions, runtime: @import("../ports/runtime.zig").Snapshot) void {
     graph.inline_dynamic_imports = options.inline_dynamic_imports;
     // require.context 등 parser inline scan 의 build-time 정적 평가에 사용 (#1579 Phase 2.6)
     graph.defines = options.define;
@@ -28,7 +28,8 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.ignore_annotations = options.ignore_annotations;
     graph.plugins = options.plugins;
     graph.max_threads = options.max_threads;
-    graph.runtime = options.runtime.snapshot(options.max_threads);
+    graph.runtime = runtime;
+    graph.dead_toplevel_audit = if (runtime.trace.enabled(.dead_toplevel_audit)) .{ .trace = runtime.trace } else null;
     graph.resolve_cache.resolver.trace = graph.runtime.trace;
     graph.flow = options.flow;
     graph.jsx_in_js = options.jsx_in_js;
@@ -366,10 +367,12 @@ test "reconfiguring a graph replaces host flags, CPU count and diagnostic sinks"
         reports: usize = 0,
 
         fn traceMask() u64 {
-            return @as(u64, 1) << @backingInt(@import("../../debug_category.zig").Category.resolve_audit);
+            const Category = @import("../../debug_category.zig").Category;
+            return (@as(u64, 1) << @backingInt(Category.resolve_audit)) |
+                (@as(u64, 1) << @backingInt(Category.dead_toplevel_audit));
         }
         fn flags() port.Flags {
-            return .{ .ns_rewrite_disabled = true, .debug_symbol_coverage = true };
+            return .{ .ns_rewrite_disabled = true, .debug_symbol_coverage = true, .decl_coalesce_disabled = true };
         }
         fn cpuCount() ?usize {
             return 11;
@@ -407,9 +410,13 @@ test "reconfiguring a graph replaces host flags, CPU count and diagnostic sinks"
             .diagnostics = .{ .context = &probe, .emitFn = Probe.emit, .auditFn = Probe.audit },
         },
     };
-    configureGraph(&graph, &options, .{});
+    configureGraph(&graph, &options, .{}, options.runtime.snapshot(options.max_threads));
     try std.testing.expectEqual(@as(usize, 11), graph.runtime.parallelism(graph.max_threads));
     try std.testing.expect(graph.runtime.flags.ns_rewrite_disabled and graph.runtime.flags.debug_symbol_coverage);
+    try std.testing.expect(graph.runtime.flags.decl_coalesce_disabled);
+    const audit = graph.deadToplevelAudit() orelse return error.MissingAudit;
+    _ = audit.count.fetchAdd(42, .monotonic);
+    _ = audit.size.fetchAdd(777, .monotonic);
     const sink = graph.runtime.diagnostics;
     sink.emit(.warn, "{s} ", .{options.entry_points[0]});
     sink.emit(.err, "failed\n", .{});
@@ -424,12 +431,19 @@ test "reconfiguring a graph replaces host flags, CPU count and diagnostic sinks"
     rc.resolver.trace.print(.resolve_audit, "probe {d}\n", .{@as(usize, 9)});
     try std.testing.expect(std.mem.endsWith(u8, probe.writer.buffered(), "[resolve_audit] probe 9\n"));
     try std.testing.expect(std.mem.indexOf(u8, probe.writer.buffered(), "hidden") == null);
+    audit.dump();
+    try std.testing.expect(std.mem.endsWith(u8, probe.writer.buffered(), "count=42 size=777\n"));
+    configureGraph(&graph, &options, .{}, options.runtime.snapshot(options.max_threads));
+    graph.deadToplevelAudit().?.dump();
+    try std.testing.expect(std.mem.endsWith(u8, probe.writer.buffered(), "count=0 size=0\n"));
     options.runtime = .{};
     options.max_threads = 1;
-    configureGraph(&graph, &options, .{});
+    configureGraph(&graph, &options, .{}, options.runtime.snapshot(options.max_threads));
     try std.testing.expectEqual(@as(usize, 1), graph.runtime.parallelism(graph.max_threads));
     try std.testing.expect(!graph.runtime.flags.ns_rewrite_disabled and !graph.runtime.flags.debug_symbol_coverage);
     try std.testing.expect(!rc.resolver.trace.enabled(.resolve_audit));
+    try std.testing.expect(!graph.runtime.flags.decl_coalesce_disabled);
+    try std.testing.expect(graph.deadToplevelAudit() == null);
     graph.runtime.diagnostics.emit(.warn, "stale", .{});
     graph.runtime.diagnostics.audit(.source_slots, "example.ts", &.{ .generated_bindings = 17 });
     try std.testing.expectEqual(@as(usize, 1), probe.warnings);

@@ -1021,7 +1021,7 @@ test "#4819 class field computed-key prehoist binds temp identity exactly" {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("class-computed-field-prehoist-es5.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("class-computed-field-prehoist-es5.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 }
 
@@ -1387,7 +1387,7 @@ test "#4819 anonymous private class wrapper owns its generated name exactly" {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("anonymous-private-class-wrapper-es2015.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("anonymous-private-class-wrapper-es2015.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 
     var binding_ids: std.ArrayList(u32) = .empty;
@@ -3296,7 +3296,7 @@ test "#4819 anonymous default ES5 class export has an exact generated binding" {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("anonymous-default-class-es5.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("anonymous-default-class-es5.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 
     const reachable = try ast_walk.collectReachableNodeIndices(allocator, transformer.ast);
@@ -3515,7 +3515,7 @@ test "#4819 Stage 3 decorated anonymous default class preserves exact generated 
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("stage3-anonymous-default-class-es5.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("stage3-anonymous-default-class-es5.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 }
 

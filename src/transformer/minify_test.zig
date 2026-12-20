@@ -2953,3 +2953,47 @@ test "declaration merge keeps live preserved owners as boundaries on both sides"
     try std.testing.expectEqual(@as(u32, 1), ast.extra_data.items[ast.getNode(owner).data.extra + 2]);
     try std.testing.expectEqual(@as(u32, 2), ast.extra_data.items[ast.getNode(after).data.extra + 2]);
 }
+
+test "export coalescing is local to one pass and leaves ordinary declarations mergeable" {
+    for ([_]bool{ true, false, true }) |coalesce| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try Scanner.init(a, "export var a=1;export var b=2;var c=3;var d=4;");
+        var parser = Parser.init(a, &scanner);
+        const root = try parser.parse();
+        minify_mod.mergeDeclsWithPolicy(&parser.ast, root, null, &.{}, a, coalesce);
+        var cg = Codegen.initWithOptions(a, &parser.ast, .{ .minify_whitespace = true });
+        try std.testing.expectEqualStrings(if (coalesce) "export var a=1,b=2;var c=3,d=4;" else "export var a=1;export var b=2;var c=3,d=4;", std.mem.trimEnd(u8, try cg.generate(root), "\n"));
+    }
+}
+
+test "dead top-level candidates stay with the owning build across interleaved calls" {
+    const port = @import("../bundler/ports/runtime.zig");
+    const host: port.Runtime = .{};
+    const trace = host.traceForBuild(&.{"dead_toplevel_audit"});
+    var first: minify_mod.DeadToplevelAudit = .{ .trace = trace };
+    var second: minify_mod.DeadToplevelAudit = .{ .trace = trace };
+    for ([_]?*minify_mod.DeadToplevelAudit{ &first, null, &second, &first }) |audit| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try Scanner.init(a, "const unused=42;");
+        var parser = Parser.init(a, &scanner);
+        const root = try parser.parse();
+        var analyzer = SemanticAnalyzer.init(a, &parser.ast);
+        try analyzer.analyze();
+        minify_mod.minify(&parser.ast, .{
+            .dead_toplevel_audit = audit,
+            .symbols = analyzer.symbols.items,
+            .symbol_ids = analyzer.symbol_ids.items,
+            .scopes = analyzer.scopes.items,
+            .unresolved_globals = &analyzer.unresolved_references,
+            .references = analyzer.references.items,
+        }, a, root);
+    }
+    try std.testing.expect(second.count.load(.monotonic) > 0);
+    try std.testing.expect(second.size.load(.monotonic) > 0);
+    try std.testing.expectEqual(2 * second.count.load(.monotonic), first.count.load(.monotonic));
+    try std.testing.expectEqual(2 * second.size.load(.monotonic), first.size.load(.monotonic));
+}

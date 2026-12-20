@@ -36,7 +36,8 @@ const rt = @import("bundler/domain/emission/runtime/runtime_helpers.zig");
 const Diagnostic = @import("diagnostic.zig").Diagnostic;
 const OwnedDiagnostic = @import("diagnostic.zig").OwnedDiagnostic;
 const string_list = @import("util/string_list.zig");
-const debug_log = @import("debug_log.zig");
+const runtime_port = @import("bundler/ports/runtime.zig");
+const default_runtime = @import("bundler/mod.zig").bundler_core.default_runtime;
 const transpile_options = @import("transpile/options.zig");
 
 pub const StopAfter = transpile_options.StopAfter;
@@ -182,13 +183,6 @@ pub const TranspileResult = struct {
         if (self.line_offsets.len > 0) allocator.free(self.line_offsets);
     }
 };
-
-// env-presence flag — 공용 제너릭 (RFC #3399 PR-3: 중복 boilerplate 통합).
-const fast_path_disabled_env = @import("env_flag.zig").Once("ZNTC_DISABLE_TRANSPILE_FAST_PATH");
-
-fn transpileFastPathDisabledByEnv() bool {
-    return fast_path_disabled_env.enabled();
-}
 
 fn collectAstFacts(allocator: std.mem.Allocator, ast: *const Ast) error{OutOfMemory}!AstFacts {
     var facts: AstFacts = .{};
@@ -4802,14 +4796,18 @@ pub fn transpileWithCallback(
     options: TranspileOptions,
     on_error: ?ErrorCallback,
 ) TranspileError!TranspileResult {
-    return transpileWithCallbackInternal(
-        allocator,
-        source,
-        file_path,
-        options,
-        on_error,
-        transpileFastPathDisabledByEnv(),
-    );
+    return transpileConfigured(allocator, source, file_path, options, on_error, default_runtime.snapshot(1));
+}
+
+/// Nested compiler calls share the owning build's flags and diagnostics.
+pub fn transpileWithRuntime(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    file_path: []const u8,
+    options: TranspileOptions,
+    snapshot: runtime_port.Snapshot,
+) TranspileError!TranspileResult {
+    return transpileConfigured(allocator, source, file_path, options, null, snapshot);
 }
 
 /// `.d.ts` / `.d.mts` / `.d.cts` 는 declaration-only 파일 — 모든 runtime 의미가
@@ -4845,13 +4843,6 @@ fn hasProgramUseStrictDirective(ast: *const Ast, root: ast_mod.NodeIndex) bool {
     return false;
 }
 
-/// `ZNTC_MEM_PROFILE` 존재 여부 — 프로세스 1회 캐시 (std.once, WASI/Windows 포터블).
-/// 직접 std.posix.getenv 는 WASI 에서 @compileError 라 env_flag.Once 사용.
-const mem_profile_env = @import("env_flag.zig").Once("ZNTC_MEM_PROFILE");
-/// `ZNTC_DEBUG_SYMBOL_COVERAGE` — 트랜스포머 출력의 심볼 ID 누락 측정 (#4760, 디버그 전용).
-const symbol_coverage_env = @import("env_flag.zig").Once("ZNTC_DEBUG_SYMBOL_COVERAGE");
-const synthetic_coverage_env = @import("env_flag.zig").Once("ZNTC_DEBUG_SYNTHETIC_COVERAGE");
-
 /// transpile phase 별 arena 누적 capacity 스냅샷 (RFC_TRANSFORMER_OWN_AST PR-3 측정).
 /// `ZNTC_MEM_PROFILE=1` 일 때만 stderr 로 phase 경계 증분 출력 — 단일 arena 라 phase 별
 /// alloc 의 직접 분리는 불가하나, queryCapacity 증분이 각 phase 가 추가한 메모리의 proxy.
@@ -4863,9 +4854,7 @@ const MemProfile = struct {
     enabled: bool,
     prev: usize = 0,
 
-    fn init() MemProfile {
-        return .{ .enabled = mem_profile_env.enabled() };
-    }
+    diagnostics: runtime_port.Diagnostics,
 
     fn snap(self: *MemProfile, arena: *std.heap.ArenaAllocator, label: []const u8) void {
         if (!self.enabled) return;
@@ -4876,7 +4865,8 @@ const MemProfile = struct {
                 return @as(f64, @floatFromInt(b)) / (1024.0 * 1024.0);
             }
         }.f;
-        std.debug.print(
+        self.diagnostics.emit(
+            .raw,
             "[mem] {s:<10} arena={d:>11} B ({d:>8.1} MB)  Δ +{d:>8.1} MB\n",
             .{ label, cap, to_mb(cap), to_mb(delta) },
         );
@@ -4922,7 +4912,6 @@ fn requireStandaloneOutputNormalForm(
     pre_transform_scope_count: usize,
     pre_transform_scope_history_event_count: usize,
 ) error{ OutOfMemory, TransformError }!void {
-    const cov = @import("transformer/symbol_coverage.zig");
     var normal = try standaloneOutputNormalForm(
         allocator,
         transformer,
@@ -4934,10 +4923,11 @@ fn requireStandaloneOutputNormalForm(
     defer normal.deinit(allocator);
     if (normal.hasCompleteOutputIdentityBeforeNames()) return;
     if (@import("builtin").is_test) {
-        std.debug.print("R1_OUTPUT_INVALID file={s}\n", .{file_path});
-        cov.printStrict(file_path, &normal.strict);
-        cov.printExact(file_path, normal.exact);
-        std.debug.print("R1_RETIREMENT_STATE_INVALID count={d} scope_boundary_missing={d} scope_boundary_mismatch={d} unproven_binding_scope_delegations={d}\n", .{ normal.retirement_state_mismatch, normal.scope_boundary_missing, normal.scope_boundary_mismatch, normal.unproven_binding_scope_delegations });
+        const trace = transformer.ast.trace orelse return error.TransformError;
+        trace.diagnostics.emit(.raw, "R1_OUTPUT_INVALID file={s}\n", .{file_path});
+        trace.diagnostics.compilerAudit(file_path, .{ .strict = &normal.strict });
+        trace.diagnostics.audit(.output, file_path, &normal.exact);
+        trace.diagnostics.emit(.raw, "R1_RETIREMENT_STATE_INVALID count={d} scope_boundary_missing={d} scope_boundary_mismatch={d} unproven_binding_scope_delegations={d}\n", .{ normal.retirement_state_mismatch, normal.scope_boundary_missing, normal.scope_boundary_mismatch, normal.unproven_binding_scope_delegations });
     }
     return error.TransformError;
 }
@@ -4949,6 +4939,20 @@ fn transpileWithCallbackInternal(
     options: TranspileOptions,
     on_error: ?ErrorCallback,
     fast_path_disabled: bool,
+) TranspileError!TranspileResult {
+    // Tests compare both transform plans under the same remaining settings.
+    var snapshot = default_runtime.snapshot(1);
+    snapshot.flags.transpile_fast_path_disabled = fast_path_disabled;
+    return transpileConfigured(allocator, source, file_path, options, on_error, snapshot);
+}
+
+fn transpileConfigured(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    file_path: []const u8,
+    options: TranspileOptions,
+    on_error: ?ErrorCallback,
+    snapshot: runtime_port.Snapshot,
 ) TranspileError!TranspileResult {
     if (options.artifact_generator_runtime) |runtime| {
         if (runtime.module_specifier.len == 0 or runtime.public_key.len == 0 or
@@ -4968,7 +4972,7 @@ fn transpileWithCallbackInternal(
     defer arena.deinit();
     const arena_alloc = arena.allocator();
 
-    var mem_profile = MemProfile.init();
+    var mem_profile: MemProfile = .{ .enabled = snapshot.flags.mem_profile, .diagnostics = snapshot.diagnostics };
     mem_profile.snap(&arena, "start");
 
     // 1. 파싱
@@ -4985,6 +4989,7 @@ fn transpileWithCallbackInternal(
     }
 
     var parser = Parser.init(arena_alloc, &scanner);
+    parser.ast.trace = &snapshot.trace;
     parser.configureFromExtension(std.fs.path.extension(file_path));
     parser.configureAmbientFromPath(file_path);
 
@@ -5018,10 +5023,10 @@ fn transpileWithCallbackInternal(
         return .{ .code = try allocator.dupe(u8, "") };
     }
 
-    const transform_plan = try buildTransformPlan(arena_alloc, options, &parser, &parser.ast, fast_path_disabled);
+    const transform_plan = try buildTransformPlan(arena_alloc, options, &parser, &parser.ast, snapshot.flags.transpile_fast_path_disabled);
     // 포맷 문자열을 변경하면 `tests/benchmark/profile.ts` 의 `tracePlan` 정규식도
     // 함께 갱신해야 한다 — `semantic=...`, `reason=...` 키 이름을 그대로 유지.
-    debug_log.print(
+    snapshot.trace.print(
         .transform_plan,
         "file={s} semantic={s} reason={s} strip_types_only={}\n",
         .{ file_path, @tagName(transform_plan.semantic), @tagName(transform_plan.reason), transform_plan.strip_types_only },
@@ -5106,7 +5111,7 @@ fn transpileWithCallbackInternal(
     // per-file JSX pragma (D026): tsconfig/CLI 보다 우선 — graph pre-pass 와 동일 경로.
     const effective_opts = transform_opts.withModuleJsxPragmas(&parser.ast);
     if (effective_opts.jsxClassicPragmaIgnoredUnderAutomatic(&parser.ast)) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.jsx_pragma_ignored_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.jsx_pragma_ignored_msg });
     }
     // RFC_TRANSFORMER_OWN_AST PR-2: clone 회피 — transformer 가 parser.ast 의 ownership 을
     // 양도받아 *동일 instance* 를 직접 mutate. cloneForTransformer 의 deep copy 회피로
@@ -5161,14 +5166,14 @@ fn transpileWithCallbackInternal(
     }
     transformer.line_offsets = scanner.line_offsets.items;
     // 누락 검사기가 합성 노드를 빼도록 기록을 켠다(검사기가 켜졌을 때만 — 평소 비용 없음).
-    if (symbol_coverage_env.enabled() or synthetic_coverage_env.enabled()) transformer.synthetic_idents = .empty;
+    if (snapshot.flags.debug_symbol_coverage or snapshot.flags.debug_synthetic_coverage) transformer.synthetic_idents = .empty;
     if (analyzer_storage) |*analyzer| {
         if (analyzer.collect_unresolved_reference_nodes) {
             transformer.unresolved_reference_nodes = &analyzer.unresolved_reference_nodes;
             transformer.unresolved_reference_write_nodes = &analyzer.unresolved_reference_write_nodes;
         }
     }
-    if (symbol_coverage_env.enabled()) {
+    if (snapshot.flags.debug_symbol_coverage) {
         if (analyzer_storage) |*analyzer| {
             const coverage = @import("transformer/symbol_coverage.zig");
             const source_scope_owner_audit = coverage.checkExactWithCompleteSourceScopeOwners(
@@ -5188,7 +5193,7 @@ fn transpileWithCallbackInternal(
                 &transformer.explicit_global_reference_nodes,
                 &transformer.reference_origin_map,
             ) catch return error.OutOfMemory;
-            coverage.printSourceScopeOwnerAudit(file_path, source_scope_owner_audit);
+            snapshot.diagnostics.audit(.source_scope_owners, file_path, &source_scope_owner_audit);
         }
     }
     const root = transformer.transform() catch return error.TransformError;
@@ -5329,11 +5334,11 @@ fn transpileWithCallbackInternal(
     mem_profile.snap(&arena, "transform");
 
     // #4760: 트랜스포머가 새로 만든 사용자 식별자 노드의 심볼 ID 누락 측정(디버그 전용).
-    if (symbol_coverage_env.enabled()) {
+    if (snapshot.flags.debug_symbol_coverage) {
         if (analyzer_storage) |*analyzer| {
             const coverage = @import("transformer/symbol_coverage.zig");
             var report = coverage.check(arena_alloc, transformer.ast, root, transformer.parser_node_count, transformer.symbol_ids.items, analyzer.symbols.items, if (transformer.synthetic_idents) |*s| s else null) catch return error.OutOfMemory;
-            coverage.print(arena_alloc, file_path, &report);
+            snapshot.diagnostics.compilerAudit(file_path, .{ .symbols = .{ .allocator = arena_alloc, .report = &report } });
             const exact = coverage.checkExactWithNamespaceMetadataAndDeclarationAnchors(
                 arena_alloc,
                 transformer.ast,
@@ -5357,19 +5362,19 @@ fn transpileWithCallbackInternal(
             ) catch return error.OutOfMemory;
             // Raw stable source slots remain observable, but do not describe
             // the published output graph after typed source retirement.
-            coverage.printExactSourceSlots(file_path, exact);
+            snapshot.diagnostics.audit(.source_slots, file_path, &exact);
             var normal = try standaloneOutputNormalForm(arena_alloc, &transformer, analyzer, root, pre_transform_scope_count, pre_transform_scope_history_event_count);
             defer normal.deinit(arena_alloc);
             if (normal.hasCompleteOutputIdentityBeforeNames()) {
-                coverage.printExact(file_path, normal.exact);
+                snapshot.diagnostics.audit(.output, file_path, &normal.exact);
             } else {
-                std.debug.print("zntc: symbol-identity-output-normal-form-rejected {s}: retirement_state_mismatch={d} unproven_binding_scope_delegations={d}\n", .{ file_path, normal.retirement_state_mismatch, normal.unproven_binding_scope_delegations });
-                coverage.printExactRejectedOutput(file_path, normal.exact);
-                coverage.printStrict(file_path, &normal.strict);
+                snapshot.diagnostics.emit(.raw, "zntc: symbol-identity-output-normal-form-rejected {s}: retirement_state_mismatch={d} unproven_binding_scope_delegations={d}\n", .{ file_path, normal.retirement_state_mismatch, normal.unproven_binding_scope_delegations });
+                snapshot.diagnostics.audit(.rejected_output, file_path, &normal.exact);
+                snapshot.diagnostics.compilerAudit(file_path, .{ .strict = &normal.strict });
             }
         }
     }
-    if (synthetic_coverage_env.enabled()) {
+    if (snapshot.flags.debug_synthetic_coverage) {
         if (analyzer_storage) |*analyzer| {
             const coverage = @import("transformer/symbol_coverage.zig");
             var report = coverage.checkStrictWithExactExternalEvidence(
@@ -5389,29 +5394,29 @@ fn transpileWithCallbackInternal(
                     .reference_origin_map = &transformer.reference_origin_map,
                 },
             ) catch return error.OutOfMemory;
-            coverage.printStrict(file_path, &report);
+            snapshot.diagnostics.compilerAudit(file_path, .{ .strict = &report });
         }
     }
 
     // #4210: 다운레벨 못한 ES2025 inline modifier 그룹이 출력에 보존됨 → loud 진단
     // (transform-driven — 실제 fold bail 을 정확 반영, graph pre-pass 와 동일 메시지).
     if (transformer.used_unsupported_modifier) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.regex_modifier_unsupported_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.regex_modifier_unsupported_msg });
     }
     if (transformer.used_unsupported_exponentiation) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.exponentiation_dynamic_scope_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.exponentiation_dynamic_scope_msg });
     }
     if (transformer.used_unsupported_object_accessor_eval) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.object_accessor_eval_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.object_accessor_eval_msg });
     }
     if (transformer.used_unsupported_object_accessor_with) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.object_accessor_with_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.object_accessor_with_msg });
     }
     if (transformer.used_unsupported_arrow_dynamic_scope) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_scope_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_scope_msg });
     }
     if (transformer.used_unsupported_arrow_dynamic_eval) {
-        std.log.warn("zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_eval_msg });
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_eval_msg });
     }
 
     if (options.stop_after == .transform) {
@@ -5429,6 +5434,7 @@ fn transpileWithCallbackInternal(
         var published = false;
         defer if (!published) {
             transformer.ast.* = original_ast;
+            transformer.ast.trace = &snapshot.trace;
         };
         var editor = SemanticEditor.init(arena_alloc, transformer.ast, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, analyzer.scope_owner_map, analyzer.references.items, transformer.symbol_ids.items, analyzer.helper_scope_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -5483,7 +5489,9 @@ fn transpileWithCallbackInternal(
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.TransformError,
         };
+        var dead_audit: minify_mod.DeadToplevelAudit = .{ .trace = snapshot.trace };
         const ctx: minify_mod.MinifyCtx = .{
+            .dead_toplevel_audit = if (snapshot.trace.enabled(.dead_toplevel_audit)) &dead_audit else null,
             .symbols = analyzer.symbols.items,
             .symbol_ids = editor.symbol_ids.items,
             // Candidate IDs remain private until the AST and complete graph
@@ -5504,7 +5512,7 @@ fn transpileWithCallbackInternal(
             transformer.ast.preserve_lexical_declaration_indices.items,
             arena_alloc,
         );
-        minify_mod.mergeDecls(transformer.ast, root, null, arena_alloc);
+        minify_mod.mergeDeclsWithPolicy(transformer.ast, root, null, &.{}, arena_alloc, !snapshot.flags.decl_coalesce_disabled);
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
         const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
@@ -5615,8 +5623,8 @@ fn transpileWithCallbackInternal(
     );
     const explicit_global_ref_nodes = try transformer.ownedExplicitGlobalRefNodes(arena_alloc);
     if (options.minify_identifiers and analyzer_storage != null) {
-        if (symbol_coverage_env.enabled()) {
-            std.debug.print("zntc: symbol-identity-transpile-mode {s}: semantic_graph=retained\n", .{file_path});
+        if (snapshot.flags.debug_symbol_coverage) {
+            snapshot.diagnostics.emit(.raw, "zntc: symbol-identity-transpile-mode {s}: semantic_graph=retained\n", .{file_path});
         }
         const post = &analyzer_storage.?;
         if (post.symbols.items.len > 0 and post.scope_maps.items.len > 0) {
@@ -5707,7 +5715,7 @@ fn transpileWithCallbackInternal(
     // Syntax minification mutates the AST; identifier minification builds the
     // final SymbolId-to-name map. Audit after both decisions so syntax-only,
     // identifier-only, and combined minification all pass through this gate.
-    if (symbol_coverage_env.enabled() and (options.minify_syntax or options.minify_identifiers)) {
+    if (snapshot.flags.debug_symbol_coverage and (options.minify_syntax or options.minify_identifiers)) {
         // The fresh graph below is an independent oracle only. Output uses
         // the producer's edited SID/ScopeId space, including syntax edits.
         const audit_graph = &(analyzer_storage.?);
@@ -5803,7 +5811,7 @@ fn transpileWithCallbackInternal(
             .{ .scopes = audit_graph.scopes.items, .scope_owner_map = &audit_graph.scope_owner_map },
             .{ .scopes = post_minify_analyzer.scopes.items, .scope_owner_map = &post_minify_analyzer.scope_owner_map },
         );
-        post_minify_coverage.printPostMinify(file_path, post_minify_report);
+        snapshot.diagnostics.compilerAudit(file_path, .{ .post_minify = &post_minify_report });
     }
 
     // 5. Mangling 메타데이터 구성. skip_nodes는 arena-owned이라 별도 deinit 불필요
@@ -17243,4 +17251,43 @@ test "artifact generator runtime rejects absent demand and invalid host capture"
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "", .public_key = "generator" } }));
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "./shared.cjs", .public_key = "" } }));
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "./shared.cjs", .public_key = "\xff" } }));
+}
+
+test "nested transpile uses only the supplied runtime for plans, AST tracing and reports" {
+    const Probe = struct {
+        writer: std.Io.Writer,
+        source_slots: usize = 0,
+        strict_reports: usize = 0,
+        fn emit(ctx: ?*anyopaque, _: runtime_port.Level, message: runtime_port.Message) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writer.print("{f}", .{message}) catch unreachable;
+        }
+        fn audit(ctx: ?*anyopaque, phase: runtime_port.SymbolAudit, _: []const u8, _: *const runtime_port.ExactReport) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (phase == .source_slots) self.source_slots += 1;
+        }
+        fn compilerAudit(ctx: ?*anyopaque, _: []const u8, report: runtime_port.CompilerAudit) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (report == .strict) self.strict_reports += 1;
+        }
+    };
+    var bytes: [8192]u8 = undefined;
+    var probe: Probe = .{ .writer = .fixed(&bytes) };
+    const host: runtime_port.Runtime = .{ .diagnostics = .{ .context = &probe, .emitFn = Probe.emit, .auditFn = Probe.audit, .compilerAuditFn = Probe.compilerAudit } };
+    var enabled = host.snapshotForBuild(1, &.{ "transform_plan", "ast_mutation" });
+    enabled.flags = .{ .transpile_fast_path_disabled = true, .mem_profile = true, .debug_symbol_coverage = true, .debug_synthetic_coverage = true };
+    const a = std.testing.allocator;
+    const source = "export const first = 1; export const second = 2;";
+    var active = try transpileWithRuntime(a, source, "sample.ts", .{}, enabled);
+    defer active.deinit(a);
+    const output = probe.writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "reason=disabled_by_env") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "[ast_mutation] addNode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "[mem]") != null);
+    var quiet = try transpileWithRuntime(a, source, "sample.ts", .{}, host.snapshot(1));
+    defer quiet.deinit(a);
+    try std.testing.expectEqualStrings(active.code, quiet.code);
+    try std.testing.expectEqual(output.len, probe.writer.buffered().len);
+    try std.testing.expectEqual(@as(usize, 1), probe.source_slots);
+    try std.testing.expectEqual(@as(usize, 1), probe.strict_reports);
 }

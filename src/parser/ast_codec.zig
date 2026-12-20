@@ -63,7 +63,8 @@ comptime {
     // lexical binding 보존 목록이며 parse-cache Ast 에는 비어 있어야 한다.
     // #5595 `is_typescript`: **직렬화**(메타 플래그). transformer 의 import elision 범위를 정한다.
     // #5665 `has_object_getter`: **직렬화**(메타 플래그). tree shaking 의 속성 읽기 순수성 판정.
-    if (@typeInfo(Ast).@"struct".field_names.len != 29)
+    // `trace` borrows a diagnostic sink for one call and must never be serialized.
+    if (@typeInfo(Ast).@"struct".field_names.len != 30)
         @compileError("Ast 필드 수가 바뀜 — 새 필드의 직렬화 필요 여부를 판정해 ast_codec 갱신 후 이 수를 갱신할 것.");
 }
 

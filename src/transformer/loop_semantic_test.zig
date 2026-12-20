@@ -1003,7 +1003,7 @@ test "#4819 extracted loop body temps bind to the exact generated function scope
         &transformer.explicit_global_reference_nodes,
         &transformer.scope_owner_origins,
     );
-    if (!exact.isClean()) symbol_coverage.printExact("loop-body-temp-test", exact);
+    if (!exact.isClean()) @import("../bundler/adapters/symbol_reports.zig").printExact("loop-body-temp-test", exact);
     try std.testing.expect(exact.isClean());
 }
 
@@ -1070,7 +1070,7 @@ test "#4819 extracted loop for-of temps retain exact references" {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) symbol_coverage.printStrict("extracted-loop-for-of-temp-identity.mjs", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("extracted-loop-for-of-temp-identity.mjs", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 
     var output_parents = try output_scope.buildParentMap(allocator, transformer.ast, root);

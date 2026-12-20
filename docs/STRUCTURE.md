@@ -158,6 +158,7 @@ src/
       output.zig            #     출력 파일·자산·소스맵 전달 형식
     adapters/               #   호스트 기능 구현
       runtime.zig           #     호스트 CPU 수, 환경 플래그, 진단 출력
+      symbol_reports.zig    #     심볼 검사 결과를 stderr에 출력
       filesystem/           #     Native 파일시스템과 WASM 가상 파일시스템
       cache/                #     디스크 캐시와 모듈 저장소
       plugin/               #     내장 플러그인 생성

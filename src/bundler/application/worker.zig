@@ -307,18 +307,19 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     var worker_graph = ModuleGraph.init(arena_alloc, &worker_resolve_cache);
     // Dependency scanning evaluates require.context arguments and dead branches
     // before the transform applies defines (#4603).
-    application.configureGraph(&worker_graph, &worker_context.options, worker_context.buildTransformOptionsBase(format));
+    application.configureGraph(&worker_graph, &worker_context.options, worker_context.buildTransformOptionsBase(format), parent_graph.runtime);
     worker_graph.disk_cache = parent_graph.disk_cache;
     worker_graph.disk_compiler_build_id = parent_graph.disk_compiler_build_id;
     worker_graph.disk_load_enabled = parent_graph.disk_load_enabled;
     if (worker_graph.disk_cache != null) {
-        const worker_emit = worker_context.makeEmitOptions(format);
+        const worker_emit = worker_context.makeEmitOptions(format, &worker_graph);
         worker_graph.disk_options_hash = @import("../domain/cache/compiled_cache.zig").computeDiskOptionsHash(&worker_emit);
     }
     worker_graph.inject_files = parent_graph.inject_files;
     worker_graph.run_before_main_files = explicit_run_before_main;
     worker_graph.runtime_polyfills = parent_graph.runtime_polyfills;
     defer worker_graph.deinit();
+    defer if (worker_graph.deadToplevelAudit()) |audit| audit.dump();
 
     const entry_path = try arena_alloc.dupe(u8, worker_path);
     const entry_arr: [1][]const u8 = .{entry_path};
@@ -368,7 +369,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     try buildWorkers(self, io, &worker_graph, null, explicit_run_before_main, inline_polyfills, state, &nested_map);
     if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items[before_workers..])) return null;
 
-    var emit_opts = worker_context.makeEmitOptions(format);
+    var emit_opts = worker_context.makeEmitOptions(format, &worker_graph);
     emit_opts.worker_map_per_module = &nested_map;
     emit_opts.run_before_main = worker_run_before_main;
     emit_opts.polyfills = inline_polyfills;

@@ -5208,6 +5208,7 @@ pub const Linker = struct {
         }
 
         var result = try unified_mangler.mangleAll(self.allocator, .{
+            .trace = self.graph.runtime.trace,
             .modules = collected.modules,
             .top_level_candidates = collected.top_level_candidates,
             .global_reserved = collected.reserved_names,

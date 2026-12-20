@@ -270,6 +270,8 @@ pub const EmitOptions = struct {
     minify_whitespace: bool = false,
     /// AST 레벨 최적화 (constant folding, DCE 등)
     minify_syntax: bool = false,
+    decl_coalesce_disabled: bool = false,
+    dead_toplevel_audit: ?*@import("../../../transformer/minify.zig").DeadToplevelAudit = null,
     /// Identifier mangle 활성화 (linker 가 주 mangle 을 담당하지만 private field mangle 은
     /// AST-level pass 가 별도로 수행 — 이 플래그로 게이트).
     minify_identifiers: bool = false,
@@ -636,10 +638,6 @@ pub fn emitWithTreeShaking(
     const options = &selected_options;
     var holder_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(allocator);
     defer holder_reservations.deinit();
-    // N RFC (#3267) audit: 빌드 시작 시 누적기 reset, return 직전 dump.
-    // `ZNTC_DEBUG=dead_toplevel_audit` 활성 시 module-level dead candidate count + size 출력.
-    @import("../../../transformer/minify.zig").resetDeadToplevelAudit();
-    defer @import("../../../transformer/minify.zig").dumpDeadToplevelAudit();
 
     // ESM interop helper identities are shared by each module's injected
     // metadata and runtime preamble. Resolve them before the parallel emit
@@ -2334,6 +2332,10 @@ pub fn emitModuleWithHolderReservations(
         std.debug.assert(ast.transformed_root != null);
         break :blk try Transformer.initBorrow(arena_alloc, ast, transform_opts);
     } else try Transformer.init(arena_alloc, ast, transform_opts);
+    // Borrowed cache entries can outlive this build. Attach only to a private clone.
+    if (module.transform_cache == null) {
+        if (linker) |l| transformer.ast.trace = &l.graph.runtime.trace;
+    }
     // #1961: graph parse 단계의 transformer pre-pass 결과가 있으면 hydrate.
     // transformer.transform() 은 ast.transformed_root 가 set 이면 즉시 cached root 반환 →
     // emit 단계에서 동일 transform 재실행 없이 graph 단계의 결과를 그대로 사용.
@@ -2446,6 +2448,7 @@ pub fn emitModuleWithHolderReservations(
         // codegen/mangler 도 `transformer.symbol_ids` 를 읽으므로(override_syms → md.symbol_ids)
         // alias inline 의 symbol_id 갱신이 전파됨. 동일 backing 의 mutable view.
         ctx.symbol_ids_mut = transformer.symbol_ids.items;
+        ctx.dead_toplevel_audit = options.dead_toplevel_audit;
         // module-level dead store elide: tree-shaker active + 모듈이 *user-declared pure*
         // (package.json `"sideEffects": false`) 일 때만 허용. rolldown 의
         // `DeterminedSideEffects::UserDefined(false)` 와 동일 게이트 — user 가 명시한
@@ -2757,9 +2760,9 @@ pub fn emitModuleWithHolderReservations(
     if (!options.dev_mode and options.synchronous_module_environment == null) {
         const merge_skip = if (metadata) |*m| @as(?*const std.DynamicBitSet, &m.skip_nodes) else null;
         if (module.semantic) |semantic| {
-            try @import("../linking/strict_function_context.zig").mergeOutputDeclarations(transformer.ast, semantic, root, merge_skip, arena_alloc);
+            try @import("../linking/strict_function_context.zig").mergeOutputDeclarations(transformer.ast, semantic, root, merge_skip, arena_alloc, !options.decl_coalesce_disabled);
         } else {
-            @import("../../../transformer/minify.zig").mergeDecls(transformer.ast, root, merge_skip, arena_alloc);
+            @import("../../../transformer/minify.zig").mergeDeclsWithPolicy(transformer.ast, root, merge_skip, &.{}, arena_alloc, !options.decl_coalesce_disabled);
         }
     }
 

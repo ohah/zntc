@@ -3,6 +3,7 @@
 const std = @import("std");
 const types = @import("../domain/types.zig");
 const Allocator = std.mem.Allocator;
+const Trace = @import("runtime.zig").Trace;
 
 /// `plugin.ResolvedModule` (union(enum)) 의 tag 로 사용되는 namespace 분류.
 ///
@@ -78,8 +79,8 @@ pub const ReadFileCache = struct {
     context: *anyopaque,
     destroyFn: *const fn (*anyopaque, Allocator) void,
     preopenFn: *const fn (*anyopaque, std.Io, Allocator, []const u8) void,
-    readFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize) FsError!LoadedModule,
-    readStatFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize) FsError!LoadedModuleWithStat,
+    readFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModule,
+    readStatFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModuleWithStat,
 
     pub fn deinit(self: ReadFileCache, allocator: Allocator) void {
         self.destroyFn(self.context, allocator);
@@ -87,11 +88,11 @@ pub const ReadFileCache = struct {
     pub fn preopenDir(self: ReadFileCache, io: std.Io, a: Allocator, dir: []const u8) void {
         self.preopenFn(self.context, io, a, dir);
     }
-    pub fn readFile(self: ReadFileCache, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize) FsError!LoadedModule {
-        return self.readFn(self.context, io, a, contents, path, limit);
+    pub fn readFile(self: ReadFileCache, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModule {
+        return self.readFn(self.context, io, a, contents, path, limit, trace);
     }
-    pub fn readFileWithStat(self: ReadFileCache, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize) FsError!LoadedModuleWithStat {
-        return self.readStatFn(self.context, io, a, contents, path, limit);
+    pub fn readFileWithStat(self: ReadFileCache, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModuleWithStat {
+        return self.readStatFn(self.context, io, a, contents, path, limit, trace);
     }
 
     pub fn create(comptime Cache: type, allocator: Allocator) !ReadFileCache {
@@ -106,11 +107,11 @@ pub const ReadFileCache = struct {
             fn preopen(ctx: *anyopaque, io: std.Io, a: Allocator, dir: []const u8) void {
                 get(ctx).preopenDir(io, a, dir);
             }
-            fn read(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize) FsError!LoadedModule {
-                return get(ctx).readFile(io, a, contents, path, limit);
+            fn read(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModule {
+                return get(ctx).readFile(io, a, contents, path, limit, trace);
             }
-            fn readStat(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize) FsError!LoadedModuleWithStat {
-                return get(ctx).readFileWithStat(io, a, contents, path, limit);
+            fn readStat(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModuleWithStat {
+                return get(ctx).readFileWithStat(io, a, contents, path, limit, trace);
             }
         };
         const cache = try allocator.create(Cache);

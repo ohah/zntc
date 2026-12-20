@@ -100,9 +100,11 @@ pub const InputHasher = struct {
 ///   emit_module_pass 의 per-module 결과 (dev_codes / compiled_cache entry) 는 동일하므로
 ///   module-level cache key 에 영향 없음. dev_mode incremental rebuild 가 first=false 만
 ///   set 해도 first build 의 entry 와 동일 input_hash → cache hit.
-const expected_emit_options_field_count: usize = 69;
+const expected_emit_options_field_count: usize = 71;
 const intentionally_unhashed_fields = [_][]const u8{
     "skip_bundle_output",
+    // Per-build counters affect diagnostics only.
+    "dead_toplevel_audit",
     // PR-3b-i: 어느 청크를 outputs 로 쓸지(chunk 선택)만 거르고 per-module 컴파일 결과는
     // 동일하므로 module-level cache key 와 무관 (skip_bundle_output 과 동일 성격).
     "restrict_to_chunk",
@@ -187,6 +189,7 @@ pub fn hashEmitOptions(h: *InputHasher, options: *const EmitOptions) void {
     }
     h.addBool(options.minify_whitespace);
     h.addBool(options.minify_syntax);
+    h.addBool(options.decl_coalesce_disabled);
     h.addBool(options.minify_identifiers);
     // sourcemap: SourceMapOptions — 하위 필드 각각 해시. lazy 는 emit 경로 분기
     // (JSON vs builder 이관) → cache 키 분리 필수.
@@ -736,4 +739,16 @@ test "native default self-import paths exclude module caching and hash physical 
     try std.testing.expectEqual(selected, computeOptionsHash(&options));
     options.native_self_default_import.?.quoted_specifier = "\"./renamed.mjs\"";
     try std.testing.expect(selected != computeOptionsHash(&options));
+}
+
+test "export coalescing policy affects both cache keys but audit ownership does not" {
+    const baseline: EmitOptions = .{};
+    var candidate = baseline;
+    var audit: @import("../../../transformer/minify.zig").DeadToplevelAudit = .{ .trace = .{} };
+    candidate.dead_toplevel_audit = &audit;
+    try std.testing.expectEqual(computeOptionsHash(&baseline), computeOptionsHash(&candidate));
+    try std.testing.expectEqual(computeDiskOptionsHash(&baseline), computeDiskOptionsHash(&candidate));
+    candidate.decl_coalesce_disabled = true;
+    try std.testing.expect(computeOptionsHash(&baseline) != computeOptionsHash(&candidate));
+    try std.testing.expect(computeDiskOptionsHash(&baseline) != computeDiskOptionsHash(&candidate));
 }

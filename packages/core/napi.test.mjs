@@ -6,6 +6,7 @@
  */
 
 import { describe, it, after } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { join, dirname } from 'node:path';
@@ -146,6 +147,37 @@ describe('@zntc/core buildSync NAPI (Node.js)', () => {
   // stateless 라 singleton.
   const utf8 = new TextDecoder('utf-8');
   const decode = (file) => utf8.decode(file.contents);
+
+  it('debug categories stay local to the build, including subsequent standalone transpilation', () => {
+    const probe = spawnSync(
+      process.execPath,
+      [
+        '--input-type=commonjs',
+        '-e',
+        `
+      const native = require(process.argv[1]);
+      const entryPoints = [process.argv[2]];
+      for (const debug of [[], ['dead_toplevel_audit'], []]) {
+        console.error('BUILD');
+        const result = native.buildSync({entryPoints, debug, minifySyntax:true});
+        if (result.errors.length || !result.outputFiles.length) throw Error('build failed');
+        console.error('TRANSPILE');
+        native.transpile('const x = 1;', 'probe.ts', '{"minifySyntax":true}');
+      }
+    `,
+        addonPath,
+        join(dir, 'entry.ts'),
+      ],
+      { encoding: 'utf8', env: { ...process.env, ZNTC_DEBUG: '' } },
+    );
+    assert.equal(probe.status, 0, probe.stderr);
+    const sections = probe.stderr.split(/^(?:BUILD|TRANSPILE)$/m).slice(1);
+    assert.deepEqual(
+      sections.map((text) => text.includes('[dead_toplevel_audit]')),
+      [false, false, true, false, false, false],
+      probe.stderr,
+    );
+  });
 
   it('기본 번들링', () => {
     const result = native.buildSync({

@@ -48,6 +48,19 @@ const File = struct {
         return self.owner == .host or self.owner == .compiler;
     }
 
+    // Compiler passes reached by a bundle must use the graph's diagnostic
+    // sink too. Standalone host setup stays outside the passes.
+    fn pass(self: File) bool {
+        if (self.owner != .compiler) return false;
+        return eq(self.path, "src/transpile.zig") or starts(self.path, "src/transformer/") or
+            starts(self.path, "src/parser/") or starts(self.path, "src/lexer/") or
+            starts(self.path, "src/semantic/") or starts(self.path, "src/codegen/");
+    }
+
+    fn isolated(self: File) bool {
+        return self.core() or self.pass();
+    }
+
     fn core(self: File) bool {
         return self.owner == .domain or self.owner == .application or self.owner == .port;
     }
@@ -75,6 +88,7 @@ fn checkImport(source: File, target: []const u8) ?Rule {
     // Resolve from a common repository root. A trip through ../bundler must not
     // turn a forbidden internal dependency into an unrelated compiler import.
     if (!starts(target, bundler_root)) {
+        if (source.isolated() and among(target, &.{ "src/env_flag.zig", "src/debug_log.zig" })) return .host;
         if (source.external()) {
             // Do not route a production dependency through an unaudited helper.
             if (testPath(target)) return .tests;
@@ -83,7 +97,6 @@ fn checkImport(source: File, target: []const u8) ?Rule {
             }
             return .host;
         }
-        if (source.core() and among(target, &.{ "src/env_flag.zig", "src/debug_log.zig" })) return .host;
         if (!starts(target, "src/")) return .host;
         const sibling = target["src/".len..];
         const component = std.mem.sliceTo(sibling, '/');
@@ -135,6 +148,7 @@ fn diskAccess(file: []const u8) bool {
 fn checkMember(source: File, name: []const u8) ?Rule {
     const file = source.name;
     if (!eq(file, "application/lifecycle.zig") and among(name, &.{ "runBuildStart", "runBuildEnd", "runCloseBundle" })) return .lifecycle;
+    if (source.isolated() and among(name, &.{ "log", "getCpuCount", "env_flag", "debug", "debug_log", "initFromEnv", "captureEnviron", "initDiagnostics" })) return .host;
     if (source.external()) {
         // A facade re-export or a type alias must not give a host a second
         // owner for retained graphs, compiled modules, or rename snapshots.
@@ -147,9 +161,8 @@ fn checkMember(source: File, name: []const u8) ?Rule {
         })) return .incremental;
         if (source.owner == .host and eq(name, "ModuleGraph")) return .incremental;
         if (source.owner == .host and eq(name, "ResolveCache")) return .incremental;
-        return null;
+        if (!source.pass()) return null;
     }
-    if (source.core() and among(name, &.{ "log", "getCpuCount", "env_flag", "debug", "debug_log", "initFromEnv", "captureEnviron", "initDiagnostics" })) return .host;
     if (!diskAccess(file) and among(name, &.{ "posix", "process", "getenv" })) return .host;
     if (!diskAccess(file) and among(name, &.{
         "Dir",                  "File",                      "cwd",            "readFileAlloc",      "readFileAllocOptions", "writeFile",         "writeFileAbsolute", "createFileAtomic",  "openFile",            "openFileAbsolute",
@@ -162,10 +175,24 @@ fn checkMember(source: File, name: []const u8) ?Rule {
     return null;
 }
 
+fn importTarget(a: Allocator, file: File, raw: []u8) !?[]const u8 {
+    if (!std.mem.endsWith(u8, raw, ".zig")) return null;
+    std.mem.replaceScalar(u8, raw, '\\', '/');
+    if (std.fs.path.isAbsolutePosix(raw) or std.fs.path.isAbsoluteWindows(raw)) return null;
+    return try std.fs.path.resolvePosix(a, &.{ std.fs.path.dirnamePosix(file.path) orelse ".", raw });
+}
+
 fn violation(a: Allocator, tree: *const Ast, file: File, pos: u32) !?Rule {
+    if (tree.tokenTag(pos) == .keyword_extern and (!file.external() or file.pass()) and !diskAccess(file.name)) {
+        // An extern struct or union specifies layout, not a foreign symbol.
+        switch (tree.tokenTag(pos + 1)) {
+            .keyword_struct, .keyword_union => {},
+            else => return .host,
+        }
+    }
     if (tree.tokenTag(pos) == .builtin) {
         const builtin = tree.tokenSlice(pos);
-        if (!file.external() and !diskAccess(file.name)) {
+        if ((!file.external() or file.pass()) and !diskAccess(file.name)) {
             if (among(builtin, &.{ "@cImport", "@extern" })) return .host;
             if (eq(builtin, "@embedFile")) return .filesystem;
         }
@@ -174,10 +201,7 @@ fn violation(a: Allocator, tree: *const Ast, file: File, pos: u32) !?Rule {
         const raw = try std.zig.string_literal.parseAlloc(a, tree.tokenSlice(pos + 2));
         if (among(raw, &.{ "std", "builtin" })) return null;
         if (file.external() and among(raw, &.{ "build_options", "napi_c", "zntc_lib" })) return null;
-        if (!std.mem.endsWith(u8, raw, ".zig")) return .host;
-        std.mem.replaceScalar(u8, raw, '\\', '/');
-        if (std.fs.path.isAbsolutePosix(raw) or std.fs.path.isAbsoluteWindows(raw)) return .host;
-        const target = try std.fs.path.resolvePosix(a, &.{ std.fs.path.dirnamePosix(file.path) orelse ".", raw });
+        const target = try importTarget(a, file, raw) orelse return .host;
         return checkImport(file, target);
     }
     if (tree.tokenTag(pos) != .identifier or pos == 0 or tree.tokenTag(pos - 1) != .period) return null;
@@ -193,11 +217,15 @@ fn violation(a: Allocator, tree: *const Ast, file: File, pos: u32) !?Rule {
     }
     // Keep assertions and safety checks. Taking the debug namespace by
     // alias would also expose print(), so only allow these specific members.
-    if (file.core() and eq(name, "debug")) {
+    if (file.isolated() and eq(name, "debug")) {
+        // Optimization mode enum literals have no receiver.
+        if (pos >= 2 and (tree.tokenTag(pos - 2) == .equal_equal or tree.tokenTag(pos - 2) == .bang_equal)) return null;
         if (tree.tokenTag(pos + 1) == .period and tree.tokenTag(pos + 2) == .identifier and
             among(try identifier(a, tree, pos + 2), &.{ "assert", "panic", "runtime_safety" })) return null;
-        if (pos >= 4 and eq(tree.tokenSlice(pos - 4), "addCategories") and tree.tokenTag(pos - 3) == .l_paren and
-            eq(tree.tokenSlice(pos - 2), "opts") and tree.tokenTag(pos + 1) == .r_paren) return null;
+        // BundleOptions.debug is a list of category names, not std.debug.
+        if (file.owner == .application and pos >= 4 and eq(tree.tokenSlice(pos - 4), "self") and
+            tree.tokenTag(pos - 3) == .period and eq(tree.tokenSlice(pos - 2), "options") and
+            tree.tokenTag(pos + 1) == .r_paren) return null;
     }
     // A cwd option is data. Dir.cwd, its aliases and direct calls remain forbidden.
     if (eq(name, "cwd") and (tree.tokenTag(pos + 1) == .equal or
@@ -242,21 +270,125 @@ fn mark(a: Allocator, tree: *const Ast, decls: []Decl, names: *const std.StringH
     }
 }
 
-// Decode common static @field spellings, including a literal split by ++.
+// Follow file-local constants in static @field names and TsConfig aliases.
 // Generic field iteration over e.g. visitor tables has no fixed member name.
-fn fieldName(a: Allocator, tree: *const Ast, node: Ast.Node.Index) std.zig.string_literal.ParseError!?[]const u8 {
-    switch (tree.nodeTag(node)) {
-        .string_literal => return try std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tree.nodeMainToken(node))),
-        .grouped_expression => return fieldName(a, tree, tree.nodeData(node).node_and_token[0]),
-        .array_cat => {
-            const left, const right = tree.nodeData(node).node_and_node;
-            const prefix = try fieldName(a, tree, left) orelse return null;
-            const suffix = try fieldName(a, tree, right) orelse return null;
-            return try std.mem.concat(a, u8, &.{ prefix, suffix });
-        },
-        else => return null,
+const Constants = struct {
+    const Binding = struct { start: u32, end: u32, container: ?Ast.Node.Index, init: Ast.Node.Index };
+    const Value = union(enum) { unknown, string: []const u8, container: Ast.Node.Index, config_module, ts_config };
+    a: Allocator,
+    tree: *const Ast,
+    file: File,
+    indexed: bool = false,
+    bindings: std.StringHashMapUnmanaged(std.ArrayList(Binding)) = .empty,
+
+    fn index(self: *Constants) !void {
+        const tree = self.tree;
+        for (tree.nodes.items(.tag), 0..) |_, idx| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(idx));
+            var buffer: [2]Ast.Node.Index = undefined;
+            const container = tree.fullContainerDecl(&buffer, node);
+            const members = if (container) |c| c.ast.members else tree.blockStatements(&buffer, node) orelse continue;
+            for (members) |member| {
+                const decl = tree.fullVarDecl(member) orelse continue;
+                if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) continue;
+                const init = decl.ast.init_node.unwrap() orelse continue;
+                const name = try identifier(self.a, tree, decl.ast.mut_token + 1);
+                const slot = try self.bindings.getOrPut(self.a, name);
+                if (!slot.found_existing) slot.value_ptr.* = .empty;
+                // Container declarations may be used before their definition.
+                try slot.value_ptr.append(self.a, .{
+                    .start = if (container != null) tree.firstToken(node) else tree.lastToken(member) + 1,
+                    .end = tree.lastToken(node),
+                    .container = if (container != null) node else null,
+                    .init = init,
+                });
+            }
+        }
+        self.indexed = true;
     }
-}
+
+    fn lookup(self: *Constants, pos: u32) !?Ast.Node.Index {
+        if (!self.indexed) try self.index();
+        const candidates = self.bindings.get(try identifier(self.a, self.tree, pos)) orelse return null;
+        var best: ?Binding = null;
+        for (candidates.items) |binding| {
+            if (pos < binding.start or pos > binding.end) continue;
+            if (best == null or binding.start > best.?.start) best = binding;
+        }
+        return if (best) |binding| binding.init else null;
+    }
+
+    fn resolveMember(self: *Constants, lhs: Ast.Node.Index, name: []const u8, remaining: *usize) std.zig.string_literal.ParseError!Value {
+        const owner = try self.resolve(lhs, remaining);
+        if (owner == .config_module and eq(name, "TsConfig")) return .ts_config;
+        if (owner != .container) return .unknown;
+        if (!self.indexed) try self.index();
+        const candidates = self.bindings.get(name) orelse return .unknown;
+        for (candidates.items) |binding| {
+            if (binding.container == owner.container) return self.resolve(binding.init, remaining);
+        }
+        return .unknown;
+    }
+
+    fn resolve(self: *Constants, node: Ast.Node.Index, remaining: *usize) std.zig.string_literal.ParseError!Value {
+        // Bound both cyclic aliases and repeated expansion via ++.
+        if (remaining.* == 0) return .unknown;
+        remaining.* -= 1;
+        const tree = self.tree;
+        const pos = tree.nodeMainToken(node);
+        switch (tree.nodeTag(node)) {
+            .identifier => return self.resolve(try self.lookup(pos) orelse return .unknown, remaining),
+            .string_literal => return .{ .string = try std.zig.string_literal.parseAlloc(self.a, tree.tokenSlice(pos)) },
+            .grouped_expression => return self.resolve(tree.nodeData(node).node_and_token[0], remaining),
+            .@"comptime" => return self.resolve(tree.nodeData(node).node, remaining),
+            .array_cat => {
+                const left, const right = tree.nodeData(node).node_and_node;
+                const prefix = try self.resolve(left, remaining);
+                if (prefix != .string) return .unknown;
+                const suffix = try self.resolve(right, remaining);
+                if (suffix != .string) return .unknown;
+                return .{ .string = try std.mem.concat(self.a, u8, &.{ prefix.string, suffix.string }) };
+            },
+            .field_access => {
+                const lhs, const token = tree.nodeData(node).node_and_token;
+                return self.resolveMember(lhs, try identifier(self.a, tree, token), remaining);
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                var buffer: [2]Ast.Node.Index = undefined;
+                const args = tree.builtinCallParams(&buffer, node).?;
+                if (eq(tree.tokenSlice(pos), "@import") and args.len == 1 and tree.nodeTag(args[0]) == .string_literal) {
+                    const raw = try std.zig.string_literal.parseAlloc(self.a, tree.tokenSlice(tree.nodeMainToken(args[0])));
+                    const target = try importTarget(self.a, self.file, raw) orelse return .unknown;
+                    if (eq(target, "src/config.zig")) return .config_module;
+                }
+                if (eq(tree.tokenSlice(pos), "@field") and args.len == 2) {
+                    const name = try self.resolve(args[1], remaining);
+                    if (name == .string) return self.resolveMember(args[0], name.string, remaining);
+                }
+                if (eq(tree.tokenSlice(pos), "@as") and args.len == 2) return self.resolve(args[1], remaining);
+            },
+            else => {
+                var buffer: [2]Ast.Node.Index = undefined;
+                if (tree.fullContainerDecl(&buffer, node) != null) return .{ .container = node };
+            },
+        }
+        return .unknown;
+    }
+
+    fn value(self: *Constants, node: Ast.Node.Index) !Value {
+        var remaining: usize = 128;
+        return self.resolve(node, &remaining);
+    }
+
+    // TsConfig.PathEntry and parseFromString are pure. A blanket ban on
+    // .load would also reject legitimate atomic and module-cache reads.
+    fn configRead(self: *Constants, lhs: Ast.Node.Index, name: []const u8) !bool {
+        if (!self.file.isolated() or !among(name, &.{
+            "load", "loadFromPath", "loadForBuild", "findTsconfigUpward", "findTsconfigTracking", "autodiscoverFromEntry",
+        })) return false;
+        return try self.value(lhs) == .ts_config;
+    }
+};
 
 fn inspect(a: Allocator, path: []const u8, source: [:0]const u8, report: bool) !?Rule {
     const file = File.classify(path) orelse {
@@ -287,7 +419,8 @@ fn inspect(a: Allocator, path: []const u8, source: [:0]const u8, report: bool) !
     // A pub struct may contain nested test blocks. Do not mark its test
     // references as production dependencies or skip the rest of the struct.
     var tests: TestEnds = .empty;
-    var fields: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var constants: Constants = .{ .a = a, .tree = &tree, .file = file };
+    var fields: std.AutoHashMapUnmanaged(u32, Rule) = .empty;
     for (tree.nodes.items(.tag), 0..) |tag, idx| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(idx));
         if (tag == .test_decl) {
@@ -299,13 +432,22 @@ fn inspect(a: Allocator, path: []const u8, source: [:0]const u8, report: bool) !
                 if (tree.tokenTag(i) != .identifier) continue;
                 if (names.get(try identifier(a, &tree, i))) |other| decls[other].test_used = true;
             }
+        } else if (tag == .field_access and file.isolated()) {
+            const lhs, const pos = tree.nodeData(node).node_and_token;
+            if (try constants.configRead(lhs, try identifier(a, &tree, pos))) try fields.put(a, pos, .filesystem);
         } else if (tag == .builtin_call_two or tag == .builtin_call_two_comma) {
             const pos = tree.nodeMainToken(node);
             if (!eq(tree.tokenSlice(pos), "@field")) continue;
             var buffer: [2]Ast.Node.Index = undefined;
             const args = tree.builtinCallParams(&buffer, node).?;
             if (args.len != 2) continue;
-            if (try fieldName(a, &tree, args[1])) |member| try fields.put(a, pos, member);
+            const member = try constants.value(args[1]);
+            if (member != .string) continue;
+            if (checkMember(file, member.string)) |rule| {
+                try fields.put(a, pos, rule);
+            } else if (try constants.configRead(args[0], member.string)) {
+                try fields.put(a, pos, .filesystem);
+            }
         }
     }
     try mark(a, &tree, decls, &names, &tests, true);
@@ -320,10 +462,7 @@ fn inspect(a: Allocator, path: []const u8, source: [:0]const u8, report: bool) !
                 pos = tests.get(pos).?;
                 continue;
             }
-            const rule_at_pos = if (tree.tokenTag(pos) == .builtin and fields.contains(pos))
-                checkMember(file, fields.get(pos).?)
-            else
-                try violation(a, &tree, file, pos);
+            const rule_at_pos: ?Rule = if (fields.get(pos)) |rule| rule else try violation(a, &tree, file, pos);
             if (rule_at_pos) |rule| {
                 if (!report) return rule;
                 const line = std.mem.count(u8, source[0..tree.tokenStart(pos)], "\n") + 1;
@@ -387,6 +526,19 @@ fn verifyRules(a: Allocator) !usize {
         .{ "domain/a.zig", "const spawn = std.process.run;", .host },
         .{ "application/a.zig", "const read = std.posix.read;", .host },
         .{ "ports/a.zig", "const env = std.c.getenv;", .host },
+        .{ "domain/a.zig", "pub extern \"c\" fn getenv(name: [*:0]const u8) ?[*:0]u8;", .host },
+        .{ "application/a.zig", "extern fn hidden() void;", .host },
+        .{ "ports/a.zig", "extern var environ: [*:null]?[*:0]u8;", .host },
+        .{ "domain/a.zig", "const T = extern struct { tag: u32, value: extern union { x: u32, y: f32 } };", null },
+        .{ "domain/a.zig", "extern \"c\" fn getenv(name: [*:0]const u8) ?[*:0]u8; test { _ = getenv; }", null },
+        .{ "adapters/filesystem/filesystem.zig", "extern \"zntc_fs\" fn readFile(ptr: u32, len: u32) u64;", null },
+        .{ "domain/a.zig", "pub const read = @import(\"../../config.zig\").TsConfig.loadForBuild;", .filesystem },
+        .{ "ports/a.zig", "const cfg = @import(\"../../util/../config.zig\"); const T = cfg.TsConfig; const f = T.load;", .filesystem },
+        .{ "application/a.zig", "const T = @field(@import(\"../../config.zig\"), \"TsConfig\"); const method = \"loadFromPath\"; const read = @field(T, method);", .filesystem },
+        .{ "domain/a.zig", "const T = @import(\"../../config.zig\").TsConfig; fn read() void { _ = (T).findTsconfigTracking; }", .filesystem },
+        .{ "domain/a.zig", "const T = @import(\"../../config.zig\").TsConfig; const Path = T.PathEntry; const parse = T.parseFromString; test { _ = T.load; }", null },
+        .{ "domain/a.zig", "fn read(cache: anytype) void { _ = cache.load(); _ = cache.loadForBuild(); }", null },
+        .{ "src/cli/a.zig", "const read = @import(\"../config.zig\").TsConfig.loadForBuild;", null },
         .{ "domain/a.zig", "const io = @cImport({ @cInclude(\"stdio.h\"); });", .host },
         .{ "domain/a.zig", "const dir = @field(@import(\"std\").Io, \"Dir\");", .filesystem },
         .{ "application/a.zig", "const f = @field(hooks, \"runCloseBundle\");", .lifecycle },
@@ -403,6 +555,17 @@ fn verifyRules(a: Allocator) !usize {
         .{ "ports/runtime.zig", "const setup = @field(host, \"captureEnviron\");", .host },
         .{ "domain/a.zig", "const t = @import(\"std\").Thread; const cpu = t.getCpuCount;", .host },
         .{ "application/a.zig", "const cpu = @field(std.Thread, (\"getCpu\" ++ \"Count\"));", .host },
+        .{ "domain/a.zig", "const name = \"getCpuCount\"; pub const cpu = @field(@import(\"std\").Thread, name);", .host },
+        .{ "domain/a.zig", "const cpu = @field(std.Thread, name); const name: []const u8 = \"get\" ++ part; const part = \"CpuCount\";", .host },
+        .{ "application/a.zig", "fn f() void { const name = \"getCpuCount\"; _ = @field(std.Thread, @as([]const u8, @\"name\")); }", .host },
+        .{ "ports/a.zig", "const P = struct { const f = @field(dir, method); const method = \"writeFile\"; };", .filesystem },
+        .{ "domain/a.zig", "const Names = struct { const cpu = \"getCpuCount\"; }; pub const count = @field(std.Thread, Names.cpu);", .host },
+        .{ "domain/a.zig", "const X = struct { const name = \"getCpuCount\"; }; const Y = struct { const name = \"safe\"; }; const f = @field(x, Y.name);", null },
+        .{ "domain/a.zig", "const Lib = struct { const T = @import(\"../../config.zig\").TsConfig; }; const f = Lib.T.autodiscoverFromEntry;", .filesystem },
+        .{ "application/a.zig", "const T = @import(\"../../config.zig\").TsConfig; const f = T.findTsconfigUpward;", .filesystem },
+        .{ "domain/a.zig", "fn f() void { const name = \"safe\"; _ = @field(x, name); } test { const name = \"getCpuCount\"; _ = @field(std.Thread, name); }", null },
+        .{ "domain/a.zig", "test { const name = \"safe\"; _ = @field(x, name); } fn f() void { const name = \"getCpuCount\"; _ = @field(std.Thread, name); }", .host },
+        .{ "src/cli/watch.zig", "const method = \"initWithGraph\"; const ctor = @field(B, method);", .incremental },
         .{ "ports/a.zig", "const env = @import(\"../../util/../env_flag.zig\");", .host },
         .{ "domain/a.zig", "const flags = lib.@\"env_\\x66lag\";", .host },
         .{ "domain/a.zig", "const warn = std.log.warn;", .host },
@@ -427,6 +590,21 @@ fn verifyRules(a: Allocator) !usize {
         .{ "src/app/mod.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
         .{ "src/app/mod.zig", "const disk = @import(\"../bundler/mod.zig\").DiskOutput;", null },
         .{ "src/app/build.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
+        .{ "src/transformer/pass.zig", "const log = @import(\"../debug_log.zig\");", .host },
+        .{ "src/parser/ast.zig", "const print = std.debug.print;", .host },
+        .{ "src/codegen/pass.zig", "const flags = lib.env_flag;", .host },
+        .{ "src/semantic/pass.zig", "const warn = std.log.warn;", .host },
+        .{ "src/transpile.zig", "fn f() void { std.debug.assert(true); }", null },
+        .{ "src/transpile.zig", "const r = std.Io.Dir.cwd;", .filesystem },
+        .{ "src/transformer/pass.zig", "const path = @import(\"../config.zig\").TsConfig.loadFromPath;", .filesystem },
+        .{ "src/transformer/pass.zig", "const env = @field(std.posix, \"getenv\");", .host },
+        .{ "src/semantic/pass.zig", "const command = std.process.run;", .host },
+        .{ "src/parser/ast.zig", "pub extern \"c\" fn getenv([*:0]const u8) ?[*:0]u8;", .host },
+        .{ "src/codegen/pass.zig", "const input = @embedFile(\"data.txt\");", .filesystem },
+        .{ "src/lexer/pass.zig", "const ffi = @cImport({});", .host },
+        .{ "src/main.zig", "const command = std.process.run;", null },
+        .{ "application/a.zig", "const t = runtime.traceForBuild(self.options.debug);", null },
+        .{ "application/a.zig", "const t = runtime.traceForBuild(std.debug);", .host },
         .{ "src/transformer/pass.zig", "const x = @import(\"../bundler/domain/types.zig\");", null },
         .{ "src/transformer/pass.zig", "const ctor = b.initResolveCacheFromOptions;", .incremental },
         .{ "packages/core/src/napi/plugin_bridge.zig", "const ResolveCache = bundler_mod.ResolveCache; fn f(rc: *ResolveCache) void { _ = rc; }", null },

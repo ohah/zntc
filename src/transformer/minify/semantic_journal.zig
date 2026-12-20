@@ -635,7 +635,7 @@ pub const SemanticJournal = struct {
             if (event.source_owner) |owner| {
                 if (editor.scope_owner_map.get(event.source) != owner) return error.ScopeOwnerConflict;
                 if (reachable.contains(event.source)) {
-                    if (@import("builtin").is_test) std.debug.print("R1_OWNER_ALIAS source={d}:{s} target={d}:{s} owner={d} program={s}\n", .{ event.source, @tagName(ast.nodes.items[event.source].tag), event.target, @tagName(ast.nodes.items[event.target].tag), owner, ast.source });
+                    if (@import("builtin").is_test) ast.emitDiagnostic(.raw, "R1_OWNER_ALIAS source={d}:{s} target={d}:{s} owner={d} program={s}\n", .{ event.source, @tagName(ast.nodes.items[event.source].tag), event.target, @tagName(ast.nodes.items[event.target].tag), owner, ast.source });
                     return error.ScopeOwnerConflict;
                 }
                 try editor.remapScopeOwnerAfterInPlaceRewrite(source_node, target_node);

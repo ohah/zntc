@@ -7,6 +7,7 @@ const trace = @import("../../../codegen/source_map_trace.zig");
 pub const Mapping = sourcemap.Mapping;
 
 pub const Options = struct {
+    runtime: @import("../../ports/runtime.zig").Snapshot = .{},
     minify_whitespace: bool = false,
     source_maps: bool = false,
     /// Complete artifact -> original Source coordinates, after wrapper/hole
@@ -36,7 +37,7 @@ pub const Result = struct {
 /// names/syntax have already been selected and are not requested again. The
 /// requested whitespace policy is preserved by this final output pass.
 pub fn lower(allocator: std.mem.Allocator, code: []const u8, filename: []const u8, options: Options) !Result {
-    var compiled = try @import("../../../transpile.zig").transpile(allocator, code, filename, .{
+    var compiled = try @import("../../../transpile.zig").transpileWithRuntime(allocator, code, filename, .{
         .unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5),
         .platform = options.platform,
         .minify_whitespace = options.minify_whitespace,
@@ -44,7 +45,7 @@ pub fn lower(allocator: std.mem.Allocator, code: []const u8, filename: []const u
         // No footer: the owning chunk chooses its physical map filename later.
         .sourcemap_output_filename = "",
         .artifact_generator_runtime = options.generator_runtime,
-    });
+    }, options.runtime);
     defer compiled.deinit(allocator);
     // Public transpile can return semantic diagnostics together with bytes.
     // Compiler artifacts must never publish such a partially valid result.

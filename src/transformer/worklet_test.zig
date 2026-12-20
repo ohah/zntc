@@ -132,7 +132,7 @@ test "Worklet: generated factory locals keep exact semantic coverage" {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("worklet-factory-locals.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("worklet-factory-locals.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 }
 
@@ -546,7 +546,7 @@ fn checkWorkletClassFactoryExactCoverage(
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict(target_name, &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict(target_name, &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 
     const class_factory_output_name = try std.fmt.allocPrint(allocator, "{s}__classFactory", .{class_name});
@@ -790,7 +790,7 @@ fn checkBlockFunctionWorkletSemanticEdit(is_module: bool) !void {
         },
     );
     defer report.deinit(allocator);
-    if (!report.hasCompleteExactCoverage()) coverage.printStrict("worklet-block-function.ts", &report);
+    if (!report.hasCompleteExactCoverage()) @import("../bundler/adapters/symbol_reports.zig").printStrict("worklet-block-function.ts", &report);
     try std.testing.expect(report.hasCompleteExactCoverage());
 }
 

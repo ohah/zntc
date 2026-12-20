@@ -142,14 +142,14 @@ pub fn validateContext(ast: *const ast_mod.Ast, semantic: anytype, allocator: st
 
 /// Keep each validated factory declaration as the emitter's exact producer
 /// anchor. Ordinary declarations can still merge around these live boundaries.
-pub fn mergeOutputDeclarations(ast: *ast_mod.Ast, semantic: anytype, root: NodeIndex, skip_nodes: ?*const std.DynamicBitSet, allocator: std.mem.Allocator) !void {
+pub fn mergeOutputDeclarations(ast: *ast_mod.Ast, semantic: anytype, root: NodeIndex, skip_nodes: ?*const std.DynamicBitSet, allocator: std.mem.Allocator, coalesce_exports: bool) !void {
     var preserved: std.ArrayList(NodeIndex) = .empty;
     defer preserved.deinit(allocator);
     for (semantic.strict_output_context.functions) |role| {
         if (role.kind == .factory) try preserved.append(allocator, role.declaration);
     }
     if (preserved.items.len != 0) try validateContext(ast, semantic, allocator);
-    @import("../../../transformer/minify.zig").mergeDeclsPreserving(ast, root, skip_nodes, preserved.items, allocator);
+    @import("../../../transformer/minify.zig").mergeDeclsWithPolicy(ast, root, skip_nodes, preserved.items, allocator, coalesce_exports);
 }
 
 pub fn remapProgram(context: *OutputContext, previous: NodeIndex, next: NodeIndex) !void {
@@ -1170,8 +1170,8 @@ test "strict adjacent factories keep their actual declaration owners through emi
         const current = module.semantic.?;
         try validateContext(ast, current, allocator);
         const roles = try allocator.dupe(Role, current.strict_output_context.functions);
-        try mergeOutputDeclarations(ast, current, root, null, allocator);
-        try mergeOutputDeclarations(ast, current, root, null, allocator);
+        try mergeOutputDeclarations(ast, current, root, null, allocator, true);
+        try mergeOutputDeclarations(ast, current, root, null, allocator, true);
         try std.testing.expectEqualDeep(roles, current.strict_output_context.functions);
         try std.testing.expectEqual(owner, module.semantic.?.captureOwnerToken());
         for (roles) |role| {

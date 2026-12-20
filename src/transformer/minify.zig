@@ -32,7 +32,7 @@ const ast_walk = @import("../parser/ast_walk.zig");
 const numeric = @import("minify/numeric.zig");
 const unused_expr = @import("minify/unused_expr.zig");
 const string_escape = @import("../string_escape.zig");
-const debug_log = @import("../debug_log.zig");
+const Trace = @import("../bundler/ports/runtime.zig").Trace;
 const module_parser = @import("../parser/module.zig");
 
 // RFC #3411 PR-1: bundle-context `export const X=...` 는 codegen 이 bare
@@ -44,7 +44,6 @@ const module_parser = @import("../parser/module.zig");
 // 이라 build-mode 무관 안전. 측정: effect −2.0%, 전수 144-lib 회귀 0,
 // 27 lib 개선. `ZNTC_NO_DECL_COALESCE` 는 kill-switch (회귀 시 강제 비활성
 // → pre-PR byte-identical). force-ON 미제공 (footgun 회피).
-const decl_coalesce_disabled = @import("../env_flag.zig").Once("ZNTC_NO_DECL_COALESCE");
 
 /// statement 노드를 "병합 가능한 내부 variable_declaration + export 여부" 로
 /// 해석. plain `.variable_declaration` → {ni, is_export=false}. flag on 시
@@ -54,11 +53,11 @@ const decl_coalesce_disabled = @import("../env_flag.zig").Once("ZNTC_NO_DECL_COA
 /// null (비대상 — 안전 우선).
 const MergeableDecl = struct { vardecl_ni: u32, is_export: bool };
 
-fn resolveMergeableVarDecl(ast: *const Ast, ni: u32) ?MergeableDecl {
+fn resolveMergeableVarDecl(ast: *const Ast, ni: u32, coalesce_exports: bool) ?MergeableDecl {
     if (ni >= ast.nodes.items.len) return null;
     const node = ast.nodes.items[ni];
     if (node.tag == .variable_declaration) return .{ .vardecl_ni = ni, .is_export = false };
-    if (decl_coalesce_disabled.enabled()) return null;
+    if (!coalesce_exports) return null;
     if (node.tag != .export_named_declaration) return null;
     // 방어: 파서 불변상 export_named_declaration 은 항상 6슬롯이나, 코드베이스
     // 관례(metadata.zig/binding_scanner.zig 의 `e+N >= len` 가드)와 일치시켜
@@ -81,6 +80,7 @@ fn resolveMergeableVarDecl(ast: *const Ast, ni: u32) ?MergeableDecl {
 pub const SemanticJournal = @import("minify/semantic_journal.zig").SemanticJournal;
 
 pub const MinifyCtx = struct {
+    dead_toplevel_audit: ?*DeadToplevelAudit = null,
     symbols: []const symbol_mod.Symbol,
     symbol_ids: []const ?u32,
     /// `symbol_ids` 의 mutable view (동일 backing). single-use **identifier-alias** inline
@@ -657,8 +657,8 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
     if (scope_idx == 0 and !ctx.allow_top_level_dead) {
         // audit: 다른 가드 (eval/with/exported/ref/purity) 통과한 candidate 의 size 추적.
         // bundle 모드 (allow_top_level_dead) 에선 진짜 elide 로 가니 여기 안 옴.
-        if (debug_log.enabled(.dead_toplevel_audit)) {
-            tryAuditDeadToplevel(ast, ctx, sym_id, sym, node, init_idx);
+        if (ctx.dead_toplevel_audit) |audit| {
+            tryAuditDeadToplevel(audit, ast, ctx, sym_id, sym, node, init_idx);
         }
         return;
     }
@@ -712,36 +712,33 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
 ///
 /// emit_arena 는 chunk 단위 thread pool 로 병렬 호출되므로 audit 카운터는 atomic.
 /// `.monotonic` 으로 충분 — counter 의 정확한 합만 필요하고 다른 메모리 ordering 보장
-/// 의존 없음. 비활성 시엔 increment 자체 호출 안 됨 (caller debug_log.enabled 가드).
-var dead_toplevel_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
-var dead_toplevel_size: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+/// 의존 없음. 빌드가 모든 emit 작업을 회수한 뒤 한 번만 출력한다.
+pub const DeadToplevelAudit = struct {
+    trace: Trace,
+    count: std.atomic.Value(usize) = .init(0),
+    size: std.atomic.Value(usize) = .init(0),
 
-pub fn resetDeadToplevelAudit() void {
-    dead_toplevel_count.store(0, .monotonic);
-    dead_toplevel_size.store(0, .monotonic);
-}
+    pub fn dump(self: *const DeadToplevelAudit) void {
+        self.trace.print(.dead_toplevel_audit, "module-level dead candidates: count={d} size={d}\n", .{
+            self.count.load(.monotonic),
+            self.size.load(.monotonic),
+        });
+    }
+};
 
-pub fn dumpDeadToplevelAudit() void {
-    if (!debug_log.enabled(.dead_toplevel_audit)) return;
-    debug_log.print(.dead_toplevel_audit, "module-level dead candidates: count={d} size={d}\n", .{
-        dead_toplevel_count.load(.monotonic),
-        dead_toplevel_size.load(.monotonic),
-    });
-}
-
-fn tryAuditDeadToplevel(ast: *Ast, ctx: MinifyCtx, sym_id: u32, sym: symbol_mod.Symbol, node: Node, init_idx: NodeIndex) void {
+fn tryAuditDeadToplevel(audit: *DeadToplevelAudit, ast: *Ast, ctx: MinifyCtx, sym_id: u32, sym: symbol_mod.Symbol, node: Node, init_idx: NodeIndex) void {
     if (sym.isExported()) return;
     if (ctx.effectiveRefCount(sym_id) != 0 or sym.write_count != 0) return;
     if (!init_idx.isNone() and !purity.isExprPure(ast, init_idx, ctx.unresolved_globals)) return;
     const size = @as(usize, node.span.end) -| @as(usize, node.span.start);
-    _ = dead_toplevel_count.fetchAdd(1, .monotonic);
-    _ = dead_toplevel_size.fetchAdd(size, .monotonic);
+    _ = audit.count.fetchAdd(1, .monotonic);
+    _ = audit.size.fetchAdd(size, .monotonic);
     // per-binding dump — count+size 만으로는 어떤 declaration 인지 식별 불가.
     // root cause 분석 (mobx error message dict 류 / runtime helper 잔여 / TS-emit
     // temp 등 분류) 에 필요. `sym.nameText(ast.source)` 는 binding identifier span 을
     // 원본 source 에서 가져오므로 transform 후에도 정확. synthetic 심볼은 합성 이름 반환.
     const name = sym.nameText(ast.source);
-    debug_log.print(.dead_toplevel_audit, "  - {s}  size={d}  span={d}..{d}\n", .{
+    audit.trace.print(.dead_toplevel_audit, "  - {s}  size={d}  span={d}..{d}\n", .{
         name,
         size,
         node.span.start,
@@ -1599,6 +1596,11 @@ pub fn mergeDecls(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.DynamicBit
 /// Known declaration owners are merge boundaries, including when adjacent
 /// declarations are otherwise compatible. They remain live and keep their order.
 pub fn mergeDeclsPreserving(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.DynamicBitSet, preserved_declarations: []const NodeIndex, scratch_allocator: std.mem.Allocator) void {
+    mergeDeclsWithPolicy(ast, root, skip_nodes, preserved_declarations, scratch_allocator, true);
+}
+
+/// Disabling export coalescing still allows ordinary variable declarations to merge.
+pub fn mergeDeclsWithPolicy(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.DynamicBitSet, preserved_declarations: []const NodeIndex, scratch_allocator: std.mem.Allocator, coalesce_exports: bool) void {
     var arena = std.heap.ArenaAllocator.init(scratch_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -1630,7 +1632,7 @@ pub fn mergeDeclsPreserving(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.
     for (preserved_declarations) |declaration| {
         if (!declaration.isNone() and @backingInt(declaration) < shared.capacity()) shared.set(@backingInt(declaration));
     }
-    for (parents.items) |raw| mergeAdjacentDecls(ast, raw, ast.nodes.items[raw], skip_nodes, &shared);
+    for (parents.items) |raw| mergeAdjacentDecls(ast, raw, ast.nodes.items[raw], skip_nodes, &shared, coalesce_exports);
 }
 
 // ================================================================
@@ -2562,7 +2564,7 @@ const MAX_DECLS_PER_MERGE: usize = 1024;
 /// `skip_nodes`가 주어지면 tree-shake로 마킹된 statement는 accumulator에 넣지 않아
 /// merge 대상에서도 제외된다 (statement 자체는 새 리스트에 그대로 남음 — codegen이
 /// skip_nodes를 보고 출력을 생략).
-fn mergeAdjacentDecls(ast: *Ast, node_idx: u32, node: Node, skip_nodes: ?*const std.DynamicBitSet, shared: *const std.DynamicBitSet) void {
+fn mergeAdjacentDecls(ast: *Ast, node_idx: u32, node: Node, skip_nodes: ?*const std.DynamicBitSet, shared: *const std.DynamicBitSet, coalesce_exports: bool) void {
     const list = node.data.list;
     if (list.len < 2) return;
     if (list.len > MAX_STMTS_PER_BLOCK) return;
@@ -2582,7 +2584,7 @@ fn mergeAdjacentDecls(ast: *Ast, node_idx: u32, node: Node, skip_nodes: ?*const 
         // 대신 원본 순서대로 out_buf에 포함 — codegen이 skip_nodes 보고 출력 생략.
         const is_skipped = if (skip_nodes) |s| (stmt_ni < s.capacity() and s.isSet(stmt_ni)) else false;
 
-        if (!is_skipped and tryMergeWithPrev(ast, stmt_ni, out_buf[0..out_len], skip_nodes, shared)) {
+        if (!is_skipped and tryMergeWithPrev(ast, stmt_ni, out_buf[0..out_len], skip_nodes, shared, coalesce_exports)) {
             changed = true;
             continue;
         }
@@ -2602,10 +2604,10 @@ fn mergeAdjacentDecls(ast: *Ast, node_idx: u32, node: Node, skip_nodes: ?*const 
 
 /// `cur_ni`가 `accumulated`의 마지막 non-skipped 선언과 병합 가능하면 병합하고 true 반환.
 /// 병합 시: prev의 declarator list를 `[prev_decls ++ cur_decls]`로 확장.
-fn tryMergeWithPrev(ast: *Ast, cur_ni: u32, accumulated: []const u32, skip_nodes: ?*const std.DynamicBitSet, shared: *const std.DynamicBitSet) bool {
+fn tryMergeWithPrev(ast: *Ast, cur_ni: u32, accumulated: []const u32, skip_nodes: ?*const std.DynamicBitSet, shared: *const std.DynamicBitSet, coalesce_exports: bool) bool {
     if (accumulated.len == 0) return false;
     if (cur_ni >= ast.nodes.items.len) return false;
-    const cur_info = resolveMergeableVarDecl(ast, cur_ni) orelse return false;
+    const cur_info = resolveMergeableVarDecl(ast, cur_ni, coalesce_exports) orelse return false;
     // 두 출력 위치가 공유하는 선언은 병합의 경계다. NodeIndex를 직접 비우거나
     // 다른 선언의 초기화식을 붙이면 다른 부모의 출력·평가 순서까지 바뀐다.
     if (shared.isSet(cur_ni) or shared.isSet(cur_info.vardecl_ni)) return false;
@@ -2627,7 +2629,7 @@ fn tryMergeWithPrev(ast: *Ast, cur_ni: u32, accumulated: []const u32, skip_nodes
     if (!found_prev) return false;
 
     if (prev_ni >= ast.nodes.items.len) return false;
-    const prev_info = resolveMergeableVarDecl(ast, prev_ni) orelse return false;
+    const prev_info = resolveMergeableVarDecl(ast, prev_ni, coalesce_exports) orelse return false;
     if (shared.isSet(prev_ni) or shared.isSet(prev_info.vardecl_ni)) return false;
 
     // correctness 핵심: export↔non-export 혼합 금지. `export const a=1; const b=2;`

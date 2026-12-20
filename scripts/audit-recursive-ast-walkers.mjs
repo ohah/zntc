@@ -291,7 +291,7 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
-  'src/transformer/minify.zig::mergeDeclsPreserving': {
+  'src/transformer/minify.zig::mergeDeclsWithPolicy': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },

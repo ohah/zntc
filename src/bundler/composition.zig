@@ -7,6 +7,7 @@ const Host = struct {
     pub const runtime = @import("adapters/runtime.zig").system;
     pub const cache = @import("adapters/cache/module_cache.zig");
 };
+pub const default_runtime = Host.runtime;
 pub const default_inputs = @import("ports/inputs.zig").Inputs{
     .filesystem = Host.filesystem,
     .builtins = Host.builtins,

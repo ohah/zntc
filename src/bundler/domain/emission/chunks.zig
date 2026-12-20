@@ -461,6 +461,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         const generator_path = try relativeChunkImportPath(a, chunk, generator_chunk, options);
         try physical_imports.record(allocator, generator_index);
         const lowered = try @import("synchronous_module_lowering.zig").lower(a, output.items, path.items, .{
+            .runtime = graph.runtime,
             .source_maps = options.sourcemap.enable,
             .minify_whitespace = options.minify_whitespace,
             .input_mappings = artifact_mappings.items,

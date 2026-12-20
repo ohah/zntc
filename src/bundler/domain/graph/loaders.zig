@@ -320,7 +320,7 @@ fn readModuleSource(
     const loaded = blk: {
         var scope = profile.begin(.graph_discover_pm_setup_read_file);
         defer scope.end();
-        break :blk (if (self.source_read_cache) |cache| cache.readFile(io, self.allocator, alloc, module.diskPath(), max_bytes) else self.filesystem.readFile(io, alloc, module.diskPath(), max_bytes +| 1)) catch {
+        break :blk (if (self.source_read_cache) |cache| cache.readFile(io, self.allocator, alloc, module.diskPath(), max_bytes, &self.runtime.trace) else self.filesystem.readFile(io, alloc, module.diskPath(), max_bytes +| 1)) catch {
             self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, step, "Cannot read file", null);
             module.state = .ready;
             return null;
@@ -347,7 +347,7 @@ pub fn readModuleSourceWithMtime(
         return readModuleSource(self, io, module, alloc, max_bytes, step);
     }
 
-    const loaded = (if (self.source_read_cache) |cache| cache.readFileWithStat(io, self.allocator, alloc, module.diskPath(), max_bytes) else self.filesystem.readFileWithStat(io, alloc, module.diskPath(), max_bytes)) catch {
+    const loaded = (if (self.source_read_cache) |cache| cache.readFileWithStat(io, self.allocator, alloc, module.diskPath(), max_bytes, &self.runtime.trace) else self.filesystem.readFileWithStat(io, alloc, module.diskPath(), max_bytes)) catch {
         self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, step, "Cannot read file", null);
         module.state = .ready;
         return null;

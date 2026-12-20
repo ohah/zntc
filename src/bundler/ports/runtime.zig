@@ -9,6 +9,10 @@ pub const Flags = struct {
     reexport_alias_skip_disabled: bool = false,
     cjs_wrap_mangle_disabled: bool = false,
     renumber_identity_fastpath_disabled: bool = false,
+    decl_coalesce_disabled: bool = false,
+    transpile_fast_path_disabled: bool = false,
+    mem_profile: bool = false,
+    debug_synthetic_coverage: bool = false,
     debug_symbol_coverage: bool = false,
 };
 
@@ -24,7 +28,15 @@ pub const Message = struct {
 };
 
 pub const Level = enum { warn, err, raw };
-pub const SymbolAudit = enum { source_slots, source_scope_owners, retained_prepass };
+pub const SymbolAudit = enum { source_slots, source_scope_owners, retained_prepass, output, rejected_output };
+const coverage = @import("../../transformer/symbol_coverage.zig");
+
+/// The compiler owns these reports until the callback returns.
+pub const CompilerAudit = union(enum) {
+    symbols: struct { allocator: std.mem.Allocator, report: *const coverage.Report },
+    strict: *const coverage.StrictReport,
+    post_minify: *const coverage.PostMinifyReport,
+};
 pub const ExactReport = @import("../../transformer/symbol_coverage.zig").ExactReport;
 
 pub const Diagnostics = struct {
@@ -32,6 +44,13 @@ pub const Diagnostics = struct {
     /// A shared sink must allow concurrent calls from workers.
     emitFn: ?*const fn (?*anyopaque, Level, Message) void = null,
     auditFn: ?*const fn (?*anyopaque, SymbolAudit, []const u8, *const ExactReport) void = null,
+
+    compilerAuditFn: ?*const fn (?*anyopaque, []const u8, CompilerAudit) void = null,
+
+    pub fn compilerAudit(self: Diagnostics, path: []const u8, report: CompilerAudit) void {
+        const send = self.compilerAuditFn orelse return;
+        send(self.context, path, report);
+    }
 
     pub fn audit(self: Diagnostics, phase: SymbolAudit, path: []const u8, report: *const ExactReport) void {
         const send = self.auditFn orelse return;
@@ -106,12 +125,18 @@ pub const Runtime = struct {
     flagsFn: ?*const fn () Flags = null,
     cpuCountFn: ?*const fn () ?usize = null,
 
-    addCategoriesFn: ?*const fn ([]const []const u8) void = null,
     traceMaskFn: ?*const fn () u64 = null,
     clockIoFn: ?*const fn () ?std.Io = null,
 
-    pub fn addCategories(self: Runtime, names: []const []const u8) void {
-        if (self.addCategoriesFn) |add| add(names);
+    /// Explicit bundle categories belong to this build only, even when the
+    /// host supplies a shared process-wide mask.
+    pub fn traceForBuild(self: Runtime, names: []const []const u8) Trace {
+        var result = self.trace();
+        for (names) |name| {
+            if (Category.fromString(name)) |category|
+                result.categories |= @as(u64, 1) << @backingInt(category);
+        }
+        return result;
     }
 
     pub fn trace(self: Runtime) Trace {
@@ -128,9 +153,13 @@ pub const Runtime = struct {
     }
 
     pub fn snapshot(self: Runtime, max_threads: u32) Snapshot {
+        return self.snapshotForBuild(max_threads, &.{});
+    }
+
+    pub fn snapshotForBuild(self: Runtime, max_threads: u32, names: []const []const u8) Snapshot {
         return .{
             .diagnostics = self.diagnostics,
-            .trace = self.trace(),
+            .trace = self.traceForBuild(names),
             .flags = if (self.flagsFn) |read| read() else .{},
             .cpu_count = if (max_threads == 0) self.cpuCount() else null,
         };
@@ -157,4 +186,19 @@ test "runtime snapshot: missing CPU, explicit jobs, and independent flags" {
     const missing = (Runtime{}).snapshot(0);
     try std.testing.expectEqual(@as(usize, 8), missing.parallelism(0));
     try std.testing.expect(!missing.flags.ns_rewrite_disabled);
+}
+
+test "runtime debug categories are local to a single build" {
+    const Fake = struct {
+        fn traceMask() u64 {
+            return @as(u64, 1) << @backingInt(Category.resolve_audit);
+        }
+    };
+    const host: Runtime = .{ .traceMaskFn = Fake.traceMask };
+    const first = host.snapshotForBuild(1, &.{ "mangle_audit", "unknown", "mangle_audit" });
+    const second = host.snapshotForBuild(1, &.{"dead_toplevel_audit"});
+    try std.testing.expect(first.trace.enabled(.resolve_audit) and second.trace.enabled(.resolve_audit));
+    try std.testing.expect(first.trace.enabled(.mangle_audit) and !second.trace.enabled(.mangle_audit));
+    try std.testing.expect(!first.trace.enabled(.dead_toplevel_audit) and second.trace.enabled(.dead_toplevel_audit));
+    try std.testing.expect(!host.trace().enabled(.mangle_audit));
 }

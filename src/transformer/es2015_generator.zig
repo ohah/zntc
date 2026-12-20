@@ -3553,7 +3553,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
 
             // 그 외: visitNode fallback (yield가 남을 수 있음)
             if (std.debug.runtime_safety) {
-                std.log.warn("visitExprWithYieldExtraction: unhandled tag {}", .{node.tag});
+                self.ast.emitDiagnostic(.warn, "visitExprWithYieldExtraction: unhandled tag {}", .{node.tag});
             }
             return self.visitNode(expr_idx);
         }

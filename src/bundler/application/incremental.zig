@@ -319,7 +319,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
 
             self.needs_full_rebuild = false;
             self.rebuild_count += 1;
-            if (self.output == .live) self.compiled_cache.logStats(self.options.runtime.trace(), if (cold) "first=true " else "first=false ");
+            if (self.output == .live) self.compiled_cache.logStats(self.options.runtime.traceForBuild(self.options.debug), if (cold) "first=true " else "first=false ");
             return result;
         }
 

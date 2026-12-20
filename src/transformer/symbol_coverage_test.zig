@@ -9474,7 +9474,7 @@ test "exact native Annex B counts include actual implicit assignments and reject
         const baseline = try Audit.run(a, &parser, root, &analyzer, analyzer.symbols.items);
         if (!baseline.isClean()) {
             std.debug.print("native Annex B source: {s}\n", .{case.source});
-            coverage.printExact("native-annex-source", baseline);
+            @import("../bundler/adapters/symbol_reports.zig").printExact("native-annex-source", baseline);
             for (analyzer.references.items) |row| {
                 if (row.flags.declare) std.debug.print("decl sid={d} anchor={d} scope={d} stmt={d}/{d}\n", .{ @backingInt(row.symbol_id), @backingInt(row.declaration_node_index), @backingInt(row.scope_id), row.stmt_idx, row.scope_stmt_idx });
             }
@@ -10274,7 +10274,7 @@ test "source default pattern binding keeps semantic parent identity" {
             .reference_origin_map = &origins,
         }, null);
         defer report.deinit(allocator);
-        if (!report.hasCompleteSymbolIdentity()) coverage.printStrict(source, &report);
+        if (!report.hasCompleteSymbolIdentity()) @import("../bundler/adapters/symbol_reports.zig").printStrict(source, &report);
         try std.testing.expect(report.hasCompleteSymbolIdentity());
     }
 }
