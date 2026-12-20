@@ -4,11 +4,12 @@ import {
   readFileSync,
   realpathSync,
   readdirSync,
+  renameSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import {
   build,
   buildSync,
@@ -256,6 +257,90 @@ describe('NAPI watch output publication', () => {
       else expect(bundle).not.toContain('RUNTIME_UPDATED');
     }
   }, 20000);
+
+  test('watchFolders discovers a populated missing root, removes it and follows its restoration', async () => {
+    const dir = realpathSync(fixture.dir);
+    const root = join(dir, 'assets');
+    const staging = join(dir, 'staging');
+    const file = join(root, 'nested/data.txt');
+    mkdirSync(join(staging, 'nested'), { recursive: true });
+    writeFileSync(join(staging, 'nested/data.txt'), 'one');
+    await start({ watchFolders: [root] });
+    renameSync(staging, root);
+    expect((await waitFor(rebuilt.promise, 'install populated root')).changed).toEqual([file]);
+    expect((await changeFile(file, 'two')).changed).toEqual([file]);
+    rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+    renameSync(root, staging);
+    expect((await waitFor(rebuilt.promise, 'remove populated root')).changed).toEqual([file]);
+    rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+    writeFileSync(join(staging, 'nested/data.txt'), 'ignored outside root');
+    expect(await Promise.race([rebuilt.promise, Bun.sleep(350).then(() => null)])).toBeNull();
+    renameSync(staging, root);
+    expect((await waitFor(rebuilt.promise, 'restore populated root')).changed).toEqual([file]);
+    expect((await changeFile(file, 'three')).changed).toEqual([file]);
+  }, 30000);
+
+  test('watchFolders discovers new children after initially missing parent directories appear', async () => {
+    const root = join(realpathSync(fixture.dir), 'future/assets');
+    const file = join(root, 'data.txt');
+    await start({ watchFolders: [relative(process.cwd(), root)] });
+    mkdirSync(root, { recursive: true });
+    expect(await Promise.race([rebuilt.promise, Bun.sleep(550).then(() => null)])).toBeNull();
+    expect((await changeFile(file, 'one')).changed).toEqual([file]);
+    expect((await changeFile(file, 'two')).changed).toEqual([file]);
+  }, 15000);
+
+  test('watchFolders rebinds nested files with reused names after a directory replacement', async () => {
+    const dir = realpathSync(fixture.dir);
+    const root = join(dir, 'assets');
+    const staging = join(dir, 'staging');
+    const file = join(root, 'nested/data.txt');
+    for (const path of [root, staging]) {
+      mkdirSync(join(path, 'nested'), { recursive: true });
+      writeFileSync(join(path, 'nested/data.txt'), path);
+    }
+    await start({ watchFolders: [root] });
+    renameSync(root, join(dir, 'old'));
+    renameSync(staging, root);
+    expect((await waitFor(rebuilt.promise, 'replace tree')).changed).toEqual([file]);
+    expect((await changeFile(file, 'after replacement')).changed).toEqual([file]);
+  }, 15000);
+
+  test('watchFolders reports an installed stylesheet already tracked as a missing graph input', async () => {
+    const dir = realpathSync(fixture.dir);
+    const root = join(dir, 'assets');
+    const staging = join(dir, 'staging');
+    const sheet = join(root, 'theme.css');
+    writeFileSync(join(dir, 'style.css'), '@import "./assets/theme.css";');
+    mkdirSync(staging);
+    writeFileSync(join(staging, 'theme.css'), '.theme { color: green }');
+    const ready = await start({ watchFolders: [root] });
+    expect(ready.cssModules).not.toContain(sheet);
+    renameSync(staging, root);
+    const installed = await waitFor(rebuilt.promise, 'install missing graph input');
+    expect(installed.changed).toEqual([sheet]);
+    expect(installed.cssModules).toContain(sheet);
+    expect((await changeFile(sheet, '.theme { color: blue }')).changed).toEqual([sheet]);
+  }, 15000);
+
+  test('watchFolders updates subscriptions when the same path switches between file and directory', async () => {
+    const root = join(realpathSync(fixture.dir), 'assets');
+    const path = join(root, 'item');
+    const child = join(path, 'child.txt');
+    mkdirSync(root);
+    writeFileSync(path, 'original');
+    await start({ watchFolders: [root] });
+    unlinkSync(path);
+    mkdirSync(path);
+    expect((await waitFor(rebuilt.promise, 'file replaced by directory')).changed).toEqual([path]);
+    expect((await changeFile(child, 'created')).changed).toEqual([child]);
+    expect((await changeFile(child, null)).changed).toEqual([child]);
+    rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+    rmdirSync(path);
+    writeFileSync(path, 'original');
+    expect((await waitFor(rebuilt.promise, 'directory replaced by file')).changed).toEqual([path]);
+    expect((await changeFile(path, 'edited')).changed).toEqual([path]);
+  }, 30000);
 
   test('auxiliary input from watchFolders survives successive graph rebuilds', async () => {
     const root = join(realpathSync(fixture.dir), 'extra');

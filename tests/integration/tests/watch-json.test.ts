@@ -194,6 +194,75 @@ describe('--watch-json', () => {
     }
   }, 30000);
 
+  for (const layout of ['--splitting', '--preserve-modules', '--outdir']) {
+    test(
+      'tsconfig reload updates outDir and source map roots with ' + layout,
+      async () => {
+        const config = (outDir?: string, sourceMap = true) =>
+          JSON.stringify({
+            compilerOptions: {
+              outDir,
+              sourceMap,
+              jsxFactory: sourceMap ? 'newFactory' : 'oldFactory',
+            },
+          });
+        const { dir, cleanup } = await createFixture({
+          'entry.tsx': 'console.log(<section />);',
+          'tsconfig.json': config('first', false),
+          'second/keep.txt': 'not authorized for cleanup',
+        });
+        const explicit = layout === '--outdir';
+        const file = explicit ? 'explicit/bundle.js' : 'second/entry.js';
+        const log = join(dir, 'events.ndjson');
+        const proc = spawnWatchJson(
+          [
+            '--bundle',
+            'entry.tsx',
+            '--format=esm',
+            layout,
+            ...(explicit ? ['explicit'] : []),
+            '--watch-json',
+          ],
+          log,
+          dir,
+        );
+        const tail = createNdjsonTail();
+        const event = async (n: number) => (await waitForNdjsonLines(log, n + 1, tail))[n];
+        try {
+          expect((await event(0)).type).toBe('ready');
+          const first = join(dir, explicit ? file : 'first/entry.js');
+          expect(readFileSync(first, 'utf8')).toContain('oldFactory');
+          writeFileSync(join(dir, 'tsconfig.json'), config('second'));
+          expect((await event(1)).success).toBe(true);
+          expect(readFileSync(join(dir, file), 'utf8')).toContain('newFactory');
+          expect(JSON.parse(readFileSync(join(dir, file + '.map'), 'utf8')).sources).toContain(
+            'entry.tsx',
+          );
+          expect(readFileSync(join(dir, 'second/keep.txt'), 'utf8')).toBe(
+            'not authorized for cleanup',
+          );
+          if (!explicit) {
+            expect(readFileSync(first, 'utf8')).toContain('oldFactory');
+            writeFileSync(join(dir, 'tsconfig.json'), config());
+            expect(await event(2)).toMatchObject({
+              success: false,
+              error: expect.stringContaining('--outdir'),
+            });
+            expect(existsSync(join(dir, 'entry.js'))).toBe(false);
+            writeFileSync(join(dir, 'tsconfig.json'), config('third', false));
+            expect((await event(3)).success).toBe(true);
+            expect(readFileSync(join(dir, 'third/entry.js'), 'utf8')).toContain('oldFactory');
+            expect(existsSync(join(dir, 'third/entry.js.map'))).toBe(false);
+          }
+        } finally {
+          await killAndWait(proc);
+          await cleanup();
+        }
+      },
+      25000,
+    );
+  }
+
   test('tsconfig watch reloads inherited paths and observes the replacement module', async () => {
     const config = (file: string) =>
       JSON.stringify({ compilerOptions: { paths: { alias: [file] } } });
@@ -613,6 +682,33 @@ describe('--watch-json', () => {
       }
     }, 25000);
   }
+
+  test('missing relative watch folder observes its first populated tree and edits', async () => {
+    const { dir, cleanup } = await createFixture({ 'entry.js': 'console.log("ENTRY");' });
+    const log = join(dir, 'events.ndjson');
+    const proc = spawnWatchJson(
+      ['--bundle', 'entry.js', '-o', 'out.js', '--watch-json', '--watch-folder=future/data'],
+      log,
+      dir,
+    );
+    const tail = createNdjsonTail();
+    try {
+      await waitForNdjsonLines(log, 1, tail);
+      const path = join(realpathSync(dir), 'future/data/nested/file.txt');
+      mkdirSync(join(dir, 'future/data/nested'), { recursive: true });
+      for (const [i, value] of ['initial', 'changed'].entries()) {
+        writeFileSync(path, value);
+        expect((await waitForNdjsonLines(log, i + 2, tail))[i + 1]).toMatchObject({
+          type: 'rebuild',
+          success: true,
+          changed: [path],
+        });
+      }
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 20000);
 
   test('watch folder discovers new nested files after startup without re-emitting ignored paths', async () => {
     const { dir, cleanup } = await createFixture({

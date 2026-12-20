@@ -7,7 +7,7 @@
  * Watch/Serve는 JS 레이어에서 구현.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
@@ -224,6 +224,14 @@ function usageLines(command) {
 function printUsage(command, stream = console.log) {
   stream(usageLines(command).join('\n'));
 }
+
+// Consume the restart marker before loading user code. Keep the original
+// argument vector intact, including values which happen to look like flags.
+const restartMode = process.env.__ZNTC_WATCH_RESTART;
+delete process.env.__ZNTC_WATCH_RESTART;
+const supervised = !!process.send && restartMode === 'child';
+const resumedWatch = restartMode === 'exec' || supervised;
+if (supervised) process.once('disconnect', () => process.exit(0));
 
 function parseArgs(argv) {
   const args = argv.slice(2);
@@ -1106,13 +1114,8 @@ async function runRnDev(opts, config) {
     version: getCliVersion(),
   });
 
-  // Graceful shutdown — SIGINT / SIGTERM 시 handle.stop().
-  const onSignal = async () => {
-    await handle.stop();
-    process.exit(0);
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  // serveRn owns SIGINT/SIGTERM and removes both listeners on stop.
+  watchRestartInputs(opts, () => handle.stop());
 }
 
 async function runAppPreview(opts) {
@@ -1279,23 +1282,24 @@ function appendSourceMappingURL(code, url) {
  *
  * 실패 시 `Error("failed to load config — ...")` 를 throw — main 의 try/catch 가 처리.
  */
-async function loadAutoConfig(opts) {
+async function loadAutoConfig(opts, onInput) {
   // --no-config: 명시(--config)·자동 탐색 모두 우회. env(.env/define)는 config 와
   // 독립이므로 계속 로드해 `{ config: null }` 만 반환.
   const noConfig = opts.noConfig === true;
   const explicit = !noConfig && opts.configPath ? resolve(opts.configPath) : null;
+  if (explicit) onInput(explicit);
   if (explicit && !existsSync(explicit)) {
     throw new Error(`failed to load config — file not found: ${explicit}`);
   }
   const configSearchDir = getAutoConfigSearchDir(opts);
-  const configPath = noConfig ? null : (explicit ?? findConfigPath(configSearchDir));
+  const configPath = noConfig ? null : (explicit ?? findConfigPath(configSearchDir, onInput));
 
   const command = opts.serve ? 'serve' : opts.watch ? 'watch' : 'bundle';
   const mode = opts.mode ?? (command === 'bundle' ? 'production' : 'development');
 
   // .env 파일 4단계 우선순위로 로드 (#2106). prefix 미지정 시 default `["VITE_", "ZNTC_"]`.
   const envDir = opts.envDir ? resolve(opts.envDir) : configSearchDir;
-  const dotenvVars = loadEnv(mode, envDir, opts.envPrefixes);
+  const dotenvVars = loadEnv(mode, envDir, opts.envPrefixes, onInput);
 
   // dotenv 키 중 shell env 에도 정의된 건 shell 값으로 override (CI/배포 시 .env
   // 수정 없이 override — Vite/dotenv 16+ 와 일치). dotenvVars 자체를 final source 로
@@ -1312,22 +1316,14 @@ async function loadAutoConfig(opts) {
 
   // mode-specific config 자동 탐색 + 머지 (#2110). `--config <path>` 명시 시
   // 그 파일이 단독 source — mode-specific 자동 탐색 안 함 (사용자 의도 존중).
-  const modeConfigPath = noConfig || explicit ? null : findModeConfigPath(configSearchDir, mode);
+  const modeConfigPath =
+    noConfig || explicit ? null : findModeConfigPath(configSearchDir, mode, onInput);
 
-  opts._configInputs = [
-    configPath,
-    modeConfigPath,
-    ...['.env', '.env.local', `.env.${mode}`, `.env.${mode}.local`].map((name) =>
-      join(envDir, name),
-    ),
-    ...(opts.pluginPaths ?? []).map((name) => resolve(name)),
-    opts.project ? resolve(opts.project) : null,
-  ].filter((name) => name && existsSync(name));
   if (!configPath && !modeConfigPath) return { config: null, env, dotenvVars };
 
   try {
-    const baseConfig = configPath ? await loadConfig(configPath, env) : {};
-    const modeConfig = modeConfigPath ? await loadConfig(modeConfigPath, env) : null;
+    const baseConfig = configPath ? await loadConfig(configPath, env, onInput) : {};
+    const modeConfig = modeConfigPath ? await loadConfig(modeConfigPath, env, onInput) : null;
     const config = modeConfig ? mergeUserConfigs(baseConfig, modeConfig) : baseConfig;
     return { config, env, dotenvVars };
   } catch (err) {
@@ -1583,7 +1579,10 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
 
   return {
     entryPoints: opts.entryPoints.map((e) => resolve(e)),
-    _configInputs: opts._configInputs,
+    // JS inputs require reloading the module graph. Native watch owns tsconfig
+    // and source edits only, so it cannot publish with old JS options first.
+    _configInputs: opts.watch ? undefined : opts._configInputs,
+    _restartInputs: opts.watch ? opts._configInputs : undefined,
     _protectedInputs: opts._protectedInputs,
     // #3795/#3796 — watch handle 이 outdir 알아야 worker thread 의 createFile 가 정확한 위치에
     // 출력. `prepareNapiOptions` 가 build/buildSync 케이스에서 outdir 를 delete 하지만 watch()
@@ -1851,62 +1850,54 @@ function skipWatchPath(filename) {
 }
 
 async function runWatch(opts, config) {
-  const { watch: fsWatch } = await import('node:fs');
   const handle = await watchBundle(opts, config, () => {
     if (opts.watchJson) console.log(JSON.stringify({ type: 'ready' }));
     else if (opts.logLevel !== 'silent') console.error('[watch] watching for changes...');
   });
 
-  // Only config and environment changes require restarting the JS process.
-  const restartTriggers = computeRestartTriggers(opts);
-  const dirs = new Set(opts.entryPoints.map((entry) => safeRealpath(dirname(resolve(entry)))));
-  for (const dir of restartTriggers.dirs) dirs.add(safeRealpath(dir));
-  for (const dir of dirs) {
-    const watcher = fsWatch(dir, (_event, filename) => {
-      if (!skipWatchPath(filename) && restartTriggers.matches(filename)) {
-        void emitRestartAfter(opts, 'config 또는 .env 파일 변경 감지', () => handle.stop());
-      }
-    });
-    attachWatcherErrorHandler(watcher, dir, opts.logLevel);
+  watchRestartInputs(opts, () => handle.stop());
+}
+
+// Capture each lookup before reading it, including higher-priority candidates
+// which do not exist yet. Watch the same paths we protect from output writes.
+function collectConfigInputs(opts) {
+  const inputs = new Map();
+  const watching = opts.watch || (opts.serve && opts.bundle);
+  opts._configInputs = [];
+  opts._restartInputs = inputs;
+  function onInput(name) {
+    const path = resolve(name);
+    if (inputs.has(path) || (!watching && !existsSync(path))) return;
+    inputs.set(path, watching ? inputVersion(path) : null);
+    opts._configInputs.push(path);
+  }
+  for (const name of opts.pluginPaths) onInput(name);
+  return onInput;
+}
+
+// A directory watcher loses a missing or atomically replaced parent and
+// matches unrelated basenames. Poll only the small set of JS loader inputs.
+function inputVersion(path) {
+  try {
+    const st = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return st ? [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join('/') : null;
+  } catch (err) {
+    return err.code === 'ENOTDIR' ? null : err.code;
   }
 }
 
-/**
- * watch/serve 모드에서 config 또는 .env 파일이 변경되면 in-process reload 가
- * 까다롭다 (.ts config 의 dynamic import 캐시, mergeConfigIntoOpts 의 1회성 mutation 등).
- * Vite 식 spawn-self 패턴으로 깔끔히 재시작 — 동일 argv 로 자식 프로세스 시작 후 종료.
- */
-function computeRestartTriggers(opts) {
-  const dirs = new Set();
-  const configSearchDir = getAutoConfigSearchDir(opts);
-  const envDir = opts.envDir ? resolve(opts.envDir) : configSearchDir;
-  dirs.add(envDir);
-
-  // --no-config 면 config 를 안 읽으므로 그 변경도 restart trigger 아님.
-  const noConfig = opts.noConfig === true;
-  const explicitConfig = !noConfig && opts.configPath ? resolve(opts.configPath) : null;
-  const autoConfig = noConfig ? null : (explicitConfig ?? findConfigPath(configSearchDir));
-  if (autoConfig) dirs.add(dirname(autoConfig));
-
-  const mode = opts.mode ?? (opts.serve || opts.watch ? 'development' : 'production');
-  // mode-specific config (`zntc.config.${mode}.{ext}`) 변경도 restart trigger (#2110).
-  const modeConfig = noConfig || explicitConfig ? null : findModeConfigPath(configSearchDir, mode);
-  if (modeConfig) dirs.add(dirname(modeConfig));
-
-  const configBase = autoConfig ? basename(autoConfig) : null;
-  const modeConfigBase = modeConfig ? basename(modeConfig) : null;
-  const envBases = new Set(['.env', '.env.local', `.env.${mode}`, `.env.${mode}.local`]);
-
-  return {
-    dirs,
-    matches(filename) {
-      const base = basename(filename);
-      if (modeConfigBase && base === modeConfigBase) return true;
-      if (configBase && base === configBase) return true;
-      if (envBases.has(base)) return true;
-      return false;
-    },
-  };
+function watchRestartInputs(opts, close) {
+  const timer = setInterval(() => {
+    if (restarting) return;
+    for (const [path, version] of opts._restartInputs) {
+      if (inputVersion(path) === version) continue;
+      void emitRestartAfter(opts, 'config 또는 .env 파일 변경 감지', async () => {
+        await close();
+        clearInterval(timer);
+      });
+      return;
+    }
+  }, 150);
 }
 
 /**
@@ -1951,18 +1942,49 @@ async function emitRestartAfter(opts, reason, beforeSpawn) {
     console.error('[watch] failed to close before restart:', err);
     return;
   }
-  // 자식 프로세스 spawn 후 종료 — 새 프로세스가 fresh config/env 로 시작.
-  // stdio inherit 으로 부모의 출력 스트림을 그대로 이어받는다.
+  const args = [...process.execArgv, ...process.argv.slice(1)];
+  if (typeof process.execve === 'function' && process.platform !== 'win32') {
+    process.execve(process.execPath, [process.execPath, ...args], {
+      ...process.env,
+      __ZNTC_WATCH_RESTART: 'exec',
+    });
+    return;
+  }
+
+  // On runtimes without execve keep a single supervisor. Children ask it to
+  // replace them only after their own native watcher and server have stopped.
+  if (supervised) {
+    process.send('restart', () => process.exit(0));
+    return;
+  }
   const { spawn } = await import('node:child_process');
-  const child = spawn(process.argv[0], process.argv.slice(1), {
-    stdio: 'inherit',
-    env: process.env,
-  });
-  child.on('exit', (code) => process.exit(code ?? 0));
-  child.on('error', (err) => {
-    console.error(`[watch] restart failed: ${err}`);
-    process.exit(1);
-  });
+  let child;
+  let stopping = false;
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.on(signal, () => {
+      stopping = true;
+      child.kill(signal);
+    });
+  }
+  function start() {
+    let restart = false;
+    child = spawn(process.execPath, args, {
+      stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+      env: { ...process.env, __ZNTC_WATCH_RESTART: 'child' },
+    });
+    child.on('message', (message) => {
+      restart = message === 'restart';
+    });
+    child.once('exit', (code) => {
+      if (restart && !stopping && code === 0) start();
+      else process.exit(code ?? 0);
+    });
+    child.once('error', (err) => {
+      console.error(`[watch] restart failed: ${err}`);
+      process.exit(1);
+    });
+  }
+  start();
 }
 
 // ─── Serve 모드 ───
@@ -2051,6 +2073,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     return reactRefreshPreamble;
   };
   let serverHandle = null;
+  const upgradedSockets = new Set();
   // Both serving modes must stop the previous writer before restarting.
   let nativeWatchHandle = null;
   // #4062 — JS dev 서버 lazy on-demand 라우트. 게이트 = `--lazy` CLI 플래그(PR-C-3) 또는
@@ -2651,6 +2674,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           socket.destroy();
           return;
         }
+        upgradedSockets.add(socket);
+        socket.once('close', () => upgradedSockets.delete(socket));
         hmr.accept(req, socket);
       });
     }
@@ -2690,12 +2715,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     if (!serverHandle) return;
     if (typeof serverHandle.stop === 'function') {
-      await serverHandle.stop();
+      await serverHandle.stop(true);
       return;
     }
     if (typeof serverHandle.close === 'function') {
       await new Promise((resolveClose, rejectClose) => {
         serverHandle.close((err) => (err ? rejectClose(err) : resolveClose()));
+        // Node's closeAllConnections excludes upgraded WebSockets.
+        serverHandle.closeAllConnections();
+        for (const socket of upgradedSockets) socket.destroy();
       });
     }
   }
@@ -2829,27 +2857,19 @@ async function runServe(opts, config, { appDev = null } = {}) {
       }
     }
 
-    const watchDirs = new Set();
+    let watcher;
+    watchRestartInputs(opts, async () => {
+      await closeServerForRestart();
+      clearTimeout(debounceTimer);
+      watcher?.close();
+    });
     if (appDev) {
-      watchDirs.add(appDev.root);
-    } else {
-      for (const entry of opts.entryPoints) {
-        watchDirs.add(dirname(resolve(entry)));
-      }
-    }
-    const restartTriggers = computeRestartTriggers(opts);
-    for (const dir of restartTriggers.dirs) watchDirs.add(dir);
-
-    for (const dir of watchDirs) {
-      const watcher = fsWatch(dir, { recursive: !!appDev }, (_event, filename) => {
+      const dir = appDev.root;
+      watcher = fsWatch(dir, { recursive: true }, (_event, filename) => {
         if (restarting || skipWatchPath(filename)) return;
         const absPath = resolve(dir, filename);
         if (outdirAbs && (absPath === outdirAbs || absPath.startsWith(outdirPrefix))) return;
-        if (restartTriggers.matches(filename)) {
-          void emitRestartAfter(opts, 'config 또는 .env 파일 변경 감지', closeServerForRestart);
-          return;
-        }
-        if (!appDev) return;
+        if (opts._restartInputs.has(absPath)) return;
         dirty.add(absPath);
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(drain, opts.watchDelay ?? 16);
@@ -2976,7 +2996,7 @@ function buildSubOpts(opts, w, merged) {
  * `serve`/`watch` 는 워크스페이스에서 의미가 모호 (어느 entry 를 watch?) — 다중 entry 시 reject.
  * `--workspace=<name>` 필터로 단일 entry 만 남기면 serve/watch 허용.
  */
-async function runWorkspace(opts, workspacePath) {
+async function runWorkspace(opts, workspacePath, onInput) {
   // workspace 모드는 root/entry config 가 본질이라 --no-config 미적용. silent
   // 무시는 혼란을 주므로 1회 경고 (loadAutoConfig 경로와 달리 게이트하지 않음).
   if (opts.noConfig) {
@@ -2996,21 +3016,14 @@ async function runWorkspace(opts, workspacePath) {
   }
 
   // 식별 단계 — config 로드 없이 cwd/name/source 만. 필터 후에만 실제 config 로드.
-  const ids = identifyWorkspaceEntries(entries, rootDir);
+  const ids = identifyWorkspaceEntries(entries, rootDir, onInput);
   const filtered = filterWorkspaces(ids, opts.workspace);
 
   // 필터링된 entry 의 config 만 병렬 로드. root config 도 함께 await.
-  const rootConfigPath = findConfigPath(rootDir);
-  opts._configInputs = [
-    resolve(workspacePath),
-    rootConfigPath,
-    ...ids.map((w) => join(w.cwd, 'package.json')),
-    ...filtered.map((w) => (w.source === 'inline' ? null : findConfigPath(w.cwd))),
-    ...opts.pluginPaths.map((path) => resolve(path)),
-  ].filter((path) => path && existsSync(path));
+  const rootConfigPath = findConfigPath(rootDir, onInput);
   const [rootConfig, ...entryConfigs] = await Promise.all([
-    rootConfigPath ? loadConfig(rootConfigPath, env) : Promise.resolve(null),
-    ...filtered.map((w) => loadIdentifiedConfig(w, env)),
+    rootConfigPath ? loadConfig(rootConfigPath, env, onInput) : Promise.resolve(null),
+    ...filtered.map((w) => loadIdentifiedConfig(w, env, onInput)),
   ]);
   const resolved = filtered.map((w, i) => ({
     name: w.name,
@@ -3059,6 +3072,7 @@ async function runWorkspace(opts, workspacePath) {
       const r = await dispatchBuild(subOpts, merged, { mode }, {});
       if (r.errors > 0) exitCode = 1;
     } catch (err) {
+      if (resumedWatch) throw err;
       console.error(`error [workspace ${w.name}]: ${err.message}`);
       exitCode = 1;
     }
@@ -3070,6 +3084,7 @@ async function runWorkspace(opts, workspacePath) {
 
 async function main() {
   const opts = parseArgs(process.argv);
+  if (resumedWatch) opts.clean = false;
 
   // --color/--no-color 를 NO_COLOR/FORCE_COLOR env 로 환원 (명시 flag 가 기존 env override).
   applyColorPreference(opts.color);
@@ -3136,15 +3151,33 @@ async function main() {
 
   // workspace 자동 탐색 — `--workspace-config <path>` 명시 또는 cwd 의 zntc.workspace.*
   // 발견 시 워크스페이스 fan-out 모드로 분기. 나머지 단일 build 흐름은 우회.
+  const onInput = collectConfigInputs(opts);
+  try {
+    await runConfigured(opts, onInput);
+  } catch (err) {
+    // A replacement process may see a partial save, a temporarily missing
+    // extends or a broken plugin. Leave the last published files in place.
+    if (!resumedWatch || !opts._restartInputs.size) throw err;
+    if (opts.watchJson) {
+      console.log(JSON.stringify({ type: 'rebuild', success: false, error: String(err) }));
+    } else {
+      console.error('[watch] ' + err);
+    }
+    watchRestartInputs(opts, () => {});
+  }
+}
+
+async function runConfigured(opts, onInput) {
   const workspacePath = opts.workspaceConfig
     ? resolve(opts.workspaceConfig)
-    : findWorkspacePath(process.cwd());
+    : findWorkspacePath(process.cwd(), onInput);
   if (workspacePath) {
+    onInput(workspacePath);
     applyServerDefaults(opts);
     if (opts.workspaceConfig && !existsSync(workspacePath)) {
       throw new Error(`failed to load workspace — file not found: ${workspacePath}`);
     }
-    await runWorkspace(opts, workspacePath);
+    await runWorkspace(opts, workspacePath, onInput);
     return;
   }
 
@@ -3152,7 +3185,7 @@ async function main() {
   // 적용해야 config 의 entryPoints 가 검사 통과에 기여한다.
   // init() 은 entry 검사 후로 미뤄 no-args 경로의 NAPI dlopen 비용을 절감한다.
   // (config 가 .ts 면 loadConfig 내부에서 init() 이 idempotent 하게 호출됨)
-  const { config, env: configEnv, dotenvVars } = await loadAutoConfig(opts);
+  const { config, env: configEnv, dotenvVars } = await loadAutoConfig(opts, onInput);
   if (config) {
     // unknown 키 검출 + Levenshtein "did you mean?" 제안 (#2109).
     // 머지 전에 검사 — 사용자 typo 가 silent 무시되지 않도록.
@@ -3188,6 +3221,7 @@ async function main() {
     const r = await dispatchBuild(opts, config, configEnv, dotenvVars);
     if (r.errors > 0) process.exit(1);
   } catch (err) {
+    if (resumedWatch) throw err;
     console.error(`error: ${err.message}`);
     process.exit(1);
   }

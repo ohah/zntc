@@ -70,9 +70,13 @@ const JS_EXTS = new Set<string>(CONFIG_EXT_PRIORITY.slice(3, 6));
  *
  * @throws 파일이 없거나, 확장자가 지원되지 않거나, 컴파일/평가가 실패하면 throw.
  */
-export async function loadConfig(filePath: string, env?: ConfigEnv): Promise<UserConfig> {
+export async function loadConfig(
+  filePath: string,
+  env?: ConfigEnv,
+  onInput?: (path: string) => void,
+): Promise<UserConfig> {
   const absPath = pathResolve(filePath);
-  return loadConfigWithExtends(absPath, env, new Set());
+  return loadConfigWithExtends(absPath, env, new Set(), onInput);
 }
 
 /**
@@ -92,6 +96,7 @@ async function loadConfigWithExtends(
   absPath: string,
   env: ConfigEnv | undefined,
   visited: Set<string>,
+  onInput?: (path: string) => void,
 ): Promise<UserConfig> {
   if (visited.has(absPath)) {
     throw new Error(
@@ -99,21 +104,31 @@ async function loadConfigWithExtends(
     );
   }
   visited.add(absPath);
+  onInput?.(absPath);
 
   const raw = await loadModuleDefault<UserConfigInput>(absPath, 'config');
 
   const resolved = await resolveConfigValue(raw, env, absPath);
+  return resolveConfigExtends(resolved, dirname(absPath), env, onInput, visited);
+}
 
+/** Resolve file and inline workspace inheritance with the same path and cycle rules. */
+export async function resolveConfigExtends(
+  resolved: UserConfig,
+  baseDir: string,
+  env?: ConfigEnv,
+  onInput?: (path: string) => void,
+  visited: Set<string> = new Set(),
+): Promise<UserConfig> {
   // extends 필드 처리 — 재귀 해석 후 머지.
   const extendsField = resolved.extends;
   if (extendsField === undefined) return resolved;
 
   const extendsPaths = Array.isArray(extendsField) ? extendsField : [extendsField];
-  const baseDir = dirname(absPath);
   let merged: UserConfig = {};
   for (const extPath of extendsPaths) {
     const resolvedExt = pathResolve(baseDir, extPath);
-    const base = await loadConfigWithExtends(resolvedExt, env, new Set(visited));
+    const base = await loadConfigWithExtends(resolvedExt, env, new Set(visited), onInput);
     merged = mergeUserConfigs(merged, base);
   }
 
@@ -351,9 +366,10 @@ export function readFileIfExists(absPath: string): string | null {
  * 직접 처리한다. 다른 확장자는 JS CLI (`zntc.mjs`) 만 자동 탐색하므로 두 경로의
  * 동작이 의도적으로 갈린다. 통합은 #2105 (Phase 2-3 bundler 옵션 매핑) 에서.
  */
-export function findConfigPath(cwd: string): string | null {
+export function findConfigPath(cwd: string, onInput?: (path: string) => void): string | null {
   for (const ext of CONFIG_EXT_PRIORITY) {
     const candidate = join(cwd, `zntc.config${ext}`);
+    onInput?.(candidate);
     if (existsSync(candidate)) return candidate;
   }
   return null;
@@ -365,10 +381,15 @@ export function findConfigPath(cwd: string): string | null {
  * Vite 의 mode 별 config 패턴: base `zntc.config.ts` 가 default, `zntc.config.production.ts`
  * 같은 mode-specific 파일이 base 를 부분 override. mode 가 비어있거나 매칭 파일 없으면 null.
  */
-export function findModeConfigPath(cwd: string, mode: string): string | null {
+export function findModeConfigPath(
+  cwd: string,
+  mode: string,
+  onInput?: (path: string) => void,
+): string | null {
   if (!mode) return null;
   for (const ext of CONFIG_EXT_PRIORITY) {
     const candidate = join(cwd, `zntc.config.${mode}${ext}`);
+    onInput?.(candidate);
     if (existsSync(candidate)) return candidate;
   }
   return null;

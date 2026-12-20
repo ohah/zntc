@@ -24,6 +24,9 @@ pub const ChangeKind = enum {
 pub const ChangeEvent = struct {
     path: []const u8,
     kind: ChangeKind,
+    /// The watched inode itself moved or disappeared. A replacement tree can
+    /// reuse every descendant path while their descriptors still point away.
+    detached: bool = false,
 };
 
 /// 크로스 플랫폼 파일 감시.
@@ -60,6 +63,16 @@ pub const FileWatcher = struct {
     /// 감시 대상 파일 추가. 절대 경로를 권장.
     pub fn addPath(self: *FileWatcher, path: []const u8) !void {
         try self.backend.addPath(self.allocator, path);
+    }
+
+    /// Preserve the requested kind even if the directory doesn't yet exist.
+    /// Its first appearance needs a scan even when it arrives already full.
+    pub fn addDirectory(self: *FileWatcher, path: []const u8) !void {
+        if (Backend == InotifyBackend) return self.backend.addDirectory(self.allocator, path);
+        try self.addPath(path);
+        if (Backend == KqueueBackend) {
+            if (self.backend.watch_fds.getPtr(path)) |entry| entry.directory = true;
+        }
     }
 
     /// A build explicitly observed absence. Notify only those consumers on
@@ -114,6 +127,7 @@ const KqueueBackend = struct {
         /// 파일이 없다는 뜻 (#4682).
         fd: i32,
         notify_recovery: bool = false,
+        directory: bool = false,
     };
 
     /// (#4682) "이 경로는 지금 열 수 없다" 는 표시. 재등록에 실패하면 옛 fd 를 **즉시
@@ -308,7 +322,7 @@ const KqueueBackend = struct {
                 continue;
             };
             e.value_ptr.fd = new_fd;
-            if (e.value_ptr.notify_recovery) {
+            if (e.value_ptr.directory or e.value_ptr.notify_recovery) {
                 self.result_buf.append(allocator, .{ .path = path, .kind = .modified }) catch continue;
                 e.value_ptr.notify_recovery = false;
             }
@@ -347,7 +361,7 @@ const KqueueBackend = struct {
             else
                 .deleted;
 
-            try self.result_buf.append(allocator, .{ .path = path, .kind = kind });
+            try self.result_buf.append(allocator, .{ .path = path, .kind = kind, .detached = gone });
         }
 
         return self.result_buf.items;
@@ -396,7 +410,8 @@ const InotifyBackend = struct {
         std.os.linux.IN.MOVED_FROM |
         std.os.linux.IN.MOVED_TO |
         std.os.linux.IN.DELETE_SELF |
-        std.os.linux.IN.MOVE_SELF;
+        std.os.linux.IN.MOVE_SELF |
+        std.os.linux.IN.ONLYDIR;
 
     /// 0.16: posix.close 제거 → fd 를 Io.File 로 감싸 close(io).
     fn closeFd(self: *const InotifyBackend, fd: i32) void {
@@ -472,6 +487,16 @@ const InotifyBackend = struct {
         if (self.watched_files.contains(path) or self.watched_dirs.contains(path)) return;
         const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch null;
         const is_dir = if (stat) |value| value.kind == .directory else false;
+        try self.register(allocator, path, is_dir);
+    }
+
+    fn addDirectory(self: *InotifyBackend, allocator: std.mem.Allocator, path: []const u8) !void {
+        if (self.watched_dirs.contains(path)) return;
+        if (self.watched_files.contains(path)) self.removePath(allocator, path);
+        try self.register(allocator, path, true);
+    }
+
+    fn register(self: *InotifyBackend, allocator: std.mem.Allocator, path: []const u8, is_dir: bool) !void {
         const paths = if (is_dir) &self.watched_dirs else &self.watched_files;
         const owned = try allocator.dupe(u8, path);
         errdefer allocator.free(owned);
@@ -548,7 +573,7 @@ const InotifyBackend = struct {
         for (dirs.items) |dir| {
             if (self.watched_dirs.getKey(dir)) |path| {
                 self.pending.putAssumeCapacity(path, {});
-                self.result_buf.appendAssumeCapacity(.{ .path = path, .kind = .deleted });
+                self.result_buf.appendAssumeCapacity(.{ .path = path, .kind = .deleted, .detached = true });
             }
             var files = self.watched_files.keyIterator();
             while (files.next()) |key| {

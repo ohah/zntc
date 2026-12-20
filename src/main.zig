@@ -296,6 +296,10 @@ fn publishBundle(
     outputs: *WatchOutputs,
 ) !BundlePublication {
     if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
+    // A watched tsconfig can lose outDir. Never fall back to writing chunks
+    // into the working directory while waiting for the next valid generation.
+    if (opts.output_dir == null and (opts.splitting or opts.preserve_modules))
+        return .{ .failure = "splitting and preserve-modules require --outdir or tsconfig outDir" };
     if (result.outputs == null and opts.output_file == null and publication.needsAdditionalFiles(result)) {
         const message = "additional output files require an output path (-o or --outdir), stdout can only carry one file";
         if (!opts.watch) {
@@ -877,6 +881,11 @@ fn runCliSession(
         try entries_list.appendSlice(allocator, entries_extras.items);
 
         // BundleOptions를 변수로 추출 — 초기 번들과 watch 재번들에서 재사용
+        const cli_root = if (opts.dev or opts.sourcemap or watch_config.source != null)
+            std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch null
+        else
+            null;
+        defer if (cli_root) |root| allocator.free(root);
         const bundle_opts: BundleOptions = .{
             .entry_points = entries_list.items,
             .config_inputs = config_inputs.items,
@@ -978,15 +987,8 @@ fn runCliSession(
             .min_chunk_size = opts.min_chunk_size,
             .dev_mode = opts.dev,
             .react_refresh = opts.dev,
-            // 0.16: realPathFileAlloc [:0]u8 → ?[]const u8 필드 free size-mismatch 방지:
-            // 정확 길이 dupe 후 원본 free (block 으로 인라인 처리).
-            .root_dir = if (opts.dev or opts.sourcemap) blk: {
-                const z = std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch break :blk null;
-                defer allocator.free(z);
-                break :blk allocator.dupe(u8, z) catch null;
-            } else null,
+            .root_dir = if (opts.dev or opts.sourcemap) cli_root else null,
         };
-        defer if (bundle_opts.root_dir) |rd| allocator.free(rd);
 
         var initial_opts = bundle_opts;
 
@@ -1000,6 +1002,7 @@ fn runCliSession(
         }
 
         if (watch_config.source) |*source| {
+            source.cli_root = cli_root;
             source.extra_inputs = config_inputs.items[tsconfig.input_paths.items.len..];
             try watch_config.track(io, &tsconfig, &initial_opts);
         }
@@ -1183,7 +1186,9 @@ fn runCliSession(
 
                 // A failed write must not advance the delivered HMR baseline. Still
                 // refresh the watch set below so new dependencies can trigger a retry.
-                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
+                var publish_opts = opts;
+                if (requested_outdir == null and watch_config.source != null) publish_opts.output_dir = watch_config.out_dir;
+                const published = try publishBundle(allocator, io, &publish_opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
                 if (published.failure) |message| {
                     if (opts.watch_json) {
                         try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");

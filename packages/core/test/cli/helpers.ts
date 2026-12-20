@@ -53,10 +53,13 @@ export async function waitForText(read: () => string, text: string, timeoutMs = 
   throw new Error(`Timed out waiting for text: ${text}\nObserved: ${read()}`);
 }
 
-let nextTestPort = 50000 + Math.floor(Math.random() * 1000);
+// Ask the OS for an unused port. Guessing consecutive numbers can make
+// readiness probes accept an unrelated local server before the CLI binds.
 export function findFreePort(): number {
-  if (nextTestPort > 65000) nextTestPort = 50000;
-  return nextTestPort++;
+  const socket = Bun.listen({ hostname: '0.0.0.0', port: 0, socket: { data() {} } });
+  const port = socket.port;
+  socket.stop(true);
+  return port;
 }
 
 export async function occupyPort(port: number) {

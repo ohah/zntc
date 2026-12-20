@@ -1,5 +1,6 @@
 import { afterAll as setupAfterAll, beforeAll as setupBeforeAll } from 'bun:test';
-import { close, init } from '../../index';
+import { dirname } from 'node:path';
+import { close, init, watch as startWatch } from '../../index';
 
 setupBeforeAll(() => {
   init();
@@ -10,7 +11,16 @@ setupAfterAll(() => {
 });
 
 export { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-export { build, buildSync, close, init, transpile, vitePlugin, watch } from '../../index';
+export { build, buildSync, close, init, transpile, vitePlugin } from '../../index';
+
+// These fixtures use an absolute entry in a private temporary directory.
+// Native watch otherwise publishes bundle.js and its map in the checkout.
+export const watch: typeof startWatch = (options) =>
+  startWatch(
+    options.outdir || options.outfile
+      ? options
+      : { ...options, outdir: dirname(options.entryPoints[0]!) },
+  );
 export type { OutputFile, RollupPlugin, ZntcPlugin } from '../../index';
 export {
   existsSync,

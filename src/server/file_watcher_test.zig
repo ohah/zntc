@@ -540,6 +540,37 @@ test "FileWatcher: 아직 없는 경로도 등록되고, 생긴 뒤 변경이 �
     try std.testing.expect(seen);
 }
 
+test "FileWatcher: missing directory detects prepopulated installs, child creation and repeated recovery" {
+    const os = @import("builtin").os.tag;
+    if (os != .linux and os != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.fs.path.join(t.allocator, &.{ root, "missing", "assets" });
+    defer t.allocator.free(path);
+    var watcher = try FileWatcher.init(t.allocator, t.io);
+    defer watcher.deinit();
+    try watcher.addDirectory(path);
+    try tmp.dir.createDirPath(t.io, "missing");
+    try tmp.dir.createDirPath(t.io, "staging");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "staging/input.json", .data = "1" });
+    for (0..2) |_| {
+        try tmp.dir.rename("staging", tmp.dir, "missing/assets", t.io);
+        try t.expect(try waitForPath(&watcher, path, .modified));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "missing/assets/new.json", .data = "2" });
+        try t.expect(try waitForPath(&watcher, path, if (os == .linux) .created else .modified));
+        try tmp.dir.rename("missing/assets", tmp.dir, "staging", t.io);
+        try t.expect(try waitForPath(&watcher, path, .deleted));
+        try tmp.dir.deleteFile(t.io, "staging/new.json");
+        try t.expectEqual(@as(usize, 0), (try watcher.waitForChanges(50)).len);
+    }
+    try t.expectEqual(@as(usize, 1), watcher.watchCount());
+    watcher.removePath(path);
+    try t.expectEqual(@as(usize, 0), watcher.watchCount());
+}
+
 test "FileWatcher: recover an auxiliary input whose entire parent was absent" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

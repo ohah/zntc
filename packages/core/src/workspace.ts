@@ -22,14 +22,14 @@ import { basename, join, resolve as pathResolve } from 'node:path';
 import { isPlainObject } from '../index';
 import {
   type ConfigEnv,
+  CONFIG_EXT_PRIORITY,
+  resolveConfigExtends,
   defaultConfigEnv,
   findConfigPath,
   loadConfig,
   loadModuleDefault,
   type UserConfig,
 } from './config-loader.ts';
-
-const CONFIG_EXT_PRIORITY_LOCAL = ['.ts', '.mts', '.cts', '.mjs', '.js', '.cjs', '.json'] as const;
 
 /**
  * 디렉토리 경로 또는 단일 `*` 가 포함된 glob.
@@ -98,7 +98,7 @@ export function defineWorkspace<T extends WorkspaceInput>(input: T): T {
  * workspace 파일 자동 탐색 우선순위. `CONFIG_EXT_PRIORITY` 와 동일 정책 — 동일 디렉토리에
  * 다중 확장자 존재 시 첫 매치를 반환한다 (`.ts` > `.mts` > `.cts` > `.mjs` > `.js` > `.cjs` > `.json`).
  */
-export const WORKSPACE_EXT_PRIORITY: typeof CONFIG_EXT_PRIORITY_LOCAL = CONFIG_EXT_PRIORITY_LOCAL;
+export const WORKSPACE_EXT_PRIORITY: typeof CONFIG_EXT_PRIORITY = CONFIG_EXT_PRIORITY;
 
 /**
  * `cwd` 에서 `zntc.workspace.{ext}` 를 자동 탐색.
@@ -109,9 +109,10 @@ export const WORKSPACE_EXT_PRIORITY: typeof CONFIG_EXT_PRIORITY_LOCAL = CONFIG_E
  * 동기 stat (`existsSync`) 사용 — CLI 시작 시 한 번만 호출되므로 무시 가능한 비용.
  * parent traversal 은 안 함 — 모노레포 root 가 아닌 sub-package 안에서 호출되면 `null` 반환.
  */
-export function findWorkspacePath(cwd: string): string | null {
+export function findWorkspacePath(cwd: string, onInput?: (path: string) => void): string | null {
   for (const ext of WORKSPACE_EXT_PRIORITY) {
     const p = join(cwd, `zntc.workspace${ext}`);
+    onInput?.(p);
     if (existsSync(p)) return p;
   }
   return null;
@@ -220,6 +221,7 @@ export interface IdentifiedWorkspace {
 export function identifyWorkspaceEntries(
   entries: Workspace,
   rootDir: string,
+  onInput?: (path: string) => void,
 ): IdentifiedWorkspace[] {
   const seen = new Set<string>();
   const out: IdentifiedWorkspace[] = [];
@@ -236,11 +238,21 @@ export function identifyWorkspaceEntries(
     if (typeof entry === 'string') {
       if (entry.includes('*')) {
         for (const dir of expandGlob(entry, rootDir)) {
-          push({ name: detectPackageName(dir), cwd: dir, source: 'glob', inlineConfig: null });
+          push({
+            name: detectPackageName(dir, onInput),
+            cwd: dir,
+            source: 'glob',
+            inlineConfig: null,
+          });
         }
       } else {
         const abs = pathResolve(rootDir, entry);
-        push({ name: detectPackageName(abs), cwd: abs, source: 'path', inlineConfig: null });
+        push({
+          name: detectPackageName(abs, onInput),
+          cwd: abs,
+          source: 'path',
+          inlineConfig: null,
+        });
       }
       continue;
     }
@@ -258,7 +270,7 @@ export function identifyWorkspaceEntries(
 /**
  * 식별된 entry 의 config 를 디스크에서 로드. path/glob 은 `findConfigPath` 로 cwd 안의
  * `zntc.config.*` 자동 탐색 후 `loadConfig` (extends 처리, 함수형 호출 포함). inline 은
- * 이미 갖고 있는 `inlineConfig` 그대로.
+ * 워크스페이스 디렉터리를 기준으로 `extends`를 해석한다.
  *
  * 비싸다 — TS config 면 NAPI transpile + tmp `.mjs` write/import/unlink. 필터링된 entry
  * 에 대해서만 호출하는 것을 권장 (`identifyWorkspaceEntries` → `filterWorkspaces` → 이 함수).
@@ -270,10 +282,11 @@ export function identifyWorkspaceEntries(
 export async function loadIdentifiedConfig(
   w: IdentifiedWorkspace,
   env?: ConfigEnv,
+  onInput?: (path: string) => void,
 ): Promise<UserConfig> {
-  if (w.inlineConfig) return w.inlineConfig;
-  const configPath = findConfigPath(w.cwd);
-  return configPath ? await loadConfig(configPath, env) : {};
+  if (w.inlineConfig) return resolveConfigExtends(w.inlineConfig, w.cwd, env, onInput);
+  const configPath = findConfigPath(w.cwd, onInput);
+  return configPath ? await loadConfig(configPath, env, onInput) : {};
 }
 
 /**
@@ -347,8 +360,9 @@ function makeStarMatcher(pattern: string): (s: string) => boolean {
  * package.json 부재/파싱 실패는 silent — `basename(absDir)` 으로 fallback (테스트 fixture
  * 디렉토리도 의미 있는 식별자를 갖도록).
  */
-function detectPackageName(absDir: string): string {
+function detectPackageName(absDir: string, onInput?: (path: string) => void): string {
   const pkgPath = join(absDir, 'package.json');
+  onInput?.(pkgPath);
   if (existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { name?: unknown };

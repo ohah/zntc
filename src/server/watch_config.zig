@@ -14,12 +14,16 @@ pub const Source = struct {
     extra_inputs: []const []const u8 = &.{},
     // Only the native CLI inherits target and sourceMap from tsconfig.
     cli_defaults: bool = false,
+    /// The CLI makes source paths relative to its working directory. The
+    /// development server supplies its own root independently of sourceMap.
+    cli_root: ?[]const u8 = null,
 };
 
 pub const State = struct {
     arena: std.heap.ArenaAllocator,
     source: ?Source,
     inputs: []const []const u8 = &.{},
+    out_dir: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, source: ?Source) State {
         return .{ .arena = .init(allocator), .source = source };
@@ -48,6 +52,7 @@ pub const State = struct {
     /// that parse rather than reading or merging the same file twice.
     pub fn track(self: *State, io: std.Io, ts: *const config.TsConfig, opts: *BundleOptions) !void {
         const source = self.source orelse return;
+        self.out_dir = ts.out_dir;
         const a = self.arena.allocator();
         var inputs: std.ArrayList([]const u8) = .empty;
         try inputs.appendSlice(a, self.inputs);
@@ -94,6 +99,7 @@ pub const State = struct {
         if (source.cli_defaults) {
             if (opts.platform != .react_native) opts.unsupported = flags.unsupported;
             opts.sourcemap.enable = flags.sourcemap;
+            if (source.cli_root) |root| opts.root_dir = if (opts.dev_mode or flags.sourcemap) root else null;
         }
     }
 

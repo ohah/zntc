@@ -27,10 +27,15 @@ pub const TrackedFileSet = struct {
     hashes: std.StringHashMapUnmanaged(u64) = .empty,
     /// issue #3858 — dir 자체를 watch 대상으로 등록한 path 들. addDirPath 가 set.
     /// caller (watchWorkerThread) 가 isDirPath 로 event dispatch 분기.
-    dir_paths: std.StringHashMapUnmanaged(void) = .empty,
+    dir_paths: std.StringArrayHashMapUnmanaged(Directory) = .empty,
+    has_detached: bool = false,
     max_bytes: usize,
 
     const Self = @This();
+    const Directory = struct {
+        seen: bool = true,
+        detached: bool = false,
+    };
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, max_bytes: usize) !Self {
         return .{
@@ -48,8 +53,7 @@ pub const TrackedFileSet = struct {
         var it = self.hashes.keyIterator();
         while (it.next()) |k| self.allocator.free(k.*);
         self.hashes.deinit(self.allocator);
-        var dit = self.dir_paths.keyIterator();
-        while (dit.next()) |k| self.allocator.free(k.*);
+        for (self.dir_paths.keys()) |path| self.allocator.free(path);
         self.dir_paths.deinit(self.allocator);
     }
 
@@ -78,14 +82,74 @@ pub const TrackedFileSet = struct {
     /// caller (watchWorkerThread) 가 dir event 시 rescan + 신규 file 의 addPath 수행.
     /// 반환값: watcher 등록 성공 여부.
     pub fn addDirPath(self: *Self, path: []const u8) bool {
-        self.watcher.addPath(path) catch return false;
-        if (self.dir_paths.contains(path)) return true;
-        const key = self.allocator.dupe(u8, path) catch return true;
-        self.dir_paths.put(self.allocator, key, {}) catch {
-            self.allocator.free(key);
+        if (self.dir_paths.getPtr(path)) |dir| {
+            dir.seen = true;
             return true;
+        }
+        const key = self.allocator.dupe(u8, path) catch return false;
+        self.dir_paths.ensureUnusedCapacity(self.allocator, 1) catch {
+            self.allocator.free(key);
+            return false;
         };
+        self.watcher.addDirectory(path) catch {
+            self.allocator.free(key);
+            return false;
+        };
+        self.dir_paths.putAssumeCapacityNoClobber(key, .{});
         return true;
+    }
+
+    pub fn hasDetachedAncestor(self: *const Self, path: []const u8) bool {
+        if (!self.has_detached) return false;
+        var parent = std.fs.path.dirname(path);
+        while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+            if (self.dir_paths.get(dir)) |entry| {
+                if (entry.detached) return true;
+            }
+        }
+        return false;
+    }
+
+    /// A move only notifies the top inode. Release all affected subscriptions
+    /// before reattaching any: on Linux siblings share a directory descriptor.
+    pub fn beginDirScan(self: *Self) !void {
+        for (self.dir_paths.values()) |*entry| entry.seen = false;
+        if (!self.has_detached) return;
+
+        var files = self.hashes.keyIterator();
+        while (files.next()) |key| {
+            if (self.hasDetachedAncestor(key.*)) self.watcher.removePath(key.*);
+        }
+        for (self.dir_paths.keys()) |dir| {
+            if (self.hasDetachedAncestor(dir)) self.watcher.removePath(dir);
+        }
+        for (self.dir_paths.keys()) |dir| {
+            if (self.hasDetachedAncestor(dir)) try self.watcher.addDirectory(dir);
+        }
+        files = self.hashes.keyIterator();
+        while (files.next()) |key| {
+            if (!self.hasDetachedAncestor(key.*)) continue;
+            try self.watcher.addPath(key.*);
+            self.watcher.notifyOnRecovery(key.*);
+        }
+    }
+
+    /// All roots participate in one scan. Keep explicit missing roots for
+    /// recovery and drop vanished descendants only after a complete traversal.
+    pub fn finishDirScan(self: *Self) void {
+        var i = self.dir_paths.count();
+        while (i > 0) {
+            i -= 1;
+            const entry = &self.dir_paths.values()[i];
+            entry.detached = false;
+            if (entry.seen) continue;
+            const path = self.dir_paths.keys()[i];
+            self.dir_paths.swapRemoveAt(i);
+            self.watcher.removePath(path);
+            if (self.hashes.contains(path)) self.watcher.addPath(path) catch {};
+            self.allocator.free(path);
+        }
+        self.has_detached = false;
     }
 
     /// issue #3858 — path 가 dir-path 로 등록됐는지. caller 가 event 의 path
@@ -115,11 +179,10 @@ pub const TrackedFileSet = struct {
         return true;
     }
 
-    /// 워처 + 해시 캐시 양쪽에서 제거.
+    /// File membership can expire independently of a watchFolders root.
     pub fn removePath(self: *Self, path: []const u8) void {
-        self.watcher.removePath(path);
+        if (!self.isDirPath(path)) self.watcher.removePath(path);
         if (self.hashes.fetchRemove(path)) |kv| self.allocator.free(kv.key);
-        if (self.dir_paths.fetchRemove(path)) |kv| self.allocator.free(kv.key);
     }
 
     pub fn contains(self: *const Self, path: []const u8) bool {
@@ -163,13 +226,48 @@ pub const TrackedFileSet = struct {
     }
 
     pub fn waitForChanges(self: *Self, timeout_ms: u32) ![]const ChangeEvent {
-        return self.watcher.waitForChanges(timeout_ms);
+        const events = try self.watcher.waitForChanges(timeout_ms);
+        for (events) |event| {
+            if (!event.detached) continue;
+            if (self.dir_paths.getPtr(event.path)) |dir| {
+                dir.detached = true;
+                self.has_detached = true;
+            }
+        }
+        return events;
     }
 };
 
 // ─── 테스트 ───
 
 const testing = std.testing;
+
+test "folder scans drop vanished descendants but retain overlapping explicit roots" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "parent/child/nested");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, "parent", testing.allocator);
+    defer testing.allocator.free(root);
+    const child = try tmp.dir.realPathFileAlloc(testing.io, "parent/child", testing.allocator);
+    defer testing.allocator.free(child);
+    const nested = try tmp.dir.realPathFileAlloc(testing.io, "parent/child/nested", testing.allocator);
+    defer testing.allocator.free(nested);
+    var set = try TrackedFileSet.init(testing.allocator, testing.io, 1024);
+    defer set.deinit();
+    try testing.expect(set.addDirPath(root));
+    try testing.expect(set.addDirPath(child));
+    try testing.expect(set.addDirPath(nested));
+    try testing.expectEqual(@as(usize, 3), set.watchCount());
+    try tmp.dir.deleteTree(testing.io, "parent");
+    try set.beginDirScan();
+    try testing.expect(set.addDirPath(root));
+    try testing.expect(set.addDirPath(child));
+    set.finishDirScan();
+    try testing.expectEqual(@as(usize, 2), set.watchCount());
+    try testing.expect(!set.isDirPath(nested));
+    try testing.expect(set.isDirPath(child));
+    try testing.expect(set.isDirPath(root));
+}
 
 test "addPath registers watcher + caches hash" {
     var tmp = testing.tmpDir(.{});

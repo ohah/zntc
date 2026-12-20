@@ -334,11 +334,12 @@ Options:
 
 - `--watch` / `--serve` — 증분 빌드 (PersistentModuleStore + ResolveCache 보존, 변경 모듈만 재파싱)
 - 번들 감시 중 `tsconfig.json`이나 `extends` 대상이 바뀌면 경로 별칭과 JSX 설정을 다시 읽고 전체 번들을 갱신한다. 자동 탐색 중 더 가까운 설정 파일을 만들거나 삭제해도 반영된다. CLI에서 직접 지정한 값이 우선하며 `--tsconfig-raw`를 쓰면 파일 기반 TypeScript 설정을 탐색하지 않는다.
+- 네이티브 CLI의 분할 및 모듈 보존 빌드에서 `--outdir`을 생략하면 감시 중에도 `tsconfig`의 `outDir`을 따른다. `outDir`이 사라지면 출력 오류를 보고하고, 유효한 경로가 돌아온 뒤 저장을 재개한다. `sourceMap`을 켜면 새 빌드와 같은 작업 디렉터리를 기준으로 원본 경로를 기록한다.
 - 네이티브 CLI의 `--bundle --watch`는 작업 디렉터리에서 `zntc.config.json`을 만들거나 변경하거나 삭제하면 원래 인자로 설정을 다시 계산한다. `--clean`은 최초 실행 때만 적용된다. `--watch-json`은 설정 변경 시 두 번째 `ready` 없이 `rebuild`와 `graph_changed: true`를 보낸다.
 - JS API `watch()` — `onReady` / `onRebuild`는 Promise 반환 가능. 플러그인 lifecycle은 초기 build와 매 rebuild마다 `buildStart → (NAPI build/rebuild) → buildEnd → onReady/onRebuild → closeBundle` 순서로 호출
 - JS CLI의 `--bundle --serve`는 첫 빌드 결과를 처리한 뒤 HTTP 요청을 받는다. 출력 위치를 지정하지 않으면 서빙 폴더의 `.zntc-serve`에 번들을 쓴다.
 - `--watch-json` — NDJSON 이벤트를 stdout으로 출력한다. JS CLI에서 번들도 저장하려면 `--outfile` 또는 `--outdir`를 지정한다.
-- `--watch-folder` / `watchFolders` — 모듈 그래프 바깥 파일의 생성·변경·삭제도 감지한다. 폴더 스캔은 `node_modules`, `.git`, `.zntc-*`와 현재 감시 세션이 쓴 출력 파일을 건너뛴다. 그래프에 속한 입력은 폴더 필터와 독립적으로 감시한다.
+- `--watch-folder` / `watchFolders` — 모듈 그래프 바깥 파일의 생성·변경·삭제도 감지한다. 시작할 때 없던 폴더가 파일을 포함한 채로 생기거나 기존 폴더가 교체돼도 다시 감시한다. 폴더 스캔은 `node_modules`, `.git`, `.zntc-*`와 현재 감시 세션이 쓴 출력 파일을 건너뛴다. 그래프에 속한 입력은 폴더 필터와 독립적으로 감시한다.
 - JS API의 `modulePaths`에는 워커와 아직 없는 해석 후보도 포함된다. 개발 페이지에 연결할 스타일은 빌드 결과와 감시 이벤트의 `cssModules`에 담긴다.
 - `resolver.blockList` — 특정 경로를 resolve에서 제외 (Metro `resolver.blockList` 호환)
 - `resolve.fallback` — 해석 실패 시 대체 매핑 (webpack `resolve.fallback` / Metro `extraNodeModules` 호환)

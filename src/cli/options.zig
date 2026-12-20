@@ -1066,7 +1066,7 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             };
         } else if (std.mem.startsWith(u8, arg, "--watch-folder=")) {
             const raw = arg["--watch-folder=".len..];
-            const abs = lib.bundler.fs.realpath(io, allocator, raw) catch {
+            const abs = lib.server.watch_scan.resolveRoot(io, allocator, raw) catch {
                 try stderr.print("zntc: cannot resolve --watch-folder path: {s}\n", .{raw});
                 std.process.exit(1);
             };

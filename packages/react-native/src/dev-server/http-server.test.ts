@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 
 import {
   createBaseMiddleware,
@@ -345,6 +346,16 @@ describe('createDevHttpServer — enhanceMiddleware', () => {
 });
 
 describe('attachWebSocketEndpoints — chain ordering (Finding #4)', () => {
+  function socketWithClose(recorded: string[]) {
+    const socket = new EventEmitter();
+    return Object.assign(socket, {
+      destroy() {
+        recorded.push('destroyed');
+        socket.emit('close');
+      },
+    });
+  }
+
   test('listener: hmrBridge `/hot` 우선 → cli endpoints → dev endpoints → unmatched destroy', async () => {
     const recorded: string[] = [];
     const opts = buildRnDevServerOptions({ bundle: BUNDLE, port: 0 });
@@ -386,7 +397,7 @@ describe('attachWebSocketEndpoints — chain ordering (Finding #4)', () => {
       expect(listeners).toHaveLength(1);
       const upgradeListener = listeners[0]! as (req: unknown, sock: unknown, head: unknown) => void;
 
-      const fakeSocket = { destroy: () => recorded.push('destroyed') };
+      const fakeSocket = socketWithClose(recorded);
       const head = Buffer.alloc(0);
 
       upgradeListener({ url: '/hot', headers: { host: 'x:8081' } }, fakeSocket, head);
@@ -418,13 +429,14 @@ describe('attachWebSocketEndpoints — chain ordering (Finding #4)', () => {
       const listeners = h.server.listeners('upgrade');
       expect(listeners).toHaveLength(1);
       const fn = listeners[0]! as (req: unknown, s: unknown, h: unknown) => void;
-      const sock = { destroy: () => recorded.push('destroyed') };
+      const sock = socketWithClose(recorded);
       fn({ url: '/hot', headers: {} }, sock, Buffer.alloc(0));
-      fn({ url: '/other', headers: {} }, sock, Buffer.alloc(0));
+      fn({ url: '/other', headers: {} }, socketWithClose(recorded), Buffer.alloc(0));
       expect(recorded).toEqual(['hmr', 'destroyed']);
     } finally {
       await h.stop();
     }
+    expect(recorded).toEqual(['hmr', 'destroyed', 'destroyed']);
   });
 
   test("아무 deps 없으면 'upgrade' listener 미등록 (Node default 동작)", async () => {
@@ -466,8 +478,6 @@ describe('createDevHttpServer — listener cleanup (Finding #3)', () => {
     expect(h.server.listenerCount('request')).toBe(1);
     expect(h.server.listenerCount('upgrade')).toBe(1);
     await h.stop();
-    // 현재 createDevHttpServer.stop() 은 server.close() 만 호출 — listener 명시 제거
-    // 안 함. server.close() 는 listener 자동 제거 안 함 (Node API spec).
     // 이 expect 는 fix 전 fail.
     expect(h.server.listenerCount('request')).toBe(0);
     expect(h.server.listenerCount('upgrade')).toBe(0);

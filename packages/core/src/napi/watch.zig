@@ -6,7 +6,6 @@ const publication = bundler_mod.publication;
 const watch_scan = zntc_lib.server.watch_scan;
 const TrackedFileSet = zntc_lib.server.TrackedFileSet;
 const profile_mod = zntc_lib.profile;
-const debug_log = zntc_lib.debug_log;
 const BundleOptions = bundler_mod.BundleOptions;
 const SourceMap = zntc_lib.codegen.sourcemap;
 const types_mod = zntc_lib.bundler.types;
@@ -139,6 +138,8 @@ const WatchAsyncData = struct {
     allow_overwrite: bool = false,
     has_outfile: bool = false,
     protected_inputs: []const []const u8 = &.{},
+    // The JS loader owns reloading these paths, including future candidates.
+    restart_inputs: []const []const u8 = &.{},
 
     /// watch 디바운스(ms) — 첫 이벤트 후 idle 대기 윈도우(연속 저장 병합). JS `watchDelay`
     /// 옵션으로 override(기본 `watch_debounce_ms`=16). 0 이면 디바운스 없이 즉시 rebuild.
@@ -864,7 +865,7 @@ fn rescanWatchRootDirty(
     tracked: *TrackedFileSet,
     touched: *std.StringHashMap(void),
     deleted: *std.StringHashMap(void),
-) void {
+) !void {
     // (a) 새 scan 결과 set
     var new_paths = std.StringHashMap(void).init(allocator);
     defer {
@@ -873,25 +874,28 @@ fn rescanWatchRootDirty(
         new_paths.deinit();
     }
     const scanner: FolderScan = .{ .tracked = tracked, .paths = &new_paths };
-    scanner.scan(root, data, outputs) catch return;
+    scanner.scan(root, data, outputs) catch |err| {
+        // A vanished root has an empty file set, but remains subscribed for
+        // recovery. Never interpret a failed traversal of a live tree as empty.
+        if (err != error.FileNotFound and err != error.NotDir) return err;
+        if (data.options.filesystem.statFile(common.io(), root)) |stat| {
+            if (stat.kind == .directory) return err;
+        } else |stat_err| {
+            if (stat_err != error.NotFound and stat_err != error.NotDirectory) return stat_err;
+        }
+        var keys = new_paths.keyIterator();
+        while (keys.next()) |key| allocator.free(key.*);
+        new_paths.clearRetainingCapacity();
+    };
 
-    // (b) 신규 file detect — new_paths 에 있고 tracked 에 없음.
-    // addWatcherOnly 사용 (hashes 등록 skip) — 다음 markIfChanged 의 첫 호출이
-    // hash 등록 + true 반환 → changed_files 에 들어가 첫 emit 보장.
+    // A graph input may already be subscribed while missing. Its first
+    // appearance still needs a hash check even without a separate file event.
     var nit = new_paths.keyIterator();
     while (nit.next()) |np| {
-        if (tracked.contains(np.*)) continue;
-        if (!tracked.addWatcherOnly(np.*)) continue;
-        const td = allocator.dupe(u8, np.*) catch continue;
-        const gop = touched.getOrPut(td) catch {
-            allocator.free(td);
-            continue;
-        };
-        if (gop.found_existing) {
-            allocator.free(td);
-        } else {
-            gop.key_ptr.* = td;
-        }
+        if (tracked.hashes.get(np.*)) |hash| {
+            if (hash != 0) continue;
+        } else if (!tracked.addWatcherOnly(np.*)) continue;
+        collectTouched(touched, allocator, &.{.{ .path = np.*, .kind = .modified }});
     }
 
     // (c) 삭제 detect — tracked 의 root 안 file 중 new_paths 에 없음
@@ -902,7 +906,8 @@ fn rescanWatchRootDirty(
     }
     var tit = tracked.keyIterator();
     while (tit.next()) |tp| {
-        if (tracked.isDirPath(tp.*)) continue;
+        // A path newly discovered as a directory can still own the old
+        // file's hash. Its deletion must leave the directory watch intact.
         if (outputs.paths.contains(tp.*)) continue;
         if (!watch_scan.includesPath(root, tp.*, .{ .include = data.watch_include, .exclude = data.watch_exclude })) continue;
         if (new_paths.contains(tp.*)) continue;
@@ -1032,6 +1037,7 @@ const WatchOutput = struct {
         defer if (data.watch_roots.len > 0) outputs.recordWrites(&disk);
         disk.allow_overwrite = data.allow_overwrite;
         disk.protectAll(data.protected_inputs) catch |err| return .{ .failure = err };
+        disk.protectAll(data.restart_inputs) catch |err| return .{ .failure = err };
         if (result.outputs == null and data.has_outfile) disk.explicit_bundle_path = opts.output_filename;
         var output: WatchOutput = .{
             .disk = &disk,
@@ -1110,6 +1116,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
 
     var outputs: watch_scan.Outputs = .{ .allocator = allocator };
     defer outputs.deinit();
+    if (async_data.watch_roots.len > 0) {
+        for (async_data.restart_inputs) |path| outputs.excludeRestartInput(common.io(), path);
+    }
     for (bundle_opts.entry_points) |entry| _ = tracked.addPath(entry, false);
     for (result.module_paths orelse &.{}) |path| _ = tracked.addPath(path, false);
     for (result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
@@ -1216,6 +1225,19 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             for (dir_paths_in_touched.items) |dp| {
                 if (touched.fetchRemove(dp)) |kv| allocator.free(kv.key);
             }
+            var complete = true;
+            tracked.beginDirScan() catch {
+                complete = false;
+            };
+            // A replacement can reuse every path without any file event.
+            // Recheck hashes for affected graph inputs as well as folder files.
+            if (tracked.has_detached) {
+                var keys = tracked.keyIterator();
+                while (keys.next()) |key| {
+                    if (tracked.hasDetachedAncestor(key.*))
+                        collectTouched(&touched, allocator, &.{.{ .path = key.*, .kind = .modified }});
+                }
+            }
             for (async_data.watch_roots) |root| {
                 rescanWatchRootDirty(
                     allocator,
@@ -1225,8 +1247,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
                     &tracked,
                     &touched,
                     &deleted,
-                );
+                ) catch {
+                    complete = false;
+                };
             }
+            if (complete) tracked.finishDirScan();
         }
         // #4079 PR-2 — force_dirty(위에서 캡처)면 파일 변경이 없어도(touched/deleted 비어도)
         // rebuild 진행 — 누적 force-parse 집합을 그래프에 반영.
@@ -1460,8 +1485,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         };
         // 측정용(ZNTC_DEBUG=topology_preserve + ZNTC_PROFILE=all): grph(graph_discover) 분해 —
         // fallback full discovery 의 lookup/miss_parse(plugin)/replay(edge 재구성)/miss_resolve 비중.
-        if (debug_log.enabled(.topology_preserve)) {
-            debug_log.print(.topology_preserve, "  grph sub(ms): lookup={d} miss_parse={d} replay={d}(add={d} reqExp={d} recDep={d} other={d}) miss_resolve={d}\n", .{
+        const trace = bundle_opts.runtime.traceForBuild(bundle_opts.debug);
+        if (trace.enabled(.topology_preserve)) {
+            trace.print(.topology_preserve, "  grph sub(ms): lookup={d} miss_parse={d} replay={d}(add={d} reqExp={d} recDep={d} other={d}) miss_resolve={d}\n", .{
                 nsToMs(profile_mod.totalNs(.graph_discover_incr_cache_lookup)),
                 nsToMs(profile_mod.totalNs(.graph_discover_incr_miss_parse)),
                 nsToMs(profile_mod.totalNs(.graph_discover_incr_replay)),
@@ -1671,6 +1697,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     // watchFolders/watchInclude/watchExclude 파싱 (parseBuildOptions 바깥에서 수집)
     inline for (.{
         .{ "_protectedInputs", "protected_inputs" },
+        .{ "_restartInputs", "restart_inputs" },
         .{ "watchFolders", "watch_roots" },
         .{ "watchInclude", "watch_include" },
         .{ "watchExclude", "watch_exclude" },
@@ -1679,7 +1706,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
             // Align relative roots and symlink spellings with graph and disk paths.
             if (comptime std.mem.eql(u8, pair[1], "watch_roots")) {
                 for (@constCast(arr)) |*path| {
-                    const real = bundler_mod.fs.realpath(common.io(), native_alloc, path.*) catch continue;
+                    const real = watch_scan.resolveRoot(common.io(), native_alloc, path.*) catch continue;
                     native_alloc.free(path.*);
                     path.* = real;
                 }

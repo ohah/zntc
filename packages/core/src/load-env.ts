@@ -70,6 +70,7 @@ export function loadEnv(
   // 주의: html-env 의 DEFAULT_HTML_ENV_PREFIX 는 별도 `'ZNTC_'` 만 — HTML 본문 노출은
   // secret 누설 방지를 위해 의도적으로 VITE_* 를 배제한다. JS 측 import.meta.env 와는 다름.
   prefixes: string | string[] = ['VITE_', 'ZNTC_'],
+  onInput?: (path: string) => void,
 ): Record<string, string> {
   const prefixList = Array.isArray(prefixes) ? prefixes : [prefixes];
   const dir = pathResolve(envDir);
@@ -80,7 +81,9 @@ export function loadEnv(
   const merged: Record<string, string> = {};
   for (const file of files) {
     // path.join — `${dir}/${file}` 문자열 연결은 Windows 에서 backslash/슬래시 혼합 경로 생성.
-    Object.assign(merged, parseDotenvFile(join(dir, file)));
+    const path = join(dir, file);
+    onInput?.(path);
+    Object.assign(merged, parseDotenvFile(path));
   }
 
   const filtered: Record<string, string> = {};

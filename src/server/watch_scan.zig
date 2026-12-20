@@ -8,7 +8,27 @@ const std = @import("std");
 const bundler = @import("../bundler/mod.zig");
 const matchGlob = bundler.resolve_cache.matchGlob;
 
-/// Only explicit folder subscriptions exclude the watcher's own writes.
+/// Resolve the existing prefix even for future roots. This keeps relative
+/// roots and symlinked parents in the same namespace as graph and disk paths.
+pub fn resolveRoot(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (path.len == 0) return error.NotFound;
+    var prefix = path;
+    while (true) {
+        const real = bundler.fs.realpath(io, allocator, if (prefix.len == 0) "." else prefix) catch |err| {
+            if (prefix.len == 0 or (err != error.NotFound and err != error.NotDirectory)) return err;
+            prefix = std.fs.path.dirname(prefix) orelse if (std.fs.path.isAbsolute(prefix)) return err else "";
+            continue;
+        };
+        if (prefix.len == path.len) return real;
+        defer allocator.free(real);
+        const separators = if (std.fs.path.sep == '/') "/" else "/\\";
+        const suffix = std.mem.trimStart(u8, path[prefix.len..], separators);
+        return std.fs.path.resolveAlloc(allocator, &.{ real, suffix });
+    }
+}
+
+/// Only explicit folder subscriptions exclude the watcher's own writes and
+/// paths owned by the host's restart logic.
 /// Graph inputs always retain their subscriptions, including failed outputs.
 pub const Outputs = struct {
     paths: std.StringHashMapUnmanaged(void) = .empty,
@@ -21,7 +41,14 @@ pub const Outputs = struct {
     }
 
     pub fn record(self: *Outputs, io: std.Io, name: []const u8) void {
-        const path = bundler.fs.realpath(io, self.allocator, name) catch return;
+        self.exclude(bundler.fs.realpath(io, self.allocator, name) catch return);
+    }
+
+    pub fn excludeRestartInput(self: *Outputs, io: std.Io, name: []const u8) void {
+        self.exclude(resolveRoot(io, self.allocator, name) catch return);
+    }
+
+    fn exclude(self: *Outputs, path: []const u8) void {
         const slot = self.paths.getOrPut(self.allocator, path) catch {
             self.allocator.free(path);
             return;
