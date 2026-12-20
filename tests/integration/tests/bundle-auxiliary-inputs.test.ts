@@ -309,6 +309,12 @@ describe('bundle inputs outside the parent module registry', () => {
       const code = await rebuilt.text();
       expect(code).toContain('SECOND_RUNTIME');
       expect(code).not.toContain('FIRST_RUNTIME');
+      // A full reload re-registers the graph. The root directory must still
+      // report a stylesheet that didn't exist during either compilation.
+      for (let i = 0; i < 200 && log.split('[watch] watching').length < 3; i++) await Bun.sleep(25);
+      expect(log.split('[watch] watching').length).toBeGreaterThanOrEqual(3);
+      writeFileSync(join(dir, 'late.css'), 'body { color: blue; }');
+      await waitFor('css-update');
     } finally {
       socket?.close();
       proc.kill();

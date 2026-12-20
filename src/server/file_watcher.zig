@@ -253,10 +253,8 @@ const KqueueBackend = struct {
     /// `waitForChanges` 가 이미 `result_buf` 에 담은 이벤트도 같은 슬라이스를 가리키므로
     /// 절대 free 하면 안 된다.
     ///
-    /// 반환값 `false` = 경로가 정말 사라졌다. 이때는 **엔트리를 버린다** — fd 를 닫고 두
-    /// 맵에서 지운다. 그래야 (a) 고아 inode 의 디스크 블록이 반환되고 (b) 파일이 나중에
-    /// 돌아왔을 때 `addPath` 의 `watch_fds.contains(path)` 조기 반환에 막히지 않고 다시
-    /// 등록된다. 재시도 큐를 두지 않는 이유가 이것이다 — 복구 경로가 이미 있다.
+    /// 다시 열 수 없으면 fd만 닫고 경로는 보존한다. 이후 retryRearms가
+    /// 같은 경로를 다시 열고 복구 알림을 요청한 소비자에게 변경을 전달한다.
     fn rearmPath(self: *KqueueBackend, allocator: std.mem.Allocator, path: []const u8, entry: *WatchEntry) bool {
         const old_fd = entry.fd;
         const new_fd = self.openAndArm(path) orelse {
@@ -368,6 +366,8 @@ const KqueueBackend = struct {
 // ============================================================
 
 const InotifyBackend = struct {
+    const Watch = struct { wd: i32, users: usize };
+
     /// 0.16: statFile/close 에 io 필요 (Linux 백엔드). init 에서 보관.
     io: std.Io,
     inotify_fd: i32,
@@ -378,10 +378,12 @@ const InotifyBackend = struct {
     /// ChangeEvent emit — caller 가 rescan 으로 신규 file 발견.
     /// issue #3858 — graph 외 .css 파일의 add/delete 감지를 위한 dir-watch.
     watched_dirs: std.StringHashMapUnmanaged(void) = .empty,
-    /// 디렉토리 → wd 매핑
-    dir_wds: std.StringHashMapUnmanaged(i32) = .empty,
-    /// wd → 디렉토리 경로 역매핑
-    wd_dirs: std.AutoHashMapUnmanaged(i32, []const u8) = .empty,
+    // A directory inode can have several logical paths (symlinked packages).
+    // Inotify returns the same descriptor for all of them.
+    dir_wds: std.StringHashMapUnmanaged(Watch) = .empty,
+    wd_dirs: std.AutoHashMapUnmanaged(i32, std.ArrayList([]const u8)) = .empty,
+    // Keys borrow from watched_files or watched_dirs, never from the caller.
+    pending: std.StringArrayHashMapUnmanaged(void) = .empty,
     /// 읽기 버퍼
     read_buf: [8192]u8 = undefined,
     result_buf: std.ArrayList(ChangeEvent),
@@ -392,7 +394,9 @@ const InotifyBackend = struct {
         std.os.linux.IN.CREATE |
         std.os.linux.IN.DELETE |
         std.os.linux.IN.MOVED_FROM |
-        std.os.linux.IN.MOVED_TO;
+        std.os.linux.IN.MOVED_TO |
+        std.os.linux.IN.DELETE_SELF |
+        std.os.linux.IN.MOVE_SELF;
 
     /// 0.16: posix.close 제거 → fd 를 Io.File 로 감싸 close(io).
     fn closeFd(self: *const InotifyBackend, fd: i32) void {
@@ -428,122 +432,143 @@ const InotifyBackend = struct {
     }
 
     fn deinit(self: *InotifyBackend, allocator: std.mem.Allocator) void {
-        // watched_files 키 해제
-        var fit = self.watched_files.keyIterator();
-        while (fit.next()) |key| allocator.free(key.*);
+        self.clearPaths(allocator);
+        self.pending.deinit(allocator);
         self.watched_files.deinit(allocator);
-
-        // watched_dirs 키 해제 (dir_wds 의 키와는 별도 dupe)
-        var wdit = self.watched_dirs.keyIterator();
-        while (wdit.next()) |key| allocator.free(key.*);
         self.watched_dirs.deinit(allocator);
-
-        // dir_wds 키 해제 (wd_dirs의 value와 같은 메모리)
-        var dit = self.dir_wds.keyIterator();
-        while (dit.next()) |key| allocator.free(key.*);
         self.dir_wds.deinit(allocator);
         self.wd_dirs.deinit(allocator);
-
         self.result_buf.deinit(allocator);
         self.closeFd(self.inotify_fd);
     }
 
+    fn watchDir(path: []const u8, is_dir: bool) []const u8 {
+        return if (is_dir) path else std.fs.path.dirname(path) orelse ".";
+    }
+
+    fn attach(self: *InotifyBackend, allocator: std.mem.Allocator, dir: []const u8) !bool {
+        if (self.dir_wds.getPtr(dir)) |watch| {
+            watch.users += 1;
+            return true;
+        }
+        const wd = self.addWatch(allocator, dir) orelse return false;
+        errdefer if (!self.wd_dirs.contains(wd)) {
+            _ = std.os.linux.inotify_rm_watch(self.inotify_fd, wd);
+        };
+        const owned = try allocator.dupe(u8, dir);
+        errdefer allocator.free(owned);
+        try self.dir_wds.ensureUnusedCapacity(allocator, 1);
+        const dirs = try self.wd_dirs.getOrPut(allocator, wd);
+        if (!dirs.found_existing) dirs.value_ptr.* = .empty;
+        errdefer if (!dirs.found_existing) {
+            _ = self.wd_dirs.remove(wd);
+        };
+        try dirs.value_ptr.append(allocator, owned);
+        self.dir_wds.putAssumeCapacityNoClobber(owned, .{ .wd = wd, .users = 1 });
+        return true;
+    }
+
     fn addPath(self: *InotifyBackend, allocator: std.mem.Allocator, path: []const u8) !void {
         if (self.watched_files.contains(path) or self.watched_dirs.contains(path)) return;
-
-        // issue #3858 — path 가 dir 면 dir-watch (entry 변화 시 dir path emit),
-        // file 이면 기존처럼 parent dir watch + watched_files 등록.
-        //
-        // (#4683) stat 실패(= 아직 없는 경로)는 **버리지 않고 파일로 본다**. 예전에는
-        // 조용히 반환해서, 호출자는 "등록됐다" 고 믿는데 감시는 없는 상태가 영구히
-        // 남았다 — 빌드가 실패한 뒤 아직 없는 모듈을 다시 등록할 때가 그 경우다.
-        // 부모 디렉토리를 감시해 두면 파일이 생기는 순간 `IN_CREATE` 로 잡힌다.
-        const is_dir = blk: {
-            const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch break :blk false;
-            break :blk stat.kind == .directory;
-        };
-        if (is_dir) {
-            // dir 자체를 inotify_add_watch — IN.CREATE/IN.DELETE/IN.MOVED_* event 받음.
-            if (!self.dir_wds.contains(path)) {
-                const wd = self.addWatch(allocator, path) orelse return;
-                const dir_owned = try allocator.dupe(u8, path);
-                try self.dir_wds.put(allocator, dir_owned, wd);
-                try self.wd_dirs.put(allocator, wd, dir_owned);
-            }
-            const path_owned = try allocator.dupe(u8, path);
-            try self.watched_dirs.put(allocator, path_owned, {});
-            return;
-        }
-
-        // 파일의 부모 디렉토리 추출
-        const dir_path = std.fs.path.dirname(path) orelse return;
-
-        // 디렉토리를 아직 감시하지 않으면 등록
-        if (!self.dir_wds.contains(dir_path)) {
-            const wd = self.addWatch(allocator, dir_path) orelse return;
-            const dir_owned = try allocator.dupe(u8, dir_path);
-            try self.dir_wds.put(allocator, dir_owned, wd);
-            try self.wd_dirs.put(allocator, wd, dir_owned);
-        }
-
-        const path_owned = try allocator.dupe(u8, path);
-        try self.watched_files.put(allocator, path_owned, {});
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch null;
+        const is_dir = if (stat) |value| value.kind == .directory else false;
+        const paths = if (is_dir) &self.watched_dirs else &self.watched_files;
+        const owned = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned);
+        try paths.ensureUnusedCapacity(allocator, 1);
+        if (!try self.attach(allocator, watchDir(path, is_dir)))
+            try self.pending.put(allocator, owned, {});
+        paths.putAssumeCapacityNoClobber(owned, {});
     }
 
     fn removePath(self: *InotifyBackend, allocator: std.mem.Allocator, path: []const u8) void {
-        if (self.watched_files.fetchRemove(path)) |kv| {
-            allocator.free(kv.key);
+        const is_dir = self.watched_dirs.contains(path);
+        const paths = if (is_dir) &self.watched_dirs else &self.watched_files;
+        const entry = paths.fetchRemove(path) orelse return;
+        defer allocator.free(entry.key);
+        if (self.pending.swapRemove(path)) return;
+        const dir = watchDir(path, is_dir);
+        const watch = self.dir_wds.getPtr(dir) orelse return;
+        watch.users -= 1;
+        if (watch.users != 0) return;
+        const wd = watch.wd;
+        const dirs = self.wd_dirs.getPtr(wd).?;
+        for (dirs.items, 0..) |name, i| {
+            if (!std.mem.eql(u8, name, dir)) continue;
+            _ = self.dir_wds.remove(name);
+            allocator.free(dirs.swapRemove(i));
+            break;
         }
-        // issue #3858 — dir-watch entry remove. /code-review max #3 follow-up:
-        // 같은 dir 에 watched_files 가 없을 때만 inotify_rm_watch 호출하여 wd
-        // 누수 차단. 다른 file 이 같은 dir 안 watch 중이면 wd 유지 (file event
-        // 가 dispatch 되어야 함).
-        if (self.watched_dirs.fetchRemove(path)) |kv| {
-            allocator.free(kv.key);
-
-            // path 가 dir_wds key 와 같은 entry — 같은 dir 의 file watch 없으면 wd cleanup
-            var has_file_in_dir = false;
-            var fit = self.watched_files.keyIterator();
-            while (fit.next()) |fk| {
-                if (std.fs.path.dirname(fk.*)) |fd| {
-                    if (std.mem.eql(u8, fd, path)) {
-                        has_file_in_dir = true;
-                        break;
-                    }
-                }
-            }
-            if (!has_file_in_dir) {
-                if (self.dir_wds.fetchRemove(path)) |dw| {
-                    _ = std.os.linux.inotify_rm_watch(self.inotify_fd, dw.value);
-                    _ = self.wd_dirs.remove(dw.value);
-                    allocator.free(dw.key);
-                }
-            }
+        if (dirs.items.len == 0) {
+            dirs.deinit(allocator);
+            _ = self.wd_dirs.remove(wd);
+            _ = std.os.linux.inotify_rm_watch(self.inotify_fd, wd);
         }
     }
 
     fn clearPaths(self: *InotifyBackend, allocator: std.mem.Allocator) void {
-        var fit = self.watched_files.keyIterator();
-        while (fit.next()) |key| allocator.free(key.*);
-        self.watched_files.clearRetainingCapacity();
-
-        // dir-watch entry 도 clear
-        var wdit = self.watched_dirs.keyIterator();
-        while (wdit.next()) |key| allocator.free(key.*);
-        self.watched_dirs.clearRetainingCapacity();
-
-        // 디렉토리 watch도 해제
-        var dit = self.dir_wds.iterator();
-        while (dit.next()) |entry| {
-            _ = std.os.linux.inotify_rm_watch(self.inotify_fd, entry.value_ptr.*);
-            allocator.free(entry.key_ptr.*);
+        self.pending.clearRetainingCapacity();
+        for ([_]*std.StringHashMapUnmanaged(void){ &self.watched_files, &self.watched_dirs }) |paths| {
+            var it = paths.keyIterator();
+            while (it.next()) |key| allocator.free(key.*);
+            paths.clearRetainingCapacity();
+        }
+        var watches = self.wd_dirs.iterator();
+        while (watches.next()) |entry| {
+            _ = std.os.linux.inotify_rm_watch(self.inotify_fd, entry.key_ptr.*);
+            for (entry.value_ptr.items) |name| allocator.free(name);
+            entry.value_ptr.deinit(allocator);
         }
         self.dir_wds.clearRetainingCapacity();
         self.wd_dirs.clearRetainingCapacity();
     }
 
+    // A package install may create the directory and all its files before
+    // the next poll. Arm the watch before checking which inputs now exist.
+    fn retryPending(self: *InotifyBackend, allocator: std.mem.Allocator) !void {
+        var i = self.pending.count();
+        while (i > 0) {
+            i -= 1;
+            const path = self.pending.keys()[i];
+            if (!try self.attach(allocator, watchDir(path, self.watched_dirs.contains(path)))) continue;
+            self.pending.swapRemoveAt(i);
+            std.Io.Dir.cwd().access(self.io, path, .{}) catch continue;
+            try self.result_buf.append(allocator, .{ .path = path, .kind = .modified });
+        }
+    }
+
+    // On a directory move the descriptor follows the old inode. Keep the
+    // requested names instead, so installing a replacement re-arms them.
+    fn detached(self: *InotifyBackend, allocator: std.mem.Allocator, wd: i32) !void {
+        const dirs = self.wd_dirs.getPtr(wd) orelse return;
+        var users: usize = 0;
+        for (dirs.items) |dir| users += self.dir_wds.get(dir).?.users;
+        try self.pending.ensureUnusedCapacity(allocator, users);
+        try self.result_buf.ensureUnusedCapacity(allocator, users);
+        for (dirs.items) |dir| {
+            if (self.watched_dirs.getKey(dir)) |path| {
+                self.pending.putAssumeCapacity(path, {});
+                self.result_buf.appendAssumeCapacity(.{ .path = path, .kind = .deleted });
+            }
+            var files = self.watched_files.keyIterator();
+            while (files.next()) |key| {
+                if (!std.mem.eql(u8, watchDir(key.*, false), dir)) continue;
+                self.pending.putAssumeCapacity(key.*, {});
+                self.result_buf.appendAssumeCapacity(.{ .path = key.*, .kind = .deleted });
+            }
+            _ = self.dir_wds.remove(dir);
+            allocator.free(dir);
+        }
+        dirs.deinit(allocator);
+        _ = self.wd_dirs.remove(wd);
+        _ = std.os.linux.inotify_rm_watch(self.inotify_fd, wd);
+    }
+
     fn waitForChanges(self: *InotifyBackend, allocator: std.mem.Allocator, timeout_ms: u32) ![]const ChangeEvent {
         self.result_buf.clearRetainingCapacity();
+
+        try self.retryPending(allocator);
+        if (self.result_buf.items.len > 0) return self.result_buf.items;
 
         var fds = [_]std.posix.pollfd{.{
             .fd = self.inotify_fd,
@@ -560,43 +585,45 @@ const InotifyBackend = struct {
             const event: *const std.os.linux.inotify_event = @ptrCast(@alignCast(&self.read_buf[offset]));
             offset += @sizeOf(std.os.linux.inotify_event) + event.len;
 
-            const dir_path = self.wd_dirs.get(event.wd) orelse continue;
-
-            // issue #3858 — dir-watch (watched_dirs) 모드: dir entry 변화
-            // (IN.CREATE/IN.DELETE/IN.MOVED_*) 시 dir path 자체의 ChangeEvent
-            // emit. caller 가 rescan 으로 신규 file 발견 → addPath. file watch
-            // (아래) 와 별개 — 동일 event 가 두 path 로 dispatch 가능.
-            if (self.watched_dirs.getKey(dir_path)) |dir_owned_path| {
-                const is_create = event.mask & std.os.linux.IN.CREATE != 0;
-                const is_delete = event.mask & std.os.linux.IN.DELETE != 0;
-                const is_moved = event.mask & (std.os.linux.IN.MOVED_FROM | std.os.linux.IN.MOVED_TO) != 0;
-                if (is_create or is_delete or is_moved) {
-                    const kind: ChangeKind = if (is_delete) .deleted else if (is_create) .created else .modified;
-                    try self.result_buf.append(allocator, .{ .path = dir_owned_path, .kind = kind });
-                }
+            if (event.mask & (std.os.linux.IN.IGNORED | std.os.linux.IN.MOVE_SELF | std.os.linux.IN.DELETE_SELF) != 0) {
+                try self.detached(allocator, event.wd);
+                continue;
             }
+            const dirs = self.wd_dirs.get(event.wd) orelse continue;
+            for (dirs.items) |dir_path| {
+                // issue #3858 — dir-watch (watched_dirs) 모드: dir entry 변화
+                // (IN.CREATE/IN.DELETE/IN.MOVED_*) 시 dir path 자체의 ChangeEvent
+                // emit. caller 가 rescan 으로 신규 file 발견 → addPath. file watch
+                // (아래) 와 별개 — 동일 event 가 두 path 로 dispatch 가능.
+                if (self.watched_dirs.getKey(dir_path)) |dir_owned_path| {
+                    const is_create = event.mask & std.os.linux.IN.CREATE != 0;
+                    const is_delete = event.mask & std.os.linux.IN.DELETE != 0;
+                    const is_moved = event.mask & (std.os.linux.IN.MOVED_FROM | std.os.linux.IN.MOVED_TO) != 0;
+                    if (is_create or is_delete or is_moved) {
+                        const kind: ChangeKind = if (is_delete) .deleted else if (is_create) .created else .modified;
+                        try self.result_buf.append(allocator, .{ .path = dir_owned_path, .kind = kind });
+                    }
+                }
 
-            // 이벤트에서 파일 이름 추출
-            if (event.len == 0) continue;
-            const name_ptr: [*]const u8 = @ptrCast(@as([*]const u8, @ptrCast(event)) + @sizeOf(std.os.linux.inotify_event));
-            const name = std.mem.sliceTo(name_ptr[0..event.len], 0);
-            if (name.len == 0) continue;
+                // 이벤트에서 파일 이름 추출
+                if (event.len == 0) continue;
+                const name_ptr: [*]const u8 = @ptrCast(@as([*]const u8, @ptrCast(event)) + @sizeOf(std.os.linux.inotify_event));
+                const name = std.mem.sliceTo(name_ptr[0..event.len], 0);
+                if (name.len == 0) continue;
 
-            // 디렉토리 + "/" + 파일명 → 절대 경로 (memcpy, bufPrint 오버헤드 회피)
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            if (dir_path.len + 1 + name.len > path_buf.len) continue;
-            @memcpy(path_buf[0..dir_path.len], dir_path);
-            path_buf[dir_path.len] = '/';
-            @memcpy(path_buf[dir_path.len + 1 ..][0..name.len], name);
-            const full_path = path_buf[0 .. dir_path.len + 1 + name.len];
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const separator = if (std.mem.endsWith(u8, dir_path, "/")) "" else "/";
+                const full_path = std.fmt.bufPrint(&path_buf, "{s}{s}{s}", .{ dir_path, separator, name }) catch continue;
+                // getKey 1회로 존재 확인 + 소유 키 획득 (contains+getKey 이중 조회 제거)
+                const watched_path = self.watched_files.getKey(full_path);
 
-            // getKey 1회로 존재 확인 + 소유 키 획득 (contains+getKey 이중 조회 제거)
-            const watched_path = self.watched_files.getKey(full_path) orelse continue;
-
-            const is_delete = event.mask & std.os.linux.IN.DELETE != 0;
-            const is_moved_from = event.mask & std.os.linux.IN.MOVED_FROM != 0;
-            const kind: ChangeKind = if (is_delete or is_moved_from) .deleted else .modified;
-            try self.result_buf.append(allocator, .{ .path = watched_path, .kind = kind });
+                const is_delete = event.mask & std.os.linux.IN.DELETE != 0;
+                const is_moved_from = event.mask & std.os.linux.IN.MOVED_FROM != 0;
+                const kind: ChangeKind = if (is_delete or is_moved_from) .deleted else .modified;
+                const observed = if (std.mem.eql(u8, dir_path, ".")) self.watched_files.getKey(name) else null;
+                if (watched_path) |file| try self.result_buf.append(allocator, .{ .path = file, .kind = kind });
+                if (observed) |bare| try self.result_buf.append(allocator, .{ .path = bare, .kind = kind });
+            }
         }
 
         return self.result_buf.items;

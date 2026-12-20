@@ -1318,6 +1318,7 @@ pub const DevServer = struct {
                     // 다음 rebuild에서 해제될 수 있다. watcher에 경로를 등록하면
                     // watcher가 내부적으로 복사하므로 안전.
                     watcher.clearPaths();
+                    if (root_real) |root| watcher.addPath(root) catch {};
                     for (result.paths) |p| {
                         watcher.addPath(p) catch {};
                         if (inc_bundler.isAuxiliary(p)) watcher.notifyOnRecovery(p);

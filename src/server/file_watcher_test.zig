@@ -539,3 +539,82 @@ test "FileWatcher: 아직 없는 경로도 등록되고, 생긴 뒤 변경이 �
     t.join();
     try std.testing.expect(seen);
 }
+
+test "FileWatcher: recover an auxiliary input whose entire parent was absent" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const path = try std.fs.path.join(t.allocator, &.{ root, "optional", "cjs", "runtime.js" });
+    defer t.allocator.free(path);
+    var watcher = try FileWatcher.init(t.allocator, t.io);
+    defer watcher.deinit();
+    try watcher.addPath(path);
+    watcher.notifyOnRecovery(path);
+    try t.expectEqual(@as(usize, 1), watcher.watchCount());
+    try tmp.dir.createDirPath(t.io, "optional/cjs");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "optional/cjs/runtime.js", .data = "one" });
+    try t.expect(try waitForPath(&watcher, path, .modified));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "optional/cjs/runtime.js", .data = "two" });
+    try t.expect(try waitForPath(&watcher, path, .modified));
+    try tmp.dir.deleteTree(t.io, "optional");
+    try t.expect(try waitForPath(&watcher, path, .deleted));
+    watcher.notifyOnRecovery(path);
+    _ = try watcher.waitForChanges(100);
+    try tmp.dir.createDirPath(t.io, "optional/cjs");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "optional/cjs/runtime.js", .data = "two" });
+    try t.expect(try waitForPath(&watcher, path, .modified));
+    watcher.removePath(path);
+    try t.expectEqual(@as(usize, 0), watcher.watchCount());
+}
+
+test "FileWatcher: removing a symlink alias leaves the shared directory watch active" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "actual");
+    try tmp.dir.symLink(t.io, "actual", "linked", .{ .is_directory = true });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "actual/input.js", .data = "first" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const actual = try std.fs.path.join(t.allocator, &.{ root, "actual", "input.js" });
+    defer t.allocator.free(actual);
+    const alias = try std.fs.path.join(t.allocator, &.{ root, "linked", "input.js" });
+    defer t.allocator.free(alias);
+    var watcher = try FileWatcher.init(t.allocator, t.io);
+    defer watcher.deinit();
+    try watcher.addPath(actual);
+    try watcher.addPath(alias);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "actual/input.js", .data = "through alias" });
+    try t.expect(try waitForPath(&watcher, alias, .modified));
+    watcher.removePath(alias);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "actual/input.js", .data = "still observed" });
+    try t.expect(try waitForPath(&watcher, actual, .modified));
+    watcher.clearPaths();
+    try t.expectEqual(@as(usize, 0), watcher.watchCount());
+}
+
+test "FileWatcher: inotify follows a replaced package directory instead of its previous inode" {
+    if (@import("builtin").os.tag != .linux) return;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "pkg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pkg/input.js", .data = "before" });
+    const file = try tmp.dir.realPathFileAlloc(t.io, "pkg/input.js", t.allocator);
+    defer t.allocator.free(file);
+    var watcher = try FileWatcher.init(t.allocator, t.io);
+    defer watcher.deinit();
+    try watcher.addPath(file);
+    try tmp.dir.rename("pkg", tmp.dir, "old", t.io);
+    try t.expect(try waitForPath(&watcher, file, .deleted));
+    try tmp.dir.createDirPath(t.io, "pkg");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pkg/input.js", .data = "after" });
+    try t.expect(try waitForPath(&watcher, file, .modified));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "old/input.js", .data = "ignored" });
+    try t.expectEqual(@as(usize, 0), (try watcher.waitForChanges(100)).len);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pkg/input.js", .data = "changed" });
+    try t.expect(try waitForPath(&watcher, file, .modified));
+}
