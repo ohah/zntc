@@ -3077,14 +3077,10 @@ function planOutputs(
   return {
     files: pending,
     inputs: [
-      ...new Set(
-        [
-          ...options.entryPoints,
-          ...inputs,
-          ...(options._configInputs ?? []),
-          ...(options._protectedInputs ?? []),
-        ].filter((p) => p && !p.includes('\0')),
-      ),
+      ...options.entryPoints,
+      ...inputs,
+      ...(options._configInputs ?? []),
+      ...(options._protectedInputs ?? []),
     ],
     allowOverwrite: options.allowOverwrite === true,
     cleanRoot: options.clean && outdir ? resolve(outdir) : undefined,
@@ -3104,8 +3100,15 @@ function diskNative() {
 function validateOutputs(batch: OutputBatch): void {
   const { files, inputs, allowOverwrite, cleanRoot } = batch;
   if (!files.length) return;
+  // A multi-format batch also contains graph inputs from formats kept in memory.
+  // Exclude virtual module IDs only after gathering every format's dependencies.
+  // An embedded NUL in a disk path must still fail native validation.
+  const diskInputs = new Set<string>();
+  for (const path of inputs) {
+    if (path !== '' && !path.startsWith('\0')) diskInputs.add(path);
+  }
   diskNative().validateOutputPaths({
-    inputs,
+    inputs: [...diskInputs],
     outputs: files.map((f) => f.dest),
     roots: files.map((f) => f.root),
     allowOverwrite,
@@ -3332,11 +3335,11 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
   for (const cfg of outputs) {
     const merged = mergeOutput(baseOpts as BuildOptions, cfg);
     const r = await buildSingle({ ...merged, write: false }, afterWrite);
-    batch.inputs.push(...buildInputs(r));
+    for (const path of buildInputs(r)) batch.inputs.push(path);
     if (merged.write ?? (merged.outdir != null || merged.outfile != null)) {
       const plan = planOutputs(r.outputFiles, merged, 'bundle.js', []);
-      batch.files.push(...plan.files);
-      batch.inputs.push(...plan.inputs);
+      for (const file of plan.files) batch.files.push(file);
+      for (const path of plan.inputs) batch.inputs.push(path);
     }
     aggregated.hasErrors ||= r.hasErrors === true || r.errors.length > 0;
     aggregated.hasBlockingErrors ||=

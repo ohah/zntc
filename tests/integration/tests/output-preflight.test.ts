@@ -235,6 +235,56 @@ test('directory transpilation rejects two sources sharing one destination before
   }
 });
 
+test('multi-format CJS skips virtual helpers but protects real dependencies before either write', async () => {
+  const { build } = await import('../../../packages/core/index');
+  const source = 'module.exports = 42;';
+  const { dir, cleanup } = await createFixture({
+    'entry.cjs': 'console.log(require("./dep.cjs"));',
+    'dep.cjs': source,
+    'first.mjs': 'ORIGINAL',
+  });
+  try {
+    const entryPoints = [join(dir, 'entry.cjs')];
+    const dep = join(dir, 'dep.cjs');
+    const file = join(dir, 'first.mjs');
+    const second = join(dir, 'second.cjs');
+    const publish = (dest: string) =>
+      build({
+        entryPoints,
+        output: [
+          { format: 'esm', file },
+          { format: 'cjs', file: dest },
+        ],
+      });
+    await expect(publish(dep)).rejects.toThrow('would overwrite input file');
+    expect(readFileSync(file, 'utf8')).toBe('ORIGINAL');
+    expect(readFileSync(dep, 'utf8')).toBe(source);
+    expect((await publish(second)).hasErrors).toBe(false);
+    for (const output of [file, second]) expect(readFileSync(output, 'utf8')).toContain('42');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('an embedded NUL in a disk path is not a virtual module prefix', async () => {
+  const { writeOutputArtifacts } = await import('../../../packages/core/index');
+  const { dir, cleanup } = await createFixture(files);
+  try {
+    const outfile = join(dir, 'out.js');
+    expect(() =>
+      writeOutputArtifacts(
+        [{ path: 'bundle.js', contents: new Uint8Array([42]) }],
+        { entryPoints: [join(dir, 'entry.js')], outfile },
+        'bundle.js',
+        ['\0virtual', join(dir, 'dep.js') + '\0invalid'],
+      ),
+    ).toThrow('invalid input paths');
+    expect(readFileSync(outfile, 'utf8')).toBe('ORIGINAL');
+  } finally {
+    await cleanup();
+  }
+});
+
 test('multiple formats validate together and closeBundle runs after both writes', async () => {
   const { build } = await import('../../../packages/core/index');
   const { dir, cleanup } = await createFixture(files);
