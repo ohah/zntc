@@ -1777,7 +1777,7 @@ export interface AstFunctionResult {
 }
 
 export interface BuildResult {
-  /** Files read by the build, including worker and configuration inputs. */
+  /** Build inputs, including worker files, configuration and watched resolution candidates. */
   modulePaths?: string[];
   /** Resolver inputs protected from output writes, also included in modulePaths. */
   protectedInputs?: string[];

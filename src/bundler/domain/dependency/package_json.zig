@@ -172,7 +172,7 @@ pub const PackageJsonCache = struct {
         //  error 를 반환하므로 errdefer 가 "성공적으로 캐시한 key" 까지 free 해버려 double-free.)
         var built: ?*ParsedPackageJson = null;
         const new_entry: Entry = blk: {
-            const parsed = parseEntry(self.filesystem, self.allocator, io, pkg_dir_path, inputs) catch |err| switch (err) {
+            const parsed = parseTracked(self.filesystem, self.allocator, io, pkg_dir_path, inputs) catch |err| switch (err) {
                 error.FileNotFound => break :blk .file_not_found,
                 error.IoError => break :blk .io_error,
                 error.JsonParseError => break :blk .parse_error,
@@ -214,30 +214,14 @@ pub fn parsePackageJson(filesystem: fs.FileSystem, allocator: std.mem.Allocator,
     return parseTracked(filesystem, allocator, io, pkg_dir_path, null);
 }
 
-/// Record successful reads even if the manifest is malformed or consulted
-/// outside the shared parser cache (graph metadata and subpath imports).
+/// An absent manifest is a dependency too. Creating a nearer one changes
+/// package type, side effects and subpath imports even if source bytes match.
 pub fn parseTracked(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) !ParsedPackageJson {
-    return parseManifest(filesystem, allocator, io, pkg_dir_path, inputs, false);
-}
-
-/// An existing package directory falls back to index when its manifest
-/// disappears. Retain this dependency until a new manifest can take over.
-pub fn parseEntry(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) !ParsedPackageJson {
-    return parseManifest(filesystem, allocator, io, pkg_dir_path, inputs, true);
-}
-
-fn parseManifest(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet, watch_missing: bool) !ParsedPackageJson {
     const json_path = try std.fs.path.join(allocator, &.{ pkg_dir_path, "package.json" });
     defer allocator.free(json_path);
 
-    const read = filesystem.readBytes(io, allocator, json_path, 1024 * 1024);
-    if (inputs) |set| {
-        if (read) |contents| {
-            errdefer allocator.free(contents);
-            try set.add(json_path);
-        } else |err| if (watch_missing or err != error.NotFound) try set.add(json_path);
-    }
-    const bytes = read catch |err| switch (err) {
+    if (inputs) |set| try set.add(json_path);
+    const bytes = filesystem.readBytes(io, allocator, json_path, 1024 * 1024) catch |err| switch (err) {
         fs.FsError.NotFound => return error.FileNotFound,
         fs.FsError.OutOfMemory => return error.OutOfMemory,
         // PermissionDenied / IoError / NotDirectory / IsDirectory 모두 IoError 로 통합 —

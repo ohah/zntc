@@ -1131,7 +1131,7 @@ pub const Resolver = struct {
             owned_out.* = null;
             return cache.getOrParse(self.io, dir_path, self.inputs);
         }
-        owned_out.* = pkg_json.parseEntry(self.filesystem, self.allocator, self.io, dir_path, self.inputs) catch |err| switch (err) {
+        owned_out.* = pkg_json.parseTracked(self.filesystem, self.allocator, self.io, dir_path, self.inputs) catch |err| switch (err) {
             error.FileNotFound => return error.FileNotFound,
             error.IoError => return error.IoError,
             error.JsonParseError => return error.JsonParseError,

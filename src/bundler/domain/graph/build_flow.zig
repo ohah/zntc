@@ -35,7 +35,7 @@ fn configureRoots(self: *ModuleGraph, io: std.Io, entry_points: []const []const 
         self.entry_dir = next;
     }
     if (self.project_root.len == 0 and self.entry_dir.len > 0) {
-        self.project_root = try graph_project_root.findTracked(self.filesystem, self.allocator, io, self.entry_dir, &self.resolve_cache.inputs, self.asset_registry != null);
+        self.project_root = try graph_project_root.findTracked(self.filesystem, self.allocator, io, self.entry_dir, &self.resolve_cache.inputs);
         self.project_root_auto = true;
     }
 }

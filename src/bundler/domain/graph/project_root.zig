@@ -9,10 +9,10 @@ const fs = @import("../../ports/filesystem.zig");
 /// caller 입력(start_dir)을 fallback으로 반환.
 /// 반환 slice는 입력 start_dir의 prefix이므로 caller가 free하지 않는다.
 pub fn findProjectRoot(filesystem: fs.FileSystem, alloc: std.mem.Allocator, io: std.Io, start_dir: []const u8) ![]const u8 {
-    return findTracked(filesystem, alloc, io, start_dir, null, false);
+    return findTracked(filesystem, alloc, io, start_dir, null);
 }
 
-pub fn findTracked(filesystem: fs.FileSystem, alloc: std.mem.Allocator, io: std.Io, start_dir: []const u8, inputs: ?*@import("../dependency/input_set.zig").InputSet, watch_missing: bool) ![]const u8 {
+pub fn findTracked(filesystem: fs.FileSystem, alloc: std.mem.Allocator, io: std.Io, start_dir: []const u8, inputs: ?*@import("../dependency/input_set.zig").InputSet) ![]const u8 {
     var dir: []const u8 = start_dir;
     while (dir.len > 0) {
         const candidate = try std.fs.path.join(alloc, &.{ dir, "package.json" });
@@ -20,7 +20,7 @@ pub fn findTracked(filesystem: fs.FileSystem, alloc: std.mem.Allocator, io: std.
         const found = if (filesystem.access(io, candidate)) |_| true else |_| false;
         // The nearest manifest controls RN registry paths even for a tree
         // containing no JavaScript whose format requires package metadata.
-        if (inputs) |set| if (found or watch_missing) try set.add(candidate);
+        if (inputs) |set| try set.add(candidate);
         if (found) return dir;
         const parent = std.fs.path.dirname(dir) orelse break;
         if (parent.len == dir.len) break; // 루트 (e.g. "/")

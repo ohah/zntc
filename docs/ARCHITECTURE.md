@@ -38,7 +38,8 @@ CLI·N-API·WASM과 개발 서버는 [공개 API](../src/bundler/mod.zig)를 통
 
 [입력 수집](../src/bundler/application/inputs.zig)은 감시와 출력 보호에 같은 경로 목록을 사용한다.
 해석기는 패키지 메타데이터와 진입점 선택에 사용한 파일을 [캐시와 함께 보관](../src/bundler/domain/dependency/input_set.zig)한다.
-선택되지 않은 CommonJS 후보와 파싱에 실패한 매니페스트도 포함한다. React Refresh 런타임과
+선택되지 않은 CommonJS 후보와 누락되거나 파싱에 실패한 매니페스트도 포함한다.
+상위 폴더의 설정을 적용한 경우에도 더 가까운 `package.json`이 생기면 해석을 다시 한다. React Refresh 런타임과
 React Native 배율 이미지의 경우 새 파일이 생기면 결과가 달라지는 후보 경로도 등록한다.
 Worker가 종료되기 전에 부모가 해당 경로를 복사한다. 모듈과 보조 입력 양쪽에 해당하는
 파일은 전체 재빌드 대상으로 처리한다. 지연 로딩으로 읽지 않은 진입점도 출력 보호 대상이다.

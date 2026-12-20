@@ -233,6 +233,25 @@ describe('NAPI watch output publication', () => {
     expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
   }, 20000);
 
+  test('auxiliary input follows nearest local package metadata through deletion and restoration', async () => {
+    const dir = join(realpathSync(fixture.dir), 'src');
+    mkdirSync(dir);
+    const nested = join(dir, 'package.json');
+    writeFileSync(join(fixture.dir, 'package.json'), '{"sideEffects":true}');
+    writeFileSync(entry, 'import "./src/side.js"; console.log("MAIN");');
+    writeFileSync(join(dir, 'side.js'), 'console.log("LOCAL_SIDE_EFFECT");');
+    writeFileSync(nested, '{"sideEffects":false}');
+    const output = join(outdir, 'bundle.js');
+    await start();
+    expect(readFileSync(output, 'utf8')).not.toContain('LOCAL_SIDE_EFFECT');
+    for (const manifest of [null, '{"sideEffects":false}']) {
+      const event = await changeFile(nested, manifest);
+      expect(event).toMatchObject({ success: true, graphChanged: true });
+      expect(event.changed).toContain(nested);
+      expect(readFileSync(output, 'utf8').includes('LOCAL_SIDE_EFFECT')).toBe(manifest === null);
+    }
+  }, 20000);
+
   test('polyfill creation, edits, deletion and identical restoration require a full reload', async () => {
     const polyfill = join(fixture.dir, 'prelude.js');
     const output = join(outdir, 'bundle.js');
