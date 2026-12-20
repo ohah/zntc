@@ -252,6 +252,49 @@ describe('NAPI watch output publication', () => {
     }
   }, 20000);
 
+  test('CSS subscriptions never inject missing candidates or worker-only styles into the page', async () => {
+    const root = realpathSync(fixture.dir);
+    const page = join(root, 'style.css');
+    writeFileSync(page, '@import "./missing.css"; .foo{ color: red; }');
+    writeFileSync(join(root, 'worker.js'), 'import "./worker.css";self.postMessage(1);');
+    writeFileSync(join(root, 'worker.css'), '.worker{color: blue}');
+    writeFileSync(entry, source('PAGE') + 'new Worker(new URL("./worker.js", import.meta.url));');
+    const cold = buildSync({
+      entryPoints: [entry],
+      platform: 'browser',
+      format: 'esm',
+      write: false,
+    });
+    expect(cold.modulePaths).toEqual(
+      expect.arrayContaining([page, join(root, 'worker.css'), join(root, 'missing.css')]),
+    );
+    expect(cold.cssModules).toEqual([page]);
+    const ready = await start();
+    expect(ready.cssModules).toEqual([page]);
+    const created = await changeFile(join(root, 'missing.css'), '.now{color:green}');
+    expect(created.success).toBe(true);
+    expect(created.cssModules?.toSorted()).toEqual([page, join(root, 'missing.css')].sort());
+    const deleted = await changeFile(join(root, 'missing.css'), null);
+    expect(deleted.cssModules).toEqual([page]);
+  }, 20000);
+
+  test('watchFolders ignore their own output and discover subfolders with similar names to skipped paths', async () => {
+    const root = realpathSync(fixture.dir);
+    const nested = join(root, 'my_node_modules_docs');
+    mkdirSync(nested);
+    await start({ watchFolders: [fixture.dir] });
+    await Bun.sleep(300);
+    const external = join(nested, 'extra.json');
+    writeFileSync(external, '1');
+    const added = await waitFor(rebuilt.promise, 'added');
+    expect(added.changed).toEqual([external]);
+    const fresh = Promise.withResolvers<WatchRebuildEvent>();
+    rebuilt = fresh;
+    await Bun.sleep(300);
+    unlinkSync(external);
+    expect((await waitFor(fresh.promise, 'deleted')).changed).toEqual([external]);
+  }, 15000);
+
   test('polyfill creation, edits, deletion and identical restoration require a full reload', async () => {
     const polyfill = join(fixture.dir, 'prelude.js');
     const output = join(outdir, 'bundle.js');

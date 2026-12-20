@@ -235,35 +235,60 @@ pub fn collectMtimes(
     }
 }
 
-/// watchFolder 루트를 재귀 스캔해 파일 mtime을 mtime_map에 등록.
-/// visitor는 true 반환으로 full_path 소유권을 map 키로 이전한다.
-pub fn collectWatchRootMtimes(
+const scan = @import("zntc_lib").server.watch_scan;
+const Mtimes = std.StringHashMapUnmanaged(i128);
+
+/// Directory changes trigger discovery. Existing file mtimes belong to the
+/// polling loop so rescanning during an edit never consumes the edit.
+pub const WatchFolders = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    root: []const u8,
-    include: []const []const u8,
-    exclude: []const []const u8,
-    mtime_map: *std.StringHashMapUnmanaged(i128),
-) !void {
-    // 0.16: statFile 가 io 를 요구하므로 visitor closure 가 ctx 로 io 를 받는다.
-    const Ctx = struct { map: *std.StringHashMapUnmanaged(i128), allocator: std.mem.Allocator, io: std.Io };
-    const visit = struct {
-        fn f(ctx: Ctx, full_path: []const u8) bool {
-            const gop = ctx.map.getOrPut(ctx.allocator, full_path) catch return false;
-            if (gop.found_existing) return false;
-            gop.value_ptr.* = getFileMtime(ctx.io, full_path) catch {
-                _ = ctx.map.remove(full_path);
-                return false;
-            };
-            return true;
+    outputs: *const scan.Outputs,
+    dirs: Mtimes = .empty,
+    files: *Mtimes,
+    initial: bool = true,
+    retry: bool = false,
+
+    pub fn deinit(self: *WatchFolders) void {
+        var it = self.dirs.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.dirs.deinit(self.allocator);
+        self.dirs = .empty;
+    }
+
+    pub fn changed(self: *const WatchFolders) bool {
+        if (self.retry) return true;
+        var it = self.dirs.iterator();
+        while (it.next()) |entry| {
+            if (bundleInputMtime(self.io, entry.key_ptr.*) != entry.value_ptr.*) return true;
         }
-    }.f;
-    try @import("zntc_lib").server.watch_scan.scanRoot(
-        allocator,
-        io,
-        root,
-        .{ .include = include, .exclude = exclude },
-        Ctx{ .map = mtime_map, .allocator = allocator, .io = io },
-        visit,
-    );
-}
+        return false;
+    }
+
+    pub fn refresh(self: *WatchFolders, roots: []const []const u8, filter: scan.Filter, stderr: *std.Io.Writer) !void {
+        self.deinit();
+        self.retry = false;
+        for (roots) |root| {
+            upsertMtimePath(self.allocator, self.io, &self.dirs, root);
+            scan.scanRoot(self.allocator, self.io, root, filter, self.outputs, self, visit) catch |err| {
+                // A root can be deleted and re-created while watching. Its
+                // own timestamp remains registered even when openDir fails.
+                if (self.initial) try stderr.print("[watch] failed to scan --watch-folder '{s}': {}\n", .{ root, err });
+                if (err == error.OutOfMemory) return err;
+                if (err == error.FileNotFound and bundleInputMtime(self.io, root) != std.math.minInt(i128)) self.retry = true;
+            };
+        }
+        self.initial = false;
+    }
+
+    fn visit(self: *WatchFolders, path: []const u8, kind: std.Io.File.Kind) bool {
+        const map = if (kind == .directory) &self.dirs else self.files;
+        const slot = map.getOrPut(self.allocator, path) catch return false;
+        if (slot.found_existing) return false;
+        slot.value_ptr.* = if (self.initial or kind == .directory)
+            bundleInputMtime(self.io, path)
+        else
+            std.math.minInt(i128);
+        return true;
+    }
+};

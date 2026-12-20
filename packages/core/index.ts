@@ -135,6 +135,8 @@ interface NativeBuildResult {
   metafile?: string;
   moduleCodes?: Array<{ id: string; code: string }>;
   modulePaths?: string[];
+  /** Styles loaded by the page graph, excluding worker-only styles and missing candidates. */
+  cssModules?: string[];
   rnAssetMetadata?: RnAssetMetadata[];
   /**
    * Lazy compilation seeds (only when `lazyCompilation: true`): each unparsed
@@ -1779,6 +1781,8 @@ export interface AstFunctionResult {
 export interface BuildResult {
   /** Build inputs, including worker files, configuration and watched resolution candidates. */
   modulePaths?: string[];
+  /** Styles loaded by the page graph, excluding worker-only styles and missing candidates. */
+  cssModules?: string[];
   /** Resolver inputs protected from output writes, also included in modulePaths. */
   protectedInputs?: string[];
   /** Dynamic imports deferred by lazy compilation, including their absolute source paths. */

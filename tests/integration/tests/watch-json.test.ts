@@ -508,6 +508,48 @@ describe('--watch-json', () => {
     }, 25000);
   }
 
+  test('watch folder discovers new nested files after startup without re-emitting ignored paths', async () => {
+    const { dir, cleanup } = await createFixture({
+      'entry.js': 'console.log("MAIN");',
+      'data/old.json': '{}',
+    });
+    const root = join(realpathSync(dir), 'data');
+    const log = join(dir, 'watch.ndjson');
+    const proc = spawnWatchJson(
+      [
+        '--bundle',
+        join(dir, 'entry.js'),
+        '-o',
+        join(root, 'bundle.json'),
+        '--watch-json',
+        `--watch-folder=${root}`,
+        '--watch-include=**/*.json',
+        '--watch-exclude=**/ignored.json',
+      ],
+      log,
+    );
+    const tail = createNdjsonTail();
+    try {
+      await waitForNdjsonLines(log, 1, tail);
+      const nested = join(root, 'nested');
+      mkdirSync(nested);
+      writeFileSync(join(nested, 'ignored.json'), '{}');
+      writeFileSync(join(nested, 'unrelated.txt'), 'ignored');
+      const path = join(nested, 'added.json');
+      for (const [i, contents] of ['one', null, 'one'].entries()) {
+        if (contents) writeFileSync(path, contents);
+        else unlinkSync(path);
+        const event = (await waitForNdjsonLines(log, i + 2, tail, { timeoutMs: 5000 }))[i + 1];
+        expect(event).toMatchObject({ type: 'rebuild', success: true, changed: [path] });
+      }
+      await Bun.sleep(350);
+      expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(4);
+    } finally {
+      await killAndWait(proc);
+      await cleanup();
+    }
+  }, 25000);
+
   test('--watch-folder: 그래프 밖 파일 변경도 rebuild 트리거', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const v = "initial";`,

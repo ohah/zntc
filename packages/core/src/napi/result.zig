@@ -171,6 +171,7 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
         _ = c.napi_set_named_property(env, js_result, "moduleCodes", js_codes);
     }
 
+    sink.strings(js_result, "cssModules", result.css_module_paths) catch return null;
     if (result.module_paths) |paths| sink.strings(js_result, "modulePaths", paths) catch return null;
     if (result.protected_inputs.len != 0) sink.strings(js_result, "protectedInputs", result.protected_inputs) catch return null;
 

@@ -3,6 +3,7 @@ const zntc_lib = @import("zntc_lib");
 
 const bundler_mod = zntc_lib.bundler;
 const publication = bundler_mod.publication;
+const watch_scan = zntc_lib.server.watch_scan;
 const TrackedFileSet = zntc_lib.server.TrackedFileSet;
 const profile_mod = zntc_lib.profile;
 const debug_log = zntc_lib.debug_log;
@@ -737,95 +738,39 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
     _ = c.napi_call_function(env, js_undefined, js_func, 1, &call_args, &js_result);
 }
 
-/// watchFolders 루트를 재귀 스캔해 TrackedFileSet에 등록.
-/// tracked.addPath가 내부에서 key를 dupe하므로 visitor는 false로 walker가 free하게 둔다.
-fn addWatchRootFiles(
-    allocator: std.mem.Allocator,
-    root: []const u8,
-    include: []const []const u8,
-    exclude: []const []const u8,
-    tracked: *zntc_lib.server.TrackedFileSet,
-    count: *usize,
-) void {
-    const Ctx = struct { tracked: *zntc_lib.server.TrackedFileSet, count: *usize };
-    const visit = struct {
-        fn f(ctx: Ctx, full_path: []const u8) bool {
-            if (ctx.tracked.addPath(full_path, true)) ctx.count.* += 1;
-            return false;
+/// Subscribe once per directory (kqueue and inotify are single-level).
+/// During rescans collect current files for diffing without resetting hashes.
+const FolderScan = struct {
+    tracked: *TrackedFileSet,
+    paths: ?*std.StringHashMap(void) = null,
+
+    fn visit(self: FolderScan, path: []const u8, kind: std.Io.File.Kind) bool {
+        if (kind == .directory) {
+            _ = self.tracked.addDirPath(path);
+        } else if (self.paths) |paths| {
+            const slot = paths.getOrPut(path) catch return false;
+            return !slot.found_existing;
+        } else {
+            _ = self.tracked.addPath(path, false);
         }
-    }.f;
-    zntc_lib.server.watch_scan.scanRoot(
-        allocator,
-        common.io(),
-        root,
-        .{ .include = include, .exclude = exclude },
-        Ctx{ .tracked = tracked, .count = count },
-        visit,
-    ) catch {};
-}
+        return false;
+    }
 
-/// issue #3858 — root + 모든 sub-dir 을 recursive 로 dir-watch 등록. kqueue/inotify
-/// 의 dir-watch 가 single-level (sub-dir 안 변화 안 감지) 이라 sub-dir 도 각각
-/// 등록 필요. count 는 tracked 의 watch_count 증가분.
-fn addWatchRootDirs(
-    allocator: std.mem.Allocator,
-    root: []const u8,
-    tracked: *zntc_lib.server.TrackedFileSet,
-    count: *usize,
-) void {
-    // root 자체
-    if (tracked.addDirPath(root)) count.* += 1;
+    fn scan(self: FolderScan, root: []const u8, data: *WatchAsyncData, outputs: *const watch_scan.Outputs) !void {
+        _ = self.tracked.addDirPath(root);
+        try watch_scan.scanRoot(native_alloc, common.io(), root, .{
+            .include = data.watch_include,
+            .exclude = data.watch_exclude,
+        }, outputs, self, visit);
+    }
+};
 
-    // 0.16: std.fs.cwd 제거 → Io.Dir.cwd + io (NAPI 전역 common.io()).
-    var dir = std.Io.Dir.cwd().openDir(common.io(), root, .{ .iterate = true }) catch return;
-    defer dir.close(common.io());
-    var walker = dir.walk(allocator) catch return;
-    defer walker.deinit();
-    while (walker.next(common.io()) catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        // node_modules, .git, .zntc-* 등 skip. (watch_scan 의 hasSkippedSegment 는 '/'
-        // 세그먼트 정확 매칭이지만 여기는 substring 매칭 — 동작이 완전히 같지는 않음.)
-        if (std.mem.indexOf(u8, entry.path, "node_modules") != null) continue;
-        if (std.mem.indexOf(u8, entry.path, ".git") != null) continue;
-        if (std.mem.indexOf(u8, entry.path, ".zntc-") != null) continue;
-        const full_path = std.fs.path.join(allocator, &.{ root, entry.path }) catch continue;
-        defer allocator.free(full_path);
-        if (tracked.addDirPath(full_path)) count.* += 1;
-    }
-}
-
-/// (#4675) 모듈 그래프에 실제로 들어온 **CSS 경로만** 추려 복사한다.
-///
-/// dev 는 SCSS / CSS Modules 를 파이프라인이 따로 링크하지만 plain `.css` 는 아무도
-/// 링크하지 않아 페이지에 도달하지 못했다. "디렉토리에서 발견한 CSS 를 전부 링크" 하면
-/// import 하지도 않은 파일까지 적용되므로(실측: 쓰이지 않는 `b.scss` 가 링크됨),
-/// **번들러가 실제로 따라간 목록**만 넘긴다.
-///
-/// partial alloc 실패 시 전부 정리하고 null — 반쪽 목록을 넘기면 소비자가 "이게 전부" 로
-/// 믿고 나머지 링크를 지운다.
-fn copyCssModulePaths(
-    allocator: std.mem.Allocator,
-    module_paths: ?[]const []const u8,
-) ?[]const []const u8 {
-    const paths = module_paths orelse return null;
-    var count: usize = 0;
-    for (paths) |p| {
-        if (std.mem.endsWith(u8, p, ".css")) count += 1;
-    }
-    if (count == 0) return null;
-    const arr = allocator.alloc([]const u8, count) catch return null;
-    var fill: usize = 0;
-    for (paths) |p| {
-        if (!std.mem.endsWith(u8, p, ".css")) continue;
-        arr[fill] = allocator.dupe(u8, p) catch break;
-        fill += 1;
-    }
-    if (fill != count) {
-        for (arr[0..fill]) |q| allocator.free(q);
-        allocator.free(arr);
-        return null;
-    }
-    return arr;
+/// Both the build and TSFN events use native_alloc. Transfer ownership
+/// before enqueueing so event cleanup is independent of the build lifetime.
+fn takeCssModulePaths(result: *bundler_mod.BundleResult) ?[]const []const u8 {
+    const paths = result.css_module_paths;
+    result.css_module_paths = &.{};
+    return if (paths.len != 0) paths else null;
 }
 
 /// issue #3858 — dir event 수신 후 root rescan. tracked 의 file 중 root 안 path 와
@@ -836,9 +781,9 @@ fn copyCssModulePaths(
 fn rescanWatchRootDirty(
     allocator: std.mem.Allocator,
     root: []const u8,
-    include: []const []const u8,
-    exclude: []const []const u8,
-    tracked: *zntc_lib.server.TrackedFileSet,
+    data: *WatchAsyncData,
+    outputs: *const watch_scan.Outputs,
+    tracked: *TrackedFileSet,
     touched: *std.StringHashMap(void),
     deleted: *std.StringHashMap(void),
 ) void {
@@ -849,20 +794,8 @@ fn rescanWatchRootDirty(
         while (it.next()) |k| allocator.free(k.*);
         new_paths.deinit();
     }
-    const visit = struct {
-        fn f(paths: *std.StringHashMap(void), full_path: []const u8) bool {
-            const gop = paths.getOrPut(full_path) catch return false;
-            return !gop.found_existing; // take ownership only on insertion
-        }
-    }.f;
-    zntc_lib.server.watch_scan.scanRoot(
-        allocator,
-        common.io(),
-        root,
-        .{ .include = include, .exclude = exclude },
-        &new_paths,
-        visit,
-    ) catch return;
+    const scanner: FolderScan = .{ .tracked = tracked, .paths = &new_paths };
+    scanner.scan(root, data, outputs) catch return;
 
     // (b) 신규 file detect — new_paths 에 있고 tracked 에 없음.
     // addWatcherOnly 사용 (hashes 등록 skip) — 다음 markIfChanged 의 첫 호출이
@@ -892,7 +825,8 @@ fn rescanWatchRootDirty(
     var tit = tracked.keyIterator();
     while (tit.next()) |tp| {
         if (tracked.isDirPath(tp.*)) continue;
-        if (!zntc_lib.server.watch_scan.includesPath(root, tp.*, .{ .include = include, .exclude = exclude })) continue;
+        if (outputs.paths.contains(tp.*)) continue;
+        if (!watch_scan.includesPath(root, tp.*, .{ .include = data.watch_include, .exclude = data.watch_exclude })) continue;
         if (new_paths.contains(tp.*)) continue;
         // Absent optional inputs already have a recovery watch. They weren't
         // deleted by this directory event and must not trigger a phantom edit.
@@ -1012,11 +946,12 @@ const WatchOutput = struct {
         };
     }
 
-    fn send(data: *WatchAsyncData, result: *bundler_mod.BundleResult, opts: *const BundleOptions, phase: Phase) Report {
+    fn send(data: *WatchAsyncData, result: *bundler_mod.BundleResult, opts: *const BundleOptions, phase: Phase, outputs: *watch_scan.Outputs) Report {
         if (publication.hasBlockingError(result)) return .{ .blocked = true };
         const skip_write = phase == .ready and opts.skip_initial_output;
         var disk = zntc_lib.app.DiskOutput.init(native_alloc, common.io(), opts.outdir);
         defer disk.deinit();
+        defer if (data.watch_roots.len > 0) outputs.recordWrites(&disk);
         disk.allow_overwrite = data.allow_overwrite;
         disk.protectAll(data.protected_inputs) catch |err| return .{ .failure = err };
         if (result.outputs == null and data.has_outfile) disk.explicit_bundle_path = opts.output_filename;
@@ -1092,36 +1027,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     };
     defer tracked.deinit();
 
-    var initial_watch_count: usize = 0;
-    if (bundle_opts.entry_points.len > 0 and
-        tracked.addPath(bundle_opts.entry_points[0], true))
-    {
-        initial_watch_count += 1;
-    }
-    if (result.module_paths) |paths| {
-        for (paths) |p| {
-            if (tracked.addPath(p, true)) initial_watch_count += 1;
-        }
-    }
-
+    var outputs: watch_scan.Outputs = .{ .allocator = allocator };
+    defer outputs.deinit();
+    for (bundle_opts.entry_points) |entry| _ = tracked.addPath(entry, false);
+    for (result.module_paths orelse &.{}) |path| _ = tracked.addPath(path, false);
     for (result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
-
-    // watchFolders: 번들 그래프 밖 루트를 재귀 스캔해 tracked에 추가
-    for (async_data.watch_roots) |root| {
-        addWatchRootFiles(
-            allocator,
-            root,
-            async_data.watch_include,
-            async_data.watch_exclude,
-            &tracked,
-            &initial_watch_count,
-        );
-        // issue #3858 — dev mode 중 신규 file (graph 미진입 .css 등) 의 add/delete
-        // 감지를 위해 root_dir + 모든 sub-dir 도 dir-watch. kqueue/inotify 의
-        // dir-watch 가 single-level (sub-dir 안 변화 안 감지) 이라 recursive 등록.
-        // main loop 가 dir event 시 rescan + 신규 path 의 addPath + touched 갱신.
-        addWatchRootDirs(allocator, root, &tracked, &initial_watch_count);
-    }
 
     // onReady means the watcher is active. Disk failure is reported separately
     // so a repaired destination can recover without restarting the watcher.
@@ -1129,7 +1039,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     var pending_polyfill = PendingPolyfill.failed(&bundle_opts, &result);
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
-        const report = WatchOutput.send(async_data, &result, &bundle_opts, .ready);
+        const report = WatchOutput.send(async_data, &result, &bundle_opts, .ready, &outputs);
+        const scanner: FolderScan = .{ .tracked = &tracked };
+        for (async_data.watch_roots) |root| scanner.scan(root, async_data, &outputs) catch {};
         retry_output = report.failed();
         // D105 PR-B-1: lazy seed 경로 사본 (partial alloc 실패 시 정리).
         var lazy_seeds_copy: ?[]const []const u8 = null;
@@ -1151,13 +1063,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             }
         }
         ready_event.* = .{
-            .files = initial_watch_count,
+            .files = tracked.watcher.watchCount(),
             .bytes = report.bytes,
             .outputs = report.paths,
             .blocked = report.blocked,
             .output_error = report.failure,
             .lazy_seeds = lazy_seeds_copy,
-            .css_modules = copyCssModulePaths(allocator, result.module_paths),
+            .css_modules = takeCssModulePaths(&result),
             // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
             // success/lifecycle 영향 없음, consumer (runServe onReady) 가 reportError 처리.
             .errors = if (result.hasErrors()) collectErrorsFromResult(allocator, &result) else null,
@@ -1235,15 +1147,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
                 if (touched.fetchRemove(dp)) |kv| allocator.free(kv.key);
             }
             for (async_data.watch_roots) |root| {
-                // 신규 sub-dir 도 dynamic dir-watch — addWatchRootDirs 가 tracked.contains
-                // (addDirPath 안에서 dir_paths.contains) 로 중복 skip.
-                var dummy_count: usize = 0;
-                addWatchRootDirs(allocator, root, &tracked, &dummy_count);
                 rescanWatchRootDirty(
                     allocator,
                     root,
-                    async_data.watch_include,
-                    async_data.watch_exclude,
+                    async_data,
+                    &outputs,
                     &tracked,
                     &touched,
                     &deleted,
@@ -1335,7 +1243,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         };
         pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
         const full_reload = session.full_reload;
-        const report = WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild);
+        const report = WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild, &outputs);
         retry_output = report.failed();
         event.* = .{
             .success = !report.failed(),
@@ -1347,7 +1255,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             .errors = if (rebuild_result.hasErrors()) collectErrorsFromResult(allocator, &rebuild_result) else null,
             .paths = report.paths,
             .primary_count = report.primary_count,
-            .css_modules = copyCssModulePaths(native_alloc, rebuild_result.module_paths),
+            .css_modules = takeCssModulePaths(&rebuild_result),
         };
 
         // changed 파일 목록 복사
@@ -1482,9 +1390,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         // 삭제된 모듈의 content_hash 엔트리도 함께 정리하여 무한 증가 방지.
         var desired: std.StringHashMap(void) = .init(allocator);
         defer desired.deinit();
-        if (bundle_opts.entry_points.len > 0) {
-            desired.put(bundle_opts.entry_points[0], {}) catch {};
-        }
+        for (bundle_opts.entry_points) |entry| desired.put(entry, {}) catch {};
         if (rebuild_result.module_paths) |paths| {
             for (paths) |p| desired.put(p, {}) catch {};
         }
@@ -1497,7 +1403,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             while (hit.next()) |k| {
                 if (desired.contains(k.*)) continue;
                 for (async_data.watch_roots) |root| {
-                    if (zntc_lib.server.watch_scan.includesPath(root, k.*, .{
+                    if (!outputs.paths.contains(k.*) and watch_scan.includesPath(root, k.*, .{
                         .include = async_data.watch_include,
                         .exclude = async_data.watch_exclude,
                     })) break;
@@ -1708,6 +1614,14 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
         .{ "watchExclude", "watch_exclude" },
     }) |pair| {
         if (getObjectStringArray(env, argv[0], pair[0], native_alloc)) |arr| {
+            // Align relative roots and symlink spellings with graph and disk paths.
+            if (comptime std.mem.eql(u8, pair[1], "watch_roots")) {
+                for (@constCast(arr)) |*path| {
+                    const real = bundler_mod.fs.realpath(common.io(), native_alloc, path.*) catch continue;
+                    native_alloc.free(path.*);
+                    path.* = real;
+                }
+            }
             const ok = blk: {
                 for (arr) |s| async_data.owned_strings.append(native_alloc, s) catch break :blk false;
                 async_data.owned_string_arrays.append(native_alloc, arr) catch break :blk false;

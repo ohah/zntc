@@ -5,7 +5,34 @@
 //! 위임한다.
 
 const std = @import("std");
-const matchGlob = @import("../bundler/mod.zig").resolve_cache.matchGlob;
+const bundler = @import("../bundler/mod.zig");
+const matchGlob = bundler.resolve_cache.matchGlob;
+
+/// Only explicit folder subscriptions exclude the watcher's own writes.
+/// Graph inputs always retain their subscriptions, including failed outputs.
+pub const Outputs = struct {
+    paths: std.StringHashMapUnmanaged(void) = .empty,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *Outputs) void {
+        var it = self.paths.keyIterator();
+        while (it.next()) |name| self.allocator.free(name.*);
+        self.paths.deinit(self.allocator);
+    }
+
+    pub fn record(self: *Outputs, io: std.Io, name: []const u8) void {
+        const path = bundler.fs.realpath(io, self.allocator, name) catch return;
+        const slot = self.paths.getOrPut(self.allocator, path) catch {
+            self.allocator.free(path);
+            return;
+        };
+        if (slot.found_existing) self.allocator.free(path);
+    }
+
+    pub fn recordWrites(self: *Outputs, disk: *const bundler.DiskOutput) void {
+        for (disk.files.items[0..disk.written_count]) |file| self.record(disk.io, file.name);
+    }
+};
 
 pub const Filter = struct {
     /// 지정되면 최소 하나와 매칭되어야 통과. 비어있으면 모두 통과.
@@ -16,10 +43,10 @@ pub const Filter = struct {
 
 /// 경로 세그먼트가 node_modules/.git인 경우 true. 부분문자열 아닌 '/' 경계 매칭.
 pub fn hasSkippedSegment(rel: []const u8) bool {
-    var it = std.mem.splitScalar(u8, rel, '/');
+    var it = std.mem.tokenizeAny(u8, rel, "/\\");
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, "node_modules")) return true;
-        if (std.mem.eql(u8, seg, ".git")) return true;
+        if (std.mem.eql(u8, seg, ".git") or std.mem.startsWith(u8, seg, ".zntc-")) return true;
     }
     return false;
 }
@@ -56,7 +83,7 @@ test "watch folder ownership respects path boundaries and filters" {
     try std.testing.expect(!includesPath("/app", "/app/node_modules/a.json", .{}));
 }
 
-/// `root` 아래 파일을 재귀 스캔, 필터 통과한 것마다 `visit(ctx, full_path)` 호출.
+/// `root` 아래 파일을 재귀 스캔, 폴더와 필터를 통과한 파일마다 `visit(ctx, full_path, kind)` 호출.
 /// visitor는 `true` 반환 시 `full_path` 메모리 소유권을 가져간다 (walker는 free 안 함).
 /// `false` 반환 시 walker가 즉시 free — transient view로만 사용할 때 유용.
 pub fn scanRoot(
@@ -64,23 +91,25 @@ pub fn scanRoot(
     io: std.Io,
     root: []const u8,
     filter: Filter,
+    outputs: *const Outputs,
     context: anytype,
-    comptime visit: fn (ctx: @TypeOf(context), full_path: []const u8) bool,
+    comptime visit: fn (ctx: @TypeOf(context), full_path: []const u8, kind: std.Io.File.Kind) bool,
 ) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
 
-    var walker = try dir.walk(allocator);
+    var walker = try dir.walkSelectively(allocator);
     defer walker.deinit();
 
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (hasSkippedSegment(entry.path)) continue;
-        if (!passesFilter(entry.path, filter)) continue;
+        if (hasSkippedSegment(entry.basename)) continue;
+        if (entry.kind == .directory) {
+            try walker.enter(io, entry);
+        } else if (entry.kind != .file or !passesFilter(entry.path, filter)) continue;
 
         const full_path = try std.fs.path.join(allocator, &.{ root, entry.path });
-        const taken = visit(context, full_path);
-        if (!taken) allocator.free(full_path);
+        if (outputs.paths.contains(full_path) or !visit(context, full_path, entry.kind))
+            allocator.free(full_path);
     }
 }
 
@@ -91,6 +120,8 @@ test "hasSkippedSegment: '/' 경계 매칭" {
     try t.expect(hasSkippedSegment(".git/HEAD"));
     try t.expect(!hasSkippedSegment("my_node_modules_doc.txt"));
     try t.expect(!hasSkippedSegment("src/.gitignore"));
+    try t.expect(hasSkippedSegment("src/.zntc-temp/file.js"));
+    try t.expect(hasSkippedSegment("src\\node_modules\\a.js"));
 }
 
 test "passesFilter: include/exclude 조합" {

@@ -149,6 +149,8 @@ pub const BundleResult = struct {
     diagnostics: ?[]OwnedDiagnostic,
     /// Watch inputs, including worker subgraphs and explicit polyfills. Allocator owned.
     module_paths: ?[]const []const u8 = null,
+    /// Loaded styles in the parent graph, independent of watch subscriptions.
+    css_module_paths: []const []const u8 = &.{},
     /// Borrowed suffix of full_reload_inputs retained for the protectedInputs API.
     protected_inputs: []const []const u8 = &.{},
     /// Aliases the suffix of module_paths outside the parent's HMR registry.
@@ -247,6 +249,8 @@ pub const BundleResult = struct {
             }
             allocator.free(diags);
         }
+        for (self.css_module_paths) |path| allocator.free(path);
+        allocator.free(self.css_module_paths);
         if (self.module_paths) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
@@ -2693,6 +2697,7 @@ pub fn Build(comptime Host: type) type {
                     .outputs_by_format = outputs_by_format,
                     .diagnostics = inputs.diagnostics,
                     .module_paths = inputs.module_paths,
+                    .css_module_paths = inputs.css_module_paths,
                     .protected_inputs = inputs.protected_inputs,
                     .full_reload_inputs = inputs.full_reload_inputs,
                     .lazy_seed_paths = lazy_seed_paths,

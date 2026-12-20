@@ -2751,7 +2751,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       hmr?.clearError();
       appDev.injectBundleCssLinks(bundleResult);
       // (#4675) prepare 가 HTML 을 매번 덮어쓰므로 여기서도 다시 건다.
-      const fullCssPaths = (bundleResult.modulePaths ?? []).filter((p) => p.endsWith('.css'));
+      const fullCssPaths = bundleResult.cssModules ?? [];
       if (fullCssPaths.length > 0) appDev.injectGraphCssLinks(fullCssPaths);
       else appDev.clearGraphCssLinks();
       appDev.reconcileCssLinks();

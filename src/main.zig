@@ -239,6 +239,7 @@ fn walkAndTranspile(
     if (had_errors) return error.WalkFailed;
 }
 
+const WatchOutputs = lib.server.watch_scan.Outputs;
 const BundlePublication = struct {
     bytes: usize = 0,
     failure: ?[]const u8 = null,
@@ -249,27 +250,28 @@ fn syncBundlePaths(
     io: std.Io,
     opts: *const cli_options.CliOptions,
     mtimes: *std.StringHashMapUnmanaged(i128),
-    entry: []const u8,
+    outputs: *const WatchOutputs,
+    entries: []const []const u8,
     paths: ?[]const []const u8,
 ) !void {
     // Reconcile the graph without re-scanning folders or resetting the mtimes
     // of their files. An edit while a build is running must remain observable.
     var desired: std.StringHashMapUnmanaged(void) = .empty;
     defer desired.deinit(allocator);
-    try desired.put(allocator, entry, {});
+    for (entries) |entry| try desired.put(allocator, entry, {});
     for (paths orelse &.{}) |path| try desired.put(allocator, path, {});
-    var previous = mtimes.keyIterator();
-    while (previous.next()) |p| {
-        if (desired.contains(p.*)) continue;
+    var previous = mtimes.iterator();
+    while (previous.next()) |item| {
+        const p = item.key_ptr.*;
+        if (desired.contains(p)) continue;
         for (opts.watch_roots_list.items) |root| {
-            if (lib.server.watch_scan.includesPath(root, p.*, .{
+            if (item.value_ptr.* != std.math.minInt(i128) and !outputs.paths.contains(p) and lib.server.watch_scan.includesPath(root, p, .{
                 .include = opts.watch_include_list.items,
                 .exclude = opts.watch_exclude_list.items,
             })) break;
         } else {
-            const owned = p.*;
-            _ = mtimes.remove(owned);
-            allocator.free(owned);
+            _ = mtimes.remove(p);
+            allocator.free(p);
         }
     }
     var next = desired.keyIterator();
@@ -290,6 +292,7 @@ fn publishBundle(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     phase: BuildPhase,
+    outputs: *WatchOutputs,
 ) !BundlePublication {
     if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
     if (result.outputs == null and opts.output_file == null and publication.needsAdditionalFiles(result)) {
@@ -304,7 +307,7 @@ fn publishBundle(
         .{ .path = opts.mangle_report_path.? }
     else
         null;
-    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase, if (report) |*r| r else null) catch |err| {
+    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase, outputs, if (report) |*r| r else null) catch |err| {
         if (err == error.WouldOverwriteInput) {
             const message = "output would overwrite input file (use --allow-overwrite to permit)";
             if (!opts.watch) try stderr.print("zntc: {s}\n", .{message});
@@ -319,10 +322,12 @@ fn publishBundle(
             r.replace(io, json)
         else
             error.ReportUnavailable;
-        written catch |err| {
+        if (written) |_| {
+            if (opts.watch_roots_list.items.len > 0) outputs.record(io, r.path);
+        } else |err| {
             if (opts.log_level != .silent and opts.log_level != .@"error")
                 try stderr.print("warning: --mangle-report: cannot write '{s}': {s}\n", .{ r.path, @errorName(err) });
-        };
+        }
     }
     return .{ .bytes = bytes };
 }
@@ -337,12 +342,14 @@ fn writeBundle(
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
     phase: BuildPhase,
+    outputs: *WatchOutputs,
     report: ?*lib.app.DiskOutput.Report,
 ) !usize {
     const split = result.outputs != null;
     const outdir = if (split) opts.output_dir orelse "." else if (opts.output_file) |file| std.fs.path.dirname(file) orelse "." else ".";
     var disk = lib.app.DiskOutput.init(allocator, io, outdir);
     defer disk.deinit();
+    defer if (opts.watch_roots_list.items.len > 0) outputs.recordWrites(&disk);
     disk.allow_overwrite = opts.allow_overwrite;
     disk.report = report;
     disk.clean = opts.clean and phase == .initial and opts.output_dir != null and std.mem.eql(u8, opts.output_dir.?, outdir);
@@ -1017,7 +1024,9 @@ pub fn main(init: std.process.Init) !void {
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
 
-        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial);
+        var watch_outputs: WatchOutputs = .{ .allocator = allocator };
+        defer watch_outputs.deinit();
+        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial, &watch_outputs);
         if (initial.failure) |message| {
             if (!opts.watch) std.process.exit(1);
             if (!opts.watch_json and !publication.hasBlockingError(&result))
@@ -1048,21 +1057,20 @@ pub fn main(init: std.process.Init) !void {
                 mtime_map.deinit(allocator);
             }
 
-            try syncBundlePaths(allocator, io, &opts, &mtime_map, abs_entry, result.module_paths);
+            try syncBundlePaths(allocator, io, &opts, &mtime_map, &watch_outputs, bundle_opts.entry_points, result.module_paths);
 
-            // --watch-folder: 번들 그래프 밖 루트를 재귀 스캔해 감시 대상에 추가
-            for (opts.watch_roots_list.items) |root| {
-                watch_cli.collectWatchRootMtimes(
-                    allocator,
-                    io,
-                    root,
-                    opts.watch_include_list.items,
-                    opts.watch_exclude_list.items,
-                    &mtime_map,
-                ) catch |err| {
-                    try stderr.print("[watch] failed to scan --watch-folder '{s}': {}\n", .{ root, err });
-                };
-            }
+            var folders: watch_cli.WatchFolders = .{
+                .allocator = allocator,
+                .io = io,
+                .files = &mtime_map,
+                .outputs = &watch_outputs,
+            };
+            defer folders.deinit();
+            const filter: lib.server.watch_scan.Filter = .{
+                .include = opts.watch_include_list.items,
+                .exclude = opts.watch_exclude_list.items,
+            };
+            try folders.refresh(opts.watch_roots_list.items, filter, stderr);
 
             if (opts.watch_json) {
                 try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ mtime_map.count(), initial.bytes });
@@ -1082,6 +1090,7 @@ pub fn main(init: std.process.Init) !void {
                 // 0.16: std.Thread.sleep 제거 → io.sleep(duration, clock).
                 io.sleep(std.Io.Duration.fromMilliseconds(watch_poll_ms), .awake) catch {};
 
+                if (folders.changed()) try folders.refresh(opts.watch_roots_list.items, filter, stderr);
                 // mtime 변경 확인 + 변경 파일 수집
                 var changed = false;
                 var changed_files: std.ArrayList([]const u8) = .empty;
@@ -1118,7 +1127,7 @@ pub fn main(init: std.process.Init) !void {
 
                 // A failed write must not advance the delivered HMR baseline. Still
                 // refresh the watch set below so new dependencies can trigger a retry.
-                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild);
+                const published = try publishBundle(allocator, io, &opts, &rebuild_result, stdout, stderr, .rebuild, &watch_outputs);
                 if (published.failure) |message| {
                     if (opts.watch_json) {
                         try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
@@ -1179,7 +1188,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 recovering = published.failure != null;
 
-                try syncBundlePaths(allocator, io, &opts, &mtime_map, abs_entry, rebuild_result.module_paths);
+                try syncBundlePaths(allocator, io, &opts, &mtime_map, &watch_outputs, bundle_opts.entry_points, rebuild_result.module_paths);
             }
         }
 

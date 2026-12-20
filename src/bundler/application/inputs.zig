@@ -84,6 +84,9 @@ pub const Inputs = struct {
         const a = self.reload.allocator;
         const aux = try self.reload.ordered();
         const resolver = try self.resolver.ordered();
+        var css: std.ArrayList([]const u8) = .empty;
+        defer css.deinit(a);
+        errdefer for (css.items) |path| a.free(path);
         var paths: std.ArrayList([]const u8) = .empty;
         defer paths.deinit(a);
         errdefer for (paths.items) |path| a.free(path);
@@ -91,6 +94,11 @@ pub const Inputs = struct {
         var it = graph.modulesIterator();
         while (it.next()) |module| {
             const path = module.diskPath();
+            // Even a shared worker input can also be a page stylesheet.
+            if (module.module_type == .css and module.css_data != null) {
+                try css.ensureUnusedCapacity(a, 1);
+                css.appendAssumeCapacity(try a.dupe(u8, path));
+            }
             if (self.reload.paths.contains(path) or self.resolver.paths.contains(path)) continue;
             paths.appendAssumeCapacity(try a.dupe(u8, path));
         }
@@ -100,6 +108,7 @@ pub const Inputs = struct {
         }
         const resolver_start = paths.items.len;
         for (resolver) |path| paths.appendAssumeCapacity(try a.dupe(u8, path));
+        result.css_module_paths = try css.toOwnedSlice(a);
         if (paths.items.len != 0) {
             const owned = try paths.toOwnedSlice(a);
             result.module_paths = owned;

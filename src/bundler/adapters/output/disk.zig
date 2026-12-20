@@ -16,6 +16,8 @@ clean: bool = false,
 report: ?*Report = null,
 inputs: std.ArrayList([]const u8) = .empty,
 files: std.ArrayList(File) = .empty,
+/// Successful prefix, even if the next write fails.
+written_count: usize = 0,
 
 const File = struct { name: []const u8, contents: []const u8, root: ?[]const u8 };
 
@@ -202,6 +204,7 @@ pub fn validate(self: *DiskOutput) !void {
 }
 
 pub fn flush(self: *DiskOutput) !void {
+    self.written_count = 0;
     try self.validate();
     if (self.clean) try cwd().deleteTree(self.io, self.outdir);
     for (self.files.items) |file| {
@@ -211,6 +214,7 @@ pub fn flush(self: *DiskOutput) !void {
             } else try cwd().createDirPath(self.io, dir);
         }
         try cwd().writeFile(self.io, .{ .sub_path = file.name, .data = file.contents });
+        self.written_count += 1;
     }
 }
 
