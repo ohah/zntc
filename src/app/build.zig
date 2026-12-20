@@ -34,7 +34,11 @@ pub const AppBuildOptions = struct {
     base: []const u8 = "/",
     mode: []const u8 = "production",
     env_dir: ?[]const u8 = null,
-    env_prefixes: []const []const u8 = &.{ "VITE_", "ZNTC_" },
+    env_prefixes: []const []const u8 = app_env.default_prefixes,
+    shell: ?app_env.Shell = null,
+    /// A caller that already resolved its workspace environment lends that
+    /// exact snapshot to HTML and JS. An empty snapshot is authoritative.
+    env_values: ?*const app_env.EnvMap = null,
     define: []const DefineEntry = &.{},
     /// import 경로 별칭 (#4649). `zntc.config` 의 `alias` 가 app 파이프라인까지
     /// 내려오도록 — 예전엔 이 필드가 없어 config 의 alias 가 조용히 사라졌다.
@@ -90,6 +94,9 @@ pub const AppBuildOptions = struct {
 };
 
 pub const AppDevPrepareOptions = struct {
+    /// An active server keeps its entry path for the lifetime of its watcher.
+    /// Do not publish a different HTML entry during an environment refresh.
+    expected_entry: ?[]const u8 = null,
     config_inputs: []const []const u8 = &.{},
     clean: bool = false,
     allow_overwrite: bool = false,
@@ -100,15 +107,23 @@ pub const AppDevPrepareOptions = struct {
     base: []const u8 = "/",
     mode: []const u8 = "development",
     env_dir: ?[]const u8 = null,
-    env_prefixes: []const []const u8 = &.{ "VITE_", "ZNTC_" },
+    env_prefixes: []const []const u8 = app_env.default_prefixes,
+    shell: ?app_env.Shell = null,
+    /// A caller that already resolved its workspace environment lends that
+    /// exact snapshot to HTML and JS. An empty snapshot is authoritative.
+    env_values: ?*const app_env.EnvMap = null,
 };
 
 pub const AppDevPrepareResult = struct {
     entry_path: []const u8,
     output_count: usize,
+    /// Owned separately from the input map so a server may retain the
+    /// same values used for HTML after the caller releases its snapshot.
+    defines: []DefineEntry,
 
     pub fn deinit(self: *AppDevPrepareResult, allocator: std.mem.Allocator) void {
         allocator.free(self.entry_path);
+        app_env.freeDefines(allocator, self.defines);
     }
 };
 
@@ -123,6 +138,17 @@ const HtmlEntry = struct {
         self.asset_refs.deinit(allocator);
     }
 };
+
+fn appEnvironment(allocator: std.mem.Allocator, io: std.Io, root: []const u8, opts: anytype, owned: *app_env.EnvMap) !*const app_env.EnvMap {
+    if (opts.env_values) |snapshot| return snapshot;
+    owned.* = try app_env.loadEnv(allocator, io, .{
+        .mode = opts.mode,
+        .env_dir = opts.env_dir orelse root,
+        .prefixes = opts.env_prefixes,
+        .shell = opts.shell,
+    });
+    return owned;
+}
 
 pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions) !usize {
     const root = try std.fs.path.resolve(allocator, &.{opts.root});
@@ -161,14 +187,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         valid_entries += 1;
     }
 
-    var env_map = try app_env.loadEnv(allocator, io, .{
-        .mode = opts.mode,
-        .env_dir = opts.env_dir orelse root,
-        .prefixes = opts.env_prefixes,
-    });
-    defer app_env.deinitMap(&env_map, allocator);
+    var owned_env: app_env.EnvMap = .empty;
+    defer app_env.deinitMap(&owned_env, allocator);
+    const env_map = try appEnvironment(allocator, io, root, opts, &owned_env);
 
-    const env_defines = try app_env.envToDefine(allocator, &env_map, opts.mode, base);
+    const env_defines = try app_env.envToDefine(allocator, env_map, opts.mode, base);
     defer app_env.freeDefines(allocator, env_defines);
     const merged_defines = try mergeDefines(allocator, env_defines, opts.define);
     defer allocator.free(merged_defines);
@@ -263,7 +286,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     var html: []const u8 = try allocator.dupe(u8, raw_html);
     defer allocator.free(html);
     {
-        const next = try replaceEnvTokens(allocator, html, &env_map, opts.mode, base);
+        const next = try replaceEnvTokens(allocator, html, env_map, opts.mode, base);
         allocator.free(html);
         html = next;
     }
@@ -388,13 +411,15 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
 
     const entry_path = (try resolveHtmlRef(allocator, root, html_dir, html_entry.module_scripts.items[0])) orelse return error.UnsupportedEntryUrl;
     errdefer allocator.free(entry_path);
+    if (opts.expected_entry) |expected| {
+        if (!std.mem.eql(u8, entry_path, expected)) return error.DevEntryChanged;
+    }
 
-    var env_map = try app_env.loadEnv(allocator, io, .{
-        .mode = opts.mode,
-        .env_dir = opts.env_dir orelse root,
-        .prefixes = opts.env_prefixes,
-    });
-    defer app_env.deinitMap(&env_map, allocator);
+    var owned_env: app_env.EnvMap = .empty;
+    defer app_env.deinitMap(&owned_env, allocator);
+    const env_map = try appEnvironment(allocator, io, root, opts, &owned_env);
+    const defines = try app_env.envToDefine(allocator, env_map, opts.mode, base);
+    errdefer app_env.freeDefines(allocator, defines);
 
     var disk = DiskOutput.init(allocator, io, outdir);
     defer disk.deinit();
@@ -428,7 +453,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     var html: []const u8 = try allocator.dupe(u8, raw_html);
     defer allocator.free(html);
     {
-        const next = try replaceEnvTokens(allocator, html, &env_map, opts.mode, base);
+        const next = try replaceEnvTokens(allocator, html, env_map, opts.mode, base);
         allocator.free(html);
         html = next;
     }
@@ -474,7 +499,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     try disk.flush();
     output_count += 1;
 
-    return .{ .entry_path = entry_path, .output_count = output_count };
+    return .{ .entry_path = entry_path, .output_count = output_count, .defines = defines };
 }
 
 fn mergeDefines(allocator: std.mem.Allocator, env_defines: []const app_env.DefineEntry, user_defines: []const DefineEntry) ![]DefineEntry {
@@ -493,7 +518,7 @@ fn mergeDefines(allocator: std.mem.Allocator, env_defines: []const app_env.Defin
     return try list.toOwnedSlice(allocator);
 }
 
-fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+pub fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
     if (raw.len == 0) return allocator.dupe(u8, "/");
     if (std.mem.eql(u8, raw, ".")) return allocator.dupe(u8, "");
     var out = std.ArrayList(u8).empty;
@@ -620,7 +645,9 @@ fn protectAppConfig(disk: *DiskOutput, root: []const u8, env_dir: []const u8, mo
     const a = disk.arena.allocator();
     for ([_][]const u8{ "tsconfig.json", "zntc.config.json", "package.json" }) |name|
         try disk.protect(try std.fs.path.join(a, &.{ root, name }));
-    for ([_][]const u8{ ".env", ".env.local", try std.fmt.allocPrint(a, ".env.{s}", .{mode}), try std.fmt.allocPrint(a, ".env.{s}.local", .{mode}) }) |name|
+    const names = try app_env.fileNames(mode, a);
+    defer app_env.freeFileNames(names, a);
+    for (names) |name|
         try disk.protect(try std.fs.path.join(a, &.{ env_dir, name }));
 }
 
@@ -646,12 +673,13 @@ fn replaceEnvTokens(allocator: std.mem.Allocator, html_in: []const u8, env_map: 
 }
 
 fn envValue(env_map: *const app_env.EnvMap, mode: []const u8, base: []const u8, key: []const u8) ?[]const u8 {
+    if (env_map.get(key)) |value| return value;
     if (std.mem.eql(u8, key, "MODE")) return mode;
     if (std.mem.eql(u8, key, "PROD")) return if (std.mem.eql(u8, mode, "production")) "true" else "false";
     if (std.mem.eql(u8, key, "DEV")) return if (std.mem.eql(u8, mode, "production")) "false" else "true";
     if (std.mem.eql(u8, key, "SSR")) return "false";
     if (std.mem.eql(u8, key, "BASE_URL")) return base;
-    return env_map.get(key);
+    return null;
 }
 
 fn replaceOwned(allocator: std.mem.Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]const u8 {

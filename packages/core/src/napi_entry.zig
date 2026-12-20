@@ -33,6 +33,7 @@ const napiWatch = watch_mod.napiWatch;
 
 const tls_smoke = @import("napi/tls_smoke.zig");
 const target_compat_mod = @import("napi/target_compat.zig");
+const env_entry = @import("napi/env.zig");
 const serve_entry = @import("napi/serve_entry.zig");
 
 // ─── 모듈 등록 ───
@@ -61,6 +62,13 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) c.napi
             profile_mod.addFromCsv("hmr");
         }
     }
+
+    var load_env: c.napi_value = undefined;
+    _ = c.napi_create_function(env, "loadEnv", "loadEnv".len, env_entry.load, null, &load_env);
+    _ = c.napi_set_named_property(env, exports, "loadEnv", load_env);
+    var env_define: c.napi_value = undefined;
+    _ = c.napi_create_function(env, "envToDefine", "envToDefine".len, env_entry.define, null, &env_define);
+    _ = c.napi_set_named_property(env, exports, "envToDefine", env_define);
 
     var fn_value: c.napi_value = undefined;
     _ = c.napi_create_function(env, "transpile", "transpile".len, transpile_entry.napiTranspile, null, &fn_value);

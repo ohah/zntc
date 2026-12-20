@@ -19,6 +19,7 @@ pub const Options = struct {
     mode: ?[]const u8 = null,
     env_dir: ?[]const u8 = null,
     env_prefixes: std.ArrayList([]const u8) = .empty,
+    env_prefixes_explicit: bool = false,
     port: u16 = 12300,
     host: []const u8 = "localhost",
     open: bool = false,
@@ -38,6 +39,10 @@ pub const Options = struct {
     loader_list: std.ArrayList(bundler_types.LoaderOverride) = .empty,
     asset_names: []const u8 = "[name]-[hash]",
     asset_inline_limit: u32 = bundler_types.default_asset_inline_limit,
+
+    fn envPrefixes(self: *const Options) []const []const u8 {
+        return if (self.env_prefixes_explicit) self.env_prefixes.items else lib.app.env.default_prefixes;
+    }
 
     pub fn deinit(self: *Options, allocator: std.mem.Allocator) void {
         self.env_prefixes.deinit(allocator);
@@ -78,6 +83,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
         } else if (try appStringFlag(args, &i, "--env-dir")) |value| {
             opts.env_dir = value;
         } else if (try appStringFlag(args, &i, "--env-prefix")) |value| {
+            opts.env_prefixes_explicit = true;
             try appendCsv(&opts.env_prefixes, allocator, value);
         } else if (try appStringFlag(args, &i, "--port")) |value| {
             opts.port = std.fmt.parseInt(u16, value, 10) catch {
@@ -182,16 +188,13 @@ fn parseProxy(opts: *Options, allocator: std.mem.Allocator, value: []const u8, s
     try opts.proxy_list.append(allocator, lib.server.DevServer.ProxyRule.fromTarget(value[0..eq_pos], value[eq_pos + 1 ..]));
 }
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.app.env.Shell) !void {
     var stderr_state = std.Io.File.stderr().writer(io, &.{});
     const stderr = &stderr_state.interface;
     const app_build = lib.app.build;
-    const app_env = lib.app.env;
     const mode = opts.mode orelse if (opts.command == .build) "production" else "development";
     const root = if (opts.command == .preview) "." else opts.root_or_outdir orelse ".";
-    const env_prefixes = if (opts.env_prefixes.items.len > 0) opts.env_prefixes.items else &[_][]const u8{ "VITE_", "ZNTC_" };
-    const base = try normalizeBase(allocator, opts.base);
-    defer allocator.free(base);
+    const env_prefixes = opts.envPrefixes();
 
     // JSX 설정: CLI 옵션 + `<root>/tsconfig.json` 머지 (`zntc --bundle` 과 동일 우선순위).
     // tsconfig 의 backing string 을 buildApp / DevServer 가 borrow 하므로 run() 끝까지 유지.
@@ -225,10 +228,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                 .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
-                .base = base,
+                .base = opts.base,
                 .mode = mode,
                 .env_dir = opts.env_dir,
                 .env_prefixes = env_prefixes,
+                .shell = shell,
                 .minify = opts.minify,
                 .sourcemap = opts.sourcemap,
                 .splitting = opts.splitting,
@@ -244,7 +248,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         },
         .dev => {
             const dev_outdir = opts.outdir orelse ".zntc-dev";
-            var prepared = app_build.prepareDev(allocator, io, .{
+            var app = lib.server.watch_config.App.init(allocator, io, .{
                 .root = root,
                 .outdir = dev_outdir,
                 .clean = opts.clean,
@@ -252,41 +256,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
                 .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
-                .base = base,
+                .base = opts.base,
                 .mode = mode,
                 .env_dir = opts.env_dir,
                 .env_prefixes = env_prefixes,
+                .shell = shell,
             }) catch |err| {
                 try stderr.print("zntc dev: app prepare failed: {}\n", .{err});
                 std.process.exit(1);
             };
-            defer prepared.deinit(allocator);
+            defer app.deinit();
+            const base = try app_build.normalizeBase(allocator, opts.base);
+            defer allocator.free(base);
 
             const root_abs = try std.fs.path.resolve(allocator, &.{root});
             defer allocator.free(root_abs);
             const dev_outdir_abs = try std.fs.path.resolve(allocator, &.{ root_abs, dev_outdir });
             defer allocator.free(dev_outdir_abs);
-            var env_map = try app_env.loadEnv(allocator, io, .{
-                .mode = mode,
-                .env_dir = opts.env_dir orelse root_abs,
-                .prefixes = env_prefixes,
-            });
-            defer app_env.deinitMap(&env_map, allocator);
-            const app_defines = try app_env.envToDefine(allocator, &env_map, mode, base);
-            defer app_env.freeDefines(allocator, app_defines);
-            const server_defines = try copyDefinesForBundler(allocator, app_defines);
-            defer allocator.free(server_defines);
 
             var dev_server = lib.server.DevServer.init(allocator, io, .{
                 .root_dir = dev_outdir_abs,
-                .config_source = .{ .project = root, .explicit = jsx_explicit },
+                .config_source = .{ .project = root, .explicit = jsx_explicit, .app = &app },
                 .port = opts.port,
                 .host = opts.host,
                 .open = opts.open,
-                .entry_point = prepared.entry_path,
+                .entry_point = app.prepared.entry_path,
                 .proxy = opts.proxy_list.items,
                 .base_path = base,
-                .define = server_defines,
                 // dev 도 build 와 같은 자산 처리를 해야 한다 — 안 그러면 dev 에서만
                 // 되거나 build 에서만 되는 차이가 생긴다 (#4466).
                 .loader_overrides = opts.loader_list.items,
@@ -307,6 +303,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
             };
         },
         .preview => {
+            const base = try app_build.normalizeBase(allocator, opts.base);
+            defer allocator.free(base);
             const preview_dir = opts.root_or_outdir orelse opts.outdir orelse "dist";
             const preview_abs = try std.fs.path.resolve(allocator, &.{preview_dir});
             defer allocator.free(preview_abs);
@@ -331,21 +329,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     }
 }
 
-fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len == 0) return allocator.dupe(u8, "/");
-    if (std.mem.eql(u8, raw, ".")) return allocator.dupe(u8, "");
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    if (raw[0] != '/') try out.append(allocator, '/');
-    try out.appendSlice(allocator, raw);
-    if (out.items.len > 0 and out.items[out.items.len - 1] != '/') try out.append(allocator, '/');
-    return try out.toOwnedSlice(allocator);
-}
-
-fn copyDefinesForBundler(allocator: std.mem.Allocator, app_defines: []const lib.app.env.DefineEntry) ![]lib.transformer.DefineEntry {
-    const out = try allocator.alloc(lib.transformer.DefineEntry, app_defines.len);
-    for (app_defines, 0..) |entry, i| {
-        out[i] = .{ .key = entry.key, .value = entry.value };
-    }
-    return out;
+test "app environment prefix defaults differ from an explicit empty CLI list" {
+    const t = std.testing;
+    var defaults = try parseArgs(t.allocator, t.io, .dev, &.{});
+    defer defaults.deinit(t.allocator);
+    try t.expectEqual(lib.app.env.default_prefixes.len, defaults.envPrefixes().len);
+    var empty = try parseArgs(t.allocator, t.io, .build, &.{"--env-prefix="});
+    defer empty.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), empty.envPrefixes().len);
+    var explicit = try parseArgs(t.allocator, t.io, .dev, &.{ "--env-prefix", "A_, B_", "--env-prefix=C_" });
+    defer explicit.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 3), explicit.envPrefixes().len);
+    try t.expectEqualStrings("B_", explicit.envPrefixes()[1]);
 }

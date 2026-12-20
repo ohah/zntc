@@ -461,7 +461,7 @@ pub fn main(init: std.process.Init) !void {
                 },
             };
             defer app_opts.deinit(allocator);
-            return app_command.run(allocator, io, app_opts);
+            return app_command.run(allocator, io, app_opts, lib.app.env.Shell.fromMap(init.environ_map));
         }
     }
 
@@ -1377,6 +1377,6 @@ fn runCliSession(
 //       |           ^
 // printErrorCodeFrame — 삭제됨. diagnostic_renderer.render()로 대체.
 
-test "basic" {
-    try std.testing.expect(true);
+test {
+    _ = app_command;
 }

@@ -1243,7 +1243,7 @@ test {
 
 test "parseArgs: --certfile cert.pem 단독 parsing" {
     const args = [_][]const u8{ "zntc", "--certfile", "cert.pem" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("cert.pem", opts.serve_cert_path.?);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_key_path);
@@ -1251,7 +1251,7 @@ test "parseArgs: --certfile cert.pem 단독 parsing" {
 
 test "parseArgs: --keyfile key.pem 단독 parsing" {
     const args = [_][]const u8{ "zntc", "--keyfile", "key.pem" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_cert_path);
     try std.testing.expectEqualStrings("key.pem", opts.serve_key_path.?);
@@ -1259,7 +1259,7 @@ test "parseArgs: --keyfile key.pem 단독 parsing" {
 
 test "parseArgs: --certfile + --keyfile 같이" {
     const args = [_][]const u8{ "zntc", "--certfile", "/path/cert.pem", "--keyfile", "/path/key.pem" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("/path/cert.pem", opts.serve_cert_path.?);
     try std.testing.expectEqualStrings("/path/key.pem", opts.serve_key_path.?);
@@ -1267,7 +1267,7 @@ test "parseArgs: --certfile + --keyfile 같이" {
 
 test "parseArgs: cert/key 미지정 시 둘 다 null (plain HTTP 기본)" {
     const args = [_][]const u8{ "zntc", "--serve", "--port", "8080" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_cert_path);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_key_path);
@@ -1275,25 +1275,25 @@ test "parseArgs: cert/key 미지정 시 둘 다 null (plain HTTP 기본)" {
 
 test "parseArgs: --cache-dir <path> → disk_cache_dir (#4438)" {
     const args = [_][]const u8{ "zntc", "--bundle", "--cache-dir", "/tmp/zc", "a.ts" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("/tmp/zc", opts.disk_cache_dir.?);
 }
 
 test "parseArgs: --disk-cache → 기본 경로 node_modules/.cache/zntc (#4438)" {
     const args = [_][]const u8{ "zntc", "--bundle", "--disk-cache", "a.ts" };
-    var opts = (parseCliArguments(&args, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("node_modules/.cache/zntc", opts.disk_cache_dir.?);
 }
 
 test "parseArgs: --cache-dir 가 --disk-cache 보다 우선 (순서 무관) (#4438)" {
     const a1 = [_][]const u8{ "zntc", "--bundle", "--disk-cache", "--cache-dir", "/x", "a.ts" };
-    var o1 = (parseCliArguments(&a1, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var o1 = (parseCliArguments(&a1, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer o1.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("/x", o1.disk_cache_dir.?);
     const a2 = [_][]const u8{ "zntc", "--bundle", "--cache-dir", "/y", "--disk-cache", "a.ts" };
-    var o2 = (parseCliArguments(&a2, std.testing.allocator) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    var o2 = (parseCliArguments(&a2, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
     defer o2.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("/y", o2.disk_cache_dir.?);
 }

@@ -12,6 +12,7 @@
  * ```
  */
 
+import { readEnvironment, type EnvironmentBinding } from './src/load-env.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'module';
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
@@ -186,7 +187,7 @@ export interface TokenizeOptions {
   filename?: string;
 }
 
-interface NativeModule {
+interface NativeModule extends EnvironmentBinding {
   validateOutputPaths?(layout: {
     inputs: string[];
     outputs: string[];
@@ -397,7 +398,37 @@ export type {
   UserConfigFn,
   UserConfigInput,
 } from './src/config-loader.ts';
-export { envToDefine, loadEnv } from './src/load-env.ts';
+
+/** Read .env files without consulting the shell. Defaults to VITE_ and ZNTC_. */
+export function loadEnv(
+  mode: string,
+  envDir: string,
+  prefixes?: string | string[],
+  onInput?: (path: string) => void,
+): Record<string, string> {
+  return readEnvironment(ensureNative(), mode, envDir, prefixes, onInput);
+}
+
+/** @internal The CLI lets the shell override keys declared in a file. */
+export function loadEnvForCli(
+  mode: string,
+  envDir: string,
+  prefixes?: string | string[],
+  onInput?: (path: string) => void,
+  html?: Record<string, string>,
+): Record<string, string> {
+  return readEnvironment(ensureNative(), mode, envDir, prefixes, onInput, process.env, html);
+}
+
+/** Produce the full import.meta.env object and individual compile-time defines. */
+export function envToDefine(
+  env: Record<string, string>,
+  mode: string,
+  baseUrl = '/',
+): Record<string, string> {
+  return ensureNative().envToDefine(mode, baseUrl, Object.entries(env));
+}
+
 export { KNOWN_CONFIG_KEYS, suggestKey, warnUnknownKeys } from './src/typo-suggest.ts';
 export {
   defineWorkspace,
@@ -1828,6 +1859,8 @@ export interface AppBuildOptions {
   envDir?: string;
   /** Environment variable prefixes that are exposed to import.meta.env. */
   envPrefixes?: string[];
+  /** @internal Effective root and package values captured by the CLI before config execution. */
+  _envValues?: Record<string, string> | undefined;
   /** Additional compile-time defines merged into the underlying bundle build. */
   define?: Record<string, string>;
   /**
@@ -1889,6 +1922,8 @@ export interface AppDevPrepareOptions {
   envDir?: string;
   /** Environment variable prefixes that are exposed to import.meta.env. */
   envPrefixes?: string[];
+  /** @internal Effective root and package values captured by the CLI before config execution. */
+  _envValues?: Record<string, string> | undefined;
 }
 
 /**
@@ -3370,6 +3405,14 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
   return aggregated;
 }
 
+// Snapshot values are sent as own entries, including empty strings. Direct API
+// calls use the live process environment for overrides of declared keys only.
+function appEnvironment(options: AppBuildOptions | AppDevPrepareOptions) {
+  return options._envValues === undefined
+    ? { _shell: process.env }
+    : { _envValues: Object.entries(options._envValues) };
+}
+
 export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   const n = diskNative();
 
@@ -3383,6 +3426,7 @@ export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   const dispatcher = resolveDispatcher(options as unknown as BuildOptions, 'sync');
   const napiOptions: Record<string, unknown> = {
     ...rest,
+    ...appEnvironment(options),
     define: withDefaultAppBuildDefines(options),
     ...(publicDir === false
       ? { disablePublicDir: true }
@@ -3453,6 +3497,7 @@ export function prepareAppDevSync(options: AppDevPrepareOptions = {}): AppDevPre
   const { publicDir, ...rest } = options;
   return n.prepareAppDevSync({
     ...rest,
+    ...appEnvironment(options),
     ...(publicDir === false
       ? { disablePublicDir: true }
       : publicDir !== undefined

@@ -151,3 +151,114 @@ test "app build preserves nested CSS source path (no basename collision)" {
     defer std.testing.allocator.free(a_css);
     try std.testing.expect(std.mem.indexOf(u8, a_css, ".a") != null);
 }
+
+test "app environment uses one declared-key shell snapshot for HTML and JavaScript" {
+    const t = std.testing;
+    const env = @import("env.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "config");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<title>%CUSTOM_TITLE%:%CUSTOM_EMPTY%:%VITE_HIDDEN%:%CUSTOM_UNDECLARED%</title><script type=\"module\" src=\"/main.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main.js", .data = "console.log(import.meta.env.CUSTOM_TITLE, import.meta.env.CUSTOM_EMPTY, import.meta.env);" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".env", .data = "CUSTOM_TITLE=wrong-dir\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config/.env.staging.local", .data = "CUSTOM_TITLE=from-file\nCUSTOM_EMPTY=from-file\nVITE_HIDDEN=file-secret\n" });
+    const a = t.allocator;
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "config", a);
+    defer a.free(dir);
+    var shell = std.process.Environ.Map.init(a);
+    defer shell.deinit();
+    try shell.put("CUSTOM_TITLE", "from-shell");
+    try shell.put("CUSTOM_EMPTY", "");
+    try shell.put("VITE_HIDDEN", "shell-secret");
+    try shell.put("CUSTOM_UNDECLARED", "undeclared-secret");
+    _ = try build.buildApp(a, t.io, .{
+        .root = root,
+        .mode = "staging",
+        .env_dir = dir,
+        .env_prefixes = &.{"CUSTOM_"},
+        .shell = env.Shell.fromMap(&shell),
+        .splitting = false,
+    });
+    const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", a, .limited(4096));
+    defer a.free(html);
+    const js = try tmp.dir.readFileAlloc(t.io, "dist/bundle.js", a, .limited(1024 * 1024));
+    defer a.free(js);
+    try t.expect(std.mem.indexOf(u8, html, "<title>from-shell::%VITE_HIDDEN%:%CUSTOM_UNDECLARED%</title>") != null);
+    try t.expect(std.mem.indexOf(u8, js, "from-shell") != null);
+    for ([_][]const u8{ "from-file", "wrong-dir", "file-secret", "shell-secret", "undeclared-secret" }) |leak| {
+        try t.expect(std.mem.indexOf(u8, js, leak) == null);
+        try t.expect(std.mem.indexOf(u8, html, leak) == null);
+    }
+}
+
+test "app environment borrows resolved values, including empty maps, without a second shell lookup" {
+    const t = std.testing;
+    const env = @import("env.zig");
+    const Probe = struct {
+        fn fail(_: *const anyopaque, _: std.mem.Allocator, _: []const u8) !?[]const u8 {
+            return error.UnexpectedShellLookup;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<title>%VITE_TITLE%:%MODE%</title><script type=\"module\" src=\"/main.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main.js", .data = "console.log(import.meta.env.VITE_TITLE);" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".env", .data = "VITE_TITLE=from-file\n" });
+    const a = t.allocator;
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    var map: env.EnvMap = .empty;
+    defer map.deinit(a);
+    const shell: env.Shell = .{ .context = &map, .lookup = Probe.fail };
+    var empty = try build.prepareDev(a, t.io, .{ .root = root, .shell = shell, .env_values = &map });
+    defer empty.deinit(a);
+    const initial = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/index.html", a, .limited(4096));
+    defer a.free(initial);
+    try t.expect(std.mem.indexOf(u8, initial, "%VITE_TITLE%:development") != null);
+    try map.put(a, "VITE_TITLE", "from-workspace");
+    try map.put(a, "MODE", "custom-mode");
+    _ = try build.buildApp(a, t.io, .{ .root = root, .shell = shell, .env_values = &map, .splitting = false });
+    var ready = try build.prepareDev(a, t.io, .{ .root = root, .shell = shell, .env_values = &map });
+    defer ready.deinit(a);
+    map.clearRetainingCapacity();
+    for ([_][]const u8{ "dist/index.html", ".zntc-dev/index.html" }) |path| {
+        const html = try tmp.dir.readFileAlloc(t.io, path, a, .limited(4096));
+        defer a.free(html);
+        try t.expect(std.mem.indexOf(u8, html, "<title>from-workspace:custom-mode</title>") != null);
+    }
+    const js = try tmp.dir.readFileAlloc(t.io, "dist/bundle.js", a, .limited(1024 * 1024));
+    defer a.free(js);
+    try t.expect(std.mem.indexOf(u8, js, "from-workspace") != null);
+    for (ready.defines) |entry| {
+        if (std.mem.eql(u8, entry.key, "import.meta.env.VITE_TITLE")) {
+            try t.expectEqualStrings("\"from-workspace\"", entry.value);
+            break;
+        }
+    } else return error.MissingDefinition;
+}
+
+test "app environment protects absent mode-local candidates before dev writes or cleaning" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "public");
+    try tmp.dir.createDirPath(t.io, "out");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<script type=\"module\" src=\"/main.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "main.js", .data = "console.log(1);" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "public/.env.special.local", .data = "VITE_TITLE=unsafe" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "out/untouched", .data = "keep" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, "out", t.allocator);
+    defer t.allocator.free(dir);
+    var options: build.AppDevPrepareOptions = .{ .root = root, .outdir = "out", .env_dir = dir, .mode = "special" };
+    try t.expectError(error.WouldOverwriteInput, build.prepareDev(t.allocator, t.io, options));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out/.env.special.local", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out/index.html", .{}));
+    options.public_dir = null;
+    options.clean = true;
+    try t.expectError(error.UnsafeCleanDirectory, build.prepareDev(t.allocator, t.io, options));
+    try tmp.dir.access(t.io, "out/untouched", .{});
+}

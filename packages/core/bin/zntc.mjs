@@ -70,7 +70,7 @@ const {
   importAndResolveDefault,
   KNOWN_CONFIG_KEYS,
   loadConfig,
-  loadEnv,
+  loadEnvForCli,
   loadIdentifiedConfig,
   loadWorkspace,
   mergeUserConfigs,
@@ -751,7 +751,7 @@ function dropCallerPreWarmedCssPlugin(plugins) {
   return plugins.filter((p) => !(p?.name === '@zntc/web/css' && p?.__cssOptions !== undefined));
 }
 
-async function runAppBuild(opts, config, configEnv, _dotenvVars) {
+async function runAppBuild(opts, config, configEnv) {
   // JS plugin 로드 — bundle pipeline 의 buildBundleOptions 와 동일 패턴. app
   // pipeline 도 plugin dispatcher 통과 (#2538 4-4 PR-1).
   const appPlugins = [];
@@ -808,8 +808,9 @@ async function runAppBuild(opts, config, configEnv, _dotenvVars) {
       publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
       base: normalizeBase(opts.base ?? opts.publicPath ?? '/'),
       mode: configEnv.mode,
-      envDir: opts.envDir ? resolve(opts.envDir) : (pipelineRoot ?? root),
+      envDir: opts.envDir,
       envPrefixes: opts.envPrefixes,
+      _envValues: opts._envValues,
       define: Object.keys(opts.define).length > 0 ? opts.define : undefined,
       // #4649 — app 파이프라인이 config 의 alias 를 resolver 로 전달하지 않았다.
       // `buildAppSync` 는 나머지 옵션을 그대로 native 로 흘리므로, 여기서 빠지면
@@ -825,12 +826,7 @@ async function runAppBuild(opts, config, configEnv, _dotenvVars) {
       compiler: config?.compiler,
       plugins: dispatchPlugins.length > 0 ? dispatchPlugins : undefined,
     });
-    const htmlEnv = loadEnv(
-      configEnv.mode,
-      opts.envDir ? resolve(opts.envDir) : (pipelineRoot ?? root),
-      ['ZNTC_'],
-    );
-    const { warnings: htmlWarnings } = web.applyHtmlEnvTokens(outdir, htmlEnv);
+    const { warnings: htmlWarnings } = web.applyHtmlEnvTokens(outdir, opts._htmlEnv);
     if (opts.logLevel !== 'silent') {
       for (const w of htmlWarnings) console.error(`[html-env] ${w}`);
       console.error(`[build] wrote ${result.outputCount ?? 0} files to ${outdir}`);
@@ -845,7 +841,7 @@ async function runAppBuild(opts, config, configEnv, _dotenvVars) {
 // of truth. dev/preview/build app 모드의 lazy load 한 web 모듈을 통해 접근
 // (web 의 dist 에 server 가 inline). #2539 PR #6a cut over.
 
-async function runAppDev(opts, config, configEnv, _dotenvVars) {
+async function runAppDev(opts, config, configEnv) {
   printZntcBanner({
     flavor: 'web',
     version: getCliVersion(),
@@ -1271,65 +1267,72 @@ function appendSourceMappingURL(code, url) {
 
 // ─── Bundle 모드 ───
 
-/**
- * config 로드 — `--config <path>` 명시 시 그 경로, 아니면 cwd 자동 탐색.
- *
- * 함수형 config 는 CLI 모드/`--mode` 인자 기반의 `ConfigEnv` 로 호출된다:
- *  - command: serve→"serve", watch→"watch", 그 외→"bundle"
- *  - mode: `--mode <name>` 명시값 또는 command 기본 (serve/watch→"development", 그 외→"production")
- *  - env: dotenv 파일 + process.env 머지. shell env 가 file 보다 우선 (CI 가 .env
- *    값을 override 가능 — Vite/dotenv 16+ 와 일치).
- *
- * 실패 시 `Error("failed to load config — ...")` 를 throw — main 의 try/catch 가 처리.
- */
-async function loadAutoConfig(opts, onInput) {
-  // --no-config: 명시(--config)·자동 탐색 모두 우회. env(.env/define)는 config 와
-  // 독립이므로 계속 로드해 `{ config: null }` 만 반환.
-  const noConfig = opts.noConfig === true;
-  const explicit = !noConfig && opts.configPath ? resolve(opts.configPath) : null;
-  if (explicit) onInput(explicit);
-  if (explicit && !existsSync(explicit)) {
-    throw new Error(`failed to load config — file not found: ${explicit}`);
-  }
-  const configSearchDir = getAutoConfigSearchDir(opts);
-  const configPath = noConfig ? null : (explicit ?? findConfigPath(configSearchDir, onInput));
-
+function cliContext(opts) {
   const command = opts.serve ? 'serve' : opts.watch ? 'watch' : 'bundle';
   const mode = opts.mode ?? (command === 'bundle' ? 'production' : 'development');
+  return { command, mode };
+}
 
-  // .env 파일 4단계 우선순위로 로드 (#2106). prefix 미지정 시 default `["VITE_", "ZNTC_"]`.
-  const envDir = opts.envDir ? resolve(opts.envDir) : configSearchDir;
-  const dotenvVars = loadEnv(mode, envDir, opts.envPrefixes, onInput);
+// Package values override inherited root values. An explicit --env-dir selects
+// one shared directory relative to the invoking CLI, including for inline entries.
+function loadCliEnvironment(opts, cwd, onInput, parent) {
+  const { command, mode } = cliContext(opts);
+  const envDir = opts.envDir ? resolve(opts.envDir) : cwd;
+  if (parent?.envDir === envDir) return parent;
+  // Zig fills the independent file-only HTML view during the same read.
+  const htmlEnv =
+    opts.appCommand === 'build' || opts.appCommand === 'dev' ? { ...parent?.htmlEnv } : undefined;
+  const local = loadEnvForCli(mode, envDir, opts.envPrefixes, onInput, htmlEnv);
+  const dotenvVars = parent ? { ...parent.dotenvVars, ...local } : local;
+  const env = { command, mode, env: { ...process.env, ...dotenvVars } };
+  return { env, envDir, dotenvVars, htmlEnv };
+}
 
-  // dotenv 키 중 shell env 에도 정의된 건 shell 값으로 override (CI/배포 시 .env
-  // 수정 없이 override — Vite/dotenv 16+ 와 일치). dotenvVars 자체를 final source 로
-  // 갱신하면 envToDefine 에 그대로 전달 가능 (별도 머지 불필요).
-  for (const k of Object.keys(dotenvVars)) {
-    const shellValue = process.env[k];
-    if (shellValue !== undefined) dotenvVars[k] = shellValue;
-  }
+// Explicit config files stand alone. Workspace directories and normal auto
+// discovery both load the base and mode configs in that order, including extends.
+function findDirectoryConfig(cwd, mode, onInput, explicit) {
+  const configPath = explicit ?? findConfigPath(cwd, onInput);
+  const modeConfigPath = explicit ? null : findModeConfigPath(cwd, mode, onInput);
+  return configPath || modeConfigPath ? { configPath, modeConfigPath } : null;
+}
 
-  // dotenv 파일 부재 시 process.env spread 회피 (보통 100+ 키 복사 방지).
-  const mergedEnv =
-    Object.keys(dotenvVars).length === 0 ? process.env : { ...process.env, ...dotenvVars };
-  const env = { command, mode, env: mergedEnv };
-
-  // mode-specific config 자동 탐색 + 머지 (#2110). `--config <path>` 명시 시
-  // 그 파일이 단독 source — mode-specific 자동 탐색 안 함 (사용자 의도 존중).
-  const modeConfigPath =
-    noConfig || explicit ? null : findModeConfigPath(configSearchDir, mode, onInput);
-
-  if (!configPath && !modeConfigPath) return { config: null, env, dotenvVars };
-
+async function loadDirectoryConfig(paths, env, onInput) {
+  if (!paths) return null;
+  const { configPath, modeConfigPath } = paths;
   try {
     const baseConfig = configPath ? await loadConfig(configPath, env, onInput) : {};
     const modeConfig = modeConfigPath ? await loadConfig(modeConfigPath, env, onInput) : null;
-    const config = modeConfig ? mergeUserConfigs(baseConfig, modeConfig) : baseConfig;
-    return { config, env, dotenvVars };
+    return modeConfig ? mergeUserConfigs(baseConfig, modeConfig) : baseConfig;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(`failed to load config — ${reason}`);
   }
+}
+
+function applyCliConfig(opts, config, environment) {
+  mergeConfigIntoOpts(opts, config);
+  applyServerDefaults(opts);
+  const { env, dotenvVars, envDir, htmlEnv } = environment;
+  if (htmlEnv) {
+    opts.envDir = envDir;
+    opts._envValues = dotenvVars;
+    opts._htmlEnv = htmlEnv;
+  }
+  const defaults = envToDefine(
+    dotenvVars,
+    env.mode,
+    normalizeBase(opts.base ?? opts.publicPath ?? '/'),
+  );
+  opts.define = { ...defaults, ...opts.define };
+  injectDefaultNodeEnvDefine(opts);
+}
+
+function missingEntry(opts) {
+  if (opts.entryPoints.length || opts.stdin || opts.appCommand) return false;
+  // While saving a config that supplies the entry, a restart can see no
+  // entries at all. Let main keep polling the discovered config candidates.
+  if (resumedWatch && opts.bundle) throw new Error('no entryPoints in the current configuration');
+  return !opts.serve;
 }
 
 /**
@@ -2910,9 +2913,9 @@ async function runTest262(opts) {
  *
  * 반환 형태가 다른 두 호출 사이트의 drift 를 차단 — 모드 분기/추가가 1곳에서 끝남.
  */
-async function dispatchBuild(opts, config, configEnv, dotenvVars) {
+async function dispatchBuild(opts, config, configEnv) {
   if (opts.appCommand === 'build') {
-    const result = await runAppBuild(opts, config, configEnv, dotenvVars);
+    const result = await runAppBuild(opts, config, configEnv);
     return { errors: result.errors.length };
   }
   if (opts.appCommand === 'dev') {
@@ -2922,7 +2925,7 @@ async function dispatchBuild(opts, config, configEnv, dotenvVars) {
       await runRnDev(opts, config);
       return { errors: 0 };
     }
-    await runAppDev(opts, config, configEnv, dotenvVars);
+    await runAppDev(opts, config, configEnv);
     return { errors: 0 };
   }
   if (opts.appCommand === 'preview') {
@@ -2958,27 +2961,19 @@ async function dispatchBuild(opts, config, configEnv, dotenvVars) {
 
 // ─── Workspace mode (#2111) ───
 
-/**
- * 단일 워크스페이스 entry 를 위한 `subOpts` 생성. `opts` deep clone → entry/root config
- * 머지 → entry.cwd 기준 path 정규화.
- *
- * `structuredClone` 사용 — `JSON.parse(JSON.stringify(opts))` 는 미래에 함수/Date/undefined
- * 필드가 추가되면 silent drop 위험.
- *
- * `outdir`/`outfile` 보강은 historical 잔재 — parseArgs default 가 과거 `null` 이라
- * `mergeConfigIntoOpts` 의 `=== undefined` 머지 조건을 우회 못 했었음. default 가 `undefined`
- * 가 된 후로는 mergeConfigIntoOpts 만으로 충분하지만 `== null` 은 둘 다 매치하므로 안전망으로 유지.
- */
+// Clone after all selected configs have loaded. Every output preflight then
+// protects the full input set, including configs used by later targets.
 function buildSubOpts(opts, w, merged) {
   const subOpts = structuredClone(opts);
-  mergeConfigIntoOpts(subOpts, merged);
-
-  if (subOpts.outdir == null && merged.outdir) subOpts.outdir = merged.outdir;
-  if (subOpts.outfile == null && merged.outfile) subOpts.outfile = merged.outfile;
+  applyCliConfig(subOpts, merged, w.environment);
 
   subOpts.entryPoints = subOpts.entryPoints.map((p) => resolve(w.cwd, p));
+  subOpts.watchFolders = subOpts.watchFolders.map((p) => resolve(w.cwd, p));
   if (subOpts.outdir) subOpts.outdir = resolve(w.cwd, subOpts.outdir);
   if (subOpts.outfile) subOpts.outfile = resolve(w.cwd, subOpts.outfile);
+  if (subOpts.appCommand === 'dev' || subOpts.appCommand === 'build') {
+    subOpts.appRoot = resolve(w.cwd, subOpts.appRoot ?? '.');
+  }
 
   return subOpts;
 }
@@ -2998,18 +2993,15 @@ function buildSubOpts(opts, w, merged) {
  */
 async function runWorkspace(opts, workspacePath, onInput) {
   // workspace 모드는 root/entry config 가 본질이라 --no-config 미적용. silent
-  // 무시는 혼란을 주므로 1회 경고 (loadAutoConfig 경로와 달리 게이트하지 않음).
+  // 무시는 혼란을 주므로 1회 경고.
   if (opts.noConfig) {
     console.warn('zntc: --no-config is ignored in workspace mode (--workspace)');
   }
-  const command = opts.serve ? 'serve' : opts.watch ? 'watch' : 'bundle';
-  const mode = opts.mode ?? (command === 'bundle' ? 'production' : 'development');
-  const env = { command, mode, env: process.env };
-
   const rootDir = dirname(resolve(workspacePath));
+  const rootEnv = loadCliEnvironment(opts, rootDir, onInput);
   let entries;
   try {
-    entries = await loadWorkspace(workspacePath, env);
+    entries = await loadWorkspace(workspacePath, rootEnv.env);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(`failed to load workspace — ${reason}`);
@@ -3018,24 +3010,36 @@ async function runWorkspace(opts, workspacePath, onInput) {
   // 식별 단계 — config 로드 없이 cwd/name/source 만. 필터 후에만 실제 config 로드.
   const ids = identifyWorkspaceEntries(entries, rootDir, onInput);
   const filtered = filterWorkspaces(ids, opts.workspace);
+  if (resumedWatch && !filtered.length) throw new Error('workspace has no entries');
 
-  // 필터링된 entry 의 config 만 병렬 로드. root config 도 함께 await.
-  const rootConfigPath = findConfigPath(rootDir, onInput);
-  const [rootConfig, ...entryConfigs] = await Promise.all([
-    rootConfigPath ? loadConfig(rootConfigPath, env, onInput) : Promise.resolve(null),
-    ...filtered.map((w) => loadIdentifiedConfig(w, env, onInput)),
-  ]);
-  const resolved = filtered.map((w, i) => ({
-    name: w.name,
-    cwd: w.cwd,
-    source: w.source,
-    config: entryConfigs[i],
-  }));
-
-  if (resolved.length > 1 && (opts.serve || opts.watch)) {
+  if (filtered.length > 1 && (opts.serve || opts.watch)) {
     throw new Error(
-      `workspace serve/watch requires --workspace=<name> filter (matched ${resolved.length} entries)`,
+      `workspace serve/watch requires --workspace=<name> filter (matched ${filtered.length} entries)`,
     );
+  }
+
+  // Filter before loading package settings. A "." target inherits the already
+  // loaded root, and inline entries only add their own fields and extends.
+  const [rootConfig, ...resolved] = await Promise.all([
+    loadDirectoryConfig(
+      findDirectoryConfig(rootDir, rootEnv.env.mode, onInput),
+      rootEnv.env,
+      onInput,
+    ),
+    ...filtered.map(async (w) => {
+      const environment = loadCliEnvironment(opts, w.cwd, onInput, rootEnv);
+      let config = {};
+      if (w.inlineConfig) {
+        config = await loadIdentifiedConfig(w, environment.env, onInput);
+      } else if (w.cwd !== rootDir) {
+        const paths = findDirectoryConfig(w.cwd, environment.env.mode, onInput);
+        config = (await loadDirectoryConfig(paths, environment.env, onInput)) ?? {};
+      }
+      return { ...w, config, environment };
+    }),
+  ]);
+  if (rootConfig && opts.logLevel !== 'silent') {
+    warnUnknownKeys(rootConfig, KNOWN_CONFIG_KEYS, { sourceLabel: 'zntc.config' });
   }
 
   if (opts.logLevel !== 'silent') {
@@ -3060,16 +3064,17 @@ async function runWorkspace(opts, workspacePath, onInput) {
 
     const subOpts = buildSubOpts(opts, w, merged);
 
-    if (subOpts.entryPoints.length === 0 && !subOpts.stdin && !subOpts.serve) {
+    if (missingEntry(subOpts)) {
       if (opts.logLevel !== 'silent') {
         console.error(`@zntc/core: workspace '${w.name}' has no entryPoints — skipping`);
       }
       continue;
     }
 
-    init();
     try {
-      const r = await dispatchBuild(subOpts, merged, { mode }, {});
+      validateTsConfigRaw(subOpts.tsconfigRaw);
+      init();
+      const r = await dispatchBuild(subOpts, merged, w.environment.env);
       if (r.errors > 0) exitCode = 1;
     } catch (err) {
       if (resumedWatch) throw err;
@@ -3145,10 +3150,6 @@ async function main() {
     opts.appRoot = dirname(resolve(entryArg));
   }
 
-  if ((opts.appCommand === 'dev' || opts.appCommand === 'build') && !opts.envDir) {
-    opts.envDir = resolve(opts.appRoot ?? '.');
-  }
-
   // workspace 자동 탐색 — `--workspace-config <path>` 명시 또는 cwd 의 zntc.workspace.*
   // 발견 시 워크스페이스 fan-out 모드로 분기. 나머지 단일 build 흐름은 우회.
   const onInput = collectConfigInputs(opts);
@@ -3173,7 +3174,6 @@ async function runConfigured(opts, onInput) {
     : findWorkspacePath(process.cwd(), onInput);
   if (workspacePath) {
     onInput(workspacePath);
-    applyServerDefaults(opts);
     if (opts.workspaceConfig && !existsSync(workspacePath)) {
       throw new Error(`failed to load workspace — file not found: ${workspacePath}`);
     }
@@ -3181,34 +3181,29 @@ async function runConfigured(opts, onInput) {
     return;
   }
 
-  // config 자동 탐색 + .env 로드 + 머지 (CLI > config > tsconfig). entry 검사 전에
-  // 적용해야 config 의 entryPoints 가 검사 통과에 기여한다.
-  // init() 은 entry 검사 후로 미뤄 no-args 경로의 NAPI dlopen 비용을 절감한다.
-  // (config 가 .ts 면 loadConfig 내부에서 init() 이 idempotent 하게 호출됨)
-  const { config, env: configEnv, dotenvVars } = await loadAutoConfig(opts, onInput);
-  if (config) {
-    // unknown 키 검출 + Levenshtein "did you mean?" 제안 (#2109).
-    // 머지 전에 검사 — 사용자 typo 가 silent 무시되지 않도록.
-    if (opts.logLevel !== 'silent') {
-      warnUnknownKeys(config, KNOWN_CONFIG_KEYS, { sourceLabel: 'zntc.config' });
-    }
-    mergeConfigIntoOpts(opts, config);
+  const cwd = getAutoConfigSearchDir(opts);
+  const explicit = !opts.noConfig && opts.configPath ? resolve(opts.configPath) : null;
+  if (explicit) {
+    onInput(explicit);
+    if (!existsSync(explicit))
+      throw new Error(`failed to load config — file not found: ${explicit}`);
   }
-  applyServerDefaults(opts);
-
-  // import.meta.env.* + import.meta.env.MODE/PROD/DEV/SSR 정적 치환을 define 으로
-  // 자동 주입. 사용자 명시 define 이 동일 키를 덮어쓰면 그대로 우선.
-  const envDefine = envToDefine(
-    dotenvVars,
-    configEnv.mode,
-    normalizeBase(opts.base ?? opts.publicPath ?? '/'),
-  );
-  for (const [key, value] of Object.entries(envDefine)) {
-    if (opts.define[key] === undefined) opts.define[key] = value;
+  const paths = opts.noConfig
+    ? null
+    : findDirectoryConfig(cwd, cliContext(opts).mode, onInput, explicit);
+  // Print usage without opening the native addon unless a config may supply entries.
+  if (!paths && missingEntry(opts)) {
+    printUsage(undefined, console.error);
+    process.exit(1);
   }
-  injectDefaultNodeEnvDefine(opts);
+  const environment = loadCliEnvironment(opts, cwd, onInput);
+  const config = await loadDirectoryConfig(paths, environment.env, onInput);
+  if (config && opts.logLevel !== 'silent') {
+    warnUnknownKeys(config, KNOWN_CONFIG_KEYS, { sourceLabel: 'zntc.config' });
+  }
+  applyCliConfig(opts, config, environment);
 
-  if (opts.entryPoints.length === 0 && !opts.stdin && !opts.serve && !opts.appCommand) {
+  if (missingEntry(opts)) {
     printUsage(undefined, console.error);
     process.exit(1);
   }
@@ -3218,7 +3213,7 @@ async function runConfigured(opts, onInput) {
     // 사용자 디버깅 편의를 위해 여기서 명시 에러로 실패시킨다.
     validateTsConfigRaw(opts.tsconfigRaw);
     init();
-    const r = await dispatchBuild(opts, config, configEnv, dotenvVars);
+    const r = await dispatchBuild(opts, config, environment.env);
     if (r.errors > 0) process.exit(1);
   } catch (err) {
     if (resumedWatch) throw err;

@@ -31,7 +31,8 @@ src/
   app/                      # zntc.app builder (Vite 대체 진입 — entry HTML/CSS/asset)
     mod.zig                 #   builder 엔트리
     build.zig               #   HTML 진입 그래프 + asset emit
-    env.zig                 #   .env 처리, define 주입
+    env.zig                 #   환경 파일 읽기와 셸 조회 연결
+    env/policy.zig          #   파일 순서, 파싱, 노출 범위, define 생성
   lexer/                    # Phase 1: 렉서 ✅
     mod.zig                 #   렉서 엔트리 + re-export
     token.zig               #   토큰 종류(Kind enum 142개), Span, Token, 키워드 맵

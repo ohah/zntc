@@ -17,6 +17,24 @@ describe('buildRnBundleOverride — options object 시그니처', () => {
     expect(out?.alias).toEqual({ '~': '/abs/src' });
   });
 
+  test('RN dev forwards only CLI env defines and restart inputs, preserving preset-owned globals', async () => {
+    const buildRnBundleOverride = await loadBuildRnBundleOverride();
+    const env = { 'import.meta.env': '{"VITE_KEY":"demo"}', 'import.meta.env.VITE_KEY': '"demo"' };
+    const out = buildRnBundleOverride({
+      opts: {
+        watch: true,
+        _configInputs: ['/app/.env.development'],
+        define: {
+          ...env,
+          'import.meta.environment': '"unrelated"',
+          'process.env.NODE_ENV': '"production"',
+          __DEV__: 'false',
+        },
+      },
+    });
+    expect(out).toEqual({ define: env, _restartInputs: ['/app/.env.development'] });
+  });
+
   test('opts.alias → out.alias (RN CLI --alias 전달)', async () => {
     const buildRnBundleOverride = await loadBuildRnBundleOverride();
     const out = buildRnBundleOverride({

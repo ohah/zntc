@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { envToDefine, loadEnv } from './load-env.ts';
+import { envToDefine, loadEnv, loadEnvForCli } from '../index.ts';
 
 describe('loadEnv', () => {
   let dir: string;
@@ -187,5 +187,106 @@ describe('envToDefine', () => {
   test('값에 따옴표/특수문자 있어도 JSON.stringify 로 안전하게 직렬화', () => {
     const define = envToDefine({ VITE_QUOTE: 'has "quotes" and \\backslash' }, 'production');
     expect(define['import.meta.env.VITE_QUOTE']).toBe('"has \\"quotes\\" and \\\\backslash"');
+  });
+});
+
+describe('Zig environment adapter', () => {
+  test('file-only and CLI reads share one scan, keep empty values and exclude shell-only keys', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-views-'));
+    const oldKey = process.env.CLI_ENV_TEST;
+    const oldOnly = process.env.CLI_ENV_ONLY;
+    try {
+      process.env.CLI_ENV_TEST = '';
+      process.env.CLI_ENV_ONLY = 'never-publish';
+      writeFileSync(join(dir, '.env'), '\uFEFFCLI_ENV_TEST=first\r\nZNTC_TITLE=title\r\nOTHER=a');
+      writeFileSync(
+        join(dir, '.env.dev.local'),
+        'CLI_ENV_TEST=second\t# trailing\nCLI_ENV_LAST="한 글"',
+      );
+      expect(loadEnv('dev', dir, 'CLI_ENV_')).toEqual({
+        CLI_ENV_TEST: 'second',
+        CLI_ENV_LAST: '한 글',
+      });
+      const html = {};
+      const seen: string[] = [];
+      const values = loadEnvForCli('dev', dir, 'CLI_ENV_', (path) => seen.push(path), html);
+      expect(values).toEqual({ CLI_ENV_TEST: '', CLI_ENV_LAST: '한 글' });
+      expect(html).toEqual({ ZNTC_TITLE: 'title' });
+      expect(seen).toEqual(
+        ['.env', '.env.local', '.env.dev', '.env.dev.local'].map((f) => join(dir, f)),
+      );
+      expect(loadEnv('dev', dir, [])).toEqual({});
+      expect(loadEnv('dev', dir, '').OTHER).toBe('a');
+    } finally {
+      if (oldKey === undefined) delete process.env.CLI_ENV_TEST;
+      else process.env.CLI_ENV_TEST = oldKey;
+      if (oldOnly === undefined) delete process.env.CLI_ENV_ONLY;
+      else process.env.CLI_ENV_ONLY = oldOnly;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('onInput runs before reads, propagates exceptions and survives reentry', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-inputs-'));
+    try {
+      const sentinel = new Error('input registration failed');
+      expect(() =>
+        loadEnv('dev', dir, undefined, () => {
+          throw sentinel;
+        }),
+      ).toThrow(sentinel);
+      const result = loadEnv('dev', dir, undefined, (path) => {
+        if (path === join(dir, '.env.local')) {
+          expect(loadEnv('dev', dir)).toEqual({});
+          writeFileSync(path, 'ZNTC_FRESH=created');
+        }
+      });
+      expect(result.ZNTC_FRESH).toBe('created');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('nested reads preserve large values across the native buffer fallback', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-large-env-'));
+    const large = '한글-'.repeat(2048);
+    try {
+      writeFileSync(join(dir, '.env'), 'VITE_BIG=' + large + '\nVITE_LAST=outer');
+      writeFileSync(join(dir, '.env.inner'), 'VITE_LAST=inner');
+      const outer = loadEnv('outer', dir, undefined, (path) => {
+        if (path !== join(dir, '.env.local')) return;
+        const inner = loadEnv('inner', dir);
+        expect(inner).toEqual({ VITE_BIG: large, VITE_LAST: 'inner' });
+        expect(JSON.parse(envToDefine(inner, 'inner')['import.meta.env']).VITE_BIG).toBe(large);
+      });
+      expect(outer).toEqual({ VITE_BIG: large, VITE_LAST: 'outer' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('full object and individual defines agree on overrides, insertion order and control characters', () => {
+    const values = {
+      VITE_Z: 'a\0b\b\n\r\t\f\u001f',
+      VITE_A: '',
+      MODE: 'custom',
+      PROD: 'no',
+      DEV: 'yes',
+    };
+    const defines = envToDefine(values, 'production', '/sub/');
+    expect(defines['import.meta.env']).toBe(
+      JSON.stringify({
+        MODE: 'custom',
+        PROD: 'no',
+        DEV: 'yes',
+        SSR: false,
+        BASE_URL: '/sub/',
+        VITE_Z: values.VITE_Z,
+        VITE_A: '',
+      }),
+    );
+    for (const [key, value] of Object.entries(values)) {
+      expect(defines['import.meta.env.' + key]).toBe(JSON.stringify(value));
+    }
   });
 });

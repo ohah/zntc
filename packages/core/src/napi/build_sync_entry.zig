@@ -6,6 +6,7 @@ const transformer_mod = zntc_lib.transformer.transformer;
 const JsxRuntime = zntc_lib.codegen.codegen.JsxRuntime;
 const JsxConfig = zntc_lib.app.build.JsxConfig;
 const common = @import("common.zig");
+const env_adapter = @import("env.zig");
 const options_mod = @import("options.zig");
 const result_napi_mod = @import("result.zig");
 const plugin_bridge = @import("plugin_bridge.zig");
@@ -147,11 +148,9 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         for (paths) |name| native_alloc.free(name);
         native_alloc.free(paths);
     };
-    const env_prefixes = getObjectStringArray(env, opts_obj, "envPrefixes", native_alloc);
-    if (env_prefixes) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
+    var env_arena = std.heap.ArenaAllocator.init(native_alloc);
+    defer env_arena.deinit();
+    const host = env_adapter.Host.init(env, opts_obj, env_arena.allocator()) catch |err| return throwError(env, @errorName(err));
 
     const define_pairs = getObjectKeyValuePairs(env, opts_obj, "define", native_alloc);
     var define_entries: []const transformer_mod.DefineEntry = &.{};
@@ -259,7 +258,9 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .base = base,
         .mode = mode,
         .env_dir = env_dir,
-        .env_prefixes = env_prefixes orelse &.{ "VITE_", "ZNTC_" },
+        .env_prefixes = host.prefixes,
+        .shell = host.shellPort(),
+        .env_values = if (host.values) |*map| map else null,
         .define = define_entries,
         .alias = alias_entries,
         .minify = getObjectBool(env, opts_obj, "minify", false),
@@ -317,11 +318,6 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         for (owned_strings.items) |s| native_alloc.free(s);
         owned_strings.deinit(native_alloc);
     }
-    var owned_arrays: std.ArrayList([]const []const u8) = .empty;
-    defer {
-        for (owned_arrays.items) |arr| native_alloc.free(arr);
-        owned_arrays.deinit(native_alloc);
-    }
 
     const opts_obj = argv[0];
     const ownStr = struct {
@@ -349,11 +345,9 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         for (paths) |name| native_alloc.free(name);
         native_alloc.free(paths);
     };
-    const env_prefixes = getObjectStringArray(env, opts_obj, "envPrefixes", native_alloc);
-    if (env_prefixes) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
+    var env_arena = std.heap.ArenaAllocator.init(native_alloc);
+    defer env_arena.deinit();
+    const host = env_adapter.Host.init(env, opts_obj, env_arena.allocator()) catch |err| return throwError(env, @errorName(err));
 
     var result = zntc_lib.app.build.prepareDev(native_alloc, common.io(), .{
         .root = root,
@@ -366,7 +360,9 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         .base = base,
         .mode = mode,
         .env_dir = env_dir,
-        .env_prefixes = env_prefixes orelse &.{ "VITE_", "ZNTC_" },
+        .env_prefixes = host.prefixes,
+        .shell = host.shellPort(),
+        .env_values = if (host.values) |*map| map else null,
     }) catch |err| {
         return throwError(env, @errorName(err));
     };

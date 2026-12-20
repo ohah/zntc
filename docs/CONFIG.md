@@ -268,7 +268,7 @@ export default defineConfig(({ command, mode }) => {
 
 ## `.env` 파일 자동 로드
 
-CLI 가 항상 자동 호출 (별도 flag 불필요).
+JS CLI와 네이티브 앱의 `build`·`dev`는 다음 파일을 순서대로 읽는다. 같은 키가 여러 파일에 있으면 나중에 읽은 값이 우선한다.
 
 ```
 .env                         # 기본 — committed
@@ -288,7 +288,21 @@ console.log(import.meta.env.SSR); // 항상 false (SSR 미지원)
 console.log(import.meta.env.BASE_URL); // --base / publicPath 기반 URL
 ```
 
-자세한 내용은 `loadEnv` API (`packages/core/src/load-env.ts`) 참조.
+[공개 API](../packages/core/index.ts)의 `loadEnv(mode, envDir, prefixes?)`는 파일 값만 반환한다.
+`prefixes`는 문자열 또는 배열이다. 빈 배열은 모든 키를 제외하고 빈 문자열은 모든 키를 허용하므로 클라이언트 번들에는 주의해서 사용한다.
+`loadEnv`와 `envToDefine`은 동기 함수이며 첫 호출에서 다른 네이티브 API와 같은 N-API 모듈을 초기화한다.
+`@zntc/core`를 가져오기만 하면 모듈을 로드하지 않는다. 직접 빌드한 애드온을 쓰려면 첫 호출 전에 `init(addonPath)`를 호출한다.
+
+CLI와 앱 빌드는 파일에 선언되고 접두사 필터를 통과한 키에 한해 셸 값을 우선한다.
+빈 문자열도 유효한 값이다. 셸에만 있는 키는 `import.meta.env`에 추가되지 않는다.
+함수형 설정의 `env`에는 호스트의 `process.env`도 포함된다. 명시한 `define`은 자동 치환보다 우선한다.
+앱의 `%KEY%`는 JS와 같은 환경 값을 쓴다. 웹 템플릿의 `<%= ZNTC_KEY %>`는 같은 파일에서 읽은 `ZNTC_` 값만 사용한다.
+
+워크스페이스에서는 루트 환경을 먼저 읽고 선택한 패키지 디렉터리의 값을 그 위에 합친다.
+예를 들어 루트의 `.env.production`과 패키지의 `.env`가 같은 키를 선언하면 패키지 값이 우선한다.
+`--env-dir`을 지정하면 실행 디렉터리를 기준으로 해석한 한 곳만 사용한다.
+루트와 패키지의 기본 설정에는 각각 같은 디렉터리의 모드별 설정을 병합한다.
+선택한 패키지의 설정 파일과 환경 파일은 출력 덮어쓰기 및 `--clean` 보호 대상이다.
 
 ## tsconfig 통합
 

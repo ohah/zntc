@@ -149,6 +149,13 @@ function assignRnBuildOptionOverrides(out, config, opts = {}) {
 export function buildRnBundleOverride({ config, opts = {}, override } = {}) {
   const cfg = config ?? {};
   const out = {};
+  // Only carry the CLI's resolved import.meta.env namespace into the RN
+  // preset. The preset owns __DEV__, process.env.NODE_ENV and Expo globals.
+  const env = Object.entries(opts.define ?? {}).filter(
+    ([key]) => key === 'import.meta.env' || key.startsWith('import.meta.env.'),
+  );
+  if (env.length) out.define = Object.fromEntries(env);
+  if (opts.watch && opts._configInputs?.length) out._restartInputs = opts._configInputs;
   if (
     (cfg.alias && typeof cfg.alias === 'object') ||
     (opts.alias && typeof opts.alias === 'object')

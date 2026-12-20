@@ -31,6 +31,10 @@ const File = struct {
     owner: Layer,
 
     fn classify(path: []const u8) ?File {
+        // The app owns this policy, but it follows the same host isolation
+        // rules as the bundler domain. The loader and its readers live outside.
+        if (eq(path, "src/app/env/policy.zig"))
+            return .{ .path = path, .name = path, .owner = .domain };
         if (starts(path, bundler_root)) {
             const name = path[bundler_root.len..];
             return .{ .path = path, .name = name, .owner = layer(name) orelse return null };
@@ -587,6 +591,11 @@ fn verifyRules(a: Allocator) !usize {
         .{ "packages/core/src/napi/new.zig", "fn f() void { result.rename_snapshot = null; }", .incremental },
         .{ "packages/core/src/napi/new.zig", "const raw = @import(\"../../../../src/bundler/composition.zig\");", .composition },
         .{ "packages/wasm/src/wasm_bundler_entry.zig", "const raw = @import(\"../../../src/bundler/adapters/cache/module_cache.zig\");", .adapter },
+        .{ "src/app/env/policy.zig", "const cwd = std.Io.Dir.cwd;", .filesystem },
+        .{ "src/app/env/policy.zig", "const shell = std.process.Environ;", .host },
+        .{ "src/app/env/policy.zig", "const host = @import(\"../env.zig\");", .host },
+        .{ "src/app/env/policy.zig", "const entry = @import(\"../../parser/scan_results.zig\").DefineEntry;", null },
+        .{ "src/app/env.zig", "const cwd = std.Io.Dir.cwd;", null },
         .{ "src/app/mod.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
         .{ "src/app/mod.zig", "const disk = @import(\"../bundler/mod.zig\").DiskOutput;", null },
         .{ "src/app/build.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
@@ -650,7 +659,11 @@ pub fn main(init: std.process.Init) !void {
                 .tests => continue,
                 .host => hosts += 1,
                 .compiler => compiler += 1,
-                else => bundler += 1,
+                else => if (starts(path, bundler_root)) {
+                    bundler += 1;
+                } else {
+                    compiler += 1;
+                },
             };
             const source = try dir.readFileAllocOptions(init.io, entry.path, tmp, .unlimited, .@"1", 0);
             if (try inspect(tmp, path, source, true) != null) failed = true;

@@ -70,6 +70,10 @@ export interface AppDevControllerOptions {
   clean?: boolean;
   /** @internal Config files loaded by the CLI. */
   _configInputs?: string[];
+  /** @internal CLI snapshot used for JS defines and native %KEY% expansion. */
+  _envValues?: Record<string, string>;
+  /** @internal File-only HTML variables from the CLI, including workspace defaults. */
+  _htmlEnv?: Record<string, string>;
   outdir?: string | undefined;
   base?: string | undefined;
   publicPath?: string | undefined;
@@ -764,17 +768,19 @@ export function createAppDevController(
         base,
         mode: configEnv.mode,
         envDir,
+        _envValues: opts._envValues,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
       });
       firstPrepare = false;
       const htmlEnv =
-        htmlEnvCache && htmlEnvCache.mode === configEnv.mode && htmlEnvCache.dir === envDir
+        opts._htmlEnv ??
+        (htmlEnvCache && htmlEnvCache.mode === configEnv.mode && htmlEnvCache.dir === envDir
           ? htmlEnvCache.env
           : (htmlEnvCache = {
               mode: configEnv.mode,
               dir: envDir,
               env: loadEnv(configEnv.mode, envDir, ['ZNTC_']),
-            }).env;
+            }).env);
       const { warnings: htmlWarnings } = applyHtmlEnvTokens(outdir, htmlEnv);
       if (opts.logLevel !== 'silent') {
         for (const w of htmlWarnings) {

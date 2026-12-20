@@ -1066,7 +1066,11 @@ pub const DevServer = struct {
                 self.routineLog("  [ctrl] cache reset via /reset-cache\n", .{});
             }
 
-            if (events.len == 0) continue;
+            // A new .env can appear while an unrelated event replaces the
+            // watch set. Reconcile the bounded list against the last read.
+            const app = if (self.config_source) |source| source.app else null;
+            const missed = if (app) |active| active.changedInput(self.io) else null;
+            if (events.len == 0 and missed == null) continue;
 
             var changed_paths: std.ArrayList([]const u8) = .empty;
             defer changed_paths.deinit(self.allocator);
@@ -1083,6 +1087,10 @@ pub const DevServer = struct {
             defer {
                 for (event_path_dupes.items) |d| self.allocator.free(d);
                 event_path_dupes.deinit(self.allocator);
+            }
+            if (missed) |path| {
+                changed_set.put(self.allocator, path, {}) catch continue;
+                changed_paths.append(self.allocator, path) catch continue;
             }
             var needs_rescan = false;
             for (events) |ev| {
@@ -1191,6 +1199,7 @@ pub const DevServer = struct {
                 }
             }
 
+            if (changed_paths.items.len == 0) continue;
             // Standalone stylesheets can update directly. A CSS file read by
             // a worker or another auxiliary input must rebuild its parent.
             var has_css = false;
@@ -2176,10 +2185,19 @@ pub const DevServer = struct {
         self.routineLog("  200 / (auto html)\n", .{});
     }
 
+    fn readStaticFile(self: *DevServer, rel_path: []const u8) ![]u8 {
+        // An app refresh writes HTML and assets before publishing its JS
+        // defines. Do not read a partially rewritten file or lock a response.
+        const app = if (self.config_source) |source| source.app else null;
+        if (app) |active| active.mutex.lockUncancelable(self.io);
+        defer if (app) |active| active.mutex.unlock(self.io);
+        return self.root_dir.readFileAlloc(self.io, rel_path, self.allocator, std.Io.Limit.limited(max_file_size));
+    }
+
     fn serveStaticFile(self: *DevServer, request: *http.Server.Request, rel_path: []const u8) !void {
         // 0.16: openFile + File.readToEndAlloc 제거 → Dir.readFileAlloc(io, ...).
         // 크기 초과 에러는 FileTooBig → StreamTooLong 로 명칭 변경.
-        const content = self.root_dir.readFileAlloc(self.io, rel_path, self.allocator, std.Io.Limit.limited(max_file_size)) catch |err| switch (err) {
+        const content = self.readStaticFile(rel_path) catch |err| switch (err) {
             error.StreamTooLong => {
                 try request.respond("413 Payload Too Large", .{
                     .status = .payload_too_large,
