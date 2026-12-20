@@ -18,10 +18,6 @@ const RequestedExports = @import("state.zig").RequestedExports;
 const bundler_symbol = @import("../symbol/symbol.zig");
 const profile = @import("../../../profile.zig");
 
-/// kill-switch: renumber identity fast-path 를 끄고 항상 전체 renumber 수행(byte-identical
-/// 대조/진단용). fast-path 는 self-verifying 이라 정상 동작엔 영향 없음.
-const renumber_identity_fastpath_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_RENUMBER_FASTPATH");
-
 pub const RenumberError = error{ RenumberIncomplete, InvalidQuotedExportOrigin, InvalidDiskSourceOwner, OutOfMemory };
 
 /// A receipt describes the installation, before later passes may have grown
@@ -112,7 +108,7 @@ pub fn renumberModulesDeterministically(
     // 그대로 정답. 위상 보존-hit(HMR reuse-hit)에서 발생. **byte-identical 보장(가정 아님)**:
     // 순서를 실제 BFS 로 계산해 identity 일 때만 건너뛴다(cold/worker-race 비-identity 는 전체 수행).
     // 절감 = 재할당 + 2개 HashMap 재구축 + 전 모듈 field remap(renumber 비용의 대부분).
-    if (!renumber_identity_fastpath_disabled.enabled()) {
+    if (!self.runtime.flags.renumber_identity_fastpath_disabled) {
         var identity = true;
         for (new_to_old, 0..) |old_u32, new_i| {
             if (old_u32 != @as(u32, @intCast(new_i))) {

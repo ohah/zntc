@@ -12,6 +12,7 @@
 //!   defer result.deinit(allocator);
 
 const std = @import("std");
+const Inputs = @import("inputs.zig").Inputs;
 const worker_build = @import("worker.zig");
 const application = @import("phases.zig");
 const linkAndLowerLegacyOwned = application.linkAndLowerLegacyOwned;
@@ -99,17 +100,19 @@ fn defaultAsyncLimitValue(cpu_count: usize) ?u32 {
 ///   --jobs=0(미지정) → high-core 면 [[DEFAULT_THREAD_CAP]] 로 cap, 아니면 기본(cpu-1) 유지
 ///   --jobs=1 → `.nothing`(=0, inline 순차, 디버깅) / --jobs=N → `.limited(N-1)`.
 /// 명시 `--jobs` 는 그대로 존중한다(cap 미적용 — 사용자가 의도적으로 고른 값).
-pub fn asyncLimitForJobs(max_threads: u32) ?std.Io.Limit {
+pub fn asyncLimitForJobs(max_threads: u32, cpu_count: ?usize) ?std.Io.Limit {
     if (max_threads != 0) return .limited(max_threads - 1);
     // 기본: vnode open 경합 회피로 총 스레드를 cap. getCpuCount 실패 시 기본 유지.
-    const cpu = std.Thread.getCpuCount() catch return null;
+    const cpu = cpu_count orelse return null;
     const val = defaultAsyncLimitValue(cpu) orelse return null;
     return .limited(val);
 }
 
 test "asyncLimitForJobs: 명시 --jobs 매핑 (#4004)" {
-    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(3)), asyncLimitForJobs(4));
-    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(0)), asyncLimitForJobs(1)); // inline 순차
+    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(3)), asyncLimitForJobs(4, null));
+    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(0)), asyncLimitForJobs(1, 16)); // inline 순차
+    try std.testing.expectEqual(@as(?std.Io.Limit, null), asyncLimitForJobs(0, null));
+    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(DEFAULT_THREAD_CAP - 1)), asyncLimitForJobs(0, 16));
 }
 
 test "defaultAsyncLimitValue: high-core 만 cap (vnode open 경합 회피)" {
@@ -146,7 +149,7 @@ pub const BundleResult = struct {
     diagnostics: ?[]OwnedDiagnostic,
     /// Watch inputs, including worker subgraphs and explicit polyfills. Allocator owned.
     module_paths: ?[]const []const u8 = null,
-    /// Owned, non-module resolver inputs for output collision checks.
+    /// Borrowed suffix of full_reload_inputs retained for the protectedInputs API.
     protected_inputs: []const []const u8 = &.{},
     /// Aliases the suffix of module_paths outside the parent's HMR registry.
     full_reload_inputs: []const []const u8 = &.{},
@@ -244,8 +247,6 @@ pub const BundleResult = struct {
             }
             allocator.free(diags);
         }
-        for (self.protected_inputs) |path| allocator.free(path);
-        allocator.free(self.protected_inputs);
         if (self.module_paths) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
@@ -280,6 +281,13 @@ pub const BundleResult = struct {
             var s = snap;
             s.deinit();
         }
+    }
+
+    /// The watch set includes every resolver input. Deferred imports also
+    /// need protection before a lazy build has loaded their source.
+    pub fn protectInputs(self: *const BundleResult, disk: anytype) !void {
+        try disk.protectAll(self.module_paths orelse &.{});
+        try disk.protectAll(self.lazy_seed_paths orelse &.{});
     }
 
     pub fn requiresFullReload(self: *const BundleResult, changed: []const []const u8) bool {
@@ -425,9 +433,7 @@ fn snapshotInputs(
     allocator: std.mem.Allocator,
     graph: *ModuleGraph,
     linker: ?*const Linker,
-    polyfills: []const []const u8,
-    worker_inputs: *std.ArrayList([]const u8),
-    protected_inputs: *std.ArrayList([]const u8),
+    inputs: *Inputs,
 ) !BundleResult {
     var snapshot: BundleResult = .{ .output = "", .diagnostics = null };
     errdefer snapshot.deinit(allocator);
@@ -446,29 +452,7 @@ fn snapshotInputs(
         try copyDiagnostics(allocator, diags, link_diags, &filled, graph);
         snapshot.diagnostics = diags;
     }
-    const count = graph.moduleCount() + polyfills.len + worker_inputs.items.len;
-    if (count > 0) {
-        const paths = try allocator.alloc([]const u8, count);
-        errdefer allocator.free(paths);
-        var filled: usize = 0;
-        errdefer for (paths[0..filled]) |p| allocator.free(p);
-        var it = graph.modulesIterator();
-        while (it.next()) |m| {
-            // Strip ?raw and ?url so the watcher sees the disk path (#4467).
-            paths[filled] = try allocator.dupe(u8, m.diskPath());
-            filled += 1;
-        }
-        const reload_start = filled;
-        for (polyfills) |path| {
-            paths[filled] = try allocator.dupe(u8, path);
-            filled += 1;
-        }
-        @memcpy(paths[filled..], worker_inputs.items);
-        worker_inputs.clearRetainingCapacity();
-        snapshot.module_paths = paths;
-        snapshot.full_reload_inputs = paths[reload_start..];
-    }
-    snapshot.protected_inputs = try protected_inputs.toOwnedSlice(allocator);
+    try inputs.snapshot(graph, &snapshot);
     return snapshot;
 }
 
@@ -530,11 +514,11 @@ fn dumpModuleStats(graph: *ModuleGraph) void {
         e.value_ptr.* += 1;
     }
 
-    const debug_log = @import("../../debug_log.zig");
+    const diagnostics = graph.runtime.diagnostics;
     const pct = @as(f64, @floatFromInt(nm)) * 100.0 / @as(f64, @floatFromInt(@max(total, 1)));
-    debug_log.print(
-        .module_stats,
-        "module stats\n" ++
+    diagnostics.emit(
+        .raw,
+        "[module_stats] module stats\n" ++
             "  total={d}  node_modules={d} ({d:.0}%)  has_semantic={d}  prepass_ran(transform_cache)={d}\n" ++
             "  wrap_kind: none={d} cjs={d} esm={d}\n" ++
             "  features: jsx={d} decorator={d} ts(ns|enum|import=|export=)={d}\n" ++
@@ -543,8 +527,8 @@ fn dumpModuleStats(graph: *ModuleGraph) void {
         .{ total, nm, pct, has_sem, prepass_ran, w_none, w_cjs, w_esm, jsx, deco, ts_feat, plain_none_nm, plain_cjs_nm, plain_esm_nm, plain_nm_has_sem },
     );
     var hit = type_hist.iterator();
-    while (hit.next()) |e| std.debug.print(" {s}={d}", .{ e.key_ptr.*, e.value_ptr.* });
-    std.debug.print("\n", .{});
+    while (hit.next()) |e| diagnostics.emit(.raw, " {s}={d}", .{ e.key_ptr.*, e.value_ptr.* });
+    diagnostics.emit(.raw, "\n", .{});
 }
 
 /// metafile JSON을 생성한다 (esbuild 호환 형식).
@@ -681,6 +665,7 @@ pub fn Build(comptime Host: type) type {
         pub const BundleOptions = struct {
             /// Immutable for the lifetime of a build and its persistent resolver.
             filesystem: fs.FileSystem = Host.filesystem,
+            runtime: @import("../ports/runtime.zig").Runtime = Host.runtime,
             entry_points: []const []const u8,
             format: EmitOptions.Format = .esm,
             platform: Platform = .browser,
@@ -984,9 +969,8 @@ pub fn Build(comptime Host: type) type {
             /// Compiled output cache. HMR/watch 에서 변경 안 된 모듈의 emit 을 스킵.
             /// IncrementalBundler 가 소유.
             compiled_cache: ?*@import("../domain/cache/compiled_cache.zig").CompiledOutputCache = null,
-            /// #4438 디스크 캐시 모듈 store(parse/semantic 영속화) — 테스트/직접 주입용 포인터(caller 소유).
-            /// 일반 경로는 아래 `disk_cache_dir` 로 bundler 가 내부 store(`owned_disk_cache`)를 생성/소유한다.
-            disk_module_cache: ?*Host.cache.DiskStore = null,
+            /// Compatibility option for callers with a borrowed native cache.
+            disk_module_cache: ?Host.cache.Borrowed = null,
             /// Borrowed, host-supplied cache. Takes precedence over disk configuration.
             module_cache: ?ModuleCache = null,
             /// #4438 디스크 캐시 디렉토리(opt-in, 정식 표면). non-null 이면 bundler 가 그 경로에
@@ -1010,7 +994,7 @@ pub fn Build(comptime Host: type) type {
             /// IncrementalBundler.enable_persistence / RN watch worker 가 set. default false → Phase A 동작.
             preserve_topology: bool = false,
             /// 활성화할 디버그 로그 카테고리 (ZNTC_DEBUG env 와 합집합).
-            /// 예: `&.{"compiled_cache", "hmr"}`. 카테고리 enum 은 `src/debug_log.zig` 참조.
+            /// 예: `&.{"compiled_cache", "hmr"}`. 카테고리 enum 은 `src/debug_category.zig` 참조.
             debug: []const []const u8 = &.{},
             /// --outbase: 엔트리 포인트 공통 기준 경로
             outbase: ?[]const u8 = null,
@@ -1073,9 +1057,7 @@ pub fn Build(comptime Host: type) type {
             /// 포인터를 parking 하지 않음(mf→non-mf 전환·조기 resolve 안전).
             mf_eff_external: ?[]const []const u8 = null,
             mf_eff_globals: ?[]const types.GlobalEntry = null,
-            /// #4438 `disk_cache_dir` 가 주어지면 bundler 가 생성/소유하는 DiskModuleStore. graph 에
-            /// 포인터로 주입되고 deinit 가 유일 free 지점. `disk_module_cache`(직접 주입)보다 우선.
-            owned_disk_cache: ?Host.cache.DiskStore = null,
+            cache_binding: Host.cache.Binding = .{},
 
             /// platform=react-native → Hermes unsupported matrix로 덮어쓰기.
             /// 사용자가 --target으로 지정한 값은 무시된다 (Hermes는 ES 버전으로 표현 불가능한
@@ -1141,7 +1123,7 @@ pub fn Build(comptime Host: type) type {
             pub fn init(allocator: std.mem.Allocator, options: BundleOptions) Bundler {
                 var opts = options;
                 applyPlatformPreset(&opts);
-                @import("../../debug_log.zig").addCategories(opts.debug);
+                opts.runtime.addCategories(opts.debug);
                 return .{
                     .allocator = allocator,
                     .options = opts,
@@ -1154,7 +1136,7 @@ pub fn Build(comptime Host: type) type {
             pub fn initWithResolveCache(allocator: std.mem.Allocator, options: BundleOptions, rc: *ResolveCache) Bundler {
                 var opts = options;
                 applyPlatformPreset(&opts);
-                @import("../../debug_log.zig").addCategories(opts.debug);
+                opts.runtime.addCategories(opts.debug);
                 return .{
                     .allocator = allocator,
                     .options = opts,
@@ -1190,7 +1172,7 @@ pub fn Build(comptime Host: type) type {
                 // #3318 ④ combined seam 버퍼(컨테이너만; 원소 borrow).
                 if (self.mf_eff_external) |x| self.allocator.free(x);
                 if (self.mf_eff_globals) |x| self.allocator.free(x);
-                if (self.owned_disk_cache) |*s| s.deinit();
+                self.cache_binding.deinit();
             }
 
             /// #4598: TLA 다운레벨을 청크 async factory 에 위임할지. **모듈이 변환될 때 기준이 되는
@@ -1348,17 +1330,18 @@ pub fn Build(comptime Host: type) type {
                 };
             }
 
-            fn collectAuxiliaryInputs(self: *Bundler, io: std.Io, inputs: *std.ArrayList([]const u8)) !void {
+            fn collectAuxiliaryInputs(self: *Bundler, io: std.Io, inputs: *Inputs) !void {
                 const allocator = self.allocator;
-                try inputs.ensureUnusedCapacity(allocator, self.options.config_inputs.len);
-                for (self.options.config_inputs) |path| inputs.appendAssumeCapacity(try allocator.dupe(u8, path));
+                for (self.options.config_inputs) |path| try inputs.add(path);
+                for (self.options.polyfills) |path| try inputs.add(path);
                 if (self.options.mf == null and self.options.mf_sign_key_path == null) return;
                 const cwd = @import("../domain/federation/federation.zig").cwdRealpath(self.options.filesystem, io, allocator);
                 defer if (cwd) |dir| allocator.free(dir);
                 const root = if (self.options.project_root.len > 0) self.options.project_root else null;
                 if (self.options.mf_sign_key_path) |key| {
-                    try inputs.ensureUnusedCapacity(allocator, 1);
-                    inputs.appendAssumeCapacity(try std.fs.path.resolve(allocator, &.{ cwd orelse ".", key }));
+                    const path = try std.fs.path.resolve(allocator, &.{ cwd orelse ".", key });
+                    defer allocator.free(path);
+                    try inputs.add(path);
                 }
                 const mf = self.options.mf orelse return;
                 for (mf.remotes) |kv| {
@@ -1371,9 +1354,12 @@ pub fn Build(comptime Host: type) type {
                     const manifest = try std.fs.path.resolve(allocator, &.{ cwd orelse ".", local });
                     defer allocator.free(manifest);
                     // Include absent optional inputs: creating one changes validation too.
-                    try inputs.ensureUnusedCapacity(allocator, 3);
-                    for ([_][]const u8{ "", ".integrity.json", ".integrity.json.sig" }) |suffix|
-                        inputs.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ manifest, suffix }));
+                    try inputs.add(manifest);
+                    for ([_][]const u8{ ".integrity.json", ".integrity.json.sig" }) |suffix| {
+                        const path = try std.mem.concat(allocator, u8, &.{ manifest, suffix });
+                        defer allocator.free(path);
+                        try inputs.add(path);
+                    }
                 }
             }
 
@@ -1572,14 +1558,7 @@ pub fn Build(comptime Host: type) type {
                 graph.incremental_mode = self.options.module_store != null or
                     self.options.changed_files != null or
                     self.options.compiled_cache != null;
-                const selected_cache = Host.cache.select(
-                    self.allocator,
-                    io,
-                    self.options.module_cache,
-                    self.options.disk_cache_dir,
-                    self.options.disk_module_cache,
-                    &self.owned_disk_cache,
-                );
+                const selected_cache = self.cache_binding.select(self.allocator, io, &self.options);
                 const previous_cache = graph.disk_cache;
                 const previous_hash = graph.disk_options_hash;
                 const previous_id = graph.disk_compiler_build_id;
@@ -1630,18 +1609,10 @@ pub fn Build(comptime Host: type) type {
                 }
 
                 // Worker 별도 빌드: new Worker(new URL(...)) 패턴에서 수집된 worker 경로를 독립 IIFE로 빌드
-                var worker_inputs: std.ArrayList([]const u8) = .empty;
-                defer {
-                    for (worker_inputs.items) |path| self.allocator.free(path);
-                    worker_inputs.deinit(self.allocator);
-                }
-                var protected_inputs: std.ArrayList([]const u8) = .empty;
-                defer {
-                    for (protected_inputs.items) |path| self.allocator.free(path);
-                    protected_inputs.deinit(self.allocator);
-                }
-                try self.getResolveCache().pkg_json_cache.appendReadPaths(self.allocator, &protected_inputs);
-                try self.collectAuxiliaryInputs(io, &worker_inputs);
+                var auxiliary = Inputs.init(self.allocator);
+                defer auxiliary.deinit();
+                try self.collectAuxiliaryInputs(io, &auxiliary);
+                try auxiliary.collectGraph(graph, .parent);
                 var worker_output_files: std.ArrayList(OutputFile) = .empty;
                 defer worker_output_files.deinit(self.allocator);
                 var worker_files_owned = true;
@@ -1665,7 +1636,7 @@ pub fn Build(comptime Host: type) type {
                 graph_scope.end();
 
                 // ZNTC_DEBUG=module_stats → 모듈 분류 히스토그램 (docs/DEBUG.md §1).
-                if (@import("../../debug_log.zig").enabled(.module_stats)) dumpModuleStats(graph);
+                if (graph.runtime.trace.enabled(.module_stats)) dumpModuleStats(graph);
 
                 // Candidate preparation does not create an entry root or execute any
                 // helper. The live consumer pass activates it after tree-shaking.
@@ -1828,7 +1799,7 @@ pub fn Build(comptime Host: type) type {
                             .message = message,
                         });
                         // No worker, script or asset may be emitted with a missing prelude.
-                        var failure = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, self.options.polyfills, &worker_inputs, &protected_inputs);
+                        var failure = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
                         failure.outputs = &.{};
                         failure.reparsed_modules = reparsed_count;
                         failure.reparsed_paths = reparsed_paths_out;
@@ -1862,7 +1833,7 @@ pub fn Build(comptime Host: type) type {
                         }) catch |err| {
                             // 트랜스파일 실패 시 원본 사용 — 단 진단 없이 조용히 넘어가면 minify 번들에
                             // 원본 주석/들여쓰기가 다시 새는 것을 알아챌 수 없으므로 경고를 남긴다(#3649 후속).
-                            std.log.warn("zntc: polyfill '{s}' 트랜스파일 실패 ({s}), 원본 사용", .{ poly_path, @errorName(err) });
+                            graph.runtime.diagnostics.emit(.warn, "zntc: polyfill '{s}' 트랜스파일 실패 ({s}), 원본 사용", .{ poly_path, @errorName(err) });
                             // raw 는 codegen 종결자(`;`) 보장이 없다. trailing newline 이 없으면 emitter 의
                             // minify IIFE wrap (`...content})();`) 에서 content 마지막 줄 주석/미종결 식이
                             // `})()` 를 같은 줄로 삼켜 SyntaxError 가 날 수 있어 개행을 보장한다.
@@ -1891,7 +1862,7 @@ pub fn Build(comptime Host: type) type {
                 }
                 polyfill_scope.end();
 
-                var worker_state: worker_build.WorkerState = .{ .inputs = &worker_inputs, .files = &worker_output_files, .protected_inputs = &protected_inputs };
+                var worker_state: worker_build.WorkerState = .{ .inputs = &auxiliary, .files = &worker_output_files };
                 defer worker_state.deinit(self.allocator);
                 try worker_build.buildWorkers(self, io, graph, output_reachability, original_rbm, polyfill_entries.items, &worker_state, &worker_map_per_module);
 
@@ -1908,20 +1879,8 @@ pub fn Build(comptime Host: type) type {
                         std.fs.path.dirname(self.options.entry_points[0]) orelse "."
                     else
                         ".";
-                    const dev_path = "node_modules/react-refresh/cjs/react-refresh-runtime.development.js";
-                    const raw = blk2: {
-                        const full_path = std.fs.path.join(self.allocator, &.{ entry_dir, dev_path }) catch break :blk;
-                        defer self.allocator.free(full_path);
-                        // fs.realpath / fs.readFile 통과 → wasm VirtualFS 호환 (#1885 Phase 2).
-                        if (filesystem.realpath(io, self.allocator, full_path)) |real| {
-                            defer self.allocator.free(real);
-                            if (filesystem.readBytes(io, self.allocator, real, 1024 * 1024)) |bytes| break :blk2 bytes else |_| {}
-                        } else |_| {}
-                        if (filesystem.realpath(io, self.allocator, dev_path)) |real| {
-                            defer self.allocator.free(real);
-                            if (filesystem.readBytes(io, self.allocator, real, 1024 * 1024)) |bytes| break :blk2 bytes else |_| {}
-                        } else |_| {}
-                        std.log.warn("zntc: react-refresh not found — install react-refresh for HMR", .{});
+                    const raw = try auxiliary.readRefresh(filesystem, io, entry_dir) orelse {
+                        graph.runtime.diagnostics.emit(.warn, "zntc: react-refresh not found — install react-refresh for HMR", .{});
                         break :blk;
                     };
                     const preamble =
@@ -2019,14 +1978,7 @@ pub fn Build(comptime Host: type) type {
                     // An inline prelude or a worker URL cannot be delivered as a
                     // per-module HMR update. They need a complete parent bundle.
                     if (self.options.changed_files) |changed| {
-                        for ([_][]const []const u8{ self.options.polyfills, worker_inputs.items }) |paths| {
-                            for (paths) |path| {
-                                if (changed.contains(path)) {
-                                    dev_emit_opts.skip_bundle_output = false;
-                                    break;
-                                }
-                            }
-                        }
+                        if (auxiliary.changed(graph, changed)) dev_emit_opts.skip_bundle_output = false;
                     }
                     dev_emit_opts.polyfills = polyfill_entries.items;
                     dev_emit_opts.run_before_main = self.options.run_before_main;
@@ -2210,6 +2162,7 @@ pub fn Build(comptime Host: type) type {
                     const host_transform: ?@import("../domain/federation/federation_emit.zig").HostTransform = if (self.options.mf) |*mf| if (mf.remotes.len != 0) .{
                         .io = io,
                         .filesystem = filesystem,
+                        .diagnostics = graph.runtime.diagnostics,
                         .mf = mf,
                         .cwd = if (self.options.project_root.len != 0) self.options.project_root else null,
                         .static_remotes = &mf_static_remotes,
@@ -2378,7 +2331,7 @@ pub fn Build(comptime Host: type) type {
                 // NAPI `WatchRebuildEvent.phaseDurations` 로 노출 (HMR 관측성).
 
                 // 4–5. Snapshot diagnostics and watch inputs before releasing the graph.
-                const inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, self.options.polyfills, &worker_inputs, &protected_inputs);
+                const inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
                 errdefer inputs.deinit(self.allocator);
 
                 // PR-3b-iii: lazy seed 경로 스냅샷 — dev server on-demand 역참조용. lazy_compilation
@@ -2703,7 +2656,7 @@ pub fn Build(comptime Host: type) type {
                         // resolve 불가 remote 는 skip(정밀 fail-fast).
                         const fe = @import("../domain/federation/federation_emit.zig");
                         const cwd: ?[]const u8 = if (self.options.project_root.len > 0) self.options.project_root else null;
-                        try fe.verifyHostContract(filesystem, io, self.allocator, output, mf, cwd, mf_static_remotes.keys());
+                        try fe.verifyHostContract(filesystem, io, self.allocator, output, mf, cwd, mf_static_remotes.keys(), graph.runtime.diagnostics);
                         const host_out = try fe.emitHostInit(self.allocator, output, mf, mf_static_remotes.keys());
                         self.allocator.free(output);
                         output = host_out;

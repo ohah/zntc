@@ -249,8 +249,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
 
     var emitted_css: std.ArrayList([]const u8) = .empty;
     defer emitted_css.deinit(allocator);
-    try disk.protectAll(result.module_paths orelse &.{});
-    try disk.protectAll(result.protected_inputs);
+    try result.protectInputs(&disk);
     var sink = AppOutput{
         .disk = &disk,
         .allocator = allocator,

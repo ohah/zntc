@@ -36,6 +36,7 @@ pub const module_id = @import("domain/graph/module_id.zig");
 pub const runtime_helpers = @import("domain/emission/runtime/runtime_helpers.zig");
 pub const runtime_polyfills = @import("domain/graph/polyfill_plan.zig");
 pub const bundler_core = @import("composition.zig");
+pub const DiskOutput = bundler_core.DiskOutput;
 pub const mpsc_channel = @import("domain/graph/mpsc_channel.zig");
 pub const json_to_esm = @import("domain/graph/json_to_esm.zig");
 pub const plugin = @import("ports/plugin.zig");
@@ -53,6 +54,7 @@ pub const asset_meta = @import("domain/graph/asset_meta.zig");
 pub const block_list = @import("domain/dependency/block_list.zig");
 pub const default_inputs = bundler_core.default_inputs;
 pub const FileSystem = @import("ports/filesystem.zig").FileSystem;
+pub const runtime = @import("ports/runtime.zig");
 pub const fs = @import("adapters/filesystem/filesystem.zig");
 pub const publication = @import("application/publication.zig");
 

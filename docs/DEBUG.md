@@ -12,7 +12,7 @@ ZNTC 는 두 가지 경량 인프라를 제공한다:
 # 1. Debug Logging
 
 - 구현: `src/debug_log.zig`
-- 활성 카테고리 enum: `src/debug_log.zig` 의 `Category`
+- 활성 카테고리 enum: `src/debug_category.zig` 의 `Category`
 - 동작: 프로세스 전역 비트마스크. 비활성 카테고리의 로그 호출은 단일 `bool` 분기 이후 바로 리턴 — hot path 에서도 부담 없음.
 
 ## 활성화
@@ -59,7 +59,9 @@ await build({
 | `resolve_audit`     | resolver / file.exists 의 per-call 분포 (cache hit, dir/spec 길이, 경과 ns) — 아래 §`*_audit` 참고 |
 | `graph_io_audit`    | `pm.setup.read.open` 의 per-call 분포 (dir-fd cache hit, path 길이, 경과 ns) — 아래 §`*_audit` 참고 |
 
-추가 시: `src/debug_log.zig` 의 `Category` enum 에 이름만 추가 → 사용처에서 `debug_log.print(.new_category, ...)` 호출 → 이 표 업데이트.
+새 범주는 `src/debug_category.zig`의 `Category`에 추가하고 이 표에 기록한다.
+번들러 코어는 `graph.runtime.trace.print(.new_category, ...)`를 사용한다.
+호스트와 독립 컴파일러의 로그는 `debug_log.print(.new_category, ...)`로 남긴다.
 
 > `--profile`(§2)은 phase 별 **타이밍 집계**, `ZNTC_DEBUG`는 **구조/상태/분포 진단**. `module_stats` 는 빌드의 *모양*, `*_audit` 카테고리는 hot phase 의 *분포 (per-call/per-module)* — 둘 다 후자에 속한다. 같이 보면 "`metadata.import.bindings` 가 metadata 의 63% 인데(`--profile`) 그게 esm-wrap 671 모듈에 쏠려있다(`metadata_audit`)" 식으로 읽힌다.
 

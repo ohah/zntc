@@ -16,8 +16,42 @@ fn starts(name: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, name, prefix);
 }
 
-const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, analysis, domain, dynamic_import, adapter, composition, tests };
-const Layer = enum { domain, port, application, adapter, composition, facade, tests };
+const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, incremental, analysis, domain, dynamic_import, adapter, composition, tests };
+const Layer = enum { domain, port, application, adapter, composition, facade, tests, host, compiler };
+const bundler_root = "src/bundler/";
+const source_roots = [_][]const u8{ "src", "packages/core/src", "packages/wasm/src" };
+
+fn testPath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, "_test.zig") or std.mem.indexOf(u8, path, "_test/") != null;
+}
+
+const File = struct {
+    path: []const u8,
+    name: []const u8,
+    owner: Layer,
+
+    fn classify(path: []const u8) ?File {
+        if (starts(path, bundler_root)) {
+            const name = path[bundler_root.len..];
+            return .{ .path = path, .name = name, .owner = layer(name) orelse return null };
+        }
+        const owner: Layer = if (testPath(path))
+            .tests
+        else if (starts(path, "packages/") or starts(path, "src/cli/") or starts(path, "src/app/") or starts(path, "src/server/") or eq(path, "src/main.zig"))
+            .host
+        else
+            .compiler;
+        return .{ .path = path, .name = path, .owner = owner };
+    }
+
+    fn external(self: File) bool {
+        return self.owner == .host or self.owner == .compiler;
+    }
+
+    fn core(self: File) bool {
+        return self.owner == .domain or self.owner == .application or self.owner == .port;
+    }
+};
 
 fn layer(file: []const u8) ?Layer {
     if (eq(file, "mod.zig")) return .facade;
@@ -36,21 +70,43 @@ fn layer(file: []const u8) ?Layer {
     return if (std.mem.endsWith(u8, file, "_test.zig")) .tests else owner;
 }
 
-fn checkImport(file: []const u8, target: []const u8) ?Rule {
+fn checkImport(source: File, target: []const u8) ?Rule {
+    const file = source.name;
     // Resolve from a common repository root. A trip through ../bundler must not
     // turn a forbidden internal dependency into an unrelated compiler import.
-    if (!starts(target, "src/bundler/")) {
+    if (!starts(target, bundler_root)) {
+        if (source.external()) {
+            // Do not route a production dependency through an unaudited helper.
+            if (testPath(target)) return .tests;
+            for (source_roots) |root| {
+                if (starts(target, root) and target.len > root.len and target[root.len] == '/') return null;
+            }
+            return .host;
+        }
+        if (source.core() and among(target, &.{ "src/env_flag.zig", "src/debug_log.zig" })) return .host;
         if (!starts(target, "src/")) return .host;
         const sibling = target["src/".len..];
         const component = std.mem.sliceTo(sibling, '/');
         if (among(component, &.{ "server", "app", "cli", "napi", "wasm", "tests", "fixtures", "test262", "main.zig", "napi_entry.zig", "server.zig", "root.zig", "test_arena.zig", "test_fixtures.zig" }) or
-            std.mem.endsWith(u8, sibling, "_test.zig")) return .host;
+            testPath(sibling)) return .host;
         return null;
     }
-    const name = target["src/bundler/".len..];
-    const from = layer(file) orelse return .unclassified;
+    const name = target[bundler_root.len..];
+    const from = source.owner;
     const to = layer(name) orelse return .unclassified;
     if (to == .tests) return .tests;
+    if (source.external()) {
+        // The compiler shares syntax and semantic types with the domain.
+        // Runtime hosts enter through the public API or implement a port.
+        if (to == .facade or to == .port) return null;
+        if (from == .compiler and to == .domain) return null;
+        return switch (to) {
+            .application => .application,
+            .composition => .composition,
+            .adapter => .adapter,
+            else => .domain,
+        };
+    }
     if (from == .facade) return null;
     if (to == .facade or to == .composition) return .composition;
     if (to == .application and from != .application and from != .composition) return .application;
@@ -76,7 +132,24 @@ fn diskAccess(file: []const u8) bool {
     return among(file, &.{ "adapters/filesystem/filesystem.zig", "adapters/cache/disk_cache.zig", "adapters/output/disk.zig" });
 }
 
-fn checkMember(file: []const u8, name: []const u8) ?Rule {
+fn checkMember(source: File, name: []const u8) ?Rule {
+    const file = source.name;
+    if (!eq(file, "application/lifecycle.zig") and among(name, &.{ "runBuildStart", "runBuildEnd", "runCloseBundle" })) return .lifecycle;
+    if (source.external()) {
+        // A facade re-export or a type alias must not give a host a second
+        // owner for retained graphs, compiled modules, or rename snapshots.
+        if (among(name, &.{
+            "PersistentModuleStore", "CompiledOutputCache",         "ChunkEmitCache",           "PreservedRenames",
+            "initWithResolveCache",  "initResolveCacheFromOptions", "initWithGraph",            "module_store",
+            "compiled_cache",        "chunk_emit_cache",            "module_code_cache",        "preserve_topology",
+            "reuse_renames",         "preserved_renames",           "rename_snapshot",          "rename_snapshot_invalidated",
+            "persistent_graph",      "persistent_store",            "persistent_resolve_cache", "skip_bundle_output",
+        })) return .incremental;
+        if (source.owner == .host and eq(name, "ModuleGraph")) return .incremental;
+        if (source.owner == .host and eq(name, "ResolveCache")) return .incremental;
+        return null;
+    }
+    if (source.core() and among(name, &.{ "log", "getCpuCount", "env_flag", "debug", "debug_log" })) return .host;
     if (!diskAccess(file) and among(name, &.{ "posix", "process", "getenv" })) return .host;
     if (!diskAccess(file) and among(name, &.{
         "Dir",                  "File",                      "cwd",            "readFileAlloc",      "readFileAllocOptions", "writeFile",         "writeFileAbsolute", "createFileAtomic",  "openFile",            "openFileAbsolute",
@@ -85,43 +158,47 @@ fn checkMember(file: []const u8, name: []const u8) ?Rule {
         "realPathFileAbsolute", "realPathFileAbsoluteAlloc", "renameAbsolute", "renamePreserve",     "readLink",             "readLinkAbsolute",  "hardLink",          "symLink",           "symLinkAbsolute",     "symLinkAtomic",
         "RealFS",               "VirtualFS",
     })) return .filesystem;
-    if (!eq(file, "application/lifecycle.zig") and among(name, &.{ "runBuildStart", "runBuildEnd", "runCloseBundle" })) return .lifecycle;
     if (eq(name, "tree_shaker") and !eq(file, "mod.zig")) return .analysis;
     return null;
 }
 
-fn violation(a: Allocator, tree: *const Ast, file: []const u8, pos: u32) !?Rule {
+fn violation(a: Allocator, tree: *const Ast, file: File, pos: u32) !?Rule {
     if (tree.tokenTag(pos) == .builtin) {
         const builtin = tree.tokenSlice(pos);
-        if (!diskAccess(file) and among(builtin, &.{ "@cImport", "@extern" })) return .host;
-        // A literal @field can access the same IO or lifecycle symbols as a
-        // member expression. Preserve generic field iteration over visitors.
-        if (eq(builtin, "@field")) {
-            const end = tree.tokens.len;
-            var at = pos + 2;
-            var depth: usize = 1;
-            while (at < end and depth != 0) : (at += 1) switch (tree.tokenTag(at)) {
-                .l_paren => depth += 1,
-                .r_paren => depth -= 1,
-                .comma => if (depth == 1 and tree.tokenTag(at + 1) == .string_literal and tree.tokenTag(at + 2) == .r_paren) {
-                    return checkMember(file, try std.zig.string_literal.parseAlloc(a, tree.tokenSlice(at + 1)));
-                },
-                else => {},
-            };
+        if (!file.external() and !diskAccess(file.name)) {
+            if (among(builtin, &.{ "@cImport", "@extern" })) return .host;
+            if (eq(builtin, "@embedFile")) return .filesystem;
         }
-        if (eq(builtin, "@embedFile") and !diskAccess(file)) return .filesystem;
         if (!eq(builtin, "@import")) return null;
         if (tree.tokenTag(pos + 2) != .string_literal or tree.tokenTag(pos + 3) != .r_paren) return .dynamic_import;
         const raw = try std.zig.string_literal.parseAlloc(a, tree.tokenSlice(pos + 2));
         if (among(raw, &.{ "std", "builtin" })) return null;
+        if (file.external() and among(raw, &.{ "build_options", "napi_c", "zntc_lib" })) return null;
         if (!std.mem.endsWith(u8, raw, ".zig")) return .host;
         std.mem.replaceScalar(u8, raw, '\\', '/');
         if (std.fs.path.isAbsolutePosix(raw) or std.fs.path.isAbsoluteWindows(raw)) return .host;
-        const target = try std.fs.path.resolvePosix(a, &.{ "src/bundler", std.fs.path.dirnamePosix(file) orelse ".", raw });
+        const target = try std.fs.path.resolvePosix(a, &.{ std.fs.path.dirnamePosix(file.path) orelse ".", raw });
         return checkImport(file, target);
     }
     if (tree.tokenTag(pos) != .identifier or pos == 0 or tree.tokenTag(pos - 1) != .period) return null;
     const name = try identifier(a, tree, pos);
+    // The plugin bridge borrows the build's resolver for this.resolve().
+    // It may name the type, but must never construct its own cache.
+    if (eq(file.path, "packages/core/src/napi/plugin_bridge.zig")) {
+        if (eq(name, "ResolveCache") and pos >= 5 and tree.tokenTag(pos - 5) == .keyword_const and
+            eq(tree.tokenSlice(pos - 4), "ResolveCache") and tree.tokenTag(pos - 3) == .equal and
+            tree.tokenTag(pos + 1) == .semicolon) return null;
+        if (pos >= 2 and tree.tokenTag(pos - 2) == .identifier and eq(try identifier(a, tree, pos - 2), "ResolveCache") and
+            eq(name, "init")) return .incremental;
+    }
+    // Keep assertions and safety checks. Taking the debug namespace by
+    // alias would also expose print(), so only allow these specific members.
+    if (file.core() and eq(name, "debug")) {
+        if (tree.tokenTag(pos + 1) == .period and tree.tokenTag(pos + 2) == .identifier and
+            among(try identifier(a, tree, pos + 2), &.{ "assert", "panic", "runtime_safety" })) return null;
+        if (pos >= 4 and eq(tree.tokenSlice(pos - 4), "addCategories") and tree.tokenTag(pos - 3) == .l_paren and
+            eq(tree.tokenSlice(pos - 2), "opts") and tree.tokenTag(pos + 1) == .r_paren) return null;
+    }
     // A cwd option is data. Dir.cwd, its aliases and direct calls remain forbidden.
     if (eq(name, "cwd") and (tree.tokenTag(pos + 1) == .equal or
         (pos >= 2 and eq(tree.tokenSlice(pos - 2), "self") and tree.tokenTag(pos + 1) != .l_paren))) return null;
@@ -165,15 +242,31 @@ fn mark(a: Allocator, tree: *const Ast, decls: []Decl, names: *const std.StringH
     }
 }
 
-fn inspect(a: Allocator, file: []const u8, source: [:0]const u8, report: bool) !?Rule {
-    const owner = layer(file) orelse {
-        if (report) std.debug.print("src/bundler/{s} violates unclassified boundary\n", .{file});
+// Decode common static @field spellings, including a literal split by ++.
+// Generic field iteration over e.g. visitor tables has no fixed member name.
+fn fieldName(a: Allocator, tree: *const Ast, node: Ast.Node.Index) std.zig.string_literal.ParseError!?[]const u8 {
+    switch (tree.nodeTag(node)) {
+        .string_literal => return try std.zig.string_literal.parseAlloc(a, tree.tokenSlice(tree.nodeMainToken(node))),
+        .grouped_expression => return fieldName(a, tree, tree.nodeData(node).node_and_token[0]),
+        .array_cat => {
+            const left, const right = tree.nodeData(node).node_and_node;
+            const prefix = try fieldName(a, tree, left) orelse return null;
+            const suffix = try fieldName(a, tree, right) orelse return null;
+            return try std.mem.concat(a, u8, &.{ prefix, suffix });
+        },
+        else => return null,
+    }
+}
+
+fn inspect(a: Allocator, path: []const u8, source: [:0]const u8, report: bool) !?Rule {
+    const file = File.classify(path) orelse {
+        if (report) std.debug.print("{s} violates unclassified boundary\n", .{path});
         return .unclassified;
     };
-    if (owner == .tests) return null;
+    if (file.owner == .tests) return null;
     const tree = try Ast.parse(a, source, .{});
     if (tree.errors.len != 0) {
-        std.debug.print("Cannot parse {s}\n", .{file});
+        std.debug.print("Cannot parse {s}\n", .{path});
         return error.InvalidZig;
     }
     const decls = try a.alloc(Decl, tree.rootDecls().len);
@@ -211,10 +304,8 @@ fn inspect(a: Allocator, file: []const u8, source: [:0]const u8, report: bool) !
             if (!eq(tree.tokenSlice(pos), "@field")) continue;
             var buffer: [2]Ast.Node.Index = undefined;
             const args = tree.builtinCallParams(&buffer, node).?;
-            if (args.len == 2 and tree.nodeTag(args[1]) == .string_literal) {
-                const raw = tree.tokenSlice(tree.nodeMainToken(args[1]));
-                try fields.put(a, pos, try std.zig.string_literal.parseAlloc(a, raw));
-            }
+            if (args.len != 2) continue;
+            if (try fieldName(a, &tree, args[1])) |member| try fields.put(a, pos, member);
         }
     }
     try mark(a, &tree, decls, &names, &tests, true);
@@ -236,7 +327,7 @@ fn inspect(a: Allocator, file: []const u8, source: [:0]const u8, report: bool) !
             if (rule_at_pos) |rule| {
                 if (!report) return rule;
                 const line = std.mem.count(u8, source[0..tree.tokenStart(pos)], "\n") + 1;
-                std.debug.print("src/bundler/{s}:{d} violates {s} boundary\n", .{ file, line, @tagName(rule) });
+                std.debug.print("{s}:{d} violates {s} boundary\n", .{ path, line, @tagName(rule) });
                 first = first orelse rule;
             }
         }
@@ -307,9 +398,45 @@ fn verifyRules(a: Allocator) !usize {
         .{ "mod.zig", "const a = @import(\"composition.zig\");", null },
         .{ "domain/linking/analyze.zig", "const t = @import(\"../analysis/purity.zig\");", null },
         .{ "domain/tree_shaking/a.zig", "const t = @import(\"../analysis/heritage_authority.zig\");", null },
+        .{ "domain/a.zig", "const t = @import(\"std\").Thread; const cpu = t.getCpuCount;", .host },
+        .{ "application/a.zig", "const cpu = @field(std.Thread, (\"getCpu\" ++ \"Count\"));", .host },
+        .{ "ports/a.zig", "const env = @import(\"../../util/../env_flag.zig\");", .host },
+        .{ "domain/a.zig", "const flags = lib.@\"env_\\x66lag\";", .host },
+        .{ "domain/a.zig", "const warn = std.log.warn;", .host },
+        .{ "domain/a.zig", "const d = @import(\"../../debug_log.zig\");", .host },
+        .{ "application/a.zig", "const d = lib.debug_log;", .host },
+        .{ "application/a.zig", "const logger = @field(@import(\"std\"), \"l\\x6fg\",);", .host },
+        .{ "application/a.zig", "const print = std.debug.print;", .host },
+        .{ "domain/a.zig", "const d = std.debug; const write = d.print;", .host },
+        .{ "domain/a.zig", "fn f() void { std.debug.assert(true); } test { std.debug.print(\"ok\", .{}); }", null },
+        .{ "adapters/runtime.zig", "const flags = @import(\"../../env_flag.zig\"); const cpu = std.Thread.getCpuCount; const warn = std.log.warn;", null },
+        .{ "src/main.zig", "const Store = @import(\"zntc_lib\").bundler.module_store.PersistentModuleStore;", .incremental },
+        .{ "src/cli/watch.zig", "fn f() void { opts.preserve_topology = true; }", .incremental },
+        .{ "src/cli/watch.zig", "const Store = @import(\"../bundler/domain/graph/module_store.zig\");", .domain },
+        .{ "src/server/dev_server.zig", "const ctor = B.@\"initWith\\x47raph\";", .incremental },
+        .{ "src/server/watch.zig", "const ctor = @field(B, \"initWith\" ++ \"ResolveCache\");", .incremental },
+        .{ "src/server/watch.zig", "fn f() void { hooks.runBuildStart(); }", .lifecycle },
+        .{ "src/server/watch.zig", "const src = @import(\"../bundler/domain/../application/incremental.zig\");", .application },
+        .{ "packages/core/src/napi/watch.zig", "const cache = b.CompiledOutputCache.init(a);", .incremental },
+        .{ "packages/core/src/napi/new.zig", "fn f() void { result.rename_snapshot = null; }", .incremental },
+        .{ "packages/core/src/napi/new.zig", "const raw = @import(\"../../../../src/bundler/composition.zig\");", .composition },
+        .{ "packages/wasm/src/wasm_bundler_entry.zig", "const raw = @import(\"../../../src/bundler/adapters/cache/module_cache.zig\");", .adapter },
+        .{ "src/app/mod.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
+        .{ "src/app/mod.zig", "const disk = @import(\"../bundler/mod.zig\").DiskOutput;", null },
+        .{ "src/app/build.zig", "const disk = @import(\"../bundler/adapters/output/disk.zig\");", .adapter },
+        .{ "src/transformer/pass.zig", "const x = @import(\"../bundler/domain/types.zig\");", null },
+        .{ "src/transformer/pass.zig", "const ctor = b.initResolveCacheFromOptions;", .incremental },
+        .{ "packages/core/src/napi/plugin_bridge.zig", "const ResolveCache = bundler_mod.ResolveCache; fn f(rc: *ResolveCache) void { _ = rc; }", null },
+        .{ "packages/core/src/napi/plugin_bridge.zig", "const ResolveCache = b.ResolveCache; const rc = ResolveCache.init(a, .{});", .incremental },
+        .{ "src/main.zig", "const bypass = @import(\"cli/watch_test.zig\");", .tests },
+        .{ "src/main.zig", "const bypass = @import(\"../tools/watch.zig\");", .host },
+        .{ "src/cli/watch.zig", "fn f() void { session.persistent_store.deinit(); }", .incremental },
+        .{ "packages/core/src/napi/watch.zig", "const B = @import(\"zntc_lib\").bundler.IncrementalBundler; const worker = B.init;", null },
+        .{ "src/main.zig", "test { _ = b.PersistentModuleStore; } const cwd = std.Io.Dir.cwd;", null },
     };
     for (probes) |probe| {
-        const actual = try inspect(a, probe[0], probe[1], false);
+        const path = if (starts(probe[0], "src/") or starts(probe[0], "packages/")) probe[0] else try std.mem.concat(a, u8, &.{ bundler_root, probe[0] });
+        const actual = try inspect(a, path, probe[1], false);
         if (probe[2] != actual) {
             std.debug.print("Boundary self-test failed for {s}: expected {any}, found {any}\n", .{ probe[1], probe[2], actual });
             return error.MissedBoundary;
@@ -321,24 +448,35 @@ fn verifyRules(a: Allocator) !usize {
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const self_tests = try verifyRules(a);
-    var dir = try std.Io.Dir.cwd().openDir(init.io, "src/bundler", .{ .iterate = true });
-    defer dir.close(init.io);
-    var walker = try dir.walk(a);
-    defer walker.deinit();
     var failed = false;
-    var count: usize = 0;
-    while (try walker.next(init.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer scratch.deinit();
-        const tmp = scratch.allocator();
-        const file = try tmp.dupe(u8, entry.path);
-        std.mem.replaceScalar(u8, file, '\\', '/');
-        if (layer(file) == .tests) continue;
-        const source = try dir.readFileAllocOptions(init.io, entry.path, tmp, .unlimited, .@"1", 0);
-        if (try inspect(tmp, file, source, true) != null) failed = true;
-        count += 1;
+    var bundler: usize = 0;
+    var hosts: usize = 0;
+    var compiler: usize = 0;
+    for (source_roots) |root| {
+        var dir = try std.Io.Dir.cwd().openDir(init.io, root, .{ .iterate = true });
+        defer dir.close(init.io);
+        var walker = try dir.walk(a);
+        defer walker.deinit();
+        var count: usize = 0;
+        while (try walker.next(init.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+            const path = try std.mem.concat(tmp, u8, &.{ root, "/", entry.path });
+            std.mem.replaceScalar(u8, path, '\\', '/');
+            if (File.classify(path)) |file| switch (file.owner) {
+                .tests => continue,
+                .host => hosts += 1,
+                .compiler => compiler += 1,
+                else => bundler += 1,
+            };
+            const source = try dir.readFileAllocOptions(init.io, entry.path, tmp, .unlimited, .@"1", 0);
+            if (try inspect(tmp, path, source, true) != null) failed = true;
+            count += 1;
+        }
+        if (count == 0) return error.EmptySourceRoot;
     }
-    if (failed or count == 0) return error.BundlerBoundaryViolation;
-    std.debug.print("Bundler boundary audit passed ({d} Zig files, {d} self-tests)\n", .{ count, self_tests });
+    if (failed or bundler == 0 or hosts == 0) return error.BundlerBoundaryViolation;
+    std.debug.print("Bundler boundary audit passed ({d} bundler, {d} host, {d} compiler Zig files, {d} self-tests)\n", .{ bundler, hosts, compiler, self_tests });
 }

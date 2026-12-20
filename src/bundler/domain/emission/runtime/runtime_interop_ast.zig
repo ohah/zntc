@@ -48,7 +48,7 @@ pub fn installCandidate(graph: anytype, io: std.Io, options: source_module.Sourc
     // stale semantic owner from a module-store or a preserved graph.
     const arena = module_mod.createParseArena(graph.allocator) orelse return error.OutOfMemory;
     errdefer module_mod.destroyParseArena(graph.allocator, arena);
-    var built = try build(arena.allocator(), .wrapped, options);
+    var built = try buildWithDiagnostics(arena.allocator(), .wrapped, options, graph.runtime.diagnostics);
     const semantic_owner = built.semantic.captureOwnerToken();
     var module = module_mod.Module.init(index, path);
     module.parse_arena = arena;
@@ -315,6 +315,10 @@ fn makeStrictFunctionBodies(ast: *Ast, original_root: NodeIndex) !NodeIndex {
 /// All backing allocations belong to the caller's arena, including source,
 /// parser/analyzer arrays, scope maps and references. No second analysis occurs.
 pub fn build(arena: std.mem.Allocator, flavor: source_module.InteropFlavor, options: source_module.SourceOptions) !Built {
+    return buildWithDiagnostics(arena, flavor, options, .{});
+}
+
+fn buildWithDiagnostics(arena: std.mem.Allocator, flavor: source_module.InteropFlavor, options: source_module.SourceOptions, diagnostics: @import("../../../ports/runtime.zig").Diagnostics) !Built {
     const source = try source_module.interopSource(arena, flavor, options);
     var scanner = try Scanner.init(arena, source);
     var parser = Parser.init(arena, &scanner);
@@ -322,7 +326,7 @@ pub fn build(arena: std.mem.Allocator, flavor: source_module.InteropFlavor, opti
     parser.configureForBundlerKind(false, false);
     const parsed_root = try parser.parse();
     if (parser.errors.items.len != 0) {
-        for (parser.errors.items) |err| std.debug.print("interop parse error: {s} at {d}, flavor={s} min={any} es5={any} cfg={any}\n", .{ err.message, err.span.start, @tagName(flavor), options.minify, options.es5, options.configurable_exports });
+        for (parser.errors.items) |err| diagnostics.emit(.raw, "interop parse error: {s} at {d}, flavor={s} min={any} es5={any} cfg={any}\n", .{ err.message, err.span.start, @tagName(flavor), options.minify, options.es5, options.configurable_exports });
         return error.InvalidInteropProgram;
     }
     const root = try makeStrictFunctionBodies(&parser.ast, parsed_root);

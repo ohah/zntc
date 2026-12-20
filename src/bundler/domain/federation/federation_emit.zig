@@ -16,6 +16,7 @@
 //! mf-manifest.json/remoteEntry.js 파일 에미터(P1-5), host remotes 소비(P1-6).
 const std = @import("std");
 const fs = @import("../../ports/filesystem.zig");
+const Diagnostics = @import("../../ports/runtime.zig").Diagnostics;
 const types = @import("../types.zig");
 const federation = @import("federation.zig");
 const rt = @import("../emission/runtime/runtime_helpers.zig");
@@ -91,6 +92,7 @@ fn isRemoteSpec(spec: []const u8, mf: *const types.MfBundleConfig) bool {
 
 /// Apply the same contract and runtime rewrite before the chunk hash is frozen.
 pub const HostTransform = struct {
+    diagnostics: Diagnostics,
     filesystem: fs.FileSystem,
     io: std.Io,
     mf: *const types.MfBundleConfig,
@@ -106,7 +108,7 @@ pub const HostTransform = struct {
         const specs = if (entry) self.static_remotes.keys() else &.{};
         var cursor: usize = 0;
         if (specs.len == 0 and nextRemoteImport(src, self.mf, &cursor) == null) return null;
-        try verifyHostContract(self.filesystem, self.io, allocator, src, self.mf, self.cwd, specs);
+        try verifyHostContract(self.filesystem, self.io, allocator, src, self.mf, self.cwd, specs, self.diagnostics);
         return try emitHostInit(allocator, src, self.mf, specs);
     }
 };
@@ -299,7 +301,7 @@ fn sharedVerdict(host: types.MfBundleConfig.SharedEntry, remote: mf_contract.Sha
 ///   - **shared singleton 불일치** → fail-fast
 ///     `error.MfSharedSingletonConflict`(결정적, react 등 인스턴스 분열).
 ///   - **shared 버전 비호환**(host range ⊅ remote concrete version) →
-///     **경고**(std.log.warn, 비차단) — D3 빌드타임 가시성. 판정 불가
+///     **경고**(진단 포트, 비차단) — D3 빌드타임 가시성. 판정 불가
 ///     (remote.version 비-concrete=zntc P2-0 / range 지원밖)는 skip.
 /// manifest 로컬 resolve 불가(http=네트워크 비-목표 P4 / 부재 / 파싱불가)면
 /// **검증 불가 ≠ 위반** → skip(정밀 fail-fast — 거짓 빌드중단 방지,
@@ -331,6 +333,7 @@ pub fn verifyHostContract(
     /// 받아 동적과 **동일 per-spec 검증**(P3-1/2/3) 적용 — 정적 import
     /// 의 expose 부재 fail-fast 갭을 닫는다(verifyOneRemoteSpec 단일소스).
     static_specs: []const []const u8,
+    diagnostics: Diagnostics,
 ) !void {
     // dedup: 같은 spec 다중 import / 정적∩동적 중복 → 1회만(seen_specs).
     // 무결성·shared 는 **remote 당 1회**(seen_remotes) — 같은 remote 의
@@ -344,9 +347,9 @@ pub fn verifyHostContract(
     defer seen_remotes.deinit(allocator);
     var i: usize = 0;
     while (nextRemoteImport(src, mf, &i)) |h|
-        try verifyOneRemoteSpec(filesystem, io, allocator, h.spec, mf, cwd, &seen_specs, &seen_remotes);
+        try verifyOneRemoteSpec(filesystem, io, allocator, h.spec, mf, cwd, &seen_specs, &seen_remotes, diagnostics);
     for (static_specs) |spec|
-        try verifyOneRemoteSpec(filesystem, io, allocator, spec, mf, cwd, &seen_specs, &seen_remotes);
+        try verifyOneRemoteSpec(filesystem, io, allocator, spec, mf, cwd, &seen_specs, &seen_remotes, diagnostics);
 }
 
 /// host import spec 1개의 P3-1(expose)·P3-2(shared)·P3-3(무결성) 검증.
@@ -365,6 +368,7 @@ fn verifyOneRemoteSpec(
     cwd: ?[]const u8,
     seen_specs: *std.StringHashMapUnmanaged(void),
     seen_remotes: *std.StringHashMapUnmanaged(void),
+    diagnostics: Diagnostics,
 ) !void {
     if (seen_specs.contains(spec)) return; // 동일 spec(다중/정적∩동적) 1회
     try seen_specs.put(allocator, spec, {});
@@ -394,14 +398,16 @@ fn verifyOneRemoteSpec(
         mf_contract.verifyIntegrity(filesystem, io, allocator, cwd, r.entry) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.MfIntegrityMismatch => {
-                std.log.err(
+                diagnostics.emit(
+                    .err,
                     "zntc: MF 무결성 위반 — remote \"{s}\" 의 mf-manifest.json 이 sidecar(.integrity.json) SHA-256 과 불일치 (stale 또는 변조; 빌드 차단 — remote 재배포 필요)",
                     .{kv.key},
                 );
                 return error.MfIntegrityMismatch;
             },
             error.MfIntegritySignatureInvalid => {
-                std.log.err(
+                diagnostics.emit(
+                    .err,
                     "zntc: MF 서명 위반 — remote \"{s}\" 의 sidecar Ed25519 `.sig` 검증 실패 (변조 또는 잘못된 키; 빌드 차단)",
                     .{kv.key},
                 );
@@ -412,7 +418,8 @@ fn verifyOneRemoteSpec(
     }
     // P3-1: expose 존재 (per-spec — dedup 안 함)
     if (!exposeListed(rc.exposes, spec, kv.key)) {
-        std.log.err(
+        diagnostics.emit(
+            .err,
             "zntc: MF expose 계약 위반 — host import \"{s}\" 가 remote \"{s}\" 의 mf-manifest.json exposes 에 없음 (빌드 차단; remote 재배포 또는 스펙 정렬 필요)",
             .{ spec, kv.key },
         );
@@ -428,18 +435,21 @@ fn verifyOneRemoteSpec(
             switch (sharedVerdict(hs, rs)) {
                 .ok => {},
                 .singleton_conflict => {
-                    std.log.err(
+                    diagnostics.emit(
+                        .err,
                         "zntc: MF shared singleton 충돌 — '{s}' 가 host(singleton={}) ↔ remote \"{s}\"(singleton={}) 불일치 (빌드 차단; 인스턴스 분열 — 양측 shareConfig.singleton 정렬 필요)",
                         .{ hs.name, hs.singleton, kv.key, rs.singleton },
                     );
                     return error.MfSharedSingletonConflict;
                 },
-                .version_warn => std.log.warn(
+                .version_warn => diagnostics.emit(
+                    .warn,
                     "zntc: MF shared 버전 경고 — host requiredVersion '{s}' 가 remote \"{s}\" 의 '{s}' 게시버전 '{s}' 을 불만족 (런타임 버전협상 시 폴백 가능; 계약 정렬 권장)",
                     .{ hs.required_version orelse "", kv.key, rs.name, rs.version },
                 ),
                 .strict_version_conflict => {
-                    std.log.err(
+                    diagnostics.emit(
+                        .err,
                         "zntc: MF shared strictVersion 위반 — host strictVersion '{s}' 의 requiredVersion '{s}' 가 remote \"{s}\" 의 '{s}' 게시버전 '{s}' 을 불만족 (빌드 차단; strictVersion 은 런타임 폴백 불허 — 버전 정렬 또는 strictVersion 해제 필요)",
                         .{ hs.name, hs.required_version orelse "", kv.key, rs.name, rs.version },
                     );
@@ -562,11 +572,11 @@ fn collectExposes(
         const abs = federation.resolveAbs(filesystem, io, allocator, cwd, kv.value) catch continue;
         defer allocator.free(abs);
         const match = exposeMatch(graph, abs) orelse {
-            std.log.warn("[mf] expose '{s}' has no federation_id (P1-1 미표시) — container.get 누락", .{kv.key});
+            graph.runtime.diagnostics.emit(.warn, "[mf] expose '{s}' has no federation_id (P1-1 미표시) — container.get 누락", .{kv.key});
             continue;
         };
         const file = (try exposeChunkFile(outputs, allocator, match.fed_id)) orelse {
-            std.log.warn("[mf] expose '{s}' 청크 산출 없음 — container.get 누락", .{kv.key});
+            graph.runtime.diagnostics.emit(.warn, "[mf] expose '{s}' 청크 산출 없음 — container.get 누락", .{kv.key});
             continue;
         };
         // #3468: expose 모듈 → 청크 → css_hrefs basename(빌린 slice —
@@ -735,7 +745,7 @@ pub fn wrapContainer(
     }
     // mf 빌드인데 reg_split 부트스트랩이 없음 = 잘못된 구성(format/splitting).
     // 조용한 오작동(container 없는 산출) 금지 — federation.zig 진단 관례.
-    std.log.err("[mf] remoteEntry 부트스트랩 앵커 없음 — mf 빌드는 --format=iife/umd/amd + splitting 필요", .{});
+    graph.runtime.diagnostics.emit(.err, "[mf] remoteEntry 부트스트랩 앵커 없음 — mf 빌드는 --format=iife/umd/amd + splitting 필요", .{});
     return MfEmitError.RemoteEntryAnchorMissing;
 }
 

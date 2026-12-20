@@ -1779,7 +1779,7 @@ export interface AstFunctionResult {
 export interface BuildResult {
   /** Files read by the build, including worker and configuration inputs. */
   modulePaths?: string[];
-  /** Additional resolver inputs protected from output writes. */
+  /** Resolver inputs protected from output writes, also included in modulePaths. */
   protectedInputs?: string[];
   /** Dynamic imports deferred by lazy compilation, including their absolute source paths. */
   lazySeeds?: NativeBuildResult['lazySeeds'];
@@ -3015,11 +3015,14 @@ function writeOutputFiles(result: BuildResult, options: BuildOptions): void {
   writeOutputArtifacts(result.outputFiles, options, 'bundle.js', buildInputs(result));
 }
 
-function buildInputs(result: BuildResult): string[] {
+/** All disk inputs, including native results produced by older bindings. */
+export function buildInputs(result: BuildResult): string[] {
   return [
-    ...(result.modulePaths ?? []),
-    ...(result.protectedInputs ?? []),
-    ...(result.lazySeeds ?? []).map((s) => s.path),
+    ...new Set([
+      ...(result.modulePaths ?? []),
+      ...(result.protectedInputs ?? []),
+      ...(result.lazySeeds ?? []).map((s) => s.path),
+    ]),
   ];
 }
 

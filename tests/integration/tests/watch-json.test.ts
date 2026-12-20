@@ -469,6 +469,45 @@ describe('--watch-json', () => {
     }
   }, 30000);
 
+  for (const spec of ['logo.png', './logo.png']) {
+    test(`missing CSS URL ${spec} is watched through creation, removal and recovery`, async () => {
+      const { dir, cleanup } = await createFixture({
+        'entry.js': 'import "./style.css";',
+        'style.css': `.bg { background: url(${spec}); }`,
+      });
+      const log = join(dir, 'watch.ndjson');
+      const asset = join(realpathSync(dir), 'logo.png');
+      const css = join(dir, 'entry.css');
+      const proc = spawnWatchJson(
+        ['--watch-json', '--bundle', join(dir, 'entry.js'), '-o', join(dir, 'out.js')],
+        log,
+      );
+      const tail = createNdjsonTail();
+      try {
+        await waitForNdjsonLines(log, 1, tail);
+        expect(readFileSync(css, 'utf8')).toContain(spec);
+        for (const [i, bytes] of ['a', null, 'b'].entries()) {
+          if (bytes) writeFileSync(asset, bytes.repeat(5000));
+          else unlinkSync(asset);
+          const event = (await waitForNdjsonLines(log, i + 2, tail, { timeoutMs: 5000 }))[i + 1];
+          expect(event.success).toBe(true);
+          expect(event.changed).toContain(asset);
+          const text = readFileSync(css, 'utf8');
+          if (bytes) {
+            const match = text.match(/logo-[a-zA-Z0-9_-]+\.png/);
+            expect(match).not.toBeNull();
+            expect(readFileSync(join(dir, match![0]), 'utf8')).toBe(bytes.repeat(5000));
+          } else {
+            expect(text).toContain(spec);
+          }
+        }
+      } finally {
+        await killAndWait(proc);
+        await cleanup();
+      }
+    }, 25000);
+  }
+
   test('--watch-folder: 그래프 밖 파일 변경도 rebuild 트리거', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.ts': `export const v = "initial";`,
@@ -497,14 +536,13 @@ describe('--watch-json', () => {
       // entry 파일 1개만 그래프에 있지만 watch-folder로 config.json도 감시 대상에 추가됨
       expect((readyEvents[0].files as number) >= 2).toBe(true);
 
-      // 그래프 밖 파일 변경
-      await new Promise((r) => setTimeout(r, 1000));
-      writeFileSync(join(assetsDir, 'config.json'), `{"k":2}`);
-
-      const events = await waitForNdjsonLines(jsonOut, 2, tail, { timeoutMs: 15000 });
-      const rebuild = events[1];
-      expect(rebuild.type).toBe('rebuild');
-      expect(rebuild.success).toBe(true);
+      // Rebuilding the graph must retain the independently configured folder.
+      for (const k of [2, 3, 4]) {
+        await new Promise((r) => setTimeout(r, 100));
+        writeFileSync(join(assetsDir, 'config.json'), JSON.stringify({ k }));
+        const events = await waitForNdjsonLines(jsonOut, k, tail, { timeoutMs: 5000 });
+        expect(events[k - 1]).toMatchObject({ type: 'rebuild', success: true });
+      }
     } finally {
       await killAndWait(proc);
       await cleanup();

@@ -13,7 +13,8 @@ src/
   levenshtein.zig           # "did you mean?" 제안
   string_escape.zig         # 공용 문자열 escape 유틸
   crash_handler.zig         # panic handler (Bun 스타일 crash report)
-  debug_log.zig             # 디버그 로깅 유틸
+  debug_category.zig        # 컴파일러와 번들러가 공유하는 로그 범주
+  debug_log.zig             # 호스트의 디버그 설정과 출력
   config.zig                # 설정 구조 (CompilerOptions, ResolverOptions, BundlerOptions)
   config_test.zig           # 설정 로딩 테스트
   config_options_dto_test.zig  # Zig DTO ↔ TS BuildOptions 필드 sync 검증
@@ -128,6 +129,7 @@ src/
     composition.zig         #   호스트별 파일시스템·플러그인·캐시 연결
     domain/                 #   컴파일 규칙과 상태
       dependency/           #     경로 해석, package.json, 의존성 스캔
+        input_set.zig       #       해석 과정에서 읽은 경로의 소유권과 중복 제거
       graph/                #     모듈 그래프, 파싱·변환, 런타임 폴리필
       symbol/               #     심볼, 내보내기 식별자, 바인딩
       analysis/             #     문장 정보, 순수성, 도달성과 소유권 검사
@@ -142,17 +144,20 @@ src/
       build.zig             #     일반 빌드와 옵션·결과 수명
       phases.zig            #     탐색·링크·분석·출력 준비 순서
       worker.zig            #     Worker 하위 그래프와 결과 수집
-      incremental.zig       #     변경 파일에 따른 증분 빌드
+      inputs.zig            #     감시·재빌드·덮어쓰기 보호에 쓸 입력 수집
+      incremental.zig       #     CLI·N-API·개발 서버 공통 증분 세션
       lifecycle.zig         #     플러그인 시작·종료
       publication.zig       #     진단 확인과 산출물 전달
     ports/                  #   호스트와 코어가 공유하는 계약
       inputs.zig            #     해석기와 하위 빌드의 입력 제공자
+      runtime.zig           #     병렬도, 환경 설정과 진단 전달 규약
       filesystem.zig        #     읽기·경로 해석·파일 정보 조회
       plugin.zig            #     플러그인 훅과 호출 규약
       module_cache.zig      #     모듈 캐시 읽기와 저장
       diagnostic.zig        #     그래프보다 오래 유지되는 진단 정보
       output.zig            #     출력 파일·자산·소스맵 전달 형식
     adapters/               #   호스트 기능 구현
+      runtime.zig           #     호스트 CPU 수, 환경 플래그, 진단 출력
       filesystem/           #     Native 파일시스템과 WASM 가상 파일시스템
       cache/                #     디스크 캐시와 모듈 저장소
       plugin/               #     내장 플러그인 생성

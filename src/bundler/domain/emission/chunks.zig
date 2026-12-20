@@ -3684,10 +3684,7 @@ fn emitChunksWithoutFacades(
             }
         }
         const module_emit_options = &literal_emit_options;
-        const parallelism: usize = @max(1, if (graph.max_threads != 0)
-            @as(usize, @intCast(graph.max_threads))
-        else
-            (std.Thread.getCpuCount() catch 8));
+        const parallelism = graph.runtime.parallelism(graph.max_threads);
         const parallel_emit = io != null and sorted_mods.len >= 32 and graph.max_threads != 1 and parallelism > 1;
         // Four workers reduce a 5k-module chunk from five group/await rounds
         // (80 range tasks) to three (48); local paired median improved 1.035x.
@@ -3882,7 +3879,7 @@ fn emitChunksWithoutFacades(
         }
 
         // RSC 디렉티브 충돌 검증 (Next.js 스펙).
-        warnRscDirectiveConflict(hoisted_directives.items, chunk.rel_dir orelse "<chunk>");
+        warnRscDirectiveConflict(graph.runtime.diagnostics, hoisted_directives.items, chunk.rel_dir orelse "<chunk>");
 
         // dev_split (RFC_LAZY_DEV_MODULE_HMR PR-2): 청크의 hoisted wrapped 모듈 init 트리거.
         // production 은 모듈이 wrap 안 돼 청크 factory 실행 = 즉시 init 이지만, dev wrap-all 은
@@ -4870,9 +4867,9 @@ fn containsDirective(hoisted: []const u8, dq: []const u8, sq: []const u8) bool {
     return std.mem.indexOf(u8, hoisted, dq) != null or std.mem.indexOf(u8, hoisted, sq) != null;
 }
 
-/// `hoisted` 안에 RSC 디렉티브 충돌이 있으면 stderr에 경고를 출력.
+/// `hoisted` 안에 RSC 디렉티브 충돌이 있으면 진단 포트로 경고를 전달.
 /// Next.js 스펙: `'use client'` + `'use server'`/`'use cache'` 같은 파일 공존 불가.
-pub fn warnRscDirectiveConflict(hoisted: []const u8, where: []const u8) void {
+pub fn warnRscDirectiveConflict(diagnostics: @import("../../ports/runtime.zig").Diagnostics, hoisted: []const u8, where: []const u8) void {
     if (hoisted.len == 0) return;
     const has_client = containsDirective(hoisted, USE_CLIENT_DQ, USE_CLIENT_SQ);
     if (!has_client) return;
@@ -4880,13 +4877,15 @@ pub fn warnRscDirectiveConflict(hoisted: []const u8, where: []const u8) void {
     const has_cache = containsDirective(hoisted, USE_CACHE_DQ, USE_CACHE_SQ);
 
     if (has_server) {
-        std.debug.print(
+        diagnostics.emit(
+            .raw,
             "[zntc] warning: RSC directive conflict — 'use client' and 'use server' coexist in the same file/chunk ({s}). React/Next.js runtime will reject this.\n",
             .{where},
         );
     }
     if (has_cache) {
-        std.debug.print(
+        diagnostics.emit(
+            .raw,
             "[zntc] warning: RSC directive conflict — 'use client' and 'use cache' coexist in the same file/chunk ({s}). Next.js runtime will reject this.\n",
             .{where},
         );

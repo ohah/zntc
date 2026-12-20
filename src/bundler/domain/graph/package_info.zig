@@ -26,7 +26,7 @@ pub fn lookupPkgInfo(self: *ModuleGraph, io: std.Io, pkg_dir_path: []const u8) P
     if (cached) |c| return c;
 
     var info: PkgInfo = .{ .is_module = false, .side_effects = .unknown, .found = false };
-    if (pkg_json.parsePackageJson(self.filesystem, self.allocator, io, pkg_dir_path)) |parsed_val| {
+    if (pkg_json.parseTracked(self.filesystem, self.allocator, io, pkg_dir_path, &self.resolve_cache.inputs)) |parsed_val| {
         var parsed = parsed_val;
         info.found = true;
         info.is_module = parsed.pkg.isModule();

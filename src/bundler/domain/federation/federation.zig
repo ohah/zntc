@@ -174,7 +174,7 @@ pub fn markBoundary(
         // 미해결 expose 는 P1-2+ enforcement 가 잘못된 결과를 내므로 조용히
         // 넘기지 말고 진단(분석단계라 빌드 실패는 과함 — RBM/entry 와 동일 warn).
         if (!matched)
-            std.log.warn("[mf] expose target not in module graph: {s} ({s})", .{ kv.key, kv.value });
+            graph.runtime.diagnostics.emit(.warn, "[mf] expose target not in module graph: {s} ({s})", .{ kv.key, kv.value });
     }
 
     // ── shared: `/node_modules/<pkg>/` 매칭 시드 → 전방-의존 폐포 DFS ──
@@ -263,7 +263,7 @@ fn prohibitedStoreFactory(specifier: []const u8, name: []const u8) ?[]const u8 {
 
 /// P3-4 (#3439): 소유권 경계 린트. 연합 경계 모듈(exposes ∪ shared
 /// 폐포)이 host-owned store/Provider 생성 심볼을 import 하면 **비-차단
-/// 빌드 경고**(std.log.warn — P3-2 선례, 빌드 실패 아님 · #3336
+/// 빌드 경고**(진단 포트 — P3-2 선례, 빌드 실패 아님 · #3336
 /// non-literal dynamic import 진단 선례 미러: 탐지→비-차단 경고).
 /// markBoundary 직후 호출(경계 플래그 설정 완료 — 동일 단일소스 순회,
 /// emit/검증 부작용 0). 휴리스틱이라 false-positive 가능(RFC §7.3 ②) —
@@ -279,7 +279,8 @@ pub fn lintOwnershipBoundary(graph: anytype) void {
             if (ib.import_record_index >= m.import_records.len) continue;
             const spec = m.import_records[ib.import_record_index].specifier;
             const label = prohibitedStoreFactory(spec, ib.imported_name) orelse continue;
-            std.log.warn(
+            graph.runtime.diagnostics.emit(
+                .warn,
                 "[mf] 소유권 경계 — 연합 경계 모듈 '{s}' 이 host-owned {s} 을(를) 자체 생성(import '{s}' from '{s}'). remote 는 host store 에 slice/reducer 를 주입하세요(RFC §3.2). 비-차단 — 의도된 격리면 무시.",
                 .{ m.federation_id orelse m.path, label, ib.imported_name, spec },
             );
@@ -391,6 +392,7 @@ test "markBoundary: shared 시드 + 전방-의존 폐포 표시, 무관 모듈 �
         if (m.federation_id) |id| a.free(id);
     };
     const StubGraph = struct {
+        runtime: @import("../../ports/runtime.zig").Snapshot = .{},
         ms: []StubMod,
         fn moduleCount(self: @This()) usize {
             return self.ms.len;

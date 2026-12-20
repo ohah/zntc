@@ -1095,7 +1095,7 @@ pub fn emitWithTreeShaking(
         const total = sorted.items.len;
         // graph 와 동일하게 --jobs(graph.max_threads) 우선 — chunk granularity 만 정하고
         // 실제 병렬도는 io.async_limit(#4004)이 결정. 0 이면 CPU 코어 수 fallback.
-        const parallelism: usize = if (graph.max_threads != 0) graph.max_threads else (std.Thread.getCpuCount() catch 8);
+        const parallelism = graph.runtime.parallelism(graph.max_threads);
         const chunk = util.chunkSize(total, parallelism);
         var s: usize = 0;
         while (s < total) {

@@ -623,6 +623,7 @@ const EntryInfo = struct {
 /// (#4553) manualChunks 가 user entry 를 매칭했을 때 1회 경고 — entry 는 relocate 되지 않고 자기
 /// 청크에 유지된다(rollup/esbuild 동일). `warned` 로 entry 당 중복 emit 을 막는다.
 fn warnManualChunksEntry(
+    diagnostics: @import("../../ports/runtime.zig").Diagnostics,
     warned: *std.AutoHashMapUnmanaged(u32, void),
     allocator: std.mem.Allocator,
     mi: u32,
@@ -631,7 +632,7 @@ fn warnManualChunksEntry(
 ) !void {
     const gop = try warned.getOrPut(allocator, mi);
     if (gop.found_existing) return;
-    std.log.warn("zntc: manualChunks 가 entry '{s}' 를 청크 '{s}' 로 지정했으나, entry 는 relocate 되지 않고 자기 청크에 유지됩니다 (rollup/esbuild 동일).", .{ entry_path, chunk_name });
+    diagnostics.emit(.warn, "zntc: manualChunks 가 entry '{s}' 를 청크 '{s}' 로 지정했으나, entry 는 relocate 되지 않고 자기 청크에 유지됩니다 (rollup/esbuild 동일).", .{ entry_path, chunk_name });
 }
 
 fn ensureNameSlot(
@@ -941,7 +942,7 @@ pub fn generateChunks(
                 // 등 hook 부작용 보존) 배정 결과만 무시하고 warn. resolver 를 아예 안 부르면 inspection
                 // hook 을 쓰는 소비자가 깨진다.
                 if (user_entry_modules.contains(@intCast(mi))) {
-                    try warnManualChunksEntry(&warned_manual_entries, allocator, @intCast(mi), m.path, chunk_name);
+                    try warnManualChunksEntry(graph.runtime.diagnostics, &warned_manual_entries, allocator, @intCast(mi), m.path, chunk_name);
                     continue;
                 }
                 // (#4552) RBM 은 entry 와 co-locate — 배정 무시(dynamic 대상처럼 silent).
@@ -1079,7 +1080,7 @@ pub fn generateChunks(
             // (#4553) user entry 는 pattern 매칭돼도 manual 로 안 옮긴다 — 배정 무시 + warn.
             // (resolver 경로는 위에서 처리 — ra[mi] 가 null 이라 여기까지 오는 건 record pattern.)
             if (user_entry_modules.contains(@intCast(mi))) {
-                try warnManualChunksEntry(&warned_manual_entries, allocator, @intCast(mi), m.path, effective_names.items[slot]);
+                try warnManualChunksEntry(graph.runtime.diagnostics, &warned_manual_entries, allocator, @intCast(mi), m.path, effective_names.items[slot]);
                 continue;
             }
             try manual_seeds[slot].append(allocator, ModuleIndex.fromUsize(mi));

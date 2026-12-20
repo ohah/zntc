@@ -1,7 +1,15 @@
 import { describe, test, expect } from 'bun:test';
-import { createFixture, createRNFixture, runZntc } from './helpers';
+import {
+  createFixture,
+  createRNFixture,
+  runZntc,
+  spawnWatchJson,
+  createNdjsonTail,
+  waitForNdjsonLines,
+  killAndWait,
+} from './helpers';
 import { join } from 'node:path';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, unlinkSync, readdirSync, realpathSync } from 'node:fs';
 
 /**
  * --asset-registry / assetRegistry 통합 테스트.
@@ -21,6 +29,61 @@ const PNG_1x1 = Buffer.from([
   0x00, 0x00, 0x03, 0x00, 0x01, 0x5b, 0xf4, 0x7c, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
   0x44, 0xae, 0x42, 0x60, 0x82,
 ]);
+
+test('auxiliary input protection and watch cover scale variants added, edited, deleted and restored', async () => {
+  const { dir, cleanup } = await createRNFixture({
+    'entry.js': 'import logo from "./logo.png";console.log(logo);',
+  });
+  const variant = join(realpathSync(dir), 'logo@2x.png');
+  const output = join(dir, 'output.js');
+  const events = join(dir, 'events.ndjson');
+  const args = [
+    '--bundle',
+    '--platform=react-native',
+    '--loader:.png=file',
+    '--jobs=1',
+    join(dir, 'entry.js'),
+    '-o',
+  ];
+  try {
+    writeFileSync(join(dir, 'logo.png'), PNG_1x1);
+    writeFileSync(variant, PNG_1x1);
+    const collision = await runZntc([...args, variant]);
+    expect(collision.exitCode).not.toBe(0);
+    expect(collision.stderr).toContain('would overwrite input file');
+    expect(readFileSync(variant)).toEqual(PNG_1x1);
+    unlinkSync(variant);
+    const proc = spawnWatchJson([...args, output, '--watch-json'], events);
+    const tail = createNdjsonTail();
+    try {
+      const [ready] = await waitForNdjsonLines(events, 1, tail);
+      expect(ready.type).toBe('ready');
+      expect(readFileSync(output, 'utf8')).toContain('"scales": [1]');
+      for (const [i, suffix] of ['FIRST', 'SECOND', null, 'RESTORED'].entries()) {
+        if (suffix === null) unlinkSync(variant);
+        else writeFileSync(variant, Buffer.concat([PNG_1x1, Buffer.from(suffix)]));
+        const event = (await waitForNdjsonLines(events, i + 2, tail))[i + 1];
+        expect(event.success).toBe(true);
+        expect(event.changed).toContain(variant);
+        expect(readFileSync(output, 'utf8')).toContain(
+          suffix ? '"scales": [1, 2]' : '"scales": [1]',
+        );
+        if (suffix) {
+          const files = readdirSync(dir).filter(
+            (name) => name.startsWith('logo@2x-') && name.endsWith('.png'),
+          );
+          expect(
+            files.some((name) => readFileSync(join(dir, name)).equals(readFileSync(variant))),
+          ).toBe(true);
+        }
+      }
+    } finally {
+      await killAndWait(proc);
+    }
+  } finally {
+    await cleanup();
+  }
+}, 30000);
 
 describe('--asset-registry', () => {
   test('RN 플랫폼 프리셋 → 기본 registry 경로 자동 주입', async () => {

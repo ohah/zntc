@@ -3,7 +3,6 @@ const zntc_lib = @import("zntc_lib");
 
 const bundler_mod = zntc_lib.bundler;
 const publication = bundler_mod.publication;
-const Bundler = bundler_mod.Bundler;
 const TrackedFileSet = zntc_lib.server.TrackedFileSet;
 const profile_mod = zntc_lib.profile;
 const debug_log = zntc_lib.debug_log;
@@ -117,9 +116,6 @@ const WatchAsyncData = struct {
     watch_include: []const []const u8 = &.{},
     /// watch_roots 스캔 시 제외할 파일 glob (루트 기준 상대).
     watch_exclude: []const []const u8 = &.{},
-    /// 워커 스레드에서 매 rebuild 마다 주입되는 compiled output cache.
-    /// watch worker 수명 내내 유지되어 변경 안 된 모듈의 emit 을 스킵.
-    compiled_cache: bundler_mod.CompiledOutputCache,
 
     /// Lazy sourcemap 캐시 (Issue #1727 Phase B). 구조는 rspack `MappedAssetsCache`
     /// 와 동형 — chunk-level / version-based invalidation 같은 확장은 이 struct 안으로 수용.
@@ -140,7 +136,7 @@ const WatchAsyncData = struct {
     /// #4079 PR-2 — `requestLazySeed(path)` 로 런타임에 누적되는 force-parse 경로 집합
     /// (각 string 은 native_alloc owned dupe). main thread(NAPI 콜백)와 worker thread 가
     /// 공유하므로 `lazy_force_mutex` 로 직렬화. worker 는 매 rebuild 직전 스냅샷해
-    /// `incremental_opts.lazy_force_parse` 로 주입 — dev 서버가 요청한 동적 라우트를 watch
+    /// `lazy_force_parse` 로 주입 — dev 서버가 요청한 동적 라우트를 watch
     /// 그래프에서 force-parse·감시하게 한다(dev materialize).
     lazy_force_mutex: zntc_lib.util.SpinLock = .{},
     lazy_force_accum: std.ArrayList([]const u8) = .empty,
@@ -174,7 +170,6 @@ const WatchAsyncData = struct {
         self.napi_plugins.deinit(native_alloc);
         self.zig_plugins.deinit(native_alloc);
         if (self.napi_manual_chunks) |mc| mc.deinit();
-        self.compiled_cache.deinit();
         self.sm_cache.deinit(native_alloc);
         // #4079 PR-2 — requestLazySeed 누적 force-parse 경로(owned dupe)와 컨테이너 해제.
         for (self.lazy_force_accum.items) |s| native_alloc.free(s);
@@ -391,7 +386,7 @@ const WatchRebuildEvent = struct {
     // 성공 시
     changed: ?[]const []const u8 = null,
     graph_changed: bool = false,
-    updates: ?[]const ModuleUpdate = null,
+    updates: ?[]const bundler_mod.BundleResult.ModuleDevCode = null,
     bytes: usize = 0,
     phase_durations: ?PhaseDurations = null,
     /// 증분 그래프에서 재파싱된 모듈 수 (Issue #1223 Phase 2).
@@ -418,13 +413,6 @@ const WatchRebuildEvent = struct {
     /// JS 가 새로 import 한 CSS 에도 링크를 걸 수 있게 매 rebuild 마다 실어 보낸다.
     css_modules: ?[]const []const u8 = null,
 
-    const ModuleUpdate = struct {
-        id: []const u8,
-        code: []const u8,
-        /// 모듈별 standalone source map (V3 JSON). null이면 미수집 (Issue #1248).
-        map: ?[]const u8 = null,
-    };
-
     /// #3799 — bundler diagnostics 의 1건. file/message 둘 다 native_alloc 으로 dupe.
     const ErrorEntry = struct {
         file: []const u8,
@@ -444,14 +432,7 @@ const WatchRebuildEvent = struct {
             for (ch) |s| native_alloc.free(s);
             native_alloc.free(ch);
         }
-        if (self.updates) |upd| {
-            for (upd) |u| {
-                native_alloc.free(u.id);
-                native_alloc.free(u.code);
-                if (u.map) |m| native_alloc.free(m);
-            }
-            native_alloc.free(upd);
-        }
+        if (self.updates) |upd| bundler_mod.BundleResult.ModuleDevCode.freeAll(upd, native_alloc);
         if (self.error_msg) |msg| native_alloc.free(msg);
         if (self.errors) |errs| {
             for (errs) |e| {
@@ -868,19 +849,10 @@ fn rescanWatchRootDirty(
         while (it.next()) |k| allocator.free(k.*);
         new_paths.deinit();
     }
-    const Ctx = struct {
-        new_paths: *std.StringHashMap(void),
-        allocator: std.mem.Allocator,
-    };
     const visit = struct {
-        fn f(ctx: Ctx, full_path: []const u8) bool {
-            const dupe = ctx.allocator.dupe(u8, full_path) catch return true;
-            const gop = ctx.new_paths.getOrPut(dupe) catch {
-                ctx.allocator.free(dupe);
-                return true;
-            };
-            if (gop.found_existing) ctx.allocator.free(dupe);
-            return true; // dupe 했으니 walker 가 원본 free
+        fn f(paths: *std.StringHashMap(void), full_path: []const u8) bool {
+            const gop = paths.getOrPut(full_path) catch return false;
+            return !gop.found_existing; // take ownership only on insertion
         }
     }.f;
     zntc_lib.server.watch_scan.scanRoot(
@@ -888,7 +860,7 @@ fn rescanWatchRootDirty(
         common.io(),
         root,
         .{ .include = include, .exclude = exclude },
-        Ctx{ .new_paths = &new_paths, .allocator = allocator },
+        &new_paths,
         visit,
     ) catch return;
 
@@ -920,12 +892,11 @@ fn rescanWatchRootDirty(
     var tit = tracked.keyIterator();
     while (tit.next()) |tp| {
         if (tracked.isDirPath(tp.*)) continue;
-        // /code-review max #1 — startsWith path boundary. root='/foo' 가
-        // '/foobar/x.css' 를 false-positive 매치하지 않도록 separator 또는
-        // 정확 일치 강제. multi-watchFolders 시 다른 root 의 file 영향 차단.
-        if (!std.mem.startsWith(u8, tp.*, root)) continue;
-        if (tp.*.len > root.len and tp.*[root.len] != '/' and tp.*[root.len] != '\\') continue;
+        if (!zntc_lib.server.watch_scan.includesPath(root, tp.*, .{ .include = include, .exclude = exclude })) continue;
         if (new_paths.contains(tp.*)) continue;
+        // Absent optional inputs already have a recovery watch. They weren't
+        // deleted by this directory event and must not trigger a phantom edit.
+        if (tracked.hashes.get(tp.*) == 0) continue;
         const dupe = allocator.dupe(u8, tp.*) catch continue;
         to_remove.append(allocator, dupe) catch {
             allocator.free(dupe);
@@ -1031,9 +1002,7 @@ const WatchOutput = struct {
         }
         const stats = try publication.publish(allocator, result, options, self);
         if (!self.skip_write) {
-            try self.disk.protectAll(result.module_paths orelse &.{});
-            try self.disk.protectAll(result.protected_inputs);
-            try self.disk.protectAll(result.lazy_seed_paths orelse &.{});
+            try result.protectInputs(self.disk);
             try self.disk.flush();
         }
         return .{
@@ -1082,71 +1051,20 @@ fn finishWorker(async_data: *WatchAsyncData) void {
 }
 
 fn watchWorkerThread(async_data: *WatchAsyncData) void {
+    // The session borrows options and plugin contexts from the worker.
+    // Release its ref only after all borrowed state and callbacks are done.
+    defer finishWorker(async_data);
+    defer {
+        _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
+        _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
+    }
     const allocator = native_alloc;
-    const bundle_opts = async_data.options;
-
-    // Issue #1223 Phase 2: 초기 빌드에도 PersistentModuleStore 전달.
-    // 초기 빌드에서 store가 채워져야 첫 리빌드가 캐시 히트 경로로 진입한다.
-    const module_store_mod = bundler_mod.module_store;
-    var persistent_store = module_store_mod.PersistentModuleStore.init(allocator);
-    defer persistent_store.deinit();
-
-    // perf/hmr-graph-topology-reuse Phase B — RN watch worker 의 보존 graph + resolve cache.
-    // RN 은 IncrementalBundler 를 거치지 않고 Bundler 를 직접 구동하므로, 보존 graph 를 worker
-    // 함수 스코프에 직접 보유해 빌드 간 유지한다(initWithGraph). 초기/rebuild 모두 같은 graph +
-    // 같은 resolve_cache 를 재사용 → rebuild 에서 preserve_topology=true 로 buildIncrementalPreserved
-    // (edge-reuse) 진입. 위상 변화/feature(runtime polyfill·asset 등) 시 graph 내부에서 full fallback.
-    //
-    // **수명/소유권 (defer LIFO)**: persistent_resolve_cache → persistent_graph 순서로 선언해
-    // graph.deinit 이 resolve_cache.deinit *전에* 실행되도록 한다(graph 가 resolve_cache 포인터
-    // 보유). graph 가 parse_arena 단독 owner(transferModulesToStore 비활성, bundler.zig) 라
-    // persistent_store 는 비어 double-free 없음. store/graph 둘 다 같은 함수 스코프 defer.
-    var persistent_resolve_cache = Bundler.initResolveCacheFromOptions(allocator, bundle_opts);
-    defer persistent_resolve_cache.deinit();
-    var persistent_graph = bundler_mod.ModuleGraph.init(allocator, &persistent_resolve_cache);
-    defer persistent_graph.deinit();
-
-    var initial_opts = bundle_opts;
-    initial_opts.module_store = &persistent_store;
-    initial_opts.compiled_cache = &async_data.compiled_cache;
-    // rebuild 루프와 동일한 collect_module_codes 로 맞춘다 — options_hash 가 같아야
-    // first-build 의 cache put 이 첫 rebuild 에서 그대로 hit 된다.
-    initial_opts.collect_module_codes = bundle_opts.dev_mode;
-    // perf/hmr-link-rename-reuse (incremental.zig 와 동형): initial build 도 rename 재사용에
-    // *참여* 한다. capture_eligible 게이트(bundler.zig)는 reuse_renames + dev_mode +
-    // collect_module_codes + !code_splitting + !minify 로 평가되는데, initial 은
-    // skip_bundle_output=false 라 reuse(inject) 는 막히고 *snapshot capture 만* 수행된다
-    // (BundleResult.rename_snapshot 으로 반환). preserved_renames 는 첫 빌드에 주입 대상이
-    // 없으므로 여기서 주지 않는다.
-    initial_opts.reuse_renames = bundle_opts.dev_mode;
-    // Phase B: 초기 빌드도 preserve_topology=true. graph 가 비어있어 buildIncrementalPreserved 의
-    // cold 분기(modules.count()==0)가 full discovery(buildIncremental)로 처리하지만, 빌드 끝의
-    // transferModulesToStore 가 비활성(bundler.zig, preserve_topology) 되어 parse_arena 가 store 로
-    // 양도되지 않고 graph 에 남는다 → 다음 rebuild 의 보존 경로가 그 arena 를 재사용. preserve_topology
-    // 없이 module_store 만 주면 transferModulesToStore 가 graph 를 비워 다음 rebuild 보존이 깨진다.
-    initial_opts.preserve_topology = true;
-    // Lazy sourcemap (Issue #1727 Phase B): dev watch 세션에서는 initial/rebuild 모두
-    // builder 를 handle 에 캐시해 `/bundle.js.map`, `/hmr-map/:id` 요청을 즉석 서빙.
-    // rebuild 경로의 `emit_sourcemap_finalize` 29ms 를 HMR latency 밖으로 빼낸다.
-    if (bundle_opts.dev_mode and bundle_opts.sourcemap.enable) initial_opts.sourcemap.lazy = true;
-
-    // Phase B: 초기 빌드도 보존 graph + resolve cache 로 구동(initWithGraph). 위(959)에서 이미
-    // preserve_topology=true 로 설정했으므로 빌드 끝의 transferModulesToStore 가 비활성되어
-    // parse_arena 가 store 로 양도되지 않고 graph 에 남는다 → graph 가 단독 owner 로 굳어, 다음
-    // rebuild 가 그 warm graph 로 buildIncrementalPreserved(edge-reuse)에 진입한다. (cold 빌드는
-    // graph 가 비어 buildIncrementalPreserved 가 modules.count()==0 분기로 full discovery 폴백 —
-    // 위상 변화 가드 무관.)
-    var bundler = Bundler.initWithGraph(allocator, initial_opts, &persistent_resolve_cache, &persistent_graph);
-    defer bundler.deinit();
-    var result = bundler.bundle(common.io()) catch |err| {
+    var session = bundler_mod.IncrementalBundler.initWatch(allocator, async_data.options, .live);
+    defer session.deinit();
+    const bundle_opts = session.options;
+    var result = session.build(common.io(), .{}) catch |err| {
         // 초기 빌드 실패 — rebuild 이벤트로 에러 전달
-        const event = allocator.create(WatchRebuildEvent) catch {
-            // OOM — TSFN 해제 + 정리 후 종료
-            _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
-            _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
-            finishWorker(async_data);
-            return;
-        };
+        const event = allocator.create(WatchRebuildEvent) catch return;
         const err_name: [:0]const u8 = @errorName(err);
         event.* = .{
             .success = false,
@@ -1156,66 +1074,20 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             event.deinit();
         }
         // TSFN 해제 + 정리 후 종료
-        _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
-        _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
-        finishWorker(async_data);
         return;
     };
     defer result.deinit(allocator);
 
-    // #3799 root-cause fix — initial bundle() 가 success 반환 (output 생성됨) 이지만
-    // diagnostics 에 error severity 가 있을 수 있다 (missing import 등 placeholder 처리된 partial
-    // build). 이전 코드는 worker 종료해 dev server 첫 빌드 실패 시 restart 까지 죽음 — 사용자가
-    // syntax error 만 만져도 watch 끊김. 정확한 design 은 *success 유지 + ready_event.errors
-    // 로 별도 노출* — consumer (runServe) 가 reportError + 정상 흐름 (module_code_cache 채움,
-    // file output 등) 둘 다 처리. worker 는 정상 계속.
-
-    // dev mode: per-module code 캐시 (HMR diff용)
-    var module_code_cache = std.StringHashMap([]const u8).init(allocator);
-    defer {
-        var it = module_code_cache.iterator();
-        while (it.next()) |entry| {
-            allocator.free(entry.key_ptr.*);
-            allocator.free(entry.value_ptr.*);
-        }
-        module_code_cache.deinit();
-    }
-
-    // 초기 빌드의 module_dev_codes로 캐시 초기화
-    if (result.module_dev_codes) |codes| {
-        for (codes) |mc| {
-            const id_copy = allocator.dupe(u8, mc.id) catch continue;
-            const code_copy = allocator.dupe(u8, mc.code) catch {
-                allocator.free(id_copy);
-                continue;
-            };
-            module_code_cache.put(id_copy, code_copy) catch {
-                allocator.free(id_copy);
-                allocator.free(code_copy);
-            };
-        }
-    }
-
-    // persistent_resolve_cache 는 Phase B 보존 graph 와 함께 worker 초입(persistent_store 직후)
-    // 에서 선언됐다 — 초기 빌드도 같은 cache 를 쓰도록 앞당겼다(과거엔 여기서 별도 선언).
-
+    // Keep watching failed inputs so the first repair can publish a full bundle.
     // Issue #1223 Phase 1: 이벤트 기반 파일 워처 (kqueue/inotify, mtime 폴백).
     // 실패 시 워치 스레드 진입 직전에 종료한다.
     var tracked = TrackedFileSet.init(allocator, common.io(), watch_hash_max_bytes) catch |err| {
-        const event = allocator.create(WatchRebuildEvent) catch {
-            _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
-            _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
-            finishWorker(async_data);
-            return;
-        };
+        const event = allocator.create(WatchRebuildEvent) catch return;
         const err_name: [:0]const u8 = @errorName(err);
         event.* = .{ .success = false, .error_msg = allocator.dupe(u8, err_name) catch null };
         if (c.napi_call_threadsafe_function(async_data.rebuild_tsfn, @ptrCast(event), c.napi_tsfn_blocking) != c.napi_ok) {
             event.deinit();
         }
-        _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
-        _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
-        finishWorker(async_data);
         return;
     };
     defer tracked.deinit();
@@ -1257,7 +1129,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     var pending_polyfill = PendingPolyfill.failed(&bundle_opts, &result);
     {
         const ready_event = allocator.create(WatchReadyEvent) catch return;
-        const report = WatchOutput.send(async_data, &result, &initial_opts, .ready);
+        const report = WatchOutput.send(async_data, &result, &bundle_opts, .ready);
         retry_output = report.failed();
         // D105 PR-B-1: lazy seed 경로 사본 (partial alloc 실패 시 정리).
         var lazy_seeds_copy: ?[]const []const u8 = null;
@@ -1292,23 +1164,10 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         };
         if (c.napi_call_threadsafe_function(async_data.ready_tsfn, @ptrCast(ready_event), c.napi_tsfn_blocking) != c.napi_ok) {
             ready_event.deinit(allocator);
+            retry_output = true;
+        } else if (!retry_output) {
+            if (result.module_dev_codes) |codes| session.acceptOutput(codes);
         }
-    }
-
-    // perf/hmr-link-rename-reuse — RN dev 서버 rebuild 경로(이 worker)는 IncrementalBundler
-    // 를 거치지 않고 Bundler 를 직접 호출하므로, IncrementalBundler.doBuild 가 하던 스냅샷
-    // 보존을 여기서 직접 한다 (incremental.zig:254~319 와 동형). persistent_store 와 같은
-    // 수명(worker 함수 스코프) — rebuild 루프 밖에서 선언해 빌드 간 보존. arena 소유라
-    // deinit 한 번이 일괄 해제.
-    var preserved_renames: ?bundler_mod.symbol.PreservedRenames = null;
-    defer if (preserved_renames) |*pr| pr.deinit();
-    // initial build 가 (skip_bundle_output=false 라) full computeRenames 를 돌고 스냅샷을
-    // 캡처했으면 보존본으로 move-out 한다. result.deinit(함수 스코프 defer, line ~975)이
-    // arena 를 다시 해제하지 않도록 result.rename_snapshot 을 null 로 — double-free 방지.
-    // 이전 preserved_renames 는 null 이라 그냥 대입.
-    if (result.rename_snapshot) |snap| {
-        preserved_renames = snap;
-        result.rename_snapshot = null;
     }
 
     // Issue #1223 Phase 1: 이벤트 기반 워처 + 디바운스 + content hash 필터링.
@@ -1406,7 +1265,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             // restored with the same bytes as the last successful build.
             const changed = tracked.markIfChanged(pkey.*) or blk: {
                 const stat = bundle_opts.filesystem.statFile(common.io(), pkey.*) catch break :blk tracked.markMissing(pkey.*);
-                if (!bundle_opts.isPolyfill(pkey.*)) break :blk false;
+                if (!session.isAuxiliary(pkey.*)) break :blk false;
                 if (pending_polyfill) |pending| {
                     if (std.mem.eql(u8, pending.path, pkey.*)) break :blk pending.changed(bundle_opts.filesystem);
                 }
@@ -1432,40 +1291,12 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         // profile 비활성 상태에선 skip — 불필요한 memset 회피.
         if (profile_mod.anyEnabled()) profile_mod.resetCounters();
 
-        // 재번들 — 증분 빌드: persistent_store + persistent_resolve_cache + compiled_cache 재사용
-        var incremental_opts = bundle_opts;
-        incremental_opts.collect_module_codes = bundle_opts.dev_mode;
-        incremental_opts.module_store = &persistent_store;
-        incremental_opts.compiled_cache = &async_data.compiled_cache;
-        // Watcher-driven mtime cache (Issue #1727 §3): changed 집합을 graph 에 넘겨
-        // 나머지 모듈 stat 을 skip 한다. detect 단계에서 이미 content hash 필터링까지
-        // 통과한 `touched` 를 그대로 재사용 — 복사 없음. changed_files 는 0.16 unmanaged
-        // 전환(#4026) 후 `?*const StringHashMapUnmanaged` 라, managed `touched` 의 backing
-        // handle(`.unmanaged`)만 빌린다(read-only borrow; touched 가 소유·1077 에서 deinit).
-        incremental_opts.changed_files = &touched.unmanaged;
-        // Lazy sourcemap (Issue #1727 Phase B): initial build 와 동일 경로 유지. cache 키
-        // 일치 필수 — initial 에서 lazy=true 로 put 된 엔트리가 rebuild 에서 hit 해야 함.
-        if (bundle_opts.dev_mode and bundle_opts.sourcemap.enable) incremental_opts.sourcemap.lazy = true;
-        // dev_mode + collect_module_codes 인 incremental rebuild 는 풀 bundle output 을
-        // 다시 concat 할 필요가 없다 — RN HMR client 는 dev_codes 만 사용. wall 시간이
-        // emit_concat (~38ms) + emit_sourcemap_finalize (~19ms) 를 절감한다.
-        if (bundle_opts.dev_mode and bundle_opts.collect_module_codes) incremental_opts.skip_bundle_output = true;
-        // A failed publication never reached the client.
-        if (retry_output) incremental_opts.skip_bundle_output = false;
-        // perf/hmr-link-rename-reuse — 보존 스냅샷 주입(incremental.zig:251~256 와 동형).
-        // reuse_renames=true 로 bundler 의 capture/reuse 게이트에 참여시키고, 보존본이 있으면
-        // borrow 로 넘긴다. rebuild 는 위에서 dev_mode + collect_module_codes + skip_bundle_output
-        // 가 켜지므로(그리고 code_splitting/minify 비활성) reuse_eligible — 가드 통과 시
-        // computeRenames(전체 top-level deconflict, ~80~99ms 의 주범) 를 skip 한다. 가드 실패
-        // 시엔 bundler 가 full computeRenames 로 fallback 하며 새 스냅샷을 재캡처한다.
-        incremental_opts.reuse_renames = true;
-        if (preserved_renames) |*pr| incremental_opts.preserved_renames = pr;
         // #4079 PR-2 — requestLazySeed 로 누적된 force-parse 집합을 이번 rebuild 에 주입(초기
         // 옵션 set ∪ 누적). 헤더 배열만 복사(string 은 accum/options 소유) — 동시 append(realloc)
         // 에도 스냅샷 안정. snapshot 은 이 rebuild 동안만 유효(pathInForceParse=eql 비교, 미보관).
         var force_snapshot_buf: ?[][]const u8 = null;
         defer if (force_snapshot_buf) |b| allocator.free(b);
-        incremental_opts.lazy_force_parse = blk: {
+        const lazy_force_parse: []const []const u8 = blk: {
             async_data.lazy_force_mutex.lock();
             defer async_data.lazy_force_mutex.unlock();
             if (async_data.lazy_force_accum.items.len == 0) break :blk bundle_opts.lazy_force_parse;
@@ -1476,19 +1307,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             force_snapshot_buf = snap;
             break :blk snap;
         };
-        // Phase B: 보존 graph + preserve_topology 로 buildIncrementalPreserved(edge-reuse) 진입.
-        // 변경 모듈만 재파싱하고 나머지 위상/edge/parse_arena 를 보존(graphDiscover 절감). 위상 변화
-        // (모듈 추가/삭제, specifier/resolve 변화, 동적 import) 또는 feature(plugin/MF/splitting/
-        // runtime polyfill/asset/worker) 시 graph 내부에서 prepareForPreservedRebuild + full
-        // discovery 로 fallback → 셋(보존 hit / fallback / 원래 fresh) 다 byte-identical.
-        incremental_opts.preserve_topology = true;
-        var rebundler = Bundler.initWithGraph(allocator, incremental_opts, &persistent_resolve_cache, &persistent_graph);
-        defer rebundler.deinit();
-
-        var rebuild_result = rebundler.bundle(common.io()) catch |err| {
+        var rebuild_result = session.build(common.io(), .{
+            .changed_files = &touched.unmanaged,
+            .changed_paths = changed_files.items,
+            .lazy_force_parse = lazy_force_parse,
+            .retry_output = retry_output,
+        }) catch |err| {
             retry_output = true;
-            if (preserved_renames) |*pr| pr.deinit();
-            preserved_renames = null;
             // 재빌드 실패
             const event = allocator.create(WatchRebuildEvent) catch continue;
             const err_name: [:0]const u8 = @errorName(err);
@@ -1503,41 +1328,14 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         };
         defer rebuild_result.deinit(allocator);
 
-        // perf/hmr-link-rename-reuse — 보존 스냅샷 갱신(incremental.zig:304~331 와 동형).
-        // 넷 중 하나:
-        //  (a) 에러 빌드: stale 스냅샷이 고친 뒤 첫 빌드에 잘못 주입되지 않도록 보존본 drop
-        //      → 다음 rebuild 가 from-scratch 재캡처. (rebuild_result.rename_snapshot 은
-        //      에러 경로에서 null 이라 별도 move-out 불필요, deinit 가 정리.)
-        //  (b) 가드 fallback 으로 computeRenames 재실행: rebuild_result.rename_snapshot 이
-        //      non-null → 기존 보존본 deinit 후 새 것으로 교체. move-out 했으니 null 처리해
-        //      rebuild_result.deinit 의 double-free 방지.
-        //  (c) F5 capture 실패(invalidated): fallback 재계산했으나 buildRenameSnapshot 이
-        //      불완전 스냅샷을 폐기 → 기존(stale) 보존본 drop. reuse-hit 의 null 과 구분.
-        //  (d) reuse-hit: rebuild_result.rename_snapshot 이 null → 기존 보존본 유지.
-        if (rebuild_result.hasErrors()) {
-            if (preserved_renames) |*pr| {
-                pr.deinit();
-                preserved_renames = null;
-            }
-        } else if (rebuild_result.rename_snapshot) |new_snap| {
-            if (preserved_renames) |*pr| pr.deinit();
-            preserved_renames = new_snap;
-            rebuild_result.rename_snapshot = null;
-        } else if (rebuild_result.rename_snapshot_invalidated) {
-            if (preserved_renames) |*pr| {
-                pr.deinit();
-                preserved_renames = null;
-            }
-        }
-
-        // Keep compiler state and dependency tracking current even on a failed write.
-        async_data.compiled_cache.logStats("");
-
-        // rebuild 이벤트 생성
-        const event = allocator.create(WatchRebuildEvent) catch continue;
+        // No callback means the next build must include all output.
+        const event = allocator.create(WatchRebuildEvent) catch {
+            retry_output = true;
+            continue;
+        };
         pending_polyfill = PendingPolyfill.failed(&bundle_opts, &rebuild_result);
-        const full_reload = retry_output or rebuild_result.requiresFullReload(changed_files.items);
-        const report = WatchOutput.send(async_data, &rebuild_result, &incremental_opts, if (full_reload) .recover else .rebuild);
+        const full_reload = session.full_reload;
+        const report = WatchOutput.send(async_data, &rebuild_result, &bundle_opts, if (full_reload) .recover else .rebuild);
         retry_output = report.failed();
         event.* = .{
             .success = !report.failed(),
@@ -1592,120 +1390,18 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
 
         // dev mode: HMR diff
         var delta_timer: ?IoTimer = IoTimer.start(common.io());
-        if (rebuild_result.module_dev_codes) |dev_codes| {
-            // 모듈 ID 집합 비교 — graph 변경 감지
-            const graph_changed_flag = full_reload or blk: {
-                if (dev_codes.len != module_code_cache.count()) break :blk true;
-                for (dev_codes) |dc| {
-                    if (!module_code_cache.contains(dc.id)) break :blk true;
-                }
-                break :blk false;
-            };
-
-            if (graph_changed_flag) {
+        if (if (report.failed()) null else rebuild_result.module_dev_codes) |dev_codes| {
+            if (full_reload or session.moduleSetChanged(dev_codes)) {
                 event.graph_changed = true;
             } else {
-                // 재파싱된 모듈의 path 집합 — cache-hit 모듈의 phantom update 필터용.
-                // canonical-name 배정이 rebuild 간 비결정적으로 움직여, 소스가 안 변한
-                // 모듈의 emit 결과도 cache 와 달라져 HMR payload 에 섞여 들어오면
-                // runtime 의 `__zntc_apply_update` 가 hot-accept 없는 모듈 (React 내부
-                // 등) 에 대해 `__zntc_reload` 를 호출해 첫 rebuild 가 full reload 로
-                // 끝나는 문제가 있었다 (#번개 실측). reparsed_paths 가 있으면 그
-                // 교집합만 업데이트로 올린다.
-                var reparsed_set: std.StringHashMap(void) = .init(allocator);
-                defer reparsed_set.deinit();
-                if (rebuild_result.reparsed_paths) |paths| {
-                    for (paths) |p| reparsed_set.put(p, {}) catch {};
-                }
-                const use_reparsed_filter = reparsed_set.count() > 0;
-
-                // 단일 패스: 캐시와 비교하여 변경된 모듈만 수집
-                var update_list: std.ArrayList(WatchRebuildEvent.ModuleUpdate) = .empty;
-                for (dev_codes) |dc| {
-                    if (!dc.changed) continue; // cache hit(id-only 항목, code 빈 placeholder) — update 아님
-                    const cached = module_code_cache.get(dc.id);
-                    if (cached == null or !std.mem.eql(u8, cached.?, dc.code)) {
-                        // 재파싱 목록이 있을 때만 필터 적용. 첫 증분 빌드 이후 캐시가
-                        // 안정화되면 자연히 줄어들므로 후속 rebuild 에선 필터가 무해.
-                        if (use_reparsed_filter and !reparsed_set.contains(dc.id)) continue;
-
-                        const id_copy = allocator.dupe(u8, dc.id) catch continue;
-                        const code_copy = allocator.dupe(u8, dc.code) catch {
-                            allocator.free(id_copy);
-                            continue;
-                        };
-                        const map_copy: ?[]const u8 = if (dc.map) |m|
-                            (allocator.dupe(u8, m) catch null)
-                        else
-                            null;
-                        update_list.append(allocator, .{ .id = id_copy, .code = code_copy, .map = map_copy }) catch {
-                            allocator.free(id_copy);
-                            allocator.free(code_copy);
-                            if (map_copy) |m| allocator.free(m);
-                            continue;
-                        };
-                    }
-                }
-                if (update_list.items.len > 0) {
-                    event.updates = update_list.toOwnedSlice(allocator) catch null;
-                } else {
-                    update_list.deinit(allocator);
-                    // 코드 변경 없음 — 힙 할당된 빈 슬라이스 (deinit에서 free 가능)
-                    event.updates = allocator.alloc(WatchRebuildEvent.ModuleUpdate, 0) catch null;
-                }
-            }
-
-            // 캐시 정합: dev_codes 는 변경분(changed=true, 새 code) + cache hit(changed=false, 빈
-            // placeholder) 의 합집합이라 전체 모듈 id 를 담는다. 과거의 clear-후-전체-rebuild 는 hit 의
-            // 빈 code 로 캐시를 덮어 다음 rebuild 의 비교를 깨뜨리므로, 키 정합 + changed 선택 갱신으로 바꾼다.
-            {
-                // 1) dev_codes 에 없는 키 제거 — 모듈 삭제 반영(없으면 count 불일치로 graph_changed 영구 true).
-                var live_ids = std.StringHashMap(void).init(allocator);
-                defer live_ids.deinit();
-                for (dev_codes) |dc| live_ids.put(dc.id, {}) catch {};
-                var stale: std.ArrayList([]const u8) = .empty;
-                defer stale.deinit(allocator);
-                var it = module_code_cache.iterator();
-                while (it.next()) |entry| {
-                    if (!live_ids.contains(entry.key_ptr.*)) stale.append(allocator, entry.key_ptr.*) catch {};
-                }
-                for (stale.items) |k| {
-                    if (module_code_cache.fetchRemove(k)) |kv| {
-                        allocator.free(kv.key);
-                        allocator.free(kv.value);
-                    }
-                }
-            }
-            // 2) changed=true 만 새 code 로 value 갱신/추가. changed=false(빈 code)는 기존 실제 code 를
-            //    유지해 캐시 오염을 막는다(initial 은 전부 changed=true 라 채워짐 — 방어적으로 빈 추가).
-            for (dev_codes) |dc| {
-                if (dc.changed) {
-                    if (module_code_cache.getPtr(dc.id)) |vp| {
-                        const code_copy = allocator.dupe(u8, dc.code) catch continue;
-                        allocator.free(vp.*);
-                        vp.* = code_copy;
-                    } else {
-                        const id_copy = allocator.dupe(u8, dc.id) catch continue;
-                        const code_copy = allocator.dupe(u8, dc.code) catch {
-                            allocator.free(id_copy);
-                            continue;
-                        };
-                        module_code_cache.put(id_copy, code_copy) catch {
-                            allocator.free(id_copy);
-                            allocator.free(code_copy);
-                        };
-                    }
-                } else if (!module_code_cache.contains(dc.id)) {
-                    const id_copy = allocator.dupe(u8, dc.id) catch continue;
-                    const code_copy = allocator.dupe(u8, "") catch {
-                        allocator.free(id_copy);
-                        continue;
-                    };
-                    module_code_cache.put(id_copy, code_copy) catch {
-                        allocator.free(id_copy);
-                        allocator.free(code_copy);
-                    };
-                }
+                // The HMR client reloads on unaccepted modules. Filter
+                // emitter-only changes when discovery supplied reparse IDs.
+                event.updates = session.copyChanges(dev_codes, rebuild_result.reparsed_paths) catch |err| blk: {
+                    retry_output = true;
+                    event.success = false;
+                    event.output_error = err;
+                    break :blk null;
+                };
             }
         }
         const delta_ns: u64 = if (delta_timer) |*t| t.read() else 0;
@@ -1776,6 +1472,9 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         // rebuild 이벤트 전송
         if (c.napi_call_threadsafe_function(async_data.rebuild_tsfn, @ptrCast(event), c.napi_tsfn_blocking) != c.napi_ok) {
             event.deinit();
+            retry_output = true;
+        } else if (!retry_output) {
+            if (rebuild_result.module_dev_codes) |codes| session.acceptOutput(codes);
         }
 
         // Issue #1223 Phase 1: diff 기반 재-싱크.
@@ -1796,7 +1495,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             defer stale.deinit(allocator);
             var hit = tracked.keyIterator();
             while (hit.next()) |k| {
-                if (!desired.contains(k.*)) stale.append(allocator, k.*) catch {};
+                if (desired.contains(k.*)) continue;
+                for (async_data.watch_roots) |root| {
+                    if (zntc_lib.server.watch_scan.includesPath(root, k.*, .{
+                        .include = async_data.watch_include,
+                        .exclude = async_data.watch_exclude,
+                    })) break;
+                } else stale.append(allocator, k.*) catch {};
             }
             for (stale.items) |k| tracked.removePath(k);
         }
@@ -1809,14 +1514,6 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         }
         for (rebuild_result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
     }
-
-    // 스레드 종료: TSFN 해제
-    _ = c.napi_release_threadsafe_function(async_data.ready_tsfn, c.napi_tsfn_release);
-    _ = c.napi_release_threadsafe_function(async_data.rebuild_tsfn, c.napi_tsfn_release);
-
-    // worker 종료 — stop_complete set + worker ref 해제. stop 이 아직 ref 를 들고 있으면
-    // 여기선 free 안 되고(refs≥1) stop 의 unref 가 free, stop 이 이미 끝났으면 여기서 free.
-    finishWorker(async_data);
 }
 
 /// handle.getBundleSourceMap() — 번들 전체 sourcemap JSON 을 lazy 생성해 반환.
@@ -2001,7 +1698,6 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
         .ready_tsfn = undefined,
         .rebuild_tsfn = undefined,
         .stop_flag = std.atomic.Value(bool).init(false),
-        .compiled_cache = bundler_mod.CompiledOutputCache.init(native_alloc),
     };
 
     // watchFolders/watchInclude/watchExclude 파싱 (parseBuildOptions 바깥에서 수집)

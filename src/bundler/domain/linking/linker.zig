@@ -13,15 +13,6 @@
 
 const std = @import("std");
 const spin = @import("../../../util/spin_lock.zig");
-/// kill-switch: 보존-hit lNs 변경∪importer 한정 skip 을 끄고 전량 재계산(byte-identical 회귀
-/// 진단/대조용). 설정 시 populateNamespaceAccesses 가 carrier 와 무관하게 모든 모듈 재계산.
-const ns_access_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_NS_ACCESS_SKIP");
-/// kill-switch: 보존-hit lImp(populateImportSymbols) 변경∪importer 한정 skip 끄고 전량 재계산.
-const import_sym_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_IMPORT_SYM_SKIP");
-/// kill-switch: 보존-hit lReExp(populateReExportAliases) 변경∪importer 한정 skip 끄고 전량 재계산.
-const reexport_alias_skip_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_REEXPORT_ALIAS_SKIP");
-/// RFC PR-4 kill-switch is now enforced by the SymbolId naming pass too.
-const cjs_wrap_mangle_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_CJS_WRAP_MANGLE");
 const types = @import("../types.zig");
 const ModuleIndex = types.ModuleIndex;
 const BundlerDiagnostic = types.BundlerDiagnostic;
@@ -79,7 +70,6 @@ const bundler_symbol = @import("../symbol/symbol.zig");
 const rt = @import("../emission/runtime/runtime_helpers.zig");
 const unified_mangler = @import("../../../codegen/unified_mangler.zig");
 const profile = @import("../../../profile.zig");
-const debug_log = @import("../../../debug_log.zig");
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const rt_names = @import("../../../runtime_helper_names.zig");
 const preamble_writer = @import("preamble_writer.zig");
@@ -3996,7 +3986,7 @@ pub const Linker = struct {
         while (rit.next()) |e| {
             const id = e.key_ptr.*;
             if (!self.hasCurrentSymbolId(id)) {
-                debug_log.print(.rename_reuse, "buildRenameSnapshot: invalid exact identity module={d} inner={d}; capture discarded\n", .{ @backingInt(id.module), @backingInt(id.inner) });
+                self.graph.runtime.trace.print(.rename_reuse, "buildRenameSnapshot: invalid exact identity module={d} inner={d}; capture discarded\n", .{ @backingInt(id.module), @backingInt(id.inner) });
                 snap.arena.deinit();
                 return null;
             }
@@ -4852,7 +4842,7 @@ pub const Linker = struct {
                         // share one SymbolId. Keep that identity canonical for
                         // Metro and for the existing wrapper-mangle kill switch.
                         if (m.wrap_kind == .cjs and
-                            (self.graph.resolve_cache.platform == .react_native or cjs_wrap_mangle_disabled.enabled()) and
+                            (self.graph.resolve_cache.platform == .react_native or self.graph.runtime.flags.cjs_wrap_mangle_disabled) and
                             (std.mem.eql(u8, sym_name, "exports") or std.mem.eql(u8, sym_name, "module")))
                         {
                             try reserved.put(self.allocator, sym_name, {});
@@ -5242,8 +5232,8 @@ pub const Linker = struct {
             }
         }
 
-        if (chunk_modules == null and debug_log.enabled(.mangle_dump)) {
-            debug_log.print(.mangle_dump, "module\tsymbol_id\torig\tmangled\tref_count\tkind\tmod_included\n", .{});
+        if (chunk_modules == null and self.graph.runtime.trace.enabled(.mangle_dump)) {
+            self.graph.runtime.trace.print(.mangle_dump, "module\tsymbol_id\torig\tmangled\tref_count\tkind\tmod_included\n", .{});
             for (collected.top_level_candidates) |cand| {
                 const key: unified_mangler.ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
                 const mangled = result.renames.get(key) orelse cand.name;
@@ -5252,7 +5242,7 @@ pub const Linker = struct {
                 if (cand.symbol_id >= sem.symbols.items.len) continue;
                 const sym = &sem.symbols.items[cand.symbol_id];
                 const kind_str = if (sym.synthetic_kind) |sk| @tagName(sk) else "user";
-                debug_log.print(.mangle_dump, "{s}\t{d}\t{s}\t{s}\t{d}\t{s}\t{}\n", .{
+                self.graph.runtime.trace.print(.mangle_dump, "{s}\t{d}\t{s}\t{s}\t{d}\t{s}\t{}\n", .{
                     cand_mod.path,
                     cand.symbol_id,
                     cand.name,
@@ -6515,7 +6505,7 @@ pub const Linker = struct {
         // 가드 G2(변경 모듈 top-level 이름 안정)가 resolveExportChain 의 체인-끝 이름을 안정화
         // → unchanged 모듈의 alias 는 직전 값 유효 → 변경 ∪ importer 만 재계산(byte-identical).
         var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
-            if (!reexport_alias_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+            if (!self.graph.runtime.flags.reexport_alias_skip_disabled) self.carrierRecomputeSet() else null;
         defer if (recompute) |*r| r.deinit(self.allocator);
 
         const count = self.graph.moduleCount();
@@ -6612,7 +6602,7 @@ pub const Linker = struct {
         // source 재파싱(symbol id 변동) 시 importer 의 ib.symbol 이 stale → 변경 ∪ 직접 importer
         // 만 재계산(이슈 #4176 위험#2). chain end 아닌 직접 source 만 읽어 직접 importer 로 충분.
         var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
-            if (!import_sym_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+            if (!self.graph.runtime.flags.import_sym_skip_disabled) self.carrierRecomputeSet() else null;
         defer if (recompute) |*r| r.deinit(self.allocator);
 
         const count = self.graph.moduleCount();
@@ -6712,7 +6702,7 @@ pub const Linker = struct {
         // 직접 importer 로 충분(이슈 #4176 위험#4). carrier=null(fallback)/키 미스/OOM → 전량
         // (recompute=null, fail-safe). RN 같은 namespace-heavy 앱의 warm lNs 절감(web 은 ~0%).
         var recompute: ?std.AutoHashMapUnmanaged(u32, void) =
-            if (!ns_access_skip_disabled.enabled()) self.carrierRecomputeSet() else null;
+            if (!self.graph.runtime.flags.ns_access_skip_disabled) self.carrierRecomputeSet() else null;
         defer if (recompute) |*r| r.deinit(self.allocator);
 
         const mod_count = self.graph.moduleCount();
@@ -7547,7 +7537,7 @@ pub const Linker = struct {
 
     fn assignCjsWrapperParameterAliasesForModule(self: *Linker, module: *const Module) !void {
         const normal_aliasing = self.minify_whitespace and !self.graph.minify_identifiers and
-            self.graph.resolve_cache.platform != .react_native and !cjs_wrap_mangle_disabled.enabled();
+            self.graph.resolve_cache.platform != .react_native and !self.graph.runtime.flags.cjs_wrap_mangle_disabled;
         if (module.wrap_kind != .cjs) return;
         const sem = module.semantic orelse return;
         const exports_preferred = rt_names.NAMES.CJS_WRAPPER_EXPORTS_MIN;

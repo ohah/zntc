@@ -18,6 +18,7 @@
 //!   - references/bun/src/resolver/resolver.zig
 
 const std = @import("std");
+const InputSet = @import("input_set.zig").InputSet;
 const spin = @import("../../../util/spin_lock.zig");
 const types = @import("../types.zig");
 const ModuleType = types.ModuleType;
@@ -27,7 +28,6 @@ const PackageJson = pkg_json.PackageJson;
 const resolve_cache = @import("resolve_cache.zig");
 const profile = @import("../../../profile.zig");
 const module_specifier = @import("../../../module_specifier.zig");
-const debug_log = @import("../../../debug_log.zig");
 
 pub const ResolveResult = struct {
     /// 해석된 절대 파일 경로
@@ -396,6 +396,7 @@ fn shouldCanonicalizePnpmPackageSymlink(logical_path: []const u8, real_path: []c
 }
 
 pub const Resolver = struct {
+    trace: @import("../../ports/runtime.zig").Trace = .{},
     filesystem: fs.FileSystem,
     allocator: std.mem.Allocator,
     /// 조건 세트 (D064: import kind별로 다를 수 있음).
@@ -462,6 +463,7 @@ pub const Resolver = struct {
     /// package.json 파싱 캐시. null 이면 매번 read+parse (테스트용).
     /// 같은 `node_modules/<pkg>/package.json` 을 importer 디렉토리마다 다시 읽지 않게.
     pkg_json_cache: ?*pkg_json.PackageJsonCache = null,
+    inputs: ?*InputSet = null,
     /// NODE_PATH 추가 탐색 경로 (--node-paths). 상위 디렉토리 탐색 실패 시 폴백.
     node_paths: []const []const u8 = &.{},
     /// React Native asset resolver 호환: `name.ext` base 파일이 없어도
@@ -491,6 +493,8 @@ pub const Resolver = struct {
     /// 살고 `url(./logo.png)` 는 죽어서, #4604 가 없애려던 바로 그 "두 철자가 갈린다" 가
     /// 다시 생긴다. 성질이 철자가 아니라 kind 에 속하므로 플래그도 kind 로 둔다.
     url_kind: bool = false,
+    /// CSS URLs and imports are not delivered through the JS HMR registry.
+    track_stylesheet_url: bool = false,
     /// 0.16: fs 연산이 io 를 요구한다. Resolver 는 fs 프로빙이 25+ 메서드에 깊게
     /// 퍼진 stateful 서브시스템이라, public 진입점 `resolve()` 에서 1회 저장한
     /// per-instance io 를 내부 메서드가 self.io 로 읽는다 (전역 아님 — resolve_cache
@@ -967,6 +971,9 @@ pub const Resolver = struct {
             return error.OutOfMemory;
         defer self.allocator.free(joined);
 
+        // A newly created sibling takes precedence over a package or the
+        // unresolved URL previously left verbatim in the stylesheet.
+        if (self.track_stylesheet_url) try self.trackUrl(joined);
         if (!self.fileExists(joined)) return null;
         // 디렉토리 symlink 배제는 `tryResolvePathLike` 와 **같은 헬퍼**를 쓴다. 여기서만
         // 막으면 bare 철자는 살고 `./` 철자는 죽는다 (#4612 리뷰에서 실측).
@@ -989,6 +996,11 @@ pub const Resolver = struct {
         return result;
     }
 
+    fn trackUrl(self: *Resolver, joined: []const u8) ResolveError!void {
+        const inputs = self.inputs orelse return;
+        if (!self.dirExists(joined)) try inputs.add(joined);
+    }
+
     /// `source_dir` 기준으로 지정자를 이어붙여 파일을 찾는다. 못 찾으면 null.
     fn tryJoinedPath(self: *Resolver, source_dir: []const u8, specifier: []const u8) ResolveError!?ResolveResult {
         const joined = blk: {
@@ -999,6 +1011,7 @@ pub const Resolver = struct {
         };
         defer self.allocator.free(joined);
 
+        if (self.track_stylesheet_url and isRelativePath(specifier)) try self.trackUrl(joined);
         return self.tryResolvePathLike(joined);
     }
 
@@ -1010,6 +1023,10 @@ pub const Resolver = struct {
     /// 확장자를 하나씩 붙여서 존재하는 파일을 찾는다.
     /// custom_extensions가 설정되어 있으면 그것을 사용, 아니면 default_extensions.
     fn tryExtensions(self: *Resolver, base: []const u8) ResolveError!?ResolveResult {
+        return self.probeExtensions(base, null);
+    }
+
+    fn probeExtensions(self: *Resolver, base: []const u8, inputs: ?*InputSet) ResolveError!?ResolveResult {
         var scope = profile.begin(.resolve_extensions);
         defer scope.end();
 
@@ -1026,7 +1043,14 @@ pub const Resolver = struct {
             if (stem.len + ext.len > name_buf.len) continue; // NAME_MAX 초과 — 실존 불가
             @memcpy(name_buf[0..stem.len], stem);
             @memcpy(name_buf[stem.len..][0..ext.len], ext);
-            if (!self.fileExistsIn(dir, name_buf[0 .. stem.len + ext.len])) continue;
+            if (!self.fileExistsIn(dir, name_buf[0 .. stem.len + ext.len])) {
+                if (inputs) |set| {
+                    const missing = try std.mem.concat(self.allocator, u8, &.{ base, ext });
+                    defer self.allocator.free(missing);
+                    try set.add(missing);
+                }
+                continue;
+            }
 
             const path = std.mem.concat(self.allocator, u8, &.{ base, ext }) catch return error.OutOfMemory;
             defer self.allocator.free(path);
@@ -1105,9 +1129,9 @@ pub const Resolver = struct {
         defer pj_scope.end();
         if (self.pkg_json_cache) |cache| {
             owned_out.* = null;
-            return cache.getOrParse(self.io, dir_path);
+            return cache.getOrParse(self.io, dir_path, self.inputs);
         }
-        owned_out.* = pkg_json.parsePackageJson(self.filesystem, self.allocator, self.io, dir_path) catch |err| switch (err) {
+        owned_out.* = pkg_json.parseEntry(self.filesystem, self.allocator, self.io, dir_path, self.inputs) catch |err| switch (err) {
             error.FileNotFound => return error.FileNotFound,
             error.IoError => return error.IoError,
             error.JsonParseError => return error.JsonParseError,
@@ -1198,7 +1222,9 @@ pub const Resolver = struct {
         var ext_owned_path: ?[]const u8 = null;
         defer if (ext_owned_path) |p| self.allocator.free(p);
         if (!self.fileExists(abs_path)) {
-            const ext_opt = self.tryExtensions(abs_path) catch return null;
+            // A deleted candidate may reappear while the ESM fallback is active.
+            if (self.inputs) |set| if (!self.dirExists(abs_path)) try set.add(abs_path);
+            const ext_opt = try self.probeExtensions(abs_path, if (std.fs.path.extension(abs_path).len == 0) self.inputs else null);
             const ext_result = ext_opt orelse return null;
             ext_owned_path = ext_result.path;
             resolved_path = ext_result.path;
@@ -1206,8 +1232,10 @@ pub const Resolver = struct {
 
         // Use the same filesystem as package.json and the module loader. A failed
         // probe (including a file of 1024 bytes or more) keeps normal field order.
-        const loaded = self.filesystem.readFile(self.io, self.allocator, resolved_path, CJS_SHIM_MAX_SIZE) catch return null;
-        const content = loaded.contents;
+        // A rejected "main" can become a production shim on the next edit.
+        // Its size is a decision too, even if the bounded read rejects it.
+        if (self.inputs) |inputs| try inputs.add(resolved_path);
+        const content = self.filesystem.readBytes(self.io, self.allocator, resolved_path, CJS_SHIM_MAX_SIZE) catch return null;
         defer self.allocator.free(content);
 
         // production conditional require shim 패턴: `process.env.NODE_ENV` + `require(` 둘 다 등장.
@@ -1366,7 +1394,7 @@ pub const Resolver = struct {
     fn resolveSubpathImports(self: *Resolver, source_dir: []const u8, specifier: []const u8) ResolveError!ResolveResult {
         var current_dir = source_dir;
         while (true) {
-            if (pkg_json.parsePackageJson(self.filesystem, self.allocator, self.io, current_dir)) |*parsed_result| {
+            if (pkg_json.parseTracked(self.filesystem, self.allocator, self.io, current_dir, self.inputs)) |*parsed_result| {
                 var parsed = parsed_result.*;
                 defer parsed.deinit();
 
@@ -1489,7 +1517,7 @@ pub const Resolver = struct {
         var scope = profile.begin(.resolve_file_exists);
         defer scope.end();
         if (file_name.len == 0) return false;
-        var audit = debug_log.auditScope(.resolve_audit);
+        var audit = self.trace.auditScope(.resolve_audit);
         const result: bool = if (self.dir_cache) |cache|
             @constCast(cache).hasFile(dir_path, file_name)
         else blk: {
@@ -1498,7 +1526,7 @@ pub const Resolver = struct {
             const stat = self.filesystem.statFile(self.io, joined) catch break :blk false;
             break :blk stat.kind == .file;
         };
-        if (audit.on) debug_log.print(.resolve_audit, "exists cache={d} hit={d} dir_len={d} name_len={d} ns={d}\n", .{ @intFromBool(self.dir_cache != null), @intFromBool(result), dir_path.len, file_name.len, audit.elapsedNs() });
+        if (audit.on) self.trace.print(.resolve_audit, "exists cache={d} hit={d} dir_len={d} name_len={d} ns={d}\n", .{ @intFromBool(self.dir_cache != null), @intFromBool(result), dir_path.len, file_name.len, audit.elapsedNs() });
         return result;
     }
 

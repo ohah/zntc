@@ -17,6 +17,7 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.loader_overrides = options.loader_overrides;
     graph.public_path = options.public_path;
     graph.project_root = options.project_root;
+    graph.project_root_auto = false;
     graph.asset_names = options.asset_names;
     graph.asset_inline_limit = options.asset_inline_limit;
     graph.asset_registry = options.asset_registry;
@@ -27,6 +28,8 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.ignore_annotations = options.ignore_annotations;
     graph.plugins = options.plugins;
     graph.max_threads = options.max_threads;
+    graph.runtime = options.runtime.snapshot(options.max_threads);
+    graph.resolve_cache.resolver.trace = graph.runtime.trace;
     graph.flow = options.flow;
     graph.jsx_in_js = options.jsx_in_js;
     graph.jsx_runtime = options.jsx_runtime;
@@ -352,4 +355,84 @@ test "incremental module IDs release every partially copied path on allocation f
     try std.testing.checkAllAllocationFailures(a, checkReparsedOwnership, .{ &graph, &ids });
     const unchanged = try copyReparsed(a, &graph, &.{}, null);
     try std.testing.expect(unchanged.count == 0 and unchanged.paths == null);
+}
+
+test "reconfiguring a graph replaces host flags, CPU count and diagnostic sinks" {
+    const port = @import("../ports/runtime.zig");
+    const Probe = struct {
+        writer: std.Io.Writer,
+        warnings: usize = 0,
+        failures: usize = 0,
+        reports: usize = 0,
+
+        fn traceMask() u64 {
+            return @as(u64, 1) << @backingInt(@import("../../debug_category.zig").Category.resolve_audit);
+        }
+        fn flags() port.Flags {
+            return .{ .ns_rewrite_disabled = true, .debug_symbol_coverage = true };
+        }
+        fn cpuCount() ?usize {
+            return 11;
+        }
+        fn emit(ctx: ?*anyopaque, level: port.Level, message: port.Message) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (level) {
+                .warn => self.warnings += 1,
+                .err => self.failures += 1,
+                .raw => {},
+            }
+            self.writer.print("{f}", .{message}) catch unreachable;
+        }
+        fn audit(ctx: ?*anyopaque, phase: port.SymbolAudit, path: []const u8, report: *const port.ExactReport) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (phase == .source_slots and std.mem.eql(u8, path, "example.ts") and report.generated_bindings == 17)
+                self.reports += 1;
+        }
+    };
+    var buffer: [1024]u8 = undefined;
+    var probe: Probe = .{ .writer = .fixed(&buffer) };
+    const a = std.testing.allocator;
+    var rc = @import("../domain/dependency/resolve_cache.zig").ResolveCache.init(a, .{
+        .inputs = @import("../tests/test_helpers.zig").inputs,
+    });
+    defer rc.deinit();
+    var graph = ModuleGraph.init(a, &rc);
+    defer graph.deinit();
+    var options: @import("../composition.zig").BundleOptions = .{
+        .entry_points = &.{"example.ts"},
+        .runtime = .{
+            .flagsFn = Probe.flags,
+            .traceMaskFn = Probe.traceMask,
+            .cpuCountFn = Probe.cpuCount,
+            .diagnostics = .{ .context = &probe, .emitFn = Probe.emit, .auditFn = Probe.audit },
+        },
+    };
+    configureGraph(&graph, &options, .{});
+    try std.testing.expectEqual(@as(usize, 11), graph.runtime.parallelism(graph.max_threads));
+    try std.testing.expect(graph.runtime.flags.ns_rewrite_disabled and graph.runtime.flags.debug_symbol_coverage);
+    const sink = graph.runtime.diagnostics;
+    sink.emit(.warn, "{s} ", .{options.entry_points[0]});
+    sink.emit(.err, "failed\n", .{});
+    sink.audit(.source_slots, "example.ts", &.{ .generated_bindings = 17 });
+    const chunks = @import("../domain/emission/chunks.zig");
+    chunks.warnRscDirectiveConflict(sink, "'use server';", "ignored");
+    try std.testing.expectEqualStrings("example.ts failed\n", probe.writer.buffered());
+    chunks.warnRscDirectiveConflict(sink, "'use client'; \"use server\"; 'use cache';", "example.ts");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, probe.writer.buffered(), "RSC directive conflict"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, probe.writer.buffered(), "(example.ts)"));
+    graph.runtime.trace.print(.metadata_audit, "hidden", .{});
+    rc.resolver.trace.print(.resolve_audit, "probe {d}\n", .{@as(usize, 9)});
+    try std.testing.expect(std.mem.endsWith(u8, probe.writer.buffered(), "[resolve_audit] probe 9\n"));
+    try std.testing.expect(std.mem.indexOf(u8, probe.writer.buffered(), "hidden") == null);
+    options.runtime = .{};
+    options.max_threads = 1;
+    configureGraph(&graph, &options, .{});
+    try std.testing.expectEqual(@as(usize, 1), graph.runtime.parallelism(graph.max_threads));
+    try std.testing.expect(!graph.runtime.flags.ns_rewrite_disabled and !graph.runtime.flags.debug_symbol_coverage);
+    try std.testing.expect(!rc.resolver.trace.enabled(.resolve_audit));
+    graph.runtime.diagnostics.emit(.warn, "stale", .{});
+    graph.runtime.diagnostics.audit(.source_slots, "example.ts", &.{ .generated_bindings = 17 });
+    try std.testing.expectEqual(@as(usize, 1), probe.warnings);
+    try std.testing.expectEqual(@as(usize, 1), probe.failures);
+    try std.testing.expectEqual(@as(usize, 1), probe.reports);
 }

@@ -15,23 +15,10 @@ const Module = @import("../graph/module.zig").Module;
 const WrapperNameError = @import("../graph/module.zig").WrapperNameError;
 const rt = @import("../emission/runtime/runtime_helpers.zig");
 const profile = @import("../../../profile.zig");
-const debug_log = @import("../../../debug_log.zig");
 
 const NsExportPair = Linker.NsExportPair;
 const SharedNsInline = Linker.SharedNsInline;
 const max_chain_depth = 100;
-
-// RFC PR-2 (#3399) kill-switch: env `ZNTC_NO_NS_REWRITE` presence → namespace
-// member-rewrite 강제 비활성 (회귀 시 운영 비상 차단 + measure-first OFF
-// 측정). force-ON 은 *제공하지 않는다* — 비-minify 강제 ON 은 의도적으로
-// 깨진 출력(자기-shadow 무한재귀)을 만들 수 있어 footgun. 활성 여부는
-// `Linker.nsMemberRewriteSafe()` (mangler invariant 기반) 가 단독 결정하고
-// 이 env 는 그것을 덮어 끄기만 한다.
-const ns_rewrite_disabled_env = @import("../../../env_flag.zig").Once("ZNTC_NO_NS_REWRITE");
-
-pub fn nsRewriteDisabled() bool {
-    return ns_rewrite_disabled_env.enabled();
-}
 
 /// Advisory spelling membership for allocation-only tests. It grants no binding
 /// identity; production identity consumers require sharedNamespaceOutputRef.
@@ -367,7 +354,7 @@ pub fn registerNamespaceRewrites(
     // ns-object 불요 (effect −20.6%). 안전성 근거·스코핑은
     // `Linker.nsMemberRewriteSafe` docstring. `ZNTC_NO_NS_REWRITE` 는 회귀 시
     // 강제 비활성(kill-switch) — 안전 경로에서도 끌 수만 있고 켤 수는 없다.
-    const ns_rewrite = !nsRewriteDisabled() and self.nsMemberRewriteSafe();
+    const ns_rewrite = !self.graph.runtime.flags.ns_rewrite_disabled and self.nsMemberRewriteSafe();
 
     // PR #3741 (C7) + #3742 (F3 follow-up): caller-owned nested bindings cache.
     // 같은 importer 의 N 개 ns import → cache 1회 build, 이후 fetch (per-importer 1회).
@@ -796,10 +783,10 @@ pub fn appendSharedNamespacePreambleFiltered(
         // esbuild/rolldown 의 `NAME:()=>VAL` arrow `__export` 보다 per-export ~9 byte 큼
         // (~9 exports 부터 helper 패턴이 더 짧음). 어느 라이브러리에서 격차가 큰지
         // 식별용 — export count 는 `get ` prefix 개수로 근사.
-        if (debug_log.enabled(.ns_inline_audit)) {
+        if (self.graph.runtime.trace.enabled(.ns_inline_audit)) {
             const literal = obj_literal;
             const export_count = std.mem.count(u8, literal, "get ");
-            debug_log.print(.ns_inline_audit, "  - {s}: exports={d} bytes={d}\n", .{
+            self.graph.runtime.trace.print(.ns_inline_audit, "  - {s}: exports={d} bytes={d}\n", .{
                 shared_var_name,
                 export_count,
                 literal.len,

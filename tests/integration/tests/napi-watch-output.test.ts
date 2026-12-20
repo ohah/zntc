@@ -68,6 +68,8 @@ describe('NAPI watch output publication', () => {
       | 'skipInitialOutput'
       | 'sourcemap'
       | 'devMode'
+      | 'reactRefresh'
+      | 'watchFolders'
       | 'collectModuleCodes'
       | 'emitDiskSourcemap'
       | 'format'
@@ -139,6 +141,97 @@ describe('NAPI watch output publication', () => {
       expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toBe('LAST_GOOD');
     });
   }
+
+  test('auxiliary input protection covers the injected runtime in sync and async builds', async () => {
+    const dir = join(fixture.dir, 'node_modules/react-refresh/cjs');
+    mkdirSync(dir, { recursive: true });
+    const runtime = join(dir, 'react-refresh-runtime.development.js');
+    const source = 'exports.tag="ORIGINAL_RUNTIME";';
+    writeFileSync(runtime, source);
+    const opts: BuildOptions = {
+      entryPoints: [entry],
+      platform: 'browser',
+      devMode: true,
+      reactRefresh: true,
+      write: true,
+      outfile: runtime,
+    };
+    expect(() => buildSync(opts)).toThrow('would overwrite input file');
+    expect(readFileSync(runtime, 'utf8')).toBe(source);
+    await expect(build(opts)).rejects.toThrow('would overwrite input file');
+    expect(readFileSync(runtime, 'utf8')).toBe(source);
+  });
+
+  test('auxiliary input runtime edits, removal and restoration replace the full N-API bundle', async () => {
+    const dir = join(fixture.dir, 'node_modules/react-refresh/cjs');
+    mkdirSync(dir, { recursive: true });
+    const runtime = join(realpathSync(dir), 'react-refresh-runtime.development.js');
+    const output = join(outdir, 'bundle.js');
+    writeFileSync(runtime, 'exports.tag="RUNTIME_INITIAL";');
+    await start({ devMode: true, reactRefresh: true, collectModuleCodes: true });
+    expect(readFileSync(output, 'utf8')).toContain('RUNTIME_INITIAL');
+    for (const tag of ['RUNTIME_UPDATED', null, 'RUNTIME_RESTORED']) {
+      const event = await changeFile(runtime, tag && `exports.tag="${tag}";`);
+      expect(event.success).toBe(true);
+      expect(event.graphChanged).toBe(true);
+      expect(event.changed).toContain(runtime);
+      expect(event.outputs).toContain('bundle.js');
+      const bundle = readFileSync(output, 'utf8');
+      if (tag) expect(bundle).toContain(tag);
+      else expect(bundle).not.toContain('RUNTIME_UPDATED');
+    }
+  }, 20000);
+
+  test('auxiliary input from watchFolders survives successive graph rebuilds', async () => {
+    const root = join(realpathSync(fixture.dir), 'extra');
+    mkdirSync(root);
+    const external = join(root, 'external.json');
+    writeFileSync(external, '0');
+    await start({ watchFolders: [root] });
+    for (const contents of ['1', '2', '3']) {
+      const event = await changeFile(external, contents);
+      expect(event.success).toBe(true);
+      expect(event.changed).toContain(external);
+    }
+  }, 20000);
+
+  test('auxiliary input changes invalidate cached entry selection and package metadata', async () => {
+    const dir = join(fixture.dir, 'node_modules/probe');
+    mkdirSync(dir, { recursive: true });
+    const main = join(dir, 'main.cjs');
+    const pkg = join(dir, 'package.json');
+    const output = join(outdir, 'bundle.js');
+    writeFileSync(entry, 'import {value} from "probe";console.log(value);');
+    writeFileSync(pkg, '{"main":"./main.cjs","module":"./esm.js"}');
+    writeFileSync(main, 'module.exports={value:4};');
+    writeFileSync(join(dir, 'prod.cjs'), 'module.exports={value:"PROD_SELECTED"};');
+    writeFileSync(join(dir, 'esm.js'), 'export const value="ESM_SELECTED";');
+    await start({ devMode: true, collectModuleCodes: true });
+    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+    const changed = await changeFile(
+      main,
+      'module.exports = process.env.NODE_ENV ? require("./prod.cjs") : {value:"FALLBACK"};',
+    );
+    expect(changed).toMatchObject({ success: true, graphChanged: true });
+    expect(readFileSync(output, 'utf8')).not.toContain('ESM_SELECTED');
+    expect(readFileSync(output, 'utf8')).toContain('PROD_SELECTED');
+    expect((await changeFile(main, null)).graphChanged).toBe(true);
+    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+    const restored = await changeFile(
+      main,
+      'module.exports = process.env.NODE_ENV ? require("./prod.cjs") : {value:"FALLBACK"};',
+    );
+    expect(restored).toMatchObject({ success: true, graphChanged: true });
+    expect(readFileSync(output, 'utf8')).toContain('PROD_SELECTED');
+    const manifest = await changeFile(pkg, '{"module":"./esm.js"}');
+    expect(manifest).toMatchObject({ success: true, graphChanged: true });
+    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+    writeFileSync(join(dir, 'index.js'), 'export const value="INDEX_FALLBACK";');
+    expect((await changeFile(pkg, null)).graphChanged).toBe(true);
+    expect(readFileSync(output, 'utf8')).toContain('INDEX_FALLBACK');
+    expect((await changeFile(pkg, '{"module":"./esm.js"}')).graphChanged).toBe(true);
+    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+  }, 20000);
 
   test('polyfill creation, edits, deletion and identical restoration require a full reload', async () => {
     const polyfill = join(fixture.dir, 'prelude.js');

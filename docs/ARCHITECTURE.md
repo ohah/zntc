@@ -27,14 +27,33 @@ Entry Points
 ### 번들러의 포트와 어댑터
 
 CLI·N-API·WASM과 개발 서버는 [공개 API](../src/bundler/mod.zig)를 통해 빌드한다.
-[조립 지점](../src/bundler/composition.zig)이 기본 파일시스템과 내장 플러그인, 캐시 구현을
+[조립 지점](../src/bundler/composition.zig)이 기본 파일시스템과 내장 플러그인, 런타임, 캐시 구현을
 선택한다. [빌드](../src/bundler/application/build.zig)는 이 설정을 받아 실행한다.
-호출자는 `BundleOptions.filesystem`과 `module_cache`로 개별 빌드의 구현을 교체할 수 있다.
+호출자는 `BundleOptions.filesystem`과 `module_cache`, `runtime`으로 개별 빌드의 구현을 교체할 수 있다.
 해석기·모듈 그래프·Worker는 같은 입력 제공자를 사용한다. 외부 해석기의 파일시스템이
 다르거나 외부 그래프가 다른 해석기의 캐시를 사용하면 실행 전에 오류를 반환한다.
 직접 `ResolveCache.init`을 호출할 때는 `.inputs = bundler.default_inputs`로 기본 구성을
 선택할 수 있다. 증분 빌드에서 파일시스템을 바꾸려면 먼저 `IncrementalBundler.reset()`을
 호출한다. 이때 그래프가 빌린 경로를 해제한 뒤 해석기와 모듈 캐시를 비운다.
+
+[입력 수집](../src/bundler/application/inputs.zig)은 감시와 출력 보호에 같은 경로 목록을 사용한다.
+해석기는 패키지 메타데이터와 진입점 선택에 사용한 파일을 [캐시와 함께 보관](../src/bundler/domain/dependency/input_set.zig)한다.
+선택되지 않은 CommonJS 후보와 파싱에 실패한 매니페스트도 포함한다. React Refresh 런타임과
+React Native 배율 이미지의 경우 새 파일이 생기면 결과가 달라지는 후보 경로도 등록한다.
+Worker가 종료되기 전에 부모가 해당 경로를 복사한다. 모듈과 보조 입력 양쪽에 해당하는
+파일은 전체 재빌드 대상으로 처리한다. 지연 로딩으로 읽지 않은 진입점도 출력 보호 대상이다.
+
+[공통 증분 세션](../src/bundler/application/incremental.zig)은 CLI, N-API, 개발 서버가 사용하는
+해석기, 모듈 저장소, 그래프, 코드 캐시와 이름 스냅샷을 관리한다. 보조 입력이 바뀌거나
+빌드 오류 후 재시도할 때 이전 해석 결과와 그래프를 함께 버린다. 기본적으로 100회마다
+캐시를 새로 만든다. 각 호스트는 파일 변경 감지와 결과 전달을 담당한다.
+출력에 실패하면 마지막으로 전달한 모듈 코드를 유지하고 다음 변경에서 전체 출력을 요청한다.
+CLI와 N-API는 그래프의 경로가 바뀌어도 사용자가 지정한 감시 폴더의 파일을 유지한다.
+감시 폴더의 포함·제외 규칙은 [공통 스캐너](../src/server/watch_scan.zig)에서 판정한다.
+
+디버그 로그는 [공통 범주](../src/debug_category.zig)를 사용한다. 기본 런타임은 빌드 시작 때
+활성 범주를 읽는다. 도메인은 이 값으로 로그를 걸러 내고 진단 포트로 메시지를 보낸다.
+사용자 런타임은 호스트의 전역 로그 설정을 변경하지 않고 별도의 출력 대상을 지정할 수 있다.
 
 [phases.zig](../src/bundler/application/phases.zig)가 그래프 탐색, 링크, 이름 재사용,
 트리 셰이킹과 출력 준비 순서를 관리한다. 증분 빌드는 변경된 모듈의 ID를 복사한 뒤
@@ -54,6 +73,7 @@ CLI·N-API·WASM과 개발 서버는 [공개 API](../src/bundler/mod.zig)를 통
 | 경계 | 코어가 정하는 계약 | 어댑터 |
 | --- | --- | --- |
 | 입력 | [FileSystem](../src/bundler/ports/filesystem.zig)으로 읽기, 크기 제한, 파일 유무 확인 | [Native의 `RealFS`와 WASM 호스트의 `VirtualFS`](../src/bundler/adapters/filesystem/filesystem.zig) |
+| 실행 환경 | [Runtime](../src/bundler/ports/runtime.zig)이 그래프에 병렬도와 환경 설정을 넘기고 진단을 전달 | [기본 런타임](../src/bundler/adapters/runtime.zig)이 CPU 개수와 환경을 조회하고 경고와 심볼 진단을 출력 |
 | 모듈 캐시 | [ModuleCache](../src/bundler/ports/module_cache.zig)의 load와 store | 호스트가 주입한 구현 또는 [디스크 캐시](../src/bundler/adapters/cache/module_cache.zig). 읽기 실패 시 재파싱하고 저장 실패는 빌드에 영향을 주지 않는다. |
 | 플러그인 | [Plugin](../src/bundler/ports/plugin.zig)과 [ModuleLookup](../src/bundler/domain/types.zig) | 네이티브 훅과 N-API 브리지. manualChunks의 모듈 조회는 콜백이 끝나면 만료된다. |
 | 진단 | [diagnostic_policy.zig](../src/bundler/domain/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정 | CLI 진단, JS 오류 객체, WASM 오류 메시지 |
@@ -85,7 +105,9 @@ JS 플러그인의 컨텍스트 객체는 같은 빌드에서 유지된다. 모�
 변경을 푸시하기 전과 CI에서 `bun run audit:bundler`와 같은 검사를 실행한다.
 [검사기](../scripts/audit-bundler-boundaries.zig)는 Zig 구문 트리에서 테스트 전용
 선언을 구분하고 호스트 역참조, 직접 파일 접근, 링커와 트리 셰이커 사이의 직접 의존,
-훅 수명주기 중복 호출을 검사한다. 실행 시 동작과 포인터 수명은 별도 테스트로 확인한다.
+훅 수명주기 중복 호출을 검사한다. `src`, `packages/core/src`, `packages/wasm/src`에서
+호스트의 증분 상태 직접 관리, 내부 구현으로의 우회 참조와 코어의 직접 로그 출력,
+환경 접근 및 CPU 개수 조회도 검사한다. 실행 시 동작과 포인터 수명은 별도 테스트로 확인한다.
 
 ## 메모리 관리 (파일당 Arena)
 ```

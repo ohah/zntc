@@ -58,6 +58,7 @@ const {
   transpile,
   build,
   buildAppSync,
+  buildInputs,
   buildSync,
   watch,
   envToDefine,
@@ -1070,7 +1071,7 @@ async function runRnBundle(opts, config) {
       files,
       { ...opts, outfile },
       files[0]?.path,
-      [...(result.modulePaths ?? []), ...(result.protectedInputs ?? [])],
+      buildInputs(result),
       mapFile,
       assets,
     );
@@ -1759,11 +1760,7 @@ async function runBundle(opts, config) {
         toDisk ? result.outputFiles : [],
         opts,
         result.outputFiles[0]?.path,
-        [
-          ...(result.modulePaths ?? []),
-          ...(result.protectedInputs ?? []),
-          ...(result.lazySeeds ?? []).map((seed) => seed.path),
-        ],
+        buildInputs(result),
         metadata,
       );
     }

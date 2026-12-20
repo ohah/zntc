@@ -1,8 +1,10 @@
 //! Host composition for the public bundler API. No build policy lives here.
 const build = @import("application/build.zig");
+pub const DiskOutput = @import("adapters/output/disk.zig");
 const Host = struct {
     pub const builtins = @import("adapters/plugin/native.zig").builtins;
     pub const filesystem = @import("adapters/filesystem/filesystem.zig").system;
+    pub const runtime = @import("adapters/runtime.zig").system;
     pub const cache = @import("adapters/cache/module_cache.zig");
 };
 pub const default_inputs = @import("ports/inputs.zig").Inputs{
@@ -23,7 +25,9 @@ pub const RN_DEFAULT_BLOCK_LIST = build.RN_DEFAULT_BLOCK_LIST;
 pub const OutputExports = build.OutputExports;
 pub const ModuleCache = build.ModuleCache;
 pub const MfBundleConfig = build.MfBundleConfig;
-pub const asyncLimitForJobs = build.asyncLimitForJobs;
+pub fn asyncLimitForJobs(max_threads: u32) ?@import("std").Io.Limit {
+    return build.asyncLimitForJobs(max_threads, if (max_threads == 0) Host.runtime.cpuCount() else null);
+}
 pub const BundleResult = build.BundleResult;
 
 test {

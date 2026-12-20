@@ -4,7 +4,6 @@ const std = @import("std");
 const types = @import("../types.zig");
 const ModuleIndex = types.ModuleIndex;
 const runtime_polyfills = @import("polyfill_plan.zig");
-const debug_log = @import("../../../debug_log.zig");
 const module_store = @import("module_store.zig");
 const fs = @import("../../ports/filesystem.zig");
 const MpscChannel = @import("mpsc_channel.zig").MpscChannel;
@@ -22,6 +21,25 @@ const graph_resolve_imports = @import("resolve_imports.zig");
 const graph_cycles = @import("cycles.zig");
 const graph_finalize = @import("finalize.zig");
 
+/// All discovery modes must agree on the entry directory and observed
+/// manifest. The inferred root borrows a prefix of the owned directory.
+fn configureRoots(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !void {
+    if (entry_points.len > 0) {
+        const ed = computeEntryDir(entry_points);
+        const next = if (ed.len == 0) "" else try self.allocator.dupe(u8, ed);
+        if (self.project_root_auto) {
+            self.project_root = "";
+            self.project_root_auto = false;
+        }
+        if (self.entry_dir.len > 0) self.allocator.free(self.entry_dir);
+        self.entry_dir = next;
+    }
+    if (self.project_root.len == 0 and self.entry_dir.len > 0) {
+        self.project_root = try graph_project_root.findTracked(self.filesystem, self.allocator, io, self.entry_dir, &self.resolve_cache.inputs, self.asset_registry != null);
+        self.project_root_auto = true;
+    }
+}
+
 /// 진입점들로부터 모듈 그래프를 구축한다.
 /// Phase 1: 모든 모듈 등록 + 파싱 + import resolve (BFS)
 /// Phase 2: DFS로 exec_index + 순환 감지
@@ -33,23 +51,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
     // Discovery workers must not run the graph-wide wrapper registration (#5604).
     self.wrapper_symbols_registered = false;
 
-    // entry_dir 계산: entry point들의 공통 부모 디렉토리 ([dir] 패턴용).
-    // esbuild `outbase` 자동 추론과 동치 — 모든 entry 의 dirname 의 longest
-    // common parent. 0.16: entry_dir 을 graph-owned 로 dupe (caller entry_points
-    // 수명에 독립 — dangling 방지). 자동 추론 project_root 는 entry_dir 재설정 시 무효화.
-    if (entry_points.len > 0) {
-        const ed = computeEntryDir(entry_points);
-        if (self.entry_dir.len > 0) self.allocator.free(self.entry_dir);
-        self.entry_dir = if (ed.len == 0) "" else (self.allocator.dupe(u8, ed) catch "");
-        if (self.project_root_auto) {
-            self.project_root = "";
-            self.project_root_auto = false;
-        }
-    }
-    if (self.project_root.len == 0 and self.entry_dir.len > 0) {
-        self.project_root = graph_project_root.findProjectRoot(self.filesystem, self.allocator, io, self.entry_dir) catch self.entry_dir;
-        self.project_root_auto = true;
-    }
+    try configureRoots(self, io, entry_points);
 
     // --inject 파일을 먼저 모듈 그래프에 추가
     var inject_indices: std.ArrayList(types.ModuleIndex) = .empty;
@@ -128,7 +130,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         // 회귀(0.15 Thread.Pool 대비, synthreal 500모듈 +8.6% 실측)를 만든다. pending 비-ready
         // 모듈을 ~parallelism*4 청크의 range-task 로 묶어 dispatch 횟수를 N→~chunks 로 줄여
         // amortize 한다. work-stealing(recv 후 신규 모듈 즉시 dispatch)은 청크 단위로 유지.
-        const parallelism: usize = if (self.max_threads != 0) self.max_threads else (std.Thread.getCpuCount() catch 8);
+        const parallelism = self.runtime.parallelism(self.max_threads);
 
         // 초기 알려진 모듈(entries/inject/run-before-main) 청크 dispatch.
         dispatchPendingChunked(self, io, &group, &channel, &spawned_up_to, &inflight, parallelism);
@@ -535,7 +537,7 @@ fn applyRuntimePolyfills(self: *ModuleGraph, io: std.Io, runtime_indices: *std.A
             var aggregate_scope = profile.begin(.graph_runtime_polyfills_aggregate);
             defer aggregate_scope.end();
             for (plan.entry_modules) |module| {
-                try graph_runtime_polyfills.selectModule(self.allocator, &selected, &seen, plan, module, "entry");
+                try graph_runtime_polyfills.selectModule(self.runtime.trace, self.allocator, &selected, &seen, plan, module, "entry");
             }
         },
         .usage => {
@@ -551,7 +553,7 @@ fn applyRuntimePolyfills(self: *ModuleGraph, io: std.Io, runtime_indices: *std.A
                     var module_usage = try runtime_polyfills.collectModuleUsage(self.allocator, m);
                     defer module_usage.deinit(self.allocator);
                     collect_scope.end();
-                    if (!module_usage.isEmpty()) graph_runtime_polyfills.logUsage(m.path, module_usage);
+                    if (!module_usage.isEmpty()) graph_runtime_polyfills.logUsage(self.runtime.trace, m.path, module_usage);
                     try used.merge(self.allocator, module_usage);
                 }
             }
@@ -561,16 +563,16 @@ fn applyRuntimePolyfills(self: *ModuleGraph, io: std.Io, runtime_indices: *std.A
                     .path = candidate.path,
                 };
                 if (used.has(candidate.feature)) {
-                    try graph_runtime_polyfills.selectModule(self.allocator, &selected, &seen, plan, module, candidate.feature);
+                    try graph_runtime_polyfills.selectModule(self.runtime.trace, self.allocator, &selected, &seen, plan, module, candidate.feature);
                 } else {
-                    graph_runtime_polyfills.logUnusedCandidate(candidate);
+                    graph_runtime_polyfills.logUnusedCandidate(self.runtime.trace, candidate);
                 }
             }
         },
     }
 
     for (plan.include) |module| {
-        try graph_runtime_polyfills.selectModule(self.allocator, &selected, &seen, plan, module, "include");
+        try graph_runtime_polyfills.selectModule(self.runtime.trace, self.allocator, &selected, &seen, plan, module, "include");
     }
 
     if (selected.items.len == 0) return;
@@ -586,7 +588,7 @@ fn applyRuntimePolyfills(self: *ModuleGraph, io: std.Io, runtime_indices: *std.A
         }
         try runtime_indices.append(self.allocator, idx);
         try self.runtime_polyfill_roots.append(self.allocator, module.path);
-        graph_runtime_polyfills.logPrelude(plan, module);
+        graph_runtime_polyfills.logPrelude(self.runtime.trace, plan, module);
     }
     try discoverPendingModulesSequential(self, io, discover_start);
 }
@@ -1234,26 +1236,7 @@ pub fn buildIncremental(
     graph_plugins.ensureBuiltinPlugins(self);
     self.wrapper_symbols_registered = false;
 
-    // entry_dir 계산: entry point들의 공통 부모 디렉토리 ([dir] 패턴용).
-    // 매 buildIncremental 시 entry_points 로부터 재계산 — watch 모드에서 entry
-    // 추가/삭제 시 stale 회피 (Issue #65). computeEntryDir 는 O(N) pure fn.
-    // project_root 는 user-set 옵션 (RN/Metro `projectRoot`) 보존을 위해 강제
-    // invalidate 하지 않는다 — 자동 추론은 *최초* 빈 값일 때만.
-    // 0.16: entry_dir graph-owned dupe (free previous → 증분 빌드 leak 방지).
-    // 자동 추론된 project_root 만 entry_dir 재설정 시 무효화(user-set 은 보존).
-    if (entry_points.len > 0) {
-        const ed = computeEntryDir(entry_points);
-        if (self.entry_dir.len > 0) self.allocator.free(self.entry_dir);
-        self.entry_dir = if (ed.len == 0) "" else (self.allocator.dupe(u8, ed) catch "");
-        if (self.project_root_auto) {
-            self.project_root = "";
-            self.project_root_auto = false;
-        }
-    }
-    if (self.project_root.len == 0 and self.entry_dir.len > 0) {
-        self.project_root = graph_project_root.findProjectRoot(self.filesystem, self.allocator, io, self.entry_dir) catch self.entry_dir;
-        self.project_root_auto = true;
-    }
+    try configureRoots(self, io, entry_points);
 
     // --inject 파일을 먼저 모듈 그래프에 추가
     var inject_indices: std.ArrayList(types.ModuleIndex) = .empty;
@@ -1584,21 +1567,7 @@ pub fn buildIncrementalPreserved(
         return fallbackFullRebuild(self, io, entry_points, store, changed_files);
     }
 
-    // entry_dir/project_root 재계산(buildIncremental 와 동일 — 보존 경로도 entry 변경 반영).
-    // entry 변경(추가/삭제)은 아래 "변경 모듈 = 현재 graph 모듈" 가드에서 위상 변화로 잡힌다.
-    if (entry_points.len > 0) {
-        const ed = computeEntryDir(entry_points);
-        if (self.entry_dir.len > 0) self.allocator.free(self.entry_dir);
-        self.entry_dir = if (ed.len == 0) "" else (self.allocator.dupe(u8, ed) catch "");
-        if (self.project_root_auto) {
-            self.project_root = "";
-            self.project_root_auto = false;
-        }
-    }
-    if (self.project_root.len == 0 and self.entry_dir.len > 0) {
-        self.project_root = graph_project_root.findProjectRoot(self.filesystem, self.allocator, io, self.entry_dir) catch self.entry_dir;
-        self.project_root_auto = true;
-    }
+    try configureRoots(self, io, entry_points);
     if (self.source_read_cache == null) self.source_read_cache = self.filesystem.newCache(self.allocator);
     graph_plugins.ensureBuiltinPlugins(self);
     self.wrapper_symbols_registered = false;
@@ -1897,23 +1866,23 @@ fn canPreserveTopology(self: *const ModuleGraph) bool {
 /// `enabled` 가드라 비활성 시 비용 0. 무엇을 풀어야 보존 경로로 진입하는지 식별용
 /// (예: mobile-seller 가 plugin/splitting 등 어느 게이트로 fallback 하는지).
 fn logPreserveFallbackGates(self: *const ModuleGraph) void {
-    if (!debug_log.enabled(.topology_preserve)) return;
+    if (!self.runtime.trace.enabled(.topology_preserve)) return;
     if (!self.dev_mode)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: non-dev\n", .{});
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: non-dev\n", .{});
     if (self.has_unsafe_resolve_id_plugins or self.has_unsafe_load_plugins or self.has_unsafe_transform_plugins)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: unsafe-plugin (resolveId={} load={} transform={}; preserve_safe={})\n", .{ self.has_unsafe_resolve_id_plugins, self.has_unsafe_load_plugins, self.has_unsafe_transform_plugins, self.preserve_safe_plugins });
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: unsafe-plugin (resolveId={} load={} transform={}; preserve_safe={})\n", .{ self.has_unsafe_resolve_id_plugins, self.has_unsafe_load_plugins, self.has_unsafe_transform_plugins, self.preserve_safe_plugins });
     if (self.code_splitting or self.preserve_modules)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: splitting={} preserve_modules={}\n", .{ self.code_splitting, self.preserve_modules });
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: splitting={} preserve_modules={}\n", .{ self.code_splitting, self.preserve_modules });
     if (self.lazy_compilation)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: lazy_compilation\n", .{});
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: lazy_compilation\n", .{});
     if (self.inject_files.len > 0)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: inject_files ({d})\n", .{self.inject_files.len});
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: inject_files ({d})\n", .{self.inject_files.len});
     if (self.worker_entries.items.len > 0)
-        debug_log.print(.topology_preserve, "preserve-fallback gate: worker_entries ({d})\n", .{self.worker_entries.items.len});
+        self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: worker_entries ({d})\n", .{self.worker_entries.items.len});
     if (self.emit_store) |store_ptr| {
         const store: *const @import("../emission/emit_store.zig").EmitStore = @ptrCast(@alignCast(store_ptr));
         if (store.chunks.items.len > 0)
-            debug_log.print(.topology_preserve, "preserve-fallback gate: emit_chunks ({d})\n", .{store.chunks.items.len});
+            self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: emit_chunks ({d})\n", .{store.chunks.items.len});
     }
 }
 

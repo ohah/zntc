@@ -244,6 +244,40 @@ const BundlePublication = struct {
     failure: ?[]const u8 = null,
 };
 
+fn syncBundlePaths(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: *const cli_options.CliOptions,
+    mtimes: *std.StringHashMapUnmanaged(i128),
+    entry: []const u8,
+    paths: ?[]const []const u8,
+) !void {
+    // Reconcile the graph without re-scanning folders or resetting the mtimes
+    // of their files. An edit while a build is running must remain observable.
+    var desired: std.StringHashMapUnmanaged(void) = .empty;
+    defer desired.deinit(allocator);
+    try desired.put(allocator, entry, {});
+    for (paths orelse &.{}) |path| try desired.put(allocator, path, {});
+    var previous = mtimes.keyIterator();
+    while (previous.next()) |p| {
+        if (desired.contains(p.*)) continue;
+        for (opts.watch_roots_list.items) |root| {
+            if (lib.server.watch_scan.includesPath(root, p.*, .{
+                .include = opts.watch_include_list.items,
+                .exclude = opts.watch_exclude_list.items,
+            })) break;
+        } else {
+            const owned = p.*;
+            _ = mtimes.remove(owned);
+            allocator.free(owned);
+        }
+    }
+    var next = desired.keyIterator();
+    while (next.next()) |p| {
+        if (!mtimes.contains(p.*)) watch_cli.upsertMtimePath(allocator, io, mtimes, p.*);
+    }
+}
+
 const BuildPhase = enum { initial, rebuild };
 
 /// Check the whole result before touching any output, including the metafile.
@@ -315,9 +349,7 @@ fn writeBundle(
     if (!split and opts.output_dir == null) disk.explicit_bundle_path = opts.output_file;
     if (opts.input_file) |entry| try disk.protect(entry);
     try disk.protectAll(opts.extra_inputs.items);
-    try disk.protectAll(result.module_paths orelse &.{});
-    try disk.protectAll(result.protected_inputs);
-    try disk.protectAll(result.lazy_seed_paths orelse &.{});
+    try result.protectInputs(&disk);
     if (opts.metafile_path) |file| if (result.metafile_json) |json| try disk.add(file, json, null);
     if (!split and opts.output_file == null) {
         try disk.flush();
@@ -903,9 +935,7 @@ pub fn main(init: std.process.Init) !void {
         };
         defer if (bundle_opts.root_dir) |rd| allocator.free(rd);
 
-        // watch + dev: 초기 빌드에서도 module_codes 수집 (HMR 캐시 초기화용)
         var initial_opts = bundle_opts;
-        if (opts.watch and opts.dev) initial_opts.collect_module_codes = true;
 
         // #4438 디스크 캐시 opt-in: CLI(--disk-cache / --cache-dir <path>) 우선, env
         // (ZNTC_DISK_CACHE) 하위호환. bundler 가 disk_cache_dir 로 내부 store 를 생성/소유하므로
@@ -916,10 +946,13 @@ pub fn main(init: std.process.Init) !void {
             if (dir.len > 0) initial_opts.disk_cache_dir = dir;
         }
 
-        var bundler = Bundler.init(allocator, initial_opts);
-        defer bundler.deinit();
-
-        const result = bundler.bundle(io) catch |err| {
+        var session = lib.bundler.IncrementalBundler.initWatch(allocator, initial_opts, .disk);
+        defer session.deinit();
+        const result = (if (opts.watch) session.build(io, .{}) else blk: {
+            var bundler = Bundler.init(allocator, initial_opts);
+            defer bundler.deinit();
+            break :blk bundler.bundle(io);
+        }) catch |err| {
             if (err == error.ClassHeritageEval)
                 try stderr.print("zntc: ZNTC1512: {s}\n", .{lib.transformer.TransformOptions.class_heritage_eval_msg})
             else if (err == error.LoopDynamicScope)
@@ -1004,43 +1037,10 @@ pub fn main(init: std.process.Init) !void {
 
         // --watch: 파일 변경 감지 후 재번들
         if (opts.watch) {
-            // 증분 빌드용 파싱 캐시 + resolve 캐시 (watch 전체 수명동안 보존)
-            const module_store_mod = @import("zntc_lib").bundler.module_store;
-            var persistent_store = module_store_mod.PersistentModuleStore.init(allocator);
-            defer persistent_store.deinit();
-
-            // dev mode: per-module code 캐시 (HMR diff용)
-            var module_code_cache: std.StringHashMapUnmanaged([]const u8) = .empty;
-            defer {
-                var it = module_code_cache.iterator();
-                while (it.next()) |entry| {
-                    allocator.free(entry.key_ptr.*);
-                    allocator.free(entry.value_ptr.*);
-                }
-                module_code_cache.deinit(allocator);
-            }
-
-            // 초기 빌드의 module_dev_codes로 캐시 초기화 (첫 rebuild부터 HMR diff 가능)
             var recovering = initial.failure != null;
-            if (if (recovering) null else result.module_dev_codes) |codes| {
-                for (codes) |c| {
-                    const id_copy = allocator.dupe(u8, c.id) catch continue;
-                    const code_copy = allocator.dupe(u8, c.code) catch {
-                        allocator.free(id_copy);
-                        continue;
-                    };
-                    module_code_cache.put(allocator, id_copy, code_copy) catch {
-                        allocator.free(id_copy);
-                        allocator.free(code_copy);
-                    };
-                }
+            if (!recovering and opts.watch_json) {
+                if (result.module_dev_codes) |codes| session.acceptOutput(codes);
             }
-            var persistent_resolve_cache = Bundler.initResolveCacheFromOptions(allocator, bundle_opts);
-            defer persistent_resolve_cache.deinit();
-
-            // 첫 빌드 결과의 모듈을 store에 저장 (bundler가 이미 deinit된 후이므로 직접 수집)
-            // 첫 빌드는 module_store 없이 실행되었으므로 두 번째 빌드부터 캐시가 유효함.
-
             // 초기 module_paths에서 mtime 수집
             var mtime_map: std.StringHashMapUnmanaged(i128) = .empty;
             defer {
@@ -1049,14 +1049,7 @@ pub fn main(init: std.process.Init) !void {
                 mtime_map.deinit(allocator);
             }
 
-            // 엔트리 파일도 감시 대상에 추가
-            const entry_dupe = try allocator.dupe(u8, abs_entry);
-            const entry_mtime = watch_cli.bundleInputMtime(io, abs_entry);
-            try mtime_map.put(allocator, entry_dupe, entry_mtime);
-
-            if (result.module_paths) |paths| {
-                for (paths) |p| watch_cli.upsertMtimePath(allocator, io, &mtime_map, p);
-            }
+            try syncBundlePaths(allocator, io, &opts, &mtime_map, abs_entry, result.module_paths);
 
             // --watch-folder: 번들 그래프 밖 루트를 재귀 스캔해 감시 대상에 추가
             for (opts.watch_roots_list.items) |root| {
@@ -1104,21 +1097,16 @@ pub fn main(init: std.process.Init) !void {
                         }
                         entry.value_ptr.* = current_mtime;
                         changed = true;
-                        changed_files.append(allocator, entry.key_ptr.*) catch {};
+                        try changed_files.append(allocator, entry.key_ptr.*);
                     }
                 }
 
                 if (!changed) continue;
 
-                // 재번들 — 증분 빌드: persistent_store + persistent_resolve_cache 재사용
-                // dev mode rebuild에서만 module_codes 수집 (HMR용). 초기 빌드는 false (메모리 절감).
-                var incremental_opts = bundle_opts;
-                incremental_opts.collect_module_codes = opts.dev;
-                incremental_opts.module_store = &persistent_store;
-                var rebundler = Bundler.initWithResolveCache(allocator, incremental_opts, &persistent_resolve_cache);
-                defer rebundler.deinit(); // resolve_cache는 외부 소유이므로 해제 안 됨
-
-                const rebuild_result = rebundler.bundle(io) catch |err| {
+                const rebuild_result = session.build(io, .{
+                    .changed_paths = changed_files.items,
+                    .retry_output = recovering,
+                }) catch |err| {
                     recovering = true;
                     if (opts.watch_json) {
                         try stdout.print("{{\"type\":\"rebuild\",\"success\":false,\"error\":\"{}\"}}\n", .{err});
@@ -1153,73 +1141,29 @@ pub fn main(init: std.process.Init) !void {
 
                     // --dev 모드: 캐시 대비 diff → 변경된 모듈만 updates로 출력
                     if (rebuild_result.module_dev_codes) |dev_codes| {
-                        // 모듈 ID 집합 비교 — 카운트만 비교하면 false positive 가능 (#951)
-                        const graph_changed_flag = recovering or rebuild_result.requiresFullReload(changed_files.items) or blk: {
-                            if (dev_codes.len != module_code_cache.count()) break :blk true;
-                            for (dev_codes) |dc| {
-                                if (!module_code_cache.contains(dc.id)) break :blk true;
-                            }
-                            break :blk false;
-                        };
-                        if (graph_changed_flag) {
+                        if (session.full_reload or session.moduleSetChanged(dev_codes)) {
                             // 모듈 집합 변경 (새 import 추가/삭제) → full reload
                             try stdout.print(",\"graph_changed\":true", .{});
                         } else {
-                            // diff: 캐시와 비교하여 변경된 모듈만 수집
-                            var changed_count: usize = 0;
+                            try stdout.print(",\"updates\":[", .{});
+                            var first = true;
                             for (dev_codes) |dc| {
-                                const cached = module_code_cache.get(dc.id);
-                                if (cached == null or !std.mem.eql(u8, cached.?, dc.code)) {
-                                    changed_count += 1;
+                                if (!session.codeChanged(dc)) continue;
+                                if (!first) try stdout.print(",", .{});
+                                first = false;
+                                try stdout.print("{{\"id\":", .{});
+                                try watch_cli.writeJsonString(stdout, dc.id);
+                                try stdout.print(",\"code\":", .{});
+                                try watch_cli.writeJsonString(stdout, dc.code);
+                                if (dc.map) |m| {
+                                    try stdout.print(",\"map\":", .{});
+                                    try watch_cli.writeJsonString(stdout, m);
                                 }
+                                try stdout.print("}}", .{});
                             }
-
-                            if (changed_count > 0) {
-                                try stdout.print(",\"updates\":[", .{});
-                                var first = true;
-                                for (dev_codes) |dc| {
-                                    const cached = module_code_cache.get(dc.id);
-                                    if (cached == null or !std.mem.eql(u8, cached.?, dc.code)) {
-                                        if (!first) try stdout.print(",", .{});
-                                        first = false;
-                                        try stdout.print("{{\"id\":", .{});
-                                        try watch_cli.writeJsonString(stdout, dc.id);
-                                        try stdout.print(",\"code\":", .{});
-                                        try watch_cli.writeJsonString(stdout, dc.code);
-                                        if (dc.map) |m| {
-                                            try stdout.print(",\"map\":", .{});
-                                            try watch_cli.writeJsonString(stdout, m);
-                                        }
-                                        try stdout.print("}}", .{});
-                                    }
-                                }
-                                try stdout.print("]", .{});
-                            } else {
-                                // 코드 변경 없음 → 빈 updates 배열 (번개가 reload하지 않도록)
-                                try stdout.print(",\"updates\":[]", .{});
-                            }
+                            try stdout.print("]", .{});
                         }
-
-                        // 캐시 업데이트
-                        {
-                            var it = module_code_cache.iterator();
-                            while (it.next()) |entry| {
-                                allocator.free(entry.key_ptr.*);
-                                allocator.free(entry.value_ptr.*);
-                            }
-                            module_code_cache.clearRetainingCapacity();
-                        }
-                        for (dev_codes) |dc| {
-                            const id_copy = allocator.dupe(u8, dc.id) catch continue;
-                            const code_copy = allocator.dupe(u8, dc.code) catch {
-                                allocator.free(id_copy);
-                                continue;
-                            };
-                            module_code_cache.put(allocator, id_copy, code_copy) catch {
-                                allocator.free(id_copy);
-                                allocator.free(code_copy);
-                            };
-                        }
+                        session.acceptOutput(dev_codes);
                     } else {
                         // dev_mode가 아닌 경우 기존 modules 필드 유지 (하위 호환)
                         try stdout.print(",\"modules\":[", .{});
@@ -1236,17 +1180,7 @@ pub fn main(init: std.process.Init) !void {
                 }
                 recovering = published.failure != null;
 
-                // watch 대상 재구축 — 삭제된 모듈 제거 + 새 모듈 추가
-                {
-                    var kit = mtime_map.keyIterator();
-                    while (kit.next()) |k| allocator.free(k.*);
-                    mtime_map.clearRetainingCapacity();
-
-                    watch_cli.upsertMtimePath(allocator, io, &mtime_map, abs_entry);
-                    if (rebuild_result.module_paths) |paths| {
-                        for (paths) |p| watch_cli.upsertMtimePath(allocator, io, &mtime_map, p);
-                    }
-                }
+                try syncBundlePaths(allocator, io, &opts, &mtime_map, abs_entry, rebuild_result.module_paths);
             }
         }
 

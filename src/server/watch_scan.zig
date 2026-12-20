@@ -37,6 +37,25 @@ pub fn passesFilter(rel: []const u8, filter: Filter) bool {
     return true;
 }
 
+/// A file can be owned both by the graph and by an explicit watch folder.
+/// Losing its last graph edge must not discard the folder subscription.
+pub fn includesPath(root: []const u8, path: []const u8, filter: Filter) bool {
+    const prefix = std.mem.trimEnd(u8, root, "/\\");
+    if (path.len <= prefix.len or !std.mem.startsWith(u8, path, prefix)) return false;
+    if (path[prefix.len] != '/' and path[prefix.len] != '\\') return false;
+    const rel = path[prefix.len + 1 ..];
+    return rel.len != 0 and !hasSkippedSegment(rel) and passesFilter(rel, filter);
+}
+
+test "watch folder ownership respects path boundaries and filters" {
+    const filter: Filter = .{ .include = &.{"*.json"}, .exclude = &.{"ignored.json"} };
+    try std.testing.expect(includesPath("/app/", "/app/a.json", filter));
+    try std.testing.expect(!includesPath("/app", "/app/a.js", filter));
+    try std.testing.expect(!includesPath("/app", "/app/ignored.json", filter));
+    try std.testing.expect(!includesPath("/app", "/app2/a.json", filter));
+    try std.testing.expect(!includesPath("/app", "/app/node_modules/a.json", .{}));
+}
+
 /// `root` 아래 파일을 재귀 스캔, 필터 통과한 것마다 `visit(ctx, full_path)` 호출.
 /// visitor는 `true` 반환 시 `full_path` 메모리 소유권을 가져간다 (walker는 free 안 함).
 /// `false` 반환 시 walker가 즉시 free — transient view로만 사용할 때 유용.

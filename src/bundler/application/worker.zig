@@ -116,9 +116,8 @@ pub fn freeWorkerMap(allocator: std.mem.Allocator, map: *WorkerMap) void {
 }
 
 pub const WorkerState = struct {
-    inputs: *std.ArrayList([]const u8),
+    inputs: *@import("inputs.zig").Inputs,
     files: *std.ArrayList(OutputFile),
-    protected_inputs: *std.ArrayList([]const u8),
     active: std.StringHashMapUnmanaged(void) = .empty,
     modules: std.StringHashMapUnmanaged([]const u8) = .empty,
     classic: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -156,8 +155,9 @@ pub fn buildWorkers(self: anytype, io: std.Io, graph: *ModuleGraph, shaker: ?*co
                     return error.InvalidWorkerResolutionFailure;
                 if (shaker) |active| if (!active.isImportRecordLive(module, record_index)) continue;
                 if (std.mem.startsWith(u8, record.specifier, ".") or std.fs.path.isAbsolute(record.specifier)) {
-                    try state.inputs.ensureUnusedCapacity(self.allocator, 1);
-                    state.inputs.appendAssumeCapacity(try std.fs.path.resolve(self.allocator, &.{ std.fs.path.dirname(module.diskPath()) orelse ".", record.specifier }));
+                    const missing = try std.fs.path.resolve(self.allocator, &.{ std.fs.path.dirname(module.diskPath()) orelse ".", record.specifier });
+                    defer self.allocator.free(missing);
+                    try state.inputs.add(missing);
                 }
                 const message = try std.fmt.allocPrint(self.allocator, "Cannot resolve worker module \"{s}\"", .{record.specifier});
                 defer self.allocator.free(message);
@@ -266,7 +266,6 @@ pub fn buildWorkers(self: anytype, io: std.Io, graph: *ModuleGraph, shaker: ?*co
 
 /// Worker 파일을 별도 번들로 빌드한다.
 fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitOptions.Format, parent_graph: *ModuleGraph, explicit_run_before_main: []const []const u8, inline_polyfills: []const EmitOptions.PolyfillEntry, state: *WorkerState) anyerror!?WorkerBuildResult {
-    const worker_inputs = state.inputs;
     var arena = std.heap.ArenaAllocator.init(self.allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -328,16 +327,13 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
         return err;
     };
-    try worker_resolve_cache.pkg_json_cache.appendReadPaths(self.allocator, state.protected_inputs);
-    // The parent watches these paths even when a worker diagnostic blocks
-    // publication. Copy them before the worker arena goes away.
-    try worker_inputs.ensureUnusedCapacity(self.allocator, worker_graph.moduleCount());
-    var worker_modules = worker_graph.modulesIterator();
-    while (worker_modules.next()) |module| {
-        worker_inputs.appendAssumeCapacity(try self.allocator.dupe(u8, module.diskPath()));
-    }
+    // Keep failed worker inputs observable before releasing the child arena.
+    try state.inputs.collectGraph(&worker_graph, .worker);
     try @import("../domain/diagnostic_policy.zig").rejectUnsupportedTransforms(worker_graph.diagnostics.items);
-    if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items)) return null;
+    if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items)) {
+        try state.inputs.resolver.merge(&worker_resolve_cache.inputs);
+        return null;
+    }
 
     const worker_run_before_main = try application.startupOrder(arena_alloc, worker_graph.runtime_polyfill_roots.items, explicit_run_before_main);
     worker_graph.run_before_main_files = worker_run_before_main;
@@ -359,6 +355,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
         return err;
     };
+    try state.inputs.resolver.merge(&worker_resolve_cache.inputs);
     const graph_fatal = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
     const linker_fatal = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
     if (graph_fatal or linker_fatal) return null;

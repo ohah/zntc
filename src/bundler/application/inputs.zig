@@ -1,0 +1,110 @@
+//! One build collects all paths outside the parent HMR registry. A worker
+//! transfers its paths here before releasing its graph and resolver arena.
+const std = @import("std");
+const FileSystem = @import("../ports/filesystem.zig").FileSystem;
+const InputSet = @import("../domain/dependency/input_set.zig").InputSet;
+const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
+const Allocator = std.mem.Allocator;
+
+pub const Inputs = struct {
+    reload: InputSet,
+    resolver: InputSet,
+
+    pub fn init(allocator: Allocator) Inputs {
+        return .{ .reload = .{ .allocator = allocator }, .resolver = .{ .allocator = allocator } };
+    }
+
+    pub fn deinit(self: *Inputs) void {
+        self.reload.deinit();
+        self.resolver.deinit();
+    }
+
+    pub fn add(self: *Inputs, path: []const u8) !void {
+        try self.reload.add(path);
+    }
+
+    pub fn collectGraph(self: *Inputs, graph: *ModuleGraph, role: enum { parent, worker }) !void {
+        if (role == .parent and graph.asset_registry == null) return;
+        var it = graph.modulesIterator();
+        while (it.next()) |module| {
+            if (role == .worker) try self.add(module.diskPath());
+            if (module.asset_data) |asset| {
+                for (asset.scale_inputs) |path| try self.add(path);
+            }
+        }
+    }
+
+    pub fn changed(self: *const Inputs, graph: *const ModuleGraph, files: *const std.StringHashMapUnmanaged(void)) bool {
+        var it = files.keyIterator();
+        while (it.next()) |path| {
+            if (self.reload.paths.contains(path.*) or self.resolver.paths.contains(path.*) or
+                graph.resolve_cache.inputs.paths.contains(path.*)) return true;
+        }
+        return false;
+    }
+
+    /// Keep the lookup path as well as the physical path. A higher-priority
+    /// missing candidate can appear while the fallback is still in use.
+    pub fn readRefresh(self: *Inputs, filesystem: FileSystem, io: std.Io, entry_dir: []const u8) !?[]const u8 {
+        const a = self.reload.allocator;
+        const name = "node_modules/react-refresh/cjs/react-refresh-runtime.development.js";
+        const local = try std.fs.path.join(a, &.{ entry_dir, name });
+        defer a.free(local);
+        for ([_][]const u8{ local, name }) |path| {
+            const real = filesystem.realpath(io, a, path) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                if (err == error.NotFound) {
+                    if (std.fs.path.isAbsolute(path)) {
+                        try self.add(path);
+                    } else if (filesystem.realpath(io, a, ".")) |root| {
+                        defer a.free(root);
+                        const absolute = try std.fs.path.resolve(a, &.{ root, path });
+                        defer a.free(absolute);
+                        try self.add(absolute);
+                    } else |e| if (e == error.OutOfMemory) return e;
+                }
+                continue;
+            };
+            defer a.free(real);
+            if (std.fs.path.isAbsolute(path)) try self.add(path);
+            try self.add(real);
+            return filesystem.readBytes(io, a, real, 1024 * 1024) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                continue;
+            };
+        }
+        return null;
+    }
+
+    /// A disk file may be both an imported module and an auxiliary input.
+    /// Keep it once, in the stronger (full-reload) category. Resolver paths
+    /// form a suffix for the existing protectedInputs API.
+    pub fn snapshot(self: *Inputs, graph: *ModuleGraph, result: anytype) !void {
+        try self.resolver.merge(&graph.resolve_cache.inputs);
+        const a = self.reload.allocator;
+        const aux = try self.reload.ordered();
+        const resolver = try self.resolver.ordered();
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(a);
+        errdefer for (paths.items) |path| a.free(path);
+        try paths.ensureTotalCapacity(a, graph.moduleCount() + aux.len + resolver.len);
+        var it = graph.modulesIterator();
+        while (it.next()) |module| {
+            const path = module.diskPath();
+            if (self.reload.paths.contains(path) or self.resolver.paths.contains(path)) continue;
+            paths.appendAssumeCapacity(try a.dupe(u8, path));
+        }
+        const reload_start = paths.items.len;
+        for (aux) |path| {
+            if (!self.resolver.paths.contains(path)) paths.appendAssumeCapacity(try a.dupe(u8, path));
+        }
+        const resolver_start = paths.items.len;
+        for (resolver) |path| paths.appendAssumeCapacity(try a.dupe(u8, path));
+        if (paths.items.len != 0) {
+            const owned = try paths.toOwnedSlice(a);
+            result.module_paths = owned;
+            result.full_reload_inputs = owned[reload_start..];
+            result.protected_inputs = owned[resolver_start..];
+        }
+    }
+};

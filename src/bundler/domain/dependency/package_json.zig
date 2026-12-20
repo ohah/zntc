@@ -24,6 +24,7 @@
 //!   - references/rolldown/crates/rolldown_resolver/src/resolver_config.rs
 
 const std = @import("std");
+const InputSet = @import("input_set.zig").InputSet;
 const spin = @import("../../../util/spin_lock.zig");
 const fs = @import("../../ports/filesystem.zig");
 
@@ -159,25 +160,7 @@ pub const PackageJsonCache = struct {
         self.cache.deinit(self.allocator);
     }
 
-    /// Resolution may read manifests that are not graph modules. Keep these
-    /// destinations protected even when their contents could not be parsed.
-    pub fn appendReadPaths(self: *PackageJsonCache, allocator: std.mem.Allocator, paths: *std.ArrayList([]const u8)) !void {
-        self.rwlock.lockShared();
-        defer self.rwlock.unlockShared();
-        var it = self.cache.iterator();
-        while (it.next()) |entry| {
-            // Probe candidates can have a file as their parent (ENOTDIR). Only
-            // successful reads, including malformed JSON, are actual inputs.
-            switch (entry.value_ptr.*) {
-                .file_not_found, .io_error => continue,
-                .ok, .parse_error => {},
-            }
-            try paths.ensureUnusedCapacity(allocator, 1);
-            paths.appendAssumeCapacity(try std.fs.path.join(allocator, &.{ entry.key_ptr.*, "package.json" }));
-        }
-    }
-
-    pub fn getOrParse(self: *PackageJsonCache, io: std.Io, pkg_dir_path: []const u8) PkgJsonCacheError!*ParsedPackageJson {
+    pub fn getOrParse(self: *PackageJsonCache, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) PkgJsonCacheError!*ParsedPackageJson {
         // 1. fast path — shared lock 으로 조회.
         {
             self.rwlock.lockShared();
@@ -189,7 +172,7 @@ pub const PackageJsonCache = struct {
         //  error 를 반환하므로 errdefer 가 "성공적으로 캐시한 key" 까지 free 해버려 double-free.)
         var built: ?*ParsedPackageJson = null;
         const new_entry: Entry = blk: {
-            const parsed = parsePackageJson(self.filesystem, self.allocator, io, pkg_dir_path) catch |err| switch (err) {
+            const parsed = parseEntry(self.filesystem, self.allocator, io, pkg_dir_path, inputs) catch |err| switch (err) {
                 error.FileNotFound => break :blk .file_not_found,
                 error.IoError => break :blk .io_error,
                 error.JsonParseError => break :blk .parse_error,
@@ -228,10 +211,33 @@ pub const PackageJsonCache = struct {
 /// `pkg_dir_path` 디렉토리의 package.json 을 읽고 파싱한다. path 기반 시그니처로
 /// fs.zig 추상화 통과 — std.fs.Dir 핸들 의존 제거 (#1921, #1885 Phase 1 완성).
 pub fn parsePackageJson(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8) !ParsedPackageJson {
+    return parseTracked(filesystem, allocator, io, pkg_dir_path, null);
+}
+
+/// Record successful reads even if the manifest is malformed or consulted
+/// outside the shared parser cache (graph metadata and subpath imports).
+pub fn parseTracked(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) !ParsedPackageJson {
+    return parseManifest(filesystem, allocator, io, pkg_dir_path, inputs, false);
+}
+
+/// An existing package directory falls back to index when its manifest
+/// disappears. Retain this dependency until a new manifest can take over.
+pub fn parseEntry(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) !ParsedPackageJson {
+    return parseManifest(filesystem, allocator, io, pkg_dir_path, inputs, true);
+}
+
+fn parseManifest(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet, watch_missing: bool) !ParsedPackageJson {
     const json_path = try std.fs.path.join(allocator, &.{ pkg_dir_path, "package.json" });
     defer allocator.free(json_path);
 
-    const loaded = filesystem.readFile(io, allocator, json_path, 1024 * 1024) catch |err| switch (err) {
+    const read = filesystem.readBytes(io, allocator, json_path, 1024 * 1024);
+    if (inputs) |set| {
+        if (read) |contents| {
+            errdefer allocator.free(contents);
+            try set.add(json_path);
+        } else |err| if (watch_missing or err != error.NotFound) try set.add(json_path);
+    }
+    const bytes = read catch |err| switch (err) {
         fs.FsError.NotFound => return error.FileNotFound,
         fs.FsError.OutOfMemory => return error.OutOfMemory,
         // PermissionDenied / IoError / NotDirectory / IsDirectory 모두 IoError 로 통합 —
@@ -239,9 +245,9 @@ pub fn parsePackageJson(filesystem: fs.FileSystem, allocator: std.mem.Allocator,
         // OutOfMemory 만은 분리해 silent swallow 방지.
         else => return error.IoError,
     };
-    defer allocator.free(loaded.contents);
+    defer allocator.free(bytes);
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, loaded.contents, .{}) catch
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch
         return error.JsonParseError;
 
     const root = parsed.value;

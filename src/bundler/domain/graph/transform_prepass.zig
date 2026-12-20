@@ -59,7 +59,6 @@ const string_escape = @import("../../../string_escape.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const parse_helpers = @import("parse_helpers.zig");
 const injectFlowEnumRuntimeImport = @import("synthetic_imports.zig").injectFlowEnumRuntimeImport;
-const symbol_coverage_env = @import("../../../env_flag.zig").Once("ZNTC_DEBUG_SYMBOL_COVERAGE");
 
 const isFlowPath = parse_helpers.isFlowPath;
 const suppressRuntimeHelperInternalUnresolved = parse_helpers.suppressRuntimeHelperInternalUnresolved;
@@ -18654,6 +18653,7 @@ test "reanalyzed exact prepass audit rejects missing owners and wrong lexical pa
 }
 
 fn printPrepassExact(
+    diagnostics: @import("../../ports/runtime.zig").Diagnostics,
     allocator: std.mem.Allocator,
     module: *const Module,
     root: @import("../../../parser/ast.zig").NodeIndex,
@@ -18673,11 +18673,11 @@ fn printPrepassExact(
         pre_transform_scope_count,
         retained_graph,
     )) orelse return;
-    const coverage = @import("../../../transformer/symbol_coverage.zig");
-    coverage.printExactSourceSlots(module.path, exact);
+    diagnostics.audit(.source_slots, module.path, &exact);
 }
 
 fn auditPrepassExactIfEnabled(
+    diagnostics: @import("../../ports/runtime.zig").Diagnostics,
     allocator: std.mem.Allocator,
     module: *const Module,
     root: ast_mod.NodeIndex,
@@ -18702,12 +18702,13 @@ fn auditPrepassExactIfEnabled(
             &semantic.node_scope_provenance,
             &reanalyzed_unresolved_nodes,
         ) catch |err| {
-            std.debug.print("zntc: symbol-identity-prepass-error {s}: {s}\n", .{ module.path, @errorName(err) });
+            diagnostics.emit(.raw, "zntc: symbol-identity-prepass-error {s}: {s}\n", .{ module.path, @errorName(err) });
             return;
         };
         break :blk &reanalyzed_unresolved_nodes;
     };
     printPrepassExact(
+        diagnostics,
         allocator,
         module,
         root,
@@ -18719,7 +18720,7 @@ fn auditPrepassExactIfEnabled(
     ) catch |err| {
         // An absent report must be distinguishable from a clean report. The
         // integration gate treats this diagnostic as a failure.
-        std.debug.print("zntc: symbol-identity-prepass-error {s}: {s}\n", .{ module.path, @errorName(err) });
+        diagnostics.emit(.raw, "zntc: symbol-identity-prepass-error {s}: {s}\n", .{ module.path, @errorName(err) });
     };
 }
 
@@ -19526,6 +19527,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
         preserve_modules: bool = false,
         code_splitting: bool = false,
         dev_mode: bool = false,
+        runtime: @import("../../ports/runtime.zig").Snapshot = .{},
         transform_options_base: TransformOptions = .{
             .strip_types = true,
             .jsx_runtime = .automatic,
@@ -20886,6 +20888,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
         preserve_modules: bool = false,
         code_splitting: bool = false,
         dev_mode: bool = false,
+        runtime: @import("../../ports/runtime.zig").Snapshot = .{},
         transform_options_base: TransformOptions = .{ .strip_types = true },
         helper_plugin_opts: @import("../../../runtime_helper_modules.zig").SourceOptions = .{},
         plugins: []const plugin_mod.Plugin = &.{},
@@ -21748,6 +21751,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
 
 fn genericPreparedOutputHasNormalForm(
     allocator: std.mem.Allocator,
+    runtime: *const @import("../../ports/runtime.zig").Snapshot,
     source_classes: @import("../../../semantic/class_self_sidecars.zig").Source,
     source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt,
     module: *const Module,
@@ -21863,11 +21867,11 @@ fn genericPreparedOutputHasNormalForm(
     );
     defer report.deinit(allocator);
     const valid = report.hasCompleteOutputIdentityBeforeNames();
-    if (valid and symbol_coverage_env.enabled()) published_exact.* = report.exact;
+    if (valid and runtime.flags.debug_symbol_coverage) published_exact.* = report.exact;
     if (@import("builtin").is_test and !valid) {
         report_mod.printExactRejectedOutput(module.path, report.exact);
         report_mod.printStrict(module.path, &report.strict);
-        std.debug.print("GENERIC_NORMAL_FORM_REJECT file={s} retirement_state_mismatch={d} scope_boundary_missing={d} scope_boundary_mismatch={d}\n", .{ module.path, report.retirement_state_mismatch, report.scope_boundary_missing, report.scope_boundary_mismatch });
+        runtime.diagnostics.emit(.raw, "GENERIC_NORMAL_FORM_REJECT file={s} retirement_state_mismatch={d} scope_boundary_missing={d} scope_boundary_mismatch={d}\n", .{ module.path, report.retirement_state_mismatch, report.scope_boundary_missing, report.scope_boundary_mismatch });
     }
     return valid;
 }
@@ -21908,7 +21912,7 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
     }
     prepared.publish(self.allocator);
     if (published_exact) |exact|
-        @import("../../../transformer/symbol_coverage.zig").printExactPrepass(module.path, exact, true);
+        self.runtime.diagnostics.audit(.retained_prepass, module.path, &exact);
 }
 
 /// A retained graph keeps source SymbolIds, so folding an expression default
@@ -21960,6 +21964,7 @@ fn completeGenericPrepassCandidate(
 ) void {
     const has_normal_form = genericPreparedOutputHasNormalForm(
         arena_alloc,
+        &self.runtime,
         source_classes,
         source_receipt,
         module,
@@ -22397,7 +22402,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const lowered_object_spread_global = can_keep_semantic_graph and has_lowered_object_spread;
     const has_lowered_exponentiation = exponentiation_scan orelse false;
     const lowered_exponentiation_global = can_keep_semantic_graph and has_lowered_exponentiation;
-    const debug_symbol_coverage = symbol_coverage_env.enabled();
+    const debug_symbol_coverage = self.runtime.flags.debug_symbol_coverage;
     const pre_transform_has_scope_history = if (module.semantic) |*sem| sem.scope_history.source_scopes.len != 0 else false;
     // Without a sealed source/history snapshot, treat every current scope as
     // generated and require a reachable owner instead of trusting a positive
@@ -22521,7 +22526,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                 &transformer.explicit_global_reference_nodes,
                 &transformer.reference_origin_map,
             ) catch return;
-            coverage.printSourceScopeOwnerAudit(module.path, source_scope_owner_audit);
+            self.runtime.diagnostics.audit(.source_scope_owners, module.path, &source_scope_owner_audit);
         }
     }
 
@@ -22822,7 +22827,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             else => return,
         };
         if (@import("builtin").is_test)
-            std.debug.print("GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, optimized });
+            self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, optimized });
     }
 
     if (has_ast_plugin_hooks) {
@@ -22941,7 +22946,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         ) catch null;
         if (exact == null or !exact.?.isClean()) {
             if (debug_symbol_coverage) {
-                if (exact) |report| std.debug.print("zntc: contracted-plugin-graph-rejected {s}: {any}\n", .{ module.path, report });
+                if (exact) |report| self.runtime.diagnostics.emit(.raw, "zntc: contracted-plugin-graph-rejected {s}: {any}\n", .{ module.path, report });
             }
             candidate_diagnosed.* = true;
             failRetainedGraphRefresh(
@@ -23061,7 +23066,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                 null;
             const exact = exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null;
             if (debug_symbol_coverage and exact != null and !exact.?.isClean())
-                std.debug.print("zntc: selective-class-certificate-exact-rejected {s}: {any}\n", .{ module.path, exact.? });
+                self.runtime.diagnostics.emit(.raw, "zntc: selective-class-certificate-exact-rejected {s}: {any}\n", .{ module.path, exact.? });
             if (demand) |verified| {
                 if (exact != null and exact.?.isClean()) {
                     if (verified.extends) retained_helper_demands.extends = false;
@@ -23210,6 +23215,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             }
         }
         auditPrepassExactIfEnabled(
+            self.runtime.diagnostics,
             arena_alloc,
             module,
             root,

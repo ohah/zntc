@@ -1027,7 +1027,7 @@ pub const DevServer = struct {
 
         for (initial_paths) |p| {
             watcher.addPath(p) catch {};
-            if (initial == .build_error) watcher.notifyOnRecovery(p);
+            if (initial == .build_error or inc_bundler.isAuxiliary(p)) watcher.notifyOnRecovery(p);
         }
 
         // root_dir의 CSS 파일을 watch 대상에 추가
@@ -1197,10 +1197,12 @@ pub const DevServer = struct {
                 }
             }
 
-            // CSS 변경 → 번들 재빌드 없이 css-update 전송
+            // Standalone stylesheets can update directly. A CSS file read by
+            // a worker or another auxiliary input must rebuild its parent.
             var has_css = false;
+            var needs_bundle = false;
             for (changed_paths.items) |cp| {
-                if (std.mem.endsWith(u8, cp, ".css")) {
+                if (std.mem.endsWith(u8, cp, ".css") and !inc_bundler.isAuxiliary(cp)) {
                     has_css = true;
                     const rel = if (root_real) |root| blk: {
                         if (std.mem.startsWith(u8, cp, root)) {
@@ -1215,17 +1217,11 @@ pub const DevServer = struct {
                     const css_msg = std.fmt.bufPrint(&msg_buf, "{{\"type\":\"css-update\",\"file\":\"/{s}\"}}", .{rel}) catch continue;
                     self.ws_clients.broadcast(self.io, css_msg);
                     self.routineLog("  [hmr] css update: {s}\n", .{std.fs.path.basename(cp)});
+                } else {
+                    needs_bundle = true;
                 }
             }
-
-            var has_non_css = false;
-            for (changed_paths.items) |cp| {
-                if (!std.mem.endsWith(u8, cp, ".css")) {
-                    has_non_css = true;
-                    break;
-                }
-            }
-            if (has_css and !has_non_css) continue;
+            if (has_css and !needs_bundle) continue;
 
             // bundle_build_started 이벤트
             const build_id = self.loadSeq();
@@ -1236,11 +1232,7 @@ pub const DevServer = struct {
                 } else |_| {}
             }
 
-            // 증분 재번들: watcher 가 감지한 변경 path set 을 그대로 전달 →
-            // IncrementalBundler 가 graph_discover 의 stat skip + dev_mode 패키지
-            // (skip_bundle_output, sourcemap.lazy) 자동 적용. NAPI watch (watch.zig:1135-1142)
-            // 와 동일 패턴. emit_concat (~38ms) + emit_sourcemap_finalize (~19ms) 절감.
-            // 0.16: std.time.nanoTimestamp 제거 → Io.Timestamp(awake 단조시계).
+            // The shared session checks auxiliary inputs before applying graph hints.
             const build_start_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
             const rebuild_result = inc_bundler.rebuildWithChanges(self.io, &changed_set) catch IncrementalBundler.RebuildResult.fatal;
             const build_duration_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(self.io, .awake).toNanoseconds() - build_start_ns)) / std.time.ns_per_ms;
@@ -1328,6 +1320,7 @@ pub const DevServer = struct {
                     watcher.clearPaths();
                     for (result.paths) |p| {
                         watcher.addPath(p) catch {};
+                        if (inc_bundler.isAuxiliary(p)) watcher.notifyOnRecovery(p);
                     }
                     for (css_paths.items) |p| {
                         watcher.addPath(p) catch {};

@@ -222,7 +222,11 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             // RN scale variants (@2x, @3x): asset_registry 활성화 시에만 스캔.
             // 기본 URL 출력 모드에서는 variant가 의미 없음 (런타임이 해석 안 함).
             const scales_result = if (self.asset_registry != null)
-                collectScaleVariants(self.filesystem, arena_alloc, io, module.path, logical_name_without_ext, ext, self.asset_names, dir, primary_scale) catch ScaleCollection{ .scales = &.{1}, .variants = &.{} }
+                collectScaleVariants(self.filesystem, arena_alloc, io, module.diskPath(), logical_name_without_ext, ext, self.asset_names, dir, primary_scale) catch {
+                    self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, .parse, "Cannot track asset scale inputs", null);
+                    module.state = .ready;
+                    return;
+                }
             else
                 ScaleCollection{ .scales = &.{1}, .variants = &.{} };
 
@@ -233,6 +237,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                 .ext = ext,
                 .scales = scales_result.scales,
                 .scale_variants = scales_result.variants,
+                .scale_inputs = scales_result.candidates,
                 // 이 시점 module.loader 는 아직 원본(.file/.copy) — 아래 asset_registry 분기가
                 // .javascript 로 전환하기 전이다. reparse 가 복원할 원본 loader 를 보존.
                 .original_loader = module.loader,

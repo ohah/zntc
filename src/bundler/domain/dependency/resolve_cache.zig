@@ -25,7 +25,6 @@ const ImportKind = types.ImportKind;
 const pkg_json = @import("package_json.zig");
 const css_scanner = @import("css_scanner.zig");
 const profile = @import("../../../profile.zig");
-const debug_log = @import("../../../debug_log.zig");
 
 /// 타겟 플랫폼. codegen.Platform을 번들러 전체에서 공유.
 pub const Platform = @import("../../../codegen/codegen.zig").Platform;
@@ -183,6 +182,9 @@ pub const ResolveCache = struct {
     realpath_cache: resolver_mod.RealpathCache,
     /// package.json 파싱 캐시 — 디렉토리당 1회 read+parse (importer 디렉토리마다 재파싱 방지).
     pkg_json_cache: pkg_json.PackageJsonCache,
+    // Cache hits replay decisions without repeating the underlying reads.
+    // Keep their dependencies until the same cache is invalidated.
+    inputs: @import("input_set.zig").InputSet,
 
     /// 패키지 디렉토리별 browser 필드 override 캐시 (disabled + string remap).
     /// pkg_dir_path → BrowserOverrides (null 이면 browser 필드 없음).
@@ -407,6 +409,7 @@ pub const ResolveCache = struct {
             .packages_external = options.packages_external,
             .dir_cache = resolver_mod.DirEntryCache.init(allocator, options.inputs.filesystem),
             .realpath_cache = resolver_mod.RealpathCache.init(allocator, options.inputs.filesystem),
+            .inputs = .{ .allocator = allocator },
             .pkg_json_cache = pkg_json.PackageJsonCache.init(allocator, options.inputs.filesystem),
             .browser_overrides_cache = .empty,
             .conditions_import = cond_import,
@@ -437,6 +440,7 @@ pub const ResolveCache = struct {
         self.dir_cache.deinit();
         self.realpath_cache.deinit();
         self.pkg_json_cache.deinit();
+        self.inputs.deinit();
 
         // 캐시된 cache_key 만 free — value 의 path/resolve_dir 는 path_pool 소유 (자동 reclaim).
         for (&self.cache_shards) |*shard| {
@@ -630,43 +634,25 @@ pub const ResolveCache = struct {
         // `url_kind` 는 **철자와 무관하게 kind 만** 본다 — `url(./x)` 도 URL 참조라
         // 디렉토리가 대상이 될 수 없다. `url_relative`(탐색 순서) 와 축이 다르다.
         local_resolver.url_kind = isUrlRelativeKind(kind);
+        local_resolver.track_stylesheet_url = kind == .css_url or kind == .css_import;
         local_resolver.url_relative = std.mem.eql(u8, effective_spec, specifier) and
             urlRelativeFor(kind, specifier) and
             !self.hasFallbackDisable(specifier);
-        local_resolver.dir_cache = &self.dir_cache;
-        local_resolver.realpath_cache = &self.realpath_cache;
-        local_resolver.pkg_json_cache = &self.pkg_json_cache;
-        // Never clear the shared directory cache: concurrent resolutions may
-        // still borrow its entries. This retry alone observes fresh filesystem
-        // metadata; successful workers and ordinary negative hits are intact.
-        if (retry_worker_negative) local_resolver.dir_cache = null;
-        if (!thread_safe) {
-            // 단일 스레드: self.resolver의 conditions를 직접 교체 후 복원.
-            // ⚠️ dir_cache/pkg_json_cache 는 주입하지 않는다 — 이 경로(link 단계 재해석)가
-            // 유일하게 남은 fresh-stat 경로다. 붙이면 watch 재빌드가 무효화 API 없는
-            // 이전 빌드 스냅샷을 보고 새로 만든 파일을 "없다" 고 답한다.
-            self.resolver.conditions = local_resolver.conditions;
-            self.resolver.url_relative = local_resolver.url_relative;
-            self.resolver.url_kind = local_resolver.url_kind;
+        // Use a local resolver even on the linking thread. It must see fresh
+        // stats, but every read must be attributed to the same cache owner.
+        local_resolver.inputs = &self.inputs;
+        if (thread_safe or retry_worker_negative) {
+            if (!retry_worker_negative) local_resolver.dir_cache = &self.dir_cache;
+            local_resolver.realpath_cache = &self.realpath_cache;
+            local_resolver.pkg_json_cache = &self.pkg_json_cache;
         }
-        // `url_relative` 는 **per-resolve** 상태라 공유 인스턴스에 남기지 않는다 (#4612).
-        // 매 resolve 직전에 항상 대입되므로 현재 오동작은 없지만, 같은 필드를
-        // save/clear/restore 하는 `Resolver.applyFallback` 과 비대칭이면 다음에 이 필드를
-        // 읽는 코드가 생겼을 때 조용히 이전 호출의 값을 본다.
-        //
-        // `conditions` 는 여기서 건드리지 않는다 — 복원 대상이 아니라 kind 별로 갈아끼우는
-        // 기존 계약이고, 이 변경의 범위 밖이다.
-        defer if (!thread_safe) {
-            self.resolver.url_relative = false;
-            self.resolver.url_kind = false;
-        };
-        const resolve_ptr = if (thread_safe or retry_worker_negative) &local_resolver else &self.resolver;
+        const resolve_ptr = &local_resolver;
 
         const result = blk: {
             var resolver_scope = profile.begin(.resolve_resolver);
             defer resolver_scope.end();
-            var audit = debug_log.auditScope(.resolve_audit);
-            defer if (audit.on) debug_log.print(.resolve_audit, "resolve bare={d} spec_len={d} src_len={d} ns={d}\n", .{ @intFromBool(!resolver_mod.isRelativeOrAbsolute(effective_spec)), effective_spec.len, source_dir.len, audit.elapsedNs() });
+            var audit = self.resolver.trace.auditScope(.resolve_audit);
+            defer if (audit.on) self.resolver.trace.print(.resolve_audit, "resolve bare={d} spec_len={d} src_len={d} ns={d}\n", .{ @intFromBool(!resolver_mod.isRelativeOrAbsolute(effective_spec)), effective_spec.len, source_dir.len, audit.elapsedNs() });
             break :blk resolve_ptr.resolve(io, source_dir, effective_spec) catch |err| switch (err) {
                 error.ModuleNotFound, error.MappedTargetNotFound => {
                     var store_scope = profile.begin(.resolve_cache_store);
@@ -915,7 +901,7 @@ pub const ResolveCache = struct {
     /// 키 prefix 로 분류: "./foo" → path-key, 나머지는 bare module key (#1530).
     fn buildBrowserOverrides(self: *ResolveCache, io: std.Io, pkg_dir_path: []const u8) ?BrowserOverrides {
         // pkg_json_cache 가 소유 — 여기서 deinit 하지 않는다 (디렉토리당 1회 parse 재사용).
-        const parsed = self.pkg_json_cache.getOrParse(io, pkg_dir_path) catch return null;
+        const parsed = self.pkg_json_cache.getOrParse(io, pkg_dir_path, &self.inputs) catch return null;
         const browser_map = parsed.pkg.browser_map orelse return null;
         const browser_obj = browser_map.object;
 

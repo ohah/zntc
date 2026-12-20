@@ -343,6 +343,7 @@ pub fn emitAssetRegistryCall(
 pub const ScaleCollection = struct {
     scales: []const u32,
     variants: []const Module.ScaleVariant,
+    candidates: []const []const u8 = &.{},
 };
 
 pub const ScaleInfo = struct {
@@ -391,6 +392,10 @@ pub fn collectScaleVariants(
     var scale_list: std.ArrayList(u32) = .empty;
     defer scale_list.deinit(alloc);
 
+    // The parse arena retains even absent siblings. Creating a new scale
+    // changes the generated registry entry without touching the primary file.
+    var candidates: std.ArrayList([]const u8) = .empty;
+    defer candidates.deinit(alloc);
     var variants: std.ArrayList(Module.ScaleVariant) = .empty;
     defer variants.deinit(alloc);
 
@@ -403,14 +408,11 @@ pub fn collectScaleVariants(
         const variant_name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ variant_basename, ext });
         defer alloc.free(variant_name);
         const variant_path = try std.fs.path.join(alloc, &.{ fs_dir, variant_name });
-        defer alloc.free(variant_path);
-
+        const primary = scale == primary_scale and std.mem.eql(u8, variant_path, abs_path);
+        if (!primary) try candidates.append(alloc, variant_path);
         filesystem.access(io, variant_path) catch continue;
         try scale_list.append(alloc, scale);
-
-        if (scale == primary_scale and std.mem.eql(u8, variant_path, abs_path)) {
-            continue;
-        }
+        if (primary) continue;
 
         const loaded = filesystem.readFile(io, alloc, variant_path, 100 * 1024 * 1024) catch continue;
         const hash = contentHash(loaded.contents);
@@ -430,6 +432,7 @@ pub fn collectScaleVariants(
     return ScaleCollection{
         .scales = try scale_list.toOwnedSlice(alloc),
         .variants = try variants.toOwnedSlice(alloc),
+        .candidates = try candidates.toOwnedSlice(alloc),
     };
 }
 
