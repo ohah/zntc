@@ -1477,6 +1477,78 @@ test "linkDependency: out-of-bounds dep is no-op" {
     try std.testing.expectEqual(@as(usize, 0), graph.getModule(@fromBackingInt(@intCast(0))).?.dependencies.items.len);
 }
 
+test "renumber authenticates installed helper headers before moving any cache owner" {
+    const a = std.testing.allocator;
+    const helpers = @import("test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "one.js", "export const one = 1;");
+    try writeFile(tmp.dir, "two.js", "export const two = 2;");
+    const one = try helpers.absPath(&tmp, "one.js");
+    defer a.free(one);
+    const two = try helpers.absPath(&tmp, "two.js");
+    defer a.free(two);
+    const cache_root = try helpers.absPath(&tmp, "cache");
+    defer a.free(cache_root);
+    var disk = try @import("../adapters/cache/disk_module_store.zig").DiskModuleStore.init(a, cache_root);
+    defer disk.deinit();
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var cold = ModuleGraph.init(a, &cache);
+    defer cold.deinit();
+    var warm = ModuleGraph.init(a, &cache);
+    defer warm.deinit();
+    for ([_]*ModuleGraph{ &cold, &warm }) |graph| {
+        graph.bindModuleCache(&disk);
+        graph.disk_load_enabled = true;
+        graph.disk_options_hash = 17;
+        graph.disk_compiler_build_id = 31;
+        graph.transform_options_base.unsupported = @import("../../transformer/compat.zig").fromESTarget(.es5);
+        try graph.build(std.testing.io, &.{ one, two });
+    }
+    const provider = warm.moduleAtMut((warm.lexical_tdz_builtin orelse return error.MissingExpectedTdzProvider).module_index).?;
+    const saved = provider.runtime_helper_cache_source orelse return error.MissingActualDiskSourceReceipt;
+    const original_address = @intFromPtr(provider);
+    const path = provider.path;
+    var foreign = provider.*;
+    const reverse = &[_][]const u8{ two, one };
+    for (0..7) |mutation| {
+        const receipt = &provider.runtime_helper_cache_source.?;
+        switch (mutation) {
+            0 => receipt.module_domain = &foreign,
+            1 => receipt.ast_domain = &foreign.ast.?,
+            2 => receipt.semantic_domain = &foreign.semantic.?,
+            3 => receipt.owner = .unassigned,
+            4 => receipt.arena_domain = cold.modules.at(0).parse_arena.?,
+            5 => receipt.cache_key ^= 1,
+            6 => receipt.winning_source = try provider.parse_arena.?.allocator().dupe(u8, provider.source),
+            else => unreachable,
+        }
+        const before = receipt.*;
+        try std.testing.expectError(error.InvalidDiskSourceOwner, renumber_mod.renumberModulesDeterministically(&warm, reverse));
+        try std.testing.expect(warm.modules.at(0).index == warm.path_to_module.get(one).?);
+        try std.testing.expect(warm.moduleAtMut(warm.path_to_module.get(path).?).? == provider);
+        try std.testing.expect(std.meta.eql(before, receipt.*));
+        receipt.* = saved;
+    }
+    try renumber_mod.renumberModulesDeterministically(&warm, reverse);
+    const moved = warm.moduleAtMut(warm.path_to_module.get(path).?).?;
+    try std.testing.expect(@intFromPtr(moved) != original_address);
+    const actual = moved.runtime_helper_cache_source orelse return error.MissingActualDiskSourceReceipt;
+    try std.testing.expect(actual.module_domain == moved);
+    try std.testing.expect(actual.ast_domain == &moved.ast.?);
+    try std.testing.expect(actual.semantic_domain == &moved.semantic.?);
+    try std.testing.expectEqual(saved.owner, actual.owner);
+    try std.testing.expectEqual(saved.cache_key, actual.cache_key);
+    try std.testing.expect(actual.nodes.ptr == saved.nodes.ptr and actual.symbol_ids.ptr == saved.symbol_ids.ptr);
+    var store = module_store_mod.PersistentModuleStore.init(a);
+    defer store.deinit();
+    store.putModule(path, moved, 1);
+    const cached = store.getIfFresh(path, 1) orelse return error.MissingStoredProvider;
+    try std.testing.expect(cached.module.runtime_helper_cache_source == null);
+    try std.testing.expect(moved.runtime_helper_cache_source == null);
+}
+
 test "renumber: empty graph is no-op" {
     const alloc = std.testing.allocator;
     var cache = resolve_cache_mod.ResolveCache.init(alloc, .{

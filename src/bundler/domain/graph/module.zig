@@ -608,8 +608,8 @@ pub const Module = struct {
     legacy_default_names: []const @import("legacy_default_names.zig").Receipt = &.{},
     runtime_helper_cache_source: ?RuntimeHelperCacheSource = null,
     /// Arena-owned proof from this Module's actual decoded source installation.
-    /// Never serialized or transferred to another Module owner.
-    self_namespace_source_receipt: ?*const @import("../emission/runtime/self_namespace_ast.zig").RestoredSourceReceipt = null,
+    /// A graph renumber moves the same owner. A store transfer expires it.
+    self_namespace_source_receipt: ?*@import("../emission/runtime/self_namespace_ast.zig").RestoredSourceReceipt = null,
     /// Immutable lexical public-key facts from the original parser view. Owned
     /// by parse_arena; retained by PersistentModuleStore, rebuilt on disk load.
     cjs_public_facade_keys: ?*const @import("../symbol/cjs_public_facade_keys.zig").Registry = null,
@@ -1810,6 +1810,7 @@ pub const Module = struct {
     pub fn deinit(self: *Module, allocator: std.mem.Allocator) void {
         if (self.codegen_output_domain) |domain| domain.destroy();
         self.codegen_output_domain = null;
+        self.runtime_helper_cache_source = null;
         self.self_namespace_source_receipt = null;
         self.dependencies.deinit(allocator);
         self.importers.deinit(allocator);

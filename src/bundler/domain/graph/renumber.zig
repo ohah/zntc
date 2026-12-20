@@ -22,7 +22,27 @@ const profile = @import("../../../profile.zig");
 /// 대조/진단용). fast-path 는 self-verifying 이라 정상 동작엔 영향 없음.
 const renumber_identity_fastpath_disabled = @import("../../../env_flag.zig").Once("ZNTC_NO_RENUMBER_FASTPATH");
 
-pub const RenumberError = error{ RenumberIncomplete, InvalidQuotedExportOrigin, OutOfMemory };
+pub const RenumberError = error{ RenumberIncomplete, InvalidQuotedExportOrigin, InvalidDiskSourceOwner, OutOfMemory };
+
+/// A receipt describes the installation, before later passes may have grown
+/// the backing arrays. Only its original owner may move the embedded headers.
+fn validateDiskSourceOwner(module: *const @import("module.zig").Module) RenumberError!void {
+    if (module.runtime_helper_cache_source == null and module.self_namespace_source_receipt == null) return;
+    const arena = module.parse_arena orelse return error.InvalidDiskSourceOwner;
+    const ast = if (module.ast) |*value| value else return error.InvalidDiskSourceOwner;
+    const semantic = if (module.semantic) |*value| value else return error.InvalidDiskSourceOwner;
+    if (semantic.owner_token == .unassigned) return error.InvalidDiskSourceOwner;
+    if (module.runtime_helper_cache_source) |*receipt| {
+        if (receipt.module_domain != module or receipt.ast_domain != ast or receipt.semantic_domain != semantic or
+            receipt.arena_domain != arena or receipt.owner != semantic.owner_token or receipt.cache_key != module.disk_cache_key or
+            !std.meta.eql(receipt.winning_source, module.source)) return error.InvalidDiskSourceOwner;
+    }
+    if (module.self_namespace_source_receipt) |receipt| {
+        if (receipt.module != module or receipt.index != module.index or receipt.arena != arena or
+            receipt.owner != semantic.owner_token or receipt.key != module.disk_cache_key or
+            !std.meta.eql(receipt.winning_source, module.source)) return error.InvalidDiskSourceOwner;
+    }
+}
 
 pub fn renumberModulesDeterministically(
     self: *ModuleGraph,
@@ -109,6 +129,7 @@ pub fn renumberModulesDeterministically(
     // repaired merely because its bytes happen to match.
     for (0..old_count) |old_i| {
         const module = self.modules.at(old_i);
+        try validateDiskSourceOwner(module);
         for (module.export_bindings) |binding| {
             if (binding.public_key_origin) |origin| {
                 const ast = if (module.ast) |*actual| actual else return error.InvalidQuotedExportOrigin;
@@ -181,6 +202,15 @@ pub fn renumberModulesDeterministically(
     for (0..old_count) |new_i| {
         const old_module = self.modules.at(new_to_old[new_i]);
         const moved = new_list.at(new_i);
+        if (moved.runtime_helper_cache_source) |*receipt| {
+            receipt.module_domain = moved;
+            receipt.ast_domain = &moved.ast.?;
+            receipt.semantic_domain = &moved.semantic.?;
+        }
+        if (moved.self_namespace_source_receipt) |receipt| {
+            receipt.module = moved;
+            receipt.index = moved.index;
+        }
         if (moved.ast) |*new_ast| {
             const old_ast = &old_module.ast.?;
             for (moved.export_bindings) |*binding| if (binding.public_key_origin) |*origin| {
