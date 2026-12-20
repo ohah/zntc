@@ -36,9 +36,14 @@ pub fn clockIo() ?std.Io {
     return dlog_io;
 }
 
-/// 활성 카테고리 bitmask. enum 값을 비트 인덱스로 사용.
-/// N-API builds may add debug categories from multiple threads.
-var enabled_mask: std.atomic.Value(u64) = .init(0);
+// 활성 카테고리 bitmask. enum 값을 비트 인덱스로 사용.
+// N-API builds may add debug categories from multiple threads.
+// wasm32 lacks native 64-bit atomics. All categories fit in one word.
+comptime {
+    if (@typeInfo(Category).@"enum".field_names.len > @bitSizeOf(usize))
+        @compileError("debug categories exceed the target's atomic word size");
+}
+var enabled_mask: std.atomic.Value(usize) = .init(0);
 
 /// 활성 여부 조회. hot path 에서 호출 가능 (single u64 AND).
 pub fn enabled(cat: Category) bool {
@@ -52,7 +57,7 @@ pub fn addFromCsv(csv: []const u8) void {
     var it = std.mem.splitScalar(u8, csv, ',');
     while (it.next()) |name| {
         if (Category.fromString(name)) |c| {
-            _ = enabled_mask.fetchOr(@as(u64, 1) << @backingInt(c), .monotonic);
+            _ = enabled_mask.fetchOr(@as(usize, 1) << @backingInt(c), .monotonic);
         }
     }
 }
@@ -61,7 +66,7 @@ pub fn addFromCsv(csv: []const u8) void {
 pub fn addCategories(names: []const []const u8) void {
     for (names) |name| {
         if (Category.fromString(name)) |c| {
-            _ = enabled_mask.fetchOr(@as(u64, 1) << @backingInt(c), .monotonic);
+            _ = enabled_mask.fetchOr(@as(usize, 1) << @backingInt(c), .monotonic);
         }
     }
 }
