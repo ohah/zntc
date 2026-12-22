@@ -2,7 +2,7 @@
 //!
 //! `packages/core/src/napi_entry.zig` 의 `napi_register_module_v1` 가 `exports`
 //! 에 set 하는 함수 이름과, `packages/core/index.ts` 의 `interface NativeModule`
-//! 멤버가 1:1 로 일치해야 한다. 두 사이트는 별개 파일에 hand-maintain 되므로
+//! 멤버(상속한 `EnvironmentBinding` 포함)가 1:1 로 일치해야 한다. 두 사이트는 별개 파일에 hand-maintain 되므로
 //! 한쪽만 수정하면 컴파일은 통과하고 **runtime 에서만** `TypeError:
 //! ensureNative().X is not a function` 으로 터진다.
 //!
@@ -43,7 +43,25 @@ fn parseNapiExports(
     }
 }
 
-/// TS interface 본문에서 멤버 이름을 추출. `interface NativeModule {` 본문 안에서
+const InterfaceHeader = struct { parents: []const u8, body_start: usize };
+
+/// `interface Name {` 또는 `interface Name extends A, B {` 의 헤더를 찾는다.
+/// `parents` 는 `extends` 뒤의 원문이고, 상속이 없으면 빈 문자열이다.
+fn findTsInterface(source: []const u8, interface_name: []const u8) !InterfaceHeader {
+    var marker_buf: [128]u8 = undefined;
+    // 뒤 공백까지 비교해야 `NativeModuleOptions` 같은 다른 이름에 걸리지 않는다.
+    const marker = try std.fmt.bufPrint(&marker_buf, "interface {s} ", .{interface_name});
+    const header_start = (std.mem.indexOf(u8, source, marker) orelse return error.InterfaceNotFound) + marker.len;
+    const brace = std.mem.indexOfScalarPos(u8, source, header_start, '{') orelse return error.InterfaceNotFound;
+    const header = std.mem.trim(u8, source[header_start..brace], " \t\r\n");
+    const keyword = "extends ";
+    return .{
+        .parents = if (std.mem.startsWith(u8, header, keyword)) header[keyword.len..] else "",
+        .body_start = brace + 1,
+    };
+}
+
+/// TS interface 본문에서 멤버 이름을 추출. `interface NativeModule` 본문 안에서
 /// 각 줄의 첫 식별자가 `:` / `(` / `?:` / `?(` 로 끝나면 멤버.
 /// 주석 (`//`, `/**`, `*`) 과 빈 줄은 스킵. nested object literal 의 inner 필드는
 /// depth 추적으로 무시 (NativeModule 의 method 만 잡음).
@@ -53,9 +71,7 @@ fn parseTsInterface(
     list: *std.ArrayList([]const u8),
     allocator: std.mem.Allocator,
 ) !void {
-    var marker_buf: [128]u8 = undefined;
-    const marker = try std.fmt.bufPrint(&marker_buf, "interface {s} {{", .{interface_name});
-    const body_start = (std.mem.indexOf(u8, source, marker) orelse return error.InterfaceNotFound) + marker.len;
+    const body_start = (try findTsInterface(source, interface_name)).body_start;
     var depth: usize = 1;
     var i: usize = body_start;
     var body_end = body_start;
@@ -158,6 +174,20 @@ test "schema diff: NAPI exports == TS NativeModule members" {
     try parseTsInterface(ts_source, "NativeModule", &ts_names, allocator);
     try std.testing.expect(ts_names.items.len > 0);
 
+    // 상속한 멤버도 같은 native 객체에서 호출한다. 부모가 바뀌면 여기서 멈춰
+    // 새 부모의 소스를 추가하게 한다 — 조용히 건너뛰면 검사가 비게 된다.
+    try std.testing.expectEqualStrings("EnvironmentBinding", (try findTsInterface(ts_source, "NativeModule")).parents);
+    const env_source = try std.Io.Dir.cwd().readFileAlloc(
+        std.testing.io,
+        "packages/core/src/load-env.ts",
+        allocator,
+        std.Io.Limit.limited(1024 * 1024),
+    );
+    defer allocator.free(env_source);
+    const own_count = ts_names.items.len;
+    try parseTsInterface(env_source, "EnvironmentBinding", &ts_names, allocator);
+    try std.testing.expect(ts_names.items.len > own_count);
+
     // 1. NAPI export 가 TS NativeModule 에 모두 존재해야 함.
     for (napi_names.items) |napi_name| {
         if (contains(ts_names.items, napi_name)) continue;
@@ -223,4 +253,25 @@ test "parseTsInterface: basic extraction with methods and nested object" {
     try std.testing.expectEqualStrings("tokenize", list.items[1]);
     try std.testing.expectEqualStrings("benchmark", list.items[2]);
     try std.testing.expectEqualStrings("watch", list.items[3]);
+}
+
+test "findTsInterface: heritage clause and similarly named interfaces" {
+    const source =
+        \\interface NativeModuleOptions { x: number }
+        \\interface NativeModule extends Base, Other {
+        \\  own(): void;
+        \\}
+        \\interface Base {
+        \\  inherited(): void;
+        \\}
+    ;
+    try std.testing.expectEqualStrings("Base, Other", (try findTsInterface(source, "NativeModule")).parents);
+    try std.testing.expectEqualStrings("", (try findTsInterface(source, "Base")).parents);
+    try std.testing.expectError(error.InterfaceNotFound, findTsInterface(source, "Missing"));
+
+    var list: std.ArrayList([]const u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try parseTsInterface(source, "NativeModule", &list, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), list.items.len);
+    try std.testing.expectEqualStrings("own", list.items[0]);
 }
