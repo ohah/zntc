@@ -61,7 +61,9 @@ Env 로딩 순서는 `.env`, `.env.local`, `.env.{mode}`, `.env.{mode}.local`이
 
 앱 root에 `postcss.config.{js,mjs,cjs,json}` 또는 `.postcssrc*`가 있으면 Vite처럼
 imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mjs`에
-`@tailwindcss/postcss` 플러그인을 설정하면 동작한다.
+`@tailwindcss/postcss` 플러그인을 설정하면 동작한다. `zntc dev`에서는 플러그인이 읽었다고
+알린 파일(인라인된 partial, 클래스를 스캔한 JS/HTML 등)을 앱 root 안에서 수정하면 그 파일에
+의존하는 CSS도 다시 만든다.
 
 `zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 런타임 stack trace는
 source map을 적용해 가능한 경우 원본 `main.ts:line:column` 위치로 보여준다.

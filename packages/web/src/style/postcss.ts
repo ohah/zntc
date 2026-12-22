@@ -3,6 +3,7 @@ import { basename, join, relative, resolve } from 'node:path';
 
 import { writeOutputArtifacts } from '@zntc/core';
 import { joinUrl } from '../url.ts';
+import { type StylesheetGraph, toApplicationInputs } from './dependencies.ts';
 import { collectAppFiles, type NodeRequire, requireFromAppRoot } from './loader.ts';
 
 // 순서는 zntc.mjs L892-902 와 동일 — postcss.config.* 이 .postcssrc.* 보다 우선.
@@ -160,6 +161,8 @@ export interface RunPostcssIfConfiguredResult {
   /** issue #3850 — PostCSS message 의 dir-dep tracking. tailwind v4 의
    *  @source "../html" 같은 directory watch. */
   dirDeps: Set<string>;
+  /** The same inputs, kept per stylesheet. */
+  graph: StylesheetGraph;
 }
 
 export async function runPostcssIfConfigured(
@@ -184,11 +187,12 @@ export async function runPostcssIfConfigured(
 ): Promise<RunPostcssIfConfiguredResult> {
   const deps = new Set<string>();
   const dirDeps = new Set<string>();
+  const graph: StylesheetGraph = new Map();
   let loaded: LoadedPostcss | null;
   if (override) {
     // explicit override path. plugins 가 빈 배열이면 PostCSS process 자체 skip
     // (Vite 식 'explicit no-op' — auto-discover 로 fallback 안 함).
-    if (override.plugins.length === 0) return { deps, dirDeps };
+    if (override.plugins.length === 0) return { deps, dirDeps, graph };
     // postcss 자체만 require (app-first / fallback-second).
     // issue #3851 — override.root 가 있으면 그것 use, 아니면 root.
     const requireBase = override.root ?? root;
@@ -205,7 +209,7 @@ export async function runPostcssIfConfigured(
       if (logLevel !== 'silent') {
         console.error('[postcss] override path: postcss require 실패 — skip');
       }
-      return { deps, dirDeps };
+      return { deps, dirDeps, graph };
     }
     const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
     loaded = {
@@ -221,7 +225,7 @@ export async function runPostcssIfConfigured(
     // monorepo root 에 postcss 미설치 가능 — module resolve 는 app root 기준).
     loaded = await loadPostcssConfig(cssAutoDiscoverRoot ?? root, configEnv, fallbackRequire, root);
   }
-  if (!loaded) return { deps, dirDeps };
+  if (!loaded) return { deps, dirDeps, graph };
   const cssFiles = collectAppFiles(cssDir, { skipDir, predicate: isCssFile });
   const outputs = await Promise.all(
     cssFiles.map(async (file) => {
@@ -233,7 +237,11 @@ export async function runPostcssIfConfigured(
       });
       // issue #3850 — PostCSS message 의 deps/dirDeps 수집. tailwind @source
       // 등 dir-dep watch trigger 정합.
-      collectPostcssMessages(result.messages, deps, dirDeps);
+      const inputs = { files: new Set<string>(), dirs: new Set<string>() };
+      collectPostcssMessages(result.messages, inputs.files, inputs.dirs);
+      graph.set(file, inputs);
+      for (const dep of inputs.files) deps.add(dep);
+      for (const dir of inputs.dirs) dirDeps.add(dir);
       const path = relative(cssDir, file);
       const css = { path, contents: Buffer.from(result.css) };
       return result.map
@@ -244,7 +252,17 @@ export async function runPostcssIfConfigured(
   // Preprocessing mutates only the private working tree, including maps.
   writeOutputArtifacts(outputs.flat(), { entryPoints: [], outdir: cssDir });
   logPostcssProcessed(logLevel, cssFiles.length, loaded.configFile);
-  return { deps, dirDeps };
+  return { deps, dirDeps, graph };
+}
+
+/** One stylesheet to process again after an edit. */
+export interface StylesheetUpdate {
+  /** Path in the application, even when the stylesheet itself is generated. */
+  path: string;
+  /** Source text of a generated stylesheet, which has no file at `path`. */
+  contents?: string;
+  /** Leave the published files alone when the output is the same as before. */
+  onlyIfChanged?: boolean;
 }
 
 export interface AppDevPostcssOptions {
@@ -257,7 +275,8 @@ export interface AppDevPostcssOptions {
   configEnv: ConfigEnv;
   logLevel: string | undefined;
   base: string | undefined;
-  changedPath?: string | null;
+  /** Process only these stylesheets. Omitted or null processes all of them. */
+  stylesheets?: readonly StylesheetUpdate[] | null;
   fallbackRequire: NodeRequire;
   /** caller-side pre-warm 으로 전달되는 PostCSS override (RFC #3833 v3 D1a''
    *  Phase 2). build path 의 `runPostcssIfConfigured` 와 동일 시맨틱 — truthy
@@ -288,12 +307,16 @@ export interface AppDevPostcssResult {
   dirDeps: Set<string>;
   primaryHref: string | null;
   processed: number;
+  /** Inputs of each stylesheet processed by this call. */
+  graph: StylesheetGraph;
+  /** Requested stylesheets that were published. Empty when none were requested. */
+  updated: string[];
 }
 
 /**
  * Dev 모드 — `root` 의 CSS 파일들을 `outdir` 의 같은 rel path 로 emit (postcss
- * pipeline 적용). config 없으면 첫 CSS 의 primaryHref 만 반환. 단일 변경 (.css)
- * 이면 해당 파일만 reprocess, 그 외엔 전체.
+ * pipeline 적용). config 없으면 첫 CSS 의 primaryHref 만 반환. `stylesheets` 를
+ * 주면 그 파일만 reprocess, 그 외엔 전체.
  */
 export async function runPostcssForAppDev(
   options: AppDevPostcssOptions,
@@ -304,7 +327,7 @@ export async function runPostcssForAppDev(
     configEnv,
     logLevel,
     base,
-    changedPath = null,
+    stylesheets = null,
     fallbackRequire,
     postcssOverride = null,
     skipPostcssRun = false,
@@ -328,6 +351,8 @@ export async function runPostcssForAppDev(
   const deps = new Set<string>();
   const dirDeps = new Set<string>();
   let primaryHref: string | null = null;
+  const graph: StylesheetGraph = new Map();
+  const unprocessed = { deps, dirDeps, processed: 0, graph, updated: [] };
   // Validate the whole mirror before replacing any stylesheet. Temporary inputs
   // and their original paths can refer to different inodes.
   const protectedInputs = options.protectedInputs ?? collectAppFiles(root, { skipDir: outdir });
@@ -343,6 +368,23 @@ export async function runPostcssForAppDev(
       },
     );
   }
+  // PostCSS 가 할 일이 없을 때 sourceRoot 의 .css 를 그대로 outdir 으로 copy.
+  function mirrorUnprocessed(): AppDevPostcssResult {
+    const allCssFiles = collectAppFiles(mirrorRoot, { skipDir: outdir, predicate: isCssFile });
+    // ⚠️ mirrorRoot(= temp root) 와 앱 루트는 기준이 다르다. 각자 자기 기준의 rel path 로
+    // 비교하지 않으면 영영 매칭되지 않아 outdir 미러가 갱신되지 않는다. (#4675)
+    const requested = stylesheets && new Set(stylesheets.map(({ path }) => relative(root, path)));
+    const files = requested
+      ? allCssFiles.filter((file) => requested.has(relative(mirrorRoot, file)))
+      : allCssFiles;
+    mirror(files);
+    const updated = requested ? files.map((file) => join(root, relative(mirrorRoot, file))) : [];
+    // cssDeps: raw root 의 .css path — watch trigger 정합 (사용자 file edit 감지).
+    const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
+    for (const f of watchCssFiles) deps.add(resolve(f));
+    if (watchCssFiles[0]) primaryHref = joinUrl(base, relative(root, watchCssFiles[0]));
+    return { ...unprocessed, primaryHref, updated };
+  }
   // issue #3847 — controller 의 prepare 가 이미 PostCSS 처리 (auto-discover
   // 또는 override) 했음을 caller 가 알린 경우 redundant PostCSS pass 차단.
   // 단 file mirror 는 유지 — 기존 runPostcssForAppDev 가 outdir 에 emit 하는
@@ -357,7 +399,7 @@ export async function runPostcssForAppDev(
     const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
     for (const f of watchCssFiles) deps.add(resolve(f));
     if (watchCssFiles[0]) primaryHref = joinUrl(base, relative(root, watchCssFiles[0]));
-    return { deps, dirDeps, primaryHref, processed: 0 };
+    return { ...unprocessed, primaryHref };
   }
   // override 가 있으면 자동발견 skip. plugins.length === 0 면 explicit no-op
   // (build path 의 runPostcssIfConfigured 와 동일 시맨틱).
@@ -365,26 +407,8 @@ export async function runPostcssForAppDev(
   // 있으면 그것 사용 (monorepo edge).
   const configPath = postcssOverride ? null : findPostcssConfig(cssAutoDiscoverRoot ?? root);
   if (!configPath && !postcssOverride) {
-    // #3858/#3861 — PostCSS config 없을 때도 mirror sourceRoot (또는 root) 의
-    // .css 를 outdir 으로 copy. drain 의 rebuildAppDevCss 가 changedPath 명시 +
-    // PostCSS no-op 시 outdir 갱신 보장 — 신규 raw .css 가 outdir 에 도달.
-    const mirrorBase = mirrorRoot;
-    const allCssFiles = collectAppFiles(mirrorBase, { skipDir: outdir, predicate: isCssFile });
-    // ⚠️ `p` 는 mirrorBase(= temp root) 기준 경로, `changedPath` 는 앱 루트 기준이다.
-    // 둘 다 `root` 로 빼면 temp root 쪽이 `../../…` 가 되어 **영영 매칭되지 않는다** —
-    // 그러면 targets 가 비어 outdir 미러가 갱신되지 않는다. 아래 `!loaded` 분기와 같은
-    // 방식으로, 각자 자기 기준으로 rel 을 뽑아 비교한다. (#4675)
-    const changedRel =
-      changedPath && changedPath.endsWith('.css') ? relative(root, changedPath) : null;
-    const targets = changedRel
-      ? allCssFiles.filter((p) => p === changedPath || relative(mirrorBase, p) === changedRel)
-      : allCssFiles;
-    mirror(targets);
-    // cssDeps: raw root 의 .css path — watch trigger 정합 (사용자 file edit 감지).
-    const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
-    for (const f of watchCssFiles) deps.add(resolve(f));
-    if (watchCssFiles[0]) primaryHref = joinUrl(base, relative(root, watchCssFiles[0]));
-    return { deps, dirDeps, primaryHref, processed: 0 };
+    // #3858/#3861 — PostCSS config 없을 때도 outdir 갱신 보장 — 신규 raw .css 가 도달.
+    return mirrorUnprocessed();
   }
 
   let loaded: LoadedPostcss | null;
@@ -397,7 +421,7 @@ export async function runPostcssForAppDev(
       const allCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
       for (const f of allCssFiles) deps.add(resolve(f));
       if (allCssFiles[0]) primaryHref = joinUrl(base, relative(root, allCssFiles[0]));
-      return { deps, dirDeps, primaryHref, processed: 0 };
+      return { ...unprocessed, primaryHref };
     }
     // issue #3851 — override.root 가 있으면 그것 use, 아니면 root.
     const requireBase = postcssOverride.root ?? root;
@@ -412,7 +436,7 @@ export async function runPostcssForAppDev(
       if (logLevel !== 'silent') {
         console.error('[postcss] override path (dev): postcss require 실패 — skip');
       }
-      return { deps, dirDeps, primaryHref, processed: 0 };
+      return { ...unprocessed, primaryHref };
     }
     const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
     loaded = {
@@ -427,51 +451,49 @@ export async function runPostcssForAppDev(
   }
   if (!loaded) {
     // #3858/#3861 — postcss config 발견됐어도 plugins=[] / no-op 인 경우.
-    // mirror sourceRoot 의 changedPath (또는 전체) 를 outdir 으로 copy —
-    // drain 의 신규 .css 가 outdir 도달 보장. 위 `!configPath && !postcssOverride`
-    // 분기 의 mirror logic 과 동형.
-    const mirrorBase = mirrorRoot;
-    const allCssFiles = collectAppFiles(mirrorBase, { skipDir: outdir, predicate: isCssFile });
-    // changedPath 는 raw root path, p 는 mirrorBase (tempRoot or root) path.
-    // 같은 rel path 비교 — mirrorBase 기준 p 의 rel == root 기준 changedPath 의 rel.
-    const changedRel =
-      changedPath && changedPath.endsWith('.css') ? relative(root, changedPath) : null;
-    const targets = changedRel
-      ? allCssFiles.filter((p) => relative(mirrorBase, p) === changedRel)
-      : allCssFiles;
-    mirror(targets);
-    const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
-    for (const f of watchCssFiles) deps.add(resolve(f));
-    if (watchCssFiles[0]) primaryHref = joinUrl(base, relative(root, watchCssFiles[0]));
-    return { deps, dirDeps, primaryHref, processed: 0 };
+    return mirrorUnprocessed();
   }
   if (loaded.configFile) deps.add(resolve(loaded.configFile));
   else if (configPath) deps.add(resolve(configPath));
 
   const allCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
-  const targets =
-    changedPath && changedPath.endsWith('.css') && allCssFiles.includes(changedPath)
-      ? [changedPath]
-      : allCssFiles;
+  const updated: string[] = [];
+  const known = new Set(allCssFiles);
+  const targets: readonly StylesheetUpdate[] = stylesheets
+    ? stylesheets.filter(({ path, contents }) => contents !== undefined || known.has(path))
+    : allCssFiles.map((path) => ({ path }));
 
   const outputs = await Promise.all(
-    targets.map(async (file) => {
+    targets.map(async ({ path: file, contents, onlyIfChanged }) => {
       const outputRel = relative(root, file);
       const outputPath = join(outdir, outputRel);
-      const input = readFileSync(file, 'utf8');
+      const input = contents ?? readFileSync(file, 'utf8');
       const result = await loaded.postcss(loaded.plugins).process(input, {
         ...loaded.options,
         from: file,
         to: outputPath,
       });
       deps.add(resolve(file));
-      collectPostcssMessages(result.messages, deps, dirDeps);
+      const inputs = { files: new Set<string>(), dirs: new Set<string>() };
+      collectPostcssMessages(result.messages, inputs.files, inputs.dirs);
+      graph.set(file, inputs);
       const css = { path: outputRel, contents: Buffer.from(result.css) };
+      // The private tree holds the previous output, before any URL rewriting.
+      const previous = join(mirrorRoot, outputRel);
+      if (onlyIfChanged && hasTempRoot && existsSync(previous)) {
+        if (css.contents.equals(readFileSync(previous))) return [];
+      }
+      if (stylesheets) updated.push(file);
       return result.map
         ? [css, { path: outputRel + '.map', contents: Buffer.from(result.map.toString()) }]
         : [css];
     }),
   );
+  const processedGraph = toApplicationInputs(graph, root, mirrorRoot, outdir);
+  for (const { files: inputs, dirs } of processedGraph.values()) {
+    for (const dep of inputs) deps.add(dep);
+    for (const dir of dirs) dirDeps.add(dir);
+  }
   const files = outputs.flat();
   const entryPoints = [...protectedInputs, ...allCssFiles, ...deps];
   // (#4679) The bundler reads the processed temporary tree after an edit.
@@ -493,6 +515,13 @@ export async function runPostcssForAppDev(
   );
   if (allCssFiles.length > 0) primaryHref = joinUrl(base, relative(root, allCssFiles[0]!));
 
-  logPostcssProcessed(logLevel, targets.length, loaded.configFile);
-  return { deps, dirDeps, primaryHref, processed: targets.length };
+  if (targets.length > 0) logPostcssProcessed(logLevel, targets.length, loaded.configFile);
+  return {
+    deps,
+    dirDeps,
+    primaryHref,
+    processed: targets.length,
+    graph: processedGraph,
+    updated,
+  };
 }

@@ -188,17 +188,20 @@ export function buildCssModuleProxy(
  * HTML 의 `<link href=\"x.module.css\">` 는 일반 CSS 로 취급되므로 skip.
  */
 export function rewriteCssModuleReferences(sourceFiles: readonly string[]): void {
-  const pattern = /(["'])([^"']+\.module\.css)([?#][^"']*)?\1/g;
   for (const source of sourceFiles) {
-    if (/\.html?$/i.test(source)) continue;
     const input = readFileSync(source, 'utf8');
-    if (!input.includes('.module.css')) continue;
-    const output = input.replace(
-      pattern,
-      (_match, quote, spec, suffix = '') => `${quote}${spec}.js${suffix}${quote}`,
-    );
+    const output = redirectCssModuleReferences(source, input);
     if (output !== input) writeFileSync(source, output);
   }
+}
+
+/** `source` 의 내용 `input` 에서 CSS Module import 를 proxy 로 바꾼 결과. */
+export function redirectCssModuleReferences(source: string, input: string): string {
+  if (/\.html?$/i.test(source) || !input.includes('.module.css')) return input;
+  return input.replace(
+    /(["'])([^"']+\.module\.css)([?#][^"']*)?\1/g,
+    (_match, quote, spec, suffix = '') => `${quote}${spec}.js${suffix}${quote}`,
+  );
 }
 
 export interface TransformCssModulesOptions {

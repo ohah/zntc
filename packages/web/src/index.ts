@@ -111,6 +111,7 @@ export {
   type AppDevController,
   type AppDevControllerDeps,
   type AppDevControllerOptions,
+  type AppDevStyleUpdate,
   cleanupPostcssTempRoot,
   createAppDevController,
   prepareAppCssPipelineRoot,

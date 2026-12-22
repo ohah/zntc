@@ -72,19 +72,23 @@ export function isStyleReferenceSource(path: string): boolean {
  * rewriter 는 HTML 미지원이라 별도 함수 (rewriteCssModuleReferences).
  */
 export function rewriteSassReferences(sourceFiles: readonly string[]): void {
-  const pattern = /(["'])([^"']+\.(?:scss|sass))([?#][^"']*)?\1/g;
   for (const source of sourceFiles) {
     const input = readFileSync(source, 'utf8');
-    if (!input.includes('.scss') && !input.includes('.sass')) continue;
-    // .html / .htm 모두 분기 (rewriteCssModuleReferences 와 일관 — case-insensitive).
-    const toExt = /\.html?$/i.test(source) ? '.css' : '.css.js';
-    const output = input.replace(
-      pattern,
-      (_match, quote, spec, suffix = '') =>
-        `${quote}${spec.replace(/\.(?:scss|sass)$/, toExt)}${suffix}${quote}`,
-    );
+    const output = redirectSassReferences(source, input);
     if (output !== input) writeFileSync(source, output);
   }
+}
+
+/** `source` 의 내용 `input` 에서 sass 참조를 산출물 경로로 바꾼 결과. */
+export function redirectSassReferences(source: string, input: string): string {
+  if (!input.includes('.scss') && !input.includes('.sass')) return input;
+  // .html / .htm 모두 분기 (redirectCssModuleReferences 와 일관 — case-insensitive).
+  const toExt = /\.html?$/i.test(source) ? '.css' : '.css.js';
+  return input.replace(
+    /(["'])([^"']+\.(?:scss|sass))([?#][^"']*)?\1/g,
+    (_match, quote, spec, suffix = '') =>
+      `${quote}${spec.replace(/\.(?:scss|sass)$/, toExt)}${suffix}${quote}`,
+  );
 }
 
 /**

@@ -2466,7 +2466,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // onRebuild 가 lazySeeds 미노출이라 cache.clear 만 했음 — PR-C-1 에서 native 가 노출.)
           captureLazyState(event);
           // issue #3858 — native onRebuild 의 cssChanges 분기는 PR #3859 머지로
-          // 도입됐으나, drain (fs.watch) 가 이미 같은 fs event 받아 rebuildAppDevCss
+          // 도입됐으나, drain (fs.watch) 가 이미 같은 fs event 받아 updateAppDevStyles
           // (syncDirty + afterBundle, PostCSS incremental) 로 처리. dual watch race
           // 의 source 였음 + prepare 호출이 PostCSS 를 tempRoot 전체 reprocess →
           // "processed N" 회귀 (dev-hmr/postcss test fail). drain 단일 처리로 통합.
@@ -2744,30 +2744,25 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // #3796 — native watch handle 은 HTTP listen 전에 띄움 (위쪽 코드). 이 블록은
     // fsWatch + drain (CSS / sass / postcss / restart) 만 — JS 변경은 native watch 가 단독 처리.
 
-    async function rebuildAppDevCss(changedPath) {
-      // issue #3861 — drain (fs.watch) 가 prepare skip 시 tempRoot 가 raw root
-      // 와 동기 안 되어 afterBundle 의 mirror 가 stale .css 를 outdir 에 다시
-      // write → reconcileOutdirCss 의 unlink 무효화 (dual watch race).
-      // syncDirty 는 prepare 의 syncDirtyFilesIntoTempRoot 만 호출 — PostCSS
-      // 재실행 skip (prepare 가 full PostCSS reprocess 라 단일 CSS modify 시
-      // 전체 .css 처리 → "processed N" 회귀, dev-hmr/postcss test fail). PostCSS
-      // incremental 처리는 아래 afterBundle 의 changedPath 분기가 cover.
-      appDev.syncDirty([changedPath]);
-      try {
-        await appDev.afterBundle({ changedPath });
-      } catch (cssErr) {
-        if (opts.logLevel !== 'silent') {
-          console.error('[serve] css afterBundle failed:', cssErr);
-        }
-        throw cssErr; // drain outer catch (line 2460) 가 hmr.reportThrownError.
+    // Returns false when the change needs the full pipeline, which has then run
+    // and reloaded the page.
+    async function updateAppDevStyles(paths, styles) {
+      const { pipeline, hrefs, recovered } = await appDev.updateStyles(paths);
+      if (pipeline.length > 0) {
+        await rebuildAppDevFull([...paths, ...pipeline]);
+        return false;
       }
-      hmr?.clearError();
-      hmr?.broadcast({
-        type: HMR_MSG.CssUpdate,
-        href: appDev.hrefFor(changedPath),
-        timestamp: Date.now(),
-      });
-      if (opts.logLevel !== 'silent') console.error('[serve] css updated');
+      // A script edit reaches this too. Its own build error must stay visible.
+      if (styles.length > 0 || recovered) hmr?.clearError();
+      for (const href of hrefs) {
+        hmr?.broadcast({
+          type: HMR_MSG.CssUpdate,
+          ...(href === null ? {} : { href }),
+          timestamp: Date.now(),
+        });
+      }
+      if (hrefs.length > 0 && opts.logLevel !== 'silent') console.error('[serve] css updated');
+      return true;
     }
 
     // #3779 — sass partial / 다중 sass 변경 (drain 의 sass 분기) 전용. SCSS dependents
@@ -2808,12 +2803,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
             (p) => !appDev.isCssLikeChange(p) && /\.[cm]?[jt]sx?$/.test(p),
           );
           if (styles.some((p) => !appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p))) {
-            await rebuildAppDevFull([...styles, ...modules]);
+            await rebuildAppDevFull(paths);
             continue;
           }
-          if (modules.length) appDev.syncDirty(modules);
-          if (styles.length) {
-            const cssChanges = styles.filter((p) => p.endsWith('.css'));
+          // issue #3861 — tempRoot 가 raw root 와 동기 안 되면 afterBundle 의 mirror 가
+          // stale .css 를 outdir 에 다시 write 한다 (dual watch race). 번들러와 PostCSS
+          // plugin 도 이 복사본을 읽으므로 스타일이 아닌 파일까지 전부 맞춘다.
+          appDev.syncDirty(paths);
+          if (styles.some((p) => p.endsWith('.scss') || p.endsWith('.sass'))) {
             // 단일 non-module `.scss/.sass` 변경 → 그 파일만 재컴파일하고 outdir mirror
             // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild + cpSync 회피.
             if (styles.length === 1 && appDev.isSassOnlyChange(styles[0])) {
@@ -2823,23 +2820,18 @@ async function runServe(opts, config, { appDev = null } = {}) {
                 hmr?.broadcast({ type: HMR_MSG.CssUpdate, href, timestamp: Date.now() });
                 if (opts.logLevel !== 'silent') console.error('[serve] sass updated');
               } else {
-                await rebuildAppDevFull();
+                // Keep the private tree: the native watcher follows its files.
+                await rebuildAppDevFull(paths);
               }
-            } else if (styles.some((p) => p.endsWith('.scss') || p.endsWith('.sass'))) {
+            } else {
               // #71: sass 변경인데 fast-path 자격 없음(다른 root scss 가 @import 하는 partial,
               // 또는 다중 sass 변경) → full pipeline rebuild 로 dirty 의 transitive dependents 까지
               // 재컴파일. CSS-only 분기(afterBundle = postcss only)는 sass 를 재컴파일하지 않아
               // partial 변경 시 root scss 가 stale 로 남는다(code-review max 적발).
-              await rebuildAppDevFull(styles);
-            } else if (cssChanges.length === 1 && styles.length === 1) {
-              await rebuildAppDevCss(cssChanges[0]);
-            } else {
-              appDev.syncDirty(cssChanges);
-              for (const css of cssChanges) await appDev.afterBundle({ changedPath: css });
-              hmr?.clearError();
-              hmr?.broadcast({ type: HMR_MSG.CssUpdate, timestamp: Date.now() });
-              if (opts.logLevel !== 'silent') console.error('[serve] css updated');
+              await rebuildAppDevFull(paths);
             }
+          } else if (!(await updateAppDevStyles(paths, styles))) {
+            continue;
           }
           if (paths.length > styles.length + modules.length) {
             hmr?.clearError();

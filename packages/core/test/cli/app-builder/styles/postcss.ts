@@ -296,6 +296,11 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const css = readFileSync(join(outdir, 'main.css'), 'utf8');
     expect(css).toContain('.text-red-500');
     expect(css).not.toContain('@import "tailwindcss"');
+
+    // Tailwind scans the previous output as well. It is not an input to protect.
+    const again = runCli(['build', dir, '--outdir', outdir], { cwd: dir });
+    expect(again.stderr).not.toContain('overwrite');
+    expect(again.exitCode).toBe(0);
     rmSync(dir, { recursive: true, force: true });
   });
 });
