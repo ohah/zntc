@@ -29,12 +29,12 @@ export interface DevApp {
 /**
  * Run `zntc dev` on a temporary app made of `files`. The app has a parent
  * directory of its own, so `../` reaches files outside it. `links` maps a path
- * to the target of a symbolic link.
+ * to the target of a symbolic link, `args` are more options for the command.
  */
 export async function withDevApp(
   files: Record<string, string>,
   run: (app: DevApp) => Promise<void>,
-  links: Record<string, string> = {},
+  { links = {}, args = [] }: { links?: Record<string, string>; args?: string[] } = {},
 ): Promise<void> {
   const workspace = mkdtempSync(join(tmpdir(), 'zntc-app-dev-live-'));
   const dir = join(workspace, 'app');
@@ -49,7 +49,7 @@ export async function withDevApp(
     symlinkSync(target, join(dir, path), 'dir');
   }
   const port = await findFreePort();
-  const proc = spawn(RUNTIME, [CLI, 'dev', dir, `--port=${port}`], { cwd: dir });
+  const proc = spawn(RUNTIME, [CLI, 'dev', dir, `--port=${port}`, ...args], { cwd: dir });
   const get = (path: string) => fetch(`http://localhost:${port}${path}`).then((r) => r.text());
   try {
     await waitForServer(port);

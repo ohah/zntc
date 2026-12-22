@@ -1,4 +1,5 @@
 import './dev-hmr/overlay';
+import './dev-hmr/bundle-css';
 import './dev-hmr/css-updates';
 import './dev-hmr/postcss';
 import './dev-hmr/postcss-dependencies';
@@ -9,5 +10,6 @@ import './dev-hmr/non-graph-reload';
 import './dev-hmr/page-updates';
 import './dev-hmr/external-inputs';
 import './dev-hmr/new-css-import';
+import './dev-hmr/missing-files';
 import './dev-hmr/sourcemap-endpoint';
 import './dev-hmr/comprehensive-e2e';

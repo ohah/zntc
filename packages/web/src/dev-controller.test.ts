@@ -238,30 +238,47 @@ describe('createAppDevController', () => {
     cleanupPostcssTempRoot(result.tempRoot);
   });
 
-  test('hrefFor — .css 는 base + rel, 그 외엔 primary fallback', () => {
+  test('publishBundleCss links what the bundler wrote and reports changes', () => {
     const c = controller();
-    expect(c.hrefFor(join(dir, 'style.css'))).toBe('/style.css');
-    // primary 없으면 style.css fallback.
-    expect(c.hrefFor(join(dir, 'main.ts'))).toBe('/style.css');
+    const html = () => readFileSync(join(dir, '.zntc-dev/index.html'), 'utf8');
+    const hand = '<link rel="stylesheet" href="/hand.css">';
+    touch('.zntc-dev/index.html', `<head>${hand}</head>`);
+    touch('.zntc-dev/bundle.js');
+    touch('.zntc-dev/emitted.css', '.not-imported{}');
+    touch('.zntc-dev/__zntc_bundle.css', '.a{}');
+    const outputs = ['bundle.js', 'emitted.css', '__zntc_bundle.css'];
+
+    expect(c.publishBundleCss(outputs, [])).toEqual({ linksChanged: true, hrefs: [] });
+    expect(html().match(/href="[^"]*"/g)).toEqual([
+      'href="/hand.css"',
+      'href="/__zntc_bundle.css"',
+    ]);
+    expect(c.publishBundleCss(outputs, [])).toEqual({ linksChanged: false, hrefs: [] });
+    touch('.zntc-dev/__zntc_bundle.css', '.b{}');
+    expect(c.publishBundleCss(outputs, [])).toEqual({
+      linksChanged: false,
+      hrefs: ['/__zntc_bundle.css'],
+    });
+    expect(c.publishBundleCss(['bundle.js'], [])).toEqual({ linksChanged: true, hrefs: [] });
+    expect(html()).toContain(hand);
+    expect(html()).not.toContain('__zntc_bundle');
   });
 
   /**
-   * #4672 — `css-update` 의 href 가 주입된 `<link>` 와 안 맞으면 클라이언트가 링크를 하나도
-   * 못 찾아 **페이지를 통째로 reload** 한다. 소스 CSS 가 번들 CSS(`/main.css`)로 합쳐지는
-   * 경우가 그랬다. 단정할 수 없으면 `null` 을 줘서 "모든 stylesheet 갱신" 으로 보낸다.
+   * #4672 — `css-update` 의 href 가 페이지의 `<link>` 와 안 맞으면 클라이언트가 링크를 하나도
+   * 못 찾아 **페이지를 통째로 reload** 한다. 번들에 들어간 소스는 번들 CSS 로만 보이고,
+   * 그 갱신은 번들러가 다시 빌드한 뒤에 알린다.
    */
-  test('#4672 hrefFor — 번들 CSS 로 합쳐지면 null (전체 리로드 대신 전부 갱신)', () => {
+  test('#4672 updateStyles leaves stylesheets of the bundle to the bundler', async () => {
     const c = controller();
-    // 주입 전에는 소스 href 를 그대로 (기존 동작 유지).
-    expect(c.hrefFor(join(dir, 'style.css'))).toBe('/style.css');
-
-    // 번들 CSS 를 주입했다고 알린다 — 소스 경로와 링크 경로가 다른 상황.
-    c.injectBundleCssLinks({ outputFiles: [{ path: join(dir, 'main.css') }] } as never);
-
-    // 소스는 링크가 아니다 → 어느 링크인지 단정 불가 → null.
-    expect(c.hrefFor(join(dir, 'style.css'))).toBeNull();
-    // 링크로 주입된 CSS 자신은 정확히 지목한다.
-    expect(c.hrefFor(join(dir, 'main.css'))).toBe('/main.css');
+    const bundled = touch('src/bundled.css', '.a{}');
+    const other = touch('src/other.css', '.b{}');
+    touch('.zntc-dev/__zntc_bundle.css', '.a{}');
+    c.publishBundleCss(['__zntc_bundle.css'], [bundled]);
+    expect((await c.updateStyles([bundled])).hrefs).toEqual([]);
+    expect((await c.updateStyles([other])).hrefs).toEqual(['/src/other.css']);
+    // The copy next to the page is refreshed either way.
+    expect(readFileSync(join(dir, '.zntc-dev/src/bundled.css'), 'utf8')).toBe('.a{}');
   });
 
   test('rebuildScssIncremental — pipelineRoot 없으면 null', async () => {

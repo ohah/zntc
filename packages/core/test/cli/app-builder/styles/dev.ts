@@ -33,33 +33,29 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       cwd: dir,
     });
     const url = `http://localhost:${port}`;
-    async function check(expected: string[]) {
-      let actual: string[] = [];
-      let served: string[] = [];
+    // The classes of every stylesheet the page links.
+    async function check(expected: string) {
+      let served = '';
       for (let i = 0; i < 50; i++) {
         const html = await fetch(url).then((r) => r.text());
-        actual = [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)]
-          .map((m) => m[1])
-          .sort();
-        served = [];
-        for (const href of actual) {
-          const css = await fetch(url + href);
-          if (css.ok && (await css.text()).includes('color')) served.push(href);
+        const css: string[] = [];
+        for (const [, href] of html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)) {
+          css.push(await fetch(url + href).then((r) => r.text()));
         }
-        if (JSON.stringify(served) === JSON.stringify(expected)) break;
+        served = Array.from(css.join('\n').matchAll(/\.\w+(?=\{)/g), (m) => m[0]).join(' ');
+        if (served === expected) break;
         await new Promise((r) => setTimeout(r, 100));
       }
-      expect(actual).toEqual(expected);
-      expect(served).toEqual(expected);
+      expect(served).toBe(expected);
     }
     try {
       await waitForServer(port);
-      await check(['/page.css']);
+      await check('.page');
       writeFileSync(join(dir, 'added.css'), '.extra{color:green}');
       writeFileSync(main, 'import "./added.css";' + initial);
-      await check(['/added.css', '/page.css']);
+      await check('.extra .page');
       writeFileSync(main, initial);
-      await check(['/page.css']);
+      await check('.page');
     } finally {
       proc.kill();
       if (proc.exitCode === null && proc.signalCode === null) {
@@ -133,13 +129,12 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
   /**
    * #4672 — 혼합 위상(CSS Modules 로 파이프라인 CSS 가 생기고 plain CSS 도 import).
    *
-   * 이때 링크는 생성 CSS(`/x.zntc.css`)인데 변경 통지가 소스 경로(`/plain.css`)를 가리키면,
-   * 클라이언트가 링크를 하나도 못 찾아 **페이지를 통째로 reload** 한다. 단정할 수 없을 땐
-   * `href` 를 비워 보내 "모든 stylesheet 갱신" 으로 가야 한다.
+   * 페이지에는 번들 CSS 하나만 링크된다. 변경 통지가 소스 경로(`/plain.css`)를 가리키면,
+   * 클라이언트가 링크를 하나도 못 찾아 **페이지를 통째로 reload** 한다.
    *
    * 브라우저 없이 관찰 가능한 계약이라 **WebSocket 메시지**로 단언한다.
    */
-  test('#4672/#4675 dev css-update pinpoints the linked plain CSS', async () => {
+  test('#4672/#4675 dev css-update names the link of the page', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-css-href-'));
     writeFileSync(
       join(dir, 'index.html'),
@@ -175,16 +170,11 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       }
       const css = seen.find((m) => m.type === 'css-update');
       expect(css).toBeDefined();
-      // (#4675) plain `.css` 도 이제 개별 링크가 걸리므로 **정확히 지목**된다.
-      // #4672 가 원하던 결과다 — 지목할 수 있으면 그 링크 하나만 갱신하고, 지목할 수
-      // 없을 때만 `null`(= 전부 갱신) 로 떨어진다. 후자는
-      // `packages/web/src/dev-controller.test.ts` 의 `hrefFor` 유닛 테스트가 고정한다.
-      expect(css.href).toBe('/plain.css');
+      expect(css.href).toBe('/__zntc_bundle.css');
       // 전체 리로드로 갈음되지 않았는지도 본다.
       expect(seen.some((m) => m.type === 'full-reload')).toBe(false);
       // ⚠️ 지목만으로는 부족하다 — 그 링크가 **새 내용**을 서빙해야 의미가 있다.
-      // outdir 미러 갱신이 빠지면 href 는 맞는데 내용이 낡은 채로 통과한다.
-      const served = await fetch(`http://localhost:${port}/plain.css`).then((r) => r.text());
+      const served = await fetch(`http://localhost:${port}${css.href}`).then((r) => r.text());
       expect(served).toContain('lime');
       ws.close();
     } finally {
@@ -270,7 +260,7 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
   });
 
   /**
-   * #4679 — `postcss.config.*` 가 있으면 dev 의 **번들 CSS**(`main.css`)가 첫 편집에
+   * #4679 — `postcss.config.*` 가 있으면 dev 의 **번들 CSS** 가 첫 편집에
    * PostCSS 변환을 잃고, 그 뒤로 갱신이 멈췄다.
    *
    * dev 에서 번들러의 입력 트리는 PostCSS temp root 다. CSS 를 고치면 temp root 에
@@ -308,16 +298,15 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
         try {
           // 재빌드 중에는 연결이 끊길 수 있다 — 네트워크 오류로 테스트가 죽으면
           // 정작 잡으려던 회귀와 구분이 안 된다. 다음 폴에서 재시도한다.
-          last = await fetch(`http://localhost:${port}/main.css`).then((r) => r.text());
+          last = await fetch(`http://localhost:${port}/__zntc_bundle.css`).then((r) => r.text());
         } catch {
           last = '(fetch 실패)';
         }
-        // 재빌드 중 outdir 에 raw CSS 가 먼저 잠깐 보일 수 있다. 값만 확인하면
-        // PostCSS afterBundle 이 마커를 다시 쓸 때까지 기다리지 않고 중간 응답을 잡는다.
-        if (last.includes(needle) && last.includes('.ZNTC_MARK')) return last;
+        // 값이 보이는 첫 응답을 그대로 돌려준다 — 변환 전 CSS 가 먼저 나가면 안 된다.
+        if (last.includes(needle)) return last;
         await new Promise((r) => setTimeout(r, 100));
       }
-      throw new Error(`main.css 에서 ${needle} 를 기다리다 7s 초과. 마지막 응답:\n${last}`);
+      throw new Error(`번들 CSS 에서 ${needle} 를 기다리다 7s 초과. 마지막 응답:\n${last}`);
     }
     try {
       // cold — 변환이 걸려 있어야 한다.
@@ -352,8 +341,8 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
    * 미러돼 서빙까지 되는데 `<link>` 가 없어 페이지에 도달하지 못했다.
    *
    * 고칠 때 "디렉토리에서 발견한 CSS 를 전부 링크" 하면 import 하지도 않은 파일까지
-   * 적용된다. 그래서 **번들러가 실제로 따라간 CSS 목록**(watch 이벤트의 `cssModules`)
-   * 으로만 링크한다 — 이 테스트는 그 둘을 한 번에 고정한다.
+   * 적용된다. 그래서 **번들러가 만든 CSS** 만 링크한다 — 이 테스트는 그 둘을 한 번에
+   * 고정한다.
    */
   test('#4675 dev links imported plain CSS and skips unimported CSS', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-graph-css-'));
@@ -378,18 +367,13 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       const hrefs = [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)].map(
         (m) => m[1],
       );
+      expect(hrefs).toEqual(['/__zntc_bundle.css']);
+      const css = await fetch(`http://localhost:${port}${hrefs[0]}`).then((r) => r.text());
       // CSS Module 의 생성 CSS 와 import 된 plain CSS 가 둘 다 있어야 한다.
-      expect(hrefs).toContain('/s.module.zntc.css');
-      expect(hrefs).toContain('/plain.css');
+      expect(css).toMatch(/\.s_box__[\w-]+\s*\{\s*color:\s*navy/);
+      expect(css).toContain('background:red');
       // import 하지 않은 CSS 는 없어야 한다.
-      expect(hrefs).not.toContain('/unused.css');
-      // 번들 CSS 는 같은 내용의 합본이라 중복이다 — 그래프 링크가 덮었으면 걸지 않는다.
-      expect(hrefs).not.toContain('/main.css');
-
-      // 링크가 실제로 서빙되고 내용이 맞아야 한다 — 링크만 있고 404 면 의미 없다.
-      const plain = await fetch(`http://localhost:${port}/plain.css`);
-      expect(plain.status).toBe(200);
-      expect(await plain.text()).toContain('background');
+      expect(css).not.toContain('fuchsia');
     } finally {
       proc.kill();
       await proc.exited;
@@ -425,7 +409,8 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       return [...html.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)].map((m) => m[1]!);
     };
     try {
-      expect(await hrefs()).toContain('/styles.css');
+      const injected = '/__zntc_bundle.css';
+      expect(await hrefs()).toEqual(['/hand.css', injected]);
 
       // import 를 지운다 → 주입된 링크가 사라져야 한다.
       writeFileSync(join(dir, 'main.js'), 'console.log(1);\n');
@@ -433,12 +418,11 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       let after: string[] = [];
       while (Date.now() < deadline) {
         after = await hrefs();
-        if (!after.includes('/styles.css')) break;
+        if (!after.includes(injected)) break;
         await new Promise((r) => setTimeout(r, 200));
       }
-      expect(after).not.toContain('/styles.css');
       // ⚠️ 사용자가 손으로 적은 링크는 남아야 한다 — 마커 구분이 없으면 같이 지워진다.
-      expect(after).toContain('/hand.css');
+      expect(after).toEqual(['/hand.css']);
     } finally {
       proc.kill();
       await proc.exited;

@@ -44,6 +44,13 @@ export function injectIntoDevHtml(outdir: string, build: (html: string) => strin
  */
 export const ZNTC_CSS_LINK_ATTR = 'data-zntc-css';
 
+/**
+ * Name, without the extension, of the stylesheet the dev bundle is written to.
+ * The output directory also holds a copy of every stylesheet of the application,
+ * and those keep their own names, so this one must not look like a source file.
+ */
+export const APP_DEV_BUNDLE_CSS = '__zntc_bundle';
+
 /** 주입용 `<link>` 태그 한 줄. 마커가 붙는 지점을 한 곳으로 모은다. */
 function cssLinkTag(href: string): string {
   return `<link rel="stylesheet" href="${href}" ${ZNTC_CSS_LINK_ATTR}>`;

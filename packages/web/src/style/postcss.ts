@@ -309,6 +309,11 @@ export interface AppDevPostcssOptions {
   cssAutoDiscoverRoot?: string | null;
 }
 
+interface StyleArtifact {
+  path: string;
+  contents: Buffer;
+}
+
 export interface AppDevPostcssResult {
   deps: Set<string>;
   dirDeps: Set<string>;
@@ -377,17 +382,43 @@ export async function runPostcssForAppDev(
       },
     );
   }
-  // PostCSS 가 할 일이 없을 때 sourceRoot 의 .css 를 그대로 outdir 으로 copy.
+  // (#4679) The bundler reads the processed temporary tree after an edit.
+  // Include both destinations in one layout so a link back into the real app
+  // cannot overwrite source or leave the public mirror partially updated.
+  function publish(files: readonly StyleArtifact[], entryPoints: string[]): void {
+    writeOutputArtifacts(
+      files.filter((file) => !options.linkedStylesheets?.has(file.path)),
+      { entryPoints, outdir, allowOverwrite: options.allowOverwrite },
+      'bundle.js',
+      [],
+      undefined,
+      hasTempRoot
+        ? files.map((file) => ({
+            root: resolve(mirrorRoot),
+            dest: resolve(mirrorRoot, file.path),
+            contents: file.contents,
+          }))
+        : [],
+    );
+  }
+  // Nothing to process. Edited stylesheets still have to reach the private tree,
+  // which the caller leaves to this function.
   function mirrorUnprocessed(): AppDevPostcssResult {
-    const allCssFiles = collectAppFiles(mirrorRoot, { skipDir: outdir, predicate: isCssFile });
-    // ⚠️ mirrorRoot(= temp root) 와 앱 루트는 기준이 다르다. 각자 자기 기준의 rel path 로
-    // 비교하지 않으면 영영 매칭되지 않아 outdir 미러가 갱신되지 않는다. (#4675)
-    const requested = stylesheets && new Set(stylesheets.map(({ path }) => relative(root, path)));
-    const files = requested
-      ? allCssFiles.filter((file) => requested.has(relative(mirrorRoot, file)))
-      : allCssFiles;
-    mirror(files);
-    const updated = requested ? files.map((file) => join(root, relative(mirrorRoot, file))) : [];
+    const updated: string[] = [];
+    if (stylesheets) {
+      const files: StyleArtifact[] = [];
+      for (const { path, contents } of stylesheets) {
+        if (contents === undefined && !existsSync(path)) continue;
+        files.push({
+          path: relative(root, path),
+          contents: contents === undefined ? readFileSync(path) : Buffer.from(contents),
+        });
+        updated.push(path);
+      }
+      publish(files, [...protectedInputs, ...updated]);
+    } else {
+      mirror(collectAppFiles(mirrorRoot, { skipDir: outdir, predicate: isCssFile }));
+    }
     // cssDeps: raw root 의 .css path — watch trigger 정합 (사용자 file edit 감지).
     const watchCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
     for (const f of watchCssFiles) deps.add(resolve(f));
@@ -503,25 +534,7 @@ export async function runPostcssForAppDev(
     for (const dep of inputs) deps.add(dep);
     for (const dir of dirs) dirDeps.add(dir);
   }
-  const files = outputs.flat();
-  const entryPoints = [...protectedInputs, ...allCssFiles, ...deps];
-  // (#4679) The bundler reads the processed temporary tree after an edit.
-  // Include both destinations in one layout so a link back into the real app
-  // cannot overwrite source or leave the public mirror partially updated.
-  writeOutputArtifacts(
-    files.filter((file) => !options.linkedStylesheets?.has(file.path)),
-    { entryPoints, outdir, allowOverwrite: options.allowOverwrite },
-    'bundle.js',
-    [],
-    undefined,
-    hasTempRoot
-      ? files.map((file) => ({
-          root: resolve(mirrorRoot),
-          dest: resolve(mirrorRoot, file.path),
-          contents: file.contents,
-        }))
-      : [],
-  );
+  publish(outputs.flat(), [...protectedInputs, ...allCssFiles, ...deps]);
   if (allCssFiles.length > 0) primaryHref = joinUrl(base, relative(root, allCssFiles[0]!));
 
   if (targets.length > 0) logPostcssProcessed(logLevel, targets.length, loaded.configFile);

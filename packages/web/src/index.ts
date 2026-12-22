@@ -35,6 +35,7 @@ export {
   type WatcherInstance,
 } from '@zntc/server';
 export {
+  APP_DEV_BUNDLE_CSS,
   type BundleResult,
   injectAppDevBundleCssLinks,
   injectAppDevBundleCssLinksFromOutdir,

@@ -9,7 +9,7 @@ import {
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, parse, relative } from 'node:path';
+import { dirname, join, parse, relative, resolve } from 'node:path';
 
 import { isInside } from './style/dependencies.ts';
 
@@ -92,6 +92,17 @@ export function linkSurroundings(copyRoot: string): void {
 export function linkFallbackPackages(copyRoot: string, dir: string): void {
   const copy = copies.get(copyRoot);
   if (copy && existsSync(dir)) link(dir, join(copy.base, 'node_modules'), true);
+}
+
+/** Tells the bundler which sources it finds in the private copy instead. */
+export interface SourceCopy {
+  originals: string[];
+  root: string;
+}
+
+/** The configuration may spell the application's root as given or as it really is. */
+export function describePrivateCopy(root: string, copyRoot: string): SourceCopy {
+  return { originals: [...new Set([resolve(root), realpathSync(root)])], root: copyRoot };
 }
 
 /** Original of a path that leaves the private copy through its surroundings. */

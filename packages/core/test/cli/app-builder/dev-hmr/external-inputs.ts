@@ -43,7 +43,7 @@ describe('CLI: Vite-style app builder > dev HMR > inputs outside the app', () =>
         await app.edit((n) => app.put('../ui/tokens.css', `BACK${n}`), 'css-update');
         await app.waitFor('/src/app.css', 'BACK');
       },
-      PACKAGE,
+      { links: PACKAGE },
     );
   }, 30000);
 
@@ -61,7 +61,7 @@ describe('CLI: Vite-style app builder > dev HMR > inputs outside the app', () =>
         await app.edit((n) => app.put('../ui/_tokens.scss', `$mark: "NEW${n}";`), 'full-reload');
         await app.waitFor('/src/app.css', 'NEW');
       },
-      PACKAGE,
+      { links: PACKAGE },
     );
   }, 20000);
 

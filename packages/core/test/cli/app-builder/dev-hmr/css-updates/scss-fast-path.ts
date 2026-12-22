@@ -45,7 +45,7 @@ describe('CLI: Vite-style app builder > dev HMR CSS updates > SCSS fast path', (
         (m) => m.type === 'css-update' || m.type === 'full-reload',
       );
       expect(msg?.type).toBe('css-update');
-      expect(msg?.href as string | undefined).toMatch(/\/src\/style\.css$/);
+      expect(msg?.href).toBe('/__zntc_bundle.css');
       await new Promise((r) => setTimeout(r, 300));
       expect(await fetchEmittedCss()).toContain('rgb(4, 5, 6)');
     } finally {

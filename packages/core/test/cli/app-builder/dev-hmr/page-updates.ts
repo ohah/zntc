@@ -16,10 +16,10 @@ const FILES = {
 };
 
 describe('CLI: Vite-style app builder > dev HMR > page updates', () => {
-  test('an HTML edit is served and keeps the injected stylesheet links in order', async () => {
+  test('an HTML edit is served and keeps the injected stylesheet link', async () => {
     await withDevApp(FILES, async (app) => {
       const before = await app.waitFor('/', 'OLD');
-      expect(links(before)).toEqual(['/src/a.css', '/src/b.css']);
+      expect(links(before)).toEqual(['/__zntc_bundle.css']);
       await app.edit((n) => app.put('index.html', page(`NEW${n}`)), 'full-reload');
       const after = await app.waitFor('/', 'NEW');
       expect(after.replace(/NEW\d+/, 'OLD')).toBe(before);
@@ -121,8 +121,8 @@ describe('CLI: Vite-style app builder > dev HMR > page updates', () => {
         'full-reload',
       );
       await app.waitFor('/bundle.js', 'FIXED');
-      await app.waitFor('/src/a.css', '.a{color:red}');
-      expect(links(await app.get('/'))).toEqual(['/src/a.css']);
+      await app.waitFor('/__zntc_bundle.css', '.a{color:red}');
+      expect(links(await app.get('/'))).toEqual(['/__zntc_bundle.css']);
     });
   }, 20000);
 

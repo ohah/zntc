@@ -319,8 +319,10 @@ function parseArgs(argv) {
     // `--dev` / config.devMode=true 만 명시 opt-in 으로 BuildOptions devMode에 전달.
     devMode: undefined,
     flow: false,
-    experimentalDecorators: false,
-    useDefineForClassFields: true,
+    // Left undefined until someone sets them, so that a tsconfig can.
+    experimentalDecorators: undefined,
+    emitDecoratorMetadata: undefined,
+    useDefineForClassFields: undefined,
     keepNames: false,
     shimMissingExports: false,
     preserveSymlinks: false,
@@ -361,7 +363,6 @@ function parseArgs(argv) {
     outExtensionJs: undefined,
     sourceRoot: undefined,
     target: undefined,
-    emitDecoratorMetadata: false,
     verbatimModuleSyntax: undefined,
     browserslist: undefined,
     outbase: undefined,
@@ -788,6 +789,7 @@ async function runAppBuild(opts, config, configEnv) {
     pipelineRoot = pipeline?.tempRoot ?? null;
     const result = buildAppSync({
       root: pipelineRoot ?? root,
+      _sourceCopy: pipeline?.sourceCopy,
       outdir,
       clean: opts.clean,
       allowOverwrite: opts.allowOverwrite,
@@ -816,6 +818,12 @@ async function runAppBuild(opts, config, configEnv) {
       jsxImportSource: opts.jsxImportSource,
       jsxFactory: opts.jsxFactory,
       jsxFragment: opts.jsxFragment,
+      experimentalDecorators: opts.experimentalDecorators,
+      emitDecoratorMetadata: opts.emitDecoratorMetadata,
+      useDefineForClassFields: opts.useDefineForClassFields,
+      verbatimModuleSyntax: opts.verbatimModuleSyntax,
+      tsconfigPath: opts.project,
+      tsconfigRaw: opts.tsconfigRaw,
       compiler: config?.compiler,
       plugins: dispatchPlugins.length > 0 ? dispatchPlugins : undefined,
     });
@@ -870,10 +878,14 @@ async function runAppDev(opts, config, configEnv) {
   );
   const prepared = await appDev.prepare();
   opts._protectedInputs = prepared.protectedInputs;
+  opts._sourceCopy = prepared.sourceCopy;
   opts.clean = false; // Only the initial prepare owns directory cleanup.
 
   opts.entryPoints = [prepared.entryPath];
   opts.publicPath = appDev.base;
+  // Lazy chunks can bring stylesheets of their own, which need separate names.
+  const lazy = opts.lazy === true || process.env.ZNTC_LAZY === '1';
+  opts.cssNames = lazy ? `${web.APP_DEV_BUNDLE_CSS}-[name]` : web.APP_DEV_BUNDLE_CSS;
   opts.define = { ...envToDefine(opts._envValues, configEnv.mode, appDev.base), ...opts.define };
   opts.serveDir = opts.outdir;
   // issue #3858 — runServe 의 watchFolders 자동 set 위해 app root 를 stash.
@@ -1423,8 +1435,6 @@ function mergeConfigIntoOpts(opts, config) {
     'sourcemapDebugIds',
     'splitting',
     'flow',
-    'experimentalDecorators',
-    'emitDecoratorMetadata',
     'keepNames',
     'shimMissingExports',
     'preserveSymlinks',
@@ -1435,7 +1445,6 @@ function mergeConfigIntoOpts(opts, config) {
     'jsxInJs',
     'jsxDev',
     'preserveModules',
-    'verbatimModuleSyntax',
     'packagesExternal',
     'allowOverwrite',
     'ignoreAnnotations',
@@ -1453,13 +1462,7 @@ function mergeConfigIntoOpts(opts, config) {
   }
   // default=true 옵션: CLI 가 default(true) 면 config=false 일 때만 false 로 내린다
   // (개별 키는 아래 배열 — 추가 시 여기만 갱신).
-  for (const key of [
-    'sourcesContent',
-    'treeShaking',
-    'scopeHoist',
-    'emitDiskSourcemap',
-    'useDefineForClassFields',
-  ]) {
+  for (const key of ['sourcesContent', 'treeShaking', 'scopeHoist', 'emitDiskSourcemap']) {
     if (opts[key] === true && config[key] === false) {
       opts[key] = false;
     }
@@ -1471,7 +1474,15 @@ function mergeConfigIntoOpts(opts, config) {
   // reactRefresh(#4223): `zntc dev` 는 default on(parseArgs 가 opts.reactRefresh=true) →
   //   그 경우 머지 skip(opts defined). build/transpile 은 opts undefined 라 config(true/
   //   false) 채택 — 이전 머지 리스트 누락으로 silent 무시되던 schema-drift 해소.
-  for (const key of ['inlineDynamicImports', 'reactRefresh']) {
+  // 데코레이터/클래스 필드/verbatimModuleSyntax: 미지정이면 tsconfig 값을 쓰므로 false 도 전달해야 한다.
+  for (const key of [
+    'inlineDynamicImports',
+    'reactRefresh',
+    'experimentalDecorators',
+    'emitDecoratorMetadata',
+    'useDefineForClassFields',
+    'verbatimModuleSyntax',
+  ]) {
     if (opts[key] === undefined && config[key] !== undefined) {
       opts[key] = config[key];
     }
@@ -1589,6 +1600,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     _configInputs: opts.watch ? undefined : opts._configInputs,
     _restartInputs: opts.watch ? opts._configInputs : undefined,
     _protectedInputs: opts._protectedInputs,
+    _sourceCopy: opts._sourceCopy,
     // #3795/#3796 — watch handle 이 outdir 알아야 worker thread 의 createFile 가 정확한 위치에
     // 출력. `prepareNapiOptions` 가 build/buildSync 케이스에서 outdir 를 delete 하지만 watch()
     // wrapper (index.ts:3358) 가 명시 outdir 받아 NAPI 로 restore. 그러므로 BuildOptions 의
@@ -1674,6 +1686,8 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     // NAPI 가 tsconfig paths / baseUrl 을 alias 로 변환해 resolver 에 주입하도록 전달.
     tsconfigPath: opts.project,
     tsconfigRaw: opts.tsconfigRaw,
+    // A browser runs what is served, so JSX is compiled even if the tsconfig preserves it.
+    _runnable: opts.serve || opts.appCommand === 'dev' || undefined,
     banner: opts.banner,
     footer: opts.footer,
     intro: opts.intro,
@@ -2094,6 +2108,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
   const lazySeedMap = new Map();
   // pathHash → { body, type }. on-demand 빌드 결과 캐시. rebuild 마다 무효화(seed 본문 변경 가능).
   const lazyChunkCache = new Map();
+  // Stylesheets that came with those chunks, by file name. The watcher writes them
+  // to disk a moment later; until then the chunk would link a missing file.
+  const lazyStyles = new Map();
   // pathHash → in-flight build Promise. 같은 청크 동시 요청을 coalesce(중복 build 회피).
   const lazyInflight = new Map();
   // on-demand build() 직렬화 tail. 페이지 로드 시 여러 lazy 청크가 동시 요청돼도 native build()
@@ -2153,6 +2170,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   };
   if (!watchBundleOnServe) markWatchReady();
   let watchAppEntry = null;
+  // Set while the full style pipeline runs and rebuilds the bundle itself.
+  let fullRebuild = false;
 
   const serveDir = resolve(opts.outdir || opts.serveDir);
   const base = appDev?.base ?? normalizeAppBase(opts.base ?? '/');
@@ -2313,6 +2332,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
         return null; // 파일 사라짐 — 정적 fallback
       }
     }
+    const style = lazyStyles.get(pathname.slice(1));
+    if (style && !existsSync(join(serveDir, pathname))) {
+      return { status: 200, body: style, type: 'text/css' };
+    }
     // ② on-demand 동적 청크.
     const m = pathname.match(/-([0-9a-f]{8})\.js$/);
     if (!m) return null;
@@ -2346,6 +2369,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
           (f) => Array.isArray(f.moduleIds) && f.moduleIds.includes(seedPath),
         );
         if (!chunk) return null;
+        for (const file of r.outputFiles) {
+          if (file.path.endsWith('.css')) lazyStyles.set(basename(file.path), file.contents);
+        }
         const result = {
           status: 200,
           body: chunk.contents,
@@ -2451,23 +2477,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           return;
         }
         captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
-        // #3796 — event.outputs (path 목록) 를 BundleResult shape 으로 변환해 injectBundleCssLinks.
-        const mockResult = {
-          outputFiles: (event && event.outputs ? event.outputs : []).map((p) => ({ path: p })),
-        };
-        // (#4675) plain `.css` 는 파이프라인이 링크하지 않는다. 번들러가 실제로 따라간
-        // CSS 목록으로 링크를 건다 — import 안 한 CSS 까지 적용되는 걸 피하려면 이 목록
-        // 이어야 한다(디렉토리 스캔은 쓰이지 않는 파일도 잡는다).
-        //
-        // ⚠️ 번들 CSS 주입보다 **먼저** 불러야 한다. 이 목록이 import 된 CSS 를 전부
-        // 덮으므로 그 뒤의 번들 CSS 주입은 스스로 건너뛴다 — 순서가 뒤집히면 같은 내용이
-        // 두 번 실린다.
-        // 진입점이 바뀌어 다시 시작한 감시라면 이전 진입점의 링크가 남아 있다.
-        if (event.cssModules?.length) appDev.injectGraphCssLinks(event.cssModules);
-        else appDev.clearGraphCssLinks();
-        appDev.injectBundleCssLinks(mockResult);
-        // (#4671) 주입기는 추가만 한다 — 이번 주기에 없는 링크는 여기서 지운다.
-        appDev.reconcileCssLinks();
+        appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? []);
         await appDev.afterBundle();
       } catch (err) {
         console.error('[serve] initial appDev hooks failed:', err);
@@ -2498,32 +2508,23 @@ async function runServe(opts, config, { appDev = null } = {}) {
           if (event && event.success && reconcileOutdir) {
             reconcileOutdir();
           }
-          // (#4675) 매 rebuild 마다 갱신 — JS 가 CSS import 를 새로 추가해도 링크가 붙는다.
-          if (event?.success) {
+          // The full pipeline writes unprocessed styles first and publishes its own
+          // result, so what the watcher sees in the meantime is not shown.
+          let css = null;
+          if (event?.success && !fullRebuild) {
             try {
-              // cssModules 가 비어 오면(= import 된 CSS 가 하나도 없음) 주입은 건너뛰되
-              // 정리는 해야 한다 — 마지막 CSS import 를 지운 경우가 정확히 그 모양이다.
-              if (event.cssModules?.length) appDev.injectGraphCssLinks(event.cssModules);
-              else appDev.clearGraphCssLinks();
-              appDev.reconcileCssLinks();
+              css = appDev.publishBundleCss(event.assets ?? [], event.cssModules ?? []);
             } catch (cssErr) {
-              console.error('[serve] css graph link reconcile failed:', cssErr);
+              console.error('[serve] css update failed:', cssErr);
             }
           }
-          // Graph changes have already been published by this watch session.
-          if (event && event.success && event.assets && event.assets.length > 0) {
-            // #4660 — JS 가 새로 CSS 를 import 해도 `graphChanged` 는 켜지지 않는다.
-            // 그 플래그는 **JS 모듈 ID 집합** 변화로만 판정하는데, CSS import 추가는
-            // 집합 크기를 바꾸지 않기 때문이다.
-            //
-            // ⚠️ outdir 을 통째로 스캔해 때우면 dev 서빙용으로
-            // 미러된 **소스 CSS** 까지 잡혀 `<link>` 가 중복된다. native 가 실어 보낸
-            // asset 산출 목록만 쓴다. 이미 있는 href 는 주입기가 건너뛴다.
-            try {
-              appDev.injectBundleCssLinks({ outputFiles: event.assets.map((p) => ({ path: p })) });
-            } catch (cssErr) {
-              console.error('[serve] css link reconcile failed:', cssErr);
+          // Before the result itself: a client that swaps a stylesheet also closes
+          // the overlay, which must stay open for the errors reported below.
+          if (css?.hrefs.length && !css.linksChanged && !event.graphChanged) {
+            for (const href of css.hrefs) {
+              hmr.broadcast({ type: web.HMR_MSG.CssUpdate, href, timestamp: Date.now() });
             }
+            if (opts.logLevel !== 'silent') console.error('[serve] css updated');
           }
           const annotated =
             event && event.success && event.updates && event.updates.length > 0
@@ -2535,7 +2536,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
                   })),
                 }
               : event;
-          const outcome = web.broadcastRebuildEvent(hmr, annotated);
+          // Importing the first stylesheet, or removing the last one, does not count
+          // as a change of the module graph. An open page has no link to swap.
+          const outcome = web.broadcastRebuildEvent(
+            hmr,
+            css?.linksChanged ? { ...annotated, graphChanged: true } : annotated,
+          );
           // #4079: lazy(splitting) dev 는 분할 청크가 dev HMR 모듈 레지스트리에 없어 module-level
           // HMR 이 불가하다(dev init lowering 이 production init 로 fallback). 그래서 lazy 청크
           // 안의 모듈을 편집하면 rebuild 는 변경을 감지(event.changed)하지만 module update 를
@@ -2585,6 +2591,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (!options) continue;
         options.entryPoints = [resolve(entryPath)];
         options._protectedInputs = opts._protectedInputs;
+        options._sourceCopy = opts._sourceCopy;
       }
       const ready = expectWatchReady();
       startAppWatch();
@@ -2801,6 +2808,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // needing a private copy (its first Sass file, a new PostCSS config).
     async function followAppEntry(prepared) {
       opts._protectedInputs = prepared.protectedInputs;
+      opts._sourceCopy = prepared.sourceCopy;
       if (prepared.entryPath === opts.entryPoints[0]) return false;
       hmr?.clearError();
       await watchAppEntry(prepared.entryPath);
@@ -2834,6 +2842,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // 까지 재컴파일해야 하므로 full pipeline + FullReload. JS module 변경은 native watch
     // handle 이 단독 처리 — 이 함수는 더 이상 JS 분기에서 호출되지 않는다.
     async function rebuildAppDevFull(dirtyPaths = null) {
+      fullRebuild = true;
+      try {
+        await runFullPipeline(dirtyPaths);
+      } finally {
+        fullRebuild = false;
+      }
+    }
+
+    async function runFullPipeline(dirtyPaths) {
       const prepared = await appDev.prepare(dirtyPaths);
       pageStale = false;
       if (await followAppEntry(prepared)) return;
@@ -2843,12 +2860,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
         return;
       }
       hmr?.clearError();
-      appDev.injectBundleCssLinks(bundleResult);
-      // (#4675) prepare 가 HTML 을 매번 덮어쓰므로 여기서도 다시 건다.
-      const fullCssPaths = bundleResult.cssModules ?? [];
-      if (fullCssPaths.length > 0) appDev.injectGraphCssLinks(fullCssPaths);
-      else appDev.clearGraphCssLinks();
-      appDev.reconcileCssLinks();
+      appDev.publishBundleCss(
+        bundleResult.outputFiles.map((file) => file.path),
+        bundleResult.cssModules ?? [],
+      );
       await appDev.afterBundle();
       hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
       if (opts.logLevel !== 'silent') console.error('[serve] rebuilt');
@@ -2878,10 +2893,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
             // 단일 non-module `.scss/.sass` 변경 → 그 파일만 재컴파일하고 outdir mirror
             // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild + cpSync 회피.
             if (styles.length === 1 && appDev.isSassOnlyChange(styles[0])) {
-              const href = await appDev.rebuildScssIncremental(styles[0]);
-              if (href) {
+              const hrefs = await appDev.rebuildScssIncremental(styles[0]);
+              if (hrefs) {
                 hmr?.clearError();
-                hmr?.broadcast({ type: HMR_MSG.CssUpdate, href, timestamp: Date.now() });
+                for (const href of hrefs) {
+                  hmr?.broadcast({ type: HMR_MSG.CssUpdate, href, timestamp: Date.now() });
+                }
                 if (opts.logLevel !== 'silent') console.error('[serve] sass updated');
               } else {
                 // Keep the private tree: the native watcher follows its files.

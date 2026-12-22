@@ -51,9 +51,13 @@ hashed JS/CSS/assets와 rewritten `dist/index.html`을 출력한다. `public/` �
   `file` 로더가 붙으므로 보통은 무설정으로 동작한다 — 아래 [Asset / RN](#asset--rn) 참고.
 - `--mode`, `--env-prefix`, `--env-dir`, `--outdir`, `--port`, `--host`, `--proxy`, `--certfile`, `--keyfile`
 - `--jsx`, `--jsx-dev`, `--jsx-import-source`, `--jsx-factory`, `--jsx-fragment` — JSX runtime. 미지정 시
-  app root의 `tsconfig.json` `compilerOptions.jsx` / `jsxImportSource`를 읽어 적용한다 (`zntc bundle`과 동일
+  앱의 `tsconfig.json` `compilerOptions.jsx` / `jsxImportSource`를 읽어 적용한다 (`zntc bundle`과 동일
   우선순위: CLI > tsconfig > default classic `React.createElement`). preact/solid 등 비-React JSX 앱은
   tsconfig에 `"jsx": "react-jsx", "jsxImportSource": "preact"`만 지정하면 `zntc dev`/`zntc build` 모두 동작.
+  `"jsx": "preserve"`는 브라우저가 실행할 수 없으므로 classic으로 컴파일한다.
+- `-p`, `--project`, `--tsconfig-raw` — 앱이 쓸 tsconfig. 지정하지 않으면 `zntc dev`와 `zntc build` 모두
+  진입 스크립트에서 가장 가까운 상위 `tsconfig.json`을 쓴다. `paths`는 그 값을 선언한 파일의 폴더를
+  기준으로 하므로, 앱 밖의 tsconfig를 `extends`로 물려받아도 된다.
 
 Env 로딩 순서는 `.env`, `.env.local`, `.env.{mode}`, `.env.{mode}.local`이며,
 기본 prefix는 `VITE_`, `ZNTC_`이다. `import.meta.env.MODE/DEV/PROD/SSR/BASE_URL`,
@@ -67,13 +71,17 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 
 `zntc dev` 실행 중에 HTML, `public/` 파일, HTML이 참조하는 이미지를 수정하면 페이지를 다시
 만들고 새로고침한다. HTML의 진입 스크립트가 바뀌면 서버를 다시 시작하지 않아도 새 스크립트를
-번들하고 감시한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
+번들하고 감시한다. 아직 없는 파일을 먼저 import한 경우에도 그 파일을 만들면 다시 번들한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
 워크스페이스 패키지, Tailwind `@source` 폴더, 앱 밖의 `--public-dir` 등) 같은 방식으로 갱신한다.
 PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 폴더의 복사본에서 처리하고, 앱 밖은 링크로 연결한다. 그래서
 `../../shared/tokens` 같은 상대 경로와 상위 폴더에 설치된 `node_modules`도 그대로 찾는다. 단, 이 처리는
 앱 안의 스타일에만 적용된다. 앱 밖의 CSS를 HTML이나 JS에서 직접 쓰면 PostCSS를 거치지 않고, 앱 밖의
 `.scss`와 `.module.css`는 JS에서 직접 import할 수 없다. 앱 안의 스타일에서 `@import`·`@use`로 가져온다.
 `--outdir`을 지정하지 않으면 시작할 때 `.zntc-dev`를 비운다.
+
+JS가 import한 CSS는 패키지의 CSS(`import 'lib/style.css'`)까지 모두 `zntc build`와 같은 순서로
+`__zntc_bundle.css` 하나에 묶어 페이지에 연결한다. 개발자 도구에도 이 파일로 표시된다. HTML에서
+`<link>`로 직접 연결한 CSS는 원래 주소를 그대로 쓴다.
 
 HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와
 `build` 모두 그대로 복사하고 주소를 맞춘다. 파일이 없으면 주소를 그대로 둔다.

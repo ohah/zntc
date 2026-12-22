@@ -8,6 +8,7 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -25,17 +26,17 @@ import { applyHtmlEnvTokens } from './html-env.ts';
 import {
   cleanupPostcssTempRoot,
   createPrivateCopyRoot,
+  describePrivateCopy,
   leavePrivateCopy,
   linkFallbackPackages,
   linkSurroundings,
+  type SourceCopy,
 } from './private-copy.ts';
 
 import {
-  type BundleResult,
-  injectAppDevBundleCssLinks,
+  APP_DEV_BUNDLE_CSS,
   injectAppDevCssLinks,
   injectAppDevHmrClient,
-  injectAppDevPipelineCssLinks,
   pruneAppDevCssLinks,
   injectAppDevReactRefreshPreamble,
 } from './inject.ts';
@@ -170,6 +171,8 @@ export interface AppCssPipelineResult {
   /** Original inputs, even when the native graph uses the prepared copies. */
   sourceInputs: string[];
   tempRoot: string;
+  /** For the bundler, which is given paths of the original sources too. */
+  sourceCopy: SourceCopy;
   generatedCssAbsPaths: string[];
   cache: PipelineCache;
   /** issue #3850 — PostCSS message 의 deps/dirDeps 보존. afterBundle skipPostcssRun
@@ -586,6 +589,7 @@ export async function prepareAppCssPipelineRoot(
   ];
   return {
     tempRoot,
+    sourceCopy: describePrivateCopy(root, tempRoot),
     generatedCssAbsPaths,
     sourceInputs,
     cache: { stylePipelineFiles, styleSourceFiles, sourceInputs },
@@ -598,6 +602,8 @@ export async function prepareAppCssPipelineRoot(
 export interface AppDevPrepareResult {
   entryPath: string;
   protectedInputs: string[];
+  /** Set while the application is built from a private copy. */
+  sourceCopy?: SourceCopy;
 }
 
 export interface AppDevStyleUpdate {
@@ -610,6 +616,14 @@ export interface AppDevStyleUpdate {
   hrefs: (string | null)[];
   /** A stylesheet that failed in an earlier update works again. */
   recovered: boolean;
+}
+
+/** What a rebuild changed about the stylesheets the bundler writes. */
+export interface AppDevBundleCss {
+  /** The page gained or lost one of them, so open pages have to load again. */
+  linksChanged: boolean;
+  /** Links whose contents differ from the previous result. */
+  hrefs: string[];
 }
 
 export interface AppDevController {
@@ -644,24 +658,16 @@ export interface AppDevController {
     primaryHref: string | null;
     processed: number;
   }>;
-  injectBundleCssLinks(bundleResult: BundleResult): void;
   /**
-   * (#4675) 모듈 그래프에 들어온 CSS 소스(절대경로)에 `<link>` 를 건다.
+   * Link the stylesheets the bundler wrote, and only those: they hold everything
+   * the scripts import, including packages, in import order. A stylesheet linked
+   * by the HTML itself is not part of this.
    *
-   * dev 에서 SCSS / CSS Modules 는 파이프라인이 생성 CSS 를 링크하지만 plain `.css` 는
-   * 아무도 링크하지 않아 페이지에 도달하지 못했다. "디렉토리에서 발견한 CSS 를 전부
-   * 링크" 하면 import 하지도 않은 파일까지 적용되므로, **번들러가 실제로 따라간 목록**
-   * 을 받아 그것만 건다. 이미 주입된 href 는 주입기가 건너뛴다.
+   * `outputs` are the files of the last bundle and `sources` the stylesheets that
+   * went into it. Both have to be complete, because links that are no longer
+   * backed by an output are removed.
    */
-  injectGraphCssLinks(absPaths: readonly string[]): void;
-  /**
-   * (#4671) 이번 주기에 주입한 CSS 링크 집합에 맞춰 HTML 의 **남은 링크를 지운다**.
-   * 주입기는 추가만 하므로, JS 에서 `import './a.css'` 를 지워도 링크가 남아 스타일이
-   * 계속 적용됐다. 주입이 끝난 뒤 호출한다.
-   */
-  reconcileCssLinks(): void;
-  /** (#4671) 그래프 기준 CSS 링크 집합을 비운다 — CSS import 가 하나도 없을 때. */
-  clearGraphCssLinks(): void;
+  publishBundleCss(outputs: readonly string[], sources: readonly string[]): AppDevBundleCss;
   /**
    * Whether an edit of `absPath` only reaches the browser when the page is
    * published again: its HTML, public files, and the images, fonts and classic
@@ -682,9 +688,8 @@ export interface AppDevController {
    * update 가 트리거되지 않는 변경을 cover.
    */
   isCssLikeChange(absPath: string): boolean;
-  rebuildScssIncremental(absPath: string): Promise<string | null>;
-  /** 변경된 CSS 에 대응하는 링크 href. 어느 링크인지 단정 못 하면 `null`(=전부 갱신). */
-  hrefFor(absPath: string): string | null;
+  /** Links to refresh, or null when only the full pipeline can handle the edit. */
+  rebuildScssIncremental(absPath: string): Promise<string[] | null>;
 }
 
 /**
@@ -728,42 +733,14 @@ export function createAppDevController(
   // (rebuildScssIncremental) 가 갱신하고, isSassOnlyChange 가 조회해 dep 있는 파일은 fast-path
   // 박탈 → full pipeline 의 transitive 재컴파일로 dependents 까지 갱신. 세션 내내 누적.
   const sassReverseDep = new Map<string, Set<string>>();
-  let primaryHref: string | null = null;
-  /**
-   * (#4672) **이 컨트롤러가 실제로 주입한** stylesheet href 집합.
-   *
-   * `css-update` 는 클라이언트에서 `href` pathname 이 일치하는 `<link>` 만 교체하고, 하나도
-   * 못 맞추면 페이지를 통째로 reload 한다. 번들 CSS(`/main.css`)가 링크인데 변경 통지는
-   * 소스 미러 경로(`/styles.css`)를 가리켜 매번 전체 리로드가 됐다. 무엇을 주입했는지
-   * 기억해 두고, 변경된 소스가 그중 하나면 그 href 를, 아니면 `null`(=전부 갱신)을 준다.
-   */
-  const injectedCssHrefs = new Set<string>();
-  /**
-   * (#4671) 주입 출처별 **이번 주기의** href 집합.
-   *
-   * `injectedCssHrefs` 는 누적만 해서 CSS import 를 지워도 그대로 남았다. 출처마다 매번
-   * 새로 채우고, `reconcileCssLinks` 가 그 합집합에 없는 링크를 HTML 에서 지운다.
-   */
-  let pipelineCssHrefs = new Set<string>();
-  let graphCssHrefs = new Set<string>();
-  let bundleCssHrefs = new Set<string>();
+  // Stylesheets of the last bundle by href, with a digest of their contents.
+  let bundleCss = new Map<string, string>();
+  // Real paths of the stylesheets that went into them.
+  let bundledSources = new Set<string>();
   let pipelineRoot: string | null = null;
   // F1+F2 cache (incremental prep 에서 재사용). 구조 변화 (스타일 파일 추가/삭제) 시
   // 무효화 — `prepareAppCssPipelineRoot` 가 cache miss 일 때 자체적으로 재수집한다.
   let pipelineCache: PipelineCache | null = null;
-  // dev pipeline 이 SCSS / CSS Modules 결과 CSS 를 mirror + link inject 했는지 flag.
-  // true 면 같은 SCSS source 가 bundler 의 CSS asset (`main.css`) 에도 합본돼 있어
-  // 둘 다 link 하면 cascade 충돌 — sass incremental 은 pipeline 만 갱신하니 stale
-  // main.css 가 이김. pipeline active 일 땐 bundle CSS link 는 skip한다.
-  let hasPipelineCss = false;
-  /**
-   * (#4675) 모듈 그래프 기준 CSS 링크를 실제로 건 적이 있는가.
-   *
-   * 그 목록은 entry 가 import 한 **모든** CSS(plain / SCSS 산출 / CSS Modules 산출)를
-   * 덮으므로, 번들 CSS(`main.css`)는 같은 내용의 합본이라 링크할 필요가 없다. 둘 다 걸면
-   * 같은 규칙이 두 번 실리고, 생산자가 둘이 되어 한쪽만 갱신되는 순간이 생긴다.
-   */
-  let hasGraphCss = false;
   // HTML env (ZNTC_*) cache + warning dedupe. dev 세션 내 envDir 변경은 restartTriggers
   // 가 process 를 재시작하므로 메모이즈 안전. warning 은 같은 key 로 매 rebuild 마다
   // 출력되면 노이즈 — Set 으로 1회 limit.
@@ -789,6 +766,9 @@ export function createAppDevController(
 
   const isPublicFile = (path: string): boolean => publicDir !== false && isInside(publicDir, path);
   const isExternal = (path: string): boolean => external.files.has(path) || !isInside(root, path);
+  /** A stylesheet of the application that updateStyles can refresh on its own. */
+  const isPlainStylesheet = (path: string): boolean =>
+    isCssFile(path) && !isCssModuleFile(path) && !isExternal(path);
 
   // Sass and the native page builder name files in the private tree.
   const toPrivate = (path: string): string =>
@@ -838,25 +818,18 @@ export function createAppDevController(
       existsSync(path),
     );
 
-  /** Href of a stylesheet the page links directly, or null when it has no link of its own. */
-  const linkedHref = (cssPath: string): string | null => {
-    const rel = relative(root, cssPath);
-    const href = joinUrl(base, rel.replaceAll(sep, '/'));
-    return linkedStylesheets.has(rel) || injectedCssHrefs.has(href) ? href : null;
-  };
+  /** Whether the HTML itself links the stylesheet. */
+  const isLinked = (cssPath: string): boolean => linkedStylesheets.has(relative(root, cssPath));
 
-  function hrefFor(absPath: string): string | null {
-    if (absPath.endsWith('.css')) {
-      const srcHref = joinUrl(base, relative(root, absPath).replaceAll(sep, '/'));
-      // 소스 자체가 링크된 경우(파이프라인이 미러 CSS 를 그대로 링크) — 정확히 지목.
-      if (injectedCssHrefs.has(srcHref)) return srcHref;
-      // 번들 CSS 로 합쳐진 경우 — 어느 링크인지 단정할 수 없다. `null` 을 주면
-      // 클라이언트가 **모든 stylesheet 를 갱신**한다(전체 리로드보다 훨씬 싸다).
-      if (injectedCssHrefs.size > 0) return null;
-      return srcHref;
-    }
-    return primaryHref ?? joinUrl(base, 'style.css');
-  }
+  /**
+   * Links that show an edit of `cssPath`. None when only the bundle contains it,
+   * which reports its own stylesheet once it is rebuilt. Anything else is reached
+   * in a way we do not know, and a link the page does not have reloads it.
+   */
+  const linksShowing = (cssPath: string): string[] =>
+    !isLinked(cssPath) && bundledSources.has(realPathOr(cssPath))
+      ? []
+      : [joinUrl(base, relative(root, cssPath).replaceAll(sep, '/'))];
 
   async function runPostcss(
     stylesheets: readonly StylesheetUpdate[] | null,
@@ -902,7 +875,6 @@ export function createAppDevController(
       for (const d of preparePostcssDeps) cssDeps.add(d);
       for (const d of preparePostcssDirDeps) cssDirDeps.add(d);
     }
-    primaryHref = result.primaryHref;
     return result;
   }
 
@@ -965,7 +937,6 @@ export function createAppDevController(
       }
       pipelineRoot = pipeline?.tempRoot ?? null;
       pipelineCache = pipeline?.cache ?? null;
-      hasPipelineCss = (pipeline?.generatedCssAbsPaths.length ?? 0) > 0;
       // issue #3847 — pipeline truthy = prepareAppCssPipelineRoot 진입 →
       // runPostcssIfConfigured 호출됨 (override 또는 자동발견 어느 path 든 PostCSS
       // 처리 가능). afterBundle 가 redundant pass 차단할 수 있도록 flag set.
@@ -993,7 +964,8 @@ export function createAppDevController(
       const cssRels = cssFiles.map((file) => relative(prepareRoot, file));
       // Check later CSS and bundle destinations before replacing HTML. The
       // initial prepare does not yet have a graph, so include original inputs.
-      const outputNames = new Set(['index.html', 'bundle.js', ...cssRels]);
+      const bundleNames = ['index.html', 'bundle.js', `${APP_DEV_BUNDLE_CSS}.css`];
+      const outputNames = new Set([...bundleNames, ...cssRels]);
       for (const path of sourceInputs) {
         const rel = relative(root, path);
         if (isCssFile(path) && !rel.startsWith('..')) outputNames.add(rel);
@@ -1042,10 +1014,10 @@ export function createAppDevController(
       // React Fast Refresh preamble — 앱 번들보다 먼저 실행되도록 첫 <script> 앞에 주입.
       // prepareAppDevSync 가 HTML 을 매 cycle 덮어쓰므로 HMR client 와 똑같이 매번 재주입.
       if (reactRefreshInject) injectAppDevReactRefreshPreamble(outdir);
-      // dev mode 한정 — bundler 가 dev splitting=false 라 CSS chunk 를 emit 하지
-      // 않으므로 Sass / CSS Modules 결과를 outdir 로 mirror + `<link>` 주입.
-      // mirror (cpSync) 는 sass/module 입력이 dirty 일 때만 — 그 외엔 outdir 의 직전 mirror
-      // 본 그대로. inject 는 prepareAppDevSync 가 HTML 을 매번 덮어쓰므로 항상 필요.
+      // The page was written anew, while the last bundle is still the current one.
+      injectAppDevCssLinks(outdir, Array.from(bundleCss.keys()));
+      // The HTML can link generated CSS by name, so copy it next to the page. Only
+      // needed when a Sass file or a CSS Module changed.
       if (pipeline && pipeline.generatedCssAbsPaths.length > 0 && pipelineRoot) {
         const sassOrModuleDirty =
           !reuseRoot ||
@@ -1064,14 +1036,12 @@ export function createAppDevController(
             },
           );
         }
-        injectAppDevPipelineCssLinks(outdir, base, rels);
-        // (#4672) 파이프라인이 넣은 링크도 기억한다 — 이걸 빠뜨리면 CSS Modules / SCSS
-        // 수정 시 `hrefFor` 가 소스 경로(`/s.module.css`)를 돌려주는데 링크는 생성 CSS
-        // (`/s.module.zntc.css`)라 매칭에 실패해 전체 리로드가 된다.
-        pipelineCssHrefs = new Set(rels.map((rel) => joinUrl(base, rel.replaceAll(sep, '/'))));
-        for (const h of pipelineCssHrefs) injectedCssHrefs.add(h);
       }
-      return { ...prepared, protectedInputs: sourceInputs };
+      return {
+        ...prepared,
+        protectedInputs: sourceInputs,
+        sourceCopy: pipelineRoot ? describePrivateCopy(root, pipelineRoot) : undefined,
+      };
     },
     syncDirty(dirtyPaths) {
       // issue #3861 follow-up — drain CSS incremental 의 PostCSS 재실행 회피.
@@ -1079,15 +1049,19 @@ export function createAppDevController(
       // pipelineRoot 가 null (prepare 미경유) 시 noop — 그 경우 drain 의
       // updateStyles 의 mirror 만으로 충분.
       if (!pipelineRoot) return;
-      syncDirtyFilesIntoTempRoot(root, pipelineRoot, dirtyPaths);
+      // updateStyles writes the stylesheets it handles itself. Copying the source
+      // first would let the bundler publish it unprocessed in between.
+      syncDirtyFilesIntoTempRoot(
+        root,
+        pipelineRoot,
+        dirtyPaths.filter((path) => !isPlainStylesheet(path) || !existsSync(path)),
+      );
     },
     async updateStyles(changedPaths) {
       if (failedPipelinePaths.size > 0) {
         return { pipeline: Array.from(failedPipelinePaths), hrefs: [], recovered: false };
       }
-      const edited = changedPaths.filter(
-        (path) => isCssFile(path) && !isCssModuleFile(path) && !isExternal(path),
-      );
+      const edited = changedPaths.filter(isPlainStylesheet);
       const retried = Array.from(failedStylesheets);
       const direct = new Set([...edited, ...retried]);
       const stylesheets: StylesheetUpdate[] = [];
@@ -1143,25 +1117,18 @@ export function createAppDevController(
         };
       }
       const dependents = updated.filter((path) => !edited.includes(path));
-      if (dependents.length === 0) {
-        if (edited.length === 0) return { pipeline, hrefs: [], recovered };
-        return {
-          pipeline,
-          hrefs: [edited.length === 1 ? hrefFor(edited[0]!) : null],
-          recovered,
-        };
+      // Refresh everything when a rebuilt stylesheet reaches the page in a way we
+      // do not know. Scripts are edited too often to reload the page for that.
+      if (dependents.some((path) => !isLinked(path) && linksShowing(path).length > 0)) {
+        return { pipeline, hrefs: [null], recovered };
       }
-      // An edited partial usually has no link of its own. Refresh the stylesheets
-      // that include it, or everything when one of them cannot be pinned down.
-      const links = dependents.map(linkedHref);
-      const hrefs = links.includes(null)
-        ? [null]
-        : [...links, ...edited.map(linkedHref).filter((href) => href !== null)];
-      return { pipeline, hrefs, recovered };
+      // An edited partial usually has no link of its own. The stylesheets that
+      // include it are refreshed instead.
+      const shown = dependents.length > 0 ? [...dependents, ...edited.filter(isLinked)] : edited;
+      return { pipeline, hrefs: shown.flatMap(linksShowing), recovered };
     },
     async updatePage(changedPaths) {
       const prepared = await controller.prepare(changedPaths);
-      injectAppDevCssLinks(outdir, [...graphCssHrefs, ...bundleCssHrefs]);
       await runPostcss(null);
       return prepared;
     },
@@ -1169,64 +1136,29 @@ export function createAppDevController(
       const result = await runPostcss(null);
       return { ...result, deps: cssDeps, dirDeps: cssDirDeps };
     },
-    clearGraphCssLinks() {
-      // (#4671) 마지막 CSS import 를 지우면 그래프 목록이 빈다. 직전 주기의 집합을
-      // 그대로 두면 `reconcileCssLinks` 가 옛 링크를 살려 둔다.
-      graphCssHrefs = new Set();
-    },
-    reconcileCssLinks() {
-      // (#4671) 이번 주기에 **실제로 주입한** href 만 남긴다. 사용자가 손으로 적은
-      // 링크는 마커가 없어 대상이 아니다.
-      const keep = new Set<string>([...pipelineCssHrefs, ...graphCssHrefs, ...bundleCssHrefs]);
-      pruneAppDevCssLinks(outdir, keep);
-      // `hrefFor` 가 지워진 링크를 지목하지 않도록 누적본도 맞춘다.
-      for (const h of injectedCssHrefs) {
-        if (!keep.has(h)) injectedCssHrefs.delete(h);
+    publishBundleCss(outputs, sources) {
+      const next = new Map<string, string>();
+      for (const output of outputs) {
+        // The bundler writes these to the top of the output directory.
+        const name = basename(output);
+        if (!name.startsWith(APP_DEV_BUNDLE_CSS) || !isCssFile(name)) continue;
+        const contents = readFileSync(join(outdir, name));
+        next.set(joinUrl(base, name), createHash('sha1').update(contents).digest('hex'));
       }
-    },
-    injectGraphCssLinks(absPaths) {
-      if (absPaths.length === 0) return;
-      // 경로는 번들러가 읽은 트리(= 파이프라인 temp root, 없으면 앱 루트) 기준이다.
-      // dev 서버는 outdir 의 미러본을 서빙하므로 같은 rel path 가 그대로 href 가 된다.
-      //
-      // ⚠️ 심볼릭 링크를 풀어서 비교해야 한다. macOS 의 임시 디렉토리는 `/var/…` 인데
-      // 번들러가 돌려주는 경로는 `/private/var/…` 라, 철자 그대로 빼면 `..` 로 시작하는
-      // 상대경로가 나와 **전부 걸러진다**(실측에서 plain CSS 가 하나도 안 걸렸다).
-      const graphRoot = realPathOr(pipelineRoot ?? root);
-      const rels: string[] = [];
-      for (const abs of absPaths) {
-        const rel = relative(graphRoot, realPathOr(abs));
-        // 트리 밖(node_modules 등)은 outdir 에 미러본이 없다 — 링크해도 404.
-        if (!rel || rel.startsWith('..')) continue;
-        rels.push(rel);
+      const previous = bundleCss;
+      bundleCss = next;
+      bundledSources = new Set(sources.map((path) => realPathOr(fromPrivate(path))));
+      const hrefs = Array.from(next.keys());
+      const linksChanged =
+        hrefs.length !== previous.size || hrefs.some((href) => !previous.has(href));
+      if (linksChanged) {
+        injectAppDevCssLinks(outdir, hrefs);
+        pruneAppDevCssLinks(outdir, new Set(hrefs));
       }
-      if (rels.length === 0) return;
-      injectAppDevPipelineCssLinks(outdir, base, rels);
-      graphCssHrefs = new Set(rels.map((rel) => joinUrl(base, rel.replaceAll(sep, '/'))));
-      for (const h of graphCssHrefs) injectedCssHrefs.add(h);
-      hasGraphCss = true;
-    },
-    injectBundleCssLinks(bundleResult: BundleResult) {
-      // pipeline 이 SCSS / CSS Modules 의 생성 CSS 를 링크한 상태면, bundler 의 CSS
-      // asset(`main.css`)은 같은 source 의 합본이라 중복이다. 생산자가 둘이 되면 한쪽만
-      // 갱신되는 순간이 생기므로 하나만 링크한다.
-      //
-      // (#4675) 예전에는 여기서 plain `.css` 가 유실됐다 — 번들 CSS 를 통째로 건너뛰는데
-      // 그 안에만 plain CSS 가 있었다. 지금은 `injectGraphCssLinks` 가 import 된 CSS 를
-      // 전부 개별 링크하므로 그 구멍이 없다.
-      if (hasPipelineCss) return;
-      // (#4675) 그래프 기준 링크가 이미 import 된 CSS 를 전부 덮는다 — 번들 CSS 는 같은
-      // 내용의 합본이라 중복이다.
-      if (hasGraphCss) return;
-      injectAppDevBundleCssLinks(outdir, base, bundleResult);
-      bundleCssHrefs = new Set();
-      for (const file of bundleResult?.outputFiles ?? []) {
-        if (file?.path && /\.css$/i.test(file.path)) {
-          const href = joinUrl(base, basename(file.path));
-          bundleCssHrefs.add(href);
-          injectedCssHrefs.add(href);
-        }
-      }
+      return {
+        linksChanged,
+        hrefs: hrefs.filter((href) => previous.has(href) && previous.get(href) !== next.get(href)),
+      };
     },
     affectsPage(absPath) {
       if (isPublicFile(absPath)) return true;
@@ -1321,9 +1253,8 @@ export function createAppDevController(
         undefined,
         [{ root: pipelineRoot, dest: cssTempPath, contents }],
       );
-      return joinUrl(base, cssRel.replaceAll(sep, '/'));
+      return linksShowing(join(root, cssRel));
     },
-    hrefFor,
   };
   return controller;
 }
