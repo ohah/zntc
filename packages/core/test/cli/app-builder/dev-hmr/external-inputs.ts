@@ -65,6 +65,40 @@ describe('CLI: Vite-style app builder > dev HMR > inputs outside the app', () =>
     );
   }, 20000);
 
+  test('styled apps follow relative paths out of the app', async () => {
+    const files = {
+      'index.html': page('<link rel="stylesheet" href="/src/plain.css">'),
+      'postcss.config.mjs': INLINE,
+      'src/main.js': 'import "./app.scss"; import "../../shared/main.js";',
+      'src/app.scss': '@use "../../shared/tokens"; .a{content:tokens.$mark}',
+      'src/plain.css': '@inline "../../shared/mark.txt";',
+      '../shared/_tokens.scss': '$mark: "OLD";',
+      '../shared/main.js': 'import "dep"; console.log("OLD");',
+      '../shared/mark.txt': 'OLD',
+      '../node_modules/dep/package.json': '{"name":"dep","main":"index.js"}',
+      '../node_modules/dep/index.js': 'console.log("DEP");',
+    };
+    await withDevApp(files, async (app) => {
+      await app.waitFor('/src/plain.css', 'OLD');
+      await app.waitFor('/src/app.css', 'OLD');
+      await app.waitFor('/bundle.js', '"DEP"');
+      await app.edit((n) => app.put('../shared/mark.txt', `NEW${n}`), 'css-update');
+      await app.waitFor('/src/plain.css', 'NEW');
+      await app.edit((n) => app.put('../shared/_tokens.scss', `$mark: "NEW${n}";`), 'full-reload');
+      await app.waitFor('/src/app.css', 'NEW');
+      await app.edit((n) => app.put('../shared/main.js', `console.log("NEW${n}");`), 'update');
+      await app.waitFor('/bundle.js', '"NEW');
+
+      // A directory next to the app that did not exist when the server started.
+      app.put('../fresh/_tokens.scss', '$mark: "FRESH";');
+      await app.edit(
+        (n) => app.put('src/app.scss', `@use "../../fresh/tokens"; .a${n}{content:tokens.$mark}`),
+        'css-update',
+      );
+      await app.waitFor('/src/app.css', 'FRESH');
+    });
+  }, 30000);
+
   test('files the page takes from outside the app are served again', async () => {
     const files = {
       'index.html': page(

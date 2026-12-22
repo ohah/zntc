@@ -1,7 +1,6 @@
 import {
   cpSync,
   existsSync,
-  mkdtempSync,
   readFileSync,
   realpathSync,
   rmdirSync,
@@ -9,7 +8,6 @@ import {
   statSync,
   symlinkSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +22,13 @@ import {
 
 import { createExternalInputFilter, type ExternalInputs } from './external-inputs.ts';
 import { applyHtmlEnvTokens } from './html-env.ts';
+import {
+  cleanupPostcssTempRoot,
+  createPrivateCopyRoot,
+  leavePrivateCopy,
+  linkFallbackPackages,
+  linkSurroundings,
+} from './private-copy.ts';
 
 import {
   type BundleResult,
@@ -72,10 +77,6 @@ import {
   transformCssPreprocessors,
 } from './style/sass.ts';
 import { joinUrl } from './url.ts';
-
-// app 의 dev mode pipeline temp root 추적 — exit/SIGINT/SIGTERM 으로 cleanup.
-const postcssTempRoots = new Set<string>();
-let postcssCleanupRegistered = false;
 
 interface ConfigEnv {
   mode: string;
@@ -239,6 +240,8 @@ function syncDirtyFilesIntoTempRoot(
   tempRoot: string,
   dirtyPaths: readonly string[],
 ): void {
+  // The edit may refer to a neighbour of the application that is new as well.
+  linkSurroundings(tempRoot);
   const mirrors = [];
   const removed = [];
   for (const abs of dirtyPaths) {
@@ -258,30 +261,6 @@ function syncDirtyFilesIntoTempRoot(
   // too, since a symlink copied from the original tree may lead back to it.
   writeOutputArtifacts(mirrors, { entryPoints: [...dirtyPaths], outdir: tempRoot });
   for (const dst of removed) rmSync(dst, { force: true, recursive: true });
-}
-
-function registerPostcssTempRoot(tempRoot: string): void {
-  postcssTempRoots.add(tempRoot);
-  if (postcssCleanupRegistered) return;
-  postcssCleanupRegistered = true;
-  const cleanupAll = (): void => {
-    for (const root of postcssTempRoots) rmSync(root, { recursive: true, force: true });
-    postcssTempRoots.clear();
-  };
-  process.once('exit', cleanupAll);
-  process.once('SIGINT', () => {
-    cleanupAll();
-    process.exit(130);
-  });
-  process.once('SIGTERM', () => {
-    cleanupAll();
-    process.exit(143);
-  });
-}
-
-export function cleanupPostcssTempRoot(tempRoot: string): void {
-  postcssTempRoots.delete(tempRoot);
-  rmSync(tempRoot, { recursive: true, force: true });
 }
 
 /**
@@ -315,14 +294,15 @@ function copyAppRootForPostcss(
   cliNodeModules: string,
   sourceInputs: string[],
 ): string {
-  const tempRoot = mkdtempSync(join(tmpdir(), `zntc-postcss-${phase}-`));
-  registerPostcssTempRoot(tempRoot);
+  const tempRoot = createPrivateCopyRoot(root, phase);
   const skip = new Set(postcssExcludedDirs(root, outdir, tempRoot));
-  cpSync(root, tempRoot, {
+  // The application may be opened through a link, which would be copied as such.
+  const realRoot = realpathSync(root);
+  cpSync(realRoot, tempRoot, {
     recursive: true,
     dereference: false,
     filter(source: string): boolean {
-      const abs = resolve(source);
+      const abs = join(resolve(root), relative(realRoot, source));
       if (abs === resolve(root)) return true;
       // (#4678) 탐색(`walkFiles`)과 **같은 이름 규칙**을 쓴다. 복사만 걸러내고 탐색이
       // 안 걸러내면 탐색만 잡은 파일을 복사본에서 열다 죽는다(#4674 가 그 사고였다).
@@ -335,9 +315,10 @@ function copyAppRootForPostcss(
     },
   });
   const appNodeModules = join(root, 'node_modules');
-  const nodeModulesTarget = existsSync(appNodeModules) ? appNodeModules : cliNodeModules;
-  if (existsSync(nodeModulesTarget)) {
-    symlinkSync(nodeModulesTarget, join(tempRoot, 'node_modules'), 'dir');
+  if (existsSync(appNodeModules)) {
+    symlinkSync(appNodeModules, join(tempRoot, 'node_modules'), 'dir');
+  } else {
+    linkFallbackPackages(tempRoot, cliNodeModules);
   }
   return tempRoot;
 }
@@ -352,16 +333,18 @@ function copyAppRootForPostcss(
  */
 /** #71: sass `loadedUrls`(전이 @import, 자기 자신 포함)로 reverse-dep 맵(dep → 그것을 import 한
  *  파일들)을 갱신. self/비-file URL 제외. dep 맵은 누적 — 삭제된 import 의 stale entry 는 과잉
- *  재컴파일(느릴 뿐 correctness 안전)이라 정리하지 않는다. */
+ *  재컴파일(느릴 뿐 correctness 안전)이라 정리하지 않는다. `toSource` 는 보고된 경로를 사용자가
+ *  수정하는 파일의 경로로 바꾼다. */
 export function recordSassReverseDep(
   reverseDep: Map<string, Set<string>>,
   file: string,
   loadedUrls: readonly URL[],
+  toSource: (path: string) => string = (path) => path,
 ): void {
   for (const url of loadedUrls) {
     let dep: string;
     try {
-      dep = fileURLToPath(url);
+      dep = toSource(fileURLToPath(url));
     } catch {
       continue;
     }
@@ -465,7 +448,11 @@ export async function prepareAppCssPipelineRoot(
     isInside(root, path) ? join(tempRoot, relative(root, path)) : path;
   // #71: sass 컴파일이 보고한 전이 @import(loadedUrls)로 reverse-dep 맵을 갱신. null 이면 no-op.
   const recordSassDeps = (file: string, loadedUrls: readonly URL[]): void => {
-    if (sassReverseDep) recordSassReverseDep(sassReverseDep, file, loadedUrls);
+    if (sassReverseDep) {
+      recordSassReverseDep(sassReverseDep, file, loadedUrls, (path) =>
+        leavePrivateCopy(tempRoot, path),
+      );
+    }
   };
   // F2 cache: styleSourceFiles 도 cache 재사용 — 구조 변화 없으면 .html/.js/.ts 트리 walk 회피.
   // postcss-only 경로 (preprocessor/module 모두 없음) 면 dead 라 빈 배열.
@@ -566,7 +553,9 @@ export async function prepareAppCssPipelineRoot(
       postcssOverride,
       cssAutoDiscoverRoot,
     );
-    postcssGraph = toApplicationInputs(postcssResult.graph, root, tempRoot, outdir);
+    postcssGraph = toApplicationInputs(postcssResult.graph, root, tempRoot, outdir, (path) =>
+      leavePrivateCopy(tempRoot, path),
+    );
     const inputs = Array.from(postcssGraph.values());
     postcssDeps = new Set(inputs.flatMap(({ files }) => Array.from(files)));
     postcssDirDeps = new Set(inputs.flatMap(({ dirs }) => Array.from(dirs)));
@@ -804,8 +793,11 @@ export function createAppDevController(
   // Sass and the native page builder name files in the private tree.
   const toPrivate = (path: string): string =>
     pipelineRoot && isInside(root, path) ? join(pipelineRoot, relative(root, path)) : path;
-  const fromPrivate = (path: string): string =>
-    pipelineRoot && isInside(pipelineRoot, path) ? join(root, relative(pipelineRoot, path)) : path;
+  const fromPrivate = (path: string): string => {
+    if (!pipelineRoot) return path;
+    if (isInside(pipelineRoot, path)) return join(root, relative(pipelineRoot, path));
+    return leavePrivateCopy(pipelineRoot, path);
+  };
 
   function publishPage(options: AppDevPrepareOptions): ReturnType<typeof prepareAppDevSync> {
     const linked: string[] = [];
@@ -1311,7 +1303,12 @@ export function createAppDevController(
       const result = compileSassFile(sass, srcTemp, pipelineRoot);
       // #71: 이 파일이 새로 @import 하게 된 partial 을 reverse-dep 에 반영 — 다음 그 partial 변경
       // 시 fast-path 박탈되어 이 root 가 재컴파일된다.
-      if (result.loadedUrls) recordSassReverseDep(sassReverseDep, srcTemp, result.loadedUrls);
+      if (result.loadedUrls) {
+        const copyRoot = pipelineRoot;
+        recordSassReverseDep(sassReverseDep, srcTemp, result.loadedUrls, (path) =>
+          leavePrivateCopy(copyRoot, path),
+        );
+      }
       const cssTempPath = cssPreprocessorOutputPath(srcTemp);
       // 컴파일된 CSS 도 outdir 에 mirror 해서 dev server 가 서빙 가능하게.
       const cssRel = relative(pipelineRoot, cssTempPath);

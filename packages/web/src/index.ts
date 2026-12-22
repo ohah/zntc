@@ -112,12 +112,12 @@ export {
   type AppDevControllerDeps,
   type AppDevControllerOptions,
   type AppDevStyleUpdate,
-  cleanupPostcssTempRoot,
   createAppDevController,
   prepareAppCssPipelineRoot,
   type PrepareAppCssPipelineRootOptions,
   resolvePublicDir,
 } from './dev-controller.ts';
+export { cleanupPostcssTempRoot } from './private-copy.ts';
 export {
   type ExternalInputs,
   ExternalInputWatcher,

@@ -117,17 +117,21 @@ export async function loadPostcssConfig(
    *  는 app root 가 정상 (pnpm strict / nohoist 환경에서 monorepo root 에
    *  postcss 미설치 가능). 미지정 시 root 인자 사용 — 기존 동작 유지. */
   requireBase?: string,
+  /** Last directory to search. Omitted, the parents of `root` are searched too. */
+  stopDir?: string,
 ): Promise<LoadedPostcss | null> {
   const reqBase = requireBase ?? root;
   const postcssrc = requireFromAppRoot(reqBase, fallbackRequire, 'postcss-load-config') as (
     env: { cwd: string; env: string },
     root: string,
+    options?: { stopDir: string },
   ) => Promise<PostcssrcConfig>;
   const postcssModule = requireFromAppRoot(reqBase, fallbackRequire, 'postcss') as {
     default?: LoadedPostcss['postcss'];
   } & LoadedPostcss['postcss'];
   const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
-  const config = await postcssrc({ cwd: root, env: configEnv.mode }, root).catch((err) => {
+  const search = stopDir === undefined ? undefined : { stopDir };
+  const config = await postcssrc({ cwd: root, env: configEnv.mode }, root, search).catch((err) => {
     if ((err as { message?: string })?.message?.includes('No PostCSS Config found')) return null;
     throw err;
   });
@@ -223,7 +227,10 @@ export async function runPostcssIfConfigured(
     // (monorepo root 등) 가 있으면 그것 사용, 없으면 root 인자 (tempRoot).
     // /code-review max #1: require base 는 app root 유지 (pnpm strict 환경에서
     // monorepo root 에 postcss 미설치 가능 — module resolve 는 app root 기준).
-    loaded = await loadPostcssConfig(cssAutoDiscoverRoot ?? root, configEnv, fallbackRequire, root);
+    // The directories around a private copy are those of the workspace. Their
+    // config does not apply to the application unless it asks for it.
+    const searchDir = cssAutoDiscoverRoot ?? root;
+    loaded = await loadPostcssConfig(searchDir, configEnv, fallbackRequire, root, searchDir);
   }
   if (!loaded) return { deps, dirDeps, graph };
   const cssFiles = collectAppFiles(cssDir, { skipDir, predicate: isCssFile });
@@ -344,10 +351,12 @@ export async function runPostcssForAppDev(
     );
   }
   const mirrorRoot = sourceRoot ?? root;
+  // `../` must lead out of the application itself, not out of a link to it.
+  const realRoot = realpathSync(root);
   // (#4679) temp root 가 실제로 따로 있는가. 아래 write-back 의 안전 가드이자,
   // "어느 트리를 미러하나" 질문의 단일 답이다.
   const hasTempRoot =
-    resolve(mirrorRoot) !== resolve(root) && realpathSync(mirrorRoot) !== realpathSync(root);
+    resolve(mirrorRoot) !== resolve(root) && realpathSync(mirrorRoot) !== realRoot;
   const deps = new Set<string>();
   const dirDeps = new Set<string>();
   let primaryHref: string | null = null;
@@ -470,7 +479,7 @@ export async function runPostcssForAppDev(
       const input = contents ?? readFileSync(file, 'utf8');
       const result = await loaded.postcss(loaded.plugins).process(input, {
         ...loaded.options,
-        from: file,
+        from: join(realRoot, outputRel),
         to: outputPath,
       });
       deps.add(resolve(file));

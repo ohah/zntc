@@ -14,11 +14,11 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
-  cleanupPostcssTempRoot,
   createAppDevController,
   prepareAppCssPipelineRoot,
   recordSassReverseDep,
 } from './dev-controller.ts';
+import { cleanupPostcssTempRoot } from './private-copy.ts';
 
 const fallbackRequire = createRequire(import.meta.url);
 

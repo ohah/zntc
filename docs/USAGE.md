@@ -69,8 +69,10 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 만들고 새로고침한다. HTML의 진입 스크립트가 바뀌면 서버를 다시 시작하지 않아도 새 스크립트를
 번들하고 감시한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
 워크스페이스 패키지, Tailwind `@source` 폴더, 앱 밖의 `--public-dir` 등) 같은 방식으로 갱신한다.
-단, PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 복사본에서 처리되므로 앱 밖을 가리키는 상대 경로
-(`../../shared/a.css`)를 찾지 못한다. 링크로 설치된 패키지 경로나 절대 경로를 쓴다.
+PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 폴더의 복사본에서 처리하고, 앱 밖은 링크로 연결한다. 그래서
+`../../shared/tokens` 같은 상대 경로와 상위 폴더에 설치된 `node_modules`도 그대로 찾는다. 단, 이 처리는
+앱 안의 스타일에만 적용된다. 앱 밖의 CSS를 HTML이나 JS에서 직접 쓰면 PostCSS를 거치지 않고, 앱 밖의
+`.scss`와 `.module.css`는 JS에서 직접 import할 수 없다. 앱 안의 스타일에서 `@import`·`@use`로 가져온다.
 `--outdir`을 지정하지 않으면 시작할 때 `.zntc-dev`를 비운다.
 
 HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와

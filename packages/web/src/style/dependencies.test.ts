@@ -88,6 +88,18 @@ describe('toApplicationInputs', () => {
     );
   });
 
+  test('names files reached around the private copy by their original path', () => {
+    const graph = new Map([
+      [join(copy, 'main.css'), inputs(['/around/shared/tokens.css'], ['/around/shared'])],
+    ]);
+    const restore = (path: string) => path.replace('/around', base);
+    expect(toApplicationInputs(graph, root, copy, join(root, 'dist'), restore)).toEqual(
+      new Map([
+        [join(root, 'main.css'), inputs([join(base, 'shared/tokens.css')], [join(base, 'shared')])],
+      ]),
+    );
+  });
+
   test('an output directory around the application does not hide its sources', () => {
     const graph = new Map([[join(root, 'main.css'), inputs([join(root, 'partial.css')])]]);
     expect(toApplicationInputs(graph, root, copy, base)).toEqual(graph);

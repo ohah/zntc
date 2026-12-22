@@ -44,19 +44,21 @@ function realPaths(path: string): string[] {
  *
  * A pass over the private copy names files in that copy. Plugins that scan the
  * project also name our own earlier output. Treating either as user input would
- * forbid the next update or build from replacing it.
+ * forbid the next update or build from replacing it. `restoreOutside` does the
+ * same for files that a plugin reached around the copy.
  */
 export function toApplicationInputs(
   graph: StylesheetGraph,
   root: string,
   copyRoot: string,
   outdir: string,
+  restoreOutside: (path: string) => string = (path) => path,
 ): StylesheetGraph {
   // Resolved links differ in spelling (/var and /private/var on macOS).
   const bases = [...realPaths(copyRoot), ...realPaths(root)];
   const restore = (path: string): string => {
     const base = bases.find((dir) => isInside(dir, path));
-    return base ? join(root, relative(base, path)) : path;
+    return base ? join(root, relative(base, path)) : restoreOutside(path);
   };
   // An output directory around the application does not make its sources output.
   const outputs = isInside(outdir, root) ? [] : realPaths(outdir);
