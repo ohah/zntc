@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { join } from 'node:path';
+import { Script } from 'node:vm';
 import { createFixture } from './helpers';
 import { init, close, build } from '../../../packages/core/index';
 
@@ -353,5 +354,29 @@ describe('CSS code splitting (per-chunk CSS)', () => {
     )!;
     expect(entryChunk).toBeDefined();
     expect(entryChunk.text).not.toContain('document.createElement("link")');
+  });
+
+  test('a classic script chunk links its CSS without import.meta', async () => {
+    const fixture = await createFixture({
+      'entry.ts': `export const load = () => import('./route-a');`,
+      'route-a.ts': `import './a.css';\nexport default "ROUTE_A_MARKER";`,
+      'a.css': `.route-a { color: crimson; }`,
+    });
+    cleanup = fixture.cleanup;
+
+    const result = await build({
+      entryPoints: [join(fixture.dir, 'entry.ts')],
+      splitting: true,
+      format: 'iife',
+    });
+    expect(result.errors).toEqual([]);
+
+    const outs = result.outputFiles!;
+    const css = outs.find((o) => o.path.endsWith('.css') && o.text.includes('crimson'))!;
+    const chunk = outs.find((o) => o.path.endsWith('.js') && o.text.includes('ROUTE_A_MARKER'))!;
+    expect(chunk.text).toContain('document.createElement("link")');
+    expect(chunk.text).toContain(css.path.split('/').pop()!);
+    // `import.meta` is a syntax error there, so the whole chunk would not run.
+    expect(() => new Script(chunk.text)).not.toThrow();
   });
 });

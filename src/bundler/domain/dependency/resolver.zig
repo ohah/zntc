@@ -436,6 +436,7 @@ pub const Resolver = struct {
     /// resolver 가 패턴 매칭 + 파일 존재 확인을 수행해 첫 resolvable 후보를 반환.
     /// 절대 경로로 정규화된 상태를 기대 (`config.resolveTsPaths` 참고).
     ts_paths: []const @import("../../../config.zig").TsConfig.PathEntry = &.{},
+    source_copy: types.SourceCopy = .{},
     /// Fallback 엔트리 (webpack `resolve.fallback` / Metro `extraNodeModules` 호환).
     /// alias와 달리 일반 해석이 **실패했을 때만** 적용. 정확 매칭만 지원 (webpack과 동일).
     /// `to == null`이면 빈 모듈(disabled result)로 대체.
@@ -464,6 +465,8 @@ pub const Resolver = struct {
     /// 같은 `node_modules/<pkg>/package.json` 을 importer 디렉토리마다 다시 읽지 않게.
     pkg_json_cache: ?*pkg_json.PackageJsonCache = null,
     inputs: ?*InputSet = null,
+    /// Only set while a failed lookup is repeated to learn which names it tried.
+    missing: ?*InputSet = null,
     /// NODE_PATH 추가 탐색 경로 (--node-paths). 상위 디렉토리 탐색 실패 시 폴백.
     node_paths: []const []const u8 = &.{},
     /// React Native asset resolver 호환: `name.ext` base 파일이 없어도
@@ -684,6 +687,11 @@ pub const Resolver = struct {
     /// pnpm symlink package root alias 처럼 file 과 dir 양쪽으로 보이는 경우는
     /// `tryDirectoryIndex` 를 먼저 시도해 package entry(index/main/exports) 로 간다.
     fn tryResolvePathLike(self: *Resolver, abs_path: []const u8) ResolveError!?ResolveResult {
+        // The copy also holds generated files, which the original lacks.
+        if (try self.copiedPath(abs_path)) |copy| {
+            defer self.allocator.free(copy);
+            if (try self.tryResolvePathLike(copy)) |result| return result;
+        }
         const maybe_dir = self.dirExists(abs_path);
         const maybe_file = self.fileExists(abs_path);
 
@@ -712,7 +720,57 @@ pub const Resolver = struct {
         if (maybe_dir and !maybe_file and !self.url_kind) {
             if (try self.tryDirectoryIndex(abs_path)) |result| return result;
         }
+        try self.noteMissing(abs_path);
         return null;
+    }
+
+    /// Where the private copy would keep an original source. Packages are shared
+    /// with the original, so they have no counterpart.
+    fn copiedPath(self: *const Resolver, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const copy = self.source_copy;
+        if (copy.originals.len == 0 or pathBelow(copy.root, path) != null) return null;
+        for (copy.originals) |original| {
+            const rest = pathBelow(original, path) orelse continue;
+            if (isUnderNodeModules(rest)) return null;
+            return try std.mem.concat(self.allocator, u8, &.{ copy.root, rest });
+        }
+        return null;
+    }
+
+    /// The copy of an original source, or null if the build has to use that one.
+    pub fn copyOf(self: *const Resolver, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const copy = try self.copiedPath(path) orelse return null;
+        if (self.fileExists(types.stripPathQuery(copy))) return copy;
+        self.allocator.free(copy);
+        return null;
+    }
+
+    /// Note every name that would have satisfied a failed lookup of `path`.
+    /// Creating one of them later has to run the lookup again.
+    fn noteMissing(self: *Resolver, path: []const u8) ResolveError!void {
+        const set = self.missing orelse return;
+        const extensions = if (self.custom_extensions.len > 0) self.custom_extensions else default_extensions;
+        if (!self.dirExists(path)) {
+            if (!self.fileExists(path)) try set.add(path);
+        } else if (!self.url_kind) {
+            const index = try std.fs.path.join(self.allocator, &.{ path, "index" });
+            defer self.allocator.free(index);
+            try self.noteExtensions(set, index, extensions);
+        }
+        try self.noteExtensions(set, path, extensions);
+        const ext = std.fs.path.extension(path);
+        for (ts_extension_map) |mapping| {
+            if (std.mem.eql(u8, ext, mapping.from))
+                return self.noteExtensions(set, path[0 .. path.len - ext.len], mapping.to);
+        }
+    }
+
+    fn noteExtensions(self: *Resolver, set: *InputSet, base: []const u8, extensions: []const []const u8) ResolveError!void {
+        for (extensions) |ext| {
+            const path = try std.mem.concat(self.allocator, u8, &.{ base, ext });
+            defer self.allocator.free(path);
+            if (!self.fileExists(path)) try set.add(path);
+        }
     }
 
     /// URL kind 에서 `fileExists` 히트가 **정말 파일인지** 확인한다. dir 로도 등록된
@@ -967,6 +1025,10 @@ pub const Resolver = struct {
     /// 가 차단 후 `ModuleNotFound` 로 끝내 버려, 원래 이기던 paths·node_modules 대상까지
     /// 도달하지 못한다.
     fn trySiblingExact(self: *Resolver, source_dir: []const u8, specifier: []const u8) ResolveError!?ResolveResult {
+        if (try self.copiedPath(source_dir)) |copy| {
+            defer self.allocator.free(copy);
+            if (try self.trySiblingExact(copy, specifier)) |result| return result;
+        }
         const joined = std.fs.path.resolve(self.allocator, &.{ source_dir, specifier }) catch
             return error.OutOfMemory;
         defer self.allocator.free(joined);
@@ -1176,6 +1238,7 @@ pub const Resolver = struct {
                         return result;
                     }
                     if (try self.tryExtensions(abs_path)) |result| return result;
+                    try self.noteMissing(abs_path);
                 }
             }
         } else {
@@ -1189,6 +1252,7 @@ pub const Resolver = struct {
                     result.is_module_field = true;
                     return result;
                 }
+                try self.noteMissing(abs_path);
             }
             if (pkg.main) |main| {
                 const abs_path = std.fs.path.resolve(self.allocator, &.{ base_dir, main }) catch
@@ -1196,6 +1260,7 @@ pub const Resolver = struct {
                 defer self.allocator.free(abs_path);
                 if (self.fileExists(abs_path)) return self.makeResult(abs_path);
                 if (try self.tryExtensions(abs_path)) |result| return result;
+                try self.noteMissing(abs_path);
             }
         }
 
@@ -1269,7 +1334,7 @@ pub const Resolver = struct {
                 if (try self.resolvePackage(pkg_dir_path, subpath)) |result| {
                     return result;
                 }
-            }
+            } else if (self.missing) |set| try set.add(pkg_dir_path);
 
             // hierarchical lookup 차단 시 첫 dir 만 탐색.
             if (self.disable_hierarchical_lookup) break;
@@ -1297,7 +1362,7 @@ pub const Resolver = struct {
                 if (try self.resolvePackage(pkg_dir_path, subpath)) |result| {
                     return result;
                 }
-            }
+            } else if (self.missing) |set| try set.add(pkg_dir_path);
         }
 
         return error.ModuleNotFound;
@@ -1361,6 +1426,7 @@ pub const Resolver = struct {
                 }
                 // exports가 가리키는 파일이 없으면 확장자 탐색
                 if (try self.tryExtensions(abs_path)) |result| return result;
+                try self.noteMissing(abs_path);
             }
             // exports가 있는데 매칭 안 되면 다른 필드로 폴백하지 않음 (Node.js 스펙)
             if (!std.mem.eql(u8, subpath, ".")) return null;
@@ -1379,13 +1445,16 @@ pub const Resolver = struct {
             if (try self.tryExtensions(sub_file)) |result| return result;
             if (try self.tryTsExtensionMapping(sub_file)) |result| return result;
             if (try self.tryDirectoryIndex(sub_file)) |result| return result;
+            try self.noteMissing(sub_file);
             return null;
         }
 
         if (try self.resolveByMainFields(parsed, pkg_dir_path)) |result| return result;
 
         // 4. index 파일 폴백
-        return self.tryDirectoryIndex(pkg_dir_path);
+        if (try self.tryDirectoryIndex(pkg_dir_path)) |result| return result;
+        try self.noteMissing(pkg_dir_path);
+        return null;
     }
 
     /// Node.js subpath imports: `#specifier`를 package.json "imports" 필드에서 해석한다.
@@ -1416,6 +1485,7 @@ pub const Resolver = struct {
                         if (try self.tryExtensions(abs_path)) |result| return result;
                         if (try self.tryTsExtensionMapping(abs_path)) |result| return result;
                         if (try self.tryDirectoryIndex(abs_path)) |result| return result;
+                        try self.noteMissing(abs_path);
                     }
                 }
             } else |_| {}
@@ -1439,7 +1509,7 @@ pub const Resolver = struct {
         // .pnpm package root 가 아니므로 logical path 를 유지한다.
         // false → bun(.bun/) / pnpm(.pnpm/) 의 symlink 를 realpath 로 해석해 중첩 node_modules
         // 탐색이 올바른 계층에서 동작하게 한다.
-        const resolved = blk: {
+        var resolved = blk: {
             var realpath_scope = profile.begin(.resolve_realpath);
             defer realpath_scope.end();
             if (self.preserve_symlinks) {
@@ -1465,6 +1535,11 @@ pub const Resolver = struct {
                 self.allocator.dupe(u8, path) catch return error.OutOfMemory;
         };
         errdefer self.allocator.free(resolved);
+        // A link, or a package that is the app itself, can lead here as well.
+        if (try self.copyOf(resolved)) |copy| {
+            self.allocator.free(resolved);
+            resolved = copy;
+        }
         const resolve_dir = if (self.preserve_symlinks and
             self.resolve_symlink_siblings and
             shouldUseRealResolveDirForLogicalPath(path))
@@ -1538,6 +1613,13 @@ pub const Resolver = struct {
         return stat.is_dir;
     }
 };
+
+/// What follows `dir` in `path`, starting with a separator unless both are equal.
+fn pathBelow(dir: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, dir)) return null;
+    const rest = path[dir.len..];
+    return if (rest.len == 0 or std.fs.path.isSep(rest[0])) rest else null;
+}
 
 /// 경로가 `node_modules` **세그먼트** 아래인지 (#4607).
 ///

@@ -246,7 +246,8 @@ test "LazyBarrel: unused unresolved re-export still reports resolve error" {
     }
     try std.testing.expect(found);
     try expectModulePathEnding(&result, "used.js", true);
-    try expectModulePathEnding(&result, "missing.js", false);
+    // Watched until it appears, but not a module of this build.
+    for (result.readPaths()) |path| try std.testing.expect(!std.mem.endsWith(u8, path, "missing.js"));
 }
 
 test "LazyBarrel: export star fallback scans only when direct binding is absent" {

@@ -1487,7 +1487,7 @@ export interface WatchReadyEvent {
   bytes: number;
   /**
    * #3796 — initial 빌드의 output 파일 path 목록. caller (예: `runServe`) 가 outdir scan 없이
-   * 정확한 outputFiles 정보를 받아 후속 hook (예: `injectBundleCssLinks`) 호출 가능. contents
+   * 정확한 outputFiles 정보를 받아 후속 hook (예: `publishBundleCss`) 호출 가능. contents
    * 는 메모리 비용이 커 path 만 노출 — caller 가 fs read 또는 path 기반 분기.
    */
   outputs?: string[];
@@ -1887,6 +1887,18 @@ export interface AppBuildOptions {
   jsxFactory?: string;
   /** Classic-runtime JSX fragment (e.g. "React.Fragment"). */
   jsxFragment?: string;
+  /** Same meaning as in BuildOptions. An unset field takes its tsconfig value. */
+  experimentalDecorators?: boolean;
+  emitDecoratorMetadata?: boolean;
+  useDefineForClassFields?: boolean;
+  verbatimModuleSyntax?: boolean;
+  /**
+   * tsconfig.json file or the directory holding it. Defaults to the nearest one
+   * at or above the entry script, as in `zntc dev`.
+   */
+  tsconfigPath?: string;
+  /** Inline tsconfig JSON string. No tsconfig file is read when it is set. */
+  tsconfigRaw?: string;
   /**
    * Per-library 1st-party transform (`@next/swc` `compiler`-compatible
    * surface). Same meaning as in BuildOptions — both bundle / app builds use
@@ -3430,6 +3442,7 @@ function appEnvironment(options: AppBuildOptions | AppDevPrepareOptions) {
 
 export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   const n = diskNative();
+  validateTsConfigRaw(options.tsconfigRaw);
 
   // plugins 는 JS-only — napi 로 spread 시 closure marshalling 비용/타입 mismatch
   // 잠재. 명시 strip (prepareNapiOptions 와 동일 정책).

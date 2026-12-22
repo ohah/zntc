@@ -579,7 +579,7 @@ fn collectExposes(
             graph.runtime.diagnostics.emit(.warn, "[mf] expose '{s}' 청크 산출 없음 — container.get 누락", .{kv.key});
             continue;
         };
-        // #3468: expose 모듈 → 청크 → css_hrefs basename(빌린 slice —
+        // #3468: expose 모듈 → 청크 → css_hrefs 경로(빌린 slice —
         // css plan 생존 중 유효, manifest emit 까지). 청크 미할당(.none)·
         // CSS 없음·plan 없음이면 null → assets.css 빈 [](무회귀).
         const css_file: ?[]const u8 = blk: {
@@ -610,7 +610,7 @@ pub fn wrapContainer(
     outputs: []emitter.OutputFile,
     mf: *const types.MfBundleConfig,
     graph: anytype,
-    /// #3468: expose 모듈→청크 매핑 + 청크별 CSS basename(css_emit.
+    /// #3468: expose 모듈→청크 매핑 + 청크별 CSS 출력 경로(css_emit.
     /// planChunkHrefs, wrapContainer 전 계산). expose 의 CSS 산출을
     /// manifest assets.css.async 에 게시. css_hrefs=null(비-CSS 빌드/
     /// preserve-modules)이면 기존대로 빈 [](무회귀).

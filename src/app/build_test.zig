@@ -152,6 +152,34 @@ test "app build preserves nested CSS source path (no basename collision)" {
     try std.testing.expect(std.mem.indexOf(u8, a_css, ".a") != null);
 }
 
+test "app build takes paths and JSX from the tsconfig closest to the entry" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "src");
+    const files = [_][2][]const u8{
+        .{ "index.html", "<script type=\"module\" src=\"/src/main.tsx\"></script>" },
+        .{ "tsconfig.json", "{\"compilerOptions\":{\"jsx\":\"preserve\",\"jsxFactory\":\"h\",\"paths\":{\"@/*\":[\"./src/*\"]}}}" },
+        .{ "src/main.tsx", "import { label } from '@/label'; console.log(<b>{label}</b>);" },
+        .{ "src/label.ts", "export const label = 'FROM_PATHS';" },
+    };
+    for (files) |file| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+
+    // First the app's own tsconfig, then a closer one, then an option of the build.
+    var options: build.AppBuildOptions = .{ .root = root, .public_dir = null, .splitting = false, .clean = true };
+    for ([_][]const u8{ "h(\"b\"", "near(\"b\"", "own(\"b\"" }, 0..) |expected, round| {
+        if (round == 1) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/tsconfig.json", .data = "{\"extends\":\"../tsconfig.json\",\"compilerOptions\":{\"jsxFactory\":\"near\"}}" });
+        if (round == 2) options.explicit.jsx_factory = "own";
+        _ = try build.buildApp(allocator, std.testing.io, options);
+        const js = try tmp.dir.readFileAlloc(std.testing.io, "dist/bundle.js", allocator, .limited(1024 * 1024));
+        defer allocator.free(js);
+        try std.testing.expect(std.mem.indexOf(u8, js, "FROM_PATHS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, js, expected) != null);
+    }
+}
+
 test "app environment uses one declared-key shell snapshot for HTML and JavaScript" {
     const t = std.testing;
     const env = @import("env.zig");

@@ -196,25 +196,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
     const root = if (opts.command == .preview) "." else opts.root_or_outdir orelse ".";
     const env_prefixes = opts.envPrefixes();
 
-    // JSX 설정: CLI 옵션 + `<root>/tsconfig.json` 머지 (`zntc --bundle` 과 동일 우선순위).
-    // tsconfig 의 backing string 을 buildApp / DevServer 가 borrow 하므로 run() 끝까지 유지.
-    var tsconfig = if (opts.command == .preview)
-        lib.config.TsConfig{}
-    else
-        try lib.config.TsConfig.loadForBuild(allocator, io, root);
-    defer tsconfig.deinit();
-    const jsx_explicit: lib.tsconfig_merge.ExplicitFlags = .{
+    // Both commands load the tsconfig nearest to the entry and let these win.
+    const explicit: lib.tsconfig_merge.ExplicitFlags = .{
         .jsx_runtime = opts.jsx_runtime,
         .jsx_factory = opts.jsx_factory,
         .jsx_fragment = opts.jsx_fragment,
         .jsx_import_source = opts.jsx_import_source,
-    };
-    const jsx_merged = lib.tsconfig_merge.merge(&tsconfig, jsx_explicit);
-    const jsx_config = app_build.JsxConfig{
-        .runtime = jsx_merged.jsx_runtime,
-        .import_source = jsx_merged.jsx_import_source,
-        .factory = jsx_merged.jsx_factory,
-        .fragment = jsx_merged.jsx_fragment,
+        .runnable = true,
     };
 
     switch (opts.command) {
@@ -225,7 +213,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .outdir = outdir,
                 .clean = opts.clean,
                 .allow_overwrite = opts.allow_overwrite,
-                .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
                 .base = opts.base,
@@ -236,7 +223,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .minify = opts.minify,
                 .sourcemap = opts.sourcemap,
                 .splitting = opts.splitting,
-                .jsx = jsx_config,
+                .explicit = explicit,
                 .loader_overrides = opts.loader_list.items,
                 .asset_names = opts.asset_names,
                 .asset_inline_limit = opts.asset_inline_limit,
@@ -248,6 +235,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
         },
         .dev => {
             const dev_outdir = opts.outdir orelse ".zntc-dev";
+            var tsconfig = try lib.config.TsConfig.loadForBuild(allocator, io, root);
+            defer tsconfig.deinit();
             var app = lib.server.watch_config.App.init(allocator, io, .{
                 .root = root,
                 .outdir = dev_outdir,
@@ -277,7 +266,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
 
             var dev_server = lib.server.DevServer.init(allocator, io, .{
                 .root_dir = dev_outdir_abs,
-                .config_source = .{ .project = root, .explicit = jsx_explicit, .app = &app },
+                .config_source = .{ .explicit = explicit, .app = &app },
                 .port = opts.port,
                 .host = opts.host,
                 .open = opts.open,
@@ -289,10 +278,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .loader_overrides = opts.loader_list.items,
                 .asset_names = opts.asset_names,
                 .asset_inline_limit = opts.asset_inline_limit,
-                .jsx_runtime = jsx_config.runtime,
-                .jsx_import_source = jsx_config.import_source,
-                .jsx_factory = jsx_config.factory,
-                .jsx_fragment = jsx_config.fragment,
             }) catch |err| {
                 try stderr.print("zntc dev: failed to start dev server: {}\n", .{err});
                 std.process.exit(1);

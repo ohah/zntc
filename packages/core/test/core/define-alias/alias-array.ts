@@ -42,6 +42,26 @@ describe('@zntc/core define/alias > alias array', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // Its callbacks can only run on the calling thread. Several modules on each
+  // level used to be handed to workers, which could not answer them.
+  test('alias array: buildSync resolves every module of a larger graph', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-alias-array-sync-'));
+    const names = Array.from({ length: 8 }, (_, i) => `m${i}`);
+    for (const name of names) {
+      writeFileSync(join(dir, `${name}.ts`), `import { v } from "@/${name}-dep"; console.log(v);`);
+      writeFileSync(join(dir, `${name}-dep.ts`), `export const v = "VALUE_${name}";`);
+    }
+    writeFileSync(join(dir, 'index.ts'), names.map((name) => `import "@/${name}";`).join('\n'));
+
+    const result = buildSync({
+      entryPoints: [join(dir, 'index.ts')],
+      alias: [{ find: /^@\/(.*)$/, replacement: join(dir, '$1.ts') }],
+    });
+    expect(result.errors).toEqual([]);
+    for (const name of names) expect(result.outputFiles[0].text).toContain(`VALUE_${name}`);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test('alias array: 매칭 순서 — 첫번째 매치 적용', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-alias-array-order-'));
     writeFileSync(join(dir, 'first.ts'), 'export const v = "ALIAS_FIRST_MATCH";');

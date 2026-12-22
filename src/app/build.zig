@@ -14,16 +14,8 @@ const css_scanner = bundler_mod.css_scanner;
 const wyhash = @import("../util/wyhash.zig");
 const Plugin = bundler_mod.plugin.Plugin;
 const DefineEntry = transformer_mod.DefineEntry;
-const JsxRuntime = @import("../codegen/codegen.zig").JsxRuntime;
-
-/// app build / dev 의 JSX runtime 설정. `zntc --bundle` 과 동일 vocab. caller
-/// (cli/app.zig) 가 CLI 옵션 + tsconfig 를 머지해 확정값을 전달한다.
-pub const JsxConfig = struct {
-    runtime: JsxRuntime = .classic,
-    import_source: []const u8 = "react",
-    factory: []const u8 = "React.createElement",
-    fragment: []const u8 = "React.Fragment",
-};
+const config = @import("../config.zig");
+const tsconfig_merge = @import("../tsconfig_merge.zig");
 
 pub const AppBuildOptions = struct {
     config_inputs: []const []const u8 = &.{},
@@ -48,7 +40,14 @@ pub const AppBuildOptions = struct {
     minify: bool = false,
     sourcemap: bool = false,
     splitting: bool = true,
-    jsx: JsxConfig = .{},
+    source_copy: bundler_types.SourceCopy = .{},
+    /// A tsconfig file or its folder. Without one the nearest to the entry
+    /// applies, which is what the development server uses as well.
+    tsconfig_path: ?[]const u8 = null,
+    /// Inline tsconfig JSON. Files are not read when it is given.
+    tsconfig_raw: ?[]const u8 = null,
+    /// Compiler settings the caller was given. They win over the tsconfig.
+    explicit: tsconfig_merge.ExplicitFlags = .{},
     /// styled-components 1st-party transform 활성화 (compiler.styledComponents).
     styled_components: bool = false,
     /// styled-components.ssr 옵션 — false 면 componentId 생략.
@@ -199,6 +198,34 @@ fn appEnvironment(allocator: std.mem.Allocator, io: std.Io, root: []const u8, op
     return owned;
 }
 
+/// The TypeScript settings of an app, owned by the arena they were loaded into.
+const Project = struct {
+    flags: tsconfig_merge.MergedFlags,
+    paths: []const config.TsConfig.PathEntry,
+    inputs: []const []const u8,
+
+    fn load(arena: std.mem.Allocator, io: std.Io, opts: AppBuildOptions, entry: []const u8) !Project {
+        var explicit = opts.explicit;
+        explicit.runnable = true;
+        const path = if (opts.tsconfig_raw != null)
+            null
+        else
+            opts.tsconfig_path orelse config.TsConfig.autodiscoverFromEntry(arena, io, entry);
+        const ts = if (opts.tsconfig_raw) |raw|
+            try config.TsConfig.parseFromString(arena, raw)
+        else if (path) |p|
+            try config.TsConfig.loadForBuild(arena, io, p)
+        else
+            config.TsConfig{};
+        return .{
+            .flags = tsconfig_merge.merge(&ts, explicit),
+            // Inline JSON has no folder its paths could be relative to.
+            .paths = if (path) |p| (try config.resolveTsPaths(arena, config.tsconfigDirFromPath(p), &ts)).entries else &.{},
+            .inputs = ts.input_paths.items,
+        };
+    }
+};
+
 pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions) !usize {
     const root = try absoluteRoot(allocator, io, opts.root);
     defer allocator.free(root);
@@ -245,12 +272,19 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     const merged_defines = try mergeDefines(allocator, env_defines, opts.define);
     defer allocator.free(merged_defines);
 
-    var bundler = Bundler.init(allocator, .{
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const project = try Project.load(arena.allocator(), io, opts, entry_points[0]);
+    try disk.protectAll(project.inputs);
+
+    var bundle_options: BundleOptions = .{
         .entry_points = entry_points,
         .format = .esm,
         .platform = .browser,
         .define = merged_defines,
         .alias = opts.alias,
+        .ts_paths = project.paths,
+        .source_copy = opts.source_copy,
         .minify_whitespace = opts.minify,
         .minify_identifiers = opts.minify,
         .minify_syntax = opts.minify,
@@ -269,10 +303,6 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .css_names = "[name]",
         .output_filename = "bundle.js",
         .root_dir = root,
-        .jsx_runtime = opts.jsx.runtime,
-        .jsx_import_source = opts.jsx.import_source,
-        .jsx_factory = opts.jsx.factory,
-        .jsx_fragment = opts.jsx.fragment,
         .styled_components = opts.styled_components,
         .styled_components_ssr = opts.styled_components_ssr,
         .styled_components_minify = opts.styled_components_minify,
@@ -289,7 +319,9 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .emotion_extra_css_sources = opts.emotion_extra_css_sources,
         .emotion_extra_styled_sources = opts.emotion_extra_styled_sources,
         .plugins = opts.plugins,
-    });
+    };
+    project.flags.apply(&bundle_options);
+    var bundler = Bundler.init(allocator, bundle_options);
     defer bundler.deinit();
 
     var result = try bundler.bundle(io);

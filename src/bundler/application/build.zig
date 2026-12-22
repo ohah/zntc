@@ -151,10 +151,13 @@ pub const BundleResult = struct {
     module_paths: ?[]const []const u8 = null,
     /// Loaded styles in the parent graph, independent of watch subscriptions.
     css_module_paths: []const []const u8 = &.{},
-    /// Borrowed suffix of full_reload_inputs retained for the protectedInputs API.
+    /// Borrowed part of full_reload_inputs retained for the protectedInputs API.
     protected_inputs: []const []const u8 = &.{},
     /// Aliases the suffix of module_paths outside the parent's HMR registry.
     full_reload_inputs: []const []const u8 = &.{},
+    /// The end of full_reload_inputs: files that do not exist, any of which
+    /// would have satisfied an import that failed.
+    missing_inputs: []const []const u8 = &.{},
     /// PR-3b-iii (lazy compilation): 이 빌드에서 미파싱 lazy seed 로 남은 동적 import
     /// 타겟들의 절대 경로(`graph.lazy_seeds[].path`). `lazy_compilation` 빌드에서만 채워짐
     /// (아니면 null). dev server 가 on-demand 라우트의 *역참조* 에 쓴다 — 요청된 청크 이름
@@ -290,8 +293,14 @@ pub const BundleResult = struct {
     /// The watch set includes every resolver input. Deferred imports also
     /// need protection before a lazy build has loaded their source.
     pub fn protectInputs(self: *const BundleResult, disk: anytype) !void {
-        try disk.protectAll(self.module_paths orelse &.{});
+        try disk.protectAll(self.readPaths());
         try disk.protectAll(self.lazy_seed_paths orelse &.{});
+    }
+
+    /// Every file this build read. The watch set also has names it only tried.
+    pub fn readPaths(self: *const BundleResult) []const []const u8 {
+        const paths = self.module_paths orelse return &.{};
+        return paths[0 .. paths.len - self.missing_inputs.len];
     }
 
     pub fn requiresFullReload(self: *const BundleResult, changed: []const []const u8) bool {
@@ -808,6 +817,8 @@ pub fn Build(comptime Host: type) type {
             /// tsconfig `paths` (절대 경로로 정규화된 형태). `*` wildcard + 다중 후보 순차 시도.
             /// alias 보다 먼저 매칭되며, resolver 가 파일 존재 확인까지 수행.
             ts_paths: []const @import("../../config.zig").TsConfig.PathEntry = &.{},
+            /// Set by a host that builds from a private copy of the app.
+            source_copy: types.SourceCopy = .{},
             /// Fallback (webpack resolve.fallback / Metro extraNodeModules). 해석 실패 시에만 적용.
             fallback: []const types.FallbackEntry = &.{},
             /// Metro resolver.blockList 호환 — 매칭되는 절대 경로는 해석 차단.
@@ -1115,6 +1126,7 @@ pub fn Build(comptime Host: type) type {
                     .disable_hierarchical_lookup = options.disable_hierarchical_lookup,
                     .alias = options.alias,
                     .ts_paths = options.ts_paths,
+                    .source_copy = options.source_copy,
                     .fallback = options.fallback,
                     .block_list = options.block_list,
                     .resolve_extensions = options.resolve_extensions,
@@ -2702,6 +2714,7 @@ pub fn Build(comptime Host: type) type {
                     .css_module_paths = inputs.css_module_paths,
                     .protected_inputs = inputs.protected_inputs,
                     .full_reload_inputs = inputs.full_reload_inputs,
+                    .missing_inputs = inputs.missing_inputs,
                     .lazy_seed_paths = lazy_seed_paths,
                     .module_dev_codes = module_dev_codes,
                     .asset_outputs = final_asset_outputs,

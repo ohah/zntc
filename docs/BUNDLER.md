@@ -615,7 +615,7 @@ pub const CjsExportFact = struct {
   동적 청크는 런타임 `<link>` 자동 주입. **알려진 한계**: `cssNames` 가
   _동일 entry 의 JS 와 다른 디렉터리_ 를 강제하면(예: `entryNames: '[name]'`
   - `cssNames: 'assets/[name]'`) 동적 청크의 런타임 `<link>` href 는
-    basename 만 사용해 경로가 어긋남. 새 default `[dir]/[name]` 는 entry-relative
+    basename 만 사용해 경로가 어긋남 (ESM 출력만. 그 외 포맷은 `publicPath` 기준 전체 경로). 새 default `[dir]/[name]` 는 entry-relative
     dir 을 양쪽에 동일 적용해 자연 정합. 의도적인 dir 분리는 후속 과제 (publicPath
     기반 절대 href 또는 cross-dir 상대 path 계산)
 

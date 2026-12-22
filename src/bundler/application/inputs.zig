@@ -4,19 +4,27 @@ const std = @import("std");
 const FileSystem = @import("../ports/filesystem.zig").FileSystem;
 const InputSet = @import("../domain/dependency/input_set.zig").InputSet;
 const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
+const ResolveCache = @import("../domain/dependency/resolve_cache.zig").ResolveCache;
 const Allocator = std.mem.Allocator;
 
 pub const Inputs = struct {
     reload: InputSet,
     resolver: InputSet,
+    missing: InputSet,
 
     pub fn init(allocator: Allocator) Inputs {
-        return .{ .reload = .{ .allocator = allocator }, .resolver = .{ .allocator = allocator } };
+        return .{ .reload = .{ .allocator = allocator }, .resolver = .{ .allocator = allocator }, .missing = .{ .allocator = allocator } };
     }
 
     pub fn deinit(self: *Inputs) void {
         self.reload.deinit();
         self.resolver.deinit();
+        self.missing.deinit();
+    }
+
+    pub fn addResolver(self: *Inputs, cache: *ResolveCache) !void {
+        try self.resolver.merge(&cache.inputs);
+        try self.missing.merge(&cache.missing);
     }
 
     pub fn add(self: *Inputs, path: []const u8) !void {
@@ -37,8 +45,8 @@ pub const Inputs = struct {
     pub fn changed(self: *const Inputs, graph: *const ModuleGraph, files: *const std.StringHashMapUnmanaged(void)) bool {
         var it = files.keyIterator();
         while (it.next()) |path| {
-            if (self.reload.paths.contains(path.*) or self.resolver.paths.contains(path.*) or
-                graph.resolve_cache.inputs.paths.contains(path.*)) return true;
+            if (self.reload.paths.contains(path.*) or self.resolver.paths.contains(path.*) or self.missing.paths.contains(path.*) or
+                graph.resolve_cache.inputs.paths.contains(path.*) or graph.resolve_cache.missing.paths.contains(path.*)) return true;
         }
         return false;
     }
@@ -78,19 +86,21 @@ pub const Inputs = struct {
 
     /// A disk file may be both an imported module and an auxiliary input.
     /// Keep it once, in the stronger (full-reload) category. Resolver paths
-    /// form a suffix for the existing protectedInputs API.
+    /// follow for the existing protectedInputs API, then the names no lookup
+    /// found: the build never read those.
     pub fn snapshot(self: *Inputs, graph: *ModuleGraph, result: anytype) !void {
-        try self.resolver.merge(&graph.resolve_cache.inputs);
+        try self.addResolver(graph.resolve_cache);
         const a = self.reload.allocator;
         const aux = try self.reload.ordered();
         const resolver = try self.resolver.ordered();
+        const missing = try self.missing.ordered();
         var css: std.ArrayList([]const u8) = .empty;
         defer css.deinit(a);
         errdefer for (css.items) |path| a.free(path);
         var paths: std.ArrayList([]const u8) = .empty;
         defer paths.deinit(a);
         errdefer for (paths.items) |path| a.free(path);
-        try paths.ensureTotalCapacity(a, graph.moduleCount() + aux.len + resolver.len);
+        try paths.ensureTotalCapacity(a, graph.moduleCount() + aux.len + missing.len + resolver.len);
         var it = graph.modulesIterator();
         while (it.next()) |module| {
             const path = module.diskPath();
@@ -108,12 +118,18 @@ pub const Inputs = struct {
         }
         const resolver_start = paths.items.len;
         for (resolver) |path| paths.appendAssumeCapacity(try a.dupe(u8, path));
+        const missing_start = paths.items.len;
+        for (missing) |path| {
+            if (self.reload.paths.contains(path) or self.resolver.paths.contains(path) or graph.path_to_module.contains(path)) continue;
+            paths.appendAssumeCapacity(try a.dupe(u8, path));
+        }
         result.css_module_paths = try css.toOwnedSlice(a);
         if (paths.items.len != 0) {
             const owned = try paths.toOwnedSlice(a);
             result.module_paths = owned;
             result.full_reload_inputs = owned[reload_start..];
-            result.protected_inputs = owned[resolver_start..];
+            result.protected_inputs = owned[resolver_start..missing_start];
+            result.missing_inputs = owned[missing_start..];
         }
     }
 };

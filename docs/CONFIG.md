@@ -312,7 +312,9 @@ CLI와 앱 빌드는 파일에 선언되고 접두사 필터를 통과한 키에
 ## tsconfig 통합
 
 - `compilerOptions.target/jsx/jsxFactory/jsxFragment/jsxImportSource/experimentalDecorators/useDefineForClassFields/verbatimModuleSyntax/sourceMap` — config 미지정 시 tsconfig 값 사용.
-- `compilerOptions.paths` / `baseUrl` — resolver 에 주입. CLI `--alias:` 가 같은 키를 override.
+- `compilerOptions.paths` — resolver 에 주입. CLI `--alias:` 가 같은 키를 override.
+  기준 폴더는 `baseUrl`, 없으면 `paths` 를 선언한 tsconfig 의 폴더다 (`extends` 로 물려받아도 같다).
+  `baseUrl` 은 이 기준으로만 쓴다. `paths` 없이 `baseUrl` 만으로 bare import 를 찾지는 않는다.
   `paths` 는 **상대가 아닌 specifier** (`@app/x`, `lib`, `/@/x`) 에만 적용된다. `./x` · `../x` 는
   언제나 파일 기준 상대 해석이며 `paths` 를 타지 않는다 (tsc·esbuild 동일).
   ⚠️ 그래서 상대 키(`"./legacy"`)는 **매칭될 수 없고 조용히 무시된다** — 진단이 나가지 않으므로,

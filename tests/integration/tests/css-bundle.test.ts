@@ -485,11 +485,9 @@ describe('CSS Bundling', () => {
     const outJs = join(fixture.dir, 'out.js');
     await runZntc(['--bundle', join(fixture.dir, 'index.ts'), '-o', outJs]);
 
-    // dynamic import의 CSS도 번들에 포함될 수 있음 (단일 엔트리이므로)
-    const cssExists = await readFile(join(fixture.dir, 'index.css'), 'utf-8').catch(() => null);
-    if (cssExists) {
-      expect(cssExists).toContain('.lazy');
-    }
+    // The lazy module is part of the only script, so its CSS has no other place to go.
+    const css = await readFile(join(fixture.dir, 'index.css'), 'utf-8');
+    expect(css).toContain('.lazy');
     // JS는 정상 생성
     const js = await readFile(outJs, 'utf-8');
     expect(js).toContain('main');

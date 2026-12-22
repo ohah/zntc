@@ -940,6 +940,77 @@ test "resolve: 형제 파일이 없으면 디렉토리 index 로 간다 (`./util
 // DirEntryCache
 // ============================================================
 
+test "resolve: sources of an app come from its private copy" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "app/src/a.js",  "app/src/only.js",   "app/node_modules/pkg/index.js", "app-two/src/a.js",
+        "copy/src/a.js", "copy/src/index.js", "copy/src/a.module.css.js",      "shared/unrelated.txt",
+    }) |path| try createFile(tmp.dir, path);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const app = try std.fs.path.join(allocator, &.{ root, "app" });
+    defer allocator.free(app);
+    const copy = try std.fs.path.join(allocator, &.{ root, "copy" });
+    defer allocator.free(copy);
+
+    var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
+    resolver.source_copy = .{ .originals = &.{app}, .root = copy };
+    const cases = [_]struct { from: []const u8, specifier: []const u8, expected: []const u8 }{
+        .{ .from = "shared", .specifier = "../app/src/a.js", .expected = "/copy/src/a.js" },
+        .{ .from = "shared", .specifier = "../app/src/a", .expected = "/copy/src/a.js" },
+        .{ .from = "shared", .specifier = "../app/src", .expected = "/copy/src/index.js" },
+        // The host generated this next to the copy only.
+        .{ .from = "shared", .specifier = "../app/src/a.module.css.js", .expected = "/copy/src/a.module.css.js" },
+        .{ .from = "copy/src", .specifier = "./a.js", .expected = "/copy/src/a.js" },
+        // Not copied, a shared package, and a folder whose name only starts alike.
+        .{ .from = "shared", .specifier = "../app/src/only.js", .expected = "/app/src/only.js" },
+        .{ .from = "shared", .specifier = "../app/node_modules/pkg", .expected = "/app/node_modules/pkg/index.js" },
+        .{ .from = "shared", .specifier = "../app-two/src/a.js", .expected = "/app-two/src/a.js" },
+    };
+    for (cases) |case| {
+        const from = try std.fs.path.join(allocator, &.{ root, case.from });
+        defer allocator.free(from);
+        const result = try resolver.resolve(std.testing.io, from, case.specifier);
+        defer allocator.free(result.path);
+        errdefer std.debug.print("{s} -> {s}\n", .{ case.specifier, result.path });
+        try std.testing.expect(pathEndsWith(result.path, case.expected));
+    }
+}
+
+test "resolve: a failed lookup notes the names that would satisfy it" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createFile(tmp.dir, "src/folder/data.txt");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const from = try std.fs.path.join(allocator, &.{ root, "src" });
+    defer allocator.free(from);
+
+    var missing: @import("../domain/dependency/input_set.zig").InputSet = .{ .allocator = allocator };
+    defer missing.deinit();
+    var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
+    resolver.missing = &missing;
+    for ([_][]const u8{ "./late", "./typed.js", "./folder", "pkg" }) |specifier| {
+        try std.testing.expectError(error.ModuleNotFound, resolver.resolve(std.testing.io, from, specifier));
+    }
+    for ([_][]const u8{
+        "src/late",     "src/late.ts",         "src/late.js",          "src/typed.js",
+        "src/typed.ts", "src/folder/index.js", "src/node_modules/pkg",
+    }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ root, name });
+        defer allocator.free(path);
+        errdefer std.debug.print("not noted: {s}\n", .{name});
+        try std.testing.expect(missing.paths.contains(path));
+    }
+    // It exists, so creating it cannot be what a build waits for.
+    const folder = try std.fs.path.join(allocator, &.{ root, "src/folder" });
+    defer allocator.free(folder);
+    try std.testing.expect(!missing.paths.contains(folder));
+}
+
 test "DirEntryCache: hasFile / hasDir / negative 캐시" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

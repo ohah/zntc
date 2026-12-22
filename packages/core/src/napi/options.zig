@@ -62,6 +62,33 @@ pub fn getAutoLabelMode(env: c.napi_env, obj: c.napi_value, alloc: std.mem.Alloc
     }
 }
 
+/// `_sourceCopy: { originals, root }` of a host that builds from a private copy.
+/// The strings belong to the lists of the caller.
+pub fn getSourceCopy(
+    env: c.napi_env,
+    obj: c.napi_value,
+    strings: *std.ArrayList([]const u8),
+    arrays: *std.ArrayList([]const []const u8),
+) error{OutOfMemory}!bundler_mod.types.SourceCopy {
+    const value = getNamedProperty(env, obj, "_sourceCopy") orelse return .{};
+    const root = getObjectString(env, value, "root", native_alloc) orelse return .{};
+    strings.append(native_alloc, root) catch |err| {
+        native_alloc.free(root);
+        return err;
+    };
+    const originals = getObjectStringArray(env, value, "originals", native_alloc) orelse return .{};
+    arrays.append(native_alloc, originals) catch |err| {
+        for (originals) |name| native_alloc.free(name);
+        native_alloc.free(originals);
+        return err;
+    };
+    for (originals, 0..) |name, i| strings.append(native_alloc, name) catch |err| {
+        for (originals[i..]) |rest| native_alloc.free(rest);
+        return err;
+    };
+    return .{ .originals = originals, .root = root };
+}
+
 /// `sourcemapMode` 옵션 (#2152) — `"linked"` / `"external"` / `"inline"` 한정.
 /// 미지정 또는 invalid 면 `.linked` (default).
 fn parseSourceMapMode(env: c.napi_env, obj: c.napi_value) SourceMap.SourceMapMode {
@@ -700,6 +727,7 @@ pub fn parseOptions(
         .jsx_factory = jsx_factory,
         .jsx_fragment = jsx_fragment,
         .jsx_import_source = jsx_import_source,
+        .runnable = getObjectBool(env, opts_obj, "devMode", false) or getObjectBool(env, opts_obj, "_runnable", false),
     };
     if (watch_source) |out| {
         if (tsconfig_raw == null) out.* = .{
@@ -882,6 +910,7 @@ pub fn parseOptions(
         .alias = alias_entries,
         .external_alias = external_alias_entries,
         .ts_paths = ts_path_entries,
+        .source_copy = getSourceCopy(env, opts_obj, owned_strings, owned_string_arrays) catch return null,
         .fallback = fallback_entries,
         .block_list = blk: {
             const user = block_list orelse &.{};

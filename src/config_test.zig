@@ -252,6 +252,47 @@ test "#4359 TsConfig.load - extends + 양쪽 paths overwrite leak 없음" {
     try std.testing.expect(config.paths.len >= 1);
 }
 
+test "TsConfig.load - inherited paths stay relative to the file declaring them" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "app/nested");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const app = try std.fs.path.join(allocator, &.{ root, "app/nested" });
+    defer allocator.free(app);
+    const paths = "\"paths\":{\"@/*\":[\"./src/*\"]}";
+    const cases = [_]struct { base: []const u8, middle: []const u8, own: []const u8, expected: []const u8 }{
+        .{ .base = paths, .middle = "", .own = "", .expected = "src/a" },
+        .{ .base = paths ++ ",\"baseUrl\":\"./lib\"", .middle = "", .own = "", .expected = "lib/src/a" },
+        .{ .base = paths, .middle = "\"baseUrl\":\"./mid\"", .own = "", .expected = "app/mid/src/a" },
+        .{ .base = paths, .middle = "", .own = "\"baseUrl\":\"./own\"", .expected = "app/nested/own/src/a" },
+        .{ .base = "", .middle = paths, .own = "", .expected = "app/src/a" },
+        .{ .base = paths, .middle = "", .own = paths, .expected = "app/nested/src/a" },
+    };
+    for (cases) |case| {
+        for ([_][3][]const u8{
+            .{ "base.json", "", case.base },
+            .{ "app/middle.json", "\"extends\":\"../base.json\",", case.middle },
+            .{ "app/nested/tsconfig.json", "\"extends\":\"../middle.json\",", case.own },
+        }) |file| {
+            const data = try std.fmt.allocPrint(allocator, "{{{s}\"compilerOptions\":{{{s}}}}}", .{ file[1], file[2] });
+            defer allocator.free(data);
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file[0], .data = data });
+        }
+        var config = try TsConfig.load(allocator, std.testing.io, app);
+        defer config.deinit();
+        var resolved = try @import("config.zig").resolveTsPaths(allocator, app, &config);
+        defer resolved.deinit(allocator);
+        const target = resolved.entries[0].targets[0];
+        const actual = try std.fs.path.resolve(allocator, &.{ target.prefix, "a" });
+        defer allocator.free(actual);
+        const expected = try std.fs.path.resolve(allocator, &.{ root, case.expected });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "TsConfig.load - partial compilerOptions" {
     const allocator = std.testing.allocator;
 

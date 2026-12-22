@@ -25,14 +25,10 @@ pub fn emitCssBundle(
     entry_idx: ModuleIndex,
     css_names: []const u8,
 ) ?OutputFile {
-    // DFS로 엔트리에서 도달 가능한 CSS 모듈 수집
     var css_modules: std.ArrayListUnmanaged(*const Module) = .empty;
     defer css_modules.deinit(allocator);
 
-    var visited: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
-    defer visited.deinit(allocator);
-
-    collectCssModules(allocator, graph, entry_idx, &css_modules, &visited);
+    collectCssModules(allocator, graph, entry_idx, &css_modules) catch return null;
 
     if (css_modules.items.len == 0) return null;
 
@@ -786,7 +782,7 @@ pub fn planToOutputFiles(
     return files;
 }
 
-/// 청크 인덱스 → CSS href(basename) 배열(길이 `n_chunks`). 값은 plan 의
+/// 청크 인덱스 → CSS 출력 경로 배열(길이 `n_chunks`). 값은 plan 의
 /// path 를 빌려온 slice — `plan` 이 살아있는 동안만 유효. 동적 import 된
 /// 청크가 자기 CSS 를 런타임 `<link>` 로 로드하도록 emitChunks 에 전달한다.
 pub fn planChunkHrefs(
@@ -797,7 +793,7 @@ pub fn planChunkHrefs(
     const hrefs = try allocator.alloc(?[]const u8, n_chunks);
     @memset(hrefs, null);
     for (plan) |e| {
-        if (e.chunk_index < n_chunks) hrefs[e.chunk_index] = std.fs.path.basename(e.path);
+        if (e.chunk_index < n_chunks) hrefs[e.chunk_index] = e.path;
     }
     return hrefs;
 }
@@ -995,23 +991,44 @@ fn allCharsAreSlash(s: []const u8) bool {
 fn collectCssModules(
     allocator: std.mem.Allocator,
     graph: *const ModuleGraph,
+    entry_idx: ModuleIndex,
+    result: *std.ArrayListUnmanaged(*const Module),
+) !void {
+    var visited: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
+    defer visited.deinit(allocator);
+    // The target of an `import()` is part of the same output, which has no other
+    // stylesheet to load later. Its CSS follows everything loaded statically.
+    var roots: std.ArrayListUnmanaged(ModuleIndex) = .empty;
+    defer roots.deinit(allocator);
+    try roots.append(allocator, entry_idx);
+    var next: usize = 0;
+    while (next < roots.items.len) : (next += 1) {
+        try visitCssModules(allocator, graph, roots.items[next], result, &visited, &roots);
+    }
+}
+
+fn visitCssModules(
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
     idx: ModuleIndex,
     result: *std.ArrayListUnmanaged(*const Module),
     visited: *std.AutoHashMapUnmanaged(ModuleIndex, void),
-) void {
+    dynamic_roots: *std.ArrayListUnmanaged(ModuleIndex),
+) !void {
     if (idx == .none) return;
     if (visited.contains(idx)) return;
     const mod = graph.getModule(idx) orelse return;
-    visited.put(allocator, idx, {}) catch return;
+    try visited.put(allocator, idx, {});
 
     // 의존성 먼저 방문 (DFS)
     for (mod.dependencies.items) |dep_idx| {
-        collectCssModules(allocator, graph, dep_idx, result, visited);
+        try visitCssModules(allocator, graph, dep_idx, result, visited, dynamic_roots);
     }
+    try dynamic_roots.appendSlice(allocator, mod.dynamic_imports.items);
 
     // CSS 모듈이면 결과에 추가
     if (mod.module_type == .css and mod.css_data != null) {
-        result.append(allocator, mod) catch {};
+        try result.append(allocator, mod);
     }
 }
 

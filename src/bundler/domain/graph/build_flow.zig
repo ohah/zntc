@@ -1790,6 +1790,9 @@ fn fallbackFullRebuild(
     changed_files: ?*const std.StringHashMapUnmanaged(void),
 ) !IncrementalBuildResult {
     self.topology_fallback_count += 1;
+    // This attempt already reported an error about a reparsed module. Its record
+    // says so and stays silent when replayed from the store, losing the error.
+    if (self.preserved_graph_invalidated) return rebuildInvalidPreservedGraphFromSource(self, io, entry_points);
     // graph→store 핸드오프: 현재 모듈의 parse_arena 를 store 로 이전(graph 쪽 parse_arena=null).
     // 이후 buildIncremental 이 store cache-hit 으로 미변경 모듈 reparse 를 skip.
     transferModulesToStore(self, io, store);

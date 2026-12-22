@@ -327,7 +327,7 @@ const WatchReadyEvent = struct {
     files: usize,
     bytes: usize,
     /// #3796 — initial 빌드의 output 파일 path 목록. caller (`runServe`) 가 outdir scan 없이
-    /// 정확한 outputFiles 정보를 받아 `appDev.injectBundleCssLinks` 호출 가능. contents 는
+    /// 정확한 outputFiles 정보를 받아 `appDev.publishBundleCss` 호출 가능. contents 는
     /// 메모리 비용 큼 + caller 가 보통 path 만 본다 (`inject.ts` 의 `isCssFile(file.path)` 만
     /// 검사) — path 만 노출. null 이면 outputs 없음 (단일 파일 빌드 등).
     outputs: ?[]const []const u8 = null,
@@ -844,6 +844,17 @@ const FolderScan = struct {
     }
 };
 
+/// Names an import failed to find have no hash, so their first appearance
+/// counts as a change. One created while the build was still running sends no
+/// further event: check it once here and pass it to the next round.
+fn trackMissing(tracked: *TrackedFileSet, paths: []const []const u8, arrived: *std.StringHashMap(void)) void {
+    for (paths) |path| {
+        if (tracked.contains(path) or !tracked.addWatcherOnly(path)) continue;
+        std.Io.Dir.cwd().access(common.io(), path, .{}) catch continue;
+        collectTouched(arrived, arrived.allocator, &.{.{ .path = path, .kind = .modified }});
+    }
+}
+
 /// Both the build and TSFN events use native_alloc. Transfer ownership
 /// before enqueueing so event cleanup is independent of the build lifetime.
 fn takeCssModulePaths(result: *bundler_mod.BundleResult) ?[]const []const u8 {
@@ -1119,7 +1130,14 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     if (async_data.watch_roots.len > 0) {
         for (async_data.restart_inputs) |path| outputs.excludeRestartInput(common.io(), path);
     }
+    var arrived: std.StringHashMap(void) = .init(allocator);
+    defer {
+        var ait = arrived.keyIterator();
+        while (ait.next()) |k| allocator.free(k.*);
+        arrived.deinit();
+    }
     for (bundle_opts.entry_points) |entry| _ = tracked.addPath(entry, false);
+    trackMissing(&tracked, result.missing_inputs, &arrived);
     for (result.module_paths orelse &.{}) |path| _ = tracked.addPath(path, false);
     for (result.full_reload_inputs) |path| tracked.watcher.notifyOnRecovery(path);
 
@@ -1163,13 +1181,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
 
     // Issue #1223 Phase 1: 이벤트 기반 워처 + 디바운스 + content hash 필터링.
     while (!async_data.stop_flag.load(.acquire)) {
-        const first_events = tracked.waitForChanges(watch_poll_timeout_ms) catch &[_]zntc_lib.server.ChangeEvent{};
+        const first_events = tracked.waitForChanges(if (arrived.count() == 0) watch_poll_timeout_ms else 0) catch &[_]zntc_lib.server.ChangeEvent{};
         if (async_data.stop_flag.load(.acquire)) break;
 
         var total_timer: ?IoTimer = IoTimer.start(common.io());
         var detect_timer: ?IoTimer = IoTimer.start(common.io());
 
-        var touched: std.StringHashMap(void) = .init(allocator);
+        var touched = arrived.move();
         defer {
             var kit = touched.keyIterator();
             while (kit.next()) |k| allocator.free(k.*);
@@ -1364,6 +1382,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             for (stale.items) |k| tracked.removePath(k);
         }
 
+        trackMissing(&tracked, rebuild_result.missing_inputs, &arrived);
         // 추가된 경로만 addPath + 해시. 기존 경로는 kqueue/inotify에 이미 등록됨.
         var dit = desired.keyIterator();
         while (dit.next()) |pkey| {

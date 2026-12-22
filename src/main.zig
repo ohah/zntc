@@ -567,6 +567,7 @@ fn runCliSession(
         .jsx_factory = if (std.mem.eql(u8, opts.jsx_factory, "React.createElement")) null else opts.jsx_factory,
         .jsx_fragment = if (std.mem.eql(u8, opts.jsx_fragment, "React.Fragment")) null else opts.jsx_fragment,
         .jsx_import_source = if (std.mem.eql(u8, opts.jsx_import_source, "react")) null else opts.jsx_import_source,
+        .runnable = opts.is_serve or opts.dev,
     };
     const config_source: ?lib.server.watch_config.Source = if (opts.tsconfig_raw == null) .{
         .project = opts.project_path,

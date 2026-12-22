@@ -218,14 +218,7 @@ pub const State = struct {
         try self.trackGeneration(io, &ts, opts, reload_app);
         if (source.app) |app| opts.define = try app.copyDefines(io, a);
         const flags = merge.merge(&ts, source.explicit);
-        opts.experimental_decorators = flags.experimental_decorators;
-        opts.emit_decorator_metadata = flags.emit_decorator_metadata;
-        opts.use_define_for_class_fields = flags.use_define_for_class_fields;
-        opts.verbatim_module_syntax = flags.verbatim_module_syntax;
-        opts.jsx_runtime = flags.jsx_runtime;
-        opts.jsx_factory = flags.jsx_factory;
-        opts.jsx_fragment = flags.jsx_fragment;
-        opts.jsx_import_source = flags.jsx_import_source;
+        flags.apply(opts);
         if (source.cli_defaults) {
             if (opts.platform != .react_native) opts.unsupported = flags.unsupported;
             opts.sourcemap.enable = flags.sourcemap;

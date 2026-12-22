@@ -54,6 +54,9 @@ pub const TsConfig = struct {
     /// "baseUrl": paths 해석의 기준 경로 (tsconfig.json 위치 기준 상대).
     /// null 이면 tsconfig 디렉토리 자체가 기본.
     base_url: ?[]const u8 = null,
+    /// Folder of the base config that declared `paths`, relative to this one.
+    /// Inherited entries stay relative to their own file unless baseUrl is set.
+    paths_base: ?[]const u8 = null,
 
     /// "paths": `{ "@/*": ["./src/*", "./vendor/*"], "@utils": ["./utils/index.ts"] }` 매핑.
     /// TS 공식 스펙:
@@ -287,7 +290,8 @@ pub const TsConfig = struct {
                 defer base_config.deinit();
 
                 // base의 값을 config에 복사 (현재 config는 아직 기본값)
-                try mergeFrom(&config, &base_config, allocator);
+                const base_rel = std.fs.path.dirname(extends_path) orelse ".";
+                try mergeFrom(&config, &base_config, base_rel, allocator);
             }
         }
 
@@ -353,6 +357,7 @@ pub const TsConfig = struct {
                 // 덮어쓰기 전 이전 컨테이너 해제(내부 문자열은 _allocated_strings 소유라 안전). #4359
                 freePathsContainers(allocator, config.paths);
                 config.paths = entries;
+                config.paths_base = null;
             }
         }
 
@@ -373,6 +378,8 @@ pub const TsConfig = struct {
     fn mergeFrom(
         target: *TsConfig,
         base: *const TsConfig,
+        /// The base config's folder, relative to the one that extends it.
+        base_rel: []const u8,
         allocator: std.mem.Allocator,
     ) !void {
         // 문자열 옵션: base에 값이 있고 target이 null이면 복사
@@ -419,8 +426,9 @@ pub const TsConfig = struct {
         }
 
         // baseUrl / paths: target 에 없을 때만 base 값 승계. 동시 설정 시 target 전체가 이김.
+        // Both are relative to the file declaring them, not to the one inheriting.
         if (target.base_url == null) {
-            target.base_url = try mergeOptionalString(null, base.base_url, allocator, &target._allocated_strings.?);
+            if (base.base_url) |url| target.base_url = try joinAndTrack(allocator, &.{ base_rel, url }, &target._allocated_strings.?);
         }
         if (target.paths.len == 0 and base.paths.len > 0) {
             const duped = try allocator.alloc(TsConfig.PathEntry, base.paths.len);
@@ -436,6 +444,7 @@ pub const TsConfig = struct {
                 duped[i] = .{ .key_prefix = kp, .key_suffix = ks, .has_wildcard = e.has_wildcard, .targets = targets };
             }
             target.paths = duped;
+            target.paths_base = try joinAndTrack(allocator, &.{ base_rel, base.paths_base orelse "" }, &target._allocated_strings.?);
         }
     }
 };
@@ -506,7 +515,7 @@ pub fn resolveTsPaths(
             // `path.resolve` 를 여기서 쓰면 target.prefix 끝의 `/` 가 날아가 capture 와
             // 붙을 때 경로 세그먼트 경계가 사라진다 (`"/foo/src/" + "greet"` → `"/foo/srcgreet"`).
             // → `path.join` 으로 절대화만 하고, 최종 candidate 는 resolver 가 합치며 normalize.
-            const abs_prefix = if (tsconfig.base_url) |b|
+            const abs_prefix = if (tsconfig.base_url orelse tsconfig.paths_base) |b|
                 try std.fs.path.join(allocator, &.{ tsconfig_dir, b, t.prefix })
             else
                 try std.fs.path.join(allocator, &.{ tsconfig_dir, t.prefix });
@@ -635,6 +644,17 @@ fn dupeAndTrack(
     const duped = try allocator.dupe(u8, s);
     try allocated_strings.append(allocator, duped);
     return duped;
+}
+
+fn joinAndTrack(
+    allocator: std.mem.Allocator,
+    parts: []const []const u8,
+    allocated_strings: *std.ArrayList([]const u8),
+) ![]const u8 {
+    const joined = try std.fs.path.join(allocator, parts);
+    errdefer allocator.free(joined);
+    try allocated_strings.append(allocator, joined);
+    return joined;
 }
 
 /// JSON 객체에서 문자열 값을 복사(dupe)하여 반환한다.

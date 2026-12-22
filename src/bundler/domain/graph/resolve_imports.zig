@@ -748,7 +748,7 @@ pub fn resolveModuleImports(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) !v
                 // non-null이면 플러그인이 resolve 완료 → 기본 resolver 건너뜀.
                 // PR resolve interning: plugin 결과를 cache 의 path_pool 로 intern (caller borrow 일관).
                 if (resolve_result) |plugin_result| {
-                    const interned = try self.resolve_cache.internResolvedModule(plugin_result);
+                    const interned = try self.resolve_cache.internPluginResult(io, plugin_result);
                     if (should_link) {
                         try applyResolveResult(self, io, mod_idx, rec_i, record, interned, false);
                     } else {

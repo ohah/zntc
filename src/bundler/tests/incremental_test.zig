@@ -4645,6 +4645,40 @@ test "reuse #4545: cyclic re-export leaf edit warm equals cold and executes the 
     try expect4545ModuleRuntime(&tmp, "observed-cold.mjs", cold_result.output, "42\n");
 }
 
+test "creating a file an import is waiting for repairs the build" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.js", "import { mark } from './late'; console.log(mark);");
+    const entry = try absPath(&tmp, "entry.js");
+    defer allocator.free(entry);
+    var ib = IncrementalBundler.init(allocator, .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true });
+    defer ib.deinit();
+    switch (try ib.rebuild(std.testing.io)) {
+        .build_error => |json| allocator.free(json),
+        else => return error.ExpectedUnresolvedImport,
+    }
+
+    try writeFile(tmp.dir, "late.js", "export const mark = 'ARRIVED';");
+    const late = try absPath(&tmp, "late.js");
+    defer allocator.free(late);
+    try std.testing.expect(@import("../../util/string_list.zig").contains(ib.last_paths orelse return error.MissingFailedPaths, late));
+    var changed: std.StringHashMapUnmanaged(void) = .empty;
+    defer changed.deinit(allocator);
+    try changed.put(allocator, late, {});
+    switch (try ib.rebuildWithChanges(std.testing.io, &changed)) {
+        .success => |result| {
+            defer freeChanged(result.changed_modules);
+            try std.testing.expect(result.graph_changed);
+        },
+        .build_error => |json| {
+            defer allocator.free(json);
+            return error.UnexpectedDiagnostic;
+        },
+        .fatal => return error.UnexpectedFatal,
+    }
+}
+
 test "auxiliary-only edits trigger reload and a missing input stays observable until repair" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

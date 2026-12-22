@@ -165,7 +165,7 @@ pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
                     };
                     if (resolve_result) |plugin_result| {
                         // PR resolve interning: plugin path → cache.path_pool 로 옮김 (caller borrow 일관).
-                        const interned = self.resolve_cache.internResolvedModule(plugin_result) catch |err| {
+                        const interned = self.resolve_cache.internPluginResult(io, plugin_result) catch |err| {
                             self.addDiag(.resolve_error, .@"error", module_path, record.span, .resolve, @errorName(err), record.specifier);
                             continue;
                         };

@@ -4,7 +4,6 @@ const bundler_mod = zntc_lib.bundler;
 const Bundler = bundler_mod.Bundler;
 const transformer_mod = zntc_lib.transformer.transformer;
 const JsxRuntime = zntc_lib.codegen.codegen.JsxRuntime;
-const JsxConfig = zntc_lib.app.build.JsxConfig;
 const common = @import("common.zig");
 const env_adapter = @import("env.zig");
 const options_mod = @import("options.zig");
@@ -17,6 +16,7 @@ const native_alloc = common.nativeAlloc();
 const throwError = common.throwError;
 const getNamedProperty = common.getNamedProperty;
 const getObjectBool = common.getObjectBool;
+const getObjectBoolOptional = common.getObjectBoolOptional;
 const getObjectString = common.getObjectString;
 const getObjectStringArray = common.getObjectStringArray;
 const getObjectKeyValuePairs = common.getObjectKeyValuePairs;
@@ -83,7 +83,8 @@ pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
     common.setJobs(bundle_opts.max_threads); // #4004: --jobs → io async_limit
     var bundler = Bundler.init(native_alloc, bundle_opts);
     defer bundler.deinit();
-    var result = bundler.bundle(common.io()) catch |err| {
+    const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
+    var result = bundler.bundle(io) catch |err| {
         if (err == error.ClassHeritageEval)
             return throwError(env, "ZNTC1512: class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context");
         if (err == error.LoopDynamicScope)
@@ -203,21 +204,20 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
     }
 
-    // JSX 옵션 — buildApp(=app build) 도 일반 build 처럼 jsx runtime/import-source 를
-    // 전달해야 한다. 누락 시 JsxConfig default(.classic, React.createElement)로 떨어져
-    // pragma 없는 파일이 `React.createElement` 로 변환되는데 automatic 모드 사용자는
-    // React 를 import 하지 않아 런타임 `React is not defined`. invalid vocab 은
-    // options.zig(buildSync)와 동일하게 strict throw — silent classic fallback 은
-    // 사용자 typo 디버깅을 어렵게 한다. 미지정(null)은 JsxConfig default 그대로.
+    // Unset fields stay null, so the app's tsconfig can supply them. An unknown
+    // runtime is rejected like in buildSync: a silent fallback hides typos.
     const jsx_str = ownStr(env, opts_obj, "jsx", &owned_strings);
-    var jsx_cfg = JsxConfig{};
-    if (jsx_str) |s| {
-        jsx_cfg.runtime = JsxRuntime.fromString(s) orelse
-            return throwError(env, "invalid 'jsx' option (expected automatic / automatic-dev / classic / preserve)");
-    }
-    if (ownStr(env, opts_obj, "jsxImportSource", &owned_strings)) |s| jsx_cfg.import_source = s;
-    if (ownStr(env, opts_obj, "jsxFactory", &owned_strings)) |s| jsx_cfg.factory = s;
-    if (ownStr(env, opts_obj, "jsxFragment", &owned_strings)) |s| jsx_cfg.fragment = s;
+    const explicit: zntc_lib.tsconfig_merge.ExplicitFlags = .{
+        .experimental_decorators = getObjectBoolOptional(env, opts_obj, "experimentalDecorators"),
+        .emit_decorator_metadata = getObjectBoolOptional(env, opts_obj, "emitDecoratorMetadata"),
+        .use_define_for_class_fields = getObjectBoolOptional(env, opts_obj, "useDefineForClassFields"),
+        .verbatim_module_syntax = getObjectBoolOptional(env, opts_obj, "verbatimModuleSyntax"),
+        .jsx_runtime = if (jsx_str) |s| JsxRuntime.fromString(s) orelse
+            return throwError(env, "invalid 'jsx' option (expected automatic / automatic-dev / classic / preserve)") else null,
+        .jsx_import_source = ownStr(env, opts_obj, "jsxImportSource", &owned_strings),
+        .jsx_factory = ownStr(env, opts_obj, "jsxFactory", &owned_strings),
+        .jsx_fragment = ownStr(env, opts_obj, "jsxFragment", &owned_strings),
+    };
 
     // JS plugin dispatcher — `napiBuildSync` 의 동일 패턴. `_pluginDispatcherSync`
     // 미지정 시 plugin 없는 build. AppBuildOptions.plugins 로 전달돼 buildApp 의
@@ -247,7 +247,8 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         plugins_slice = sync_plugin_storage[0..1];
     }
 
-    const output_count = zntc_lib.app.build.buildApp(native_alloc, common.io(), .{
+    const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
+    const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -263,6 +264,7 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .env_values = if (host.values) |*map| map else null,
         .define = define_entries,
         .alias = alias_entries,
+        .source_copy = options_mod.getSourceCopy(env, opts_obj, &owned_strings, &owned_arrays) catch return throwError(env, "OutOfMemory"),
         .minify = getObjectBool(env, opts_obj, "minify", false),
         .sourcemap = getObjectBool(env, opts_obj, "sourcemap", false),
         .splitting = getObjectBool(env, opts_obj, "splitting", true),
@@ -281,7 +283,9 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .emotion_label_format = ownStr(env, opts_obj, "emotionLabelFormat", &owned_strings) orelse "",
         .emotion_extra_css_sources = emotion_extra_css orelse &.{},
         .emotion_extra_styled_sources = emotion_extra_styled orelse &.{},
-        .jsx = jsx_cfg,
+        .tsconfig_path = ownStr(env, opts_obj, "tsconfigPath", &owned_strings),
+        .tsconfig_raw = ownStr(env, opts_obj, "tsconfigRaw", &owned_strings),
+        .explicit = explicit,
         .plugins = plugins_slice,
     }) catch |err| {
         return throwError(env, @errorName(err));

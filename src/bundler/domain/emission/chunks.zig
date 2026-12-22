@@ -721,14 +721,27 @@ fn emitChunkModuleRange(
 }
 
 /// 동적 청크가 자기 CSS 를 런타임 `<link>` 로 로드하는 prologue 를 buf 에 append.
-/// `./<href>` 는 `import.meta.url`(=청크 자신 URL) 기준 해석 → public path/해시
-/// 파일명과 무관. 비-DOM(node/worker)에선 no-op. content-hash 계산 전에 호출돼야
-/// JS 청크 해시가 prologue 를 포함해 무결성이 유지된다.
-/// (css_names 가 디렉터리를 포함하는 비평면 출력은 후속 과제 — basename 가정.)
-fn appendCssLinkPrologue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), href: []const u8) !void {
-    try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=new URL(\"./");
-    try buf.appendSlice(allocator, href);
-    try buf.appendSlice(allocator, "\",import.meta.url).href;document.head.appendChild(__zntc_css);}\n");
+/// 비-DOM(node/worker)에선 no-op. content-hash 계산 전에 호출돼야 JS 청크 해시가
+/// prologue 를 포함해 무결성이 유지된다.
+///
+/// `path` 는 outdir 기준 CSS 경로. ESM 청크는 `import.meta.url`(=청크 자신 URL) 옆에서
+/// 찾으므로 public path 와 무관하다 (css_names 가 디렉터리를 포함하는 비평면 출력은
+/// 후속 과제 — basename 가정). 다른 포맷의 청크는 classic script 라 `import.meta` 가
+/// 있으면 청크 전체가 문법 오류로 죽는다 → JS 청크 로더와 같은 public path 를 쓴다.
+fn appendCssLinkPrologue(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    path: []const u8,
+    format: types.Format,
+) !void {
+    try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=");
+    if (format == .esm) {
+        try buf.print(allocator, "new URL(\"./{s}\",import.meta.url).href", .{std.fs.path.basenamePosix(path)});
+    } else {
+        try buf.appendSlice(allocator, "(globalThis.__zntc_public_path||\"\")+");
+        try parent.appendJsStringLiteral(allocator, buf, path);
+    }
+    try buf.appendSlice(allocator, ";document.head.appendChild(__zntc_css);}\n");
 }
 
 /// 심볼 수준 cross-chunk import 의 **바인딩명**(destructuring 우변/로컬 식별자).
@@ -2508,7 +2521,7 @@ fn emitChunksWithoutFacades(
         // CSS 코드스플리팅: 이 청크가 소유한 CSS 를 런타임 <link> 로 주입.
         if (options.chunk_css_hrefs) |hrefs| {
             if (ci < hrefs.len) {
-                if (hrefs[ci]) |href| try appendCssLinkPrologue(allocator, &chunk_output, href);
+                if (hrefs[ci]) |path| try appendCssLinkPrologue(allocator, &chunk_output, path, options.format);
             }
         }
 
@@ -7292,12 +7305,22 @@ test "extractLeadingDirectives: tab/space 들여쓰기된 디렉티브 (스펙�
 test "appendCssLinkPrologue: DOM-guarded link injection for href" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
-    try appendCssLinkPrologue(std.testing.allocator, &buf, "route-a-1a2b3c4d.css");
+    try appendCssLinkPrologue(std.testing.allocator, &buf, "route-a-1a2b3c4d.css", .esm);
     const s = buf.items;
     try std.testing.expect(std.mem.indexOf(u8, s, "typeof document!==\"undefined\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "rel=\"stylesheet\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, s, "new URL(\"./route-a-1a2b3c4d.css\",import.meta.url)") != null);
     try std.testing.expect(std.mem.endsWith(u8, s, "appendChild(__zntc_css);}\n"));
+}
+
+test "appendCssLinkPrologue: classic scripts cannot contain import.meta" {
+    for ([_]types.Format{ .iife, .umd, .amd, .cjs }) |format| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        try appendCssLinkPrologue(std.testing.allocator, &buf, "css/route.css", format);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "import.meta") == null);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "(globalThis.__zntc_public_path||\"\")+\"css/route.css\";") != null);
+    }
 }
 
 test "rewriteImportSpecifier: prefix 충돌·문자열 리터럴·다중 occurrence (#4295)" {

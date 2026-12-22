@@ -338,6 +338,49 @@ test "resolveThreadSafe: 동작 검증" {
 // #3759 — internResolvedModule .virtual owns_path discriminator
 // ============================================================
 
+test "internPluginResult: a plugin that names an original source gets its private copy" {
+    const allocator = std.testing.allocator;
+    const test_helpers = @import("test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "app/a.js", "app/only.js", "copy/a.js" }) |path| try test_helpers.writeFile(tmp.dir, path, "");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const app = try std.fs.path.join(allocator, &.{ root, "app" });
+    defer allocator.free(app);
+    const copy = try std.fs.path.join(allocator, &.{ root, "copy" });
+    defer allocator.free(copy);
+    var cache = ResolveCache.init(allocator, .{
+        .inputs = test_helpers.inputs,
+        .source_copy = .{ .originals = &.{app}, .root = copy },
+    });
+    defer cache.deinit();
+
+    for ([_][2][]const u8{ .{ "a.js", "copy/a.js" }, .{ "only.js", "app/only.js" } }) |case| {
+        const path = try std.fs.path.join(allocator, &.{ app, case[0] });
+        const result = try cache.internPluginResult(std.testing.io, .{ .file = .{ .path = path, .owner = .owned } });
+        const expected = try std.fs.path.join(allocator, &.{ root, case[1] });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, result.file.path);
+    }
+}
+
+test "resolve: names of a failed lookup are not inputs the build has read" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    var cache = ResolveCache.init(allocator, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+
+    try std.testing.expectError(error.ModuleNotFound, cache.resolve(std.testing.io, root, "./late.js", .static_import));
+    const late = try std.fs.path.join(allocator, &.{ root, "late.js" });
+    defer allocator.free(late);
+    try std.testing.expect(cache.missing.paths.contains(late));
+    try std.testing.expect(!cache.inputs.paths.contains(late));
+}
+
 test "internResolvedModule: .virtual owns_path=true 시 원본 free + intern (#3759)" {
     const testing = std.testing;
     var cache = ResolveCache.init(testing.allocator, .{

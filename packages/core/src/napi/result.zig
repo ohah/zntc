@@ -172,7 +172,7 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
     }
 
     sink.strings(js_result, "cssModules", result.css_module_paths) catch return null;
-    if (result.module_paths) |paths| sink.strings(js_result, "modulePaths", paths) catch return null;
+    if (result.module_paths != null) sink.strings(js_result, "modulePaths", result.readPaths()) catch return null;
     if (result.protected_inputs.len != 0) sink.strings(js_result, "protectedInputs", result.protected_inputs) catch return null;
 
     // D105 PR-A: lazySeeds — lazy 빌드의 미파싱 seed 를 `{ pathHash, path }` 로 노출.

@@ -154,6 +154,16 @@ pub const AliasEntry = struct {
     exact: bool = false,
 };
 
+/// A host may build an app from a private copy whose files it can rewrite. Paths
+/// in the configuration and files outside the app still lead to the originals.
+/// Resolving those to the copy keeps every module in the bundle once.
+pub const SourceCopy = struct {
+    /// Every spelling of the app's root, such as one through a link.
+    originals: []const []const u8 = &.{},
+    /// Real path of the copy.
+    root: []const u8 = "",
+};
+
 /// Fallback 엔트리 (webpack `resolve.fallback` / Metro `resolver.extraNodeModules` 호환).
 /// alias와 달리 일반 해석이 **실패했을 때만** 적용된다 — 설치된 실제 패키지가 있으면 그것이 우선.
 /// `to == null`이면 빈 모듈로 대체 (webpack `false` 의미).

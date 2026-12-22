@@ -34,6 +34,9 @@ pub const ExplicitFlags = struct {
     jsx_fragment: ?[]const u8 = null,
     /// 명시적 jsx import source. null = 미지정 → tsconfig fallback.
     jsx_import_source: ?[]const u8 = null,
+    /// The output runs as it is. No later tool compiles the JSX a tsconfig asks
+    /// to preserve, so that setting falls back to the default runtime.
+    runnable: bool = false,
 };
 
 /// 모든 필드가 확정된 최종 값.
@@ -49,17 +52,29 @@ pub const MergedFlags = struct {
     jsx_factory: []const u8,
     jsx_fragment: []const u8,
     jsx_import_source: []const u8,
+
+    /// The settings every bundling host takes from a project. Target and source
+    /// maps are left out, since only the native CLI inherits those.
+    pub fn apply(self: MergedFlags, opts: anytype) void {
+        opts.experimental_decorators = self.experimental_decorators;
+        opts.emit_decorator_metadata = self.emit_decorator_metadata;
+        opts.use_define_for_class_fields = self.use_define_for_class_fields;
+        opts.verbatim_module_syntax = self.verbatim_module_syntax;
+        opts.jsx_runtime = self.jsx_runtime;
+        opts.jsx_factory = self.jsx_factory;
+        opts.jsx_fragment = self.jsx_fragment;
+        opts.jsx_import_source = self.jsx_import_source;
+    }
 };
 
 /// tsconfig 의 "jsx" 문자열 값을 ZNTC 의 `JsxRuntime` 으로 매핑.
 /// 인식 못 하는 값은 null — caller 가 default(`.classic`) 를 적용.
-fn mapTsConfigJsxToRuntime(tsconfig_jsx: ?[]const u8) ?codegen.JsxRuntime {
+fn mapTsConfigJsxToRuntime(tsconfig_jsx: ?[]const u8, runnable: bool) ?codegen.JsxRuntime {
     const s = tsconfig_jsx orelse return null;
     if (std.mem.eql(u8, s, "react")) return .classic;
     if (std.mem.eql(u8, s, "react-jsx")) return .automatic;
     if (std.mem.eql(u8, s, "react-jsxdev")) return .automatic_dev;
-    if (std.mem.eql(u8, s, "preserve")) return .preserve;
-    if (std.mem.eql(u8, s, "react-native")) return .preserve;
+    if (std.mem.eql(u8, s, "preserve") or std.mem.eql(u8, s, "react-native")) return if (runnable) null else .preserve;
     return null;
 }
 
@@ -96,7 +111,7 @@ pub fn merge(ts: *const TsConfig, explicit: ExplicitFlags) MergedFlags {
             if (es_target) |t| break :blk compat.fromESTarget(t);
             break :blk .{};
         },
-        .jsx_runtime = explicit.jsx_runtime orelse mapTsConfigJsxToRuntime(ts.jsx) orelse .classic,
+        .jsx_runtime = explicit.jsx_runtime orelse mapTsConfigJsxToRuntime(ts.jsx, explicit.runnable) orelse .classic,
         .jsx_factory = explicit.jsx_factory orelse ts.jsx_factory,
         .jsx_fragment = explicit.jsx_fragment orelse ts.jsx_fragment_factory,
         .jsx_import_source = explicit.jsx_import_source orelse ts.jsx_import_source,
@@ -211,6 +226,17 @@ test "merge: preserve / react-native jsx → .preserve" {
 
     ts.jsx = "react-native";
     try std.testing.expect(merge(&ts, .{}).jsx_runtime == .preserve);
+}
+
+test "merge: output that runs as it is cannot keep the JSX of a tsconfig" {
+    var ts = TsConfig{};
+    for ([_][]const u8{ "preserve", "react-native" }) |jsx| {
+        ts.jsx = jsx;
+        try std.testing.expect(merge(&ts, .{ .runnable = true }).jsx_runtime == .classic);
+        try std.testing.expect(merge(&ts, .{ .runnable = true, .jsx_runtime = .preserve }).jsx_runtime == .preserve);
+    }
+    ts.jsx = "react-jsx";
+    try std.testing.expect(merge(&ts, .{ .runnable = true }).jsx_runtime == .automatic);
 }
 
 test "merge: unknown jsx falls back to default classic" {

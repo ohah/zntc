@@ -286,6 +286,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         .alias = self.getResolveCache().resolver.alias,
         .fallback = self.getResolveCache().resolver.fallback,
         .ts_paths = self.getResolveCache().resolver.ts_paths,
+        .source_copy = self.getResolveCache().resolver.source_copy,
         .main_fields = self.getResolveCache().resolver.main_fields,
         .preserve_symlinks = self.getResolveCache().resolver.preserve_symlinks,
         .resolve_symlink_siblings = self.getResolveCache().resolver.resolve_symlink_siblings,
@@ -332,7 +333,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     try state.inputs.collectGraph(&worker_graph, .worker);
     try @import("../domain/diagnostic_policy.zig").rejectUnsupportedTransforms(worker_graph.diagnostics.items);
     if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items)) {
-        try state.inputs.resolver.merge(&worker_resolve_cache.inputs);
+        try state.inputs.addResolver(&worker_resolve_cache);
         return null;
     }
 
@@ -356,7 +357,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         _ = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
         return err;
     };
-    try state.inputs.resolver.merge(&worker_resolve_cache.inputs);
+    try state.inputs.addResolver(&worker_resolve_cache);
     const graph_fatal = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items);
     const linker_fatal = try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_linker.fatal_diagnostics.items);
     if (graph_fatal or linker_fatal) return null;

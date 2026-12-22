@@ -61,6 +61,14 @@ pub fn io() std.Io {
     return g_threaded.?.io();
 }
 
+/// JS may only be called on the thread that entered the addon. A synchronous
+/// build blocks that thread, so with JS hooks it does all of its work there.
+var caller_thread: std.Io.Threaded = .init_single_threaded;
+
+pub fn callerThreadIo() std.Io {
+    return caller_thread.io();
+}
+
 /// #4004: 빌드 직전 --jobs(JS `options.jobs`)를 공유 io 의 async_limit 에 반영.
 /// g_threaded 가 *Threaded 를 소유하므로 setAsyncLimit(Threaded.mutex 보호) 가능.
 /// ⚠️ 공유 전역 io 라 동시 in-flight 빌드가 서로 다른 jobs 면 마지막 setter 값을

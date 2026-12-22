@@ -185,6 +185,9 @@ pub const ResolveCache = struct {
     // Cache hits replay decisions without repeating the underlying reads.
     // Keep their dependencies until the same cache is invalidated.
     inputs: @import("input_set.zig").InputSet,
+    /// Names tried by lookups that failed. Creating one invalidates this cache,
+    /// but unlike `inputs` they were never read and do not restrict outputs.
+    missing: @import("input_set.zig").InputSet,
 
     /// 패키지 디렉토리별 browser 필드 override 캐시 (disabled + string remap).
     /// pkg_dir_path → BrowserOverrides (null 이면 browser 필드 없음).
@@ -343,6 +346,7 @@ pub const ResolveCache = struct {
         /// 그 엔트리의 targets 만 순서대로 시도한다. 덜 구체적인 엔트리가 구제하지 않는다.
         /// 상대 specifier 와 의존 패키지 안의 importer 에는 적용되지 않는다.
         ts_paths: []const @import("../../../config.zig").TsConfig.PathEntry = &.{},
+        source_copy: types.SourceCopy = .{},
         /// webpack resolve.fallback / Metro extraNodeModules 호환.
         fallback: []const resolver_mod.FallbackEntry = &.{},
         /// Metro resolver.blockList 호환 — 해석 차단 패턴.
@@ -378,6 +382,7 @@ pub const ResolveCache = struct {
         r.disable_hierarchical_lookup = options.disable_hierarchical_lookup;
         r.alias = alias;
         r.ts_paths = options.ts_paths;
+        r.source_copy = options.source_copy;
         r.fallback = options.fallback;
         r.block_list = options.block_list;
         r.custom_extensions = options.resolve_extensions;
@@ -410,6 +415,7 @@ pub const ResolveCache = struct {
             .dir_cache = resolver_mod.DirEntryCache.init(allocator, options.inputs.filesystem),
             .realpath_cache = resolver_mod.RealpathCache.init(allocator, options.inputs.filesystem),
             .inputs = .{ .allocator = allocator },
+            .missing = .{ .allocator = allocator },
             .pkg_json_cache = pkg_json.PackageJsonCache.init(allocator, options.inputs.filesystem),
             .browser_overrides_cache = .empty,
             .conditions_import = cond_import,
@@ -441,6 +447,7 @@ pub const ResolveCache = struct {
         self.realpath_cache.deinit();
         self.pkg_json_cache.deinit();
         self.inputs.deinit();
+        self.missing.deinit();
 
         // 캐시된 cache_key 만 free — value 의 path/resolve_dir 는 path_pool 소유 (자동 reclaim).
         for (&self.cache_shards) |*shard| {
@@ -655,6 +662,17 @@ pub const ResolveCache = struct {
             defer if (audit.on) self.resolver.trace.print(.resolve_audit, "resolve bare={d} spec_len={d} src_len={d} ns={d}\n", .{ @intFromBool(!resolver_mod.isRelativeOrAbsolute(effective_spec)), effective_spec.len, source_dir.len, audit.elapsedNs() });
             break :blk resolve_ptr.resolve(io, source_dir, effective_spec) catch |err| switch (err) {
                 error.ModuleNotFound, error.MappedTargetNotFound => {
+                    // An empty module replaces these on a browser either way.
+                    const stubbed = err == error.ModuleNotFound and self.platform.isBrowserLike() and isNodeBuiltin(effective_spec);
+                    if (!stubbed and effective_spec.len > 0) {
+                        // Failures are rare: repeat the lookup instead of
+                        // recording every name a successful one skipped.
+                        resolve_ptr.missing = &self.missing;
+                        if (resolve_ptr.resolve(io, source_dir, effective_spec)) |found| {
+                            self.allocator.free(found.path);
+                            if (found.resolve_dir) |dir| self.allocator.free(dir);
+                        } else |again| if (again == error.OutOfMemory) return again;
+                    }
                     var store_scope = profile.begin(.resolve_cache_store);
                     defer store_scope.end();
                     if (thread_safe) cache_shard.mutex.lock();
@@ -955,6 +973,20 @@ pub const ResolveCache = struct {
         }
 
         return overrides;
+    }
+
+    /// Intern the answer of a plugin. Its configuration names original sources,
+    /// just like an alias does.
+    pub fn internPluginResult(self: *ResolveCache, io: std.Io, m: ResolvedModule) !ResolvedModule {
+        const interned = try self.internResolvedModule(m);
+        if (interned != .file) return interned;
+        var resolver = self.resolver;
+        resolver.io = io;
+        const copy = try resolver.copyOf(interned.file.path) orelse return interned;
+        defer self.allocator.free(copy);
+        var file = interned.file;
+        file.path = try self.path_pool.intern(copy);
+        return .{ .file = file };
     }
 
     /// specifier가 external인지 판별.
