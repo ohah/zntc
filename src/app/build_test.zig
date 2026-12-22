@@ -293,6 +293,32 @@ test "app dev relative base updates linked CSS without replacing HTML or cleanin
     try t.expectEqualStrings(".x{background:url(\"../../bg.png?two#x\")}", style);
 }
 
+test "app dev can republish the page without copying public files again" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "public");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<title>one</title><script type=\"module\" src=\"/entry.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "entry.js", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "public/robots.txt", .data = "one" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    var options = build.AppDevPrepareOptions{ .root = root, .emit_defines = false };
+    var first = try build.prepareDev(t.allocator, t.io, options);
+    defer first.deinit(t.allocator);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<title>two</title><script type=\"module\" src=\"/entry.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "public/robots.txt", .data = "two" });
+    options.copy_public = false;
+    var second = try build.prepareDev(t.allocator, t.io, options);
+    defer second.deinit(t.allocator);
+    const html = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/index.html", t.allocator, .limited(4096));
+    defer t.allocator.free(html);
+    try t.expect(std.mem.indexOf(u8, html, "<title>two</title>") != null);
+    const robots = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/robots.txt", t.allocator, .limited(64));
+    defer t.allocator.free(robots);
+    try t.expectEqualStrings("one", robots);
+}
+
 test "app HTML borrows only tag URLs and cleans up partial scans on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkHtmlRefs, .{});
 }

@@ -172,11 +172,18 @@ export function injectAppDevPipelineCssLinks(
   base: string | undefined,
   cssRelPaths: readonly string[],
 ): void {
-  if (cssRelPaths.length === 0) return;
+  injectAppDevCssLinks(
+    outdir,
+    cssRelPaths.map((rel) => joinUrl(base, rel.replaceAll(sep, '/'))),
+  );
+}
+
+/** 주어진 순서대로 링크를 건다. 이미 있는 href 는 건너뛴다. */
+export function injectAppDevCssLinks(outdir: string, hrefs: readonly string[]): void {
+  if (hrefs.length === 0) return;
   injectIntoDevHtml(outdir, (html) => {
     const tags: string[] = [];
-    for (const rel of cssRelPaths) {
-      const href = joinUrl(base, rel.replaceAll(sep, '/'));
+    for (const href of hrefs) {
       if (html.includes(`href="${href}"`) || html.includes(`href='${href}'`)) continue;
       tags.push(cssLinkTag(href));
     }

@@ -65,6 +65,10 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 알린 파일(인라인된 partial, 클래스를 스캔한 JS/HTML 등)을 앱 root 안에서 수정하면 그 파일에
 의존하는 CSS도 다시 만든다.
 
+`zntc dev` 실행 중에 HTML, `public/` 파일, HTML이 참조하는 이미지를 수정하면 페이지를 다시
+만들고 새로고침한다. HTML의 진입 스크립트가 바뀌면 서버를 다시 시작하지 않아도 새 스크립트를
+번들하고 감시한다.
+
 `zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 런타임 stack trace는
 source map을 적용해 가능한 경우 원본 `main.ts:line:column` 위치로 보여준다.
 세부 동작: [HMR.md § 에러 오버레이](./HMR.md#에러-오버레이).

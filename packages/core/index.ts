@@ -1909,6 +1909,8 @@ export interface AppDevPrepareOptions {
   _linkedStylesheets?: string[];
   /** @internal Preserve the currently served HTML and refresh its linked CSS. */
   _stylesOnly?: boolean;
+  /** @internal False leaves the public files copied by an earlier call in place. */
+  _copyPublic?: boolean;
   /** @internal Source files behind the web adapter's temporary working tree. */
   _configInputs?: readonly string[];
   /** Permit intentional replacement of input files. */

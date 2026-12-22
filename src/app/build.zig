@@ -104,6 +104,9 @@ pub const AppDevPrepareOptions = struct {
     /// Refresh linked CSS after a JS-side preprocessing edit. The active
     /// server already owns HTML with its injected HMR scripts and links.
     styles_only: bool = false,
+    /// A server already holding a copy of the public files skips copying all of
+    /// them again when only the page changed.
+    copy_public: bool = true,
     config_inputs: []const []const u8 = &.{},
     clean: bool = false,
     allow_overwrite: bool = false,
@@ -461,7 +464,9 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
         try edits.repeat(html_entry.values.items);
         const html = try edits.render(env_map, opts.mode, base);
         defer allocator.free(html);
-        if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count);
+        if (opts.copy_public) {
+            if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count);
+        }
         try disk.writeFile("index.html", html);
         output_count += 1;
     }

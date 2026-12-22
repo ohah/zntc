@@ -2129,18 +2129,20 @@ async function runServe(opts, config, { appDev = null } = {}) {
 
   // Both app dev and plain bundle serving publish before accepting requests.
   const watchBundleOnServe = opts.bundle && opts.watch && opts.entryPoints.length > 0;
-  let watchReadyResolve;
-  const watchReadyPromise = new Promise((r) => {
-    watchReadyResolve = r;
-  });
-  let watchReadyResolved = false;
+  // Settled by the first result of the current watch session. An app whose HTML
+  // names another entry starts a new session, which is awaited the same way.
+  let watchReadyResolve = null;
+  const expectWatchReady = () =>
+    new Promise((r) => {
+      watchReadyResolve = r;
+    });
+  const watchReadyPromise = expectWatchReady();
   const markWatchReady = () => {
-    if (!watchReadyResolved) {
-      watchReadyResolved = true;
-      watchReadyResolve();
-    }
+    watchReadyResolve?.();
+    watchReadyResolve = null;
   };
   if (!watchBundleOnServe) markWatchReady();
+  let watchAppEntry = null;
 
   const serveDir = resolve(opts.outdir || opts.serveDir);
   const base = appDev?.base ?? normalizeAppBase(opts.base ?? '/');
@@ -2431,7 +2433,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (event?.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
         if (errors.length) hmr.reportError(errors);
         else hmr.clearError();
-        if (event?.outputError || event?.hasBlockingErrors) return;
+        if (event?.outputError || event?.hasBlockingErrors) {
+          // The rebuild that repairs the bundle only links stylesheets. They have
+          // to be in place already.
+          await appDev.afterBundle();
+          return;
+        }
         captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
         // #3796 — event.outputs (path 목록) 를 BundleResult shape 으로 변환해 injectBundleCssLinks.
         const mockResult = {
@@ -2444,7 +2451,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
         // ⚠️ 번들 CSS 주입보다 **먼저** 불러야 한다. 이 목록이 import 된 CSS 를 전부
         // 덮으므로 그 뒤의 번들 CSS 주입은 스스로 건너뛴다 — 순서가 뒤집히면 같은 내용이
         // 두 번 실린다.
+        // 진입점이 바뀌어 다시 시작한 감시라면 이전 진입점의 링크가 남아 있다.
         if (event.cssModules?.length) appDev.injectGraphCssLinks(event.cssModules);
+        else appDev.clearGraphCssLinks();
         appDev.injectBundleCssLinks(mockResult);
         // (#4671) 주입기는 추가만 한다 — 이번 주기에 없는 링크는 여기서 지운다.
         appDev.reconcileCssLinks();
@@ -2457,7 +2466,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     };
     watchBuildOpts.onRebuild = (event) => {
       // A worker initialization error arrives here without an onReady event.
-      if (!watchReadyResolved && event?.success === false) markWatchReady();
+      if (event?.success === false) markWatchReady();
       void (async () => {
         try {
           // #4062 PR-C-1 — rebuild 마다 lazy 상태 갱신: seed 맵을 event.lazySeeds 로 다시 채우고
@@ -2536,12 +2545,40 @@ async function runServe(opts, config, { appDev = null } = {}) {
         }
       })();
     };
-    try {
-      nativeWatchHandle = watch(watchBuildOpts);
-    } catch (err) {
-      console.error('[serve] native watch failed to start (incremental HMR disabled):', err);
-      markWatchReady();
-    }
+    let appWatchSession = null;
+    const startAppWatch = () => {
+      // A result queued before stop() can still arrive afterwards. It must not
+      // pass for the first result of the session that replaced it.
+      const session = (appWatchSession = Symbol('app watch'));
+      const whileCurrent = (handler) => (event) =>
+        session === appWatchSession ? handler(event) : undefined;
+      try {
+        nativeWatchHandle = watch({
+          ...watchBuildOpts,
+          onReady: whileCurrent(watchBuildOpts.onReady),
+          onRebuild: whileCurrent(watchBuildOpts.onRebuild),
+        });
+      } catch (err) {
+        console.error('[serve] native watch failed to start (incremental HMR disabled):', err);
+        markWatchReady();
+      }
+    };
+    startAppWatch();
+    // Follow the entry named by the HTML without dropping connected browsers.
+    // stop() waits for the worker, so it cannot write over the new bundle.
+    watchAppEntry = async (entryPath) => {
+      nativeWatchHandle?.stop();
+      nativeWatchHandle = null;
+      opts.entryPoints = [entryPath];
+      for (const options of [watchBuildOpts, lazyOnDemandOpts]) {
+        if (!options) continue;
+        options.entryPoints = [resolve(entryPath)];
+        options._protectedInputs = opts._protectedInputs;
+      }
+      const ready = expectWatchReady();
+      startAppWatch();
+      await ready;
+    };
   }
 
   // The native callbacks are unref'ed. Keep Node alive during a slow first
@@ -2744,6 +2781,23 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // #3796 — native watch handle 은 HTTP listen 전에 띄움 (위쪽 코드). 이 블록은
     // fsWatch + drain (CSS / sass / postcss / restart) 만 — JS 변경은 native watch 가 단독 처리.
 
+    // HTML, public files and the assets they refer to reach the browser only when
+    // the page is prepared again. Stays set until that succeeds, so an edit that
+    // arrived together with a failing one is not lost.
+    let pageStale = false;
+
+    // The entry changes with the HTML's script, and when the app starts or stops
+    // needing a private copy (its first Sass file, a new PostCSS config).
+    async function followAppEntry(prepared) {
+      opts._protectedInputs = prepared.protectedInputs;
+      if (prepared.entryPath === opts.entryPoints[0]) return false;
+      hmr?.clearError();
+      await watchAppEntry(prepared.entryPath);
+      hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
+      if (opts.logLevel !== 'silent') console.error('[serve] entry changed, rebuilt');
+      return true;
+    }
+
     // Returns false when the change needs the full pipeline, which has then run
     // and reloaded the page.
     async function updateAppDevStyles(paths, styles) {
@@ -2770,8 +2824,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // handle 이 단독 처리 — 이 함수는 더 이상 JS 분기에서 호출되지 않는다.
     async function rebuildAppDevFull(dirtyPaths = null) {
       const prepared = await appDev.prepare(dirtyPaths);
-      opts._protectedInputs = prepared.protectedInputs;
-      opts.entryPoints = [prepared.entryPath];
+      pageStale = false;
+      if (await followAppEntry(prepared)) return;
       const bundleResult = await runBundle(opts, config);
       if (bundleResult.errors.length > 0) {
         hmr?.reportError(bundleResult.errors);
@@ -2802,6 +2856,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
           const modules = paths.filter(
             (p) => !appDev.isCssLikeChange(p) && /\.[cm]?[jt]sx?$/.test(p),
           );
+          const others = paths.filter(
+            (p) => appDev.isPublicFile(p) || (!styles.includes(p) && !modules.includes(p)),
+          );
+          if (others.length > 0) pageStale = true;
           if (styles.some((p) => !appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p))) {
             await rebuildAppDevFull(paths);
             continue;
@@ -2833,7 +2891,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
           } else if (!(await updateAppDevStyles(paths, styles))) {
             continue;
           }
-          if (paths.length > styles.length + modules.length) {
+          if (pageStale) {
+            const prepared = await appDev.updatePage(others);
+            pageStale = false;
+            if (await followAppEntry(prepared)) continue;
             hmr?.clearError();
             hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
             if (opts.logLevel !== 'silent') console.error('[serve] file changed, full reload');

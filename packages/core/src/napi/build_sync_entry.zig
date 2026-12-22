@@ -352,6 +352,7 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     var result = zntc_lib.app.build.prepareDev(native_alloc, common.io(), .{
         .emit_defines = false,
         .styles_only = getObjectBool(env, opts_obj, "_stylesOnly", false),
+        .copy_public = getObjectBool(env, opts_obj, "_copyPublic", true),
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,

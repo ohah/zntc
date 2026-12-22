@@ -26,6 +26,7 @@ import { applyHtmlEnvTokens } from './html-env.ts';
 import {
   type BundleResult,
   injectAppDevBundleCssLinks,
+  injectAppDevCssLinks,
   injectAppDevHmrClient,
   injectAppDevPipelineCssLinks,
   pruneAppDevCssLinks,
@@ -41,6 +42,7 @@ import {
 } from './style/css-modules.ts';
 import {
   findDependentStylesheets,
+  isInside,
   type StylesheetGraph,
   toApplicationInputs,
 } from './style/dependencies.ts';
@@ -613,6 +615,12 @@ export interface AppDevController {
    * partial, a scanned script, a design token file). Call `syncDirty` first.
    */
   updateStyles(changedPaths: readonly string[]): Promise<AppDevStyleUpdate>;
+  /**
+   * Publish the page again after its HTML, a public file or an asset it refers to
+   * was edited. The module graph is unchanged, so its stylesheet links are kept.
+   * The caller must rebuild when the returned entry differs from the served one.
+   */
+  updatePage(changedPaths: readonly string[]): Promise<AppDevPrepareResult>;
   afterBundle(): Promise<{
     deps: Set<string>;
     dirDeps: Set<string>;
@@ -637,6 +645,8 @@ export interface AppDevController {
   reconcileCssLinks(): void;
   /** (#4671) 그래프 기준 CSS 링크 집합을 비운다 — CSS import 가 하나도 없을 때. */
   clearGraphCssLinks(): void;
+  /** Whether `absPath` is served as is from the public directory. */
+  isPublicFile(absPath: string): boolean;
   isPostcssConfig(absPath: string): boolean;
   isCssOnlyChange(absPath: string): boolean;
   isSassOnlyChange(absPath: string): boolean;
@@ -736,6 +746,12 @@ export function createAppDevController(
   const warnedHtmlEnv = new Set<string>();
   let sourceInputs: string[] = [];
   let firstPrepare = true;
+  const publicDir =
+    opts.publicDir === false
+      ? null
+      : resolve(root, opts.publicDir === undefined ? 'public' : opts.publicDir);
+  // Public files changed since they were last copied to the output directory.
+  let publicStale = true;
   let linkedStylesheets = new Set<string>();
   let preparedOptions: AppDevPrepareOptions | undefined;
 
@@ -818,11 +834,12 @@ export function createAppDevController(
     return result;
   }
 
-  return {
+  const controller: AppDevController = {
     root,
     outdir,
     base,
     async prepare(editedPaths = null) {
+      if (!editedPaths || editedPaths.some(controller.isPublicFile)) publicStale = true;
       // An earlier failure left its files unprocessed in the private tree.
       const dirtyPaths = editedPaths && [...new Set([...editedPaths, ...failedPipelinePaths])];
       const reuseRoot = pipelineRoot && dirtyPaths != null;
@@ -928,7 +945,12 @@ export function createAppDevController(
         _envValues: opts._envValues,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
       };
-      const prepared = prepareAppDevSync({ ...options, _linkedStylesheets: linked });
+      const prepared = prepareAppDevSync({
+        ...options,
+        _linkedStylesheets: linked,
+        _copyPublic: publicStale,
+      });
+      publicStale = false;
       linkedStylesheets = new Set(linked);
       preparedOptions = options;
       firstPrepare = false;
@@ -1068,6 +1090,12 @@ export function createAppDevController(
         : [...links, ...edited.map(linkedHref).filter((href) => href !== null)];
       return { pipeline, hrefs, recovered };
     },
+    async updatePage(changedPaths) {
+      const prepared = await controller.prepare(changedPaths);
+      injectAppDevCssLinks(outdir, [...graphCssHrefs, ...bundleCssHrefs]);
+      await runPostcss(null);
+      return prepared;
+    },
     async afterBundle() {
       const result = await runPostcss(null);
       return { ...result, deps: cssDeps, dirDeps: cssDirDeps };
@@ -1130,6 +1158,9 @@ export function createAppDevController(
           injectedCssHrefs.add(href);
         }
       }
+    },
+    isPublicFile(absPath) {
+      return publicDir !== null && isInside(publicDir, absPath);
     },
     isPostcssConfig(absPath) {
       return isPostcssConfigFile(absPath);
@@ -1200,4 +1231,5 @@ export function createAppDevController(
     },
     hrefFor,
   };
+  return controller;
 }
