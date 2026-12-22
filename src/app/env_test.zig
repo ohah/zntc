@@ -72,7 +72,7 @@ fn loadAndDefine(alloc: std.mem.Allocator) !void {
     var map = try env.loadFrom(alloc, .{
         .mode = "dev",
         .prefixes = &.{"USER_"},
-        .shell = env.Shell.fromMap(&shell),
+        .shell = env.shellFromMap(&shell),
         .html = &html,
     }, &reader);
     defer env.deinitMap(&map, alloc);
@@ -91,4 +91,33 @@ fn loadAndDefine(alloc: std.mem.Allocator) !void {
 
 test "app env builds separate JS and HTML views in one pass and cleans up on allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, loadAndDefine, .{});
+}
+
+test "app env URL prefix and HTML use the same builtins as the JS object" {
+    const t = std.testing;
+    for ([_][]const u8{ "", ".", "/", "app", "/app", "app/", "/app/" }, [_][]const u8{ "/", "", "/", "/app/", "/app/", "/app/", "/app/" }) |raw, expected| {
+        const base = try env.normalizeBase(t.allocator, raw);
+        defer t.allocator.free(base);
+        try t.expectEqualStrings(expected, base);
+        var map: env.EnvMap = .empty;
+        defer map.deinit(t.allocator);
+        for ([_][]const u8{ "production", "development", "staging" }) |mode| {
+            const prod = std.mem.eql(u8, mode, "production");
+            try t.expectEqualStrings(mode, env.htmlValue(&map, mode, base, "MODE").?);
+            try t.expectEqualStrings(if (prod) "true" else "false", env.htmlValue(&map, mode, base, "PROD").?);
+            try t.expectEqualStrings(if (prod) "false" else "true", env.htmlValue(&map, mode, base, "DEV").?);
+            try t.expectEqualStrings("false", env.htmlValue(&map, mode, base, "SSR").?);
+            try t.expectEqualStrings(expected, env.htmlValue(&map, mode, base, "BASE_URL").?);
+            try t.expect(env.htmlValue(&map, mode, base, "MISSING") == null);
+        }
+        try map.put(t.allocator, "PROD", "file");
+        try map.put(t.allocator, "BASE_URL", "");
+        try t.expectEqualStrings("", env.htmlValue(&map, "production", base, "BASE_URL").?);
+        try t.expectEqualStrings("file", env.htmlValue(&map, "production", base, "PROD").?);
+        const defs = try env.envToDefine(t.allocator, &map, "production", base);
+        defer env.freeDefines(t.allocator, defs);
+        try t.expectEqualStrings("\"file\"", defs[1].value);
+        try t.expectEqualStrings("\"\"", defs[4].value);
+        try t.expectEqualStrings("{\"MODE\":\"production\",\"PROD\":\"file\",\"DEV\":false,\"SSR\":false,\"BASE_URL\":\"\"}", defs[5].value);
+    }
 }

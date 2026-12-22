@@ -66,6 +66,9 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) c.napi
     var load_env: c.napi_value = undefined;
     _ = c.napi_create_function(env, "loadEnv", "loadEnv".len, env_entry.load, null, &load_env);
     _ = c.napi_set_named_property(env, exports, "loadEnv", load_env);
+    var app_base: c.napi_value = undefined;
+    _ = c.napi_create_function(env, "normalizeAppBase", "normalizeAppBase".len, env_entry.normalizeAppBase, null, &app_base);
+    _ = c.napi_set_named_property(env, exports, "normalizeAppBase", app_base);
     var env_define: c.napi_value = undefined;
     _ = c.napi_create_function(env, "envToDefine", "envToDefine".len, env_entry.define, null, &env_define);
     _ = c.napi_set_named_property(env, exports, "envToDefine", env_define);

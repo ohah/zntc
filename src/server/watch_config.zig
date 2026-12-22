@@ -89,7 +89,8 @@ pub const App = struct {
         var next = try lib.app.build.prepareDev(self.allocator, io, options);
         defer next.deinit(self.allocator);
         // entry_path remains borrowed by the server until shutdown.
-        std.mem.swap([]lib.app.env.DefineEntry, &self.prepared.defines, &next.defines);
+        std.mem.swap([]const u8, &self.prepared.entry_path, &next.entry_path);
+        std.mem.swap(lib.app.build.AppDevPrepareResult, &self.prepared, &next);
     }
 
     fn copyDefines(self: *App, io: std.Io, arena: std.mem.Allocator) ![]const lib.app.env.DefineEntry {
@@ -150,6 +151,10 @@ pub const State = struct {
     /// The native CLI also uses the initial config for output policy. Borrow
     /// that parse rather than reading or merging the same file twice.
     pub fn track(self: *State, io: std.Io, ts: *const config.TsConfig, opts: *BundleOptions) !void {
+        return self.trackGeneration(io, ts, opts, false);
+    }
+
+    fn trackGeneration(self: *State, io: std.Io, ts: *const config.TsConfig, opts: *BundleOptions, reload_app: bool) !void {
         const source = self.source orelse return;
         self.out_dir = ts.out_dir;
         const a = self.arena.allocator();
@@ -159,6 +164,17 @@ pub const State = struct {
         const app_start = inputs.items.len;
         if (source.app) |app| {
             for (app.paths) |path| try self.trackPath(io, &inputs, path);
+            if (reload_app) {
+                // Prepare validates its own linked files. Track the new HTML's
+                // stylesheet set once, after the generation has been replaced.
+                const end = inputs.items.len;
+                try inputs.appendSlice(a, source.extra_inputs);
+                try app.reload(io, inputs.items);
+                inputs.items.len = end;
+            }
+            app.mutex.lockUncancelable(io);
+            defer app.mutex.unlock(io);
+            for (app.prepared.stylesheets) |sheet| try self.trackPath(io, &inputs, try a.dupe(u8, sheet.source));
         }
         const count = inputs.items.len;
         try inputs.appendSlice(a, source.extra_inputs);
@@ -194,15 +210,12 @@ pub const State = struct {
             try config.TsConfig.loadForBuild(a, io, path)
         else
             config.TsConfig{};
-        try self.track(io, &ts, opts);
         opts.ts_paths = if (project != null and ts.paths.len != 0)
             (try config.resolveTsPaths(a, config.tsconfigDirFromPath(project.?), &ts)).entries
         else
             &.{};
-        if (source.app) |app| {
-            if (reload_app) try app.reload(io, opts.config_inputs);
-            opts.define = try app.copyDefines(io, a);
-        }
+        try self.trackGeneration(io, &ts, opts, reload_app);
+        if (source.app) |app| opts.define = try app.copyDefines(io, a);
         const flags = merge.merge(&ts, source.explicit);
         opts.experimental_decorators = flags.experimental_decorators;
         opts.emit_decorator_metadata = flags.emit_decorator_metadata;
@@ -267,7 +280,7 @@ test "native app env creation, replacement, deletion and recovery refresh HTML a
     var shell = std.process.Environ.Map.init(a);
     defer shell.deinit();
     try shell.put("VITE_FIXED", "FROM_SHELL");
-    var app = try App.init(a, t.io, .{ .root = root, .env_dir = dir, .shell = lib.app.env.Shell.fromMap(&shell), .clean = true });
+    var app = try App.init(a, t.io, .{ .root = root, .env_dir = dir, .shell = lib.app.env.shellFromMap(&shell), .clean = true });
     defer app.deinit();
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".zntc-dev/keep", .data = "kept over reloads" });
 

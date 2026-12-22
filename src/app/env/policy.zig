@@ -6,6 +6,44 @@ pub const default_prefixes: []const []const u8 = &.{ "VITE_", "ZNTC_" };
 // First insertion order is observable through Object.keys(import.meta.env).
 pub const EnvMap = std.StringArrayHashMapUnmanaged([]const u8);
 
+/// Translate a raw CLI or app option into the prefix used by URLs and BASE_URL.
+/// The empty output for "." is already resolved and must never be parsed again.
+pub fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (raw.len == 0) return allocator.dupe(u8, "/");
+    if (std.mem.eql(u8, raw, ".")) return allocator.dupe(u8, "");
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    if (raw[0] != '/') try out.append(allocator, '/');
+    try out.appendSlice(allocator, raw);
+    if (out.items.len > 0 and out.items[out.items.len - 1] != '/') try out.append(allocator, '/');
+    return try out.toOwnedSlice(allocator);
+}
+
+const Builtins = struct {
+    MODE: []const u8,
+    PROD: bool,
+    DEV: bool,
+    SSR: bool = false,
+    BASE_URL: []const u8,
+
+    fn init(mode: []const u8, base: []const u8) Builtins {
+        const prod = std.mem.eql(u8, mode, "production");
+        return .{ .MODE = mode, .PROD = prod, .DEV = !prod, .BASE_URL = base };
+    }
+};
+
+pub fn htmlValue(map: *const EnvMap, mode: []const u8, base: []const u8, key: []const u8) ?[]const u8 {
+    if (map.get(key)) |value| return value;
+    const defaults = Builtins.init(mode, base);
+    inline for (@typeInfo(Builtins).@"struct".field_names) |field| {
+        if (std.mem.eql(u8, key, field)) {
+            const value = @field(defaults, field);
+            return if (@TypeOf(value) == bool) (if (value) "true" else "false") else value;
+        }
+    }
+    return null;
+}
+
 pub fn fileNames(mode: []const u8, allocator: std.mem.Allocator) ![4][]const u8 {
     const specific = try std.fmt.allocPrint(allocator, ".env.{s}", .{mode});
     errdefer allocator.free(specific);
@@ -144,9 +182,8 @@ pub fn envToDefine(alloc: std.mem.Allocator, env_map: *const EnvMap, mode: []con
     var object: std.ArrayList(u8) = .empty;
     defer object.deinit(alloc);
     try object.append(alloc, '{');
-    const prod = std.mem.eql(u8, mode, "production");
-    const defaults = .{ .MODE = mode, .PROD = prod, .DEV = !prod, .SSR = false, .BASE_URL = base_url };
-    inline for (@typeInfo(@TypeOf(defaults)).@"struct".field_names) |field| {
+    const defaults = Builtins.init(mode, base_url);
+    inline for (@typeInfo(Builtins).@"struct".field_names) |field| {
         if (env_map.get(field)) |value| {
             try appendField(alloc, &list, &object, field, value);
         } else {
@@ -154,7 +191,7 @@ pub fn envToDefine(alloc: std.mem.Allocator, env_map: *const EnvMap, mode: []con
         }
     }
     for (env_map.keys(), env_map.values()) |key, value| {
-        inline for (@typeInfo(@TypeOf(defaults)).@"struct".field_names) |field| {
+        inline for (@typeInfo(Builtins).@"struct".field_names) |field| {
             if (std.mem.eql(u8, key, field)) break;
         } else {
             if (!std.mem.eql(u8, key, "__proto__")) try appendField(alloc, &list, &object, key, value);

@@ -248,6 +248,8 @@ export async function runPostcssIfConfigured(
 }
 
 export interface AppDevPostcssOptions {
+  /** The native HTML adapter owns links that may contain rewritten asset URLs. */
+  linkedStylesheets?: ReadonlySet<string>;
   protectedInputs?: readonly string[];
   allowOverwrite?: boolean;
   root: string;
@@ -331,7 +333,9 @@ export async function runPostcssForAppDev(
   const protectedInputs = options.protectedInputs ?? collectAppFiles(root, { skipDir: outdir });
   function mirror(files: readonly string[]): void {
     writeOutputArtifacts(
-      files.map((file) => ({ path: relative(mirrorRoot, file), contents: readFileSync(file) })),
+      files
+        .filter((file) => !options.linkedStylesheets?.has(relative(mirrorRoot, file)))
+        .map((file) => ({ path: relative(mirrorRoot, file), contents: readFileSync(file) })),
       {
         entryPoints: [...protectedInputs, ...files],
         outdir,
@@ -474,7 +478,7 @@ export async function runPostcssForAppDev(
   // Include both destinations in one layout so a link back into the real app
   // cannot overwrite source or leave the public mirror partially updated.
   writeOutputArtifacts(
-    files,
+    files.filter((file) => !options.linkedStylesheets?.has(file.path)),
     { entryPoints, outdir, allowOverwrite: options.allowOverwrite },
     'bundle.js',
     [],

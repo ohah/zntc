@@ -288,6 +288,11 @@ console.log(import.meta.env.SSR); // 항상 false (SSR 미지원)
 console.log(import.meta.env.BASE_URL); // --base / publicPath 기반 URL
 ```
 
+앱 빌드와 개발 서버에서 기본 URL은 `/`이다. `--base demo`와 `--base /demo/`는 모두
+`/demo/`로 정규화한다. `--base .`을 지정하면 HTML과 CSS의 자산 경로는 상대 경로가 되고
+`%BASE_URL%`과 `import.meta.env.BASE_URL`은 빈 문자열이 된다.
+`envToDefine`을 직접 호출하는 경우에는 전달한 URL을 그대로 사용한다.
+
 [공개 API](../packages/core/index.ts)의 `loadEnv(mode, envDir, prefixes?)`는 파일 값만 반환한다.
 `prefixes`는 문자열 또는 배열이다. 빈 배열은 모든 키를 제외하고 빈 문자열은 모든 키를 허용하므로 클라이언트 번들에는 주의해서 사용한다.
 `loadEnv`와 `envToDefine`은 동기 함수이며 첫 호출에서 다른 네이티브 API와 같은 N-API 모듈을 초기화한다.

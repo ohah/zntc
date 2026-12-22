@@ -112,10 +112,10 @@ pub const Host = struct {
     }
 };
 
-fn invoke(env: Env, info: c.napi_callback_info, comptime operation: enum { load, define }) !Value {
+fn invoke(env: Env, info: c.napi_callback_info, comptime operation: enum { load, define, base }) !Value {
     var argc: usize = 3;
     var args: [3]Value = undefined;
-    if (c.napi_get_cb_info(env, info, &argc, &args, null, null) != c.napi_ok or argc < args.len)
+    if (c.napi_get_cb_info(env, info, &argc, &args, null, null) != c.napi_ok or argc < (if (operation == .base) @as(usize, 1) else args.len))
         return error.MissingArguments;
     // Keep small calls off the heap. An onInput callback may reenter loadEnv,
     // so each invocation owns its buffer.
@@ -124,10 +124,15 @@ fn invoke(env: Env, info: c.napi_callback_info, comptime operation: enum { load,
     var arena = std.heap.ArenaAllocator.init(first.allocator());
     defer arena.deinit();
     const alloc = arena.allocator();
+    if (operation == .base) {
+        const raw = try string(env, args[0], alloc);
+        return jsString(env, try app_env.normalizeBase(alloc, raw));
+    }
     const mode = try string(env, args[0], alloc);
     var result: Value = undefined;
     if (c.napi_create_object(env, &result) != c.napi_ok) return error.ObjectCreationFailed;
     switch (operation) {
+        .base => unreachable,
         .load => {
             const host = try Host.init(env, args[2], alloc);
             const tokens = common.getNamedProperty(env, args[2], "html");
@@ -169,4 +174,8 @@ pub fn load(env: Env, info: c.napi_callback_info) callconv(.c) Value {
 
 pub fn define(env: Env, info: c.napi_callback_info) callconv(.c) Value {
     return invoke(env, info, .define) catch |err| fail(env, err);
+}
+
+pub fn normalizeAppBase(env: Env, info: c.napi_callback_info) callconv(.c) Value {
+    return invoke(env, info, .base) catch |err| fail(env, err);
 }

@@ -1628,6 +1628,7 @@ pub const DevServer = struct {
     fn bundleOptions(self: *const DevServer, entries: []const []const u8) BundleOptions {
         return .{
             .entry_points = entries,
+            .public_path = if (self.config_source != null and self.config_source.?.app != null) self.base_path else "",
             .platform = .browser,
             .dev_mode = true,
             .root_dir = self.root_path,
@@ -2251,8 +2252,10 @@ pub const DevServer = struct {
 
     fn stripBasePath(self: *const DevServer, raw_path: []const u8) []const u8 {
         if (self.base_path.len == 0 or std.mem.eql(u8, self.base_path, "/")) return raw_path;
-        if (!std.mem.startsWith(u8, raw_path, self.base_path)) return raw_path;
-        const rest = raw_path[self.base_path.len..];
+        // Keep the separator for virtual endpoints such as /bundle.js.
+        const mount = std.mem.trimEnd(u8, self.base_path, "/");
+        if (!std.mem.startsWith(u8, raw_path, mount)) return raw_path;
+        const rest = raw_path[mount.len..];
         if (rest.len == 0) return "/";
         if (rest[0] == '/') return rest;
         return raw_path;

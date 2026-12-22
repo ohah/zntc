@@ -420,6 +420,11 @@ export function loadEnvForCli(
   return readEnvironment(ensureNative(), mode, envDir, prefixes, onInput, process.env, html);
 }
 
+/** @internal Resolve a raw app base for the web controller and CLI. */
+export function normalizeAppBase(raw: string): string {
+  return ensureNative().normalizeAppBase(raw);
+}
+
 /** Produce the full import.meta.env object and individual compile-time defines. */
 export function envToDefine(
   env: Record<string, string>,
@@ -1900,6 +1905,10 @@ export interface AppBuildOptions {
  * Options for preparing a Vite-style application for the development server.
  */
 export interface AppDevPrepareOptions {
+  /** @internal Outputs owned by the native HTML stylesheet writer. */
+  _linkedStylesheets?: string[];
+  /** @internal Preserve the currently served HTML and refresh its linked CSS. */
+  _stylesOnly?: boolean;
   /** @internal Source files behind the web adapter's temporary working tree. */
   _configInputs?: readonly string[];
   /** Permit intentional replacement of input files. */

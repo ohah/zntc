@@ -74,6 +74,7 @@ const {
   loadIdentifiedConfig,
   loadWorkspace,
   mergeUserConfigs,
+  normalizeAppBase,
   suggestKey,
   tokenize,
   configureProfile,
@@ -571,14 +572,6 @@ function printResultDiagnostics(result, logLevel, logLimit) {
   }
 }
 
-function normalizeBase(base) {
-  if (!base) return '/';
-  if (base === '.') return '';
-  let out = base.startsWith('/') ? base : `/${base}`;
-  if (!out.endsWith('/')) out += '/';
-  return out;
-}
-
 function isBrowserLikePlatform(platform) {
   return platform === undefined || platform === 'browser' || platform === 'react-native';
 }
@@ -806,7 +799,7 @@ async function runAppBuild(opts, config, configEnv) {
       ],
       entryHtml: opts.entryHtml ?? 'index.html',
       publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
-      base: normalizeBase(opts.base ?? opts.publicPath ?? '/'),
+      base: opts.base ?? opts.publicPath ?? '/',
       mode: configEnv.mode,
       envDir: opts.envDir,
       envPrefixes: opts.envPrefixes,
@@ -877,6 +870,8 @@ async function runAppDev(opts, config, configEnv) {
   opts.clean = false; // Only the initial prepare owns directory cleanup.
 
   opts.entryPoints = [prepared.entryPath];
+  opts.publicPath = appDev.base;
+  opts.define = { ...envToDefine(opts._envValues, configEnv.mode, appDev.base), ...opts.define };
   opts.serveDir = opts.outdir;
   // issue #3858 — runServe 의 watchFolders 자동 set 위해 app root 를 stash.
   // opts.serveDir 은 outdir(`.zntc-dev`) 이라 사용자 source code root 가 아님 —
@@ -1318,12 +1313,12 @@ function applyCliConfig(opts, config, environment) {
     opts._envValues = dotenvVars;
     opts._htmlEnv = htmlEnv;
   }
-  const defaults = envToDefine(
-    dotenvVars,
-    env.mode,
-    normalizeBase(opts.base ?? opts.publicPath ?? '/'),
-  );
-  opts.define = { ...defaults, ...opts.define };
+  // App builds resolve the raw option and emit their own defines in Zig.
+  // Web dev uses the same prefix for its watcher, HTML and request routing.
+  if (!opts.appCommand || (opts.appCommand === 'dev' && opts.platform === 'react-native')) {
+    const base = normalizeAppBase(opts.base ?? opts.publicPath ?? '/');
+    opts.define = { ...envToDefine(dotenvVars, env.mode, base), ...opts.define };
+  }
   injectDefaultNodeEnvDefine(opts);
 }
 
@@ -2148,7 +2143,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
   if (!watchBundleOnServe) markWatchReady();
 
   const serveDir = resolve(opts.outdir || opts.serveDir);
-  const base = normalizeBase(opts.base ?? '/');
+  const base = appDev?.base ?? normalizeAppBase(opts.base ?? '/');
+  function stripBase(pathname) {
+    if (!base || base === '/') return pathname;
+    if (pathname === base.slice(0, -1)) return '/';
+    return pathname.startsWith(base) ? pathname.slice(base.length - 1) : pathname;
+  }
 
   // #3799 — HMR Update modules 의 sourceMappingURL 이 가리키는 lazy sourcemap endpoint.
   // dev_overlay_client.js 의 __zntc_apply_update 가 eval 한 module code 끝의 주석을 DevTools
@@ -2185,9 +2185,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       }
       return { status: 404, body: 'Not Found', type: 'text/plain' };
     }
-    if (base && base !== '/' && pathname.startsWith(base)) {
-      pathname = '/' + pathname.slice(base.length);
-    }
+    pathname = stripBase(pathname);
     if (pathname === '/') pathname = '/index.html';
 
     let filePath = join(serveDir, pathname);
@@ -2289,9 +2287,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
   async function tryServeLazy(reqUrl) {
     if (!lazyMode) return null;
     let pathname = new URL(reqUrl, 'http://localhost').pathname;
-    if (base && base !== '/' && pathname.startsWith(base)) {
-      pathname = '/' + pathname.slice(base.length);
-    }
+    pathname = stripBase(pathname);
     // ① entry alias — served index.html 의 `/bundle.js` 를 lazy entry 청크로.
     if ((pathname === '/bundle.js' || pathname === '/index.js') && lazyEntryFile) {
       try {

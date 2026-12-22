@@ -207,7 +207,7 @@ fn cssAssetHref(
 /// ""          → "logo-a1.png"  ⇒ "./logo-a1.png"
 /// "assets"    → "assets/x.png" ⇒ "./x.png"      (공통 prefix 제거)
 /// "css"       → "assets/x.png" ⇒ "../assets/x.png"
-fn relativeUrlFrom(allocator: std.mem.Allocator, from_dir: []const u8, to_path: []const u8) ![]const u8 {
+pub fn relativeUrlFrom(allocator: std.mem.Allocator, from_dir: []const u8, to_path: []const u8) ![]const u8 {
     var from = std.mem.trim(u8, from_dir, "/");
     var to = to_path;
 
@@ -390,7 +390,7 @@ const PrefixDeclCollector = struct {
 /// CSS double-quoted string literal 안전 escape. `"` → `\22 `, `\` → `\\`.
 /// CSS spec §4.3.5 (Escape): hex escape `\<1-6 hex digits>` 다음 공백 1개로
 /// terminate. 다음 문자가 hex 면 ambiguity → 항상 trailing space 부착.
-fn appendCssStringEscaped(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+pub fn appendCssStringEscaped(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
     for (s) |c| {
         switch (c) {
             '"' => try buf.appendSlice(allocator, "\\22 "),

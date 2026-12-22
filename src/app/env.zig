@@ -11,51 +11,20 @@ pub const envToDefine = policy.envToDefine;
 pub const freeDefines = policy.freeDefines;
 pub const deinitMap = policy.deinitMap;
 
-pub const Shell = struct {
-    context: *const anyopaque,
-    /// Returns an owned value, including the empty string, or null when unset.
-    lookup: *const fn (*const anyopaque, std.mem.Allocator, []const u8) anyerror!?[]const u8,
+const loader = @import("env/load.zig");
+pub const Shell = loader.Shell;
+pub const LoadOptions = loader.LoadOptions;
+pub const loadFrom = loader.loadFrom;
+pub const normalizeBase = policy.normalizeBase;
+pub const htmlValue = policy.htmlValue;
 
-    pub fn fromMap(map: *const std.process.Environ.Map) Shell {
-        return .{ .context = map, .lookup = lookupMap };
-    }
+pub fn shellFromMap(map: *const std.process.Environ.Map) Shell {
+    return .{ .context = map, .lookup = lookupMap };
+}
 
-    fn lookupMap(ctx: *const anyopaque, alloc: std.mem.Allocator, key: []const u8) !?[]const u8 {
-        const map: *const std.process.Environ.Map = @ptrCast(@alignCast(ctx));
-        return try alloc.dupe(u8, map.get(key) orelse return null);
-    }
-};
-
-pub const LoadOptions = struct {
-    mode: []const u8,
-    env_dir: []const u8 = ".",
-    prefixes: []const []const u8 = default_prefixes,
-    shell: ?Shell = null,
-    /// Optional caller-owned map for the web template adapter.
-    html: ?*EnvMap = null,
-};
-
-/// The reader receives every candidate before parsing, even when it does not
-/// exist yet. Watch adapters can record missing paths in the same lookup.
-pub fn loadFrom(alloc: std.mem.Allocator, opts: LoadOptions, reader: anytype) !EnvMap {
-    const names = try fileNames(opts.mode, alloc);
-    defer freeFileNames(names, alloc);
-    var result: EnvMap = .empty;
-    errdefer deinitMap(&result, alloc);
-    for (names) |name| {
-        const content = try reader.read(alloc, name) orelse continue;
-        defer alloc.free(content);
-        try policy.merge(alloc, &result, content, opts.prefixes, opts.html);
-    }
-    if (opts.shell) |shell| {
-        for (result.keys(), result.values()) |key, *value| {
-            if (try shell.lookup(shell.context, alloc, key)) |override| {
-                alloc.free(value.*);
-                value.* = override;
-            }
-        }
-    }
-    return result;
+fn lookupMap(ctx: *const anyopaque, alloc: std.mem.Allocator, key: []const u8) !?[]const u8 {
+    const map: *const std.process.Environ.Map = @ptrCast(@alignCast(ctx));
+    return try alloc.dupe(u8, map.get(key) orelse return null);
 }
 
 const DiskReader = struct {

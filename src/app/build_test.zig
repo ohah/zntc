@@ -178,7 +178,7 @@ test "app environment uses one declared-key shell snapshot for HTML and JavaScri
         .mode = "staging",
         .env_dir = dir,
         .env_prefixes = &.{"CUSTOM_"},
-        .shell = env.Shell.fromMap(&shell),
+        .shell = env.shellFromMap(&shell),
         .splitting = false,
     });
     const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", a, .limited(4096));
@@ -261,4 +261,72 @@ test "app environment protects absent mode-local candidates before dev writes or
     options.clean = true;
     try t.expectError(error.UnsafeCleanDirectory, build.prepareDev(t.allocator, t.io, options));
     try tmp.dir.access(t.io, "out/untouched", .{});
+}
+
+test "app dev relative base updates linked CSS without replacing HTML or cleaning twice" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "a/b");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<title>[%BASE_URL%]</title><link rel=\"stylesheet\" href=\"/a/b/page.css?v\"><script type=\"module\" src=\"/entry.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "entry.js", .data = "console.log(import.meta.env.BASE_URL)" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a/b/page.css", .data = ".x{background:url(../bg.png?one#x)}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a/bg.png", .data = "background" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    var options = build.AppDevPrepareOptions{ .root = root, .clean = true, .base = ".", .emit_defines = false };
+    var prepared = try build.prepareDev(t.allocator, t.io, options);
+    defer prepared.deinit(t.allocator);
+    try t.expectEqual(0, prepared.defines.len);
+    try t.expectEqual(1, prepared.stylesheets.len);
+    try t.expectEqualStrings("a/b/page.css", prepared.stylesheets[0].output);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".zntc-dev/index.html", .data = "active HMR client" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a/b/page.css", .data = ".x{background:url(../bg.png?two#x)}" });
+    options.styles_only = true;
+    var updated = try build.prepareDev(t.allocator, t.io, options);
+    defer updated.deinit(t.allocator);
+    const html = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/index.html", t.allocator, .limited(4096));
+    defer t.allocator.free(html);
+    try t.expectEqualStrings("active HMR client", html);
+    const style = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/a/b/page.css", t.allocator, .limited(4096));
+    defer t.allocator.free(style);
+    try t.expectEqualStrings(".x{background:url(\"../../bg.png?two#x\")}", style);
+}
+
+test "app HTML borrows only tag URLs and cleans up partial scans on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkHtmlRefs, .{});
+}
+
+fn checkHtmlRefs(allocator: std.mem.Allocator) !void {
+    const t = std.testing;
+    const markup = @import("html.zig");
+    const source =
+        \\<!-- <img src="/ignored"> --><img-other src="/other">
+        \\<script>const html = '<img src="/ignored">';</script>
+        \\<title><img src="/ignored"></title><textarea><img src="/ignored"></textarea>
+        \\<IMG alt='> src="/wrong"' data-src="/lazy" SRC="/right">
+        \\<link href="/app.css" rel="stylesheet"><script src=/main.js type=module></script>
+        \\<link rel="preload" href="/right"><img srcset="/right 1x,/right?q 2x, /right, data:x,/right 3x">
+        \\<a href="/right/more" title="see /right">/right</a>
+    ;
+    var entry = try markup.parse(allocator, source);
+    defer entry.deinit(allocator);
+    try t.expectEqual(1, entry.asset_refs.items.len);
+    try t.expectEqualStrings("/right", entry.asset_refs.items[0]);
+    try t.expectEqualStrings("/app.css", entry.stylesheets.items[0]);
+    try t.expectEqualStrings("/main.js", entry.module_scripts.items[0]);
+    var edits = markup.Edits{ .allocator = allocator, .source = source };
+    defer edits.deinit();
+    try edits.replaceUrl(entry.module_scripts.items[0], "/demo/", "bundle.js", "");
+    try edits.replaceUrl(entry.asset_refs.items[0], "/demo/", "right", "");
+    try edits.repeat(entry.values.items);
+    const html = try edits.render(&.empty, "development", "/demo/");
+    defer allocator.free(html);
+    try t.expect(std.mem.indexOf(u8, html, "SRC=\"/demo/right\"") != null);
+    try t.expect(std.mem.indexOf(u8, html, "src=/demo/bundle.js") != null);
+    try t.expect(std.mem.indexOf(u8, html, "src=\"/wrong\"") != null);
+    // Exact attribute values and srcset candidates follow the resolved URL.
+    try t.expect(std.mem.indexOf(u8, html, "rel=\"preload\" href=\"/demo/right\"") != null);
+    try t.expect(std.mem.indexOf(u8, html, "srcset=\"/demo/right 1x,/right?q 2x, /demo/right, data:x,/right 3x\"") != null);
+    try t.expect(std.mem.indexOf(u8, html, "<a href=\"/right/more\" title=\"see /right\">/right</a>") != null);
 }

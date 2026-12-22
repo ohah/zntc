@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 import {
   loadEnv,
+  normalizeAppBase,
+  type AppDevPrepareOptions,
   prepareAppDevSync,
   validateOutputArtifacts,
   writeOutputArtifacts,
@@ -158,13 +160,6 @@ export interface AppCssPipelineResult {
    *  path 가 watch trigger 정합 위해 사용 (tailwind `@source` 같은 dir-dep). */
   postcssDeps?: Set<string>;
   postcssDirDeps?: Set<string>;
-}
-
-function normalizeBase(base: string | undefined): string {
-  if (!base) return '/';
-  let normalized = base.startsWith('/') ? base : `/${base}`;
-  if (!normalized.endsWith('/')) normalized = `${normalized}/`;
-  return normalized;
 }
 
 /**
@@ -606,7 +601,8 @@ export function createAppDevController(
 ): AppDevController {
   const { fallbackRequire } = deps;
   const outdir = resolve(opts.outdir || join(root, '.zntc-dev'));
-  const base = normalizeBase(opts.base ?? opts.publicPath ?? '/');
+  const rawBase = opts.base ?? opts.publicPath ?? '/';
+  const base = normalizeAppBase(rawBase);
   // React Fast Refresh preamble 주입 여부 — reactRefresh on + react 설치(=React 앱)일 때만.
   // buildReactRefreshPreamble 가 react 미설치면 null → 주입 스킵(비-React 앱 404 노이즈 0).
   // 1회 계산(파일 resolve/read)해 afterBundle 마다 재계산 않음. runServe 의 서빙 게이트와
@@ -670,6 +666,8 @@ export function createAppDevController(
   const warnedHtmlEnv = new Set<string>();
   let sourceInputs: string[] = [];
   let firstPrepare = true;
+  let linkedStylesheets = new Set<string>();
+  let preparedOptions: AppDevPrepareOptions | undefined;
 
   return {
     root,
@@ -757,7 +755,8 @@ export function createAppDevController(
         Array.from(outputNames, (path) => ({ path, contents: new Uint8Array() })),
         { entryPoints: sourceInputs, outdir, allowOverwrite: opts.allowOverwrite },
       );
-      const prepared = prepareAppDevSync({
+      const linked: string[] = [];
+      const options: AppDevPrepareOptions = {
         root: prepareRoot,
         _configInputs: sourceInputs,
         allowOverwrite: opts.allowOverwrite,
@@ -765,12 +764,15 @@ export function createAppDevController(
         outdir,
         entryHtml: opts.entryHtml ?? 'index.html',
         publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
-        base,
+        base: rawBase,
         mode: configEnv.mode,
         envDir,
         _envValues: opts._envValues,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
-      });
+      };
+      const prepared = prepareAppDevSync({ ...options, _linkedStylesheets: linked });
+      linkedStylesheets = new Set(linked);
+      preparedOptions = options;
       firstPrepare = false;
       const htmlEnv =
         opts._htmlEnv ??
@@ -805,7 +807,9 @@ export function createAppDevController(
         const rels = cssRels;
         if (sassOrModuleDirty) {
           writeOutputArtifacts(
-            cssFiles.map((file, i) => ({ path: rels[i]!, contents: readFileSync(file) })),
+            cssFiles
+              .map((file, i) => ({ path: rels[i]!, contents: readFileSync(file) }))
+              .filter((file) => !linkedStylesheets.has(file.path)),
             {
               entryPoints: [...sourceInputs, ...cssFiles],
               outdir,
@@ -841,6 +845,7 @@ export function createAppDevController(
       // (initial / bundler emit / full mirror cycle).
       const skipPostcssRun = preparePostcssApplied && !changedPath;
       const result = await runPostcssForAppDev({
+        linkedStylesheets,
         root,
         protectedInputs: sourceInputs.length > 0 ? sourceInputs : undefined,
         allowOverwrite: opts.allowOverwrite,
@@ -857,6 +862,11 @@ export function createAppDevController(
         // issue #3857 — auto-discover path 의 search base forward
         cssAutoDiscoverRoot: opts.cssAutoDiscoverRoot ?? null,
       });
+      // A copied source would undo the URL rewrites performed by prepare.
+      // Reuse the updated private PostCSS tree without replacing live HTML.
+      if (preparedOptions && changedPath && linkedStylesheets.has(relative(root, changedPath))) {
+        prepareAppDevSync({ ...preparedOptions, clean: false, _stylesOnly: true });
+      }
       cssDeps = result.deps;
       cssDirDeps = result.dirDeps;
       // issue #3850 — skipPostcssRun path 의 result.dirDeps 가 빈 set 라

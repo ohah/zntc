@@ -32,9 +32,10 @@ const File = struct {
 
     fn classify(path: []const u8) ?File {
         // The app owns this policy, but it follows the same host isolation
-        // rules as the bundler domain. The loader and its readers live outside.
-        if (eq(path, "src/app/env/policy.zig"))
+        // rules as the bundler. The loader can only depend on the pure policy.
+        if (among(path, &.{ "src/app/env/policy.zig", "src/app/html.zig" }))
             return .{ .path = path, .name = path, .owner = .domain };
+        if (eq(path, "src/app/env/load.zig")) return .{ .path = path, .name = path, .owner = .application };
         if (starts(path, bundler_root)) {
             const name = path[bundler_root.len..];
             return .{ .path = path, .name = name, .owner = layer(name) orelse return null };
@@ -89,6 +90,10 @@ fn layer(file: []const u8) ?Layer {
 
 fn checkImport(source: File, target: []const u8) ?Rule {
     const file = source.name;
+    if (among(file, &.{ "src/app/env/load.zig", "src/app/html.zig" }))
+        return if (eq(target, "src/app/env/policy.zig")) null else .host;
+    if (eq(file, "src/app/env/policy.zig"))
+        return if (eq(target, "src/parser/scan_results.zig")) null else .host;
     // Resolve from a common repository root. A trip through ../bundler must not
     // turn a forbidden internal dependency into an unrelated compiler import.
     if (!starts(target, bundler_root)) {
@@ -591,6 +596,15 @@ fn verifyRules(a: Allocator) !usize {
         .{ "packages/core/src/napi/new.zig", "fn f() void { result.rename_snapshot = null; }", .incremental },
         .{ "packages/core/src/napi/new.zig", "const raw = @import(\"../../../../src/bundler/composition.zig\");", .composition },
         .{ "packages/wasm/src/wasm_bundler_entry.zig", "const raw = @import(\"../../../src/bundler/adapters/cache/module_cache.zig\");", .adapter },
+        .{ "src/app/html.zig", "const p = @import(\"env/policy.zig\");", null },
+        .{ "src/app/html.zig", "const p = @import(\"env/load.zig\");", .host },
+        .{ "src/app/html.zig", "const cwd = std.Io.Dir.cwd;", .filesystem },
+        .{ "src/app/env/load.zig", "const p = @import(\"../../bundler/mod.zig\");", .host },
+        .{ "src/app/env/load.zig", "const p = @import(\"policy.zig\");", null },
+        .{ "src/app/env/load.zig", "const p = @import(\"../env.zig\");", .host },
+        .{ "src/app/env/load.zig", "const cwd = std.Io.Dir.cwd;", .filesystem },
+        .{ "src/app/env/load.zig", "const shell = std.process.Environ;", .host },
+        .{ "src/app/env/policy.zig", "const p = @import(\"load.zig\");", .host },
         .{ "src/app/env/policy.zig", "const cwd = std.Io.Dir.cwd;", .filesystem },
         .{ "src/app/env/policy.zig", "const shell = std.process.Environ;", .host },
         .{ "src/app/env/policy.zig", "const host = @import(\"../env.zig\");", .host },

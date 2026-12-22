@@ -461,7 +461,7 @@ pub fn main(init: std.process.Init) !void {
                 },
             };
             defer app_opts.deinit(allocator);
-            return app_command.run(allocator, io, app_opts, lib.app.env.Shell.fromMap(init.environ_map));
+            return app_command.run(allocator, io, app_opts, lib.app.env.shellFromMap(init.environ_map));
         }
     }
 

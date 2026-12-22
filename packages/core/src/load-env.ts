@@ -8,6 +8,7 @@ type OnInput = (path: string) => void;
 type Prefixes = string | string[];
 
 export interface EnvironmentBinding {
+  normalizeAppBase(raw: string): string;
   loadEnv(
     mode: string,
     read: (name: string) => string | null,

@@ -350,6 +350,8 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     const host = env_adapter.Host.init(env, opts_obj, env_arena.allocator()) catch |err| return throwError(env, @errorName(err));
 
     var result = zntc_lib.app.build.prepareDev(native_alloc, common.io(), .{
+        .emit_defines = false,
+        .styles_only = getObjectBool(env, opts_obj, "_stylesOnly", false),
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -370,6 +372,16 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
 
     var js_result: c.napi_value = undefined;
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
+    // Only the web controller asks which sheets are already published.
+    // Keep the public result shape unchanged for direct API callers.
+    if (getNamedProperty(env, opts_obj, "_linkedStylesheets")) |paths| {
+        for (result.stylesheets, 0..) |sheet, i| {
+            var item: c.napi_value = undefined;
+            if (c.napi_create_string_utf8(env, sheet.output.ptr, sheet.output.len, &item) != c.napi_ok or
+                c.napi_set_element(env, paths, @intCast(i), item) != c.napi_ok)
+                return throwError(env, "failed to record stylesheet path");
+        }
+    }
     var js_entry: c.napi_value = undefined;
     _ = c.napi_create_string_utf8(env, result.entry_path.ptr, result.entry_path.len, &js_entry);
     _ = c.napi_set_named_property(env, js_result, "entryPath", js_entry);
