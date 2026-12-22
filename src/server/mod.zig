@@ -16,6 +16,7 @@ test {
     _ = @import("tracked_file_set.zig");
     _ = @import("mime.zig");
     _ = @import("watch_scan.zig");
+    _ = @import("watch_config.zig");
     _ = @import("events.zig");
     _ = @import("boringssl.zig");
     _ = @import("tls.zig");

@@ -5,6 +5,8 @@ const eql = std.ascii.eqlIgnoreCase;
 
 pub const Entry = struct {
     module_scripts: std.ArrayList([]const u8) = .empty,
+    /// Scripts the browser runs as they are, without a module graph.
+    classic_scripts: std.ArrayList([]const u8) = .empty,
     stylesheets: std.ArrayList([]const u8) = .empty,
     asset_refs: std.ArrayList([]const u8) = .empty,
     /// Every attribute value and srcset candidate, including the ones above.
@@ -12,6 +14,7 @@ pub const Entry = struct {
 
     pub fn deinit(self: *Entry, allocator: std.mem.Allocator) void {
         self.module_scripts.deinit(allocator);
+        self.classic_scripts.deinit(allocator);
         self.stylesheets.deinit(allocator);
         self.asset_refs.deinit(allocator);
         self.values.deinit(allocator);
@@ -75,7 +78,8 @@ pub fn parse(allocator: std.mem.Allocator, html: []const u8) !Entry {
         if (i == html.len) break;
         i += 1;
         if (eql(tag, "script")) {
-            if (src != null and eql(kind orelse "", "module")) try entry.module_scripts.append(allocator, src.?);
+            const scripts = if (eql(kind orelse "", "module")) &entry.module_scripts else &entry.classic_scripts;
+            if (src) |value| try scripts.append(allocator, value);
         } else if (eql(tag, "link") and href != null) {
             if (eql(rel orelse "", "stylesheet")) try entry.stylesheets.append(allocator, href.?);
             if (eql(rel orelse "", "icon")) try entry.asset_refs.append(allocator, href.?);

@@ -39,6 +39,57 @@ describe('CLI: Vite-style app builder > dev HMR > page updates', () => {
     });
   }, 20000);
 
+  test('deleted public files are no longer served', async () => {
+    const files = {
+      ...FILES,
+      'public/docs/guide.txt': 'GUIDE',
+      // Left behind by an earlier session.
+      '.zntc-dev/earlier.txt': 'EARLIER',
+    };
+    await withDevApp(files, async (app) => {
+      expect(await app.get('/earlier.txt')).not.toContain('EARLIER');
+      await app.waitFor('/docs/guide.txt', 'GUIDE');
+      await app.edit((n) => {
+        app.put('public/robots.txt', `ROBOTS${n}`);
+        app.remove('public/robots.txt');
+      }, 'full-reload');
+      await app.waitFor('/robots.txt', 'Not Found');
+      await app.edit((n) => {
+        app.put('public/docs/guide.txt', `GUIDE${n}`);
+        app.remove('public/docs');
+      }, 'full-reload');
+      await app.waitFor('/docs/guide.txt', 'Not Found');
+      await app.waitFor('/worker.js', 'WORKER_OLD');
+    });
+  }, 20000);
+
+  test('classic scripts are served as they are and refreshed', async () => {
+    const files = {
+      ...FILES,
+      'index.html': page('OLD').replace(
+        '<body>',
+        '<body><script src="./vendor/legacy.js?v=1"></script><script src="./later.js"></script>',
+      ),
+      'vendor/legacy.js': 'LEGACY_OLD',
+    };
+    await withDevApp(files, async (app) => {
+      expect(await app.waitFor('/', 'OLD')).toContain('src="/legacy.js?v=1"');
+      await app.waitFor('/legacy.js', 'LEGACY_OLD');
+      await app.edit((n) => app.put('vendor/legacy.js', `LEGACY_NEW${n}`), 'full-reload');
+      await app.waitFor('/legacy.js', 'LEGACY_NEW');
+      await app.edit((n) => app.put('later.js', `LATER${n}`), 'full-reload');
+      await app.waitFor('/later.js', 'LATER');
+    });
+  }, 20000);
+
+  test('the address of a directory does not stop the server', async () => {
+    await withDevApp({ ...FILES, 'public/docs/guide.txt': 'GUIDE' }, async (app) => {
+      expect(await app.get('/docs')).toBe('Not Found');
+      expect(await app.get('/docs/')).toBe('Not Found');
+      await app.waitFor('/docs/guide.txt', 'GUIDE');
+    });
+  });
+
   test('a page without a script keeps the last good one until it is repaired', async () => {
     await withDevApp(FILES, async (app) => {
       await app.waitFor('/', 'OLD');

@@ -1,3 +1,4 @@
+import { symlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import {
@@ -18,23 +19,35 @@ import { type HmrMessage, waitForHmrBroadcast } from './hmr-wait';
 
 export interface DevApp {
   put(path: string, contents: string): void;
+  remove(path: string): void;
   get(path: string): Promise<string>;
   waitFor(path: string, text: string): Promise<string>;
   /** Edit until a matching message arrives. `attempt` keeps retries distinct. */
   edit(change: (attempt: number) => void, type: string): Promise<HmrMessage | undefined>;
 }
 
-/** Run `zntc dev` on a temporary app made of `files`. */
+/**
+ * Run `zntc dev` on a temporary app made of `files`. The app has a parent
+ * directory of its own, so `../` reaches files outside it. `links` maps a path
+ * to the target of a symbolic link.
+ */
 export async function withDevApp(
   files: Record<string, string>,
   run: (app: DevApp) => Promise<void>,
+  links: Record<string, string> = {},
 ): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-live-'));
+  const workspace = mkdtempSync(join(tmpdir(), 'zntc-app-dev-live-'));
+  const dir = join(workspace, 'app');
+  const remove = (path: string) => rmSync(join(dir, path), { recursive: true });
   const put = (path: string, contents: string) => {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), contents);
   };
   for (const [path, contents] of Object.entries(files)) put(path, contents);
+  for (const [path, target] of Object.entries(links)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    symlinkSync(target, join(dir, path), 'dir');
+  }
   const port = await findFreePort();
   const proc = spawn(RUNTIME, [CLI, 'dev', dir, `--port=${port}`], { cwd: dir });
   const get = (path: string) => fetch(`http://localhost:${port}${path}`).then((r) => r.text());
@@ -42,6 +55,7 @@ export async function withDevApp(
     await waitForServer(port);
     await run({
       put,
+      remove,
       get,
       async waitFor(path, text) {
         const deadline = Date.now() + 5000;
@@ -59,6 +73,6 @@ export async function withDevApp(
     });
   } finally {
     proc.kill();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
   }
 }

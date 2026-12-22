@@ -1907,6 +1907,10 @@ export interface AppBuildOptions {
 export interface AppDevPrepareOptions {
   /** @internal Outputs owned by the native HTML stylesheet writer. */
   _linkedStylesheets?: string[];
+  /** @internal Receives the sources of every file published next to the HTML. */
+  _pageInputs?: string[];
+  /** @internal Receives the names copied from the public directory. */
+  _publicFiles?: string[];
   /** @internal Preserve the currently served HTML and refresh its linked CSS. */
   _stylesOnly?: boolean;
   /** @internal False leaves the public files copied by an earlier call in place. */

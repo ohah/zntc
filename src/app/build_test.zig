@@ -319,6 +319,71 @@ test "app dev can republish the page without copying public files again" {
     try t.expectEqualStrings("one", robots);
 }
 
+test "app publishes classic scripts as files and leaves unknown addresses alone" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "public");
+    try tmp.dir.createDirPath(t.io, "a");
+    try tmp.dir.createDirPath(t.io, "b");
+    const tags = [_][2][]const u8{
+        .{ "/a/lib.js?v=1", "/demo/lib.js?v=1" },
+        .{ "./b/lib.js", "/demo/lib-" },
+        .{ "/env.js", "/demo/env.js" },
+        .{ "env.js", "env.js" },
+        .{ "/backend.js", "/backend.js" },
+        .{ "./later.js", "./later.js" },
+        .{ "https://cdn.test/x.js", "https://cdn.test/x.js" },
+        .{ "%VITE_CDN%/sdk.js", "/cdn/sdk.js" },
+    };
+    var page: std.ArrayList(u8) = .empty;
+    defer page.deinit(t.allocator);
+    for (tags) |tag| {
+        try page.appendSlice(t.allocator, "<script src=\"");
+        try page.appendSlice(t.allocator, tag[0]);
+        try page.appendSlice(t.allocator, "\"></script>");
+    }
+    try page.appendSlice(t.allocator, "<script type=\"module\" src=\"/entry.js\"></script>");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = page.items });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".env", .data = "VITE_CDN=/cdn\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "entry.js", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a/lib.js", .data = "first" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b/lib.js", .data = "second" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "public/env.js", .data = "public" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    _ = try build.buildApp(t.allocator, t.io, .{ .root = root, .base = "/demo/" });
+    var prepared = try build.prepareDev(t.allocator, t.io, .{ .root = root, .base = "/demo/" });
+    defer prepared.deinit(t.allocator);
+    for ([_][]const u8{ "dist", ".zntc-dev" }) |outdir| {
+        var out = try tmp.dir.openDir(t.io, outdir, .{});
+        defer out.close(t.io);
+        const html = try out.readFileAlloc(t.io, "index.html", t.allocator, .limited(4096));
+        defer t.allocator.free(html);
+        var rest: []const u8 = html;
+        for (tags) |tag| {
+            const start = (std.mem.indexOf(u8, rest, "src=\"") orelse return error.MissingScript) + 5;
+            rest = rest[start..];
+            try t.expect(std.mem.startsWith(u8, rest, tag[1]));
+        }
+        const script = try out.readFileAlloc(t.io, "lib.js", t.allocator, .limited(64));
+        defer t.allocator.free(script);
+        try t.expectEqualStrings("first", script);
+    }
+
+    // A server watches the sources, including the ones it still waits for.
+    for ([_][]const u8{ "a/lib.js", "b/lib.js", "backend.js", "later.js" }) |name| {
+        const path = try std.fs.path.resolve(t.allocator, &.{ root, name });
+        defer t.allocator.free(path);
+        for (prepared.assets) |source| {
+            if (std.mem.eql(u8, source, path)) break;
+        } else return error.MissingAsset;
+    }
+    try t.expectEqual(1, prepared.public_files.len);
+    try t.expectEqualStrings("env.js", prepared.public_files[0]);
+}
+
 test "app HTML borrows only tag URLs and cleans up partial scans on allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkHtmlRefs, .{});
 }
@@ -334,13 +399,18 @@ fn checkHtmlRefs(allocator: std.mem.Allocator) !void {
         \\<link href="/app.css" rel="stylesheet"><script src=/main.js type=module></script>
         \\<link rel="preload" href="/right"><img srcset="/right 1x,/right?q 2x, /right, data:x,/right 3x">
         \\<a href="/right/more" title="see /right">/right</a>
+        \\<script src='/classic.js' defer></script><script type=text/javascript src=typed.js></script>
     ;
     var entry = try markup.parse(allocator, source);
     defer entry.deinit(allocator);
     try t.expectEqual(1, entry.asset_refs.items.len);
     try t.expectEqualStrings("/right", entry.asset_refs.items[0]);
     try t.expectEqualStrings("/app.css", entry.stylesheets.items[0]);
+    try t.expectEqual(1, entry.module_scripts.items.len);
     try t.expectEqualStrings("/main.js", entry.module_scripts.items[0]);
+    try t.expectEqual(2, entry.classic_scripts.items.len);
+    try t.expectEqualStrings("/classic.js", entry.classic_scripts.items[0]);
+    try t.expectEqualStrings("typed.js", entry.classic_scripts.items[1]);
     var edits = markup.Edits{ .allocator = allocator, .source = source };
     defer edits.deinit();
     try edits.replaceUrl(entry.module_scripts.items[0], "/demo/", "bundle.js", "");

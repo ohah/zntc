@@ -251,7 +251,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
             var app = lib.server.watch_config.App.init(allocator, io, .{
                 .root = root,
                 .outdir = dev_outdir,
-                .clean = opts.clean,
+                // Our own directory still holds what an earlier session served.
+                .clean = opts.clean or opts.outdir == null,
                 .allow_overwrite = opts.allow_overwrite,
                 .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,

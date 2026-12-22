@@ -203,11 +203,13 @@ describe('createAppDevController', () => {
 
   test('isSassOnlyChange — non-module .scss/.sass 만 true', () => {
     const c = controller();
-    expect(c.isSassOnlyChange('/x/style.scss')).toBe(true);
-    expect(c.isSassOnlyChange('/x/style.sass')).toBe(true);
-    expect(c.isSassOnlyChange('/x/style.module.scss')).toBe(false);
-    expect(c.isSassOnlyChange('/x/style.module.sass')).toBe(false);
-    expect(c.isSassOnlyChange('/x/style.css')).toBe(false);
+    expect(c.isSassOnlyChange(join(dir, 'style.scss'))).toBe(true);
+    expect(c.isSassOnlyChange(join(dir, 'style.sass'))).toBe(true);
+    expect(c.isSassOnlyChange(join(dir, 'style.module.scss'))).toBe(false);
+    expect(c.isSassOnlyChange(join(dir, 'style.module.sass'))).toBe(false);
+    expect(c.isSassOnlyChange(join(dir, 'style.css'))).toBe(false);
+    // Only a file that some stylesheet reads can be edited outside the app.
+    expect(c.isSassOnlyChange(join(dir, '../shared/_vars.scss'))).toBe(false);
   });
 
   // #71: 실제 sass @use 컴파일로 reverse-dep 맵이 채워지는지(partial → 그것을 쓰는 root scss).

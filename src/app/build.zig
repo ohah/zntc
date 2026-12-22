@@ -133,6 +133,11 @@ pub const AppDevPrepareResult = struct {
     // The native server watches the sources. The JS mirror leaves these
     // outputs to the writer that also resolved their asset URLs.
     stylesheets: []Stylesheet,
+    /// Sources of the other files the page uses: images, fonts and classic
+    /// scripts. Missing ones are listed too, since creating them matters.
+    assets: []const []const u8,
+    /// Names copied from the public directory, empty when that was skipped.
+    public_files: []const []const u8,
 
     pub const Stylesheet = struct {
         source: []const u8,
@@ -147,6 +152,30 @@ pub const AppDevPrepareResult = struct {
             allocator.free(sheet.output);
         }
         allocator.free(self.stylesheets);
+        freeNames(allocator, self.assets);
+        freeNames(allocator, self.public_files);
+    }
+};
+
+fn freeNames(allocator: std.mem.Allocator, names: []const []const u8) void {
+    for (names) |name| allocator.free(name);
+    allocator.free(names);
+}
+
+/// A list of copied names, released as a whole unless it is handed over.
+const Names = struct {
+    allocator: std.mem.Allocator,
+    items: std.ArrayList([]const u8) = .empty,
+
+    fn add(self: *Names, name: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.items.append(self.allocator, owned);
+    }
+
+    fn deinit(self: *Names) void {
+        for (self.items.items) |name| self.allocator.free(name);
+        self.items.deinit(self.allocator);
     }
 };
 
@@ -336,6 +365,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .emitted_assets = &emitted_assets,
     };
     try page.images(&edits, html_entry.asset_refs.items);
+    try page.scripts(&edits, html_entry.classic_scripts.items);
     try page.styles(&edits, html_entry.stylesheets.items, null);
     try edits.repeat(html_entry.values.items);
     var html = try edits.render(env_map, opts.mode, base);
@@ -359,7 +389,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         html = next;
     }
 
-    if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count);
+    if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count, null);
 
     try disk.writeFile("index.html", html);
     try disk.flush();
@@ -440,7 +470,12 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     }
     const public_abs = if (opts.public_dir) |dir| try std.fs.path.resolve(allocator, &.{ root, dir }) else null;
     defer if (public_abs) |dir| allocator.free(dir);
+    var assets = Names{ .allocator = allocator };
+    defer assets.deinit();
+    var public_files = Names{ .allocator = allocator };
+    defer public_files.deinit();
     const page = PageAssets{
+        .sources = &assets,
         .public_dir = public_abs,
         .allocator = allocator,
         .io = io,
@@ -456,7 +491,9 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     };
     // Existing HTML must keep pointing at its original assets when a
     // stylesheet starts referring to a different image with the same name.
-    try page.images(if (opts.styles_only) null else &edits, html_entry.asset_refs.items);
+    const published = if (opts.styles_only) null else &edits;
+    try page.images(published, html_entry.asset_refs.items);
+    try page.scripts(published, html_entry.classic_scripts.items);
     try page.styles(&edits, html_entry.stylesheets.items, &sheets);
     if (!opts.styles_only) {
         const src = html_entry.module_scripts.items[0];
@@ -465,7 +502,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
         const html = try edits.render(env_map, opts.mode, base);
         defer allocator.free(html);
         if (opts.copy_public) {
-            if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count);
+            if (public_abs) |dir| try copyPublicDir(allocator, io, dir, &disk, &reserved, &output_count, &public_files);
         }
         try disk.writeFile("index.html", html);
         output_count += 1;
@@ -478,8 +515,19 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
         }
         allocator.free(linked);
     }
+    const asset_names = try assets.items.toOwnedSlice(allocator);
+    errdefer freeNames(allocator, asset_names);
+    const public_names = try public_files.items.toOwnedSlice(allocator);
+    errdefer freeNames(allocator, public_names);
     try disk.flush();
-    return .{ .entry_path = entry_path, .output_count = output_count, .defines = defines, .stylesheets = linked };
+    return .{
+        .entry_path = entry_path,
+        .output_count = output_count,
+        .defines = defines,
+        .stylesheets = linked,
+        .assets = asset_names,
+        .public_files = public_names,
+    };
 }
 
 // Build and dev publish the same HTML references. Both share the bundle's
@@ -497,6 +545,8 @@ const PageAssets = struct {
     reserved_keys: *std.ArrayList([]const u8),
     output_count: *usize,
     emitted_assets: *std.StringHashMapUnmanaged([]const u8),
+    /// Receives every file the page refers to, for a server that watches them.
+    sources: ?*Names = null,
 
     fn styles(self: PageAssets, edits: *HtmlEdits, hrefs: []const []const u8, sheets: ?*std.ArrayList(AppDevPrepareResult.Stylesheet)) !void {
         const allocator = self.allocator;
@@ -539,12 +589,14 @@ const PageAssets = struct {
             const rel_for_url = if (parts.path[0] == '/') blk: {
                 const root_asset_path = try std.fs.path.resolve(allocator, &.{ self.root, parts.path[1..] });
                 defer allocator.free(root_asset_path);
+                if (self.sources) |list| try list.add(root_asset_path);
                 std.Io.Dir.cwd().access(self.io, root_asset_path, .{}) catch break :blk parts.path[1..];
                 rel_owned = true;
                 break :blk try self.copyAssetFile(root_asset_path, edits != null);
             } else blk: {
                 const asset_path = (try resolveHtmlRef(allocator, self.root, self.html_dir, ref)) orelse continue;
                 defer allocator.free(asset_path);
+                if (self.sources) |list| try list.add(asset_path);
                 rel_owned = true;
                 break :blk self.copyAssetFile(asset_path, edits != null) catch |err| {
                     if (err == error.FileNotFound and self.dev) continue;
@@ -557,6 +609,35 @@ const PageAssets = struct {
             }
         }
     }
+
+    /// Classic scripts are not bundled, so publish the file itself. A public file
+    /// already has its address. Leave anything else as written: a script that
+    /// does not exist here is often added at deployment or served by a backend.
+    fn scripts(self: PageAssets, edits: ?*HtmlEdits, refs: []const []const u8) !void {
+        const allocator = self.allocator;
+        for (refs) |ref| {
+            const parts = splitUrl(ref);
+            if (parts.path.len == 0 or parts.path[parts.path.len - 1] == '/') continue;
+            const path = (try resolveHtmlRef(allocator, self.root, self.html_dir, ref)) orelse continue;
+            defer allocator.free(path);
+            // The page is published at the root of the output directory.
+            const address = try std.fs.path.resolvePosix(allocator, &.{ "/", parts.path });
+            defer allocator.free(address);
+            if (try self.publicFileExists(address[1..])) {
+                if (parts.path[0] != '/') continue;
+                if (edits) |list| try list.replaceUrl(ref, self.base, address[1..], parts.suffix);
+                continue;
+            }
+            if (self.sources) |list| try list.add(path);
+            const name = self.copyAssetFile(path, edits != null) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir, error.IsDir => continue,
+                else => return err,
+            };
+            defer allocator.free(name);
+            if (edits) |list| try list.replaceUrl(ref, self.base, name, parts.suffix);
+        }
+    }
+
     fn publicFileExists(self: PageAssets, name: []const u8) !bool {
         const dir = self.public_dir orelse return false;
         const path = try std.fs.path.join(self.allocator, &.{ dir, name });
@@ -669,6 +750,7 @@ const PageAssets = struct {
                 .relative => blk: {
                     const asset_path = try std.fs.path.resolve(allocator, &.{ style_dir, u.specifier });
                     defer allocator.free(asset_path);
+                    if (self.sources) |list| try list.add(asset_path);
                     break :blk self.copyAssetFile(asset_path, true) catch |err| switch (err) {
                         // 참조 대상이 없어도 빌드를 세우지 않는다 — 배포 스크립트가
                         // 나중에 넣는 자산이 흔하다 (번들러 CSS 경로와 동일한 정책).
@@ -919,13 +1001,14 @@ fn copyPublicDir(
     disk: *DiskOutput,
     reserved: *std.StringHashMapUnmanaged(void),
     output_count: *usize,
+    names: ?*Names,
 ) !void {
     var dir = std.Io.Dir.cwd().openDir(io, public_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer dir.close(io);
-    try copyPublicDirInner(allocator, io, public_dir, "", disk, reserved, output_count);
+    try copyPublicDirInner(allocator, io, public_dir, "", disk, reserved, output_count, names);
 }
 
 fn copyPublicDirInner(
@@ -936,6 +1019,7 @@ fn copyPublicDirInner(
     disk: *DiskOutput,
     reserved: *std.StringHashMapUnmanaged(void),
     output_count: *usize,
+    names: ?*Names,
 ) !void {
     const abs_dir = if (rel_dir.len == 0) try allocator.dupe(u8, public_dir) else try std.fs.path.join(allocator, &.{ public_dir, rel_dir });
     defer allocator.free(abs_dir);
@@ -946,7 +1030,7 @@ fn copyPublicDirInner(
         const rel = if (rel_dir.len == 0) try allocator.dupe(u8, entry.name) else try std.fs.path.join(allocator, &.{ rel_dir, entry.name });
         defer allocator.free(rel);
         switch (entry.kind) {
-            .directory => try copyPublicDirInner(allocator, io, public_dir, rel, disk, reserved, output_count),
+            .directory => try copyPublicDirInner(allocator, io, public_dir, rel, disk, reserved, output_count, names),
             .file => {
                 if (reserved.contains(rel)) return error.PublicDirCollision;
                 const src = try std.fs.path.join(allocator, &.{ public_dir, rel });
@@ -955,6 +1039,7 @@ fn copyPublicDirInner(
                 defer allocator.free(contents);
                 try disk.protect(src);
                 try disk.writeFile(rel, contents);
+                if (names) |list| try list.add(rel);
                 output_count.* += 1;
             },
             else => {},

@@ -67,7 +67,14 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 
 `zntc dev` 실행 중에 HTML, `public/` 파일, HTML이 참조하는 이미지를 수정하면 페이지를 다시
 만들고 새로고침한다. HTML의 진입 스크립트가 바뀌면 서버를 다시 시작하지 않아도 새 스크립트를
-번들하고 감시한다.
+번들하고 감시한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
+워크스페이스 패키지, Tailwind `@source` 폴더, 앱 밖의 `--public-dir` 등) 같은 방식으로 갱신한다.
+단, PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 복사본에서 처리되므로 앱 밖을 가리키는 상대 경로
+(`../../shared/a.css`)를 찾지 못한다. 링크로 설치된 패키지 경로나 절대 경로를 쓴다.
+`--outdir`을 지정하지 않으면 시작할 때 `.zntc-dev`를 비운다.
+
+HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와
+`build` 모두 그대로 복사하고 주소를 맞춘다. 파일이 없으면 주소를 그대로 둔다.
 
 `zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 런타임 stack trace는
 source map을 적용해 가능한 경우 원본 `main.ts:line:column` 위치로 보여준다.

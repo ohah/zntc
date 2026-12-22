@@ -61,4 +61,39 @@ describe('CLI: Vite-style app builder > build HTML/public basics', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('build publishes classic scripts and a public directory outside a styled app', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'zntc-app-build-outside-'));
+    const dir = join(workspace, 'app');
+    const outdir = join(workspace, 'dist');
+    try {
+      mkdirSync(join(dir, 'vendor'), { recursive: true });
+      mkdirSync(join(workspace, 'assets'));
+      writeFileSync(
+        join(dir, 'index.html'),
+        '<script src="/vendor/legacy.js"></script><script src="/config.js"></script>' +
+          '<script src="/backend.js"></script><script type="module" src="/main.js"></script>',
+      );
+      // Sass makes the build work on a private copy of the app.
+      writeFileSync(join(dir, 'main.js'), 'import "./style.scss";');
+      writeFileSync(join(dir, 'style.scss'), '$c: red; .a{color:$c}');
+      writeFileSync(join(dir, 'vendor', 'legacy.js'), 'LEGACY');
+      writeFileSync(join(workspace, 'assets', 'config.js'), 'CONFIG');
+
+      const { exitCode, stderr } = runCli(
+        ['build', dir, '--outdir', outdir, '--base', '/app/', '--public-dir', '../assets'],
+        { cwd: dir },
+      );
+      expect(stderr).not.toContain('error:');
+      expect(exitCode).toBe(0);
+      const html = readFileSync(join(outdir, 'index.html'), 'utf8');
+      expect(html).toContain('<script src="/app/legacy.js">');
+      expect(html).toContain('<script src="/app/config.js">');
+      expect(html).toContain('<script src="/backend.js">');
+      expect(readFileSync(join(outdir, 'legacy.js'), 'utf8')).toBe('LEGACY');
+      expect(readFileSync(join(outdir, 'config.js'), 'utf8')).toBe('CONFIG');
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
 });

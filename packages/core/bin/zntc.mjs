@@ -798,7 +798,7 @@ async function runAppBuild(opts, config, configEnv) {
         ...(pipeline?.postcssDeps ?? []),
       ],
       entryHtml: opts.entryHtml ?? 'index.html',
-      publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
+      publicDir: web.resolvePublicDir(root, opts.publicDir),
       base: opts.base ?? opts.publicPath ?? '/',
       mode: configEnv.mode,
       envDir: opts.envDir,
@@ -842,6 +842,9 @@ async function runAppDev(opts, config, configEnv) {
   });
   const web = await loadWebModule();
   const root = resolve(opts.appRoot ?? '.');
+  // Our own directory still holds what an earlier session served, including files
+  // that were deleted since. A directory chosen by the user needs --clean.
+  if (!opts.outdir && !resumedWatch) opts.clean = true;
   opts.outdir = opts.outdir || join(root, '.zntc-dev');
   // RFC #3833 v3 D1a'' Phase 2: build path 와 동일 plugin walk + helper 추출.
   const devUserPlugins = [];
@@ -1126,6 +1129,10 @@ function normalizeSpaFallback(value) {
 function requestAcceptsHtml(accept) {
   if (!accept) return true;
   return accept.includes('text/html') || accept.includes('*/*');
+}
+
+function isExistingFile(path) {
+  return existsSync(path) && statSync(path).isFile();
 }
 
 function looksLikeAssetPath(pathname) {
@@ -1906,20 +1913,23 @@ function watchRestartInputs(opts, close) {
  */
 function attachWatcherErrorHandler(watcher, dir, logLevel) {
   watcher.once('error', (err) => {
-    if (logLevel !== 'silent') {
-      if (err && (err.code === 'EMFILE' || err.code === 'ENOSPC')) {
-        console.error(
-          `[watch] ${dir} 파일 감시 비활성화 (${err.code}): 변경 시 재빌드가 동작하지 않습니다. ` +
-            `open-file 한도를 늘리거나 큰 하위 트리를 제거하세요.`,
-        );
-      } else {
-        console.error(`[watch] ${dir} 감시 오류: ${err?.message ?? err}`);
-      }
-    }
+    reportWatcherError(dir, err, logLevel);
     try {
       watcher.close();
     } catch {}
   });
+}
+
+function reportWatcherError(dir, err, logLevel) {
+  if (logLevel === 'silent') return;
+  if (err && (err.code === 'EMFILE' || err.code === 'ENOSPC')) {
+    console.error(
+      `[watch] ${dir} 파일 감시 비활성화 (${err.code}): 변경 시 재빌드가 동작하지 않습니다. ` +
+        `open-file 한도를 늘리거나 큰 하위 트리를 제거하세요.`,
+    );
+  } else {
+    console.error(`[watch] ${dir} 감시 오류: ${err?.message ?? err}`);
+  }
 }
 
 // One edit may yield multiple OS events. Once a child owns the restart,
@@ -2191,7 +2201,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
     if (pathname === '/') pathname = '/index.html';
 
     let filePath = join(serveDir, pathname);
-    if (!existsSync(filePath)) {
+    // A directory has no contents to send, so its address is an application route.
+    if (!isExistingFile(filePath)) {
       const fallback = normalizeSpaFallback(opts.spaFallback);
       if (!fallback || !requestAcceptsHtml(accept) || looksLikeAssetPath(pathname)) {
         return { status: 404, body: 'Not Found', type: 'text/plain' };
@@ -2199,7 +2210,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       const fallbackPath = resolve(serveDir, fallback);
       const insideServeDir =
         fallbackPath === serveDir || fallbackPath.startsWith(`${serveDir}${sep}`);
-      if (!insideServeDir || !existsSync(fallbackPath)) {
+      if (!insideServeDir || !isExistingFile(fallbackPath)) {
         return { status: 404, body: 'Not Found', type: 'text/plain' };
       }
       filePath = fallbackPath;
@@ -2853,13 +2864,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // A JS save and stylesheet creation can arrive in one fs.watch batch.
           // Keep the source mirror current even when native HMR handles the JS.
           const styles = paths.filter((p) => appDev.isCssLikeChange(p));
-          const modules = paths.filter(
-            (p) => !appDev.isCssLikeChange(p) && /\.[cm]?[jt]sx?$/.test(p),
-          );
-          const others = paths.filter(
-            (p) => appDev.isPublicFile(p) || (!styles.includes(p) && !modules.includes(p)),
-          );
-          if (others.length > 0) pageStale = true;
+          const pageFiles = paths.filter((p) => appDev.affectsPage(p));
+          if (pageFiles.length > 0) pageStale = true;
           if (styles.some((p) => !appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p))) {
             await rebuildAppDevFull(paths);
             continue;
@@ -2868,7 +2874,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // stale .css 를 outdir 에 다시 write 한다 (dual watch race). 번들러와 PostCSS
           // plugin 도 이 복사본을 읽으므로 스타일이 아닌 파일까지 전부 맞춘다.
           appDev.syncDirty(paths);
-          if (styles.some((p) => p.endsWith('.scss') || p.endsWith('.sass'))) {
+          if (paths.some((p) => appDev.isSassInput(p))) {
             // 단일 non-module `.scss/.sass` 변경 → 그 파일만 재컴파일하고 outdir mirror
             // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild + cpSync 회피.
             if (styles.length === 1 && appDev.isSassOnlyChange(styles[0])) {
@@ -2892,7 +2898,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
             continue;
           }
           if (pageStale) {
-            const prepared = await appDev.updatePage(others);
+            const prepared = await appDev.updatePage(pageFiles);
             pageStale = false;
             if (await followAppEntry(prepared)) continue;
             hmr?.clearError();
@@ -2905,28 +2911,40 @@ async function runServe(opts, config, { appDev = null } = {}) {
         hmr?.reportThrownError(err);
       } finally {
         rebuilding = false;
+        externalWatcher?.update(appDev.externalInputs());
         if (dirty.size > 0) drain();
       }
     }
 
     let watcher;
+    let externalWatcher;
     watchRestartInputs(opts, async () => {
       await closeServerForRestart();
       clearTimeout(debounceTimer);
       watcher?.close();
+      externalWatcher?.close();
     });
     if (appDev) {
       const dir = appDev.root;
-      watcher = fsWatch(dir, { recursive: true }, (_event, filename) => {
-        if (restarting || skipWatchPath(filename)) return;
-        const absPath = resolve(dir, filename);
-        if (outdirAbs && (absPath === outdirAbs || absPath.startsWith(outdirPrefix))) return;
-        if (opts._restartInputs.has(absPath)) return;
+      const onInput = (absPath) => {
+        if (restarting || opts._restartInputs.has(absPath)) return;
         dirty.add(absPath);
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(drain, opts.watchDelay ?? 16);
+      };
+      watcher = fsWatch(dir, { recursive: true }, (_event, filename) => {
+        if (skipWatchPath(filename)) return;
+        const absPath = resolve(dir, filename);
+        if (outdirAbs && (absPath === outdirAbs || absPath.startsWith(outdirPrefix))) return;
+        onInput(absPath);
       });
       attachWatcherErrorHandler(watcher, dir, opts.logLevel);
+      externalWatcher = new web.ExternalInputWatcher({
+        ignored: outdirAbs ? [dir, outdirAbs] : [dir],
+        onChange: onInput,
+        onError: (failed, err) => reportWatcherError(failed, err, opts.logLevel),
+      });
+      externalWatcher.update(appDev.externalInputs());
     }
   }
 

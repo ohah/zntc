@@ -175,6 +175,7 @@ pub const State = struct {
             app.mutex.lockUncancelable(io);
             defer app.mutex.unlock(io);
             for (app.prepared.stylesheets) |sheet| try self.trackPath(io, &inputs, try a.dupe(u8, sheet.source));
+            for (app.prepared.assets) |path| try self.trackPath(io, &inputs, try a.dupe(u8, path));
         }
         const count = inputs.items.len;
         try inputs.appendSlice(a, source.extra_inputs);
@@ -332,6 +333,24 @@ test "native app env creation, replacement, deletion and recovery refresh HTML a
         for (original) |entry| {
             if (std.mem.eql(u8, entry.key, "import.meta.env.VITE_TITLE")) try t.expectEqualStrings("\"BASE_MARKER\"", entry.value);
         }
+    }
+    // Files the page uses are inputs of it as well, even before they exist.
+    const banner = "<script src=\"/banner.js\"></script>" ++ source_html;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = banner });
+    const page = try tmp.dir.realPathFileAlloc(t.io, "index.html", a);
+    defer a.free(page);
+    const with_banner = try state.build(t.io, &session, .{ .changed_paths = &.{page} });
+    defer with_banner.deinit(a);
+    const script = try std.fs.path.join(a, &.{ root, "banner.js" });
+    defer a.free(script);
+    try t.expect(session.isAuxiliary(script));
+    for ([_][]const u8{ "one", "two" }) |text| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "banner.js", .data = text });
+        const rebuilt = try state.build(t.io, &session, .{ .changed_paths = &.{script} });
+        defer rebuilt.deinit(a);
+        const served = try tmp.dir.readFileAlloc(t.io, ".zntc-dev/banner.js", a, .limited(64));
+        defer a.free(served);
+        try t.expectEqualStrings(text, served);
     }
     // A rejected preparation must leave the previous configuration usable.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = "<script type=\"module\" src=\"/other.js\"></script>" });

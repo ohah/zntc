@@ -4,12 +4,13 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -21,6 +22,7 @@ import {
   writeOutputArtifacts,
 } from '@zntc/core';
 
+import { createExternalInputFilter, type ExternalInputs } from './external-inputs.ts';
 import { applyHtmlEnvTokens } from './html-env.ts';
 
 import {
@@ -189,6 +191,14 @@ function realPathOr(p: string): string {
   }
 }
 
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Sass / CSS Modules 의 generated peer 산출물 path — 삭제된 source 의 stale orphan 정리용. */
 function generatedPeerPaths(srcPath: string): string[] {
   if (isCssPreprocessorFile(srcPath)) {
@@ -198,6 +208,14 @@ function generatedPeerPaths(srcPath: string): string[] {
     return [cssModuleGeneratedCssPath(srcPath), cssModuleProxyPath(srcPath)];
   }
   return [];
+}
+
+/**
+ * Public files are served as they are, so always read the originals. A relative
+ * path outside the application means something else in the private copy.
+ */
+export function resolvePublicDir(root: string, publicDir?: string | false): string | false {
+  return publicDir === false ? false : resolve(root, publicDir ?? 'public');
 }
 
 /**
@@ -225,8 +243,10 @@ function syncDirtyFilesIntoTempRoot(
   const removed = [];
   for (const abs of dirtyPaths) {
     const rel = relative(root, abs);
-    if (!rel || rel.startsWith('..')) continue;
+    if (!rel || !isInside(root, abs)) continue;
     const dst = join(tempRoot, rel);
+    // A copied link leads to the edited file itself.
+    if (realPathOr(dst) === realPathOr(abs)) continue;
     const source = statSync(abs, { throwIfNoEntry: false });
     if (source) {
       if (source.isFile()) mirrors.push({ path: rel, contents: readForPrivateCopy(abs) });
@@ -440,7 +460,9 @@ export async function prepareAppCssPipelineRoot(
     syncDirtyFilesIntoTempRoot(root, tempRoot, dirtyPaths);
   }
 
-  const toTemp = (path: string): string => join(tempRoot, relative(root, path));
+  // Inputs outside the application have no private copy.
+  const toTemp = (path: string): string =>
+    isInside(root, path) ? join(tempRoot, relative(root, path)) : path;
   // #71: sass 컴파일이 보고한 전이 @import(loadedUrls)로 reverse-dep 맵을 갱신. null 이면 no-op.
   const recordSassDeps = (file: string, loadedUrls: readonly URL[]): void => {
     if (sassReverseDep) recordSassReverseDep(sassReverseDep, file, loadedUrls);
@@ -461,7 +483,9 @@ export async function prepareAppCssPipelineRoot(
   let dirtySourceList: string[] | null = null;
   if (isIncremental && dirtyPaths) {
     const dirtyTempPaths = dirtyPaths.map(toTemp);
-    dirtySassSet = new Set(dirtyTempPaths.filter((p) => isCssPreprocessorFile(p)));
+    dirtySassSet = new Set(
+      dirtyTempPaths.filter((p) => isCssPreprocessorFile(p) || sassReverseDep?.has(p)),
+    );
     // #71: dirty sass 를 @import 한 root scss 도 재컴파일 대상에 transitive 추가(reverse-dep).
     // partial(`_vars.scss`)만 dirty 여도 그것을 쓰는 `style.scss` 가 stale 로 남지 않도록.
     if (sassReverseDep) {
@@ -484,7 +508,11 @@ export async function prepareAppCssPipelineRoot(
       const cssOut = cssPreprocessorOutputPath(sassDirty);
       if (isCssModuleFile(cssOut)) dirtyModuleSet.add(cssOut);
     }
-    dirtySourceList = dirtyTempPaths.filter((p) => isStyleReferenceSource(p) && existsSync(p));
+    // These are rewritten in place. Never follow a link back to an original.
+    const copyRoot = realPathOr(tempRoot);
+    dirtySourceList = dirtyTempPaths.filter(
+      (p) => isStyleReferenceSource(p) && existsSync(p) && isInside(copyRoot, realPathOr(p)),
+    );
   }
 
   // 파이프라인 순서 (유지 필수):
@@ -645,8 +673,16 @@ export interface AppDevController {
   reconcileCssLinks(): void;
   /** (#4671) 그래프 기준 CSS 링크 집합을 비운다 — CSS import 가 하나도 없을 때. */
   clearGraphCssLinks(): void;
-  /** Whether `absPath` is served as is from the public directory. */
-  isPublicFile(absPath: string): boolean;
+  /**
+   * Whether an edit of `absPath` only reaches the browser when the page is
+   * published again: its HTML, public files, and the images, fonts and classic
+   * scripts it uses.
+   */
+  affectsPage(absPath: string): boolean;
+  /** Whether `absPath` is a Sass file, or a plain file one of them reads. */
+  isSassInput(absPath: string): boolean;
+  /** Inputs in use that a recursive watcher on `root` does not report. */
+  externalInputs(): ExternalInputs;
   isPostcssConfig(absPath: string): boolean;
   isCssOnlyChange(absPath: string): boolean;
   isSassOnlyChange(absPath: string): boolean;
@@ -746,12 +782,14 @@ export function createAppDevController(
   const warnedHtmlEnv = new Set<string>();
   let sourceInputs: string[] = [];
   let firstPrepare = true;
-  const publicDir =
-    opts.publicDir === false
-      ? null
-      : resolve(root, opts.publicDir === undefined ? 'public' : opts.publicDir);
+  const publicDir = resolvePublicDir(root, opts.publicDir);
   // Public files changed since they were last copied to the output directory.
   let publicStale = true;
+  let publicFiles = new Set<string>();
+  // Sources of everything else published next to the HTML.
+  let pageInputs = new Set<string>();
+  const selectExternal = createExternalInputFilter(root);
+  let external: ExternalInputs = { files: new Map(), dirs: new Map() };
   let linkedStylesheets = new Set<string>();
   let preparedOptions: AppDevPrepareOptions | undefined;
 
@@ -759,6 +797,48 @@ export function createAppDevController(
     opts.postcssOverride
       ? opts.postcssOverride.plugins.length > 0
       : findPostcssConfig(opts.cssAutoDiscoverRoot ?? root) !== null;
+
+  const isPublicFile = (path: string): boolean => publicDir !== false && isInside(publicDir, path);
+  const isExternal = (path: string): boolean => external.files.has(path) || !isInside(root, path);
+
+  // Sass and the native page builder name files in the private tree.
+  const toPrivate = (path: string): string =>
+    pipelineRoot && isInside(root, path) ? join(pipelineRoot, relative(root, path)) : path;
+  const fromPrivate = (path: string): string =>
+    pipelineRoot && isInside(pipelineRoot, path) ? join(root, relative(pipelineRoot, path)) : path;
+
+  function publishPage(options: AppDevPrepareOptions): ReturnType<typeof prepareAppDevSync> {
+    const linked: string[] = [];
+    const inputs: string[] = [];
+    const copied: string[] = [];
+    const prepared = prepareAppDevSync({
+      ...options,
+      _linkedStylesheets: linked,
+      _pageInputs: inputs,
+      _publicFiles: copied,
+    });
+    linkedStylesheets = new Set(linked);
+    pageInputs = new Set(inputs.map(fromPrivate));
+    if (options._copyPublic) publicFiles = new Set(copied);
+    return prepared;
+  }
+
+  // Publishing only adds files. Remove the copies of deleted public files first,
+  // because the page may now use one of their names for something else.
+  function removeDeletedPublicFiles(): void {
+    if (publicDir === false) return;
+    for (const name of publicFiles) {
+      if (isFile(join(publicDir, name))) continue;
+      publicFiles.delete(name);
+      const copy = join(outdir, name);
+      rmSync(copy, { force: true });
+      try {
+        for (let dir = dirname(copy); dir !== outdir; dir = dirname(dir)) rmdirSync(dir);
+      } catch {
+        // Something else still lives in that directory.
+      }
+    }
+  }
 
   /** The Sass file that generates `cssPath`, if any. */
   const sassSourceOf = (cssPath: string): string | undefined =>
@@ -817,7 +897,7 @@ export function createAppDevController(
       preparedOptions &&
       result.updated.some((path) => linkedStylesheets.has(relative(root, path)))
     ) {
-      prepareAppDevSync({ ...preparedOptions, clean: false, _stylesOnly: true });
+      publishPage({ ...preparedOptions, clean: false, _stylesOnly: true });
     }
     for (const [path, inputs] of result.graph) stylesheetGraph.set(path, inputs);
     cssDeps = result.deps;
@@ -839,7 +919,7 @@ export function createAppDevController(
     outdir,
     base,
     async prepare(editedPaths = null) {
-      if (!editedPaths || editedPaths.some(controller.isPublicFile)) publicStale = true;
+      if (!editedPaths || editedPaths.some(isPublicFile)) publicStale = true;
       // An earlier failure left its files unprocessed in the private tree.
       const dirtyPaths = editedPaths && [...new Set([...editedPaths, ...failedPipelinePaths])];
       const reuseRoot = pipelineRoot && dirtyPaths != null;
@@ -930,7 +1010,6 @@ export function createAppDevController(
         Array.from(outputNames, (path) => ({ path, contents: new Uint8Array() })),
         { entryPoints: sourceInputs, outdir, allowOverwrite: opts.allowOverwrite },
       );
-      const linked: string[] = [];
       const options: AppDevPrepareOptions = {
         root: prepareRoot,
         _configInputs: sourceInputs,
@@ -938,20 +1017,16 @@ export function createAppDevController(
         clean: firstPrepare && opts.clean,
         outdir,
         entryHtml: opts.entryHtml ?? 'index.html',
-        publicDir: opts.publicDir === undefined ? 'public' : opts.publicDir,
+        publicDir,
         base: rawBase,
         mode: configEnv.mode,
         envDir,
         _envValues: opts._envValues,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
       };
-      const prepared = prepareAppDevSync({
-        ...options,
-        _linkedStylesheets: linked,
-        _copyPublic: publicStale,
-      });
+      if (publicStale) removeDeletedPublicFiles();
+      const prepared = publishPage({ ...options, _copyPublic: publicStale });
       publicStale = false;
-      linkedStylesheets = new Set(linked);
       preparedOptions = options;
       firstPrepare = false;
       const htmlEnv =
@@ -1018,7 +1093,9 @@ export function createAppDevController(
       if (failedPipelinePaths.size > 0) {
         return { pipeline: Array.from(failedPipelinePaths), hrefs: [], recovered: false };
       }
-      const edited = changedPaths.filter((path) => isCssFile(path) && !isCssModuleFile(path));
+      const edited = changedPaths.filter(
+        (path) => isCssFile(path) && !isCssModuleFile(path) && !isExternal(path),
+      );
       const retried = Array.from(failedStylesheets);
       const direct = new Set([...edited, ...retried]);
       const stylesheets: StylesheetUpdate[] = [];
@@ -1159,8 +1236,32 @@ export function createAppDevController(
         }
       }
     },
-    isPublicFile(absPath) {
-      return publicDir !== null && isInside(publicDir, absPath);
+    affectsPage(absPath) {
+      if (isPublicFile(absPath)) return true;
+      // Linked stylesheets inside the application are replaced without a reload.
+      if (isExternal(absPath)) return pageInputs.has(absPath);
+      if (controller.isCssLikeChange(absPath)) return false;
+      return pageInputs.has(absPath) || !/\.[cm]?[jt]sx?$/.test(absPath);
+    },
+    isSassInput(absPath) {
+      return isCssPreprocessorFile(absPath) || sassReverseDep.has(toPrivate(absPath));
+    },
+    externalInputs() {
+      const graph = Array.from(stylesheetGraph.values());
+      const config = findPostcssConfig(opts.cssAutoDiscoverRoot ?? root);
+      external = {
+        files: selectExternal([
+          ...pageInputs,
+          ...Array.from(sassReverseDep.keys(), fromPrivate),
+          ...graph.flatMap(({ files }) => Array.from(files)),
+          ...(config && !opts.postcssOverride ? [config] : []),
+        ]),
+        dirs: selectExternal([
+          ...graph.flatMap(({ dirs }) => Array.from(dirs)),
+          ...(publicDir === false ? [] : [publicDir]),
+        ]),
+      };
+      return external;
     },
     isPostcssConfig(absPath) {
       return isPostcssConfigFile(absPath);
@@ -1194,11 +1295,7 @@ export function createAppDevController(
       // #71: 다른 root scss 가 @import 하는 파일(reverse-dep 보유)은 fast-path 박탈 — 단일 파일만
       // 재컴파일하면 그것을 쓰는 root scss 가 stale 로 남는다. full pipeline 의 transitive 재컴파일로
       // dependents 까지 갱신하도록 false 반환. (reverseDep 은 tempRoot 기준이라 toTemp 로 조회.)
-      if (pipelineRoot) {
-        const temp = join(pipelineRoot, relative(root, absPath));
-        if (sassReverseDep.has(temp)) return false;
-      }
-      return true;
+      return !isExternal(absPath) && !(pipelineRoot && sassReverseDep.has(toPrivate(absPath)));
     },
     async rebuildScssIncremental(absPath) {
       // pipelineRoot 가 없으면 fast-path 진입 못함 (full reload 로 fallback).

@@ -375,12 +375,30 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
     // Only the web controller asks which sheets are already published.
     // Keep the public result shape unchanged for direct API callers.
+    const record = struct {
+        fn f(e: c.napi_env, paths: c.napi_value, i: usize, path: []const u8) bool {
+            var item: c.napi_value = undefined;
+            return c.napi_create_string_utf8(e, path.ptr, path.len, &item) == c.napi_ok and
+                c.napi_set_element(e, paths, @intCast(i), item) == c.napi_ok;
+        }
+    }.f;
     if (getNamedProperty(env, opts_obj, "_linkedStylesheets")) |paths| {
         for (result.stylesheets, 0..) |sheet, i| {
-            var item: c.napi_value = undefined;
-            if (c.napi_create_string_utf8(env, sheet.output.ptr, sheet.output.len, &item) != c.napi_ok or
-                c.napi_set_element(env, paths, @intCast(i), item) != c.napi_ok)
-                return throwError(env, "failed to record stylesheet path");
+            if (!record(env, paths, i, sheet.output)) return throwError(env, "failed to record stylesheet path");
+        }
+    }
+    // Sources of everything published next to the HTML, for its watcher.
+    if (getNamedProperty(env, opts_obj, "_pageInputs")) |paths| {
+        for (result.stylesheets, 0..) |sheet, i| {
+            if (!record(env, paths, i, sheet.source)) return throwError(env, "failed to record page input");
+        }
+        for (result.assets, result.stylesheets.len..) |path, i| {
+            if (!record(env, paths, i, path)) return throwError(env, "failed to record page input");
+        }
+    }
+    if (getNamedProperty(env, opts_obj, "_publicFiles")) |paths| {
+        for (result.public_files, 0..) |name, i| {
+            if (!record(env, paths, i, name)) return throwError(env, "failed to record public file");
         }
     }
     var js_entry: c.napi_value = undefined;
