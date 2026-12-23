@@ -28,6 +28,7 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 | [`ZNTC0105`](/zntc/en/reference/errors/zntc0105) | Ambiguous import: a name is exported by multiple modules via 'export *' |
 | [`ZNTC0106`](/zntc/en/reference/errors/zntc0106) | Output exports conflict with the selected module format |
 | [`ZNTC0107`](/zntc/en/reference/errors/zntc0107) | require() cannot be used on a module graph with top-level await |
+| [`ZNTC0108`](/zntc/en/reference/errors/zntc0108) | Direct eval can read a top-level name that the bundle renames |
 
 ## Bundler: File/Loader
 

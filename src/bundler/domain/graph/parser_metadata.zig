@@ -231,6 +231,7 @@ pub fn materialize(
             .symbol_ids = semantic.symbol_ids,
             .symbols = semantic.symbols.items,
             .commonjs_environment = module.def_format.isCommonjs() or (!module.def_format.isEsm() and !scan_result.has_esm_syntax),
+            .host_function = !module.def_format.isNodeEsm(),
             .module_parameter = if (module.cjs_wrapper_module_parameter_symbol) |id| @backingInt(id) else null,
             .exports_parameter = if (module.cjs_wrapper_exports_parameter_symbol) |id| @backingInt(id) else null,
         }) catch {

@@ -350,7 +350,7 @@ pub fn buildDecorateClassMemberCall(
     });
 }
 
-/// Foo = __decorateClass([...ctorParamDecos, ...classDecos], Foo) 호출문 생성 (class + constructor param decorator)
+/// Foo = __decorateClass([...classDecos, ...ctorParamDecos], Foo) 호출문 생성 (class + constructor param decorator)
 pub fn buildDecorateClassCall(
     self: *Transformer,
     source_class: NodeIndex,
@@ -367,15 +367,9 @@ pub fn buildDecorateClassCall(
     self.runtime_helpers.legacy_decorator = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__decorateClass");
 
-    // arg1: [...ctorParamDecos, ...classDecos]
+    // arg1: [...classDecos, ...ctorParamDecos]
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
-
-    // constructor parameter decorators 먼저 (TypeScript 순서: __param → class decorator)
-    for (ctor_param_decos) |param_deco| {
-        try moveDecoratorExpression(self, source_class, param_deco, class_name_old_idx);
-        try self.scratch.append(self.allocator, param_deco);
-    }
 
     // class decorators
     if (old_deco_len > 0) {
@@ -386,6 +380,12 @@ pub fn buildDecorateClassCall(
             try moveDecoratorExpression(self, source_class, expression, class_name_old_idx);
             try self.scratch.append(self.allocator, expression);
         }
+    }
+
+    // The constructor's parameter decorators follow, as tsc lists them.
+    for (ctor_param_decos) |param_deco| {
+        try moveDecoratorExpression(self, source_class, param_deco, class_name_old_idx);
+        try self.scratch.append(self.allocator, param_deco);
     }
 
     // emitDecoratorMetadata: constructor paramtypes 추가
@@ -415,10 +415,15 @@ pub fn buildDecorateClassCall(
 
     // Foo = __decorateClass([dec], Foo)
     const lhs = try makeClassNameReference(self, class_name_span, class_name_old_idx, .{ .write = true });
+    const decorated_class_alias = @import("../decorated_class_alias.zig");
+    const replacement = if (decorated_class_alias.find(self, source_class)) |alias|
+        try decorated_class_alias.assign(self, alias, call, self.current_scope)
+    else
+        call;
     const assign = try self.ast.addNode(.{
         .tag = .assignment_expression,
         .span = zero_span,
-        .data = .{ .binary = .{ .left = lhs, .right = call, .flags = 0 } },
+        .data = .{ .binary = .{ .left = lhs, .right = replacement, .flags = 0 } },
     });
     return self.ast.addNode(.{
         .tag = .expression_statement,

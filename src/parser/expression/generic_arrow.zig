@@ -117,7 +117,7 @@ pub fn tryParseGenericArrow(self: *Parser, is_async: bool) ParseError2!?NodeInde
     }
 
     // arrow function은 항상 UniqueFormalParameters — 중복 파라미터 이름 금지.
-    try self.checkDuplicateArrowFormalParams(scratch_top);
+    try self.checkUniqueFormalParams(scratch_top);
 
     // 파라미터 노드 리스트 생성
     const params = try self.ast.addNodeList(self.scratch.items[scratch_top..]);

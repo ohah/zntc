@@ -530,9 +530,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         .if_statement => self.visitIfStatement(node),
         .conditional_expression => self.visitTernaryNode(node),
         .for_in_statement => {
-            if (node.tag == .for_in_statement and self.hasActivePrivateFieldLowering()) {
-                if (try self.tryLowerForInOfPrivateTarget(node)) |result| return result;
-            }
+            if (try self.tryLowerForInOfWriteTarget(node)) |result| return result;
             if (try self.maybeLowerForInOfDestructuring(idx, node)) |result| return result;
             return self.visitForInOfTernary(idx, node);
         },
@@ -545,6 +543,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             if (self.options.unsupported.needsForAwaitOfDownlevel()) {
                 return es2018_for_await.ES2018ForAwait(Transformer).lowerForAwaitOf(self, idx, node);
             }
+            if (try self.tryLowerForInOfWriteTarget(node)) |result| return result;
             return self.visitForInOfTernary(idx, node);
         },
         .for_of_statement => {
@@ -557,9 +556,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             }
             // private field target은 그대로 두면 `for (_x.get(this) of arr)` → invalid.
             // 임시 binding + body prefix assignment 패턴으로 변환 (#1491).
-            if (self.hasActivePrivateFieldLowering()) {
-                if (try self.tryLowerForInOfPrivateTarget(node)) |result| return result;
-            }
+            if (try self.tryLowerForInOfWriteTarget(node)) |result| return result;
             // #4254: for_of 가 native(es2015~17)인데 LHS binding 이 object rest 면
             // LHS 슬롯에 destructuring expand 불가 → body-destructure 로.
             if (!self.options.unsupported.for_of) {
@@ -713,6 +710,8 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             return if (field_plan) |*plan| @import("../retained_field_arrow.zig").finish(self, plan, value, node.span) else value;
         },
         .class_declaration => {
+            const has_alias = try @import("../decorated_class_alias.zig").begin(self, idx, node);
+            defer if (has_alias) @import("../decorated_class_alias.zig").end(self);
             if (self.with_statement_depth > 0 and self.options.unsupported.class and
                 try es2015_arrow.ES2015Arrow(Transformer).hasLexicalSuperArrow(self, idx))
             {
@@ -1206,6 +1205,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         },
         .identifier_reference => {
             @import("../live_arguments.zig").noteReference(self, idx);
+            if (try @import("../decorated_class_alias.zig").read(self, idx)) |ref| return ref;
             if (try @import("../static_class_capture.zig").makeClassSelfReference(self, idx)) |ref| return ref;
             if (self.generated_class_copy_depth > 0 and
                 self.generated_class_copy_source_self_symbol != null and
@@ -1347,9 +1347,8 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         .binding_rest_element,
         .assignment_target_rest,
         => self.visitUnaryNode(idx),
-        .assignment_target_with_default,
-        .assignment_target_property_property,
-        => self.visitBinaryNode(idx),
+        .assignment_target_with_default => self.visitBinaryNode(idx),
+        .assignment_target_property_property => visitAssignmentTargetProperty(self, idx, node),
         .assignment_target_property_identifier => self.visitAssignmentTargetPropertyIdentifier(idx, node),
         // assignment_target_identifier: string_ref → 변환 불필요 (identifier와 동일)
 
@@ -1445,6 +1444,19 @@ fn visitObjectExpressionLowering(self: *Transformer, idx: NodeIndex, node: ast_m
         }
     }
     return self.visitListNode(idx);
+}
+
+/// `({ key: target } = value)`. 계산되지 않은 키는 속성 이름이라 변수로 방문하지 않는다.
+fn visitAssignmentTargetProperty(self: *Transformer, idx: NodeIndex, node: ast_mod.Node) Error!NodeIndex {
+    const key = node.data.binary.left;
+    if (key.isNone() or self.ast.getNode(key).tag == .computed_property_key) return self.visitBinaryNode(idx);
+    const new_key = try self.copyNodeDirect(key);
+    const target = try self.visitNode(node.data.binary.right);
+    return self.ast.addNode(.{
+        .tag = .assignment_target_property_property,
+        .span = node.span,
+        .data = .{ .binary = .{ .left = new_key, .right = target, .flags = node.data.binary.flags } },
+    });
 }
 
 /// 구조분해 패턴 속성 `{ key: value }` / 축약형 `{ key }`·`{ key = d }`.

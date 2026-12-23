@@ -647,7 +647,13 @@ pub fn ES2017(comptime Transformer: type) type {
 
             const parameter_temp_start = self.temp_var_counter;
             const param_capture_use_start = self.lexical_capture_uses.items.len;
-            const new_params = try self.visitParameterList(.{ .start = params_start, .len = params_len });
+            const new_params = blk: {
+                // Parameter expressions have a scope of their own.
+                const saved_scope = self.current_scope;
+                defer self.current_scope = saved_scope;
+                if (self.outputOwnedScope(self.readNodeIdx(e, ast_mod.FunctionExtra.params))) |scope| self.current_scope = scope;
+                break :blk try self.visitParameterList(.{ .start = params_start, .len = params_len });
+            };
             const parameter_temp_end = self.temp_var_counter;
             const param_needs_this = self.hasLexicalCaptureSince(param_capture_use_start, arrow_env.capture.active_frame, .this_value);
             const param_needs_arguments = self.hasLexicalCaptureSince(param_capture_use_start, arrow_env.capture.active_frame, .arguments_value);

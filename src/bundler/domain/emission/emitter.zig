@@ -567,6 +567,35 @@ fn reportWithInEsmOutput(linker: *const Linker, modules: []const *const Module) 
     }
 }
 
+/// Direct `eval` looks names up while the bundle runs. Two modules that share a
+/// top-level name cannot both keep it, and the renamed one then reads the other's.
+fn reportEvalReadingRenamedBinding(linker: *const Linker, modules: []const *const Module) !void {
+    for (modules) |m| {
+        const sem = m.semantic orelse continue;
+        if (sem.scopes.len == 0 or sem.scope_maps.len == 0 or !sem.scopes[0].subtree_has_direct_eval) continue;
+        var names = sem.scope_maps[0].iterator();
+        while (names.next()) |entry| {
+            const symbol: u32 = @intCast(entry.value_ptr.*);
+            if (symbol >= sem.symbols.items.len or sem.symbols.items[symbol].synthetic_kind != null or
+                sem.symbols.items[symbol].kind == .import_binding) continue;
+            const output_name = linker.getCanonicalByRef(.makeSemantic(m.index, symbol)) orelse continue;
+            if (std.mem.eql(u8, output_name, entry.key_ptr.*)) continue;
+            const linker_mut = @constCast(linker);
+            linker_mut.diagnostics_mutex.lock();
+            defer linker_mut.diagnostics_mutex.unlock();
+            try linker_mut.fatal_diagnostics.append(linker.allocator, .{
+                .code = .eval_reads_renamed_binding,
+                .severity = .warning,
+                .message = try std.fmt.allocPrint(linker.allocator, "Direct eval in this module cannot read its own \"{s}\": another module declares the same name, so the bundle calls this one \"{s}\"", .{ entry.key_ptr.*, output_name }),
+                .file_path = m.path,
+                .span = @import("../../../lexer/token.zig").Span.EMPTY,
+                .step = .emit,
+            });
+            break;
+        }
+    }
+}
+
 fn isCssOnlyAsset(m: *const Module) bool {
     if (!m.loader.isAsset()) return false;
     if (m.is_entry_point) return false;
@@ -858,8 +887,9 @@ pub fn emitWithTreeShaking(
 
     // 포맷별 prologue
     try emitFormatPrologue(&output, allocator, options.format, options.global_name, factory_fn, ext_specifiers.items, ext_global_names, ext_param_names, allBundledModulesStrict(sorted.items));
-    if (options.format == .esm) {
-        if (linker) |l| try reportWithInEsmOutput(l, sorted.items);
+    if (linker) |l| {
+        if (options.format == .esm) try reportWithInEsmOutput(l, sorted.items);
+        try reportEvalReadingRenamedBinding(l, sorted.items);
     }
 
     if (options.intro_js) |intro| {
@@ -1236,7 +1266,7 @@ pub fn emitWithTreeShaking(
 
     for (sorted.items, 0..) |m, i| {
         // helpers 합산 (bitwise OR)
-        collected_helpers = @bitCast(@as(u32, @bitCast(collected_helpers)) | @as(u32, @bitCast(results[i].helpers)));
+        collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
         const code = results[i].code orelse continue;
         if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null)
@@ -2476,7 +2506,7 @@ pub fn emitModuleWithHolderReservations(
     // 런타임 헬퍼 사용 추적: transformer가 설정한 플래그를 out parameter로 전달
     // packed struct(u32)이므로 bitwise OR로 한번에 합친다
     if (helpers_out) |h| {
-        h.* = @bitCast(@as(u32, @bitCast(h.*)) | @as(u32, @bitCast(transformer.runtime_helpers)));
+        h.* = @bitCast(@as(u64, @bitCast(h.*)) | @as(u64, @bitCast(transformer.runtime_helpers)));
     }
 
     // Linker 메타데이터 생성 (있으면) — ast 기준으로 구축
@@ -3222,6 +3252,15 @@ pub fn emitModuleWithHolderReservations(
         const var_name = try module.allocRequireName(allocator, if (linker) |l| &l.rename_table else null);
         defer allocator.free(var_name);
 
+        // An arrow would read the bundle's `this` instead of the module's.
+        const host_uses = try @import("../../../parser/ast_walk.zig").hostFunctionUses(arena_alloc, transformer.ast);
+        const factory_is_arrow = !options.unsupported.arrow and !host_uses.this_value and !host_uses.arguments;
+        // Only this body sees the five arguments Node passes, so only it pays for them.
+        const node_function: ?struct { open: []const u8, close: []const u8 } = if (host_uses.arguments) .{
+            .open = try std.fmt.allocPrint(arena_alloc, "(function({s}, require, {s}, __filename, __dirname) {{\n", .{ cjs_ex_name, cjs_mod_name }),
+            .close = try std.fmt.allocPrint(arena_alloc, "\n}}).call(this, {s}, typeof require === \"undefined\" ? void 0 : require, {s}, typeof __filename === \"undefined\" ? void 0 : __filename, typeof __dirname === \"undefined\" ? void 0 : __dirname);", .{ cjs_ex_name, cjs_mod_name }),
+        } else null;
+
         var wrapped: std.ArrayList(u8) = .empty;
         defer wrapped.deinit(allocator);
 
@@ -3235,17 +3274,19 @@ pub fn emitModuleWithHolderReservations(
             try wrapped.append(allocator, '=');
             try wrapped.appendSlice(allocator, cjs_factory_name);
             // arrow 를 모르는 타겟(`--target=es5`)에선 function expression 으로 (#4630).
-            try wrapped.appendSlice(allocator, if (options.unsupported.arrow) "(function(" else "((");
+            try wrapped.appendSlice(allocator, if (factory_is_arrow) "((" else "(function(");
             try wrapped.appendSlice(allocator, cjs_ex_name);
             try wrapped.appendSlice(allocator, ",");
             try wrapped.appendSlice(allocator, cjs_mod_name);
-            try wrapped.appendSlice(allocator, if (options.unsupported.arrow) "){" else ")=>{");
+            try wrapped.appendSlice(allocator, if (factory_is_arrow) ")=>{" else "){");
             if (preamble_code) |p| try wrapped.appendSlice(allocator, p);
+            if (node_function) |f| try wrapped.appendSlice(allocator, f.open);
             // body 의 trailing `;` 제거 — 다음 `})` 가 block close 라 ASI 안전.
             const body_trimmed = if (code.len > 0 and code[code.len - 1] == ';') code[0 .. code.len - 1] else code;
             try wrapped.appendSlice(allocator, body_trimmed);
+            if (node_function) |f| try wrapped.appendSlice(allocator, f.close);
             try wrapped.appendSlice(allocator, "});");
-            if (preamble_lines_out) |out| out.* = 0;
+            if (preamble_lines_out) |out| out.* = if (node_function != null) 1 else 0;
         } else {
             const basename = module.wrapperId();
             // Identifier-only minification also renames the exact CJS wrapper
@@ -3265,10 +3306,13 @@ pub fn emitModuleWithHolderReservations(
             if (preamble_lines_out) |out| {
                 var pl: u32 = 2; // "var ... = __commonJS({\n" + '"..."(exports, module) {\n'
                 if (preamble_code) |p| pl += @intCast(std.mem.count(u8, p, "\n"));
+                if (node_function != null) pl += 1;
                 out.* = pl;
             }
             if (preamble_code) |p| try appendIndented(&wrapped, allocator, p);
+            if (node_function) |f| try appendIndented(&wrapped, allocator, f.open);
             try appendIndented(&wrapped, allocator, code);
+            if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
             try wrapped.appendSlice(allocator, "\n\t}\n});\n");
         }
 

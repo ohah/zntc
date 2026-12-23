@@ -499,7 +499,8 @@ pub fn parseDecoratedStatement(self: *Parser) ParseError2!NodeIndex {
     } else if (self.current() == .kw_export) {
         return @import("module.zig").parseExportDeclarationWithDecorators(self, decorators);
     } else if (self.isContextual("abstract")) {
-        return parseTsAbstractClass(self);
+        try self.advance(); // skip 'abstract'
+        return self.parseClassWithDecorators(.class_declaration, decorators);
     } else if (self.isContextual("declare")) {
         // @dec declare class Foo {} — declare는 스트리핑되므로 NodeIndex.none 반환
         return self.parseTsDeclareStatement();

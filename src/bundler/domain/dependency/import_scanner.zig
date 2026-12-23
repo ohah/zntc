@@ -82,6 +82,8 @@ pub const CjsExportScope = struct {
     symbol_ids: []const ?u32,
     symbols: []const @import("../../../semantic/symbol.zig").Symbol = &.{},
     commonjs_environment: bool = false,
+    /// Node would run this file in a function unless it has module syntax.
+    host_function: bool = false,
     module_parameter: ?u32 = null,
     exports_parameter: ?u32 = null,
 
@@ -141,7 +143,7 @@ pub const CjsExportScope = struct {
 /// Preserve syntactic require/import records while refining only CJS export
 /// signals. A lexical object's property write must not change the module kind.
 pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExportScope) !ScanResult {
-    if (!scan.has_module_exports and !scan.has_exports_dot and !scan.has_esmodule_marker and !scan.has_cjs_host_parameters and !scope.commonjs_environment) return scan;
+    if (!scan.has_module_exports and !scan.has_exports_dot and !scan.has_esmodule_marker and !scan.has_cjs_host_parameters and !scope.commonjs_environment and !scope.host_function) return scan;
     var result = scan;
     result.has_cjs_host_parameters = false;
     result.has_module_exports = false;
@@ -189,6 +191,11 @@ pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExpor
             else => {},
         }
     }
+    // Node runs a CommonJS file in a function, and the file can read that
+    // function's `this` and `arguments` or return from it.
+    if (scope.host_function and !result.has_esm_syntax and !result.has_cjs_host_parameters and
+        !result.has_module_exports and !result.has_exports_dot and !result.has_cjs_require)
+        result.has_cjs_host_parameters = (try ast_walk.hostFunctionUses(std.heap.page_allocator, ast)).any();
     return result;
 }
 

@@ -231,6 +231,9 @@ pub fn namespaceExportAccess(self: *Transformer, idx: NodeIndex) Error!?NodeInde
     if (!self.semantic_edit_enabled) return null;
     const node = self.ast.getNode(idx);
     if (node.tag != .identifier_reference and node.tag != .assignment_target_identifier) return null;
+    if (node.tag == .identifier_reference) {
+        if (try @import("../decorated_class_alias.zig").read(self, idx)) |ref| return ref;
+    }
     const source_sid = self.getSymbolIdAt(idx) orelse return null;
     const proxy_owner_symbol_id = if (self.namespace_member_owners) |owners| owners.get(source_sid) else null;
 

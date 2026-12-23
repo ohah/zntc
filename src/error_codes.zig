@@ -53,6 +53,8 @@ pub const Code = enum(u16) {
     ambiguous_export = 105,
     output_exports_conflict = 106,
     require_async_module = 107,
+    /// 직접 eval 이 원래 이름으로 읽을 수 있는 변수를 이름 충돌 때문에 바꿈 (warning).
+    eval_reads_renamed_binding = 108,
 
     // ═══════════════════════════════════════════════════════
     // 0200-0299: 번들러 — 파일/로더
@@ -360,6 +362,7 @@ pub const Code = enum(u16) {
             .ambiguous_export => "Ambiguous import: a name is exported by multiple modules via 'export *'",
             .output_exports_conflict => "Output exports conflict with the selected module format",
             .require_async_module => "require() cannot be used on a module graph with top-level await",
+            .eval_reads_renamed_binding => "Direct eval can read a top-level name that the bundle renames",
             .read_error => "Failed to read file",
             .json_parse_error => "Failed to parse JSON",
             .no_loader => "No loader is configured for this file type",

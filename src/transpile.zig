@@ -5013,6 +5013,7 @@ fn transpileConfigured(
     if (options.jsx_in_js and parser.source_mode != .ts) {
         parser.is_jsx = true;
     }
+    parser.moves_function_code = options.unsupported.movesFunctionCode();
     const source_root = parser.parse() catch return error.ParseError;
     mem_profile.snap(&arena, "parse");
     // Ast 가 arena 안에 살아 Ast.deinit() 가 호출되지 않으므로, intern stats dump 를
@@ -5964,6 +5965,8 @@ fn transpileConfigured(
             local_names.public_field = try helper_name_resolver.resolve("__publicField", options.minify_whitespace);
         if (transformer.runtime_helpers.to_property_key)
             local_names.to_property_key = try helper_name_resolver.resolve("__toPropertyKey", options.minify_whitespace);
+        if (transformer.runtime_helpers.pow)
+            local_names.pow = try helper_name_resolver.resolve("__pow", options.minify_whitespace);
         if (transformer.runtime_helpers.native_parameter_named_property)
             local_names.native_parameter_named_property = try helper_name_resolver.resolve("__namedProperty", options.minify_whitespace);
         if (transformer.runtime_helpers.wrap_regex)

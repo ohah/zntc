@@ -468,16 +468,20 @@ pub fn maybeLowerForInOfDestructuring(self: *Transformer, source: NodeIndex, nod
     return null;
 }
 
-pub fn tryLowerForInOfPrivateTarget(self: *Transformer, node: Node) Error!?NodeIndex {
+pub fn tryLowerForInOfWriteTarget(self: *Transformer, node: Node) Error!?NodeIndex {
     const left_idx = node.data.ternary.a;
     if (left_idx.isNone()) return null;
     const left_node = self.ast.getNode(left_idx);
-    const has_private = switch (left_node.tag) {
-        .private_field_expression => true,
-        .object_assignment_target, .array_assignment_target => es2015_class.ES2015Class(Transformer).destructuringTargetHasPrivateField(self, left_idx),
-        else => false,
+    const Class = es2015_class.ES2015Class(Transformer);
+    const is_pattern = left_node.tag == .object_assignment_target or left_node.tag == .array_assignment_target;
+    const has_private = self.hasActivePrivateFieldLowering() and
+        (left_node.tag == .private_field_expression or (is_pattern and Class.destructuringTargetHasPrivateField(self, left_idx)));
+    const has_super = self.needsSuperLowering() and switch (left_node.tag) {
+        .static_member_expression => Class.isSuperMember(self, left_node),
+        .computed_member_expression => Class.isSuperComputedMember(self, left_node),
+        else => is_pattern and Class.destructuringTargetHasSuper(self, left_idx),
     };
-    if (!has_private) return null;
+    if (!has_private and !has_super) return null;
 
     const span = node.span;
     const source_scope = self.current_scope;

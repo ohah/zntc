@@ -62,6 +62,9 @@ pub const ConstEnumDecl = struct {
     /// only when identifier_reference points at the same binding. null falls back
     /// to name matching when symbol info is unavailable.
     symbol_id: ?u32,
+    /// The member of a merged namespace this enum is exported as. The
+    /// namespace's other blocks refer to the enum by it.
+    namespace_member_id: ?u32 = null,
 };
 
 /// A const enum declared inside a namespace, reachable as `<path>.<member>`

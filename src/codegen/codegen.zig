@@ -346,10 +346,19 @@ pub const Codegen = struct {
         if (root.isNone()) return;
         const root_node = self.ast.getNode(root);
         if (root_node.tag != .program) return;
-        const list = root_node.data.list;
+        self.collectDeclNames(root_node.data.list);
+    }
+
+    pub fn collectDeclNames(self: *Codegen, list: ast_mod.NodeList) void {
         const indices = self.ast.extra_data.items[list.start .. list.start + list.len];
         for (indices) |raw_idx| {
-            const stmt = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
+            var stmt = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
+            const exported: NodeIndex = switch (stmt.tag) {
+                .export_named_declaration => self.ast.readExtraNode(stmt.data.extra, 0),
+                .export_default_declaration => stmt.data.unary.operand,
+                else => .none,
+            };
+            if (!exported.isNone()) stmt = self.ast.getNode(exported);
             switch (stmt.tag) {
                 .function_declaration => {
                     const name_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[stmt.data.extra]));

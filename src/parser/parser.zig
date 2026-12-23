@@ -152,6 +152,21 @@ pub const Parser = struct {
     /// 파싱 완료 후 import/export 유무로 확정: 없으면 is_module=false + 에러 폐기.
     is_unambiguous: bool = false,
 
+    /// 번들러용: ES 모듈로 확정되면 모듈 자신의 `this` 를 `void 0` 으로 적는다. 다른 형식으로
+    /// 출력하면 바깥 함수나 CommonJS 파일의 `this` 가 보이기 때문이다.
+    writes_module_this: bool = false,
+    /// 확장자나 package.json 이 ES 모듈이라고 정한 파일인지 (구문이 없어도 모듈).
+    is_known_module: bool = false,
+
+    /// 대상 엔진 때문에 함수 코드가 다른 함수 안으로 옮겨지는지. `var arguments` 에 고유한 이름을
+    /// 줘야 하는 경우다 (`arguments_variable.zig`).
+    moves_function_code: bool = false,
+    /// `arguments` 라는 이름을 선언하거나 대입하는 곳이 있는지.
+    binds_arguments: bool = false,
+
+    /// CommonJS 파일인지. Node 는 본문을 함수로 감싸 실행하므로 최상위 `return` 이 유효하다.
+    is_commonjs: bool = false,
+
     /// import/export/import.meta가 발견되었는지. Unambiguous 모드에서 모듈 확정 기준.
     has_module_syntax: bool = false,
 
@@ -406,6 +421,7 @@ pub const Parser = struct {
             self.scanner.is_module = true;
             self.is_unambiguous = true;
         }
+        self.is_commonjs = std.mem.eql(u8, ext, ".cjs");
         if (std.mem.eql(u8, ext, ".ts") or std.mem.eql(u8, ext, ".tsx") or
             std.mem.eql(u8, ext, ".mts") or std.mem.eql(u8, ext, ".cts"))
         {
@@ -869,6 +885,7 @@ pub const Parser = struct {
     /// strict mode에서 eval/arguments를 바인딩 이름으로 사용하면 에러.
     /// escaped 형태 (\u0065val → "eval")도 검증한다.
     pub fn checkStrictBinding(self: *Parser, span: Span) ParseError2!void {
+        if (span.end - span.start == "arguments".len and std.mem.eql(u8, self.ast.getText(span), "arguments")) self.binds_arguments = true;
         if (!self.is_strict_mode) return;
         const text = self.resolveIdentifierText(span);
         if (std.mem.eql(u8, text, "eval") or std.mem.eql(u8, text, "arguments")) {
@@ -931,6 +948,8 @@ pub const Parser = struct {
     const cover = @import("cover.zig");
 
     pub const coverExpressionToAssignmentTarget = cover.coverExpressionToAssignmentTarget;
+    pub const unwrapWriteTarget = cover.unwrapWriteTarget;
+    pub const writtenTarget = cover.writtenTarget;
     pub const coverSpreadElementToTarget = cover.coverSpreadElementToTarget;
     pub const coverArrayExpressionToTarget = cover.coverArrayExpressionToTarget;
     pub const coverObjectExpressionToTarget = cover.coverObjectExpressionToTarget;
@@ -1243,16 +1262,15 @@ pub const Parser = struct {
         return true;
     }
 
-    /// arrow function은 항상 UniqueFormalParameters — 조건 없이 검사.
-    pub fn checkDuplicateArrowFormalParams(self: *Parser, scratch_top: usize) ParseError2!void {
+    /// arrow function과 메서드는 항상 UniqueFormalParameters — 조건 없이 검사.
+    pub fn checkUniqueFormalParams(self: *Parser, scratch_top: usize) ParseError2!void {
         try self.checkDuplicateParamsCore(scratch_top);
     }
 
-    /// 일반 함수 중복 파라미터 검사.
-    /// sloppy mode + simple params인 일반 function만 허용, 나머지는 에러.
+    /// `function` 중복 파라미터 검사. generator/async 도 FormalParameters 라 규칙이 같다:
+    /// sloppy mode + simple params 이면 허용, 나머지는 에러.
     pub fn checkDuplicateParams(self: *Parser, scratch_top: usize) ParseError2!void {
-        const must_check = self.is_strict_mode or !self.has_simple_params or
-            self.ctx.in_generator or self.ctx.in_async;
+        const must_check = self.is_strict_mode or !self.has_simple_params;
         if (!must_check) return;
         try self.checkDuplicateParamsCore(scratch_top);
     }
@@ -1586,6 +1604,10 @@ pub const Parser = struct {
 
     pub fn parseClassWithDecorators(self: *Parser, tag: Tag, decorators: NodeList) ParseError2!NodeIndex {
         return declaration.parseClassWithDecorators(self, tag, decorators);
+    }
+
+    pub fn parseDefaultExportClass(self: *Parser, decorators: NodeList) ParseError2!NodeIndex {
+        return declaration.parseDefaultExportClass(self, decorators);
     }
 
     const PeekResult = struct { kind: Kind, has_newline_before: bool };
@@ -2089,7 +2111,7 @@ pub const Parser = struct {
         }
 
         // arrow function은 항상 UniqueFormalParameters — 중복 파라미터 이름 금지.
-        try self.checkDuplicateArrowFormalParams(scratch_top);
+        try self.checkUniqueFormalParams(scratch_top);
 
         // 파라미터 노드 리스트 생성
         const params = try self.ast.addNodeList(self.scratch.items[scratch_top..]);

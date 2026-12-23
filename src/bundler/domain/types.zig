@@ -1004,6 +1004,9 @@ pub const BundlerDiagnostic = struct {
         generator_native_lexical_resume,
         generator_native_lexical_nesting,
         class_heritage_eval,
+        /// 직접 eval 이 있는 모듈의 최상위 이름을 다른 모듈과 겹쳐서 바꿈 — eval 은 원래 이름으로
+        /// 다른 모듈의 값을 읽는다. warning severity.
+        eval_reads_renamed_binding,
         /// sloppy 모듈의 `with` 문이 ESM 출력(모듈로 로드하면 strict)에 들어감 (#5455). warning severity.
         with_in_esm_output,
         /// export 선언 안 top-level await 를 async 함수 없는 타겟에서 번들 — 기다릴

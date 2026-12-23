@@ -317,6 +317,10 @@ pub fn emitExportNamed(self: anytype, node: Node) !void {
     const has_linked_renames = if (self.options.linking_metadata) |metadata| metadata.renames.count() != 0 else false;
     if (!x.decl.isNone() and (has_local_renames or has_linked_renames) and try emitRenamedExportDeclaration(self, x.decl)) return;
 
+    // A later block of a merged namespace adds to the binding an earlier
+    // declaration already exports.
+    if (!x.decl.isNone() and namespaceIsDeclared(self, x.decl)) return self.emitNode(x.decl);
+
     try self.write("export ");
     if (!x.decl.isNone()) {
         try self.emitNode(x.decl);
@@ -340,6 +344,13 @@ pub fn emitExportNamed(self: anytype, node: Node) !void {
         }
         try self.writeByte(';');
     }
+}
+
+fn namespaceIsDeclared(self: anytype, declaration: NodeIndex) bool {
+    const node = self.ast.getNode(declaration);
+    if (node.tag != .ts_module_declaration) return false;
+    const name = self.ast.getNode(node.data.binary.left);
+    return name.tag == .assignment_target_identifier or self.declared_names.contains(self.ast.getText(name.span));
 }
 
 fn sourceExportBindingName(self: anytype, binding: NodeIndex) []const u8 {

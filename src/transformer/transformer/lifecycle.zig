@@ -13,14 +13,48 @@ const AstOwnership = state_mod.AstOwnership;
 /// 3-constructor 공통: experimental_decorators 가 true 면 use_define_for_class_fields 가 false 여야 한다.
 /// stage2 decorator 가 instance field 의 initializer 를 가로채야 하는데, useDefineForClassFields
 /// true 는 ECMA-스펙 `[[Define]]` semantics 라 가로챌 곳이 없음. 둘 다 enable 은 모순이라 강제 정정.
-fn normalizeOptions(options: TransformOptions) TransformOptions {
+fn normalizeOptions(options: TransformOptions, ast: *const Ast) TransformOptions {
     var opts = options;
     opts.use_define_for_class_fields = options.effectiveUseDefineForClassFields();
+    // A static element that runs outside its class cannot name `#x`. Engines
+    // with private names but no static blocks need both lowered.
+    const moves_static_fields = !opts.use_define_for_class_fields or opts.experimental_decorators;
+    if (opts.unsupported.class_static_block and !opts.unsupported.requiresPrivateDownlevel() and
+        hasMovedStaticBesidePrivateName(ast, moves_static_fields))
+    {
+        opts.unsupported.class_private_field = true;
+        opts.unsupported.class_private_method = true;
+    }
     return opts;
 }
 
+fn hasMovedStaticBesidePrivateName(ast: *const Ast, moves_static_fields: bool) bool {
+    for (ast.nodes.items) |node| {
+        if (node.tag != .class_body) continue;
+        var has_moved = false;
+        var has_private = false;
+        var members = ast.iterateExtraList(node.data.list);
+        while (members.next()) |index| {
+            if (index.isNone()) continue;
+            const member = ast.getNode(index);
+            switch (member.tag) {
+                .static_block => has_moved = true,
+                .method_definition, .property_definition, .accessor_property => {
+                    const key = ast.readExtraNode(member.data.extra, 0);
+                    if (!key.isNone() and ast.getNode(key).tag == .private_identifier) has_private = true;
+                    if (moves_static_fields and member.tag == .property_definition and
+                        ast.readExtra(member.data.extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static != 0) has_moved = true;
+                },
+                else => {},
+            }
+        }
+        if (has_moved and has_private) return true;
+    }
+    return false;
+}
+
 pub fn init(allocator: std.mem.Allocator, source_ast: *const Ast, options: TransformOptions) Error!Transformer {
-    const opts = normalizeOptions(options);
+    const opts = normalizeOptions(options, source_ast);
 
     const ast_ptr = try allocator.create(Ast);
     errdefer allocator.destroy(ast_ptr);
@@ -41,7 +75,7 @@ pub fn init(allocator: std.mem.Allocator, source_ast: *const Ast, options: Trans
 /// `*const Ast` 받음 — transform() cache hit 분기는 ast mutation 없음. 단, ast 필드는
 /// `*Ast` 라 내부적으로 `@constCast` (caller 가 mut 의도면 별도 borrow 함수 미래에).
 pub fn initBorrow(allocator: std.mem.Allocator, ast: *const Ast, options: TransformOptions) Error!Transformer {
-    return finishInit(allocator, @constCast(ast), normalizeOptions(options), .borrowed);
+    return finishInit(allocator, @constCast(ast), normalizeOptions(options, ast), .borrowed);
 }
 
 /// Transformer 가 `source_ast` 의 *mutation 권한* 만 양도받아 직접 transform 한다.
@@ -70,7 +104,7 @@ pub fn initFromOwnedAst(
     std.debug.assert(source_ast.transformed_root == null);
     std.debug.assert(source_ast.transform_boundary == null);
 
-    const opts = normalizeOptions(options);
+    const opts = normalizeOptions(options, source_ast);
     // D1 (RFC #1672): parser/transformer 영역 경계 스냅샷.
     // `init` 의 clone 직후와 동일 시점 = 호출 시점의 nodes.items.len.
     // assert 통과 후이므로 caller-visible 부작용은 contract 의 일부.
@@ -292,6 +326,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     self.const_enums.deinit(self.allocator);
     for (self.namespaced_const_enums.items) |entry| self.allocator.free(entry.path);
     self.namespaced_const_enums.deinit(self.allocator);
+    self.decorated_class_aliases.deinit(self.allocator);
     self.namespace_path.deinit(self.allocator);
     for (self.enum_values.items) |decl| {
         self.allocator.free(decl.name);

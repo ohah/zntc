@@ -705,6 +705,18 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit node stack for generated function temps',
   },
+  'src/parser/ast_walk.zig::next': {
+    class: 'iterative_safe',
+    note: 'FileBodyWalker keeps its own pending stack; the binding pattern walker uses children() nowhere',
+  },
+  'src/parser/arguments_variable.zig::collect': {
+    class: 'iterative_safe',
+    note: 'pending stack over one function body; nested functions are not entered',
+  },
+  'src/transformer/async_parameter_rejection.zig::parentEdges': {
+    class: 'one_level',
+    note: 'records direct parent edges over an iteratively collected reachable-node list',
+  },
 
   // --- 직계 1단계만 (재귀 없음) ---
   'src/bundler/domain/graph/polyfill_plan.zig::markSkippedIdentifiers': {

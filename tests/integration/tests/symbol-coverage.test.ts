@@ -143,28 +143,28 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // TDZ 검사·객체 spread·super 헬퍼 도입과 다운레벨 결함 수정으로 합성 노드 수가 달라져 다시 고정했다.
 // 불일치 항목은 모두 0이고, 같은 fixture의 실행 결과는 downlevel-oracle이 Node와 비교한다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  'c9d715dd64cba440dadddc1f2a5724a96b387644d2ea31d31d8290ddbc55e3e4';
+  '9465f4463064a6808c5cc4318746e85146ad0e953b5fe26ac84f30828adc0dd0';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 16182,
-  'exact.generated_references': 55584,
-  'exact.generated_scope_owners_checked': 13707,
+  'exact.generated_bindings': 16203,
+  'exact.generated_references': 55626,
+  'exact.generated_scope_owners_checked': 13719,
   'exact.external': 14577,
-  'exact.declaration_anchors_checked': 50967,
+  'exact.declaration_anchors_checked': 50988,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 9801,
-  'strict.bound': 70626,
+  'strict.bound': 70689,
   'strict.external': 1011,
-  'strict.marked_synthetic': 61002,
-  'post.bindings': 52563,
-  'post.references': 125152,
+  'strict.marked_synthetic': 61065,
+  'post.bindings': 52587,
+  'post.references': 125186,
   'post.external': 14577,
-  'post.helpers': 12705,
+  'post.helpers': 12711,
   'post.preserved_transform_refs': 1419,
 } as const;
 // These module entries intentionally contain top-level await. The identity
@@ -15256,8 +15256,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         }
         throw new Error(`unterminated call: ${marker}`);
       };
-      const powCall = extractCall('Math.pow(');
-      const powArguments = powCall.slice('Math.pow('.length, -1);
+      const powCall = extractCall('__pow(Math, ');
+      const powArguments = powCall.slice('__pow(Math, '.length, -1);
       let depth = 0;
       let comma = -1;
       for (let index = 0; index < powArguments.length; index++) {
@@ -15300,22 +15300,22 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           to: setCall.replace(new RegExp(`,\\s*${setReceiver}\\)$`), `, ${setHome})`),
         },
         { name: 'wrong-set-key', from: setCall, to: setCall.replace('"value"', '"missing"') },
-        { name: 'wrong-math-global', from: powCall, to: powCall.replace('Math.pow', 'Object.pow') },
+        { name: 'wrong-math-global', from: powCall, to: powCall.replace('(Math,', '(Object,') },
         {
           name: 'wrong-math-operation',
           from: powCall,
-          to: powCall.replace('Math.pow', 'Math.min'),
+          to: powCall.replace('(Math,', '({ pow: Math.min },'),
         },
-        { name: 'wrong-math-argument-order', from: powCall, to: `Math.pow(${right}, ${left})` },
+        { name: 'wrong-math-argument-order', from: powCall, to: `__pow(Math, ${right}, ${left})` },
         {
           name: 'getter-evaluated-twice',
           from: powCall,
-          to: `Math.pow(${left} + ${left}, ${right})`,
+          to: `__pow(Math, ${left} + ${left}, ${right})`,
         },
         {
           name: 'rhs-evaluated-twice',
           from: powCall,
-          to: `Math.pow(${left}, ${right} + ${right})`,
+          to: `__pow(Math, ${left}, ${right} + ${right})`,
         },
         { name: 'super-get-skipped', from: getCall, to: '0' },
         { name: 'super-set-skipped', from: setCall, to: '0' },

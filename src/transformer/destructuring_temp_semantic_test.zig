@@ -119,12 +119,12 @@ test "#4819 destructuring temps keep exact producer IDs across hostile patterns"
         "function run(input) { let [[head, { value = 2 }], ...tail] = input; return [head, value, tail]; }",
         "function run(input) { let _a = 77, result; ({ part: { value: result = _a } = {} } = input); return result; }",
         "function run(input) { let _a = 88, value = 0; return ([[value] = []] = input); }",
-        "function run(input, key) { const { [key]: value, ...rest } = input; return [value, rest]; }",
+        "function run(input, key) { const { first, [key]: value, ...rest } = input; return [first, value, rest]; }",
         "function run(input, key) { let value; ({ [key]: { value = 1 } = {} } = input); return value; }",
         "function run(items) { const out = []; for (const { item: { value = 0 }, ...rest } of items) out.push(() => [value, rest]); return out; }",
         "function run(source) { const out = []; for (const { x } in source) out.push(() => x); return out; }",
         "function run({ rows: [{ name = 'x' } = []] = [] } = {}) { return name; }",
-        "function run([{ [key()]: value = 1 } = []] = []) { return value; }",
+        "function run([{ first, [key()]: value = 1 } = []] = []) { return [first, value]; }",
     };
 
     try std.testing.expectEqual(@as(usize, 10), cases.len);
@@ -670,11 +670,11 @@ test "#4819 standalone lowered destructuring temps finalize by SymbolId unless d
         false,
     );
     try checkStandaloneDestructuringTempNameMarking(
-        "function run() { const _a = 1; const { [pick()]: [value = _a] } = input; return value; }",
+        "function run() { const _a = 1; const { first, [pick()]: [value = _a] } = input; return [first, value]; }",
         true,
     );
     try checkStandaloneDestructuringTempNameMarking(
-        "function run() { const _a = 1; const { [pick()]: value = _a } = input; return value; }",
+        "function run() { const _a = 1; const { first, [pick()]: value = _a } = input; return [first, value]; }",
         true,
     );
     try checkStandaloneDestructuringTempNameMarking(
@@ -687,7 +687,8 @@ test "#4819 computed-key default destructuring temp retains its SymbolId" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const source = "function run() { const _a = 1; const { [pick()]: value = _a } = input; return value; }";
+    // A property before the computed key: a leading computed key adds a null check.
+    const source = "function run() { const _a = 1; const { first, [pick()]: value = _a } = input; return [first, value]; }";
     var scanner = try Scanner.init(alloc, source);
     var parser = Parser.init(alloc, &scanner);
     parser.configureFromExtension(".mjs");
@@ -1219,11 +1220,11 @@ test "#4819 ES5 destructuring temps keep exact IDs in hoisted function scope" {
         if (ref_count == 0) unused_count += 1 else used_count += 1;
         temp_count += 1;
     }
-    // The empty destructuring still evaluates its initializer through an
-    // emitted temp. It has a SymbolId at creation time, with no references.
-    try std.testing.expectEqual(@as(usize, 2), temp_count);
+    // The empty pattern evaluates its initializer into a temp and checks it
+    // for null. The check fills a second temp that nothing reads.
+    try std.testing.expectEqual(@as(usize, 3), temp_count);
     try std.testing.expectEqual(@as(usize, 1), unused_count);
-    try std.testing.expectEqual(@as(usize, 1), used_count);
+    try std.testing.expectEqual(@as(usize, 2), used_count);
 }
 
 test "#4819 ES2015 object-rest temps keep const and let block scopes" {

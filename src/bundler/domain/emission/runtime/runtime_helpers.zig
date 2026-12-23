@@ -70,6 +70,7 @@ pub const StandaloneRuntimeHelperLocalNames = struct {
     read: ?[]const u8 = null,
     public_field: ?[]const u8 = null,
     to_property_key: ?[]const u8 = null,
+    pow: ?[]const u8 = null,
     native_parameter_named_property: ?[]const u8 = null,
     native_setter: ?[]const u8 = null,
     wrap_regex: ?[]const u8 = null,
@@ -151,17 +152,19 @@ pub const helperName = names_mod.helperName;
 // minify 의 returned function 은 anonymous arrow — stack trace 의 함수 이름 손실은
 // production 빌드에서 trade-off 수용.
 //
+// Node 처럼 `exports` 를 `this` 로 넘긴다 (`this.x = 1`, UMD 의 `}(this, …)`).
+//
 // Node/Metro 처럼 factory 가 throw 하면 미완성 module 캐시를 버린다. RN dev 의
 // ErrorUtils guard 가 첫 예외를 보고만 하고 계속 진행해도 빈 exports 객체가 이후
 // require 결과로 고정되지 않아야 한다.
-pub const CJS_RUNTIME = "var __commonJS = (cb, mod) => function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { (0, cb[Object.keys(cb)[0]])(mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n};\n";
-pub const CJS_RUNTIME_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=(cb,mod)=>()=>{if(mod)return mod.exports;mod={exports:{}};try{cb(mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports};";
+pub const CJS_RUNTIME = "var __commonJS = (cb, mod) => function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb[Object.keys(cb)[0]].call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n};\n";
+pub const CJS_RUNTIME_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=(cb,mod)=>()=>{if(mod)return mod.exports;mod={exports:{}};try{cb.call(mod.exports,mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports};";
 
 // __commonJS ES5 호환 (RN/Hermes — `configurable_exports=true`): arrow → function.
 // ES5 는 arrow expression body 가 없어 function expression 그대로지만, 이름은 제거.
 // #1751: trailing `;` — 뒤따르는 `var __xxx=...` 와 문법 구분 필수 (minify 연속 emit).
-pub const CJS_RUNTIME_ES5 = "var __commonJS = function(cb, mod) { return function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { (0, cb[Object.keys(cb)[0]])(mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n}; };\n";
-pub const CJS_RUNTIME_ES5_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=function(cb,mod){return function(){if(mod)return mod.exports;mod={exports:{}};try{cb(mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports}};";
+pub const CJS_RUNTIME_ES5 = "var __commonJS = function(cb, mod) { return function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb[Object.keys(cb)[0]].call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n}; };\n";
+pub const CJS_RUNTIME_ES5_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=function(cb,mod){return function(){if(mod)return mod.exports;mod={exports:{}};try{cb.call(mod.exports,mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports}};";
 
 /// __toESM: CJS 모듈을 ESM namespace로 변환 (rolldown 호환).
 /// isNodeMode=true(--platform=node)이면 항상 default: mod를 설정.
@@ -855,7 +858,7 @@ const READ_FACTORY =
     \\  return function(o,n,operation){
     \\    if(operation===void 0){
     \\      var m=typeof Symbol==="function"&&o[Symbol.iterator];
-    \\      if(!m)return o;
+    \\      if(!m){if(typeof o.length!=="number")fail();return o;}
     \\      var iterator=m.call(o),r,ar=[],e;
     \\      try{while((n===void 0||n-- >0)&&!(r=iterator.next()).done)ar.push(r.value);}
     \\      catch(error){e={error:error};}
@@ -1258,6 +1261,26 @@ pub const TO_PROPERTY_KEY_RUNTIME =
     \\
 ;
 pub const TO_PROPERTY_KEY_RUNTIME_MIN = "var " ++ NAMES.TO_PROPERTY_KEY_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create,k=O.keys,s=O.getOwnPropertySymbols;return function(x){if(typeof x!==\"object\"&&typeof x!==\"function\"||x===null)return typeof x===\"symbol\"?x:x+\"\";var o=c(null),p=c(null);p.enumerable=true;p.value=0;d(o,x,p);var y=k(o);return y.length?y[0]:s(o)[0]}})(({}).constructor);";
+/// __pow: `a ** b` for a target without `**` whose operands may be BigInts, which
+/// `Math.pow` rejects. The call passes `Math` and the helper derives its BigInt
+/// constants from the exponent, so a program's own `Math` or `BigInt` binding
+/// cannot reach it. `one / zero` throws the RangeError of a negative exponent.
+pub const POW_RUNTIME =
+    \\var __pow = function(math, a, b) {
+    \\  a = -(-a);
+    \\  b = -(-b);
+    \\  if (typeof a !== "bigint" || typeof b !== "bigint") return math.pow(a, b);
+    \\  var zero = b - b, one = -~zero, two = one + one, result = one;
+    \\  if (b < zero) return one / zero;
+    \\  for (; b > zero; b /= two) {
+    \\    if (b % two) result *= a;
+    \\    if (b > one) a *= a;
+    \\  }
+    \\  return result;
+    \\};
+    \\
+;
+pub const POW_RUNTIME_MIN = "var " ++ NAMES.POW_MIN ++ "=function(m,a,b){a=-(-a);b=-(-b);if(typeof a!=\"bigint\"||typeof b!=\"bigint\")return m.pow(a,b);var z=b-b,o=-~z,t=o+o,r=o;if(b<z)return o/z;for(;b>z;b/=t){if(b%t)r*=a;if(b>o)a*=a}return r};";
 pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create;return function(o,k,v){var p=c(null);p.enumerable=true;p.configurable=true;p.writable=true;p.value=v;d(o,typeof k===\"symbol\"?k:k+\"\",p);return v}})(({}).constructor);";
 
 /// __yieldStar: async generator 안의 `yield* X` 를 위임한다 (esbuild 호환).
@@ -2430,6 +2453,16 @@ fn appendRuntimeHelpersInternal(
             if (minify) TO_PROPERTY_KEY_RUNTIME_MIN else TO_PROPERTY_KEY_RUNTIME,
             default_name,
             local_names.to_property_key orelse default_name,
+        );
+    }
+    if (helpers.pow) {
+        const default_name = helperName("__pow", minify);
+        try appendRuntimeTemplateWithLocalName(
+            buf,
+            allocator,
+            if (minify) POW_RUNTIME_MIN else POW_RUNTIME,
+            default_name,
+            local_names.pow orelse default_name,
         );
     }
     if (helpers.to_binary) {

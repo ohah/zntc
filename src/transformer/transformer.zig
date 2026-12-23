@@ -1051,6 +1051,8 @@ pub const Transformer = struct {
     /// 방문 중인 namespace 이름 스택(바깥 → 안쪽)과 최상위 namespace 바인딩의 SymbolId.
     namespace_path: std.ArrayList([]const u8) = .empty,
     namespace_root_symbol_id: ?u32 = null,
+    /// Decorated classes being visited whose bodies read their own name.
+    decorated_class_aliases: std.ArrayList(@import("decorated_class_alias.zig").Alias) = .empty,
 
     /// `const re = /.../;` 형태로 선언된 regex literal 추적.
     /// key=symbol_id, value=pattern 텍스트 (`/`/flags 제외 owned slice).
@@ -1545,7 +1547,7 @@ pub const Transformer = struct {
     pub const visitBinaryStatementBody = control_flow_mod.visitBinaryStatementBody;
     pub const visitWithStatement = control_flow_mod.visitWithStatement;
     pub const visitForInOfTernary = control_flow_mod.visitForInOfTernary;
-    pub const tryLowerForInOfPrivateTarget = control_flow_mod.tryLowerForInOfPrivateTarget;
+    pub const tryLowerForInOfWriteTarget = control_flow_mod.tryLowerForInOfWriteTarget;
     pub const maybeLowerForInOfDestructuring = control_flow_mod.maybeLowerForInOfDestructuring;
     pub const visitForStatement = control_flow_mod.visitForStatement;
     pub const visitSwitchStatement = control_flow_mod.visitSwitchStatement;

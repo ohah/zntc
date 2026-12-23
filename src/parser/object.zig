@@ -236,7 +236,7 @@ pub fn parseObjectMethodBody(self: *Parser, start: u32, key: NodeIndex, flags: u
     // TS 리턴 타입
     _ = try self.tryParseReturnType();
     self.has_simple_params = self.checkSimpleParams(scratch_top);
-    try self.checkDuplicateParams(scratch_top);
+    try self.checkUniqueFormalParams(scratch_top);
     const body = try self.parseFunctionBodyExpr();
 
     // retroactive strict mode checks for object methods

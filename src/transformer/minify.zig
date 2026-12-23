@@ -447,8 +447,16 @@ fn markCallCalleeSequences(ast: *const Ast, protected_sequences: *std.DynamicBit
         // Unwrapping `(0, function(){})` at a binding/assignment RHS adds a
         // NamedEvaluation name which that source value never had.
         const named_value: NodeIndex = switch (node.tag) {
-            .assignment_expression => if (ast.getNode(node.data.binary.left).tag == .identifier_reference) node.data.binary.right else .none,
+            .assignment_expression, .assignment_pattern, .assignment_target_with_default => switch (ast.getNode(node.data.binary.left).tag) {
+                .identifier_reference, .assignment_target_identifier, .binding_identifier => node.data.binary.right,
+                else => .none,
+            },
             .variable_declarator => if (ast.getNode(ast.readExtraNode(node.data.extra, 0)).tag == .binding_identifier) ast.readExtraNode(node.data.extra, 2) else .none,
+            .formal_parameter => ast.readExtraNode(node.data.extra, 2),
+            // Shorthand defaults and values named after their key.
+            .object_property, .binding_property, .assignment_target_property_identifier => node.data.binary.right,
+            .property_definition, .accessor_property => ast.readExtraNode(node.data.extra, ast_mod.PropertyExtra.init),
+            .export_default_declaration => node.data.unary.operand,
             else => .none,
         };
         markAnonymousValueSequence(ast, named_value, protected_sequences);

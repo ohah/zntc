@@ -145,6 +145,47 @@ pub fn children(ast: *const Ast, node: Node) ChildIterator {
     };
 }
 
+/// Point the slot of `parent` that holds `old` at `new`.
+pub fn replaceChild(ast: *Ast, parent: NodeIndex, old: NodeIndex, new: NodeIndex) bool {
+    const node = &ast.nodes.items[@backingInt(parent)];
+    const extras = ast.extra_data.items;
+    switch (Node.Tag.dataKind(node.tag)) {
+        .leaf => {},
+        .unary => if (node.data.unary.operand == old) {
+            node.data.unary.operand = new;
+            return true;
+        },
+        .binary => inline for (.{ "left", "right" }) |field| if (@field(node.data.binary, field) == old) {
+            @field(node.data.binary, field) = new;
+            return true;
+        },
+        .ternary => inline for (.{ "a", "b", "c" }) |field| if (@field(node.data.ternary, field) == old) {
+            @field(node.data.ternary, field) = new;
+            return true;
+        },
+        .list => return replaceInList(extras, node.data.list.start, node.data.list.len, old, new),
+        .extra => {
+            const base = node.data.extra;
+            for (Node.Tag.extraChildOffsets(node.tag)) |offset| if (extras[base + offset] == @backingInt(old)) {
+                extras[base + offset] = @backingInt(new);
+                return true;
+            };
+            for (Node.Tag.extraListOffsets(node.tag)) |offsets| {
+                if (replaceInList(extras, extras[base + offsets[0]], extras[base + offsets[1]], old, new)) return true;
+            }
+        },
+    }
+    return false;
+}
+
+fn replaceInList(extras: []u32, start: u32, len: u32, old: NodeIndex, new: NodeIndex) bool {
+    for (extras[start .. start + len]) |*slot| if (slot.* == @backingInt(old)) {
+        slot.* = @backingInt(new);
+        return true;
+    };
+    return false;
+}
+
 /// 바인딩 패턴 트리에서 leaf identifier 노드를 순회하는 iterator.
 ///
 /// 방문 대상 (caller 가 tag 로 필터링):
@@ -402,6 +443,91 @@ pub const HoistedNames = struct {
         }
     }
 };
+
+/// The nodes a file evaluates with its own `this`, `arguments` and `return`.
+/// Arrow functions are entered. Other functions and class bodies are not,
+/// except for their computed keys.
+pub const FileBodyWalker = struct {
+    ast: *const Ast,
+    allocator: std.mem.Allocator,
+    pending: std.ArrayList(Item) = .empty,
+
+    pub const Item = struct { index: NodeIndex, in_arrow: bool = false };
+
+    pub fn init(allocator: std.mem.Allocator, ast: *const Ast, statements: []const NodeIndex) error{OutOfMemory}!FileBodyWalker {
+        var self: FileBodyWalker = .{ .ast = ast, .allocator = allocator };
+        errdefer self.deinit();
+        for (statements) |statement| try self.pending.append(allocator, .{ .index = statement });
+        return self;
+    }
+
+    pub fn deinit(self: *FileBodyWalker) void {
+        self.pending.deinit(self.allocator);
+    }
+
+    pub fn next(self: *FileBodyWalker) error{OutOfMemory}!?Item {
+        while (self.pending.pop()) |item| {
+            if (item.index.isNone() or @backingInt(item.index) >= self.ast.nodes.items.len) continue;
+            const node = self.ast.getNode(item.index);
+            switch (node.tag) {
+                .function_declaration, .function_expression, .function, .static_block, .ts_module_declaration => {},
+                .method_definition, .property_definition, .accessor_property => {
+                    // Only a computed key runs outside the member.
+                    const key = self.ast.readExtraNode(node.data.extra, 0);
+                    if (!key.isNone() and @backingInt(key) < self.ast.nodes.items.len and
+                        self.ast.getNode(key).tag == .computed_property_key)
+                        try self.pending.append(self.allocator, .{ .index = key, .in_arrow = item.in_arrow });
+                },
+                else => {
+                    const in_arrow = item.in_arrow or node.tag == .arrow_function_expression;
+                    var it = children(self.ast, node);
+                    while (it.next()) |child| try self.pending.append(self.allocator, .{ .index = child, .in_arrow = in_arrow });
+                },
+            }
+            return item;
+        }
+        return null;
+    }
+};
+
+/// What a file reads from the function a CommonJS host runs it in.
+pub const HostFunctionUses = struct {
+    this_value: bool = false,
+    arguments: bool = false,
+    returns: bool = false,
+
+    pub fn any(self: HostFunctionUses) bool {
+        return self.this_value or self.arguments or self.returns;
+    }
+};
+
+pub fn hostFunctionUses(allocator: std.mem.Allocator, ast: *const Ast) error{OutOfMemory}!HostFunctionUses {
+    var uses: HostFunctionUses = .{};
+    var walker: FileBodyWalker = .{ .ast = ast, .allocator = allocator };
+    defer walker.deinit();
+    for (topLevelStatementIndices(ast) orelse return uses) |raw| try walker.pending.append(allocator, .{ .index = @fromBackingInt(raw) });
+    while (try walker.next()) |item| {
+        const node = ast.getNode(item.index);
+        switch (node.tag) {
+            .this_expression => uses.this_value = true,
+            .identifier_reference, .assignment_target_identifier => {
+                if (std.mem.eql(u8, ast.getText(node.data.string_ref), "arguments")) uses.arguments = true;
+            },
+            .return_statement => if (!item.in_arrow) {
+                uses.returns = true;
+            },
+            // Direct `eval` code reads the same `this`.
+            .call_expression => {
+                const callee = ast.readExtraNode(node.data.extra, 0);
+                if (callee.isNone() or @backingInt(callee) >= ast.nodes.items.len) continue;
+                const target = ast.getNode(callee);
+                if (target.tag == .identifier_reference and std.mem.eql(u8, ast.getText(target.data.string_ref), "eval")) uses.this_value = true;
+            },
+            else => {},
+        }
+    }
+    return uses;
+}
 
 pub fn hoistedNames(allocator: std.mem.Allocator, ast: *const Ast, statement: NodeIndex) error{OutOfMemory}!HoistedNames {
     var result: HoistedNames = .{ .allocator = allocator, .ast = ast };

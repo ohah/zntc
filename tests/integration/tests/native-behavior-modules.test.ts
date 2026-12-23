@@ -59,6 +59,149 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       },
     ],
   },
+  'CommonJS files read this, arguments and return': {
+    modes: [
+      [],
+      ['--minify'],
+      ['--target=es5'],
+      ['--target=es2015'],
+      ['--format=cjs'],
+      ['--platform=node', '--format=cjs'],
+    ],
+    files: [
+      { 'input.cjs': 'console.log(this===module.exports,typeof arguments,arguments.length)' },
+      { 'input.cjs': 'exports.a=1;console.log(JSON.stringify(this))' },
+      { 'input.cjs': 'this.a=1;console.log(JSON.stringify(module.exports))' },
+      { 'input.cjs': 'console.log(require("./b.cjs").x)', 'b.cjs': 'this.x=5' },
+      {
+        'input.cjs': 'console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs': '(function(root){root.x=6})(this)',
+      },
+      {
+        'input.cjs': 'console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs': '(()=>{this.x=7})()',
+      },
+      {
+        'input.cjs': 'console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs': 'var f=()=>()=>this;exports.q=f()()===exports',
+      },
+      {
+        'input.cjs': 'console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs':
+          'exports.n=arguments.length;exports.r=arguments[1]===require;exports.e=arguments[0]===exports;exports.m=arguments[2]===module',
+      },
+      {
+        'input.cjs': 'console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs': 'module.exports={t:this===module.exports,k:Object.keys(this)}',
+      },
+      {
+        'input.mjs': 'import b from "./b.cjs";console.log(JSON.stringify(b))',
+        'b.cjs': 'this.x=5;class A{static y=1;z=this}exports.w=new A().z!==this',
+      },
+      {
+        'input.mjs': 'import * as b from "./b.cjs";console.log(b.default.x)',
+        'b.cjs': '"use strict";this.x=5',
+      },
+      { 'input.cjs': 'var a=1;console.log(globalThis.a,this.a);b=2;console.log(globalThis.b)' },
+      { 'input.cjs': 'return console.log("top")' },
+      { 'input.mjs': 'console.log(this===undefined,typeof this)' },
+      { 'input.mjs': 'const f=()=>this;console.log(f())' },
+      { 'input.cjs': 'function f(){return typeof this}console.log(f())' },
+      { 'input.cjs': 'console.log(require("./b.js").x)', 'b.js': 'var self=this;self.x=9' },
+      {
+        'input.cjs':
+          'console.log(typeof __filename,typeof __dirname,typeof require,typeof module,typeof exports)',
+      },
+      { 'input.cjs': 'console.log("a");return;console.log("b")' },
+      { 'input.js': 'console.log("a");return;console.log("b")' },
+      {
+        'input.cjs': 'require("./b.cjs");console.log("after")',
+        'b.cjs': 'console.log("b1");if(1)return;console.log("b2")',
+      },
+      {
+        'input.cjs': 'require("./b.js");console.log("after")',
+        'b.js': 'console.log("b1");return 5;console.log("b2")',
+      },
+      {
+        'input.mjs': 'import "./b.cjs";console.log("after")',
+        'b.cjs': 'console.log("b1");{return}console.log("b2")',
+      },
+      {
+        'input.mjs': 'import b from "./b.cjs";console.log(b.x)',
+        'b.cjs': 'exports.x=1;return;exports.x=2',
+      },
+      {
+        'input.mjs': 'import "./b.js";console.log("after")',
+        'b.js': 'console.log("b1");return;console.log("b2")',
+      },
+      { 'input.cjs': 'function f(){return 1}console.log(f());for(;;){return}' },
+      { 'input.cjs': 'var x=1;try{return}finally{console.log("fin",x)}' },
+    ],
+  },
+  'this at the top of an ES module is undefined': {
+    modes: [
+      ['--format=esm'],
+      ['--format=esm', '--minify'],
+      ['--format=esm', '--target=es5'],
+      ['--format=esm', '--target=es2015'],
+    ],
+    files: [
+      {
+        'input.mjs':
+          'import "./b.mjs";console.log(this,(()=>this)(),typeof this,this?.x);class A{x=this;[(console.log(this),"k")]=1;static s=this===A;static{console.log(this===A)}m(){return this}}console.log(new A().m()===undefined,A.s);const o={m(){return this===o},get g(){return this===o},[typeof this]:1};console.log(o.m(),o.g,o.undefined);(function(){console.log(typeof this)})();function f(a=()=>this){return a()}console.log(f.call(3))',
+        'b.mjs': 'export const q=1;console.log(this===undefined);export default this',
+      },
+      {
+        'input.mjs':
+          'import h from "./b.mjs";console.log(h({a:1}).default.a,h(Object.assign({a:1},{__esModule:true})).a)',
+        'b.mjs':
+          'var __importDefault=(this&&this.__importDefault)||function(mod){return (mod&&mod.__esModule)?mod:{default:mod}};export default __importDefault',
+      },
+      {
+        'input.cjs': 'const h=require("./b.cjs");console.log(h.q({a:1}).default.a)',
+        'b.cjs':
+          '"use strict";var __importDefault=(this&&this.__importDefault)||function(mod){return (mod&&mod.__esModule)?mod:{default:mod}};Object.defineProperty(exports,"__esModule",{value:true});exports.q=__importDefault',
+      },
+      {
+        'input.mjs':
+          'const a=async()=>{await 0;console.log(this)};a();console.log(`${this}`,this??1,void this,!this)',
+      },
+      {
+        'input.cjs': 'require("./b.cjs");console.log(JSON.stringify(require("./b.cjs")))',
+        'b.cjs':
+          'const f=async()=>{await 0;this.y=2};f();this.x=[...arguments].length;const g=()=>arguments[2].exports===this;this.z=g();{let k=3;this.k=()=>k+arguments.length;this.kk=this.k()}',
+      },
+      {
+        'input.mjs': 'import x from "./b.js";console.log(x.root===undefined,typeof x)',
+        'b.js': '(function(root){root.v=1})(this);var q=5',
+      },
+      {
+        'input.mjs': 'const b=await import("./b.js");console.log(JSON.stringify(b.default))',
+        'b.js': 'this.v=1',
+      },
+      {
+        'input.mjs': 'const b=await import("./b.js");console.log(JSON.stringify(b.default))',
+        'b.js': 'this.v=1;if(this.v)return;this.v=2',
+      },
+      {
+        'input.cjs':
+          'exports=module.exports={a:1};console.log(this===exports,Object.keys(this).length)',
+      },
+      {
+        'input.mjs': 'import b from "./b.cjs";console.log(JSON.stringify(b))',
+        'b.cjs': 'exports=module.exports={a:1};this.lost=1;exports.b=Object.keys(this)',
+      },
+      { 'input.cjs': 'console.log(eval("this===exports"),eval("typeof module"))' },
+      {
+        'input.mjs': 'import b from "./b.cjs";console.log(JSON.stringify(b))',
+        'b.cjs': 'var arguments;exports.n=arguments.length',
+      },
+    ],
+  },
+  'this at the top of an ES module that becomes a script': {
+    modes: [[], ['--minify'], ['--target=es5'], ['--format=cjs']],
+    files: [{ 'input.mjs': 'export {};console.log(this, (() => this)(), typeof this);\n' }],
+  },
   'exports copied or forwarded from CommonJS': {
     modes: [[], ['--minify'], ['--target=es5'], ['--format=cjs']],
     files: [
@@ -658,6 +801,21 @@ describe('module graphs behave as they do in Node', () => {
     },
     { timeout: 120_000 },
   );
+
+  test('a bundle warns when direct eval cannot read a renamed variable', async () => {
+    const warnings = async (other: string) => {
+      const dir = await fixture({
+        'entry.mjs': "import {g} from './a.mjs';import {h} from './b.mjs';console.log(g(),h());",
+        'a.mjs': "const v=1;export function g(){return eval('v')}",
+        'b.mjs': other,
+      });
+      const args = [ZNTC_BIN, '--bundle', 'entry.mjs', '-o', 'out.mjs'];
+      return Bun.spawnSync(args, { cwd: dir }).stderr.toString();
+    };
+    expect(await warnings("const v=2;export function h(){return eval('v')}")).toContain('ZNTC0108');
+    // Without eval here, this module's variable is the one that gets a new name.
+    expect(await warnings('const v=2;export function h(){return v}')).not.toContain('ZNTC0108');
+  });
 
   test('a file imported through a symbolic link is bundled', async () => {
     const dir = await fixture({

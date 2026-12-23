@@ -273,6 +273,13 @@ pub const UnsupportedFeatures = packed struct(Bits) {
         return self.class or self.class_private_field or self.class_private_method;
     }
 
+    /// 화살표 함수, async/generator 함수, 매개변수 목록을 낮추면 함수 코드가 새로 만든 함수
+    /// 안으로 옮겨진다. 그 안에서 `arguments` 는 다른 함수의 것이 된다.
+    pub fn movesFunctionCode(self: UnsupportedFeatures) bool {
+        return self.arrow or self.async_await or self.async_generator or self.generator or
+            self.default_params or self.object_spread;
+    }
+
     pub const PrivateLoweringPlan = struct { methods: bool, fields: bool };
 
     /// The output contract forbids all raw private syntax once either private

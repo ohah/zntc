@@ -660,6 +660,15 @@ pub fn visitDecoratorExpression(self: anytype, raw_idx: u32) Error!NodeIndex {
         self.visitNode(@fromBackingInt(@intCast(raw_idx)));
 }
 
+/// TypeScript decorates every instance member before the static ones.
+pub fn orderMembersForDecoration(members: []MemberDecoratorInfo) void {
+    std.mem.sort(MemberDecoratorInfo, members, {}, struct {
+        fn before(_: void, a: MemberDecoratorInfo, b: MemberDecoratorInfo) bool {
+            return !a.is_static and b.is_static;
+        }
+    }.before);
+}
+
 /// experimentalDecorators: member/parameter decorator를 수집하여 MemberDecoratorInfo에 저장.
 /// parameter decorator는 __decorateParam(index, dec) 호출 노드로 래핑.
 /// params_start/params_len이 0이면 parameter decorator 수집을 건너뜀.
@@ -678,18 +687,19 @@ pub fn collectMemberDecorators(
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
-    // 1) parameter decorator → __decorateParam(index, dec)
-    if (params.len > 0) {
-        try self.appendParamDecorators(&self.scratch, params);
-    }
-
-    // 2) member decorator (method/property 자체에 붙은 decorator)
+    // 1) member decorator (method/property 자체에 붙은 decorator)
     if (deco_len > 0) {
         var deco_i: u32 = 0;
         while (deco_i < deco_len) : (deco_i += 1) {
             const raw_idx = self.ast.extra_data.items[deco_start + deco_i];
             try self.scratch.append(self.allocator, try self.visitDecoratorExpression(raw_idx));
         }
+    }
+
+    // 2) parameter decorator → __decorateParam(index, dec). 식은 목록 순서로 평가하고 적용은
+    //    뒤에서부터 하므로, tsc 처럼 뒤에 둬야 parameter → method 순서로 적용된다.
+    if (params.len > 0) {
+        try self.appendParamDecorators(&self.scratch, params);
     }
 
     const collected = self.scratch.items[scratch_top..];

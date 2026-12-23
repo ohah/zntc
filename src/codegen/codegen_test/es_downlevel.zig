@@ -139,13 +139,18 @@ test "ES2021: ||= no transform on es2021" {
 test "ES2016: ** to Math.pow" {
     var r = try e2eTarget(std.testing.allocator, "const x = a ** b;", .es2015);
     defer r.deinit();
-    try std.testing.expectEqualStrings("const x=Math.pow(a,b);", r.output);
+    // Either operand may be a BigInt, which `Math.pow` rejects.
+    try std.testing.expectEqualStrings("const x=__pow(Math,a,b);", r.output);
+
+    var number = try e2eTarget(std.testing.allocator, "const x = (+a) ** 2;", .es2015);
+    defer number.deinit();
+    try std.testing.expectEqualStrings("const x=Math.pow(+a,2);", number.output);
 }
 
 test "ES2016: **= to Math.pow assignment" {
     var r = try e2eTarget(std.testing.allocator, "a **= b;", .es2015);
     defer r.deinit();
-    try std.testing.expectEqualStrings("a=Math.pow(a,b);", r.output);
+    try std.testing.expectEqualStrings("a=__pow(Math,a,b);", r.output);
 }
 
 test "ES2016: **= member receiver 1회 평가" {

@@ -70,6 +70,7 @@ const HelperBit = enum {
     public_field,
     to_property_key,
     native_parameter_named_property,
+    pow,
 };
 
 const BitDef = struct {
@@ -121,6 +122,7 @@ const BIT_DEFS = [_]BitDef{
     .{ .bit = .public_field, .bases = &.{"__publicField"} },
     .{ .bit = .to_property_key, .bases = &.{"__toPropertyKey"} },
     .{ .bit = .native_parameter_named_property, .bases = &.{"__namedProperty"} },
+    .{ .bit = .pow, .bases = &.{"__pow"} },
     .{ .bit = .await_helper, .bases = &.{"__await"} },
     .{ .bit = .tdz, .bases = &.{"__tdz"} },
     .{ .bit = .read, .bases = &.{"__read"} },

@@ -600,6 +600,16 @@ test "Parser: duplicate param with rest in array (strict)" {
     try std.testing.expect(parser.errors.items.len > 0);
 }
 
+test "Parser: a class declaration needs a name" {
+    try expectParseError("class {}", .{ .message = "Identifier expected" });
+    try expectParseError("class extends Object {}", .{ .message = "Identifier expected" });
+}
+
+test "Parser: a strict pattern cannot bind eval or arguments by shorthand" {
+    try expectParseError("'use strict'; var { eval } = {};", .{ .message = "Assignment to 'eval' or 'arguments' is not allowed in strict mode" });
+    try expectParseError("'use strict'; const { arguments = 1 } = {};", .{ .message = "Assignment to 'eval' or 'arguments' is not allowed in strict mode" });
+}
+
 test "Parser: duplicate param within same destructuring (generator)" {
     // generator 함수에서도 destructuring 내 중복은 에러
     // function* f([a, a]) {} → a가 중복 (generator는 항상 중복 검사)

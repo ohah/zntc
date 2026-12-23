@@ -607,6 +607,8 @@ fn emitNamespaceIIFEInner(self: anytype, node: Node, namespace_idx: NodeIndex, p
     defer ns_export_map.deinit(self.allocator);
     if (body_node.tag == .block_statement) {
         const list = body_node.data.list;
+        // A nested namespace merges with this body's functions and classes.
+        self.collectDeclNames(list);
         const indices = self.ast.extra_data.items[list.start .. list.start + list.len];
         for (indices) |raw_idx| {
             const stmt_node = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));

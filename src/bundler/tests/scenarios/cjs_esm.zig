@@ -171,7 +171,8 @@ test "#4819 hostile: CJS wrapper parameter mangling stays disabled for direct ev
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "(exports,module)=>{") != null);
+    // Direct eval can also read the module's `this`, which an arrow does not have.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "function(exports,module){") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "eval(") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "module.exports") != null);
 }

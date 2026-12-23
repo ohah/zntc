@@ -650,6 +650,52 @@ pub fn isVarDeclPure(ast: *const Ast, node: Node, unresolved_globals: ?*const Gl
         if (init_idx.isNone()) continue;
         if (!isExprPureDepth(ast, init_idx, unresolved_globals, 0) and
             !isLocalBindingUpdate(ast, init_idx, unresolved_globals)) return false;
+        if (!isPatternReadPure(ast, ast.readExtraNode(de, 0), init_idx, unresolved_globals)) return false;
+    }
+    return true;
+}
+
+/// Reading a pattern can run an iterator, a getter or a default value, and it
+/// throws for null. Only the elements of a literal are known to do none of it.
+fn isPatternReadPure(ast: *const Ast, binding: NodeIndex, init_idx: NodeIndex, unresolved_globals: ?*const GlobalRefSet) bool {
+    if (binding.isNone()) return true;
+    const pattern = ast.getNode(binding);
+    if (pattern.tag != .array_pattern and pattern.tag != .object_pattern) return true;
+    var init = ast.getNode(init_idx);
+    while (init.tag == .parenthesized_expression) init = ast.getNode(init.data.unary.operand);
+
+    if (pattern.tag == .array_pattern) {
+        if (init.tag != .array_expression) return false;
+    } else {
+        if (init.tag != .object_expression) return false;
+        var properties = ast.iterateExtraList(init.data.list);
+        while (properties.next()) |index| {
+            const property = ast.getNode(index);
+            if (property.tag != .object_property) return false;
+            const key = ast.getNode(property.data.binary.left);
+            if (key.tag == .computed_property_key or std.mem.indexOf(u8, ast.getText(key.span), "__proto__") != null) return false;
+        }
+    }
+    var elements = ast.iterateExtraList(pattern.data.list);
+    while (elements.next()) |index| {
+        if (index.isNone()) continue;
+        const element = ast.getNode(index);
+        const target = switch (element.tag) {
+            .elision => continue,
+            .rest_element, .binding_rest_element, .spread_element => element.data.unary.operand,
+            .binding_property => blk: {
+                if (ast.getNode(element.data.binary.left).tag == .computed_property_key) return false;
+                break :blk if (element.data.binary.right.isNone()) element.data.binary.left else element.data.binary.right;
+            },
+            else => index,
+        };
+        const value = ast.getNode(target);
+        switch (value.tag) {
+            .binding_identifier => {},
+            .assignment_pattern => if (ast.getNode(value.data.binary.left).tag != .binding_identifier or
+                !isExprPureDepth(ast, value.data.binary.right, unresolved_globals, 0)) return false,
+            else => return false,
+        }
     }
     return true;
 }

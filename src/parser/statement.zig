@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const ast_mod = @import("ast.zig");
+const ast_walk = @import("ast_walk.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
 const NodeIndex = ast_mod.NodeIndex;
@@ -81,12 +82,30 @@ pub fn parse(self: *Parser) !NodeIndex {
     self.ast.jsx_pragma_runtime = self.scanner.jsx_runtime_pragma;
     self.ast.jsx_pragma_import_source = self.scanner.jsx_import_source_pragma;
 
+    if (self.writes_module_this and (self.has_module_syntax or self.is_known_module)) try writeModuleThis(self, stmts.items);
+    try @import("arguments_variable.zig").rename(self, &stmts);
+
     const list = try self.ast.addNodeList(stmts.items);
     return try self.ast.addNode(.{
         .tag = .program,
         .span = .{ .start = 0, .end = @intCast(self.scanner.source.len) },
         .data = .{ .list = list },
     });
+}
+
+/// 모듈 자신의 `this` 노드를 제자리에서 `void 0` 으로 바꾼다. program 노드보다 먼저 불러야
+/// 한다 — 마지막 노드가 program 이라는 약속을 새 노드가 깨지 않도록.
+fn writeModuleThis(self: *Parser, statements: []const NodeIndex) ParseError2!void {
+    var walker = try ast_walk.FileBodyWalker.init(self.allocator, &self.ast, statements);
+    defer walker.deinit();
+    while (try walker.next()) |item| {
+        const node = self.ast.getNode(item.index);
+        if (node.tag != .this_expression) continue;
+        const zero_text = try self.ast.addString("0");
+        const zero = try self.ast.addNode(.{ .tag = .numeric_literal, .span = zero_text, .data = .{ .none = 0 } });
+        const extra = try self.ast.addExtras(&.{ @backingInt(zero), @backingInt(Kind.kw_void) });
+        self.ast.nodes.items[@backingInt(item.index)] = .{ .tag = .unary_expression, .span = node.span, .data = .{ .extra = extra } };
+    }
 }
 
 /// statement position에서 lexical/function declaration 금지를 체크한 뒤 parseStatement 호출.
@@ -637,7 +656,9 @@ fn parseVariableDeclarator(self: *Parser) ParseError2!NodeIndex {
 }
 
 fn parseReturnStatement(self: *Parser) ParseError2!NodeIndex {
-    if (!self.ctx.in_function) {
+    if (self.in_static_initializer and !self.ctx.in_function) {
+        try self.addErrorCode(self.currentSpan(), "'return' outside of function", .return_outside_function);
+    } else if (!self.ctx.in_function and !self.is_commonjs) {
         try self.addModuleErrorCode(self.currentSpan(), "'return' outside of function", .return_outside_function);
     }
     const start = self.currentSpan().start;
@@ -821,7 +842,7 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
     self.for_loop_init = saved_for_loop_init;
     if (self.current() == .kw_in) {
         _ = try self.coverExpressionToAssignmentTarget(init_expr, true);
-        return parseForIn(self, start, init_expr);
+        return parseForIn(self, start, self.writtenTarget(init_expr));
     }
     if (self.current() == .kw_of) {
         // for (async of [1]) — 'async' 키워드가 for-of의 LHS로 사용되면 에러
@@ -841,7 +862,7 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
             }
         }
         _ = try self.coverExpressionToAssignmentTarget(init_expr, true);
-        return parseForOf(self, start, init_expr, is_await);
+        return parseForOf(self, start, self.writtenTarget(init_expr), is_await);
     }
     try self.expect(.semicolon); // for 헤더의 첫 번째 세미콜론 (ASI 금지, 7.9.2)
     return parseForRest(self, start, init_expr);

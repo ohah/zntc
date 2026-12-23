@@ -4083,10 +4083,8 @@ pub const SemanticAnalyzer = struct {
         );
         const saved_labels = self.saveLabelLen(); // label은 함수 경계를 넘지 못함
 
-        // 중복 파라미터 검증: generator/async는 항상 UniqueFormalParameters,
-        // 일반 함수는 strict mode에서만 (non-strict sloppy mode는 중복 허용)
-        const FnFlags = ast_mod.FunctionFlags;
-        if ((flags & FnFlags.is_async) != 0 or (flags & FnFlags.is_generator) != 0 or self.isCurrentStrict()) {
+        // 중복 파라미터는 strict mode 에서만 금지 (generator/async 도 같다)
+        if (self.isCurrentStrict()) {
             try checker.checkDuplicateParams(self.ast, params_list, &self.errors, self.allocator);
         }
 
@@ -4297,11 +4295,8 @@ pub const SemanticAnalyzer = struct {
         );
         const saved_labels = self.saveLabelLen();
 
-        // 중복 파라미터 검증: flags에서 async/generator 판별
-        const FnFlags = ast_mod.FunctionFlags;
-        const fn_is_async = (fn_flags & FnFlags.is_async) != 0;
-        const fn_is_generator = (fn_flags & FnFlags.is_generator) != 0;
-        if (fn_is_async or fn_is_generator or self.isCurrentStrict()) {
+        // 중복 파라미터는 strict mode 에서만 금지 (generator/async 도 같다)
+        if (self.isCurrentStrict()) {
             try checker.checkDuplicateParams(self.ast, params_list, &self.errors, self.allocator);
         }
 

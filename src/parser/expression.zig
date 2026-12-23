@@ -482,10 +482,12 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
         const left_start = self.ast.getNode(left).span.start;
         const operator = self.current();
         const flags: u16 = @backingInt(operator);
-        if (operator != .eq or self.ast.getNode(unwrapWriteTarget(self, left)).tag != .assignment_target_identifier)
-            left = unwrapWriteTarget(self, left);
+        const written = left;
+        left = if (operator == .eq) self.writtenTarget(left) else self.unwrapWriteTarget(left);
         try self.advance();
-        const right = try parseAssignmentExpression(self);
+        var right = try parseAssignmentExpression(self);
+        if (left != written and isParenthesizedName(self, written) and self.ast.isAnonymousFunctionDefinition(right))
+            right = try unnamedValue(self, right);
 
         // Inline scan: CJS pattern detection (module.exports = ..., exports.x = ...)
         if (self.enable_scan and self.scan_dead_depth == 0) {
@@ -502,15 +504,25 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
     return left;
 }
 
-/// `(x as any) ??= 1` and `(this.#n)++` write to the reference inside the
-/// parentheses or type assertion. Lowerings that pick a target by its kind must
-/// see that reference. A plain `(x) = function () {}` keeps its parentheses,
-/// because they stop the function from being named after `x`.
-fn unwrapWriteTarget(self: *const Parser, target: NodeIndex) NodeIndex {
-    var current = target;
-    while (!current.isNone() and self.ast.getNode(current).tag.isTransparentWrapper())
-        current = self.ast.getNode(current).data.unary.operand;
-    return current;
+/// Parentheses around the name stop `(x) ??= function () {}` from naming the
+/// function after `x`.
+fn isParenthesizedName(self: *const Parser, target: NodeIndex) bool {
+    var node = self.ast.getNode(target);
+    if (node.tag != .parenthesized_expression) return false;
+    while (node.tag == .parenthesized_expression) node = self.ast.getNode(node.data.unary.operand);
+    return node.tag == .assignment_target_identifier;
+}
+
+/// `(0, function () {})`: a comma expression never names its value.
+fn unnamedValue(self: *Parser, value: NodeIndex) ParseError2!NodeIndex {
+    const span = self.ast.getNode(value).span;
+    const zero_text = try self.ast.addString("0");
+    const zero = try self.ast.addNode(.{ .tag = .numeric_literal, .span = zero_text, .data = .{ .none = 0 } });
+    return self.ast.addNode(.{
+        .tag = .sequence_expression,
+        .span = span,
+        .data = .{ .list = try self.ast.addNodeList(&.{ zero, value }) },
+    });
 }
 
 fn parseConditionalExpression(self: *Parser) ParseError2!NodeIndex {
@@ -793,7 +805,7 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             // ++/-- operand는 유효한 assignment target이어야 함
             _ = try self.coverExpressionToAssignmentTarget(operand, true);
             {
-                const ue = try self.ast.addExtras(&.{ @backingInt(unwrapWriteTarget(self, operand)), @backingInt(kind) });
+                const ue = try self.ast.addExtras(&.{ @backingInt(self.unwrapWriteTarget(operand)), @backingInt(kind) });
                 return try self.ast.addNode(.{
                     .tag = .update_expression,
                     .span = .{ .start = start, .end = self.currentSpan().start },
@@ -866,7 +878,7 @@ fn parsePostfixExpression(self: *Parser) ParseError2!NodeIndex {
         const kind = self.current();
         try self.advance();
         {
-            const ue = try self.ast.addExtras(&.{ @backingInt(unwrapWriteTarget(self, expr)), @as(u32, @backingInt(kind)) | ast_mod.UnaryFlags.postfix });
+            const ue = try self.ast.addExtras(&.{ @backingInt(self.unwrapWriteTarget(expr)), @as(u32, @backingInt(kind)) | ast_mod.UnaryFlags.postfix });
             expr = try self.ast.addNode(.{
                 .tag = .update_expression,
                 .span = .{ .start = expr_start, .end = self.currentSpan().start },

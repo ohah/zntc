@@ -1705,7 +1705,7 @@ console.log(${sourceNames.join(', ')}, new Example().method(4), events.join(',')
 
       const runtime = spawnSync('node', [output], { encoding: 'utf8' });
       expect(runtime.status, runtime.stderr).toBe(0);
-      expect(runtime.stdout).toBe('7 8 9 10 5 method:method,param:method:0,class\n');
+      expect(runtime.stdout).toBe('7 8 9 10 5 param:method:0,method:method,class\n');
     });
   }
 

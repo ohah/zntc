@@ -200,7 +200,11 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     const has_super = !super_idx.isNone();
     const raw_name_idx = self.readNodeIdx(e, ast_mod.ClassExtra.name);
     var new_name = try self.visitNode(raw_name_idx);
-    const new_super = try self.visitNode(super_idx);
+    const new_super = if (heritageMovesWithKeys(self, source_idx, super_idx) and
+        classBodyHasFieldAndComputedKey(self, self.readNodeIdx(e, ast_mod.ClassExtra.body)))
+        try hoistHeritageBeforeKeys(self, source_idx, node.tag, super_idx, key_assigns)
+    else
+        try self.visitNode(super_idx);
     var prepared_wrapper_scope: ScopeId = .none;
     // 뒤에서 임시 이름으로 바꾸면 span 이 달라져 makeCurrentClassRef 가 심볼을 붙이지 않는다.
     try self.enterClassName(.{ .node = new_name, .self_symbol = self.class_self_symbol_map.get(@backingInt(source_idx)) });
@@ -296,6 +300,19 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             self.ast.nodes.items[@backingInt(body_idx)].data.list = try self.ast.addNodeList(members.items);
         }
     }
+    if (!self.options.unsupported.class_static_block) if (@import("../decorated_class_alias.zig").find(self, source_idx)) |known| {
+        const class_scope = self.outputOwnedScope(source_idx) orelse @panic("decorated class has no class scope");
+        const block_body = try self.ast.addNode(.{ .tag = .block_statement, .span = node.span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });
+        const block = try @import("../generated_static_block.zig").create(self, class_scope, block_body, node.span);
+        const assignment = try @import("../decorated_class_alias.zig").assign(self, known, try es_helpers.makeThisExpr(self, node.span), block.scope);
+        self.ast.nodes.items[@backingInt(block_body)].data.list = try self.ast.addNodeList(&.{try es_helpers.makeExprStmt(self, assignment, node.span)});
+        var members: std.ArrayList(NodeIndex) = .empty;
+        defer members.deinit(self.allocator);
+        try members.append(self.allocator, block.node);
+        var source_members = self.ast.iterateExtraList(self.ast.getNode(body_idx).data.list);
+        while (source_members.next()) |member| try members.append(self.allocator, member);
+        self.ast.nodes.items[@backingInt(body_idx)].data.list = try self.ast.addNodeList(members.items);
+    };
     const private_plan = self.options.unsupported.privateLoweringPlan();
     const lower_pm = private_plan.methods;
     const lower_pf = private_plan.fields;
@@ -463,7 +480,10 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
 
     // static field 를 class 밖으로 옮겨야 하는 조건은 instance field 와 같다 —
     // 옵션이 assign 의미론이거나, 타겟이 class field 를 모르거나 (#4629).
-    const lowers_static_fields = !self.options.use_define_for_class_fields or self.options.unsupported.class_field;
+    // They also move when the class's alias can only be set after the class.
+    const alias = @import("../decorated_class_alias.zig").find(self, source_idx);
+    const lowers_static_fields = !self.options.use_define_for_class_fields or self.options.unsupported.class_field or
+        (alias != null and self.options.unsupported.class_static_block);
     const lowers_static_blocks = self.options.unsupported.class_static_block;
     const initializer_class_scope = if (self.semantic_edit_enabled)
         self.outputOwnedScope(source_idx) orelse @panic("field initializer class has no exact scope")
@@ -720,6 +740,11 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                         }
                     }
                 }
+                if (alias) |known| if (self.options.unsupported.class_static_block) {
+                    const value = try self.makeUserRefNamedAtScope(self.ast.getText(self.ast.getNode(new_name).data.string_ref), new_name, generated_export_scope);
+                    const assignment = try @import("../decorated_class_alias.zig").assign(self, known, value, generated_export_scope);
+                    try post.append(self.allocator, try es_helpers.makeExprStmt(self, assignment, node.span));
+                };
                 try appendStaticStatements(
                     self,
                     &post,
@@ -737,6 +762,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             // #3/#4: private weakset 선언은 `let Foo = class {...}` 분해 앞에 와야 한다.
             const pending_start = self.pending_nodes.items.len;
             for (priv_pre_stmts.items) |stmt| try self.pending_nodes.append(self.allocator, stmt);
+            class_member_helpers.orderMembersForDecoration(member_decorators.items);
             const result = try self.transformExperimentalDecorators(
                 source_idx,
                 node,
@@ -1200,6 +1226,43 @@ pub fn hoistLegacyDecoratorComputedMethodKeys(
     return copied_class;
 }
 
+/// `class A extends f() { [g()] = 1 }` calls `f` first. Keys that move before
+/// the class take a heritage expression with them. Reading a name has no effect
+/// a key could observe, and a heritage that reads its own class always throws.
+fn heritageMovesWithKeys(self: *Transformer, source_idx: NodeIndex, heritage: NodeIndex) bool {
+    if (heritage.isNone()) return false;
+    switch (self.ast.getNode(heritage).tag) {
+        .identifier_reference, .null_literal => return false,
+        else => {},
+    }
+    const own_name = self.class_self_symbol_map.get(@backingInt(source_idx));
+    const nodes = ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, heritage) catch return false;
+    defer self.allocator.free(nodes);
+    for (nodes) |raw| {
+        if (self.ast.nodes.items[raw].tag != .identifier_reference) continue;
+        // A direct `eval` can name the class.
+        if (std.mem.eql(u8, self.ast.getText(self.ast.nodes.items[raw].data.string_ref), "eval")) return false;
+        if (own_name != null and self.getSymbolIdAt(@fromBackingInt(raw)) == own_name) return false;
+    }
+    return true;
+}
+
+fn hoistHeritageBeforeKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag, heritage: NodeIndex, key_assigns: *std.ArrayListUnmanaged(NodeIndex)) Error!NodeIndex {
+    const span = self.ast.getNode(heritage).span;
+    const evaluated = try @import("../es2015_class.zig").ES2015Class(Transformer).evaluateHeritageOutside(self, source_idx, heritage);
+    // The temp must not name an anonymous parent class.
+    const value = if (self.ast.isAnonymousFunctionDefinition(evaluated))
+        try self.ast.addListNode(.sequence_expression, span, try self.ast.addNodeList(&.{ try es_helpers.makeNumericLiteral(self, 0), evaluated }))
+    else
+        evaluated;
+    const captured = try captureHoistedClassComputedKey(self, value, span);
+    if (tag == .class_expression)
+        try key_assigns.append(self.allocator, captured.paren_assign)
+    else
+        try self.pending_nodes.append(self.allocator, try es_helpers.makeExprStmt(self, captured.paren_assign, span));
+    return makeClassComputedKeyRead(self, captured, span);
+}
+
 /// 모든 멤버의 computed 키를 소스 순서대로 temp 에 평가하고, 키를 `[_t]` 로 바꾼 새
 /// class_body 를 돌려준다. 대입은 클래스 **식**이면 `key_assigns`(쉼표 식)로, **선언**이면
 /// 앞 문장(pending_nodes)으로 낸다.
@@ -1304,6 +1367,11 @@ pub fn lowerClassWithPrehoistedKeys(
 
     var key_assigns: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer key_assigns.deinit(self.allocator);
+    const super_idx = self.readNodeIdx(node.data.extra, ast_mod.ClassExtra.super);
+    const new_super = if (heritageMovesWithKeys(self, source_idx, super_idx))
+        try hoistHeritageBeforeKeys(self, source_idx, node.tag, super_idx, &key_assigns)
+    else
+        super_idx;
     const new_body = try hoistAllComputedKeys(self, source_idx, node.tag, body_idx, &key_assigns);
     // These expression fragments are emitted before the reconstructed class.
     // Their exact cloned reads now execute in the known enclosing scope.
@@ -1315,6 +1383,7 @@ pub fn lowerClassWithPrehoistedKeys(
 
     var slots: [8]u32 = undefined;
     for (0..8) |k| slots[k] = self.ast.extra_data.items[node.data.extra + k];
+    slots[ast_mod.ClassExtra.super] = @backingInt(new_super);
     slots[ast_mod.ClassExtra.body] = @backingInt(new_body);
     const new_extra = try self.ast.addExtras(&slots);
     const result = try lower(self, source_idx, .{ .tag = node.tag, .span = node.span, .data = .{ .extra = new_extra } });

@@ -316,6 +316,18 @@ pub fn constInlineValue(self: anytype, idx: NodeIndex) ?ConstValue {
     return meta.const_values.get(sid);
 }
 
+/// `(f) = function () {}` leaves the function unnamed while `f = function () {}`
+/// names it, so these parentheses are the program's.
+pub fn targetParensDecideName(self: anytype, target: NodeIndex, value: NodeIndex) bool {
+    if (target.isNone() or self.ast.getNode(target).tag != .parenthesized_expression) return false;
+    const inner = skipTransparent(self, target);
+    if (inner.isNone()) return false;
+    return switch (self.ast.getNode(inner).tag) {
+        .identifier_reference, .assignment_target_identifier => self.ast.isAnonymousFunctionDefinition(value),
+        else => false,
+    };
+}
+
 pub fn emitAssignment(self: anytype, node: Node, level: Level, flags: ExprFlags) !void {
     _ = level; // PR6: wrap = level.gte(.assign)
     try self.addSourceMapping(node.span);
@@ -324,8 +336,11 @@ pub fn emitAssignment(self: anytype, node: Node, level: Level, flags: ExprFlags)
     // `(void 0) = x` SyntaxError 가 되므로 emitStaticMember 가 재작성을 건너뛰게 한다.
     // emitStaticMember 가 진입 즉시 리셋하므로 중첩 object 위치(rvalue)는 영향 없음.
     self.member_assign_target = true;
+    const keep_parens = targetParensDecideName(self, node.data.binary.left, node.data.binary.right);
+    if (keep_parens) try self.writeByte('(');
     // 우결합: left = .assign, right = .assign.lower()(= .yield, esbuild LAssign-1=LYield)
     try self.emitExpr(node.data.binary.left, .assign, child_flags);
+    if (keep_parens) try self.writeByte(')');
     self.member_assign_target = false;
     try self.writeSpace();
     if (node.data.binary.flags != 0) {

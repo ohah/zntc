@@ -114,6 +114,7 @@ pub fn transform(self: anytype) Error!NodeIndex {
 
     try @import("../es2015_generator.zig").ES2015Generator(@TypeOf(self.*)).appendAnnexBVariableStorage(self, root);
     try @import("../parameter_environment.zig").prependBodyFunctionNames(self, root);
+    try @import("../async_parameter_rejection.zig").apply(self, root);
 
     // Pass 2: ES2015 params lowering 일괄 적용
     // #4251: object rest 가 든 param (`{a, ...r}`, ES2018) 은 default_params 지원
@@ -127,6 +128,7 @@ pub fn transform(self: anytype) Error!NodeIndex {
         defer pass2_scope.end();
         try lowerAllFunctionParams(self, root);
     }
+    try @import("../async_parameter_rejection.zig").forwardArgumentsToEval(self, root);
 
     var finalize_scope = profile.begin(.transform_finalize);
     defer finalize_scope.end();

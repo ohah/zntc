@@ -258,6 +258,12 @@ pub fn visitExportAllDeclaration(self: *Transformer, node: Node) Error!NodeIndex
     });
 }
 
+fn runtimeDeclarationName(self: *const Transformer, declaration: NodeIndex) NodeIndex {
+    const node = self.ast.getNode(declaration);
+    if (node.tag == .ts_module_declaration) return node.data.binary.left;
+    return self.ast.readExtraNode(node.data.extra, ast_mod.EnumExtra.name);
+}
+
 /// export_named_declaration: `module_parser.ExportNamedExtras` 참고.
 /// attrs 는 string literal 쌍이라 visit 불필요 — 원본 리스트 그대로 전달.
 pub fn visitExportNamedDeclaration(self: *Transformer, node: Node) Error!NodeIndex {
@@ -265,8 +271,11 @@ pub fn visitExportNamedDeclaration(self: *Transformer, node: Node) Error!NodeInd
     if (try @import("../module_lexical_initialization.zig").declarationNeedsPatternInitialization(self, x.decl))
         return @import("../module_lexical_initialization.zig").lowerExportedPattern(self, x.decl, node.span);
     const new_decl = try self.visitNode(x.decl);
-    if (self.semantic_edit_enabled and !new_decl.isNone() and self.ast.getNode(new_decl).tag == .ts_enum_declaration) {
-        const enum_name = self.ast.readExtraNode(self.ast.getNode(new_decl).data.extra, ast_mod.EnumExtra.name);
+    // A namespace merged with an enum writes to the enum's storage binding.
+    if (self.semantic_edit_enabled and !new_decl.isNone() and
+        (self.ast.getNode(new_decl).tag == .ts_enum_declaration or self.ast.getNode(new_decl).tag == .ts_module_declaration))
+    {
+        const enum_name = runtimeDeclarationName(self, new_decl);
         const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
         const module_level = !self.current_scope.isNone() and
             (scopes[self.current_scope.toIndex()].kind == .global or scopes[self.current_scope.toIndex()].kind == .module);
@@ -276,7 +285,7 @@ pub fn visitExportNamedDeclaration(self: *Transformer, node: Node) Error!NodeInd
                 const storage = self.enum_outer_storage_bindings.get(id) orelse @panic("exported enum has no actual declaration");
                 const local = try es_helpers.makeExactSyntheticRefFromSpan(self, self.ast.getNode(storage).data.string_ref);
                 try self.addSyntheticRefInScope(local, @fromBackingInt(id), self.current_scope, .{ .read = true });
-                const original_name = self.ast.readExtraNode(self.ast.getNode(x.decl).data.extra, ast_mod.EnumExtra.name);
+                const original_name = runtimeDeclarationName(self, x.decl);
                 const exported = try es_helpers.makePropertyNameFromSpan(self, self.ast.getNode(original_name).data.string_ref);
                 const specifier = try self.ast.addNode(.{ .tag = .export_specifier, .span = node.span, .data = .{ .binary = .{ .left = local, .right = exported, .flags = 0 } } });
                 const list = try self.ast.addNodeList(&.{specifier});

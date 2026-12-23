@@ -442,6 +442,7 @@ pub fn parseBindingProperty(self: *Parser) ParseError2!NodeIndex {
         if (next == .comma or next == .r_curly or next == .eq) {
             // shorthand property
             try self.checkIdentifierKeywordUse(id_span);
+            if (self.current() == .identifier) try self.checkStrictBinding(id_span);
             try self.advance();
             const key = try self.ast.addNode(.{
                 .tag = .binding_identifier,

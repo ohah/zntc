@@ -1227,16 +1227,46 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             return emitBindingPatternStatements(self, node, rhs, span, context, preparation, out);
         }
 
+        /// `(value === null || value === void 0) && (void 0)()` throws the
+        /// TypeError of a pattern applied to null or undefined.
+        ///
+        /// RequireObjectCoercible has no iterator/Symbol dependency. Strict
+        /// checks also retain HTMLDDA's distinct, non-nullish behavior.
+        fn requireObjectCoercible(self: *Transformer, value: NodeIndex, same_value: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+            const is_null = try self.ast.addNode(.{ .tag = .binary_expression, .span = span, .data = .{ .binary = .{ .left = value, .right = try es_helpers.makeNullLiteral(self), .flags = @backingInt(token_mod.Kind.eq3) } } });
+            const is_void = try self.ast.addNode(.{ .tag = .binary_expression, .span = span, .data = .{ .binary = .{ .left = same_value, .right = try es_helpers.makeVoidZero(self, span), .flags = @backingInt(token_mod.Kind.eq3) } } });
+            const nullish = try self.ast.addNode(.{ .tag = .logical_expression, .span = span, .data = .{ .binary = .{ .left = is_null, .right = is_void, .flags = @backingInt(token_mod.Kind.pipe2) } } });
+            const fail = try es_helpers.makeCallExpr(self, try es_helpers.makeVoidZero(self, span), &.{}, span);
+            return self.ast.addNode(.{ .tag = .logical_expression, .span = span, .data = .{ .binary = .{ .left = nullish, .right = fail, .flags = @backingInt(token_mod.Kind.amp2) } } });
+        }
+
+        /// A pattern's first property read throws for null and undefined. An
+        /// empty pattern reads nothing, and a computed key runs before the read.
+        fn objectPatternCheck(self: *Transformer, pattern: Node, ref_span: Span, span: Span, identity: es_helpers.TempIdentityCapture) Transformer.Error!?NodeIndex {
+            const split = self.ast.nodeListSplitRest(pattern.data.list);
+            if (split.elements.len == 0) {
+                if (split.rest_operand != null) return null;
+            } else {
+                const first = self.ast.getNode(@fromBackingInt(split.elements[0]));
+                if (first.data.binary.left.isNone() or self.ast.getNode(first.data.binary.left).tag != .computed_property_key) return null;
+            }
+            return try requireObjectCoercible(
+                self,
+                try makeDestructuringTempReadWithIdentity(self, ref_span, identity),
+                try makeDestructuringTempReadWithIdentity(self, ref_span, identity),
+                span,
+            );
+        }
+
         fn emitObjectBindingStatements(self: *Transformer, pattern: Node, rhs: NodeIndex, span: Span, context: BindingPatternContext, comptime preparation: PatternPreparation, out: *std.ArrayList(NodeIndex)) Transformer.Error!void {
             const identity = try reservePatternTemp(self, span, context.output_scope);
             try appendPatternExpression(self, out, try es_helpers.makeAssignExpr(self, try patternTempRef(self, identity, context.use_scope, span, true), rhs, span, 0), span);
-            // RequireObjectCoercible has no iterator/Symbol dependency. Strict
-            // checks also retain HTMLDDA's distinct, non-nullish behavior.
-            const is_null = try self.ast.addNode(.{ .tag = .binary_expression, .span = span, .data = .{ .binary = .{ .left = try patternTempRef(self, identity, context.use_scope, span, false), .right = try es_helpers.makeNullLiteral(self), .flags = @backingInt(token_mod.Kind.eq3) } } });
-            const is_void = try self.ast.addNode(.{ .tag = .binary_expression, .span = span, .data = .{ .binary = .{ .left = try patternTempRef(self, identity, context.use_scope, span, false), .right = try es_helpers.makeVoidZero(self, span), .flags = @backingInt(token_mod.Kind.eq3) } } });
-            const nullish = try self.ast.addNode(.{ .tag = .logical_expression, .span = span, .data = .{ .binary = .{ .left = is_null, .right = is_void, .flags = @backingInt(token_mod.Kind.pipe2) } } });
-            const fail = try es_helpers.makeCallExpr(self, try es_helpers.makeVoidZero(self, span), &.{}, span);
-            try appendPatternExpression(self, out, try self.ast.addNode(.{ .tag = .logical_expression, .span = span, .data = .{ .binary = .{ .left = nullish, .right = fail, .flags = @backingInt(token_mod.Kind.amp2) } } }), span);
+            try appendPatternExpression(self, out, try requireObjectCoercible(
+                self,
+                try patternTempRef(self, identity, context.use_scope, span, false),
+                try patternTempRef(self, identity, context.use_scope, span, false),
+                span,
+            ), span);
             const split = self.ast.nodeListSplitRest(pattern.data.list);
             const length = split.elements.len;
             const rest = split.rest_operand;
@@ -1311,6 +1341,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             identity: es_helpers.TempIdentityCapture,
             comptime preparation: PatternPreparation,
         ) Transformer.Error!void {
+            if (try objectPatternCheck(self, pattern, ref_span, span, identity)) |check| try self.scratch.append(self.allocator, check);
             const opd_start = pattern.data.list.start;
             const split = self.ast.nodeListSplitRest(pattern.data.list);
             const non_rest_len: u32 = @intCast(split.elements.len);
@@ -1588,6 +1619,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             span: Span,
             identity: es_helpers.TempIdentityCapture,
         ) Transformer.Error!void {
+            if (try objectPatternCheck(self, target, ref_span, span, identity)) |check| try self.scratch.append(self.allocator, check);
             const oa_start = target.data.list.start;
             const split = self.ast.nodeListSplitRest(target.data.list);
             const non_rest_len: u32 = @intCast(split.elements.len);
@@ -1685,8 +1717,14 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             }
 
             if (split.rest_operand) |rest_inner| {
-                const rest_assign = try buildRestAssignment(self, rest_inner, ref_span, exclude_keys.items, span, identity);
-                try self.scratch.append(self.allocator, rest_assign);
+                switch (self.ast.getNode(rest_inner).tag) {
+                    // `{...this.#x}` and `{...super.x}` are written through a helper.
+                    .private_field_expression, .static_member_expression, .computed_member_expression => {
+                        const call = try makeRestCall(self, ref_span, exclude_keys.items, span, identity);
+                        try emitTargetAssignOrRecurse(self, rest_inner, call, span, identity.owner_scope);
+                    },
+                    else => try self.scratch.append(self.allocator, try buildRestAssignment(self, rest_inner, ref_span, exclude_keys.items, span, identity)),
+                }
                 self.runtime_helpers.rest = true;
             }
         }
@@ -1844,6 +1882,10 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
         }
 
         fn emitObjectPatternDeclarators(self: *Transformer, pattern: Node, ref_span: Span, span: Span, decl_kind: ast_mod.VariableDeclarationKind, root_identity: es_helpers.TempIdentityCapture) Transformer.Error!void {
+            if (try objectPatternCheck(self, pattern, ref_span, span, root_identity)) |check| {
+                const unused = try makeDestructuringTempBinding(self, try es_helpers.makeTempVarSpan(self), decl_kind);
+                try self.scratch.append(self.allocator, try es_helpers.makeDeclarator(self, unused.binding, check, span));
+            }
             const opd_start = pattern.data.list.start;
             const split = self.ast.nodeListSplitRest(pattern.data.list);
 
@@ -2363,6 +2405,16 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             comptime preparation: PatternPreparation,
         ) Transformer.Error!RestCallParts {
             const binding = try patternChild(self, rest_idx, preparation);
+            return .{ .binding = binding, .call = try makeRestCall(self, ref_span, exclude_keys, span, identity) };
+        }
+
+        fn makeRestCall(
+            self: *Transformer,
+            ref_span: Span,
+            exclude_keys: []const NodeIndex,
+            span: Span,
+            identity: es_helpers.TempIdentityCapture,
+        ) Transformer.Error!NodeIndex {
             const rest_callee = try es_helpers.makeRuntimeHelperRef(self, "__rest");
             const ref = try makeDestructuringTempReadWithIdentity(self, ref_span, identity);
 
@@ -2377,8 +2429,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 .span = span,
                 .data = .{ .list = arr_list },
             });
-            const call = try es_helpers.makeCallExpr(self, rest_callee, &.{ ref, arr_node }, span);
-            return .{ .binding = binding, .call = call };
+            return es_helpers.makeCallExpr(self, rest_callee, &.{ ref, arr_node }, span);
         }
 
         /// rest = __rest(_ref, [...]) declarator (declaration 컨텍스트).

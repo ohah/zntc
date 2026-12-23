@@ -3,7 +3,7 @@
 /// 런타임 헬퍼 사용 추적 비트맵.
 /// transformer가 각 변환 시 해당 비트를 설정하고,
 /// 번들러 emitter가 필요한 헬퍼만 출력에 주입한다.
-pub const RuntimeHelpers = packed struct(u32) {
+pub const RuntimeHelpers = packed struct(u64) {
     /// __async: async/await -> generator wrapper (ES2017)
     async_helper: bool = false,
     /// __extends: class 상속 prototype chain (ES2015)
@@ -71,10 +71,13 @@ pub const RuntimeHelpers = packed struct(u32) {
     to_property_key: bool = false,
     /// Preserve NamedEvaluation after native-parameter arrows are wrapped for dynamic keys.
     native_parameter_named_property: bool = false,
+    /// __pow: `a ** b` whose operands may be BigInts.
+    pow: bool = false,
+    _padding: u31 = 0,
 
     /// 어떤 helper flag 라도 set 됐는지 - emitter 의 prepend 분기에서 빈 helper 시
     /// no-op 결정에 사용.
     pub fn hasAny(self: @This()) bool {
-        return @as(u32, @bitCast(self)) != 0;
+        return @as(u64, @bitCast(self)) != 0;
     }
 };

@@ -1285,10 +1285,24 @@ test "SemanticAnalyzer: let inside async function is valid" {
     try std.testing.expect(ana.errors.items.len == 0);
 }
 
-test "SemanticAnalyzer: generator duplicate params is error" {
-    // function* g(a, a) {}
-    // generator는 UniqueFormalParameters 적용 — 중복 파라미터 에러
-    var scanner = try Scanner.init(std.testing.allocator, "function* g(a, a) {}");
+test "SemanticAnalyzer: strict generator duplicate params is error" {
+    // 선언은 일반 FormalParameters 라서 strict 코드에서만 중복이 오류다.
+    var scanner = try Scanner.init(std.testing.allocator, "'use strict'; function* g(a, a) {}");
+    defer scanner.deinit();
+    var parser = Parser.init(std.testing.allocator, &scanner);
+    defer parser.deinit();
+    _ = try parser.parse();
+
+    var ana = SemanticAnalyzer.init(std.testing.allocator, &parser.ast);
+    defer ana.deinit();
+    ana.is_strict_mode = parser.is_strict_mode;
+    try ana.analyze();
+
+    try std.testing.expect(ana.errors.items.len > 0);
+}
+
+test "SemanticAnalyzer: sloppy generator and async function may repeat a parameter" {
+    var scanner = try Scanner.init(std.testing.allocator, "function* g(a, a) {} async function f(a, a) {}");
     defer scanner.deinit();
     var parser = Parser.init(std.testing.allocator, &scanner);
     defer parser.deinit();
@@ -1298,13 +1312,11 @@ test "SemanticAnalyzer: generator duplicate params is error" {
     defer ana.deinit();
     try ana.analyze();
 
-    try std.testing.expect(ana.errors.items.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), ana.errors.items.len);
 }
 
-test "SemanticAnalyzer: async function duplicate params is error" {
-    // async function f(a, a) {}
-    // async function은 UniqueFormalParameters 적용 — 중복 파라미터 에러
-    var scanner = try Scanner.init(std.testing.allocator, "async function f(a, a) {}");
+test "SemanticAnalyzer: strict async function duplicate params is error" {
+    var scanner = try Scanner.init(std.testing.allocator, "'use strict'; async function f(a, a) {}");
     defer scanner.deinit();
     var parser = Parser.init(std.testing.allocator, &scanner);
     defer parser.deinit();
@@ -1312,6 +1324,7 @@ test "SemanticAnalyzer: async function duplicate params is error" {
 
     var ana = SemanticAnalyzer.init(std.testing.allocator, &parser.ast);
     defer ana.deinit();
+    ana.is_strict_mode = parser.is_strict_mode;
     try ana.analyze();
 
     try std.testing.expect(ana.errors.items.len > 0);

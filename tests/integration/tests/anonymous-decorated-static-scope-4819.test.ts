@@ -88,7 +88,7 @@ const cases = [
       '}',
       "console.log(events.join(','));",
     ].join('\n'),
-    expected: 'field,member:method,property:value,class:1,parameter:0\n',
+    expected: 'field,member:method,property:value,parameter:0,class:1\n',
   },
 ] as const;
 

@@ -151,6 +151,11 @@ const MODULES = [_]HelperModule{
         .body = .{ .plain = rt.TO_PROPERTY_KEY_RUNTIME, .min = rt.TO_PROPERTY_KEY_RUNTIME_MIN },
     },
     .{
+        .short = "pow",
+        .helpers = &.{"__pow"},
+        .body = .{ .plain = rt.POW_RUNTIME, .min = rt.POW_RUNTIME_MIN },
+    },
+    .{
         .short = "values",
         .helpers = &.{"__values"},
         .body = .{ .plain = rt.VALUES_RUNTIME, .min = rt.VALUES_RUNTIME_MIN },

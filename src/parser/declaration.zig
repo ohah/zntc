@@ -359,9 +359,18 @@ pub fn parseClassExpression(self: *Parser) ParseError2!NodeIndex {
     return parseClassWithDecorators(self, .class_expression, .{ .start = 0, .len = 0 });
 }
 
-/// class 선언/표현식을 파싱한다.
-/// extra = [name, super_class, body, type_params, implements_start, implements_len, deco_start, deco_len]
+/// `export default class {}` 의 class 선언 — 선언 중 유일하게 이름을 생략할 수 있다.
+pub fn parseDefaultExportClass(self: *Parser, decorators: NodeList) ParseError2!NodeIndex {
+    return parseClass(self, .class_declaration, decorators, .optional);
+}
+
+/// class 선언/표현식을 파싱한다. 선언은 이름이 필수다.
 pub fn parseClassWithDecorators(self: *Parser, tag: Tag, decorators: NodeList) ParseError2!NodeIndex {
+    return parseClass(self, tag, decorators, if (tag == .class_declaration) .required else .optional);
+}
+
+/// extra = [name, super_class, body, type_params, implements_start, implements_len, deco_start, deco_len]
+fn parseClass(self: *Parser, tag: Tag, decorators: NodeList, name_rule: enum { required, optional }) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.advance(); // skip 'class'
 
@@ -384,6 +393,8 @@ pub fn parseClassWithDecorators(self: *Parser, tag: Tag, decorators: NodeList) P
         self.current().canBeFlowDeclName())
     {
         name = try self.parseBindingIdentifier();
+    } else if (name_rule == .required) {
+        try self.addErrorCode(self.currentSpan(), "Identifier expected", .identifier_expected);
     }
 
     // TS 제네릭 파라미터: class Foo<T> { }
@@ -827,7 +838,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
                 }
             }
             self.has_simple_params = self.checkSimpleParams(param_top);
-            try self.checkDuplicateParams(param_top);
+            try self.checkUniqueFormalParams(param_top);
             body = try self.parseFunctionBodyExpr();
             self.restoreFunctionContext(saved_ctx);
         } else {

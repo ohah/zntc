@@ -152,7 +152,7 @@ fn visitEnumMembers(self: *Transformer, node: Node) Error!ast_mod.NodeList {
     const e = node.data.extra;
     const list: ast_mod.NodeList = .{ .start = self.readU32(e, 1), .len = self.readU32(e, 2) };
     const id = enumNameAndSymbol(self, node) orelse return self.visitExtraList(list);
-    const prior_index = findEnumDecl(self.enum_values.items, id.name, id.sym);
+    const prior_index = findEnumDecl(self.enum_values.items, id.name, id.sym, namespaceMemberId(self, id.name, id.sym));
     const prior_len = if (prior_index) |pi| self.enum_values.items[pi].members.len else 0;
     var ev = try evaluateEnum(self, node, if (prior_index) |pi| self.enum_values.items[pi].members else &.{});
     defer ev.deinit(self.allocator);
@@ -293,9 +293,46 @@ fn enumMemberKeyName(self: *const Transformer, key_idx: NodeIndex) ?[]const u8 {
 }
 
 /// 같은 enum 의 앞선 선언(병합, #5601) 멤버를 찾는다.
-fn findEnumDecl(list: []const ConstEnumDecl, name: []const u8, sym: ?u32) ?usize {
+fn findEnumDecl(list: []const ConstEnumDecl, name: []const u8, sym: ?u32, namespace_member: ?u32) ?usize {
     for (list, 0..) |decl, i| {
         if (enumDeclMatches(decl, name, sym)) return i;
+        if (namespace_member != null and decl.namespace_member_id == namespace_member) return i;
+    }
+    return null;
+}
+
+/// The SymbolId that stands for an exported enum in every block of its merged namespace.
+fn namespaceMemberId(self: *const Transformer, name: []const u8, sym: ?u32) ?u32 {
+    const sid = sym orelse return null;
+    if (sid >= self.symbols.len or !self.symbols[sid].isExported() or self.namespace_export_frames.items.len == 0) return null;
+    return namespaceMember(self, self.namespace_export_frames.items[self.namespace_export_frames.items.len - 1].owner_symbol_id orelse return null, name);
+}
+
+/// `M.E` in any block of the namespace that exports `M`.
+fn namespaceMemberAt(self: *const Transformer, idx: NodeIndex) ?u32 {
+    const node = self.ast.getNode(idx);
+    switch (node.tag) {
+        .identifier_reference => {
+            const sid = self.getSymbolIdAt(idx) orelse return null;
+            if (self.namespace_declaration_owners) |owners| return owners.get(sid) orelse sid;
+            return sid;
+        },
+        .static_member_expression => {
+            const property = self.readNodeIdx(node.data.extra, 1);
+            if (property.isNone() or self.ast.getNode(property).tag != .identifier_reference) return null;
+            const owner = namespaceMemberAt(self, self.readNodeIdx(node.data.extra, 0)) orelse return null;
+            return namespaceMember(self, owner, self.ast.getText(self.ast.getNode(property).span));
+        },
+        else => return null,
+    }
+}
+
+fn namespaceMember(self: *const Transformer, owner: u32, name: []const u8) ?u32 {
+    const members = self.namespace_member_owners orelse return null;
+    var it = members.iterator();
+    while (it.next()) |member| {
+        if (member.value_ptr.* != owner or member.key_ptr.* >= self.symbols.len) continue;
+        if (std.mem.eql(u8, self.ast.getText(self.symbols[member.key_ptr.*].name), name)) return member.key_ptr.*;
     }
     return null;
 }
@@ -381,6 +418,8 @@ fn storeEnumValues(self: *Transformer, list: *std.ArrayList(ConstEnumDecl), node
         freeMembers(self.allocator, list.items[pi].members);
         self.allocator.free(list.items[pi].members);
         list.items[pi].members = members_owned;
+        // Another block of the namespace declares its own binding for the enum.
+        list.items[pi].symbol_id = self.getSymbolIdAt(name_idx);
         return;
     }
     errdefer {
@@ -389,12 +428,14 @@ fn storeEnumValues(self: *Transformer, list: *std.ArrayList(ConstEnumDecl), node
     }
     const owned_enum_name = try self.allocator.dupe(u8, self.ast.getText(self.ast.getNode(name_idx).span));
     errdefer self.allocator.free(owned_enum_name);
+    const symbol_id = self.getSymbolIdAt(name_idx);
     // shadowing 안전을 위해 enum binding 의 symbol_id 보관. visitMemberExpression 에서
     // identifier_reference.symbol_id == decl.symbol_id 일 때만 인라인.
     try list.append(self.allocator, .{
         .name = owned_enum_name,
         .members = members_owned,
-        .symbol_id = self.getSymbolIdAt(name_idx),
+        .symbol_id = symbol_id,
+        .namespace_member_id = namespaceMemberId(self, owned_enum_name, symbol_id),
     });
 }
 
@@ -410,7 +451,7 @@ fn enumNameAndSymbol(self: *const Transformer, node: Node) ?struct { name: []con
 /// 평가 불가 expression 이 있으면 해당 enum 전체 등록을 건너뜀 (인라인 미동작 → 기존 동작 유지).
 fn collectConstEnum(self: *Transformer, node: Node) Error!void {
     const id = enumNameAndSymbol(self, node) orelse return;
-    const prior_index = findEnumDecl(self.const_enums.items, id.name, id.sym);
+    const prior_index = findEnumDecl(self.const_enums.items, id.name, id.sym, namespaceMemberId(self, id.name, id.sym));
     const prior: []const ConstEnumMember = if (prior_index) |pi| self.const_enums.items[pi].members else &.{};
     var ev = try evaluateEnum(self, node, prior);
     defer ev.deinit(self.allocator);
@@ -573,11 +614,11 @@ fn tryEvalEnumMemberAccess(self: *const Transformer, node: Node, ctx: ConstEnumE
     if (obj_idx.isNone() or prop_idx.isNone()) return null;
 
     const obj_node = self.ast.getNode(obj_idx);
+    const prop_name = (memberPropertyName(self, node.tag, prop_idx)) orelse return null;
+    if (obj_node.tag == .static_member_expression) return namespacedConstEnumValue(self, obj_idx, prop_name);
     if (obj_node.tag != .identifier_reference) return null;
     const obj_name = self.ast.getText(obj_node.span);
     const obj_sym = self.getSymbolIdAt(obj_idx);
-
-    const prop_name = (memberPropertyName(self, node.tag, prop_idx)) orelse return null;
 
     // 현재 collecting 중인 enum self-reference (예: `Other.X` from inside Other 정의)
     if (matchesEnumName(ctx.current_name, ctx.current_symbol_id, obj_name, obj_sym) or
@@ -622,7 +663,10 @@ pub fn tryInlineConstEnumMember(self: *Transformer, node: Node) Error!?NodeIndex
 
     const obj_node = self.ast.getNode(obj_idx);
     const prop_name = memberPropertyName(self, node.tag, prop_idx) orelse return null;
-    if (obj_node.tag == .static_member_expression) return inlineNamespacedConstEnumMember(self, obj_idx, prop_name, node.span);
+    if (obj_node.tag == .static_member_expression) {
+        const value = namespacedConstEnumValue(self, obj_idx, prop_name) orelse return null;
+        return try makeConstEnumLiteralNode(self, value, node.span);
+    }
     if (obj_node.tag != .identifier_reference) return null;
     const obj_name = self.ast.getText(obj_node.span);
     const obj_sym = self.getSymbolIdAt(obj_idx);
@@ -640,8 +684,12 @@ pub fn tryInlineConstEnumMember(self: *Transformer, node: Node) Error!?NodeIndex
 /// `N.E.A` / `O.I.E["B"]`: the object is a static member chain rooted at the
 /// namespace binding that declared const enum `E` (#5600). The const enum
 /// declaration itself is erased, so inlining is the only way the read works.
-fn inlineNamespacedConstEnumMember(self: *Transformer, obj_idx: NodeIndex, prop_name: []const u8, span: Span) Error!?NodeIndex {
+fn namespacedConstEnumValue(self: *const Transformer, obj_idx: NodeIndex, prop_name: []const u8) ?ConstEnumValue {
     if (self.namespaced_const_enums.items.len == 0) return null;
+    if (namespaceMemberAt(self, obj_idx)) |member| for (self.const_enums.items) |decl| {
+        if (decl.namespace_member_id != member) continue;
+        for (decl.members) |m| if (cooked_name.eql(m.name, prop_name)) return m.value;
+    };
     var segments: [16][]const u8 = undefined;
     var count: usize = 0;
     var cursor = obj_idx;
@@ -690,10 +738,9 @@ fn inlineNamespacedConstEnumMember(self: *Transformer, obj_idx: NodeIndex, prop_
         }
         if (!matched or rest.len != 0) continue;
         if (entry.root_symbol_id != null and root_sym != null and entry.root_symbol_id.? != root_sym.?) continue;
-        const decl_index = findEnumDecl(self.const_enums.items, entry.enum_name, entry.enum_symbol_id) orelse continue;
+        const decl_index = findEnumDecl(self.const_enums.items, entry.enum_name, entry.enum_symbol_id, null) orelse continue;
         for (self.const_enums.items[decl_index].members) |m| {
-            if (!cooked_name.eql(m.name, prop_name)) continue;
-            return try makeConstEnumLiteralNode(self, m.value, span);
+            if (cooked_name.eql(m.name, prop_name)) return m.value;
         }
     }
     return null;
@@ -716,7 +763,7 @@ fn memberPropertyName(self: *const Transformer, member_tag: Tag, prop_idx: NodeI
 /// (semantic analyzer 가 비활성인 테스트 환경에서도 동작하도록 fallback.)
 fn enumDeclMatches(decl: ConstEnumDecl, ref_name: []const u8, ref_sym: ?u32) bool {
     if (decl.symbol_id != null and ref_sym != null) {
-        return decl.symbol_id.? == ref_sym.?;
+        return decl.symbol_id.? == ref_sym.? or decl.namespace_member_id == ref_sym;
     }
     return std.mem.eql(u8, decl.name, ref_name);
 }

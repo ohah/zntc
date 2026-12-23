@@ -68,6 +68,7 @@ pub fn init(
         .cjs => {
             parser.is_module = false;
             scanner.is_module = false;
+            parser.is_commonjs = true;
         },
         .unknown => if (!parser.is_module) {
             parser.is_module = true;
@@ -79,6 +80,10 @@ pub fn init(
             scanner.is_module = true;
         },
     }
+    parser.writes_module_this = true;
+    parser.is_known_module = module.def_format.isNodeEsm();
+    // 번들은 CommonJS 파일을 strict 코드 안에 넣기도 한다. 거기서는 `var arguments` 가 오류다.
+    parser.moves_function_code = true;
     // Inline scanning: 파서가 AST를 구축하면서 import/export 레코드를 동시 수집
     parser.enable_scan = true;
     // require.context 등 build-time 정적 평가용 define entries 전달 (#1579 Phase 2.6)

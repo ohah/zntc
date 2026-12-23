@@ -322,6 +322,34 @@ pub fn ES2015Class(comptime Transformer: type) type {
             }
         }
 
+        /// The declaration's inner name stays in the class function. Reads that
+        /// left it with the heritage use the outer binding.
+        fn useOuterClassName(self: *Transformer, output: NodeIndex, outer_id: ?u32) Transformer.Error!void {
+            if (!self.semantic_edit_enabled) return;
+            const outer = outer_id orelse return;
+            const inner = self.current_class_self_symbol_id orelse return;
+            if (inner == outer) return;
+            const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, output);
+            defer self.allocator.free(nodes);
+            for (nodes) |raw| {
+                const index: NodeIndex = @fromBackingInt(raw);
+                if (self.ast.getNode(index).tag != .identifier_reference or self.getSymbolIdAt(index) != inner) continue;
+                try self.rebindOutputReference(index, outer);
+                try self.trackExactOutputReference(index, outer);
+            }
+        }
+
+        /// Visit a heritage expression for output beside the class instead of in it.
+        pub fn evaluateHeritageOutside(self: *Transformer, source_idx: NodeIndex, heritage: NodeIndex) Transformer.Error!NodeIndex {
+            if (!self.semantic_edit_enabled) return self.visitNode(heritage);
+            const class_scope = self.outputOwnedScope(source_idx) orelse std.debug.panic("class heritage has no source scope owner", .{});
+            const parent = self.outputScopeParent(class_scope);
+            const epoch = (try @import("transformer/semantic_edit.zig").editorFor(self)).scope_history.epoch();
+            const value = try visitHeritage(self, heritage, class_scope, parent);
+            try recordExpressionHeritage(self, value, class_scope, parent, epoch);
+            return value;
+        }
+
         pub fn lowerClassDeclaration(self: *Transformer, source_idx: NodeIndex, node: Node) Transformer.Error!NodeIndex {
             const e = node.data.extra;
             const span = node.span;
@@ -426,8 +454,11 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 } else {
                     // 표현식 (e.g. React.Component, eventTargetShim.EventTarget):
                     // visit하여 new AST 노드로 변환, IIFE 매개변수 _super로 전달.
+                    try es_helpers.rewriteTDZReferences(self, super_idx, &.{name_span});
                     super_expr_node = try visitHeritage(self, super_idx, source_class_scope, iife_parent);
                     try recordExpressionHeritage(self, super_expr_node, source_class_scope, iife_parent, heritage_epoch);
+                    // Functions made by the heritage run after the declaration.
+                    if (!name_idx.isNone()) try useOuterClassName(self, super_expr_node, self.getSymbolIdAt(name_idx));
                     super_span = try self.ast.addString(parameter_name.name);
                 }
             }
@@ -716,6 +747,10 @@ pub fn ES2015Class(comptime Transformer: type) type {
             // static fields/blocks 는 class evaluation 중 실행된다. extends class 의 경우 IIFE
             // 밖으로 내보내면 super lowering 이 참조하는 _super scope가 사라지므로 IIFE 내부에서
             // __extends 이후, return 이전에 실행한다.
+            if (@import("decorated_class_alias.zig").find(self, source_idx)) |alias| {
+                const value = try self.makeCurrentClassRefAtScope(name_span, iife_scope);
+                try self.scratch.append(self.allocator, try es_helpers.makeExprStmt(self, try @import("decorated_class_alias.zig").assign(self, alias, value, iife_scope), span));
+            }
             const static_capture_position = self.scratch.items.len;
             for (cm.static_elements.items) |element| {
                 switch (element) {
@@ -902,6 +937,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     }
                     super_span = try self.ast.addString(parameter_name.name);
                 } else {
+                    if (!name_idx.isNone()) try es_helpers.rewriteTDZReferences(self, super_idx, &.{name_span});
                     expr_super_node = try visitHeritage(self, super_idx, source_class_scope, iife_parent);
                     try recordExpressionHeritage(self, expr_super_node, source_class_scope, iife_parent, heritage_epoch);
                     super_span = try self.ast.addString(parameter_name.name);
@@ -1527,6 +1563,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (old_deco_len == 0 and member_decos.items.len == 0 and ctor_param_decos.items.len == 0) return;
 
             // member decorator 호출: __decorateClass([dec], Foo.prototype, "name", kind)
+            @import("transformer/class_member_helpers.zig").orderMembersForDecoration(member_decos.items);
             for (member_decos.items) |md| {
                 const call_stmt = try self.buildDecorateClassMemberCall(source_idx, name_span, class_name_binding_idx, md);
                 try self.pending_nodes.append(self.allocator, call_stmt);

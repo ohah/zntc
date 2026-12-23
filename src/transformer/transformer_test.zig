@@ -4682,7 +4682,7 @@ fn expectGateCoversHelpers(src: []const u8, unsupported: @import("compat.zig").U
     }
 
     if (helpers.hasAny() and !gate) {
-        std.debug.print("\n게이트 누락: target={s} src=`{s}` helpers=0x{x}\n", .{ label, src, @as(u32, @bitCast(helpers)) });
+        std.debug.print("\n게이트 누락: target={s} src=`{s}` helpers=0x{x}\n", .{ label, src, @as(u64, @bitCast(helpers)) });
         return error.TestUnexpectedResult;
     }
 }

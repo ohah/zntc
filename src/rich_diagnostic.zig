@@ -155,6 +155,7 @@ pub fn bundlerErrorCode(code: BundlerDiagnostic.ErrorCode) ?error_codes.Code {
         .ambiguous_export => .ambiguous_export,
         .output_exports_conflict => .output_exports_conflict,
         .require_async_module => .require_async_module,
+        .eval_reads_renamed_binding => .eval_reads_renamed_binding,
         .require_context_invalid => .require_context_invalid,
         .require_context_no_handler => .require_context_no_handler,
         .plugin_error => .plugin_error,

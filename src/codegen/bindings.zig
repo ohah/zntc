@@ -18,7 +18,10 @@ const writeSpace = writer.writeSpace;
 
 pub fn emitAssignmentPattern(self: anytype, node: Node) !void {
     try self.addSourceMapping(node.span);
+    const keep_parens = expressions.targetParensDecideName(self, node.data.binary.left, node.data.binary.right);
+    if (keep_parens) try self.writeByte('(');
     try self.emitNode(node.data.binary.left);
+    if (keep_parens) try self.writeByte(')');
     try self.writeByte('=');
     // default value level = .comma: 최상위 sequence(`[x=(a,b)]`)가 콤마 구분자와 섞이지
     // 않게 괄호로 감싼다 (esbuild binding default = LComma).

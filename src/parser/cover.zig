@@ -174,6 +174,25 @@ pub fn coverExpressionToAssignmentTarget(self: *Parser, idx: NodeIndex, is_top: 
     };
 }
 
+/// `(x as any) ??= 1` and `(this.#n)++` write to the reference inside the
+/// parentheses or type assertion. Lowerings that pick a target by its kind must
+/// see that reference.
+pub fn unwrapWriteTarget(self: *const Parser, target: NodeIndex) NodeIndex {
+    var current = target;
+    while (!current.isNone() and self.ast.getNode(current).tag.isTransparentWrapper())
+        current = self.ast.getNode(current).data.unary.operand;
+    return current;
+}
+
+/// The target a `=`, a pattern or a loop head writes. A name keeps its
+/// parentheses, because in `(x) = function () {}` they stop the function from
+/// being named after `x`.
+pub fn writtenTarget(self: *const Parser, target: NodeIndex) NodeIndex {
+    const inner = unwrapWriteTarget(self, target);
+    if (inner.isNone() or self.ast.getNode(inner).tag == .assignment_target_identifier) return target;
+    return inner;
+}
+
 /// spread element의 operand를 검증하는 cover grammar 헬퍼.
 /// rest에 initializer가 있으면 에러를 내고, operand를 재귀 검증한다.
 /// coverArrayExpressionToTarget과 coverObjectExpressionToTarget에서 공통 사용.
@@ -185,6 +204,7 @@ pub fn coverSpreadElementToTarget(self: *Parser, spread_idx: NodeIndex, operand_
     // spread_element → assignment_target_rest로 변환
     self.ast.setTag(spread_idx, .assignment_target_rest);
     _ = try self.coverExpressionToAssignmentTarget(operand_idx, true);
+    self.ast.nodes.items[@backingInt(spread_idx)].data.unary.operand = writtenTarget(self, operand_idx);
 }
 
 /// array expression 내부를 assignment target으로 검증 (coverExpressionToAssignmentTarget 헬퍼).
@@ -214,10 +234,12 @@ pub fn coverArrayExpressionToTarget(self: *Parser, node: Node) ParseError2!void 
                 // [x = 1] → assignment_target_with_default로 변환
                 self.ast.setTag(elem_idx, .assignment_target_with_default);
                 _ = try self.coverExpressionToAssignmentTarget(elem.data.binary.left, true);
+                self.ast.nodes.items[@backingInt(elem_idx)].data.binary.left = writtenTarget(self, elem.data.binary.left);
             },
             else => {
                 // identifier, nested array/object/member 등 → 재귀 검증
                 _ = try self.coverExpressionToAssignmentTarget(elem_idx, true);
+                self.ast.extra_data.items[list.start + i] = @backingInt(writtenTarget(self, elem_idx));
             },
         }
     }
@@ -267,9 +289,11 @@ pub fn coverObjectExpressionToTarget(self: *Parser, node: Node) ParseError2!void
                     if (val_node.tag == .assignment_expression) {
                         self.ast.setTag(elem.data.binary.right, .assignment_target_with_default);
                         _ = try self.coverExpressionToAssignmentTarget(val_node.data.binary.left, true);
+                        self.ast.nodes.items[@backingInt(elem.data.binary.right)].data.binary.left = writtenTarget(self, val_node.data.binary.left);
                     } else {
                         // value를 재귀 검증 (nested pattern일 수 있음)
                         _ = try self.coverExpressionToAssignmentTarget(elem.data.binary.right, true);
+                        self.ast.nodes.items[@backingInt(elem_idx)].data.binary.right = writtenTarget(self, elem.data.binary.right);
                     }
                 }
             }

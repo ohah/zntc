@@ -472,6 +472,7 @@ test "#4819 empty namespace destructuring temps retain SymbolId and IIFE scope" 
 
     const reachable = try ast_walk.collectReachableNodeIndices(alloc, transformer.ast);
     var temp_count: usize = 0;
+    var read_count: usize = 0;
     for (reachable) |raw| {
         if (!transformer.destructuring_temp_bindings.contains(raw)) continue;
         try std.testing.expect(transformer.ast.nodes.items[raw].tag == .binding_identifier);
@@ -479,14 +480,19 @@ test "#4819 empty namespace destructuring temps retain SymbolId and IIFE scope" 
         const symbol = edited.symbols.items[sid];
         try std.testing.expectEqual(expected_scope, @backingInt(symbol.scope_id));
         try std.testing.expectEqual(@as(?usize, sid), edited.scope_maps[expected_scope].get(symbol.synthetic_name));
-        try std.testing.expectEqual(@as(u32, 0), symbol.reference_count);
         try std.testing.expectEqual(@as(u32, 0), symbol.write_count);
+        var references: u32 = 0;
         for (edited.references) |ref| {
-            if (!ref.flags.declare) try std.testing.expect(@backingInt(ref.symbol_id) != sid);
+            if (!ref.flags.declare and @backingInt(ref.symbol_id) == sid) references += 1;
         }
+        try std.testing.expectEqual(symbol.reference_count, references);
+        read_count += references;
         temp_count += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), temp_count);
+    // `{}` stores its value and the result of the null check, which reads the
+    // value twice. `[]` stores its value.
+    try std.testing.expectEqual(@as(usize, 3), temp_count);
+    try std.testing.expectEqual(@as(usize, 2), read_count);
 }
 
 test "namespace generated references retain their declaration owner through two fresh semantic passes" {

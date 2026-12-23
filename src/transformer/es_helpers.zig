@@ -3205,9 +3205,39 @@ fn makeNullCompare(self: anytype, base: NodeIndex, span: Span, op: token_mod.Kin
     });
 }
 
-/// `**` lowering을 위한 `Math.pow(left, right)` 호출을 생성하거나,
-/// 동적 스코프에서 안전하지 않으면 방문된 피연산자로 원래 연산자를 보존한다.
-/// `**` lowering(es2016) 및 `**=` private field compound 경로에서 공용.
+/// Whether an operand can never be a BigInt. `Math.pow` then computes `**`, and
+/// a BigInt on the other side is a TypeError in both.
+fn isNeverBigInt(self: anytype, operand: NodeIndex) bool {
+    var index = operand;
+    while (!index.isNone()) {
+        const node = self.ast.getNode(index);
+        switch (node.tag) {
+            .numeric_literal, .string_literal, .boolean_literal, .null_literal, .template_literal => return true,
+            .parenthesized_expression => index = node.data.unary.operand,
+            .unary_expression => switch (@as(token_mod.Kind, @fromBackingInt(@as(u8, @truncate(self.ast.readExtra(node.data.extra, 1)))))) {
+                .plus, .bang, .kw_typeof, .kw_void, .kw_delete => return true,
+                .minus, .tilde => index = self.ast.readExtraNode(node.data.extra, 0),
+                else => return false,
+            },
+            // A lowered `x ** 2` inside a larger power.
+            .call_expression => {
+                const callee = self.ast.readExtraNode(node.data.extra, 0);
+                if (callee.isNone() or self.ast.getNode(callee).tag != .static_member_expression) return false;
+                const object = self.ast.readExtraNode(self.ast.getNode(callee).data.extra, 0);
+                const member = self.ast.readExtraNode(self.ast.getNode(callee).data.extra, 1);
+                return self.ast.getNode(object).tag == .identifier_reference and self.getSymbolIdAt(object) == null and
+                    std.mem.eql(u8, self.ast.getText(self.ast.getNode(object).data.string_ref), "Math") and
+                    std.mem.eql(u8, self.ast.getText(self.ast.getNode(member).data.string_ref), "pow");
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+/// `**` lowering을 위한 `Math.pow(left, right)` 호출을 생성한다. BigInt 일 수 있으면
+/// `__pow(Math, left, right)` 를 부르고, 동적 스코프에서 안전하지 않으면 방문된 피연산자로
+/// 원래 연산자를 보존한다. `**` lowering(es2016) 및 `**=` private field compound 경로에서 공용.
 pub fn makeMathPowCall(self: anytype, left: NodeIndex, right: NodeIndex, span: Span) !NodeIndex {
     if (rootBlocksNameMangling(self)) {
         // Any helper binding emitted for this lowering becomes observable to direct
@@ -3225,6 +3255,10 @@ pub fn makeMathPowCall(self: anytype, left: NodeIndex, right: NodeIndex, span: S
         });
     }
     const math_ref = try makeGlobalRef(self, "Math");
+    if (!isNeverBigInt(self, left) and !isNeverBigInt(self, right)) {
+        self.runtime_helpers.pow = true;
+        return makeCallExpr(self, try makeRuntimeHelperRef(self, "__pow"), &.{ math_ref, left, right }, span);
+    }
     const pow_ref = try makePropertyName(self, "pow");
     const callee = try makeStaticMember(self, math_ref, pow_ref, span);
     const args = try self.ast.addNodeList(&.{ left, right });

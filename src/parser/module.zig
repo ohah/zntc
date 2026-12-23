@@ -647,7 +647,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                 }
                 break :blk fn_decl;
             },
-            .kw_class => try self.parseClassWithDecorators(.class_declaration, decorators),
+            .kw_class => try self.parseDefaultExportClass(decorators),
             // `export default @dec class Named {}` is a class declaration too (the
             // decorators proposal allows decorators after `export default`), so
             // `Named` binds the module scope (#4811).
@@ -662,7 +662,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                 const all_decorators = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
                 self.restoreScratch(scratch_top);
                 if (self.current() == .identifier and self.isContextual("abstract")) try self.advance();
-                break :blk try self.parseClassWithDecorators(.class_declaration, all_decorators);
+                break :blk try self.parseDefaultExportClass(all_decorators);
             },
             else => blk: {
                 // export default interface Foo {} — TS 전용, 런타임에 제거
@@ -688,7 +688,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                     const peek = try self.peekNext();
                     if (peek.kind == .kw_class and !peek.has_newline_before) {
                         try self.advance(); // skip 'abstract'
-                        break :blk try self.parseClassWithDecorators(.class_declaration, decorators);
+                        break :blk try self.parseDefaultExportClass(decorators);
                     }
                     // abstract 단독 → 식별자 expression (fallthrough)
                 }
