@@ -22,6 +22,16 @@ pub const Birth = struct {
 };
 pub const Registry = std.AutoHashMapUnmanaged(u32, Birth);
 
+/// The loop variable itself is the user's own `var`: a parameter or another
+/// function of the same name can already own its merged SymbolId. The other
+/// roles are always freshly created storage.
+fn acceptableStorageKind(role: Role, kind: @import("../semantic/symbol.zig").SymbolKind) bool {
+    return switch (role) {
+        .loop_value => kind == .variable_var or kind == .parameter or kind.isFunctionLike(),
+        else => kind == .variable_var,
+    };
+}
+
 pub fn record(self: anytype, source_owner: NodeIndex, source_scope: ScopeId, declaration: NodeIndex, roles: []const Role) !void {
     if (!self.semantic_edit_enabled) return;
     const source_origin: NodeIndex = @fromBackingInt(self.scope_owner_origins.get(@backingInt(source_owner)) orelse @backingInt(source_owner));
@@ -56,7 +66,7 @@ pub fn record(self: anytype, source_owner: NodeIndex, source_scope: ScopeId, dec
                 @panic("loop value birth changed the actual source binding");
         }
         const symbol = editor.symbols.items[id];
-        if (symbol.kind != .variable_var) @panic("stable for-of producer has a non-var storage role");
+        if (!acceptableStorageKind(roles[i], symbol.kind)) @panic("stable for-of producer has a non-var storage role");
         const known: Birth = .{
             .source_owner = source_origin,
             .source_scope = source_scope,
@@ -120,7 +130,7 @@ pub fn matches(self: anytype, declaration: NodeIndex) bool {
         if (self.getSymbolIdAt(binding) != known.symbol_id or @backingInt(binding) >= editor.symbol_ids.items.len or
             editor.symbol_ids.items[@backingInt(binding)] != known.symbol_id or known.symbol_id >= editor.symbols.items.len) return false;
         const symbol = editor.symbols.items[known.symbol_id];
-        if (symbol.kind != .variable_var or symbol.scope_id != known.storage_scope or symbol.origin_scope != known.origin_scope) return false;
+        if (!acceptableStorageKind(known.role, symbol.kind) or symbol.scope_id != known.storage_scope or symbol.origin_scope != known.origin_scope) return false;
         var anchored = false;
         for (editor.references.items) |row| {
             if (!row.flags.declare or row.declaration_node_index != binding) continue;

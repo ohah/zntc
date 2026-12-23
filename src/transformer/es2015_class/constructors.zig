@@ -190,6 +190,10 @@ pub fn Constructors(comptime Transformer: type) type {
                 }
             }
 
+            // A body `var` named like a parameter starts with its value.
+            if (param_lowering) |*lr|
+                try @import("../transformer/driver.zig").appendParameterBodyVarCopies(self, self.current_scope, self.current_scope, &lr.body_stmts);
+
             const lowered_params = if (param_lowering) |lr| lr.new_params else pp.new_params;
             const param_stmts = if (param_lowering) |lr| lr.body_stmts.items else &[_]NodeIndex{};
             // Base-class fields run before constructor parameter defaults. The

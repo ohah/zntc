@@ -480,7 +480,10 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
         // 구조적 유효성 + rest-init + escaped keyword + strict eval/arguments를 단일 walk로 검증
         _ = try self.coverExpressionToAssignmentTarget(left, true);
         const left_start = self.ast.getNode(left).span.start;
-        const flags: u16 = @backingInt(self.current());
+        const operator = self.current();
+        const flags: u16 = @backingInt(operator);
+        if (operator != .eq or self.ast.getNode(unwrapWriteTarget(self, left)).tag != .assignment_target_identifier)
+            left = unwrapWriteTarget(self, left);
         try self.advance();
         const right = try parseAssignmentExpression(self);
 
@@ -497,6 +500,17 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
     }
 
     return left;
+}
+
+/// `(x as any) ??= 1` and `(this.#n)++` write to the reference inside the
+/// parentheses or type assertion. Lowerings that pick a target by its kind must
+/// see that reference. A plain `(x) = function () {}` keeps its parentheses,
+/// because they stop the function from being named after `x`.
+fn unwrapWriteTarget(self: *const Parser, target: NodeIndex) NodeIndex {
+    var current = target;
+    while (!current.isNone() and self.ast.getNode(current).tag.isTransparentWrapper())
+        current = self.ast.getNode(current).data.unary.operand;
+    return current;
 }
 
 fn parseConditionalExpression(self: *Parser) ParseError2!NodeIndex {
@@ -779,7 +793,7 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             // ++/-- operand는 유효한 assignment target이어야 함
             _ = try self.coverExpressionToAssignmentTarget(operand, true);
             {
-                const ue = try self.ast.addExtras(&.{ @backingInt(operand), @backingInt(kind) });
+                const ue = try self.ast.addExtras(&.{ @backingInt(unwrapWriteTarget(self, operand)), @backingInt(kind) });
                 return try self.ast.addNode(.{
                     .tag = .update_expression,
                     .span = .{ .start = start, .end = self.currentSpan().start },
@@ -852,7 +866,7 @@ fn parsePostfixExpression(self: *Parser) ParseError2!NodeIndex {
         const kind = self.current();
         try self.advance();
         {
-            const ue = try self.ast.addExtras(&.{ @backingInt(expr), @as(u32, @backingInt(kind)) | ast_mod.UnaryFlags.postfix });
+            const ue = try self.ast.addExtras(&.{ @backingInt(unwrapWriteTarget(self, expr)), @as(u32, @backingInt(kind)) | ast_mod.UnaryFlags.postfix });
             expr = try self.ast.addNode(.{
                 .tag = .update_expression,
                 .span = .{ .start = expr_start, .end = self.currentSpan().start },

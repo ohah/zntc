@@ -1016,6 +1016,8 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
     // `@dec export class Foo {}` — decorators는 parseStatement를 거치면 drop되므로 여기서 직접 전달.
     const decl = if (decorators.len > 0 and self.current() == .kw_class)
         try self.parseClassWithDecorators(.class_declaration, decorators)
+    else if (self.in_namespace and !self.is_flow and self.isContextual("declare"))
+        try @import("ts.zig").parseTsExportedAmbientMember(self)
     else
         try self.parseStatement();
     // type-only 선언이면 export_named_declaration wrapper 만 생략하고 decl 자체는

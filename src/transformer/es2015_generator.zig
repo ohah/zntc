@@ -79,6 +79,29 @@ const Operation = struct {
 /// yield_expression / await_expression 노드를 대응되는 OpCode로 변환.
 /// yield* delegate는 `unary.flags & 1`로 식별된다 (parser에서 설정).
 /// await_expression은 always yield_op (delegate 의미 없음).
+/// The live function whose own `arguments` engine a body `var arguments` pairs
+/// with: the engine sits in that function's scope or in its parameter scope.
+fn argumentsOwnerScope(
+    scopes: []const @import("../semantic/scope.zig").Scope,
+    symbols: []const @import("../semantic/symbol.zig").Symbol,
+    owners: *const std.AutoHashMapUnmanaged(u32, NodeIndex),
+    engine: SymbolId,
+    use_scope: ScopeId,
+) ?ScopeId {
+    if (@backingInt(engine) >= symbols.len) return null;
+    const symbol = symbols[@backingInt(engine)];
+    if (symbol.synthetic_kind != .implicit_arguments) return null;
+    var current = use_scope;
+    for (0..scopes.len) |_| {
+        if (current.isNone() or current.toIndex() >= scopes.len) return null;
+        const parent = scopes[current.toIndex()].parent;
+        if ((current == symbol.scope_id or parent == symbol.scope_id) and
+            scopes[current.toIndex()].kind == .function and owners.contains(@backingInt(current))) return current;
+        current = parent;
+    }
+    return null;
+}
+
 fn yieldOpCodeFor(node: Node) OpCode {
     if (node.tag == .yield_expression and (node.data.unary.flags & 1) != 0) return .yield_star;
     return .yield_op;
@@ -86,6 +109,8 @@ fn yieldOpCodeFor(node: Node) OpCode {
 
 pub fn ES2015Generator(comptime Transformer: type) type {
     return struct {
+        const SuperProps = @import("es2015_class/super_props.zig").SuperProps(Transformer);
+
         const HoistedStateTemp = @import("transformer/lists.zig").HoistedStateTemp;
         const GeneratorTempProducerIdentity = @import("transformer.zig").GeneratorTempProducerIdentity;
 
@@ -276,6 +301,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             saved_temp_producers: std.ArrayListUnmanaged(GeneratorTempProducerIdentity),
             saved_state_name_span: ?Span,
             saved_state_output_scope: ScopeId,
+            saved_loop_extraction_base: u32,
             state_ref_start: usize,
             callback_temps: std.ArrayListUnmanaged(@import("transformer/lists.zig").HoistedStateTemp) = .empty,
         };
@@ -300,6 +326,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             self.generator_state_name_span = null;
             const saved_state_output_scope = self.generator_state_output_scope;
             self.generator_state_output_scope = output_scope;
+            const saved_loop_extraction_base = self.state_machine_loop_extraction_base;
+            self.state_machine_loop_extraction_base = self.pending_loop_extraction_depth;
             self.state_machine_depth += 1;
             return .{
                 .saved_temp_spans = saved,
@@ -307,6 +335,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 .saved_temp_producers = saved_temp_producers,
                 .saved_state_name_span = saved_state_name_span,
                 .saved_state_output_scope = saved_state_output_scope,
+                .saved_loop_extraction_base = saved_loop_extraction_base,
                 .state_ref_start = self.generator_state_refs.items.len,
             };
         }
@@ -317,6 +346,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             self.generator_state_refs.shrinkRetainingCapacity(frame.state_ref_start);
             self.generator_state_name_span = frame.saved_state_name_span;
             self.generator_state_output_scope = frame.saved_state_output_scope;
+            self.state_machine_loop_extraction_base = frame.saved_loop_extraction_base;
             self.generator_temp_var_spans.clearRetainingCapacity();
             self.generator_temp_var_spans.appendSlice(self.allocator, frame.saved_temp_spans.items) catch {};
             self.generator_state_bindings.clearRetainingCapacity();
@@ -438,6 +468,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     self.generator_native_var_scope,
                 );
             }
+            if (self.semantic_edit_enabled) try dropRetainedLexicals(self, switch_node, &hoisted_vars);
             var state_temps: std.ArrayListUnmanaged(HoistedStateTemp) = .empty;
             errdefer state_temps.deinit(self.allocator);
             const var_decl_node = try buildHoistedVarDecl(self, hoisted_vars.items, span, &state_temps, wrapper_scope);
@@ -739,8 +770,12 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 // Selected lexical storage supersedes the preliminary source
                 // declaration (notably an unbraced switch case). Its exact
                 // producer below creates the one physical wrapper binding.
+                // A body function can own the storage that a same-named `var` shares.
+                const source_id = self.getSymbolIdAt(binding);
                 for (self.generator_temp_producer_identities.items) |producer| {
-                    if (producer.source_binding != binding or producer.symbol_id == null) continue;
+                    if (producer.source_binding.isNone() or producer.symbol_id == null) continue;
+                    if (producer.source_binding != binding and
+                        (source_id == null or self.getSymbolIdAt(producer.source_binding) != source_id)) continue;
                     if (self.semantic_edit_enabled and
                         (producer.symbol_id != self.getSymbolIdAt(binding) or producer.owner_scope != wrapper_scope))
                         @panic("prepared lexical storage lost its exact source SymbolId or wrapper owner");
@@ -2439,6 +2474,44 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             }
         }
 
+        /// yield 없는 구간(`for (let i;;) …`, `switch` 안의 let)은 상태로 쪼개지지 않아 let/const 가
+        /// 선언째 남는다. 그 바인딩은 이미 자기 선언이 있으니 wrapper 의 `var` 로 또 올리지 않는다.
+        fn dropRetainedLexicals(self: *Transformer, output: NodeIndex, hoisted: *std.ArrayList(NodeIndex)) Transformer.Error!void {
+            for (hoisted.items) |binding| {
+                if (isLexicalBinding(self, binding)) break;
+            } else return;
+            const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, output);
+            defer self.allocator.free(reachable);
+            var retained: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer retained.deinit(self.allocator);
+            for (reachable) |raw| {
+                const declaration = self.ast.getNode(@fromBackingInt(@intCast(raw)));
+                if (declaration.tag != .variable_declaration) continue;
+                const start = self.readU32(declaration.data.extra, 1);
+                for (0..self.readU32(declaration.data.extra, 2)) |offset| {
+                    const declarator = self.ast.getNode(self.ast.readExtraNode(start, @intCast(offset)));
+                    var leaves = try ast_walk.bindingIdentifiers(self.allocator, self.ast, self.readNodeIdx(declarator.data.extra, 0), .{});
+                    defer leaves.deinit();
+                    while (try leaves.next()) |binding| if (isLexicalBinding(self, binding))
+                        try retained.put(self.allocator, self.getSymbolIdAt(binding).?, {});
+                }
+            }
+            if (retained.count() == 0) return;
+            var kept: usize = 0;
+            for (hoisted.items) |binding| {
+                if (self.getSymbolIdAt(binding)) |id| if (retained.contains(id)) continue;
+                hoisted.items[kept] = binding;
+                kept += 1;
+            }
+            hoisted.shrinkRetainingCapacity(kept);
+        }
+
+        fn isLexicalBinding(self: *Transformer, binding: NodeIndex) bool {
+            const id = self.getSymbolIdAt(binding) orelse return false;
+            const symbols = self.semantic_editor.?.symbols.items;
+            return id < symbols.len and symbols[id].kind != .variable_var and symbols[id].kind != .parameter;
+        }
+
         /// 단일 노드에서 호이스팅할 var를 수집 (block이면 재귀).
         fn collectHoistedVarFromNode(self: *Transformer, idx: NodeIndex, hoisted: *std.ArrayList(NodeIndex)) Transformer.Error!void {
             if (idx.isNone()) return;
@@ -2932,6 +3005,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         const PreparedReference = struct {
             source: NodeIndex,
             tag: Tag,
+            /// `super.x`: `base` holds the receiver, not the object the key is read from.
+            is_super: bool = false,
             base: ?HoistedStateTemp = null,
             key: NodeIndex = .none,
             key_producer: ?HoistedStateTemp = null,
@@ -2942,11 +3017,16 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const index = es_helpers.unwrapTransparentWrappers(self, source_idx);
             const node = self.ast.getNode(index);
             var result: PreparedReference = .{ .source = index, .tag = node.tag };
-            if (node.tag != .static_member_expression and node.tag != .computed_member_expression) return result;
+            if (!isMemberTag(node.tag)) return result;
             const base_idx = self.readNodeIdx(node.data.extra, 0);
             const key_idx = self.readNodeIdx(node.data.extra, 1);
             result.flags = self.readU32(node.data.extra, 2);
-            const base = try visitExprWithYieldExtraction(self, base_idx, ops, labels);
+            result.is_super = isSuperBase(self, base_idx);
+            const base = if (result.is_super)
+                // `super` is not a value: only its receiver can be stored.
+                try SuperProps.buildSuperReceiver(self, node.span)
+            else
+                try visitExprWithYieldExtraction(self, base_idx, ops, labels);
             result.base = try freezeSuspensionPrefix(self, base, node.span, ops);
             if (node.tag == .computed_member_expression) {
                 const key = try visitExprWithYieldExtraction(self, key_idx, ops, labels);
@@ -2957,23 +3037,79 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             return result;
         }
 
-        fn referenceNode(self: *Transformer, reference: PreparedReference, read: bool) Transformer.Error!NodeIndex {
+        fn isMemberTag(tag: Tag) bool {
+            return switch (tag) {
+                .static_member_expression, .computed_member_expression, .private_field_expression => true,
+                else => false,
+            };
+        }
+
+        fn isSuperBase(self: *Transformer, base_idx: NodeIndex) bool {
+            const inner = es_helpers.unwrapTransparentWrappers(self, base_idx);
+            return !inner.isNone() and self.ast.getNode(inner).tag == .super_expression;
+        }
+
+        fn superKey(self: *Transformer, reference: PreparedReference, span: Span) Transformer.Error!NodeIndex {
+            if (reference.key_producer) |producer|
+                return makeGeneratorTempRefForProducer(self, producer, span, .{ .read = true });
+            return SuperProps.makeStaticSuperPropArg(self, reference.key);
+        }
+
+        /// The member as source syntax over settled operands. A private member still
+        /// needs its own lowering; `readReference` and `writeReference` apply it.
+        fn memberNode(self: *Transformer, reference: PreparedReference) Transformer.Error!NodeIndex {
             const source = self.ast.getNode(reference.source);
-            if (reference.base) |base| {
-                const object = try makeGeneratorTempRefForProducer(self, base, source.span, .{ .read = true });
-                const key = if (reference.key_producer) |key_producer|
-                    try makeGeneratorTempRefForProducer(self, key_producer, source.span, .{ .read = true })
-                else
-                    // Each emitted member owns a physical property leaf. The
-                    // old-value read and later write coexist across suspension.
-                    try es_helpers.cloneNode(self, reference.key);
-                const extra = try self.ast.addExtras(&.{ @backingInt(object), @backingInt(key), reference.flags });
-                return self.ast.addNode(.{ .tag = reference.tag, .span = source.span, .data = .{ .extra = extra } });
+            const object = try makeGeneratorTempRefForProducer(self, reference.base.?, source.span, .{ .read = true });
+            const key = if (reference.key_producer) |key_producer|
+                try makeGeneratorTempRefForProducer(self, key_producer, source.span, .{ .read = true })
+            else
+                // Each emitted member owns a physical property leaf. The
+                // old-value read and later write coexist across suspension.
+                try es_helpers.cloneNode(self, reference.key);
+            const extra = try self.ast.addExtras(&.{ @backingInt(object), @backingInt(key), reference.flags });
+            return self.ast.addNode(.{ .tag = reference.tag, .span = source.span, .data = .{ .extra = extra } });
+        }
+
+        /// Like `memberNode`, but `super` keeps its syntax for the lowering that reads it.
+        fn settledMember(self: *Transformer, reference: PreparedReference) Transformer.Error!NodeIndex {
+            const member = try memberNode(self, reference);
+            if (reference.is_super)
+                self.ast.extra_data.items[self.ast.getNode(member).data.extra] = @backingInt(self.readNodeIdx(self.ast.getNode(reference.source).data.extra, 0));
+            return member;
+        }
+
+        /// GetValue of a prepared reference.
+        fn readReference(self: *Transformer, reference: PreparedReference) Transformer.Error!NodeIndex {
+            if (reference.base != null) {
+                const span = self.ast.getNode(reference.source).span;
+                if (reference.is_super) return SuperProps.buildSuperPropGet(self, try superKey(self, reference, span), span);
+                const member = try memberNode(self, reference);
+                return if (reference.tag == .private_field_expression) self.visitNode(member) else member;
             }
-            if (!read) return reference.source;
+            const tdz = @import("lexical_tdz.zig");
+            if (try tdz.suspendedIterableRead(self, reference.source)) |failure| return failure;
             const copy = try es_helpers.cloneNode(self, reference.source);
+            es_helpers.retagAssignmentTargetAsReference(self, copy);
             try self.splitCompoundAssignmentIdentifierReference(reference.source, copy);
-            return copy;
+            return tdz.suspendedRead(self, reference.source, try self.visitNode(copy));
+        }
+
+        /// PutValue of a prepared reference; `value` is already lowered. Every target
+        /// kind takes the same lowering as an assignment that does not suspend.
+        fn writeReference(self: *Transformer, reference: PreparedReference, value: NodeIndex, span: Span, ops: *std.ArrayList(Operation)) Transformer.Error!NodeIndex {
+            var right = value;
+            const left = if (reference.base == null) blk: {
+                if (try @import("lexical_tdz.zig").suspendedWrite(self, reference.source, value)) |checked| return checked;
+                break :blk try self.visitNode(reference.source);
+            } else if (reference.is_super)
+                return SuperProps.buildSuperPropSet(self, try superKey(self, reference, span), value, span)
+            else blk: {
+                // The private lowering visits its right side, so give it a settled value.
+                if (reference.tag == .private_field_expression) right = try freezeValue(self, value, span, ops);
+                break :blk try memberNode(self, reference);
+            };
+            const write = try es_helpers.makeAssignExpr(self, left, right, span, @backingInt(token_mod.Kind.eq));
+            return if (reference.tag == .private_field_expression) self.visitNode(write) else write;
         }
 
         fn extractAssignmentEvaluation(self: *Transformer, node: Node, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
@@ -2982,13 +3118,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const assignment_operator: token_mod.Kind = @fromBackingInt(@as(u8, @intCast(node.data.binary.flags)));
             if (assignment_operator == .amp2_eq or assignment_operator == .pipe2_eq or assignment_operator == .question2_eq) {
                 const start = ops.items.len;
-                const read = try referenceNode(self, reference, true);
+                const read = try readReference(self, reference);
                 const result = try freezeSuspensionPrefix(self, read, node.span, ops);
                 const condition_read = try makeGeneratorTempRefForProducer(self, result, node.span, .{ .read = true });
                 const condition = if (assignment_operator == .question2_eq) try es_helpers.makeNeqNull(self, condition_read, node.span) else condition_read;
                 try ops.append(self.allocator, .{ .code = if (assignment_operator == .amp2_eq) .break_when_false else .break_when_true, .arg = .{ .label_and_node = .{ .label = EXPR_LAZY_BRANCH_END_SENTINEL, .node = condition } } });
                 const value = try visitExprWithYieldExtraction(self, node.data.binary.right, ops, labels);
-                const write = try self.ast.addNode(.{ .tag = .assignment_expression, .span = node.span, .data = .{ .binary = .{ .left = try referenceNode(self, reference, false), .right = value, .flags = 0 } } });
+                const write = try writeReference(self, reference, value, node.span, ops);
                 try appendAssignTempStmt(self, ops, result, write, node.span);
                 const end = labels.*;
                 labels.* += 1;
@@ -2997,12 +3133,81 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 return makeGeneratorTempRefForProducer(self, result, node.span, .{ .read = true });
             }
             const old_value = if (base_op != null)
-                try freezeValue(self, try referenceNode(self, reference, true), node.span, ops)
+                try freezeValue(self, try readReference(self, reference), node.span, ops)
             else
                 NodeIndex.none;
             var right = try visitExprWithYieldExtraction(self, node.data.binary.right, ops, labels);
-            if (base_op) |operator| right = try self.ast.addNode(.{ .tag = .binary_expression, .span = node.span, .data = .{ .binary = .{ .left = old_value, .right = right, .flags = operator } } });
-            return self.ast.addNode(.{ .tag = .assignment_expression, .span = node.span, .data = .{ .binary = .{ .left = try referenceNode(self, reference, false), .right = right, .flags = if (base_op != null) 0 else node.data.binary.flags } } });
+            if (base_op) |operator| right = if (operator == @backingInt(token_mod.Kind.star2) and self.options.unsupported.exponentiation)
+                try es_helpers.makeMathPowCall(self, old_value, right, node.span)
+            else
+                try self.ast.addNode(.{ .tag = .binary_expression, .span = node.span, .data = .{ .binary = .{ .left = old_value, .right = right, .flags = operator } } });
+            return writeReference(self, reference, right, node.span, ops);
+        }
+
+        /// JSX evaluates its attributes and children from left to right. Store every value up
+        /// to the last one that suspends; the ordinary JSX lowering then reads plain temps.
+        fn extractJsxEvaluation(self: *Transformer, node: Node, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
+            if (node.tag == .jsx_fragment) {
+                const children = try settleJsxItems(self, node.data.list, false, ops, labels);
+                return self.visitNode(try self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .list = children } }));
+            }
+            const e = node.data.extra;
+            const source_children: NodeList = .{ .start = self.readU32(e, 3), .len = self.readU32(e, 4) };
+            var suspending_child = false;
+            for (0..source_children.len) |i| {
+                const child: NodeIndex = @fromBackingInt(self.ast.extra_data.items[source_children.start + i]);
+                suspending_child = suspending_child or es2015_scan.containsYield(self, child);
+            }
+            const attributes = try settleJsxItems(self, .{ .start = self.readU32(e, 1), .len = self.readU32(e, 2) }, suspending_child, ops, labels);
+            const children = try settleJsxItems(self, source_children, false, ops, labels);
+            const extra = try self.ast.addExtras(&.{ self.readU32(e, 0), attributes.start, attributes.len, children.start, children.len });
+            return self.visitNode(try self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .extra = extra } }));
+        }
+
+        /// `all` stores the whole list because something after it suspends.
+        fn settleJsxItems(self: *Transformer, list: NodeList, all: bool, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeList {
+            var settle_len: u32 = if (all) list.len else 0;
+            for (settle_len..list.len) |i| {
+                const item: NodeIndex = @fromBackingInt(self.ast.extra_data.items[list.start + i]);
+                if (es2015_scan.containsYield(self, item)) settle_len = @intCast(i + 1);
+            }
+            if (settle_len == 0) return list;
+            const scratch_top = self.scratch.items.len;
+            defer self.scratch.shrinkRetainingCapacity(scratch_top);
+            for (0..list.len) |i| {
+                const item: NodeIndex = @fromBackingInt(self.ast.extra_data.items[list.start + i]);
+                try self.scratch.append(self.allocator, if (i < settle_len) try settleJsxItem(self, item, ops, labels) else item);
+            }
+            return self.ast.addNodeList(self.scratch.items[scratch_top..]);
+        }
+
+        fn settleJsxItem(self: *Transformer, item: NodeIndex, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
+            const node = self.ast.getNode(item);
+            switch (node.tag) {
+                .jsx_expression_container, .jsx_spread_attribute, .jsx_spread_child => {
+                    if (node.data.unary.operand.isNone()) return item;
+                    const value = try visitExprWithYieldExtraction(self, node.data.unary.operand, ops, labels);
+                    const settled = try freezeValue(self, value, node.span, ops);
+                    return self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .unary = .{ .operand = settled, .flags = node.data.unary.flags } } });
+                },
+                .jsx_attribute => {
+                    if (node.data.binary.right.isNone()) return item;
+                    // The parser stores `x={value}` as the bare expression.
+                    const source = node.data.binary.right;
+                    const value = switch (self.ast.getNode(source).tag) {
+                        .string_literal => return item,
+                        .jsx_expression_container => try settleJsxItem(self, source, ops, labels),
+                        else => try freezeValue(self, try visitExprWithYieldExtraction(self, source, ops, labels), node.span, ops),
+                    };
+                    return self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .binary = .{ .left = node.data.binary.left, .right = value, .flags = node.data.binary.flags } } });
+                },
+                .jsx_element, .jsx_fragment => {
+                    const settled = try freezeValue(self, try visitExprWithYieldExtraction(self, item, ops, labels), node.span, ops);
+                    return self.ast.addNode(.{ .tag = .jsx_expression_container, .span = node.span, .data = .{ .unary = .{ .operand = settled, .flags = 0 } } });
+                },
+                // Text and string values have nothing to evaluate.
+                else => return item,
+            }
         }
 
         fn extractOptionalEvaluation(self: *Transformer, node: Node, base_idx: NodeIndex, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
@@ -3011,11 +3216,11 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const base_node = self.ast.getNode(es_helpers.unwrapTransparentWrappers(self, base_idx));
             const member_call = node.tag == .call_expression and
                 (self.readU32(node.data.extra, 3) & ast_mod.CallFlags.optional_chain) != 0 and
-                (base_node.tag == .static_member_expression or base_node.tag == .computed_member_expression);
+                isMemberTag(base_node.tag);
             const base = if (member_call) blk: {
                 const reference = try prepareSuspensionReference(self, base_idx, ops, labels);
                 optional_receiver = reference.base;
-                break :blk try referenceNode(self, reference, true);
+                break :blk try readReference(self, reference);
             } else try visitExprWithYieldExtraction(self, base_idx, ops, labels);
             const producer = try freezeSuspensionPrefix(self, base, node.span, ops);
             const result_span = try es_helpers.makeTempVarSpan(self);
@@ -3072,7 +3277,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 reference_callee = wrapper.data.unary.operand;
             }
             const source = self.ast.getNode(reference_callee);
-            const member = source.tag == .static_member_expression or source.tag == .computed_member_expression;
+            const member = isMemberTag(source.tag);
+            const private_member = source.tag == .private_field_expression;
             // These are Reference semantics, not ordinary function values.
             // Preserve their existing dedicated lowering boundary.
             const direct_eval = @import("static_class_capture.zig").isDirectEvalCall(self, node);
@@ -3083,19 +3289,19 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             var receiver: ?HoistedStateTemp = null;
             var callee: NodeIndex = undefined;
             if (node.tag == .call_expression and super_member) {
-                const Super = @import("es2015_class/super_props.zig").SuperProps(Transformer);
                 const key_source = self.readNodeIdx(source.data.extra, 1);
                 const key = if (source.tag == .computed_member_expression)
                     try visitExprWithYieldExtraction(self, key_source, ops, next_label)
                 else
-                    try Super.makeStaticSuperPropArg(self, key_source);
-                receiver = try freezeSuspensionPrefix(self, try Super.buildSuperReceiver(self, source.span), source.span, ops);
-                const callable = try freezeSuspensionPrefix(self, try Super.buildSuperPropGet(self, key, source.span), source.span, ops);
+                    try SuperProps.makeStaticSuperPropArg(self, key_source);
+                receiver = try freezeSuspensionPrefix(self, try SuperProps.buildSuperReceiver(self, source.span), source.span, ops);
+                const callable = try freezeSuspensionPrefix(self, try SuperProps.buildSuperPropGet(self, key, source.span), source.span, ops);
                 callee = try makeGeneratorTempRefForProducer(self, callable, source.span, .{ .read = true });
-            } else if (node.tag == .call_expression and member and !special and (last_suspending != null or has_spread)) {
+            } else if (node.tag == .call_expression and member and !special and (last_suspending != null or has_spread or private_member)) {
                 // Only a later suspension (or the existing spread ABI) needs
                 // to separate callable+receiver from their native Reference.
-                // Receiver/key-only suspension can keep the final member call.
+                // Receiver/key-only suspension can keep the final member call,
+                // except for a private member, which is no longer a member then.
                 const member_e = source.data.extra;
                 const object_source = self.readNodeIdx(member_e, 0);
                 const key_source = self.readNodeIdx(member_e, 1);
@@ -3108,7 +3314,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     key_source;
                 const object_read = try makeGeneratorTempRefForProducer(self, receiver.?, source.span, .{ .read = true });
                 const member_extra = try self.ast.addExtras(&.{ @backingInt(object_read), @backingInt(key), member_flags });
-                const get_value = try self.ast.addNode(.{ .tag = source.tag, .span = source.span, .data = .{ .extra = member_extra } });
+                const get_member = try self.ast.addNode(.{ .tag = source.tag, .span = source.span, .data = .{ .extra = member_extra } });
+                const get_value = if (private_member) try self.visitNode(get_member) else get_member;
                 // GetValue runs the actual getter before argument evaluation.
                 const callable = try freezeSuspensionPrefix(self, get_value, source.span, ops);
                 callee = try makeGeneratorTempRefForProducer(self, callable, source.span, .{ .read = true });
@@ -3290,16 +3497,18 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 }
             }
 
-            // binary expression: 양쪽 재귀
-            if (node.tag == .binary_expression) {
+            // binary expression: 양쪽 재귀. `import(specifier, options)` 도 같은 모양이다.
+            if (node.tag == .binary_expression or node.tag == .import_expression) {
                 var new_left = try visitExprWithYieldExtraction(self, node.data.binary.left, ops, next_label);
                 if (es2015_scan.containsYield(self, node.data.binary.right)) new_left = try freezeValue(self, new_left, node.span, ops);
                 const new_right = try visitExprWithYieldExtraction(self, node.data.binary.right, ops, next_label);
-                return self.ast.addNode(.{
+                const rebuilt = try self.ast.addNode(.{
                     .tag = node.tag,
                     .span = node.span,
                     .data = .{ .binary = .{ .left = new_left, .right = new_right, .flags = node.data.binary.flags } },
                 });
+                if (node.tag == .import_expression) try self.propagateSymbolId(expr_idx, rebuilt);
+                return rebuilt;
             }
 
             // conditional expression (ternary): a ? b : c
@@ -3339,6 +3548,18 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const e = node.data.extra;
                 const operand_idx: NodeIndex = self.readNodeIdx(e, 0);
                 const op_flags = self.readU32(e, 1);
+                if (node.tag == .update_expression) {
+                    // `(yield o).#x++`, `super[yield k]++`: the update lowering owns the
+                    // read and the write, so only the target's operands are settled here.
+                    const target = self.ast.getNode(es_helpers.unwrapTransparentWrappers(self, operand_idx));
+                    if (isMemberTag(target.tag) and (target.tag == .private_field_expression or
+                        isSuperBase(self, self.readNodeIdx(target.data.extra, 0))))
+                    {
+                        const settled = try settledMember(self, try prepareSuspensionReference(self, operand_idx, ops, next_label));
+                        const update_extra = try self.ast.addExtras(&.{ @backingInt(settled), op_flags });
+                        return self.visitNode(try self.ast.addNode(.{ .tag = .update_expression, .span = node.span, .data = .{ .extra = update_extra } }));
+                    }
+                }
                 const new_operand = try visitExprWithYieldExtraction(self, operand_idx, ops, next_label);
                 const new_extra = try self.ast.addExtras(&.{
                     @backingInt(new_operand),
@@ -3382,6 +3603,12 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const call = try @import("transformer/tagged_template.zig").lowerTaggedTemplateForSuspension(self, tag, template, node.span);
                 return extractCallEvaluation(self, self.ast.getNode(call), ops, next_label);
             }
+
+            // `(yield o).#x`, `super[yield k]`: the member itself needs lowering, so its
+            // operands are settled first.
+            if (node.tag == .private_field_expression or
+                (isMemberTag(node.tag) and isSuperBase(self, self.readNodeIdx(node.data.extra, 0))))
+                return readReference(self, try prepareSuspensionReference(self, expr_idx, ops, next_label));
 
             // extra = [child0, child1, flags] — member expression, tagged template
             if (node.tag == .static_member_expression or node.tag == .computed_member_expression) {
@@ -3540,6 +3767,9 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     .data = .{ .binary = .{ .left = new_key, .right = new_value, .flags = node.data.binary.flags } },
                 });
             }
+
+            if (node.tag == .jsx_element or node.tag == .jsx_fragment)
+                return extractJsxEvaluation(self, node, ops, next_label);
 
             // spread_element: unary
             if (node.tag == .spread_element) {
@@ -4174,6 +4404,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     if (owner_scope) |known| if (known != copy.function_scope) @panic("FDI parameter and copy disagree on function owner");
                     owner_scope = copy.function_scope;
                 };
+                // `var arguments` pairs with the engine, which has no binding node.
+                if (owner_scope == null) owner_scope = argumentsOwnerScope(editor.scopes.items, editor.symbols.items, &owners, role.parameter, declaration.scope);
                 const owner = owner_scope orelse @panic("FDI storage has no actual parameter function owner");
                 if (declaration.scope == owner) continue;
                 self.generator_function_storage_changed = true;
@@ -6077,6 +6309,8 @@ test "generator state name handoff survives nested cache invalidation" {
         generator_state_bindings: std.ArrayListUnmanaged(@import("transformer/lists.zig").HoistedStateTemp) = .empty,
         generator_state_refs: std.ArrayList(NodeIndex) = .empty,
         state_machine_depth: u32 = 0,
+        pending_loop_extraction_depth: u32 = 0,
+        state_machine_loop_extraction_base: u32 = 0,
     };
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

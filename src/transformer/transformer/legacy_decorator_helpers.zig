@@ -13,6 +13,7 @@ const class_member_helpers = @import("class_member_helpers.zig");
 const symbol_mod = @import("../../semantic/symbol.zig");
 const ReferenceFlags = symbol_mod.ReferenceFlags;
 const SymbolId = symbol_mod.SymbolId;
+const ScopeId = @import("../../semantic/scope.zig").ScopeId;
 
 const MemberDecoratorInfo = class_member_helpers.MemberDecoratorInfo;
 
@@ -32,16 +33,17 @@ fn makeClassNameReference(self: anytype, name_span: Span, source: NodeIndex, fla
 /// A decorator expression is emitted beside the class, not inside its inner
 /// name environment. Transfer that exact self edge to the known outer binding
 /// before assembling the call; same-spelled nested bindings keep their IDs.
-fn moveDecoratorExpression(self: *Transformer, expression: NodeIndex, outer_binding: NodeIndex) Error!void {
+/// `source_class` is the class node of the initial graph.
+fn moveDecoratorExpression(self: *Transformer, source_class: NodeIndex, expression: NodeIndex, outer_binding: NodeIndex) Error!void {
     if (!self.semantic_edit_enabled or expression.isNone() or outer_binding.isNone()) return;
-    const inner = self.current_class_self_symbol_id orelse return;
     const outer = self.getSymbolIdAt(outer_binding) orelse return;
+    // An anonymous class has no inner name, but its decorators still leave its scope.
+    const inner = self.current_class_self_symbol_id;
     if (inner == outer) return;
     // The initial graph records the declaration's lexical evaluation site.
     // ES5 lowering can already have moved the inner storage into its IIFE.
-    if (inner >= self.symbols.len or outer >= self.symbols.len) return;
-    const source_scope = self.symbols[inner].scope_id;
-    const target_scope = self.symbols[outer].scope_id;
+    const source_scope: ScopeId = @fromBackingInt(self.scope_owner_map.get(@backingInt(source_class)) orelse return);
+    const target_scope = self.semantic_editor.?.symbols.items[outer].scope_id;
     var pending: std.ArrayList(NodeIndex) = .empty;
     defer pending.deinit(self.allocator);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -70,7 +72,7 @@ fn moveDecoratorExpression(self: *Transformer, expression: NodeIndex, outer_bind
         };
         if (reference) |ref| {
             if (!ref.flags.declare) {
-                if (@backingInt(ref.symbol_id) == inner) {
+                if (inner == @backingInt(ref.symbol_id)) {
                     try self.rebindOutputReference(idx, outer);
                     try self.trackExactOutputReference(idx, outer);
                 }
@@ -84,6 +86,7 @@ fn moveDecoratorExpression(self: *Transformer, expression: NodeIndex, outer_bind
                 }
             }
         }
+        try @import("../../semantic/class_key_evaluation.zig").moveRead(self, source_scope, idx, target_scope);
         var children = @import("../../parser/ast_walk.zig").children(self.ast, self.ast.getNode(idx));
         while (children.next()) |child| try pending.append(self.allocator, child);
     }
@@ -172,13 +175,14 @@ pub fn transformExperimentalDecorators(
 
         // member decorator 호출: __decorateClass([dec], Foo.prototype, "name", kind)
         for (member_decos) |md| {
-            const call_stmt = try buildDecorateClassMemberCall(self, name_span, class_reference_origin, md);
+            const call_stmt = try buildDecorateClassMemberCall(self, source_idx, name_span, class_reference_origin, md);
             try self.pending_nodes.append(self.allocator, call_stmt);
         }
 
         // class + constructor param decorator 호출: Foo = __decorateClass([...paramDecos, ...classDecos], Foo)
         const class_deco_stmt = try buildDecorateClassCall(
             self,
+            source_idx,
             name_span,
             class_reference_origin,
             old_deco_start,
@@ -214,6 +218,7 @@ pub fn transformExperimentalDecorators(
             for (member_decos) |md| {
                 const call_stmt = try buildDecorateClassMemberCall(
                     self,
+                    source_idx,
                     name_span,
                     anonymous_default_export_binding,
                     md,
@@ -235,7 +240,7 @@ pub fn transformExperimentalDecorators(
         try self.pending_nodes.appendSlice(self.allocator, static_statements);
 
         for (member_decos) |md| {
-            const call_stmt = try buildDecorateClassMemberCall(self, name_span, name_old_idx, md);
+            const call_stmt = try buildDecorateClassMemberCall(self, source_idx, name_span, name_old_idx, md);
             try self.pending_nodes.append(self.allocator, call_stmt);
         }
 
@@ -265,6 +270,7 @@ pub fn transformExperimentalDecorators(
 /// __decorateClass([dec1, dec2], Foo.prototype, "methodName", kind) 호출문 생성
 pub fn buildDecorateClassMemberCall(
     self: *Transformer,
+    source_class: NodeIndex,
     class_name_span: Span,
     class_name_old_idx: NodeIndex,
     md: MemberDecoratorInfo,
@@ -280,7 +286,7 @@ pub fn buildDecorateClassMemberCall(
     // arg1: [dec1, dec2, ..., __metadata("design:type", Function), ...]
     var deco_items: std.ArrayList(NodeIndex) = .empty;
     defer deco_items.deinit(self.allocator);
-    for (md.decorators) |expression| try moveDecoratorExpression(self, expression, class_name_old_idx);
+    for (md.decorators) |expression| try moveDecoratorExpression(self, source_class, expression, class_name_old_idx);
     try deco_items.appendSlice(self.allocator, md.decorators);
     // emitDecoratorMetadata: __metadata 호출 추가
     try self.appendMemberMetadata(&deco_items, md.params, md.member);
@@ -347,6 +353,7 @@ pub fn buildDecorateClassMemberCall(
 /// Foo = __decorateClass([...ctorParamDecos, ...classDecos], Foo) 호출문 생성 (class + constructor param decorator)
 pub fn buildDecorateClassCall(
     self: *Transformer,
+    source_class: NodeIndex,
     class_name_span: Span,
     class_name_old_idx: NodeIndex,
     old_deco_start: u32,
@@ -366,7 +373,7 @@ pub fn buildDecorateClassCall(
 
     // constructor parameter decorators 먼저 (TypeScript 순서: __param → class decorator)
     for (ctor_param_decos) |param_deco| {
-        try moveDecoratorExpression(self, param_deco, class_name_old_idx);
+        try moveDecoratorExpression(self, source_class, param_deco, class_name_old_idx);
         try self.scratch.append(self.allocator, param_deco);
     }
 
@@ -376,7 +383,7 @@ pub fn buildDecorateClassCall(
         while (deco_i < old_deco_len) : (deco_i += 1) {
             const raw_idx = self.ast.extra_data.items[old_deco_start + deco_i];
             const expression = try self.visitDecoratorExpression(raw_idx);
-            try moveDecoratorExpression(self, expression, class_name_old_idx);
+            try moveDecoratorExpression(self, source_class, expression, class_name_old_idx);
             try self.scratch.append(self.allocator, expression);
         }
     }
@@ -469,7 +476,7 @@ test "legacy decorator self reference transfers to outer identity before finaliz
         transformer.symbol_ids.items,
         transformer.helper_scope_map,
     );
-    try moveDecoratorExpression(&transformer, expression, binding);
+    try moveDecoratorExpression(&transformer, class, expression, binding);
     const editor = &transformer.semantic_editor.?;
     var transferred: usize = 0;
     var shadow_controls: usize = 0;

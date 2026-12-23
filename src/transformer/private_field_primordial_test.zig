@@ -46,25 +46,23 @@ test "lazy iterator Reference private brand primordial and builtin roles preserv
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
-test "lazy iterator Reference preserved private WeakMap dynamic constructor diagnostic boundary" {
+test "private fields keep working when a module binding is called WeakMap" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    // Original Native value remains valid. The old sealed 2fb compiler and
-    // current compiler both reject the unrelated modern dynamic constructor
-    // alias; this is a diagnostic control, not a successful value comparison.
     const source = "const WeakMap=globalThis.WeakMap;class C{#value=1;write(other=this){other.#value=42;return this.#value}}console.log(new C().write(),eval('WeakMap===globalThis.WeakMap'))";
     const native = try std.process.run(allocator, std.testing.io, .{ .argv = &.{ "node", "--input-type=module", "-e", source } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
     try std.testing.expectEqualStrings("42 true\n", native.stdout);
     for ([_]bool{ false, true }) |minify| {
-        try std.testing.expectError(error.TransformError, @import("../transpile.zig").transpile(allocator, source, "private-primordial.mjs", .{
+        const built = try @import("../transpile.zig").transpile(allocator, source, "private-primordial.mjs", .{
             .unsupported = @import("transformer.zig").TransformOptions.compat.fromESTarget(.es2015),
             .keep_names = true,
             .minify_identifiers = minify,
             .minify_syntax = minify,
             .minify_whitespace = minify,
-        }));
-        std.debug.print("Reference preserved boundary case=dynamic-alias-es2015 minify={} diagnostic=TransformError matched=true\n", .{minify});
+        });
+        const output = try std.process.run(allocator, std.testing.io, .{ .argv = &.{ "node", "--input-type=module", "-e", built.code } });
+        try std.testing.expectEqualStrings(native.stdout, output.stdout);
     }
 }

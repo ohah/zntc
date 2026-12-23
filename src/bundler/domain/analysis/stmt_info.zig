@@ -1444,7 +1444,9 @@ fn validateMemberAugmentBaseSymbol(ast: *const Ast, scopes: []const Scope, symbo
     if (!isProgramTopLevelScope(scopes, sym.scope_id)) return null;
     if (sym.decl_flags.is_import) return null;
     // 선언 뒤 재대입(`X = other`)이 있으면 그 뒤로는 별칭일 수 있다.
-    if (sym.write_count != 0) return null;
+    // 낮춘 `export const X = v` 는 선언 안에서 `X` 에 한 번 대입한다 — 그건 재대입이 아니다.
+    const own_writes: u32 = if (sym.lexical_initialization.state == .lowered_module) 1 else 0;
+    if (sym.write_count > own_writes) return null;
     if (!memberAugmentBaseIsFresh(ast, sym)) return null;
     return x_sym;
 }
@@ -1458,9 +1460,7 @@ fn memberAugmentBaseIsFresh(ast: *const Ast, sym: *const Symbol) bool {
         else => return false,
     }
     const init = topLevelDeclaratorInit(ast, sym.name) orelse return false;
-    var node = ast.nodes.items[@backingInt(init)];
-    while (node.tag == .parenthesized_expression) node = ast.nodes.items[@backingInt(node.data.unary.operand)];
-    return switch (node.tag) {
+    return switch (ast.getNode(purity.initialValue(ast, init)).tag) {
         .object_expression, .array_expression, .function_expression, .arrow_function_expression, .class_expression => true,
         else => false,
     };

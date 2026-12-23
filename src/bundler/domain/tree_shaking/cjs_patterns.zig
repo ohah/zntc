@@ -169,6 +169,19 @@ fn inertBufferPrefixExpression(module: *const Module, ast: *const Ast, index: No
     };
 }
 
+/// `var native = buffer` only names the module object again. Changing Buffer through that name
+/// takes a statement of its own, and none that writes to a variable's property is ever clear.
+fn bufferAliasInitializer(module: *const Module, ast: *const Ast, binding: u32, initializer: NodeIndex) bool {
+    const sem = &(module.semantic orelse return false);
+    switch (sem.symbols.items[binding].kind) {
+        .variable_var, .variable_let, .variable_const => {},
+        else => return false,
+    }
+    if (initializer.isNone() or @backingInt(initializer) >= sem.symbol_ids.len or ast.getNode(initializer).tag != .identifier_reference) return false;
+    const id = sem.symbol_ids[@backingInt(initializer)] orelse return false;
+    return exactNodeBufferObjectBinding(module, ast, id) or exactNodeBufferConstructorObject(module, ast, id) != null;
+}
+
 fn knownBufferPrototypeCreation(module: *const Module, ast: *const Ast, index: NodeIndex) bool {
     const sem = &(module.semantic orelse return false);
     const node = ast.getNode(index);
@@ -217,7 +230,7 @@ fn bufferPrefixStatement(module: *const Module, ast: *const Ast, index: NodeInde
                 if (binding.isNone() or @backingInt(binding) >= sem.symbol_ids.len or ast.getNode(binding).tag != .binding_identifier) return .unknown;
                 const id = sem.symbol_ids[@backingInt(binding)] orelse return .unknown;
                 if (exactNodeBufferObjectBinding(module, ast, id) or exactNodeBufferConstructorObject(module, ast, id) != null) continue;
-                if (!inertBufferPrefixExpression(module, ast, initializer)) return .unknown;
+                if (!inertBufferPrefixExpression(module, ast, initializer) and !bufferAliasInitializer(module, ast, id, initializer)) return .unknown;
             }
             return .clear;
         },
@@ -752,13 +765,19 @@ fn foldNodeBufferCapabilityIfsWithContext(
             const stmt_idx: NodeIndex = @fromBackingInt(@intCast(raw_stmt));
             if (stmt_idx.isNone() or @backingInt(stmt_idx) >= ast.nodes.items.len) continue;
             const stmt = ast.nodes.items[@backingInt(stmt_idx)];
-            // A live setup call may have arbitrary effects. Transactional
-            // folding never removes it, even when its arguments name fallback
-            // storage. Only the unreachable alternate's calls can disappear.
+            // A live setup call may have arbitrary effects, even when its
+            // arguments name fallback storage. Only one proved to copy Buffer
+            // onto the dead function disappears with that function.
             if (prepared_plan != null and !legacy_test_selection and stmt.tag == .expression_statement) {
                 const expression = stmt.data.unary.operand;
                 if (!expression.isNone() and @backingInt(expression) < ast.nodes.items.len and
-                    ast.getNode(expression).tag == .call_expression) continue;
+                    ast.getNode(expression).tag == .call_expression)
+                {
+                    const owner = module orelse continue;
+                    const sem = semantic orelse continue;
+                    const scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse continue;
+                    if (!exactNonEscapingBufferCopyCall(owner, ast, ast.getNode(expression), scope, null)) continue;
+                }
             }
             if (!isDeadFallbackSetupStatement(ast, stmt, &dead_fallback_names, &buffer_ctor_names)) continue;
             try setup_statements.append(allocator, stmt_idx);
@@ -1413,8 +1432,15 @@ fn fallbackFunctionGraphIsStable(
         const node = ast.getNode(statement);
         if (node.tag != .expression_statement) return false;
         const expression = ast.getNode(node.data.unary.operand);
-        // Copy-call setup is an explicit boundary until its argument and
-        // callee side effects have an equally exact contract.
+        if (expression.tag == .call_expression) {
+            // The selector proved the copy itself. Its target must be a dead
+            // fallback, still untouched by anything unproved before the call.
+            if (!allow_dead_calls or !bufferPrefixIsStable(module, ast, statement, constructors)) return false;
+            const destination: NodeIndex = @fromBackingInt(ast.extra_data.items[ast.readExtra(expression.data.extra, 1) + 1]);
+            const id = sem.symbol_ids[@backingInt(destination)] orelse return false;
+            if (!declarations.contains(id)) return false;
+            continue;
+        }
         if (expression.tag != .assignment_expression) return false;
         const root_node = memberRootNode(ast, expression.data.binary.left) orelse return false;
         if (@backingInt(root_node) >= sem.symbol_ids.len) return false;

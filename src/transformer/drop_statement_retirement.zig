@@ -179,6 +179,47 @@ pub fn select(self: anytype, editor: anytype, statement: Ast.NodeIndex) std.mem.
         std.debug.panic("dropped output lost its actual source statement birth", .{});
 }
 
+/// Outside strict code `DEV: { function f() {} }` also declares `var f` in the enclosing function.
+pub fn declaresScriptFunction(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!bool {
+    var hoisted = try @import("../parser/ast_walk.zig").hoistedNames(self.allocator, self.ast, statement);
+    defer hoisted.deinit();
+    for (hoisted.functions.items) |name| {
+        const sid = self.getSymbolIdAt(name) orelse continue;
+        if (sid < self.symbols.len and !self.symbols[sid].annex_b_alias.variable.isNone()) return true;
+    }
+    return false;
+}
+
+/// `DEV: { var x = 1 }` declares `x` for the whole function. Unless another declaration does so
+/// too, return the `var x;` that has to remain.
+pub fn hoistedDeclaration(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!Ast.NodeIndex {
+    var hoisted = try @import("../parser/ast_walk.zig").hoistedNames(self.allocator, self.ast, statement);
+    defer hoisted.deinit();
+    if (hoisted.variables.items.len == 0) return .none;
+    var inside: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer inside.deinit(self.allocator);
+    const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, statement);
+    defer self.allocator.free(nodes);
+    for (nodes) |raw| try inside.put(self.allocator, raw, {});
+    const helpers = @import("es_helpers.zig");
+    var declarators: std.ArrayList(Ast.NodeIndex) = .empty;
+    defer declarators.deinit(self.allocator);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(self.allocator);
+    names: for (hoisted.variables.items) |binding| {
+        if (self.getSymbolIdAt(binding)) |sid| {
+            if ((try seen.getOrPut(self.allocator, sid)).found_existing) continue;
+            for (self.references) |row| {
+                if (@backingInt(row.symbol_id) != sid or !row.flags.declare or row.declaration_node_index.isNone()) continue;
+                if (!inside.contains(@backingInt(row.declaration_node_index))) continue :names;
+            }
+        }
+        try declarators.append(self.allocator, try helpers.makeDeclarator(self, binding, .none, self.ast.getNode(binding).span));
+    }
+    if (declarators.items.len == 0) return .none;
+    return helpers.makeVarDeclaration(self, declarators.items, .@"var", self.ast.getNode(statement).span);
+}
+
 fn captureExposed(self: anytype, storage: Scope.ScopeId, erased: Symbol.SymbolId, name: []const u8) std.mem.Allocator.Error![]const Symbol.SymbolId {
     var result: std.ArrayList(Symbol.SymbolId) = .empty;
     errdefer result.deinit(self.allocator);

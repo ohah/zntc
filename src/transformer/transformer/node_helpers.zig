@@ -14,9 +14,9 @@ const NodeIndex = ast_mod.NodeIndex;
 const Span = token_mod.Span;
 const Error = std.mem.Allocator.Error;
 
-fn reanchorCopiedBinding(self: anytype, node: NodeIndex, raw_symbol_id: u32) Error!void {
+fn reanchorCopiedBinding(self: anytype, source: NodeIndex, node: NodeIndex, raw_symbol_id: u32) Error!void {
     if (self.semantic_editor) |*editor| {
-        editor.attachExistingBinding(node, @fromBackingInt(@intCast(raw_symbol_id))) catch |err| {
+        editor.attachCopiedBinding(source, node, @fromBackingInt(@intCast(raw_symbol_id))) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             std.debug.panic("copied binding lost exact declaration identity: {s}", .{@errorName(err)});
         };
@@ -90,6 +90,7 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
     if (!lower_block_scoping and !lower_parameter_object_rest and !lower_class_fields and !lower_lexical_arguments and
         !@import("../native_parameter_cells.zig").hasPotentialClassWork(self)) return;
     if (self.scopes.len == 0) return;
+    try @import("../parameter_environment.zig").renameParametersHiddenByFunctions(self);
     var parameter_renames = try @import("../parameter_environment.zig").splitMergedParameterBodyVars(self);
     defer parameter_renames.deinit(self.allocator);
     var existing_parameter_renames = try @import("../parameter_environment.zig").collectRenames(self);
@@ -395,7 +396,10 @@ fn copyDeferredGeneratorForInReference(self: anytype, src_raw: u32, dst_idx: Nod
 
 pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) Error!void {
     try inheritSynthetic(self, old_idx, new_idx);
-    try copyExpressionScopeProvenance(self, old_idx, new_idx);
+    // `_arguments` stands in for a top-level `arguments`; it is a binding of
+    // its own and must not carry the record of that undeclared name.
+    if (new_idx.isNone() or !self.capture_ref_by_origin.contains(@backingInt(new_idx)))
+        try copyExpressionScopeProvenance(self, old_idx, new_idx);
     if (self.symbol_ids.items.len == 0) return; // 전파 비활성
     if (old_idx.isNone() or new_idx.isNone()) return;
 
@@ -456,7 +460,7 @@ pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) 
         }
     }
     if (self.ast.getNode(new_idx).tag == .binding_identifier) {
-        if (self.symbol_ids.items[new_i]) |sid| try reanchorCopiedBinding(self, new_idx, sid);
+        if (self.symbol_ids.items[new_i]) |sid| try reanchorCopiedBinding(self, old_idx, new_idx, sid);
     }
     try recordReferenceOrigin(self, old_idx, new_idx);
 }
@@ -480,7 +484,7 @@ pub fn copySymbolId(self: anytype, src_idx: NodeIndex, dst_idx: NodeIndex) Error
         if (self.symbol_ids.items[src_i]) |sid| {
             self.symbol_ids.items[dst_i] = sid;
             if (self.ast.getNode(dst_idx).tag == .binding_identifier)
-                try reanchorCopiedBinding(self, dst_idx, sid);
+                try reanchorCopiedBinding(self, src_idx, dst_idx, sid);
         }
     }
     try recordReferenceOrigin(self, src_idx, dst_idx);
@@ -981,12 +985,13 @@ pub fn visitUnaryExtra(self: anytype, node: Node) Error!NodeIndex {
     // `delete obj?.a?.b` lowering: 일반 optional chain lowering 결과인
     // `delete (cond ? void 0 : _a.b)` 는 ConditionalExpression이라 Reference가 아니어서 실제 삭제 안 됨.
     // -> `cond ? true : delete _a.b` 형태로 별도 lowering.
-    if (node.tag == .unary_expression and self.options.unsupported.optional_chaining and
-        (op_flags & 0xff) == @backingInt(token_mod.Kind.kw_delete))
-    {
+    if (node.tag == .unary_expression and (op_flags & 0xff) == @backingInt(token_mod.Kind.kw_delete)) {
         const operand = self.ast.getNode(operand_idx);
-        if (es2020.ES2020(Transformer).findOptionalChainBase(self, operand)) |base_idx| {
-            return es2020.ES2020(Transformer).lowerOptionalChainCtx(self, operand, base_idx, .delete);
+        if (try @import("../private_reference.zig").PrivateReference(Transformer).lower(self, operand, .delete)) |result| return result;
+        if (self.options.unsupported.optional_chaining) {
+            if (es2020.ES2020(Transformer).findOptionalChainBase(self, operand)) |base_idx| {
+                return es2020.ES2020(Transformer).lowerOptionalChainCtx(self, operand, base_idx, .delete);
+            }
         }
     }
 

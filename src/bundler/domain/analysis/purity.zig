@@ -195,7 +195,7 @@ fn isNodePureDepth(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
 /// Whether a member read targets an object literal with a getter: written in
 /// place, or a module top-level binding initialized with one. Only modules
 /// whose parser saw an object getter pay for the scan.
-fn memberReadMayRunGetter(ast: *const Ast, node: Node) bool {
+pub fn memberReadMayRunGetter(ast: *const Ast, node: Node) bool {
     if (!ast.has_object_getter) return false;
     const e = node.data.extra;
     if (!ast.hasExtra(e, 0)) return true;
@@ -243,8 +243,7 @@ fn topLevelBindingHasGetter(ast: *const Ast, name: []const u8) bool {
             if (binding.isNone()) continue;
             const binding_node = ast.getNode(binding);
             if (binding_node.tag != .binding_identifier or !std.mem.eql(u8, ast.getText(binding_node.span), name)) continue;
-            var init: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[declarator.data.extra + 2]));
-            while (!init.isNone() and ast.getNode(init).tag == .parenthesized_expression) init = ast.getNode(init).data.unary.operand;
+            const init = initialValue(ast, @fromBackingInt(@intCast(ast.extra_data.items[declarator.data.extra + 2])));
             if (!init.isNone() and ast.getNode(init).tag == .object_expression and objectLiteralHasGetter(ast, ast.getNode(init))) return true;
         }
     }
@@ -649,7 +648,46 @@ pub fn isVarDeclPure(ast: *const Ast, node: Node, unresolved_globals: ?*const Gl
         if (de + 2 >= ast.extra_data.items.len) return false;
         const init_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[de + 2]));
         if (init_idx.isNone()) continue;
-        if (!isExprPureDepth(ast, init_idx, unresolved_globals, 0)) return false;
+        if (!isExprPureDepth(ast, init_idx, unresolved_globals, 0) and
+            !isLocalBindingUpdate(ast, init_idx, unresolved_globals)) return false;
+    }
+    return true;
+}
+
+/// The value a declaration gives its binding. A lowered exported `const x = value` spells it as
+/// `var x = (x = value, x_initialized = true, x)`.
+pub fn initialValue(ast: *const Ast, init: NodeIndex) NodeIndex {
+    var value = init;
+    while (!value.isNone() and ast.getNode(value).tag == .parenthesized_expression) value = ast.getNode(value).data.unary.operand;
+    if (value.isNone() or ast.getNode(value).tag != .sequence_expression) return value;
+    const items = ast.getNode(value).data.list;
+    if (items.len != 3) return value;
+    const stored = ast.getNode(ast.readExtraNode(items.start, 0));
+    const result = ast.getNode(ast.readExtraNode(items.start, 2));
+    if (stored.tag != .assignment_expression or result.tag != .identifier_reference or stored.data.binary.left.isNone()) return value;
+    const target = ast.getNode(stored.data.binary.left);
+    if ((target.tag != .identifier_reference and target.tag != .assignment_target_identifier) or
+        !std.mem.eql(u8, ast.getText(target.data.string_ref), ast.getText(result.data.string_ref))) return value;
+    return initialValue(ast, stored.data.binary.right);
+}
+
+/// `var x = (x = value, x_initialized = true, x)`: the initializer also stores into other bindings
+/// of this module. Like `x_initialized = true;` as a statement, that matters only while something
+/// live reads one of them, and such a reader keeps every statement that writes the binding.
+fn isLocalBindingUpdate(ast: *const Ast, init_idx: NodeIndex, unresolved_globals: ?*const GlobalRefSet) bool {
+    const globals = unresolved_globals orelse return false;
+    var init = ast.getNode(init_idx);
+    while (init.tag == .parenthesized_expression) init = ast.getNode(init.data.unary.operand);
+    if (init.tag != .sequence_expression) return false;
+    var it = ast.iterateExtraList(init.data.list);
+    while (it.next()) |idx| {
+        if (idx.isNone()) return false;
+        const item = ast.getNode(idx);
+        if (item.tag == .assignment_expression) {
+            const operator = item.data.binary.flags;
+            // The transformer writes a plain `=` as 0.
+            if ((operator != 0 and operator != @backingInt(Token.Kind.eq)) or assignmentHasSideEffects(ast, item, globals)) return false;
+        } else if (!isExprPureDepth(ast, idx, globals, 0)) return false;
     }
     return true;
 }

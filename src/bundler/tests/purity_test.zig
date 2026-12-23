@@ -79,6 +79,27 @@ fn initOfDecl(ctx: *const TestCtx, stmt_idx: usize) NodeIndex {
     return @fromBackingInt(@intCast(ctx.ast.extra_data.items[decl.data.extra + 2]));
 }
 
+test "lowered lexical declaration is as pure as the value it stores" {
+    const cases = [_]struct { source: []const u8, pure: bool }{
+        .{ .source = "var ready; var x = (x = 1, ready = true, x);", .pure = true },
+        .{ .source = "var ready; var x = (x = f(), ready = true, x);", .pure = false },
+        // 다른 모듈도 보는 전역에 쓰면 지울 수 없다.
+        .{ .source = "var x = (x = 1, ready = true, x);", .pure = false },
+        .{ .source = "var ready; var x = (x += 1, ready = true, x);", .pure = false },
+    };
+    for (cases) |case| {
+        var ctx = try setup(std.testing.allocator, case.source);
+        defer ctx.deinit();
+        const root = ctx.ast.getNode(ctx.root).data.list;
+        const statement = topLevelStmt(&ctx, root.len - 1);
+        try std.testing.expectEqual(case.pure, purity.isVarDeclPure(&ctx.ast, statement, &ctx.analyzer.unresolved_references));
+    }
+    var ctx = try setup(std.testing.allocator, "var ready; var x = (x = 1, ready = true, x); var y = (f(), 2, y);");
+    defer ctx.deinit();
+    try std.testing.expectEqual(Node.Tag.numeric_literal, ctx.ast.getNode(purity.initialValue(&ctx.ast, initOfDecl(&ctx, 1))).tag);
+    try std.testing.expectEqual(Node.Tag.sequence_expression, ctx.ast.getNode(purity.initialValue(&ctx.ast, initOfDecl(&ctx, 2))).tag);
+}
+
 test "pure builtin: new Set() with unresolved globals is pure" {
     const alloc = std.testing.allocator;
     var ctx = try setup(alloc, "const s = new Set();");

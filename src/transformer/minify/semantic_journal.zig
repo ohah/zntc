@@ -410,6 +410,14 @@ pub const SemanticJournal = struct {
         };
     }
 
+    /// Retiring such a branch needs its whole subtree dead, so no declaration can be left behind.
+    pub fn ownsGeneratedScope(self: *SemanticJournal, ast: *const ast_mod.Ast, root: ast_mod.NodeIndex) bool {
+        const nodes = @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, ast, root) catch return true;
+        defer self.allocator.free(nodes);
+        for (nodes) |raw| if (self.owners.get(raw)) |scope| if (scope >= self.source_scope_count) return true;
+        return false;
+    }
+
     fn recordDiscardedBranchFallible(self: *SemanticJournal, ast: *const ast_mod.Ast, control: u32, dropped: ast_mod.NodeIndex, kept: ast_mod.NodeIndex, truthy: bool) Error!bool {
         const Generated = @import("../../semantic/generated_branch_retirement.zig");
         const Drop = @import("../../semantic/source_drop_registry.zig");

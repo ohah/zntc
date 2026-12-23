@@ -62,7 +62,7 @@ fn requireCanonicalFactoryRoles(ast: *const ast_mod.Ast, semantic: anytype, prog
         };
         if (index.isNone()) continue;
         const declaration = try checkedNode(ast, index);
-        if (declaration.tag != .function_declaration) continue;
+        if (declaration.tag != .function_declaration or ast.isTypeOnlySignature(declaration)) continue;
         const binding = ast.readExtraNode(declaration.data.extra, 0);
         if (binding.isNone() or @backingInt(binding) >= semantic.symbol_ids.len) continue;
         if ((try checkedNode(ast, binding)).tag != .binding_identifier) return error.InvalidStrictFunctionRole;
@@ -82,6 +82,7 @@ fn requireCanonicalFactoryRoles(ast: *const ast_mod.Ast, semantic: anytype, prog
         if (declaration_index.isNone()) continue;
         const declaration = try checkedNode(ast, declaration_index);
         if (declaration.tag == .function_declaration) {
+            if (ast.isTypeOnlySignature(declaration)) continue;
             const binding = ast.readExtraNode(declaration.data.extra, 0);
             if (binding.isNone() or @backingInt(binding) >= semantic.symbol_ids.len) continue;
             const sid = semantic.symbol_ids[@backingInt(binding)] orelse continue;
@@ -468,6 +469,7 @@ fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statemen
             else => statement,
         };
         if (declaration.isNone() or ast.getNode(declaration).tag != .function_declaration or recorded.contains(declaration)) continue;
+        if (ast.isTypeOnlySignature(ast.getNode(declaration))) continue;
         const binding = ast.readExtraNode(ast.getNode(declaration).data.extra, 0);
         const anonymous = binding.isNone();
         const sid = if (anonymous) blk: {

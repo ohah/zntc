@@ -411,6 +411,9 @@ pub fn prepareHome(self: *Transformer, producer_node: NodeIndex, allow_late_outp
                     try self.makeUserRefNamedAtScope("arguments", arguments_origin, parent_scope)
                 else
                     try es_helpers.makeGlobalRef(self, "arguments");
+                // The source nodes become reads of the wrapper parameter below, so
+                // the outer read is no longer a copy of them.
+                _ = self.reference_origin_map.remove(@backingInt(created.arguments_outer_ref));
                 for (arguments_refs.items) |ref| {
                     try self.removeSemanticReference(ref);
                     self.ast.nodes.items[@backingInt(ref)].data.string_ref = alias_span;
@@ -750,6 +753,17 @@ fn namedFunctionBoundary(self: *Transformer, owner: NodeIndex, inner: ScopeId) S
     return name_scope;
 }
 
+fn ownsParameterScope(self: *Transformer, function: NodeIndex, scope: ScopeId) bool {
+    const node = self.ast.getNode(function);
+    const params_offset: u32 = switch (node.tag) {
+        .function_declaration, .function_expression, .function => ast_mod.FunctionExtra.params,
+        .method_definition => ast_mod.MethodExtra.params,
+        .arrow_function_expression => ast_mod.ArrowExtra.params,
+        else => return false,
+    };
+    return self.outputOwnedScope(self.ast.readExtraNode(node.data.extra, params_offset)) == scope;
+}
+
 fn findHomeObjectParentScope(
     self: *Transformer,
     root: NodeIndex,
@@ -777,8 +791,10 @@ fn findHomeObjectParentScope(
                 // expression itself. Put the wrapper in the lexical scope
                 // outside that method so reparenting its generated parameter
                 // and body scopes cannot make the wrapper its own ancestor.
+                // The enclosing function's own parameter environment does hold
+                // the object (`function f(v = { m() { super.x } }) {}`).
                 if (escape_lowered_parameter_environment and
-                    self.loweredParameterEnvironmentOutputScope(parent) != null)
+                    (self.loweredParameterEnvironmentOutputScope(parent) == scope or ownsParameterScope(self, node_idx, parent)))
                 {
                     const lexical_parent = self.outputScopeParent(parent);
                     if (!lexical_parent.isNone()) return lexical_parent;
@@ -836,14 +852,13 @@ fn trackHoistedHomeReferences(
         try seen.put(self.allocator, raw, {});
         const node = self.ast.getNode(work.node);
         const scope = self.outputOwnedScope(work.node) orelse work.scope;
-        if (!reparent_from_scope.isNone() and !scope.isNone() and scope != root_scope and
-            self.outputScopeParent(scope) == reparent_from_scope)
-        {
+        if (!reparent_from_scope.isNone() and !scope.isNone() and scope != root_scope) {
             // A lowered default initializer now runs in the function body.
             // Its nested function/class scopes were parsed as siblings under
             // the parameter environment, so move those roots under the exact
             // body scope before attaching the home-temp references.
-            try self.reparentGeneratedScope(scope, root_scope);
+            const boundary = namedFunctionBoundary(self, work.node, scope);
+            if (self.outputScopeParent(boundary) == reparent_from_scope) try self.reparentGeneratedScope(boundary, root_scope);
         }
         if (home_refs.fetchRemove(raw) != null) {
             if (symbol_id) |id|

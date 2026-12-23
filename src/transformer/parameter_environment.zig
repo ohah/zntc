@@ -161,6 +161,16 @@ pub fn functionBodyHasDynamicLookup(self: anytype, function_scope: ScopeId, body
     return nodeHasDynamicLookup(self, body);
 }
 
+/// Whether this function's default parameters stay native because `eval` or
+/// `with` could observe the difference. Arrows in such defaults cannot use the
+/// aliases declared in the function body.
+pub fn retainsNativeParameters(self: anytype, params: ast_mod.NodeList, function_scope: ScopeId, body: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+    if (!self.options.unsupported.arrow or !self.options.unsupported.default_params or params.len == 0) return false;
+    const Params = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
+    if (!Params.hasDefaultOrRest(self, params)) return false;
+    return try parameterListHasDynamicLookup(self, params) or try functionBodyHasDynamicLookup(self, function_scope, body);
+}
+
 fn functionParamsNode(self: anytype, function_raw: u32) ?u32 {
     if (function_raw >= self.ast.nodes.items.len) return null;
     const function = self.ast.nodes.items[function_raw];
@@ -221,11 +231,10 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
     var split_parameters: Table = .empty;
     errdefer split_parameters.deinit(self.allocator);
     if ((!self.options.unsupported.default_params and !self.options.unsupported.object_spread and
+        !self.options.unsupported.async_await and !self.options.unsupported.async_generator and
         !@import("native_parameter_cells.zig").hasPotentialClassWork(self)) or
         !self.semantic_edit_enabled or self.scopes.len == 0) return split_parameters;
 
-    const Self = @TypeOf(self.*);
-    const Params = @import("es2015_params.zig").ES2015Params(Self);
     const source_symbols = symbolsOf(self);
     const scopes = scopesOf(self);
     const ParameterBodyKey = struct { scope: ScopeId, parameter: u32 };
@@ -259,15 +268,14 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
     for (0..original_node_count) |function_raw| {
         const function = self.ast.nodes.items[function_raw];
         const params = self.ast.functionParamsList(function);
-        if (params.len == 0 or !Params.hasDefaultOrRest(self, params)) continue;
+        if (params.len == 0) continue;
+        const function_flags = functionFlags(self, function);
         const native_cells_apply = try @import("native_parameter_cells.zig").applies(self, @fromBackingInt(@intCast(function_raw)));
-        // Native defaults keep the parameter environment native unless the
-        // exact cell plan moves object rest or lowered instance initialization
-        // into the body. Splitting anything else renamed the parameter and
-        // left a same-named body `var` undefined (#5668:
-        // `function g(a = 1) { var a; return a }` at es2015).
-        if (!self.options.unsupported.default_params and !native_cells_apply and
-            (!self.options.unsupported.object_spread or (try Params.firstObjectRestParamIndex(self, params)) == null)) continue;
+        const lowering = try loweringOf(self, function, params, native_cells_apply);
+        const separates_body = lowering.separates_body;
+        const non_simple = lowering.non_simple;
+        const lowers_parameters = lowering.parameters;
+        if (!lowers_parameters and !separates_body) continue;
         const scope_raw = self.scope_owner_map.get(@intCast(function_raw)) orelse continue;
         if (scope_raw >= scopes.len) continue;
         const function_scope: ScopeId = @fromBackingInt(@intCast(scope_raw));
@@ -275,18 +283,10 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
         if (scope.kind != .function) continue;
 
         const actual_params = functionParamsNode(self, @intCast(function_raw)) orelse continue;
-        if (try sharedNativeParameterEnvironment(self, @fromBackingInt(@intCast(function_raw)), @fromBackingInt(actual_params), function_scope)) continue;
+        if (!native_cells_apply and !separates_body and try sharedNativeParameterEnvironment(self, @fromBackingInt(@intCast(function_raw)), @fromBackingInt(actual_params), function_scope)) continue;
 
         const body_dynamic_lookup = scope.subtree_has_direct_eval or scope.subtree_has_with;
         const parameter_dynamic_lookup = try parameterListHasDynamicLookup(self, params);
-        const raw_flags = if (function.data.extra + ast_mod.FunctionExtra.flags < self.ast.extra_data.items.len)
-            self.ast.extra_data.items[function.data.extra + ast_mod.FunctionExtra.flags]
-        else
-            0;
-        const function_flags = if (function.tag == .method_definition)
-            ast_mod.methodFlagsToFunctionFlags(raw_flags)
-        else
-            raw_flags;
         const can_wrap_dynamic_body = !self.options.unsupported.arrow and
             ((function_flags & ast_mod.FunctionFlags.is_async) == 0 or !self.options.unsupported.async_await) and
             (function_flags & ast_mod.FunctionFlags.is_generator) == 0;
@@ -294,14 +294,15 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
         // Only split shared parameter/body identities when parameter expressions
         // themselves are statically nameable and that wrapper will be emitted.
         const split_dynamic_body_vars = body_dynamic_lookup and !parameter_dynamic_lookup and can_wrap_dynamic_body;
-        if (scope.blocksMangling() and !split_dynamic_body_vars) continue;
+        const split_vars = lowers_parameters and (!scope.blocksMangling() or split_dynamic_body_vars);
+        if (!split_vars and !separates_body) continue;
         const body = self.ast.functionBodyBlock(function) orelse continue;
 
-        var body_vars: std.AutoHashMapUnmanaged(u32, @import("../lexer/token.zig").Span) = .empty;
+        var body_vars: std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex) = .empty;
         defer body_vars.deinit(self.allocator);
         const body_nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, body);
         defer self.allocator.free(body_nodes);
-        for (body_nodes) |raw| {
+        if (split_vars) for (body_nodes) |raw| {
             if (raw >= self.ast.nodes.items.len) continue;
             const declaration = self.ast.nodes.items[raw];
             if (declaration.tag != .variable_declaration or self.ast.variableDeclarationKind(declaration) != .@"var") continue;
@@ -325,11 +326,20 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
                     if (id >= symbols.len or symbols[id].scope_id != function_scope) continue;
                     if (symbols[id].kind != .parameter and symbols[id].kind != .variable_var) continue;
                     const entry = try body_vars.getOrPut(self.allocator, id);
-                    if (!entry.found_existing) entry.value_ptr.* = self.ast.getNode(binding).span;
+                    if (!entry.found_existing) entry.value_ptr.* = binding;
                 }
             }
-        }
-        if (body_vars.count() == 0) continue;
+        };
+        // A body function of the same name owns that shared cell: its value
+        // replaces the parameter's before the first statement runs. Lowering
+        // turns the parameter into an assignment inside the body, after the
+        // engine already created the function, so it needs its own storage.
+        var body_functions: std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex) = .empty;
+        defer body_functions.deinit(self.allocator);
+        try collectParameterFunctions(self, body, function_scope, &body_functions);
+        if (separates_body and !scope.is_strict and !scope.blocksMangling())
+            try collectParametersHiddenByBlockFunctions(self, params, body_nodes, function_scope, &split_parameters);
+        if (body_vars.count() == 0 and body_functions.count() == 0) continue;
 
         var parameter_refs: std.ArrayList(@import("../parser/ast.zig").NodeIndex) = .empty;
         defer parameter_refs.deinit(self.allocator);
@@ -350,6 +360,9 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
             while (body_var_ids.next()) |id| try referenced_shared_ids.put(self.allocator, id.*, {});
         }
 
+        var body_function_ids = body_functions.keyIterator();
+        while (body_function_ids.next()) |id| try referenced_shared_ids.put(self.allocator, id.*, {});
+
         var split_by_source: std.AutoHashMapUnmanaged(u32, u32) = .empty;
         defer split_by_source.deinit(self.allocator);
         for (self.ast.extra_data.items[params.start .. params.start + params.len]) |raw_param| {
@@ -359,7 +372,11 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
             while (try bindings.next()) |binding| {
                 const source_id = self.getSymbolIdAt(binding) orelse continue;
                 if (!referenced_shared_ids.contains(source_id) or split_by_source.contains(source_id)) continue;
-                const body_var_span = body_vars.get(source_id) orelse continue;
+                const body_function = body_functions.get(source_id);
+                const body_declaration = if (body_function) |declaration|
+                    self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name)
+                else
+                    body_vars.get(source_id) orelse continue;
                 const alias_name = try freshParameterAlias(self, &reserved);
                 const alias_span = try self.ast.addString(alias_name);
                 const maybe_parameter_id = try semantic_edit.splitParameterBodyVarBinding(
@@ -367,16 +384,25 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
                     binding,
                     source_id,
                     alias_span,
-                    body_var_span,
+                    body_declaration,
+                    if (body_function) |declaration| self.ast.readExtra(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.flags) else null,
                 );
                 const parameter_id = maybe_parameter_id orelse continue;
                 try split_by_source.put(self.allocator, source_id, @backingInt(parameter_id));
                 try split_parameters.put(self.allocator, @backingInt(parameter_id), {});
+                if (body_function) |declaration| {
+                    // The function value is already in place. Only a mapped
+                    // `arguments` object can still see the parameter's cell.
+                    if (!non_simple and function.tag != .arrow_function_expression and
+                        try @import("transformer/driver.zig").sloppyBodyReadsArguments(self, function_scope, body))
+                        try prependMappedParameterWrite(self, body, function_scope, parameter_id, declaration);
+                    continue;
+                }
                 try self.parameter_body_var_copies.append(self.allocator, .{
                     .function_scope = function_scope,
                     .body_var_symbol_id = source_id,
                     .parameter_symbol_id = @backingInt(parameter_id),
-                    .source_span = body_var_span,
+                    .source_span = self.ast.getNode(body_declaration).span,
                 });
             }
         }
@@ -409,7 +435,7 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
                     const body_raw = copies_by_parameter.get(.{ .scope = function_scope, .parameter = parameter_raw }) orelse continue;
                     if (body_raw >= current_symbols.len) continue;
                     const body_id: u32 = @intCast(body_raw);
-                    const body_var_span = body_vars.get(body_id) orelse continue;
+                    const body_var_span = self.ast.getNode(body_vars.get(body_id) orelse continue).span;
                     if (body_id == parameter_raw or
                         current_symbols[body_raw].scope_id != function_scope) continue;
 
@@ -431,6 +457,199 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
         }
     }
     return split_parameters;
+}
+
+/// How a target rewrites the parameter list and body of one function.
+const Lowering = struct {
+    /// Parameter initialization moves into the body.
+    parameters: bool,
+    /// The body becomes a function of its own inside the original function.
+    separates_body: bool,
+    non_simple: bool,
+};
+
+fn loweringOf(self: anytype, function: ast_mod.Node, params: ast_mod.NodeList, native_cells_apply: bool) std.mem.Allocator.Error!Lowering {
+    const Params = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
+    const unsupported = self.options.unsupported;
+    const flags = functionFlags(self, function);
+    const is_async = flags & ast_mod.FunctionFlags.is_async != 0;
+    const non_simple = Params.hasDefaultOrRest(self, params);
+    return .{
+        .non_simple = non_simple,
+        // Native defaults keep the parameter environment native unless the
+        // exact cell plan moves object rest or lowered instance initialization
+        // into the body. Splitting anything else renamed the parameter and
+        // left a same-named body `var` undefined (#5668:
+        // `function g(a = 1) { var a; return a }` at es2015).
+        .parameters = non_simple and (unsupported.default_params or native_cells_apply or
+            (unsupported.object_spread and (try Params.firstObjectRestParamIndex(self, params)) != null)),
+        .separates_body = if (flags & ast_mod.FunctionFlags.is_generator != 0)
+            (if (is_async) unsupported.async_generator or unsupported.generator else unsupported.generator)
+        else
+            is_async and unsupported.async_await,
+    };
+}
+
+/// Body-level functions that share a parameter's binding, by SymbolId.
+fn collectParameterFunctions(self: anytype, body: ast_mod.NodeIndex, function_scope: ScopeId, out: *std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex)) std.mem.Allocator.Error!void {
+    const symbols = symbolsOf(self);
+    const block = self.ast.getNode(body);
+    // An arrow's expression body declares nothing.
+    if (block.tag != .function_body and block.tag != .block_statement) return;
+    const list = block.data.list;
+    for (self.ast.extra_data.items[list.start .. list.start + list.len]) |raw_statement| {
+        const statement: ast_mod.NodeIndex = @fromBackingInt(raw_statement);
+        if (statement.isNone()) continue;
+        const declaration = self.ast.getNode(statement);
+        if (declaration.tag != .function_declaration or self.ast.readExtraNode(declaration.data.extra, ast_mod.FunctionExtra.body).isNone()) continue;
+        const id = self.getSymbolIdAt(self.ast.readExtraNode(declaration.data.extra, ast_mod.FunctionExtra.name)) orelse continue;
+        if (id >= symbols.len or symbols[id].scope_id != function_scope or symbols[id].kind != .parameter) continue;
+        try out.put(self.allocator, id, statement);
+    }
+}
+
+/// A sloppy block function never becomes a `var` of its function when a
+/// parameter already has that name. The function that takes over a lowered body
+/// has no parameters, so there it would: give the parameter another name.
+fn collectParametersHiddenByBlockFunctions(self: anytype, params: ast_mod.NodeList, body_nodes: []const u32, function_scope: ScopeId, out: *Table) std.mem.Allocator.Error!void {
+    const symbols = symbolsOf(self);
+    const scopes = scopesOf(self);
+    for (0..params.len) |offset| {
+        var bindings = try ast_walk.bindingIdentifiers(self.allocator, self.ast, self.ast.readExtraNode(params.start, @intCast(offset)), .{ .cover_grammar_assignment = true });
+        defer bindings.deinit();
+        while (try bindings.next()) |binding| {
+            const parameter = self.getSymbolIdAt(binding) orelse continue;
+            if (parameter >= symbols.len or symbols[parameter].kind != .parameter) continue;
+            const name = self.ast.getText(symbols[parameter].name);
+            const hidden = for (body_nodes) |raw| {
+                const declaration = self.ast.nodes.items[raw];
+                if (declaration.tag != .function_declaration) continue;
+                const id = self.getSymbolIdAt(self.ast.readExtraNode(declaration.data.extra, ast_mod.FunctionExtra.name)) orelse continue;
+                if (id >= symbols.len or !@import("../lexer/scanner.zig").Scanner.identifierNamesEqual(self.ast.getText(symbols[id].name), name)) continue;
+                var owner = symbols[id].scope_id;
+                while (owner != function_scope and !owner.isNone() and !scopes[owner.toIndex()].kind.isVarScope()) owner = scopes[owner.toIndex()].parent;
+                if (owner == function_scope and symbols[id].scope_id != function_scope) break true;
+            } else false;
+            if (hidden) try out.put(self.allocator, parameter, {});
+        }
+    }
+}
+
+/// Without a retained semantic graph the output is analyzed again from its
+/// names, so the parameter only needs another spelling. Every use in the body
+/// belongs to the function; no parameter expression can read the parameter,
+/// or it would have an environment of its own.
+pub fn renameParametersHiddenByFunctions(self: anytype) std.mem.Allocator.Error!void {
+    if (self.semantic_edit_enabled or self.scopes.len == 0) return;
+    const helpers = @import("es_helpers.zig");
+    var reserved: std.StringHashMapUnmanaged(void) = .empty;
+    defer reserved.deinit(self.allocator);
+    const count = self.ast.nodes.items.len;
+    for (0..count) |raw| {
+        const function = self.ast.nodes.items[raw];
+        const params = self.ast.functionParamsList(function);
+        if (params.len == 0) continue;
+        const lowering = try loweringOf(self, function, params, false);
+        if (!lowering.parameters and !lowering.separates_body) continue;
+        const scope_raw = self.scope_owner_map.get(@intCast(raw)) orelse continue;
+        if (scope_raw >= self.scopes.len or self.scopes[scope_raw].kind != .function) continue;
+        const body = self.ast.functionBodyBlock(function) orelse continue;
+        var functions: std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex) = .empty;
+        defer functions.deinit(self.allocator);
+        try collectParameterFunctions(self, body, @fromBackingInt(scope_raw), &functions);
+        if (functions.count() == 0) continue;
+        if (reserved.count() == 0) {
+            for (self.symbols) |symbol| try reserveIdentifier(self, &reserved, self.ast.getText(symbol.name));
+            if (self.unresolved_references) |unresolved| {
+                var names = unresolved.keyIterator();
+                while (names.next()) |name| try reserveIdentifier(self, &reserved, name.*);
+            }
+        }
+        const mapped = !lowering.non_simple and function.tag != .arrow_function_expression and
+            try @import("transformer/driver.zig").sloppyBodyReadsArguments(self, @fromBackingInt(scope_raw), body);
+        for (0..params.len) |offset| {
+            const parameter = self.ast.readExtraNode(params.start, @intCast(offset));
+            var bindings = try ast_walk.bindingIdentifiers(self.allocator, self.ast, parameter, .{ .cover_grammar_assignment = true });
+            defer bindings.deinit();
+            while (try bindings.next()) |leaf| {
+                const id = self.getSymbolIdAt(leaf) orelse continue;
+                const declaration = functions.get(id) orelse continue;
+                const source_name = self.ast.getNode(leaf).data.string_ref;
+                const base = try canonicalIdentifier(self.allocator, self.ast.getText(source_name));
+                const alias = while (true) {
+                    self.block_rename_counter += 1;
+                    const candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base, self.block_rename_counter });
+                    if (!reserved.contains(candidate)) break candidate;
+                };
+                try reserved.put(self.allocator, alias, {});
+                // A shorthand property keeps its key; only the binding moves.
+                const pattern_nodes = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, parameter);
+                defer self.allocator.free(pattern_nodes);
+                for (pattern_nodes) |raw_node| {
+                    const property = self.ast.nodes.items[raw_node];
+                    if (property.tag != .binding_property or property.data.binary.left != leaf) continue;
+                    const key = try helpers.makePropertyNameFromSpan(self, source_name);
+                    self.ast.nodes.items[raw_node].data.binary.left = key;
+                    if (property.data.binary.right.isNone()) self.ast.nodes.items[raw_node].data.binary.right = leaf;
+                }
+                const alias_span = try self.ast.addString(alias);
+                self.ast.nodes.items[@backingInt(leaf)].data.string_ref = alias_span;
+                self.ast.nodes.items[@backingInt(leaf)].span = alias_span;
+                self.symbol_ids.items[@backingInt(leaf)] = null;
+                if (mapped) try prependParameterWrite(
+                    self,
+                    body,
+                    try helpers.makeIdentifierRefFromSpan(self, alias_span),
+                    try functionReference(self, declaration),
+                );
+            }
+        }
+    }
+}
+
+fn functionReference(self: anytype, declaration: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_mod.NodeIndex {
+    const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
+    return self.makeIdentifierRefWithSymbol(self.ast.getNode(name).data.string_ref, name);
+}
+
+/// `parameter = bodyFunction;` as the first statement after the directives:
+/// a mapped `arguments` object can still see the parameter's own cell.
+fn prependMappedParameterWrite(self: anytype, body: ast_mod.NodeIndex, scope: ScopeId, parameter: @import("../semantic/symbol.zig").SymbolId, declaration: ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+    const alias = symbolsOf(self)[@backingInt(parameter)].synthetic_name;
+    const target = try @import("es_helpers.zig").makeIdentifierRefFromSpan(self, try self.ast.addString(alias));
+    const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
+    const value = try @import("es_helpers.zig").makeIdentifierRefFromSpan(self, self.ast.getNode(name).data.string_ref);
+    try self.addSyntheticRefInScope(target, parameter, scope, .{ .write = true });
+    try self.addSyntheticRefInScope(value, @fromBackingInt(self.getSymbolIdAt(name).?), scope, .{ .read = true });
+    try prependParameterWrite(self, body, target, value);
+}
+
+fn prependParameterWrite(self: anytype, body: ast_mod.NodeIndex, target: ast_mod.NodeIndex, value: ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+    self.ast.nodes.items[@backingInt(target)].tag = .assignment_target_identifier;
+    const statement = try @import("es_helpers.zig").makeAssignStmt(self, target, value, self.ast.getNode(body).span, 0);
+    const list = self.ast.getNode(body).data.list;
+    var statements: std.ArrayList(ast_mod.NodeIndex) = .empty;
+    defer statements.deinit(self.allocator);
+    var inserted = false;
+    for (0..list.len) |offset| {
+        const current = self.ast.readExtraNode(list.start, @intCast(offset));
+        if (!inserted and self.ast.getNode(current).tag != .directive) {
+            try statements.append(self.allocator, statement);
+            inserted = true;
+        }
+        try statements.append(self.allocator, current);
+    }
+    self.ast.nodes.items[@backingInt(body)].data.list = try self.ast.addNodeList(statements.items);
+}
+
+/// Function flags of any function-like node; an arrow has its own layout.
+fn functionFlags(self: anytype, function: ast_mod.Node) u32 {
+    return switch (function.tag) {
+        .arrow_function_expression => if (self.ast.readExtra(function.data.extra, ast_mod.ArrowExtra.flags) & ast_mod.ArrowFlags.is_async != 0) ast_mod.FunctionFlags.is_async else 0,
+        .method_definition => ast_mod.methodFlagsToFunctionFlags(self.ast.readExtra(function.data.extra, ast_mod.MethodExtra.flags)),
+        .function, .function_declaration, .function_expression => self.ast.readExtra(function.data.extra, ast_mod.FunctionExtra.flags),
+        else => 0,
+    };
 }
 
 fn reserveIdentifier(self: anytype, reserved: *std.StringHashMapUnmanaged(void), name: []const u8) std.mem.Allocator.Error!void {
@@ -1272,7 +1491,13 @@ pub fn runtimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_
 /// field's value) still takes its static key name.
 pub fn finishRuntimeKeyClass(self: anytype, bound: ?u32, source_value: ast_mod.NodeIndex, output: ast_mod.NodeIndex, native_named: bool, scope: ScopeId, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
     const start = bound orelse {
-        if (native_named or output.isNone() or self.ast.getNode(output).tag != .class_expression) return output;
+        if (native_named or output.isNone()) return output;
+        // A moved static initializer can already sit inside its strict wrapper.
+        switch (self.ast.getNode(output).tag) {
+            .class_expression => {},
+            .call_expression => if (self.options.unsupported.class) return output,
+            else => return output,
+        }
         const class_raw = anonymousClassRoot(self, source_value) orelse return output;
         const name = self.class_inferred_names.get(class_raw) orelse return output;
         if (name.end == name.start or try definesStaticName(self, @fromBackingInt(@intCast(class_raw)))) return output;
@@ -1348,7 +1573,9 @@ pub fn takeClassNameStatement(self: anytype, source: ast_mod.NodeIndex, binding:
     if (key) |k| _ = self.parameter_inferred_names.remove(k);
     const anonymous = takeAnonymousClassName(self, source);
     const name = hinted orelse anonymous orelse return null;
-    if (try definesStaticName(self, source)) return null;
+    // A static field replaces the name later, in its own turn: elements before
+    // it still read the inferred one.
+    if (try definesStaticNameBeforeFields(self, source)) return null;
     // A generated binding that already spells the name needs no call.
     if (std.mem.eql(u8, self.ast.getText(self.ast.getNode(binding).data.string_ref), self.ast.getText(name))) return null;
     const saved_scope = self.current_scope;
@@ -1369,19 +1596,22 @@ pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) std.mem.
     if (renames.count() == 0) return;
     const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
     defer self.allocator.free(reachable);
-    var by_scope: std.AutoHashMapUnmanaged(u32, std.ArrayList(ast_mod.NodeIndex)) = .empty;
+    var by_body: std.AutoHashMapUnmanaged(u32, std.ArrayList(ast_mod.NodeIndex)) = .empty;
     var named: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer named.deinit(self.allocator);
     defer {
-        var lists = by_scope.valueIterator();
+        var lists = by_body.valueIterator();
         while (lists.next()) |list| list.deinit(self.allocator);
-        by_scope.deinit(self.allocator);
+        by_body.deinit(self.allocator);
     }
     // Only function-body-level declarations are initialized on entry. A block
     // function exists once its block (or switch body) is entered, so its
     // `__name` call goes at the top of that block instead (#5454). A switch
     // body can be entered at any case, so every case gets the call.
-    var body_level: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    // Maps each body-level statement to the function body (or program) that
+    // lists it. A generated function such as an extracted loop body does not
+    // have to own the scope its declarations came from.
+    var body_level: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer body_level.deinit(self.allocator);
     var container_of: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer container_of.deinit(self.allocator);
@@ -1420,28 +1650,29 @@ pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) std.mem.
         const body_node = self.ast.getNode(body);
         if (body_node.tag != .block_statement and body_node.tag != .function_body) continue;
         const list = body_node.data.list;
-        for (self.ast.extra_data.items[list.start .. list.start + list.len]) |stmt| try body_level.put(self.allocator, stmt, {});
+        for (self.ast.extra_data.items[list.start .. list.start + list.len]) |stmt| try body_level.put(self.allocator, stmt, @backingInt(body));
     }
     if (self.ast.nodes.items.len > 0) {
         const program = self.ast.getNode(root);
         if (program.tag == .program) {
             const list = program.data.list;
             for (self.ast.extra_data.items[list.start .. list.start + list.len]) |stmt| {
-                try body_level.put(self.allocator, stmt, {});
+                try body_level.put(self.allocator, stmt, @backingInt(root));
                 const wrapper = self.ast.getNode(@fromBackingInt(@intCast(stmt)));
                 const declaration: ast_mod.NodeIndex = switch (wrapper.tag) {
                     .export_named_declaration => self.ast.readExtraNode(wrapper.data.extra, 0),
                     .export_default_declaration => wrapper.data.unary.operand,
                     else => .none,
                 };
-                if (!declaration.isNone()) try body_level.put(self.allocator, @backingInt(declaration), {});
+                if (!declaration.isNone()) try body_level.put(self.allocator, @backingInt(declaration), @backingInt(root));
             }
         }
     }
     for (reachable) |raw| {
         const declaration = self.ast.getNode(@fromBackingInt(@intCast(raw)));
         if (declaration.tag != .function_declaration) continue;
-        const block_container: ?u32 = if (body_level.contains(raw)) null else container_of.get(raw) orelse continue;
+        const body_container = body_level.get(raw);
+        const block_container: ?u32 = if (body_container != null) null else container_of.get(raw) orelse continue;
         const binding = self.ast.readExtraNode(declaration.data.extra, 0);
         const id = self.getSymbolIdAt(binding) orelse continue;
         const alias = renames.get(id) orelse continue;
@@ -1476,7 +1707,7 @@ pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) std.mem.
             continue;
         }
         const call = try nameValue(self, try self.makeUserRefNamed(alias, binding), symbol.name, span);
-        const entry = try by_scope.getOrPut(self.allocator, @backingInt(scope));
+        const entry = try by_body.getOrPut(self.allocator, body_container.?);
         if (!entry.found_existing) entry.value_ptr.* = .empty;
         try entry.value_ptr.append(self.allocator, try es_helpers.makeExprStmt(self, call, span));
     }
@@ -1506,17 +1737,9 @@ pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) std.mem.
             else => unreachable,
         }
     }
-    if (by_scope.get(@backingInt(self.programScope()))) |statements|
-        try prependNameStatements(self, root, statements.items);
-    for (reachable) |raw| {
-        const function = self.ast.getNode(@fromBackingInt(@intCast(raw)));
-        const scope = self.outputOwnedScope(@fromBackingInt(@intCast(raw))) orelse continue;
-        const statements = by_scope.get(@backingInt(scope)) orelse continue;
-        const body = self.ast.functionBodyBlock(function) orelse continue;
-        const body_node = self.ast.getNode(body);
-        if (body_node.tag != .block_statement and body_node.tag != .function_body) continue;
-        try prependNameStatements(self, body, statements.items);
-    }
+    var bodies = by_body.iterator();
+    while (bodies.next()) |entry|
+        try prependNameStatements(self, @fromBackingInt(@intCast(entry.key_ptr.*)), entry.value_ptr.items);
 }
 
 /// Hoisted declaration names exist on entry, including program declarations.

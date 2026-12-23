@@ -475,8 +475,8 @@ pub fn visitMethodDefinition(self: *Transformer, source_owner: NodeIndex, node: 
 pub fn visitPropertyDefinition(self: *Transformer, source_owner: NodeIndex, node: Node) Error!NodeIndex {
     const e = node.data.extra;
     const flags = self.readU32(e, 2);
-    // abstract(0x20), declare(0x40), Flow variance(0x80)는 타입 전용이므로 완전히 스트리핑
-    if (self.options.strip_types and (flags & 0xE0) != 0) return NodeIndex.none;
+    // abstract, declare, 초깃값 없는 Flow variance 는 타입 전용이므로 완전히 스트리핑
+    if (self.options.strip_types and (flags & ast_mod.PropertyFlags.type_only) != 0) return NodeIndex.none;
     const name_cell = @import("../retained_class_keys.zig").cellFor(self, self.readNodeIdx(e, 0));
     var new_key = try self.visitNode(self.readNodeIdx(e, 0));
     if (name_cell) |cell| new_key = try @import("../retained_class_keys.zig").memoize(self, cell, new_key, node.span);
@@ -533,8 +533,8 @@ pub fn visitPropertyDefinition(self: *Transformer, source_owner: NodeIndex, node
 pub fn visitAccessorProperty(self: *Transformer, node: Node) Error!NodeIndex {
     const e = node.data.extra;
     const flags = self.readU32(e, 2);
-    // declare accessor는 타입 전용이므로 완전히 스트리핑
-    if (self.options.strip_types and (flags & ast_mod.PropertyFlags.is_declare) != 0) return NodeIndex.none;
+    // abstract/declare accessor는 타입 전용이므로 완전히 스트리핑
+    if (self.options.strip_types and (flags & ast_mod.PropertyFlags.type_only) != 0) return NodeIndex.none;
     const new_key = try self.visitNode(self.readNodeIdx(e, 0));
     if (self.semantic_edit_enabled)
         try es_helpers.trackKnownHoistedComputedKeyRef(self, new_key, self.current_scope);
@@ -744,7 +744,13 @@ pub fn visitFormalParameter(self: *Transformer, node: Node) Error!NodeIndex {
     // and both those and the formal parameter's default run before the body.
     const new_pattern = try self.visitNode(pattern_idx);
     const new_default = try self.visitNode(default_idx);
-    const new_decos = try self.visitExtraList(.{ .start = self.readU32(e, 4), .len = self.readU32(e, 5) });
+    // Class lowering to ES5 emits the decorators beside the class from the
+    // source parameter. Visiting them here too would build a second copy.
+    const lowered_decorators = self.options.experimental_decorators and self.options.unsupported.class;
+    const new_decos = if (lowered_decorators)
+        try self.ast.addNodeList(&.{})
+    else
+        try self.visitExtraList(.{ .start = self.readU32(e, 4), .len = self.readU32(e, 5) });
     const none = @backingInt(NodeIndex.none);
     return self.addExtraNode(.formal_parameter, node.span, &.{
         @backingInt(new_pattern), none,            @backingInt(new_default), // type_ann 제거

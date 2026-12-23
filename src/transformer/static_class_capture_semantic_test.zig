@@ -629,10 +629,16 @@ test "#4819 constructor default closure keeps parameter identity before reconcil
     try std.testing.expectEqual(function_scope, editor.symbols.items[body_var_id.?].scope_id);
     const live = try ast_walk.collectReachableNodeIndicesFrom(allocator, transformer.ast, function);
     var default_reads: usize = 0;
+    var body_copies: usize = 0;
     for (live) |raw| {
         const node = transformer.ast.nodes.items[raw];
         if (node.tag != .identifier_reference or transformer.getSymbolIdAt(@fromBackingInt(@intCast(raw))) != @as(?u32, @intCast(parameter_id.?))) continue;
-        try std.testing.expectEqual(@as(?u32, @backingInt(default_read)), transformer.reference_origin_map.get(raw));
+        const origin = transformer.reference_origin_map.get(raw) orelse {
+            // `var value` in the body starts with the parameter's value.
+            body_copies += 1;
+            continue;
+        };
+        try std.testing.expectEqual(@backingInt(default_read), origin);
         const read = (try editor.referenceForNode(@fromBackingInt(@intCast(raw)))).?;
         try std.testing.expectEqual(parameter_id.?, @backingInt(read.symbol_id));
         try std.testing.expectEqual(default_scope, read.scope_id);
@@ -640,6 +646,7 @@ test "#4819 constructor default closure keeps parameter identity before reconcil
         default_reads += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), default_reads);
+    try std.testing.expectEqual(@as(usize, 1), body_copies);
     try std.testing.expectEqual(function_scope, editor.scopes.items[default_scope.toIndex()].parent);
     var enclosing = default_scope;
     var steps: usize = 0;

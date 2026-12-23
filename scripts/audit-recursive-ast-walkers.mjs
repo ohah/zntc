@@ -456,9 +456,13 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'NodeIndex work stack expands each AST node once; children() is only used to enqueue direct children.',
   },
-  'src/parser/ast_walk.zig::collectReachableNodeIndicesFrom': {
+  'src/parser/ast_walk.zig::collectReachable': {
     class: 'iterative_safe',
-    note: 'NodeIndex stack + visited bitmap; collectReachableNodeIndices delegates here, and child-buffer entries are pushed in reverse preorder',
+    note: 'NodeIndex stack + visited bitmap; every collectReachable…From variant delegates here, and child-buffer entries are pushed in reverse preorder',
+  },
+  'src/bundler/domain/graph/transform_prepass.zig::hasTopLevelAwaitInRetainedGraphFromRoot': {
+    class: 'iterative_safe',
+    note: 'explicit (node, owner scope) stack with a visited set, so a node with two parents is seen once per scope',
   },
   'src/transformer/minify.zig::markReachableNodes': { class: 'iterative_safe', note: 'BFS queue' },
   'src/transformer/es2015_arrow.zig::findLexicalNewTargetSpan': {
@@ -581,9 +585,13 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit stack + (node, arrow-context) seen set; function/method/field boundaries are queued explicitly',
   },
-  'src/transformer/minify.zig::build': {
+  'src/transformer/minify.zig::fill': {
     class: 'iterative_safe',
     note: 'explicit node stack + visited bitmap builds statement-owner and parent maps',
+  },
+  'src/transformer/minify.zig::nothingChangesBeforeRead': {
+    class: 'iterative_safe',
+    note: 'explicit evaluation-order stack with a fixed 512-step budget; running out keeps the declaration',
   },
   'src/codegen/statements.zig::discriminantReadsLoweredName': {
     class: 'iterative_safe',

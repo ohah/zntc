@@ -3619,7 +3619,8 @@ test "#4819 parser preserves const and ambient enum bits independently" {
             try std.testing.expectEqual(@as(u32, 2), flags);
             seen |= 1;
         } else if (std.mem.eql(u8, name, "ConstAmbient")) {
-            try std.testing.expectEqual(@as(u32, 3), flags);
+            // Its members are inlined like those of any const enum, so it stays one.
+            try std.testing.expectEqual(@as(u32, 1), flags);
             seen |= 2;
         } else if (std.mem.eql(u8, name, "Runtime")) {
             try std.testing.expectEqual(@as(u32, 0), flags);

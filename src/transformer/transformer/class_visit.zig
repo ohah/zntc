@@ -131,13 +131,11 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                 };
             }
         }
-        const saved_class_name_node = self.current_class_name_node;
-        const saved_class_self_symbol_id = self.current_class_self_symbol_id;
-        self.current_class_name_node = new_name;
-        self.current_class_self_symbol_id = generated_class_self_symbol_id orelse
-            self.class_self_symbol_map.get(@backingInt(source_idx));
-        defer self.current_class_name_node = saved_class_name_node;
-        defer self.current_class_self_symbol_id = saved_class_self_symbol_id;
+        try self.enterClassName(.{
+            .node = new_name,
+            .self_symbol = generated_class_self_symbol_id orelse self.class_self_symbol_map.get(@backingInt(source_idx)),
+        });
+        defer self.leaveClassName();
 
         // Static private descriptors and static-block key memos are emitted
         // after/before the class inside the class-expression wrapper. Reserve
@@ -385,6 +383,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
             const already_visited = had_private_methods or had_private_fields;
             const had_static_blocks = try es2022.ES2022(Transformer).lowerStaticBlocks(
                 self,
+                source_idx,
                 current_body_idx,
                 &new_body,
                 &static_key_memos,
@@ -634,10 +633,8 @@ pub fn classBodyHasPublicField(self: *Transformer, body_idx: NodeIndex) bool {
         const key = self.readNodeIdx(e, ast_mod.PropertyExtra.key);
         if (key.isNone()) continue;
         if (self.ast.getNode(key).tag == .private_identifier) continue; // private 은 별도 경로
-        const flags = self.readU32(e, ast_mod.PropertyExtra.flags);
         // `declare x: T` / `abstract x: T` 는 타입 전용이라 방출 자체가 없다.
-        if ((flags & ast_mod.PropertyFlags.is_declare) != 0) continue;
-        if ((flags & ast_mod.PropertyFlags.is_abstract) != 0) continue;
+        if (self.ast.isTypeOnlyMember(member)) continue;
         return true;
     }
     return false;
@@ -735,7 +732,24 @@ pub fn wrapClassExprInIIFE(
             @fromBackingInt(@intCast(class_binding_symbol_id orelse std.debug.panic("generated class wrapper has no exact SymbolId", .{}))),
             wrapper_scope,
         );
+        // The source class may have had a name that was dropped before wrapping.
+        // Its self entry now belongs to the generated binding.
+        try self.class_self_symbol_map.put(self.allocator, @backingInt(source_idx), class_binding_symbol_id.?);
+        (Transformer.WrapperClassSelf{
+            .source_class = source_idx,
+            .declaration = .none,
+            .binding = decl_name,
+            .symbol = class_binding_symbol_id.?,
+            .wrapper_scope = wrapper_scope,
+            .wrapper = .none,
+        }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+        };
     }
+    // Callers pass a slice of scratch, which the appends below can reallocate.
+    const trailing_stmts = try self.allocator.dupe(NodeIndex, post_stmts);
+    defer self.allocator.free(trailing_stmts);
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
     try self.scratch.appendSlice(self.allocator, pre_stmts_a);
@@ -746,12 +760,14 @@ pub fn wrapClassExprInIIFE(
     // An anonymous class now bound to a generated name restores its inferred
     // name before any static element runs (#5519).
     if (@import("../parameter_environment.zig").takeAnonymousClassName(self, source_idx)) |name| {
-        if (!std.mem.eql(u8, self.ast.getText(ret_name_span), self.ast.getText(name))) {
+        if (!std.mem.eql(u8, self.ast.getText(ret_name_span), self.ast.getText(name)) and
+            !try @import("../parameter_environment.zig").definesStaticNameBeforeFields(self, source_idx))
+        {
             const ref = try wrapperClassRef(self, class_binding_symbol_id, ret_name_span, wrapper_scope, decl_name);
             try self.scratch.append(self.allocator, try @import("../parameter_environment.zig").classNameStatement(self, ref, name, wrapper_scope, span));
         }
     }
-    try self.scratch.appendSlice(self.allocator, post_stmts);
+    try self.scratch.appendSlice(self.allocator, trailing_stmts);
 
     const ret_ref = try wrapperClassRef(self, class_binding_symbol_id, ret_name_span, wrapper_scope, decl_name);
     const return_stmt = try self.ast.addNode(.{

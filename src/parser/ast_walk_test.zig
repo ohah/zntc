@@ -36,6 +36,30 @@ fn findFirstTag(ast: *const ast_mod.Ast, tag: Node.Tag) ?NodeIndex {
     return null;
 }
 
+test "hoistedNames: 블록을 넘는 선언만, 함수·클래스 안은 제외" {
+    const a = std.testing.allocator;
+    const source =
+        \\if (0) {
+        \\  var one = 1, { two, x: [three = 0] } = {};
+        \\  for (var four of []) { let no1; const no2 = 1; }
+        \\  try { function five() { var no3; } } catch (no4) { var six; }
+        \\  (() => { var no5; })(); class no6 { static { var no7; } }
+        \\}
+    ;
+    var r = try parseSource(a, source);
+    defer r.scanner.deinit();
+    defer r.parser.deinit();
+    var names = try ast_walk.hoistedNames(a, &r.parser.ast, findFirstTag(&r.parser.ast, .if_statement).?);
+    defer names.deinit();
+    const ast = &r.parser.ast;
+    try std.testing.expectEqual(names.variables.items.len, names.declarations.items.len);
+    for ([_][]const u8{ "one", "two", "three", "four", "six" }, names.variables.items) |expected, name|
+        try std.testing.expectEqualStrings(expected, ast.getText(ast.getNode(name).span));
+    try std.testing.expectEqual(@as(usize, 5), names.variables.items.len);
+    try std.testing.expectEqual(@as(usize, 1), names.functions.items.len);
+    try std.testing.expectEqualStrings("five", ast.getText(ast.getNode(names.functions.items[0]).span));
+}
+
 test "ChildIterator: leaf 노드는 자식 없음" {
     const a = std.testing.allocator;
     var ctx = try parseSource(a, "x;");

@@ -59,6 +59,10 @@ const ALLOWLIST = {
     'producer가 확정한 class-self SymbolId와 output ScopeId를 copied write Reference에 직접 등록',
   'src/transformer/transformer/semantic_edit.zig::makeEnumOuterWrite':
     '실제 enum storage binding Node/SID/Scope를 검증하고 동일 SID write row를 즉시 생성',
+  'src/transformer/transformer/semantic_edit.zig::splitParameterBodyVarBinding':
+    '파서가 참조로 남긴 화살표 매개변수 노드를 같은 노드·SymbolId 그대로 바인딩으로 바꿈',
+  'src/transformer/parameter_environment.zig::prependParameterWrite':
+    '호출자가 고른 매개변수 SymbolId 로 write Reference 를 등록한 노드를 대입 target 으로 바꿈',
   'src/transformer/transformer/driver.zig::appendParameterBodyVarCopies':
     '이동한 body-var 대입 target을 해당 body SymbolId에 직접 연결',
   'src/transformer/native_constructor_function_cells.zig::prepareImpl':

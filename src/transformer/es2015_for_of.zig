@@ -794,7 +794,6 @@ test "#4819 native state-loop iterator declarations do not clone into wrapper ho
         "{ for (const inner of other) use(value, inner); }",
         "{ const read = () => value; use(read); }",
         "{ function* nested() { yield value; } use(nested); }",
-        "{ function nested() { return value; } use(nested); }",
         "{ switch (value) { case 1: break; default: use(value); } }",
         "{ let copy = value; while (copy--) use(copy); }",
     };
@@ -803,7 +802,9 @@ test "#4819 native state-loop iterator declarations do not clone into wrapper ho
         defer std.testing.allocator.free(source);
         try checkNativeStateLoopRegistration(source, true);
     }
-    // Suspension and return paths still need storage across callback invocations.
+    // Suspension and return paths still need storage across callback invocations, and so does the
+    // `var` that a block function creates outside strict code.
+    try checkNativeStateLoopRegistration("function* run() { outer: for (const value of source) { function nested() { return value; } use(nested); } yield 1; }", false);
     try checkNativeStateLoopRegistration("function* run() { for (const value of source) { yield value; } }", false);
     try checkNativeStateLoopRegistration("function* run() { for (const value of (yield source)) use(value); }", false);
     try checkNativeStateLoopRegistration("function* run() { for (const value of source) return value; }", false);

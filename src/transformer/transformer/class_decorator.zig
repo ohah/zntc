@@ -107,10 +107,19 @@ fn trackPrivateHelperStatements(
     try class_private_fields.PrivateFields(Transformer).trackPrivateMethodSymbols(self, root, method_mappings, field_mappings, root_scope);
 }
 
-fn classBodyHasStaticBlock(self: *Transformer, body_idx: NodeIndex) bool {
+/// 원래 static block 이 있거나 private 이름을 그대로 두는 클래스인가. 그런 클래스의 static
+/// field 초기값은 클래스 밖으로 빼지 않고 static block 에 둔다. 밖에서는 `#x` 를 못 읽는다.
+fn staticFieldsNeedClassBody(self: *Transformer, body_idx: NodeIndex) bool {
     const body = self.ast.getNode(body_idx);
     for (self.ast.extra_data.items[body.data.list.start .. body.data.list.start + body.data.list.len]) |raw| {
-        if (self.ast.getNode(@fromBackingInt(@intCast(raw))).tag == .static_block) return true;
+        const member = self.ast.getNode(@fromBackingInt(@intCast(raw)));
+        const key = switch (member.tag) {
+            .static_block => return true,
+            .method_definition => self.readNodeIdx(member.data.extra, ast_mod.MethodExtra.key),
+            .property_definition, .accessor_property => self.readNodeIdx(member.data.extra, ast_mod.PropertyExtra.key),
+            else => continue,
+        };
+        if (!key.isNone() and self.ast.getNode(key).tag == .private_identifier) return true;
     }
     return false;
 }
@@ -194,12 +203,8 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     const new_super = try self.visitNode(super_idx);
     var prepared_wrapper_scope: ScopeId = .none;
     // 뒤에서 임시 이름으로 바꾸면 span 이 달라져 makeCurrentClassRef 가 심볼을 붙이지 않는다.
-    const saved_class_name_node = self.current_class_name_node;
-    const saved_class_self_symbol_id = self.current_class_self_symbol_id;
-    self.current_class_name_node = new_name;
-    self.current_class_self_symbol_id = self.class_self_symbol_map.get(@backingInt(source_idx));
-    defer self.current_class_name_node = saved_class_name_node;
-    defer self.current_class_self_symbol_id = saved_class_self_symbol_id;
+    try self.enterClassName(.{ .node = new_name, .self_symbol = self.class_self_symbol_map.get(@backingInt(source_idx)) });
+    defer self.leaveClassName();
 
     // #4 fix(super_class): fast path(class_visit.zig)와 동일하게 private method body 내 super.x 가
     // 올바른 super class span 으로 lowering 되도록 current_super_class 를 set. assign-semantics
@@ -241,12 +246,8 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     // current_private_* 를 호출자가 set/복원해야 한다(lowerPrivateMembers 내부 defer 가 건너뛴다).
     // 그래야 classifyClassMember 의 단일 visit 이 current_private set 상태로 this.# rewrite +
     // decorator 수집을 둘 다 수행한다(이중-visit + decorator strip 회피).
-    const saved_private_methods_outer = self.current_private_methods;
-    const saved_private_fields_outer = self.current_private_fields;
-    defer {
-        self.current_private_methods = saved_private_methods_outer;
-        self.current_private_fields = saved_private_fields_outer;
-    }
+    const enclosing_private_depth = self.enclosing_private_scopes.items.len;
+    defer while (self.enclosing_private_scopes.items.len > enclosing_private_depth) self.leavePrivateScope();
 
     // #3/#4: assign-semantics(experimental_decorators / useDefineForClassFields:false) 경로도
     // private member 를 다운레벨해야 한다 — 안 하면 es2021 타깃에서 raw `#` 가 남아 실행 불가.
@@ -482,7 +483,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         .static_block_field_counts = if (lowers_static_blocks) &static_block_field_counts else null,
         .static_field_assignments = if (lowers_static_fields) &static_field_assignments else null,
         .static_fields_as_blocks = lowers_static_fields and !lowers_static_blocks and
-            !self.options.use_define_for_class_fields and classBodyHasStaticBlock(self, body_idx),
+            !self.options.use_define_for_class_fields and staticFieldsNeedClassBody(self, body_idx),
         .ctor_param_decos = &ctor_param_decos,
         .has_super = has_super,
         .ctor_params = &ctor_params,
@@ -514,7 +515,9 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                 else
                     self.outputScopeParent(class_scope);
             } else blk: {
-                prepared_wrapper_scope = try class_visit_mod.prepareClassExprWrapperScope(self, source_idx, new_name);
+                // Private member lowering can already have reserved the wrapper.
+                if (prepared_wrapper_scope.isNone())
+                    prepared_wrapper_scope = try class_visit_mod.prepareClassExprWrapperScope(self, source_idx, new_name);
                 break :blk prepared_wrapper_scope;
             };
             const id = try self.declareSyntheticInScope(new_name, node.span, .class_decl, class_name_scope) orelse

@@ -109,7 +109,9 @@ pub fn prepare(self: anytype, binding: NodeIndex) !?NodeIndex {
     const flag_binding = try helpers.makeExactSyntheticBindingFromSpan(self, name);
     const flag = (try self.declareSyntheticInScope(flag_binding, self.ast.getNode(binding).span, .variable_var, source.scope_id)) orelse
         @panic("module initialization flag has no direct SymbolId");
-    helpers.markScopedLateSyntheticSymbol(self, flag, source.scope_id, .lexical_initialization_flag, "__initialized");
+    // Direct eval in the module does not matter here: the staging name already
+    // avoids every name eval can spell, and the linker still owns this flag.
+    helpers.markLateGraphSyntheticSymbol(self, flag, .lexical_initialization_flag, "__initialized");
     // The exact producer creates the editor through declareSynthetic when no
     // prior local TDZ demand needed it. Do not require an unrelated edit.
     const editor = if (self.semantic_editor) |*value| value else @panic("module initialization flag lost its created editor");
@@ -423,9 +425,9 @@ test "legacy lexical TDZ module initialization flags retain ten exact source own
     try codec.serialize(&sem, &encoded, a);
     var fresh = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer fresh.deinit();
-    try std.testing.expectEqual(@as(u32, 54), codec.FORMAT_VERSION);
+    try std.testing.expectEqual(@as(u32, 55), codec.FORMAT_VERSION);
     const previous_format = try a.dupe(u8, encoded.items);
-    std.mem.writeInt(u32, previous_format[4..8], 53, .little);
+    std.mem.writeInt(u32, previous_format[4..8], 54, .little);
     try std.testing.expectError(error.UnsupportedVersion, codec.deserialize(previous_format, a));
     const restored = try codec.deserialize(encoded.items, fresh.allocator());
     try std.testing.expect(valid(restored.symbols.items, restored.scopes));

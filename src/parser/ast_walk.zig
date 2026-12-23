@@ -342,6 +342,76 @@ pub fn bindingIdentifiers(
     return w;
 }
 
+/// Names a statement declares in its enclosing function rather than in its own block.
+pub const HoistedNames = struct {
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    /// Bindings of `var` declarations.
+    variables: std.ArrayList(NodeIndex) = .empty,
+    /// The `var` declarations themselves, one per entry of `variables`.
+    declarations: std.ArrayList(NodeIndex) = .empty,
+    /// Names of function declarations, which outside strict code also declare a `var`.
+    functions: std.ArrayList(NodeIndex) = .empty,
+    failed: bool = false,
+
+    pub fn deinit(self: *HoistedNames) void {
+        self.variables.deinit(self.allocator);
+        self.declarations.deinit(self.allocator);
+        self.functions.deinit(self.allocator);
+    }
+
+    fn visit(self: *HoistedNames, idx: NodeIndex, node: Node) WalkAction {
+        self.collect(idx, node) catch {
+            self.failed = true;
+            return .stop;
+        };
+        return switch (node.tag) {
+            .function_declaration,
+            .function_expression,
+            .arrow_function_expression,
+            .class_declaration,
+            .class_expression,
+            .object_expression,
+            => .skip_children,
+            else => .descend,
+        };
+    }
+
+    fn collect(self: *HoistedNames, idx: NodeIndex, node: Node) error{OutOfMemory}!void {
+        switch (node.tag) {
+            .variable_declaration => {
+                if (self.ast.variableDeclarationKind(node) != .@"var") return;
+                const start = self.ast.readExtra(node.data.extra, 1);
+                const len = self.ast.readExtra(node.data.extra, 2);
+                for (self.ast.extra_data.items[start..][0..len]) |raw| {
+                    const declarator = self.ast.nodes.items[raw];
+                    if (declarator.tag != .variable_declarator) continue;
+                    var names = try bindingIdentifiers(self.allocator, self.ast, self.ast.readExtraNode(declarator.data.extra, 0), .{});
+                    defer names.deinit();
+                    while (try names.next()) |name| {
+                        try self.variables.append(self.allocator, name);
+                        try self.declarations.append(self.allocator, idx);
+                    }
+                }
+            },
+            .function_declaration => {
+                const name = self.ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name);
+                if (!name.isNone()) try self.functions.append(self.allocator, name);
+            },
+            else => {},
+        }
+    }
+};
+
+pub fn hoistedNames(allocator: std.mem.Allocator, ast: *const Ast, statement: NodeIndex) error{OutOfMemory}!HoistedNames {
+    var result: HoistedNames = .{ .allocator = allocator, .ast = ast };
+    errdefer result.deinit();
+    if (statement.isNone()) return result;
+    try walkPreorderIterative(allocator, ast, statement, &result, HoistedNames.visit);
+    if (result.failed) return error.OutOfMemory;
+    return result;
+}
+
 /// `root` 서브트리에 raw `#x` private syntax (`private_field_expression` /
 /// `private_identifier`) 가 남아 있는지 검사. transformer 가 lowering 했어야 할 노드가
 /// codegen 까지 도달했는지 검증하는 debug invariant 용도 — 정상 코드 경로에서는 항상 false.
@@ -382,6 +452,34 @@ pub fn collectReachableNodeIndices(allocator: std.mem.Allocator, ast: *const Ast
 /// before `transformed_root` is committed, when the root is already known but
 /// the AST's last allocated node is only an arbitrary child or replacement.
 pub fn collectReachableNodeIndicesFrom(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex) ![]u32 {
+    return collectReachable(allocator, ast, root_idx, .structural);
+}
+
+/// Like `collectReachableNodeIndicesFrom`, plus the decorator lists that the
+/// structural edges leave out. Use it on parser output, where a decorator can
+/// hold classes and functions of its own.
+pub fn collectReachableSourceNodeIndicesFrom(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex) ![]u32 {
+    return collectReachable(allocator, ast, root_idx, .with_decorators);
+}
+
+/// The decorator list of a class, member or parameter; empty for other nodes.
+fn decoratorList(ast: *const Ast, node: Node) []const u32 {
+    const start_offset: u32, const len_offset: u32 = switch (node.tag) {
+        .class_declaration, .class_expression => .{ ast_mod.ClassExtra.deco_start, ast_mod.ClassExtra.deco_len },
+        .method_definition => .{ ast_mod.MethodExtra.deco_start, ast_mod.MethodExtra.deco_len },
+        .property_definition, .accessor_property => .{ ast_mod.PropertyExtra.deco_start, ast_mod.PropertyExtra.deco_len },
+        .formal_parameter => .{ ast_mod.FormalParameterExtra.deco_start, ast_mod.FormalParameterExtra.deco_len },
+        else => return &.{},
+    };
+    const extras = ast.extra_data.items;
+    if (!ast.hasExtra(node.data.extra, len_offset)) return &.{};
+    const start: usize = ast.readExtra(node.data.extra, start_offset);
+    const len: usize = ast.readExtra(node.data.extra, len_offset);
+    if (start > extras.len or len > extras.len - start) return &.{};
+    return extras[start..][0..len];
+}
+
+fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, edges: enum { structural, with_decorators }) ![]u32 {
     if (ast.nodes.items.len == 0 or root_idx.isNone()) return &.{};
 
     var visited = try allocator.alloc(bool, ast.nodes.items.len);
@@ -414,6 +512,9 @@ pub fn collectReachableNodeIndicesFrom(allocator: std.mem.Allocator, ast: *const
             if (@backingInt(child_idx) >= ast.nodes.items.len) continue;
             try child_buf.append(allocator, child_idx);
         }
+        if (edges == .with_decorators) for (decoratorList(ast, ast.nodes.items[ni])) |decorator| {
+            if (decorator < ast.nodes.items.len) try child_buf.append(allocator, @fromBackingInt(decorator));
+        };
 
         var i = child_buf.items.len;
         while (i > 0) {

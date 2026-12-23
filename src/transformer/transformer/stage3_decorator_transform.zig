@@ -20,6 +20,7 @@ const buildSuperSpreadArgsShell = class_member_helpers.buildSuperSpreadArgsShell
 const stage3_helpers = @import("stage3_decorator_helpers.zig");
 const Stage3MemberInfo = stage3_helpers.Stage3MemberInfo;
 const extractCleanVarName = stage3_helpers.extractCleanVarName;
+const memberLocalName = stage3_helpers.memberLocalName;
 
 const ANON_CLASS_NAME = "_Class";
 
@@ -306,7 +307,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                     const var_n = if (decorated_key.temp) |temp| self.ast.getText(temp) else extractCleanVarName(self, name_node_idx);
                     // getter/setter는 같은 이름에 다른 kind → kind prefix로 충돌 방지
                     const kind_prefix = if (is_getter) "get_" else if (is_setter) "set_" else "";
-                    const deco_base_name = try std.fmt.allocPrint(self.allocator, "_{s}{s}_decorators", .{ kind_prefix, var_n });
+                    const deco_base_name = try memberLocalName(self, "_{s}{s}_decorators", .{ kind_prefix, var_n });
                     defer self.allocator.free(deco_base_name);
                     const deco_vname = try uniqueMemberGeneratedName(self, member_infos.items, deco_base_name);
                     try prepareStage3OutputName(self, late_stage3_output_names, class_parent_scope, deco_vname);
@@ -324,7 +325,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                     var m_body: NodeIndex = .none;
                     var m_params: ast_mod.NodeList = .{ .start = 0, .len = 0 };
                     if (is_private_method) {
-                        const descriptor_base_name = try std.fmt.allocPrint(self.allocator, "_private_{s}_descriptor", .{var_n});
+                        const descriptor_base_name = try memberLocalName(self, "_private_{s}_descriptor", .{var_n});
                         defer self.allocator.free(descriptor_base_name);
                         desc_name = try uniqueMemberGeneratedName(self, member_infos.items, descriptor_base_name);
                         try prepareStage3OutputName(self, late_stage3_output_names, class_parent_scope, desc_name.?);
@@ -397,7 +398,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                     const name_node_idx = if (decorated_key.temp != null) .none else try self.memberKeyToStringLiteral(new_key);
                     const decos = try self.collectStage3Decorators(deco_start, deco_len);
                     const var_n = if (decorated_key.temp) |temp| self.ast.getText(temp) else extractCleanVarName(self, name_node_idx);
-                    const deco_base_name = try std.fmt.allocPrint(self.allocator, "_{s}_decorators", .{var_n});
+                    const deco_base_name = try memberLocalName(self, "_{s}_decorators", .{var_n});
                     defer self.allocator.free(deco_base_name);
                     const deco_vname = try uniqueMemberGeneratedName(self, member_infos.items, deco_base_name);
                     try prepareStage3OutputName(self, late_stage3_output_names, class_parent_scope, deco_vname);
@@ -528,10 +529,10 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                     const var_n = if (decorated_key.temp) |temp| self.ast.getText(temp) else extractCleanVarName(self, name_node_idx);
                     // `var_n` points into `string_table`, which later `addString` calls move.
                     const private_descriptor_name: ?[]const u8 = if (is_private_accessor)
-                        try std.fmt.allocPrint(self.allocator, "_private_{s}_descriptor", .{var_n})
+                        try memberLocalName(self, "_private_{s}_descriptor", .{var_n})
                     else
                         null;
-                    const deco_base_name = try std.fmt.allocPrint(self.allocator, "_{s}_decorators", .{var_n});
+                    const deco_base_name = try memberLocalName(self, "_{s}_decorators", .{var_n});
                     defer self.allocator.free(deco_base_name);
                     const deco_vname = try uniqueMemberGeneratedName(self, member_infos.items, deco_base_name);
                     try prepareStage3OutputName(self, late_stage3_output_names, class_parent_scope, deco_vname);
@@ -571,7 +572,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                     // accessor → private backing field + getter + setter.
                     // PrivateNameAllocator 가 `_x_accessor_storage` → 이미 사용
                     // 중이면 `_x_accessor_storage2` 처럼 회피.
-                    const storage_base = try std.fmt.allocPrint(self.allocator, "_{s}_accessor_storage", .{var_n});
+                    const storage_base = try memberLocalName(self, "_{s}_accessor_storage", .{var_n});
                     defer self.allocator.free(storage_base);
                     const storage_local = try private_name_allocator.makeUniqueName(storage_base);
                     defer self.allocator.free(storage_local);
@@ -996,8 +997,21 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             for (info.access_function_scopes) |scope| {
                 if (!scope.isNone()) try self.reparentGeneratedScope(scope, metadata_block_scope);
             }
+            // The decorator expressions run inside the same block. ES5 output
+            // flattens that block, so there the class lowering moves them.
+            if (!self.options.unsupported.class) for (info.decorators) |expression| {
+                const strict_context = @import("../class_strict_context.zig");
+                try strict_context.moveInitializerScopes(self, expression, class_parent_scope, class_parent_scope, metadata_block_scope);
+                try strict_context.moveSourceReferences(self, expression, class_parent_scope, class_parent_scope, metadata_block_scope);
+            };
         }
     }
+
+    // The declaration may avoid a name that a direct eval spells. Every read
+    // uses that same spelling.
+    const metadata_spelling = self.ast.getNode(metadata_binding).data.string_ref;
+    for (metadata_refs.items) |reference|
+        self.ast.nodes.items[@backingInt(reference)].data.string_ref = metadata_spelling;
 
     // Metadata references are recorded as exact nodes by their builders. Once
     // the generated static-block scope is known, bind those handles directly.
@@ -1237,8 +1251,10 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
         try directly_bound_member_set.put(self.allocator, @backingInt(instance_extra_initializers_binding), {});
     var unregistered_stage3_let_bindings: std.ArrayList(NodeIndex) = .empty;
     defer unregistered_stage3_let_bindings.deinit(self.allocator);
+    var class_decorators_declaration: NodeIndex = .none;
     for (let_decls) |declaration| {
         const binding = generatedLetBinding(self, declaration);
+        if (binding == class_decorators_binding) class_decorators_declaration = declaration;
         if (binding != class_decorators_binding and binding != class_descriptor_binding and
             binding != class_extra_initializers_binding and binding != class_this_binding and
             binding != static_extra_initializers_binding and !directly_bound_member_set.contains(@backingInt(binding)))
@@ -1275,7 +1291,14 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
         0, // flags (not async)
     });
     const source_class_scope = class_parent_scope;
-    const arrow_scope = try self.addGeneratedFunctionScope(self.outputScopeParent(source_class_scope), arrow);
+    const outer_scope = self.outputScopeParent(source_class_scope);
+    const arrow_scope = try self.addGeneratedFunctionScope(outer_scope, arrow);
+    if (self.semantic_edit_enabled and !class_decorators_declaration.isNone()) {
+        // The class decorator expressions now run inside the wrapper function.
+        const strict_context = @import("../class_strict_context.zig");
+        try strict_context.moveInitializerScopes(self, class_decorators_declaration, outer_scope, outer_scope, arrow_scope);
+        try strict_context.moveSourceReferences(self, class_decorators_declaration, outer_scope, outer_scope, arrow_scope);
+    }
     try self.reparentGeneratedScope(source_class_scope, arrow_scope);
     try self.moveBindingToOutputScope(inner_binding, arrow_scope);
     if (self.semantic_edit_enabled) {
@@ -1767,7 +1790,7 @@ const StaticExtraRef = struct {
     scope: ScopeId,
 };
 
-const type_only_property_flags = ast_mod.PropertyFlags.is_abstract | ast_mod.PropertyFlags.is_declare | ast_mod.PropertyFlags.flow_variance;
+const type_only_property_flags = ast_mod.PropertyFlags.type_only;
 
 fn hasStaticMethodDecorator(self: *Transformer, body_idx: NodeIndex) bool {
     const body = self.ast.getNode(body_idx);
@@ -1948,26 +1971,37 @@ fn isPlainAutoAccessor(self: *Transformer, member_idx: NodeIndex) bool {
     return self.readU32(pe, ast_mod.PropertyExtra.deco_len) == 0;
 }
 
+/// A member with no runtime trace. A legacy decorator on a `declare` field still
+/// runs, so that member stays until its decorators are collected.
+fn isErasedMember(self: *Transformer, member: Node) bool {
+    if (!self.ast.isTypeOnlyMember(member)) return false;
+    if (member.tag == .method_definition) return true;
+    if (!self.options.strip_types) return false;
+    return !self.options.experimental_decorators or self.readU32(member.data.extra, ast_mod.PropertyExtra.deco_len) == 0;
+}
+
 /// Prepare the member list before decorator, computed-key, private-member
-/// and constructor lowering. Signatures keep their source AST, but own no
-/// runtime keys or function scopes. ES5 lowers auto-accessors itself (#5695).
+/// and constructor lowering. Type-only members keep their source AST, but own
+/// no runtime keys, fields or function scopes. ES5 lowers auto-accessors itself (#5695).
 pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx: NodeIndex) Error!?NodeIndex {
     const lower_accessors = self.options.unsupported.decorator_auto_accessor and !self.options.unsupported.class;
-    if (!lower_accessors and !self.ast.is_typescript) return null;
     const node = self.ast.getNode(class_idx);
     const body_idx = self.readNodeIdx(node.data.extra, ast_mod.ClassExtra.body);
     if (body_idx.isNone()) return null;
     const body_list = self.ast.getNode(body_idx).data.list;
-    var has_signature = false;
+    var has_type_only = false;
     var has_accessor = false;
     for (self.ast.extra_data.items[body_list.start .. body_list.start + body_list.len]) |raw| {
-        if (self.ast.isTypeOnlySignature(self.ast.nodes.items[raw])) has_signature = true;
+        if (isErasedMember(self, self.ast.nodes.items[raw])) {
+            has_type_only = true;
+            continue;
+        }
         if (lower_accessors and isPlainAutoAccessor(self, @fromBackingInt(raw))) {
             has_accessor = true;
             break;
         }
     }
-    if (!has_accessor and !has_signature) return null;
+    if (!has_accessor and !has_type_only) return null;
 
     var private_name_allocator = if (has_accessor) try es_helpers.PrivateNameAllocator.init(self.allocator, self.ast) else null;
     defer if (private_name_allocator) |*names| names.deinit();
@@ -1981,7 +2015,7 @@ pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx:
     var i: u32 = 0;
     while (i < body_list.len) : (i += 1) {
         const member_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[body_list.start + i]));
-        if (self.ast.isTypeOnlySignature(self.ast.getNode(member_idx))) continue;
+        if (isErasedMember(self, self.ast.getNode(member_idx))) continue;
         if (!has_accessor or !isPlainAutoAccessor(self, member_idx)) {
             try members.append(self.allocator, member_idx);
             continue;
@@ -1999,7 +2033,7 @@ pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx:
             .private_identifier => self.ast.getText(key_node.data.string_ref)[1..],
             else => "",
         };
-        const storage_base = try std.fmt.allocPrint(self.allocator, "_{s}_accessor_storage", .{key_text});
+        const storage_base = try memberLocalName(self, "_{s}_accessor_storage", .{key_text});
         defer self.allocator.free(storage_base);
         const storage_local = try private_name_allocator.?.makeUniqueName(storage_base);
         defer self.allocator.free(storage_local);

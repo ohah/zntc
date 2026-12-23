@@ -248,6 +248,23 @@ pub fn ES2015Class(comptime Transformer: type) type {
             self.node_scope_provenance_changed = true;
         }
 
+        /// A heritage expression is parsed inside its class scope but runs outside it.
+        /// `class A extends (class {}) {}` lowers the inner class to a named function
+        /// whose name scope must be born where that function finally sits: a scope
+        /// born inside a class is strict and cannot move to a sloppy parent.
+        fn visitHeritage(self: *Transformer, heritage: NodeIndex, class_scope: ScopeId, parent: ScopeId) Transformer.Error!NodeIndex {
+            const saved = self.class_heritage_evaluation;
+            const evaluation_scope = heritageEvaluationScope(self, parent);
+            self.class_heritage_evaluation = .{ .class_scope = class_scope, .evaluation_scope = evaluation_scope };
+            defer self.class_heritage_evaluation = saved;
+            return self.visitNode(heritage);
+        }
+
+        fn heritageEvaluationScope(self: *const Transformer, parent: ScopeId) ScopeId {
+            const heritage = self.class_heritage_evaluation orelse return parent;
+            return if (heritage.class_scope == parent) heritage.evaluation_scope else parent;
+        }
+
         /// Expression heritage executes in the enclosing evaluation scope,
         /// while its initial source leaves belong to the class environment.
         /// Retain that immutable birth and publish only this actual edge move.
@@ -356,12 +373,11 @@ pub fn ES2015Class(comptime Transformer: type) type {
             // retain their exact inner SymbolId and original source spelling.
             const name_span = if (!name_idx.isNone()) self.ast.getNode(name_idx).data.string_ref else outer_name_span;
             const renamed_outer = !std.mem.eql(u8, self.ast.getText(name_span), self.ast.getText(outer_name_span));
-            const saved_class_name_node = self.current_class_name_node;
-            const saved_class_self_symbol_id = self.current_class_self_symbol_id;
-            self.current_class_name_node = if (!name_idx.isNone()) name_idx else new_name;
-            self.current_class_self_symbol_id = self.class_self_symbol_map.get(@backingInt(source_idx));
-            defer self.current_class_name_node = saved_class_name_node;
-            defer self.current_class_self_symbol_id = saved_class_self_symbol_id;
+            try self.enterClassName(.{
+                .node = if (!name_idx.isNone()) name_idx else new_name,
+                .self_symbol = self.class_self_symbol_map.get(@backingInt(source_idx)),
+            });
+            defer self.leaveClassName();
 
             const source_class_scope = self.outputOwnedScope(source_idx) orelse if (self.semantic_edit_enabled)
                 std.debug.panic("ES5 class declaration has no source scope owner", .{})
@@ -410,7 +426,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 } else {
                     // 표현식 (e.g. React.Component, eventTargetShim.EventTarget):
                     // visit하여 new AST 노드로 변환, IIFE 매개변수 _super로 전달.
-                    super_expr_node = try self.visitNode(super_idx);
+                    super_expr_node = try visitHeritage(self, super_idx, source_class_scope, iife_parent);
                     try recordExpressionHeritage(self, super_expr_node, source_class_scope, iife_parent, heritage_epoch);
                     super_span = try self.ast.addString(parameter_name.name);
                 }
@@ -534,24 +550,17 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             // 매핑은 모든 private field (regular + accessor backing) 가 모인 뒤 단일 지점에서 build.
             // 이후 deferred visit (static block / instance init) 가 이 매핑으로 lowering.
-            const saved_private_fields = self.current_private_fields;
+            const declares_private = cm.declaresPrivate();
+            if (declares_private) try self.enterPrivateScope(.{ .fields = &.{}, .methods = cm.private_methods.items });
+            defer if (declares_private) self.leavePrivateScope();
             const total_private = try setupPrivateFieldMappings(self, &cm, name_span, iife_scope, span);
             const method_capture_fields: []const Transformer.PrivateFieldMapping = if (total_private > 0)
                 self.current_private_fields
             else
                 &.{};
             try es_helpers.reservePrivateMethodFunctionSymbols(self, cm.private_methods.items, method_capture_fields, iife_scope, span);
-            defer {
-                if (total_private > 0) self.allocator.free(self.current_private_fields);
-                self.current_private_fields = saved_private_fields;
-            }
-            try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope);
-
-            const saved_private_methods = self.current_private_methods;
-            if (cm.private_methods.items.len > 0) {
-                self.current_private_methods = cm.private_methods.items;
-            }
-            defer self.current_private_methods = saved_private_methods;
+            defer if (total_private > 0) self.allocator.free(self.current_private_fields);
+            try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope, source_idx);
 
             // --- IIFE 패턴 ---
             // class X extends P { ... }
@@ -761,6 +770,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const wrapper_fn = try self.ast.addNode(.{ .tag = .function_expression, .span = span, .data = .{ .extra = wrapper_extra } });
             try self.bindReservedFunctionOwner(iife_scope, wrapper_fn);
             try @import("../semantic/class_key_evaluation.zig").completeIife(self, source_idx, cm.accessor_key_memos.items, iife_scope, wrapper_fn);
+            try @import("../semantic/class_key_evaluation.zig").completeIife(self, source_idx, cm.flattened_statements.items, iife_scope, wrapper_fn);
             if (self.semantic_edit_enabled) self.class_factory_statement_lists_changed = true;
             try trackClassPrivateSymbols(self, wrapper_fn, cm, iife_scope);
 
@@ -791,6 +801,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 const decorator_class_name_binding = if (!name_idx.isNone()) name_idx else new_name;
                 try emitDecoratorsForLoweredClass(
                     self,
+                    source_idx,
                     node,
                     body_idx,
                     outer_name_span,
@@ -847,15 +858,14 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 new_name
             else
                 try es_helpers.makeExactSyntheticBindingFromSpan(self, name_span);
-            const saved_class_name_node = self.current_class_name_node;
-            const saved_class_self_symbol_id = self.current_class_self_symbol_id;
-            self.current_class_name_node = name_node;
             // Named class expressions already carry their class-self SymbolId
             // on the source name node. Inferred names use the separate map.
-            self.current_class_self_symbol_id = self.class_self_symbol_map.get(@backingInt(source_idx)) orelse
-                if (!new_name.isNone()) self.getSymbolIdAt(new_name) else null;
-            defer self.current_class_name_node = saved_class_name_node;
-            defer self.current_class_self_symbol_id = saved_class_self_symbol_id;
+            try self.enterClassName(.{
+                .node = name_node,
+                .self_symbol = self.class_self_symbol_map.get(@backingInt(source_idx)) orelse
+                    if (!new_name.isNone()) self.getSymbolIdAt(new_name) else null,
+            });
+            defer self.leaveClassName();
 
             const iife_parent = if (self.semantic_edit_enabled) self.outputScopeParent(source_class_scope) else self.current_scope;
             const heritage_source = captureClassHeritage(self, source_idx, source_class_scope, super_idx, iife_parent);
@@ -892,7 +902,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     }
                     super_span = try self.ast.addString(parameter_name.name);
                 } else {
-                    expr_super_node = try self.visitNode(super_idx);
+                    expr_super_node = try visitHeritage(self, super_idx, source_class_scope, iife_parent);
                     try recordExpressionHeritage(self, expr_super_node, source_class_scope, iife_parent, heritage_epoch);
                     super_span = try self.ast.addString(parameter_name.name);
                 }
@@ -941,18 +951,11 @@ pub fn ES2015Class(comptime Transformer: type) type {
             }
 
             // 매핑은 모든 private field 가 모인 뒤 단일 지점에서 build — 이후 deferred visit 들이 이 매핑으로 lowering.
-            const saved_private_fields = self.current_private_fields;
+            const declares_private = cm.declaresPrivate();
+            if (declares_private) try self.enterPrivateScope(.{ .fields = &.{}, .methods = cm.private_methods.items });
+            defer if (declares_private) self.leavePrivateScope();
             var total_private_ce: usize = 0;
-            defer {
-                if (total_private_ce > 0) self.allocator.free(self.current_private_fields);
-                self.current_private_fields = saved_private_fields;
-            }
-            // private method 매핑 설정
-            const saved_private_methods = self.current_private_methods;
-            if (cm.private_methods.items.len > 0) {
-                self.current_private_methods = cm.private_methods.items;
-            }
-            defer self.current_private_methods = saved_private_methods;
+            defer if (total_private_ce > 0) self.allocator.free(self.current_private_fields);
 
             // Instance initializers execute in the constructor, whose lexical
             // scope must exist before their nested arrows are visited.
@@ -1024,7 +1027,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                         es_helpers.markStandaloneLateSyntheticSymbol(self, id, .anonymous_class_expression_binding);
                 }
             }
-            try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope);
+            try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope, source_idx);
 
             const previous_write_target = self.active_class_self_write_target;
             defer self.active_class_self_write_target = previous_write_target;
@@ -1080,11 +1083,16 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (has_extra and (name_idx.isNone() or !class_self_storage_bound))
                 try self.propagateSymbolId(name_node, func_name);
 
+            // Field initializers run in the constructor. Move them while the
+            // constructor still sits inside the class scope: the name scope below
+            // takes it out, and a move across that boundary cannot be justified.
+            try moveInstanceInitScopes(self, &cm, source_class_scope, ctor_scope);
+
             // A simple anonymous class becomes a named function expression.
             // Its name environment sits outside the parameter/function scopes;
             // reserve that exact owner before __classCallCheck creates a read.
             if (self.semantic_edit_enabled and !has_source_self and !has_extra and !class_self_storage_bound) {
-                const name_scope = try self.reserveGeneratedNameScope(iife_parent);
+                const name_scope = try self.reserveGeneratedNameScope(heritageEvaluationScope(self, iife_parent));
                 var constructor_root = ctor_scope;
                 if (source_ctor) |original| {
                     const params = self.readNodeIdx(self.ast.getNode(original).data.extra, ast_mod.MethodExtra.params);
@@ -1121,7 +1129,6 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 defer self.current_scope = saved_scope;
                 const field_env = es_helpers.pushArrowEnv(self);
                 defer es_helpers.popArrowEnv(self, field_env);
-                try moveInstanceInitScopes(self, &cm, source_class_scope, ctor_scope);
                 const field_temp_start = self.temp_var_counter;
                 try emitInstanceInits(self, &cm, span);
                 const field_temp_end = self.temp_var_counter;
@@ -1182,9 +1189,11 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 }
                 try @import("class_strict_context.zig").prependDirective(self, self.ast.readExtraNode(self.ast.getNode(func_expr).data.extra, ast_mod.FunctionExtra.body));
                 if (!wrap_self_alias) return func_expr;
-                const constructor_scope = self.outputOwnedScope(func_expr) orelse
-                    std.debug.panic("simple class constructor has no output scope", .{});
-                try self.addSyntheticRefInScope(alias_check_ref, alias_id, constructor_scope, .{ .read = true });
+                if (self.semantic_edit_enabled) {
+                    const constructor_scope = self.outputOwnedScope(func_expr) orelse
+                        std.debug.panic("simple class constructor has no output scope", .{});
+                    try self.addSyntheticRefInScope(alias_check_ref, alias_id, constructor_scope, .{ .read = true });
+                }
                 const alias_decl = try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, alias_binding, func_expr, span)}, .@"var", span);
                 const write_decl = if (write_binding) |binding| try emitClassSelfWriteTarget(self, binding, alias_binding, iife_scope, span) else NodeIndex.none;
                 const alias_return_ref = try es_helpers.makeExactSyntheticRef(self, alias_text);
@@ -1325,6 +1334,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const wrapper_fn = try self.ast.addNode(.{ .tag = .function_expression, .span = span, .data = .{ .extra = wrapper_extra } });
             try self.bindReservedFunctionOwner(iife_scope, wrapper_fn);
             try @import("../semantic/class_key_evaluation.zig").completeIife(self, source_idx, cm.accessor_key_memos.items, iife_scope, wrapper_fn);
+            try @import("../semantic/class_key_evaluation.zig").completeIife(self, source_idx, cm.flattened_statements.items, iife_scope, wrapper_fn);
             if (self.semantic_edit_enabled) self.class_factory_statement_lists_changed = true;
             try trackClassPrivateSymbols(self, wrapper_fn, cm, iife_scope);
             try @import("worklet_class_clone.zig").recordLoweredClass(self, source_idx, func_node, wrapper_fn, iife_scope);
@@ -1360,6 +1370,9 @@ pub fn ES2015Class(comptime Transformer: type) type {
         // Private field/accessor lowering — es2015_class/private_fields.zig로 위임
         const private_fields_mod = class_private_fields.PrivateFields(Transformer);
         pub const lowerPrivateFieldGet = private_fields_mod.lowerPrivateFieldGet;
+        pub const findPrivateFieldMapping = private_fields_mod.findPrivateFieldMapping;
+        pub const buildPrivateFieldGetOn = private_fields_mod.buildPrivateFieldGetOn;
+        pub const buildInstanceAccessorCall = private_fields_mod.buildInstanceAccessorCall;
         const emitPrivateMethodArtifacts = private_fields_mod.emitPrivateMethodArtifacts;
         const trackPrivateMethodSymbols = private_fields_mod.trackPrivateMethodSymbols;
         fn trackClassPrivateSymbols(self: *Transformer, root: NodeIndex, cm: anytype, scope: @import("../semantic/scope.zig").ScopeId) Transformer.Error!void {
@@ -1385,7 +1398,6 @@ pub fn ES2015Class(comptime Transformer: type) type {
         }
         pub const tryLowerPrivateFieldAssign = private_fields_mod.tryLowerPrivateFieldAssign;
         pub const destructuringTargetHasPrivateField = private_fields_mod.destructuringTargetHasPrivateField;
-        pub const emitPrivateFieldGetWithNewObj = private_fields_mod.emitPrivateFieldGetWithNewObj;
         pub const lowerPrivateFieldSet = private_fields_mod.lowerPrivateFieldSet;
         pub const lowerPrivateFieldUpdate = private_fields_mod.lowerPrivateFieldUpdate;
         pub const lowerPrivateIn = private_fields_mod.lowerPrivateIn;
@@ -1419,6 +1431,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
         /// class → function+prototype 변환 후, member/class/param decorator를 __decorateClass 호출로 emit.
         fn emitDecoratorsForLoweredClass(
             self: *Transformer,
+            source_idx: NodeIndex,
             node: Node,
             body_idx: NodeIndex,
             name_span: Span,
@@ -1515,13 +1528,14 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             // member decorator 호출: __decorateClass([dec], Foo.prototype, "name", kind)
             for (member_decos.items) |md| {
-                const call_stmt = try self.buildDecorateClassMemberCall(name_span, class_name_binding_idx, md);
+                const call_stmt = try self.buildDecorateClassMemberCall(source_idx, name_span, class_name_binding_idx, md);
                 try self.pending_nodes.append(self.allocator, call_stmt);
             }
 
             // class + constructor param decorator 호출: Foo = __decorateClass([...], Foo)
             if (old_deco_len > 0 or ctor_param_decos.items.len > 0) {
                 const class_deco_stmt = try self.buildDecorateClassCall(
+                    source_idx,
                     name_span,
                     class_name_binding_idx,
                     old_deco_start,

@@ -2608,14 +2608,7 @@ pub const Linker = struct {
         if (self.graph.interop_ast_provider) |provider| {
             // The same provider AST can be emitted in several chunk prologues.
             // Keep its names stable across each chunk's clearCanonicalNames().
-            const bindings = try @import("../emission/runtime/runtime_interop_ast.zig").resolveBindings(self.graph);
-            if (self.esm_interop_runtime_names == null) {
-                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |_, i| {
-                    const binding = bindings[i] orelse return error.InvalidInteropIdentity;
-                    self.esm_interop_runtime_symbol_ids[i] = bundler_symbol.SymbolID.make(provider.module_index, @backingInt(binding.symbol_id));
-                }
-                try self.selectEsmInteropRuntimeNames();
-            }
+            try self.selectInteropProviderNames(provider.module_index);
         }
         const helper_modules = @import("../../../runtime_helper_modules.zig");
         var seen: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, void) = .empty;
@@ -3401,8 +3394,37 @@ pub const Linker = struct {
         try mutable.prepareEsmInteropRuntimeNames();
     }
 
+    /// Whether a function whose names direct eval or `with` freezes has a local spelled like an
+    /// interop helper. Helper calls are written into such functions as text, and neither the
+    /// local nor the call can be renamed there.
+    fn interopHelperIsShadowedForGood(self: *const Linker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const semantic = module.semantic orelse continue;
+            for (semantic.scopes, 0..) |scope, i| {
+                if (i == 0 or !scope.blocksMangling() or i >= semantic.scope_maps.len or semantic.scope_maps[i].count() == 0) continue;
+                inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+                    if (semantic.scope_maps[i].contains(rt_names.helperName(rt_names.esmInteropRuntimeHelperBaseName(helper), self.minify_whitespace))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Choose graph-wide names for the interop provider's own bindings.
+    fn selectInteropProviderNames(self: *Linker, provider: ModuleIndex) !void {
+        if (self.esm_interop_runtime_names != null) return;
+        const bindings = try @import("../emission/runtime/runtime_interop_ast.zig").resolveBindings(self.graph);
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |_, i| {
+            const binding = bindings[i] orelse return error.InvalidInteropIdentity;
+            self.esm_interop_runtime_symbol_ids[i] = bundler_symbol.SymbolID.make(provider, @backingInt(binding.symbol_id));
+        }
+        try self.selectEsmInteropRuntimeNames();
+    }
+
     fn reserveEsmInteropRuntimeNames(self: *Linker) !void {
-        if (self.graph.interop_ast_provider != null) {
+        if (self.graph.interop_ast_provider) |provider| {
+            if (self.esm_interop_runtime_names == null and self.interopHelperIsShadowedForGood()) try self.selectInteropProviderNames(provider.module_index);
             if (self.esm_interop_runtime_names) |names| {
                 try self.reserved_globals.put(self.allocator, "Object", {});
                 inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |helper, i| {
@@ -5412,6 +5434,20 @@ pub const Linker = struct {
         return self.format == .cjs and !self.graph.preserve_modules and !self.useDevModuleRegistry();
     }
 
+    /// Whether a CommonJS consumer in another file must read `export_name` of a
+    /// lazily initialized ES module through that module's namespace object.
+    /// Copying the value would freeze an export that its module assigns again.
+    pub fn readsWrappedExportThroughNamespace(self: *const Linker, owner: *const Module, export_name: []const u8) bool {
+        if (owner.wrap_kind != .esm) return false;
+        if (self.usesCjsLiveWrapperNamespaces()) return true;
+        if (self.format != .cjs or self.useDevModuleRegistry()) return false;
+        const binding = owner.findExportBinding(export_name) orelse return false;
+        const index = owner.exportBindingSemanticIndex(binding.*) orelse return false;
+        const semantic = owner.semantic orelse return false;
+        const symbol = &semantic.symbols.items[index];
+        return symbol.write_count > 0 and !symbol.decl_flags.is_const;
+    }
+
     pub fn isCrossChunkConsumer(self: *const Linker, consumer_mod: u32, canonical_mod: u32) bool {
         const m2c = self.module_to_chunk orelse return false;
         if (consumer_mod >= m2c.len or canonical_mod >= m2c.len) return false;
@@ -6273,7 +6309,11 @@ pub const Linker = struct {
                     if (ib.import_record_index < m_local.import_records.len) {
                         const source_mod = m_local.import_records[ib.import_record_index].resolved;
                         if (!source_mod.isNone()) {
-                            return self.resolveExportChainInner(source_mod, ib.imported_name, depth + 1, true);
+                            const forwarded = self.resolveExportChainInner(source_mod, ib.imported_name, depth + 1, true);
+                            // `export default x` keeps a copy of `x`. Reading `x` itself is the same
+                            // only while nothing assigns it again.
+                            if (entry.binding.has_default_export_facade and !self.neverReassigned(forwarded)) break;
+                            return forwarded;
                         }
                     }
                     break;
@@ -6319,6 +6359,22 @@ pub const Linker = struct {
         }
 
         return null;
+    }
+
+    /// The export is a binding of an ES module that keeps its first value. A CommonJS member is
+    /// not a binding at all.
+    fn neverReassigned(self: *const Linker, target: ?SymbolRef) bool {
+        const ref = target orelse return false;
+        if (ref.synthetic_member != null) return false;
+        const owner = self.graph.getModule(ref.module_index) orelse return false;
+        if (owner.wrap_kind == .cjs) return false;
+        const binding = owner.findExportBinding(ref.export_name) orelse return true;
+        const index = owner.exportBindingSemanticIndex(binding.*) orelse return true;
+        const semantic = owner.semantic orelse return true;
+        if (index >= semantic.symbols.items.len) return true;
+        const symbol = &semantic.symbols.items[index];
+        const own_writes: u32 = if (symbol.lexical_initialization.state == .lowered_module) 1 else 0;
+        return symbol.write_count <= own_writes;
     }
 
     /// resolveExportChain + CJS fallback. CJS 모듈은 정적 export가 없으므로

@@ -914,6 +914,8 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
         self.ctx.in_async = saved_in_async;
         self.ctx.in_generator = saved_in_generator;
     }
+    // `+x: T = value` creates the field; only the uninitialized form is a type.
+    if (!init_val.isNone()) flags &= ~@as(@TypeOf(flags), @intCast(ast_mod.PropertyFlags.flow_variance));
     // class field 끝에서 ASI 규칙 적용: 같은 줄에 다른 멤버가 오면 에러
     try self.expectSemicolon();
 

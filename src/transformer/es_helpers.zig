@@ -126,10 +126,15 @@ pub fn buildStaticPrivateFieldDescriptor(self: anytype, var_name: []const u8, in
     const value_init = if (!init_idx.isNone()) try @import("class_strict_context.zig").visitInitializer(self, init_idx, source_class_scope, output_scope) else try makeVoidZero(self, span);
     if (self.semantic_edit_enabled and !init_idx.isNone())
         try self.reparentMovedStaticInitializerScopes(value_init, source_class_scope, output_scope);
+    const named_init = if (init_idx.isNone()) value_init else blk: {
+        self.current_scope = output_scope;
+        defer self.current_scope = source_class_scope;
+        break :blk try @import("parameter_environment.zig").finishRuntimeKeyClass(self, null, init_idx, value_init, false, output_scope, span);
+    };
     try self.scratch.append(self.allocator, try self.ast.addNode(.{
         .tag = .object_property,
         .span = span,
-        .data = .{ .binary = .{ .left = value_key, .right = value_init, .flags = 0 } },
+        .data = .{ .binary = .{ .left = value_key, .right = named_init, .flags = 0 } },
     }));
 
     const obj = try makeObjectLiteral(self, self.scratch.items[scratch_top..], span);
@@ -342,6 +347,22 @@ fn privateMethodNeedsClassSelfCapture(self: anytype, pm: anytype, method_mapping
 pub fn makePrivateClassValueRef(self: anytype, class_name: []const u8, class_binding: NodeIndex) !NodeIndex {
     if (try @import("static_class_capture.zig").makeClassBindingReference(self, class_binding)) |capture|
         return capture;
+    const current_node = self.current_class_name_node;
+    const current_self = self.current_class_self_symbol_id;
+    defer self.current_class_name_node = current_node;
+    defer self.current_class_self_symbol_id = current_self;
+    // An outer class's brand is read through that class, not the one around the read.
+    if (!class_binding.isNone() and class_binding != current_node) {
+        var index = self.enclosing_class_names.items.len;
+        while (index > 0) {
+            index -= 1;
+            const outer = self.enclosing_class_names.items[index];
+            if (outer.node != class_binding) continue;
+            self.current_class_name_node = outer.node;
+            self.current_class_self_symbol_id = outer.self_symbol;
+            break;
+        }
+    }
     return self.makeUserRefNamed(freshClassNameText(self, class_name, class_binding), class_binding);
 }
 
@@ -1181,12 +1202,15 @@ fn isTempLikeName(name: []const u8) bool {
 }
 
 pub fn collidesWithPrivateField(self: anytype, name: []const u8) bool {
-    for (self.current_private_fields) |pf| {
-        if (std.mem.eql(u8, pf.var_name, name)) return true;
-    }
-    for (self.current_private_methods) |pm| {
-        if (std.mem.eql(u8, pm.weakset_name, name)) return true;
-        if (std.mem.eql(u8, pm.func_name, name)) return true;
+    var outward: usize = 0;
+    while (self.privateScope(outward)) |scope| : (outward += 1) {
+        for (scope.fields) |pf| {
+            if (std.mem.eql(u8, pf.var_name, name)) return true;
+        }
+        for (scope.methods) |pm| {
+            if (std.mem.eql(u8, pm.weakset_name, name)) return true;
+            if (std.mem.eql(u8, pm.func_name, name)) return true;
+        }
     }
     return false;
 }
@@ -1442,10 +1466,34 @@ pub fn replaceMethodDefinitionKey(self: anytype, method_idx: NodeIndex, new_key:
         self.ast.extra_data.items[me + ast_mod.MethodExtra.deco_start],
         self.ast.extra_data.items[me + ast_mod.MethodExtra.deco_len],
     });
-    return self.ast.addNode(.{
+    const copy = try self.ast.addNode(.{
         .tag = .method_definition,
         .span = method.span,
         .data = .{ .extra = new_extra },
+    });
+    try self.remapCopiedScopeOwner(method_idx, copy);
+    return copy;
+}
+
+/// `typeof arguments === "undefined" ? void 0 : arguments`. A CommonJS file has
+/// `arguments` at its top level, a module or a browser script does not.
+pub fn makeProgramArguments(self: anytype) !NodeIndex {
+    const typeof_extra = try self.ast.addExtras(&.{
+        @backingInt(try makeGlobalRef(self, "arguments")),
+        @backingInt(token_mod.Kind.kw_typeof),
+    });
+    const type_name = try self.ast.addNode(.{ .tag = .unary_expression, .span = Span.EMPTY, .data = .{ .extra = typeof_extra } });
+    const undefined_text = try self.ast.addString("\"undefined\"");
+    const undefined_name = try self.ast.addNode(.{ .tag = .string_literal, .span = undefined_text, .data = .{ .string_ref = undefined_text } });
+    const absent = try self.ast.addNode(.{
+        .tag = .binary_expression,
+        .span = Span.EMPTY,
+        .data = .{ .binary = .{ .left = type_name, .right = undefined_name, .flags = @backingInt(token_mod.Kind.eq3) } },
+    });
+    return self.ast.addNode(.{
+        .tag = .conditional_expression,
+        .span = Span.EMPTY,
+        .data = .{ .ternary = .{ .a = absent, .b = try makeVoidZero(self, Span.EMPTY), .c = try makeGlobalRef(self, "arguments") } },
     });
 }
 
@@ -2576,15 +2624,26 @@ pub fn prepareAssignmentTargetRef(
     span: Span,
 ) !?AssignmentTargetRef {
     if (left_idx.isNone()) return null;
-    const left = self.ast.getNode(left_idx);
+    // `(zz) ??= 1` and `(zz as T) **= 2` assign to the name inside.
+    const target_idx = unwrapTransparentWrappers(self, left_idx);
+    const left = self.ast.getNode(target_idx);
     switch (left.tag) {
         .identifier_reference, .assignment_target_identifier => {
-            const visited = try self.visitNode(left_idx);
-            return .{
-                .read = visited,
-                .value = try cloneNode(self, visited),
-                .write = try cloneNode(self, visited),
-            };
+            const visited = try self.visitNode(target_idx);
+            switch (self.ast.getNode(visited).tag) {
+                .identifier_reference, .assignment_target_identifier => return .{
+                    .read = visited,
+                    .value = try cloneNode(self, visited),
+                    .write = try cloneNode(self, visited),
+                },
+                // A class writing its own name goes through a member. A flat copy
+                // would share the object node, so build each access separately.
+                else => return .{
+                    .read = visited,
+                    .value = try self.visitNode(target_idx),
+                    .write = try self.visitNode(target_idx),
+                },
+            }
         },
         .static_member_expression, .computed_member_expression => {},
         else => return null,
@@ -3845,6 +3904,7 @@ pub const CaptureFrameSnapshot = struct {
     outermost_arrow_scope: @import("../semantic/scope.zig").ScopeId,
     native_parameter_arrow_capture: ?TempIdentityCapture,
     native_parameter_arrow_this_capture: ?NativeParameterThisCapture,
+    native_parameter_arrow_arguments_capture: ?TempIdentityCapture,
     native_parameter_this_snapshot_allowed: bool,
     native_parameter_property_capture_context: ?NativeParameterPropertyCaptureContext,
 };
@@ -3857,6 +3917,7 @@ pub fn pushCaptureFrame(self: anytype) CaptureFrameSnapshot {
         .outermost_arrow_scope = self.outermost_lowered_arrow_scope,
         .native_parameter_arrow_capture = self.native_parameter_arrow_capture,
         .native_parameter_arrow_this_capture = self.native_parameter_arrow_this_capture,
+        .native_parameter_arrow_arguments_capture = self.native_parameter_arrow_arguments_capture,
         .native_parameter_this_snapshot_allowed = self.native_parameter_this_snapshot_allowed,
         .native_parameter_property_capture_context = self.native_parameter_property_capture_context,
     };
@@ -3866,6 +3927,7 @@ pub fn pushCaptureFrame(self: anytype) CaptureFrameSnapshot {
     self.outermost_lowered_arrow_scope = .none;
     self.native_parameter_arrow_capture = null;
     self.native_parameter_arrow_this_capture = null;
+    self.native_parameter_arrow_arguments_capture = null;
     self.native_parameter_this_snapshot_allowed = true;
     self.native_parameter_property_capture_context = null;
     return snap;
@@ -3877,6 +3939,7 @@ pub fn popCaptureFrame(self: anytype, snap: CaptureFrameSnapshot) void {
     self.outermost_lowered_arrow_scope = snap.outermost_arrow_scope;
     self.native_parameter_arrow_capture = snap.native_parameter_arrow_capture;
     self.native_parameter_arrow_this_capture = snap.native_parameter_arrow_this_capture;
+    self.native_parameter_arrow_arguments_capture = snap.native_parameter_arrow_arguments_capture;
     self.native_parameter_this_snapshot_allowed = snap.native_parameter_this_snapshot_allowed;
     self.native_parameter_property_capture_context = snap.native_parameter_property_capture_context;
 }
@@ -3918,7 +3981,7 @@ pub fn fillThisArgumentsCaptures(self: anytype, buf: *[3]NodeIndex, span: Span) 
         try self.bindLexicalCapture(buf[count], .this_value);
         count += 1;
     }
-    if (self.needs_arguments_var or @import("live_arguments.zig").ownerCell(self) != null) {
+    if (self.needs_arguments_var or @import("live_arguments.zig").owesDeclaration(self)) {
         buf[count] = try makeArgumentsCaptureDeclaration(self, span);
         count += 1;
     }
@@ -3930,6 +3993,39 @@ pub fn fillThisArgumentsCaptures(self: anytype, buf: *[3]NodeIndex, span: Span) 
         }
     }
     return count;
+}
+
+/// Declare the `this` and `arguments` that lowered top-level arrows captured.
+pub fn captureProgramValues(self: anytype, root: NodeIndex, span: Span) !NodeIndex {
+    var reads_this = false;
+    var reads_arguments = false;
+    for (self.capture_refs.items) |capture| {
+        if (capture.frame != self.program_capture_frame) continue;
+        switch (capture.kind) {
+            .this_value => reads_this = true,
+            .arguments_value => reads_arguments = true,
+            .new_target_value => {},
+        }
+    }
+    if (!reads_this and !reads_arguments) return root;
+    const program = self.programScope();
+    const previous = .{ self.capture_frame, self.capture_scope, self.current_scope };
+    self.capture_frame = self.program_capture_frame;
+    self.capture_scope = program;
+    self.current_scope = program;
+    defer self.capture_frame, self.capture_scope, self.current_scope = previous;
+    var declarations: [2]NodeIndex = undefined;
+    var count: usize = 0;
+    if (reads_this) {
+        declarations[count] = try self.buildVarDecl("_this", try makeThisExpr(self, span), span);
+        try self.bindLexicalCapture(declarations[count], .this_value);
+        count += 1;
+    }
+    if (reads_arguments) {
+        declarations[count] = try makeArgumentsCaptureDeclaration(self, span);
+        count += 1;
+    }
+    return self.prependStatementsToBody(root, declarations[0..count]);
 }
 
 pub fn makeArgumentsCaptureDeclaration(self: anytype, span: Span) !NodeIndex {
@@ -4262,6 +4358,5 @@ pub fn buildAsyncHelperCall(self: anytype, gen_func: NodeIndex, span: Span) !Nod
     const inner_call = try makeCallExpr(self, async_ref, &.{gen_func}, span);
     const call_prop = try makePropertyName(self, "call");
     const member = try makeStaticMember(self, inner_call, call_prop, span);
-    const this_ref = try makeGlobalRef(self, "this");
-    return makeCallExpr(self, member, &.{this_ref}, span);
+    return makeCallExpr(self, member, &.{try makeThisExpr(self, span)}, span);
 }

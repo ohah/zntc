@@ -341,14 +341,29 @@ pub const SemanticEditor = struct {
 
     pub fn relocateSymbolAs(self: *SemanticEditor, id: SymbolId, target: ScopeId, output_binding: NodeIndex) Error!void {
         const slot = try self.relocateToOutputBindingName(id, target, output_binding);
-        var has_declaration = false;
-        for (self.references.items) |*reference| {
+        // Repeated declarations (`var x; var x;`) each keep their own row. The
+        // output binding replaces only one of them, the one at its own source
+        // position when it can be told apart.
+        const output_span = self.ast.getNode(output_binding).span;
+        var replaced: ?usize = null;
+        for (self.references.items, 0..) |*reference, index| {
             if (reference.symbol_id != id or !reference.flags.declare) continue;
             reference.scope_id = target;
-            reference.declaration_node_index = output_binding;
-            has_declaration = true;
+            const anchor = reference.declaration_node_index;
+            if (anchor == output_binding) {
+                replaced = index;
+                break;
+            }
+            const same_position = !anchor.isNone() and @backingInt(anchor) < self.ast.nodes.items.len and
+                std.meta.eql(self.ast.getNode(anchor).span, output_span);
+            if (replaced == null or same_position) replaced = index;
         }
-        if (!has_declaration) try self.ensureDeclarationAtNode(id, target, output_binding);
+        if (replaced) |index| {
+            for (self.references.items[index..]) |*reference| {
+                if (reference.symbol_id == id and reference.flags.declare) reference.scope_id = target;
+            }
+            self.references.items[index].declaration_node_index = output_binding;
+        } else try self.ensureDeclarationAtNode(id, target, output_binding);
         self.symbol_ids.items[slot] = @backingInt(id);
     }
 
@@ -376,12 +391,14 @@ pub const SemanticEditor = struct {
         // emitted binding was string-table backed.
         try target_map.put(self.allocator, stable_output_name orelse target_name, @backingInt(id));
         _ = source_map.remove(name);
-        if (self.takeDecodedAlias(source, name, decoded_name, @backingInt(id))) |alias| {
+        // 같은 스코프에서 디코딩된 이름으로 바꾸는 경우, 그 별칭이 곧 방금 넣은 새 키다.
+        const alias_is_target = source == target and std.mem.eql(u8, target_name, decoded_name);
+        if (!alias_is_target) if (self.takeDecodedAlias(source, name, decoded_name, @backingInt(id))) |alias| {
             // 같은 표기로 옮길 때만 디코딩 별칭도 따라간다. 새 이름으로 바뀌면 별칭은 더 이상 맞지 않는다.
             if (std.mem.eql(u8, target_name, name) and target_map.get(alias) == null) {
                 try target_map.put(self.allocator, alias, @backingInt(id));
             }
-        }
+        };
         if (source != target) {
             self.scopes.items[source.toIndex()].symbol_count -= 1;
             self.scopes.items[target.toIndex()].symbol_count += 1;
@@ -432,7 +449,8 @@ pub const SemanticEditor = struct {
         const scope = self.scopes.items[symbol.scope_id.toIndex()];
         if (scope.kind != .function or
             (scope.blocksMangling() and
-                (!allow_dynamic_body_var_shadow or !self.hasDynamicBodyVarShadow(id)))) return error.InvalidScope;
+                (!allow_dynamic_body_var_shadow or
+                    (!self.hasDynamicBodyVarShadow(id) and !self.hasDynamicBodyFunctionShadow(id))))) return error.InvalidScope;
         if (symbol.kind != .parameter and symbol.kind != .variable_var and
             symbol.kind != .variable_let and symbol.kind != .variable_const and
             symbol.kind != .class_decl and !symbol.kind.isFunctionLike()) return error.InvalidSymbol;
@@ -508,6 +526,28 @@ pub const SemanticEditor = struct {
             Scanner.identifierNamesEqual(body_name, name);
     }
 
+    /// A body function that owns the parameter's source spelling in the same
+    /// scope is what a dynamic lookup finds, before and after the parameter
+    /// moves to another name.
+    fn hasDynamicBodyFunctionShadow(self: *const SemanticEditor, id: SymbolId) bool {
+        if (!self.validSymbol(id)) return false;
+        const parameter = self.symbols.items[@backingInt(id)];
+        if (parameter.kind != .parameter or !self.validScope(parameter.scope_id)) return false;
+        const name = self.ast.getText(parameter.name);
+        var found = false;
+        // Maps may keep both the cooked and the escaped spelling.
+        var bindings = self.scope_maps.items[parameter.scope_id.toIndex()].iterator();
+        while (bindings.next()) |entry| {
+            if (!Scanner.identifierNamesEqual(entry.key_ptr.*, name)) continue;
+            const raw = entry.value_ptr.*;
+            if (raw == @backingInt(id) or raw >= self.symbols.items.len) return false;
+            const function = self.symbols.items[raw];
+            if (function.scope_id != parameter.scope_id or !function.kind.isFunctionLike()) return false;
+            found = true;
+        }
+        return found;
+    }
+
     fn parameterBodyFunctionScope(self: *const SemanticEditor, parameter_scope: ScopeId) ?ScopeId {
         if (!self.validScope(parameter_scope)) return null;
         for (self.ast.nodes.items, 0..) |function, raw| {
@@ -530,6 +570,12 @@ pub const SemanticEditor = struct {
     }
 
     pub fn attachExistingBinding(self: *SemanticEditor, node: NodeIndex, id: SymbolId) Error!void {
+        return self.attachCopiedBinding(.none, node, id);
+    }
+
+    /// `node` replaces the declaration at `source`. Of several declarations of
+    /// one binding only that one moves.
+    pub fn attachCopiedBinding(self: *SemanticEditor, source: NodeIndex, node: NodeIndex, id: SymbolId) Error!void {
         if (!self.validSymbol(id)) return error.InvalidSymbol;
         const slot = try self.ensureNodeSlot(node);
         if (self.ast.getNode(node).tag != .binding_identifier) return error.InvalidNode;
@@ -538,7 +584,14 @@ pub const SemanticEditor = struct {
         } else {
             self.symbol_ids.items[slot] = @backingInt(id);
         }
-        self.reanchorDeclaration(id, node);
+        var moved = false;
+        if (!source.isNone()) for (self.references.items) |*reference| {
+            if (reference.symbol_id != id or !reference.flags.declare or
+                (reference.declaration_node_index != source and reference.declaration_node_index != node)) continue;
+            reference.declaration_node_index = node;
+            moved = true;
+        };
+        if (!moved) self.reanchorDeclaration(id, node);
     }
 
     /// Attach a generated `var` redeclaration to its existing var-scope
@@ -1364,6 +1417,17 @@ pub const SemanticEditor = struct {
         self.symbol_ids.items[node_slot] = @backingInt(id);
         self.scopes.items[target.toIndex()].symbol_count +|= 1;
         return id;
+    }
+
+    /// A helper import gives its scope-map name to a user binding with the same
+    /// spelling. Once that binding is gone, the name belongs to the helper again.
+    fn restoreHelperBinding(self: *SemanticEditor, scope: ScopeId, name: []const u8) Error!void {
+        const helper = self.helper_scope_map.get(name) orelse return;
+        if (helper >= self.symbols.items.len or self.symbols.items[helper].scope_id != scope) return;
+        const map = &self.scope_maps.items[scope.toIndex()];
+        if (map.contains(name)) return;
+        try map.put(self.allocator, self.symbols.items[helper].synthetic_name, helper);
+        self.scopes.items[scope.toIndex()].symbol_count +|= 1;
     }
 
     /// 헬퍼 import의 local은 parser reference 노드거나 default specifier 노드다.
@@ -2740,6 +2804,7 @@ pub const SemanticEditor = struct {
             _ = try candidate.removeDeclarationAtNode(event.binding, event.symbol_id);
             for (aliases.items) |alias| _ = candidate.scope_maps.items[alias.scope].remove(alias.key);
             candidate.scopes.items[event.before.scope_id.toIndex()].symbol_count -= 1;
+            try candidate.restoreHelperBinding(event.before.scope_id, event.before.nameText(candidate.ast.source));
             for (candidate.symbol_ids.items, 0..) |id, raw| if (id == sid) {
                 candidate.symbol_ids.items[raw] = null;
             };
@@ -3127,6 +3192,7 @@ pub const SemanticEditor = struct {
         _ = self.takeDecodedAlias(scope_id, name, decoded_name, symbol_raw);
         _ = scope_map.remove(name);
         self.scopes.items[scope_raw].symbol_count -= 1;
+        try self.restoreHelperBinding(scope_id, name);
         _ = self.references.orderedRemove(declaration);
         if (self.reference_index_built) {
             for (self.references.items[declaration..], declaration..) |reference, index| {
@@ -3193,6 +3259,7 @@ pub const SemanticEditor = struct {
         _ = self.takeDecodedAlias(symbol.scope_id, name, decoded_name, symbol_raw);
         _ = scope_map.remove(name);
         self.scopes.items[scope_raw].symbol_count -= 1;
+        try self.restoreHelperBinding(symbol.scope_id, name);
         _ = self.references.orderedRemove(declaration);
         if (self.reference_index_built) {
             for (self.references.items[declaration..], declaration..) |reference, index| {

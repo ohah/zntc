@@ -78,7 +78,7 @@ fn buildPublicFieldCall(self: anytype, obj: NodeIndex, field: FieldAssignment, r
     // this origin; static field/block helpers keep their existing contract.
     if (self.semantic_edit_enabled and self.native_constructor_placement_scopes.contains(@backingInt(reference_scope))) {
         const id = self.getSymbolIdAt(callee) orelse @panic("public field callee has no exact helper identity");
-        try @import("../native_constructor_guard.zig").recordReference(self, callee, @fromBackingInt(id), reference_scope, .{ .read = true });
+        try @import("../native_constructor_guard.zig").recordReference(self, callee, @fromBackingInt(id), .{ .read = true });
     }
     const value = try namedFieldValue(self, field, reference_scope);
     const call = try es_helpers.makeCallExpr(self, callee, &.{ obj, key_arg, value }, field.span);
@@ -173,7 +173,7 @@ pub fn canKeepNativePrivateInitializers(self: anytype, body: NodeIndex) bool {
         // initialization work of their own; they have no permission here.
         if (member.tag != .property_definition) return false;
         const flags = self.ast.readExtra(member.data.extra, ast_mod.PropertyExtra.flags);
-        if (flags & (ast_mod.PropertyFlags.is_abstract | ast_mod.PropertyFlags.is_declare | ast_mod.PropertyFlags.flow_variance) != 0) {
+        if (flags & ast_mod.PropertyFlags.type_only != 0) {
             if (self.options.strip_types) continue;
             return false;
         }
@@ -326,14 +326,7 @@ pub fn classifyPropertyDefinition(
     const me = member.data.extra;
     const flags = self.readU32(me, ast_mod.PropertyExtra.flags);
     const is_static = (flags & ast_mod.PropertyFlags.is_static) != 0;
-    const is_abstract = (flags & ast_mod.PropertyFlags.is_abstract) != 0;
-    const is_declare = (flags & ast_mod.PropertyFlags.is_declare) != 0;
-
-    // abstract / declare / Flow variance는 타입 전용 → 스트리핑
-    const type_only_mask = ast_mod.PropertyFlags.is_abstract | ast_mod.PropertyFlags.is_declare | ast_mod.PropertyFlags.flow_variance;
-    if (self.options.strip_types and (flags & type_only_mask) != 0) {
-        return;
-    }
+    const type_only = (flags & ast_mod.PropertyFlags.type_only) != 0;
 
     // decorator 수집 (experimental decorators — 경로와 무관하게 한 번만)
     if (self.options.experimental_decorators) {
@@ -347,6 +340,8 @@ pub fn classifyPropertyDefinition(
             try self.collectMemberDecorators(member_decorators, deco_start, deco_len, empty, new_key, is_static, 2, empty, @fromBackingInt(@intCast(raw_idx)));
         }
     }
+    // The type-only field itself emits nothing.
+    if (self.options.strip_types and type_only) return;
 
     const actual_key = self.readNodeIdx(me, ast_mod.PropertyExtra.key);
     if (ctx.keep_native_private_initializers and self.ast.getNode(actual_key).tag == .private_identifier) {
@@ -359,7 +354,7 @@ pub fn classifyPropertyDefinition(
     // (b) 타겟이 ES2022 public class field 를 모른다 (#4629) — 이땐 define 의미론을
     // 유지해야 하므로 위 buildThisAssignment 가 __publicField 로 내보낸다.
     const lower_fields = !self.options.use_define_for_class_fields or self.options.unsupported.class_field;
-    if (lower_fields and !is_static and !is_abstract and !is_declare) {
+    if (lower_fields and !is_static and !type_only) {
         const key_idx = self.readNodeIdx(me, ast_mod.PropertyExtra.key);
         const init_idx = self.readNodeIdx(me, ast_mod.PropertyExtra.init);
         const key_node_pre = self.ast.getNode(key_idx);

@@ -25,10 +25,15 @@ pub fn visitTaggedTemplate(self: *Transformer, node: Node) Error!NodeIndex {
         return lowerTaggedTemplate(self, tag_idx, tmpl_idx, node.span);
     }
 
-    const new_tag = try self.visitNode(tag_idx);
+    const new_tag = try visitTag(self, tag_idx);
     const new_tmpl = try self.visitNode(tmpl_idx);
     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_tag), @backingInt(new_tmpl), flags });
     return self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .extra = new_extra } });
+}
+
+fn visitTag(self: *Transformer, tag: NodeIndex) Error!NodeIndex {
+    const bound = try @import("../private_reference.zig").PrivateReference(Transformer).boundTag(self, tag);
+    return bound orelse self.visitNode(tag);
 }
 
 /// ES2015 tagged template 다운레벨링.
@@ -258,7 +263,7 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
     self.runtime_helpers.tagged_template_literal = true;
 
     // --- tag(_templateObject(), ...exprs) 호출 ---
-    const new_tag = if (visit_children) try self.visitNode(tag_idx) else tag_idx;
+    const new_tag = if (visit_children) try visitTag(self, tag_idx) else tag_idx;
     const fn_call_ref = try es_helpers.makeExactSyntheticRef(self, fn_name);
     if (self.semantic_edit_enabled) {
         const outer_scope = try self.addGeneratedFunctionScope(program_scope, fn_decl);

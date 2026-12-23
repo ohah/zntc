@@ -33,6 +33,7 @@ const regex_lower = @import("../regex_lower.zig");
 const group_name = @import("../../regexp/group_name.zig");
 const unicode_escape_lower = @import("../unicode_escape_lower.zig");
 const es2022_tla = @import("../es2022_tla.zig");
+const private_reference = @import("../private_reference.zig");
 const jsx_lowering_mod = @import("../jsx_lowering.zig");
 const es_helpers = @import("../es_helpers.zig");
 const styled_components_mod = @import("styled_components.zig");
@@ -54,9 +55,18 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
     // --------------------------------------------------------
     // 2단계: --drop 처리
     // --------------------------------------------------------
-    if (self.shouldDropNode(node)) {
+    if (idx != self.unreachable_statement and self.shouldDropNode(node)) {
+        if (try @import("../drop_statement_retirement.zig").declaresScriptFunction(self, idx)) {
+            // Its function is also a `var` that only the declaration itself can spell.
+            const outer = self.unreachable_statement;
+            self.unreachable_statement = idx;
+            defer self.unreachable_statement = outer;
+            const statement = try self.visitNode(idx);
+            return self.ast.addNode(.{ .tag = .if_statement, .span = node.span, .data = .{ .ternary = .{ .a = try es_helpers.makeBoolLiteral(self, false), .b = statement, .c = .none } } });
+        }
         if (self.semantic_edit_enabled) try @import("semantic_edit.zig").selectDroppedStatement(self, idx);
-        return .none;
+        const hoisted = try @import("../drop_statement_retirement.zig").hoistedDeclaration(self, idx);
+        return if (hoisted.isNone()) .none else self.visitNode(hoisted);
     }
 
     // --------------------------------------------------------
@@ -342,8 +352,9 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         .computed_property_key,
         .break_statement,
         .continue_statement,
-        .static_block,
         => self.visitUnaryNode(idx),
+
+        .static_block => @import("../static_block_environment.zig").visit(self, idx),
 
         // === 이항 노드: 자식 2개 재귀 방문 ===
         .binary_expression,
@@ -458,6 +469,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
 
         // === member expression: extra = [object, property, flags] ===
         .static_member_expression => {
+            if (try private_reference.PrivateReference(Transformer).lower(self, node, .normal)) |result| return result;
             // ES 다운레벨링: ?. → ternary (target < es2020)
             if (self.options.unsupported.optional_chaining) {
                 if (es2020.ES2020(Transformer).findOptionalChainBase(self, node)) |base_idx| {
@@ -473,21 +485,15 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             return self.visitMemberExpression(node);
         },
         .private_field_expression => {
-            // 순서 중요: `?.` 를 먼저 ternary 로 풀어야 한다. 아래의 lowerPrivateMethodGet /
-            // lowerPrivateFieldGet 이 만든 `_x.get(this)` 호출이 `?.` short-circuit 안에 들어가면
-            // base 가 null/undefined 일 때도 evaluate 되어 spec 위반이다.
-            // class_private_field 가 lowering 대상이면 target 이 ES2020+ 라도 chain 자체를
-            // 미리 풀어야 같은 회피가 가능 — `unsupported.optional_chaining` 만으로는 부족.
-            if (self.options.unsupported.optional_chaining or self.hasActivePrivateFieldLowering()) {
+            if (try private_reference.PrivateReference(Transformer).lower(self, node, .normal)) |result| return result;
+            if (self.options.unsupported.optional_chaining) {
                 if (es2020.ES2020(Transformer).findOptionalChainBase(self, node)) |base_idx| {
                     return es2020.ES2020(Transformer).lowerOptionalChain(self, node, base_idx);
                 }
             }
             // ES2022: this.#method → _method_fn.bind(this) (참조만, 호출 아닌 경우)
-            if (self.current_private_methods.len > 0) {
-                if (es2022.ES2022(Transformer).lowerPrivateMethodGet(self, node)) |result| {
-                    return result;
-                }
+            if (es2022.ES2022(Transformer).lowerPrivateMethodGet(self, node)) |result| {
+                return result;
             }
             // ES2015/ES2022: this.#x → _x.get(this)
             if (self.hasActivePrivateFieldLowering()) {
@@ -500,6 +506,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             return result;
         },
         .computed_member_expression => {
+            if (try private_reference.PrivateReference(Transformer).lower(self, node, .normal)) |result| return result;
             // ES 다운레벨링: ?. → ternary (target < es2020)
             if (self.options.unsupported.optional_chaining) {
                 if (es2020.ES2020(Transformer).findOptionalChainBase(self, node)) |base_idx| {
@@ -808,12 +815,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         .switch_statement => self.visitSwitchStatement(idx, node),
         .switch_case => self.visitSwitchCase(idx, node),
         .call_expression => {
-            // ES2022: this.#method(args) → _method_fn.call(this, args)
-            if (self.current_private_methods.len > 0) {
-                if (es2022.ES2022(Transformer).lowerPrivateMethodCall(self, node)) |result| {
-                    return result;
-                }
-            }
+            if (try private_reference.PrivateReference(Transformer).lower(self, node, .normal)) |result| return result;
             // ES 다운레벨링: ?.() → ternary (target < es2020)
             if (self.options.unsupported.optional_chaining) {
                 if (es2020.ES2020(Transformer).findOptionalChainBase(self, node)) |base_idx| {
@@ -1225,6 +1227,14 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             {
                 const text = self.ast.getText(node.data.string_ref);
                 if (std.mem.eql(u8, text, "arguments") and self.shouldCaptureArguments(idx)) {
+                    if (self.native_parameter_arrow_arguments_capture) |capture| if (self.arrow_this_depth > 0) {
+                        var identity = capture;
+                        identity.reference_scope = self.current_scope;
+                        const ref = try es_helpers.makeTempRefFromIdentity(self, identity, node.span, .{ .read = true });
+                        // Replaces a name with a symbol of its own; keep it from being copied over.
+                        if (identity.symbol_id) |id| try self.trackExactOutputReference(ref, @backingInt(id));
+                        return ref;
+                    };
                     self.needs_arguments_var = true;
                     const ref = try es_helpers.makeSyntheticRef(self, "_arguments");
                     try self.trackLexicalCaptureRef(ref, idx, .arguments_value);
@@ -1460,8 +1470,11 @@ fn visitBindingProperty(self: *Transformer, idx: NodeIndex, node: ast_mod.Node) 
         if (!renamed) return self.visitBinaryNode(idx);
     }
 
-    const new_key = try self.copyNodeDirect(key);
-    try self.propagateSymbolId(key, new_key);
+    // 긴 형태로 풀면 원래 노드는 더는 바인딩이 아니다. 심볼이 붙은 채 키로 남기지 않는다.
+    const new_key = if (shorthand)
+        try es_helpers.makePropertyNameFromSpan(self, key_node.data.string_ref)
+    else
+        try self.copyNodeDirect(key);
     const new_value = try self.visitNode(value);
     return self.ast.addNode(.{
         .tag = .binding_property,

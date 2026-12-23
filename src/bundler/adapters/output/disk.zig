@@ -187,7 +187,12 @@ pub fn validate(self: *DiskOutput) !void {
                 if (report_inode == info.inode) self.report.?.failure = error.OutputPathCollision;
                 if (!self.clean) continue;
             }
-            const protected = try self.canonical(input);
+            const protected = self.canonical(input) catch |err| switch (err) {
+                // The lookups of a linked file include names below that file
+                // (`linked.js/package.json`). Nothing can exist or be written there.
+                error.NotDir => continue,
+                else => return err,
+            };
             if (!self.allow_overwrite and paths.names.contains(protected)) return error.WouldOverwriteInput;
             if (clean_root) |root| {
                 // Deleting a symlink inside the output tree can also remove a

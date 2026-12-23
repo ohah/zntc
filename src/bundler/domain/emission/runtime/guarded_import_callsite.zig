@@ -89,6 +89,19 @@ fn hasLiveLocalExport(module: *const Module, sid: u32) bool {
     return false;
 }
 
+/// The linker initializes a provider early only for a local declaration that is
+/// exported. `import { x }; export { x }` forwards the provider's own export, so
+/// its reads stay lazy and must call the initializer themselves.
+fn exportsOwnLocal(module: *const Module, sid: u32) bool {
+    const sem = module.semantic.?;
+    for (module.export_bindings) |exported| {
+        if (exported.kind != .local or exported.has_default_export_facade) continue;
+        const anchor = exported.local_symbol_node orelse continue;
+        if (!anchor.isNone() and @backingInt(anchor) < sem.symbol_ids.len and sem.symbol_ids[@backingInt(anchor)] == sid) return true;
+    }
+    return false;
+}
+
 fn targetsFor(graph: anytype, linker: anytype, module: *const Module, binding: Binding, sid: u32) !?Initializers {
     return targetsForPolicy(graph, linker, module, binding, sid, false);
 }
@@ -451,7 +464,7 @@ pub fn prepareClassicProvider(graph: anytype, linker: anytype, io: std.Io) !void
                 const identity = module.checkedImportBindingIdentity(binding) catch continue;
                 const sid = identity.symbol.semanticIndex() orelse continue;
                 if (sid != @backingInt(receipt.source_local)) continue;
-                if (try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, hasLiveLocalExport(module, sid)) == null) continue;
+                if (try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, exportsOwnLocal(module, sid)) == null) continue;
                 try @import("runtime_entry_guard_calls.zig").prepareProvider(graph, io);
                 if (graph.entry_guard_ast_provider == null) return error.InvalidGuardedImportBinding;
                 return;
@@ -507,7 +520,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                 }
                 if (classic and !checked) continue;
                 const selected_classic = if (classic_output and checked)
-                    try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, hasLiveLocalExport(module, sid))
+                    try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, exportsOwnLocal(module, sid))
                 else
                     null;
                 const checked_classic = selected_classic != null;

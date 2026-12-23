@@ -216,6 +216,7 @@ pub fn emitArrow(self: anytype, node: Node) !void {
     // 으로 괄호를 친다 — member/binary/conditional left-chain 을 타고 내려간 object 도
     // 그 사이 아무것도 안 써서 자동 커버 (esbuild EArrow: `p.arrowExprStart = len(p.js)`).
     // body level = .comma (esbuild EArrow body = LComma).
+    if (is_block_body) return emitNestedExecutionBody(self, body);
     const saved_for_init = self.in_for_init;
     const saved_skip_var_init = self.skip_var_init;
     self.in_for_init = false;
@@ -224,7 +225,7 @@ pub fn emitArrow(self: anytype, node: Node) !void {
         self.in_for_init = saved_for_init;
         self.skip_var_init = saved_skip_var_init;
     }
-    if (is_block_body or body.isNone()) {
+    if (body.isNone()) {
         try self.emitNode(body);
     } else {
         self.arrow_expr_start = self.buf.items.len;

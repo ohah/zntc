@@ -195,7 +195,7 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: NodeIndex
 pub fn noteReference(self: anytype, source: NodeIndex) void {
     const id = self.getSymbolIdAt(source) orelse return;
     const cell = self.live_arguments_cells.get(id) orelse return;
-    if (cell.scope == self.capture_scope) self.needs_arguments_var = true;
+    if (cell.scope == self.capture_scope and cell.declaration.isNone()) self.needs_arguments_var = true;
 }
 
 const OwnedCell = struct { id: symbols.SymbolId, cell: *Cell };
@@ -209,6 +209,14 @@ pub fn ownerCell(self: anytype) ?OwnedCell {
         found = .{ .id = @fromBackingInt(entry.key_ptr.*), .cell = entry.value_ptr };
     }
     return found;
+}
+
+/// Whether this function reads `arguments` through a cell it has not declared
+/// yet. A top-level await wraps statements that were already lowered and visits
+/// them again; the declaration from the first visit is still in place then.
+pub fn owesDeclaration(self: anytype) bool {
+    const owner = ownerCell(self) orelse return false;
+    return owner.cell.declaration.isNone();
 }
 
 pub fn makeDeclaration(self: anytype, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!?NodeIndex {

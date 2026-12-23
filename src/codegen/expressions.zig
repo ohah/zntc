@@ -115,12 +115,15 @@ fn emitBinaryOperator(self: anytype, node: Node) !void {
 /// idx 가 좌결합 평탄화 대상 스파인 노드인지. binary 는 항상, logical 은 상수 단락(fold)이
 /// 없을 때(linking_metadata == null)만 — fold 는 좌/우 일부만 emit 해 평탄화를 깨므로 그땐
 /// 재귀 경로로 둔다(깊은 `&&`/`||` 체인 + 번들 상수폴드 조합은 드묾). (#4123)
-fn emitSpineContinues(self: anytype, idx: NodeIndex) bool {
+/// 괄호가 필요한 좌 자식도 재귀 경로로 둔다 — 소스의 `(a||b)&&c` 는 paren 노드가 스파인을
+/// 끊지만, 변환이 만든 노드에는 paren 이 없어 평탄화하면 `a||b&&c` 로 뜻이 바뀐다.
+fn emitSpineContinues(self: anytype, parent: Node, flags: ExprFlags) bool {
+    const idx = parent.data.binary.left;
     if (idx.isNone() or @backingInt(idx) >= self.ast.nodes.items.len) return false;
-    const t = self.ast.getNode(idx).tag;
-    if (t == .binary_expression) return true;
-    if (t == .logical_expression and self.options.linking_metadata == null) return true;
-    return false;
+    const child = self.ast.getNode(idx);
+    if (child.tag != .binary_expression and
+        (child.tag != .logical_expression or self.options.linking_metadata != null)) return false;
+    return !self.exprNeedsParens(child, binaryChildLevels(self, parent).left, flags);
 }
 
 const BinaryChildLevels = struct { left: Level, right: Level };
@@ -260,7 +263,7 @@ pub fn emitBinary(self: anytype, node: Node, level: Level, flags: ExprFlags) !vo
 
     const left = node.data.binary.left;
     // 빠른 경로(depth 1, 대부분의 `a OP b`): 좌 자식이 스파인 노드가 아니면 기존 형태(할당 0).
-    if (!emitSpineContinues(self, left)) {
+    if (!emitSpineContinues(self, node, child_flags)) {
         const lv = binaryChildLevels(self, node);
         const left_start = self.buf.items.len;
         try self.emitExpr(left, lv.left, child_flags);
@@ -276,8 +279,8 @@ pub fn emitBinary(self: anytype, node: Node, level: Level, flags: ExprFlags) !vo
     var cur = left;
     while (true) {
         try spine.append(self.allocator, cur);
-        const nl = self.ast.getNode(cur).data.binary.left;
-        if (emitSpineContinues(self, nl)) cur = nl else break;
+        const spine_node = self.ast.getNode(cur);
+        if (emitSpineContinues(self, spine_node, child_flags)) cur = spine_node.data.binary.left else break;
     }
     // 스파인 노드(left..bottom) addSourceMapping 을 top-down 으로 (재귀판 순서 보존).
     for (spine.items) |s| try self.addSourceMapping(self.ast.getNode(s).span);

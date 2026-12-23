@@ -288,7 +288,8 @@ fn checkBirthWithOwnedOptions(source: []const u8, extension: []const u8, unsuppo
     if (selected == null) {
         origins = t.native_constructor_reference_origins.iterator();
         while (origins.next()) |entry| {
-            if (parents.contains(entry.key_ptr.*) and entry.value_ptr.scope != t.programScope() and t.native_constructor_statement_handoffs.contains(entry.key_ptr.*)) {
+            const handoff = t.native_constructor_statement_handoffs.get(entry.key_ptr.*) orelse continue;
+            if (parents.contains(entry.key_ptr.*) and handoff.scope != t.programScope()) {
                 selected = entry.key_ptr.*;
                 break;
             }

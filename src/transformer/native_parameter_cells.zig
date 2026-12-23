@@ -149,7 +149,7 @@ pub fn applies(self: anytype, owner: NodeIndex) !bool {
     const arrow = node.tag == .arrow_function_expression;
     const source_flags = self.ast.extra_data.items[node.data.extra + if (arrow) @as(u32, 2) else ast.FunctionExtra.flags];
     const flags = if (node.tag == .method_definition) ast.methodFlagsToFunctionFlags(source_flags) else source_flags;
-    if (if (arrow) flags & ast.ArrowFlags.is_async != 0 else flags & (ast.FunctionFlags.is_async | ast.FunctionFlags.is_generator) != 0) return false;
+    if (!arrow and flags & (ast.FunctionFlags.is_async | ast.FunctionFlags.is_generator) != 0) return false;
     const params = self.ast.functionParamsList(node);
     if (params.len == 0) return false;
     var moved_instance_initialization = false;

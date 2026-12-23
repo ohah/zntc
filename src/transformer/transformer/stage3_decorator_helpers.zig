@@ -91,11 +91,8 @@ pub fn memberKeyToStringLiteral(self: anytype, key: NodeIndex) Error!NodeIndex {
     }
 
     // string_literal → 이미 따옴표 포함 (codegen이 그대로 출력)
-    if (key_node.tag == .string_literal) {
-        // 소스 텍스트가 "b" 형태 → context.name은 따옴표 없는 "b"
-        // 하지만 우리 string_literal은 이미 따옴표 포함이므로 그대로 반환
-        return key;
-    }
+    // 멤버 key 노드는 class body 가 계속 쓰므로 새 노드로 복사한다.
+    if (key_node.tag == .string_literal) return copyNameLiteral(self, key);
 
     // numeric_literal → "0" 형태의 string literal로 변환
     if (key_node.tag == .numeric_literal) {
@@ -119,6 +116,12 @@ pub fn memberKeyToStringLiteral(self: anytype, key: NodeIndex) Error!NodeIndex {
     }
 
     return key;
+}
+
+/// 이름 리터럴은 context 와 접근 함수마다 따로 나오므로 자리마다 새 노드가 필요하다.
+fn copyNameLiteral(self: anytype, name: NodeIndex) Error!NodeIndex {
+    const node = self.ast.getNode(name);
+    return if (node.tag == .string_literal) self.ast.addNode(node) else name;
 }
 
 /// 텍스트를 따옴표로 감싸서 string_literal 노드 생성.
@@ -209,7 +212,7 @@ pub fn buildEsDecorateCall(
             0, // flags
             @backingInt(NodeIndex.none), // ret_type
         });
-        const name_str = info.name; // "#method" as string_literal
+        const name_str = try copyNameLiteral(self, info.name); // "#method" as string_literal
         const setfn_args = try self.ast.addNodeList(&.{ fn_expr, name_str });
         const setfn_call = try self.addExtraNode(.call_expression, zero_span, &.{
             @backingInt(setfn_callee), setfn_args.start, setfn_args.len, 0,
@@ -445,7 +448,7 @@ fn bindAccessParameters(
 /// The key of an access function: a read of the memoized computed key, or
 /// the member name literal.
 fn accessKey(self: anytype, info: *Stage3MemberInfo) Error!NodeIndex {
-    const temp = info.name_temp orelse return info.name;
+    const temp = info.name_temp orelse return copyNameLiteral(self, info.name);
     return es_helpers.makeSyntheticRefFromSpan(self, temp);
 }
 
@@ -981,8 +984,8 @@ pub fn buildFieldInitNames(self: anytype, name_node_idx: NodeIndex, name_temp: ?
         raw_name[1 .. raw_name.len - 1]
     else
         raw_name;
-    const init_name = try std.fmt.allocPrint(self.allocator, "_{s}_initializers", .{var_name});
-    const extra_name = try std.fmt.allocPrint(self.allocator, "_{s}_extraInitializers", .{var_name});
+    const init_name = try memberLocalName(self, "_{s}_initializers", .{var_name});
+    const extra_name = try memberLocalName(self, "_{s}_extraInitializers", .{var_name});
     return .{ .init_name = init_name, .extra_name = extra_name, .clean_name = clean_name };
 }
 
@@ -1134,6 +1137,25 @@ pub fn buildSetterMethodWithHandles(self: anytype, key: NodeIndex, assign_target
         .parameter = val_param,
         .value_reference = val_ref,
     };
+}
+
+/// 멤버 이름이 든 지역 변수 이름을 만든다. 문자열·숫자 key 에는 공백이나 따옴표처럼
+/// 식별자에 못 쓰는 문자가 올 수 있으므로 그때는 `_` 로 바꾼다. caller 가 free.
+pub fn memberLocalName(self: anytype, comptime format: []const u8, args: anytype) std.mem.Allocator.Error![]const u8 {
+    const unicode = @import("../../lexer/unicode.zig");
+    const name = try std.fmt.allocPrint(self.allocator, format, args);
+    const valid = valid: {
+        const view = std.unicode.Utf8View.init(name) catch break :valid false;
+        var codepoints = view.iterator();
+        while (codepoints.nextCodepoint()) |codepoint| {
+            if (!unicode.isIdentifierContinue(codepoint)) break :valid false;
+        }
+        break :valid true;
+    };
+    if (!valid) for (name) |*byte| {
+        if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '$') byte.* = '_';
+    };
+    return name;
 }
 
 /// 문자열 리터럴 노드에서 JS 변수명으로 사용 가능한 이름 추출.

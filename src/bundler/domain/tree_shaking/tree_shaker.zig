@@ -1647,6 +1647,59 @@ pub const TreeShaker = struct {
         return @intCast(mapped_index);
     }
 
+    const ExportStep = struct { module: u32, name: []const u8 };
+
+    /// A re-export chain can pass through a module that says `export default
+    /// imported`. That statement reads the import while its module runs, so the
+    /// module is evaluated and needs its own statements and their dependencies,
+    /// unlike a barrel that only forwards the name. Returns the first such export
+    /// after `start`, or null when the rest of the chain only forwards.
+    fn nextEvaluatedExport(self: *TreeShaker, start: u32, name: []const u8, canonical: ExportStep) ?ExportStep {
+        var step: ExportStep = .{ .module = start, .name = name };
+        for (0..self.graph.moduleCount()) |_| {
+            step = self.nextExportStep(step, canonical) orelse return null;
+            if (step.module == canonical.module) return null;
+            const module = self.getModule(step.module) orelse return null;
+            const binding = module.findExportBinding(step.name) orelse continue;
+            if (binding.kind == .local) return step;
+        }
+        return null;
+    }
+
+    fn nextExportStep(self: *TreeShaker, step: ExportStep, canonical: ExportStep) ?ExportStep {
+        const module = self.getModule(step.module) orelse return null;
+        const binding = module.findExportBinding(step.name) orelse {
+            for (module.export_bindings) |star| {
+                if (star.kind != .re_export_star) continue;
+                const source = resolvedRecord(module, star.import_record_index) orelse continue;
+                const found = self.links.resolveExportChain(source, step.name, 0) orelse continue;
+                if (found.module_index.toU32() == canonical.module and std.mem.eql(u8, found.export_name, canonical.name))
+                    return .{ .module = source.toU32(), .name = step.name };
+            }
+            return null;
+        };
+        switch (binding.kind) {
+            .re_export => {
+                const source = resolvedRecord(module, binding.import_record_index) orelse return null;
+                return .{ .module = source.toU32(), .name = binding.local_name };
+            },
+            .local => for (module.import_bindings) |imported| {
+                if (imported.kind == .namespace or
+                    !@import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, binding.*, imported)) continue;
+                const source = resolvedRecord(module, imported.import_record_index) orelse return null;
+                return .{ .module = source.toU32(), .name = imported.imported_name };
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn resolvedRecord(module: *const Module, record: ?u32) ?types.ModuleIndex {
+        const index = record orelse return null;
+        if (index >= module.import_records.len or module.import_records[index].resolved.isNone()) return null;
+        return module.import_records[index].resolved;
+    }
+
     /// canonical export의 선언 statement를 BFS 큐에 추가.
     fn seedExport(
         self: *TreeShaker,
@@ -1752,6 +1805,8 @@ pub const TreeShaker = struct {
             if (module_stmt_infos[target_mod]) |mid_infos| {
                 try self.seedSideEffectStmts(@intCast(target_mod), mid_infos, queue, reachable_stmts);
             }
+            if (self.nextEvaluatedExport(@intCast(target_mod), imported_name, .{ .module = canon_mod, .name = canonical.export_name })) |step|
+                try self.seedExport(step.module, step.name, queue, module_stmt_infos, reachable_stmts);
             // 중간 모듈의 export 선언 statement도 reachable로 마킹
             const mid_module = self.getModule(@intCast(target_mod)).?.*;
             if (mid_module.semantic) |mid_sem| {

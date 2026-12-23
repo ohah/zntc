@@ -66,7 +66,7 @@ fn visitBlockWithScoping(self: *Transformer, source: NodeIndex, node: Node) Erro
     // 예전엔 visitListNode 의 using 분기에 닿지 못해 dispose 없이 var 가 됐다 (#4730).
     const Using = es2025_using.ES2025Using(Transformer);
     const new_list = if (self.options.unsupported.using and Using.hasUsingDeclaration(self, list_start, list_len))
-        try Using.lowerUsingInStatements(self, list_start, list_len, .body)
+        try Using.lowerUsingInBlock(self, source, list_start, list_len)
     else
         try visitExtraList(self, .{ .start = list_start, .len = list_len });
 
@@ -297,12 +297,13 @@ pub fn hoistTempVarsRecording(self: *Transformer, body_idx: NodeIndex, saved_cou
     return hoistTempVarsWithScope(self, body_idx, saved_counter, span, &.{}, null, bindings);
 }
 
-/// 원본 함수 또는 명시적으로 등록한 합성 함수의 var scope에 temp를 연결한다.
+/// 원본 함수(또는 static block) 와 명시적으로 등록한 합성 함수의 var scope에 temp를 연결한다.
 /// 등록한 합성 함수의 scope는 원본 배열 대신 SemanticEditor에만 있을 수 있다.
 pub fn hoistTempVarsInOriginalFunction(self: *Transformer, body_idx: NodeIndex, saved_counter: u32, span: Span) Error!NodeIndex {
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     const scope = if (self.semantic_edit_enabled and !self.current_scope.isNone() and
-        scopes[self.current_scope.toIndex()].kind == .function)
+        (scopes[self.current_scope.toIndex()].kind == .function or
+            scopes[self.current_scope.toIndex()].kind == .class_static_block))
         self.current_scope
     else
         null;

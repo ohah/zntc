@@ -305,7 +305,7 @@ fn cloneImpl(self: anytype, roots: []const ast.NodeIndex, from: ScopeId, to: Sco
             // publication owners. A class boundary cannot authorize a native
             // constructor's reference ledger.
             if (mode == .initializer)
-                try @import("native_constructor_guard.zig").recordReference(self, node, row.symbol_id, row.scope_id, row.flags);
+                try @import("native_constructor_guard.zig").recordReference(self, node, row.symbol_id, row.flags);
             if (self.private_helper_symbol_ids.contains(self.getSymbolIdAt(source_node) orelse std.math.maxInt(u32)))
                 try self.private_helper_symbol_ids.put(self.allocator, @backingInt(row.symbol_id), {});
         }

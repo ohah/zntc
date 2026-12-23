@@ -119,6 +119,9 @@ pub fn Methods(comptime Transformer: type) type {
             const parameter_temp_start = self.temp_var_counter;
             const param_capture_use_start = self.lexical_capture_uses.items.len;
             const source_params = self.readNodeIdx(me, MethodExtra.params);
+            const saved_native_parameters = self.native_parameter_list_retained_for_dynamic_lookup;
+            self.native_parameter_list_retained_for_dynamic_lookup = try @import("../parameter_environment.zig").retainsNativeParameters(self, params_list_old, self.current_scope, body_idx);
+            defer self.native_parameter_list_retained_for_dynamic_lookup = saved_native_parameters;
             const new_params = try visitSourceParameters(self, source_params, .{ .start = params_start, .len = params_len });
             const parameter_temp_end = self.temp_var_counter;
             const param_needs_this = self.needs_this_var;
@@ -223,6 +226,10 @@ pub fn Methods(comptime Transformer: type) type {
             defer es_helpers.popArrowEnv(self, arrow_env);
             const parameter_temp_start = self.temp_var_counter;
             const param_capture_use_start = self.lexical_capture_uses.items.len;
+            const saved_native_parameters = self.native_parameter_list_retained_for_dynamic_lookup;
+            self.native_parameter_list_retained_for_dynamic_lookup = !already_lowered and
+                try @import("../parameter_environment.zig").retainsNativeParameters(self, params_list_unwrap, self.current_scope, body_idx);
+            defer self.native_parameter_list_retained_for_dynamic_lookup = saved_native_parameters;
             // The synthetic async/generator function was already visited by
             // lowerAsyncOrGeneratorMethod. A second visit rewrites its freshly
             // generated captures and loses their source parameter boundary.

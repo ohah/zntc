@@ -1589,6 +1589,20 @@ pub const Ast = struct {
             self.readExtra(node.data.extra, FunctionExtra.flags) & ambient_mask == 0;
     }
 
+    /// A statement that exists only for the type checker.
+    pub fn isTypeOnlyStatement(self: *const Ast, node: Node) bool {
+        return node.tag.isTypeOnlyDeclaration() or self.isTypeOnlySignature(node);
+    }
+
+    /// A class member that exists only for the type checker: a signature, an
+    /// `abstract`/`declare` field or an uninitialized Flow variance field.
+    pub fn isTypeOnlyMember(self: *const Ast, node: Node) bool {
+        return switch (node.tag) {
+            .property_definition, .accessor_property => self.readExtra(node.data.extra, PropertyExtra.flags) & PropertyFlags.type_only != 0,
+            else => self.isTypeOnlySignature(node),
+        };
+    }
+
     /// 함수형 노드의 파라미터 슬라이스를 반환한다 (각 element는 NodeIndex의 raw u32).
     /// 지원 태그: function_declaration / function_expression / function /
     /// arrow_function_expression / method_definition.
@@ -2067,7 +2081,9 @@ pub const PropertyFlags = struct {
     pub const is_static: u32 = 0x01;
     pub const is_abstract: u32 = 0x20;
     pub const is_declare: u32 = 0x40;
-    pub const flow_variance: u32 = 0x80; // Flow covariant(+)/contravariant(-) — type-only property
+    /// Flow covariant(+)/contravariant(-) field without an initializer.
+    pub const flow_variance: u32 = 0x80;
+    pub const type_only: u32 = is_abstract | is_declare | flow_variance;
 };
 
 /// class_declaration / class_expression extras 레이아웃:
@@ -2154,6 +2170,13 @@ pub fn spineHasOptionalChain(ast: *const Ast, idx: NodeIndex) bool {
     }
     return false;
 }
+
+/// with_statement 의 `binary.flags`.
+pub const WithFlags = struct {
+    /// 파서가 원본에서 읽은 `with`. 노드를 복사해도 함께 따라가므로, 변환이 끝난 뒤에도
+    /// AST 플러그인이 새로 만든 `with`(이 비트가 없다)와 구별할 수 있다.
+    pub const source: u16 = 0x01;
+};
 
 /// unary_expression의 flags (D082).
 /// extra: [operand, operator_and_flags]

@@ -618,7 +618,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
             const args_ref = try self.makeNativeArgumentsRef(function_scope, function_scope, span);
             if (self.semantic_edit_enabled) {
                 const id = self.getSymbolIdAt(args_ref) orelse @panic("default constructor arguments have no engine SID");
-                try @import("../native_constructor_guard.zig").recordReference(self, args_ref, @fromBackingInt(id), function_scope, .{ .read = true });
+                try @import("../native_constructor_guard.zig").recordReference(self, args_ref, @fromBackingInt(id), .{ .read = true });
                 try @import("../native_constructor_timing.zig").registerPlacementOwner(self, function_scope);
             }
             const new_target_ref = try es_helpers.makeExactSyntheticRefFromSpan(self, new_target_name_span);

@@ -1332,11 +1332,12 @@ const SemanticAnalyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
 /// Semantic analyzer 를 포함한 minify 파이프라인. dead store pass 가 활성화된다.
 /// 함수 body 안에 코드를 넣어야 top-level 제외 규칙을 피할 수 있다 — 헬퍼가 자동 래핑.
 fn expectMinifyDead(body: []const u8, expected: []const u8) !void {
-    const allocator = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(allocator);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const a = arena.allocator();
+    try std.testing.expectEqualStrings(expected, try minifyDead(arena.allocator(), body));
+}
 
+fn minifyDead(a: std.mem.Allocator, body: []const u8) ![]const u8 {
     // 함수 본문으로 감싸서 로컬 스코프 안의 선언으로 만듬 (top-level 제외 규칙 우회).
     // 외부에서 run 을 호출하므로 run 자체는 reference_count > 0 → 제거 안 됨.
     const wrapped = try std.fmt.allocPrint(a, "function run(){{{s}}}run();", .{body});
@@ -1368,9 +1369,7 @@ fn expectMinifyDead(body: []const u8, expected: []const u8) !void {
     minify_mod.mergeDecls(transformer.ast, root, null, a);
 
     var cg = Codegen.initWithOptions(a, transformer.ast, .{});
-    const result = try cg.generate(root);
-    const trimmed = std.mem.trimEnd(u8, result, "\n");
-    try std.testing.expectEqualStrings(expected, trimmed);
+    return std.mem.trimEnd(u8, try cg.generate(root), "\n");
 }
 
 // ---- 제거 가능 (함수 local, unused, pure init) ----
@@ -2920,6 +2919,44 @@ test "dead-brace: var in esm_var_assign_only mode — abandon (hoist scan 미커
         "{var x=1;globalThis.use(x);}",
         .{ .minify_whitespace = true, .esm_var_assign_only = true },
     );
+}
+
+/// `expectMinifyDead` for one-line expectations: compares everything but the layout.
+fn expectMinifyDeadCompact(body: []const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(try withoutSpace(a, expected), try withoutSpace(a, try minifyDead(a, body)));
+}
+
+fn withoutSpace(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |byte| if (!std.ascii.isWhitespace(byte)) try out.append(a, byte);
+    return out.items;
+}
+
+test "dead branch leaves the var names that other code still uses" {
+    // 쓰는 이름만, 선언 없이 남긴다.
+    try expectMinifyDeadCompact("if (false) { var x = 1, unused = 2; } return x;", "function run() {var x;return x;}run();");
+    try expectMinifyDeadCompact("if (true) { use(1); } else { var x = 1; } return x;", "function run() {{var x;use(1);}return x;}run();");
+    try expectMinifyDeadCompact("while (false) { var [x] = []; } return x;", "function run() {var x;return x;}run();");
+    // 다른 선언이 있으면 남길 것이 없다.
+    try expectMinifyDeadCompact("var x = 1; if (false) { var x = 2; } return x;", "function run() {var x=1;;return x;}run();");
+    // 두 분기가 서로를 믿고 둘 다 사라지면 안 된다.
+    try expectMinifyDeadCompact("if (false) { var x = 1; } if (false) { var x = 2; } return x;", "function run() {;var x;return x;}run();");
+    // 안쪽 함수의 var 는 밖으로 나오지 않는다.
+    try expectMinifyDeadCompact("if (false) { (() => { var x = 1; })(); } return typeof x;", "function run() {;return typeof x;}run();");
+}
+
+test "dead store keeps writes that arguments or a catch binding exposes" {
+    try expectMinifyDeadCompact("return function (a) { var a = 2; return arguments[0]; };", "function run() {return function(a){var a=2;return arguments[0];};}run();");
+    try expectMinifyDeadCompact("try { f(); } catch (e) { var e = 2; g(e); }", "function run() {try{f();}catch(e){var e=2;g(e);}}run();");
+}
+
+test "single-use inline does not move a value past code that can change it" {
+    try expectMinifyDeadCompact("return function (a, i, j) { const t = a[i]; a[i] = a[j]; a[j] = t; };", "function run() {return function(a,i,j){const t=a[i];a[i]=a[j];a[j]=t;};}run();");
+    // 사이에 바꿀 수 있는 코드가 없으면 그대로 옮긴다.
+    try expectMinifyDeadCompact("return function (a) { const t = a; return t; };", "function run() {return function(a) {;return a;};}run();");
 }
 
 test "minify: statement-position sequence with rewritable middle element (#4273 UAF 회귀)" {

@@ -96,6 +96,32 @@ fn independent(text: []const u8) bool {
     return true;
 }
 
+/// Known eval text that never spells a loop binding cannot observe the loop
+/// environment. Every word counts, even inside a string or a comment, so no
+/// parsing is needed. A nested eval, an escape, or a name that belongs to the
+/// enclosing function (which a loop body may leave) stays unproven.
+fn cannotObserveLoop(self: anytype, text: []const u8, selected: *const std.AutoHashMapUnmanaged(u32, void)) bool {
+    if (std.mem.indexOfScalar(u8, text, '\\') != null) return false;
+    const enclosing = [_][]const u8{ "eval", "this", "arguments", "super", "new", "var", "function", "import" };
+    var index: usize = 0;
+    while (index < text.len) {
+        const start = index;
+        while (index < text.len and (std.ascii.isAlphanumeric(text[index]) or text[index] == '_' or text[index] == '$' or text[index] >= 0x80)) index += 1;
+        if (index == start) {
+            index += 1;
+            continue;
+        }
+        const word = text[start..index];
+        for (enclosing) |name| if (std.mem.eql(u8, word, name)) return false;
+        var ids = selected.keyIterator();
+        while (ids.next()) |id| {
+            const name = symbolName(self, self.symbols[id.*].name) orelse return false;
+            if (Scanner.identifierNamesEqual(name, word)) return false;
+        }
+    }
+    return true;
+}
+
 fn unwrap(self: anytype, source: ast.NodeIndex) ast.NodeIndex {
     var index = source;
     while (!index.isNone()) {
@@ -391,7 +417,8 @@ fn checkLoop(self: anytype, loop: ast.NodeIndex, state_machine: bool, scopes: []
         const text = try evalText(self, node);
         defer if (text.owned) self.allocator.free(text.value.?);
         const trimmed = if (text.value) |known| std.mem.trim(u8, known, " \t\r\n") else null;
-        if (trimmed) |known| if (independent(known)) continue;
+        if (trimmed) |known| if (independent(known) or
+            (!unknown_binding and cannotObserveLoop(self, known, &selected))) continue;
         const readonly = if (trimmed) |known| try readonlyEval(self, known) else null;
         if (!unknown_binding and readonly != null and !scope.isNone()) {
             const known = trimmed.?;

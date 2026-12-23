@@ -252,6 +252,15 @@ pub fn ES2025Using(comptime Transformer: type) type {
             return self.visitExtraList(rewritten);
         }
 
+        /// The same for a block. Its lexical bindings now live in the disposal
+        /// `try`, so their TDZ reset is emitted there as well.
+        pub fn lowerUsingInBlock(self: *Transformer, source: NodeIndex, start: u32, len: u32) Transformer.Error!NodeList {
+            const rewritten = try rewriteUsingStatementsWithOwner(self, start, len, .body);
+            const try_block = self.ast.getNode(rewritten.disposal_try).data.ternary.a;
+            try @import("lexical_tdz.zig").moveBody(self, source, try_block);
+            return self.visitExtraList(rewritten.statements);
+        }
+
         /// `"use strict"` 같은 지시문은 목록 맨 앞에 남아야 한다 — try 안으로 들어가면
         /// 평범한 문자열 식이 되어 strict 모드가 풀린다.
         fn isDirective(node: Node) bool {

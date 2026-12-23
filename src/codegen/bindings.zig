@@ -135,6 +135,35 @@ pub fn declarationKeyword(self: anytype, kind: ast_mod.VariableDeclarationKind, 
     };
 }
 
+/// Reduce `hoisted` to the names this output has to declare itself: repeated ones once, and none
+/// that a module wrapper already declares outside or stores on `exports`.
+pub fn keepUndeclaredNames(self: anytype, hoisted: *@import("../parser/ast_walk.zig").HoistedNames) !void {
+    var kept: usize = 0;
+    names: for (hoisted.variables.items, hoisted.declarations.items) |name, declaration| {
+        if (self.options.esm_nested_var_decls) |set| if (set.contains(@backingInt(declaration))) continue;
+        const sid = self.sourceSymbolId(name);
+        if (self.options.pm_cjs_storage) if (self.options.linking_metadata) |meta| if (sid) |id| if (meta.renames.get(id)) |renamed| {
+            if (std.mem.startsWith(u8, renamed, "exports.")) continue;
+        };
+        for (hoisted.variables.items[0..kept]) |earlier| {
+            if (if (sid) |id| self.sourceSymbolId(earlier) == id else std.mem.eql(u8, self.ast.identifierNameText(self.ast.getNode(earlier)), self.ast.identifierNameText(self.ast.getNode(name)))) continue :names;
+        }
+        hoisted.variables.items[kept] = name;
+        kept += 1;
+    }
+    hoisted.variables.shrinkRetainingCapacity(kept);
+}
+
+/// `var a,b;`
+pub fn emitBareVar(self: anytype, names: []const NodeIndex) !void {
+    try self.write("var ");
+    for (names, 0..) |name, i| {
+        if (i != 0) try self.writeByte(',');
+        try self.emitNode(name);
+    }
+    try self.writeByte(';');
+}
+
 pub fn emitVariableDeclaration(self: anytype, declaration_idx: NodeIndex) !void {
     const node = self.ast.getNode(declaration_idx);
     try self.addSourceMapping(node.span);

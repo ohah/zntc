@@ -73,6 +73,19 @@ pub fn sameFrame(a: scope.Scope, b: scope.Scope) bool {
         a.subtree_has_direct_eval == b.subtree_has_direct_eval and a.subtree_has_with == b.subtree_has_with;
 }
 
+/// Whether a class key or heritage may carry this use into its evaluation scope.
+/// Reads always can. A write must be one the source really performs: an assignment
+/// target, or a `{ name }` pattern entry, which keeps a plain identifier.
+pub fn movesWithEvaluation(tree: *const ast.Ast, parser_node_count: u32, origin: Origin, source: ast.NodeIndex) bool {
+    if (origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type) return false;
+    if (!origin.flags.write) return origin.flags.read;
+    if (origin.tag == .assignment_target_identifier) return true;
+    for (tree.nodes.items[0..@min(parser_node_count, tree.nodes.items.len)]) |node| {
+        if (node.tag == .assignment_target_property_identifier and node.data.binary.left == source) return true;
+    }
+    return false;
+}
+
 pub fn validate(
     tree: *const ast.Ast,
     parser_node_count: u32,
@@ -105,7 +118,9 @@ pub fn validate(
                 !origin.flags.read or origin.flags.write or origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type) return false;
             const actual_source = (@import("scope_frame_history.zig").Owner.capture(tree, source_jsx.node) catch return false) orelse return false;
             if (!std.meta.eql(actual_source, source_jsx)) return false;
-        } else if (node.tag != origin.tag) return false;
+        } else if (node.tag != origin.tag and
+            // `zz ??= 1` is emitted as a read and a write; the read reuses the target's name.
+            !(origin.tag == .assignment_target_identifier and node.tag == .identifier_reference and origin.flags.read and !origin.flags.write)) return false;
         if (!std.meta.eql(node.data.string_ref, origin.name) or !std.meta.eql(node.span, origin.span)) return false;
         const execution = enclosingAt(history, origin.source_scope, 0, scopes.len) orelse return false;
         if (execution != origin.execution_scope) return false;
@@ -685,7 +700,7 @@ fn validClassHeritage(tree: *const ast.Ast, index: *const @import("scope_frame_h
     if (transfer.class_scope != move.from or transfer.evaluation_scope != move.to or current_execution != transfer.class_scope or
         transfer.capture_epoch > move.frame_epoch or transfer.heritage.isNone() or move.source_node.isNone() or @backingInt(move.source_node) >= parser_count or
         @backingInt(transfer.heritage) >= parser_count or transfer.owner.node.isNone() or @backingInt(transfer.owner.node) >= parser_count or
-        origin.tag != .identifier_reference or !origin.flags.read or origin.flags.write or origin.flags.type_context or origin.flags.value_as_type or
+        (origin.tag != .identifier_reference and origin.tag != .assignment_target_identifier) or !movesWithEvaluation(tree, parser_count, origin, move.source_node) or
         (transfer.owner.tag != .class_declaration and transfer.owner.tag != .class_expression)) return false;
     const before = index.frameAt(transfer.class_scope, transfer.capture_epoch) orelse return false;
     if (before.kind != .class_body or before.parent != transfer.evaluation_scope) return false;
@@ -697,7 +712,7 @@ fn validClassHeritage(tree: *const ast.Ast, index: *const @import("scope_frame_h
     const member = heritage_carrier orelse move.source_node;
     if (!index.heritage_read_membership.contains((@as(u64, @backingInt(transfer.class_scope)) << 32) | @as(u64, @backingInt(member)))) return false;
     const leaf = tree.getNode(move.source_node);
-    return leaf.tag == .identifier_reference and std.meta.eql(leaf.data.string_ref, origin.name) and std.meta.eql(leaf.span, origin.span);
+    return (leaf.tag == .identifier_reference or leaf.tag == .assignment_target_identifier) and std.meta.eql(leaf.data.string_ref, origin.name) and std.meta.eql(leaf.span, origin.span);
 }
 
 pub fn classHeritage(a: @import("std").mem.Allocator, origin: Origin, transfer: ClassHeritageTransfer, node: ast.NodeIndex, source_node: ast.NodeIndex) !Origin {

@@ -580,6 +580,9 @@ pub const Transformer = struct {
     retained_field_initializer_static: bool = false,
     retained_field_this_plan: ?*@import("retained_field_arrow.zig").Plan = null,
     next_capture_frame: u32 = 1,
+    /// Frame of captures that no function owns: `const f = () => this` at the
+    /// top level. `capture_frame` stays 0 there; `captureProgramValues` declares them.
+    program_capture_frame: u32 = std.math.maxInt(u32),
     /// Formal-parameter initializers evaluate in a separate environment from
     /// the function body. Downleveled arrows there must capture lexical values
     /// at creation time instead of reading body aliases.
@@ -595,6 +598,7 @@ pub const Transformer = struct {
     /// Its binding and scope exist before any arrow child is visited.
     native_parameter_arrow_capture: ?@import("es_helpers.zig").TempIdentityCapture = null,
     native_parameter_arrow_this_capture: ?@import("es_helpers.zig").NativeParameterThisCapture = null,
+    native_parameter_arrow_arguments_capture: ?@import("es_helpers.zig").TempIdentityCapture = null,
     native_parameter_property_capture_context: ?@import("es_helpers.zig").NativeParameterPropertyCaptureContext = null,
     /// Only initialized this environments can be snapshotted in native params.
     /// Derived constructors and their lexical arrows retain their live binding.
@@ -813,6 +817,12 @@ pub const Transformer = struct {
     /// 방문 중인 루프 본문이 뒤에서 생성 `_loop` 함수로 이동할 수 있는 깊이.
     /// 본문 안에서 만든 바인딩은 이동 후 스코프가 확정되기 전까지 등록하지 않는다.
     pending_loop_extraction_depth: u32 = 0,
+    /// 지금 상태 기계가 시작될 때의 `pending_loop_extraction_depth`. 이보다 깊으면 이 상태 기계
+    /// 안의 루프 본문이 함수로 빠지는 중이라, 임시 변수의 주인은 상태 기계가 아니라 그 함수다.
+    state_machine_loop_extraction_base: u32 = 0,
+    /// The class whose heritage expression is being visited, and the scope that
+    /// evaluates it.
+    class_heritage_evaluation: ?struct { class_scope: ScopeId, evaluation_scope: ScopeId } = null,
 
     /// 지금 visit 중인 변수 선언이 `const` 인가 (#4723). `const X = class {…}` 의 익명 클래스를
     /// 낮출 때 이름 추론(`X.name === "X"`)을 지키려고 선언 이름을 클래스에 붙이는 데 쓴다.
@@ -861,6 +871,9 @@ pub const Transformer = struct {
     /// 자기 super 문맥을 세운 뒤에 방문되므로, 클래스 진입 때 키 노드(와 그 안쪽 식)에 바깥
     /// 문맥을 기록해 두고 `visitNode` 가 그 노드를 방문하는 동안만 되돌린다.
     class_key_super_contexts: std.AutoHashMapUnmanaged(u32, SuperContext) = .empty,
+
+    /// `--drop-labels` 대상이지만 지우지 않고 `if (false)` 로 감싸 둔 문장.
+    unreachable_statement: NodeIndex = .none,
 
     /// ES2015 generator: labeled break/continue를 위한 label 스택.
     /// labeled_statement 진입 시 push, 퇴장 시 pop.
@@ -919,6 +932,12 @@ pub const Transformer = struct {
     /// ES2022 class private methods: "#name" → WeakSet + standalone function 매핑.
     /// class body 방문 중 설정되어, this.#method() → _method_fn.call(this) 변환에 사용.
     current_private_methods: []const PrivateMethodMapping = &.{},
+
+    /// The private names of the classes around the current one, outermost first.
+    enclosing_private_scopes: std.ArrayListUnmanaged(PrivateScope) = .empty,
+
+    /// The name and self binding of those classes, for reads of an outer static private name.
+    enclosing_class_names: std.ArrayListUnmanaged(ClassName) = .empty,
 
     /// 현재 함수 스코프에서 arrow body가 this를 사용하여 var _this = this 삽입이 필요한지.
     needs_this_var: bool = false,
@@ -1089,6 +1108,61 @@ pub const Transformer = struct {
     pub inline fn effectivePrivateLoweringPlan(self: *const Transformer) @import("compat.zig").UnsupportedFeatures.PrivateLoweringPlan {
         if (self.active_lowered_class != null) return .{ .methods = true, .fields = true };
         return self.options.unsupported.privateLoweringPlan();
+    }
+
+    pub const PrivateScope = struct { fields: []const PrivateFieldMapping, methods: []const PrivateMethodMapping };
+    pub const ClassName = struct { node: NodeIndex, self_symbol: ?u32 };
+
+    /// Swap in the name of a class that is about to be lowered, and remember the
+    /// one around it until `leaveClassName`.
+    pub fn enterClassName(self: *Transformer, name: ClassName) Error!void {
+        try self.enclosing_class_names.append(self.allocator, .{
+            .node = self.current_class_name_node,
+            .self_symbol = self.current_class_self_symbol_id,
+        });
+        self.current_class_name_node = name.node;
+        self.current_class_self_symbol_id = name.self_symbol;
+    }
+
+    pub fn leaveClassName(self: *Transformer) void {
+        const outer = self.enclosing_class_names.pop().?;
+        self.current_class_name_node = outer.node;
+        self.current_class_self_symbol_id = outer.self_symbol;
+    }
+
+    /// A class body also sees the private names of the classes around it, unless
+    /// it declares the same name.
+    pub fn enterPrivateScope(self: *Transformer, scope: PrivateScope) Error!void {
+        try self.enclosing_private_scopes.append(self.allocator, .{
+            .fields = self.current_private_fields,
+            .methods = self.current_private_methods,
+        });
+        self.current_private_fields = scope.fields;
+        self.current_private_methods = scope.methods;
+    }
+
+    pub fn leavePrivateScope(self: *Transformer) void {
+        const outer = self.enclosing_private_scopes.pop().?;
+        self.current_private_fields = outer.fields;
+        self.current_private_methods = outer.methods;
+    }
+
+    /// 0 is the current class; larger numbers go outward.
+    pub fn privateScope(self: *const Transformer, outward: usize) ?PrivateScope {
+        if (outward == 0) return .{ .fields = self.current_private_fields, .methods = self.current_private_methods };
+        const enclosing = self.enclosing_private_scopes.items;
+        return if (outward <= enclosing.len) enclosing[enclosing.len - outward] else null;
+    }
+
+    /// The innermost class that declares `name`.
+    pub fn privateScopeDeclaring(self: *const Transformer, name: []const u8) ?PrivateScope {
+        const same = @import("es_helpers.zig").privateNamesEqual;
+        var outward: usize = 0;
+        while (self.privateScope(outward)) |scope| : (outward += 1) {
+            for (scope.fields) |field| if (same(field.original_name, name)) return scope;
+            for (scope.methods) |method| if (same(method.original_name, name)) return scope;
+        }
+        return null;
     }
 
     /// 현재 scope 의 private field 가 `WeakMap.get/set` lowering 대상인지 판정.
@@ -1348,6 +1422,7 @@ pub const Transformer = struct {
     pub const addGeneratedFunctionScope = @import("transformer/semantic_edit.zig").addGeneratedFunctionScope;
     pub const addGeneratedCatchScope = @import("transformer/semantic_edit.zig").addGeneratedCatchScope;
     pub const reserveGeneratedFunctionScope = @import("transformer/semantic_edit.zig").reserveGeneratedFunctionScope;
+    pub const semanticEditor = @import("transformer/semantic_edit.zig").editorFor;
     pub const reserveGeneratedNameScope = @import("transformer/semantic_edit.zig").reserveGeneratedNameScope;
     pub const bindReservedFunctionOwner = @import("transformer/semantic_edit.zig").bindReservedFunctionOwner;
     pub const reparentGeneratedScope = @import("transformer/semantic_edit.zig").reparentGeneratedScope;

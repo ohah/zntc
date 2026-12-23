@@ -122,6 +122,8 @@ pub fn ES2017(comptime Transformer: type) type {
                     }
                 }
                 const node = self.ast.getNode(idx);
+                if (node.tag == .function_declaration)
+                    try @import("transformer/semantic_edit.zig").moveImplicitAnnexBVariable(self, idx, source, inner);
                 var children = ast_walk.children(self.ast, node);
                 while (children.next()) |child| try stack.append(self.allocator, child);
                 // ast_walk omits some lists that can contain evaluated
@@ -678,6 +680,7 @@ pub fn ES2017(comptime Transformer: type) type {
 
             const new_flags = flags & ~ast_mod.FunctionFlags.is_async;
             const new_params_node = try self.ast.addFormalParameters(new_params, node.span);
+            try self.remapCopiedScopeOwner(self.readNodeIdx(e, ast_mod.FunctionExtra.params), new_params_node);
             const new_extra = try self.ast.addExtras(&.{
                 @backingInt(new_name),
                 @backingInt(new_params_node),
@@ -982,6 +985,8 @@ pub fn ES2017(comptime Transformer: type) type {
             const body_idx: NodeIndex = self.readNodeIdx(e, 1);
             const strict_directive = try captureStrictDirective(self, body_idx);
             try @import("async_parameter_var_cells.zig").normalize(self, source_owner, body_idx);
+            const native_capture = try es2015_arrow.enterNativeParameterArrow(self, source_owner, span);
+            defer native_capture.leave(self);
 
             const parameter_temp_start = self.temp_var_counter;
             const saved_native_parameter_list_retained = self.native_parameter_list_retained_for_dynamic_lookup;
@@ -1104,11 +1109,12 @@ pub fn ES2017(comptime Transformer: type) type {
                 0, // flags (not async, not generator)
                 none, // return_type
             });
-            return self.ast.addNode(.{
+            const lowered_arrow = try self.ast.addNode(.{
                 .tag = .function_expression,
                 .span = span,
                 .data = .{ .extra = func_extra },
             });
+            return native_capture.wrap(self, source_owner, lowered_arrow, span);
         }
     };
 }

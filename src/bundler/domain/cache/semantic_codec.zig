@@ -41,7 +41,8 @@ pub const MAGIC: u32 = 0x5A53454D; // "ZSEM"
 // v39: exact producer-owned static capture aliases retain their retirement proof.
 // v43: extracted await-loop source witnesses and function-name environment retirements.
 // v49: class-key, Worklet, enum-member and explicit-drop proofs share one wire layout.
-pub const FORMAT_VERSION: u32 = 54;
+// v55: class-key sources also record decorator reads and the slot of their key.
+pub const FORMAT_VERSION: u32 = 55;
 const HEADER_LEN: usize = 16;
 
 /// `?u32`(symbol_ids) 의 null 표식. 값은 symbols 배열 인덱스라 maxInt 에 도달하지 않으므로
@@ -276,7 +277,7 @@ comptime {
         &.{ "node", "tag", "span", "words" },
         &.{ "scope", "owner", "edges" },
         &.{ "role", "module_index" },
-        &.{ "scope", "class_owner", "body", "member", "member_slot", "key", "leaf" },
+        &.{ "scope", "class_owner", "body", "member", "member_slot", "key", "key_slot", "leaf" },
         &.{ "source_index", "evaluation_scope", "capture_epoch" },
         &.{ "node", "body", "name", "scope", "self" },
         &.{ "node", "name", "params", "body", "scope", "parent", "declaration", "symbol" },
@@ -951,6 +952,7 @@ fn putFrameHistory(buf: *std.ArrayList(u8), a: std.mem.Allocator, history: @impo
         try putU32(buf, a, @backingInt(entry.scope));
         inline for (.{ entry.class_owner, entry.body, entry.member, entry.key, entry.leaf }) |owner| try putFrameOwner(buf, a, owner);
         try putU32(buf, a, entry.member_slot);
+        try putU32(buf, a, entry.key_slot);
     }
     try putU32(buf, a, @intCast(history.worklet_class_creators.len));
     for (history.worklet_class_creators) |creator| try putWorkletClassCreator(buf, a, creator);
@@ -1034,7 +1036,7 @@ fn readFrameHistory(r: *Reader, a: std.mem.Allocator, scope_count: usize, node_c
     for (class_keys) |*entry| {
         const sid = try r.u32v();
         if (sid >= count) return error.Truncated;
-        entry.* = .{ .scope = @fromBackingInt(sid), .class_owner = try readFrameOwner(r), .body = try readFrameOwner(r), .member = try readFrameOwner(r), .key = try readFrameOwner(r), .leaf = try readFrameOwner(r), .member_slot = try r.u32v() };
+        entry.* = .{ .scope = @fromBackingInt(sid), .class_owner = try readFrameOwner(r), .body = try readFrameOwner(r), .member = try readFrameOwner(r), .key = try readFrameOwner(r), .leaf = try readFrameOwner(r), .member_slot = try r.u32v(), .key_slot = try r.u32v() };
         inline for (.{ entry.class_owner, entry.body, entry.member, entry.key, entry.leaf }) |owner| if (owner.node.isNone() or @backingInt(owner.node) >= node_count) return error.Truncated;
     }
     const creator_count = try checkedMapCount(r, try r.u32v());

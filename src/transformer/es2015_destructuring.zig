@@ -266,6 +266,15 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 try self.ast.addString(renamed)
             else
                 name_span;
+            const source = self.ast.getNode(binding);
+            if (self.semantic_edit_enabled and self.getSymbolIdAt(binding) == null and
+                (source.tag == .assignment_target_identifier or source.tag == .identifier_reference))
+            {
+                // An undeclared name is known only by its source leaf, so keep that leaf's shape.
+                const copy = try self.ast.addNode(source);
+                try self.propagateSymbolId(binding, copy);
+                return copy;
+            }
             const target = try self.makeIdentifierRefWithSymbolAt(selected_span, node_span, binding);
             if (self.getSymbolIdAt(binding)) |raw_id| {
                 if (!try self.replaceUserReferenceWithCopy(binding, target)) {
@@ -478,7 +487,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 if (!scope.isNone()) try es_helpers.reserveTrackedTempIdentityInOutputScope(self, span, scope, self.current_scope) else try es_helpers.reserveTrackedTempIdentity(self, span)
             else
                 try es_helpers.reserveTrackedTempIdentity(self, span);
+            // A loop body moving into its own function declares its temps there.
             if (output_scope != null and self.state_machine_depth > 0 and
+                self.pending_loop_extraction_depth == self.state_machine_loop_extraction_base and
                 output_scope.? == self.generator_state_machine_scope)
             {
                 const Generator = @import("es2015_generator.zig").ES2015Generator(Transformer);
@@ -1122,7 +1133,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             const final_body = try newPatternBlock(self, context.use_scope, span);
             self.current_scope = final_body.scope;
             const closed = try iteratorOperation(self, try patternTempRef(self, record, final_body.scope, span, false), try patternTempRef(self, thrown, final_body.scope, span, false), 4, span);
-            self.ast.nodes.items[@backingInt(final_body.node)].data.list = try self.ast.addNodeList(&.{try es_helpers.makeExprStmt(self, closed, span)});
+            // Growing the node array first: the assignment target below points into it.
+            const close = try es_helpers.makeExprStmt(self, closed, span);
+            self.ast.nodes.items[@backingInt(final_body.node)].data.list = try self.ast.addNodeList(&.{close});
             try out.append(self.allocator, try self.ast.addNode(.{ .tag = .try_statement, .span = span, .data = .{ .ternary = .{ .a = try_block.node, .b = clause, .c = final_body.node } } }));
         }
 
@@ -1152,6 +1165,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
 
         fn emitBindingPatternAt(self: *Transformer, binding: NodeIndex, rhs: NodeIndex, span: Span, context: BindingPatternContext, comptime preparation: PatternPreparation, out: *std.ArrayList(NodeIndex)) Transformer.Error!void {
             const node = self.ast.getNode(binding);
+            // `[(x)] = v` and `[x as T] = v` write to the reference inside.
+            if (node.tag.isTransparentWrapper())
+                return emitBindingPatternAt(self, es_helpers.unwrapTransparentWrappers(self, binding), rhs, span, context, preparation, out);
             if (node.tag == .private_field_expression) {
                 if (try es2015_class.ES2015Class(Transformer).tryLowerPrivateFieldAssign(self, binding, rhs, span)) |write| {
                     try appendPatternExpression(self, out, write, span);
@@ -1170,7 +1186,11 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                     }
                 }
                 const target = try makeTrackedBindingWriteRefAt(self, binding, node.data.string_ref, span);
-                if (self.semantic_edit_enabled) {
+                if (self.semantic_edit_enabled and self.getSymbolIdAt(target) == null) {
+                    // An undeclared name has no reference row; its use site moves instead.
+                    if (self.semantic_editor.?.node_scope_provenance.get(target)) |origin|
+                        try self.relocateNodeScopeProvenance(target, origin.scope, context.use_scope);
+                } else if (self.semantic_edit_enabled) {
                     const row = (self.semantic_editor.?.referenceForNode(target) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => std.debug.panic("iterator assignment source write invalid: {s}", .{@errorName(err)}),
@@ -2384,10 +2404,11 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             identity: es_helpers.TempIdentityCapture,
         ) Transformer.Error!NodeIndex {
             const parts = try buildRestCall(self, rest_idx, ref_span, exclude_keys, span, identity);
+            const target = try restAssignTarget(self, rest_idx, parts.binding);
             return self.ast.addNode(.{
                 .tag = .assignment_expression,
                 .span = span,
-                .data = .{ .binary = .{ .left = parts.binding, .right = parts.call, .flags = 0 } },
+                .data = .{ .binary = .{ .left = target, .right = parts.call, .flags = 0 } },
             });
         }
         /// for_in_statement를 기본적으로 visit (ternary 자식 3개 재귀 방문).

@@ -558,7 +558,7 @@ function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepas
   );
   const genericSourceReachabilityBranch = normalForm.body.indexOf('if (source_root) |source|');
   const genericSourceReachabilityWalk = normalForm.body.indexOf(
-    'ast_walk.collectReachableNodeIndicesFrom(allocator, ast, source)',
+    'ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source)',
   );
   const genericReachableInit = normalForm.body.indexOf(
     'std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len)',
@@ -997,7 +997,7 @@ function selfTest() {
     'if (!outputGraphSidecarsRemainReachableWithSourceClassOwners(module, semantic, &reachable, &source_reachable, &class_sidecars)) return false;';
   const genericClassProof =
     'var class_sidecars = (try ClassSidecars.prepare(allocator, module, source_classes, source_receipt, root, &reachable, &source_reachable, transformer)) orelse return false;';
-  const genericGateFixture = `fn genericPreparedOutputHasNormalForm() { const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root); var reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); for (reachable_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; reachable.set(raw); } var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); if (source_root) |source| { const source_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, source); for (source_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; source_reachable.set(raw); } } ${genericClassProof} ${genericSidecarGuard} const report = report_mod.checkOutputNormalFormQuiet(&origins, ${outputNormalFormOptions}); const valid = report.hasCompleteOutputIdentityBeforeNames(); return valid; }\n`;
+  const genericGateFixture = `fn genericPreparedOutputHasNormalForm() { const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root); var reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); for (reachable_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; reachable.set(raw); } var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); if (source_root) |source| { const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source); for (source_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; source_reachable.set(raw); } } ${genericClassProof} ${genericSidecarGuard} const report = report_mod.checkOutputNormalFormQuiet(&origins, ${outputNormalFormOptions}); const valid = report.hasCompleteOutputIdentityBeforeNames(); return valid; }\n`;
   const genericSourceClassOwnerFixture =
     'fn classSelfSidecarHasExactSourceOwner() bool { ' +
     'if (!isNodeReachableInOutputGraph(owner_raw, source_reachable) or owner_raw >= ast.nodes.items.len or symbol_raw >= semantic.symbols.items.len) return false; ' +
@@ -1570,7 +1570,7 @@ function selfTest() {
     ],
     [
       genericGateFixture.replace(
-        'const source_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, source);',
+        'const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source);',
         '',
       ),
       'removed the source-root class-owner reachability walk',
@@ -1595,7 +1595,7 @@ function selfTest() {
     ],
     [
       genericGateFixture.replace(
-        'ast_walk.collectReachableNodeIndicesFrom(allocator, ast, source)',
+        'ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source)',
         'ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root)',
       ),
       'used the candidate root as source-owner evidence',

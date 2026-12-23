@@ -132,6 +132,14 @@ fn wrapperDirectlyOwnsDeclaration(tree: *const ast.Ast, wrapper: N, declaration:
     return matches == 1;
 }
 
+/// Lowering named an anonymous class: the output class declares exactly the
+/// self symbol, and that symbol did not exist in the source.
+fn generatedClassName(tree: *const ast.Ast, sem: *const Semantic, declarations: *const std.AutoHashMapUnmanaged(u32, N), class: N, sid: u32, source_symbols: usize) bool {
+    if (sid < source_symbols or sid >= sem.symbols.items.len or sem.symbols.items[sid].kind != .class_decl or !present(tree, class)) return false;
+    const name = tree.readExtraNode(tree.getNode(class).data.extra, ast.ClassExtra.name);
+    return present(tree, name) and declarations.get(sid) == @as(?N, name);
+}
+
 /// Construct once for this output. History and the Worklet bridge are validated
 /// once, and owner/SID selections are indexed before the caller scans sidecars.
 /// No new source/retirement/wire metadata is published by this query.
@@ -327,11 +335,16 @@ pub fn prepare(a: std.mem.Allocator, module: *const Module, source: Source, rece
                 const source_self = source.semantic.class_self_symbol_map.get(origin) orelse return null;
                 if (source_self >= source.semantic.symbols.items.len) return null;
                 const before = source.semantic.symbols.items[source_self];
+                const after = sem.symbols.items[source_self];
                 const rows = initial_rows.get(source_self) orelse return null;
+                // The wrapper binding replaces the source name on the class. The
+                // output may resolve to the source name only when another output
+                // declaration took it over, as the decorator wrapper's binding does.
+                const unused = after.reference_count == 0 and after.write_count == 0;
+                const redeclared = !(declarations.get(source_self) orelse N.none).isNone();
                 if (before.kind != .class_decl or before.scope_id != owner.scope or before.origin_scope != owner.scope or
-                    before.reference_count != 0 or before.write_count != 0 or rows.total != 1 or
-                    (rows.anchorless != 1 and rows.physical_declaration != source_name) or
-                    !actual.options.minify_syntax or actual.options.keep_names) return null;
+                    (!unused and !redeclared) or
+                    (rows.anchorless != 1 and rows.physical_declaration != source_name)) return null;
             } else if (source.semantic.class_self_symbol_map.contains(origin)) return null;
             const declaration = tree.getNode(birth.declaration);
             const wrapper = tree.getNode(birth.wrapper);
@@ -355,13 +368,31 @@ pub fn prepare(a: std.mem.Allocator, module: *const Module, source: Source, rece
     while (self_entries.next()) |entry| {
         if (entry.key_ptr.* < output.capacity() and output.isSet(entry.key_ptr.*)) continue;
         const record = by_node.get(entry.key_ptr.*) orelse {
-            const anonymous = inferred_copies.get(entry.key_ptr.*) orelse continue;
+            const anonymous = inferred_copies.get(entry.key_ptr.*) orelse {
+                const actual = producer orelse continue;
+                if (!actual.lowered_anonymous_class_export_bindings.contains(entry.key_ptr.*)) continue;
+                // Decorating an anonymous default class gives it a generated self name.
+                const owner = owners.get(entry.key_ptr.*) orelse return null;
+                const target = output_owners.get(@backingInt(owner.scope)) orelse return null;
+                if (target.ambiguous or !source.tree.readExtraNode(source.tree.nodes.items[entry.key_ptr.*].data.extra, ast.ClassExtra.name).isNone() or
+                    !generatedClassName(tree, sem, &declarations, target.class, entry.value_ptr.*, source.semantic.symbols.items.len)) return null;
+                if (!try result.add(a, @fromBackingInt(entry.key_ptr.*), entry.value_ptr.*)) return null;
+                continue;
+            };
             const sid = entry.value_ptr.*;
             if (sid < source.semantic.symbols.items.len or sid >= sem.symbols.items.len or !present(tree, @fromBackingInt(entry.key_ptr.*))) return null;
             const named = tree.nodes.items[entry.key_ptr.*];
             if (named.tag != .class_expression) return null;
             const name = tree.readExtraNode(named.data.extra, ast.ClassExtra.name);
             const symbol = sem.symbols.items[sid];
+            if (name.isNone()) {
+                // Decorators move an inferred class behind a wrapper, which leaves
+                // this copy unnamed. Lowering then names it like any other class.
+                const target = output_owners.get(@backingInt(anonymous.scope)) orelse return null;
+                if (target.ambiguous or !generatedClassName(tree, sem, &declarations, target.class, sid, source.semantic.symbols.items.len)) return null;
+                if (!try result.add(a, @fromBackingInt(entry.key_ptr.*), sid)) return null;
+                continue;
+            }
             if (!present(tree, name) or tree.getNode(name).tag != .binding_identifier or
                 tree.readExtraNode(named.data.extra, ast.ClassExtra.body) != anonymous.body or
                 @backingInt(name) >= sem.symbol_ids.len or sem.symbol_ids[@backingInt(name)] != sid or

@@ -12648,48 +12648,63 @@ fn hasTopLevelAwaitInRetainedGraphFromRoot(
 ) ?bool {
     if (root.isNone() or @backingInt(root) >= ast.nodes.items.len or
         ast.getNode(root).tag != .program) return null;
-    var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer parents.deinit(allocator);
-    if (!collectRetainedPreflightParents(allocator, ast, root, &parents)) return null;
-    const reachable = ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root) catch return null;
-    defer allocator.free(reachable);
+    // Most modules have no await at all, and then no scope has to be proven.
+    for (ast.nodes.items) |node| {
+        if (awaitsInExecutionScope(ast, node)) break;
+    } else return false;
 
-    for (reachable) |raw| {
-        if (raw >= ast.nodes.items.len) continue;
-        const node = ast.nodes.items[raw];
-        const tag = node.tag;
-        // Keep cold analysis, retained transforms and cached semantic metadata
-        // in sync: await-using performs an implicit Await during disposal.
-        const async_resource = tag == .variable_declaration and ast.hasExtra(node.data.extra, 2) and
-            ast.variableDeclarationKind(node) == .await_using;
-        if (tag != .await_expression and tag != .for_await_of_statement and !async_resource) continue;
-        if (scopes.len == 0) return null;
-        var current_node: u32 = @intCast(raw);
-        var scope_id: ?u32 = null;
-        var parent_hops: usize = 0;
-        while (parent_hops <= ast.nodes.items.len) : (parent_hops += 1) {
-            if (scope_owner_map.get(current_node)) |owner| {
-                scope_id = owner;
-                break;
-            }
-            current_node = parents.get(current_node) orelse return null;
-        }
-        var current_scope = scope_id orelse return null;
-        var hops: usize = 0;
-        while (hops < scopes.len) : (hops += 1) {
-            if (current_scope >= scopes.len) return null;
-            const scope = scopes[current_scope];
-            switch (scope.kind) {
-                .function, .class_static_block => break,
-                .global, .module => return true,
-                .block, .switch_block, .catch_clause, .class_body => {
-                    if (scope.parent.isNone()) return null;
-                    current_scope = @backingInt(scope.parent);
-                },
-            }
+    // Carry the nearest owner scope down from the root. A node can have two parents
+    // (`{ value = 1 }` uses one identifier as key and binding), so an upward walk
+    // from each await would have no single path to follow.
+    const Frame = struct { node: u32, scope: ?u32 };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(Frame, void) = .empty;
+    defer visited.deinit(allocator);
+    stack.append(allocator, .{ .node = @backingInt(root), .scope = null }) catch return null;
+    while (stack.pop()) |entry| {
+        const frame: Frame = .{ .node = entry.node, .scope = scope_owner_map.get(entry.node) orelse entry.scope };
+        if ((visited.getOrPut(allocator, frame) catch return null).found_existing) continue;
+        const node = ast.nodes.items[frame.node];
+        if (awaitsInExecutionScope(ast, node) and
+            (scopeRunsAtTopLevel(scopes, frame.scope orelse return null) orelse return null)) return true;
+        var children = ast_walk.children(ast, node);
+        while (children.next()) |child| {
+            if (child.isNone()) continue;
+            if (@backingInt(child) >= ast.nodes.items.len) return null;
+            stack.append(allocator, .{ .node = @backingInt(child), .scope = frame.scope }) catch return null;
         }
     }
     return false;
+}
+
+fn awaitsInExecutionScope(ast: *const ast_mod.Ast, node: ast_mod.Node) bool {
+    return switch (node.tag) {
+        .await_expression, .for_await_of_statement => true,
+        // Keep cold analysis, retained transforms and cached semantic metadata
+        // in sync: await-using performs an implicit Await during disposal.
+        .variable_declaration => ast.hasExtra(node.data.extra, 2) and ast.variableDeclarationKind(node) == .await_using,
+        else => false,
+    };
+}
+
+/// Whether code directly in `start` runs as part of the module body, or null when
+/// the scope chain is incomplete.
+fn scopeRunsAtTopLevel(scopes: []const SemanticScope, start: u32) ?bool {
+    var current = start;
+    for (0..scopes.len) |_| {
+        if (current >= scopes.len) return null;
+        const scope = scopes[current];
+        switch (scope.kind) {
+            .function, .class_static_block => return false,
+            .global, .module => return true,
+            .block, .switch_block, .catch_clause, .class_body => {
+                if (scope.parent.isNone()) return null;
+                current = @backingInt(scope.parent);
+            },
+        }
+    }
+    return null;
 }
 
 fn refreshRetainedModuleTopLevelAwait(
@@ -14632,7 +14647,9 @@ fn canRetainContractedAstPluginGraph(
 /// A tracked function plugin can add syntax that changes name lookup after the
 /// source preflight. `with` introduces an object environment that the semantic
 /// editor cannot register, so the caller must reject such output before publish.
-fn hasReachableWithStatement(
+/// Whether `root` contains a `with` statement that did not come from the source. The
+/// parser's graph already describes the dynamic environment of the user's own ones.
+fn hasIntroducedWithStatement(
     allocator: std.mem.Allocator,
     ast: *const ast_mod.Ast,
     root: ast_mod.NodeIndex,
@@ -14641,7 +14658,8 @@ fn hasReachableWithStatement(
     defer allocator.free(reachable);
     for (reachable) |raw| {
         if (raw >= ast.nodes.items.len) return true;
-        if (ast.nodes.items[raw].tag == .with_statement) return true;
+        const node = ast.nodes.items[raw];
+        if (node.tag == .with_statement and node.data.binary.flags & ast_mod.WithFlags.source == 0) return true;
     }
     return false;
 }
@@ -14767,7 +14785,7 @@ test "tracked function plugin output detects generated dynamic name lookup" {
     }
 }
 
-test "reachable with detection covers ten nested statement placements" {
+test "introduced with detection covers ten nested statement placements" {
     const Parser = @import("../../../parser/parser.zig").Parser;
     const cases = [_][]const u8{
         "with (object) { value; }",
@@ -14791,7 +14809,11 @@ test "reachable with detection covers ten nested statement placements" {
         defer parser.deinit();
         parser.is_module = false;
         const root = try parser.parse();
-        try std.testing.expect(hasReachableWithStatement(arena.allocator(), &parser.ast, root));
+        try std.testing.expect(!hasIntroducedWithStatement(arena.allocator(), &parser.ast, root));
+        for (parser.ast.nodes.items) |*node| {
+            if (node.tag == .with_statement) node.data.binary.flags = 0;
+        }
+        try std.testing.expect(hasIntroducedWithStatement(arena.allocator(), &parser.ast, root));
     }
 }
 
@@ -16517,6 +16539,10 @@ test "retained graph TLA scan excludes function awaits and keeps module awaits" 
         .{ .source = "async function read() { await Promise.resolve(1); }", .expected = false },
         .{ .source = "async function read() { { await Promise.resolve(1); } }", .expected = false },
         .{ .source = "async function read() { for await (const value of values) { void value; } }", .expected = false },
+        // The shorthand key and its binding are one node with two parents.
+        .{ .source = "async function read({ value = 1 }) { await value; }", .expected = false },
+        .{ .source = "const read = ({ value = 1 }) => value; await read({});", .expected = true },
+        .{ .source = "const read = ({ value = 1 }) => value;", .expected = false },
     };
     inline for (cases) |case| {
         try std.testing.expectEqual(case.expected, (try hasTopLevelAwaitForTest(case.source, .none)).?);
@@ -17662,20 +17688,15 @@ test "#6193 retains only exact named native-class static-block lowering" {
 
     const rejected_static_block_super_uses = [_][]const u8{
         "class Base extends Object { static get value() { return { child: 3 }; } } class Counter extends Base { static { super.value.child &&= 4; } }",
-        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) ||= 4; } }",
-        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) ??= 4; } }",
         "class Base extends Object { static get value() { return 3; } static set value(next) {} } class Counter extends Base { static { const write = () => super.value &&= 4; write(); } }",
         "class Base extends Object { static get value() { return 3; } static set value(next) {} } class Counter extends Base { static { const write = () => super.value ??= 4; write(); } }",
         "class Base extends Object { static get value() { return 3; } static set value(next) {} } class Counter extends Base { static { const write = () => super.value **= 4; write(); } }",
         "class Base extends Object { static get value() { return { child: 3 }; } } class Counter extends Base { static { super.value.child = 4; } }",
         "class Base extends Object { static get value() { return { child: 3 }; } } class Counter extends Base { static { super.value.child *= 2; } }",
-        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) = 4; } }",
         "class Base extends Object { static set value(next) {} } class Counter extends Base { static { const write = () => super.value = 4; write(); } }",
         "class Base extends Object { static get value() { return { child: 3 }; } } class Counter extends Base { static { ++super.value.child; } }",
-        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { ++(super.value); } }",
         "class Base extends Object { static get value() { return 3; } static set value(next) {} } class Counter extends Base { static { const update = () => --super.value; update(); } }",
         "class Base extends Object { static get value() { return { child: 3 }; } } class Counter extends Base { static { this.result = super.value.child++; } }",
-        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { this.result = (super.value)++; } }",
         "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { const read = () => super.value++; this.result = read(); } }",
         "class Base extends Object { static value() { return 3; } } class Counter extends Base { static { this.result = super.value(); } }",
         "class Base extends Object { static value() { return 3; } } class Counter extends Base { static { this.result = (super.value)(); } }",
@@ -17706,6 +17727,19 @@ test "#6193 retains only exact named native-class static-block lowering" {
         "const key = 'value'; class Base extends Object { static get value() { return { child: { name: 2 } }; } } class Counter extends Base { static { ++super[key].child.name; } }",
         "const key = 'value'; class Base extends Object { static get value() { return { child: { name: 2 } }; } } class Counter extends Base { static { super[key].child.name++; } }",
     };
+    // Parentheses around an assignment target change nothing about the assignment.
+    const parenthesized_static_block_super_writes = [_][]const u8{
+        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) ||= 4; } }",
+        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) ??= 4; } }",
+        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { (super.value) = 4; } }",
+        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { ++(super.value); } }",
+        "class Base extends Object { static get value() { return 3; } } class Counter extends Base { static { this.result = (super.value)++; } }",
+    };
+    for (parenthesized_static_block_super_writes) |source| {
+        const decision = try staticBlockPrepassDecisionForTest(source, ".js", options, .none);
+        try std.testing.expect(decision.source_candidate and decision.graph_gate);
+        try std.testing.expect(decision.allow_super_get and decision.allow_super_set);
+    }
     for (rejected_static_block_super_uses) |source| {
         const decision = try staticBlockPrepassDecisionForTest(source, ".js", options, .none);
         try std.testing.expect(decision.source_candidate);
@@ -18521,7 +18555,7 @@ fn exactPrepassReport(
     const ast = &(module.ast orelse return null);
     const helper_refs = if (module.transform_cache) |cache| cache.helper_ref_nodes else &.{};
     const coverage = @import("../../../transformer/symbol_coverage.zig");
-    return try coverage.checkExactWithNamespaceMetadataAndDeclarationAnchors(
+    return try coverage.checkSourceSlots(
         allocator,
         ast,
         root,
@@ -18545,6 +18579,7 @@ fn exactPrepassReport(
         // reachable owner node.
         if (retained_graph) pre_transform_scope_count else 0,
         &transformer.erased_const_enum_external_reference_origins,
+        &sem.source_owned_retirements,
     );
 }
 
@@ -21775,7 +21810,8 @@ fn genericPreparedOutputHasNormalForm(
     }
     var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
     if (source_root) |source| {
-        const source_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, source);
+        // Lowering can edit source nodes in place, so read the input snapshot.
+        const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source);
         for (source_nodes) |raw| {
             if (raw >= ast.nodes.items.len) return false;
             source_reachable.set(raw);
@@ -21847,6 +21883,7 @@ fn genericPreparedOutputHasNormalForm(
         &transformer.reference_origin_map,
         .{
             .require_declaration_anchors = true,
+            .minified = transformer.options.minify_syntax,
             .known_output_names = if (transformer.block_rename_map) |*names| names else null,
             .erased_const_enum_external_origins = &transformer.erased_const_enum_external_reference_origins,
             .pre_transform_scope_count = pre_transform_scope_count,
@@ -22210,6 +22247,39 @@ fn minifyGenericPrepassGraph(
     };
 }
 
+/// Minification can remove generated helper calls and bindings. Drop them from
+/// the transformer's node lists too: the module cache built from those lists
+/// may name only nodes that are still in the output.
+fn dropMinifiedNodes(allocator: std.mem.Allocator, transformer: *Transformer, live: *const std.DynamicBitSet) !void {
+    inline for (.{ &transformer.helper_ref_nodes, &transformer.preserved_simple_class_names }) |list| {
+        var kept: usize = 0;
+        for (list.items) |raw| {
+            if (!isNodeReachableInOutputGraph(raw, live)) continue;
+            list.items[kept] = raw;
+            kept += 1;
+        }
+        list.shrinkRetainingCapacity(kept);
+    }
+    inline for (.{ &transformer.explicit_global_reference_nodes, &transformer.destructuring_temp_bindings }) |set| {
+        var dead: std.ArrayList(u32) = .empty;
+        defer dead.deinit(allocator);
+        var nodes = set.keyIterator();
+        while (nodes.next()) |raw| {
+            if (!isNodeReachableInOutputGraph(raw.*, live)) try dead.append(allocator, raw.*);
+        }
+        for (dead.items) |raw| _ = set.remove(raw);
+    }
+}
+
+fn keepLiveBindings(comptime Binding: type, allocator: std.mem.Allocator, bindings: []const Binding, live: ?*const std.DynamicBitSet) ![]const Binding {
+    const reachable = live orelse return bindings;
+    var kept: std.ArrayListUnmanaged(Binding) = .empty;
+    for (bindings) |binding| {
+        if (isNodeReachableInOutputGraph(binding.node_index, reachable)) try kept.append(allocator, binding);
+    }
+    return kept.toOwnedSlice(allocator);
+}
+
 fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
     if (module.ast == null) return;
     const ast_ptr = &(module.ast.?);
@@ -22570,7 +22640,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const has_ast_plugin_hooks = hasAstTransformHooks(self.plugins) or
         hasAstTransformHooks(merged_plugins) or
         hasAstTransformHooks(opts.plugins);
-    if (has_ast_plugin_hooks and hasReachableWithStatement(arena_alloc, transformer.ast, root)) {
+    if (has_ast_plugin_hooks and hasIntroducedWithStatement(arena_alloc, transformer.ast, root)) {
         candidate_diagnosed.* = true;
         failRetainedGraphRefresh(
             self,
@@ -22812,6 +22882,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // below is published as an actual local Reference edit, never a second
     // aggregate decrement against the same semantic counts.
     const prepass_ref_deltas: []u32 = &.{};
+    var minified_live: ?std.DynamicBitSet = null;
     if (self.transform_options_base.minify_syntax) {
         const optimized = minifyGenericPrepassGraph(
             self,
@@ -22829,7 +22900,14 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         };
         if (@import("builtin").is_test)
             self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, optimized });
+        if (optimized) {
+            var live = std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len) catch return;
+            for (ast_walk.collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root) catch return) |raw| live.set(raw);
+            dropMinifiedNodes(arena_alloc, &transformer, &live) catch return;
+            minified_live = live;
+        }
     }
+    const live_after_minify: ?*const std.DynamicBitSet = if (minified_live) |*live| live else null;
 
     if (has_ast_plugin_hooks) {
         const output_self_tla = hasTopLevelAwaitInRetainedGraphFromRoot(
@@ -22885,20 +22963,20 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         break :blk &[_]u32{};
     } else &[_]u32{};
     const owned_worklet_factory_local_bindings = if (module.semantic) |*semantic|
-        captureWorkletFactoryLocalBindings(arena_alloc, transformer.ast, semantic) catch return
+        keepLiveBindings(WorkletFactoryLocalBinding, arena_alloc, captureWorkletFactoryLocalBindings(arena_alloc, transformer.ast, semantic) catch return, live_after_minify) catch return
     else
         &[_]WorkletFactoryLocalBinding{};
     const owned_post_graph_output_bindings = if (module.semantic) |*semantic|
-        capturePostGraphOutputBindings(arena_alloc, transformer.ast, semantic) catch return
+        keepLiveBindings(PostGraphOutputBinding, arena_alloc, capturePostGraphOutputBindings(arena_alloc, transformer.ast, semantic) catch return, live_after_minify) catch return
     else
         &[_]PostGraphOutputBinding{};
     const owned_runtime_helper_import_output_bindings = if (module.semantic) |*semantic|
-        captureRuntimeHelperImportOutputBindings(
+        keepLiveBindings(RuntimeHelperImportOutputBinding, arena_alloc, captureRuntimeHelperImportOutputBindings(
             arena_alloc,
             transformer.ast,
             semantic,
             &transformer.runtime_helper_import_bindings,
-        ) catch return
+        ) catch return, live_after_minify) catch return
     else
         &[_]RuntimeHelperImportOutputBinding{};
     // #2869 helper marker sidecar — sorted u32 slice. resync analyzer 가 binary search.

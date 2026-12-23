@@ -266,6 +266,8 @@ pub fn deinitExceptAst(self: *Transformer) void {
     self.deferred_generator_loop_migrations.deinit(self.allocator);
     self.deferred_generator_helper_refs.deinit(self.allocator);
     self.tagged_template_fns.deinit(self.allocator);
+    self.enclosing_private_scopes.deinit(self.allocator);
+    self.enclosing_class_names.deinit(self.allocator);
     if (self.name_arena) |*a| a.deinit();
     if (self.block_rename_map) |*m| m.deinit(self.allocator);
     self.parameter_inferred_names.deinit(self.allocator);

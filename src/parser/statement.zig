@@ -524,7 +524,7 @@ fn parseWithStatement(self: *Parser) ParseError2!NodeIndex {
     return try self.ast.addNode(.{
         .tag = .with_statement,
         .span = .{ .start = start, .end = self.currentSpan().start },
-        .data = .{ .binary = .{ .left = obj, .right = body, .flags = 0 } },
+        .data = .{ .binary = .{ .left = obj, .right = body, .flags = ast_mod.WithFlags.source } },
     });
 }
 

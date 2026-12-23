@@ -320,14 +320,90 @@ pub fn parseTsDeclareStatement(self: *Parser) ParseError2!NodeIndex {
     self.ctx.in_ambient = true;
     const stmt = try self.parseStatement();
     self.ctx = saved;
-    // namespace 내부의 declare는 이름을 보존해야 함 (export declare const L1)
-    // → codegen이 ns.L1 참조 치환에 사용. 본체는 출력하지 않되 이름만 ns_export_map에 등록.
-    if (self.in_namespace) return stmt;
+    // namespace 안의 (export 없는) declare 도 런타임 선언이 아니다. 이름은 바깥/전역을 가리킨다.
+    if (self.in_namespace) return if (keepAmbientConstEnum(self, stmt)) stmt else NodeIndex.none;
     // top-level declare 는 strip 되어 AST 에 사라지므로, declare 된 binding name 만
     // `ast.type_only_binding_names` 에 미리 등록한다. 이후 TS 자동 export 처리기가 이 set을
     // type-only 로 분류해 `export { X as Y };` 에서 declare 전용 이름을 자동 elide한다 (D13).
     try registerDeclareBindingNames(self, stmt);
     return NodeIndex.none;
+}
+
+/// namespace 안의 `export declare ...`. 런타임 코드는 없지만 이름은 namespace 의 멤버다.
+///
+/// - 변수: 같은 namespace 안의 참조도 `ns.name` 이 된다. 이름만 남긴 선언으로 바꾼다.
+/// - 함수/클래스/enum/namespace: 다른 (병합된) namespace 블록에서만 `ns.name` 이 된다.
+///   같은 블록 안의 참조는 바깥 이름 그대로다. 본문 없는 ambient namespace 노드가
+///   정확히 이 의미라서 이름만 옮겨 담는다.
+pub fn parseTsExportedAmbientMember(self: *Parser) ParseError2!NodeIndex {
+    const start = self.currentSpan().start;
+    try self.advance(); // skip 'declare'
+    const saved = self.ctx;
+    self.ctx.in_ambient = true;
+    const stmt = self.parseStatement();
+    self.ctx = saved;
+    const idx = try stmt;
+    if (idx.isNone() or keepAmbientConstEnum(self, idx)) return idx;
+    const node = self.ast.getNode(idx);
+    switch (node.tag) {
+        .variable_declaration => return keepDeclaredNames(self, node),
+        .function_declaration, .class_declaration, .ts_enum_declaration => {
+            const name: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[node.data.extra]));
+            if (name.isNone()) return idx;
+            return try self.ast.addNode(.{
+                .tag = .ts_module_declaration,
+                .span = .{ .start = start, .end = node.span.end },
+                .data = .{ .binary = .{ .left = name, .right = NodeIndex.none, .flags = 1 } },
+            });
+        },
+        else => return idx,
+    }
+}
+
+/// `declare const enum` 은 `const enum` 과 똑같이 멤버 값을 참조 자리에 넣고 선언은 지운다.
+/// 그래서 ambient 표시만 떼고 평범한 const enum 으로 남긴다.
+fn keepAmbientConstEnum(self: *Parser, idx: NodeIndex) bool {
+    if (idx.isNone()) return false;
+    const node = self.ast.getNode(idx);
+    if (node.tag != .ts_enum_declaration) return false;
+    const flags = &self.ast.extra_data.items[node.data.extra + ast_mod.EnumExtra.flags];
+    if (flags.* & 1 == 0) return false;
+    flags.* &= ~@as(u32, 2);
+    return true;
+}
+
+/// `declare const { a, b: [c] }: T, d = 1` → `const a, c, d`. 패턴과 초기값은 실행되지 않는다.
+fn keepDeclaredNames(self: *Parser, declaration: ast_mod.Node) ParseError2!NodeIndex {
+    const extras = self.ast.extra_data.items;
+    const kind = extras[declaration.data.extra];
+    const list_start = extras[declaration.data.extra + 1];
+    const list_len = extras[declaration.data.extra + 2];
+    const scratch_top = self.saveScratch();
+    defer self.restoreScratch(scratch_top);
+    var i: u32 = 0;
+    while (i < list_len) : (i += 1) {
+        const declarator_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[list_start + i]));
+        if (declarator_idx.isNone()) continue;
+        const declarator = self.ast.getNode(declarator_idx);
+        if (declarator.tag != .variable_declarator) continue;
+        const pattern: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[declarator.data.extra]));
+        var names = try @import("ast_walk.zig").bindingIdentifiers(self.allocator, &self.ast, pattern, .{ .cover_grammar_assignment = false });
+        defer names.deinit();
+        while (try names.next()) |name| {
+            const extra = try self.ast.addExtras(&.{ @backingInt(name), @backingInt(NodeIndex.none), @backingInt(NodeIndex.none) });
+            try self.scratch.append(self.allocator, try self.ast.addNode(.{
+                .tag = .variable_declarator,
+                .span = self.ast.getNode(name).span,
+                .data = .{ .extra = extra },
+            }));
+        }
+    }
+    const list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
+    return try self.ast.addNode(.{
+        .tag = .variable_declaration,
+        .span = declaration.span,
+        .data = .{ .extra = try self.ast.addExtras(&.{ kind, list.start, list.len }) },
+    });
 }
 
 /// declare 된 statement 의 top-level binding name 을 `ast.type_only_binding_names` 에 등록.

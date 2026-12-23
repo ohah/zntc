@@ -95,6 +95,9 @@ pub fn Members(comptime Transformer: type) type {
             /// computed accessor key memoization 을 위한 `var _acc_key_N = <expr>;` statement 들.
             /// IIFE body 앞부분 (WeakSet 선언 직전) 에 배치되어 key 식이 한 번만 평가됨 (#1511).
             accessor_key_memos: std.ArrayList(NodeIndex) = .empty,
+            /// Statements of a flattened generated static block. They can hold
+            /// the decorator expressions of the source class.
+            flattened_statements: std.ArrayList(NodeIndex) = .empty,
             /// `makeTempVarSpan`으로 만든 computed-key memo의 명시적 IIFE 바인딩 정보.
             computed_key_temp_bindings: std.ArrayList(es_helpers.ComputedKeyMemo) = .empty,
             /// Computed auto-accessor keys use a separately allocated exact name
@@ -106,6 +109,10 @@ pub fn Members(comptime Transformer: type) type {
             /// instance field init에 arrow this 캡처가 필요한 경우 true.
             /// super class 없는 class에서 var _this = this; 삽입에 사용.
             fields_need_this_alias: bool = false,
+
+            pub fn declaresPrivate(cm: *const ClassifiedMembers) bool {
+                return cm.private_fields.items.len + cm.static_private_fields.items.len + cm.private_methods.items.len > 0;
+            }
 
             pub fn deinit(cm: *ClassifiedMembers, allocator: std.mem.Allocator) void {
                 for (cm.private_fields.items) |pf| {
@@ -129,6 +136,7 @@ pub fn Members(comptime Transformer: type) type {
                 cm.private_methods.deinit(allocator);
                 cm.synthesized_private_names.deinit(allocator);
                 cm.accessor_key_memos.deinit(allocator);
+                cm.flattened_statements.deinit(allocator);
                 cm.computed_key_temp_bindings.deinit(allocator);
                 cm.computed_accessor_key_bindings.deinit(allocator);
                 cm.computed_key_temp_reads.deinit(allocator);
@@ -147,7 +155,7 @@ pub fn Members(comptime Transformer: type) type {
         ///
         /// visit 결과가 none 이면 (declare 같은 strip 대상) 해당 entry 는 새 list 에서 drop —
         /// 원본 동작 (`if (!new_stmt.isNone()) append`) 과 동치.
-        pub fn visitDeferredStaticBlocks(self: *Transformer, cm: *ClassifiedMembers, class_name_span: Span, output_scope: @import("../../semantic/scope.zig").ScopeId) Transformer.Error!void {
+        pub fn visitDeferredStaticBlocks(self: *Transformer, cm: *ClassifiedMembers, class_name_span: Span, output_scope: @import("../../semantic/scope.zig").ScopeId, source_class: NodeIndex) Transformer.Error!void {
             var has_raw = false;
             for (cm.static_elements.items) |elem| {
                 if (elem == .raw_stmt) {
@@ -201,6 +209,11 @@ pub fn Members(comptime Transformer: type) type {
                             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
                             const old_parent = scopes[body_scope.toIndex()].parent;
                             try self.reparentGeneratedBodyScopes(old_parent, output_scope, raw);
+                        } else if (self.semantic_edit_enabled) {
+                            const source_scope = self.outputOwnedScope(source_class) orelse @panic("flattened static block has no source class owner");
+                            const strict_context = @import("../class_strict_context.zig");
+                            try strict_context.moveInitializerScopes(self, raw, source_scope, source_scope, output_scope);
+                            try strict_context.moveSourceReferences(self, raw, source_scope, source_scope, output_scope);
                         }
                         const visited = blk: {
                             const saved_scope = self.current_scope;
@@ -213,6 +226,7 @@ pub fn Members(comptime Transformer: type) type {
                         self.pending_nodes.shrinkRetainingCapacity(pending_top);
                         if (!visited.isNone()) {
                             try new_elements.append(self.allocator, .{ .stmt = visited });
+                            try cm.flattened_statements.append(self.allocator, visited);
                         }
                         for (self.trailing_nodes.items[trailing_top..]) |trailing|
                             try new_elements.append(self.allocator, .{ .stmt = trailing });
@@ -472,6 +486,8 @@ pub fn Members(comptime Transformer: type) type {
                             .member_span = member.span,
                         });
                     }
+                } else if (self.options.strip_types and self.ast.isTypeOnlyMember(member)) {
+                    continue;
                 } else if (member.tag == .property_definition) {
                     const pe = member.data.extra;
                     const key: NodeIndex = self.readNodeIdx(pe, PropertyExtra.key);
@@ -1062,6 +1078,9 @@ pub fn Members(comptime Transformer: type) type {
                 // scope mover consumes its original unresolved use scope.
                 try @import("../class_strict_context.zig").moveStaticFieldReferences(self, init_idx, source_scope, output_scope);
                 try self.reparentGeneratedBodyScopes(source_scope, output_scope, init_idx);
+                // The class scope already sits inside the output scope, so scopes
+                // born under it still need to leave the class with the initializer.
+                try @import("../class_strict_context.zig").moveInitializerScopes(self, init_idx, source_scope, source_scope, output_scope);
             }
             self.current_scope = output_scope;
             defer self.current_scope = source_scope;

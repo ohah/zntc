@@ -4883,10 +4883,12 @@ fn standaloneOutputNormalForm(
     root: ast_mod.NodeIndex,
     pre_transform_scope_count: usize,
     pre_transform_scope_history_event_count: usize,
+    minified: bool,
 ) std.mem.Allocator.Error!@import("transformer/symbol_coverage.zig").OutputNormalFormReport {
     const cov = @import("transformer/symbol_coverage.zig");
     return cov.checkOutputNormalFormQuiet(allocator, transformer.ast, root, transformer.parser_node_count, transformer.symbol_ids.items, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, &analyzer.scope_owner_map, analyzer.references.items, transformer.helper_ref_nodes.items, &analyzer.helper_scope_map, &analyzer.unresolved_reference_nodes, &transformer.explicit_global_reference_nodes, &transformer.reference_origin_map, .{
         .require_declaration_anchors = true,
+        .minified = minified,
         .known_output_names = if (transformer.block_rename_map) |*names| names else null,
         .namespace_member_owners = &analyzer.namespace_member_owners,
         .namespace_declaration_owners = &analyzer.namespace_declaration_owners,
@@ -4911,6 +4913,7 @@ fn requireStandaloneOutputNormalForm(
     root: ast_mod.NodeIndex,
     pre_transform_scope_count: usize,
     pre_transform_scope_history_event_count: usize,
+    minified: bool,
 ) error{ OutOfMemory, TransformError }!void {
     var normal = try standaloneOutputNormalForm(
         allocator,
@@ -4919,6 +4922,7 @@ fn requireStandaloneOutputNormalForm(
         root,
         pre_transform_scope_count,
         pre_transform_scope_history_event_count,
+        minified,
     );
     defer normal.deinit(allocator);
     if (normal.hasCompleteOutputIdentityBeforeNames()) return;
@@ -5339,7 +5343,7 @@ fn transpileConfigured(
             const coverage = @import("transformer/symbol_coverage.zig");
             var report = coverage.check(arena_alloc, transformer.ast, root, transformer.parser_node_count, transformer.symbol_ids.items, analyzer.symbols.items, if (transformer.synthetic_idents) |*s| s else null) catch return error.OutOfMemory;
             snapshot.diagnostics.compilerAudit(file_path, .{ .symbols = .{ .allocator = arena_alloc, .report = &report } });
-            const exact = coverage.checkExactWithNamespaceMetadataAndDeclarationAnchors(
+            const exact = coverage.checkSourceSlots(
                 arena_alloc,
                 transformer.ast,
                 root,
@@ -5359,11 +5363,12 @@ fn transpileConfigured(
                 &analyzer.namespace_declaration_owners,
                 pre_transform_scope_count,
                 &transformer.erased_const_enum_external_reference_origins,
+                &analyzer.source_owned_retirements,
             ) catch return error.OutOfMemory;
-            // Raw stable source slots remain observable, but do not describe
-            // the published output graph after typed source retirement.
+            // Source slots stay observable, but only the normal form below
+            // describes the published output graph.
             snapshot.diagnostics.audit(.source_slots, file_path, &exact);
-            var normal = try standaloneOutputNormalForm(arena_alloc, &transformer, analyzer, root, pre_transform_scope_count, pre_transform_scope_history_event_count);
+            var normal = try standaloneOutputNormalForm(arena_alloc, &transformer, analyzer, root, pre_transform_scope_count, pre_transform_scope_history_event_count, false);
             defer normal.deinit(arena_alloc);
             if (normal.hasCompleteOutputIdentityBeforeNames()) {
                 snapshot.diagnostics.audit(.output, file_path, &normal.exact);
@@ -5502,6 +5507,7 @@ fn transpileConfigured(
             .unresolved_globals = null,
             .references = analyzer.references.items,
             .allow_top_level_inline = options.minify_syntax,
+            .keep_script_globals = true,
             .preserve_inferred_names = options.keep_names or !options.minify_identifiers,
         };
         minify_mod.minify(transformer.ast, ctx, arena_alloc, root);
@@ -5620,6 +5626,7 @@ fn transpileConfigured(
         root,
         pre_transform_scope_count,
         pre_transform_scope_history_event_count,
+        options.minify_syntax,
     );
     const explicit_global_ref_nodes = try transformer.ownedExplicitGlobalRefNodes(arena_alloc);
     if (options.minify_identifiers and analyzer_storage != null) {
@@ -16755,6 +16762,7 @@ test "standalone full-semantic output identity gate runs before name allocation 
         root,
         pre_transform_scope_count,
         pre_transform_scope_history_event_count,
+        false,
     );
 
     const reachable = try ast_walk.collectReachableNodeIndicesFrom(a, transformer.ast, root);
@@ -16779,6 +16787,7 @@ test "standalone full-semantic output identity gate runs before name allocation 
             root,
             pre_transform_scope_count,
             pre_transform_scope_history_event_count,
+            false,
         ),
     );
     transformer.symbol_ids.items[raw] = original_symbol;
@@ -16790,6 +16799,7 @@ test "standalone full-semantic output identity gate runs before name allocation 
         root,
         pre_transform_scope_count,
         pre_transform_scope_history_event_count,
+        false,
     );
 
     const transformed = try transpile(a, source, "standalone-identity-gate.js", .{ .unsupported = unsupported });

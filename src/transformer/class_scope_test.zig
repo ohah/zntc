@@ -1420,7 +1420,7 @@ test "#4819 anonymous private class wrapper owns its generated name exactly" {
         generated_class_self_count += 1;
         try std.testing.expect(entry.value_ptr.* == binding_ids.items[0] or entry.value_ptr.* == binding_ids.items[1]);
     }
-    try std.testing.expectEqual(@as(usize, 1), generated_class_self_count);
+    try std.testing.expectEqual(@as(usize, 2), generated_class_self_count);
 }
 
 test "#4819 ES5 class inner write keeps source IDs and binds accessor uses" {

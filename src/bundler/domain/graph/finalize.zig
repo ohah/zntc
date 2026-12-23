@@ -294,6 +294,17 @@ pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
         if (m.getExportsName(null)) |n| try used_names.put(self.allocator, n, 1);
         if (m.getRequireName(null)) |n| try used_names.put(self.allocator, n, 1);
     }
+    // Direct eval and `with` freeze the names around them. A wrapper call placed
+    // inside such a function would reach a local of the same name instead.
+    var frozen_it = self.modules.iterator(0);
+    while (frozen_it.next()) |m| {
+        const semantic = m.semantic orelse continue;
+        for (semantic.scopes, 0..) |scope, i| {
+            if (i == 0 or !scope.blocksMangling() or i >= semantic.scope_maps.len) continue;
+            var locals = semantic.scope_maps[i].keyIterator();
+            while (locals.next()) |name| try used_names.put(self.allocator, name.*, 1);
+        }
+    }
     if (self.preserve_modules) {
         // Public aliases and internal wrapper handles share the emitted ESM
         // export namespace. Reserve public spellings before creating handles;

@@ -336,7 +336,12 @@ pub fn ES2015Params(comptime Transformer: type) type {
         /// The class producer has already visited these parameters, while its
         /// exact source constructor still owns the parameter/body edge.
         pub fn lowerConstructorParams(self: *Transformer, params: NodeList, span: Span, owner: RestArgumentsOwner) Transformer.Error!LowerResult {
-            return lowerParamsImpl(self, params, span, true, null, null, null, owner);
+            // The rest slice reads this constructor's own `arguments`. An
+            // unbound name is refused where a direct eval could shadow it.
+            const formals = self.ast.getNode(owner.params_node).data.list;
+            const rest_owner = restArgumentsOwner(self, formals, owner) catch
+                @panic("constructor parameter producer has invalid actual function ownership");
+            return lowerParamsImpl(self, params, span, true, rest_owner, null, null, owner);
         }
 
         /// Structural mistakes are not an invitation to create a global.
@@ -635,10 +640,9 @@ pub fn ES2015Params(comptime Transformer: type) type {
         fn planRetainedExpressionArity(self: *Transformer, params: NodeList, owner: RestArgumentsOwner) Transformer.Error!?RetainedExpressionArity {
             if (!self.semantic_edit_enabled or self.options.unsupported.default_params) return null;
             const function = self.ast.getNode(owner.function_node);
-            if (function.tag != .function and function.tag != .function_declaration and function.tag != .function_expression) return null;
-            if (self.ast.readExtra(function.data.extra, ast_mod.FunctionExtra.flags) & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) != 0) return null;
+            if (function.tag != .function and function.tag != .function_declaration and function.tag != .function_expression and function.tag != .method_definition) return null;
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
-            if (owner.body_scope.isNone() or owner.body_scope.toIndex() >= scopes.len or scopes[owner.body_scope.toIndex()].is_strict) return null;
+            if (owner.body_scope.isNone() or owner.body_scope.toIndex() >= scopes.len) return null;
             const first = (try firstObjectRestParamIndex(self, params)) orelse return null;
             if (first == 0) return null;
             var prefix_has_expressions = false;
@@ -687,7 +691,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 @backingInt(proof.function_owner) >= self.ast.nodes.items.len or params_node.isNone() or @backingInt(params_node) >= self.ast.nodes.items.len or
                 self.outputOwnedScope(proof.function_owner) != proof.body_scope) return false;
             const function = self.ast.getNode(proof.function_owner);
-            if (function.tag != .function and function.tag != .function_expression and function.tag != .function_declaration) return false;
+            if (function.tag != .function and function.tag != .function_expression and function.tag != .function_declaration and function.tag != .method_definition) return false;
             if (self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.params) != params_node) return false;
             const formal = self.ast.getNode(params_node);
             if (formal.tag != .formal_parameters or formal.data.list.len < proof.nodes.len) return false;
@@ -719,15 +723,17 @@ pub fn ES2015Params(comptime Transformer: type) type {
             else
                 0;
             const node = self.ast.getNode(owner.function_node);
-            switch (node.tag) {
-                .function, .function_declaration, .function_expression => {},
+            // Any function reports its length through the first default. Only a
+            // sloppy ordinary function can also observe mapped arguments.
+            const ordinary = switch (node.tag) {
+                .function, .function_declaration, .function_expression => self.ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags) & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) == 0,
+                .method_definition => false,
                 else => return null,
-            }
-            if (self.ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags) & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) != 0) return null;
+            };
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             if (owner.body_scope.isNone() or owner.body_scope.toIndex() >= scopes.len or scopes[owner.body_scope.toIndex()].kind != .function)
                 @panic("native argument shape has no ordinary body scope");
-            if (scopes[owner.body_scope.toIndex()].is_strict) return null;
+            const observes_mapping = ordinary and !scopes[owner.body_scope.toIndex()].is_strict;
             const expressions = try ast_walk.parameterListHasExpressions(self.allocator, self.ast, params);
             const old_scope = self.outputOwnedScope(owner.params_node);
             if (expressions) {
@@ -750,6 +756,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                     break;
                 }
             }
+            if (!observes_mapping and (!expressions or cutoff == params.len)) return null;
             var source_tail: NodeIndex = .none;
             var source_tail_id: ?u32 = null;
             if (!expressions or cutoff == params.len) {
@@ -2001,9 +2008,9 @@ test "dynamic body wrapper retained expression arity keeps exact eligibility bou
         .{ .source = "function read([head=1],{a,...rest},value){}", .cutoff = null },
         .{ .source = "function read([head=1],{a,...rest},...tail){}", .cutoff = null },
         .{ .source = "function read([head=1],{a,...rest}={a:1}){}", .cutoff = null },
-        .{ .source = "async function read([head=1],{a,...rest},value=2){}", .cutoff = null },
-        .{ .source = "function* read([head=1],{a,...rest},value=2){}", .cutoff = null },
-        .{ .source = "'use strict';function read([head=1],{a,...rest},value=2){}", .cutoff = null },
+        .{ .source = "async function read([head=1],{a,...rest},value=2){}", .cutoff = 2 },
+        .{ .source = "function* read([head=1],{a,...rest},value=2){}", .cutoff = 2 },
+        .{ .source = "'use strict';function read([head=1],{a,...rest},value=2){}", .cutoff = 2 },
     }) |case| {
         errdefer std.debug.print("retained arity eligibility source={s}\n", .{case.source});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -125,6 +125,7 @@ pub fn ES2022(comptime Transformer: type) type {
         /// 않고 그대로 유지한다 (`lowerPrivateMembers` 뒤에 호출될 때 이중 변환 회피).
         pub fn lowerStaticBlocks(
             self: *Transformer,
+            class_idx: NodeIndex,
             body_idx: NodeIndex,
             new_body_out: *NodeIndex,
             static_key_memos_out: *std.ArrayList(NodeIndex),
@@ -210,6 +211,8 @@ pub fn ES2022(comptime Transformer: type) type {
                             memo.temp_span,
                             static_key_memo_scope,
                         );
+                        // The key now runs before the class, outside its scope.
+                        try @import("../semantic/class_key_evaluation.zig").apply(self, class_idx, memo.decl, static_key_memo_scope);
                     }
                     try static_key_memos_out.append(self.allocator, memo.decl);
                     try static_key_memos.append(self.allocator, .{ .raw_idx = raw_idx, .key_ref = memo.computed_key });
@@ -230,7 +233,9 @@ pub fn ES2022(comptime Transformer: type) type {
                     try static_block_iifes.append(self.allocator, static_assign);
                 } else if (member.tag == .method_definition) {
                     if (lookupKeyMemo(static_key_memos.items, raw_idx)) |memo_key| {
-                        try self.scratch.append(self.allocator, try es_helpers.replaceMethodDefinitionKey(self, @fromBackingInt(@intCast(raw_idx)), memo_key));
+                        const keyed = try es_helpers.replaceMethodDefinitionKey(self, @fromBackingInt(@intCast(raw_idx)), memo_key);
+                        const visited = if (already_visited) keyed else try self.visitNode(keyed);
+                        if (!visited.isNone()) try self.scratch.append(self.allocator, visited);
                     } else if (already_visited) {
                         try self.scratch.append(self.allocator, @fromBackingInt(@intCast(raw_idx)));
                     } else {
@@ -288,8 +293,7 @@ pub fn ES2022(comptime Transformer: type) type {
         fn isLoweredStaticFieldWithInit(self: *Transformer, member: Node) bool {
             if (!isPublicStaticField(self, member)) return false;
             const flags = self.readU32(member.data.extra, ast_mod.PropertyExtra.flags);
-            const type_only_mask = ast_mod.PropertyFlags.is_abstract | ast_mod.PropertyFlags.is_declare | ast_mod.PropertyFlags.flow_variance;
-            if (self.options.strip_types and (flags & type_only_mask) != 0) return false;
+            if (self.options.strip_types and (flags & ast_mod.PropertyFlags.type_only) != 0) return false;
             return self.options.use_define_for_class_fields or
                 !self.readNodeIdx(member.data.extra, ast_mod.PropertyExtra.init).isNone();
         }
@@ -537,10 +541,7 @@ pub fn ES2022(comptime Transformer: type) type {
 
             // standalone fn body visit과 Pass 2 body visit 모두 this.#field / this.#method() 참조를
             // 변환해야 하므로 pre_stmts 생성 전에 컨텍스트를 설정한다.
-            const saved_private_methods = self.current_private_methods;
-            const saved_private_fields = self.current_private_fields;
-            self.current_private_methods = method_mappings.items;
-            self.current_private_fields = field_mappings.items;
+            try self.enterPrivateScope(.{ .fields = field_mappings.items, .methods = method_mappings.items });
             if (self.semantic_edit_enabled) {
                 try es_helpers.reservePrivateMethodFunctionSymbols(
                     self,
@@ -553,14 +554,8 @@ pub fn ES2022(comptime Transformer: type) type {
             // #3/#4: skip_visit_and_keep_private 면 호출자가 classifyClassMember 가 finish 한 뒤
             // 직접 복원 — defer 로 여기서 복원하면 호출자 visit 시점에 current_private 가 비어
             // this.# rewrite 누락.
-            errdefer {
-                self.current_private_methods = saved_private_methods;
-                self.current_private_fields = saved_private_fields;
-            }
-            defer if (!skip_visit_and_keep_private) {
-                self.current_private_methods = saved_private_methods;
-                self.current_private_fields = saved_private_fields;
-            };
+            errdefer if (skip_visit_and_keep_private) self.leavePrivateScope();
+            defer if (!skip_visit_and_keep_private) self.leavePrivateScope();
 
             // V1 정밀 fix: static descriptor 를 caller 가 지정한 별도 array 로 분리. caller 는
             // class declaration 뒤, static block IIFE 앞에 emit 해야 한다. caller 가 별도 array
@@ -988,63 +983,6 @@ pub fn ES2022(comptime Transformer: type) type {
             return constructor;
         }
 
-        /// this.#method(args) → __classPrivateMethodGet(this, _set, _fn).call(this, args)
-        pub fn lowerPrivateMethodCall(self: *Transformer, node: Node) ?Transformer.Error!NodeIndex {
-            // call_expression: extra = [callee, args_start, args_len, flags]
-            const ce = node.data.extra;
-            if (ce >= self.ast.extra_data.items.len) return null;
-            const callee_idx: NodeIndex = self.readNodeIdx(ce, 0);
-            if (callee_idx.isNone()) return null;
-
-            const callee_node = self.ast.getNode(callee_idx);
-            if (callee_node.tag != .private_field_expression) return null;
-
-            // private_field_expression: extra = [object, property, flags]
-            const pfe = callee_node.data.extra;
-            if (pfe + 1 >= self.ast.extra_data.items.len) return null;
-            const obj_idx: NodeIndex = self.readNodeIdx(pfe, 0);
-            const prop_idx: NodeIndex = self.readNodeIdx(pfe, 1);
-            if (prop_idx.isNone()) return null;
-
-            const prop_node = self.ast.getNode(prop_idx);
-            if (prop_node.tag != .private_identifier) return null;
-
-            const orig_name = self.ast.getText(prop_node.span);
-
-            // A private accessor may return a callable value. A direct private
-            // member call must preserve the receiver as the returned value's this.
-            const mapping = findPrivateMethodMappingOfKind(self, orig_name, .method) orelse
-                findPrivateMethodMappingOfKind(self, orig_name, .getter) orelse
-                findPrivateMethodMappingOfKind(self, orig_name, .setter) orelse return null;
-            if (mapping.class_name == null and mapping.kind != .method) return null;
-
-            const args_start = self.readU32(ce, 1);
-            const args_len = self.readU32(ce, 2);
-
-            const receiver = try es_helpers.OnceReceiver.init(self, try self.visitNode(obj_idx), node.span);
-            const get_call = try buildMethodGetCall(self, try receiver.use(self, node.span), mapping, node.span);
-
-            const call_prop = try es_helpers.makePropertyName(self, "call");
-            const callee_member = try es_helpers.makeStaticMember(self, get_call, call_prop, node.span);
-
-            const scratch_top = self.scratch.items.len;
-            defer self.scratch.shrinkRetainingCapacity(scratch_top);
-            try self.scratch.append(self.allocator, try receiver.use(self, node.span));
-
-            // visitNode가 extra_data를 재할당할 수 있으므로 인덱스 루프 사용
-            var i_loop: u32 = 0;
-            while (i_loop < args_len) : (i_loop += 1) {
-                const arg_raw = self.ast.extra_data.items[args_start + i_loop];
-                const new_arg = try self.visitNode(@fromBackingInt(@intCast(arg_raw)));
-                if (!new_arg.isNone()) {
-                    try self.scratch.append(self.allocator, new_arg);
-                }
-            }
-
-            const call = try es_helpers.makeCallExpr(self, callee_member, self.scratch.items[scratch_top..], node.span);
-            return receiver.wrap(self, call, node.span);
-        }
-
         /// private method/getter 참조 변환:
         ///   this.#method → __classPrivateMethodGet(this, _set, _fn).bind(this)   (kind=0, 메서드)
         ///   this.#x      → __classPrivateMethodGet(this, _x, _x_get).call(this)  (kind=1, getter)
@@ -1082,7 +1020,7 @@ pub fn ES2022(comptime Transformer: type) type {
         }
 
         /// __classPrivateMethodGet(obj, _set, _fn) 호출 노드 생성.
-        fn buildMethodGetCall(self: *Transformer, new_obj: NodeIndex, mapping: Transformer.PrivateMethodMapping, span: Span) Transformer.Error!NodeIndex {
+        pub fn buildMethodGetCall(self: *Transformer, new_obj: NodeIndex, mapping: Transformer.PrivateMethodMapping, span: Span) Transformer.Error!NodeIndex {
             if (mapping.class_name) |class_name| {
                 self.runtime_helpers.class_static_private_field = true;
                 const helper_ref = try es_helpers.makeRuntimeHelperRef(self, "__classStaticPrivateFieldSpecGet");
@@ -1097,17 +1035,10 @@ pub fn ES2022(comptime Transformer: type) type {
             return es_helpers.makeCallExpr(self, helper_ref, &.{ new_obj, ws_ref, fn_ref }, span);
         }
 
-        /// current_private_methods에서 "#name"으로 매핑 검색.
-        fn findPrivateMethodMapping(self: *const Transformer, orig_name: []const u8) ?Transformer.PrivateMethodMapping {
-            for (self.current_private_methods) |m| {
-                if (es_helpers.privateNamesEqual(m.original_name, orig_name)) return m;
-            }
-            return null;
-        }
-
         /// 같은 name 에 method/getter/setter 가 공존할 경우 kind 필터링 매핑 검색 (#1523).
         pub fn findPrivateMethodMappingOfKind(self: *const Transformer, orig_name: []const u8, kind: es_helpers.PrivateMethodKind) ?Transformer.PrivateMethodMapping {
-            for (self.current_private_methods) |m| {
+            const scope = self.privateScopeDeclaring(orig_name) orelse return null;
+            for (scope.methods) |m| {
                 if (m.kind == kind and es_helpers.privateNamesEqual(m.original_name, orig_name)) return m;
             }
             return null;
@@ -1173,7 +1104,8 @@ pub fn ES2022(comptime Transformer: type) type {
             defer self.current_super_is_static = saved_super_is_static;
             defer self.current_method_is_static = saved_method_is_static;
             defer self.new_target_ctx = saved_new_target;
-            return self.visitNode(init_idx);
+            const value = try self.visitNode(init_idx);
+            return @import("parameter_environment.zig").finishRuntimeKeyClass(self, null, init_idx, value, false, self.current_scope, self.ast.getNode(init_idx).span);
         }
 
         /// static block의 body를 IIFE `(() => { ...body... })()`로 변환.

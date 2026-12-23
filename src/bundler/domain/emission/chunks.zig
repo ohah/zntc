@@ -1183,6 +1183,25 @@ fn emitPmCjsLiveImport(
     }
 }
 
+/// A namespace member (`ns.count`) of a lazily initialized module reads the
+/// module's namespace object when the export is assigned again later. The local
+/// slot next to it only holds the value seen when the module was initialized.
+fn readReassignedExportThroughNamespace(
+    allocator: std.mem.Allocator,
+    linker: ?*Linker,
+    provider: *const Module,
+    sym: chunk_mod.CrossChunkSym,
+    namespace: ?[]const u8,
+) !void {
+    const l = linker orelse return;
+    const holder = namespace orelse return;
+    if (sym.namespace_output != null or sym.canonical_module != provider.index.toU32() or
+        !l.readsWrappedExportThroughNamespace(provider, sym.name)) return;
+    const property = try consumerImportPropertyValue(allocator, sym.name, .module_export_name);
+    defer if (property.ptr != sym.name.ptr) allocator.free(property);
+    try l.putConsumerImportMember(sym.canonical_module, sym.name, holder, property);
+}
+
 fn emitPmAsyncWrapperImport(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -1209,6 +1228,7 @@ fn emitPmAsyncWrapperImport(
         const binding = try crossChunkBindingName(linker, sym);
         const global = if (linker) |l| l.getCrossChunkGlobalName(sym.canonical_module, sym.name) else null;
         const local = try deconflictedConsumerLocal(linker, sym, binding, global != null, consumer, allocator, used_locals, natural_bindings, alias_strs);
+        try readReassignedExportThroughNamespace(allocator, linker, provider, sym, names.b);
         try locals.append(allocator, local);
         try out.print(allocator, "var {s};\n", .{local});
     }
@@ -2909,6 +2929,7 @@ fn emitChunksWithoutFacades(
                             const mint = if (has_g) bind else try mintConsumerLocal(allocator, bind, &used_locals, &natural_bindings, &alias_strs);
                             const local = try allocator.dupe(u8, mint);
                             try pm_locals.append(allocator, local);
+                            try readReassignedExportThroughNamespace(allocator, linker, dm, sym, names.b);
                             // read = 전역명(있으면 provider 가 `exports.<global>`) 아니면 export 명(sym.name,
                             // provider 가 `exports.<export명>`). crossChunkBindingName 은 reserved-name 이
                             // 전역명 없을 때 로컬을 반환하므로 read 로는 부적합.
@@ -4175,7 +4196,10 @@ fn emitChunksWithoutFacades(
                         defer if (public_entries) |entries| if (linker) |l| l.allocator.free(entries);
                         // The module public writer and this cross-chunk
                         // exclusion must agree on the exact final-entry role.
-                        const owns_public = !cjs_x or if (public_entries) |entries|
+                        // An asynchronous module publishes its public names through
+                        // the readiness promise. Its own `exports` only carries
+                        // what other chunks read, so nothing is a duplicate there.
+                        const owns_public = !cjs_x or if (pm_protocol_owner != null) false else if (public_entries) |entries|
                             try @import("entry_exports.zig").needsCjsEntryDescriptors(allocator, entries, options.output_exports)
                         else
                             false;

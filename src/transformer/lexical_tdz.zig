@@ -533,6 +533,38 @@ pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex
     return try helpers.makeAssignExpr(self, target, checked, node.span, @backingInt(Kind.eq));
 }
 
+/// GetValue of `target op= value` when `value` suspends: the state machine reads the
+/// target before the suspension and finishes with `suspendedWrite`. `read_copy` is the
+/// lowered read made from `source_target`.
+pub fn suspendedRead(self: anytype, source_target: NodeIndex, read_copy: NodeIndex) !NodeIndex {
+    const plan = self.lexical_tdz_plan orelse return read_copy;
+    if (!plan.writes.contains(@backingInt(source_target))) return read_copy;
+    const sid = self.getSymbolIdAt(source_target) orelse return read_copy;
+    const cell = plan.cells.get(sid) orelse return read_copy;
+    if (!cell.demand or cell.written) return read_copy;
+    const name = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+    self.runtime_helpers.tdz = true;
+    return helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ name, read_copy }, self.ast.getNode(source_target).span);
+}
+
+/// The read in `for (let v of (v += await x, []))`: `v` never becomes initialized there,
+/// so the read is the failure itself and needs no lowered copy.
+pub fn suspendedIterableRead(self: anytype, source_target: NodeIndex) !?NodeIndex {
+    const plan = self.lexical_tdz_plan orelse return null;
+    const role = plan.iterable_references.get(@backingInt(source_target)) orelse return null;
+    return try iterableFailure(self, role, self.ast.getNode(source_target).span);
+}
+
+/// PutValue counterpart of `suspendedRead`; `value` is already lowered.
+pub fn suspendedWrite(self: anytype, source_target: NodeIndex, value: NodeIndex) !?NodeIndex {
+    const plan = self.lexical_tdz_plan orelse return null;
+    const raw = @backingInt(source_target);
+    if (plan.iterable_references.contains(raw)) return patternPutValue(self, source_target, value, .none);
+    if (!plan.writes.contains(raw)) return null;
+    const sid = self.getSymbolIdAt(source_target) orelse return null;
+    return patternPutValue(self, source_target, value, try self.sourceWriteUseScope(source_target, sid));
+}
+
 fn writeCheck(self: anytype, cell: Cell, reference_scope: ScopeId, value: NodeIndex, span: @import("../lexer/token.zig").Span) !NodeIndex {
     const selected_name = if (self.tableRenameOf(cell.binding)) |selected| try self.ast.addString(selected) else self.ast.getNode(cell.binding).data.string_ref;
     const current = try self.makeIdentifierRefWithSymbolAt(selected_name, span, cell.binding);
@@ -918,6 +950,14 @@ pub fn appendBodyBindings(self: anytype, source_body: NodeIndex, output: *std.Ar
             @panic("lexical TDZ entry lost its source binding identity");
         try output.append(self.allocator, cell.binding);
     }
+}
+
+/// Resets the cells of `source` at the entry of the generated block that now
+/// holds their declarations.
+pub fn moveBody(self: anytype, source: NodeIndex, target: NodeIndex) !void {
+    const plan = self.lexical_tdz_plan orelse return;
+    const moved = plan.bodies.fetchRemove(@backingInt(source)) orelse return;
+    try plan.bodies.put(plan.arena.allocator(), @backingInt(target), moved.value);
 }
 
 const EmptyStateEntry = struct { binding: NodeIndex, symbol: ?u32, span: @import("../lexer/token.zig").Span, wrapper_scope: ScopeId };

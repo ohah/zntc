@@ -339,6 +339,7 @@ pub fn emitEsmWrappedModule(
         const ni: NodeIndex = @fromBackingInt(@intCast(raw_idx));
         if (ni.isNone()) continue;
         const stmt_node = esm_ast.nodes.items[raw_idx];
+        if (esm_ast.isTypeOnlyStatement(stmt_node)) continue;
         if (in_prologue and stmt_node.tag == .directive) {
             try directive_stmts.append(allocator, raw_idx);
             continue;
@@ -886,8 +887,10 @@ pub fn emitEsmWrappedModule(
                                         // 실제 local storage 를 남기지 않는다. Non-CJS source 는
                                         // source module getter/local 에서 직접 읽어야 한다. CJS
                                         // default interop 은 현재 모듈 local binding 을 만들기 때문에
-                                        // 기존 경로를 유지해야 한다.
-                                        if (src_mod.wrap_kind != .cjs) {
+                                        // 기존 경로를 유지해야 한다. CJS named import 는 읽는 자리마다
+                                        // `require_x().name` 이라 getter 가 가리킬 local 이 없다.
+                                        const reads_member = ib.kind == .named and !ib.importsDefault();
+                                        if (src_mod.wrap_kind != .cjs or reads_member) {
                                             const getter_val = (try makeStarGetterValue(allocator, l, module, src_mod, si, ib.imported_name, options)) orelse continue;
                                             try star_owned.append(allocator, getter_val);
                                             break :blk getter_val;

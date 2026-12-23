@@ -232,7 +232,13 @@ pub fn ES2020(comptime Transformer: type) type {
             return ref;
         }
 
-        /// `a ?? b` → `a != null ? a : b`
+        /// Whether a visited name may be written twice. Visiting can turn it into a
+        /// call, such as the check that a captured `let` is already initialized;
+        /// that belongs in a temp.
+        fn isRepeatableRead(self: *const Transformer, visited: NodeIndex) bool {
+            return Node.Tag.dataKind(self.ast.getNode(visited).tag) == .leaf;
+        }
+
         fn isUnresolvedSourceIdentifierReference(self: *const Transformer, node_idx: NodeIndex) bool {
             if (node_idx.isNone() or @backingInt(node_idx) >= self.ast.nodes.items.len) return false;
             const raw_idx = @backingInt(node_idx);
@@ -247,6 +253,7 @@ pub fn ES2020(comptime Transformer: type) type {
             return unresolved.contains(self.ast.getText(node.span));
         }
 
+        /// `a ?? b` → `a != null ? a : b`
         pub fn lowerNullishCoalescing(self: *Transformer, node: Node) Transformer.Error!NodeIndex {
             return lowerNullishCoalescingForSource(self, .none, node);
         }
@@ -273,7 +280,7 @@ pub fn ES2020(comptime Transformer: type) type {
                 .data = .{ .none = 0 },
             });
 
-            if (simple) {
+            if (simple and isRepeatableRead(self, new_left)) {
                 const left_copy = try self.ast.addNode(self.ast.getNode(new_left));
                 try self.copySymbolId(new_left, left_copy);
                 try self.trackNullishIdentifierCopies(new_left, left_copy);
@@ -425,7 +432,7 @@ pub fn ES2020(comptime Transformer: type) type {
             if (optional_member_call) |mc| {
                 null_check_base = mc.null_check_base;
                 chain_base = mc.chain_base;
-            } else if (simple) {
+            } else if (simple and isRepeatableRead(self, visited_base)) {
                 null_check_base = visited_base;
                 chain_base = try helpers.cloneNode(self, visited_base);
                 try self.duplicateUserReference(visited_base, chain_base);
@@ -634,7 +641,7 @@ pub fn ES2020(comptime Transformer: type) type {
 
             var member_obj: NodeIndex = undefined;
             var receiver: NodeIndex = undefined;
-            if (obj_simple) {
+            if (obj_simple and isRepeatableRead(self, visited_obj)) {
                 member_obj = visited_obj;
                 receiver = try helpers.cloneNode(self, visited_obj);
                 try self.duplicateUserReference(visited_obj, receiver);
@@ -686,7 +693,7 @@ pub fn ES2020(comptime Transformer: type) type {
             var receiver_check: NodeIndex = undefined;
             var member_obj: NodeIndex = undefined;
             var receiver: NodeIndex = undefined;
-            if (obj_simple) {
+            if (obj_simple and isRepeatableRead(self, visited_obj)) {
                 receiver_check = visited_obj;
                 member_obj = try helpers.cloneNode(self, visited_obj);
                 receiver = try helpers.cloneNode(self, visited_obj);
@@ -1021,7 +1028,7 @@ pub fn ES2020(comptime Transformer: type) type {
             return helpers.makeStaticMember(self, class_ref, proto_prop, span);
         }
 
-        fn makeTrueLiteral(self: *Transformer, _: Span) Transformer.Error!NodeIndex {
+        pub fn makeTrueLiteral(self: *Transformer, _: Span) Transformer.Error!NodeIndex {
             const true_span = try self.ast.addString("true");
             return self.ast.addNode(.{
                 .tag = .boolean_literal,
@@ -1030,7 +1037,7 @@ pub fn ES2020(comptime Transformer: type) type {
             });
         }
 
-        fn makeDeleteOf(self: *Transformer, operand: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+        pub fn makeDeleteOf(self: *Transformer, operand: NodeIndex, span: Span) Transformer.Error!NodeIndex {
             const op_flags: u32 = @backingInt(token_mod.Kind.kw_delete);
             const new_extra = try self.ast.addExtras(&.{ @backingInt(operand), op_flags });
             return self.ast.addNode(.{
@@ -1072,17 +1079,6 @@ pub fn ES2020(comptime Transformer: type) type {
                     const flags = self.readU32(e, 2);
                     const is_optional = (flags & ast_mod.MemberFlags.optional_chain) != 0;
                     const new_obj = if (is_optional) chain_base else try rebuildChainNode(self, self.ast.getNode(old_obj), chain_base);
-                    // private_field_expression: class body가 lowering 대상이면 여기서 get 호출로
-                    // 직접 변환 — 재구성된 private_field_expression이 transformer visit을 거치지 않고
-                    // 그대로 codegen되면 `o.#x` 가 class body 밖으로 새어나가 런타임 에러 (#1492).
-                    if (old_node.tag == .private_field_expression and
-                        self.effectivePrivateLoweringPlan().fields and
-                        self.current_private_fields.len > 0)
-                    {
-                        if (try es2015_class.ES2015Class(Transformer).emitPrivateFieldGetWithNewObj(self, old_prop, new_obj, old_node.span)) |call| {
-                            return call;
-                        }
-                    }
                     const new_prop = try self.visitNode(old_prop);
                     const new_flags = flags & ~ast_mod.MemberFlags.optional_chain;
                     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_obj), @backingInt(new_prop), new_flags });

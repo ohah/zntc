@@ -10,6 +10,14 @@ fn pushNode(self: anytype, stack: *std.ArrayList(NodeIndex), child: NodeIndex) b
     return true;
 }
 
+fn createsFunctionVariable(self: anytype, declaration: NodeIndex) bool {
+    const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
+    if (name.isNone() or self.getSymbolIdAt(name) == null) return false;
+    const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
+    const role = @import("../../semantic/annex_b_function.zig").forDeclaration(self.ast, self.symbol_ids.items, symbols, declaration) catch return false;
+    return role != null;
+}
+
 /// AST 서브트리에 yield_expression 또는 generator labeled jump가 있는지 체크.
 ///
 /// 명시 stack DFS — recursive 였을 때 deep AST 에서 stack overflow 위험. children
@@ -46,6 +54,9 @@ pub fn containsYield(self: anytype, root_idx: NodeIndex) bool {
                 }
             }
         }
+        // A block function that also creates a `var` must be stored in the
+        // wrapper: a statement kept whole would lose it after the next state.
+        if (node.tag == .function_declaration and createsFunctionVariable(self, idx)) return true;
         // function/arrow 경계: nested generator/arrow 의 yield 는 다른 스코프
         if (node.tag == .function_declaration or node.tag == .function_expression or
             node.tag == .arrow_function_expression) continue;
@@ -63,6 +74,7 @@ pub fn containsYield(self: anytype, root_idx: NodeIndex) bool {
             .template_literal,
             .formal_parameters,
             .class_body,
+            .jsx_fragment,
             => {
                 const members = self.ast.extra_data.items[node.data.list.start .. node.data.list.start + node.data.list.len];
                 for (members) |raw_idx| {
@@ -89,8 +101,26 @@ pub fn containsYield(self: anytype, root_idx: NodeIndex) bool {
             .ts_instantiation_expression,
             .flow_as_expression,
             .flow_type_cast_expression,
+            .jsx_expression_container,
+            .jsx_spread_attribute,
+            .jsx_spread_child,
             => {
                 if (!pushNode(self, &stack, node.data.unary.operand)) return true;
+            },
+            .jsx_attribute => {
+                if (!pushNode(self, &stack, node.data.binary.right)) return true;
+            },
+            .jsx_element => {
+                // extra = [tag, attrs_start, attrs_len, children_start, children_len]
+                const extras = self.ast.extra_data.items;
+                const e = node.data.extra;
+                if (e + 4 >= extras.len) continue;
+                for ([_]u32{ 1, 3 }) |slot| {
+                    const items = extras[extras[e + slot] .. extras[e + slot] + extras[e + slot + 1]];
+                    for (items) |raw_idx| {
+                        if (!pushNode(self, &stack, @fromBackingInt(@intCast(raw_idx)))) return true;
+                    }
+                }
             },
             .unary_expression, .update_expression => {
                 const extras = self.ast.extra_data.items;
@@ -104,6 +134,7 @@ pub fn containsYield(self: anytype, root_idx: NodeIndex) bool {
             .binding_property,
             .assignment_target_property_identifier,
             .assignment_target_property_property,
+            .import_expression,
             .binary_expression,
             .logical_expression,
             .object_property,
@@ -113,6 +144,7 @@ pub fn containsYield(self: anytype, root_idx: NodeIndex) bool {
             },
             .static_member_expression,
             .computed_member_expression,
+            .private_field_expression,
             .tagged_template_expression,
             => {
                 const extras = self.ast.extra_data.items;

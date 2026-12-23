@@ -489,6 +489,9 @@ pub const TransformOptions = struct {
                 // 으로 낮춘다 — 클래스가 없는 모듈도 헬퍼 등록이 필요하다 (#4729).
                 .super_expression => if (u.class) return true,
                 .tagged_template_expression => if (u.template_literal) return true,
+                // Each substitution is converted by `__toPropertyKey`. A template
+                // without substitutions has an empty list and becomes a string.
+                .template_literal => if (u.template_literal and node.data.list.len != 0) return true,
                 .variable_declaration => {
                     if (u.using and ast.variableDeclarationKind(node).isUsing()) return true;
                     if (ast.variableDeclarationKind(node).isLexical()) {

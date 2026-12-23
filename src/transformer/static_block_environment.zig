@@ -5,6 +5,22 @@ const ast = @import("../parser/ast.zig");
 const es = @import("es_helpers.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 
+/// Visit a static block that stays a static block for now (a private-member
+/// pass runs before the block itself is lowered). The block is its own `var`
+/// environment, so temps made in its body are declared there as well.
+pub fn visit(self: anytype, source: ast.NodeIndex) @import("transformer.zig").Transformer.Error!ast.NodeIndex {
+    const saved_temp_counter = self.temp_var_counter;
+    const visited = try self.visitUnaryNode(source);
+    if (self.temp_var_counter == saved_temp_counter or visited.isNone() or !self.semantic_edit_enabled) return visited;
+    const node = self.ast.getNode(visited);
+    const body = node.data.unary.operand;
+    const hoisted = try self.hoistTempVarsInOriginalFunction(body, saved_temp_counter, node.span);
+    self.temp_var_counter = saved_temp_counter;
+    if (hoisted == body) return visited;
+    try self.remapCopiedScopeOwner(body, hoisted);
+    return self.ast.addNode(.{ .tag = .static_block, .span = node.span, .data = .{ .unary = .{ .operand = hoisted, .flags = node.data.unary.flags } } });
+}
+
 pub fn lower(self: anytype, source: ast.NodeIndex, parent: ScopeId, class_name: @import("../lexer/token.zig").Span) @import("transformer.zig").Transformer.Error!ast.NodeIndex {
     const node = self.ast.getNode(source);
     std.debug.assert(node.tag == .static_block);

@@ -110,6 +110,16 @@ pub fn makeClassBindingReference(self: anytype, binding: NodeIndex) !?NodeIndex 
     return null;
 }
 
+/// Whether visiting `source` goes through `makeClassSelfReference` and yields a capture.
+pub fn replacesClassSelfReference(self: anytype, source: NodeIndex) bool {
+    if (!self.semantic_edit_enabled) return false;
+    const source_id = self.getSymbolIdAt(source) orelse return false;
+    for (self.static_class_contexts.items) |frame| {
+        if (frame.class_self_symbol_id == source_id) return true;
+    }
+    return false;
+}
+
 pub fn makeClassSelfReference(self: anytype, source: NodeIndex) !?NodeIndex {
     if (!self.semantic_edit_enabled) return null;
     const source_id = self.getSymbolIdAt(source) orelse return null;

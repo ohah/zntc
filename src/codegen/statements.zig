@@ -9,6 +9,8 @@ const Kind = @import("../lexer/token.zig").Kind;
 const string_escape = @import("../string_escape.zig");
 const writer = @import("writer.zig");
 const call_emit = @import("calls.zig");
+const bindings_emit = @import("bindings.zig");
+const ast_walk = @import("../parser/ast_walk.zig");
 const precedence = @import("precedence.zig");
 const Level = precedence.Level;
 
@@ -60,6 +62,8 @@ pub fn emitComments(self: anytype, pos: ?u32) !void {
 /// 동일 판정 — list emission에서 newline/indent를 미리 쓰지 않기 위해 사전 체크용.
 pub fn isSkipped(self: anytype, idx: NodeIndex) bool {
     if (idx.isNone()) return false;
+    // A module that only had its import reads rewritten still lists its types.
+    if (self.ast.isTypeOnlyStatement(self.ast.getNode(idx))) return true;
     const meta = self.options.linking_metadata orelse return false;
     const node_idx = @backingInt(idx);
     return node_idx < meta.skip_nodes.capacity() and meta.skip_nodes.isSet(node_idx);
@@ -768,21 +772,60 @@ pub fn emitIf(self: anytype, node: Node) !void {
     const t = node.data.ternary;
     // 상수 조건 DCE: if (false) → else만 출력, if (true) → then만 출력
     if (evalBooleanCondition(self, t.a)) |known| {
-        if (!known) {
-            // if (false) { ... } else { alt } → alt만 출력
-            if (!t.c.isNone()) {
-                if (isFunctionDeclarationNode(self, t.c)) return emitIfVerbatim(self, t);
-                try emitStatementBody(self, t.c);
-            }
-            return;
-        } else {
-            // if (true) { ... } → then만 출력
-            if (isFunctionDeclarationNode(self, t.b)) return emitIfVerbatim(self, t);
-            try emitStatementBody(self, t.b);
+        const kept = if (known) t.b else t.c;
+        const dropped = if (known) t.c else t.b;
+        if (isFunctionDeclarationNode(self, kept) or declaresHoistedFunction(self, dropped)) return emitIfVerbatim(self, t);
+        // `var` 는 실행되지 않는 분기에 있어도 함수 전체에 선언되므로 이름만 남긴다.
+        var hoisted = try ast_walk.hoistedNames(self.allocator, self.ast, dropped);
+        defer hoisted.deinit();
+        try bindings_emit.keepUndeclaredNames(self, &hoisted);
+        if (hoisted.variables.items.len == 0) {
+            if (!kept.isNone()) try emitStatementBody(self, kept);
             return;
         }
+        if (kept.isNone() or isElidedAlternate(self, kept)) return bindings_emit.emitBareVar(self, hoisted.variables.items);
+        // 문장 하나만 올 수 있는 자리일 수 있어 `if` 로 묶어 둔다.
+        try self.write(if (self.options.minify_whitespace) "if(" else "if (");
+        try self.emitNode(t.a);
+        try self.writeByte(')');
+        try writeSpace(self);
+        if (known) {
+            // 안쪽 `if` 가 바깥 `else` 를 가져가지 않게 한다.
+            const braces = self.ast.getNode(kept).tag != .block_statement;
+            if (braces) try self.writeByte('{');
+            try self.emitNode(kept);
+            if (braces) try self.writeByte('}');
+            try self.write(if (self.options.minify_whitespace) "else " else " else ");
+            try bindings_emit.emitBareVar(self, hoisted.variables.items);
+        } else {
+            try bindings_emit.emitBareVar(self, hoisted.variables.items);
+            try self.write(if (self.options.minify_whitespace) "else " else " else ");
+            try self.emitNode(kept);
+        }
+        return;
     }
     try emitIfVerbatim(self, t);
+}
+
+/// Outside strict code a function declared in a block is also a `var` of the enclosing function.
+fn declaresHoistedFunction(self: anytype, statement: NodeIndex) bool {
+    var hoisted = ast_walk.hoistedNames(self.allocator, self.ast, statement) catch return true;
+    defer hoisted.deinit();
+    for (hoisted.functions.items) |name| {
+        const sid = self.sourceSymbolId(name) orelse continue;
+        if (sid >= self.options.semantic_symbols.len) continue;
+        const alias = self.options.semantic_symbols[sid].annex_b_alias;
+        if (!alias.variable.isNone() and alias.state == .native) return true;
+    }
+    return false;
+}
+
+/// Dropping `statement` would lose a declaration that hoists out of it.
+fn declaresHoistedName(self: anytype, statement: NodeIndex) bool {
+    var hoisted = ast_walk.hoistedNames(self.allocator, self.ast, statement) catch return true;
+    defer hoisted.deinit();
+    bindings_emit.keepUndeclaredNames(self, &hoisted) catch return true;
+    return hoisted.variables.items.len != 0 or declaresHoistedFunction(self, statement);
 }
 
 /// #3095: `cond` 가 `?:` test(= ShortCircuitExpression 또는 그보다 tight) 자리에 그대로
@@ -1119,7 +1162,7 @@ fn isDeadIfNodeDepth(self: anytype, node_idx: NodeIndex, depth: u32) bool {
     if (n.tag != .if_statement) return false;
     const t = n.data.ternary;
     const known = evalBooleanCondition(self, t.a) orelse return false;
-    if (known) return false;
+    if (known or declaresHoistedName(self, t.b)) return false;
     if (t.c.isNone()) return true;
     return isDeadIfNodeDepth(self, t.c, depth + 1);
 }
@@ -1279,7 +1322,7 @@ pub fn emitForAwaitOf(self: anytype, node: Node) !void {
     self.in_for_init = saved_for_init;
     self.skip_var_init = saved_skip_var_init;
     try self.write(" of ");
-    try self.emitNode(t.b);
+    try self.emitExpr(t.b, .comma, .{});
     try self.writeByte(')');
     try emitStatementBody(self, t.c);
 }
@@ -1308,7 +1351,8 @@ pub fn emitForInOf(self: anytype, node: Node, keyword: []const u8) !void {
     try self.writeByte(' ');
     try self.write(keyword);
     try self.writeByte(' ');
-    try self.emitNode(t.b);
+    // The grammar allows `in a, b` but only one assignment expression after `of`.
+    if (std.mem.eql(u8, keyword, "of")) try self.emitExpr(t.b, .comma, .{}) else try self.emitNode(t.b);
     try self.writeByte(')');
     try emitStatementBody(self, t.c);
 }

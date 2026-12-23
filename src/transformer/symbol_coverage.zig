@@ -73,6 +73,16 @@ const Ctx = struct {
     name_positions: std.AutoHashMapUnmanaged(u32, void) = .empty,
     oom: bool = false,
 
+    fn ownsName(ctx: *Ctx, name: []const u8) bool {
+        const base = baseName(name);
+        const decoded = Scanner.decodeIdentifierEscapesAlloc(ctx.allocator, base) catch {
+            ctx.oom = true;
+            return false;
+        };
+        defer if (decoded.ptr != base.ptr) ctx.allocator.free(decoded);
+        return ctx.names.contains(decoded);
+    }
+
     fn markName(ctx: *Ctx, idx: NodeIndex) void {
         if (idx.isNone()) return;
         if (ctx.ast.getNode(idx).tag == .computed_property_key) return;
@@ -151,13 +161,13 @@ fn checkIdentifier(ctx: *Ctx, idx: NodeIndex, node: Node) ast_walk.WalkAction {
     const name = ctx.ast.getText(node.data.string_ref);
     const sym = if (i < ctx.symbol_ids.len) ctx.symbol_ids[i] else null;
     if (sym) |sid| {
-        if (sid >= ctx.symbols.len or !std.mem.eql(u8, baseName(exactSymbolName(ctx.ast, &ctx.symbols[sid])), baseName(name))) {
+        if (sid >= ctx.symbols.len or !Scanner.identifierNamesEqual(baseName(exactSymbolName(ctx.ast, &ctx.symbols[sid])), baseName(name))) {
             ctx.report.wrong.append(ctx.allocator, .{ .name = name, .tag = node.tag }) catch {
                 ctx.oom = true;
             };
         }
     }
-    if (!ctx.names.contains(baseName(name))) return .descend;
+    if (!ctx.ownsName(name)) return .descend;
     ctx.report.new_user_idents += 1;
     if (sym == null) ctx.report.missing.append(ctx.allocator, .{ .name = name, .tag = node.tag }) catch {
         ctx.oom = true;
@@ -176,7 +186,10 @@ pub fn check(
 ) std.mem.Allocator.Error!Report {
     var names: std.StringHashMapUnmanaged(void) = .empty;
     defer names.deinit(allocator);
-    for (symbols) |*sym| try names.put(allocator, baseName(exactSymbolName(ast, sym)), {});
+    // `x` and `\u0078` are one name, so names are compared after decoding.
+    var decoded = std.heap.ArenaAllocator.init(allocator);
+    defer decoded.deinit();
+    for (symbols) |*sym| try names.put(allocator, try Scanner.decodeIdentifierEscapesAlloc(decoded.allocator(), baseName(exactSymbolName(ast, sym))), {});
 
     var report: Report = .{};
     errdefer report.deinit(allocator);
@@ -2686,7 +2699,10 @@ const ExactCtx = struct {
         // the eval environment exists. Keep an unresolved intrinsic eval
         // external while still treating other references in that execution
         // unit as dynamic.
-        if (!ctx.isDirectEvalCallee(node) and ctx.hasDynamicNameEnvironment(node, expected.scope)) return .unknown_scope;
+        // A global read minted by a lowering names the host binding itself,
+        // like a helper read, so it needs no proof about a source name.
+        if (!ctx.isDirectEvalCallee(node) and !ctx.explicit_global_nodes.contains(node) and
+            ctx.hasDynamicNameEnvironment(node, expected.scope)) return .unknown_scope;
         if (resolveInExactScopes(ctx, name, @fromBackingInt(@intCast(expected.scope)))) |symbol_id| {
             if (!ctx.isErasedTypeOnlyImportBinding(name, symbol_id) and
                 !ctx.isErasedConstEnumExternalReference(node, name, symbol_id)) return .shadowed;
@@ -3626,10 +3642,22 @@ fn isFlowMatchDeclarationNode(ctx: *const ExactCtx, node_raw: u32) bool {
     }
 }
 
+/// A lowered class constructor keeps the class's own name as its function name.
+/// That binding still lives in the retired class scope around the function, so
+/// a parameter spelled like the class does not shadow it there.
+fn loweredClassSelfNameScope(ctx: *const ExactCtx, sid: u32, name_scope: u32) bool {
+    if (sid >= ctx.symbols.len or name_scope >= ctx.scopes.len or name_scope >= ctx.scope_maps.len) return false;
+    const symbol = ctx.symbols[sid];
+    return symbol.kind == .class_decl and ctx.scopes[name_scope].kind == .class_body and
+        symbol.scope_id.toIndex() == name_scope and !hasReachableScopeOwner(ctx, name_scope) and
+        ctx.scope_maps[name_scope].get(exactSymbolName(ctx.ast, &symbol)) == @as(?usize, sid);
+}
+
 fn functionExpressionNameBindingScope(ctx: *const ExactCtx, raw: u32, sid: u32) ?ExpectedScopeOwner {
     if (raw >= ctx.ast.nodes.items.len or ctx.ast.nodes.items[raw].tag != .binding_identifier or raw >= ctx.symbol_ids.len or ctx.symbol_ids[raw] != @as(?u32, sid)) return null;
     const owner = ctx.parent_by_node.get(raw) orelse return null;
     const name_scope = functionExpressionNameScope(ctx.ast, ctx.scope_owner_map, ctx.scopes, owner, raw) orelse return null;
+    if (loweredClassSelfNameScope(ctx, sid, name_scope)) return .{ .node = owner, .scope = name_scope };
     if (name_scope >= ctx.scopes.len or !isFunctionExpressionNameScope(ctx.ast, owner, @fromBackingInt(name_scope), ctx.scopes[name_scope].parent, ctx.symbol_ids, ctx.symbols, ctx.scopes, ctx.scope_maps)) return null;
     var declarations: usize = 0;
     for (ctx.all_references) |row| {
@@ -3956,6 +3984,33 @@ pub fn checkExactWithNamespaceMetadata(
 /// Exact post-transform audit used by the strict coverage gate. Callers must
 /// enable analyzer declaration-anchor collection before transformation and
 /// supply the source scope boundary (`0` for a freshly reanalyzed graph).
+/// The source's symbol slots as they stand in the current graph. A slot with a
+/// typed retirement is empty on purpose, so it is not reported as lost.
+pub fn checkSourceSlots(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: NodeIndex,
+    parser_node_count: u32,
+    symbol_ids: []const ?u32,
+    symbols: []const Symbol,
+    scopes: []const Scope,
+    scope_maps: []const std.StringHashMapUnmanaged(usize),
+    scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
+    references: []const Reference,
+    helper_reference_nodes: []const u32,
+    helper_scope_map: *const std.StringHashMapUnmanaged(usize),
+    unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    explicit_global_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    origins: *const std.AutoHashMapUnmanaged(u32, u32),
+    namespace_member_owners: *const std.AutoHashMapUnmanaged(u32, u32),
+    namespace_declaration_owners: *const std.AutoHashMapUnmanaged(u32, u32),
+    pre_transform_scope_count: usize,
+    erased_const_enum_external_origins: ?*const std.AutoHashMapUnmanaged(u32, u32),
+    retirements: *const @import("../semantic/source_owned_retirement.zig").Map,
+) std.mem.Allocator.Error!ExactReport {
+    return checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, erased_const_enum_external_origins, namespace_member_owners, namespace_declaration_owners, pre_transform_scope_count, true, true, retirements, null, null, null, null);
+}
+
 pub fn checkExactWithNamespaceMetadataAndDeclarationAnchors(
     allocator: std.mem.Allocator,
     ast: *const Ast,
@@ -4026,7 +4081,42 @@ pub const ExactQuietOptions = struct {
     /// mistaken for the pre-transform boundary.
     pre_transform_scope_history_event_count: ?usize = null,
     require_declaration_anchors: bool = true,
+    /// Syntax minification already ran on this graph. It removes unused locals
+    /// together with their declaration rows, including ones a lowering renamed
+    /// or created, so such a fully unused symbol is not a leaked identity.
+    minified: bool = false,
 };
+
+/// Forget symbols that minification removed completely: no declaration or use
+/// row, no live node and no published root still names them.
+fn dropRemovedOrphans(
+    allocator: std.mem.Allocator,
+    strict: *StrictReport,
+    symbols: []const Symbol,
+    symbol_ids: []const ?u32,
+    reachable: *const std.DynamicBitSet,
+    references: []const Reference,
+    root_symbols: []const u32,
+) std.mem.Allocator.Error!void {
+    var used: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer used.deinit(allocator);
+    for (references) |reference| try used.put(allocator, @backingInt(reference.symbol_id), {});
+    for (root_symbols) |raw| try used.put(allocator, raw, {});
+    var nodes = reachable.iterator(.{});
+    while (nodes.next()) |raw| {
+        if (raw >= symbol_ids.len) break;
+        if (symbol_ids[raw]) |id| try used.put(allocator, id, {});
+    }
+    var kept: usize = 0;
+    for (strict.orphan_symbol_findings.items) |finding| {
+        const symbol = symbols[finding.symbol_id];
+        if (symbol.reference_count == 0 and symbol.write_count == 0 and !used.contains(finding.symbol_id)) continue;
+        strict.orphan_symbol_findings.items[kept] = finding;
+        kept += 1;
+    }
+    strict.orphan_symbol_findings.shrinkRetainingCapacity(kept);
+    strict.orphan_symbols = kept;
+}
 
 fn scopeBoundaryMatchesHistory(
     source_scope_count: usize,
@@ -4976,6 +5066,8 @@ pub fn checkOutputNormalFormQuiet(
         @import("../semantic/source_external_origin.zig").validate(ast, parser_node_count, symbol_ids, scopes, unresolved_nodes, retirement_roots.node_scope_provenance, &frame_index);
     var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null);
     errdefer strict.deinit(allocator);
+    if (options.minified and strict.orphan_symbols != 0)
+        try dropRemovedOrphans(allocator, &strict, symbols, symbol_ids, &reachable, references, retirement_roots.symbol_ids);
     var binding_scope_proofs = try prepareBindingScopeProofs(allocator, &strict);
     defer binding_scope_proofs.deinit(allocator);
     const exact = try checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, options.erased_const_enum_external_origins, options.namespace_member_owners, options.namespace_declaration_owners, exact_scope_boundary, options.require_declaration_anchors, false, if (valid) retirements else null, if (valid) retirement_roots.node_scope_provenance else null, if (valid) if (lowered_proof) |*proof| proof else null else null, options.known_output_names, &binding_scope_proofs);
@@ -6481,7 +6573,7 @@ const PostMinifyNativeOwnerPair = struct {
 };
 
 /// Select only the native binding supplied by this graph's current AST frame.
-/// The map key is the actual function, parameter-environment or IIFE node;
+/// The map key is the actual function or IIFE node;
 /// numeric ScopeIds and SymbolIds are never compared between graphs.
 fn collectPostMinifyNativeBindings(
     allocator: std.mem.Allocator,
@@ -6537,8 +6629,11 @@ fn collectPostMinifyNativeBindings(
             try ambiguous_parameters.put(allocator, @backingInt(params), {});
         entry.value_ptr.* = raw;
     }
-    const Frame = struct { node: u32, carrier: u32 };
-    var scope_frames: std.AutoHashMapUnmanaged(u32, Frame) = .empty;
+    var owned_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer owned_scopes.deinit(allocator);
+    var owner_values = graph.scope_owner_map.valueIterator();
+    while (owner_values.next()) |scope| try owned_scopes.put(allocator, scope.*, {});
+    var scope_frames: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer scope_frames.deinit(allocator);
     for (reachable) |raw| {
         if (raw >= ast.nodes.items.len) continue;
@@ -6546,7 +6641,6 @@ fn collectPostMinifyNativeBindings(
         const body_scope = graph.scope_owner_map.get(raw) orelse continue;
         if (body_scope >= graph.scopes.len or graph.scopes[body_scope].kind != .function) continue;
         var scope = body_scope;
-        var carrier = raw;
         switch (node.tag) {
             .function_declaration, .function_expression, .function, .method_definition => {
                 if (!ast.hasExtra(node.data.extra, 1)) continue;
@@ -6554,12 +6648,20 @@ fn collectPostMinifyNativeBindings(
                 if (!params.isNone()) {
                     if (@backingInt(params) >= ast.nodes.items.len or ast.getNode(params).tag != .formal_parameters or
                         ambiguous_parameters.contains(@backingInt(params))) continue;
+                    // An unowned function scope between the body and its surroundings is a
+                    // parameter environment that lost its list, not a missing one.
+                    const outer = graph.scopes[body_scope].parent;
+                    if (!graph.scope_owner_map.contains(@backingInt(params)) and !outer.isNone() and
+                        outer.toIndex() < graph.scopes.len and graph.scopes[outer.toIndex()].kind == .function and
+                        !owned_scopes.contains(@backingInt(outer))) continue;
                     if (graph.scope_owner_map.get(@backingInt(params))) |parameter_scope| {
                         if (parameter_scope >= graph.scopes.len or parameter_scope == body_scope or
                             graph.scopes[parameter_scope].kind != .function or
                             @backingInt(graph.scopes[body_scope].parent) != parameter_scope) continue;
+                        // Lowering can leave this environment around a list that
+                        // no longer needs one; fresh analysis then puts the same
+                        // engine on the function. Both belong to this function.
                         scope = parameter_scope;
-                        carrier = @backingInt(params);
                     }
                 }
             },
@@ -6580,16 +6682,16 @@ fn collectPostMinifyNativeBindings(
             else => continue,
         }
         const frame = try scope_frames.getOrPut(allocator, scope);
-        if (frame.found_existing and frame.value_ptr.node != raw)
+        if (frame.found_existing and frame.value_ptr.* != raw)
             try invalid_scopes.put(allocator, scope, {});
-        frame.value_ptr.* = .{ .node = raw, .carrier = carrier };
+        frame.value_ptr.* = raw;
     }
     var frames = scope_frames.iterator();
     while (frames.next()) |entry| {
         const scope = entry.key_ptr.*;
         if (invalid_scopes.contains(scope)) continue;
         const engine = engines.get(scope) orelse continue;
-        try result.put(allocator, entry.value_ptr.carrier, engine);
+        try result.put(allocator, entry.value_ptr.*, engine);
     }
     return result;
 }
@@ -6844,7 +6946,7 @@ fn checkPostMinifyImpl(
                 resolved_symbol.synthetic_name
             else
                 ast.getText(resolved_symbol.name);
-            if (!std.mem.eql(u8, actual_name, resolved_name)) continue;
+            if (!Scanner.identifierNamesEqual(actual_name, resolved_name)) continue;
             const resolved_id: u32 = @intCast(resolved_raw);
             try bound_actual_ids.put(allocator, actual_id, {});
             try binding_pairs.put(allocator, (@as(u64, actual_id) << 32) | resolved_id, {});
@@ -6925,7 +7027,7 @@ fn checkPostMinifyImpl(
                     else
                         ast.getText(actual_symbol.name);
                     const current_name = ast.getText(ast.nodes.items[raw].data.string_ref);
-                    if (std.mem.eql(u8, baseName(expected_name), baseName(current_name))) {
+                    if (Scanner.identifierNamesEqual(baseName(expected_name), baseName(current_name))) {
                         report.preserved_transform_references += 1;
                         continue;
                     }
@@ -7454,7 +7556,7 @@ const StrictCtx = struct {
         const trace = self.node_scopes.get(raw);
         const reference = self.references.get(raw);
         const is_binding = node.tag == .binding_identifier or if (self.output_binding_nodes) |bindings| bindings.contains(raw) else false;
-        const status = self.classify(raw, node, name, sid, trace, reference, is_binding);
+        const status = self.classify(raw, name, sid, trace, reference, is_binding);
         self.report.counts[@backingInt(status)] += 1;
         if (marked) self.report.marked_synthetic += 1;
         self.report.findings.append(self.allocator, .{
@@ -7498,7 +7600,6 @@ const StrictCtx = struct {
     fn classify(
         self: *const StrictCtx,
         raw: u32,
-        node: Node,
         name: []const u8,
         sid: ?u32,
         trace: ?ScopeTrace,
@@ -7532,18 +7633,11 @@ const StrictCtx = struct {
         else
             self.ast.getText(symbol.name);
         if (self.include_source_identifiers) {
-            const node_is_value = node.data.string_ref.start & Ast.STRING_TABLE_BIT != 0;
-            const symbol_is_value = (symbol.synthetic_kind != .enum_iife_parameter and symbol.synthetic_name.len > 0) or symbol.name.start & Ast.STRING_TABLE_BIT != 0;
-            const matches = if (node_is_value and symbol_is_value)
-                std.mem.eql(u8, name, symbol_name)
-            else if (node_is_value)
-                Scanner.identifierValueEquals(symbol_name, name)
-            else if (symbol_is_value)
-                Scanner.identifierValueEquals(name, symbol_name)
-            else
-                Scanner.identifierNamesEqual(name, symbol_name);
-            const matches_override = if (output_override) |alias| if (node_is_value) std.mem.eql(u8, name, alias) else Scanner.identifierValueEquals(name, alias) else false;
-            if (!matches and !matches_override) return .name_mismatch;
+            // Escaped and plain spellings denote one name wherever they are stored:
+            // `\u0042ox` and `Box` bind and resolve identically in the output.
+            const matches = Scanner.identifierNamesEqual(name, symbol_name) or
+                if (output_override) |alias| Scanner.identifierNamesEqual(name, alias) else false;
+            if (!matches) return .name_mismatch;
         } else if (!std.mem.eql(u8, baseName(name), baseName(symbol_name))) return .name_mismatch;
 
         if (is_binding) {

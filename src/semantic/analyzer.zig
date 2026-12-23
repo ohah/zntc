@@ -960,11 +960,13 @@ pub const SemanticAnalyzer = struct {
                 // function-environment binding (including mapped arguments).
                 // Non-simple parameters live in a different scope and cannot
                 // enter this exact current-scope reuse path.
-                const same_parameter_function = !is_function_expression_name and kind == .function_decl and
+                const same_parameter_function = !is_function_expression_name and kind.isFunctionLike() and
                     existing.kind == .parameter and !target_scope.isNone() and
                     self.scopes.items[target_scope.toIndex()].kind.isVarScope();
+                // 느슨한 모드의 `function f(a, a) {}` 는 바인딩이 하나이고 마지막 인자가 값이 된다.
+                const same_parameter = kind == .parameter and existing.kind == .parameter;
                 if ((kind == .variable_var and (existing.kind == .parameter or existing.kind == .variable_var)) or
-                    same_var_scope_function or same_parameter_function)
+                    same_var_scope_function or same_parameter_function or same_parameter)
                 {
                     if (self.findSymbolIndexInScope(target_scope, name_text)) |existing_sym_idx| {
                         if (node_idx) |ni| {
@@ -1194,20 +1196,14 @@ pub const SemanticAnalyzer = struct {
             if (existing == .parameter and new == .parameter and !self.isCurrentStrict()) {
                 return true;
             }
-            // sloppy mode var scope에서 function/var 재선언 허용 (ECMAScript B.3.2-B.3.5):
-            // function + function, var + function, function + var 조합. Annex B 는 sloppy
-            // 전용이므로 현재 스코프 기준(class body strict 상속 반영)으로 판단한다.
-            if (!self.isCurrentStrict()) {
-                const is_fn_fn = existing.isFunctionLike() and new.isFunctionLike();
-                const is_var_fn = (existing == .variable_var and new.isFunctionLike()) or
-                    (existing.isFunctionLike() and new == .variable_var);
-                if (is_fn_fn or is_var_fn) {
-                    const in_var_scope = if (!target_scope.isNone())
-                        self.scopes.items[target_scope.toIndex()].kind.isVarScope()
-                    else
-                        false;
-                    if (in_var_scope) return true;
-                }
+            // 함수 본문과 스크립트 최상위의 함수 선언은 var 처럼 취급한다(TopLevelVarDeclaredNames).
+            // async/generator 도 같고 strict 여부와 무관하므로 매개변수·var·함수와 이름이 겹쳐도 된다.
+            // 모듈 최상위의 함수 선언만 lexical 이다.
+            const existing_var_like = existing.isFunctionLike() or existing == .variable_var or existing == .parameter;
+            const new_var_like = new.isFunctionLike() or new == .variable_var;
+            if (existing_var_like and new_var_like and !target_scope.isNone()) {
+                const kind = self.scopes.items[target_scope.toIndex()].kind;
+                if (kind.isVarScope() and kind != .module) return true;
             }
             return false;
         }
@@ -1708,16 +1704,21 @@ pub const SemanticAnalyzer = struct {
                 if (sid >= self.symbols.items.len) return;
                 const symbol = self.symbols.items[sid];
                 if (symbol.kind != .variable_var and !symbol.kind.isFunctionLike()) return;
-                if (symbol.kind.isFunctionLike()) {
+                if (symbol.kind.isFunctionLike() or symbol.name.start != node.span.start) {
                     // Generated trees can intern equal spellings into one span.
                     // The exact variable node, not that span, owns this row.
-                    for (self.references.items) |reference| {
-                        if (@backingInt(reference.symbol_id) == sid and reference.flags.declare and reference.declaration_node_index == idx) return;
+                    // A var that took over the anchor of a hoisted block
+                    // function already has it.
+                    var pending: ?*symbol_mod.Reference = null;
+                    for (self.references.items) |*reference| {
+                        if (@backingInt(reference.symbol_id) != sid or !reference.flags.declare) continue;
+                        if (reference.declaration_node_index == idx) return;
+                        if (pending == null and symbol.kind == .variable_var and reference.declaration_node_index.isNone()) pending = reference;
                     }
-                    self.recordDeclareRef(sid, symbol.scope_id, ni);
-                    return;
-                }
-                if (symbol.name.start != node.span.start) {
+                    if (pending) |reference| {
+                        reference.declaration_node_index = idx;
+                        return;
+                    }
                     self.recordDeclareRef(sid, symbol.scope_id, ni);
                     return;
                 }
@@ -3290,7 +3291,7 @@ pub const SemanticAnalyzer = struct {
     }
 
     /// function flags → SymbolKind 변환.
-    fn functionSymbolKind(flags: u32) SymbolKind {
+    pub fn functionSymbolKind(flags: u32) SymbolKind {
         const FnFlags = ast_mod.FunctionFlags;
         const is_async = (flags & FnFlags.is_async) != 0;
         const is_generator = (flags & FnFlags.is_generator) != 0;
@@ -4801,7 +4802,7 @@ pub const SemanticAnalyzer = struct {
             symbol.scope_id == self.current_scope and symbol.origin_scope == self.current_scope)
         {
             const role = @import("annex_b_function.zig").forSymbol(self.symbols.items, @fromBackingInt(symbol_id)) catch return false;
-            if (role) |native| if (native.state == .native) {
+            if (role == null or role.?.state == .native) {
                 var anchors: usize = 0;
                 for (self.references.items) |reference| {
                     if (@backingInt(reference.symbol_id) == symbol_id and reference.scope_id == self.current_scope and
@@ -4809,7 +4810,7 @@ pub const SemanticAnalyzer = struct {
                         std.meta.eql(reference.flags, @as(symbol_mod.ReferenceFlags, .{ .declare = true }))) anchors += 1;
                 }
                 if (anchors == 1) return true;
-            };
+            }
         }
         return symbol.kind.isFunctionLike() and symbol.scope_id == self.current_scope and
             symbol.origin_scope == self.current_scope and
@@ -5242,6 +5243,19 @@ pub const SemanticAnalyzer = struct {
             try self.visitNode(decl_idx);
             if (!decl_idx.isNone() and @backingInt(decl_idx) < self.ast.nodes.items.len) {
                 self.markExportedDeclSymbols(self.ast.getNode(decl_idx));
+            }
+            // `export { local as name }` is emitted as `namespace.name = local`.
+            if (source_idx.isNone() and specs_start + specs_len <= extras.len) {
+                for (specs_start..specs_start + specs_len) |slot| {
+                    const spec_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[slot]));
+                    if (spec_idx.isNone() or @backingInt(spec_idx) >= self.ast.nodes.items.len) continue;
+                    const spec = self.ast.getNode(spec_idx);
+                    if (spec.tag != .export_specifier or (spec.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) != 0) continue;
+                    const local_idx = spec.data.binary.left;
+                    if (local_idx.isNone() or @backingInt(local_idx) >= self.ast.nodes.items.len) continue;
+                    const local = self.ast.getNode(local_idx);
+                    if (local.tag != .string_literal) self.resolveIdentifier(self.ast.getText(local.span), local_idx, .{ .read = true });
+                }
             }
             return;
         }

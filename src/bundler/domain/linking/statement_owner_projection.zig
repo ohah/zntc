@@ -82,6 +82,12 @@ fn projectSourceTsDeclarationContexts(
     }
 }
 
+/// Top-level vars live in the program scope, or in the function that wraps a
+/// parsed CommonJS module. Neither has an owner node inside a statement.
+fn isProgramVarScope(scopes: anytype, scope: @import("../../../semantic/scope.zig").ScopeId) bool {
+    return scopes[scope.toIndex()].kind != .function or scope == scopes[0].parent;
+}
+
 // Native Annex B creates a var-entry declaration without a source binding leaf.
 // Only a reachable declaration's existing typed alias can select that entry.
 fn projectNativeAnnexBEntries(
@@ -105,7 +111,8 @@ fn projectNativeAnnexBEntries(
     const Binding = struct { lexical: u32, scope: ScopeId, rows: usize = 0 };
     var bindings: std.AutoHashMapUnmanaged(u32, Binding) = .empty;
     defer bindings.deinit(allocator);
-    var aliases: std.AutoHashMapUnmanaged(u32, ScopeId) = .empty;
+    const Alias = struct { scope: ScopeId, first_declaration: Context };
+    var aliases: std.AutoHashMapUnmanaged(u32, Alias) = .empty;
     defer aliases.deinit(allocator);
     var wanted: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer wanted.deinit(allocator);
@@ -123,7 +130,7 @@ fn projectNativeAnnexBEntries(
             ast.getText(semantic.symbols.items[variable].name),
         )) return false;
         const variable_scope = semantic.symbols.items[variable].scope_id;
-        if (variable_scope.isNone() or variable_scope.toIndex() >= semantic.scopes.len or semantic.scopes[variable_scope.toIndex()].kind != .function) return false;
+        if (variable_scope.isNone() or variable_scope.toIndex() >= semantic.scopes.len or !semantic.scopes[variable_scope.toIndex()].kind.isVarScope()) return false;
         var owner = semantic.symbols.items[lexical].scope_id;
         var hops: usize = 0;
         while (!owner.isNone() and hops < semantic.scopes.len) : (hops += 1) {
@@ -137,16 +144,21 @@ fn projectNativeAnnexBEntries(
         if (slot.found_existing) return false;
         slot.value_ptr.* = .{ .lexical = lexical, .scope = semantic.symbols.items[lexical].scope_id };
         const alias = try aliases.getOrPut(allocator, variable);
-        if (alias.found_existing and alias.value_ptr.* != variable_scope) return false;
-        alias.value_ptr.* = variable_scope;
-        try wanted.put(allocator, @backingInt(variable_scope), {});
+        if (!alias.found_existing) {
+            alias.value_ptr.* = .{ .scope = variable_scope, .first_declaration = context.? };
+        } else if (alias.value_ptr.scope != variable_scope) {
+            return false;
+        } else if (context.?.stmt_idx < alias.value_ptr.first_declaration.stmt_idx) {
+            alias.value_ptr.first_declaration = context.?;
+        }
+        if (!isProgramVarScope(semantic.scopes, variable_scope)) try wanted.put(allocator, @backingInt(variable_scope), {});
     }
     if (aliases.count() == 0) return true;
     for (semantic.references) |reference| {
         const sid = @backingInt(reference.symbol_id);
         if (!reference.flags.declare) continue;
         if (reference.declaration_node_index.isNone()) {
-            if (aliases.get(sid)) |scope| if (reference.scope_id != scope) return false;
+            if (aliases.get(sid)) |alias| if (reference.scope_id != alias.scope) return false;
             continue;
         }
         const binding = bindings.getPtr(@backingInt(reference.declaration_node_index)) orelse continue;
@@ -174,7 +186,14 @@ fn projectNativeAnnexBEntries(
     }
     var entries = aliases.iterator();
     while (entries.next()) |entry| {
-        const context = (actual.get(@backingInt(entry.value_ptr.*)) orelse return false).context;
+        const alias = entry.value_ptr.*;
+        // The program has no owner node inside a statement. Its binding is
+        // declared by the first top-level statement that holds a declaration;
+        // later ones are found through their own alias rows.
+        const context: Context = if (isProgramVarScope(semantic.scopes, alias.scope)) .{
+            .stmt_idx = alias.first_declaration.stmt_idx,
+            .scope_stmt_idx = alias.first_declaration.stmt_idx,
+        } else (actual.get(@backingInt(alias.scope)) orelse return false).context;
         const slot = anchorless.getPtr(entry.key_ptr.*) orelse return false;
         if (slot.*) |previous| if (!std.meta.eql(previous, context)) return false;
         slot.* = context;

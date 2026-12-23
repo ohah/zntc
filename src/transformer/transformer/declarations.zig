@@ -302,8 +302,12 @@ pub fn visitFunction(self: *Transformer, node: Node, source_idx: NodeIndex) Erro
     // ES2015 arrow this/arguments 캡처: 이 함수 안의 arrow가 this/arguments를 사용했으면
     // var _this = this; / var _arguments = arguments; 를 바디 앞에 삽입.
     const needs_new_target_capture = self.hasLexicalCapture(capture_frame.active_frame, .new_target_value);
-    if ((self.options.unsupported.arrow or @import("../live_arguments.zig").ownerCell(self) != null) and !new_body.isNone() and
-        (self.needs_this_var or self.needs_arguments_var or needs_new_target_capture))
+    // A native async arrow keeps its own capture frame, so a read of this
+    // function's `arguments` in there does not set `needs_arguments_var` here.
+    const owns_live_arguments = @import("../live_arguments.zig").owesDeclaration(self);
+    const needs_arguments_capture = self.needs_arguments_var or owns_live_arguments;
+    if ((self.options.unsupported.arrow or owns_live_arguments) and !new_body.isNone() and
+        (self.needs_this_var or needs_arguments_capture or needs_new_target_capture))
     {
         var capture_stmts: [3]NodeIndex = undefined;
         var capture_count: usize = 0;
@@ -318,7 +322,7 @@ pub fn visitFunction(self: *Transformer, node: Node, source_idx: NodeIndex) Erro
             try self.bindLexicalCapture(capture_stmts[capture_count], .this_value);
             capture_count += 1;
         }
-        if (self.needs_arguments_var) {
+        if (needs_arguments_capture) {
             capture_stmts[capture_count] = try es_helpers.makeArgumentsCaptureDeclaration(self, node.span);
             capture_count += 1;
         }
@@ -579,7 +583,7 @@ fn hasDeferredNativeSuper(self: *Transformer, root: NodeIndex) Error!bool {
 fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeId, to: ScopeId) Error!void {
     if (!self.semantic_edit_enabled or from == to) return;
     const editor = &self.semantic_editor.?;
-    const Saved = struct { node: NodeIndex, origin: @import("../native_constructor_guard.zig").ReferenceOrigin };
+    const Saved = struct { node: NodeIndex, scope: ScopeId, origin: @import("../native_constructor_guard.zig").ReferenceOrigin };
     var origins: std.ArrayList(Saved) = .empty;
     defer origins.deinit(self.allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;
@@ -590,9 +594,9 @@ fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeI
         const raw = @backingInt(index);
         if (self.native_constructor_reference_origins.get(raw)) |origin| {
             const row = (editor.referenceForNode(index) catch @panic("initializer reference index is invalid")) orelse @panic("initializer origin lost its reference");
-            if (row.symbol_id != origin.symbol_id or row.scope_id != origin.scope or !std.meta.eql(row.flags, origin.flags))
+            if (row.symbol_id != origin.symbol_id or !std.meta.eql(row.flags, origin.flags))
                 @panic("initializer placement changed its creation identity");
-            try origins.append(self.allocator, .{ .node = index, .origin = origin });
+            try origins.append(self.allocator, .{ .node = index, .scope = row.scope_id, .origin = origin });
         }
         if (self.exact_output_ref_scope_ids.getPtr(raw)) |scope| {
             if (scope.* == @backingInt(from)) scope.* = @backingInt(to);
@@ -603,11 +607,10 @@ fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeI
     try @import("../class_strict_context.zig").moveSourceReferences(self, statement, from, from, to);
     try self.reparentGeneratedBodyScopes(from, to, statement);
     for (origins.items) |saved| {
-        const expected = if (saved.origin.scope == from) to else saved.origin.scope;
+        const expected = if (saved.scope == from) to else saved.scope;
         const row = (editor.referenceForNode(saved.node) catch @panic("initializer moved reference index is invalid")) orelse @panic("initializer placement dropped its reference");
         if (row.symbol_id != saved.origin.symbol_id or row.scope_id != expected or !std.meta.eql(row.flags, saved.origin.flags))
             @panic("initializer placement lost its exact identity");
-        try @import("../native_constructor_guard.zig").recordReference(self, saved.node, saved.origin.symbol_id, expected, saved.origin.flags);
     }
 }
 
@@ -921,7 +924,7 @@ fn assembleSuperSites(self: *Transformer, body: NodeIndex, statements: []const N
             if (@backingInt(row.symbol_id) != id or !row.flags.write or row.scope_id != site.scope or editor.symbols.items[id].scope_id != self.current_scope)
                 @panic("native super alias changed its actual constructor role");
             const read = try es_helpers.makeTempRefFromIdentity(self, .{ .span = self.ast.getNode(site.alias).data.string_ref, .symbol_id = @fromBackingInt(id), .owner_scope = self.current_scope, .reference_scope = site.scope }, original.span, .{ .read = true });
-            try @import("../native_constructor_guard.zig").recordReference(self, read, @fromBackingInt(id), site.scope, .{ .read = true });
+            try @import("../native_constructor_guard.zig").recordReference(self, read, @fromBackingInt(id), .{ .read = true });
             break :blk read;
         };
         try expressions.append(self.allocator, result);
@@ -989,12 +992,15 @@ pub fn insertStatementsAfterSuper(self: *Transformer, body_idx: NodeIndex, stmts
 }
 
 pub fn prependStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: []const NodeIndex) Error!NodeIndex {
+    // `stmts` 가 scratch 의 일부일 수 있다. 아래에서 scratch 를 늘리면 옮겨지므로 먼저 복사한다.
+    const added = try self.allocator.dupe(NodeIndex, stmts);
+    defer self.allocator.free(added);
     const body = self.ast.getNode(body_idx);
     if (body.tag != .block_statement and body.tag != .program and body.tag != .function_body) {
         // 단일 문(non-block)이면 블록으로 감싸서 prepend
         const scratch_top = self.scratch.items.len;
         defer self.scratch.shrinkRetainingCapacity(scratch_top);
-        for (stmts) |stmt| {
+        for (added) |stmt| {
             try self.scratch.append(self.allocator, stmt);
         }
         try self.scratch.append(self.allocator, body_idx);
@@ -1010,7 +1016,7 @@ pub fn prependStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: [
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
-    for (stmts) |stmt| {
+    for (added) |stmt| {
         try self.scratch.append(self.allocator, stmt);
     }
 
@@ -1031,12 +1037,15 @@ pub fn prependStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: [
 /// coordinates. `var` bindings are function-scoped regardless of their
 /// textual position in the body.
 pub fn appendStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: []const NodeIndex) Error!NodeIndex {
+    // `stmts` 가 scratch 의 일부일 수 있다. 아래에서 scratch 를 늘리면 옮겨지므로 먼저 복사한다.
+    const added = try self.allocator.dupe(NodeIndex, stmts);
+    defer self.allocator.free(added);
     const body = self.ast.getNode(body_idx);
     if (body.tag != .block_statement and body.tag != .program and body.tag != .function_body) {
         const scratch_top = self.scratch.items.len;
         defer self.scratch.shrinkRetainingCapacity(scratch_top);
         try self.scratch.append(self.allocator, body_idx);
-        for (stmts) |stmt| try self.scratch.append(self.allocator, stmt);
+        for (added) |stmt| try self.scratch.append(self.allocator, stmt);
         const new_list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
         return self.ast.addNode(.{ .tag = .block_statement, .span = body.span, .data = .{ .list = new_list } });
     }
@@ -1046,7 +1055,7 @@ pub fn appendStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: []
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
     const old_stmts = self.ast.extra_data.items[old_list.start .. old_list.start + old_list.len];
     for (old_stmts) |raw_idx| try self.scratch.append(self.allocator, @fromBackingInt(@intCast(raw_idx)));
-    for (stmts) |stmt| try self.scratch.append(self.allocator, stmt);
+    for (added) |stmt| try self.scratch.append(self.allocator, stmt);
     const new_list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
     return self.ast.addNode(.{ .tag = body.tag, .span = body.span, .data = .{ .list = new_list } });
 }
@@ -1097,6 +1106,14 @@ pub fn lowerNewTarget(self: *Transformer, span: Span) Error!NodeIndex {
     };
 }
 
+fn readsBinding(self: *Transformer, root: NodeIndex, binding: NodeIndex) Error!bool {
+    const symbol = self.getSymbolIdAt(binding) orelse return false;
+    const references = try @import("../../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, root);
+    defer self.allocator.free(references);
+    for (references) |reference| if (self.getSymbolIdAt(reference) == symbol) return true;
+    return false;
+}
+
 /// `const X = class {…}` 의 익명 클래스에 `X` 라는 이름을 붙인 사본을 돌려준다 (#4723).
 ///
 /// 클래스를 낮추면(static field 를 밖으로 빼며 IIFE·temp 이름을 쓰거나, computed 키를
@@ -1113,6 +1130,9 @@ fn nameAnonymousConstClass(self: *Transformer, binding_idx: NodeIndex, init_idx:
     if (!self.readNodeIdx(init.data.extra, ast_mod.ClassExtra.name).isNone()) return init_idx;
     const binding = self.ast.getNode(binding_idx);
     if (binding.tag != .binding_identifier) return init_idx;
+    // 클래스가 `X` 를 읽으면 그 읽기는 바깥 `X` 의 것이다 — 초기화 전에는 ReferenceError 를
+    // 내야 한다. 안쪽에 같은 이름을 두면 가려지므로 `let` 처럼 따로 지은 이름을 쓴다.
+    if (try readsBinding(self, init_idx, binding_idx)) return init_idx;
 
     var slots: [8]u32 = undefined;
     for (0..8) |k| slots[k] = self.ast.extra_data.items[init.data.extra + k];

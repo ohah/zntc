@@ -31,6 +31,7 @@ const purity = @import("../bundler/domain/analysis/purity.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const numeric = @import("minify/numeric.zig");
 const unused_expr = @import("minify/unused_expr.zig");
+const hoisted_vars = @import("minify/hoisted_vars.zig");
 const string_escape = @import("../string_escape.zig");
 const Trace = @import("../bundler/ports/runtime.zig").Trace;
 const module_parser = @import("../parser/module.zig");
@@ -110,6 +111,8 @@ pub const MinifyCtx = struct {
     /// (sym.isExported()==false + intra-module ref==0 + pure init) 은 안전하게
     /// elide 가능. caller (emitter) 가 `shaker != null` 일 때만 true 세팅.
     allow_top_level_dead: bool = false,
+    /// Top-level `var`s of a script are properties of the global object, which other scripts read.
+    keep_script_globals: bool = false,
     /// An anonymous function or class takes its `.name` from the binding it
     /// initializes; inlining it into the read site leaves it unnamed. Only
     /// identifier mangling without keep-names already gives up `.name`.
@@ -313,6 +316,7 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     }
 
     // for-loop binding 은 fold passes 가 새로 만들지 않아 iter-invariant — 미리 1회만 수집.
+    // (죽은 분기 대신 남기는 `var x;` 는 새 노드지만 loop header 가 아니다.)
     var skip_for_binding: ?std.DynamicBitSet = null;
     defer if (skip_for_binding) |*b| b.deinit();
     if (ctx.hasSemantic()) {
@@ -378,6 +382,8 @@ fn runOnce(
     scratch: std.mem.Allocator,
 ) bool {
     var changed = false;
+    var hoisted: hoisted_vars.HoistedVars = .{ .scratch = scratch, .root = root };
+    defer hoisted.deinit();
     var i: u32 = 0;
     while (i < ast.nodes.items.len) : (i += 1) {
         if (!isLiveMinifyNode(live_nodes, i)) continue;
@@ -391,8 +397,8 @@ fn runOnce(
             .unary_expression => foldUnary(ast, ctx, i, node, &changed),
             .call_expression => foldCall(ast, ctx, i, node, &changed),
             .conditional_expression => foldConditional(ast, ctx, i, node, &changed),
-            .if_statement => foldIf(ast, ctx, i, node, &changed),
-            .while_statement => foldWhile(ast, ctx, i, node, &changed),
+            .if_statement => foldIf(ast, ctx, i, node, &hoisted, &changed),
+            .while_statement => foldWhile(ast, ctx, i, node, &hoisted, &changed),
             .sequence_expression => {
                 // bitset alloc 실패 시 보수적으로 모든 sequence 를 protected 로 — `(0,eval)()` 같은
                 // callee 자리 sequence 를 잘못 unwrap 해서 indirect→direct eval 로 의미 바꾸느니
@@ -565,12 +571,22 @@ fn removeDeadStores(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.Dyn
         if (sid < shorthand_ref_syms.capacity()) shorthand_ref_syms.set(sid);
     }
 
+    var catch_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer catch_names.deinit(scratch);
+    for (ctx.symbols) |*sym| {
+        if (sym.kind == .catch_binding) catch_names.put(scratch, declaredName(ast, sym), {}) catch return;
+    }
+
     for (ast.nodes.items, 0..) |node, i| {
         if (node.tag != .variable_declaration) continue;
-        if (skip.isSet(i)) continue;
+        if (i < skip.capacity() and skip.isSet(i)) continue;
         if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
-        tryRemoveDeadDecl(ast, ctx, @intCast(i), node, changed, &shorthand_ref_syms);
+        tryRemoveDeadDecl(ast, ctx, @intCast(i), node, changed, &shorthand_ref_syms, &catch_names);
     }
+}
+
+fn declaredName(ast: *const Ast, sym: *const symbol_mod.Symbol) []const u8 {
+    return if (sym.synthetic_name.len != 0) sym.synthetic_name else ast.getText(sym.name);
 }
 
 /// for-loop (for / for-in / for-of / for-await-of) 의 init/left 자리에 있는
@@ -604,7 +620,7 @@ fn markForLoopBindings(ast: *const Ast, skip: *std.DynamicBitSet) void {
     }
 }
 
-fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool, shorthand_ref_syms: *const std.DynamicBitSet) void {
+fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool, shorthand_ref_syms: *const std.DynamicBitSet, catch_names: *const std.StringHashMapUnmanaged(void)) void {
     const kind = ast.variableDeclarationKind(node);
     // `using` / `await using`: Symbol.dispose 호출 side-effect → 보존
     if (kind.isUsing()) return;
@@ -674,6 +690,17 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
     // ref_deltas 가 이번 emit 에서 감산된 양을 반영.
     if (ctx.effectiveRefCount(sym_id) != 0 or sym.write_count != 0) return;
 
+    if (blocksFunctionHoisting(ast, ctx, sym)) return;
+
+    // `function f(x) { var x = 2; return arguments[0] }`: 매개변수를 다시 선언한 초기값은
+    // `arguments` 로 읽힌다.
+    if (sym.kind == .parameter and !init_idx.isNone()) return;
+    // `catch (e) { var e = 2; f(e) }`: 선언은 함수에 속하지만 초기값은 `catch` 의 `e` 에 쓴다.
+    if (kind == .@"var" and !init_idx.isNone() and catch_names.count() != 0) {
+        const name = declaredName(ast, &sym);
+        if (catch_names.contains(name) or std.mem.indexOfScalar(u8, name, '\\') != null) return;
+    }
+
     // shorthand object property `{ x }` 의 key(=value) 위치 identifier_reference 는
     // inline 패스가 의도적으로 rewrite 하지 않는다 (markForbiddenInlineSites — replace
     // 하면 `{[1,2,3]}` 같은 잘못된 구문). 그 ref 는 emit 에 그대로 살아남는데,
@@ -704,6 +731,29 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
         .span = node.span,
         .data = .{ .none = 0 },
     }, changed);
+}
+
+/// sloppy 코드의 블록 함수는 바깥 함수의 `var` 로도 끌어올려진다. 그 사이 블록에 같은 이름의
+/// `let`/`const` 가 있으면 끌어올리지 않으므로, 안 쓰이는 선언이라도 지우면 의미가 바뀐다:
+/// `{ let x = 1; { function x() {} } } typeof x` 는 "undefined" 여야 한다.
+fn blocksFunctionHoisting(ast: *const Ast, ctx: MinifyCtx, sym: symbol_mod.Symbol) bool {
+    if (sym.kind != .variable_let and sym.kind != .variable_const) return false;
+    const owner = sym.scope_id;
+    if (owner.isNone() or owner.toIndex() >= ctx.scopes.len) return false;
+    const block = ctx.scopes[owner.toIndex()];
+    if (block.is_strict or block.kind.isVarScope()) return false;
+    const name = sym.nameText(ast.source);
+    for (ctx.symbols) |candidate| {
+        if (candidate.kind != .function_decl or candidate.scope_id == owner or
+            !std.mem.eql(u8, candidate.nameText(ast.source), name)) continue;
+        var scope = candidate.scope_id;
+        while (!scope.isNone() and scope.toIndex() < ctx.scopes.len and scope != owner) {
+            if (ctx.scopes[scope.toIndex()].kind.isVarScope()) break;
+            scope = ctx.scopes[scope.toIndex()].parent;
+        }
+        if (scope == owner) return true;
+    }
+    return false;
 }
 
 /// N RFC (#3267) audit 누적기 — `dead_toplevel_audit` 활성 시 minify pass 동안
@@ -883,6 +933,8 @@ const InlineSites = struct {
     built: bool = false,
     /// 노드 → 가장 가까운 함수/클래스 경계 노드 (`none_owner` 는 최상위).
     owner: []u32 = &.{},
+    /// 노드 → 자신을 여러 번 평가할 수 있는 가장 가까운 함수·클래스·반복문 (`none_owner` 는 최상위).
+    repeat: []u32 = &.{},
     /// 문장 노드 → 그 문장을 담은 목록 노드 (program/block/static block). 아니면 `none_owner`.
     stmt_parent: []u32 = &.{},
 
@@ -890,6 +942,7 @@ const InlineSites = struct {
 
     fn deinit(self: *InlineSites, scratch: std.mem.Allocator) void {
         if (self.owner.len > 0) scratch.free(self.owner);
+        if (self.repeat.len > 0) scratch.free(self.repeat);
         if (self.stmt_parent.len > 0) scratch.free(self.stmt_parent);
     }
 
@@ -907,9 +960,21 @@ const InlineSites = struct {
         };
     }
 
+    fn isLoop(tag: Node.Tag) bool {
+        return switch (tag) {
+            .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .while_statement, .do_while_statement => true,
+            else => false,
+        };
+    }
+
     fn build(self: *InlineSites, ast: *const Ast, scratch: std.mem.Allocator) bool {
         if (self.built) return self.owner.len > 0;
         self.built = true;
+        self.fill(ast, scratch) catch return false;
+        return self.owner.len > 0;
+    }
+
+    fn fill(self: *InlineSites, ast: *const Ast, scratch: std.mem.Allocator) std.mem.Allocator.Error!void {
         var root = self.root;
         if (root.isNone()) {
             // 루트를 모르는 호출(유닛 테스트 등) — 마지막 program 노드를 루트로 쓴다.
@@ -921,37 +986,33 @@ const InlineSites = struct {
                     break;
                 }
             }
-            if (root.isNone()) return false;
+            if (root.isNone()) return;
         }
         const len = ast.nodes.items.len;
-        const owner = scratch.alloc(u32, len) catch return false;
-        const stmt_parent = scratch.alloc(u32, len) catch {
-            scratch.free(owner);
-            return false;
-        };
+        const owner = try scratch.alloc(u32, len);
+        errdefer scratch.free(owner);
+        const repeat = try scratch.alloc(u32, len);
+        errdefer scratch.free(repeat);
+        const stmt_parent = try scratch.alloc(u32, len);
+        errdefer scratch.free(stmt_parent);
         @memset(owner, none_owner);
+        @memset(repeat, none_owner);
         @memset(stmt_parent, none_owner);
-        var visited = std.DynamicBitSet.initEmpty(scratch, len) catch {
-            scratch.free(owner);
-            scratch.free(stmt_parent);
-            return false;
-        };
+        var visited = try std.DynamicBitSet.initEmpty(scratch, len);
         defer visited.deinit();
-        const Work = struct { node: NodeIndex, owner: u32 };
+        const Work = struct { node: NodeIndex, owner: u32, repeat: u32 };
         var stack: std.ArrayList(Work) = .empty;
         defer stack.deinit(scratch);
-        stack.append(scratch, .{ .node = root, .owner = none_owner }) catch {
-            scratch.free(owner);
-            scratch.free(stmt_parent);
-            return false;
-        };
+        try stack.append(scratch, .{ .node = root, .owner = none_owner, .repeat = none_owner });
         while (stack.pop()) |work| {
             const ni = @backingInt(work.node);
             if (ni >= len or visited.isSet(ni)) continue;
             visited.set(ni);
             owner[ni] = work.owner;
+            repeat[ni] = work.repeat;
             const node = ast.nodes.items[ni];
             const child_owner = if (isBoundary(node.tag)) ni else work.owner;
+            const child_repeat = if (isBoundary(node.tag) or isLoop(node.tag)) ni else work.repeat;
             const is_list = switch (node.tag) {
                 .program, .block_statement, .function_body, .static_block => true,
                 else => false,
@@ -961,16 +1022,135 @@ const InlineSites = struct {
                 if (child.isNone()) continue;
                 const ci = @backingInt(child);
                 if (is_list and ci < len) stmt_parent[ci] = ni;
-                stack.append(scratch, .{ .node = child, .owner = child_owner }) catch {
-                    scratch.free(owner);
-                    scratch.free(stmt_parent);
-                    return false;
-                };
+                try stack.append(scratch, .{ .node = child, .owner = child_owner, .repeat = child_repeat });
             }
         }
         self.owner = owner;
+        self.repeat = repeat;
         self.stmt_parent = stmt_parent;
-        return true;
+    }
+
+    /// 선언이 한 번 평가될 때 읽기도 한 번만 평가되는지. 클로저나 반복문 안의 읽기는 여러 번 실행될 수 있어,
+    /// 객체 리터럴을 거기로 옮기면 실행할 때마다 새 객체가 생긴다.
+    fn readRunsOncePerDecl(self: *InlineSites, ast: *const Ast, scratch: std.mem.Allocator, read_ni: u32, decl_stmt: u32) bool {
+        if (!self.build(ast, scratch)) return false;
+        if (read_ni >= self.repeat.len or decl_stmt >= self.repeat.len) return false;
+        return self.repeat[read_ni] == self.repeat[decl_stmt];
+    }
+
+    /// 선언문 다음부터 읽기 직전까지 평가되는 코드가 아무 값도 바꾸지 않는지. 평가 순서대로 훑다가 읽는 자리를
+    /// 만나면 true, 값을 바꿀 수 있는 코드가 먼저 끝나면 false.
+    fn nothingChangesBeforeRead(self: *InlineSites, ast: *const Ast, ctx: MinifyCtx, scratch: std.mem.Allocator, read_ni: u32, decl_stmt: u32, reads_unset_var: bool) bool {
+        if (!self.build(ast, scratch) or decl_stmt >= self.stmt_parent.len) return false;
+        const parent = self.stmt_parent[decl_stmt];
+        if (parent == none_owner or parent >= ast.nodes.items.len) return false;
+        const list = ast.nodes.items[parent].data.list;
+        if (list.start + list.len > ast.extra_data.items.len) return false;
+        const statements = ast.extra_data.items[list.start .. list.start + list.len];
+        const position = std.mem.findScalar(u32, statements, decl_stmt) orelse return false;
+
+        const Step = struct { node: NodeIndex, done: bool };
+        var stack: std.ArrayList(Step) = .empty;
+        defer stack.deinit(scratch);
+        // 멀리 떨어진 읽기까지 매번 훑으면 긴 문장 목록에서 느려진다.
+        var budget: u32 = 512;
+        var in_var = false;
+        for (statements[position + 1 ..]) |statement| {
+            stack.append(scratch, .{ .node = @fromBackingInt(statement), .done = false }) catch return false;
+            while (stack.pop()) |step| {
+                if (step.node.isNone()) continue;
+                const raw = @backingInt(step.node);
+                if (raw >= ast.nodes.items.len) return false;
+                const node = ast.nodes.items[raw];
+                if (step.done) {
+                    if (!changesNothing(ast, ctx, step.node, node)) return false;
+                    if (reads_unset_var and in_var and node.tag == .variable_declarator and
+                        !ast.readExtraNode(node.data.extra, 2).isNone()) return false;
+                    continue;
+                }
+                if (raw == read_ni) return true;
+                if (budget == 0) return false;
+                budget -= 1;
+                switch (node.tag) {
+                    .function_declaration, .function_expression, .function, .arrow_function_expression => continue,
+                    .for_statement,
+                    .for_in_statement,
+                    .for_of_statement,
+                    .for_await_of_statement,
+                    .while_statement,
+                    .do_while_statement,
+                    .switch_statement,
+                    .try_statement,
+                    .with_statement,
+                    .class_declaration,
+                    .class_expression,
+                    => return false,
+                    .variable_declaration => {
+                        const kind = ast.variableDeclarationKind(node);
+                        if (kind.isUsing()) return false;
+                        in_var = kind == .@"var";
+                    },
+                    else => {},
+                }
+                stack.append(scratch, .{ .node = step.node, .done = true }) catch return false;
+                const first_child = stack.items.len;
+                var it = ast_walk.children(ast, node);
+                while (it.next()) |child| stack.append(scratch, .{ .node = child, .done = false }) catch return false;
+                std.mem.reverse(Step, stack.items[first_child..]);
+            }
+        }
+        return false;
+    }
+
+    /// 자식까지 평가를 마친 노드가 그 자체로는 아무 값도 바꾸지 않는지.
+    fn changesNothing(ast: *const Ast, ctx: MinifyCtx, idx: NodeIndex, node: Node) bool {
+        return switch (node.tag) {
+            .empty_statement,
+            .directive,
+            .block_statement,
+            .if_statement,
+            .expression_statement,
+            .return_statement,
+            .throw_statement,
+            .break_statement,
+            .continue_statement,
+            .variable_declaration,
+            .variable_declarator,
+            .binding_identifier,
+            .identifier_reference,
+            .assignment_target_identifier,
+            .private_identifier,
+            .this_expression,
+            .super_expression,
+            .meta_property,
+            .numeric_literal,
+            .string_literal,
+            .bigint_literal,
+            .boolean_literal,
+            .null_literal,
+            .regexp_literal,
+            .template_literal,
+            .template_element,
+            .elision,
+            .parenthesized_expression,
+            .conditional_expression,
+            .logical_expression,
+            .binary_expression,
+            .sequence_expression,
+            .array_expression,
+            .object_expression,
+            .object_property,
+            .computed_property_key,
+            .chain_expression,
+            => true,
+            .static_member_expression,
+            .computed_member_expression,
+            .private_field_expression,
+            => !purity.memberReadMayRunGetter(ast, node),
+            .unary_expression => @as(u8, @truncate(ast.readExtra(node.data.extra, 1))) != @backingInt(Kind.kw_delete),
+            .call_expression, .new_expression => purity.isExprPure(ast, idx, ctx.unresolved_globals),
+            else => false,
+        };
     }
 
     /// 실패(OOM 등)면 보수적으로 false — 인라인하지 않는다.
@@ -1206,7 +1386,7 @@ fn inlineSingleUse(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.Dyna
 
     for (ast.nodes.items, 0..) |node, i| {
         if (node.tag != .variable_declaration) continue;
-        if (skip.isSet(i)) continue;
+        if (i < skip.capacity() and skip.isSet(i)) continue;
         if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
         tryInlineDecl(ast, ctx, counts, first_loc, &stmt_roots, sites, scratch, @intCast(i), node, changed);
     }
@@ -1316,6 +1496,10 @@ fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u32, first_loc: []co
     // 안전 우선 (semantic-preserving).
     if (sourceSpanStart(ast.nodes.items[read_ni]) <= sourceSpanStart(node)) return;
     if (!sites.readRunsAfterDecl(ast, scratch, read_ni, decl_stmt_idx)) return;
+    const move = InitMove.of(ast, ctx, sites, scratch, init_idx, sym.scope_id, decl_stmt_idx) orelse return;
+    if (move.creates_object and !sites.readRunsOncePerDecl(ast, scratch, read_ni, decl_stmt_idx)) return;
+    if ((move.reads_state or move.reads_unset_var) and
+        !sites.nothingChangesBeforeRead(ast, ctx, scratch, read_ni, decl_stmt_idx, move.reads_unset_var)) return;
 
     // in-place swap: read 위치의 identifier_reference 를 init 의 tag/data 로 덮어쓴다.
     // init 의 자식은 extra_data 공유 → codegen 은 read_ni 에서 init 전체를 출력.
@@ -1363,6 +1547,87 @@ fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u32, first_loc: []co
     }, changed);
     if (sym_id < ctx.ref_deltas.len) ctx.ref_deltas[sym_id] += 1;
     changed.* = true;
+}
+
+/// 선언의 초깃값을 읽는 자리로 옮길 때 지켜야 할 조건.
+const InitMove = struct {
+    /// 평가할 때마다 새 객체를 만든다. 여러 번 실행되는 자리로 옮기면 객체가 여러 개 생긴다.
+    creates_object: bool = false,
+    /// 속성 값이나 객체의 형 변환 결과를 읽는다. 언제 평가하느냐에 따라 값이 달라진다:
+    /// `const t = a[i]; a[i] = a[j]; a[j] = t`.
+    reads_state: bool = false,
+    /// 같은 함수에서 뒤늦게 초기화될 수 있는 `var` 를 읽는다: `const a = x; var x = 5;`.
+    reads_unset_var: bool = false,
+
+    const Visit = struct {
+        ctx: MinifyCtx,
+        sites: *InlineSites,
+        scratch: std.mem.Allocator,
+        scope: scope_mod.ScopeId,
+        decl_stmt: u32,
+        move: InitMove = .{},
+        ast: *const Ast,
+    };
+
+    fn of(ast: *const Ast, ctx: MinifyCtx, sites: *InlineSites, scratch: std.mem.Allocator, init: NodeIndex, scope: scope_mod.ScopeId, decl_stmt: u32) ?InitMove {
+        var visit_ctx = Visit{ .ctx = ctx, .sites = sites, .scratch = scratch, .scope = scope, .decl_stmt = decl_stmt, .ast = ast };
+        ast_walk.walkPreorderIterative(ast.allocator, ast, init, &visit_ctx, visit) catch return null;
+        return visit_ctx.move;
+    }
+
+    fn visit(self: *Visit, idx: NodeIndex, node: Node) ast_walk.WalkAction {
+        switch (node.tag) {
+            .function_expression, .function, .arrow_function_expression => {
+                self.move.creates_object = true;
+                return .skip_children;
+            },
+            .array_expression, .object_expression, .regexp_literal => self.move.creates_object = true,
+            .class_expression, .call_expression, .new_expression => {
+                self.move.creates_object = true;
+                self.move.reads_state = true;
+            },
+            .static_member_expression,
+            .computed_member_expression,
+            .private_field_expression,
+            .spread_element,
+            .template_literal,
+            => self.move.reads_state = true,
+            .binary_expression => switch (@as(Kind, @fromBackingInt(@intCast(node.data.binary.flags)))) {
+                // 형 변환 없이 비교한다.
+                .eq3, .neq2 => {},
+                else => self.move.reads_state = true,
+            },
+            .unary_expression => {
+                const op: Kind = @fromBackingInt(@intCast(@as(u8, @truncate(self.ast.readExtra(node.data.extra, 1)))));
+                switch (op) {
+                    .bang, .kw_typeof, .kw_void => {},
+                    else => self.move.reads_state = true,
+                }
+            },
+            .identifier_reference => if (mayInitializeLater(self, idx)) {
+                self.move.reads_unset_var = true;
+            },
+            else => {},
+        }
+        return .descend;
+    }
+};
+
+/// `idx` 가 읽는 `var` 가 같은 함수 안에서 선언문보다 나중에 초기화될 수 있는지.
+fn mayInitializeLater(self: *InitMove.Visit, idx: NodeIndex) bool {
+    const raw = @backingInt(idx);
+    if (raw >= self.ctx.symbol_ids.len) return false;
+    const sid = self.ctx.symbol_ids[raw] orelse return false;
+    if (sid >= self.ctx.symbols.len) return false;
+    const dependency = self.ctx.symbols[sid];
+    if (dependency.kind != .variable_var) return false;
+    var scope = self.scope;
+    while (!scope.isNone() and scope.toIndex() < self.ctx.scopes.len) {
+        if (scope == dependency.scope_id) return !self.sites.lexicalBindingPrecedes(self.ast, self.ctx, self.scratch, sid, self.decl_stmt);
+        if (self.ctx.scopes[scope.toIndex()].kind.isVarScope()) return false;
+        scope = self.ctx.scopes[scope.toIndex()].parent;
+    }
+    return false;
 }
 
 /// 심볼이 어디서도 재할당되지 않는지 (`write_count == 0`). out-of-bounds
@@ -2342,62 +2607,62 @@ fn foldConditional(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed
 
 /// if_statement: if (false) { A } else { B } → B, if (true) { A } → A.
 /// dead 분기의 cascade decrement (#3267 N-step4).
-fn foldIf(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool) void {
+fn foldIf(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, hoisted: *hoisted_vars.HoistedVars, changed: *bool) void {
     const cond_ni = @backingInt(node.data.ternary.a);
     if (cond_ni >= ast.nodes.items.len) return;
 
     const truthy = evalTruthiness(ast, ctx, node.data.ternary.a) orelse return;
-    const semantic = ctx.hasSemantic();
-    if (truthy) {
-        // if (true) { A } else { B } → A. else (B) 분기 cascade.
-        const then_ni = @backingInt(node.data.ternary.b);
-        if (then_ni >= ast.nodes.items.len) return;
-        if (ast.nodes.items[then_ni].tag == .function_declaration) return;
-        if (semantic) if (ctx.semantic_journal) |journal| {
-            if (!journal.recordDiscardedBranch(ast, node_idx, node.data.ternary.c, node.data.ternary.b, true)) return;
-        };
-        if (semantic and !node.data.ternary.c.isNone()) decrementRefsShallow(ast, ctx, node.data.ternary.c);
-        replaceNodeFromChild(ast, ctx, node_idx, then_ni, ast.nodes.items[then_ni], changed);
+    const kept = if (truthy) node.data.ternary.b else node.data.ternary.c;
+    const dropped = if (truthy) node.data.ternary.c else node.data.ternary.b;
+    if (kept.isNone()) {
+        if (truthy) return;
     } else {
-        if (!node.data.ternary.c.isNone()) {
-            // if (false) { A } else { B } → B. then (A) 분기 cascade.
-            const else_ni = @backingInt(node.data.ternary.c);
-            if (else_ni >= ast.nodes.items.len) return;
-            if (ast.nodes.items[else_ni].tag == .function_declaration) return;
-            if (semantic) if (ctx.semantic_journal) |journal| {
-                if (!journal.recordDiscardedBranch(ast, node_idx, node.data.ternary.b, node.data.ternary.c, false)) return;
-            };
-            if (semantic) decrementRefsShallow(ast, ctx, node.data.ternary.b);
-            replaceNodeFromChild(ast, ctx, node_idx, else_ni, ast.nodes.items[else_ni], changed);
-        } else {
-            // if (false) { A } → empty_statement. then (A) 분기 cascade.
-            if (semantic) if (ctx.semantic_journal) |journal| {
-                if (!journal.recordDiscardedBranch(ast, node_idx, node.data.ternary.b, node.data.ternary.c, false)) return;
-            };
-            if (semantic) decrementRefsShallow(ast, ctx, node.data.ternary.b);
-            replaceNode(ast, node_idx, .{
-                .tag = .empty_statement,
-                .span = node.span,
-                .data = .{ .none = 0 },
-            }, changed);
+        if (@backingInt(kept) >= ast.nodes.items.len) return;
+        if (ast.getNode(kept).tag == .function_declaration) return;
+    }
+    // `var` 는 실행되지 않는 분기에 있어도 함수 전체에 선언된다. 밖에서 쓰는 이름은 남긴다.
+    const left_behind = hoisted.drop(ast, ctx, dropped);
+    if (left_behind == .keep) return;
+    if (ctx.hasSemantic()) {
+        if (ctx.semantic_journal) |journal| {
+            const retirable = left_behind == .unused or !journal.ownsGeneratedScope(ast, dropped);
+            if (!retirable or !journal.recordDiscardedBranch(ast, node_idx, dropped, kept, truthy)) return hoisted.restore(ast, ctx, dropped);
         }
+        if (!dropped.isNone()) decrementRefsShallow(ast, ctx, dropped);
+    }
+    if (left_behind == .declaration) {
+        const declaration = left_behind.declaration;
+        if (kept.isNone() or ast.getNode(kept).tag == .empty_statement)
+            return replaceNode(ast, node_idx, ast.getNode(declaration), changed);
+        if (!hoisted_vars.mergeInto(ast, kept, declaration)) {
+            // `if (true) f(); else var x;`
+            const branch = &ast.nodes.items[node_idx].data.ternary;
+            if (truthy) branch.c = declaration else branch.b = declaration;
+            changed.* = true;
+            return;
+        }
+    }
+    if (kept.isNone()) {
+        replaceNode(ast, node_idx, .{ .tag = .empty_statement, .span = node.span, .data = .{ .none = 0 } }, changed);
+    } else {
+        replaceNodeFromChild(ast, ctx, node_idx, @backingInt(kept), ast.getNode(kept), changed);
     }
 }
 
 /// while (false) { ... } → empty_statement. body cascade (#3267 N-step4).
-fn foldWhile(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool) void {
+fn foldWhile(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, hoisted: *hoisted_vars.HoistedVars, changed: *bool) void {
     const cond_ni = @backingInt(node.data.binary.left);
     if (cond_ni >= ast.nodes.items.len) return;
 
     const truthy = evalTruthiness(ast, ctx, node.data.binary.left) orelse return;
-    if (!truthy) {
-        if (ctx.hasSemantic()) decrementRefsShallow(ast, ctx, node.data.binary.right);
-        replaceNode(ast, node_idx, .{
-            .tag = .empty_statement,
-            .span = node.span,
-            .data = .{ .none = 0 },
-        }, changed);
-    }
+    if (truthy) return;
+    const left_behind = hoisted.drop(ast, ctx, node.data.binary.right);
+    if (left_behind == .keep) return;
+    if (ctx.hasSemantic()) decrementRefsShallow(ast, ctx, node.data.binary.right);
+    replaceNode(ast, node_idx, switch (left_behind) {
+        .declaration => |declaration| ast.getNode(declaration),
+        else => .{ .tag = .empty_statement, .span = node.span, .data = .{ .none = 0 } },
+    }, changed);
 }
 
 /// `X` 가 side-effect-free identifier 이고 `undefined`(예약어 식별자)가 아니면 텍스트.

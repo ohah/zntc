@@ -1032,7 +1032,8 @@ fn trackedInjectedBindingGraphHook(
     state.insertion_scope = api.insertion_scope;
     if (!Scanner.identifierNamesEqual(ast.getText(ast.getNode(state.source_binding).data.string_ref), "secret")) return error.PluginFailed;
 
-    const injected = try api.parseAndInjectStatements("const injectedValue = secret; injectedValue;");
+    // Two reads: a value read once is inlined, and its binding with it.
+    const injected = try api.parseAndInjectStatements("const injectedValue = secret; injectedValue(injectedValue);");
     defer api.getAllocator().free(injected);
     for (injected) |statement| {
         const node = api.getNode(statement);
@@ -1044,7 +1045,7 @@ fn trackedInjectedBindingGraphHook(
                 state.injected_binding = ast.readExtraNode(declarator.data.extra, 0);
                 state.source_reference = ast.readExtraNode(declarator.data.extra, 2);
             },
-            .expression_statement => state.injected_reference = node.data.unary.operand,
+            .expression_statement => state.injected_reference = ast.readExtraNode(ast.getNode(node.data.unary.operand).data.extra, 0),
             else => return error.PluginFailed,
         }
         try api.addTrailingStatement(statement);
@@ -4812,16 +4813,17 @@ test "graph function-hook caller: caught trailing injection errors leave the ins
 }
 
 test "graph function-hook caller: injected identities survive syntax and identifier minification on cold and cached ASTs" {
+    // `secret` reads a property, so it cannot be inlined into the function.
     const cases = [_]struct { source: []const u8, method_calls: usize }{
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} function read(){}", .method_calls = 0 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} function read(ignored=0){}", .method_calls = 0 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} async function read(){}", .method_calls = 0 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} function* read(){}", .method_calls = 0 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} const holder={run(){function read(){}}};", .method_calls = 1 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} class Holder{run(){function read(){}}}", .method_calls = 1 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} class Holder{static run(){function read(){}}}", .method_calls = 1 },
-        .{ .source = "const secret=1; function decoy(){const injectedValue=99;} function outer(){function read(){}}", .method_calls = 0 },
-        .{ .source = "\"use strict\"; const secret=1; function decoy(){const injectedValue=99;} {function read(){}}", .method_calls = 0 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} function read(){}", .method_calls = 0 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} function read(ignored=0){}", .method_calls = 0 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} async function read(){}", .method_calls = 0 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} function* read(){}", .method_calls = 0 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} const holder={run(){function read(){}}};", .method_calls = 1 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} class Holder{run(){function read(){}}}", .method_calls = 1 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} class Holder{static run(){function read(){}}}", .method_calls = 1 },
+        .{ .source = "const secret=globalThis.value; function decoy(){const injectedValue=99;} function outer(){function read(){}}", .method_calls = 0 },
+        .{ .source = "\"use strict\"; const secret=globalThis.value; function decoy(){const injectedValue=99;} {function read(){}}", .method_calls = 0 },
     };
 
     for (cases) |case| try expectColdAndCachedTrackedInjectedBindingGraph(case.source, case.method_calls);

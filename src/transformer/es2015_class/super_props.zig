@@ -468,6 +468,25 @@ pub fn SuperProps(comptime Transformer: type) type {
             return reference;
         }
 
+        /// 클래스 밖으로 옮긴 static 초기화 코드의 `super`. 부모가 선언된 이름이 아니면
+        /// (`extends mk()`, 전역 이름) 그 자리에서 다시 읽을 바인딩이 없다. 식을 다시 평가하면
+        /// 부모가 달라질 수도 있으므로, 이미 만들어진 클래스의 프로토타입에서 부모를 얻는다.
+        fn buildEvaluatedHeritageBase(self: *Transformer, span: Span) Transformer.Error!?NodeIndex {
+            if (!self.current_super_is_static or self.current_super_static_receiver == null) return null;
+            if (self.active_class_super_parameter != null) return null;
+            const heritage = self.current_super_class_old_idx;
+            if (heritage.isNone()) return null;
+            const is_name = self.ast.getNode(heritage).tag == .identifier_reference;
+            if (is_name and (!self.semantic_edit_enabled or self.getSymbolIdAt(heritage) != null)) return null;
+            const class_ref = try buildSuperReceiver(self, span);
+            const global_ref = try es_helpers.makeGlobalRef(self, "globalThis");
+            const object_ref = try es_helpers.makePropertyName(self, "Object");
+            const global_object = try es_helpers.makeStaticMember(self, global_ref, object_ref, span);
+            const get_proto = try es_helpers.makePropertyName(self, "getPrototypeOf");
+            const callee = try es_helpers.makeStaticMember(self, global_object, get_proto, span);
+            return try es_helpers.makeCallExpr(self, callee, &.{class_ref}, span);
+        }
+
         /// V_OPT fix: es2020.zig (optional chain super lowering) 도 이 helper 를 호출해
         /// via_proto_chain / non-derived / is_static 분기를 일관되게 처리해야 한다.
         pub fn buildSuperBaseRef(self: *Transformer, span: Span) Transformer.Error!NodeIndex {
@@ -484,6 +503,7 @@ pub fn SuperProps(comptime Transformer: type) type {
             if (self.current_super_via_proto_chain) {
                 return buildSuperBaseViaProtoChain(self, super_class_span, span);
             }
+            if (try buildEvaluatedHeritageBase(self, span)) |base| return base;
             if (self.current_super_is_static) {
                 const class_ref = try self.makeCurrentClassSuperRef(super_class_span, self.current_super_class_old_idx, self.current_scope);
                 try self.trackUserReadFromBinding(class_ref, self.current_super_class_old_idx, self.current_scope);
@@ -516,7 +536,7 @@ pub fn SuperProps(comptime Transformer: type) type {
             return es_helpers.makeCallExpr(self, helper, &.{ base, prop_arg, receiver }, span);
         }
 
-        fn buildSuperPropSet(self: *Transformer, prop_arg: NodeIndex, value: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+        pub fn buildSuperPropSet(self: *Transformer, prop_arg: NodeIndex, value: NodeIndex, span: Span) Transformer.Error!NodeIndex {
             const helper = try es_helpers.makeRuntimeHelperRef(self, "__superSet");
             const base = try buildSuperBaseRef(self, span);
             const receiver = try buildSuperReceiver(self, span);

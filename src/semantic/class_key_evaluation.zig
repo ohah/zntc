@@ -1,5 +1,5 @@
-//! A class-key producer moves exact initial read expressions to its enclosing
-//! evaluation scope. This permission does not cover class self/TDZ or writes.
+//! A class-key producer moves the undeclared names of a key to its enclosing
+//! evaluation scope. This permission does not cover class self/TDZ.
 const std = @import("std");
 const Ast = @import("../parser/ast.zig");
 const H = @import("scope_frame_history.zig");
@@ -9,17 +9,23 @@ pub const Transfer = struct { source_index: u32, evaluation_scope: Scope.ScopeId
 pub fn validates(tree: *const Ast.Ast, history: *const H.Index, parser_count: u32, origin: anytype, move: anytype, transfer: Transfer) bool {
     if (!history.valid or transfer.source_index >= history.history.source_class_keys.len or transfer.capture_epoch != move.frame_epoch or
         origin.execution_scope != origin.source_scope or transfer.evaluation_scope != move.to or
-        !origin.flags.read or origin.flags.write or origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type or
-        origin.source_frame.kind != .class_body or !origin.source_frame.is_strict or origin.source_frame.blocksMangling()) return false;
+        !@import("source_external_origin.zig").movesWithEvaluation(tree, parser_count, origin, move.source_node) or
+        origin.source_frame.kind != .class_body or !origin.source_frame.is_strict) return false;
     const source = history.history.source_class_keys[transfer.source_index];
     if (source.scope != origin.source_scope or source.class_owner.node.isNone() or @backingInt(source.class_owner.node) >= parser_count or
         source.leaf.node != move.source_node or source.leaf.tag != origin.tag or !std.meta.eql(source.leaf.span, origin.span) or
         source.leaf.words[0] != origin.name.start or source.leaf.words[1] != origin.name.end or
-        source.key.tag != .computed_property_key or source.key.node.isNone() or @backingInt(source.key.node) >= parser_count) return false;
+        (source.key.tag != .computed_property_key and source.key.tag != .decorator) or source.key.node.isNone() or @backingInt(source.key.node) >= parser_count) return false;
     const initial = history.frameAt(source.scope, 0) orelse return false;
-    if (initial.kind != .class_body or initial.blocksMangling() or !initial.is_strict) return false;
+    // Class code is strict, so a direct eval inside it declares nothing here.
+    if (initial.kind != .class_body or !initial.is_strict or
+        !@import("source_external_origin.zig").sameFrame(origin.source_frame, initial)) return false;
     if (move.from == source.scope) {
-        if (initial.parent != move.to and !validatesIife(tree, history, source.scope, initial.parent, move.to, transfer.capture_epoch)) return false;
+        if (initial.parent != move.to and !validatesIife(tree, history, source.scope, initial.parent, move.to, transfer.capture_epoch)) {
+            // Class decorator lowering first wraps the whole class in one generated function.
+            const wrapper = wrapperScope(history, source.scope, initial.parent, transfer.capture_epoch) orelse return false;
+            if (!validatesIife(tree, history, source.scope, wrapper, move.to, transfer.capture_epoch)) return false;
+        }
     } else {
         // Compose only the existing exact class-clone boundary, not a generic
         // ancestor permission. Immutable source membership remains unchanged.
@@ -47,7 +53,7 @@ pub fn validates(tree: *const Ast.Ast, history: *const H.Index, parser_count: u3
     }
     // The immutable source class/member/key relation is independent of the
     // lowered temporary. Never reconstruct a declaration by its spelling.
-    if (source.member.words[0] >= tree.extra_data.items.len or tree.extra_data.items[source.member.words[0]] != @backingInt(source.key.node)) return false;
+    if (source.key_slot >= tree.extra_data.items.len or tree.extra_data.items[source.key_slot] != @backingInt(source.key.node)) return false;
     return transfer.source_index < history.class_key_read_membership.len and history.class_key_read_membership[transfer.source_index];
 }
 
@@ -66,6 +72,21 @@ fn clonedClassKey(origin: anytype, from: Scope.ScopeId, leaf: Ast.NodeIndex) ?@i
     return cloned;
 }
 
+// The generated function that took over the class from its original parent.
+fn wrapperScope(history: *const H.Index, source: Scope.ScopeId, parent: Scope.ScopeId, epoch: u32) ?Scope.ScopeId {
+    if (epoch > history.history.events.len) return null;
+    for (history.history.events[0..epoch]) |event| {
+        if (event.kind != .frame or event.scope != source or event.trigger_scope != source) continue;
+        const before = event.before orelse return null;
+        if (before.parent == event.after.parent) continue;
+        const wrapper = event.after.parent;
+        if (before.parent != parent or wrapper.isNone() or wrapper.toIndex() < history.history.source_scopes.len) return null;
+        const frame = history.frameAt(wrapper, epoch) orelse return null;
+        return if (frame.kind == .function and frame.parent == parent) wrapper else null;
+    }
+    return null;
+}
+
 // This branch is solely the class lowerer's generated evaluation environment.
 // History authenticates the exact reparent and owner publication; the normal
 // form gate independently requires that current owner to be reachable.
@@ -75,7 +96,7 @@ fn validatesIife(tree: *const Ast.Ast, history: *const H.Index, source: Scope.Sc
     const current = history.frameAt(target, @intCast(history.history.events.len)) orelse return false;
     const class_frame = history.frameAt(source, epoch) orelse return false;
     const current_class = history.frameAt(source, @intCast(history.history.events.len)) orelse return false;
-    if (frame.kind != .function or frame.parent != parent or frame.blocksMangling() or
+    if (frame.kind != .function or frame.parent != parent or
         (!@import("source_external_origin.zig").sameFrame(frame, current) and !parameterBodyReparent(tree, history, target, epoch, frame, current)) or class_frame.parent != target or current_class.parent != target) return false;
     var reparented = false;
     var published: ?H.Event = null;
@@ -233,7 +254,8 @@ pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.
                 selected = @intCast(index);
             }
             const index = selected orelse @panic("class-key completion lost source membership");
-            if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or !origin.flags.read or origin.flags.write or origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type) @panic("class-key completion lost read authority");
+            if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or
+                !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) @panic("class-key completion lost read authority");
             origin.scope_moves = origin.scope_moves[0 .. origin.scope_moves.len - 1];
             const epoch = editor.scope_history.epoch();
             entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, epoch, .{ .source_index = index, .evaluation_scope = target, .capture_epoch = epoch });
@@ -246,29 +268,33 @@ pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.
 
 pub fn apply(self: anytype, class: Ast.NodeIndex, fragment: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
     if (!self.semantic_edit_enabled) return;
-    const editor = &self.semantic_editor.?;
     const source_scope = self.outputOwnedScope(class) orelse @panic("class-key hoist lost its exact source authority");
     const reads = try @import("reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, fragment);
     defer self.allocator.free(reads);
-    for (reads) |read| {
-        var entry = editor.node_scope_provenance.get(read) orelse continue;
-        const origin = entry.source_external orelse continue;
-        if (entry.scope != source_scope or origin.source_scope != source_scope) continue;
-        if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or !origin.flags.read or
-            origin.flags.write or origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type) @panic("class-key hoist lost its exact source authority");
-        var selected: ?u32 = null;
-        for (editor.scope_history.source_class_keys, 0..) |source, index| {
-            if (source.scope != source_scope or source.class_owner.node != class or source.leaf.node != entry.source_node) continue;
-            if (selected != null) @panic("class-key hoist lost its exact source authority");
-            selected = @intCast(index);
-        }
-        const index = selected orelse @panic("class-key hoist lost its exact source authority");
-        entry.scope = target;
-        entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, editor.scope_history.epoch(), .{ .source_index = index, .evaluation_scope = target, .capture_epoch = editor.scope_history.epoch() });
-        try editor.node_scope_provenance.put(self.allocator, read, entry);
-        try self.transformed_node_scope_provenance.put(self.allocator, read, entry);
-        self.node_scope_provenance_changed = true;
+    for (reads) |read| try moveRead(self, source_scope, read, target);
+}
+
+/// Move one read of a computed key or a member decorator out of `source_scope`,
+/// its class scope. Reads that belong to other scopes stay where they are.
+pub fn moveRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
+    const editor = try @import("../transformer/transformer/semantic_edit.zig").editorFor(self);
+    var entry = editor.node_scope_provenance.get(read) orelse return;
+    const origin = entry.source_external orelse return;
+    if (entry.scope != source_scope or origin.source_scope != source_scope) return;
+    if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or
+        !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) @panic("class-key hoist lost its exact source authority");
+    var selected: ?u32 = null;
+    for (editor.scope_history.source_class_keys, 0..) |source, index| {
+        if (source.scope != source_scope or source.leaf.node != entry.source_node) continue;
+        if (selected != null) @panic("class-key hoist lost its exact source authority");
+        selected = @intCast(index);
     }
+    const index = selected orelse @panic("class-key hoist lost its exact source authority");
+    entry.scope = target;
+    entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, editor.scope_history.epoch(), .{ .source_index = index, .evaluation_scope = target, .capture_epoch = editor.scope_history.epoch() });
+    try editor.node_scope_provenance.put(self.allocator, read, entry);
+    try self.transformed_node_scope_provenance.put(self.allocator, read, entry);
+    self.node_scope_provenance_changed = true;
 }
 
 test "class key hoisting authenticates source membership and paired scopes" {

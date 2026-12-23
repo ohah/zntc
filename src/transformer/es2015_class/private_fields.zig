@@ -151,7 +151,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
 
         /// `__classPrivateMethodGet(recv, _x, _x_get).call(recv[, value])` — an instance
         /// private getter read or setter call through one receiver (#5726).
-        fn buildInstanceAccessorCall(self: *Transformer, mapping: Transformer.PrivateMethodMapping, receiver: es_helpers.OnceReceiver, value: ?NodeIndex, span: Span) Transformer.Error!NodeIndex {
+        pub fn buildInstanceAccessorCall(self: *Transformer, mapping: Transformer.PrivateMethodMapping, receiver: es_helpers.OnceReceiver, value: ?NodeIndex, span: Span) Transformer.Error!NodeIndex {
             self.runtime_helpers.class_private_method_get = true;
             const helper_ref = try es_helpers.makeRuntimeHelperRef(self, "__classPrivateMethodGet");
             const ws_ref = try es_helpers.makePrivateMethodWeakSetRef(self, mapping);
@@ -257,7 +257,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
             return .{ .accessor = .{ .getter = getter, .setter = setter } };
         }
 
-        fn buildPrivateFieldGetOn(self: *Transformer, mapping: Transformer.PrivateFieldMapping, receiver: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+        pub fn buildPrivateFieldGetOn(self: *Transformer, mapping: Transformer.PrivateFieldMapping, receiver: NodeIndex, span: Span) Transformer.Error!NodeIndex {
             if (mapping.class_name) |class_name| {
                 const helper = try es_helpers.makeRuntimeHelperRef(self, "__classStaticPrivateFieldSpecGet");
                 const class_ref = try es_helpers.makePrivateClassValueRef(self, class_name, mapping.class_name_node);
@@ -548,25 +548,6 @@ pub fn PrivateFields(comptime Transformer: type) type {
             return es_helpers.makeCallExpr(self, helper, &.{ wm_ref, new_obj, new_value }, span);
         }
 
-        /// private field get 호출을 생성 — obj_new는 이미 new-AST 노드(double-visit 방지).
-        /// optional chain lowering 등 재구성된 private_field_expression 교체용 (#1492).
-        pub fn emitPrivateFieldGetWithNewObj(self: *Transformer, prop_old_idx: NodeIndex, obj_new: NodeIndex, span: Span) Transformer.Error!?NodeIndex {
-            const mapping = findPrivateFieldMapping(self, prop_old_idx) orelse return null;
-            if (mapping.class_name) |class_name| {
-                const helper = try es_helpers.makeRuntimeHelperRef(self, "__classStaticPrivateFieldSpecGet");
-                const class_ref = try es_helpers.makePrivateClassValueRef(self, class_name, mapping.class_name_node);
-                const desc_ref = try es_helpers.makePrivateExactSyntheticRef(self, mapping.var_name, mapping.symbol_id);
-                self.runtime_helpers.class_static_private_field = true;
-                const call = try es_helpers.makeCallExpr(self, helper, &.{ obj_new, class_ref, desc_ref }, span);
-                return call;
-            }
-            const wm_ref = try es_helpers.makePrivateExactSyntheticRef(self, mapping.var_name, mapping.symbol_id);
-            const get_prop = try es_helpers.makePropertyName(self, "get");
-            const callee = try es_helpers.makeStaticMember(self, wm_ref, get_prop, span);
-            const call = try es_helpers.makeCallExpr(self, callee, &.{obj_new}, span);
-            return call;
-        }
-
         /// this.#x = v → instance: _x.set(this, v), static: __classStaticPrivateFieldSpecSet(receiver, ClassName, _x, v)
         /// this.#x += v (및 다른 compound) → set(receiver, get(receiver) <op> v)
         /// this.#x ??= v / ||= / &&= → get() <op> set(v) (Babel 스타일, short-circuit)
@@ -676,7 +657,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
             const wm_ref = try es_helpers.makePrivateExactSyntheticRef(self, mapping.var_name, mapping.symbol_id);
             if (self.semantic_edit_enabled and !self.isClassLowered()) {
                 const id = mapping.symbol_id orelse @panic("private collection reference lost its producer SID");
-                try @import("../native_constructor_guard.zig").recordReference(self, wm_ref, @fromBackingInt(id), self.current_scope, .{ .read = true });
+                try @import("../native_constructor_guard.zig").recordReference(self, wm_ref, @fromBackingInt(id), .{ .read = true });
             }
             return buildWeakCollectionCall(self, wm_ref, method, obj_idx, extra_arg_indices, span);
         }
@@ -698,12 +679,13 @@ pub fn PrivateFields(comptime Transformer: type) type {
         }
 
         /// private field property에서 전체 매핑 정보를 찾음 (static 여부 포함).
-        fn findPrivateFieldMapping(self: *const Transformer, prop_idx: NodeIndex) ?Transformer.PrivateFieldMapping {
+        pub fn findPrivateFieldMapping(self: *const Transformer, prop_idx: NodeIndex) ?Transformer.PrivateFieldMapping {
             if (prop_idx.isNone()) return null;
             const prop_node = self.ast.getNode(prop_idx);
             if (prop_node.tag != .private_identifier) return null;
             const orig = self.ast.getText(prop_node.span);
-            for (self.current_private_fields) |pf| {
+            const scope = self.privateScopeDeclaring(orig) orelse return null;
+            for (scope.fields) |pf| {
                 if (es_helpers.privateNamesEqual(pf.original_name, orig)) return pf;
             }
             return null;
@@ -739,8 +721,10 @@ pub fn PrivateFields(comptime Transformer: type) type {
 
             const orig = self.ast.getText(left_node.span);
 
+            const scope = self.privateScopeDeclaring(orig) orelse return null;
+
             // instance field / static field 매핑 우선 조회
-            for (self.current_private_fields) |pf| {
+            for (scope.fields) |pf| {
                 if (!es_helpers.privateNamesEqual(pf.original_name, orig)) continue;
                 const rhs = try self.visitNode(right_idx);
                 const receiver = try PrivateInReceiver.init(self, rhs, node.span);
@@ -762,7 +746,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
             }
 
             // private method 매핑 조회
-            for (self.current_private_methods) |pm| {
+            for (scope.methods) |pm| {
                 if (!es_helpers.privateNamesEqual(pm.original_name, orig)) continue;
                 const rhs = try self.visitNode(right_idx);
                 const receiver = try PrivateInReceiver.init(self, rhs, node.span);

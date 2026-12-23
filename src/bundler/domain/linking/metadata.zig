@@ -590,6 +590,9 @@ fn synchronizeClassSelfNames(
         const class_node = ast.nodes.items[class_idx];
         if (class_node.tag != .class_declaration) continue;
         const name_idx = ast.extra_data.items[class_node.data.extra + @import("../../../parser/ast.zig").ClassExtra.name];
+        // An anonymous default class has no outer name to follow. Lowering can
+        // still give it a generated self binding.
+        if (name_idx == @backingInt(NodeIndex.none)) continue;
         if (name_idx >= output_symbol_ids.len) std.debug.panic("class outer binding node is outside semantic table", .{});
         const outer_id = output_symbol_ids[name_idx] orelse std.debug.panic("class outer binding has no SymbolId", .{});
         if (emitted_class_outer_ids) |ids| {
@@ -1641,10 +1644,10 @@ pub fn buildMetadataForAstWithHolderReservations(
             } else target_name;
             var live_cjs_target: ?[]const u8 = null;
             defer if (live_cjs_target) |value| self.allocator.free(value);
-            if (self.usesCjsLiveWrapperNamespaces()) if (resolved) |binding| {
+            if (resolved) |binding| {
                 const owner_index = @backingInt(binding.canonical.module_index);
                 if (self.isCrossChunkConsumer(module_index, owner_index)) if (self.graph.getModule(binding.canonical.module_index)) |owner| {
-                    if (owner.wrap_kind == .esm) {
+                    if (self.readsWrappedExportThroughNamespace(owner, binding.canonical.export_name)) {
                         const namespace = try owner.esmNamespaceSymbol();
                         const namespace_name = try owner.esmWrapperName(namespace, &self.rename_table);
                         const key = try std.json.Stringify.valueAlloc(self.allocator, binding.canonical.export_name, .{});
@@ -1659,7 +1662,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         }
                     }
                 };
-            };
+            }
             // Lexical names and producer-built expressions have different grammars.
             // Keep exact selected text/SID; a valid Unicode binding is not stale memory.
             const valid_target = if (live_cjs_target != null) true else switch (effective_target_role) {

@@ -64,7 +64,9 @@ pub const ComputedAwaitSource = struct {
     leaf: Owner,
 };
 
-/// Actual initial class computed-key reads; captured before any key hoist.
+/// Actual initial reads of an expression that runs while the class is being
+/// defined, outside its element environments: a computed key or a decorator of
+/// a member or its parameters. Captured before any key or decorator hoist.
 pub const ClassKeySource = struct {
     scope: ScopeId,
     class_owner: Owner,
@@ -72,6 +74,8 @@ pub const ClassKeySource = struct {
     member: Owner,
     member_slot: u32,
     key: Owner,
+    /// The `extra_data` index that holds `key`.
+    key_slot: u32,
     leaf: Owner,
 };
 
@@ -85,17 +89,46 @@ fn captureClassKeySources(a: std.mem.Allocator, tree: *const ast_mod.Ast, bindin
         if (raw >= tree.nodes.items.len) return error.InvalidNode;
         const member = tree.nodes.items[raw];
         if (member.tag != .method_definition and member.tag != .property_definition and member.tag != .accessor_property) continue;
+        const record: ClassKeySource = .{ .scope = binding.scope, .class_owner = binding.owner, .body = (try Owner.capture(tree, body_index)).?, .member = (try Owner.capture(tree, @fromBackingInt(raw))).?, .member_slot = @intCast(body.data.list.start + offset), .key = undefined, .key_slot = undefined, .leaf = undefined };
         if (!tree.hasExtra(member.data.extra, 0)) return error.InvalidNode;
-        const key_index = tree.readExtraNode(member.data.extra, 0);
-        if (key_index.isNone() or @backingInt(key_index) >= tree.nodes.items.len) continue;
-        const key = tree.getNode(key_index);
-        if (key.tag != .computed_property_key) continue;
-        const references = try @import("reference_walk.zig").collectIdentifierReferences(a, tree, key.data.unary.operand);
-        defer a.free(references);
-        for (references) |leaf| {
-            if (tree.getNode(leaf).tag != .identifier_reference) continue;
-            try out.append(a, .{ .scope = binding.scope, .class_owner = binding.owner, .body = (try Owner.capture(tree, body_index)).?, .member = (try Owner.capture(tree, @fromBackingInt(raw))).?, .member_slot = @intCast(body.data.list.start + offset), .key = (try Owner.capture(tree, key_index)).?, .leaf = (try Owner.capture(tree, leaf)).? });
+        try captureClassKeyReads(a, tree, record, member.data.extra, out);
+        const list: u32 = if (member.tag == .method_definition) ast_mod.MethodExtra.deco_start else ast_mod.PropertyExtra.deco_start;
+        try captureDecoratorReads(a, tree, record, member.data.extra, list, out);
+        if (member.tag != .method_definition) continue;
+        const parameters = tree.functionParamsList(member);
+        for (0..parameters.len) |index| {
+            const parameter_raw = tree.extra_data.items[parameters.start + index];
+            if (parameter_raw >= tree.nodes.items.len) continue;
+            const parameter = tree.nodes.items[parameter_raw];
+            if (parameter.tag == .formal_parameter)
+                try captureDecoratorReads(a, tree, record, parameter.data.extra, ast_mod.FormalParameterExtra.deco_start, out);
         }
+    }
+}
+
+/// `list` is the offset of an adjacent `(deco_start, deco_len)` pair.
+fn captureDecoratorReads(a: std.mem.Allocator, tree: *const ast_mod.Ast, record: ClassKeySource, extra: u32, list: u32, out: *std.ArrayList(ClassKeySource)) Error!void {
+    if (!tree.hasExtra(extra, list + 1)) return error.InvalidNode;
+    const start = tree.readExtra(extra, list);
+    for (0..tree.readExtra(extra, list + 1)) |index| try captureClassKeyReads(a, tree, record, @intCast(start + index), out);
+}
+
+fn captureClassKeyReads(a: std.mem.Allocator, tree: *const ast_mod.Ast, record: ClassKeySource, key_slot: u32, out: *std.ArrayList(ClassKeySource)) Error!void {
+    if (key_slot >= tree.extra_data.items.len) return error.InvalidNode;
+    const key_index: NodeIndex = @fromBackingInt(tree.extra_data.items[key_slot]);
+    if (key_index.isNone() or @backingInt(key_index) >= tree.nodes.items.len) return;
+    const key = tree.getNode(key_index);
+    if (key.tag != .computed_property_key and key.tag != .decorator) return;
+    const references = try @import("reference_walk.zig").collectIdentifierReferences(a, tree, key.data.unary.operand);
+    defer a.free(references);
+    for (references) |leaf| {
+        const leaf_tag = tree.getNode(leaf).tag;
+        if (leaf_tag != .identifier_reference and leaf_tag != .assignment_target_identifier) continue;
+        var entry = record;
+        entry.key = (try Owner.capture(tree, key_index)).?;
+        entry.key_slot = key_slot;
+        entry.leaf = (try Owner.capture(tree, leaf)).?;
+        try out.append(a, entry);
     }
 }
 
@@ -565,13 +598,14 @@ pub fn validateAndIndex(
     for (history.source_class_keys, 0..) |entry, key_index| {
         if (entry.scope.isNone() or entry.scope.toIndex() >= frames.items.len or frames.items[entry.scope.toIndex()].kind != .class_body or
             owners.get(@backingInt(entry.class_owner.node)) != @as(?u32, @backingInt(entry.scope)) or
-            entry.body.tag != .class_body or entry.key.tag != .computed_property_key or entry.leaf.tag != .identifier_reference or
+            entry.body.tag != .class_body or (entry.key.tag != .computed_property_key and entry.key.tag != .decorator) or
+            (entry.leaf.tag != .identifier_reference and entry.leaf.tag != .assignment_target_identifier) or
             (entry.member.tag != .method_definition and entry.member.tag != .property_definition and entry.member.tag != .accessor_property)) return result;
         inline for (.{ entry.class_owner, entry.body, entry.member, entry.key, entry.leaf }) |owner| if (!ownerValid(tree, owner)) return result;
         if (entry.body.words[0] > tree.extra_data.items.len or entry.body.words[1] > tree.extra_data.items.len - entry.body.words[0] or
             entry.member_slot < entry.body.words[0] or entry.member_slot - entry.body.words[0] >= entry.body.words[1]) return result;
-        if (tree.extra_data.items[entry.member_slot] == @backingInt(entry.member.node) and entry.member.words[0] < tree.extra_data.items.len and
-            tree.extra_data.items[entry.member.words[0]] == @backingInt(entry.key.node) and entry.key.words[0] < tree.nodes.items.len)
+        if (tree.extra_data.items[entry.member_slot] == @backingInt(entry.member.node) and entry.key_slot < tree.extra_data.items.len and
+            tree.extra_data.items[entry.key_slot] == @backingInt(entry.key.node) and entry.key.words[0] < tree.nodes.items.len)
         {
             const gop = try key_reads.getOrPut(a, @backingInt(entry.key.node));
             if (!gop.found_existing) {

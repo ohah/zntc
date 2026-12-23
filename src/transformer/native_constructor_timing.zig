@@ -28,6 +28,16 @@ pub fn publication(self: anytype, raw: u32) ?@import("transformer.zig").Statemen
     return native orelse generator;
 }
 
+/// Follow a reference whose output scope differs from the one it was created in,
+/// such as a computed class key that is evaluated before its class. Returns false
+/// when no constructor published this node.
+pub fn moveConstructorPublication(self: anytype, raw: u32, scope: ScopeId) bool {
+    if (self.generator_function_coordinate_handoffs.contains(raw)) return false;
+    const known = self.native_constructor_statement_handoffs.getPtr(raw) orelse return false;
+    known.scope = scope;
+    return true;
+}
+
 /// Publish placement after actual owner assembly. Never infer binding identity.
 pub fn projectCoordinates(self: anytype, root: ast.NodeIndex) !void {
     if (!self.semantic_edit_enabled or self.semantic_editor == null or
@@ -56,7 +66,7 @@ pub fn projectCoordinates(self: anytype, root: ast.NodeIndex) !void {
         if (raw >= coordinates.len or coordinates[raw] == null) continue;
         const row = (editor.referenceForNode(@fromBackingInt(raw)) catch @panic("native constructor reference index is invalid")) orelse @panic("native constructor producer reference is missing");
         const known = entry.value_ptr.*;
-        if (row.symbol_id != known.symbol_id or row.scope_id != known.scope or !std.meta.eql(row.flags, known.flags))
+        if (row.symbol_id != known.symbol_id or !std.meta.eql(row.flags, known.flags))
             @panic("native constructor reference changed its creation identity");
     }
     for (editor.references.items) |*row| {
@@ -193,7 +203,7 @@ pub fn fieldValue(self: anytype, source: ast.NodeIndex, key: ast.NodeIndex, valu
             var use = identity;
             use.reference_scope = self.current_scope;
             const ref = try helpers.makeTempRefFromIdentity(self, use, span, .{ .read = true });
-            try guard.recordReference(self, ref, identity.symbol_id.?, self.current_scope, .{ .read = true });
+            try guard.recordReference(self, ref, identity.symbol_id.?, .{ .read = true });
             break :blk ref;
         } else try helpers.buildDefinePropertyKeyArg(self, key);
         const computed = try self.ast.addNode(.{ .tag = .computed_property_key, .span = span, .data = .{ .unary = .{ .operand = property_key, .flags = 0 } } });
@@ -203,7 +213,7 @@ pub fn fieldValue(self: anytype, source: ast.NodeIndex, key: ast.NodeIndex, valu
             var use = identity;
             use.reference_scope = self.current_scope;
             const ref = try helpers.makeTempRefFromIdentity(self, use, span, .{ .read = true });
-            try guard.recordReference(self, ref, identity.symbol_id.?, self.current_scope, .{ .read = true });
+            try guard.recordReference(self, ref, identity.symbol_id.?, .{ .read = true });
             break :blk ref;
         } else try helpers.buildDefinePropertyKeyArg(self, key);
         result = try helpers.makeComputedMember(self, object, read_key, span);

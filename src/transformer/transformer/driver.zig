@@ -101,6 +101,10 @@ pub fn transform(self: anytype) Error!NodeIndex {
         root = try self.visitNode(root_idx);
     }
     if (self.unsupported_generator_native_lexical != null) return root;
+    if (self.semantic_edit_enabled) {
+        const start = self.ast.getNode(root_idx).span.start;
+        root = try @import("../es_helpers.zig").captureProgramValues(self, root, .{ .start = start, .end = start });
+    }
 
     // Pass 1 can create function nodes without attaching scopes until final
     // symbol completion. Register their output scopes now because parameter
@@ -288,10 +292,13 @@ pub fn prependParameterInitializers(self: anytype, body_idx: NodeIndex, stmts: [
     }
     if (!saw_capture) return self.prependStatementsToBody(body_idx, stmts);
 
+    // Callers pass a slice of scratch, which the appends below can reallocate.
+    const initializers = try self.allocator.dupe(NodeIndex, stmts);
+    defer self.allocator.free(initializers);
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
     for (old[0..insert_at]) |raw| try self.scratch.append(self.allocator, @fromBackingInt(@intCast(raw)));
-    try self.scratch.appendSlice(self.allocator, stmts);
+    try self.scratch.appendSlice(self.allocator, initializers);
     for (old[insert_at..]) |raw| try self.scratch.append(self.allocator, @fromBackingInt(@intCast(raw)));
     const new_list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
     return self.ast.addNode(.{ .tag = body.tag, .span = body.span, .data = .{ .list = new_list } });
@@ -366,9 +373,20 @@ fn moveLoweredPatternParameterBindings(
     }
 }
 
+fn scopeInside(scopes: []const @import("../../semantic/scope.zig").Scope, scope: @import("../../semantic/scope.zig").ScopeId, ancestor: @import("../../semantic/scope.zig").ScopeId) bool {
+    var current = scope;
+    for (0..scopes.len) |_| {
+        if (current == ancestor) return true;
+        if (current.isNone() or current.toIndex() >= scopes.len) return false;
+        current = scopes[current.toIndex()].parent;
+    }
+    return false;
+}
+
 /// Lowering a non-simple parameter list removes its native parameter carrier.
-/// An unused engine keeps its exact identity at the emitted ordinary function;
-/// observable/captured engines and colliding source bindings need their own protocol.
+/// An engine that is unused, or read only from inside the body, keeps its exact
+/// identity at the emitted function; other observable engines and colliding
+/// source bindings need their own protocol.
 fn moveUnusedParameterEngine(self: anytype, function_owner: NodeIndex, old_params: NodeIndex, new_params: NodeIndex, body_scope: @import("../../semantic/scope.zig").ScopeId) Error!void {
     if (!self.semantic_edit_enabled or body_scope.isNone() or self.outputOwnedScope(function_owner) != body_scope) return;
     const function = self.ast.getNode(function_owner);
@@ -401,20 +419,30 @@ fn moveUnusedParameterEngine(self: anytype, function_owner: NodeIndex, old_param
         if (symbol.synthetic_kind != .implicit_arguments) continue;
         if (symbol.scope_id == body_scope) return;
         if (symbol.scope_id != source_scope) continue;
-        if (symbol.kind != .parameter or symbol.reference_count != 0 or symbol.write_count != 0 or selected != null) return;
+        if (symbol.kind != .parameter or symbol.write_count != 0 or selected != null) return;
         selected = @intCast(sid);
     }
     const id = selected orelse return;
     if (maps[source_scope.toIndex()].get("arguments") != @as(?usize, id) or
         self.native_arguments_declaration_origins.contains(id)) return;
     var declarations: usize = 0;
+    var body_reads: usize = 0;
     for (references) |row| {
         if (@backingInt(row.symbol_id) != id) continue;
+        // A closure from a lowered default already lives under the body scope
+        // and keeps reading this engine from there.
+        if (!row.flags.declare and row.flags.read and !row.node_index.isNone() and
+            !self.native_arguments_reference_origins.contains(@backingInt(row.node_index)) and
+            scopeInside(scopes, row.scope_id, body_scope))
+        {
+            body_reads += 1;
+            continue;
+        }
         if (!row.node_index.isNone() or !row.declaration_node_index.isNone() or row.scope_id != source_scope or
             !std.meta.eql(row.flags, @as(@import("../../semantic/symbol.zig").ReferenceFlags, .{ .declare = true }))) return;
         declarations += 1;
     }
-    if (declarations != 1) return;
+    if (declarations != 1 or body_reads != symbols[id].reference_count) return;
     try self.moveSymbolToOutputScope(id, body_scope);
     try @import("../native_arguments.zig").record(self, @fromBackingInt(id), body_scope);
 }
@@ -556,7 +584,7 @@ fn moveUnlinkedParameterBindings(
 
 /// A sloppy-mode body that reads its own `arguments` (not a nested
 /// function's).
-fn sloppyBodyReadsArguments(self: anytype, scope: @import("../../semantic/scope.zig").ScopeId, body: NodeIndex) Error!bool {
+pub fn sloppyBodyReadsArguments(self: anytype, scope: @import("../../semantic/scope.zig").ScopeId, body: NodeIndex) Error!bool {
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     if (scope.isNone() or scope.toIndex() >= scopes.len or scopes[scope.toIndex()].is_strict) return false;
     const Scan = struct {
@@ -744,10 +772,12 @@ fn validDynamicParameterEngineOwner(self: anytype, function_owner: NodeIndex, bo
     }
     const raw_flags = self.ast.extra_data.items[function.data.extra + ast_mod.FunctionExtra.flags];
     const flags = if (function.tag == .method_definition) ast_mod.methodFlagsToFunctionFlags(raw_flags) else raw_flags;
-    if (flags & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) != 0 or
+    if (flags & ast_mod.FunctionFlags.is_generator != 0 or
         self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.body) != wrapper.body) return false;
+    // The wrapper awaits exactly when its function does.
     const arrow = self.ast.getNode(wrapper.arrow);
-    if (arrow.tag != .arrow_function_expression or self.ast.extra_data.items[arrow.data.extra + 2] != 0) return false;
+    if (arrow.tag != .arrow_function_expression or
+        (self.ast.readExtra(arrow.data.extra, ast_mod.ArrowExtra.flags) != 0) != (flags & ast_mod.FunctionFlags.is_async != 0)) return false;
     const body = self.ast.getNode(wrapper.body);
     if (body.tag != .block_statement and body.tag != .function_body) return false;
     if (body.data.list.len == 0) return false;
@@ -769,7 +799,7 @@ fn validImplicitArgumentsWrapper(self: anytype, function_scope: @import("../../s
     if (editor.scopes.items[function_scope.toIndex()].kind != .function or editor.scopes.items[wrapper_scope.toIndex()].kind != .function or editor.scopes.items[wrapper_scope.toIndex()].parent != function_scope or self.outputOwnedScope(arrow) != wrapper_scope) return false;
     if (arrow.isNone() or body.isNone() or @backingInt(arrow) >= self.ast.nodes.items.len or @backingInt(body) >= self.ast.nodes.items.len) return false;
     const node = self.ast.getNode(arrow);
-    if (node.tag != .arrow_function_expression or self.ast.readExtra(node.data.extra, ast_mod.ArrowExtra.flags) != 0 or self.ast.readExtraNode(node.data.extra, ast_mod.ArrowExtra.body) != body) return false;
+    if (node.tag != .arrow_function_expression or self.ast.readExtra(node.data.extra, ast_mod.ArrowExtra.flags) & ~ast_mod.ArrowFlags.is_async != 0 or self.ast.readExtraNode(node.data.extra, ast_mod.ArrowExtra.body) != body) return false;
     const body_tag = self.ast.getNode(body).tag;
     return body_tag == .block_statement or body_tag == .function_body;
 }
@@ -781,7 +811,7 @@ fn validImplicitArgumentsShadowWrapper(self: anytype, function_scope: @import(".
     const editor = &self.semantic_editor.?;
     if (wrapper_scope.isNone() or wrapper_scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[wrapper_scope.toIndex()].kind != .function or editor.scopes.items[wrapper_scope.toIndex()].parent != execution_scope or self.outputOwnedScope(arrow) != wrapper_scope or arrow.isNone() or @backingInt(arrow) >= self.ast.nodes.items.len) return false;
     const node = self.ast.getNode(arrow);
-    return node.tag == .arrow_function_expression and self.ast.readExtra(node.data.extra, ast_mod.ArrowExtra.flags) == 0 and self.ast.readExtraNode(node.data.extra, ast_mod.ArrowExtra.body) == body;
+    return node.tag == .arrow_function_expression and self.ast.readExtra(node.data.extra, ast_mod.ArrowExtra.flags) & ~ast_mod.ArrowFlags.is_async == 0 and self.ast.readExtraNode(node.data.extra, ast_mod.ArrowExtra.body) == body;
 }
 
 /// Native initialization of the source body-var cell uses that cell itself as
@@ -905,7 +935,7 @@ fn wrapFunctionBodyForParameterInitializers(
         try @import("../class_strict_context.zig").moveSourceReferences(self, inner_body, function_scope, function_scope, wrapper_scope);
     }
 
-    const implicit_input = if (!is_async) try appendImplicitArgumentsBodyCopy(self, function_scope, execution_scope, wrapper_scope, arrow, inner_body, span, shadow) else null;
+    const implicit_input = try appendImplicitArgumentsBodyCopy(self, function_scope, execution_scope, wrapper_scope, arrow, inner_body, span, shadow);
     const call = if (implicit_input) |input| try es_helpers.makeCallExpr(self, arrow, &.{input}, span) else try es_helpers.makeCallExpr(self, arrow, &.{}, span);
     const return_stmt = try self.ast.addNode(.{
         .tag = .return_statement,
@@ -1100,7 +1130,9 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                     if (!retained_carrier or self.outputOwnedScope(new_params_node) != scope)
                         @panic("native formal bindings lost their exact planned parameter carrier");
                 }
-                if (body_wrapper_scope == null and function_flags & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) == 0)
+                // Async functions and generators that stay native own their
+                // engine the same way an ordinary function does.
+                if (body_wrapper_scope == null)
                     try moveUnusedParameterEngine(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope);
 
                 if (lr.body_stmts.items.len > 0) {
@@ -1132,11 +1164,9 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                         } else try prependParameterInitializers(self, body_idx, lr.body_stmts.items);
                         self.ast.extra_data.items[e + 2] = @backingInt(new_body);
                         if (wrapper) |value| {
-                            if (function_flags & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) == 0) {
-                                if (!validDynamicParameterEngineOwner(self, @fromBackingInt(@as(u32, @intCast(i))), self.current_scope, body_wrapper_scope.?, value))
-                                    @panic("dynamic parameter engine lost its exact lexical wrapper owner");
-                                try moveUnusedParameterEngine(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope);
-                            }
+                            if (!validDynamicParameterEngineOwner(self, @fromBackingInt(@as(u32, @intCast(i))), self.current_scope, body_wrapper_scope.?, value))
+                                @panic("dynamic parameter engine lost its exact lexical wrapper owner");
+                            try moveUnusedParameterEngine(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope);
                         }
                     }
                 }
@@ -1469,6 +1499,11 @@ test "dynamic body wrapper publishes the actual simple parameter engine owner" {
         "function read(head=1,{a,...rest},...[tail]){let body=1;eval('a');return [a,head,tail,rest,body]}",
         "function read([head]=[1],{a,...rest},get=()=>head){let body=1;var head;eval('head=9');return [head,get(),a,rest,body]}",
         "const object={read({a,...rest},value=2){let body=1;const sibling=()=>body;eval('a');return [a,value,rest,sibling()]}};",
+        // A method has no mapped arguments, and the only default sits inside the pattern where `length`
+        // ignores it: nothing has to be kept and the list turns simple.
+        "const object={read({a=1,...rest},value){let body=1;const sibling=()=>body;eval('a');return [a,value,rest,sibling()]}};",
+        "class Read{read({a=1,...rest},value){let body=1;eval('a');return [a,value,rest,body]}}",
+        "class Read{static read({a=1,...rest}){let body=1;eval('a');return [a,rest,body]}}",
         "function read({a,...rest},get=()=>a){let body=1;function a(){return 9}eval('a');return [a(),get(),body]}",
     }) |source| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1710,7 +1745,7 @@ test "dynamic body wrapper publishes the actual simple parameter engine owner" {
     }
     try std.testing.expect(sibling_controls > 0);
     try std.testing.expectEqual(@as(usize, 3), simple_cases);
-    try std.testing.expectEqual(@as(usize, 20), retained_non_simple_cases);
+    try std.testing.expectEqual(@as(usize, 23), retained_non_simple_cases);
     try std.testing.expectEqual(@as(usize, 2), no_split_environment_cases);
 }
 
