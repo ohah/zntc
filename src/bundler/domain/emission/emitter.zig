@@ -2362,14 +2362,13 @@ pub fn emitModuleWithHolderReservations(
     // classic: React.createElement() 호출, automatic: _jsx/_jsxs/_jsxDEV 호출.
     // graph.zig의 synthetic import가 automatic 모드 바인딩을 처리.
     const jsx_active = ast.has_jsx;
-    const is_user_code = std.mem.indexOf(u8, module.path, "/node_modules/") == null;
+    const package_path = @import("../../../util/package_path.zig");
+    const is_user_code = !package_path.isUnderNodeModules(module.path);
     const apply_refresh = options.react_refresh and is_user_code;
     const builtin = @import("../../../transformer/plugins/builtin.zig");
     // worklet 변환은 react-native/@react-native 코어만 제외, 나머지 node_modules는 포함
     // (reanimated/worklets 내부에도 "worklet" 디렉티브가 있으므로)
-    const exclude_worklet = options.worklet_transform and
-        (std.mem.indexOf(u8, module.path, "/node_modules/react-native/") != null or
-            std.mem.indexOf(u8, module.path, "/node_modules/@react-native/") != null);
+    const exclude_worklet = options.worklet_transform and package_path.isReactNativeCore(module.path);
     const merged_plugins = builtin.collect(.{
         .worklet = options.worklet_transform and !exclude_worklet,
     }, options.plugins, arena_alloc) catch return error.OutOfMemory;

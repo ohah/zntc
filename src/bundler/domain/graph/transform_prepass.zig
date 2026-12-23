@@ -23,6 +23,7 @@ const stmt_info_mod = @import("../analysis/stmt_info.zig");
 const cjs_patterns = @import("../tree_shaking/cjs_patterns.zig");
 const purity = @import("../analysis/purity.zig");
 const profile = @import("../../../profile.zig");
+const package_path = @import("../../../util/package_path.zig");
 const ast_mod = @import("../../../parser/ast.zig");
 const ast_walk = @import("../../../parser/ast_walk.zig");
 const reference_walk = @import("../../../semantic/reference_walk.zig");
@@ -141,7 +142,7 @@ pub fn shouldRun(
         // react_refresh / styled-components / emotion 은 emitter·`run` 과 마찬가지로 user
         // code 에만 적용된다 (`/node_modules/` 밖). node_modules 의 plain ESM/ES5 dep 까지
         // pre-pass 를 돌리던 게 가장 큰 낭비였다 — 그 모듈들은 helper import 도 안 만든다.
-        const is_user_code = std.mem.indexOf(u8, module.path, "/node_modules/") == null;
+        const is_user_code = !package_path.isUnderNodeModules(module.path);
         if (is_user_code and self.react_refresh and refresh_mod.computeRefreshEnabled(.{
             .react_refresh = true,
             .jsx_filename = module.path,
@@ -194,9 +195,7 @@ pub fn shouldRun(
     // Keep a conservative AST signal scan so ordinary RN dependencies avoid
     // the graph pre-pass while every transform-capable module stays on it.
     if (self.worklet_transform) {
-        const is_rn_core = std.mem.indexOf(u8, module.path, "/node_modules/react-native/") != null or
-            std.mem.indexOf(u8, module.path, "/node_modules/@react-native/") != null;
-        if (!is_rn_core and hasWorkletTransformSignal(ast, self.transform_options_base.substitute_web_platform_checks)) {
+        if (!package_path.isReactNativeCore(module.path) and hasWorkletTransformSignal(ast, self.transform_options_base.substitute_web_platform_checks)) {
             return true;
         }
     }
@@ -22290,11 +22289,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const ast_ptr = &(module.ast.?);
 
     // emitter 와 동일한 옵션 결정 휴리스틱 — 결과 분기 시 cache mismatch.
-    const is_user_code = std.mem.indexOf(u8, module.path, "/node_modules/") == null;
+    const is_user_code = !package_path.isUnderNodeModules(module.path);
     // worklet 변환은 react-native/@react-native 코어 제외, 나머지 node_modules 포함.
-    const exclude_worklet = self.worklet_transform and
-        (std.mem.indexOf(u8, module.path, "/node_modules/react-native/") != null or
-            std.mem.indexOf(u8, module.path, "/node_modules/@react-native/") != null);
+    const exclude_worklet = self.worklet_transform and package_path.isReactNativeCore(module.path);
     const merged_plugins = builtin_plugins.collect(.{
         .worklet = self.worklet_transform and !exclude_worklet,
     }, self.plugins, arena_alloc) catch return;

@@ -1637,28 +1637,7 @@ fn pathBelow(dir: []const u8, path: []const u8) ?[]const u8 {
 /// 여기엔 syscall 도 캐시도 실패 모드도 없다.
 ///
 /// 세그먼트 단위로 본다 — `my-node_modules-thing/` 같은 이름에 걸리면 안 된다.
-fn isUnderNodeModules(path: []const u8) bool {
-    const nm = "node_modules";
-    const isSep = struct {
-        fn f(c: u8) bool {
-            return c == std.fs.path.sep or c == '/';
-        }
-    }.f;
-    // ⚠️ 원본 인덱스로 스캔한다. 실패한 매치 뒤를 **재슬라이스하면 앞 글자 문맥을 잃어**,
-    // 새 슬라이스의 0번 위치가 경계로 오인된다 — `vendornode_modulesnode_modules/` 가
-    // true 로 나온다(실측). 한 글자만 전진시켜 원본 기준을 유지한다.
-    var start: usize = 0;
-    while (start < path.len) {
-        const rel = std.mem.indexOf(u8, path[start..], nm) orelse return false;
-        const pos = start + rel;
-        const before_ok = pos == 0 or isSep(path[pos - 1]);
-        const after = pos + nm.len;
-        const after_ok = after == path.len or isSep(path[after]);
-        if (before_ok and after_ok) return true;
-        start = pos + 1;
-    }
-    return false;
-}
+const isUnderNodeModules = @import("../../../util/package_path.zig").isUnderNodeModules;
 
 /// 테스트 전용 노출 — 세그먼트 판정은 부분 문자열 오탐이 실제 위험이라 직접 단언한다.
 pub fn isUnderNodeModulesForTest(path: []const u8) bool {

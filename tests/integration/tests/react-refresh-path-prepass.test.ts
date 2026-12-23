@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createFixture, runNode, ZNTC_JS_CLI } from './helpers';
@@ -43,6 +43,53 @@ describe('React Refresh graph pre-pass path gate', () => {
     const execution = await runNode(output);
     expect(execution.stderr).toBe('');
     expect(execution.stdout).toBe('42');
+  });
+
+  test('component handles skip names that lowering already gave to temporaries', async () => {
+    const fixture = await createFixture({
+      'entry.js': [
+        'const pick = () => ({ a: { b: [4] }, x: 1, y: 2 });',
+        'const { a: { b: [value] } } = pick();',
+        'const { x, ...rest } = pick();',
+        'export const App = () => value + x;',
+        'export const Other = () => rest.y;',
+        'globalThis.result = [App(), Other()];',
+      ].join('\n'),
+    });
+    cleanup = fixture.cleanup;
+    const output = join(fixture.dir, 'output.cjs');
+    const args = ['--bundle', 'entry.js', '-o', output, '--platform=node', '--format=cjs'];
+    const build = spawnSync('bun', [ZNTC_JS_CLI, ...args, '--target=es5', '--react-refresh=true'], {
+      cwd: fixture.dir,
+      encoding: 'utf8',
+    });
+    expect(build.status, build.stderr).toBe(0);
+    const script = [
+      'const seen = [];',
+      'globalThis.$RefreshReg$ = (component, name) => seen.push(name + component());',
+      `require(${JSON.stringify(output)});`,
+      'console.log(JSON.stringify([result, seen]));',
+    ].join('\n');
+    const actual = spawnSync('node', ['-e', script], { encoding: 'utf8' });
+    expect(actual.stdout, actual.stderr).toBe('[[5,2],["App5","Other2"]]\n');
+  });
+
+  test('installed packages keep their code without React Refresh', async () => {
+    const fixture = await createFixture({
+      'entry.js': "import { Part } from 'parts'; export const App = () => Part();",
+      'node_modules/parts/package.json': '{"name":"parts","main":"index.js"}',
+      'node_modules/parts/index.js': 'export const Part = () => 1;',
+    });
+    cleanup = fixture.cleanup;
+    const args = ['--bundle', 'entry.js', '--platform=node', '--react-refresh=true'];
+    const build = spawnSync('bun', [ZNTC_JS_CLI, ...args, '-o', 'output.js'], {
+      cwd: fixture.dir,
+      encoding: 'utf8',
+    });
+    expect(build.status, build.stderr).toBe(0);
+    const code = readFileSync(join(fixture.dir, 'output.js'), 'utf8');
+    expect(code).toContain('"App"');
+    expect(code).not.toContain('"Part"');
   });
 
   test('React Refresh and Worklet preserve their exact identities together', async () => {

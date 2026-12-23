@@ -37,7 +37,7 @@ pub fn markSourceTypeOnlyImports(self: *ModuleGraph, module: *module_mod.Module,
     var base = self.transform_options_base;
     base.jsx_transform = ast.has_jsx;
     const options = base.withModuleJsxPragmas(ast);
-    const is_user_code = std.mem.indexOf(u8, module.path, "/node_modules/") == null;
+    const is_user_code = !@import("../../../util/package_path.zig").isUnderNodeModules(module.path);
     // Decorator metadata only writes type references into code for decorated
     // members. Without decorators the graph pre-pass is skipped too, so this
     // pass must judge the imports (#5794).

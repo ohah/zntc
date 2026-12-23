@@ -4,6 +4,7 @@ pub const wyhash = @import("wyhash.zig");
 pub const codec_io = @import("codec_io.zig");
 pub const mime = @import("mime.zig");
 pub const string_list = @import("string_list.zig");
+pub const package_path = @import("package_path.zig");
 pub const spin_lock = @import("spin_lock.zig");
 pub const SpinLock = spin_lock.SpinLock;
 pub const SpinRwLock = spin_lock.SpinRwLock;
@@ -17,6 +18,10 @@ pub fn chunkSize(total: usize, parallelism: usize) usize {
     const target_chunks = @max(@as(usize, 1), @min(total, parallelism *| 4));
     const base = total / target_chunks;
     return if (total % target_chunks != 0) base + 1 else base;
+}
+
+test {
+    _ = package_path;
 }
 
 test chunkSize {

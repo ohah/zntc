@@ -51,7 +51,7 @@ const refresh_target_extensions = [_][]const u8{ ".js", ".jsx", ".ts", ".tsx", "
 /// `.mjs` 확장자 + `node_modules` 제외. plugin-react 의 default `include`/`exclude` 정확 일치.
 fn isRefreshTargetPath(path: []const u8) bool {
     if (path.len == 0) return true; // path 정보 없으면 보수적으로 허용 (transpile direct API 등)
-    if (std.mem.indexOf(u8, path, "/node_modules/") != null) return false;
+    if (@import("../../util/package_path.zig").isUnderNodeModules(path)) return false;
     const last_dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return false;
     const ext = path[last_dot..];
     for (refresh_target_extensions) |target| {
@@ -152,12 +152,22 @@ fn appendRefreshRegistration(self: *Transformer, name: []const u8, component_idx
     });
 }
 
-/// _c, _c2, _c3, ... 핸들 변수명 생성
+/// _c, _c2, _c3, ... 핸들 변수명 생성. 앞서 만든 임시 변수가 같은 이름일 수 있으므로 비어 있는
+/// 이름이 나올 때까지 센다.
 pub fn makeRefreshHandle(self: *Transformer) Error!Span {
-    const idx = self.plugins.refresh.registrations.items.len;
+    var idx = self.plugins.refresh.registrations.items.len;
     var buf: [16]u8 = undefined;
-    const base_name = if (idx == 0) "_c" else std.fmt.bufPrint(&buf, "_c{d}", .{idx + 1}) catch return error.OutOfMemory;
-    return self.ast.addString(try resolveRefreshHandleName(self, base_name));
+    while (true) : (idx += 1) {
+        const base_name = if (idx == 0) "_c" else std.fmt.bufPrint(&buf, "_c{d}", .{idx + 1}) catch return error.OutOfMemory;
+        const name = try resolveRefreshHandleName(self, base_name);
+        if (!isDeclaredInProgram(self, name)) return self.ast.addString(name);
+    }
+}
+
+fn isDeclaredInProgram(self: *Transformer, name: []const u8) bool {
+    const program = self.programScope();
+    const editor = if (self.semantic_editor) |*value| value else return false;
+    return !program.isNone() and editor.scope_maps.items[program.toIndex()].contains(name);
 }
 
 fn resolveRefreshHandleName(self: *Transformer, base_name: []const u8) Error![]const u8 {
@@ -1051,9 +1061,8 @@ test "computeRefreshEnabled: react_refresh=true + non-matching path → false" {
 
 test "computeRefreshEnabled: react_refresh=true + node_modules → false" {
     const TransformOptions = @import("../transformer.zig").TransformOptions;
-    const opts: TransformOptions = .{
-        .react_refresh = true,
-        .jsx_filename = "/project/node_modules/react/index.tsx",
-    };
-    try std.testing.expect(!computeRefreshEnabled(opts));
+    for ([_][]const u8{ "/project/node_modules/react/index.tsx", "node_modules/react/index.tsx" }) |path| {
+        const opts: TransformOptions = .{ .react_refresh = true, .jsx_filename = path };
+        try std.testing.expect(!computeRefreshEnabled(opts));
+    }
 }
