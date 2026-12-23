@@ -2608,6 +2608,8 @@ const ExactCtx = struct {
     helper_reference_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     helper_scope_map: *const std.StringHashMapUnmanaged(usize),
     dynamic_eval_units: *const std.AutoHashMapUnmanaged(u32, void),
+    /// The subset whose direct eval did not come from the source.
+    added_eval_units: ?*const std.AutoHashMapUnmanaged(u32, void) = null,
     with_body_roots: *const std.AutoHashMapUnmanaged(u32, void),
     declaration_counts: []const usize,
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
@@ -2645,6 +2647,13 @@ const ExactCtx = struct {
         const call = ctx.ast.nodes.items[parent];
         return call.tag == .call_expression and call.data.extra < ctx.ast.extra_data.items.len and
             ctx.ast.extra_data.items[call.data.extra] == node;
+    }
+
+    fn sharesUnitWithAddedEval(ctx: *const ExactCtx, scope: u32) bool {
+        const units = ctx.added_eval_units orelse return false;
+        if (units.count() == 0) return false;
+        const unit = exactExecutionUnit(ctx.scopes, @fromBackingInt(@intCast(scope))) orelse return true;
+        return units.contains(unit);
     }
 
     fn hasDynamicNameEnvironment(ctx: *const ExactCtx, node: u32, scope: ?u32) bool {
@@ -2703,8 +2712,11 @@ const ExactCtx = struct {
         // external while still treating other references in that execution
         // unit as dynamic.
         // A global read minted by a lowering names the host binding itself,
-        // like a helper read, so it needs no proof about a source name.
-        if (!ctx.isDirectEvalCallee(node) and !ctx.explicit_global_nodes.contains(node) and
+        // like a helper read, so it needs no proof about a source name. That
+        // holds only for an eval the source contains: nothing protected the
+        // names around one that a plugin added.
+        const minted = ctx.explicit_global_nodes.contains(node) and !ctx.sharesUnitWithAddedEval(expected.scope);
+        if (!ctx.isDirectEvalCallee(node) and !minted and
             ctx.hasDynamicNameEnvironment(node, expected.scope)) return .unknown_scope;
         if (resolveInExactScopes(ctx, name, @fromBackingInt(@intCast(expected.scope)))) |symbol_id| {
             if (!ctx.isErasedTypeOnlyImportBinding(name, symbol_id) and
@@ -5391,6 +5403,8 @@ fn checkExactImpl(
     }
     var dynamic_eval_units: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer dynamic_eval_units.deinit(allocator);
+    var added_eval_units: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer added_eval_units.deinit(allocator);
     var with_body_roots: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer with_body_roots.deinit(allocator);
     var reachable_dynamic_scan = reachable_nodes.iterator();
@@ -5407,8 +5421,12 @@ fn checkExactImpl(
         if (callee_node.tag != .identifier_reference or
             !std.mem.eql(u8, ast.getText(callee_node.data.string_ref), "eval")) continue;
         const eval_scope = expectedReferenceScope(ast, root, &parent_by_node, scope_owner_map, @backingInt(callee)) orelse continue;
-        if (exactExecutionUnit(scopes, @fromBackingInt(@intCast(eval_scope.scope)))) |unit|
+        if (exactExecutionUnit(scopes, @fromBackingInt(@intCast(eval_scope.scope)))) |unit| {
             try dynamic_eval_units.put(allocator, unit, {});
+            const raw_callee = @backingInt(callee);
+            if (!unresolved_nodes.contains(raw_callee) and !unresolved_nodes.contains(origins.get(raw_callee) orelse raw_callee))
+                try added_eval_units.put(allocator, unit, {});
+        }
     }
     var declaration_nodes = try collectDeclarationNodes(allocator, ast, &reachable_nodes);
     defer declaration_nodes.deinit(allocator);
@@ -6378,6 +6396,7 @@ fn checkExactImpl(
         .namespace_member_owners = namespace_member_owners,
         .namespace_scope_owners = &namespace_scope_owners,
         .dynamic_eval_units = &dynamic_eval_units,
+        .added_eval_units = &added_eval_units,
         .with_body_roots = &with_body_roots,
         .references_by_node = &references_by_node,
         .helper_reference_nodes = &helper_refs,

@@ -140,30 +140,32 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // stage4/5 준비·소비 분리의 실제 35셀/12입력 변화만 반영한다.
 // fixture별 원문/옛 출력/새 출력 Node82회 결과가 일치했고,
 // invariant5850셀은 문제0이다. census-attribution의 producer·행별 증거를 보존한다.
+// TDZ 검사·객체 spread·super 헬퍼 도입과 다운레벨 결함 수정으로 합성 노드 수가 달라져 다시 고정했다.
+// 불일치 항목은 모두 0이고, 같은 fixture의 실행 결과는 downlevel-oracle이 Node와 비교한다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  '1ed38f69580a226a2fdfcc170092ef90a11d3a4a185a81725da7b56fdd8439ae';
+  'c9d715dd64cba440dadddc1f2a5724a96b387644d2ea31d31d8290ddbc55e3e4';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 15090,
-  'exact.generated_references': 48204,
-  'exact.generated_scope_owners_checked': 12972,
-  'exact.external': 15675,
-  'exact.declaration_anchors_checked': 49956,
+  'exact.generated_bindings': 16182,
+  'exact.generated_references': 55584,
+  'exact.generated_scope_owners_checked': 13707,
+  'exact.external': 14577,
+  'exact.declaration_anchors_checked': 50967,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
-  'coverage.new_user_idents': 8331,
-  'strict.bound': 61056,
-  'strict.external': 2109,
-  'strict.marked_synthetic': 52902,
-  'post.bindings': 51464,
-  'post.references': 117822,
-  'post.external': 15675,
-  'post.helpers': 8379,
-  'post.preserved_transform_refs': 204,
+  'coverage.new_user_idents': 9801,
+  'strict.bound': 70626,
+  'strict.external': 1011,
+  'strict.marked_synthetic': 61002,
+  'post.bindings': 52563,
+  'post.references': 125152,
+  'post.external': 14577,
+  'post.helpers': 12705,
+  'post.preserved_transform_refs': 1419,
 } as const;
 // These module entries intentionally contain top-level await. The identity
 // reports remain useful at every matrix target, while ES5–ES2017 correctly
@@ -40631,8 +40633,8 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
         const stderrLines = (buildResult.stderr ?? '').split(/\r?\n/);
         const debt = stderrLines.filter(
           (line) =>
-            line.startsWith('zntc: symbol-debt-node kind=unclassified_reference') &&
-            line.includes('name=console'),
+            line.startsWith('zntc: symbol-identity-detail ') &&
+            line.includes('unclassified_reference console('),
         );
         expect(debt, `${trailingCode}: ${buildResult.stderr}`).toHaveLength(1);
         const sourceReport = stderrLines.find(
@@ -47625,7 +47627,8 @@ describe('ES5 same-var-scope lexical declarations retain the bundler graph (#619
       for (let index = 0; index < names.length; index += 1) {
         const name = names[index];
         const replacement = names[(index + 1) % names.length];
-        const token = new RegExp(`\\b${name}\\b`);
+        // A guarded read also spells the name in its error text.
+        const token = new RegExp(`(?<!["\\w$])${name}(?!["\\w$])`);
         expect(logCall.match(token), name).toHaveLength(1);
         const mutatedCall = logCall.replace(token, replacement);
         const mutated = emitted.slice(0, logStart) + mutatedCall + emitted.slice(logEnd + 1);
@@ -47647,7 +47650,8 @@ describe('ES5 same-var-scope lexical declarations retain the bundler graph (#619
       for (let index = 0; index < functionNames.length; index += 1) {
         const name = functionNames[index];
         const replacement = functionNames[(index + 1) % functionNames.length];
-        const token = new RegExp(`\\b${name}\\b`);
+        // A guarded read also spells the name in its error text.
+        const token = new RegExp(`(?<!["\\w$])${name}(?!["\\w$])`);
         expect(returnList.match(token), name).toHaveLength(1);
         const mutatedList = returnList.replace(token, replacement);
         const mutated =
