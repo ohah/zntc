@@ -783,7 +783,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 }
                 const bnode = self.ast.getNode(binding);
                 if (bnode.tag == .binding_identifier) {
-                    try seen.put(self.allocator, self.ast.getText(bnode.data.string_ref), {});
+                    try seen.put(self.allocator, try es_helpers.stableText(self, bnode.data.string_ref), {});
                     for (self.generator_temp_var_spans.items, 0..) |temp_span, temp_index| {
                         const producer = self.generator_temp_producer_identities.items[temp_index];
                         if (!producer.source_binding.isNone()) continue;
@@ -829,7 +829,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 try self.scratch.append(self.allocator, declarator);
             }
             for (self.generator_temp_var_spans.items, 0..) |temp_span, temp_index| {
-                const gop = try seen.getOrPut(self.allocator, self.ast.getText(temp_span));
+                const gop = try seen.getOrPut(self.allocator, try es_helpers.stableText(self, temp_span));
                 if (gop.found_existing) continue;
                 // 사용자 바인딩에서 온 이름이면 그 심볼을 물려준다 — 대입·참조만 심볼을 갖고
                 // 이 선언이 없으면 minify 가 둘을 다른 이름으로 찍는다 (#4760).

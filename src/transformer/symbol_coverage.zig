@@ -2619,6 +2619,9 @@ const ExactCtx = struct {
     /// binding candidates whose storage ScopeIds pass this walk.
     binding_scope_proofs: ?*BindingScopeProofMap = null,
     reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    /// Scopes some reachable node owns, one bit per ScopeId. Without it each question walks
+    /// every reachable node.
+    owned_scopes: ?*const std.DynamicBitSet = null,
     report: *ExactReport,
     name_positions: std.AutoHashMapUnmanaged(u32, void) = .empty,
     jsx_variable_roots: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -6354,7 +6357,10 @@ fn checkExactImpl(
         }
     }
 
+    var owned_scopes = try collectOwnedScopes(allocator, scopes.len, &reachable_nodes, scope_owner_map);
+    defer owned_scopes.deinit();
     var ctx: ExactCtx = .{
+        .owned_scopes = &owned_scopes,
         .all_references = references,
         .allocator = allocator,
         .ast = ast,
@@ -6501,7 +6507,17 @@ fn isRetainedSourceScopeReference(
     return true;
 }
 
+fn collectOwnedScopes(allocator: std.mem.Allocator, scope_count: usize, reachable: *const std.AutoHashMapUnmanaged(u32, void), scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32)) std.mem.Allocator.Error!std.DynamicBitSet {
+    var owned = try std.DynamicBitSet.initEmpty(allocator, scope_count);
+    var owners = scope_owner_map.iterator();
+    while (owners.next()) |entry| {
+        if (entry.value_ptr.* < scope_count and reachable.contains(entry.key_ptr.*)) owned.set(entry.value_ptr.*);
+    }
+    return owned;
+}
+
 fn hasReachableScopeOwner(ctx: *const ExactCtx, scope: u32) bool {
+    if (ctx.owned_scopes) |owned| if (scope < owned.capacity()) return owned.isSet(scope);
     var nodes = ctx.reachable_nodes.iterator();
     while (nodes.next()) |entry| {
         if (ctx.scope_owner_map.get(entry.key_ptr.*)) |owner_scope| {

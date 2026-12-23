@@ -1175,6 +1175,34 @@ test "nameAppearsInSource compares escaped identifier names in either spelling" 
     try std.testing.expect(!try nameAppearsInSource(&host, "read3"));
 }
 
+test "names in use stay known after the string table moves" {
+    const Ast = ast_mod.Ast;
+    const Host = struct {
+        allocator: std.mem.Allocator,
+        ast: *Ast,
+        symbols: []const symbol_mod.Symbol,
+        unresolved_references: ?*const std.StringHashMapUnmanaged(void),
+        name_arena: ?std.heap.ArenaAllocator = null,
+        user_symbol_names: ?std.StringHashMapUnmanaged(void) = null,
+    };
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "let value;");
+    defer ast.deinit();
+    const generated = try ast.addString("_default");
+    const symbols = [_]symbol_mod.Symbol{.{ .name = generated, .scope_id = @fromBackingInt(0), .kind = .variable_const, .declaration_span = generated }};
+    const unresolved: std.StringHashMapUnmanaged(void) = .empty;
+    var host: Host = .{ .allocator = a, .ast = &ast, .symbols = &symbols, .unresolved_references = &unresolved };
+    defer if (host.name_arena) |*arena| arena.deinit();
+    defer if (host.user_symbol_names) |*names| names.deinit(a);
+
+    try std.testing.expect(!try syntheticNameInUse(&host, "_other"));
+    const before = ast.string_table.items.ptr;
+    var filler: [32]u8 = undefined;
+    for (0..4096) |i| _ = try ast.addString(try std.fmt.bufPrint(&filler, "filler_{d}", .{i}));
+    try std.testing.expect(ast.string_table.items.ptr != before);
+    try std.testing.expect(try syntheticNameInUse(&host, "_default"));
+}
+
 fn rawNameAppearsInSource(source: []const u8, name: []const u8) bool {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, source, from, name)) |at| {
@@ -2223,6 +2251,15 @@ pub fn resolveGeneratedNameAvoidingAnyDynamicEval(self: anytype, name: []const u
 /// 사용자 코드가 `name` 을 변수로 쓰는지 — 선언한 바인딩(분석기 심볼)이나 선언 없이 참조한 전역.
 /// 속성 이름(`obj._state`)·주석은 가리지 않으므로 세지 않는다. 분석 결과가 없는 경로(심볼 없음)는
 /// 소스 텍스트로 보수적으로 판정한다.
+/// Text of `span` that stays valid while nodes are being added: generated names live in a table
+/// that moves when it grows.
+pub fn stableText(self: anytype, span: Span) ![]const u8 {
+    const text = self.ast.getText(span);
+    if (span.start & ast_mod.Ast.STRING_TABLE_BIT == 0) return text;
+    if (self.name_arena == null) self.name_arena = std.heap.ArenaAllocator.init(self.allocator);
+    return self.name_arena.?.allocator().dupe(u8, text);
+}
+
 fn syntheticNameInUse(self: anytype, name: []const u8) !bool {
     if (self.symbols.len == 0) return try nameAppearsInSource(self, name);
     if (self.unresolved_references) |u| {
@@ -2238,7 +2275,7 @@ fn syntheticNameInUse(self: anytype, name: []const u8) !bool {
             const normalized_name = if (std.mem.indexOfScalar(u8, raw_name, '\\') != null) blk: {
                 const decode_buffer = try name_allocator.alloc(u8, raw_name.len);
                 break :blk Scanner.decodeIdentifierEscapesInto(raw_name, decode_buffer) orelse raw_name;
-            } else raw_name;
+            } else try stableText(self, sym.name);
             try set.put(self.allocator, normalized_name, {});
         }
         self.user_symbol_names = set;
