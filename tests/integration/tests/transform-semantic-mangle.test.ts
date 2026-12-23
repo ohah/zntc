@@ -29,13 +29,13 @@ const EXACT_ZERO_COUNTERS = [
   'unclassified_reference',
 ];
 
-function expectPrepassGraph(stderr: string, entry: string, mode: 'retained' | 'reanalyzed') {
+function expectPrepassGraph(stderr: string, entry: string) {
   const lines = stderr.split(/\r?\n/);
   const modeLine = lines.find(
     (line) => line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes(`/${entry}:`),
   );
   if (!modeLine) throw new Error(`missing prepass mode for ${entry}; stderr:\n${stderr}`);
-  expect(modeLine).toContain(`semantic_graph=${mode}`);
+  expect(modeLine).toContain('semantic_graph=retained');
   const identity = lines.find(
     (line) => line.startsWith('zntc: symbol-identity-prepass ') && line.includes(`/${entry}:`),
   );
@@ -128,19 +128,16 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       {
         entry: 'downlevel-call-field.ts',
         target: 'es5',
-        graph: 'retained' as const,
         stdout: '42:1',
       },
       {
         entry: 'downlevel-computed-key.ts',
         target: 'es5',
-        graph: 'retained' as const,
         stdout: '42:1',
       },
       {
         entry: 'downlevel-private-field.ts',
         target: 'es5',
-        graph: 'retained' as const,
         stdout: '42',
       },
     ];
@@ -161,7 +158,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, `${item.entry}: ${result.stderr}`).toBe(0);
-      const identity = expectPrepassGraph(result.stderr, item.entry, item.graph);
+      const identity = expectPrepassGraph(result.stderr, item.entry);
       expect(identity).toMatch(/clean=1(?:\s|$)/);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -520,11 +517,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'retained',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     expect(identity).toMatch(/unclassified_reference=0(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
@@ -625,11 +618,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, `${item.name}: ${result.stderr}`).toBe(0);
-      const identity = expectPrepassGraph(
-        `${result.stdout}\n${result.stderr}`,
-        'input.js',
-        'retained',
-      );
+      const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
       expect(identity, item.name).toMatch(/clean=1(?:\s|$)/);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity, item.name).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -667,11 +656,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'retained',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -707,11 +692,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'retained',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -747,11 +728,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'retained',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     expect(identity).toMatch(/generated_references=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
@@ -797,11 +774,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'retained',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -836,11 +809,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(
-      `${result.stdout}\n${result.stderr}`,
-      'input.js',
-      'reanalyzed',
-    );
+    const identity = expectPrepassGraph(`${result.stdout}\n${result.stderr}`, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -952,7 +921,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, result.stderr).toBe(0);
-      const identity = expectPrepassGraph(result.stderr, 'a.js', 'reanalyzed');
+      const identity = expectPrepassGraph(result.stderr, 'a.js');
       expect(identity).toMatch(/clean=1(?:\s|$)/);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -996,7 +965,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(result.stderr, 'a.js', 'reanalyzed');
+    const identity = expectPrepassGraph(result.stderr, 'a.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -1280,523 +1249,436 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         name: item.name,
         file: `case-${index}.ts`,
         expected: item.expected,
-        graph: 'retained' as const,
       })),
       ...attributedRetainedCases.map((item, index) => ({
         name: item.name,
         file: `attributed-case-${index}.ts`,
         expected: item.expected,
-        graph: 'retained' as const,
       })),
       {
         name: 'declaration-level type import mixed with a runtime import',
         file: 'mixed-import.ts',
         expected: '2',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import with an aliased named runtime import used across scopes',
         file: 'mixed-aliased-runtime-import.ts',
         expected: '4',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import with multiple separate named runtime imports',
         file: 'mixed-multiple-runtime-imports.ts',
         expected: '7',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration and inline-only type imports beside a separate runtime import',
         file: 'mixed-inline-type-and-runtime-imports.ts',
         expected: '3',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level and inline type imports mixed together',
         file: 'mixed-inline-import.ts',
         expected: '8',
-        graph: 'retained' as const,
       },
       {
         name: 'inline-only imports independently retain the graph',
         file: 'inline-only-import.ts',
         expected: '1',
-        graph: 'retained' as const,
       },
       {
         name: 'inline-only type and runtime value in one import declaration',
         file: 'inline-type-import-mixed-with-value.ts',
         expected: '10',
-        graph: 'retained' as const,
       },
       {
         name: 'multiple inline-only type specifiers share a runtime declaration',
         file: 'inline-type-import-multiple-mixed-with-value.ts',
         expected: '10',
-        graph: 'retained' as const,
       },
       {
         name: 'inline-only type and runtime specifiers retain without declaration-level imports',
         file: 'inline-type-import-only-mixed-with-value.ts',
         expected: '3',
-        graph: 'retained' as const,
       },
       {
         name: 'standalone inline type import keeps its exact external runtime read',
         file: 'standalone-inline-type-import-used-as-value.ts',
         expected: '31',
-        graph: 'retained' as const,
       },
       {
         name: 'all reads of an aliased standalone inline type import become external references',
         file: 'standalone-inline-type-import-multiple-reads.ts',
         expected: '32 32',
-        graph: 'retained' as const,
       },
       {
         name: 'all bindings of an erased inline-only import are proven independently',
         file: 'standalone-inline-type-import-multiple-bindings.ts',
         expected: '67',
-        graph: 'retained' as const,
       },
       {
         name: 'standalone inline type import member write keeps the exact external base read',
         file: 'standalone-inline-type-import-member-write.ts',
         expected: '8',
-        graph: 'retained' as const,
       },
       {
-        name: 'simple write to an erased standalone inline type import uses analyzer fallback',
+        name: 'simple write to an erased standalone inline type import',
         file: 'standalone-inline-type-import-simple-write.ts',
         expected: '32',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'compound write to an erased standalone inline type import uses analyzer fallback',
+        name: 'compound write to an erased standalone inline type import',
         file: 'standalone-inline-type-import-compound-write.ts',
         expected: '33',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'prefix update of an erased standalone inline type import uses analyzer fallback',
+        name: 'prefix update of an erased standalone inline type import',
         file: 'standalone-inline-type-import-prefix-update.ts',
         expected: '32',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'postfix update of an erased standalone inline type import uses analyzer fallback',
+        name: 'postfix update of an erased standalone inline type import',
         file: 'standalone-inline-type-import-postfix-update.ts',
         expected: '32',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'destructuring write to an erased standalone inline type import uses analyzer fallback',
+        name: 'destructuring write to an erased standalone inline type import',
         file: 'standalone-inline-type-import-destructuring-write.ts',
         expected: '34',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-of write to an erased standalone inline type import uses analyzer fallback',
+        name: 'for-of write to an erased standalone inline type import',
         file: 'standalone-inline-type-import-for-of-write.ts',
         expected: '35',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-in write to an erased standalone inline type import uses analyzer fallback',
+        name: 'for-in write to an erased standalone inline type import',
         file: 'standalone-inline-type-import-for-in-write.ts',
         expected: 'member',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named parameter keeps standalone inline type import read on analyzer fallback',
+        name: 'same-named parameter keeps standalone inline type import read',
         file: 'standalone-inline-type-import-read-with-parameter-shadow.ts',
         expected: '5 31',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named block binding keeps standalone inline type import read on analyzer fallback',
+        name: 'same-named block binding keeps standalone inline type import read',
         file: 'standalone-inline-type-import-read-with-block-shadow.ts',
         expected: '6\n31',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named catch binding keeps standalone inline type import read on analyzer fallback',
+        name: 'same-named catch binding keeps standalone inline type import read',
         file: 'standalone-inline-type-import-read-with-catch-shadow.ts',
         expected: '8\n31',
-        graph: 'reanalyzed' as const,
       },
       {
         name: 'erased inline type binding beside a runtime import keeps its exact external read',
         file: 'inline-type-import-used-as-value.ts',
         expected: '23',
-        graph: 'retained' as const,
       },
       {
         name: 'all external reads of a mixed inline type import remain exact',
         file: 'inline-type-import-multiple-reads.ts',
         expected: '21 21 2',
-        graph: 'retained' as const,
       },
       {
         name: 'mixed inline type import keeps the member base read external',
         file: 'inline-type-import-member-write.ts',
         expected: '10',
-        graph: 'retained' as const,
       },
       {
-        name: 'simple write to an erased mixed inline type import uses analyzer fallback',
+        name: 'simple write to an erased mixed inline type import',
         file: 'inline-type-import-simple-write.ts',
         expected: '24',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'compound write to an erased mixed inline type import uses analyzer fallback',
+        name: 'compound write to an erased mixed inline type import',
         file: 'inline-type-import-compound-write.ts',
         expected: '35',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'prefix update of an erased mixed inline type import uses analyzer fallback',
+        name: 'prefix update of an erased mixed inline type import',
         file: 'inline-type-import-prefix-update.ts',
         expected: '34',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'postfix update of an erased mixed inline type import uses analyzer fallback',
+        name: 'postfix update of an erased mixed inline type import',
         file: 'inline-type-import-postfix-update.ts',
         expected: '34',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'destructuring write to an erased mixed inline type import uses analyzer fallback',
+        name: 'destructuring write to an erased mixed inline type import',
         file: 'inline-type-import-destructuring-write.ts',
         expected: '36',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-of write to an erased mixed inline type import uses analyzer fallback',
+        name: 'for-of write to an erased mixed inline type import',
         file: 'inline-type-import-for-of-write.ts',
         expected: '37',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-in write to an erased mixed inline type import uses analyzer fallback',
+        name: 'for-in write to an erased mixed inline type import',
         file: 'inline-type-import-for-in-write.ts',
         expected: 'member2',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named parameter keeps mixed inline type import read on analyzer fallback',
+        name: 'same-named parameter keeps mixed inline type import read',
         file: 'inline-type-import-read-with-parameter-shadow.ts',
         expected: '7 31',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named block binding keeps mixed inline type import read on analyzer fallback',
+        name: 'same-named block binding keeps mixed inline type import read',
         file: 'inline-type-import-read-with-block-shadow.ts',
         expected: '6\n33',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named catch binding keeps mixed inline type import read on analyzer fallback',
+        name: 'same-named catch binding keeps mixed inline type import read',
         file: 'inline-type-import-read-with-catch-shadow.ts',
         expected: '8\n33',
-        graph: 'reanalyzed' as const,
       },
       {
         name: 'attributed erased inline type binding keeps its exact external runtime read',
         file: 'inline-type-import-used-as-value-with-attributes.ts',
         expected: '14',
-        graph: 'retained' as const,
       },
       {
         name: 'erased declaration type import preserves an attributed runtime import graph',
         file: 'runtime-attributes-without-inline-type.ts',
         expected: '2',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import beside a default runtime import',
         file: 'mixed-default-runtime-import.ts',
         expected: '4',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import beside a namespace runtime import',
         file: 'mixed-namespace-runtime-import.ts',
         expected: '2',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import mixed with a side-effect import',
         file: 'mixed-side-effect-import.ts',
         expected: '4',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported binding still used as a runtime reference',
         file: 'type-import-used-as-value.ts',
         expected: '21',
-        graph: 'retained' as const,
       },
       {
         name: 'all exact reads of an erased named import become external references',
         file: 'type-import-multiple-external-reads.ts',
         expected: '21 22',
-        graph: 'retained' as const,
       },
       {
         name: 'exact external reads across scopes retain the transform graph',
         file: 'type-import-external-read-across-scopes.ts',
         expected: '21 21',
-        graph: 'retained' as const,
       },
       {
         name: 'member write keeps the erased import base as an exact external read',
         file: 'type-import-external-member-write.ts',
         expected: '7',
-        graph: 'retained' as const,
       },
       {
-        name: 'simple write to an erased named import uses analyzer fallback',
+        name: 'simple write to an erased named import',
         file: 'type-import-simple-write.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'compound write to an erased named import uses analyzer fallback',
+        name: 'compound write to an erased named import',
         file: 'type-import-compound-write.ts',
         expected: '23',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'update of an erased named import uses analyzer fallback',
+        name: 'update of an erased named import',
         file: 'type-import-update-write.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'postfix update of an erased named import uses analyzer fallback',
+        name: 'postfix update of an erased named import',
         file: 'type-import-postfix-update-write.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'destructuring write to an erased named import uses analyzer fallback',
+        name: 'destructuring write to an erased named import',
         file: 'type-import-destructuring-write.ts',
         expected: '24',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named emitted binding keeps an erased import read on analyzer fallback',
+        name: 'same-named emitted binding keeps an erased import read',
         file: 'type-import-read-with-output-shadow.ts',
         expected: '5\n21',
-        graph: 'reanalyzed' as const,
       },
       {
         name: 'erased default type import keeps its exact value read on the transform graph',
         file: 'default-type-import-used-as-value.ts',
         expected: '26',
-        graph: 'retained' as const,
       },
       {
         name: 'all exact reads of an erased default type import become external references',
         file: 'default-type-import-multiple-reads.ts',
         expected: '26 26',
-        graph: 'retained' as const,
       },
       {
         name: 'erased namespace type import keeps its exact external value read',
         file: 'namespace-type-import-used-as-value.ts',
         expected: '27',
-        graph: 'retained' as const,
       },
       {
         name: 'all exact reads of an erased namespace type import become external references',
         file: 'namespace-type-import-multiple-reads.ts',
         expected: '2 2',
-        graph: 'retained' as const,
       },
       {
         name: 'namespace member write keeps its binding as an exact external read',
         file: 'namespace-type-import-member-write.ts',
         expected: '7',
-        graph: 'retained' as const,
       },
       {
-        name: 'simple write to an erased default type import uses analyzer fallback',
+        name: 'simple write to an erased default type import',
         file: 'default-type-import-simple-write.ts',
         expected: '27',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'compound write to an erased default type import uses analyzer fallback',
+        name: 'compound write to an erased default type import',
         file: 'default-type-import-compound-write.ts',
         expected: '28',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'prefix update of an erased default type import uses analyzer fallback',
+        name: 'prefix update of an erased default type import',
         file: 'default-type-import-prefix-update.ts',
         expected: '27',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'postfix update of an erased default type import uses analyzer fallback',
+        name: 'postfix update of an erased default type import',
         file: 'default-type-import-postfix-update.ts',
         expected: '27',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'destructuring write to an erased default type import uses analyzer fallback',
+        name: 'destructuring write to an erased default type import',
         file: 'default-type-import-destructuring-write.ts',
         expected: '29',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-of write to an erased default type import uses analyzer fallback',
+        name: 'for-of write to an erased default type import',
         file: 'default-type-import-for-of-write.ts',
         expected: '28',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named emitted binding keeps a default type import read on analyzer fallback',
+        name: 'same-named emitted binding keeps a default type import read',
         file: 'default-type-import-read-with-output-shadow.ts',
         expected: '3 26',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'simple write to an erased namespace type import uses analyzer fallback',
+        name: 'simple write to an erased namespace type import',
         file: 'namespace-type-import-simple-write.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'compound write to an erased namespace type import uses analyzer fallback',
+        name: 'compound write to an erased namespace type import',
         file: 'namespace-type-import-compound-write.ts',
         expected: '23',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'prefix update of an erased namespace type import uses analyzer fallback',
+        name: 'prefix update of an erased namespace type import',
         file: 'namespace-type-import-prefix-update.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'postfix update of an erased namespace type import uses analyzer fallback',
+        name: 'postfix update of an erased namespace type import',
         file: 'namespace-type-import-postfix-update.ts',
         expected: '22',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'destructuring write to an erased namespace type import uses analyzer fallback',
+        name: 'destructuring write to an erased namespace type import',
         file: 'namespace-type-import-destructuring-write.ts',
         expected: '24',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-of write to an erased namespace type import uses analyzer fallback',
+        name: 'for-of write to an erased namespace type import',
         file: 'namespace-type-import-for-of-write.ts',
         expected: '25',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'for-in write to an erased namespace type import uses analyzer fallback',
+        name: 'for-in write to an erased namespace type import',
         file: 'namespace-type-import-for-in-write.ts',
         expected: 'member',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named parameter keeps namespace type import read on analyzer fallback',
+        name: 'same-named parameter keeps namespace type import read',
         file: 'namespace-type-import-read-with-parameter-shadow.ts',
         expected: '5 21',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named block local keeps namespace type import read on analyzer fallback',
+        name: 'same-named block local keeps namespace type import read',
         file: 'namespace-type-import-read-with-block-shadow.ts',
         expected: '6\n21',
-        graph: 'reanalyzed' as const,
       },
       {
-        name: 'same-named catch binding keeps namespace type import read on analyzer fallback',
+        name: 'same-named catch binding keeps namespace type import read',
         file: 'namespace-type-import-read-with-catch-shadow.ts',
         expected: '8\n21',
-        graph: 'reanalyzed' as const,
       },
       {
         name: 'erased imported name collides with an emitted runtime binding',
         file: 'type-import-name-shadowed-by-runtime-binding.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows an arrow parameter',
         file: 'type-import-shadow-arrow-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows an object method parameter',
         file: 'type-import-shadow-object-method-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a class method parameter',
         file: 'type-import-shadow-class-method-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a nested function parameter',
         file: 'type-import-shadow-nested-function-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a block local',
         file: 'type-import-shadow-block-local.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a catch binding',
         file: 'type-import-shadow-catch-binding.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a loop binding',
         file: 'type-import-shadow-loop-binding.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a destructured parameter',
         file: 'type-import-shadow-destructured-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'erased imported name shadows a captured closure parameter',
         file: 'type-import-shadow-closure-parameter.ts',
         expected: '5',
-        graph: 'retained' as const,
       },
       {
         name: 'declaration-level type import with import attributes',
         file: 'type-import-with-attributes.ts',
         expected: '15',
-        graph: 'retained' as const,
       },
       {
         name: 'inline-only type import with import attributes',
         file: 'inline-type-import-with-attributes.ts',
         expected: '13',
-        graph: 'retained' as const,
       },
     ];
 
@@ -1816,7 +1698,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
           (line) =>
             line.startsWith('zntc: symbol-identity-transpile-mode ') && line.includes(input),
         );
-      expect(mode, item.name).toContain(`semantic_graph=${item.graph}`);
+      expect(mode, item.name).toContain('semantic_graph=retained');
       const identity = result.stderr
         .split(/\r?\n/)
         .find((line) => line.startsWith('zntc: symbol-identity ') && line.includes(input));
@@ -2652,7 +2534,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(transformed.stdout).toBe('50');
   });
 
-  test('simple local string and primitive defines retain exact references; unsafe shapes reanalyze', async () => {
+  test('simple local string and primitive defines retain exact references; unsafe shapes stay exact', async () => {
     const fixture = await createFixture({
       'retained.js': `const __BUILD__ = 'source'; console.log(__BUILD__);`,
       'global.js': `console.log(__BUILD__);`,
@@ -2687,14 +2569,14 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         file: 'global.js',
         define: '--define:__BUILD__="production"',
         flags: [] as string[],
-        mode: 'reanalyzed' as const,
+        mode: 'retained' as const,
         expected: 'production',
       },
       {
         file: 'import.js',
         define: '--define:__BUILD__="production"',
         flags: ['--verbatim-module-syntax'],
-        mode: 'reanalyzed' as const,
+        mode: 'retained' as const,
         expected: 'production',
       },
       {
@@ -2717,7 +2599,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         file: 'export-name-use.js',
         define: '--define:__BUILD__="production"',
         flags: [],
-        mode: 'reanalyzed' as const,
+        mode: 'retained' as const,
         expected: 'production',
         expectedExport: ['__BUILD__', 'source'] as const,
       },
@@ -2725,7 +2607,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         file: 'member.js',
         define: '--define:options.env.NODE="production"',
         flags: [] as string[],
-        mode: 'reanalyzed' as const,
+        mode: 'retained' as const,
         expected: 'production',
       },
       {
@@ -2739,7 +2621,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         file: 'dynamic.js',
         define: '--define:__BUILD__="production"',
         flags: [] as string[],
-        mode: 'reanalyzed' as const,
+        mode: 'retained' as const,
         expected: 'source\nproduction',
       },
     ];
@@ -2763,8 +2645,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, `${item.file}: ${result.stderr}`).toBe(0);
-      const identity =
-        item.mode === 'none' ? '' : expectPrepassGraph(result.stderr, item.file, item.mode);
+      const identity = item.mode === 'none' ? '' : expectPrepassGraph(result.stderr, item.file);
       if (item.mode === 'none') {
         expect(result.stderr).not.toContain('zntc: symbol-identity-prepass-mode ');
       }
@@ -2988,7 +2869,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    const identity = expectPrepassGraph(result.stderr, 'input.mjs', 'retained');
+    const identity = expectPrepassGraph(result.stderr, 'input.mjs');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -3071,7 +2952,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, `${entry}: ${result.stderr}`).toBe(0);
-      const identity = expectPrepassGraph(result.stderr, entry, 'reanalyzed');
+      const identity = expectPrepassGraph(result.stderr, entry);
       expect(identity).toMatch(/clean=1(?:\s|$)/);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -3096,7 +2977,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(defineResult.exitCode, defineResult.stderr).toBe(0);
-    expectPrepassGraph(defineResult.stderr, 'define-semantics.mjs', 'reanalyzed');
+    expectPrepassGraph(defineResult.stderr, 'define-semantics.mjs');
     const defineTransformed = await runNode(defineOutput);
     expect(defineTransformed.stdout.trim()).toBe('9');
   });
@@ -3200,9 +3081,9 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       .split(/\r?\n/)
       .find((line) => line.includes('zntc: symbol-identity '));
     expect(identity).toBeDefined();
-    // `dynamic` intentionally has no stable SymbolId inside `with`.
-    expect(identity).toMatch(/unclassified_reference=1(?:\s|$)/);
-    for (const counter of EXACT_ZERO_COUNTERS.filter((name) => name !== 'unclassified_reference')) {
+    // `dynamic` has no SymbolId inside `with`; it is recorded as an external read.
+    expect(identity).toMatch(/clean=1(?:\s|$)/);
+    for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
     }
     const native = await runNode(input);
@@ -3259,11 +3140,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     });
     cleanup = fixture.cleanup;
 
-    async function bundle(
-      entry: string,
-      extraArgs: string[] = [],
-      expectedMode: 'retained' | 'reanalyzed' = 'retained',
-    ) {
+    async function bundle(entry: string, extraArgs: string[] = []) {
       const input = join(fixture.dir, entry);
       const output = join(fixture.dir, entry + '.out.cjs');
       const result = await runZntc(
@@ -3281,7 +3158,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
       );
       expect(result.exitCode, result.stderr).toBe(0);
-      const identity = expectPrepassGraph(result.stderr, entry, expectedMode);
+      const identity = expectPrepassGraph(result.stderr, entry);
       expect(identity).toMatch(/clean=1(?:\s|$)/);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity).toMatch(new RegExp(counter + '=0(?:\\s|$)'));
@@ -3297,7 +3174,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(retainedRun.stderr).toBe('');
     expect(retainedRun.stdout).toBe('42');
 
-    const syntaxEdited = await bundle('syntax-eval.js', ['--minify-syntax'], 'retained');
+    const syntaxEdited = await bundle('syntax-eval.js', ['--minify-syntax']);
     const syntaxRun = await runNode(syntaxEdited.output);
     expect(syntaxRun.stderr).toBe('');
     expect(syntaxRun.stdout).toBe('42');
@@ -3331,12 +3208,12 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(escapedLongGlobalRun.stderr).toBe('');
     expect(escapedLongGlobalRun.stdout).toBe('9');
 
-    const typed = await bundle('typed-eval.ts', [], 'reanalyzed');
+    const typed = await bundle('typed-eval.ts');
     const typedRun = await runNode(typed.output);
     expect(typedRun.stderr).toBe('');
     expect(typedRun.stdout).toBe('42');
 
-    const typedEscaped = await bundle('typed-escaped-eval.ts', [], 'reanalyzed');
+    const typedEscaped = await bundle('typed-escaped-eval.ts');
     const typedEscapedRun = await runNode(typedEscaped.output);
     expect(typedEscapedRun.stderr).toBe('');
     expect(typedEscapedRun.stdout).toBe('6');
@@ -3364,7 +3241,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     );
     expect(result.exitCode, result.stderr).toBe(0);
 
-    const identity = expectPrepassGraph(result.stderr, 'input.js', 'retained');
+    const identity = expectPrepassGraph(result.stderr, 'input.js');
     expect(identity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(counter + '=0(?:\\s|$)'));
@@ -3726,46 +3603,39 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(emitted.stderr).toBe('');
     expect(emitted.stdout.trim()).toBe('4 zero outer user-m user-m2');
 
-    for (const [entry, suffix, extraArgs, keepsGraph, expected] of [
-      ['array-pattern.mjs', 'match-array-kept', [], true, '4'],
-      ['object-rest.mjs', 'match-object-rest-kept', [], true, '1'],
-      ['array-rest.mjs', 'match-array-rest-kept', [], true, '4:2'],
-      ['array-shadow.mjs', 'match-array-shadow-kept', [], true, '4 false'],
-      ['object-rest-shadow.mjs', 'match-object-rest-shadow-kept', [], true, '1'],
-      ['array-shadow.mjs', 'match-array-shadow-kept-es5', ['--target=es5'], true, '4 false'],
-      ['object-rest-shadow.mjs', 'match-object-rest-shadow-kept-es5', ['--target=es5'], true, '1'],
-      ['array-pattern.mjs', 'match-array-kept-es5', ['--target=es5'], true, '4'],
-      ['object-rest.mjs', 'match-object-rest-kept-es5', ['--target=es5'], true, '1'],
-      ['typed.mjs', 'flow-types-kept', [], true, '7 5'],
-      ['typed-import.mjs', 'flow-type-import-retained', [], true, '3'],
-      ['with-import.mjs', 'match-import-retained', [], true, '5'],
-      ['with-eval.mjs', 'match-eval-retained', [], true, 'zero'],
-      ['match.mjs', 'match-es5-retained', ['--target=es5'], true, '4 zero outer user-m user-m2'],
+    for (const [entry, suffix, extraArgs, expected] of [
+      ['array-pattern.mjs', 'match-array-kept', [], '4'],
+      ['object-rest.mjs', 'match-object-rest-kept', [], '1'],
+      ['array-rest.mjs', 'match-array-rest-kept', [], '4:2'],
+      ['array-shadow.mjs', 'match-array-shadow-kept', [], '4 false'],
+      ['object-rest-shadow.mjs', 'match-object-rest-shadow-kept', [], '1'],
+      ['array-shadow.mjs', 'match-array-shadow-kept-es5', ['--target=es5'], '4 false'],
+      ['object-rest-shadow.mjs', 'match-object-rest-shadow-kept-es5', ['--target=es5'], '1'],
+      ['array-pattern.mjs', 'match-array-kept-es5', ['--target=es5'], '4'],
+      ['object-rest.mjs', 'match-object-rest-kept-es5', ['--target=es5'], '1'],
+      ['typed.mjs', 'flow-types-kept', [], '7 5'],
+      ['typed-import.mjs', 'flow-type-import-retained', [], '3'],
+      ['with-import.mjs', 'match-import-retained', [], '5'],
+      ['with-eval.mjs', 'match-eval-retained', [], 'zero'],
+      ['match.mjs', 'match-es5-retained', ['--target=es5'], '4 zero outer user-m user-m2'],
       [
         'match.mjs',
         'match-minify-syntax-retained',
         ['--minify-syntax'],
-        true,
         '4 zero outer user-m user-m2',
       ],
     ] as const) {
       const result = await bundle(entry, suffix, [...extraArgs]);
-      const identity = expectPrepassGraph(
-        result.stderr,
-        entry,
-        keepsGraph ? 'retained' : 'reanalyzed',
+      const identity = expectPrepassGraph(result.stderr, entry);
+      const hasExternalShadow = suffix.includes('-shadow-kept');
+      expect(identity, suffix).toMatch(
+        new RegExp(`shadowed_external_reference=${hasExternalShadow ? 1 : 0}(?:\\s|$)`),
       );
-      if (keepsGraph) {
-        const hasExternalShadow = suffix.includes('-shadow-kept');
-        expect(identity, suffix).toMatch(
-          new RegExp(`shadowed_external_reference=${hasExternalShadow ? 1 : 0}(?:\\s|$)`),
-        );
-        expect(identity, suffix).toMatch(new RegExp(`clean=${hasExternalShadow ? 0 : 1}(?:\\s|$)`));
-        for (const counter of EXACT_ZERO_COUNTERS.filter(
-          (name) => name !== 'shadowed_external_reference',
-        )) {
-          expect(identity, `${suffix}: ${counter}`).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
-        }
+      expect(identity, suffix).toMatch(new RegExp(`clean=${hasExternalShadow ? 0 : 1}(?:\\s|$)`));
+      for (const counter of EXACT_ZERO_COUNTERS.filter(
+        (name) => name !== 'shadowed_external_reference',
+      )) {
+        expect(identity, `${suffix}: ${counter}`).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
       }
       const transformed = await runNode(result.output);
       expect(transformed.stderr, suffix).toBe('');
@@ -3889,7 +3759,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     const mixedImport = await bundle('typed-mixed-import.ts', 'typed-mixed-import-retained', [
       '--verbatim-module-syntax',
     ]);
-    expectPrepassGraph(mixedImport.stderr, 'typed-mixed-import.ts', 'retained');
+    expectPrepassGraph(mixedImport.stderr, 'typed-mixed-import.ts');
     const mixedImportResult = await runNode(mixedImport.output);
     expect(mixedImportResult.stderr).toBe('');
     expect(mixedImportResult.stdout.trim()).toBe('9 4');
@@ -3897,7 +3767,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     const inlineImport = await bundle('typed-inline-import.ts', 'typed-inline-import-retained', [
       '--verbatim-module-syntax',
     ]);
-    expectPrepassGraph(inlineImport.stderr, 'typed-inline-import.ts', 'retained');
+    expectPrepassGraph(inlineImport.stderr, 'typed-inline-import.ts');
     const inlineImportResult = await runNode(inlineImport.output);
     expect(inlineImportResult.stderr).toBe('');
     expect(inlineImportResult.stdout.trim()).toBe('INLINE_TYPE_IMPORT_SIDE_EFFECT\n4');
@@ -3906,19 +3776,19 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       'typed-side-effect-import.ts',
       'type-side-effect-fallback',
     );
-    expectPrepassGraph(sideEffectImport.stderr, 'typed-side-effect-import.ts', 'retained');
+    expectPrepassGraph(sideEffectImport.stderr, 'typed-side-effect-import.ts');
     const sideEffectImportResult = await runNode(sideEffectImport.output);
     expect(sideEffectImportResult.stderr).toBe('');
     expect(sideEffectImportResult.stdout.trim()).toBe('SIDE_EFFECT_IMPORT\n4');
 
     const dynamic = await bundle('typed-eval.ts', 'typed-eval-fallback');
-    expectPrepassGraph(dynamic.stderr, 'typed-eval.ts', 'reanalyzed');
+    expectPrepassGraph(dynamic.stderr, 'typed-eval.ts');
     const dynamicFallback = await runNode(dynamic.output);
     expect(dynamicFallback.stderr).toBe('');
     expect(dynamicFallback.stdout.trim()).toBe('5');
 
     const escaped = await bundle('typed-escaped-eval.ts', 'typed-escaped-eval-fallback');
-    expectPrepassGraph(escaped.stderr, 'typed-escaped-eval.ts', 'reanalyzed');
+    expectPrepassGraph(escaped.stderr, 'typed-escaped-eval.ts');
     const escapedFallback = await runNode(escaped.output);
     expect(escapedFallback.stderr).toBe('');
     expect(escapedFallback.stdout.trim()).toBe('6 6');
@@ -4062,7 +3932,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       identityEntry = entry,
     ) {
       const bundled = await bundle(entry, suffix);
-      const identity = expectPrepassGraph(bundled.stderr, identityEntry, 'retained');
+      const identity = expectPrepassGraph(bundled.stderr, identityEntry);
       expect(identity, entry).toBeDefined();
       expect(identity).toMatch(/clean=1(?:\s|$)/);
       expect(identity).toMatch(new RegExp(`namespace_iife_params=${params}(?:\\s|$)`));
@@ -4091,11 +3961,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(runtimeEnumResult.stdout.trim()).toBe('4 5 3 outer');
 
     const exportedEnum = await bundle('entry.ts', 'exported-enum-retained');
-    const exportedIdentity = expectPrepassGraph(
-      exportedEnum.stderr,
-      'exported-enum.ts',
-      'retained',
-    );
+    const exportedIdentity = expectPrepassGraph(exportedEnum.stderr, 'exported-enum.ts');
     expect(exportedIdentity).toBeDefined();
     expect(exportedIdentity).toMatch(/clean=1(?:\s|$)/);
     expect(exportedIdentity).toMatch(/enum_iife_params=2(?:\s|$)/);
@@ -4108,13 +3974,13 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(exportedEnumResult.stdout.trim()).toBe('4 5 3 outer');
 
     const constEnum = await bundle('const-enum.ts', 'const-enum-fallback');
-    expectPrepassGraph(constEnum.stderr, 'const-enum.ts', 'reanalyzed');
+    expectPrepassGraph(constEnum.stderr, 'const-enum.ts');
     const constEnumResult = await runNode(constEnum.output);
     expect(constEnumResult.stderr).toBe('');
     expect(constEnumResult.stdout.trim()).toBe('8');
 
     const ambientEnum = await bundle('ambient-enum.ts', 'ambient-enum-fallback');
-    expectPrepassGraph(ambientEnum.stderr, 'ambient-enum.ts', 'reanalyzed');
+    expectPrepassGraph(ambientEnum.stderr, 'ambient-enum.ts');
     const ambientEnumResult = await runNode(ambientEnum.output);
     expect(ambientEnumResult.stderr).toBe('');
     expect(ambientEnumResult.stdout.trim()).toBe('undefined');
@@ -4190,7 +4056,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
 
     for (const [entry, expected] of [['ambient-namespace.ts', 'ok']] as const) {
       const fallback = await bundle(entry, entry.replace('.ts', '-fallback'));
-      expectPrepassGraph(fallback.stderr, entry, 'reanalyzed');
+      expectPrepassGraph(fallback.stderr, entry);
       const result = await runNode(fallback.output);
       expect(result.stderr).toBe('');
       expect(result.stdout.trim()).toBe(expected);
@@ -4447,7 +4313,6 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
 
     const run = async (
       entry: string,
-      mode: 'retained' | 'reanalyzed',
       expected: string,
       options: string[] = [],
       expectProviderPathToBeAbsent = false,
@@ -4469,7 +4334,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
         `${entry}.compile`,
       );
       expect(result.exitCode, `${entry}: ${result.stderr}`).toBe(0);
-      const identity = expectPrepassGraph(result.stderr, entry, mode);
+      const identity = expectPrepassGraph(result.stderr, entry);
       for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity, `${entry}: ${counter}`).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
       }
@@ -4489,10 +4354,10 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       ['import-type.ts', '5'],
       ['nested-type.ts', '1'],
     ] as const) {
-      await run(entry, 'retained', expected, [], true);
+      await run(entry, expected, [], true);
     }
-    await run('mixed-named.ts', 'retained', 'VALUE_PROVIDER_SIDE_EFFECT\n12');
-    await run('mixed-query.ts', 'retained', 'VALUE_PROVIDER_SIDE_EFFECT\n12');
+    await run('mixed-named.ts', 'VALUE_PROVIDER_SIDE_EFFECT\n12');
+    await run('mixed-query.ts', 'VALUE_PROVIDER_SIDE_EFFECT\n12');
     for (const entry of [
       'attributed-inline-import.ts',
       'attributed-named-import.ts',
@@ -4505,9 +4370,9 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       'attributed-newline-import.ts',
       'attributed-type-declaration-import.ts',
     ] as const) {
-      await run(entry, 'retained', '9');
+      await run(entry, '9');
     }
-    await run('attributed-two-runtime-imports.ts', 'retained', '18');
+    await run('attributed-two-runtime-imports.ts', '18');
 
     const retainedTypeErasureCases = [
       ['alias-type.ts', '5'],
@@ -4518,7 +4383,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       ['predicate-type.ts', 'true'],
     ] as const;
     for (const [entry, expected] of retainedTypeErasureCases) {
-      await run(entry, 'retained', expected);
+      await run(entry, expected);
     }
 
     const conservativeCases = [
@@ -4529,7 +4394,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       ['syntax-minify.ts', '5', ['--minify-syntax']],
     ] as const;
     for (const [entry, expected, options] of conservativeCases) {
-      await run(entry, 'reanalyzed', expected, [...options]);
+      await run(entry, expected, [...options]);
     }
   });
 
@@ -4636,8 +4501,8 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(providerIdentity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
     }
-    expectPrepassGraph(result.stderr, 'barrel.ts', 'retained');
-    const entryIdentity = expectPrepassGraph(result.stderr, 'entry.ts', 'retained');
+    expectPrepassGraph(result.stderr, 'barrel.ts');
+    const entryIdentity = expectPrepassGraph(result.stderr, 'entry.ts');
     expect(entryIdentity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
       expect(entryIdentity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
@@ -4654,7 +4519,6 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     const explicitIdentity = expectPrepassGraph(
       explicitTypeOnly.stderr,
       'explicit-type-only-export.ts',
-      'retained',
     );
     expect(explicitIdentity).toBeDefined();
     expect(explicitIdentity).toMatch(/clean=1(?:\s|$)/);
@@ -4666,11 +4530,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(explicitResult.stdout.trim()).toBe('4');
 
     const inferredTypeOnly = await bundle('type-only-export.ts', 'inferred-type-only-export');
-    const inferredIdentity = expectPrepassGraph(
-      inferredTypeOnly.stderr,
-      'type-only-export.ts',
-      'retained',
-    );
+    const inferredIdentity = expectPrepassGraph(inferredTypeOnly.stderr, 'type-only-export.ts');
     expect(inferredIdentity).toBeDefined();
     expect(inferredIdentity).toMatch(/clean=1(?:\s|$)/);
     for (const counter of EXACT_ZERO_COUNTERS) {
@@ -4717,7 +4577,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
 
     for (const entry of ['string-export.ts']) {
       const rejected = await bundle(entry, entry.replace('.ts', '-fallback'));
-      expectPrepassGraph(rejected.stderr, entry, 'reanalyzed');
+      expectPrepassGraph(rejected.stderr, entry);
     }
   });
 

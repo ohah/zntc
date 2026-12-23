@@ -183,7 +183,7 @@ const LOOP_BINDING_MANIFEST = [
   {
     file: '4819-generator-loop-callers.mjs',
     target: { name: 'es5', arg: '--target=es5' },
-    emittedBindings: ['_loop2', '_loop3'],
+    emittedBindings: ['_loop', '_loop2'],
     stdout: '0:while,1:while,2:while|0:do,1:do,2:do\n',
   },
   {
@@ -297,7 +297,7 @@ const REQUIRED_PRODUCER_OBSERVATIONS: ReadonlyArray<{
     expectedStdout: '',
     observations: [
       { report: 'exact', field: 'generated_bindings', minimum: 23 },
-      { report: 'exact', field: 'generated_references', minimum: 80 },
+      { report: 'exact', field: 'generated_references', minimum: 76 },
       { report: 'exact', field: 'generated_scope_owners_checked', minimum: 18 },
       { report: 'exact', field: 'declaration_anchors_checked', minimum: 32 },
       { report: 'exact', field: 'namespace_iife_params', minimum: 2 },
@@ -2462,7 +2462,7 @@ describe('symbol identity coverage gate (#4819)', () => {
       '4819-import-equals-producer-observation.ts:es5:exact.generated_bindings>=1',
       '4819-standalone-named-regexp-helper.mjs:es5:exact.generated_references>=1,strict.marked_synthetic>=1',
       '4819-namespace-iife-params.ts:es5:exact.namespace_iife_params>=3,exact.generated_references>=6,exact.declaration_anchors_checked>=13',
-      '4819-namespace-generated-scopes.ts:es5:exact.generated_bindings>=23,exact.generated_references>=80,exact.generated_scope_owners_checked>=18,exact.declaration_anchors_checked>=32,exact.namespace_iife_params>=2,strict.marked_synthetic>=79',
+      '4819-namespace-generated-scopes.ts:es5:exact.generated_bindings>=23,exact.generated_references>=76,exact.generated_scope_owners_checked>=18,exact.declaration_anchors_checked>=32,exact.namespace_iife_params>=2,strict.marked_synthetic>=79',
       '4819-enum-iife-params.ts:es5:exact.enum_iife_params>=1',
       '4819-native-parameter-arrow-cells.mjs:es2015:exact.generated_bindings>=2,exact.generated_references>=5,exact.declaration_anchors_checked>=5,strict.marked_synthetic>=1',
     ]);
@@ -12848,24 +12848,24 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'getter-called-with-home-object',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'getter-called-with-descriptor-as-this',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get()',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, desc, [])',
         },
         {
           name: 'skip-prototype-walk',
-          from: 'parent = Object.getPrototypeOf(parent);',
+          from: 'parent = getProto(parent);',
           to: 'parent = null;',
         },
         { name: 'skip-descriptor-search', from: 'while (parent) {', to: 'while (false) {' },
         {
           name: 'return-data-instead-of-getter-result',
-          from: 'if (desc.get)return desc.get.call(receiver);',
-          to: 'if (desc.get)return desc.value;',
+          from: 'if (getter)return getter.value ? invoke(getter.value, receiver, []) : void 0;',
+          to: 'if (getter)return desc.value;',
         },
         {
           name: 'write-to-sibling-class',
@@ -13958,8 +13958,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'skip-setter-descriptor',
-          from: 'if (desc.set) {',
-          to: 'if (false && desc.set) {',
+          from: 'if (setter) {',
+          to: 'if (false && setter) {',
         },
         {
           name: 'wrong-set-property-key',
@@ -13968,13 +13968,13 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
         {
           name: 'setter-receives-changed-update-value',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(receiver, value + 1);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, receiver, [value + 1]);',
         },
         {
           name: 'postfix-expression-returns-updated-value',
@@ -14133,15 +14133,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         { name: 'wrong-set-key', from: setCall, to: setCall.replace('"value"', '"missing"') },
         {
           name: 'getter-called-with-home-object',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
-        { name: 'skip-setter-descriptor', from: 'if (desc.set) {', to: 'if (false && desc.set) {' },
+        { name: 'skip-setter-descriptor', from: 'if (setter) {', to: 'if (false && setter) {' },
         { name: 'bypass-compound-get', from: getCall!, to: '0' },
         {
           name: 'subtraction-operator-changed',
@@ -14306,15 +14306,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         { name: 'wrong-set-key', from: setCall, to: setCall.replace('"value"', '"missing"') },
         {
           name: 'getter-called-with-home-object',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
-        { name: 'skip-setter-descriptor', from: 'if (desc.set) {', to: 'if (false && desc.set) {' },
+        { name: 'skip-setter-descriptor', from: 'if (setter) {', to: 'if (false && setter) {' },
         { name: 'bypass-or-get', from: getCall!, to: '1', offset: orAssignment.getIndex },
         {
           name: 'or-short-circuit-inverted',
@@ -14497,15 +14497,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         { name: 'wrong-set-key', from: setCall, to: setCall.replace('"value"', '"missing"') },
         {
           name: 'getter-called-with-home-object',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
-        { name: 'skip-setter-descriptor', from: 'if (desc.set) {', to: 'if (false && desc.set) {' },
+        { name: 'skip-setter-descriptor', from: 'if (setter) {', to: 'if (false && setter) {' },
         { name: 'bypass-prefix-get', from: setCall, to: setCall.replace(getCall!, '0') },
         {
           name: 'increment-changed-to-decrement',
@@ -14706,15 +14706,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         { name: 'wrong-set-key', from: setCall, to: setCall.replace('"value"', '"missing"') },
         {
           name: 'getter-called-with-home-object',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
-        { name: 'skip-setter-descriptor', from: 'if (desc.set) {', to: 'if (false && desc.set) {' },
+        { name: 'skip-setter-descriptor', from: 'if (setter) {', to: 'if (false && setter) {' },
         { name: 'bypass-nullish-get', from: getCall!, to: 'undefined' },
         {
           name: 'cross-nullish-temp-read',
@@ -15319,18 +15319,18 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         { name: 'super-set-skipped', from: setCall, to: '0' },
         {
           name: 'setter-descriptor-skipped',
-          from: 'if (desc.set) {',
-          to: 'if (false && desc.set) {',
+          from: 'if (setter) {',
+          to: 'if (false && setter) {',
         },
         {
           name: 'getter-called-with-home',
-          from: 'desc.get.call(receiver)',
-          to: 'desc.get.call(parent)',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'invoke(getter.value, parent, [])',
         },
         {
           name: 'setter-called-with-home',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
         { name: 'rhs-result-changed', from: 'return 2;', to: 'return 3;' },
       ];
@@ -15461,18 +15461,18 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'skip-setter-descriptor',
-          from: 'if (desc.set) {',
-          to: 'if (false && desc.set) {',
+          from: 'if (setter) {',
+          to: 'if (false && setter) {',
         },
         {
           name: 'setter-called-with-home-object',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(parent, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, parent, [value]);',
         },
         {
           name: 'setter-receives-changed-value',
-          from: 'desc.set.call(receiver, value);',
-          to: 'desc.set.call(receiver, value + 1);',
+          from: 'invoke(setter.value, receiver, [value]);',
+          to: 'invoke(setter.value, receiver, [value + 1]);',
         },
         {
           name: 'assignment-returns-changed-value',
@@ -15481,7 +15481,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'skip-prototype-search',
-          from: 'parent = Object.getPrototypeOf(parent);',
+          from: 'parent = getProto(parent);',
           to: 'parent = null;',
         },
         {
@@ -15633,12 +15633,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'skip-getter-invocation',
-          from: 'desc.get.call(receiver);',
-          to: 'void 0;',
+          from: 'invoke(getter.value, receiver, [])',
+          to: 'void 0',
         },
         {
           name: 'skip-setter-invocation',
-          from: 'desc.set.call(receiver, value);',
+          from: 'invoke(setter.value, receiver, [value]);',
           to: 'void 0;',
         },
         {
@@ -15840,7 +15840,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       source: string;
       stdout?: string;
       compareRuntime?: boolean;
-      shadowedExternal?: number;
     }> = [
       {
         name: 'simple-let-header-with-outer-shadow',
@@ -15899,7 +15898,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         name: 'forward-let-header-reference-requires-resync',
         graph: 'retained',
         compareRuntime: false,
-        shadowedExternal: 1,
         source: [
           'try { for (let first = later, later = 1; first < 1; first++) {} }',
           'catch (error) { console.log(error instanceof ReferenceError); }',
@@ -15983,11 +15981,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           expect(
             Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
             `${fixture.name}: ${report}`,
-          ).toBe(counter === 'shadowed_external_reference' ? (fixture.shadowedExternal ?? 0) : 0);
+          ).toBe(0);
         }
-        expect(report, `${fixture.name}: ${report}`).toMatch(
-          fixture.shadowedExternal ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/,
-        );
+        expect(report, `${fixture.name}: ${report}`).toMatch(/clean=1(?:\s|$)/);
 
         const graphMode = lines.find(
           (line) =>
@@ -16335,7 +16331,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('ES2017 object spread retains the graph under a generated Object.assign shadow', () => {
+  test('ES2017 object spread retains the graph under a source Object shadow', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-object-spread-symbol-prepass-'));
     const output = join(dir, 'out.cjs');
     writeFileSync(
@@ -16377,19 +16373,16 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           (line) => line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.mjs'),
         );
       expect(report, proc.stderr).toBeDefined();
-      for (const counter of EXACT_ZERO_COUNTERS.filter(
-        (name) => name !== 'shadowed_external_reference',
-      )) {
+      for (const counter of EXACT_ZERO_COUNTERS) {
         expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(0);
       }
-      expect(report).toMatch(/shadowed_external_reference=1(?:\s|$)/);
-      expect(report).toMatch(/clean=0(?:\s|$)/);
+      expect(report).toMatch(/clean=1(?:\s|$)/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('object spread keeps generated Object external to parameter scopes across targets', () => {
+  test('object spread never reads an Object parameter across targets', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-object-spread-parameter-shadow-'));
     const output = join(dir, 'out.cjs');
     writeFileSync(
@@ -16444,16 +16437,13 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.mjs'),
           );
         expect(report, mode.name + ': ' + proc.stderr).toBeDefined();
-        for (const counter of EXACT_ZERO_COUNTERS.filter(
-          (name) => name !== 'shadowed_external_reference',
-        )) {
+        for (const counter of EXACT_ZERO_COUNTERS) {
           expect(
             Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1),
             mode.name + ': ' + report,
           ).toBe(0);
         }
-        expect(report, mode.name).toMatch(/shadowed_external_reference=1(?:\s|$)/);
-        expect(report, mode.name).toMatch(/clean=0(?:\s|$)/);
+        expect(report, mode.name).toMatch(/clean=1(?:\s|$)/);
         const actual = spawnSync('node', [output], { encoding: 'utf8' });
         expect(actual.status, mode.name + ': ' + actual.stderr).toBe(0);
         expect(actual.stdout, mode.name).toBe('42 parameter\noccupied-one\n');
@@ -16463,7 +16453,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('JSX spread keeps generated Object.assign external under a source shadow', () => {
+  test('JSX spread never reads a source Object shadow', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-jsx-spread-object-shadow-'));
     const output = join(dir, 'out.cjs');
     writeFileSync(
@@ -16518,22 +16508,18 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.tsx'),
           );
         expect(report, mode.name + ': ' + proc.stderr).toBeDefined();
-        for (const counter of EXACT_ZERO_COUNTERS.filter(
-          (name) => name !== 'shadowed_external_reference',
-        )) {
+        for (const counter of EXACT_ZERO_COUNTERS) {
           expect(
             Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1),
             mode.name + ': ' + report,
           ).toBe(0);
         }
-        expect(report, mode.name).toMatch(/shadowed_external_reference=2(?:\s|$)/);
-        expect(report, mode.name).toMatch(/clean=0(?:\s|$)/);
+        expect(report, mode.name).toMatch(/clean=1(?:\s|$)/);
         const shadowedExternalNodes = (proc.stderr ?? '').split(/\r?\n/).flatMap((line) => {
           const match = line.match(/^zntc: symbol-shadowed-external node=(\d+) name=Object$/);
           return match ? [match[1]] : [];
         });
-        expect(shadowedExternalNodes, mode.name).toHaveLength(2);
-        expect(new Set(shadowedExternalNodes).size, mode.name).toBe(2);
+        expect(shadowedExternalNodes, mode.name).toHaveLength(0);
         const actual = spawnSync('node', [output], { encoding: 'utf8' });
         expect(actual.status, mode.name + ': ' + actual.stderr).toBe(0);
         expect(actual.stdout, mode.name).toBe('42 source onetwo\n');
@@ -16582,7 +16568,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         );
       expect(report, proc.stderr).toBeDefined();
       for (const counter of EXACT_ZERO_COUNTERS) {
-        const expected = counter === 'shadowed_external_reference' ? 2 : 0;
+        // Only the class getter still names the global Object: the spread
+        // helper lives in its own module.
+        const expected = counter === 'shadowed_external_reference' ? 1 : 0;
         expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(
           expected,
         );
@@ -16603,7 +16591,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'instance-getter',
         graph: 'retained',
-        shadowedExternal: 2,
+        shadowedExternal: 1,
         body: [
           'class C { get value() { return 7; } }',
           'console.log(copied.value, new C().value);',
@@ -16612,7 +16600,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'instance-setter',
         graph: 'retained',
-        shadowedExternal: 3,
+        shadowedExternal: 2,
         body: [
           'class C { set value(next) { this.saved = next; } read() { return this.saved; } }',
           'var instance = new C(); instance.value = 7;',
@@ -16622,7 +16610,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'static-getter',
         graph: 'retained',
-        shadowedExternal: 2,
+        shadowedExternal: 1,
         body: [
           'class C { static get value() { return 7; } }',
           'console.log(copied.value, C.value);',
@@ -16631,7 +16619,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'static-field',
         graph: 'retained',
-        shadowedExternal: 2,
+        shadowedExternal: 1,
         body: ['class C { static value = 7; }', 'console.log(copied.value, C.value);'],
       },
       {
@@ -16739,7 +16727,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('object spread generated Object.assign exposes ten compileable shadow mutants', () => {
+  test('object spread helper call exposes ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-spread-object-shadow-mutants-'));
     const output = join(dir, 'output.cjs');
     const sourcePath = join(dir, 'entry.js');
@@ -16776,9 +16764,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       const expected = '42\n';
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/var ([\w$]+) = \{\s*assign:/)?.[1];
-      const globalAssignCall = emitted.match(/Object\.assign\(\{\},\s*source\)/)?.[0];
+      const spreadCall = emitted.match(/__spreadValues\(\{\},\s*source\)/)?.[0];
       expect(sourceObjectName).toBeDefined();
-      expect(globalAssignCall).toBeDefined();
+      expect(spreadCall).toBeDefined();
 
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -16802,12 +16790,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       ];
       expect(mutations).toHaveLength(10);
       for (const mutation of mutations) {
-        const offset = emitted.indexOf(globalAssignCall!);
+        const offset = emitted.indexOf(spreadCall!);
         expect(offset, mutation.name).not.toBe(-1);
         const mutated =
           emitted.slice(0, offset) +
           mutation.expression +
-          emitted.slice(offset + globalAssignCall!.length);
+          emitted.slice(offset + spreadCall!.length);
         const mutantPath = join(dir, `${mutation.name}.cjs`);
         writeFileSync(mutantPath, mutated);
         const syntax = spawnSync('node', ['--check', mutantPath], { encoding: 'utf8' });
@@ -25979,14 +25967,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         );
       expect(report, label + ': ' + stderr).toBeDefined();
       for (const counter of EXACT_ZERO_COUNTERS) {
-        const expected = counter === 'shadowed_external_reference' ? 1 : 0;
         expect(
           Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1),
           label + ' ' + counter + ': ' + report,
-        ).toBe(expected);
+        ).toBe(0);
       }
-      expect(report).toMatch(/clean=0(?:\s|$)/);
-      expect(report).toMatch(/shadowed_external_reference=1(?:\s|$)/);
+      expect(report).toMatch(/clean=1(?:\s|$)/);
     };
     const expectRetainedGraph = (stderr: string, label: string) => {
       expect(mode(stderr), `${label}: ${stderr}`).toContain('semantic_graph=retained');
@@ -26065,16 +26051,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           /generated_references=1(?:\s|$)/,
         );
         expect(spreadReport, target + ': missing external-name registration').toMatch(
-          /external=2(?:\s|$)/,
+          /external=1(?:\s|$)/,
         );
         const spreadOutput = spawnSync('node', [output], { encoding: 'utf8' });
         expect(spreadOutput.status, target + ': ' + spreadOutput.stderr).toBe(0);
         expect(spreadOutput.stdout).toBe('1 2\n');
       }
 
-      // The generated Object.assign reference remains an explicit global and
-      // reserves its spelling in the retained module graph. Keep the exact
-      // lexical collision observation without forcing semantic reanalysis.
+      // The spread helper is a module of its own, so a source `Object` never
+      // stands between a generated call and the global it needs.
       writeFileSync(
         input,
         [
@@ -26568,7 +26553,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
 
           const emitted = readFileSync(output, 'utf8');
-          const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
+          const sourceObjectName = emitted.match(/([\w$]+)(?:\))?\.marker\b/)?.[1];
           expect(sourceObjectName, `${declaration}/${mode.name}`).toBeDefined();
           expect(sourceObjectName, `${declaration}/${mode.name}`).not.toBe('Object');
           expect(emitted, `${declaration}/${mode.name}`).toContain('Object.defineProperty');
@@ -27875,8 +27860,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         ).toBe(0);
       }
       const emitted = readFileSync(output, 'utf8');
-      const assignment = emitted.match(/\? arguments\[1\] : arguments\[0\]/);
-      expect(assignment).toBeDefined();
+      const assignment = emitted.match(/\? arguments\[1\] : value/);
+      expect(assignment, emitted).not.toBeNull();
       const expressionOffset =
         (assignment?.index ?? -1) + (assignment?.[0].indexOf('arguments[1]') ?? -1);
       expect(expressionOffset).toBeGreaterThanOrEqual(0);
@@ -32426,7 +32411,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
 
           if (mode.name === 'classic') {
             const emitted = readFileSync(output, 'utf8');
-            expect(emitted).toContain('Object.assign(');
+            expect(emitted).toContain('__spreadValues(');
             const expression = emitted.match(keyCase.emitted)?.[0];
             expect(expression, emitted).toBeDefined();
             for (let mutation = 0; mutation < 10; mutation++) {
@@ -32650,7 +32635,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   }, 120_000);
 
-  test('JSX ES5 comparison key retains the Object.assign spread-child graph', () => {
+  test('JSX ES5 comparison key retains the object-spread child graph', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-jsx-comparison-spread-child-'));
     const output = join(dir, 'out.cjs');
     writeFileSync(
@@ -32704,7 +32689,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       }
       expect(report).toMatch(/clean=1(?:\s|$)/);
       const emitted = readFileSync(output, 'utf8');
-      expect(emitted).toContain('Object.assign(');
+      expect(emitted).toContain('__spreadValues(');
       expect(emitted).toMatch(/__toPropertyKey\(\s*undefined\s*<\s*1\s*\)/);
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -32714,7 +32699,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('JSX ES5 logical-and key retains the Object.assign spread-child graph', () => {
+  test('JSX ES5 logical-and key retains the object-spread child graph', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-jsx-logical-and-spread-child-'));
     const output = join(dir, 'out.cjs');
     writeFileSync(
@@ -32768,7 +32753,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       }
       expect(report).toMatch(/clean=1(?:\s|$)/);
       const emitted = readFileSync(output, 'utf8');
-      expect(emitted).toContain('Object.assign(');
+      expect(emitted).toContain('__spreadValues(');
       expect(emitted).toMatch(
         /__toPropertyKey\(\s*(?:undefined\s*&&\s*['"]__proto__['"]|undefined)\s*\)/,
       );
@@ -33068,19 +33053,13 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.tsx'),
           );
         expect(report, `${fixture.mode}: ${proc.stderr}`).toBeDefined();
-        const hasExpectedShadowedExternal =
-          fixture.mode === 'classic-spread-attribute-same-scope-object-shadow-retained';
         for (const counter of EXACT_ZERO_COUNTERS) {
-          const expected =
-            hasExpectedShadowedExternal && counter === 'shadowed_external_reference' ? 1 : 0;
           expect(
             Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
             `${fixture.mode}: ${report}`,
-          ).toBe(expected);
+          ).toBe(0);
         }
-        expect(report, `${fixture.mode}: ${report}`).toMatch(
-          hasExpectedShadowedExternal ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/,
-        );
+        expect(report, `${fixture.mode}: ${report}`).toMatch(/clean=1(?:\s|$)/);
 
         const graphMode = (proc.stderr ?? '')
           .split(/\r?\n/)
@@ -37796,19 +37775,17 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
                 line.startsWith('zntc: symbol-identity-prepass-mode ') &&
                 line.includes('runtime/super-set'),
             );
-            if (minifyIdentifiers) {
-              expect(providerMode, stderr).toContain('semantic_graph=retained');
-              const providerExact = lines.find(
-                (line) =>
-                  line.startsWith('zntc: symbol-identity-prepass ') &&
-                  line.includes('runtime/super-set'),
-              );
-              expect(providerExact, stderr).toBeDefined();
-              expect(exactSchemaProblems(providerExact!), providerExact).toEqual([]);
-              expect(providerExact).toMatch(/clean=1(?:\s|$)/);
-            } else {
-              expect(providerMode, stderr).toBeUndefined();
-            }
+            // An ES5 module with an exported lexical publishes its binding
+            // roles before linking, whether or not names are shortened.
+            expect(providerMode, stderr).toContain('semantic_graph=retained');
+            const providerExact = lines.find(
+              (line) =>
+                line.startsWith('zntc: symbol-identity-prepass ') &&
+                line.includes('runtime/super-set'),
+            );
+            expect(providerExact, stderr).toBeDefined();
+            expect(exactSchemaProblems(providerExact!), providerExact).toEqual([]);
+            expect(providerExact).toMatch(/clean=1(?:\s|$)/);
           } else {
             expect(
               lines.some((line) => line.startsWith('zntc: symbol-identity-prepass-mode ')),

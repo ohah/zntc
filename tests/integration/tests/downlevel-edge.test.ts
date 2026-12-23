@@ -2884,7 +2884,7 @@ describe('ES 다운레벨링 엣지케이스 (복합 조합)', () => {
       expect(result.exitCode).toBe(0);
       expect(result.runOutput).toBe('1:b:3');
       expect(result.bundleOutput).toContain('__rest');
-      expect(result.bundleOutput).toContain('...rest');
+      expect(result.bundleOutput).toMatch(/\(\w+, \.\.\.\w+\) =>/);
       expect(result.bundleOutput).not.toContain('slice.call(arguments');
     });
   });

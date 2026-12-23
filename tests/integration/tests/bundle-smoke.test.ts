@@ -1413,7 +1413,7 @@ describe('_default 합성 변수 충돌 방지', () => {
     // shadow 참조하여 ReferenceError를 일으킬 수 있으므로 금지.
     expect(bundle.stdout).not.toMatch(/(?<![.\w$])use\("ctx"\)/);
     expect(bundle.stdout).toMatch(
-      /(use\$\d+\("ctx"\)|__ns_\d+_\d+\.use\("ctx"\)|require_[\w$]+\(\)\.use\("ctx"\))/,
+      /(use\$\d+\("ctx"\)|__ns_\d+_\d+\.use\("ctx"\)|require_[\w$]+\(\)(?:\.use|\["use"\])\)?\("ctx"\))/,
     );
   });
 
@@ -2005,13 +2005,18 @@ describe('에셋 로더 + RN 프리셋', () => {
     cleanup = fixture.cleanup;
     writeFileSync(join(fixture.dir, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
+    // The asset is a second output file, so the bundle cannot go to stdout.
+    const out = join(fixture.dir, 'dist', 'out.js');
     const result = await runZntcInDir(fixture.dir, [
       '--bundle',
       join(fixture.dir, 'entry.ts'),
       '--loader:.png=file',
+      '-o',
+      out,
     ]);
     expect(result.stderr).not.toContain('No loader');
-    expect(result.stdout).toContain('require_icon');
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(readFileSync(out, 'utf8')).toContain('require_icon');
   });
 
   test('--platform=react-native 시 .png 자동 처리', async () => {
@@ -2021,13 +2026,18 @@ describe('에셋 로더 + RN 프리셋', () => {
     cleanup = fixture.cleanup;
     writeFileSync(join(fixture.dir, 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
 
+    // The asset is a second output file, so the bundle cannot go to stdout.
+    const out = join(fixture.dir, 'dist', 'out.js');
     const result = await runZntcInDir(fixture.dir, [
       '--bundle',
       join(fixture.dir, 'entry.ts'),
       '--platform=react-native',
+      '-o',
+      out,
     ]);
     expect(result.stderr).not.toContain('No loader');
-    expect(result.stdout).toContain('require_icon');
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(readFileSync(out, 'utf8')).toContain('require_icon');
   });
 
   test('--platform=react-native 사용자 로더 우선', async () => {
@@ -2055,13 +2065,18 @@ describe('에셋 로더 + RN 프리셋', () => {
     cleanup = fixture.cleanup;
     writeFileSync(join(fixture.dir, 'sound.mp3'), 'fake-mp3-data');
 
+    // The asset is a second output file, so the bundle cannot go to stdout.
+    const out = join(fixture.dir, 'dist', 'out.js');
     const result = await runZntcInDir(fixture.dir, [
       '--bundle',
       join(fixture.dir, 'entry.ts'),
       '--platform=react-native',
+      '-o',
+      out,
     ]);
     expect(result.stderr).not.toContain('No loader');
-    expect(result.stdout).toContain('require_sound');
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(readFileSync(out, 'utf8')).toContain('require_sound');
   });
 
   test('#4466 ESM import 에셋도 기본 로더로 성공', async () => {

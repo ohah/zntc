@@ -66,7 +66,9 @@ describe('bundle es5: extends + super + rest param class ctor', () => {
       const ctorBody = output.match(/function\s+ComposedGesture\s*\(\s*\)\s*\{([\s\S]*?)\n\s*\}/);
       expect(ctorBody).not.toBeNull();
       expect(ctorBody![1]).toMatch(/var\s+(?:[^;]*,\s*)?_this\b/);
-      expect(ctorBody![1]).toContain('_this = __callSuper');
+      const superResult = ctorBody![1].match(/(\w+) = __callSuper\(/);
+      expect(superResult).not.toBeNull();
+      if (superResult![1] !== '_this') expect(ctorBody![1]).toContain(`_this = ${superResult![1]}`);
     } finally {
       await fixture.cleanup();
     }

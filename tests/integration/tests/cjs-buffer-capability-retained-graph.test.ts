@@ -57,7 +57,10 @@ module.exports = picked;
     args: ['--minify-syntax'],
   },
   {
-    name: 'function-local var declaration remains owned by the function',
+    // A caller may run the function after something replaced Buffer's methods, so the
+    // check has to stay.
+    name: 'function-local var declaration keeps its runtime check',
+    keepsFallback: true,
     source: `var buffer = require("buffer");
 var B = buffer.Buffer;
 function choose() {
@@ -582,7 +585,8 @@ describe('CJS Node Buffer capability graph retention', () => {
         const profileOutput = `${result.stderr}\n${result.stdout}`;
         const targetResyncs = semanticResyncCount(profileOutput);
         const bundled = readFileSync(output, 'utf8');
-        expect(bundled).not.toContain('DIRECT_VAR_FALLBACK_MARKER');
+        if ('keepsFallback' in entry) expect(bundled).toContain('DIRECT_VAR_FALLBACK_MARKER');
+        else expect(bundled).not.toContain('DIRECT_VAR_FALLBACK_MARKER');
 
         // Disable only the Node Buffer capability recognizer as a control.
         // Other compiler work for this input may legitimately reanalyze, so
@@ -658,7 +662,7 @@ function SafeBuffer() { return "DIRECT_VAR_FALLBACK_MARKER"; }
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  test('direct var alternate with a non-identifier initializer stays on analyzer path', () => {
+  test('direct var alternate with a non-identifier initializer keeps both branches', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-cjs-buffer-var-call-alternate-'));
     const input = join(dir, 'entry.js');
     const output = join(dir, 'out.cjs');
@@ -690,7 +694,8 @@ function makeFallback() { return "fallback"; }
       ]);
       expect(result.exitCode, result.stderr).toBe(0);
       const profileOutput = `${result.stderr}\n${result.stdout}`;
-      expect(semanticResyncCount(profileOutput), profileOutput).toBe(1);
+      expect(semanticResyncCount(profileOutput), profileOutput).toBe(0);
+      expect(readFileSync(output, 'utf8')).toContain('makeFallback()');
       const actual = runCaptured('node', [output]);
       expect(actual.exitCode, actual.stderr).toBe(0);
       expect(actual.stdout.trim()).toBe('2');

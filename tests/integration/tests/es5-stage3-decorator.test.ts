@@ -187,7 +187,7 @@ function tag(target: any, ctx: any) {
 export default class C { hello() { return "c"; } }
 `);
     expectNoEs6Syntax(out);
-    expect(out).toMatch(/export default\s+C\s*;/);
+    expect(out).toMatch(/export default\s+C\s*;|export\s*\{\s*C as default\s*\}/);
     expect(out).toMatch(/__esDecorate/);
   });
 

@@ -65,7 +65,7 @@ describe('bundle: lexical hoist for block-scoped const referenced from nested fn
       // 수정 후: 선언 + 2 사용처 (실제로는 1 사용처만 있는 이 repro 기준 2회).
       const occurrences = output.split('registerWarning').length - 1;
       expect(occurrences).toBeGreaterThanOrEqual(2);
-      expect(output).toMatch(/registerWarning\s*=\s*function/);
+      expect(output).toMatch(/registerWarning\s*=\s*(?:__name\()?function/);
     } finally {
       await fixture.cleanup();
     }
@@ -94,7 +94,7 @@ describe('bundle: lexical hoist for block-scoped const referenced from nested fn
       expect(proc.exitCode).toBe(0);
       const output = proc.stdout.toString();
       expect(output.split('helper').length - 1).toBeGreaterThanOrEqual(2);
-      expect(output).toMatch(/helper\s*=\s*function/);
+      expect(output).toMatch(/helper\s*=\s*(?:__name\()?function/);
     } finally {
       await fixture.cleanup();
     }

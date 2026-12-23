@@ -103,6 +103,7 @@ async function compile(
   preserve: boolean,
   format: 'esm' | 'cjs' = 'esm',
   target: BuildOptions['target'] = 'esnext',
+  platform: 'node' | 'browser' = 'node',
 ) {
   const outdir = join(dir, 'dist');
   const outfile = join(outdir, format === 'cjs' ? 'entry.cjs' : 'entry.mjs');
@@ -113,7 +114,7 @@ async function compile(
     target,
     tsconfigRaw: '{}',
     keepNames: true,
-    platform: 'node',
+    platform,
     write: true,
     minify,
     ...(preserve
@@ -128,7 +129,7 @@ async function compile(
         join(dir, 'entry.mjs'),
         '--format=' + format,
         '--target=' + target,
-        '--platform=node',
+        '--platform=' + platform,
         '--tsconfig-raw={}',
         '--keep-names',
         ...(preserve
@@ -273,8 +274,15 @@ describe('native async module boundaries (#6959)', () => {
             await fixture.cleanup();
           }
         });
-      for (const moduleWorker of [false, true])
-        test(`${surface} worker ${moduleWorker ? 'native boundary completion' : 'owned diagnostic'} module=${moduleWorker} minify=${minify}`, async () => {
+      // Node runs every worker file as ESM, so only a browser classic worker
+      // has no boundary that can wait for the disposal.
+      for (const [platform, moduleWorker] of [
+        ['browser', false],
+        ['node', false],
+        ['node', true],
+      ] as const) {
+        const completes = platform === 'node';
+        test(`${surface} worker ${completes ? 'native boundary completion' : 'owned diagnostic'} platform=${platform} module=${moduleWorker} minify=${minify}`, async () => {
           const fixture = await createFixture({
             'entry.mjs': `new Worker(new URL('./worker.mjs',import.meta.url)${moduleWorker ? ",{type:'module'}" : ''});`,
             'worker.mjs': "import{answer}from './resource.mjs';console.log(answer);",
@@ -285,8 +293,16 @@ describe('native async module boundaries (#6959)', () => {
             const outfile = join(fixture.dir, 'dist', 'entry.mjs');
             mkdirSync(join(fixture.dir, 'dist'));
             writeFileSync(outfile, sentinel);
-            const result = await compile(surface, fixture.dir, minify, false);
-            if (moduleWorker) {
+            const result = await compile(
+              surface,
+              fixture.dir,
+              minify,
+              false,
+              'esm',
+              'esnext',
+              platform,
+            );
+            if (completes) {
               expectSuccess(result);
               const native = executeModuleWorker(join(fixture.dir, 'entry.mjs'), fixture.dir);
               const actual = executeModuleWorker(outfile, fixture.dir);
@@ -300,7 +316,7 @@ describe('native async module boundaries (#6959)', () => {
               // Keep the original worker/resource bytes above. This separate
               // witness observes that importer execution waits for disposal.
               const cleanup = await createFixture({
-                'entry.mjs': "new Worker(new URL('./worker.mjs',import.meta.url),{type:'module'});",
+                'entry.mjs': `new Worker(new URL('./worker.mjs',import.meta.url)${moduleWorker ? ",{type:'module'}" : ''});`,
                 'worker.mjs':
                   "import{answer}from './resource.mjs';import{events}from './log.mjs';events.push('worker');console.log(JSON.stringify([answer,events]));",
                 'resource.mjs':
@@ -340,6 +356,7 @@ describe('native async module boundaries (#6959)', () => {
             await fixture.cleanup();
           }
         });
+      }
       test(`${surface} unsupported lowered ESM PM minify=${minify}`, async () => {
         const fixture = await createFixture({
           'entry.mjs': inputs[0].entry,

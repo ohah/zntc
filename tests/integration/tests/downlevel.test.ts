@@ -569,7 +569,7 @@ describe('ES 다운레벨링 런타임 테스트', () => {
       const code = readFileSync(outFile, 'utf-8');
       expect(code).toContain('marker = "= function Performance("');
       const run = await runNode(outFile);
-      expect(run.stdout.trim()).toBe('= function Performance( Performance$1 Performance$1');
+      expect(run.stdout.trim()).toBe('= function Performance( Performance Performance');
     });
 
     // #5445: 낮춘 클래스의 안쪽 함수 이름은 바깥 rename 을 따라가지 않는다. 의미 그래프를

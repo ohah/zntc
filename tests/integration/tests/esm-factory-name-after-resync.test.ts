@@ -109,9 +109,8 @@ describe('ESM factory helper keeps its name after a semantic refresh (#5629)', (
             const jsonStart = result.stderr.indexOf('{');
             expect(jsonStart).toBeGreaterThanOrEqual(0);
             const profile = JSON.parse(result.stderr.slice(jsonStart));
-            // Other transforms still resync this fixture; const materialization
-            // used to add one more SemanticAnalyzer pass (count 3).
-            expect(profile.phases['graph.resync.semantic']?.count ?? 0).toBe(2);
+            // Every transform keeps the graph it was given, const materialization included.
+            expect(profile.phases['graph.resync.semantic']?.count ?? 0).toBe(0);
           }
           const run = spawnSync('node', [out], { encoding: 'utf8' });
           expect(run.status, run.stderr).toBe(0);

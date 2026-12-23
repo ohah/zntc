@@ -1141,17 +1141,21 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
         };
         expect(result.calls).toEqual([reportedEntry]);
         expect(result.outputs).toHaveLength(1);
-        expect(result.outputs[0]).not.toContain('_Shape');
-        expect(result.outputs[0]).not.toContain('_value');
-        expect(result.outputs[0]).not.toContain('Alias');
-        expect(result.outputs[0]).not.toContain('Shape');
-        expect(result.outputs[0]).not.toContain('result');
-        expect(result.outputs[0]).not.toContain('read');
-        expect(result.outputs[0]).not.toContain('=>');
-        expect(result.outputs[0]).not.toMatch(/1\s*\+\s*2/);
-        expect(result.outputs[0]).not.toContain('interface Shape');
-        expect(result.outputs[0]).not.toContain('Api');
-        expect(result.outputs[0]).not.toContain('unused');
+        // A read before initialization reports the source name in its error text.
+        // The helper that throws it, an immediately invoked function, comes before module code.
+        const helperEnd = result.outputs[0].lastIndexOf('})();');
+        const code = result.outputs[0].slice(helperEnd + 1).replace(/"(?:[^"\\]|\\.)*"/g, '""');
+        expect(code).not.toContain('_Shape');
+        expect(code).not.toContain('_value');
+        expect(code).not.toContain('Alias');
+        expect(code).not.toContain('Shape');
+        expect(code).not.toContain('result');
+        expect(code).not.toContain('read');
+        expect(code).not.toContain('=>');
+        expect(code).not.toMatch(/1\s*\+\s*2/);
+        expect(code).not.toContain('interface Shape');
+        expect(code).not.toContain('Api');
+        expect(code).not.toContain('unused');
         const output = join(dir, 'out.cjs');
         writeFileSync(output, result.outputs[0]);
         const execution = Bun.spawnSync(['node', output]);

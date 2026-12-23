@@ -40,17 +40,7 @@ const MODES: { name: string; args: string[] }[] = [
 ];
 
 /// fixture 이름 → 실패가 알려진 칸(`<target>/<mode>`). 각 줄에 이슈 번호.
-const KNOWN_FAILURES: Record<string, string[]> = {
-  // es5 는 `const` 를 `var` 로 낮춰 TDZ 자체가 없다(tsc 동일) — 선언 전 호출이 에러 대신 undefined 를 본다 (#6961)
-  '4730-using-25': [
-    'es5/plain',
-    'es5/minify',
-    'hermes/plain',
-    'hermes/minify',
-    'transpile/es5/plain',
-    'transpile/es5/minify',
-  ],
-};
+const KNOWN_FAILURES: Record<string, string[]> = {};
 
 type Run = { stdout: string; exitCode: number };
 

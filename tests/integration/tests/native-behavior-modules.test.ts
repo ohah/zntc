@@ -1,0 +1,675 @@
+import { afterAll, describe, expect, test } from 'bun:test';
+import { execFile } from 'node:child_process';
+import { readFile, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createFixture, ZNTC_BIN } from './helpers';
+
+type Files = Record<string, string>;
+
+function run(command: string, args: string[], cwd: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(command, args, { cwd, timeout: 60_000 }, (error, stdout, stderr) => {
+      const failure = error ? `\n[exit ${error.code}] ${stderr.trim().split('\n').slice(-4)}` : '';
+      resolve(stdout + failure);
+    });
+  });
+}
+
+/** The first file of each graph is its entry. */
+const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
+  'dead branches in wrapped modules': {
+    modes: [
+      [],
+      ['--minify'],
+      ['--target=es5'],
+      ['--target=es5', '--minify'],
+      ['--format=cjs'],
+      ['--format=iife', '--minify'],
+    ],
+    files: [
+      {
+        'e.mjs': "import {go} from './b.cjs';go();\n",
+        'b.cjs':
+          "const m=require('./m.mjs');exports.go=()=>console.log(m.get(),m.q,m.set(4),m.get());\n",
+        'm.mjs':
+          'if(false){var q=5;for(var i of []){}}\nexport const get=()=>[q,typeof i].join();export const set=v=>q=v;export {q};\n',
+      },
+      {
+        'e.mjs':
+          "import {DEV} from './c.mjs';if(DEV){var q=1;function z(){}}else console.log('p');console.log(q);if(!DEV){console.log('k')}else var y=2;console.log(y);\n",
+        'c.mjs': 'export const DEV=false;\n',
+      },
+      {
+        'e.mjs': "import * as n from './m.mjs';console.log(n.q,n.r);\n",
+        'm.mjs': "import {DEV} from './c.mjs';if(DEV){var q=1}else{var r=2}export {q,r};\n",
+        'c.mjs': 'export const DEV=false;\n',
+      },
+      {
+        'e.cjs':
+          "const {DEV}=require('./c.cjs');if(DEV){var q=1}console.log(q);if(false){for(const a of [1]){var z=a}}console.log(z);\n",
+        'c.cjs': 'exports.DEV=false;\n',
+      },
+      {
+        'e.cjs':
+          'exports.f=function(){if(false){for(const a of [1]){var z=a;try{var t=1}catch{}}}return [z,t]};console.log(exports.f());\n',
+      },
+      {
+        'e.cjs':
+          'async function f(){if(false){for await(const a of []){var z=await a}}await 0;return z}f().then(x=>console.log(x));function* g(){if(false){var y=yield 1}yield y}console.log([...g()]);\n',
+      },
+    ],
+  },
+  'exports copied or forwarded from CommonJS': {
+    modes: [[], ['--minify'], ['--target=es5'], ['--format=cjs']],
+    files: [
+      {
+        'index.js':
+          "import num from './re-num.js';import str from './re-str.js';import nil from './re-nil.js';console.log(num,str,nil);",
+        're-num.js': "import n from './num.cjs'; export default n;",
+        're-str.js': "import s from './str.cjs'; export default s;",
+        're-nil.js': "import n from './nil.cjs'; export default n;",
+        'num.cjs': 'module.exports = 42;',
+        'str.cjs': 'module.exports = "hello";',
+        'nil.cjs': 'module.exports = null;',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import a from './a.js';import b from './b.js';console.log(a === b);",
+        'a.js': "import x from './shared.cjs'; export default x;",
+        'b.js': "import x from './shared.cjs'; export default x;",
+        'shared.cjs': 'module.exports = { id: 1 };',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': 'import myFn from "./reexport.js";\nconsole.log(typeof myFn + ":" + myFn());',
+        'reexport.js': 'import { helper } from "./cjs-lib.cjs";\nexport default helper;',
+        'cjs-lib.cjs': 'exports.helper=function() { return "ok"; };',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js':
+          "import d from './mid.js';import {inc,c} from './src.js';inc();console.log(d,c);",
+        'mid.js': "import {c} from './src.js';export default c;",
+        'src.js': 'export let c=1;export function inc(){c++}',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import d,{z} from './mid.js';console.log(d.id,z);export {d};",
+        'mid.js': "import s from './s.cjs';export default s;export const z=s.id+1;",
+        's.cjs': 'module.exports={id:1}',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js':
+          "import * as m from './mid.js';console.log(m.default.id,Object.keys(m).join());",
+        'mid.js': "import s from './s.cjs';export default s;",
+        's.cjs': 'module.exports={id:1}',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js':
+          "export {default as q} from './mid.js';import {q as r} from './b.js';console.log(r.id);",
+        'b.js': "export {default as q} from './mid.js'",
+        'mid.js': "import s from './s.cjs';export default s;",
+        's.cjs': 'module.exports={id:1}',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import {go} from './r.cjs';console.log(go());",
+        'r.cjs': "exports.go=()=>{const m=require('./mid.js');return m.default.id+m.k}",
+        'mid.js':
+          "import s,{id as k} from './s.cjs';import t from './mid2.js';export default s;export {k};",
+        'mid2.js': "import s from './s.cjs';export default s;",
+        's.cjs': 'exports.id=1',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import {go} from './r.cjs';console.log(go());",
+        'r.cjs':
+          "exports.go=()=>{const m=require('./mid.js');return [m.k,m.d.id,m['x-y'],m.ns.id].join()}",
+        'mid.js':
+          "import d,{id as k,'x-y' as z} from './s.cjs';import * as ns from './s.cjs';export {k,d,z as 'x-y',ns};",
+        's.cjs': "exports.id=1;exports['x-y']=4",
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import d,{v,inc} from './mid.js';inc();console.log(d,v);",
+        'mid.js': "import {c,inc} from './src.js';export default c;export {c as v,inc};",
+        'src.js': 'let c=1;export {c};export function inc(){c++}',
+        'package.json': '{"type":"module"}',
+      },
+      {
+        'index.js': "import d from './mid.js';import {b} from './src.js';console.log(d(),b);",
+        'mid.js': "import {f} from './src.js';export default f;",
+        'src.js': 'export function f(){return 1}export const b=2;',
+        'package.json': '{"type":"module"}',
+      },
+    ],
+  },
+  'helper and wrapper names next to direct eval': {
+    modes: [['--format=esm'], ['--format=esm', '--minify'], ['--format=esm', '--target=es2017']],
+    files: [
+      {
+        'e.mjs':
+          "async function load(){const __toESM='s';console.log(__toESM);const m=await import('./d.cjs');return m.default.value}console.log(await load());",
+        'd.cjs': 'module.exports={value:13}',
+      },
+      {
+        'e.mjs':
+          "async function load(){const __toESM='source';eval('console.log(__toESM)');const m=await import('./d.cjs');return m.default.value}console.log(await load());",
+        'd.cjs': 'module.exports={value:13}',
+      },
+      {
+        'e.mjs':
+          "async function load(q){let v0=0,v1=1,v2=2,v3=3,v4=4,v5=5,v6=6,v7=7,v8=8,v9=9,v10=10,v11=11,v12=12,v13=13,v14=14,v15=15,v16=16,v17=17,v18=18,v19=19,v20=20,v21=21,v22=22,v23=23,v24=24,v25=25,v26=26,v27=27,v28=28,v29=29,v30=30,v31=31,v32=32,v33=33,v34=34,v35=35,v36=36,v37=37,v38=38,v39=39,v40=40,v41=41,v42=42,v43=43,v44=44,v45=45,v46=46,v47=47,v48=48,v49=49,v50=50,v51=51,v52=52,v53=53,v54=54,v55=55,v56=56,v57=57,v58=58,v59=59,v60=60,v61=61,v62=62,v63=63,v64=64,v65=65,v66=66,v67=67,v68=68,v69=69,v70=70,v71=71,v72=72,v73=73,v74=74,v75=75,v76=76,v77=77,v78=78,v79=79;const m=await import('./d.cjs');v1+=q;return [m.default.value,v0,v1,v79,v0+v1+v2+v3+v4+v5+v6+v7+v8+v9+v10+v11+v12+v13+v14+v15+v16+v17+v18+v19+v20+v21+v22+v23+v24+v25+v26+v27+v28+v29+v30+v31+v32+v33+v34+v35+v36+v37+v38+v39+v40+v41+v42+v43+v44+v45+v46+v47+v48+v49+v50+v51+v52+v53+v54+v55+v56+v57+v58+v59+v60+v61+v62+v63+v64+v65+v66+v67+v68+v69+v70+v71+v72+v73+v74+v75+v76+v77+v78+v79].join()}console.log(await load(2));",
+        'd.cjs': 'module.exports={value:13}',
+      },
+      {
+        'e.mjs':
+          "async function load(q){const $tE='source';eval('console.log($tE)');const m=await import('./d.cjs');return m.default.value}console.log(await load(2));",
+        'd.cjs': 'module.exports={value:13}',
+      },
+      {
+        'e.mjs':
+          "function f(require_d,exports_w,init_w){eval('0');return import('./d.cjs').then(m=>[m.default.value,require_d])}console.log(await f(1));import('./w.mjs').then(w=>console.log(w.x));",
+        'd.cjs': "module.exports={value:13};exports.w=()=>require('./w.mjs')",
+        'w.mjs': 'export const x=4',
+      },
+      {
+        'e.mjs':
+          "function f(require_d,exports_w,init_w){return import('./d.cjs').then(m=>[m.default.value,require_d,exports_w])}console.log(await f(1,2));const g=init_w=>import('./w.mjs').then(w=>console.log(w.x,init_w));g(3)",
+        'd.cjs': "module.exports={value:13};exports.w=()=>require('./w.mjs')",
+        'w.mjs': 'export const x=4',
+      },
+      {
+        'e.mjs':
+          "const $tE='top';async function load(){const __toESM='s';eval('console.log(__toESM,$tE)');const m=await import('./d.cjs');return m.default.value}console.log(await load());import * as ns from './d.cjs';console.log(ns.default.value)",
+        'd.cjs': 'module.exports={value:13}',
+      },
+    ],
+  },
+  'Node Buffer capability checks': {
+    modes: [[], ['--minify'], ['--target=es5'], ['--format=cjs', '--minify']],
+    files: [
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.r);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;function al(){}var al=B;var s=al.allocUnsafe;al.allocUnsafe=undefined;if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow)exports.r="native";else exports.r="fb";al.allocUnsafe=s;',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.r);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;var al=B;var s=al.allocUnsafe;al.allocUnsafe=undefined;if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow)exports.r="native";else exports.r="fb";al.allocUnsafe=s;',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.r,m.x===undefined);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;function cp(a,c){for(var k in a)c[k]=a[k]}if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow){exports.r="native"}else{cp(b,exports);exports.r=SB}function SB(){}cp(B,SB);exports.y=1;',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.r,typeof m.S.from);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;function cp(a,c){for(var k in a)c[k]=a[k]}if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow){exports.r="native"}else{cp(b,exports);exports.r=SB}function SB(){}cp(B,SB);exports.S=SB;',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.r);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;var log=[];function cp(a,c){for(var k in a)c[k]=a[k];log.push(1)}if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow){exports.r=log}else{exports.r=SB}function SB(){}cp(B,SB);',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.f(),m.g());",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;exports.f=function(){if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow)var p=1;else{var q=2}return [p,q].join()};exports.g=function(){var s=B.allocUnsafe;B.allocUnsafe=undefined;try{return exports.f()}finally{B.allocUnsafe=s}};',
+      },
+      {
+        'e.cjs': "const m=require('./l.cjs');console.log(m.n===require('buffer'),m.w);",
+        'l.cjs':
+          'var b=require("buffer");var B=b.Buffer;var n2=b,c2=B;if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow)var n=n2;else var w=1;if(B.from && B.alloc && B.allocUnsafe && B.allocUnsafeSlow){var z=c2}else{var u=function(){}}module.exports={n:n,w:[w,u,typeof z].join()};',
+      },
+    ],
+  },
+};
+
+/** Values that a module assigns again, read through CommonJS files that keep the module layout. */
+const preserved: Files[] = [
+  {
+    'entry.mjs':
+      "import K,{late,update,obj} from './shared.mjs';import * as ns from './shared.mjs';console.log(late);update();console.log(late,ns.late,typeof K,obj.n);",
+    'provider.cjs': 'module.exports={seed:42};',
+    'shared.mjs':
+      "import p from './provider.cjs';export let late=0;await 0;late=p.seed;export function update(){late++}export default class K{};export const obj={n:1};",
+  },
+  {
+    'entry.mjs':
+      "import K,{late,update,obj} from './shared.mjs';import * as ns from './shared.mjs';console.log(late);update();console.log(late,ns.late,typeof K,obj.n);",
+    'provider.cjs': 'module.exports={seed:42};',
+    'shared.mjs':
+      "import p from './provider.cjs';export let late=0;late=p.seed;export function update(){late++}export default class K{};export const obj={n:1};",
+  },
+  {
+    'entry.mjs':
+      "import c from './c.cjs';import {late,update,obj} from './shared.mjs';console.log(late);update();console.log(late,c.late,obj.n);",
+    'c.cjs': "module.exports=require('./shared.mjs');",
+    'shared.mjs': 'export let late=1;export function update(){late++}export const obj={n:1};',
+  },
+  {
+    'entry.mjs':
+      "import c from './c.cjs';import {late,update,obj,f,setf} from './shared.mjs';console.log(late,f(),f.name);update();setf();console.log(late,c.late,obj.n,f());",
+    'c.cjs': "module.exports=require('./shared.mjs');",
+    'shared.mjs':
+      'export let late=1;export function update(){late++;[late]=[late]}export let obj={n:1};export let f=()=>1;export function setf(){f=()=>2}',
+  },
+  {
+    'entry.mjs':
+      "import K,{late,update,obj,sh} from './mid.mjs';console.log(late);update();console.log(late,sh.late,typeof K,obj.n);",
+    'provider.cjs': 'module.exports={seed:42};',
+    'shared.mjs':
+      "import p from './provider.cjs';export let late=0;await 0;late=p.seed;export function update(){late++}export default class K{};export const obj={n:1};",
+    'mid.mjs':
+      "export {late,update,obj} from './shared.mjs';export {default} from './shared.mjs';export * as sh from './shared.mjs';",
+  },
+  {
+    'entry.mjs':
+      "import K,{late,update,obj} from './shared.mjs';import * as ns from './shared.mjs';console.log(late);update();console.log(late,ns.late,typeof K,obj.n);",
+    'provider.cjs': 'module.exports={seed:42};',
+    'shared.mjs':
+      'let q=1;await 0;q=2;function up(){q++}export {q as late,up as update,q as default};export const obj={n:1}',
+  },
+  {
+    'entry.mjs':
+      "import c from './c.cjs';import * as ns from './shared.mjs';import {late} from './shared.mjs';const all=ns;function f(late2,exports_shared){return ns.late+late}console.log(ns.late,all.late,f());ns.update();console.log(ns.late,all.late,c.late,f(),Object.keys(all).join());",
+    'c.cjs': "module.exports=require('./shared.mjs');",
+    'shared.mjs': 'export let late=1;export function update(){late++}export const obj={n:1};',
+  },
+  {
+    'entry.mjs':
+      "import c from './c.cjs';import * as ns from './shared.mjs';import {late} from './shared.mjs';const all=ns;function f(late2,exports_shared){return ns.late+late}console.log(ns.late,all.late,f());ns.update();console.log(ns.late,all.late,c.late,f(),Object.keys(all).join());",
+    'c.cjs': 'module.exports={late:2}',
+    'shared.mjs':
+      'export let late=1;await 0;export function update(){late++}export const obj={n:1};',
+  },
+  {
+    'entry.mjs':
+      "import {v,up} from './a.mjs';import {v as w,up as u2} from './b.mjs';import * as B from './b.mjs';up();u2();u2();console.log(v,w,B.v);",
+    'a.mjs': 'await 0;export let v=1;export const up=()=>{v++}',
+    'b.mjs': 'await 0;export let v=10;export const up=()=>{v++}',
+  },
+  {
+    'entry.mjs':
+      "import c from './c.cjs';import d,{f,g,swap,'odd name' as o} from './shared.mjs';import * as ns from './shared.mjs';swap();console.log(f()===undefined,g(),o(),d(),ns['odd name'](),c.g===g);",
+    'c.cjs': "module.exports=require('./shared.mjs');",
+    'shared.mjs':
+      "export let f=function(){return this};export let g=function(){return 1};export const swap=()=>{g=function(){return this===undefined?2:3}};export default function d(){return 7}export {d as 'odd name'}",
+  },
+];
+
+/** `DROP1`, `DROP2`… are exports nothing reads. */
+const shaken: Files[] = [
+  {
+    'e.mjs': "import {used,w} from './lib.mjs';\nconsole.log(used);\n",
+    'lib.mjs': 'const plain={a:1};\nexport const w=plain.DROP1;\nexport const used=1;\n',
+  },
+  {
+    'e.mjs': "import {used,w} from './lib.mjs';\nconsole.log(used);\n",
+    'lib.mjs':
+      'const o={get p(){return 1}};\nconst plain={a:1};\nexport const w=plain.DROP1;\nexport const used=1;\n',
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used);\n",
+    'lib.mjs': "const DROP2='x'.length;const k=DROP2+1;\nexport const w=k;\nexport const used=1;\n",
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used());\n",
+    'lib.mjs': "export const w=(a)=>{return 'DROP1'+a};\nexport const used=()=>1;\n",
+  },
+  {
+    'e.mjs': "import {w} from './lib.mjs';\nconsole.log('m');\n",
+    'lib.mjs':
+      'export const o={get p(){return 1}};\nconst plain={a:1};\nexport const w=plain.DROP1;\n',
+  },
+  {
+    'e.mjs': "import {w} from './lib.mjs';\nconsole.log('m');\n",
+    'lib.mjs': 'const plain={a:1};\nexport const w=plain.DROP1;\n',
+  },
+  {
+    'e.mjs': "import {w} from './lib.mjs';\nconsole.log('m');\n",
+    'lib.mjs':
+      'const plain={get a(){return 1}};\nexport const w=plain.a;\nexport const v={DROP1:1}\n',
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used());\n",
+    'lib.mjs': 'export default {DROP1:1};\nexport const used=()=>1;\n',
+  },
+  {
+    'e.mjs': "import {a,b} from './lib.mjs';\na();a();console.log(b());\n",
+    'lib.mjs':
+      'let n=0;\nexport const a=()=>++n;\nexport const b=()=>n;\nexport const DROP1=()=>n;\n',
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used());\n",
+    'lib.mjs': "import {z} from './z.mjs';\nexport const used=()=>z;\nexport const DROP1=z;\n",
+    'z.mjs': 'export const z=4;export const DROP2=5;\n',
+  },
+  {
+    'e.mjs': "import * as ns from './lib.mjs';\nexport const go=1;\nconsole.log(ns.late);\n",
+    'lib.mjs': "import {go} from './e.mjs';\nexport let DROP2=1;\nexport const late=3;\n",
+  },
+  {
+    'e.mjs': "import {c,inc} from './lib.mjs';\ninc();console.log(c);\n",
+    'lib.mjs': 'export let c=0;export function inc(){c++}export const DROP1=1;\n',
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used());\n",
+    'lib.mjs':
+      "export let a=()=>1;const b=a;a=()=>3;a.k='x';b.z=1;\nexport const used=()=>[b.z,a.k].join();\n",
+  },
+  {
+    'e.mjs': "import {used} from './lib.mjs';\nconsole.log(used());\n",
+    'lib.mjs': 'const base={};export const alias=base;alias.k=1;export const used=()=>base.k;\n',
+  },
+];
+
+/** Statements that only exist in the type system, next to a guarded import: extension, source, output. */
+const typed: [string, string, string][] = [
+  [
+    'ts',
+    "import d from './d';class A{m(a:number):void;m(a:string):void;m(a:any){console.log(a)}}new A().m(d as any)",
+    '5\n',
+  ],
+  [
+    'ts',
+    "import d from './d';abstract class A{abstract q():void;abstract z:number;k(){return 1}}class B extends A{q(){}z=2}console.log(d,new B().k(),new B().z)",
+    '5 1 2\n',
+  ],
+  [
+    'ts',
+    "import d from './d';class A{declare x:number;[k:string]:any;constructor();constructor(a?:any){console.log(a)}}console.log(d,'x' in new A(d as any))",
+    '5\n5 false\n',
+  ],
+  [
+    'ts',
+    "import d from './d';function g(){type Q=number;interface R{};function h(a:number):void;function h(a:any){return a}return h(1)}console.log(d,g())",
+    '5 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';class A{+x:number;static +y:string;m<T>(a:T):T{return a}}console.log(d,'x' in new A(),new A().m(1))",
+    '5 false 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';function g(){type Q=number;opaque type R=number;return 1}console.log(d,g())",
+    '5 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';class A{declare x:number;}console.log(d,'x' in new A())",
+    '5 false\n',
+  ],
+  [
+    'ts',
+    "import d from './d';class A{constructor(readonly a:number){}}console.log(d,new A(3).a)",
+    '5 3\n',
+  ],
+  ['ts', "import d from './d';export default interface Foo{};console.log(d)", '5\n'],
+  [
+    'ts',
+    "import d from './d';function f(this:any,a:number){return a}console.log(d,f.length)",
+    '5 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';function f(this:any,a:number){return a}console.log(d,f.length)",
+    '5 1\n',
+  ],
+  [
+    'ts',
+    "import d from './d';if(d)type X=number;for(const q of [1]){type Y=number;console.log(q)}label:{interface W{}}",
+    '1\n',
+  ],
+  ['ts', "class A{declare x:number}console.log('x' in new A())", 'false\n'],
+  [
+    'ts',
+    "class A{static declare y:number;declare x:number;q=1}console.log('x' in new A(),'y' in A,new A().q)",
+    'false false 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nclass A{+x:number;-y:string}console.log('x' in new A(),'y' in new A())",
+    'false false\n',
+  ],
+  ['js', "/** @flow */\nclass A{declare x:number}console.log('x' in new A())", 'false\n'],
+  ['js', "/** @flow */\nclass A{x:number}console.log('x' in new A())", 'true\n'],
+  ['ts', "class A{x:number}console.log('x' in new A())", 'true\n'],
+  [
+    'ts',
+    'class B{constructor(){this.x=5}}class A extends B{declare x:number}console.log(new A().x)',
+    '5\n',
+  ],
+  [
+    'ts',
+    "const A=class{declare x:number;static declare z:number;y=2};console.log('x' in new A(),'z' in A,new A().y)",
+    'false false 2\n',
+  ],
+  [
+    'ts',
+    "abstract class A{abstract x:number;abstract get g():number;abstract accessor q:number;y=1}class B extends A{x=1;get g(){return 2}q=3};console.log('x' in A.prototype,new B().x)",
+    'false 1\n',
+  ],
+  [
+    'ts',
+    "import d from './d';var x:number=1;function f(a:string,b?:number):void{console.log(a,b)}f('q');console.log(d,x as any,x!,<any>x)",
+    'q undefined\n5 1 1 1\n',
+  ],
+  [
+    'ts',
+    "import d from './d';declare function g():void;declare var z:number;interface I{a:number}\nexport interface J{}\nabstract class Q{};console.log(d)",
+    '5\n',
+  ],
+  [
+    'ts',
+    "import d from './d';import type {T} from './t';import {type U} from './t';export type {T};function f<T>(a:T){return a}console.log(d,f<number>(1),d satisfies any)",
+    '5 1 5\n',
+  ],
+  [
+    'ts',
+    "import d from './d';function o(a:number):void;function o(a:string):void;function o(a:any){console.log(a)}o(d as any)",
+    '5\n',
+  ],
+  ['ts', "import {T} from './t';import d from './d';var q:T;console.log(d)", '5\n'],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';var x:number=1;function f(a:string,b?:number):void{console.log(a,b)}f('q');console.log(d,(x:any),x as any)",
+    'q undefined\n5 1 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';declare function g():void;declare var z:number;declare type W=number;declare class K{}\nexport interface J{}\nconsole.log(d)",
+    '5\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';import type {T} from './t';import {type U} from './t';export type {T};function f<T>(a:T):T{return a}console.log(d,f<number>(1))",
+    '5 1\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';import typeof D from './d';function p(x:mixed):boolean%checks{return !!x}console.log(d,p(1))",
+    '5 true\n',
+  ],
+  [
+    'js',
+    "/** @flow */\nimport d from './d';declare export function f():void;\nopaque type O=string;export opaque type P:string=string;console.log(d)",
+    '5\n',
+  ],
+];
+
+const dropped: [string, string][] = [
+  ['DEV:{var q=1;console.log("x")}console.log(q)', 'undefined\n'],
+  [
+    'function f(){DEV:{for(var i of [1]);var {a,b}={}}return [i,a,b]}console.log(f())',
+    '[ undefined, undefined, undefined ]\n',
+  ],
+  ['if(1)DEV:var q=1;console.log(q)', 'undefined\n'],
+  ['DEV:{var q=1}var q;console.log(q)', 'undefined\n'],
+  ['DEV:{var q=1}console.log(1)', '1\n'],
+  ['function f(q){DEV:{var q=1}return q}console.log(f(4))', '4\n'],
+  ['DEV:{function g(){}}console.log(typeof g)', 'undefined\n'],
+  ['function f(){DEV:{var q=1}return eval("typeof q")}console.log(f())', 'undefined\n'],
+  ['const f=()=>{DEV:for(;;){var z=1;break DEV}return z};console.log(f())', 'undefined\n'],
+  ['var r=[];for(const x of [1])DEV:{var y=x}r.push(y);console.log(r)', '[ undefined ]\n'],
+];
+
+describe('module graphs behave as they do in Node', () => {
+  const cleanups: (() => Promise<void>)[] = [];
+  const fixture = async (files: Files) => {
+    const { dir, cleanup } = await createFixture(files);
+    cleanups.push(cleanup);
+    return dir;
+  };
+  afterAll(async () => {
+    for (const cleanup of cleanups) await cleanup();
+  });
+
+  for (const [group, { modes, files }] of Object.entries(graphs)) {
+    test(
+      group,
+      async () => {
+        const failures: string[] = [];
+        await Promise.all(
+          files.map(async (graph) => {
+            const dir = await fixture(graph);
+            const entry = Object.keys(graph)[0];
+            const expected = await run('node', [entry], dir);
+            for (const [i, mode] of modes.entries()) {
+              const output = `output${i}.${mode.includes('--format=esm') ? 'mjs' : 'cjs'}`;
+              const args = ['--bundle', entry, '--platform=node', ...mode, '-o', output];
+              const build = await run(
+                ZNTC_BIN,
+                mode.some((arg) => arg.startsWith('--format')) ? args : [...args, '--format=iife'],
+                dir,
+              );
+              const actual = await run('node', [output], dir);
+              if (actual !== expected)
+                failures.push(
+                  `${mode.join(' ')}\n${JSON.stringify(graph)}\nexpected ${expected}\nactual ${actual}\n${build}`,
+                );
+            }
+          }),
+        );
+        expect(failures).toEqual([]);
+      },
+      { timeout: 120_000 },
+    );
+  }
+
+  test(
+    'reassigned exports stay live in preserved CommonJS modules',
+    async () => {
+      for (const files of preserved) {
+        const dir = await fixture(files);
+        const expected = await run('node', ['entry.mjs'], dir);
+        const build = await run(
+          ZNTC_BIN,
+          [
+            '--bundle',
+            'entry.mjs',
+            '--preserve-modules',
+            '--platform=node',
+            '--format=cjs',
+            '--outdir',
+            'out',
+          ],
+          dir,
+        );
+        const actual = await run('node', [join('out', 'entry.js')], dir);
+        expect(actual, `${JSON.stringify(files)}\n${build}`).toBe(expected);
+      }
+    },
+    { timeout: 120_000 },
+  );
+
+  for (const target of ['es5', 'es2020']) {
+    test(
+      `unused exports disappear --target=${target}`,
+      async () => {
+        for (const files of shaken) {
+          const entry = Object.keys(files)[0];
+          const dir = await fixture(files);
+          const expected = await run('node', [entry], dir);
+          const build = await run(
+            ZNTC_BIN,
+            ['--bundle', entry, '--format=iife', `--target=${target}`, '-o', 'out.cjs'],
+            dir,
+          );
+          expect(await run('node', ['out.cjs'], dir), `${JSON.stringify(files)}\n${build}`).toBe(
+            expected,
+          );
+          expect(await readFile(join(dir, 'out.cjs'), 'utf8')).not.toMatch(/DROP\d/);
+        }
+      },
+      { timeout: 120_000 },
+    );
+  }
+
+  for (const mode of [
+    ['--target=es5'],
+    ['--target=es2015'],
+    ['--platform=react-native', '--minify'],
+  ]) {
+    test(
+      `type-only statements leave nothing behind ${mode.join(' ')}`,
+      async () => {
+        for (const [extension, source, expected] of typed) {
+          const entry = `entry.${extension}`;
+          const dir = await fixture({
+            'd.js': '/** @flow */\nexport default 5;\n',
+            't.ts': 'export type T=number;export type U=string;export var v=1',
+            [entry]: source,
+          });
+          const build = await run(
+            ZNTC_BIN,
+            ['--bundle', entry, '--flow', ...mode, '--format=cjs', '-o', 'out.cjs'],
+            dir,
+          );
+          expect(await run('node', ['out.cjs'], dir), `${source}\n${build}`).toBe(expected);
+        }
+      },
+      { timeout: 120_000 },
+    );
+  }
+
+  test(
+    '--drop-labels keeps the `var` names other code reads',
+    async () => {
+      for (const [source, expected] of dropped) {
+        for (const mode of [[], ['--minify'], ['--target=es5'], ['--bundle']]) {
+          const dir = await fixture({ 'entry.cjs': source });
+          const build = await run(
+            ZNTC_BIN,
+            ['entry.cjs', '--drop-labels=DEV', ...mode, '-o', 'out.cjs'],
+            dir,
+          );
+          expect(await run('node', ['out.cjs'], dir), `${mode.join(' ')} ${source}\n${build}`).toBe(
+            expected,
+          );
+        }
+      }
+    },
+    { timeout: 120_000 },
+  );
+
+  test('a file imported through a symbolic link is bundled', async () => {
+    const dir = await fixture({
+      'entry.mjs': "import { value } from './linked.mjs';\nconsole.log(value);\n",
+      'real/value.mjs': 'export const value = 5;\n',
+    });
+    await symlink(join('real', 'value.mjs'), join(dir, 'linked.mjs'));
+    const build = await run(
+      ZNTC_BIN,
+      ['--bundle', 'entry.mjs', '--format=iife', '-o', 'out.cjs'],
+      dir,
+    );
+    expect(await run('node', ['out.cjs'], dir), build).toBe('5\n');
+  });
+});

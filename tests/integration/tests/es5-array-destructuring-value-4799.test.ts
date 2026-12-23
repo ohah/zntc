@@ -55,6 +55,11 @@ describe('ES5 array destructuring assignment value (#4799)', () => {
     const out = join(created.dir, 'out.cjs');
     const result = await runZntc([join(created.dir, 'entry.js'), '--target=es5', '-o', out]);
     expect(result.exitCode, result.stderr).toBe(0);
-    expect(readFileSync(out, 'utf8')).toContain('_a = __read([b, a], 2),a = _a[0],b = _a[1],_a;');
+    const code = readFileSync(out, 'utf8');
+    expect(code).toContain('_a = [b, a]');
+    // Read as a value, the assignment would end by handing back `_a`.
+    expect(code).not.toMatch(/(?:,|return)\s*_a\s*[;)]/);
+    const run = spawnSync('node', [out], { encoding: 'utf8' });
+    expect(run.stdout, run.stderr).toBe('2 1\n');
   });
 });

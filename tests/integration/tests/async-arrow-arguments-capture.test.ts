@@ -19,7 +19,6 @@ const cases = [
     `,
     expected: '3:11:99:33\n',
     expectsSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'keeps the outer arguments binding through nested async arrows',
@@ -37,7 +36,6 @@ const cases = [
     `,
     expected: '2:11\n',
     expectsSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'captures an explicit arguments parameter by its source binding',
@@ -53,7 +51,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'leaves arguments in async arrow parameter defaults in the lexical environment',
@@ -68,7 +65,6 @@ const cases = [
     `,
     expected: '2\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'does not capture arguments owned by a nested ordinary function',
@@ -87,7 +83,6 @@ const cases = [
     `,
     expected: '2:21\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains lexical new.target through nested async arrows and collisions',
@@ -108,7 +103,6 @@ const cases = [
     expected: 'true:99:7\n',
     expectsSyntheticBinding: true,
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains lexical this capture identity through _this name collisions',
@@ -126,7 +120,6 @@ const cases = [
     expected: '42:99:7\n',
     expectsSyntheticBinding: false,
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'shares lexical this capture through nested async arrows',
@@ -145,7 +138,6 @@ const cases = [
     expected: '42\n',
     expectsSyntheticBinding: false,
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'lowers instance lexical super before the async body enters its generator',
@@ -166,7 +158,6 @@ const cases = [
     `,
     expected: 'instance:instance\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains exact graph for ES5 async-arrow state machine with class lexical super',
@@ -188,7 +179,6 @@ const cases = [
     `,
     expected: 'instance:instance\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains exact graph for ES5 async-arrow state machine with static lexical super',
@@ -210,7 +200,6 @@ const cases = [
     `,
     expected: 'static:static\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow class super getter with an exact home owner',
@@ -230,7 +219,6 @@ const cases = [
     `,
     expected: 'instance:\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 static async-arrow super getter with an exact home owner',
@@ -250,7 +238,6 @@ const cases = [
     `,
     expected: 'static:\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains exact graph for ES5 async-arrow state machine with object-method lexical super',
@@ -273,7 +260,6 @@ const cases = [
     `,
     expected: 'object:ok\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 object methods with direct and async-arrow super together',
@@ -297,7 +283,6 @@ const cases = [
     `,
     expected: 'object:direct::object:ok\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains computed-key ES5 object methods with async-arrow super',
@@ -321,10 +306,9 @@ const cases = [
     `,
     expected: 'object:ok\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
-    name: 'reanalyzes ES5 class methods with direct and async-arrow super together',
+    name: 'lowers ES5 class methods with direct and async-arrow super together',
     target: 'es5',
     source: `
       class Base {
@@ -344,10 +328,9 @@ const cases = [
     `,
     expected: 'instance:direct::instance:instance\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
   },
   {
-    name: 'reanalyzes ES5 async-arrow super used by a parameter initializer',
+    name: 'lowers ES5 async-arrow super used by a parameter initializer',
     target: 'es5',
     source: `
       class Base { value() { return 42; } }
@@ -363,10 +346,9 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
   },
   {
-    name: 'reanalyzes ES5 async-arrow super created by a method parameter initializer',
+    name: 'lowers ES5 async-arrow super created by a method parameter initializer',
     target: 'es5',
     source: `
       class Base { value() { return 42; } }
@@ -382,10 +364,9 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
   },
   {
-    name: 'reanalyzes ES5 class method super nested in a synchronous arrow',
+    name: 'lowers ES5 class method super nested in a synchronous arrow',
     target: 'es5',
     source: `
       class Base { value() { return 42; } }
@@ -399,7 +380,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
   },
   {
     name: 'retains ES5 async-arrow state machines with ordinary lexical bindings',
@@ -415,7 +395,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 class async arrows without home-object captures',
@@ -433,7 +412,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow state machines with lexical arguments',
@@ -449,7 +427,6 @@ const cases = [
     `,
     expected: '1:40:40\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow arguments through source-name collisions',
@@ -467,7 +444,6 @@ const cases = [
     `,
     expected: '3:11:99:33\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains nested ES5 async-arrow state machines with outer arguments',
@@ -486,7 +462,6 @@ const cases = [
     `,
     expected: '2:11\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow state machines with lexical this',
@@ -502,7 +477,6 @@ const cases = [
     `,
     expected: 'value:42\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow lexical this through source-name collisions',
@@ -519,7 +493,6 @@ const cases = [
     `,
     expected: 'value::source:_this\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains nested ES5 async-arrow state machines with lexical this',
@@ -538,7 +511,6 @@ const cases = [
     `,
     expected: 'value:42\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow state machines with lexical new.target',
@@ -559,10 +531,9 @@ const cases = [
     `,
     expected: 'true:99:7\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
-    name: 'keeps ES5 async-arrow state machines with direct eval on reanalysis',
+    name: 'keeps ES5 async-arrow state machines with direct eval',
     target: 'es5',
     source: `
       function read(value) {
@@ -575,7 +546,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
     expectsCleanIdentity: false,
   },
   {
@@ -598,7 +568,6 @@ const cases = [
     `,
     expected: 'base:undefined:99:source:_newTarget\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 class-method async-arrow super with lexical new.target',
@@ -620,7 +589,6 @@ const cases = [
     `,
     expected: 'class::undefined:99:source:_newTarget\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 class async-arrow super with every lexical capture',
@@ -648,7 +616,6 @@ const cases = [
     `,
     expected: 'all:42:all::undefined:99:source:this:88:source:arguments:77:source:newTarget\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow super with lexical this and arguments',
@@ -674,7 +641,6 @@ const cases = [
     `,
     expected: 'value:42value::99:source:this:88:source:arguments\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 async-arrow super with lexical arguments',
@@ -698,7 +664,6 @@ const cases = [
     `,
     expected: 'value:source:_arguments:99:source:_arguments\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 object-method async-arrow super with lexical arguments',
@@ -721,7 +686,6 @@ const cases = [
     `,
     expected: 'object:object:_arguments:99:object:_arguments\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'retains ES5 object-method async-arrow super with lexical this',
@@ -744,7 +708,6 @@ const cases = [
     `,
     expected: 'object:42object::99:source:_this\n',
     expectsBundleSyntheticBinding: true,
-    expectsRetainedGraph: true,
   },
   {
     name: 'lowers static lexical super through the constructor base',
@@ -765,7 +728,6 @@ const cases = [
     `,
     expected: 'static:static\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'keeps an instance-field super base out of an enclosing static method',
@@ -792,7 +754,6 @@ const cases = [
     `,
     expected: 'inner:\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
   },
   {
     name: 'lowers object-method lexical super through its home object',
@@ -813,7 +774,6 @@ const cases = [
     `,
     expected: 'object:object\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: true,
   },
   {
     name: 'keeps direct eval on the conservative graph path',
@@ -828,7 +788,6 @@ const cases = [
     `,
     expected: '42\n',
     expectsSyntheticBinding: false,
-    expectsRetainedGraph: false,
     expectsCleanIdentity: false,
   },
 ] as const;
@@ -884,11 +843,7 @@ describe('async arrow arguments capture (#4819)', () => {
                   line.includes(inputFile),
               );
             expect(mode, result.stderr).toBeDefined();
-            expect(mode).toContain(
-              scenario.expectsRetainedGraph
-                ? 'semantic_graph=retained'
-                : 'semantic_graph=reanalyzed',
-            );
+            expect(mode).toContain('semantic_graph=retained');
           }
 
           const auditPrefix = bundle ? 'zntc: symbol-identity-prepass ' : 'zntc: symbol-identity ';

@@ -909,7 +909,7 @@ describe('#4819: CJS wrapper parameter identity', () => {
     }
   });
 
-  test('CJS wrapper parameter identities survive chunk-local rename resets and transform reanalysis', async () => {
+  test('CJS wrapper parameter identities survive chunk-local rename resets and es5 transforms', async () => {
     const { dir, cleanup } = await createFixture({
       'first.cts':
         'let exports = { answer: 40 };\n' +
@@ -935,9 +935,9 @@ describe('#4819: CJS wrapper parameter identity', () => {
         },
         { name: 'splitting-full-minify', args: ['--splitting', '--target=esnext', '--minify'] },
         {
-          name: 'splitting-es5-reanalysis',
+          name: 'splitting-es5',
           args: ['--splitting', '--target=es5'],
-          assertReanalysis: true,
+          assertGraph: true,
         },
         {
           name: 'preserve-modules',
@@ -975,7 +975,7 @@ describe('#4819: CJS wrapper parameter identity', () => {
           expect(emitted).toMatch(/["']second\.cts["']\(exports,\s*\$m\)\s*\{/);
         }
 
-        if ('assertReanalysis' in testCase && testCase.assertReanalysis) {
+        if ('assertGraph' in testCase && testCase.assertGraph) {
           const lines = result.stderr.split(/\r?\n/);
           for (const source of ['first.cts', 'second.cts']) {
             const sourcePath = join(dir, source);
@@ -983,7 +983,7 @@ describe('#4819: CJS wrapper parameter identity', () => {
               (line) =>
                 line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes(sourcePath),
             );
-            expect(mode, source).toContain('semantic_graph=reanalyzed');
+            expect(mode, source).toContain('semantic_graph=retained');
             const audit = lines.find(
               (line) =>
                 line.startsWith('zntc: symbol-identity-prepass ') && line.includes(sourcePath),

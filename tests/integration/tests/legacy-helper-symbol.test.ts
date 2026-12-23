@@ -916,8 +916,8 @@ console.log(${usingSourceName}, ${disposeSourceName}, events.join(','));
               ? /var (\$us[a-zA-Z0-9_$]*)=function\(stack,value,async\)/
               : /var (__using\d*) = function\(stack, value, async\)/
             : minify
-              ? /var (\$us[a-zA-Z0-9_$]*)=\(stack,value,async\)=>/
-              : /var (__using\d*) = \(stack, value, async\) =>/,
+              ? /var (\$us[a-zA-Z0-9_$]*)=\(\(disposeSymbol,/
+              : /var (__using\d*) = \(\(disposeSymbol, /,
         )?.[1];
         const callDisposeHelper = code.match(
           target === 'es5'
@@ -1152,8 +1152,8 @@ console.log(${sourceName}, first, second);
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$rd[a-zA-Z0-9_$]*)=function\(o,n\)/)?.[1]
-        : code.match(/var (__read\d*) = function\(o, n\)/)?.[1];
+        ? code.match(/var (\$rd[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__read\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(`${emittedHelper}(`);
@@ -1187,8 +1187,8 @@ console.log(${sourceName}, new C().value);
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$pb[a-zA-Z0-9_$]*)=function\(obj,key,value\)/)?.[1]
-        : code.match(/var (__publicField\d*) = function\(obj, key, value\)/)?.[1];
+        ? code.match(/var (\$pb[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__publicField\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(`${emittedHelper}(this`);
@@ -1222,8 +1222,8 @@ try { f(); } catch (error) { console.log(${sourceName}, error instanceof Referen
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$td[a-zA-Z0-9_$]*)=function\(name\)/)?.[1]
-        : code.match(/var (__tdz\d*) = function\(name\)/)?.[1];
+        ? code.match(/var (\$td[a-zA-Z0-9_$]*) = \(function\(/)?.[1]
+        : code.match(/var (__tdz\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(`${emittedHelper}("b")`);
@@ -1372,8 +1372,8 @@ console.log(${sourceName}, box.write(7), box.read());
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$pF[a-zA-Z0-9_$]*)=function\(wm,obj,value\)/)?.[1]
-        : code.match(/var (__zntcClassPrivateFieldSet\d*) = function\(wm, obj, value\)/)?.[1];
+        ? code.match(/var (\$pF[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__zntcClassPrivateFieldSet\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(
@@ -1732,8 +1732,8 @@ console.log(JSON.stringify([f(7), ${sourceName}]));
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$nm[a-zA-Z0-9_$]*)=\(function\(d\)/)?.[1]
-        : code.match(/var (__name\d*) = \(function\(defineProperty\)/)?.[1];
+        ? code.match(/var (\$nm[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__name\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(
@@ -1851,8 +1851,8 @@ console.log(${sourceName}, child.read());
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$sPg[a-zA-Z0-9_$]*)=function\(parent,prop,receiver\)/)?.[1]
-        : code.match(/var (__superGet\d*) = function\(parent, prop, receiver\)/)?.[1];
+        ? code.match(/var (\$sPg[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__superGet\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(
@@ -1895,8 +1895,8 @@ console.log(${sourceName}, child.write(7), child.value);
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$sPs[a-zA-Z0-9_$]*)=function\(parent,prop,value,receiver\)/)?.[1]
-        : code.match(/var (__superSet\d*) = function\(parent, prop, value, receiver\)/)?.[1];
+        ? code.match(/var (\$sPs[a-zA-Z0-9_$]*)=\(function\(/)?.[1]
+        : code.match(/var (__superSet\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(

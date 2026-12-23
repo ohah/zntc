@@ -96,7 +96,7 @@ console.log(new First().read(), new Second().read(), _newTarget);
     expect(result.runOutput).toBe('true true outer');
   });
 
-  test('bundled direct eval keeps new.target lowering on semantic reanalysis', async () => {
+  test('bundled direct eval keeps new.target lowering exact', async () => {
     const result = await bundleAndRun(
       {
         'index.ts': `
@@ -112,7 +112,7 @@ console.log(new Outer('parameter').read().join(':'));
     );
     cleanup = result.cleanup;
 
-    expect(result.bundleStderr).toContain('semantic_graph=reanalyzed');
+    expect(result.bundleStderr).toContain('semantic_graph=retained');
     expect(result.exitCode, result.runStderr).toBe(0);
     expect(result.runOutput).toBe('true:undefined:undefined');
   });
@@ -148,7 +148,7 @@ console.log(capture.call({ value: 42 }, 7, 8), _this, _arguments, _newTarget);
     expect(result.exitCode, result.runStderr).toBe(0);
     expect(result.runOutput).toBe('42:7:false source-this source-arguments source-new-target');
     expect(result.bundleOutput).toMatch(/var _this\$1 = this\b/);
-    expect(result.bundleOutput).toMatch(/_arguments\$1 = arguments\b/);
+    expect(result.bundleOutput).toMatch(/\barguments\$1 = arguments\b/);
     expect(result.bundleOutput).toMatch(/_newTarget\$1 = this instanceof/);
   });
 });

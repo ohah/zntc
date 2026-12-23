@@ -78,7 +78,7 @@ describe('React Refresh graph pre-pass path gate', () => {
       });
     };
 
-    const assertReport = (stderr: string, expectedMode: 'retained' | 'reanalyzed') => {
+    const assertReport = (stderr: string, generatedBindings: number) => {
       const report = stderr
         .split(/\r?\n/)
         .find(
@@ -99,24 +99,23 @@ describe('React Refresh graph pre-pass path gate', () => {
         expect(report, counter).toMatch(new RegExp(`(?:^|\\s)${counter}=0(?:\\s|$)`));
       }
       expect(report).toMatch(/clean=1(?:\s|$)/);
-      if (expectedMode === 'retained')
-        expect(Number(report!.match(/generated_bindings=(\d+)/)?.[1] ?? 0)).toBeGreaterThanOrEqual(
-          2,
-        );
+      expect(Number(report!.match(/generated_bindings=(\d+)/)?.[1] ?? 0)).toBeGreaterThanOrEqual(
+        generatedBindings,
+      );
       const mode = stderr
         .split(/\r?\n/)
         .find(
           (line) =>
             line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.jsx'),
         );
-      expect(mode, stderr).toContain(`semantic_graph=${expectedMode}`);
+      expect(mode, stderr).toContain('semantic_graph=retained');
     };
 
     const result = build(
       'const _c = 41; export function App(value) { "worklet"; return _c + value; } export const helper = (value) => { "worklet"; return _c + value; };',
     );
     expect(result.status, result.error?.message ?? result.stderr).toBe(0);
-    assertReport(result.stderr, 'retained');
+    assertReport(result.stderr, 2);
     const outputs = JSON.parse(result.stdout) as string[];
     expect(outputs).toHaveLength(1);
     expect(outputs[0]).toContain('__workletHash');
@@ -143,7 +142,7 @@ describe('React Refresh graph pre-pass path gate', () => {
       'export function App(value) { "worklet"; return eval("value + 40"); }',
     );
     expect(evalResult.status, evalResult.error?.message ?? evalResult.stderr).toBe(0);
-    assertReport(evalResult.stderr, 'reanalyzed');
+    assertReport(evalResult.stderr, 1);
     const evalOutputs = JSON.parse(evalResult.stdout) as string[];
     expect(evalOutputs).toHaveLength(1);
     writeFileSync(output, evalOutputs[0]);
@@ -167,7 +166,7 @@ describe('React Refresh graph pre-pass path gate', () => {
       'export function App(value) { "worklet"; function inner(input) { "worklet"; return input + 40; } return inner(value); }',
     );
     expect(nestedResult.status, nestedResult.error?.message ?? nestedResult.stderr).toBe(0);
-    assertReport(nestedResult.stderr, 'reanalyzed');
+    assertReport(nestedResult.stderr, 1);
     const nestedOutputs = JSON.parse(nestedResult.stdout) as string[];
     expect(nestedOutputs).toHaveLength(1);
     writeFileSync(output, nestedOutputs[0]);

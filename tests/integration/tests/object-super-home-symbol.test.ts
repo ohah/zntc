@@ -149,7 +149,7 @@ console.log(first.input, first.receiver, first.sourceArgName, first.read.call({}
         (line) =>
           line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('input.js'),
       );
-    expect(mode, transformed.stderr).toContain('semantic_graph=reanalyzed');
+    expect(mode, transformed.stderr).toContain('semantic_graph=retained');
     const report = transformed.stderr
       .split(/\r?\n/)
       .find(
@@ -367,7 +367,7 @@ console.log(result.input, result.read.call({}));`,
     }
   });
 
-  test('bundler object-super home names survive ten hostile inputs across retained and fallback graphs', async () => {
+  test('bundler object-super home names survive ten hostile inputs', async () => {
     const cases = [
       {
         name: 'three consecutive module collisions',
@@ -379,8 +379,6 @@ Object.setPrototypeOf(methods,base);
 console.log(methods.read.call({x:'v'}));`,
         },
         homeName: '_obj$3',
-        clean: true,
-        retainedGraph: true,
       },
       {
         name: 'sparse module collisions leave the base name free',
@@ -392,8 +390,6 @@ Object.setPrototypeOf(methods,base);
 console.log(methods.read.call({x:'v'}));`,
         },
         homeName: '_obj',
-        clean: true,
-        retainedGraph: true,
       },
       {
         name: 'a single occupied suffix is skipped',
@@ -405,8 +401,6 @@ Object.setPrototypeOf(methods,base);
 console.log(methods.read.call({x:'v'}));`,
         },
         homeName: '_obj$1',
-        clean: true,
-        retainedGraph: true,
       },
       {
         name: 'two wrappers share a scope with a source collision',
@@ -418,8 +412,6 @@ Object.setPrototypeOf(methods,base);
 console.log(methods.a.call({x:4}),methods.b.call({x:4}),_obj);`,
         },
         homeName: '_obj$1',
-        clean: true,
-        retainedGraph: true,
       },
       {
         name: 'nested function has its own occupied suffix',
@@ -430,8 +422,6 @@ function f(){var _obj$1='inner';var methods={read(){return [super.read(),_obj,_o
 console.log(f(),_obj);`,
         },
         homeName: '_obj$2',
-        clean: true,
-        retainedGraph: true,
       },
       {
         name: 'generator state-machine callback scope',
@@ -442,8 +432,6 @@ function* f(){var methods={read(){return [super.read(),_obj,_obj$1,_obj$2].join(
 console.log(f().next().value);`,
         },
         homeName: '_obj$3',
-        clean: true,
-        retainedGraph: false,
       },
       {
         name: 'computed object-method key',
@@ -455,8 +443,6 @@ Object.setPrototypeOf(methods,base);
 console.log(methods.read.call({x:'v'}));`,
         },
         homeName: '_obj$2',
-        clean: true,
-        retainedGraph: false,
       },
       {
         name: 'async function owner',
@@ -467,8 +453,6 @@ async function f(){var methods={read(){return [super.read(),_obj,_obj$1].join(':
 f().then(console.log);`,
         },
         homeName: '_obj$2',
-        clean: true,
-        retainedGraph: false,
       },
       {
         name: 'imported module scope after graph linking',
@@ -478,8 +462,6 @@ f().then(console.log);`,
           'dep.js': `var _obj='a',_obj$1='b';var base={read(){return this.x}};var methods={read(){return [super.read(),_obj,_obj$1].join(':')}};Object.setPrototypeOf(methods,base);export function run(){return methods.read.call({x:'v'});}`,
         },
         homeName: '_obj$2',
-        clean: true,
-        retainedGraph: false,
       },
       {
         name: 'direct eval stays on its early-name fallback',
@@ -489,8 +471,6 @@ function f(){eval("var _obj='dynamic'");var methods={read(){return [super.read()
 console.log(f());`,
         },
         homeName: '_obj2',
-        clean: false,
-        retainedGraph: false,
       },
     ];
 
@@ -526,22 +506,13 @@ console.log(f());`,
           .split(/\r?\n/)
           .find((line) => line.startsWith('zntc: symbol-identity-prepass-mode '));
         expect(mode, `${item.name}: ${transformed.stderr}`).toBeDefined();
-        expect(mode, `${item.name}: ${transformed.stderr}`).toContain(
-          item.retainedGraph ? 'semantic_graph=retained' : 'semantic_graph=reanalyzed',
-        );
+        expect(mode, `${item.name}: ${transformed.stderr}`).toContain('semantic_graph=retained');
         const report = transformed.stderr
           .split(/\r?\n/)
           .find((line) => line.startsWith('zntc: symbol-identity-prepass '));
         expect(report, `${item.name}: ${transformed.stderr}`).toBeDefined();
-        if (item.clean) {
-          expect(report, item.name).toMatch(/clean=1(?:\s|$)/);
-          expect(report, item.name).toMatch(/unclassified_reference=0(?:\s|$)/);
-        } else {
-          // This source intentionally reaches the existing dynamic-scope debt;
-          // the generated home name and runtime behavior must still match main.
-          expect(report, item.name).toMatch(/unclassified_reference=1(?:\s|$)/);
-          expect(report, item.name).toMatch(/clean=0(?:\s|$)/);
-        }
+        expect(report, item.name).toMatch(/clean=1(?:\s|$)/);
+        expect(report, item.name).toMatch(/unclassified_reference=0(?:\s|$)/);
 
         const code = readFileSync(output, 'utf8');
         expect(code, item.name).toContain(`Object.getPrototypeOf(${item.homeName})`);

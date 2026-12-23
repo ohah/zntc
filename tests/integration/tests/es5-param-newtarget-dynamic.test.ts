@@ -5,10 +5,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { ZNTC_BIN } from './helpers';
 
-function compileAndRun(
-  source: string,
-  options: { expectedUnclassifiedReferences?: number } = {},
-): { stdout: string; emitted: string } {
+function compileAndRun(source: string): { stdout: string; emitted: string } {
   const dir = mkdtempSync(join(tmpdir(), 'zntc-es5-param-newtarget-dynamic-'));
   const input = join(dir, 'input.js');
   const output = join(dir, 'output.cjs');
@@ -27,16 +24,7 @@ function compileAndRun(
       .split(/\r?\n/)
       .find((line) => line.startsWith('zntc: symbol-identity '));
     expect(identity, compiled.stderr).toBeDefined();
-    if (options.expectedUnclassifiedReferences === undefined) {
-      expect(identity, compiled.stderr).toMatch(/clean=1(?:\s|$)/);
-    } else {
-      expect(identity, compiled.stderr).toMatch(/missing_binding=0(?:\s|$)/);
-      expect(identity, compiled.stderr).toMatch(/missing_reference=0(?:\s|$)/);
-      expect(identity, compiled.stderr).toMatch(/invalid_id=0(?:\s|$)/);
-      expect(identity, compiled.stderr).toMatch(
-        new RegExp(`unclassified_reference=${options.expectedUnclassifiedReferences}(?:\\s|$)`),
-      );
-    }
+    expect(identity, compiled.stderr).toMatch(/clean=1(?:\s|$)/);
 
     const emitted = readFileSync(output, 'utf8');
     const actual = spawnSync('node', [output], { encoding: 'utf8' });
@@ -101,7 +89,6 @@ describe('ES5 new.target in retained native parameter environments (#4819)', () 
         'var instance = new Foo();',
         'console.log(instance.target === Foo, instance.marker);',
       ].join('\n'),
-      { expectedUnclassifiedReferences: 1 },
     );
     expect(stdout).toBe('true 7\n');
   });

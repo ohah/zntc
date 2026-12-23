@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createFixture, runZntc, runZntcInDir } from './helpers';
 
@@ -221,18 +221,7 @@ console.log(_jsx(), element.type);
     expect(code).toContain('_jsx$1("p"');
     expect(code).toContain('_jsx()');
 
-    // Preserve-modules currently adds a redundant package side-effect import
-    // using a non-portable absolute path. Normalize only that specifier in a
-    // temporary runtime copy so the oracle exercises the generated binding and
-    // call names above against the fixture's local React package.
-    const runtimeOut = join(outdir, 'app-runtime.js');
-    const runtimeCode = code.replace(
-      /^import "(?:\.\.\/)+react\/jsx-runtime\.js";\n/m,
-      'import "react/jsx-runtime";\n',
-    );
-    expect(runtimeCode).not.toBe(code);
-    await writeFile(runtimeOut, runtimeCode);
-    const runtime = spawnSync('node', [runtimeOut], { encoding: 'utf8' });
+    const runtime = spawnSync('node', [out], { encoding: 'utf8' });
     expect(runtime.status, runtime.stderr).toBe(0);
     expect(runtime.stdout).toBe('user-jsx p\n');
   });

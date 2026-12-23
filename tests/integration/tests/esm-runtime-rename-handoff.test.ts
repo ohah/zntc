@@ -10,7 +10,7 @@ const COLLISION_CASES = Array.from({ length: 10 }, (_, index) =>
 
 describe('ESM runtime factory rename handoff by producer SymbolId (#5955)', () => {
   for (const [index, names] of COLLISION_CASES.entries()) {
-    test(`post-link ESM reanalysis preserves collision-selected factory names — hostile input ${index + 1}`, async () => {
+    test(`post-link ESM transform preserves collision-selected factory names — hostile input ${index + 1}`, async () => {
       const fixture = await createFixture({
         'dep.mjs':
           'export const BASE = 3;\n' +
@@ -47,8 +47,8 @@ describe('ESM runtime factory rename handoff by producer SymbolId (#5955)', () =
           (line) =>
             line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes(depPath),
         );
-        expect(mode, `ESM module reanalysis가 확인되지 않음:\n${result.stderr}`).toContain(
-          'semantic_graph=reanalyzed',
+        expect(mode, `ESM module graph가 확인되지 않음:\n${result.stderr}`).toContain(
+          'semantic_graph=retained',
         );
         const audit = lines.find(
           (line) => line.startsWith('zntc: symbol-identity-prepass ') && line.includes(depPath),
