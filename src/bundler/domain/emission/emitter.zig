@@ -567,12 +567,50 @@ fn reportWithInEsmOutput(linker: *const Linker, modules: []const *const Module) 
     }
 }
 
+fn addEvalWarning(linker: *const Linker, m: *const Module, comptime format: []const u8, args: anytype) !void {
+    const linker_mut = @constCast(linker);
+    linker_mut.diagnostics_mutex.lock();
+    defer linker_mut.diagnostics_mutex.unlock();
+    try linker_mut.fatal_diagnostics.append(linker.allocator, .{
+        .code = .eval_reads_renamed_binding,
+        .severity = .warning,
+        .message = try std.fmt.allocPrint(linker.allocator, format, args),
+        .file_path = m.path,
+        .span = @import("../../../lexer/token.zig").Span.EMPTY,
+        .step = .emit,
+    });
+}
+
+/// An import has no variable of its own in a bundle: its uses name the other
+/// module's variable, and without uses that variable is dropped. Warn only if the
+/// code given to `eval` mentions the import.
+fn reportEvalReadingImport(linker: *const Linker, m: *const Module) !void {
+    const sem = &m.semantic.?;
+    var memory = std.heap.ArenaAllocator.init(linker.allocator);
+    defer memory.deinit();
+    const EvalSource = struct {
+        allocator: std.mem.Allocator,
+        ast: *const @import("../../../parser/ast.zig").Ast,
+        scopes: []const @import("../../../semantic/scope.zig").Scope,
+        semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null,
+    };
+    var source: EvalSource = .{ .allocator = memory.allocator(), .ast = &(m.ast orelse return), .scopes = sem.scopes };
+    var mentioned: std.StringHashMapUnmanaged(void) = .empty;
+    try @import("../../../transformer/es_helpers.zig").collectEvalCodeNames(&source, &mentioned, memory.allocator());
+    for (m.import_bindings) |binding| {
+        if (binding.is_helper or !mentioned.contains(binding.local_name) or
+            binding.import_record_index >= m.import_records.len or m.import_records[binding.import_record_index].resolved.isNone()) continue;
+        return addEvalWarning(linker, m, "Direct eval in this module may not find the import \"{s}\": a bundle gives an import no variable of its own", .{binding.local_name});
+    }
+}
+
 /// Direct `eval` looks names up while the bundle runs. Two modules that share a
 /// top-level name cannot both keep it, and the renamed one then reads the other's.
 fn reportEvalReadingRenamedBinding(linker: *const Linker, modules: []const *const Module) !void {
     for (modules) |m| {
         const sem = m.semantic orelse continue;
         if (sem.scopes.len == 0 or sem.scope_maps.len == 0 or !sem.scopes[0].subtree_has_direct_eval) continue;
+        try reportEvalReadingImport(linker, m);
         var names = sem.scope_maps[0].iterator();
         while (names.next()) |entry| {
             const symbol: u32 = @intCast(entry.value_ptr.*);
@@ -580,17 +618,7 @@ fn reportEvalReadingRenamedBinding(linker: *const Linker, modules: []const *cons
                 sem.symbols.items[symbol].kind == .import_binding) continue;
             const output_name = linker.getCanonicalByRef(.makeSemantic(m.index, symbol)) orelse continue;
             if (std.mem.eql(u8, output_name, entry.key_ptr.*)) continue;
-            const linker_mut = @constCast(linker);
-            linker_mut.diagnostics_mutex.lock();
-            defer linker_mut.diagnostics_mutex.unlock();
-            try linker_mut.fatal_diagnostics.append(linker.allocator, .{
-                .code = .eval_reads_renamed_binding,
-                .severity = .warning,
-                .message = try std.fmt.allocPrint(linker.allocator, "Direct eval in this module cannot read its own \"{s}\": another module declares the same name, so the bundle calls this one \"{s}\"", .{ entry.key_ptr.*, output_name }),
-                .file_path = m.path,
-                .span = @import("../../../lexer/token.zig").Span.EMPTY,
-                .step = .emit,
-            });
+            try addEvalWarning(linker, m, "Direct eval in this module cannot read its own \"{s}\": another module declares the same name, so the bundle calls this one \"{s}\"", .{ entry.key_ptr.*, output_name });
             break;
         }
     }

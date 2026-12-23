@@ -172,6 +172,7 @@ pub fn bundlerErrorCode(code: BundlerDiagnostic.ErrorCode) ?error_codes.Code {
         .generator_native_lexical_resume => .generator_native_lexical_resume,
         .generator_native_lexical_nesting => .generator_native_lexical_nesting,
         .class_heritage_eval => .class_heritage_eval,
+        .lowered_eval_arguments => .lowered_eval_arguments,
         .with_in_esm_output => .with_strict,
         .top_level_await_target => .top_level_await_target,
     };

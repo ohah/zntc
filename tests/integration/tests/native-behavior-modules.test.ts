@@ -808,6 +808,7 @@ describe('module graphs behave as they do in Node', () => {
         'entry.mjs': "import {g} from './a.mjs';import {h} from './b.mjs';console.log(g(),h());",
         'a.mjs': "const v=1;export function g(){return eval('v')}",
         'b.mjs': other,
+        'w.mjs': 'export const w=3;',
       });
       const args = [ZNTC_BIN, '--bundle', 'entry.mjs', '-o', 'out.mjs'];
       return Bun.spawnSync(args, { cwd: dir }).stderr.toString();
@@ -815,6 +816,13 @@ describe('module graphs behave as they do in Node', () => {
     expect(await warnings("const v=2;export function h(){return eval('v')}")).toContain('ZNTC0108');
     // Without eval here, this module's variable is the one that gets a new name.
     expect(await warnings('const v=2;export function h(){return v}')).not.toContain('ZNTC0108');
+    // An import has no variable of its own in a bundle.
+    expect(
+      await warnings("import {w} from './w.mjs';export function h(){return eval('w')}"),
+    ).toContain('ZNTC0108');
+    expect(
+      await warnings("import {w} from './w.mjs';export function h(){return w+eval('1')+'w'}"),
+    ).not.toContain('ZNTC0108');
   });
 
   test('a file imported through a symbolic link is bundled', async () => {

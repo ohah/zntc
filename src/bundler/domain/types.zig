@@ -1004,6 +1004,8 @@ pub const BundlerDiagnostic = struct {
         generator_native_lexical_resume,
         generator_native_lexical_nesting,
         class_heritage_eval,
+        /// strict 코드의 직접 eval 이 낮춘 화살표·async·generator 안에서 `arguments` 를 읽음. warning severity.
+        lowered_eval_arguments,
         /// 직접 eval 이 있는 모듈의 최상위 이름을 다른 모듈과 겹쳐서 바꿈 — eval 은 원래 이름으로
         /// 다른 모듈의 값을 읽는다. warning severity.
         eval_reads_renamed_binding,

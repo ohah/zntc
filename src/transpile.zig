@@ -5424,6 +5424,9 @@ fn transpileConfigured(
     if (transformer.used_unsupported_arrow_dynamic_eval) {
         snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_eval_msg });
     }
+    if (transformer.used_unsupported_lowered_eval_arguments) {
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.lowered_eval_arguments_msg });
+    }
 
     if (options.stop_after == .transform) {
         return .{ .code = try allocator.dupe(u8, "") };

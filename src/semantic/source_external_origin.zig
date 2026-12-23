@@ -832,10 +832,10 @@ test "generator and heritage source witnesses preserve immutable edges and rejec
             8 => changed.state_parameter = foreign.state_parameter,
             9 => changed.birth_epoch = foreign.birth_epoch,
             10 => changed = foreign,
-            11 => changed.heritage = null,
-            12 => changed.heritage = foreign.heritage,
-            13 => changed.heritage.?.read = foreign.heritage.?.read,
-            14 => changed.heritage.?.await_node = foreign.heritage.?.await_node,
+            11 => changed.header_read = null,
+            12 => changed.header_read = foreign.header_read,
+            13 => changed.header_read.?.read = foreign.header_read.?.read,
+            14 => changed.header_read.?.root = foreign.header_read.?.root,
             else => unreachable,
         }
         const moves = try a.dupe(ScopeMove, before.scope_moves);

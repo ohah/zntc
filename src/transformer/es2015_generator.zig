@@ -118,7 +118,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         /// function*: extra = [name(0), params(1), body(2), flags(3), return_type(4)]
         pub fn lowerGeneratorFunction(self: *Transformer, source_owner: NodeIndex, node: Node) Transformer.Error!NodeIndex {
             const source_boundary = try captureGeneratorSource(self, source_owner);
-            defer if (source_boundary) |captured| self.allocator.free(captured.heritages);
+            defer if (source_boundary) |captured| self.allocator.free(captured.header_reads);
             const e = node.data.extra;
             const span = node.span;
 
@@ -2875,6 +2875,15 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             var class_slots: [8]u32 = undefined;
             for (0..8) |k| class_slots[k] = self.ast.extra_data.items[ce + k];
 
+            // 헤더 식은 클래스 스코프 안에서 파싱되지만 여기서는 클래스 바깥에서 먼저 실행된다.
+            // 그 안의 클래스가 이 클래스의 자식으로 만들어지면 안 된다.
+            const first_op = ops.items.len;
+            const class_scope = self.outputOwnedScope(class_idx) orelse .none;
+            const saved_evaluation = self.class_heritage_evaluation;
+            defer self.class_heritage_evaluation = saved_evaluation;
+            if (!class_scope.isNone())
+                self.class_heritage_evaluation = .{ .class_scope = class_scope, .evaluation_scope = self.current_scope };
+
             // 1. extends 식
             const super_idx: NodeIndex = @fromBackingInt(@intCast(class_slots[ast_mod.ClassExtra.super]));
             if (!super_idx.isNone()) {
@@ -2897,6 +2906,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const new_body = try self.ast.addNode(.{ .tag = .class_body, .span = body.span, .data = .{ .list = new_list } });
                 class_slots[ast_mod.ClassExtra.body] = @backingInt(new_body);
             }
+            if (self.semantic_edit_enabled and !class_scope.isNone())
+                try moveHeaderScopesOut(self, ops.items[first_op..], class_scope);
 
             const new_extra = try self.ast.addExtras(&class_slots);
             const copied = try self.ast.addNode(.{ .tag = class_node.tag, .span = class_node.span, .data = .{ .extra = new_extra } });
@@ -2908,6 +2919,29 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 try self.class_self_symbol_map.put(self.allocator, @backingInt(copied), self_symbol);
             }
             return copied;
+        }
+
+        /// 먼저 꺼낸 헤더 식 안에서 새로 만든 함수의 스코프를 클래스 바깥으로 옮긴다.
+        fn moveHeaderScopesOut(self: *Transformer, operations: []const Operation, class_scope: ScopeId) Transformer.Error!void {
+            var pending: std.ArrayList(NodeIndex) = .empty;
+            defer pending.deinit(self.allocator);
+            for (operations) |operation| switch (operation.arg) {
+                .node => |node| try pending.append(self.allocator, node),
+                else => {},
+            };
+            while (pending.pop()) |index| {
+                if (index.isNone()) continue;
+                const owned = self.outputOwnedScope(index);
+                if (owned) |scope| if (scope != class_scope and self.outputScopeParent(scope) == class_scope)
+                    try self.reparentGeneratedScope(scope, self.current_scope);
+                const node = self.ast.getNode(index);
+                switch (node.tag) {
+                    .function_declaration, .function_expression, .arrow_function_expression, .class_declaration, .class_expression => continue,
+                    else => {},
+                }
+                var children = ast_walk.children(self.ast, node);
+                while (children.next()) |child| try pending.append(self.allocator, child);
+            }
         }
 
         /// 멤버의 key 가 computed 면 그 식을 temp 로 평가해 `[_t]` 로 바꾼 새 멤버를 돌려준다.
@@ -3967,8 +4001,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         var moved = origin;
                         moved.scope = scope;
                         var proof = transfer.?.proof;
-                        for (transfer.?.heritages) |heritage| if (heritage.read == origin.source_node) {
-                            proof.heritage = heritage;
+                        for (transfer.?.header_reads) |header| if (header.read == origin.source_node) {
+                            proof.header_read = header;
                             break;
                         };
                         var computed: ?u32 = null;
@@ -3978,6 +4012,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                             computed = @intCast(index);
                         }
                         proof.computed_await_source = computed;
+                        // The recorded key read is the narrower proof of the two.
+                        if (computed != null) proof.header_read = null;
                         moved.source_external = try @import("../semantic/source_external_origin.zig").transferredGenerator(self.allocator, origin.source_external.?, work.node, origin.source_node, origin.scope, scope, editor.scopes.items, editor.scope_history.epoch(), proof);
                         try editor.node_scope_provenance.put(self.allocator, work.node, moved);
                         try self.transformed_node_scope_provenance.put(self.allocator, work.node, moved);
@@ -4869,14 +4905,14 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             return es_helpers.makeExactSyntheticBindingFromSpan(self, try generatorStateNameSpan(self));
         }
 
-        const BoundGeneratorTransfer = struct { proof: @import("../semantic/generator_environment_transfer.zig").Transfer, heritages: []const @import("../semantic/generator_environment_transfer.zig").HeritageRead };
+        const BoundGeneratorTransfer = struct { proof: @import("../semantic/generator_environment_transfer.zig").Transfer, header_reads: []const @import("../semantic/generator_environment_transfer.zig").HeaderRead };
         pub fn captureGeneratorSource(self: *Transformer, owner: NodeIndex) Transformer.Error!?@import("../semantic/generator_environment_transfer.zig").Capture {
             if (!self.semantic_edit_enabled) return null;
             const source = if (self.generator_source_owners.fetchRemove(@backingInt(owner))) |known|
                 known.value
             else
                 @import("../semantic/generator_environment_transfer.zig").capture(self.ast, owner, self.scope_history) orelse return null;
-            return try @import("../semantic/generator_environment_transfer.zig").captureHeritages(self.allocator, self.ast, self.scope_history, source, self.symbol_ids.items, self.unresolved_reference_nodes);
+            return try @import("../semantic/generator_environment_transfer.zig").captureHeaderReads(self.allocator, self.ast, self.scope_history, source, self.symbol_ids.items, self.unresolved_reference_nodes);
         }
 
         fn generatorTransfer(self: *Transformer, source: ?@import("../semantic/generator_environment_transfer.zig").Capture, gen: GeneratorCall) ?BoundGeneratorTransfer {
@@ -4885,7 +4921,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const callback_scope = self.outputOwnedScope(gen.callback) orelse return null;
             const history: @import("../semantic/scope_frame_history.zig").History = .{ .source_scopes = editor.scope_history.source_scopes, .source_owners = editor.scope_history.source_owners, .source_initializers = editor.scope_history.source_initializers, .source_computed_awaits = editor.scope_history.source_computed_awaits, .worklet_class_creators = editor.scope_history.worklet_class_creators.items, .lowered_worklet_classes = editor.scope_history.lowered_worklet_classes.items, .source_class_keys = editor.scope_history.source_class_keys, .source_dropped_statements = editor.scope_history.source_dropped_statements.items, .source_drop_edges = editor.scope_history.source_drop_edges.items, .events = editor.scope_history.events.items };
             const completed = @import("../semantic/generator_environment_transfer.zig").completed(self.ast, before.source, gen.callback, callback_scope, gen.state_param, history) orelse return null;
-            return .{ .proof = completed, .heritages = before.heritages };
+            return .{ .proof = completed, .header_reads = before.header_reads };
         }
 
         pub const GeneratorCall = struct {

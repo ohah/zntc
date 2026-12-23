@@ -54,16 +54,19 @@ fn projectSourceTsDeclarationContexts(
         };
         if (name.isNone() or @backingInt(name) >= symbol_ids.len) continue;
         const name_sid = symbol_ids[@backingInt(name)] orelse continue;
+        // Merged top-level blocks share one symbol. Merged blocks nested in
+        // another namespace each keep a binding of their own as well.
         const canonical_sid = namespace_declaration_owners.get(name_sid) orelse name_sid;
-        const candidate = candidates.getPtr(canonical_sid) orelse continue;
+        const declared_sid = if (candidates.contains(canonical_sid)) canonical_sid else name_sid;
+        const candidate = candidates.getPtr(declared_sid) orelse continue;
         candidate.matched_owner = true;
-        if (canonical_sid >= symbols.len) {
+        if (declared_sid >= symbols.len) {
             candidate.invalid_owner = true;
             continue;
         }
         const owner_scope = entry.value_ptr.*;
         if (owner_scope >= scopes.len or scopes[owner_scope].kind != .function or
-            scopes[owner_scope].parent != symbols[canonical_sid].scope_id)
+            scopes[owner_scope].parent != symbols[declared_sid].scope_id)
         {
             candidate.invalid_owner = true;
             continue;

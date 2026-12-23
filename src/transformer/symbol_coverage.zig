@@ -5745,7 +5745,13 @@ fn checkExactImpl(
                     break;
                 }
             }
-            if (!owner_has_scope) {
+            // A namespace whose blocks hold only types and inlined enums is
+            // erased. Its members may stay in the table while nothing reads them.
+            const member_is_read = !owner_has_scope and for (references) |reference| {
+                if (@backingInt(reference.symbol_id) == member_id and !reference.flags.declare and
+                    !reference.node_index.isNone() and reachable_nodes.contains(@backingInt(reference.node_index))) break true;
+            } else false;
+            if (member_is_read) {
                 recordScopeMapMismatch(&report, "namespace-member-owner-unreachable", null, member_id, exactSymbolName(ast, &symbols[member_id]));
             }
             var member_in_lexical_map = false;

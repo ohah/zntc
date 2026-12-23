@@ -40,12 +40,14 @@ pub fn apply(self: *Transformer, root: NodeIndex) Error!void {
         const parent = parents.get(@backingInt(function)) orelse continue;
         const outer = try moveInsideAsync(self, function, enclosingScope(self, &parents, function));
         if (!ast_walk.replaceChild(self.ast, parent, function, outer)) std.debug.panic("lowered async function lost its parent slot", .{});
+        if (self.semantic_edit_enabled)
+            try self.async_parameter_wrappers.put(self.allocator, @backingInt(outer), @import("eval_arguments.zig").isLoweredArrow(self, function));
         // A nested function's parent can be the function that just moved.
         try parents.put(self.allocator, @backingInt(outer), parent);
     }
 }
 
-fn parentEdges(self: *const Transformer, reachable: []const u32) Error!std.AutoHashMapUnmanaged(u32, NodeIndex) {
+pub fn parentEdges(self: *const Transformer, reachable: []const u32) Error!std.AutoHashMapUnmanaged(u32, NodeIndex) {
     var parents: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty;
     errdefer parents.deinit(self.allocator);
     for (reachable) |raw| {
@@ -57,7 +59,7 @@ fn parentEdges(self: *const Transformer, reachable: []const u32) Error!std.AutoH
 
 /// The scope the output places a function in. A lowered class member can still
 /// name its source class scope as the parent.
-fn enclosingScope(self: *Transformer, parents: *const std.AutoHashMapUnmanaged(u32, NodeIndex), function: NodeIndex) ScopeId {
+pub fn enclosingScope(self: *Transformer, parents: *const std.AutoHashMapUnmanaged(u32, NodeIndex), function: NodeIndex) ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     var child = function;
     while (parents.get(@backingInt(child))) |parent| {
@@ -66,85 +68,6 @@ fn enclosingScope(self: *Transformer, parents: *const std.AutoHashMapUnmanaged(u
         child = parent;
     }
     return self.programScope();
-}
-
-/// Direct `eval` in a lowered async body can read `arguments` by name:
-/// `__async(function* () { eval(…) }).call(this)` → `….apply(this, arguments)`.
-/// Runs after parameter lowering, which can move a function's `arguments`.
-pub fn forwardArgumentsToEval(self: *Transformer, root: NodeIndex) Error!void {
-    if (!self.runtime_helpers.async_helper or self.options.unsupported.generator or root.isNone()) return;
-    const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
-    defer self.allocator.free(reachable);
-    const has_eval = for (reachable) |raw| {
-        if (@import("static_class_capture.zig").isDirectEvalCall(self, self.ast.nodes.items[raw])) break true;
-    } else false;
-    if (!has_eval) return;
-    var parent_edges = try parentEdges(self, reachable);
-    defer parent_edges.deinit(self.allocator);
-    const parents = &parent_edges;
-    const Call = struct { call: NodeIndex, generator: NodeIndex };
-    var calls: std.ArrayList(Call) = .empty;
-    defer calls.deinit(self.allocator);
-    for (reachable) |raw| {
-        if (!@import("static_class_capture.zig").isDirectEvalCall(self, self.ast.nodes.items[raw])) continue;
-        calls.clearRetainingCapacity();
-        var node: NodeIndex = @fromBackingInt(raw);
-        const function = while (parents.get(@backingInt(node))) |parent| : (node = parent) {
-            switch (self.ast.getNode(parent).tag) {
-                .function_declaration, .function_expression, .function, .method_definition => {},
-                else => continue,
-            }
-            const call = generatorCall(self, parents, parent) orelse break parent;
-            try calls.append(self.allocator, .{ .call = call, .generator = parent });
-        } else continue;
-        const owner = if (self.semantic_edit_enabled) argumentsScope(self, function) orelse continue else ScopeId.none;
-        var i = calls.items.len;
-        // Each generator reads the arguments of the function around its call.
-        var arguments_owner = owner;
-        while (i > 0) {
-            i -= 1;
-            const call = self.ast.getNode(calls.items[i].call);
-            const member = self.ast.getNode(self.ast.readExtraNode(call.data.extra, 0));
-            const list = callArguments(self.ast, calls.items[i].call);
-            const generator = calls.items[i].generator;
-            if (list.len == 1) {
-                const use_scope = enclosingScope(self, parents, calls.items[i].call);
-                const passed = try @import("transformer/semantic_edit.zig").makeNativeArgumentsRef(self, arguments_owner, use_scope, call.span);
-                const values = try self.ast.addNodeList(&.{ self.ast.readExtraNode(list.start, 0), passed });
-                self.ast.extra_data.items[call.data.extra + 1] = values.start;
-                self.ast.extra_data.items[call.data.extra + 2] = values.len;
-                self.ast.extra_data.items[member.data.extra + 1] = @backingInt(try es_helpers.makePropertyName(self, "apply"));
-            }
-            if (self.semantic_edit_enabled) arguments_owner = argumentsScope(self, generator) orelse break;
-        }
-    }
-}
-
-/// The call that runs `generator`: `__async(generator).call(this)`, or
-/// `generator.call(this)` in a function that moved inside `__async`.
-fn generatorCall(self: *const Transformer, parents: *const std.AutoHashMapUnmanaged(u32, NodeIndex), generator: NodeIndex) ?NodeIndex {
-    if (self.ast.getNode(generator).tag != .function_expression) return null;
-    var member = parents.get(@backingInt(generator)) orelse return null;
-    if (self.ast.getNode(member).tag == .call_expression) {
-        if (!isAsyncHelper(self, self.ast.readExtraNode(self.ast.getNode(member).data.extra, 0))) return null;
-        member = parents.get(@backingInt(member)) orelse return null;
-    } else if (self.ast.readExtra(self.ast.getNode(generator).data.extra, ast_mod.FunctionExtra.flags) & ast_mod.FunctionFlags.is_generator == 0) return null;
-    if (self.ast.getNode(member).tag != .static_member_expression) return null;
-    const call = parents.get(@backingInt(member)) orelse return null;
-    return if (self.ast.getNode(call).tag == .call_expression) call else null;
-}
-
-/// The scope that holds a function's own `arguments`. Null if the function
-/// declares a variable of that name.
-fn argumentsScope(self: *Transformer, function: NodeIndex) ?ScopeId {
-    const params = self.ast.readExtraNode(self.ast.getNode(function).data.extra, ast_mod.FunctionExtra.params);
-    const body_scope = self.outputOwnedScope(function) orelse return null;
-    const editor = &self.semantic_editor.?;
-    for ([_]ScopeId{ body_scope, self.outputOwnedScope(params) orelse body_scope }) |scope| {
-        const id = editor.scope_maps.items[scope.toIndex()].get("arguments") orelse continue;
-        return if (editor.symbols.items[id].synthetic_kind == .implicit_arguments) scope else null;
-    }
-    return body_scope;
 }
 
 const AsyncCall = struct {
@@ -178,18 +101,22 @@ fn asyncCall(self: *const Transformer, function: Node) ?AsyncCall {
     return .{ .member = member, .helper_call = helper_call, .generator = ast.readExtraNode(arguments.start, 0) };
 }
 
-fn callArguments(ast: *const Ast, call: NodeIndex) NodeList {
+pub fn callArguments(ast: *const Ast, call: NodeIndex) NodeList {
     const extra = ast.getNode(call).data.extra;
     return .{ .start = ast.readExtra(extra, 1), .len = ast.readExtra(extra, 2) };
 }
 
 fn isAsyncHelper(self: *const Transformer, callee: NodeIndex) bool {
+    return isHelper(self, callee, "__async");
+}
+
+pub fn isHelper(self: *const Transformer, callee: NodeIndex, comptime helper_name: []const u8) bool {
     if (callee.isNone() or self.ast.getNode(callee).tag != .identifier_reference) return false;
     if (self.semantic_edit_enabled) {
-        const helper = self.runtime_helper_symbol_ids.get("__async") orelse return false;
+        const helper = self.runtime_helper_symbol_ids.get(helper_name) orelse return false;
         return self.getSymbolIdAt(callee) == @backingInt(helper);
     }
-    const name = @import("../runtime_helper_names.zig").helperName("__async", self.options.minify_whitespace);
+    const name = @import("../runtime_helper_names.zig").helperName(helper_name, self.options.minify_whitespace);
     return std.mem.eql(u8, self.ast.getText(self.ast.getNode(callee).data.string_ref), name);
 }
 

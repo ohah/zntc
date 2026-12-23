@@ -128,7 +128,7 @@ pub fn transform(self: anytype) Error!NodeIndex {
         defer pass2_scope.end();
         try lowerAllFunctionParams(self, root);
     }
-    try @import("../async_parameter_rejection.zig").forwardArgumentsToEval(self, root);
+    try @import("../eval_arguments.zig").apply(self, root);
 
     var finalize_scope = profile.begin(.transform_finalize);
     defer finalize_scope.end();

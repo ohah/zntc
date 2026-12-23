@@ -28,7 +28,7 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 | [`ZNTC0105`](/zntc/en/reference/errors/zntc0105) | Ambiguous import: a name is exported by multiple modules via 'export *' |
 | [`ZNTC0106`](/zntc/en/reference/errors/zntc0106) | Output exports conflict with the selected module format |
 | [`ZNTC0107`](/zntc/en/reference/errors/zntc0107) | require() cannot be used on a module graph with top-level await |
-| [`ZNTC0108`](/zntc/en/reference/errors/zntc0108) | Direct eval can read a top-level name that the bundle renames |
+| [`ZNTC0108`](/zntc/en/reference/errors/zntc0108) | Direct eval may not find a top-level name or an import that the bundle renames or drops |
 
 ## Bundler: File/Loader
 
@@ -242,3 +242,4 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 | [`ZNTC1510`](/zntc/en/reference/errors/zntc1510) | State-machine lowering cannot preserve this retained class lexical environment in its generated callback |
 | [`ZNTC1511`](/zntc/en/reference/errors/zntc1511) | State-machine lowering cannot merge distinct source lexical cells into generated callback storage |
 | [`ZNTC1512`](/zntc/en/reference/errors/zntc1512) | Class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context |
+| [`ZNTC1513`](/zntc/en/reference/errors/zntc1513) | Direct eval in strict code cannot read the arguments of the function around a lowered arrow, async function or generator |

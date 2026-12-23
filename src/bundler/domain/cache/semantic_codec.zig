@@ -42,7 +42,8 @@ pub const MAGIC: u32 = 0x5A53454D; // "ZSEM"
 // v43: extracted await-loop source witnesses and function-name environment retirements.
 // v49: class-key, Worklet, enum-member and explicit-drop proofs share one wire layout.
 // v55: class-key sources also record decorator reads and the slot of their key.
-pub const FORMAT_VERSION: u32 = 55;
+// v56: a generator's class header reads name the expression that holds them.
+pub const FORMAT_VERSION: u32 = 56;
 const HEADER_LEN: usize = 16;
 
 /// `?u32`(symbol_ids) 의 null 표식. 값은 symbols 배열 인덱스라 maxInt 에 도달하지 않으므로
@@ -300,10 +301,10 @@ comptime {
     if (@typeInfo(WorkletClone).@"struct".field_names.len != worklet_clone_fields.len) @compileError("worklet clone wire fields changed; update codec/version");
     for (@typeInfo(WorkletClone).@"struct".field_names, worklet_clone_fields) |actual, expected| if (!std.mem.eql(u8, actual, expected)) @compileError("worklet clone wire order changed; update codec/version");
     const GeneratorTransfer = @import("../../../semantic/generator_environment_transfer.zig");
-    const generator_fields = [_][]const u8{ "source", "callback", "callback_scope", "parameters", "body", "state_parameter", "birth_epoch", "heritage", "computed_await_source" };
+    const generator_fields = [_][]const u8{ "source", "callback", "callback_scope", "parameters", "body", "state_parameter", "birth_epoch", "header_read", "computed_await_source" };
     for (@typeInfo(GeneratorTransfer.Transfer).@"struct".field_names, generator_fields) |actual, expected| if (!std.mem.eql(u8, actual, expected)) @compileError("generator transfer wire fields changed");
-    const generator_heritage_fields = [_][]const u8{ "owner", "scope", "heritage", "await_node", "read" };
-    for (@typeInfo(GeneratorTransfer.HeritageRead).@"struct".field_names, generator_heritage_fields) |actual, expected| if (!std.mem.eql(u8, actual, expected)) @compileError("generator heritage read wire fields changed");
+    const generator_header_fields = [_][]const u8{ "owner", "scope", "root", "read" };
+    for (@typeInfo(GeneratorTransfer.HeaderRead).@"struct".field_names, generator_header_fields) |actual, expected| if (!std.mem.eql(u8, actual, expected)) @compileError("generator header read wire fields changed");
     const generator_source_fields = [_][]const u8{ "owner", "scope", "parameters", "body", "extracted_loop" };
     for (@typeInfo(GeneratorTransfer.Source).@"struct".field_names, generator_source_fields) |actual, expected| if (!std.mem.eql(u8, actual, expected)) @compileError("generator source wire fields changed");
     const ClassHeritage = @import("../../../semantic/source_external_origin.zig").ClassHeritageTransfer;
@@ -1226,13 +1227,12 @@ pub fn serialize(sem: *const ModuleSemanticData, out: *std.ArrayList(u8), alloc:
                     try putU32(&payload, alloc, @backingInt(transfer.body));
                     try putU32(&payload, alloc, @backingInt(transfer.state_parameter));
                     try putU32(&payload, alloc, transfer.birth_epoch);
-                    try putU8(&payload, alloc, @intFromBool(transfer.heritage != null));
-                    if (transfer.heritage) |heritage| {
-                        try putFrameOwner(&payload, alloc, heritage.owner);
-                        try putU32(&payload, alloc, @backingInt(heritage.scope));
-                        try putU32(&payload, alloc, @backingInt(heritage.heritage));
-                        try putU32(&payload, alloc, @backingInt(heritage.await_node));
-                        try putU32(&payload, alloc, @backingInt(heritage.read));
+                    try putU8(&payload, alloc, @intFromBool(transfer.header_read != null));
+                    if (transfer.header_read) |header| {
+                        try putFrameOwner(&payload, alloc, header.owner);
+                        try putU32(&payload, alloc, @backingInt(header.scope));
+                        try putU32(&payload, alloc, @backingInt(header.root));
+                        try putU32(&payload, alloc, @backingInt(header.read));
                     }
                     try putU8(&payload, alloc, @intFromBool(transfer.computed_await_source != null));
                     if (transfer.computed_await_source) |computed_source| try putU32(&payload, alloc, computed_source);
@@ -1647,10 +1647,10 @@ pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!ModuleSeman
                     .body = @fromBackingInt(try r.u32v()),
                     .state_parameter = @fromBackingInt(try r.u32v()),
                     .birth_epoch = try r.u32v(),
-                    .heritage = heritage: {
+                    .header_read = header: {
                         const present = (try r.take(1))[0];
                         if (present > 1) return error.Truncated;
-                        break :heritage if (present == 1) @as(@import("../../../semantic/generator_environment_transfer.zig").HeritageRead, .{ .owner = try readFrameOwner(&r), .scope = @fromBackingInt(try r.u32v()), .heritage = @fromBackingInt(try r.u32v()), .await_node = @fromBackingInt(try r.u32v()), .read = @fromBackingInt(try r.u32v()) }) else null;
+                        break :header if (present == 1) @as(@import("../../../semantic/generator_environment_transfer.zig").HeaderRead, .{ .owner = try readFrameOwner(&r), .scope = @fromBackingInt(try r.u32v()), .root = @fromBackingInt(try r.u32v()), .read = @fromBackingInt(try r.u32v()) }) else null;
                     },
                     .computed_await_source = key: {
                         const present = try r.byte();

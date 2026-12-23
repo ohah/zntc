@@ -996,6 +996,10 @@ pub const Transformer = struct {
     /// A lexical-capturing arrow was kept intact because a non-literal direct
     /// eval argument can observe any generated capture alias.
     used_unsupported_arrow_dynamic_eval: bool = false,
+    /// strict 코드의 직접 eval 이 낮춘 함수에서 바깥 함수의 `arguments` 를 읽을 수 없게 됐는지.
+    used_unsupported_lowered_eval_arguments: bool = false,
+    /// 매개변수 오류를 거부로 바꾸려고 async 함수 자리에 놓은 함수들. 값은 원래 화살표였는지.
+    async_parameter_wrappers: std.AutoHashMapUnmanaged(u32, bool) = .empty,
     used_unsupported_static_initializer_dynamic_scope: bool = false,
     unsupported_generator_native_lexical: ?@import("generator_native_lexical.zig").Finding = null,
     /// Real source private span in an intentionally retained dynamic capture.

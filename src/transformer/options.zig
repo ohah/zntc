@@ -868,6 +868,11 @@ pub const TransformOptions = struct {
     pub const arrow_private_dynamic_scope_msg =
         "native syntax retained to preserve dynamic lexical capture contains private class syntax that the configured target requires to lower; select a target supporting native private classes or remove the dynamic with/eval capture.";
 
+    /// The function that a lowered arrow or generator body moves into has its own
+    /// `arguments`, and strict code cannot declare a variable of that name.
+    pub const lowered_eval_arguments_msg =
+        "direct eval in a lowered arrow, async function or generator cannot read the arguments of the function around it in strict code; read arguments outside eval or select a target with native arrows and generators.";
+
     /// Dynamic source passed to direct eval can observe an arbitrary generated
     /// lexical-capture name, so retain the arrow instead of guessing a suffix.
     pub const arrow_dynamic_eval_msg =

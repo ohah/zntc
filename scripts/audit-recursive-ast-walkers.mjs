@@ -713,6 +713,14 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'pending stack over one function body; nested functions are not entered',
   },
+  'src/semantic/generator_environment_transfer.zig::next': {
+    class: 'iterative_safe',
+    note: 'ReadWalker keeps its own pending stack and does not enter functions or classes',
+  },
+  'src/transformer/es2015_generator.zig::moveHeaderScopesOut': {
+    class: 'iterative_safe',
+    note: 'pending stack over extracted class header operations; stops at functions and classes',
+  },
   'src/transformer/async_parameter_rejection.zig::parentEdges': {
     class: 'one_level',
     note: 'records direct parent edges over an iteratively collected reachable-node list',

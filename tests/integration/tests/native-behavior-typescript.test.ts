@@ -89,6 +89,39 @@ const programs: Record<string, [source: string, expected: string][]> = {
   ],
   'merged namespaces and enums': [
     [
+      'namespace N.M{export const enum E{A=1}}namespace N.M{export const x=1}console.log(N.M.x)',
+      '1',
+    ],
+    ['namespace N.M{export const enum E{A=1}}namespace N{export const x=1}console.log(N.x)', '1'],
+    [
+      'namespace N{export namespace M{export const enum E{A=1}}}namespace N.M{export const x=1}console.log(N.M.x)',
+      '1',
+    ],
+    ['namespace N.M{}namespace N.M{export const x=1}console.log(N.M.x)', '1'],
+    ['namespace N.M{export type T=1}namespace N.M{export const x:T=1}console.log(N.M.x)', '1'],
+    [
+      'namespace N.M{export const enum E{A="q"}}namespace N.M{export const x=E.A}namespace N{export const z=M.E.A}console.log(N.M.x,N.z)',
+      'q q',
+    ],
+    [
+      'namespace A.B{export const enum E{X=2}}namespace A.B{export namespace C{export const y=E.X*2}}console.log(A.B.C.y)',
+      '4',
+    ],
+    ['namespace N{}namespace N{export const x=1}console.log(N.x)', '1'],
+    ['namespace N{export type T=1}namespace N{export const x=1}console.log(N.x)', '1'],
+    [
+      'namespace N.M{export const x=1}namespace N.M{export const enum E{A=1}}console.log(N.M.x)',
+      '1',
+    ],
+    [
+      'namespace A.B.C{export interface I{}}namespace A.B.C{export const x=1}namespace A.B{export const y=C.x+1}console.log(A.B.C.x,A.B.y)',
+      '1 2',
+    ],
+    [
+      'namespace N{export namespace M{export type T=1}export namespace M{export const enum E{A=1}}export const x=1}console.log(N.x)',
+      '1',
+    ],
+    [
       'namespace N{export const enum E{A=1,B=A<<2}}namespace N{export const x=E.B}console.log(N.x)',
       '4',
     ],

@@ -191,7 +191,7 @@ pub fn Methods(comptime Transformer: type) type {
             }
 
             const generator_source = if (self.semantic_edit_enabled and self.options.unsupported.async_await and self.options.unsupported.generator and self.readU32(self.ast.getNode(info.member_idx).data.extra, MethodExtra.flags) & ast_mod.MethodFlags.is_async != 0) try @import("../es2015_generator.zig").ES2015Generator(@TypeOf(self.*)).captureGeneratorSource(self, info.source_member_idx) else null;
-            defer if (generator_source) |captured| self.allocator.free(captured.heritages);
+            defer if (generator_source) |captured| self.allocator.free(captured.header_reads);
             var member = self.ast.getNode(info.member_idx);
             var already_lowered = false;
             // class 낮추기가 보기 **전에** async/generator 메서드를 평범한 메서드로 바꾼다.

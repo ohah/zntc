@@ -170,6 +170,11 @@ pub fn shouldRun(
             }
         }
     }
+    // Direct eval in a lowered arrow needs the `this` and `arguments` around it,
+    // which only the transform with a semantic graph supplies.
+    if (self.transform_options_base.unsupported.arrow) {
+        if (module.semantic) |semantic| if (semantic.scopes.len != 0 and semantic.scopes[0].subtree_has_direct_eval) return true;
+    }
     // This native syntax now creates typed helper imports and module cleanup
     // guards even when no downlevel/minifier transform was otherwise needed.
     if (!self.transform_options_base.unsupported.using and nativeModuleUsingDemand(ast)) return true;
@@ -22872,6 +22877,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     }
     if (transformer.used_unsupported_arrow_dynamic_eval) {
         self.addDiag(.arrow_dynamic_eval, .warning, module.path, Span.EMPTY, .parse, TransformOptions.arrow_dynamic_eval_msg, null);
+    }
+    if (transformer.used_unsupported_lowered_eval_arguments) {
+        self.addDiag(.lowered_eval_arguments, .warning, module.path, Span.EMPTY, .parse, TransformOptions.lowered_eval_arguments_msg, null);
     }
     if (self.ignore_annotations) {
         purity.clearPureCallFlags(transformer.ast);

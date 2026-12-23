@@ -278,6 +278,8 @@ pub const Code = enum(u16) {
     generator_native_lexical_resume = 1510,
     generator_native_lexical_nesting = 1511,
     class_heritage_eval = 1512,
+    /// strict 코드의 직접 eval 이 낮춘 화살표·async·generator 바깥의 `arguments` 를 읽을 수 없음 (warning).
+    lowered_eval_arguments = 1513,
 
     /// 에러 코드를 "ZNTC0001" 형식의 문자열로 반환한다.
     pub fn format(self: Code) []const u8 {
@@ -362,7 +364,7 @@ pub const Code = enum(u16) {
             .ambiguous_export => "Ambiguous import: a name is exported by multiple modules via 'export *'",
             .output_exports_conflict => "Output exports conflict with the selected module format",
             .require_async_module => "require() cannot be used on a module graph with top-level await",
-            .eval_reads_renamed_binding => "Direct eval can read a top-level name that the bundle renames",
+            .eval_reads_renamed_binding => "Direct eval may not find a top-level name or an import that the bundle renames or drops",
             .read_error => "Failed to read file",
             .json_parse_error => "Failed to parse JSON",
             .no_loader => "No loader is configured for this file type",
@@ -522,6 +524,7 @@ pub const Code = enum(u16) {
             .static_initializer_dynamic_scope => "Class initializer or extracted private method cannot preserve its dynamic class lexical environment",
             .loop_dynamic_scope => "Direct eval observes a loop lexical environment that cannot be lowered safely",
             .class_heritage_eval => "Class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context",
+            .lowered_eval_arguments => "Direct eval in strict code cannot read the arguments of the function around a lowered arrow, async function or generator",
             .arrow_private_dynamic_scope => "Retained dynamic capture contains private class syntax that requires lowering for the configured target",
             .arrow_dynamic_eval => "Arrow is preserved because a dynamic direct eval can observe generated lexical capture bindings; the target may not support retained arrow syntax",
         };

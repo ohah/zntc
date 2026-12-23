@@ -2324,14 +2324,20 @@ pub fn Build(comptime Host: type) type {
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
                     if (self.options.sourcemap.enable) emit_opts.sourcemap.enable = true;
-                    const emit_result = try emitter.emitWithTreeShaking(
+                    const emit_result = emitter.emitWithTreeShaking(
                         io,
                         self.allocator,
                         graph,
                         &emit_opts,
                         if (linker) |*l| l else null,
                         output_reachability,
-                    );
+                    ) catch |err| failed: {
+                        // Emission can stumble over a module that already failed to
+                        // transform. That module's own error says more than this one.
+                        if (err == error.OutOfMemory or
+                            @import("../domain/diagnostic_policy.zig").firstError(graph.diagnostics.items, .all) == null) return err;
+                        break :failed emitter.EmitResult{ .output = try self.allocator.dupe(u8, "") };
+                    };
                     output = emit_result.output;
                     dev_sourcemap = emit_result.sourcemap;
                     dev_sourcemap_builder = emit_result.sourcemap_builder;

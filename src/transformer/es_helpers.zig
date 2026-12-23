@@ -1042,24 +1042,36 @@ pub fn collectDynamicEvalReservedNames(self: anytype, names: *std.StringHashMapU
             .string_literal, .template_literal, .binary_expression, .parenthesized_expression => {},
             else => continue,
         }
-        const source = try staticStringExpressionValue(self, @fromBackingInt(@as(u32, @intCast(raw))), 0) orelse continue;
-        defer self.allocator.free(source);
-        var scanner = try Scanner.init(self.allocator, source);
-        defer scanner.deinit();
-        while (true) {
-            try scanner.next();
-            const token = scanner.token;
-            if (token.kind == .eof) break;
-            if (token.kind != .identifier or token.span.end > source.len or token.span.start > token.span.end) continue;
-            const raw_name = source[token.span.start..token.span.end];
-            var decoded: [1024]u8 = undefined;
-            const name = Scanner.decodeIdentifierEscapesInto(raw_name, &decoded) orelse raw_name;
-            if (!names.contains(name)) try names.put(map_allocator, try self.allocator.dupe(u8, name), {});
-        }
+        try collectStaticCodeNames(self, @fromBackingInt(@as(u32, @intCast(raw))), names, map_allocator);
     }
 }
 
-fn staticStringExpressionValue(self: anytype, idx: NodeIndex, depth: u8) !?[]u8 {
+/// The names that direct `eval` calls mention in code known at build time.
+pub fn collectEvalCodeNames(self: anytype, names: *std.StringHashMapUnmanaged(void), map_allocator: std.mem.Allocator) !void {
+    for (self.ast.nodes.items) |node| {
+        if (!@import("static_class_capture.zig").isDirectEvalCall(self, node) or self.ast.readExtra(node.data.extra, 2) == 0) continue;
+        try collectStaticCodeNames(self, self.ast.readExtraNode(self.ast.readExtra(node.data.extra, 1), 0), names, map_allocator);
+    }
+}
+
+fn collectStaticCodeNames(self: anytype, expression: NodeIndex, names: *std.StringHashMapUnmanaged(void), map_allocator: std.mem.Allocator) !void {
+    const source = try staticStringExpressionValue(self, expression, 0) orelse return;
+    defer self.allocator.free(source);
+    var scanner = try Scanner.init(self.allocator, source);
+    defer scanner.deinit();
+    while (true) {
+        try scanner.next();
+        const token = scanner.token;
+        if (token.kind == .eof) break;
+        if (token.kind != .identifier or token.span.end > source.len or token.span.start > token.span.end) continue;
+        const raw_name = source[token.span.start..token.span.end];
+        var decoded: [1024]u8 = undefined;
+        const name = Scanner.decodeIdentifierEscapesInto(raw_name, &decoded) orelse raw_name;
+        if (!names.contains(name)) try names.put(map_allocator, try self.allocator.dupe(u8, name), {});
+    }
+}
+
+pub fn staticStringExpressionValue(self: anytype, idx: NodeIndex, depth: u8) !?[]u8 {
     if (idx.isNone() or depth >= 32) return null;
     const node = self.ast.getNode(idx);
     switch (node.tag) {

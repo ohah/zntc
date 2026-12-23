@@ -22,14 +22,16 @@ pub const ExtractedLoop = struct {
     body: Ast.NodeIndex,
     birth_epoch: u32,
 };
-pub const HeritageRead = struct {
+/// A global read in a class header: the `extends` expression or a computed key.
+/// The header runs before the class, in the function around it.
+pub const HeaderRead = struct {
     owner: History.Owner,
     scope: Scope.ScopeId,
-    heritage: Ast.NodeIndex,
-    await_node: Ast.NodeIndex,
+    /// The `extends` expression or the computed key that holds the read.
+    root: Ast.NodeIndex,
     read: Ast.NodeIndex,
 };
-pub const Capture = struct { source: Source, heritages: []const HeritageRead };
+pub const Capture = struct { source: Source, header_reads: []const HeaderRead };
 pub const Transfer = struct {
     source: Source,
     callback: History.Owner,
@@ -38,7 +40,7 @@ pub const Transfer = struct {
     body: Ast.NodeIndex,
     state_parameter: Ast.NodeIndex,
     birth_epoch: u32,
-    heritage: ?HeritageRead = null,
+    header_read: ?HeaderRead = null,
     computed_await_source: ?u32 = null,
 };
 
@@ -127,27 +129,58 @@ pub fn capture(tree: *const Ast.Ast, node: Ast.NodeIndex, history: History.Histo
     return result;
 }
 
-fn awaitRead(tree: *const Ast.Ast, root: Ast.NodeIndex) ?struct { await_node: Ast.NodeIndex, read: Ast.NodeIndex } {
-    var node = root;
-    var fuel = tree.nodes.items.len;
-    while (!node.isNone() and @backingInt(node) < tree.nodes.items.len and fuel > 0) : (fuel -= 1) {
-        const current = tree.getNode(node);
-        if (current.tag == .parenthesized_expression) {
-            node = current.data.unary.operand;
-            continue;
+/// The `extends` expression and the computed keys of a class.
+fn headerRoots(a: std.mem.Allocator, tree: *const Ast.Ast, owner: History.Owner, roots: *std.ArrayList(Ast.NodeIndex)) !void {
+    if ((owner.tag != .class_declaration and owner.tag != .class_expression) or
+        !tree.hasExtra(owner.words[0], @max(Ast.ClassExtra.super, Ast.ClassExtra.body))) return;
+    const heritage = tree.readExtraNode(owner.words[0], Ast.ClassExtra.super);
+    if (!heritage.isNone()) try roots.append(a, heritage);
+    const body = tree.readExtraNode(owner.words[0], Ast.ClassExtra.body);
+    if (body.isNone() or @backingInt(body) >= tree.nodes.items.len or tree.getNode(body).tag != .class_body) return;
+    const members = tree.getNode(body).data.list;
+    for (0..members.len) |i| {
+        const member = tree.getNode(tree.readExtraNode(members.start, @intCast(i)));
+        switch (member.tag) {
+            .method_definition, .property_definition, .accessor_property => {},
+            else => continue,
         }
-        if (current.tag != .await_expression) return null;
-        const read = current.data.unary.operand;
-        if (read.isNone() or @backingInt(read) >= tree.nodes.items.len or tree.getNode(read).tag != .identifier_reference) return null;
-        return .{ .await_node = node, .read = read };
+        const key = tree.readExtraNode(member.data.extra, 0);
+        if (!key.isNone() and tree.getNode(key).tag == .computed_property_key) try roots.append(a, key);
     }
-    return null;
 }
 
-pub fn captureHeritages(a: std.mem.Allocator, tree: *const Ast.Ast, history: History.History, source: Source, ids: []const ?u32, unresolved: ?*const std.AutoHashMapUnmanaged(u32, void)) !Capture {
-    var found: std.ArrayList(HeritageRead) = .empty;
+/// The identifiers that an expression itself reads, not those of a function or
+/// class inside it. `eval` is left out: it runs code whose meaning depends on
+/// strictness, while a plain global read does not.
+const ReadWalker = struct {
+    tree: *const Ast.Ast,
+    pending: std.ArrayList(Ast.NodeIndex) = .empty,
+
+    fn next(self: *ReadWalker, a: std.mem.Allocator) !?Ast.NodeIndex {
+        while (self.pending.pop()) |index| {
+            if (index.isNone() or @backingInt(index) >= self.tree.nodes.items.len) continue;
+            const node = self.tree.getNode(index);
+            switch (node.tag) {
+                .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition, .class_declaration, .class_expression => continue,
+                .identifier_reference => if (!std.mem.eql(u8, self.tree.identifierNameText(node), "eval")) return index,
+                else => {
+                    var children = @import("../parser/ast_walk.zig").children(self.tree, node);
+                    while (children.next()) |child| try self.pending.append(a, child);
+                },
+            }
+        }
+        return null;
+    }
+};
+
+pub fn captureHeaderReads(a: std.mem.Allocator, tree: *const Ast.Ast, history: History.History, source: Source, ids: []const ?u32, unresolved: ?*const std.AutoHashMapUnmanaged(u32, void)) !Capture {
+    var found: std.ArrayList(HeaderRead) = .empty;
     errdefer found.deinit(a);
-    const known_unresolved = unresolved orelse return .{ .source = source, .heritages = try found.toOwnedSlice(a) };
+    const known_unresolved = unresolved orelse return .{ .source = source, .header_reads = try found.toOwnedSlice(a) };
+    var roots: std.ArrayList(Ast.NodeIndex) = .empty;
+    defer roots.deinit(a);
+    var walker: ReadWalker = .{ .tree = tree };
+    defer walker.pending.deinit(a);
     for (history.source_owners) |binding| {
         if (binding.owner.tag != .class_declaration and binding.owner.tag != .class_expression) continue;
         var scope = binding.scope;
@@ -158,15 +191,19 @@ pub fn captureHeritages(a: std.mem.Allocator, tree: *const Ast.Ast, history: His
             if (frame.kind == .function) break;
             scope = frame.parent;
         }
-        if (scope != source.scope or !tree.hasExtra(binding.owner.words[0], Ast.ClassExtra.super)) continue;
-        const heritage = binding.edges.heritage;
-        if (heritage.isNone() or tree.readExtraNode(binding.owner.words[0], Ast.ClassExtra.super) != heritage) continue;
-        const selected = awaitRead(tree, heritage) orelse continue;
-        const raw = @backingInt(selected.read);
-        if (raw >= ids.len or ids[raw] != null or !known_unresolved.contains(raw)) continue;
-        try found.append(a, .{ .owner = binding.owner, .scope = binding.scope, .heritage = heritage, .await_node = selected.await_node, .read = selected.read });
+        if (scope != source.scope) continue;
+        roots.clearRetainingCapacity();
+        try headerRoots(a, tree, binding.owner, &roots);
+        for (roots.items) |root| {
+            try walker.pending.append(a, root);
+            while (try walker.next(a)) |read| {
+                const raw = @backingInt(read);
+                if (raw >= ids.len or ids[raw] != null or !known_unresolved.contains(raw)) continue;
+                try found.append(a, .{ .owner = binding.owner, .scope = binding.scope, .root = root, .read = read });
+            }
+        }
     }
-    return .{ .source = source, .heritages = try found.toOwnedSlice(a) };
+    return .{ .source = source, .header_reads = try found.toOwnedSlice(a) };
 }
 
 pub fn completed(tree: *const Ast.Ast, source: Source, callback: Ast.NodeIndex, callback_scope: Scope.ScopeId, state_parameter: Ast.NodeIndex, history: History.History) ?Transfer {
@@ -254,7 +291,7 @@ pub fn validates(tree: *const Ast.Ast, index: *const History.Index, parser_count
     if (before.subtree_has_direct_eval != after.subtree_has_direct_eval or before.subtree_has_with != after.subtree_has_with) return false;
     if (before.is_strict == after.is_strict) return true;
     if (transfer.computed_await_source) |key_index| {
-        if (key_index >= index.history.source_computed_awaits.len or transfer.heritage != null) return false;
+        if (key_index >= index.history.source_computed_awaits.len or transfer.header_read != null) return false;
         const key = index.history.source_computed_awaits[key_index];
         if (!before.is_strict or after.is_strict or with_environment or !flags.read or flags.write or flags.declare or flags.type_context or flags.value_as_type or
             key.leaf.node != source_node or key.scope != execution_scope or source_scope != execution_scope or
@@ -267,18 +304,33 @@ pub fn validates(tree: *const Ast.Ast, index: *const History.Index, parser_count
         return classes == 1;
     }
     // An unresolved identifier value read is strict-neutral. This exception is
-    // confined to the actual direct `extends (await identifier)` source edge;
-    // calls/eval, assignments, class-self identities and arbitrary subtrees do
-    // not acquire this authority.
-    const heritage = transfer.heritage orelse return false;
+    // confined to reads that a class header itself makes; calls to eval,
+    // assignments, class-self identities and nested functions do not acquire
+    // this authority.
+    const header = transfer.header_read orelse return false;
     if (!before.is_strict or after.is_strict or with_environment or !flags.read or flags.write or flags.declare or flags.type_context or flags.value_as_type or
-        heritage.read != source_node or heritage.scope != execution_scope or source_scope != execution_scope) return false;
+        header.read != source_node or header.scope != execution_scope or source_scope != execution_scope) return false;
     var classes: usize = 0;
-    for (index.history.source_owners) |binding| if (binding.scope == heritage.scope and std.meta.eql(binding.owner, heritage.owner) and binding.edges.heritage == heritage.heritage) {
+    for (index.history.source_owners) |binding| if (binding.scope == header.scope and std.meta.eql(binding.owner, header.owner)) {
+        // The class may have been edited since; its recorded edges were not.
+        if (!tree.hasExtra(header.owner.words[0], @max(Ast.ClassExtra.super, Ast.ClassExtra.body)) or
+            binding.edges.heritage != tree.readExtraNode(header.owner.words[0], Ast.ClassExtra.super) or
+            binding.edges.body != tree.readExtraNode(header.owner.words[0], Ast.ClassExtra.body)) return false;
         classes += 1;
     };
-    if (classes != 1 or (heritage.owner.tag != .class_declaration and heritage.owner.tag != .class_expression) or
-        !tree.hasExtra(heritage.owner.words[0], Ast.ClassExtra.super) or tree.readExtraNode(heritage.owner.words[0], Ast.ClassExtra.super) != heritage.heritage) return false;
-    const actual = awaitRead(tree, heritage.heritage) orelse return false;
-    return actual.await_node == heritage.await_node and actual.read == heritage.read;
+    if (classes != 1 or header.root.isNone() or @backingInt(header.root) >= parser_count or @backingInt(header.read) >= parser_count) return false;
+    return headerMakesRead(tree, header) catch false;
+}
+
+fn headerMakesRead(tree: *const Ast.Ast, header: HeaderRead) !bool {
+    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    var roots: std.ArrayList(Ast.NodeIndex) = .empty;
+    try headerRoots(a, tree, header.owner, &roots);
+    if (std.mem.indexOfScalar(Ast.NodeIndex, roots.items, header.root) == null) return false;
+    var walker: ReadWalker = .{ .tree = tree };
+    try walker.pending.append(a, header.root);
+    while (try walker.next(a)) |read| if (read == header.read) return true;
+    return false;
 }

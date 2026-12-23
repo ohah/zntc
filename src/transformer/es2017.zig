@@ -821,7 +821,7 @@ pub fn ES2017(comptime Transformer: type) type {
         pub fn lowerAsyncToStateMachine(self: *Transformer, source_owner: NodeIndex, node: Node) Transformer.Error!NodeIndex {
             const GenMod = es2015_generator.ES2015Generator(Transformer);
             const source_boundary = try GenMod.captureGeneratorSource(self, source_owner);
-            defer if (source_boundary) |captured| self.allocator.free(captured.heritages);
+            defer if (source_boundary) |captured| self.allocator.free(captured.header_reads);
             const e = node.data.extra;
             const span = node.span;
 
@@ -983,7 +983,7 @@ pub fn ES2017(comptime Transformer: type) type {
         pub fn lowerAsyncArrowToStateMachine(self: *Transformer, source_owner: NodeIndex, node: Node) Transformer.Error!NodeIndex {
             const GenMod = es2015_generator.ES2015Generator(Transformer);
             const source_boundary = try GenMod.captureGeneratorSource(self, source_owner);
-            defer if (source_boundary) |captured| self.allocator.free(captured.heritages);
+            defer if (source_boundary) |captured| self.allocator.free(captured.header_reads);
             const e = node.data.extra;
             const span = node.span;
 
