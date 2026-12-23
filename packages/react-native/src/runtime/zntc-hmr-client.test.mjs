@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname_ = dirname(fileURLToPath(import.meta.url));
 const HMR_CLIENT_PATH = join(__dirname_, '..', '..', 'runtime', 'zntc-hmr-client.cjs');
 const HMR_CLIENT_SOURCE = readFileSync(HMR_CLIENT_PATH, 'utf-8');
+
+// 배너는 적어도 이만큼 보인 뒤에 사라진다 (클라이언트의 `_hideRefreshing`).
+const MIN_SHOW_MS = 300;
 
 // CommonJS 식 module.exports 패턴 — 평가 후 module.exports 회수.
 function loadHmrClient(globalEnv) {
@@ -73,6 +76,7 @@ let mockPrettyFormat;
 let originalConsole;
 
 beforeEach(() => {
+  jest.useFakeTimers();
   MockWebSocket.reset();
   mockDevLoadingView = {
     showMessage: mock(() => {}),
@@ -113,6 +117,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  jest.useRealTimers();
   MockWebSocket.reset();
 });
 
@@ -218,12 +223,13 @@ describe('onopen — hmr:connected + Metro log path', () => {
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
 
+    // The native method takes three arguments and unsigned colors.
     expect(nativeDevLoadingView.showMessage).toHaveBeenCalledWith(
       'Refreshing...',
-      -1,
-      -14318360,
-      false,
+      0xffffffff,
+      0xff2584e8,
     );
+    jest.advanceTimersByTime(MIN_SHOW_MS);
     expect(nativeDevLoadingView.hide).toHaveBeenCalled();
     expect(mockDevLoadingView.showMessage).not.toHaveBeenCalled();
   });
@@ -387,6 +393,8 @@ describe('onmessage — Metro 메시지 분기', () => {
     const ws = setupConnected();
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
+    expect(mockDevLoadingView.hide).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(MIN_SHOW_MS);
     expect(mockDevLoadingView.hide).toHaveBeenCalled();
   });
 
@@ -395,8 +403,10 @@ describe('onmessage — Metro 메시지 분기', () => {
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
+    jest.advanceTimersByTime(MIN_SHOW_MS);
     expect(mockDevLoadingView.hide).not.toHaveBeenCalled();
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
+    jest.advanceTimersByTime(MIN_SHOW_MS);
     expect(mockDevLoadingView.hide).toHaveBeenCalledTimes(1);
   });
 
