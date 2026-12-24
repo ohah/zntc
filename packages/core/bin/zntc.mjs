@@ -89,7 +89,7 @@ const requireFromCli = createRequire(import.meta.url);
 const cliNodeModules = resolve(dirname(fileURLToPath(import.meta.url)), '../../..', 'node_modules');
 
 // `@zntc/core` 패키지 version — dev server banner 의 v0.x.y 자리에 표시.
-// dev / serve / RN dev 분기에서만 사용되므로 lazy 로 읽어 `zntc transpile` 같은
+// dev / serve / RN dev 분기에서만 사용되므로 lazy 로 읽어 `zntc <file>` 같은
 // one-shot CLI 의 cold start 비용 회피.
 let cliVersionCache;
 function getCliVersion() {
@@ -136,6 +136,27 @@ function usageLines(command) {
       '  --help, -h                 Show this help message',
     ];
   }
+  if (command === 'bundle') {
+    return [
+      'Usage: zntc bundle <entry.ts> [options]',
+      '',
+      'Bundles the entry and everything it imports. Same as `zntc --bundle <entry.ts>`.',
+      'Without an output path the bundle goes to stdout.',
+      '',
+      'Options:',
+      '  --outfile <file>, -o <file> Output file',
+      '  --outdir <dir>             Output directory',
+      '  --platform=<name>          browser, node, neutral or react-native',
+      '  --format=<name>            esm, cjs, iife, umd or amd',
+      '  --splitting                Split shared and dynamic imports into chunks',
+      '  --minify                   Minify output',
+      '  --sourcemap[=mode]         Emit source maps',
+      '  --watch, -w                Rebuild on changes',
+      '  --help, -h                 Show this help message',
+      '',
+      'Run `zntc --help` for the other options.',
+    ];
+  }
   if (command === 'preview') {
     return [
       'Usage: zntc preview [outdir] [options]',
@@ -175,7 +196,7 @@ function usageLines(command) {
   }
   return [
     'Usage: zntc [options] <file.ts>',
-    '       zntc --bundle <entry.ts> -o out.js',
+    '       zntc bundle <entry.ts> -o out.js',
     '       zntc --serve --bundle <entry.ts>',
     '       zntc dev [root]',
     '       zntc build [root]',
@@ -238,8 +259,11 @@ function parseArgs(argv) {
   const args = argv.slice(2);
   const appCommands = new Set(['dev', 'build', 'preview', 'verify']);
   const appCommand = appCommands.has(args[0]) ? args.shift() : undefined;
+  // `zntc bundle <entry>` is `zntc --bundle <entry>`. A directory of that name is `./bundle`.
+  const bundleCommand = !appCommand && args[0] === 'bundle' ? args.shift() : undefined;
   const opts = {
     appCommand,
+    usageCommand: appCommand ?? bundleCommand,
     help: false,
     version: false,
     // config 자동 탐색·로드 우회 (--no-config). --config 명시보다 우선.
@@ -429,7 +453,7 @@ function parseArgs(argv) {
     // 브라우저 런타임 preamble 주입은 runServe 가 react 존재 시에만 한다(비-React 노이즈 0).
     // 명시 flag(`--react-refresh=false`)는 아래 flag 파싱이 덮어쓴다.
     if (opts.reactRefresh === undefined) opts.reactRefresh = true;
-  } else if (appCommand === 'build') {
+  } else if (appCommand === 'build' || bundleCommand) {
     opts.bundle = true;
   } else if (appCommand === 'preview') {
     opts.serve = true;
@@ -3179,7 +3203,7 @@ async function main() {
   applyColorPreference(opts.color);
 
   if (opts.help) {
-    printUsage(opts.appCommand);
+    printUsage(opts.usageCommand);
     return;
   }
 
@@ -3189,14 +3213,14 @@ async function main() {
   }
 
   if (opts.parseError) {
-    printUsage(opts.appCommand, console.error);
+    printUsage(opts.usageCommand, console.error);
     process.exit(1);
   }
 
   // --test262 는 zig 서브프로세스로 위임. config / NAPI dlopen 모두 불필요 — early dispatch.
   if (opts.test262 !== undefined) {
     if (!opts.test262) {
-      printUsage(opts.appCommand, console.error);
+      printUsage(opts.usageCommand, console.error);
       process.exit(1);
     }
     try {
@@ -3277,7 +3301,7 @@ async function runConfigured(opts, onInput) {
     : findDirectoryConfig(cwd, cliContext(opts).mode, onInput, explicit);
   // Print usage without opening the native addon unless a config may supply entries.
   if (!paths && missingEntry(opts)) {
-    printUsage(undefined, console.error);
+    printUsage(opts.usageCommand, console.error);
     process.exit(1);
   }
   const environment = loadCliEnvironment(opts, cwd, onInput);
@@ -3288,7 +3312,7 @@ async function runConfigured(opts, onInput) {
   applyCliConfig(opts, config, environment);
 
   if (missingEntry(opts)) {
-    printUsage(undefined, console.error);
+    printUsage(opts.usageCommand, console.error);
     process.exit(1);
   }
 

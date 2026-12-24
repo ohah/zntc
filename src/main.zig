@@ -494,6 +494,8 @@ fn runCliSession(
     watch_outputs: *WatchOutputs,
     reload: bool,
 ) !void {
+    // `zntc bundle <entry>` is `zntc --bundle <entry>`. A directory of that name is `./bundle`.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "bundle")) args[1] = "--bundle";
     const io = threaded.io();
     var options_arena = std.heap.ArenaAllocator.init(allocator);
     defer options_arena.deinit();

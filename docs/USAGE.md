@@ -13,6 +13,17 @@ zig build [test|test262|napi|wasm|run]
 - 스모크 테스트: `cd tests/benchmark && bun run smoke.ts` (실제 npm 패키지 빌드/실행 검증)
 - 전체 CLI 옵션: `zntc --help`
 
+### 라이브러리 번들 (`zntc bundle`)
+
+```bash
+zntc bundle src/index.ts -o dist/index.js --format=esm
+zntc bundle index.js --platform=react-native --rn-platform=ios -o main.jsbundle
+zntc bundle --help
+```
+
+`zntc bundle <진입 파일>`은 `zntc --bundle <진입 파일>`과 같다. 이름이 `bundle`인 파일이나 폴더를
+변환하려면 `zntc ./bundle`처럼 경로로 적는다. 명령은 첫 번째 인자로만 쓸 수 있다.
+
 ### Vite-style app builder
 
 ```bash
@@ -34,7 +45,7 @@ hashed JS/CSS/assets와 rewritten `dist/index.html`을 출력한다. `public/` �
 > bun add -D @zntc/web        # 또는 npm i -D @zntc/web
 > ```
 >
-> `zntc transpile` / `zntc bundle` (라이브러리 모드) 는 web 불필요.
+> `zntc <파일>` (한 파일 변환) / `zntc bundle <진입 파일>` (라이브러리 번들) 은 web 불필요.
 
 지원 옵션:
 

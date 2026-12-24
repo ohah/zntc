@@ -182,19 +182,19 @@ pub const Format = enum { table, tree, json, csv };
 
 ```bash
 # Summary (기존 --timing 완전 대체)
-zntc transpile --profile=all ./input.ts
+zntc --profile=all ./input.ts
 
 # 특정 category 만
-zntc transpile --profile=parse,transform ./input.ts
+zntc --profile=parse,transform ./input.ts
 
 # 상세 level
-zntc transpile --profile=all --profile-level=detailed ./input.ts
+zntc --profile=all --profile-level=detailed ./input.ts
 
 # JSON output (스크립트 용)
 zntc bundle --profile=all --profile-format=json ./src/index.ts
 
 # 특정 phase 까지만 실행
-zntc transpile --stop-after=semantic ./input.ts
+zntc --stop-after=semantic ./input.ts
 
 # Repeat-measure benchmark
 zntc bench --phase=parse --iterations=100 ./App.tsx
@@ -390,7 +390,7 @@ parse           42.3ms    31.8ms   -10.5ms   -24.8%   ✓ improved
 - `--stop-after` 가 정확히 거기까지만 실행하는지
 
 **3. CLI 테스트 (`tests/integration/tests/profile.test.ts`)**
-- `zntc transpile --profile=all --profile-format=json input.ts` output 검증
+- `zntc --profile=all --profile-format=json input.ts` output 검증
 - `zntc bench --phase=parse --iterations=5 input.ts` 통계 필드 검증
 - `--stop-after=parse` 후 output 없음 확인
 - 모든 format (table/tree/json/csv) snapshot test

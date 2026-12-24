@@ -8,9 +8,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  zntc <file.ts>                    Transpile to stdout
         \\  zntc <file.ts> -o <out.js>        Transpile to file
         \\  zntc <dir/> --outdir <out/>       Transpile directory recursively
-        \\  zntc --bundle <entry.ts>          Bundle to stdout
-        \\  zntc --bundle <entry.ts> -o out   Bundle to file
-        \\  zntc --bundle <entry.ts> --splitting --outdir dist  Code splitting
+        \\  zntc bundle <entry.ts>            Bundle to stdout (same as `zntc --bundle`)
+        \\  zntc bundle <entry.ts> -o out     Bundle to file
+        \\  zntc bundle <entry.ts> --splitting --outdir dist  Code splitting
         \\  zntc dev [root]                  Serve an app from index.html
         \\  zntc build [root]                Build an app from index.html
         \\  zntc preview [outdir]            Serve built static files
