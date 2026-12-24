@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { WatchHandle, WatchReadyEvent, WatchRebuildEvent } from '@zntc/core';
 
 import { bundleRn, watchRn } from '../preset.ts';
+import { buildResultErrors, formatBuildErrors } from './build-errors.ts';
 import type { RnDevServerOptions } from './options.ts';
 import { postProcessSourceMap } from './sourcemap.ts';
 
@@ -51,7 +52,9 @@ export interface PlatformStateCallbacks {
 function getBundleText(result: Awaited<ReturnType<typeof bundleRn>>): string {
   const jsFile =
     result.outputFiles.find((file) => file.path.endsWith('.js')) ?? result.outputFiles[0];
-  if (!jsFile) throw new Error('Build produced no output');
+  if (!jsFile || result.hasBlockingErrors) {
+    throw new Error(formatBuildErrors(buildResultErrors(result)) || 'Build produced no output');
+  }
   return jsFile.text.replace(SOURCE_MAPPING_URL_RE, '');
 }
 
@@ -184,7 +187,11 @@ export function createPlatformState(
         // 초기 build 1회 — 어떤 refresh 보다 먼저라 in-flight 가 없다. generation 가드 불필요(직접 clear).
         state.bundleStale = false;
       } else {
-        state.buildError = 'Build produced no output';
+        state.buildError =
+          event.error ??
+          (event.outputError
+            ? `Output failed: ${event.outputError}`
+            : formatBuildErrors(event.errors ?? []) || 'Build produced no output');
       }
       callbacks?.onReady?.(state, event);
     },

@@ -323,6 +323,8 @@ const LazySourceMapCache = struct {
 const WatchReadyEvent = struct {
     cli: ?*WatchAsyncData = null,
     blocked: bool = false,
+    /// Why nothing was published, when `blocked`.
+    error_msg: ?[]const u8 = null,
     output_error: ?anyerror = null,
     files: usize,
     bytes: usize,
@@ -347,6 +349,7 @@ const WatchReadyEvent = struct {
 
     fn deinit(self: *WatchReadyEvent, allocator: std.mem.Allocator) void {
         if (self.cli) |cli| cli.finishDelivery();
+        if (self.error_msg) |msg| allocator.free(msg);
         if (self.css_modules) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
@@ -475,6 +478,9 @@ const WatchRebuildEvent = struct {
     const ErrorEntry = struct {
         file: []const u8,
         message: []const u8,
+        /// One-based line and zero-based byte column, as in a build result.
+        line: ?u32 = null,
+        column: ?u32 = null,
     };
 
     fn deinit(self: *WatchRebuildEvent) void {
@@ -579,6 +585,7 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
         _ = c.napi_set_named_property(env, js_event, "hasBlockingErrors", blocked);
     }
     if (event.output_error) |err| common.setStringProp(env, js_event, "outputError", @errorName(err));
+    if (event.error_msg) |msg| common.setStringProp(env, js_event, "error", msg);
 
     // #3796 — outputs: Array<string> (initial 빌드의 output 파일 path 목록).
     if (event.outputs) |paths| setStringArrayProp(env, js_event, "outputs", paths);
@@ -592,20 +599,7 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
 
     // #3799 root-cause — errors: Array<{file, message}> (initial diagnostics 의 error 목록).
     if (event.errors) |errs| {
-        var js_errors: c.napi_value = undefined;
-        _ = c.napi_create_array_with_length(env, errs.len, &js_errors);
-        for (errs, 0..) |e, idx| {
-            var js_entry: c.napi_value = undefined;
-            _ = c.napi_create_object(env, &js_entry);
-            var js_file: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, e.file.ptr, e.file.len, &js_file);
-            _ = c.napi_set_named_property(env, js_entry, "file", js_file);
-            var js_msg: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, e.message.ptr, e.message.len, &js_msg);
-            _ = c.napi_set_named_property(env, js_entry, "message", js_msg);
-            _ = c.napi_set_element(env, js_errors, @intCast(idx), js_entry);
-        }
-        _ = c.napi_set_named_property(env, js_event, "errors", js_errors);
+        setErrorsProp(env, js_event, errs);
     }
 
     // (#4675) cssModules: string[] — 모듈 그래프에 들어온 CSS **소스** 경로.
@@ -617,6 +611,22 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
     var js_result: c.napi_value = undefined;
     var call_args = [_]c.napi_value{js_event};
     _ = c.napi_call_function(env, js_undefined, js_func, 1, &call_args, &js_result);
+}
+
+/// `errors: Array<{file, message, line?, column?}>` of a ready or rebuild event.
+fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errs: []const WatchRebuildEvent.ErrorEntry) void {
+    var js_errors: c.napi_value = undefined;
+    if (c.napi_create_array_with_length(env, errs.len, &js_errors) != c.napi_ok) return;
+    for (errs, 0..) |e, idx| {
+        var js_entry: c.napi_value = undefined;
+        _ = c.napi_create_object(env, &js_entry);
+        common.setStringProp(env, js_entry, "file", e.file);
+        common.setStringProp(env, js_entry, "message", e.message);
+        if (e.line) |line| common.setUint32Prop(env, js_entry, "line", line);
+        if (e.column) |column| common.setUint32Prop(env, js_entry, "column", column);
+        _ = c.napi_set_element(env, js_errors, @intCast(idx), js_entry);
+    }
+    _ = c.napi_set_named_property(env, js_event, "errors", js_errors);
 }
 
 /// (#4675) `string[]` 배열 프로퍼티를 JS 이벤트 객체에 붙인다. ready / rebuild 두 콜백이
@@ -793,20 +803,7 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
     // #3799 root-cause — errors 는 success/false 두 분기에서 모두 채워질 수 있다. success=true
     // + errors 는 missing import 같은 partial build 시그널 (build 자체는 성공, output 있음).
     if (event.errors) |errs| {
-        var js_errors: c.napi_value = undefined;
-        _ = c.napi_create_array_with_length(env, errs.len, &js_errors);
-        for (errs, 0..) |e, idx| {
-            var js_entry: c.napi_value = undefined;
-            _ = c.napi_create_object(env, &js_entry);
-            var js_file: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, e.file.ptr, e.file.len, &js_file);
-            _ = c.napi_set_named_property(env, js_entry, "file", js_file);
-            var js_msg: c.napi_value = undefined;
-            _ = c.napi_create_string_utf8(env, e.message.ptr, e.message.len, &js_msg);
-            _ = c.napi_set_named_property(env, js_entry, "message", js_msg);
-            _ = c.napi_set_element(env, js_errors, @intCast(idx), js_entry);
-        }
-        _ = c.napi_set_named_property(env, js_event, "errors", js_errors);
+        setErrorsProp(env, js_event, errs);
     }
 
     // onRebuild(event) 호출
@@ -968,12 +965,16 @@ fn collectErrorsFromResult(
             has_failed = true;
             break;
         };
-        const msg_dup = allocator.dupe(u8, d.message) catch {
+        // An unresolved import is only recognizable with the name it was imported by.
+        const msg_dup = (if (d.suggestion) |s|
+            std.fmt.allocPrint(allocator, "{s} ({s})", .{ d.message, s })
+        else
+            allocator.dupe(u8, d.message)) catch {
             allocator.free(file_dup);
             has_failed = true;
             break;
         };
-        entries[i] = .{ .file = file_dup, .message = msg_dup };
+        entries[i] = .{ .file = file_dup, .message = msg_dup, .line = d.line, .column = d.column };
         i += 1;
     }
     if (has_failed) {
@@ -1160,6 +1161,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
                 .bytes = report.bytes,
                 .outputs = report.paths,
                 .blocked = report.blocked,
+                .error_msg = if (report.blocked) result.describeErrors(allocator) catch null else null,
                 .output_error = report.failure,
                 .lazy_seeds = result.lazy_seed_paths,
                 .css_modules = takeCssModulePaths(&result),
@@ -1408,7 +1410,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         event.* = .{
             .success = !report.failed(),
             .graph_changed = full_reload and !report.failed(),
-            .error_msg = if (report.blocked) allocator.dupe(u8, "BundleFailed") catch null else null,
+            .error_msg = if (report.blocked) rebuild_result.describeErrors(allocator) catch null else null,
             .output_error = report.failure,
             .bytes = report.bytes,
             // Compilation diagnostics and filesystem errors can coexist (#3799).

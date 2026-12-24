@@ -1,4 +1,4 @@
-import { describe, expect, runCli, test } from '../helpers';
+import { describe, expect, runCli, test, writeFileSync } from '../helpers';
 import { useTranspileFixture } from './fixture';
 
 describe('CLI: transpile', () => {
@@ -34,6 +34,25 @@ describe('CLI: transpile', () => {
     ]);
     expect(exitCode).toBe(0);
     expect(stderr).toContain('Profile');
+  });
+
+  test('a syntax error is shown with its line', () => {
+    const file = fixture.path('broken.ts');
+    writeFileSync(file, 'const ok = 1;\n  const = 2;\n');
+    const { exitCode, stdout, stderr } = runCli([file]);
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('Binding pattern expected');
+    expect(stderr).toContain('broken.ts:2:9');
+  });
+
+  test('a semantic error is shown and fails the command, the code is still written', () => {
+    const file = fixture.path('twice.ts');
+    writeFileSync(file, 'let a = 1;\nlet a = 2;\nconsole.log(() => a);\n');
+    const { exitCode, stdout, stderr } = runCli([file, '--target=es5']);
+    expect(exitCode).toBe(1);
+    expect(stdout).toContain('console.log');
+    expect(stderr).toContain('twice.ts:2:5');
   });
 
   test('존재하지 않는 파일 → 에러', () => {

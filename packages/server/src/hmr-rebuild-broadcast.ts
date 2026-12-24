@@ -7,6 +7,24 @@
 import { HMR_MSG } from './protocol.ts';
 import type { HmrChannel } from './hmr-channel.ts';
 
+export interface RebuildErrorLike {
+  readonly file: string;
+  readonly message: string;
+  /** One-based line and zero-based column. */
+  readonly line?: number;
+  readonly column?: number;
+}
+
+/** Watch events list errors flat, `reportError` takes them in the shape of a build result. */
+function toReportedErrors(
+  errors: ReadonlyArray<RebuildErrorLike> = [],
+): Array<{ text: string; location?: object }> {
+  return errors.map(({ file, message, line, column }) => ({
+    text: message,
+    location: { file, line, column },
+  }));
+}
+
 /**
  * `WatchRebuildEvent` 의 최소 표면 — `@zntc/core` 의 정의에 의존하지 않도록
  * structural 정의. 같은 shape 인 한 RN 측 사용과 호환.
@@ -21,7 +39,7 @@ export interface RebuildEventLike {
    * #3799 — Multiple bundler diagnostics (success-but-errors path). file/message 둘 다 보존
    * 해 overlay 가 다중 error + location 정보 표시. 빈 배열이거나 미정의면 `error` fallback.
    */
-  readonly errors?: ReadonlyArray<{ readonly file: string; readonly message: string }>;
+  readonly errors?: ReadonlyArray<RebuildErrorLike>;
   readonly graphChanged?: boolean;
   readonly updates?: ReadonlyArray<{ readonly id: string; readonly code: string }>;
 }
@@ -46,9 +64,7 @@ export function broadcastRebuildEvent(
 ): RebuildBroadcastOutcome {
   if (!event.success) {
     // reportError replaces the latched overlay, so publish both causes in one message.
-    const errors: Array<{ text: string; location?: { file: string } }> = (event.errors ?? []).map(
-      (e) => ({ text: e.message, location: { file: e.file } }),
-    );
+    const errors = toReportedErrors(event.errors);
     if (event.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
     if (!errors.length) errors.push({ text: event.error ?? 'Unknown build error' });
     hmr.reportError(errors);
@@ -58,7 +74,7 @@ export function broadcastRebuildEvent(
   // 이 있지만 output 자체는 생성됨). 사용자 overlay 에 error 표시 + 정상 incremental broadcast
   // 둘 다 진행 — 후속 graphChanged/updates 분기는 그대로.
   if (event.errors && event.errors.length > 0) {
-    hmr.reportError(event.errors.map((e) => ({ text: e.message, location: { file: e.file } })));
+    hmr.reportError(toReportedErrors(event.errors));
   }
   if (event.graphChanged) {
     // errors 가 있다면 reportError 가 latch — clearError 호출 안 함 (overlay 유지).

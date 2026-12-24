@@ -148,6 +148,31 @@ describe('createHmrBridge — onRebuild', () => {
     });
   });
 
+  test('a published build with errors still reports them, after the update', () => {
+    const errors = [
+      { file: '/app/a.ts', line: 2, column: 4, message: 'Cannot resolve module (./b)' },
+      { file: '/app/c.ts', message: 'other' },
+    ];
+    const text = '/app/a.ts:2:5: Cannot resolve module (./b)\n/app/c.ts: other';
+    for (const [change, sent] of [
+      [
+        { updates: [{ id: 'a', code: '1' }] },
+        ['hmr:update-start', 'hmr:update', 'hmr:update-done'],
+      ],
+      [{ graphChanged: true }, ['hmr:reload']],
+      [{}, []],
+    ] as const) {
+      const bridge = createHmrBridge({ path: '/hot', silent: true });
+      const recorded = recordMessages(bridge.adapter);
+      bridge.callbacks.onRebuild!(fakeState(), rebuild({ ...change, errors } as never));
+      expect(recorded.map((m) => m.type)).toEqual([...sent, 'hmr:error']);
+      expect(recorded.at(-1)).toMatchObject({
+        message: text,
+        body: { errors: [{ filename: '/app/a.ts', lineNumber: 2, column: 5 }] },
+      });
+    }
+  });
+
   test('success=false 에서 둘 다 null → fallback 메시지', () => {
     const bridge = createHmrBridge({ path: '/hot' });
     const recorded = recordMessages(bridge.adapter);

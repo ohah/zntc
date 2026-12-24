@@ -97,7 +97,8 @@ JS가 import한 CSS는 패키지의 CSS(`import 'lib/style.css'`)까지 모두 `
 HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와
 `build` 모두 그대로 복사하고 주소를 맞춘다. 파일이 없으면 주소를 그대로 둔다.
 
-`zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 런타임 stack trace는
+`zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 빌드 에러는 터미널에도
+`파일:줄:열: 이유` 형태로 나온다. 런타임 stack trace는
 source map을 적용해 가능한 경우 원본 `main.ts:line:column` 위치로 보여준다.
 세부 동작: [HMR.md § 에러 오버레이](./HMR.md#에러-오버레이).
 

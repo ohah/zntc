@@ -248,7 +248,10 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     }
 
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
+    var failure: std.ArrayList(u8) = .empty;
+    defer failure.deinit(native_alloc);
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
+        .failure = &failure,
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -288,6 +291,12 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .explicit = explicit,
         .plugins = plugins_slice,
     }) catch |err| {
+        if (err == error.BundleFailed and failure.items.len > 0) {
+            failure.insertSlice(native_alloc, 0, "Build failed\n") catch return throwError(env, "OutOfMemory");
+            // The last line break is not part of the message.
+            failure.items[failure.items.len - 1] = 0;
+            return throwError(env, failure.items[0 .. failure.items.len - 1 :0].ptr);
+        }
         return throwError(env, @errorName(err));
     };
 

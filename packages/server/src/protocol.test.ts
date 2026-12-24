@@ -121,6 +121,15 @@ describe('normalizeHmrErrors', () => {
     expect(normalizeHmrErrors(errors)).toEqual([{ file: 'src/a.ts', message: 'oops' }]);
   });
 
+  test('the place counts columns from one, as editors do', () => {
+    const at = (line?: number, column?: number) =>
+      normalizeHmrErrors([{ location: { file: 'src/a.ts', line, column }, text: 'oops' }])[0]!.file;
+    expect(at(3, 0)).toBe('src/a.ts:3:1');
+    expect(at(3, 8)).toBe('src/a.ts:3:9');
+    expect(at(3)).toBe('src/a.ts:3:1');
+    expect(at(undefined, 8)).toBe('src/a.ts');
+  });
+
   test('text 없으면 message fallback', () => {
     const errors = [{ message: 'oops' }];
     expect(normalizeHmrErrors(errors)).toEqual([{ file: '', message: 'oops' }]);

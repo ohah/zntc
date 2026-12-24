@@ -468,6 +468,7 @@ describe('NAPI watch output publication', () => {
     });
     expect(ready.hasBlockingErrors).toBe(true);
     expect(ready.errors?.some((e) => e.file === polyfill)).toBe(true);
+    expect(ready.error).toContain(polyfill);
     expect(ready.outputs ?? []).toEqual([]);
     expect(ready.outputError).toBeUndefined();
     expect(readFileSync(output, 'utf8')).toBe('LAST_GOOD');
@@ -486,6 +487,7 @@ describe('NAPI watch output publication', () => {
     const removed = await changeFile(polyfill, null);
     expect(removed.success).toBe(false);
     expect(removed.errors?.some((e) => e.file === polyfill)).toBe(true);
+    expect(removed.error).toContain(polyfill);
     expect(removed.outputError).toBeUndefined();
     expect(removed.outputs ?? []).toEqual([]);
     expect(removed.assets).toBeUndefined();

@@ -20,7 +20,6 @@ pub const SseSink = server_events.SseSink;
 const SseClients = server_events.SseClients;
 pub const EventType = server_events.EventType;
 const writeJsonEscaped = server_events.writeJsonEscaped;
-const buildErrorJsonFromDiagnostics = server_events.buildErrorJsonFromDiagnostics;
 
 /// 0.16: `std.fs.File.DeprecatedWriter` 제거. critical 진단/배너는 io 가 없는
 /// 경로(thread 진입 전 init 등)에서도 찍어야 하므로, io 불필요한
@@ -1009,6 +1008,7 @@ pub const DevServer = struct {
         const initial_paths: []const []const u8 = switch (initial) {
             .success => |r| r.paths,
             .build_error => |err_msg| blk: {
+                self.logBuildErrors(err_msg);
                 self.error_state.setOwned(self.io, self.allocator, err_msg);
                 break :blk inc_bundler.last_paths orelse fallback_paths[0..];
             },
@@ -1344,6 +1344,7 @@ pub const DevServer = struct {
                     }
                     self.error_state.setCopy(self.io, self.allocator, err_msg) catch {};
                     self.ws_clients.broadcast(self.io, err_msg);
+                    self.logBuildErrors(err_msg);
                     self.routineLog("  [watch] build error, overlay sent\n", .{});
 
                     // bundle_build_failed 이벤트 (err_msg는 이미 JSON)
@@ -1665,11 +1666,7 @@ pub const DevServer = struct {
 
         if (result.hasErrors()) {
             const diags = result.getDiagnostics();
-            if (buildErrorJsonFromDiagnostics(self.allocator, diags)) |err_json| {
-                defer self.allocator.free(err_json);
-                self.error_state.setCopy(self.io, self.allocator, err_json) catch {};
-                self.ws_clients.broadcast(self.io, err_json);
-            } else |_| {}
+            self.reportBuildErrors(&result);
 
             var msg: std.ArrayList(u8) = .empty;
             defer msg.deinit(self.allocator);
@@ -1769,15 +1766,28 @@ pub const DevServer = struct {
         return true;
     }
 
+    fn reportBuildErrors(self: *DevServer, result: *const BundleResult) void {
+        const overlay = result.overlayErrors(self.allocator) orelse return;
+        defer self.allocator.free(overlay);
+        self.error_state.setCopy(self.io, self.allocator, overlay) catch {};
+        self.ws_clients.broadcast(self.io, overlay);
+        self.logBuildErrors(overlay);
+    }
+
+    /// The overlay message is all that is left of the errors once a rebuild has returned.
+    fn logBuildErrors(self: *const DevServer, overlay: []const u8) void {
+        if (self.quiet) return;
+        const Message = struct { errors: []const struct { file: []const u8, message: []const u8 } };
+        const parsed = std.json.parseFromSlice(Message, self.allocator, overlay, .{ .ignore_unknown_fields = true }) catch return;
+        defer parsed.deinit();
+        for (parsed.value.errors) |e| self.routineLog("  error: {s}: {s}\n", .{ e.file, e.message });
+    }
+
     /// PR-3b-iii: serveBundle/serveLazyChunk 공용 — 빌드 에러를 진단 주석 JS 로 응답한다
     /// (브라우저가 console.error 로 표면화). overlay/WS 브로드캐스트도 수행.
     fn respondBuildError(self: *DevServer, request: *http.Server.Request, result: *BundleResult, label: []const u8) !void {
         const diags = result.getDiagnostics();
-        if (buildErrorJsonFromDiagnostics(self.allocator, diags)) |err_json| {
-            defer self.allocator.free(err_json);
-            self.error_state.setCopy(self.io, self.allocator, err_json) catch {};
-            self.ws_clients.broadcast(self.io, err_json);
-        } else |_| {}
+        self.reportBuildErrors(result);
 
         var msg: std.ArrayList(u8) = .empty;
         defer msg.deinit(self.allocator);

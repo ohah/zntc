@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import type { WatchHandle } from '@zntc/core';
+import type { WatchHandle, WatchRebuildEvent } from '@zntc/core';
 
 import { buildRnDevServerOptions } from './options.ts';
 import {
@@ -361,6 +361,52 @@ describe('createPlatformState — onReady/onRebuild 콜백 (Finding #7)', () => 
       await registry.stopAll();
     }
   }, 10000);
+
+  test('a build error names the file, the line and the reason', async () => {
+    const opts = buildRnDevServerOptions({
+      bundle: { entry: entryPath, projectRoot: dir, rnPlatform: 'ios', dev: true },
+    });
+    const broken = 'const ok = 1;\n  const = 2;\n';
+    const reason = /src[\\/]index\.ts:2:9: Binding pattern expected$/;
+    let rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+    const save = async (code: string) => {
+      rebuilt = Promise.withResolvers<WatchRebuildEvent>();
+      await new Promise((r) => setTimeout(r, 100));
+      writeFileSync(entryPath, code);
+      return rebuilt.promise;
+    };
+    writeFileSync(entryPath, broken);
+    const registry = createPlatformStateRegistry(opts, {
+      onRebuild: (_, event) => rebuilt.resolve(event),
+    });
+    try {
+      // Broken from the start.
+      const ios = registry.getOrCreate('ios');
+      await waitForBuild(ios);
+      expect(ios.bundle).toBeNull();
+      expect(ios.buildError).toMatch(reason);
+
+      expect((await save('console.log("repaired");\n')).success).toBe(true);
+      expect(ios.buildError).toBeNull();
+
+      // Broken while the server runs.
+      expect((await save(broken)).success).toBe(false);
+      expect(ios.buildError).toMatch(reason);
+
+      // A one-off build of the same source, as done for a stale bundle.
+      ios.bundleStale = true;
+      await ios.refreshBundle();
+      expect(ios.buildError).toMatch(reason);
+
+      const partial = await save('import "./ghost";\nconsole.log("partial");\n');
+      expect(partial.success).toBe(true);
+      expect(partial.errors).toMatchObject([
+        { line: 1, message: expect.stringContaining('./ghost') },
+      ]);
+    } finally {
+      await registry.stopAll();
+    }
+  }, 20000);
 
   test('stopAll 시 watch handle 의 stop 이 throw 해도 silent', async () => {
     // platform-state.ts 의 stopAll try/catch 분기 검증. handle.stop 이 throw 하면

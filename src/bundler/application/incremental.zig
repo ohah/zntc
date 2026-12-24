@@ -29,8 +29,8 @@ fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
     }
 }
 
-/// BundleResult의 에러 진단을 JSON 문자열로 변환한다.
-fn buildErrorJson(allocator: std.mem.Allocator, result: *const BundleResult) ?[]const u8 {
+/// BundleResult의 에러 진단을 dev overlay 가 받는 JSON 문자열로 변환한다.
+pub fn buildErrorJson(allocator: std.mem.Allocator, result: *const BundleResult) ?[]const u8 {
     const diags = result.getDiagnostics();
     // 0.16: ArrayList.writer 제거 → Io.Writer.Allocating. catch-return-null 경로라
     // errdefer 가 동작 안 하므로 defer deinit + buffered() dupe.
@@ -39,12 +39,21 @@ fn buildErrorJson(allocator: std.mem.Allocator, result: *const BundleResult) ?[]
     const w = &aw.writer;
 
     w.print("{{\"type\":\"error\",\"errors\":[", .{}) catch return null;
-    for (diags, 0..) |d, i| {
-        if (i > 0) w.print(",", .{}) catch return null;
+    var first = true;
+    for (diags) |d| {
+        if (d.severity != .@"error") continue;
+        if (!first) w.print(",", .{}) catch return null;
+        first = false;
         w.print("{{\"file\":\"", .{}) catch return null;
         writeJsonEscaped(w, d.file_path) catch return null;
+        if (d.line) |line| w.print(":{d}:{d}", .{ line, (d.column orelse 0) + 1 }) catch return null;
         w.print("\",\"message\":\"", .{}) catch return null;
         writeJsonEscaped(w, d.message) catch return null;
+        if (d.suggestion) |s| {
+            w.writeAll(" (") catch return null;
+            writeJsonEscaped(w, s) catch return null;
+            w.writeAll(")") catch return null;
+        }
         w.print("\"}}", .{}) catch return null;
     }
     w.print("]}}", .{}) catch return null;

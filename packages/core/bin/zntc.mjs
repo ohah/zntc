@@ -575,6 +575,13 @@ function safeRealpath(p) {
   }
 }
 
+/** `file:line:column: message`. Editors count columns from one, a location from zero. */
+function formatError({ location, text, specifier }) {
+  const { file, line, column } = location ?? {};
+  const place = line === undefined ? file : `${file}:${line}:${(column ?? 0) + 1}`;
+  return (place ? `${place}: ` : '') + text + (specifier ? ` (${specifier})` : '');
+}
+
 /**
  * BuildResult / NAPI diag 의 errors / warnings 를 stderr 로 출력.
  * `logLevel === 'silent'` 면 출력 안 함, `'error'` 면 errors 만.
@@ -584,9 +591,7 @@ function printResultDiagnostics(result, logLevel, logLimit) {
   const visible = (diagnostics) => (logLimit > 0 ? diagnostics.slice(0, logLimit) : diagnostics);
   if (result.errors.length > 0 && logLevel !== 'silent') {
     for (const err of visible(result.errors)) {
-      const loc = err.location ? `${err.location.file}: ` : '';
-      const detail = err.specifier ? ` (${err.specifier})` : '';
-      console.error(`error: ${loc}${err.text}${detail}`);
+      console.error(`error: ${formatError(err)}`);
     }
   }
   if (result.warnings.length > 0 && logLevel !== 'silent' && logLevel !== 'error') {
@@ -1177,6 +1182,7 @@ function looksLikeAssetPath(pathname) {
 
 // ─── Transpile 모드 ───
 
+/** Returns the number of errors. As with tsc, the code is written out even with semantic errors. */
 async function runTranspile(opts) {
   let source;
   if (opts.stdin) {
@@ -1192,7 +1198,7 @@ async function runTranspile(opts) {
     const filename = opts.stdin ? 'stdin.ts' : opts.entryPoints[0];
     const tokens = tokenize(source, { filename });
     process.stdout.write(formatTokenizeOutput(tokens, opts.tokenizeFormat));
-    return;
+    return 0;
   }
 
   if (opts.profile.length > 0) {
@@ -1255,6 +1261,9 @@ async function runTranspile(opts) {
   if (opts.profile.length > 0) {
     process.stderr.write(profileReport(opts.profileFormat ?? 'table'));
   }
+  // Already rendered with code frames.
+  if (result.errors && opts.logLevel !== 'silent') console.error(result.errors.trimEnd());
+  return result.errors ? 1 : 0;
 }
 
 /**
@@ -1860,7 +1869,7 @@ async function watchBundle(opts, config, onInitial) {
         const ms = result.elapsedMs + Math.round(performance.now() - start);
         if (opts.watchJson) {
           const event = result.errors.length
-            ? { type: 'rebuild', success: false, error: result.errors[0]?.text }
+            ? { type: 'rebuild', success: false, error: result.errors.map(formatError).join('\n') }
             : { type: 'rebuild', success: true, files: result.outputFiles.length, ms };
           console.log(JSON.stringify(event));
         } else if (!result.errors.length && opts.logLevel !== 'silent' && !opts.serve) {
@@ -1881,6 +1890,20 @@ async function watchBundle(opts, config, onInitial) {
       return { written, retry };
     },
   });
+}
+
+/** The overlay only reaches an open page. Returns the errors in the shape of a build result. */
+function printWatchErrors(event, logLevel) {
+  const errors = (event?.errors ?? []).map(({ message, ...location }) => ({
+    text: message,
+    location,
+  }));
+  if (event?.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
+  if (event?.success === false && !errors.length) {
+    errors.push({ text: event.error ?? 'Unknown build error' });
+  }
+  printResultDiagnostics({ errors, warnings: [] }, logLevel);
+  return errors;
 }
 
 function skipWatchPath(filename) {
@@ -2487,11 +2510,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     watchBuildOpts.onReady = async (event) => {
       try {
-        const errors = (event?.errors ?? []).map((e) => ({
-          text: e.message,
-          location: { file: e.file },
-        }));
-        if (event?.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
+        const errors = printWatchErrors(event, opts.logLevel);
         if (errors.length) hmr.reportError(errors);
         else hmr.clearError();
         if (event?.outputError || event?.hasBlockingErrors) {
@@ -2512,6 +2531,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     watchBuildOpts.onRebuild = (event) => {
       // A worker initialization error arrives here without an onReady event.
       if (event?.success === false) markWatchReady();
+      printWatchErrors(event, opts.logLevel);
       void (async () => {
         try {
           // #4062 PR-C-1 — rebuild 마다 lazy 상태 갱신: seed 맵을 event.lazySeeds 로 다시 채우고
@@ -3063,8 +3083,7 @@ async function dispatchBuild(opts, config, configEnv) {
     const result = await runBundle(opts, config);
     return { errors: result.errors.length };
   }
-  await runTranspile(opts);
-  return { errors: 0 };
+  return { errors: await runTranspile(opts) };
 }
 
 // ─── Workspace mode (#2111) ───

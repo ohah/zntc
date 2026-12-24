@@ -327,6 +327,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         // AST가 정상이고 런타임도 실행하므로 모듈을 스킵하지 않는다 (#1291).
         emitted_error_diag = true;
         var has_fatal = false;
+        // A module that stops here still has to say on which line it is wrong.
+        module.line_offsets = parser.scanner.line_offsets.items;
         for (parser.errors.items) |err| {
             const msg = if (err.message.len > 0) err.message else "Parse error";
             self.addDiag(.parse_error, .@"error", module.path, err.span, .parse, msg, null);

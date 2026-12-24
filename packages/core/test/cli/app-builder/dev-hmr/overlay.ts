@@ -12,6 +12,7 @@ import {
   test,
   tmpdir,
   waitForServer,
+  waitForText,
   writeFileSync,
 } from '../helpers';
 
@@ -27,6 +28,8 @@ describe('CLI: Vite-style app builder > dev HMR and overlay', () => {
 
     const port = await findFreePort();
     const proc = spawn(RUNTIME, [CLI, 'dev', dir, `--port=${port}`], { cwd: dir });
+    let stderr = '';
+    proc.stderr?.on('data', (chunk) => (stderr += chunk));
     await waitForServer(port);
     try {
       const messagePromise = new Promise<any>((resolve) => {
@@ -43,8 +46,15 @@ describe('CLI: Vite-style app builder > dev HMR and overlay', () => {
       });
       const msg = await messagePromise;
       expect(msg.type).toBe('error');
-      expect(msg.errors[0].file).toContain('main.ts');
+      expect(msg.errors[0].file).toMatch(/main\.ts:1:\d+$/);
       expect(msg.errors[0].message).toContain('Type expected');
+
+      // The terminal says the same, for a page that is not open yet.
+      const reported = () => stderr.match(/^error: .*main\.ts:1:\d+: Type expected$/gm) ?? [];
+      await waitForText(() => reported().join(), 'Type expected', 5000);
+      writeFileSync(join(dir, 'src', 'main.ts'), '\n\nimport "./ghost";');
+      await waitForText(() => stderr, 'main.ts:3:8: Cannot resolve module (./ghost)', 5000);
+      expect(reported()).toHaveLength(1);
     } finally {
       proc.kill();
       rmSync(dir, { recursive: true, force: true });

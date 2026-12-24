@@ -16,7 +16,9 @@ import {
 
 // ZNTC error string 의 위치 추출 — `<file>.tsx?:<line>:<col>` 형태. Metro 의
 // BuildError 의 file:line:col 과 같은 형식으로 정규화 — RN LogBox 의 source link.
-const ZNTC_LOCATION_RE = /([^\s]+\.[jt]sx?):(\d+):(\d+)/;
+const ZNTC_LOCATION_RE = /([^\s]+\.[cm]?[jt]sx?):(\d+):(\d+)/;
+// A path at the start of a line may contain spaces.
+const LINE_LOCATION_RE = /^((?:\/|[A-Za-z]:[\\/])[^\n:]*\.(?:[cm]?[jt]sx?|json)):(\d+):(\d+)/m;
 
 /**
  * ZNTC build error → Metro 호환 `BuildError` body 로 변환. file:line:col 추출
@@ -24,7 +26,7 @@ const ZNTC_LOCATION_RE = /([^\s]+\.[jt]sx?):(\d+):(\d+)/;
  * (zntc-bundler/server/index.ts L824) 와 동일 로직 (#2605 audit).
  */
 export function formatBuildError(message: string): HmrRnErrorBody {
-  const match = message.match(ZNTC_LOCATION_RE);
+  const match = message.match(LINE_LOCATION_RE) ?? message.match(ZNTC_LOCATION_RE);
   const errors: HmrRnErrorEntry[] = match
     ? [
         {

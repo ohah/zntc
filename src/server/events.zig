@@ -207,26 +207,6 @@ pub fn writeJsonEscaped(w: anytype, s: []const u8) !void {
     }
 }
 
-pub fn buildErrorJsonFromDiagnostics(allocator: std.mem.Allocator, diags: anytype) ![]const u8 {
-    // 0.16: ArrayList.writer 제거 → Io.Writer.Allocating (writeJsonEscaped 가
-    // *Io.Writer 를 그대로 받음). toOwnedSlice 가 소유권 이관.
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    const w = &aw.writer;
-
-    try w.writeAll("{\"type\":\"error\",\"errors\":[");
-    for (diags, 0..) |d, i| {
-        if (i > 0) try w.writeByte(',');
-        try w.writeAll("{\"file\":\"");
-        try writeJsonEscaped(w, d.file_path);
-        try w.writeAll("\",\"message\":\"");
-        try writeJsonEscaped(w, d.message);
-        try w.writeAll("\"}");
-    }
-    try w.writeAll("]}");
-    return try aw.toOwnedSlice();
-}
-
 // ============================================================
 // SSE / JSON 헬퍼 테스트
 // ============================================================

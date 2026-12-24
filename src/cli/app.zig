@@ -228,7 +228,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .asset_names = opts.asset_names,
                 .asset_inline_limit = opts.asset_inline_limit,
             }) catch |err| {
-                try stderr.print("zntc build: app build failed: {}\n", .{err});
+                // The bundler has already printed what is wrong with the source.
+                if (err != error.BundleFailed) try stderr.print("zntc build: app build failed: {}\n", .{err});
                 std.process.exit(1);
             };
             try stderr.print("[build] wrote {d} files to {s}\n", .{ written, outdir });

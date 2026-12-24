@@ -92,6 +92,8 @@ pub const AppBuildOptions = struct {
     /// 통해 전달. 비어 있으면 plugin 없는 build. bundle pipeline 의 Bundler.init 에
     /// 그대로 전달 (#2538 4-4 PR-1).
     plugins: []const Plugin = &.{},
+    /// Receives the errors behind `error.BundleFailed`. Without it they go to stderr.
+    failure: ?*std.ArrayList(u8) = null,
 };
 
 pub const AppDevPrepareOptions = struct {
@@ -327,7 +329,10 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     var result = try bundler.bundle(io);
     defer result.deinit(allocator);
     if (result.hasErrors()) {
-        printAppBundleDiagnostics(result.getDiagnostics());
+        var own: std.ArrayList(u8) = .empty;
+        defer own.deinit(allocator);
+        try writeBundleErrors(allocator, opts.failure orelse &own, result.getDiagnostics());
+        if (opts.failure == null) std.debug.print("{s}", .{own.items});
         return error.BundleFailed;
     }
 
@@ -996,20 +1001,22 @@ fn isJavaScriptOutput(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".js") or std.mem.endsWith(u8, path, ".mjs");
 }
 
-fn printAppBundleDiagnostics(diags: []const bundler_mod.BundleResult.OwnedDiagnostic) void {
-    // 0.16: threaded io 없이 stderr 진단 출력 — std.debug.print (debug_io, fd 2 직접).
-    for (diags) |d| {
+/// `zntc --bundle` prints the same shape: code, message, place, hint and documentation.
+fn writeBundleErrors(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    diags: []const bundler_mod.BundleResult.OwnedDiagnostic,
+) !void {
+    for (diags) |*d| {
         if (d.severity != .@"error") continue;
-        const where = if (d.file_path.len > 0) d.file_path else "<input>";
-        // main.zig CLI 진단과 동일하게 [ZNTCxxxx] + docs URL 노출.
-        if (rich_diagnostic.bundlerErrorCode(d.code)) |zc| {
-            std.debug.print("[{s}] error: {s}\n  at {s}\n", .{ zc.format(), d.message, where });
-            if (d.suggestion) |s| std.debug.print("  hint: {s}\n", .{s});
-            std.debug.print("  docs: {s}\n", .{zc.docsUrl()});
-        } else {
-            std.debug.print("error[{s}]: {s}\n  at {s}\n", .{ @tagName(d.code), d.message, where });
-            if (d.suggestion) |s| std.debug.print("  hint: {s}\n", .{s});
-        }
+        const code = rich_diagnostic.bundlerErrorCode(d.code);
+        if (code) |zc|
+            try out.print(allocator, "[{s}] error: {s}\n", .{ zc.format(), d.message })
+        else
+            try out.print(allocator, "error[{s}]: {s}\n", .{ @tagName(d.code), d.message });
+        if (d.file_path.len > 0) try out.print(allocator, "  at {f}\n", .{d.place()});
+        if (d.suggestion) |s| try out.print(allocator, "  hint: {s}\n", .{s});
+        if (code) |zc| try out.print(allocator, "  docs: {s}\n", .{zc.docsUrl()});
     }
 }
 

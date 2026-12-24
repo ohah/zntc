@@ -143,6 +143,35 @@ test "fatal worker parser publication preserves isolated source diagnostics and 
     }
 }
 
+test "a failed build describes its errors with file, line and column" {
+    const helpers = @import("test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.mjs", "import './broken.mjs';\n  import './ghost.mjs';\n");
+    try helpers.writeFile(tmp.dir, "broken.mjs", "const ok = 1;\n  const = 2;\n");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    const broken = try helpers.absPath(&tmp, "broken.mjs");
+    defer a.free(broken);
+    var bundler = Bundler.init(a, .{ .entry_points = &.{entry}, .format = .esm });
+    defer bundler.deinit();
+    const result = try bundler.bundle(std.testing.io);
+    defer result.deinit(a);
+    const text = try result.describeErrors(a);
+    defer a.free(text);
+    const syntax = try std.fmt.allocPrint(a, "{s}:2:9: Binding pattern expected", .{broken});
+    defer a.free(syntax);
+    const missing = try std.fmt.allocPrint(a, "{s}:2:10: Cannot resolve module (./ghost.mjs)", .{entry});
+    defer a.free(missing);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var found: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, syntax) or std.mem.eql(u8, line, missing)) found += 1;
+    }
+    try std.testing.expectEqual(2, found);
+}
+
 test "worker parser diagnostics match ordinary source policy" {
     const helpers = @import("test_helpers.zig");
     inline for (.{ false, true }) |recoverable| {

@@ -111,7 +111,13 @@ export const HMR_WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 interface RawError {
   text?: unknown;
   message?: unknown;
-  location?: { file?: unknown };
+  location?: { file?: unknown; line?: unknown; column?: unknown };
+}
+
+/** `file:line:column` as editors write it. A location counts its columns from zero. */
+export function formatErrorPlace(file: string, line?: unknown, column?: unknown): string {
+  if (!file || typeof line !== 'number') return file;
+  return `${file}:${line}:${(typeof column === 'number' ? column : 0) + 1}`;
 }
 
 export function normalizeHmrErrors(errors: readonly unknown[] | unknown): HmrError[] {
@@ -120,7 +126,8 @@ export function normalizeHmrErrors(errors: readonly unknown[] | unknown): HmrErr
   }
   return errors.map((error: unknown) => {
     const e = (error ?? {}) as RawError;
-    const file = typeof e.location?.file === 'string' ? e.location.file : '';
+    const at = e.location;
+    const file = typeof at?.file === 'string' ? formatErrorPlace(at.file, at.line, at.column) : '';
     const message = String(e.text ?? e.message ?? error);
     return { file, message };
   });

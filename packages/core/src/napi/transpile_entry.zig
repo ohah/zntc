@@ -2,6 +2,7 @@ const std = @import("std");
 const zntc_lib = @import("zntc_lib");
 const transpile_mod = zntc_lib.transpile;
 const Scanner = zntc_lib.lexer.Scanner;
+const Diagnostic = zntc_lib.diagnostic.Diagnostic;
 const rich_diagnostic = zntc_lib.rich_diagnostic;
 const diagnostic_renderer = zntc_lib.diagnostic_renderer;
 const napi_render_opts: diagnostic_renderer.RenderOptions = .{ .color = false, .unicode = true };
@@ -16,6 +17,33 @@ const getStringArg = common.getStringArg;
 const getStringArgAllowEmpty = common.getStringArgAllowEmpty;
 const setUint32Prop = common.setUint32Prop;
 const setStringProp = common.setStringProp;
+
+/// Code frames of the errors behind a failed transpile. The callback runs on the calling
+/// thread, before the scanner and its line table are released.
+threadlocal var failure_frames: std.ArrayList(u8) = .empty;
+
+fn collectFailureFrames(
+    source: []const u8,
+    file_path: []const u8,
+    scanner: *const Scanner,
+    errors: []const Diagnostic,
+) void {
+    var aw: std.Io.Writer.Allocating = .fromArrayList(native_alloc, &failure_frames);
+    defer failure_frames = aw.toArrayList();
+    const source_info: rich_diagnostic.SourceInfo = .{ .source = source, .line_offsets = scanner.line_offsets.items };
+    diagnostic_renderer.renderAll(&aw.writer, errors[0..@min(errors.len, 10)], source_info, file_path, napi_render_opts) catch {};
+}
+
+/// The error name stays first so that a caller can still tell the kinds apart.
+fn throwTranspileError(env: c.napi_env, err: transpile_mod.TranspileError) c.napi_value {
+    const name = transpile_mod.transpileErrorMessage(err);
+    const frames = std.mem.trimEnd(u8, failure_frames.items, "\n");
+    if (frames.len == 0) return throwError(env, name.ptr);
+    const message = std.fmt.allocPrintSentinel(native_alloc, "{s}\n{s}", .{ name, frames }, 0) catch
+        return throwError(env, name.ptr);
+    defer native_alloc.free(message);
+    return throwError(env, message.ptr);
+}
 
 /// transpile(source, filename, optionsJson, cache?)
 /// optionsJson: ConfigOptionsDto JSON payload (camelCase 키)
@@ -85,9 +113,9 @@ pub fn napiTranspile(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
     }
 
     // 트랜스파일 실행
-    var result = transpile_mod.transpile(native_alloc, source, filename, options) catch |err| {
-        return throwError(env, transpile_mod.transpileErrorMessage(err).ptr);
-    };
+    defer failure_frames.clearAndFree(native_alloc);
+    var result = transpile_mod.transpileWithCallback(native_alloc, source, filename, options, &collectFailureFrames) catch |err|
+        return throwTranspileError(env, err);
     defer result.deinit(native_alloc);
 
     // JS 결과 객체 생성: { code: string, map?: string }

@@ -18,6 +18,23 @@ describe('CLI: bundle errors', () => {
     const { exitCode } = runCli(['--bundle', '/nonexistent/entry.ts']);
     expect(exitCode).toBe(1);
   });
+
+  test('errors say on which line they are', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'zntc-cli-lines-'));
+    try {
+      writeFileSync(join(cwd, 'syntax.ts'), 'const ok = 1;\n  const = 2;\n');
+      const syntax = runCli(['bundle', 'syntax.ts'], { cwd });
+      expect(syntax.exitCode).toBe(1);
+      expect(syntax.stderr).toMatch(/syntax\.ts:2:9: Binding pattern expected/);
+
+      writeFileSync(join(cwd, 'missing.ts'), '\nimport { x } from "./ghost";\nconsole.log(x);\n');
+      const missing = runCli(['bundle', 'missing.ts'], { cwd });
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toMatch(/missing\.ts:2:\d+: Cannot resolve.*\.\/ghost/);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 /**

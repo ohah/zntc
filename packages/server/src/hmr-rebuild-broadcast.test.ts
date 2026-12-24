@@ -73,6 +73,15 @@ describe('broadcastRebuildEvent', () => {
     expect(errors[1].message).toBe('parse error 2');
   });
 
+  test('the overlay gets the line of a failed and of a partial build', () => {
+    const errors = [{ file: '/src/a.ts', message: 'bad', line: 4, column: 2 }];
+    for (const success of [false, true]) {
+      const { ch, client } = attach();
+      broadcastRebuildEvent(ch, { success, errors, error: '/src/a.ts:4:3: bad' });
+      expect(parsed(client)[0]!.errors).toEqual([{ file: '/src/a.ts:4:3', message: 'bad' }]);
+    }
+  });
+
   test('success=false 인데 error 문자열 없음 → fallback 메시지', () => {
     const { ch, client } = attach();
     const outcome = broadcastRebuildEvent(ch, { success: false });

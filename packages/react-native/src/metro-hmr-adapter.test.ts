@@ -135,6 +135,14 @@ describe('formatBuildError — Metro 호환 BuildError body 변환 (#2605 audit)
     });
   });
 
+  test('a path at the start of a line may contain spaces', () => {
+    const at = (text: string) => formatBuildError(text).errors[0]?.filename;
+    expect(at('/Users/me/My App/src/a.ts:1:2: x')).toBe('/Users/me/My App/src/a.ts');
+    expect(at('C:\\My App\\a.tsx:1:2: x')).toBe('C:\\My App\\a.tsx');
+    expect(at('Build failed\n/My App/package.json:1:2: x')).toBe('/My App/package.json');
+    expect(at('/src/a.ts: no line\n/src/b.mts:1:2: x')).toBe('/src/b.mts');
+  });
+
   test('.tsx / .jsx / .mjs 다양한 ext 매칭', () => {
     expect(formatBuildError('a/b.tsx:1:2: x').errors[0]?.filename).toBe('a/b.tsx');
     expect(formatBuildError('a/b.jsx:1:2: x').errors[0]?.filename).toBe('a/b.jsx');

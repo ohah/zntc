@@ -7,6 +7,7 @@ import {
   createDevHttpServer,
   type DevHttpServerHandle,
 } from './http-server.ts';
+import { formatBuildErrors } from './build-errors.ts';
 import { createHmrBridge, type HmrBridge } from './hmr-bridge.ts';
 import { logBundle, logError, logInfo, printZntcRnBanner } from './logger.ts';
 import { loadCliServerApi } from './middleware/cli-server-api.ts';
@@ -99,7 +100,23 @@ export async function serveRn(
         forwardClientLogs: options.bundle.extra?.forwardClientLogs,
       })
     : undefined;
-  const platforms = createPlatformStateRegistry(options, hmrBridge?.callbacks);
+  // A platform is also started by its first request, long after the server came up.
+  const platforms = createPlatformStateRegistry(options, {
+    onReady(state, event) {
+      if (extras.silent) return;
+      if (state.buildError) {
+        logBundle('failed', state.platform, options.bundle.entry, state.buildError);
+      } else if (event.errors?.length) {
+        logError(`Build error [${state.platform}]: ${formatBuildErrors(event.errors)}`);
+      }
+    },
+    onRebuild(state, event) {
+      if (hmrBridge) hmrBridge.callbacks.onRebuild?.(state, event);
+      else if (!event.success && !extras.silent) {
+        logError(`Build failed [${state.platform}]: ${state.buildError}`);
+      }
+    },
+  });
 
   // #RN-bun-hmr — Bun 에선 node:http 의 수동 WS upgrade(socket.write 101)가
   // 깨져 /hot 이 연결 안 됨. Bun.serve 의 native WebSocket 경로로 분기한다.
@@ -118,19 +135,15 @@ export async function serveRn(
   const buildStart = Date.now();
   const firstState = platforms.getOrCreate(options.bundle.rnPlatform);
   await waitForBuild(firstState);
-  if (!extras.silent) {
-    if (firstState.buildError) {
-      logBundle('failed', options.bundle.rnPlatform, options.bundle.entry, firstState.buildError);
-    } else if (firstState.bundle !== null) {
-      const sizeKB = (Buffer.byteLength(firstState.bundle) / 1024).toFixed(1);
-      const buildMs = Date.now() - buildStart;
-      logBundle(
-        'done',
-        options.bundle.rnPlatform,
-        options.bundle.entry,
-        `(${firstState.fileCount} files, ${sizeKB} KB, ${buildMs}ms)`,
-      );
-    }
+  if (!extras.silent && !firstState.buildError && firstState.bundle !== null) {
+    const sizeKB = (Buffer.byteLength(firstState.bundle) / 1024).toFixed(1);
+    const buildMs = Date.now() - buildStart;
+    logBundle(
+      'done',
+      options.bundle.rnPlatform,
+      options.bundle.entry,
+      `(${firstState.fileCount} files, ${sizeKB} KB, ${buildMs}ms)`,
+    );
   }
 
   const terminalCleanup = setupTerminalActions(

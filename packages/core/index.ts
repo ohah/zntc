@@ -1475,13 +1475,24 @@ export type BuildOptions =
       browserslist?: string | string[];
     });
 
+export interface WatchErrorEntry {
+  file: string;
+  message: string;
+  /** One-based line, when the error has a place in the source. */
+  line?: number;
+  /** Zero-based UTF-8 byte column. */
+  column?: number;
+}
+
 export interface WatchReadyEvent {
   /** Compiler diagnostics prevented publication. The watcher remains active. */
   hasBlockingErrors?: boolean;
   /** Initial output could not be written. The watcher remains active. */
   outputError?: string;
+  /** Why nothing was published, one error per line. Set with hasBlockingErrors. */
+  error?: string;
   /** Compiler diagnostics are independent of disk I/O. */
-  errors?: Array<{ file: string; message: string }>;
+  errors?: WatchErrorEntry[];
   cssModules?: string[];
   files: number;
   bytes: number;
@@ -1513,14 +1524,14 @@ export interface WatchRebuildEvent {
   assets?: string[];
   cssModules?: string[];
   success: boolean;
-  /** Single error tag from native `@errorName(err)` (catch path). */
+  /** Why the rebuild failed, one error per line as `file:line:column: message`. */
   error?: string;
   /**
    * #3799 — Multiple error diagnostics from bundler (success-but-errors path). When the
    * bundler 자체가 throw 하지 않고 success-결과를 반환했지만 diagnostics 에 error severity
-   * 가 있는 경우 채워진다. `error` (single tag) 와 별개 — `errors` 가 있으면 우선 사용.
+   * 가 있는 경우 채워진다. `error` 는 같은 내용을 글로 옮긴 것 — `errors` 가 있으면 우선 사용.
    */
-  errors?: Array<{ file: string; message: string }>;
+  errors?: WatchErrorEntry[];
   changed?: string[];
   graphChanged?: boolean;
   updates?: Array<{

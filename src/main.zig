@@ -337,6 +337,53 @@ fn publishBundle(
     return .{ .bytes = bytes };
 }
 
+/// 진단 메시지 출력 (log-level 필터링)
+fn printDiagnostics(stderr: *std.Io.Writer, result: *const lib.bundler.BundleResult, log_level: @FieldType(cli_options.CliOptions, "log_level")) !void {
+    if (log_level == .silent) return;
+    for (result.getDiagnostics()) |*d| {
+        // log-level에 따른 필터링:
+        // error: error만, warning: error+warning, info/debug/verbose: 전부
+        const show = switch (log_level) {
+            .silent => false,
+            .@"error" => d.severity == .@"error",
+            .warning => d.severity == .@"error" or d.severity == .warning,
+            .info, .debug, .verbose => true,
+        };
+        if (!show) continue;
+
+        const sev_str: []const u8 = switch (d.severity) {
+            .@"error" => "error",
+            .warning => "warning",
+            .info => "info",
+        };
+        // 전용 ZNTC 코드가 있으면 `[ZNTCxxxx] sev: file: msg` + docs URL 로
+        // 렌더(transpile 진단과 동일하게 코드/문서 링크 노출). 아직 코드가
+        // 없는 진단은 기존 `[sev] file: msg` 평문 유지.
+        const zntc_code = lib.rich_diagnostic.bundlerErrorCode(d.code);
+        if (zntc_code) |zc| {
+            try stderr.print("[{s}] {s}: {f}: {s}\n", .{ zc.format(), sev_str, d.place(), d.message });
+        } else {
+            try stderr.print("[{s}] {f}: {s}\n", .{ sev_str, d.place(), d.message });
+        }
+        // (#3986) suggestion 은 *교정된 이름*이 아니라 unresolved specifier 또는
+        // 조언 문장(producer 가 record.specifier / 전체 문장을 넣음)이다. ZNTC 엔
+        // typo-detector 가 없어 'did you mean' 프레이밍은 항상 오도였다. app
+        // bundle 진단(app/build.zig:719 `hint:`)과 동일하게 중립 hint 로 렌더.
+        if (d.suggestion) |s| try stderr.print("  hint: {s}\n", .{s});
+        if (zntc_code) |zc| {
+            try stderr.print("  docs: {s}\n", .{zc.docsUrl()});
+        }
+    }
+}
+
+/// The `error` of a --watch-json event.
+fn writeFailureJson(allocator: std.mem.Allocator, stdout: *std.Io.Writer, result: *const lib.bundler.BundleResult, message: []const u8) !void {
+    if (!publication.hasBlockingError(result)) return watch_cli.writeJsonString(stdout, message);
+    const text = try result.describeErrors(allocator);
+    defer allocator.free(text);
+    try watch_cli.writeJsonString(stdout, text);
+}
+
 /// Both cold and incremental builds use the same file layout. Keep stdout
 /// (including the NDJSON channel) and human-readable status in the CLI.
 fn writeBundle(
@@ -447,6 +494,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "bench")) {
         return bench_command.run(allocator, io, args[2..]);
     }
+    // `zntc bundle <entry>` is `zntc --bundle <entry>`. A directory of that name is `./bundle`.
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "bundle")) args[1] = "--bundle";
     if (args.len >= 2) {
         if (app_command.parseCommandName(args[1])) |command| {
             var app_opts = app_command.parseArgs(allocator, io, command, args[2..]) catch |err| switch (err) {
@@ -494,8 +543,6 @@ fn runCliSession(
     watch_outputs: *WatchOutputs,
     reload: bool,
 ) !void {
-    // `zntc bundle <entry>` is `zntc --bundle <entry>`. A directory of that name is `./bundle`.
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "bundle")) args[1] = "--bundle";
     const io = threaded.io();
     var options_arena = std.heap.ArenaAllocator.init(allocator);
     defer options_arena.deinit();
@@ -1034,49 +1081,7 @@ fn runCliSession(
         };
         defer result.deinit(allocator);
 
-        // 진단 메시지 출력 (log-level 필터링)
-        if (opts.log_level != .silent) {
-            for (result.getDiagnostics()) |d| {
-                // log-level에 따른 필터링:
-                // error: error만, warning: error+warning, info/debug/verbose: 전부
-                const show = switch (opts.log_level) {
-                    .silent => false,
-                    .@"error" => d.severity == .@"error",
-                    .warning => d.severity == .@"error" or d.severity == .warning,
-                    .info, .debug, .verbose => true,
-                };
-                if (!show) continue;
-
-                const sev_str: []const u8 = switch (d.severity) {
-                    .@"error" => "error",
-                    .warning => "warning",
-                    .info => "info",
-                };
-                // 전용 ZNTC 코드가 있으면 `[ZNTCxxxx] sev: file: msg` + docs URL 로
-                // 렌더(transpile 진단과 동일하게 코드/문서 링크 노출). 아직 코드가
-                // 없는 진단은 기존 `[sev] file: msg` 평문 유지.
-                const zntc_code = lib.rich_diagnostic.bundlerErrorCode(d.code);
-                if (zntc_code) |zc| {
-                    if (d.line != null and d.column != null)
-                        try stderr.print("[{s}] {s}: {s}:{d}:{d}: {s}\n", .{ zc.format(), sev_str, d.file_path, d.line.?, d.column.? + 1, d.message })
-                    else
-                        try stderr.print("[{s}] {s}: {s}: {s}\n", .{ zc.format(), sev_str, d.file_path, d.message });
-                } else {
-                    if (d.line != null and d.column != null)
-                        try stderr.print("[{s}] {s}:{d}:{d}: {s}\n", .{ sev_str, d.file_path, d.line.?, d.column.? + 1, d.message })
-                    else
-                        try stderr.print("[{s}] {s}: {s}\n", .{ sev_str, d.file_path, d.message });
-                }
-                // (#3986) suggestion 은 *교정된 이름*이 아니라 unresolved specifier 또는
-                // 조언 문장(producer 가 record.specifier / 전체 문장을 넣음)이다. ZNTC 엔
-                // typo-detector 가 없어 'did you mean' 프레이밍은 항상 오도였다. app
-                // bundle 진단(app/build.zig:719 `hint:`)과 동일하게 중립 hint 로 렌더.
-                if (d.suggestion) |s| try stderr.print("  hint: {s}\n", .{s});
-                if (zntc_code) |zc| {
-                    try stderr.print("  docs: {s}\n", .{zc.docsUrl()});
-                }
-            }
-        }
+        try printDiagnostics(stderr, &result, opts.log_level);
 
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
@@ -1137,7 +1142,7 @@ fn runCliSession(
                 }
                 if (initial.failure) |message| {
                     try stdout.writeAll(",\"success\":false,\"error\":");
-                    try watch_cli.writeJsonString(stdout, message);
+                    try writeFailureJson(allocator, stdout, &result, message);
                 }
                 try stdout.writeAll("}\n");
             } else {
@@ -1192,11 +1197,16 @@ fn runCliSession(
                 var publish_opts = opts;
                 if (requested_outdir == null and watch_config.source != null) publish_opts.output_dir = watch_config.out_dir;
                 const published = try publishBundle(allocator, io, &publish_opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
+                // An unresolved import does not stop the output, so it has to be reported on its own.
+                if (rebuild_result.hasErrors() and opts.log_level != .silent)
+                    try printDiagnostics(stderr, &rebuild_result, .@"error");
                 if (published.failure) |message| {
                     if (opts.watch_json) {
                         try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
-                        try watch_cli.writeJsonString(stdout, message);
+                        try writeFailureJson(allocator, stdout, &rebuild_result, message);
                         try stdout.writeAll("}\n");
+                    } else if (opts.log_level != .silent and publication.hasBlockingError(&rebuild_result)) {
+                        try stderr.writeAll("[watch] Rebuild failed\n");
                     } else {
                         try stderr.print("[watch] Rebuild failed: {s}\n", .{message});
                     }

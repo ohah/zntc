@@ -7,6 +7,7 @@ import {
   runZntc,
   spawnWatchJson,
   waitForNdjsonLines,
+  ZNTC_BIN,
 } from './helpers';
 import { join } from 'node:path';
 import {
@@ -64,6 +65,41 @@ test('split entry names cannot escape the requested output directory', async () 
     await cleanup();
   }
 });
+
+test('--watch reports the errors of a rebuild, with and without output', async () => {
+  const { dir, cleanup } = await createFixture({ 'entry.ts': 'console.log(1);' });
+  const entry = join(dir, 'entry.ts');
+  const proc = Bun.spawn([ZNTC_BIN, 'bundle', entry, '--watch', '-o', join(dir, 'out.js')], {
+    stdout: 'ignore',
+    stderr: 'pipe',
+  });
+  let stderr = '';
+  const reading = (async () => {
+    for await (const chunk of proc.stderr) stderr += new TextDecoder().decode(chunk);
+  })();
+  const waitForLog = async (text: string) => {
+    const deadline = Date.now() + 10000;
+    while (!stderr.includes(text) && Date.now() < deadline) await Bun.sleep(20);
+    expect(stderr).toContain(text);
+  };
+  try {
+    await waitForLog('Watching');
+    await Bun.sleep(60);
+    writeFileSync(entry, 'const ok = 1;\n  const = 2;\n');
+    await waitForLog('entry.ts:2:9: Binding pattern expected');
+    await waitForLog('Rebuild failed');
+    await Bun.sleep(60);
+    // Written out, but the import fails where it runs.
+    writeFileSync(entry, 'import "./ghost";\nconsole.log(2);\n');
+    await waitForLog('entry.ts:1:8: Cannot resolve module');
+    await waitForLog('hint: ./ghost');
+    expect(readFileSync(join(dir, 'out.js'), 'utf8')).toContain('console.log(2)');
+  } finally {
+    proc.kill();
+    await reading;
+    await cleanup();
+  }
+}, 30000);
 
 describe('--watch-json', () => {
   test('does not create a missing watch config as its own output', async () => {
@@ -376,7 +412,7 @@ describe('--watch-json', () => {
       try {
         const [ready] = await waitForNdjsonLines(events, 1, tail);
         expect(ready).toMatchObject({ type: 'ready', bytes: 0, success: false });
-        expect(ready.error).toContain('No matching export "value"');
+        expect(ready.error).toContain('entry.js:1:10: No matching export "value"');
         expect(readOutputs()).toEqual(previous);
         const rebuild = async (index: number, source: string) => {
           await Bun.sleep(60);
@@ -392,7 +428,7 @@ describe('--watch-json', () => {
         expect(JSON.parse(good[2]).inputs).toBeDefined();
         const failed = await rebuild(2, invalid);
         expect(failed).toMatchObject({ type: 'rebuild', success: false });
-        expect(failed.error).toContain('No matching export "value"');
+        expect(failed.error).toContain('entry.js:1:10: No matching export "value"');
         expect(readOutputs()).toEqual(good);
         const recovered = await rebuild(3, 'export const value = "RECOVERED";');
         expect(recovered.success).toBe(true);
