@@ -112,6 +112,11 @@ pub fn cloneWorkletMethod(self: anytype, method: ast.NodeIndex, to: ScopeId) std
     return cloneImpl(self, &.{method}, parent, to, &.{}, .worklet_method);
 }
 
+/// Members of an object that stays in place, copied under the function `to` that rebuilds it.
+pub fn cloneWorkletMembers(self: anytype, members: []const ast.NodeIndex, from: ScopeId, to: ScopeId) std.mem.Allocator.Error!core.Result {
+    return cloneImpl(self, members, from, to, &.{}, .worklet_method);
+}
+
 fn cloneImpl(self: anytype, roots: []const ast.NodeIndex, from: ScopeId, to: ScopeId, boundary_bindings: []const core.BoundaryBinding, mode: CloneMode) std.mem.Allocator.Error!core.Result {
     var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer owners.deinit(self.allocator);
@@ -278,6 +283,10 @@ fn cloneImpl(self: anytype, roots: []const ast.NodeIndex, from: ScopeId, to: Sco
         if (editor.node_scope_provenance.get(source_node)) |source| {
             var copied = source;
             copied.scope = result.scope(source.scope);
+            // A class copy records these through its registered creator instead.
+            if (mode == .worklet_method) if (source.source_external) |origin| {
+                copied.source_external = try @import("../semantic/source_external_origin.zig").copiedRead(self.allocator, origin, node, source.source_node, source.scope, copied.scope, editor.scopes.items, editor.scope_history.epoch());
+            };
             try editor.node_scope_provenance.put(self.allocator, node, copied);
             try self.transformed_node_scope_provenance.put(self.allocator, node, copied);
             self.node_scope_provenance_changed = true;

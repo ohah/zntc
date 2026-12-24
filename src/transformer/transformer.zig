@@ -1520,6 +1520,7 @@ pub const Transformer = struct {
     pub const relocateNodeScopeProvenance = @import("transformer/semantic_edit.zig").relocateNodeScopeProvenance;
     pub const reparentGeneratedBodyScopes = @import("transformer/semantic_edit.zig").reparentGeneratedBodyScopes;
     pub const ensureSymbolDeclaration = @import("transformer/semantic_edit.zig").ensureSymbolDeclaration;
+    pub const recordCopiedRead = @import("transformer/semantic_edit.zig").recordCopiedRead;
     pub const materializeDefaultExportFacade = @import("transformer/semantic_edit.zig").materializeDefaultExportFacade;
     pub const reanchorRenamedSourceBinding = @import("transformer/semantic_edit.zig").reanchorRenamedSourceBinding;
     pub const ensureSymbolDeclarationAtNode = @import("transformer/semantic_edit.zig").ensureSymbolDeclarationAtNode;

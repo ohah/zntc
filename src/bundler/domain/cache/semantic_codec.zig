@@ -43,7 +43,7 @@ pub const MAGIC: u32 = 0x5A53454D; // "ZSEM"
 // v49: class-key, Worklet, enum-member and explicit-drop proofs share one wire layout.
 // v55: class-key sources also record decorator reads and the slot of their key.
 // v56: a generator's class header reads name the expression that holds them.
-pub const FORMAT_VERSION: u32 = 56;
+pub const FORMAT_VERSION: u32 = 57;
 const HEADER_LEN: usize = 16;
 
 /// `?u32`(symbol_ids) 의 null 표식. 값은 symbols 배열 인덱스라 maxInt 에 도달하지 않으므로
@@ -295,7 +295,7 @@ comptime {
     const scope_move_fields = [_][]const u8{ "node", "source_node", "from", "to", "from_frame", "to_frame", "reason", "elision", "static_block", "generator", "class_heritage", "class_initializer", "class_key", "worklet_clone", "frame_epoch" };
     if (@typeInfo(ScopeMove).@"struct".field_names.len != scope_move_fields.len) @compileError("source scope move fields changed; update codec/version");
     for (scope_move_fields, @typeInfo(ScopeMove).@"struct".field_names) |expected, actual| if (!std.mem.eql(u8, expected, actual)) @compileError("source scope move wire order changed; update codec/version");
-    if (std.enums.values(@FieldType(ScopeMove, "reason")).len != 8) @compileError("source scope move reason changed; update codec/version");
+    if (std.enums.values(@FieldType(ScopeMove, "reason")).len != 9) @compileError("source scope move reason changed; update codec/version");
     const WorkletClone = @import("../../../semantic/source_external_origin.zig").WorkletClassClone;
     const worklet_clone_fields = [_][]const u8{ "creator_index", "source_owner", "target_owner", "source_execution", "target_execution", "source_leaf", "target_leaf" };
     if (@typeInfo(WorkletClone).@"struct".field_names.len != worklet_clone_fields.len) @compileError("worklet clone wire fields changed; update codec/version");

@@ -44,7 +44,7 @@ pub const ScopeMove = struct {
     to: scope.ScopeId,
     from_frame: scope.Scope,
     to_frame: scope.Scope,
-    reason: enum(u32) { lowerer_scope_relocation, empty_arrow_scope_elision, static_block_environment_transfer, generator_environment_transfer, class_heritage_evaluation, class_initializer_environment_transfer, class_key_evaluation, worklet_class_clone },
+    reason: enum(u32) { lowerer_scope_relocation, empty_arrow_scope_elision, static_block_environment_transfer, generator_environment_transfer, class_heritage_evaluation, class_initializer_environment_transfer, class_key_evaluation, worklet_class_clone, copied_read },
     elision: ?EmptyArrowElision = null,
     static_block: ?StaticBlockTransfer = null,
     generator: ?@import("generator_environment_transfer.zig").Transfer = null,
@@ -119,6 +119,8 @@ pub fn validate(
             const actual_source = (@import("scope_frame_history.zig").Owner.capture(tree, source_jsx.node) catch return false) orelse return false;
             if (!std.meta.eql(actual_source, source_jsx)) return false;
         } else if (node.tag != origin.tag and
+            // A closure object only reads the name, also when the function assigns it.
+            !(origin.tag == .assignment_target_identifier and node.tag == .identifier_reference and isCopiedRead(origin)) and
             // `zz ??= 1` is emitted as a read and a write; the read reuses the target's name.
             !(origin.tag == .assignment_target_identifier and node.tag == .identifier_reference and origin.flags.read and !origin.flags.write)) return false;
         if (!std.meta.eql(node.data.string_ref, origin.name) or !std.meta.eql(node.span, origin.span)) return false;
@@ -149,6 +151,14 @@ pub fn validate(
                     clone_leaf = transfer.target_leaf.node;
                     current_execution = transfer.target_execution;
                     saw_clone = true;
+                },
+                .copied_read => {
+                    if (move.elision != null or move.static_block != null or move.generator != null or move.class_heritage != null or
+                        entry.value_ptr.with_environment or
+                        !descendantAt(history, move.from, current_execution, move.frame_epoch, scopes.len) or
+                        !copySeesOriginalBindings(history, move, scopes.len)) return false;
+                    current_execution = enclosingAt(history, move.to, move.frame_epoch, scopes.len) orelse return false;
+                    clone_leaf = move.node;
                 },
                 .lowerer_scope_relocation => {
                     if (move.elision != null or move.static_block != null or move.generator != null or move.class_heritage != null or move.class_initializer != null) return false;
@@ -333,6 +343,33 @@ pub fn classKey(a: @import("std").mem.Allocator, origin: Origin, node: ast.NodeI
     const moves = @constCast(next.scope_moves);
     moves[moves.len - 1].reason = .class_key_evaluation;
     moves[moves.len - 1].class_key = transfer;
+    return next;
+}
+
+fn isCopiedRead(origin: Origin) bool {
+    for (origin.scope_moves) |move| if (move.reason == .copied_read) return true;
+    return false;
+}
+
+/// The original read found its name in no scope around it. A copy finds nothing either if
+/// each scope around it also surrounds the original, or was created by the transform:
+/// those hold copies of the original's scopes and names chosen to be unused.
+fn copySeesOriginalBindings(history: *const @import("scope_frame_history.zig").Index, move: ScopeMove, count: usize) bool {
+    var current = move.to;
+    var fuel = count + 1;
+    while (!current.isNone() and fuel > 0) : (fuel -= 1) {
+        if (current.toIndex() < history.history.source_scopes.len and
+            !descendantAt(history, move.from, current, move.frame_epoch, count)) return false;
+        current = (history.frameAt(current, move.frame_epoch) orelse return false).parent;
+    }
+    return current.isNone();
+}
+
+/// `node` is a further read of the name `source_node` reads, placed in `to`.
+pub fn copiedRead(a: @import("std").mem.Allocator, origin: Origin, node: ast.NodeIndex, source_node: ast.NodeIndex, from: scope.ScopeId, to: scope.ScopeId, scopes: []const scope.Scope, frame_epoch: u32) !Origin {
+    const next = try moved(a, origin, node, source_node, from, to, scopes, frame_epoch);
+    if (from == to) return next;
+    @constCast(next.scope_moves)[next.scope_moves.len - 1].reason = .copied_read;
     return next;
 }
 

@@ -267,6 +267,17 @@ pub const SemanticEditor = struct {
     pub fn copyNodeScopeProvenance(self: *SemanticEditor, source: NodeIndex, target: NodeIndex) Error!void {
         const scope = self.node_scope_provenance.get(source) orelse return error.InvalidScope;
         if (!self.validScope(scope.scope) or target.isNone() or @backingInt(target) >= self.ast.nodes.items.len) return error.InvalidScope;
+    /// `recordNodeScopeProvenance` for a copy of a read whose original stays where it is.
+    pub fn recordCopiedRead(self: *SemanticEditor, node: NodeIndex, scope: ScopeId) Error!void {
+        if (!self.validScope(scope)) return error.InvalidScope;
+        var entry = self.node_scope_provenance.get(node) orelse return error.InvalidNode;
+        const origin = entry.source_external orelse return error.InvalidNode;
+        if (!self.validScope(entry.scope)) return error.InvalidScope;
+        entry.source_external = try @import("source_external_origin.zig").copiedRead(self.allocator, origin, node, entry.source_node, entry.scope, scope, self.scopes.items, self.scope_history.epoch());
+        entry.scope = scope;
+        try self.node_scope_provenance.put(self.allocator, node, entry);
+    }
+
         try self.node_scope_provenance.put(self.allocator, target, scope);
     }
 

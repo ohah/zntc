@@ -843,6 +843,18 @@ fn makeI32Literal(self: *Transformer, value: i32) Error!NodeIndex {
     });
 }
 
+/// Closure object values are fresh reads at the generated factory site.
+/// Preserve their exact semantic evidence as well as their SymbolId so
+/// coverage and downstream scope analysis see the use.
+fn makeClosureRead(self: *Transformer, name: Span, source: NodeIndex) Error!NodeIndex {
+    const ref = try self.makeIdentifierRefWithSymbol(name, source);
+    if (self.semantic_edit_enabled) {
+        try self.recordCopiedRead(ref, self.current_scope);
+        try self.trackUserReadFromBinding(ref, source, self.current_scope);
+    }
+    return ref;
+}
+
 fn buildClosureObject(self: *Transformer, closure_vars: []const ClosureVar) Error!NodeIndex {
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
@@ -879,19 +891,17 @@ fn buildClosureObject(self: *Transformer, closure_vars: []const ClosureVar) Erro
         // `<BaseClass>.<name>` 형태의 static_member_expression.
         const value = if (cv.class_factory_base) |base| blk: {
             // `<BaseClass>` — ref_idx 는 `new BaseClass()` 의 callee 라 그 클래스 심볼을 물려받는다.
-            const base_ref = try self.makeUserRefNamed(base, cv.ref_idx);
+            const callee = self.ast.getNode(cv.ref_idx);
+            const base_ref = if (self.getSymbolIdAt(cv.ref_idx) == null and callee.tag == .identifier_reference)
+                try makeClosureRead(self, callee.data.string_ref, cv.ref_idx)
+            else
+                try self.makeUserRefNamed(base, cv.ref_idx);
             const factory_ref = try es_helpers.makePropertyNameFromSpan(self, key_span);
             break :blk try self.addExtraNode(.static_member_expression, zero_span, &.{
                 @backingInt(base_ref), @backingInt(factory_ref), 0,
             });
         } else blk: {
-            const ref = try self.makeIdentifierRefWithSymbol(source_name_span, cv.ref_idx);
-            // Closure object values are fresh reads at the generated factory
-            // site. Preserve their exact semantic evidence as well as their
-            // SymbolId so coverage and downstream scope analysis see the use.
-            if (self.semantic_edit_enabled)
-                try self.trackUserReadFromBinding(ref, cv.ref_idx, self.current_scope);
-            break :blk ref;
+            break :blk try makeClosureRead(self, source_name_span, cv.ref_idx);
         };
         const prop = try self.ast.addNode(.{
             .tag = .object_property,

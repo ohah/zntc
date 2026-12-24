@@ -772,22 +772,26 @@ fn hasWorkletContextObjectMarker(t: *Transformer, node: Node) bool {
     while (i < list_len) : (i += 1) {
         const idx: NodeIndex = @fromBackingInt(@intCast(t.ast.extra_data.items[list_start + i]));
         if (idx.isNone()) continue;
-        const prop = t.ast.getNode(idx);
-        if (prop.tag != .object_property) continue;
-        const key_idx = prop.data.binary.left;
-        if (key_idx.isNone()) continue;
-        const key = t.ast.getNode(key_idx);
-        if (key.tag != .identifier_reference) continue;
-        const name = t.ast.getText(key.span);
-        if (std.mem.eql(u8, name, "__workletContextObject")) return true;
+        if (isWorkletContextObjectMarker(t, t.ast.getNode(idx))) return true;
     }
     return false;
+}
+
+fn isWorkletContextObjectMarker(t: *Transformer, member: Node) bool {
+    if (member.tag != .object_property) return false;
+    const key_idx = member.data.binary.left;
+    if (key_idx.isNone()) return false;
+    const key = t.ast.getNode(key_idx);
+    return key.tag == .identifier_reference and
+        std.mem.eql(u8, t.ast.getText(key.span), "__workletContextObject");
 }
 
 fn lowerWorkletContextObject(t: *Transformer, node: Node) !NodeIndex {
     const list_start = node.data.list.start;
     const list_len = node.data.list.len;
-    const zero_span = Span{ .start = 0, .end = 0 };
+
+    // 멤버를 방문하면 원본 노드의 스코프·참조 기록이 옮겨지므로 복사가 먼저다.
+    const factory = try buildContextObjectFactory(t, list_start, list_len);
 
     const scratch_top = t.scratch.items.len;
     defer t.scratch.shrinkRetainingCapacity(scratch_top);
@@ -797,31 +801,16 @@ fn lowerWorkletContextObject(t: *Transformer, node: Node) !NodeIndex {
         const child_raw = t.ast.extra_data.items[list_start + i];
         const child_idx: NodeIndex = @fromBackingInt(@intCast(child_raw));
         const prop = t.ast.getNode(child_idx);
-        var is_marker = false;
-        if (prop.tag == .object_property) {
-            const key = t.ast.getNode(prop.data.binary.left);
-            if (key.tag == .identifier_reference) {
-                const name = t.ast.getText(key.span);
-                is_marker = std.mem.eql(u8, name, "__workletContextObject");
-            }
-        }
-        if (!is_marker) {
+        if (!isWorkletContextObjectMarker(t, prop)) {
             const visited = try t.visitNode(child_idx);
             if (!visited.isNone()) try t.scratch.append(t.allocator, visited);
             continue;
         }
 
-        // __workletContextObjectFactory: function() { 'worklet'; return { ...methods... }; }
+        // __workletContextObjectFactory: function() { 'worklet'; return { ...members... }; }
         // factory가 호출되면 marker 없는 원본 object를 재구성해 반환 (runtime 정확성).
         const new_key = try es_helpers.makePropertyName(t, "__workletContextObjectFactory");
-        const body = try buildContextObjectFactoryBody(t, list_start, list_len);
-        const empty_params = try t.ast.addNodeList(&.{});
-        const empty_params_node = try t.ast.addFormalParameters(empty_params, zero_span);
-        const none = @backingInt(NodeIndex.none);
-        const fn_node = try t.addExtraNode(.function_expression, zero_span, &.{
-            none, @backingInt(empty_params_node), @backingInt(body), 0, none,
-        });
-        const visited_fn = try t.visitNode(fn_node);
+        const visited_fn = try t.visitNode(factory);
         const new_prop = try t.ast.addNode(.{
             .tag = .object_property,
             .span = prop.span,
@@ -838,58 +827,75 @@ fn lowerWorkletContextObject(t: *Transformer, node: Node) !NodeIndex {
     });
 }
 
-/// Context object factory body — `'worklet'; return { ...non-marker members... };`
-/// 원본 object_expression의 list_start/list_len을 받아 marker(`__workletContextObject`)를
-/// 제외한 멤버들로 반환 object_expression을 재구성.
-/// method_definition(`foo() {...}`)은 object_property + function_expression으로 long-form 변환.
-fn buildContextObjectFactoryBody(t: *Transformer, list_start: u32, list_len: u32) !NodeIndex {
+/// `function() { 'worklet'; return { ...marker 를 뺀 멤버 복사본... }; }` 를 만든다.
+///
+/// 원본 object 도 그대로 남으므로 같은 함수가 두 벌이 된다. 스코프·심볼은 한 함수만
+/// 소유할 수 있어, 멤버를 factory 스코프 아래로 복사해 새 정체성을 준다.
+/// 일반 method(`foo() {...}`)는 object_property + function_expression 으로 풀어 쓴다.
+/// getter/setter 는 그 형태로 쓸 수 없으므로 method_definition 그대로 둔다.
+fn buildContextObjectFactory(t: *Transformer, list_start: u32, list_len: u32) !NodeIndex {
     const zero_span = Span{ .start = 0, .end = 0 };
+    const none = @backingInt(NodeIndex.none);
+    const empty_params = try t.ast.addNodeList(&.{});
+    const empty_params_node = try t.ast.addFormalParameters(empty_params, zero_span);
+    const factory = try t.addExtraNode(.function_expression, zero_span, &.{
+        none, @backingInt(empty_params_node), none, 0, none,
+    });
+    const factory_scope = try t.addGeneratedFunctionScope(t.current_scope, factory);
+
     const scratch_top = t.scratch.items.len;
     defer t.scratch.shrinkRetainingCapacity(scratch_top);
-
     var i: u32 = 0;
     while (i < list_len) : (i += 1) {
-        const child_raw = t.ast.extra_data.items[list_start + i];
-        const child_idx: NodeIndex = @fromBackingInt(@intCast(child_raw));
-        const member = t.ast.getNode(child_idx);
-        if (member.tag == .object_property) {
-            const k = t.ast.getNode(member.data.binary.left);
-            if (k.tag == .identifier_reference) {
-                const name = t.ast.getText(k.span);
-                if (std.mem.eql(u8, name, "__workletContextObject")) continue;
-            }
-            try t.scratch.append(t.allocator, child_idx);
-        } else if (member.tag == .method_definition) {
-            // method → object_property with function_expression value.
-            const me = member.data.extra;
-            const key_idx: NodeIndex = @fromBackingInt(@intCast(t.ast.extra_data.items[me]));
-            const params_idx_raw = t.ast.extra_data.items[me + 1];
-            const body_idx: NodeIndex = @fromBackingInt(@intCast(t.ast.extra_data.items[me + 2]));
-            const m_flags = t.ast.extra_data.items[me + 3];
-            // method → function expression flags: async/generator만 전파
-            var fn_flags: u32 = 0;
-            if ((m_flags & METHOD_FLAG_ASYNC) != 0) fn_flags |= 0x01;
-            if ((m_flags & METHOD_FLAG_GENERATOR) != 0) fn_flags |= 0x02;
-            const none = @backingInt(NodeIndex.none);
-            const fn_expr = try t.addExtraNode(.function_expression, member.span, &.{
-                none, params_idx_raw, @backingInt(body_idx), fn_flags, none,
-            });
-            const new_prop = try t.ast.addNode(.{
-                .tag = .object_property,
-                .span = member.span,
-                .data = .{ .binary = .{ .left = key_idx, .right = fn_expr, .flags = 0 } },
-            });
-            try t.scratch.append(t.allocator, new_prop);
-        }
+        const child_idx: NodeIndex = @fromBackingInt(@intCast(t.ast.extra_data.items[list_start + i]));
+        if (child_idx.isNone() or isWorkletContextObjectMarker(t, t.ast.getNode(child_idx))) continue;
+        try t.scratch.append(t.allocator, child_idx);
     }
 
-    const ret_obj_list = try t.ast.addNodeList(t.scratch.items[scratch_top..]);
-    const ret_obj = try t.ast.addNode(.{
+    var cloned = try @import("../initializer_clone.zig").cloneWorkletMembers(
+        t,
+        t.scratch.items[scratch_top..],
+        t.current_scope,
+        factory_scope,
+    );
+    defer cloned.deinit(t.allocator);
+    if (t.semantic_edit_enabled) try @import("../worklet_class_clone.zig").registerMethod(t, &cloned);
+
+    for (cloned.roots, t.scratch.items[scratch_top..]) |copy, *slot| {
+        slot.* = copy;
+        const member = t.ast.getNode(copy);
+        if (member.tag != .method_definition) continue;
+        const me = member.data.extra;
+        const m_flags = t.ast.extra_data.items[me + ast_mod.MethodExtra.flags];
+        if ((m_flags & (METHOD_FLAG_GETTER | METHOD_FLAG_SETTER)) != 0) continue;
+        // method → function expression flags: async/generator만 전파
+        var fn_flags: u32 = 0;
+        if ((m_flags & METHOD_FLAG_ASYNC) != 0) fn_flags |= 0x01;
+        if ((m_flags & METHOD_FLAG_GENERATOR) != 0) fn_flags |= 0x02;
+        const fn_expr = try t.addExtraNode(.function_expression, member.span, &.{
+            none,
+            t.ast.extra_data.items[me + ast_mod.MethodExtra.params],
+            t.ast.extra_data.items[me + ast_mod.MethodExtra.body],
+            fn_flags,
+            none,
+        });
+        if (t.semantic_edit_enabled) try t.remapCopiedScopeOwner(copy, fn_expr);
+        const key_idx: NodeIndex = @fromBackingInt(@intCast(t.ast.extra_data.items[me]));
+        slot.* = try t.ast.addNode(.{
+            .tag = .object_property,
+            .span = member.span,
+            .data = .{ .binary = .{ .left = key_idx, .right = fn_expr, .flags = 0 } },
+        });
+    }
+
+    const object = try t.ast.addNode(.{
         .tag = .object_expression,
         .span = zero_span,
-        .data = .{ .list = ret_obj_list },
+        .data = .{ .list = try t.ast.addNodeList(t.scratch.items[scratch_top..]) },
     });
-    return buildWorkletReturnBlock(t, ret_obj, &.{});
+    const body = try buildWorkletReturnBlock(t, object, &.{});
+    t.ast.extra_data.items[t.ast.getNode(factory).data.extra + ast_mod.FunctionExtra.body] = @backingInt(body);
+    return factory;
 }
 
 /// `{ 'worklet'; return <ret_value>; }` block 생성. worklet factory body 공통 구조.

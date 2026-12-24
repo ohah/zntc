@@ -2449,6 +2449,18 @@ pub fn relocateNodeScopeProvenance(self: *Transformer, node: NodeIndex, source: 
 
 pub fn reparentGeneratedBodyScopes(self: *Transformer, source_scope: ScopeId, target_scope: ScopeId, body: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled or source_scope.isNone() or target_scope.isNone() or body.isNone()) return;
+/// A copy of a read of a name bound nowhere in the module has no Reference. Its provenance
+/// records that it sits in `scope` while the original stays in place.
+pub fn recordCopiedRead(self: *Transformer, node: NodeIndex, scope: ScopeId) Transformer.Error!void {
+    if (!self.semantic_edit_enabled) return;
+    const editor = try editorFor(self);
+    const previous = editor.node_scope_provenance.get(node) orelse return;
+    if (previous.source_external == null or previous.scope == scope) return;
+    editor.recordCopiedRead(node, scope) catch |err| return editError(err);
+    try self.transformed_node_scope_provenance.put(self.allocator, node, editor.node_scope_provenance.get(node).?);
+    self.node_scope_provenance_changed = true;
+}
+
     var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer live.deinit(self.allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;

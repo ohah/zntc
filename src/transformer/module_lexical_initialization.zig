@@ -425,7 +425,7 @@ test "legacy lexical TDZ module initialization flags retain ten exact source own
     try codec.serialize(&sem, &encoded, a);
     var fresh = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer fresh.deinit();
-    try std.testing.expectEqual(@as(u32, 56), codec.FORMAT_VERSION);
+    try std.testing.expectEqual(@as(u32, 57), codec.FORMAT_VERSION);
     const previous_format = try a.dupe(u8, encoded.items);
     std.mem.writeInt(u32, previous_format[4..8], 55, .little);
     try std.testing.expectError(error.UnsupportedVersion, codec.deserialize(previous_format, a));
