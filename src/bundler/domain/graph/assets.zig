@@ -222,6 +222,11 @@ pub fn dupeRnAssetMetadata(allocator: std.mem.Allocator, meta: RnAssetMetadata) 
     };
 }
 
+/// React Native 프리셋이 쓰는 이미지 등록 모듈. 0.89 부터는 `current_asset_registry` 로 옮겨졌고
+/// 이 경로는 없어졌다.
+pub const default_asset_registry = "react-native/Libraries/Image/AssetRegistry";
+pub const current_asset_registry = "react-native/asset-registry";
+
 /// `emitAssetRegistryCall` 의 입력 — caller (loader) 가 module 단위로 모은 값들.
 /// allocator 와 분리해 positional swap 위험 차단 + named field 호출.
 pub const AssetEmitInput = struct {

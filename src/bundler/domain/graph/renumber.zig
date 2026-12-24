@@ -61,6 +61,13 @@ pub fn renumberModulesDeterministically(
     var visited = try std.DynamicBitSet.initEmpty(allocator, old_count);
     defer visited.deinit();
 
+    // Linking appends its own modules (runtime providers) after the numbering. A
+    // rebuild that keeps the graph leaves them at the end: sorted in, they would shift
+    // every module behind them while lowered code still refers to the old numbers.
+    const appended_from = if (self.keeps_appended_modules) @min(self.numbered_modules, old_count) else old_count;
+    for (appended_from..old_count) |appended| visited.set(appended);
+    defer self.numbered_modules = appended_from;
+
     var queue: std.ArrayList(u32) = .empty;
     defer queue.deinit(allocator);
     try queue.ensureTotalCapacity(allocator, old_count);
@@ -81,6 +88,7 @@ pub fn renumberModulesDeterministically(
 
         const m = self.modules.at(old_u32);
         for (m.import_records) |rec| {
+            if (rec.added_by_linker) continue;
             try visitDep(rec.resolved, old_count, &visited, &queue, allocator);
         }
         for (m.dynamic_imports.items) |dep| {
@@ -98,6 +106,11 @@ pub fn renumberModulesDeterministically(
     for (orphans.items) |old_u32| {
         old_to_new[old_u32] = new_idx;
         new_to_old[new_idx] = old_u32;
+        new_idx += 1;
+    }
+    for (appended_from..old_count) |appended| {
+        old_to_new[appended] = new_idx;
+        new_to_old[new_idx] = @intCast(appended);
         new_idx += 1;
     }
     if (new_idx != old_count) return error.RenumberIncomplete;

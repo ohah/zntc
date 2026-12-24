@@ -783,6 +783,8 @@ pub const ImportRecord = struct {
     /// Exact source import() expression, assigned when its AST node is created.
     call_node: @import("../../parser/ast.zig").NodeIndex = .none,
     callsite_lowered: bool = false,
+    /// No import in the source: linking added it for code it generated in this module.
+    added_by_linker: bool = false,
     /// Exact compiler-created PM namespace callsite; no name-based recovery.
     pm_namespace_projection: ?struct {
         path_node: @import("../../parser/ast.zig").NodeIndex,

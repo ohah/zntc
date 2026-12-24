@@ -55,8 +55,8 @@ pub const ReactNativeBoolPreset = struct {
 pub const RN_BOOL_PRESET: ReactNativeBoolPreset = .{};
 
 /// RN 프리셋에서 asset_registry 미지정 시 사용할 기본 AssetRegistry 모듈 경로.
-/// RN 코어가 제공하는 표준 경로 (Metro와 동일).
-pub const RN_DEFAULT_ASSET_REGISTRY: []const u8 = "react-native/Libraries/Image/AssetRegistry";
+/// 설치된 버전에 맞는 실제 경로는 자산을 읽을 때 정한다 (`loaders.assetRegistryPath`).
+pub const RN_DEFAULT_ASSET_REGISTRY: []const u8 = @import("../domain/graph/assets.zig").default_asset_registry;
 
 /// RN 프리셋의 기본 blockList 패턴. Metro의 `metro-config/defaults/exclusionList.js`와 동등.
 /// 사용자가 추가 패턴 주면 이 기본값에 append된다.
@@ -1421,8 +1421,12 @@ pub fn Build(comptime Host: type) type {
                 var auto_init_core_path: ?[]const u8 = null;
                 defer if (auto_init_core_path) |p| self.allocator.free(p);
 
+                // The caller may have picked it already, from its own project root.
+                const has_init_core = for (self.options.run_before_main) |path| {
+                    if (std.mem.eql(u8, std.fs.path.basename(path), "InitializeCore.js")) break true;
+                } else false;
                 if (self.options.dev_mode and self.options.react_refresh and
-                    self.options.platform == .react_native)
+                    self.options.platform == .react_native and !has_init_core)
                 {
                     const entry_dir = if (self.options.entry_points.len > 0)
                         std.fs.path.dirname(self.options.entry_points[0]) orelse "."
@@ -1431,21 +1435,25 @@ pub fn Build(comptime Host: type) type {
                     const init_core_rel = "node_modules/react-native/Libraries/Core/InitializeCore.js";
 
                     auto_init_core_path = blk: {
-                        const full = std.fs.path.join(self.allocator, &.{ entry_dir, init_core_rel }) catch break :blk null;
-                        // preserve_symlinks=true 에서는 runBeforeMain 도 Metro-style logical path 를
-                        // 써야 한다. 여기서 realpath 로 주입하면 entry/import 경로의 logical
-                        // react-native 와 별도 module id 가 되어 InitializeCore 가 중복 실행된다.
-                        if (self.options.preserve_symlinks) {
-                            if (filesystem.statFile(io, full)) |stat| {
-                                if (stat.kind == .file) break :blk full;
+                        // entry 의 import 가 찾는 것과 같은 react-native 여야 하므로 위로 올라가며 찾는다.
+                        var ancestor: ?[]const u8 = entry_dir;
+                        while (ancestor) |dir| : (ancestor = std.fs.path.dirname(dir)) {
+                            const full = std.fs.path.join(self.allocator, &.{ dir, init_core_rel }) catch break :blk null;
+                            // preserve_symlinks=true 에서는 runBeforeMain 도 Metro-style logical path 를
+                            // 써야 한다. 여기서 realpath 로 주입하면 entry/import 경로의 logical
+                            // react-native 와 별도 module id 가 되어 InitializeCore 가 중복 실행된다.
+                            if (self.options.preserve_symlinks) {
+                                if (filesystem.statFile(io, full)) |stat| {
+                                    if (stat.kind == .file) break :blk full;
+                                } else |_| {}
+                            }
+                            // 기본 경로는 fs.realpath 통과 (#1885: VirtualFS 호환).
+                            if (filesystem.realpath(io, self.allocator, full)) |real| {
+                                self.allocator.free(full);
+                                break :blk real;
                             } else |_| {}
-                        }
-                        // 기본 경로는 fs.realpath 통과 (#1885: VirtualFS 호환).
-                        if (filesystem.realpath(io, self.allocator, full)) |real| {
                             self.allocator.free(full);
-                            break :blk real;
-                        } else |_| {}
-                        self.allocator.free(full);
+                        }
                         // CWD 기준 탐색
                         if (self.options.preserve_symlinks) {
                             if (filesystem.statFile(io, init_core_rel)) |stat| {
@@ -1458,32 +1466,11 @@ pub fn Build(comptime Host: type) type {
                     };
 
                     if (auto_init_core_path) |init_path| {
-                        var already_present = false;
-                        const init_path_real = filesystem.realpath(io, self.allocator, init_path) catch null;
-                        defer if (init_path_real) |p| self.allocator.free(p);
-                        for (self.options.run_before_main) |rbm| {
-                            if (std.mem.eql(u8, rbm, init_path)) {
-                                already_present = true;
-                                break;
-                            }
-                            if (init_path_real) |real| {
-                                const rbm_real = filesystem.realpath(io, self.allocator, rbm) catch null;
-                                defer if (rbm_real) |p| self.allocator.free(p);
-                                if (rbm_real) |p| {
-                                    if (std.mem.eql(u8, p, real)) {
-                                        already_present = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!already_present) {
-                            const new_rbm = try self.allocator.alloc([]const u8, self.options.run_before_main.len + 1);
-                            // InitializeCore를 맨 앞에 배치 (다른 run_before_main보다 먼저 실행)
-                            new_rbm[0] = init_path;
-                            @memcpy(new_rbm[1..], self.options.run_before_main);
-                            self.options.run_before_main = new_rbm;
-                        }
+                        const new_rbm = try self.allocator.alloc([]const u8, self.options.run_before_main.len + 1);
+                        // InitializeCore를 맨 앞에 배치 (다른 run_before_main보다 먼저 실행)
+                        new_rbm[0] = init_path;
+                        @memcpy(new_rbm[1..], self.options.run_before_main);
+                        self.options.run_before_main = new_rbm;
                     }
                 }
 

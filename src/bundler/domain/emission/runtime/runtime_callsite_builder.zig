@@ -137,7 +137,7 @@ pub const Builder = struct {
         const record_index: u32 = @intCast(self.records.items.len);
         // Binding-only dependency: executable work belongs to the actual AST
         // caller. Eager metadata must not synthesize another initializer.
-        self.records.appendAssumeCapacity(.{ .specifier = foreign.path, .kind = .static_import, .span = source_span, .resolved = target.module, .source_node = source, .callsite_lowered = true });
+        self.records.appendAssumeCapacity(.{ .specifier = foreign.path, .kind = .static_import, .span = source_span, .resolved = target.module, .source_node = source, .callsite_lowered = true, .added_by_linker = true });
         self.bindings.appendAssumeCapacity(.{
             .kind = .named,
             .local_name = name,
@@ -155,7 +155,9 @@ pub const Builder = struct {
         });
         self.module.import_records = self.records.items;
         self.module.import_bindings = self.bindings.items;
-        if (link_dependency) try self.graph.linkDependency(self.module.index, target.module);
+        // A module kept for the next build keeps this edge too.
+        if (link_dependency and std.mem.indexOfScalar(@TypeOf(target.module), self.module.dependencies.items, target.module) == null)
+            try self.graph.linkDependency(self.module.index, target.module);
         return sid;
     }
 

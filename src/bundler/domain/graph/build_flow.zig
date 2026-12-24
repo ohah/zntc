@@ -902,6 +902,27 @@ fn collectRnAssetMetadata(self: *ModuleGraph) !void {
     }
 }
 
+fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
+    self.keeps_appended_modules = true;
+    defer self.keeps_appended_modules = false;
+    // Modules appended by the last link were never finalized: they are not wrapped as
+    // the program's own modules are, and take no place in its evaluation order.
+    const first = @min(self.numbered_modules, self.modules.count());
+    const Kinds = struct { wrap: types.WrapKind, exports: types.ExportsKind };
+    const kinds = try self.allocator.alloc(Kinds, self.modules.count() - first);
+    defer self.allocator.free(kinds);
+    for (kinds, first..) |*kind, index| {
+        const module = self.modules.at(index);
+        kind.* = .{ .wrap = module.wrap_kind, .exports = module.exports_kind };
+    }
+    try finalizeGraph(self, entry_points);
+    for (kinds, first..) |kind, index| {
+        const module = self.modules.at(index);
+        module.wrap_kind = kind.wrap;
+        module.exports_kind = kind.exports;
+    }
+}
+
 fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     var scope = profile.begin(.graph_finalize);
     defer scope.end();
@@ -921,6 +942,7 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     defer visited.deinit();
     var in_stack = try std.DynamicBitSet.initEmpty(self.allocator, count);
     defer in_stack.deinit();
+    if (self.keeps_appended_modules) for (self.numbered_modules..count) |appended| visited.set(appended);
 
     var entry_indices: std.ArrayList(ModuleIndex) = .empty;
     defer entry_indices.deinit(self.allocator);
@@ -1150,6 +1172,7 @@ pub fn snapshotModuleTopology(
             entries.deinit(allocator);
             return null;
         }
+        if (rec.added_by_linker) continue;
         const spec_copy = try allocator.dupe(u8, rec.specifier);
         var target_path: ?[]const u8 = null;
         errdefer allocator.free(spec_copy);
@@ -1168,8 +1191,8 @@ pub fn snapshotModuleTopology(
     }
 
     return ModuleTopologySnapshot{
+        .record_count = entries.items.len,
         .entries = try entries.toOwnedSlice(allocator),
-        .record_count = mod.import_records.len,
         .allocator = allocator,
     };
 }
@@ -1609,13 +1632,16 @@ pub fn buildIncrementalPreserved(
             return fallbackFullRebuild(self, io, entry_points, store, changed_files);
         }
     }
+    // 링크가 만든 코드로 변경 모듈을 가리키던 모듈들. 위상은 그대로지만 다시 읽어야 한다.
+    var linked_consumers = try collectLinkedConsumers(self, changed_indices.items);
+    defer linked_consumers.deinit(self.allocator);
     // 변경 모듈이 없으면(force_dirty 등) 보존된 graph 그대로 finalize — 출력 불변.
     if (changed_indices.items.len == 0) {
         resetPerBuildStateForPreserved(self);
         self.topology_preserved_hits += 1;
         // PR-B: 변경 0 — carrier 빈 set(non-null) → emit 이 전 모듈을 peek 재사용(출력 불변).
         self.changed_emit_paths = .empty;
-        try finalizeGraph(self, entry_points);
+        try finalizePreservedGraph(self, entry_points);
         return .{ .graph_changed = false, .reparsed_indices = try self.allocator.alloc(types.ModuleIndex, 0) };
     }
 
@@ -1688,8 +1714,8 @@ pub fn buildIncrementalPreserved(
     // 3) 변경 모듈을 edge 보존하며 재파싱(invalidate). reparseChangedModulePreserveEdges 는
     //    dependencies/importers/dynamic_* 를 떼어 보관 → module.deinit(parse_arena/ast/semantic/
     //    resolved_deps 해제) → 빈 Module init → edge 리스트 복원 → 재파싱.
-    for (changed_indices.items) |ui| {
-        reparseChangedModulePreserveEdges(self, io, ui);
+    for ([_][]const usize{ changed_indices.items, linked_consumers.items }) |indices| {
+        for (indices) |ui| reparseChangedModulePreserveEdges(self, io, ui);
     }
 
     // 4) 변경 모듈 재resolve — edge link 억제(보존된 edge 유지), import_records[].resolved +
@@ -1697,7 +1723,7 @@ pub fn buildIncrementalPreserved(
     //    증가) 위상 변화이므로 그 즉시 fallback.
     const count_before_resolve = self.modules.count();
     self.suppress_edge_link = true;
-    for (changed_indices.items) |ui| {
+    for ([_][]const usize{ changed_indices.items, linked_consumers.items }) |indices| for (indices) |ui| {
         const m = self.modules.at(ui);
         if (m.is_disabled or m.is_external) continue;
         graph_resolve_imports.resolveModuleImports(self, io, ModuleIndex.fromUsize(ui)) catch {
@@ -1705,7 +1731,7 @@ pub fn buildIncrementalPreserved(
             discover_scope.end();
             return fallbackFullRebuild(self, io, entry_points, store, changed_files);
         };
-    }
+    };
     self.suppress_edge_link = false;
 
     // 5) 위상 일치 검사. (a) 모듈이 추가됐거나(count 증가 = 신규 dep) (b) 어느 변경 모듈이라도
@@ -1743,7 +1769,7 @@ pub fn buildIncrementalPreserved(
 
     // 6) 위상 보존 확정 — renumber(identity) + DFS exec_index 재부여.
     self.topology_preserved_hits += 1;
-    try finalizeGraph(self, entry_points);
+    try finalizePreservedGraph(self, entry_points);
 
     // 변경 모듈만 reparsed(HMR diff source-of-truth). renumber 가 module index 를 재배치하므로
     // pre-renumber 인덱스는 stale — changed_files 의 path 로 post-renumber index 를 재조회한다
@@ -1763,6 +1789,8 @@ pub fn buildIncrementalPreserved(
             }
         }
     }
+    // They are linked and emitted afresh, but their own code did not change: no hot update.
+    for (linked_consumers.items) |ui| try self.changed_emit_paths.?.put(self.allocator, self.modules.at(ui).path, {});
 
     return .{
         .graph_changed = false, // 위상 불변 = 그래프 구조 불변
@@ -1924,6 +1952,35 @@ fn resetPerBuildStateForPreserved(self: *ModuleGraph) void {
     self.requested_exports.clearRetainingCapacity();
     // requestDependencyExports CSR 캐시 무효화 (preserve-topology rebuild — 변경 모듈의 binding 변동).
     self.rdx_cache_owner = null;
+}
+
+/// Linking writes calls and initialization checks for a module's imports into that
+/// module (`runtime_callsite_builder.zig`), and those name the provider by its owner
+/// and symbol numbers. Parsing the provider again gives it new ones, so every module
+/// with such code that leads to a changed module is parsed again as well.
+fn collectLinkedConsumers(self: *ModuleGraph, changed: []const usize) !std.ArrayListUnmanaged(usize) {
+    var consumers: std.ArrayListUnmanaged(usize) = .empty;
+    errdefer consumers.deinit(self.allocator);
+    var seen = try std.DynamicBitSet.initEmpty(self.allocator, self.modules.count());
+    defer seen.deinit();
+    for (changed) |index| seen.set(index);
+    var next: usize = 0;
+    while (next < changed.len + consumers.items.len) : (next += 1) {
+        const provider = self.modules.at(if (next < changed.len) changed[next] else consumers.items[next - changed.len]);
+        for ([_][]const ModuleIndex{ provider.importers.items, provider.dynamic_importers.items }) |importers| {
+            for (importers) |importer| {
+                const index = importer.toUsize();
+                if (index >= self.numbered_modules or seen.isSet(index)) continue;
+                const linked = for (self.modules.at(index).import_records) |record| {
+                    if (record.added_by_linker) break true;
+                } else false;
+                if (!linked) continue;
+                seen.set(index);
+                try consumers.append(self.allocator, index);
+            }
+        }
+    }
+    return consumers;
 }
 
 /// 변경 모듈을 **edge 보존**하며 재파싱한다. dependencies/importers/dynamic_imports/

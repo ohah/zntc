@@ -399,6 +399,10 @@ pub const ModuleGraph = struct {
     interop_ast_provider: ?@import("../emission/runtime/runtime_interop_ast.zig").Provider = null,
     entry_guard_invocations: std.ArrayListUnmanaged(@import("../emission/runtime/runtime_entry_guard_calls.zig").Invocation) = .empty,
     entry_guard_ast_provider: ?@import("../emission/runtime/runtime_entry_guard_ast.zig").Provider = null,
+    /// Modules the last numbering placed. Those behind them were appended while linking.
+    numbered_modules: usize = 0,
+    /// Set while a rebuild that keeps this graph renumbers it (`renumber.zig`).
+    keeps_appended_modules: bool = false,
     /// `self.plugins` 앞에 ZNTC builtin runtime helper plugin 을 prepend 한 slice.
     /// `graph.allocator` 소유. `ensureBuiltinPlugins` 에서 lazy 초기화 후 PluginRunner.init
     /// 호출 site 들이 이걸 참조.

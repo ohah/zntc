@@ -128,6 +128,15 @@ pub fn parseCssModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
     module.state = .parsed;
 }
 
+/// 프리셋 기본값이면 설치된 React Native 에 있는 쪽을 고른다. 사용자가 정한 경로는 그대로 쓴다.
+fn assetRegistryPath(self: *ModuleGraph, io: std.Io, module: *const Module, configured: []const u8) []const u8 {
+    if (!std.mem.eql(u8, configured, graph_assets.default_asset_registry)) return configured;
+    const source_dir = std.fs.path.dirname(module.path) orelse return configured;
+    const found = self.resolve_cache.resolveThreadSafe(io, source_dir, graph_assets.current_asset_registry, .require) catch return configured;
+    if (found) |resolved| if (resolved == .file) return graph_assets.current_asset_registry;
+    return configured;
+}
+
 /// Asset 로더 모듈을 파싱한다.
 /// 파일을 읽어서 로더 타입에 따라 fake JS 소스를 생성하고,
 /// module_type을 .js로 바꿔서 기존 JS 파이프라인을 그대로 탄다.
@@ -254,7 +263,8 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                     return;
                 };
 
-            if (self.asset_registry) |registry_path| {
+            if (self.asset_registry) |configured_registry| {
+                const registry_path = assetRegistryPath(self, io, module, configured_registry);
                 // loader=.javascript는 호출자의 fall-through 신호.
                 // import_scanner가 source의 require()를 ImportRecord로 추출하고
                 // wrap_kind/exports_kind를 .cjs로 자동 결정한다.

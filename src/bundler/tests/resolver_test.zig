@@ -880,6 +880,39 @@ test "resolve.alias — symlink package root resolves package entry" {
     try std.testing.expect(!pathEndsWith(result.path, "apps/app/node_modules/react"));
 }
 
+test "resolve.alias — package root keeps the subpaths its exports name" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "node_modules/rn/package.json",
+        \\{"exports":{".":"./index.js","./Libraries/*":"./Libraries/*.js","./registry":"./src/registry.js","./hidden":null}}
+    );
+    for ([_][]const u8{ "index.js", "Libraries/View.js", "src/registry.js" }) |name| {
+        const path = try std.fs.path.join(allocator, &.{ "node_modules/rn", name });
+        defer allocator.free(path);
+        try writeFile(tmp.dir, path, "");
+    }
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const package = try std.fs.path.join(allocator, &.{ root, "node_modules/rn" });
+    defer allocator.free(package);
+
+    var cache = DirEntryCache.init(allocator, @import("test_helpers.zig").filesystem);
+    cache.io = std.testing.io;
+    defer cache.deinit();
+    var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
+    resolver.dir_cache = &cache;
+    resolver.alias = &.{.{ .from = "rn", .to = package }};
+
+    for ([_][2][]const u8{ .{ "rn", "rn/index.js" }, .{ "rn/Libraries/View", "rn/Libraries/View.js" }, .{ "rn/registry", "rn/src/registry.js" } }) |case| {
+        const result = try resolver.resolve(std.testing.io, root, case[0]);
+        defer allocator.free(result.path);
+        try std.testing.expect(pathEndsWith(result.path, case[1]));
+    }
+    for ([_][]const u8{ "rn/hidden", "rn/absent" }) |specifier|
+        try std.testing.expectError(error.MappedTargetNotFound, resolver.resolve(std.testing.io, root, specifier));
+}
+
 test "resolve: 형제 파일이 동명 디렉토리 index 를 이긴다 (`./util` → util.ts)" {
     // `util.ts` 와 `util/index.ts` 가 함께 있으면 Node/TS 도, esbuild/rolldown 도
     // 파일을 먼저 고른다. 예전엔 `dirExists` 만 보고 디렉토리 index 를 먼저 시도해서

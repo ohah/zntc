@@ -4722,3 +4722,91 @@ test "auxiliary-only edits trigger reload and a missing input stays observable u
         }
     }
 }
+
+// React Native dev builds lower let/const, so reads across an import cycle are checked and
+// wrapped while linking. Those edits live in modules the next rebuild keeps.
+fn nativeDevOptions(entry: []const []const u8) @import("../composition.zig").BundleOptions {
+    return .{
+        .entry_points = entry,
+        .dev_mode = true,
+        .platform = .react_native,
+        .format = .iife,
+        .strict_execution_order = true,
+        .configurable_exports = true,
+        .entry_error_guard = true,
+        .unsupported = @import("../../transformer/compat.zig").fromESTarget(.es5),
+    };
+}
+
+test "a kept graph accepts the code its last link lowered" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "a.js",
+        \\import { B, late } from './b';
+        \\export class A { b() { return B; } }
+        \\export const useB = () => new B().name() + late;
+        \\export default useB;
+    );
+    try writeFile(tmp.dir, "b.js",
+        \\import useB, { A } from './a';
+        \\export class B { name() { return typeof A + typeof useB; } }
+        \\export let late = 1;
+        \\export const lazy = () => import('./c');
+    );
+    try writeFile(tmp.dir, "c.js", "module.exports = { c: 1 };");
+    try writeFile(tmp.dir, "index.js", "import './leaf';\nimport { useB } from './a';\nimport c from './c';\nconsole.log(useB(), c.c);");
+    try writeFile(tmp.dir, "leaf.js", "globalThis.leaf = 1;");
+    const entry = try absPath(&tmp, "index.js");
+    defer allocator.free(entry);
+    const options = nativeDevOptions(&.{entry});
+    var rc = Bundler.initResolveCacheFromOptions(allocator, options);
+    defer rc.deinit();
+    var store = module_store.PersistentModuleStore.init(allocator);
+    defer store.deinit();
+    var graph = ModuleGraph_t.init(allocator, &rc);
+    defer graph.deinit();
+    {
+        var first = Bundler.initWithGraph(allocator, options, &rc, &graph);
+        defer first.deinit();
+        var result = try first.bundle(std.testing.io);
+        defer result.deinit(allocator);
+        try std.testing.expect(!result.hasErrors());
+    }
+    const edits = [_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "leaf.js", .source = "globalThis.leaf = 2;" },
+        .{ .name = "index.js", .source = "import './leaf';\nimport { useB } from './a';\nimport c from './c';\nconsole.log(useB(), c.c, 'edited');" },
+        .{ .name = "index.js", .source = "import './leaf';\nimport { useB } from './a';\nimport c from './c';\nconsole.log(useB(), c.c, 'again');" },
+        .{ .name = "b.js", .source =
+        \\import useB, { A } from './a';
+        \\export class B { name() { return typeof A + typeof useB + 'edited'; } }
+        \\export let late = 2;
+        \\export const lazy = () => import('./c');
+        },
+    };
+    for (edits) |edit| {
+        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(50), .awake) catch {};
+        try writeFile(tmp.dir, edit.name, edit.source);
+        const path = try absPath(&tmp, edit.name);
+        defer allocator.free(path);
+        var touched: std.StringHashMapUnmanaged(void) = .empty;
+        defer touched.deinit(allocator);
+        try touched.put(allocator, path, {});
+        const hits = graph.topology_preserved_hits;
+        var warm = options;
+        warm.module_store = &store;
+        warm.changed_files = &touched;
+        warm.preserve_topology = true;
+        var bundler = Bundler.initWithGraph(allocator, warm, &rc, &graph);
+        defer bundler.deinit();
+        var kept = try bundler.bundle(std.testing.io);
+        defer kept.deinit(allocator);
+        try std.testing.expect(!kept.hasErrors());
+        try std.testing.expectEqual(hits + 1, graph.topology_preserved_hits);
+        var fresh = Bundler.init(allocator, options);
+        defer fresh.deinit();
+        var expected = try fresh.bundle(std.testing.io);
+        defer expected.deinit(allocator);
+        try std.testing.expectEqualStrings(expected.output, kept.output);
+    }
+}

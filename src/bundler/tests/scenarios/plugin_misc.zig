@@ -3610,6 +3610,37 @@ test "entry_error_guard #5c: runBeforeMain 은 dependency closure 정의 뒤 ent
     try std.testing.expect(setup_call_idx < entry_body_idx);
 }
 
+test "react_native dev auto InitializeCore: entry 위쪽의 react-native 를 한 번만 넣는다" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "app/node_modules/react-native/Libraries/Core/InitializeCore.js", "globalThis.core = 'app';");
+    try writeFile(tmp.dir, "other/InitializeCore.js", "globalThis.core = 'chosen';");
+    try writeFile(tmp.dir, "app/src/screens/index.js", "console.log(globalThis.core);");
+    const entry = try absPath(&tmp, "app/src/screens/index.js");
+    defer allocator.free(entry);
+    const chosen = try absPath(&tmp, "other/InitializeCore.js");
+    defer allocator.free(chosen);
+    for ([_]struct { []const []const u8, []const u8, []const u8 }{
+        .{ &.{}, "core = \"app\"", "core = \"chosen\"" },
+        .{ &.{chosen}, "core = \"chosen\"", "core = \"app\"" },
+    }) |case| {
+        var b = Bundler.init(allocator, .{
+            .entry_points = &.{entry},
+            .platform = .react_native,
+            .dev_mode = true,
+            .react_refresh = true,
+            .run_before_main = case[0],
+        });
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(allocator);
+        try std.testing.expect(!result.hasErrors());
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result.output, case[1]));
+        try std.testing.expect(std.mem.indexOf(u8, result.output, case[2]) == null);
+    }
+}
+
 test "react_native dev auto InitializeCore: preserve_symlinks logical runBeforeMain 중복 주입 방지" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

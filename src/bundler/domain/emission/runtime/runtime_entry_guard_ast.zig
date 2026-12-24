@@ -101,7 +101,10 @@ pub fn exactBinding(graph: anytype) !symbol.SymbolID {
     if (sem.scope_owner_map.get(@backingInt(p.root)) != @as(?u32, @backingInt(p.binding_scope)) or sem.symbols.items[@backingInt(p.binding_id)].kind != .function_decl) return error.InvalidEntryGuardProvider;
     if (!std.mem.eql(u8, ast.getText(ast.getNode(p.binding_node).data.string_ref), public_name)) return error.InvalidEntryGuardProvider;
     var declarations = ast.iterateExtraList(ast.getNode(p.root).data.list);
-    const state_declaration = declarations.next() orelse return error.InvalidEntryGuardProvider;
+    // A module kept from the previous build already has its output's "use strict".
+    const state_declaration = while (declarations.next()) |statement| {
+        if (ast.getNode(statement).tag != .directive) break statement;
+    } else return error.InvalidEntryGuardProvider;
     const global_declaration = declarations.next() orelse return error.InvalidEntryGuardProvider;
     if (ast.getNode(state_declaration).tag != .variable_declaration or ast.getNode(global_declaration).tag != .variable_declaration) return error.InvalidEntryGuardProvider;
     const declaration = declarations.next() orelse return error.InvalidEntryGuardProvider;

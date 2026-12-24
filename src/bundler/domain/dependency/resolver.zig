@@ -1009,8 +1009,18 @@ pub const Resolver = struct {
 
         // 경로 조합
         if (try self.tryJoinedPath(source_dir, effective_specifier)) |result| return result;
+        if (alias_applied) if (try self.resolveAliasedPackage(specifier)) |result| return result;
 
         return error.ModuleNotFound;
+    }
+
+    /// 패키지 이름을 그 패키지의 폴더로 매핑한 alias(`react-native` → `/app/node_modules/react-native`)
+    /// 는 어느 사본을 쓸지 정할 뿐이다. 파일로 없는 하위 경로는 그 패키지의 `exports` 로 찾는다.
+    fn resolveAliasedPackage(self: *Resolver, specifier: []const u8) ResolveError!?ResolveResult {
+        const match = matchAlias(self.alias, specifier) orelse return null;
+        if (match.suffix.len == 0 or !std.fs.path.isAbsolute(match.entry.to) or
+            !std.mem.eql(u8, splitBareSpecifier(specifier).pkg_name, match.entry.from)) return null;
+        return self.resolvePackage(match.entry.to, match.suffix);
     }
 
     /// URL 상대 참조의 형제 우선 탐색 (#4604) — `source_dir/specifier` 가 **정확히 그 이름의

@@ -2357,6 +2357,35 @@ test "RN asset registry: scale-only asset keeps Metro base name and scale" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"name\": \"poster@3x\"") == null);
 }
 
+test "RN asset registry: the preset follows the installed React Native" {
+    const allocator = std.testing.allocator;
+    const layouts = [_]struct { package: []const u8, file: []const u8 }{
+        .{ .package = "{}", .file = "node_modules/react-native/Libraries/Image/AssetRegistry.js" },
+        .{ .package = "{\"exports\":{\"./asset-registry\":\"./src/asset-registry.js\"}}", .file = "node_modules/react-native/src/asset-registry.js" },
+    };
+    for (layouts) |layout| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeFile(tmp.dir, "node_modules/react-native/package.json", layout.package);
+        try writeFile(tmp.dir, layout.file, "exports.registerAsset = (asset) => 'registered ' + asset.name;");
+        try writeFile(tmp.dir, "entry.js", "console.log(require('./logo.png'));");
+        try writeFile(tmp.dir, "logo.png", "png");
+        const entry = try absPath(&tmp, "entry.js");
+        defer allocator.free(entry);
+        var b = Bundler.init(allocator, .{
+            .entry_points = &.{entry},
+            .platform = .react_native,
+            .asset_registry = @import("../../mod.zig").RN_DEFAULT_ASSET_REGISTRY,
+            .loader_overrides = &.{.{ .ext = ".png", .loader = .file }},
+        });
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(allocator);
+        try std.testing.expect(!result.hasErrors());
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "registered ") != null);
+    }
+}
+
 test "RN asset registry: base asset import resolves scale-only sibling" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
