@@ -195,6 +195,9 @@ pub const SemanticEditor = struct {
         const symbol_ids = try self.symbol_ids.toOwnedSlice(self.allocator);
         const retirements = self.source_owned_retirements;
         const symbols = self.symbols;
+        // Rewrites remove as many owners as they add. The slots they leave
+        // behind make every later miss walk the table, so close them once.
+        if (self.scope_owner_map.capacity() != 0) self.scope_owner_map.rehash(std.hash_map.AutoContext(u32){});
         const scope_owner_map = self.scope_owner_map;
         const node_scope_provenance = self.node_scope_provenance;
         const helper_scope_map = self.helper_scope_map;
@@ -275,6 +278,9 @@ pub const SemanticEditor = struct {
         try self.node_scope_provenance.put(self.allocator, node, entry);
     }
 
+    pub fn copyNodeScopeProvenance(self: *SemanticEditor, source: NodeIndex, target: NodeIndex) Error!void {
+        const scope = self.node_scope_provenance.get(source) orelse return error.InvalidScope;
+        if (!self.validScope(scope.scope) or target.isNone() or @backingInt(target) >= self.ast.nodes.items.len) return error.InvalidScope;
         try self.node_scope_provenance.put(self.allocator, target, scope);
     }
 
@@ -296,7 +302,7 @@ pub const SemanticEditor = struct {
         return start <= end and end <= limit;
     }
 
-    fn visibleFrom(self: *const SemanticEditor, symbol: SymbolId, scope: ScopeId) bool {
+    pub fn visibleFrom(self: *const SemanticEditor, symbol: SymbolId, scope: ScopeId) bool {
         if (!self.validSymbol(symbol) or !self.validScope(scope)) return false;
         const target = self.symbols.items[@backingInt(symbol)].scope_id;
         var current = scope;

@@ -33,8 +33,15 @@ pub fn resolveRoot(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !
 pub const Outputs = struct {
     paths: std.StringHashMapUnmanaged(void) = .empty,
     allocator: std.mem.Allocator,
+    /// Contents and state of the files the last builds wrote.
+    kept: bundler.DiskOutput.Kept,
+
+    pub fn init(allocator: std.mem.Allocator) Outputs {
+        return .{ .allocator = allocator, .kept = .{ .allocator = allocator } };
+    }
 
     pub fn deinit(self: *Outputs) void {
+        self.kept.deinit();
         var it = self.paths.keyIterator();
         while (it.next()) |name| self.allocator.free(name.*);
         self.paths.deinit(self.allocator);

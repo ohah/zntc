@@ -4517,7 +4517,7 @@ test "foreign import identity provider export removal warm matches cold" {
     try std.testing.expect(!warm_importer.import_bindings[0].symbol.isValid());
 }
 
-test "reuse owner token HMR reparsing recomputes while untouched semantic owners survive" {
+test "reuse owner token HMR reparsing adopts the new owner while untouched semantic owners survive" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4557,8 +4557,8 @@ test "reuse owner token HMR reparsing recomputes while untouched semantic owners
         },
         else => return error.TestUnexpectedResult,
     }
-    // A reuse hit keeps the old snapshot. A new token in the replacement
-    // snapshot proves the changed owner forced full rename computation.
+    // The edit kept every symbol, so the snapshot's names stay and only the
+    // reparsed module's entry moves to its new owner.
     try std.testing.expect(ib.preserved_renames.?.fingerprint[@backingInt(dep_index)].owner_token.? != dep_token);
     try std.testing.expectEqual(entry_token, ib.preserved_renames.?.fingerprint[@backingInt(entry_index)].owner_token.?);
 }

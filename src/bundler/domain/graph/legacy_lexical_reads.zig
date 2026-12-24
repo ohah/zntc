@@ -183,26 +183,44 @@ fn stringLiteral(a: std.mem.Allocator, tree: *Ast.Ast, value: []const u8) !NodeI
     return tree.addNode(.{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } });
 }
 
-fn validateInitializerImport(graph: anytype, module: *const @import("module.zig").Module, local: SymbolId, expected: SymbolID, role: @import("../symbol/binding_scanner.zig").CallsiteRole) !void {
-    var matches: usize = 0;
-    for (module.import_bindings) |binding| {
-        const target = binding.callsite_target orelse continue;
-        const identity = module.checkedImportBindingIdentity(binding) catch return error.InvalidLexicalInitializationRead;
-        if (identity.symbol.semanticIndex() != @as(?u32, @backingInt(local))) continue;
-        const owner = graph.getModule(expected.module) orelse return error.InvalidLexicalInitializationRead;
-        if (identity.symbol.moduleIndex() != module.index or target.role != role or !target.symbol.eql(expected) or
-            owner.semantic == null or target.owner == .unassigned or target.owner != owner.semantic.?.owner_token)
-            return error.InvalidLexicalInitializationRead;
-        try @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(graph, target);
-        matches += 1;
+/// The imports linking added to one module, by the local symbol each binds.
+/// A module has as many reads as imports, so each read looks its import up here.
+const CallsiteImports = struct {
+    const Import = struct { target: @import("../symbol/binding_scanner.zig").CallsiteTarget, own_module: bool, unique: bool = true };
+    by_local: std.AutoHashMapUnmanaged(u32, Import) = .empty,
+
+    fn collect(allocator: std.mem.Allocator, module: *const @import("module.zig").Module) !CallsiteImports {
+        var result: CallsiteImports = .{};
+        for (module.import_bindings) |binding| {
+            const target = binding.callsite_target orelse continue;
+            const identity = module.checkedImportBindingIdentity(binding) catch return error.InvalidLexicalInitializationRead;
+            const local = identity.symbol.semanticIndex() orelse continue;
+            const import = try result.by_local.getOrPut(allocator, local);
+            if (import.found_existing) {
+                import.value_ptr.unique = false;
+            } else import.value_ptr.* = .{ .target = target, .own_module = identity.symbol.moduleIndex() == module.index };
+        }
+        return result;
     }
-    if (matches != 1) return error.InvalidLexicalInitializationRead;
-}
+
+    fn validate(self: *const CallsiteImports, graph: anytype, local: SymbolId, expected: SymbolID, role: @import("../symbol/binding_scanner.zig").CallsiteRole) !void {
+        const import = self.by_local.get(@backingInt(local)) orelse return error.InvalidLexicalInitializationRead;
+        const owner = graph.getModule(expected.module) orelse return error.InvalidLexicalInitializationRead;
+        if (!import.unique or !import.own_module or import.target.role != role or !import.target.symbol.eql(expected) or
+            owner.semantic == null or import.target.owner == .unassigned or import.target.owner != owner.semantic.?.owner_token)
+            return error.InvalidLexicalInitializationRead;
+        try @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(graph, import.target);
+    }
+};
 
 pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !void {
     const tree = if (module.ast) |*value| value else return error.InvalidLexicalInitializationRead;
     const semantic = module.semantic orelse return error.InvalidLexicalInitializationRead;
-    const a = module.parse_arena.?.allocator();
+    // Every rebuild checks again, so nothing here may stay in the module's arena.
+    var scratch = std.heap.ArenaAllocator.init(module.parse_arena.?.child_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var callsite_imports: ?CallsiteImports = null;
     var rows: std.AutoHashMapUnmanaged(NodeIndex, Reference) = .empty;
     for (semantic.references) |reference| {
         if (reference.node_index.isNone() or reference.flags.declare) continue;
@@ -215,11 +233,13 @@ pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !vo
         if (receipt.export_index >= provider.export_bindings.len) return error.InvalidLexicalInitializationRead;
         try receipt.plan.validate(provider, provider.export_bindings[receipt.export_index]);
         if (receipt.guarded_projection) |projection| {
+            if (callsite_imports == null) callsite_imports = try CallsiteImports.collect(a, module);
+            const imports = &callsite_imports.?;
             if (projection.expression.isNone() or @backingInt(projection.expression) >= tree.nodes.items.len)
                 return error.InvalidLexicalInitializationRead;
             if (projection.guard_local) |local| {
                 const target = try @import("../emission/runtime/runtime_entry_guard_ast.zig").exactBinding(graph);
-                try validateInitializerImport(graph, module, local, target, .entry_guard);
+                try imports.validate(graph, local, target, .entry_guard);
             }
             if (projection.source_value.isNone() or @backingInt(projection.source_value) >= tree.nodes.items.len or
                 @backingInt(projection.source_value) >= semantic.symbol_ids.len or projection.source_value == receipt.value or
@@ -259,7 +279,7 @@ pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !vo
                         !argument_ref.flags.read or argument_ref.flags.write or argument_ref.flags.declare)
                         return error.InvalidLexicalInitializationRead;
                 } else if (args_len != 0) return error.InvalidLexicalInitializationRead;
-                try validateInitializerImport(graph, module, initialization.local, initialization.target, .esm_init);
+                try imports.validate(graph, initialization.local, initialization.target, .esm_init);
             }
         }
         const guard = tree.getNode(receipt.guard);

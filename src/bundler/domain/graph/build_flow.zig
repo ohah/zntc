@@ -1233,6 +1233,27 @@ pub fn topologyMatches(old: *const ModuleTopologySnapshot, new_mod: *const Modul
 }
 
 /// 증분 빌드 결과.
+const MissedModule = struct { index: ModuleIndex, mtime: i128 };
+
+/// Parse the modules the store could not supply. Parsing leaves the graph's topology
+/// alone, so modules that are already registered can be parsed side by side.
+fn parseMissedModules(self: *ModuleGraph, io: std.Io, missed: []const MissedModule) void {
+    if (missed.len == 1) return parseMissedRange(self, io, missed);
+    const chunk = util.chunkSize(missed.len, self.runtime.parallelism(self.max_threads));
+    var group: std.Io.Group = .init;
+    var start: usize = 0;
+    while (start < missed.len) {
+        const end = @min(start + chunk, missed.len);
+        group.async(io, parseMissedRange, .{ self, io, missed[start..end] });
+        start = end;
+    }
+    group.await(io) catch {};
+}
+
+fn parseMissedRange(self: *ModuleGraph, io: std.Io, missed: []const MissedModule) void {
+    for (missed) |miss| self.parseModule(io, miss.index);
+}
+
 pub const IncrementalBuildResult = struct {
     /// 그래프 구조 또는 내용이 변경되었는지
     graph_changed: bool,
@@ -1287,7 +1308,9 @@ pub fn buildIncremental(
         _ = try graph_requested_exports.requestAll(self, idx);
     }
 
-    var reparsed: std.ArrayListUnmanaged(types.ModuleIndex) = .empty;
+    // By path: finalizing the graph numbers the modules again.
+    var reparsed_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer reparsed_paths.deinit(self.allocator);
     var graph_changed = false;
     var cache_hit_modules: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer cache_hit_modules.deinit(self.allocator);
@@ -1301,9 +1324,13 @@ pub fn buildIncremental(
     var discover_scope = profile.begin(.graph_discover);
 
     // 순차 처리 — 증분 빌드는 캐시 히트가 대부분이므로 스레드 풀 오버헤드보다 효율적.
+    // 그 밖의 모듈(링크가 코드를 써 넣어 store 에 못 두는 모듈 등)은 모아서 나눠 파싱한다.
+    var missed: std.ArrayList(MissedModule) = .empty;
+    defer missed.deinit(self.allocator);
     var parse_start: usize = 0;
     while (parse_start < self.modules.count()) {
         const parse_end = self.modules.count();
+        missed.clearRetainingCapacity();
         for (parse_start..parse_end) |i| {
             var mod = self.modules.at(i);
             if (mod.state == .ready) continue; // disabled 모듈 등
@@ -1399,16 +1426,20 @@ pub fn buildIncremental(
                 // graph-scope Symbol 은 더 이상 rename 포인터를 보유하지 않는다. cross-build
                 // stale 가 구조적으로 불가능해 별도 reset 이 필요 없다.
                 mod.state = .ready;
-            } else {
-                var s_mp = profile.begin(.graph_discover_incr_miss_parse);
-                defer s_mp.end();
-                // 캐시 미스: 정상 파싱
-                self.parseModule(io, @fromBackingInt(@intCast(@as(u32, @intCast(i)))));
-                const m_ptr = self.modules.at(i);
+            } else try missed.append(self.allocator, .{ .index = ModuleIndex.fromUsize(i), .mtime = mtime });
+        }
+
+        // 캐시 미스: 정상 파싱
+        if (missed.items.len != 0) {
+            var s_mp = profile.begin(.graph_discover_incr_miss_parse);
+            defer s_mp.end();
+            parseMissedModules(self, io, missed.items);
+            for (missed.items) |miss| {
+                const m_ptr = self.modules.at(miss.index.toUsize());
                 self.applySideEffectsFromPackageJson(io, m_ptr);
-                m_ptr.mtime = mtime;
+                m_ptr.mtime = miss.mtime;
                 m_ptr.state = .ready;
-                try reparsed.append(self.allocator, @fromBackingInt(@intCast(@as(u32, @intCast(i)))));
+                try reparsed_paths.append(self.allocator, m_ptr.path);
             }
         }
 
@@ -1456,7 +1487,7 @@ pub fn buildIncremental(
     // watch/incremental 에서도 emit chunk 플래그를 이번 emit_store.chunks 기준으로 set
     // (cache-hit restore 에서 stale 은 이미 reset). build() 와 동일 처리 (#1880 PR7-2b-i).
     // 신규 emit chunk 모듈(B-ii)은 메인 discovery 루프 밖(injectEmittedChunks 안)에서 추가/파싱
-    // 되므로 reparsed 에 누락된다 → 그 모듈 경로를 모아 renumber 후 reparsed 에 등록한다(아래).
+    // 되므로 reparsed_paths 에 누락된다 → 그 모듈 경로를 모아 renumber 후 함께 등록한다(아래).
     // 누락 시 HMR diff 가 그 모듈 코드를 "no change" 로 drop → client 에 안 실려 stale (#3664).
     const before_emit_count = self.modules.count();
     try injectEmittedChunks(self, io);
@@ -1484,13 +1515,13 @@ pub fn buildIncremental(
 
     try finalizeGraph(self, entry_points);
 
-    // renumber(finalizeGraph 내부) 가 path_to_module 을 post-renumber 인덱스로 갱신하므로, 신규
-    // emit chunk 모듈을 *여기서* path→인덱스로 조회해 reparsed 에 넣는다(pre-renumber 인덱스를
-    // 넣으면 emit 모듈은 orphan 으로 끝으로 재배치돼 stale). 메인 루프 reparsed 는 reachable 모듈
-    // 이라 orphan 추가에 인덱스가 흔들리지 않아 그대로 유효.
-    for (emit_new_paths.items) |p| {
+    // renumber(finalizeGraph 내부) 가 path_to_module 을 post-renumber 인덱스로 갱신하므로
+    // 다시 읽은 모듈과 신규 emit chunk 모듈을 *여기서* path→인덱스로 조회한다.
+    var reparsed: std.ArrayListUnmanaged(types.ModuleIndex) = .empty;
+    errdefer reparsed.deinit(self.allocator);
+    for ([_][]const []const u8{ reparsed_paths.items, emit_new_paths.items }) |paths| for (paths) |p| {
         if (self.path_to_module.get(p)) |idx| try reparsed.append(self.allocator, idx);
-    }
+    };
 
     return .{
         .graph_changed = graph_changed or reparsed.items.len > 0,
@@ -1825,7 +1856,22 @@ fn fallbackFullRebuild(
     // 이후 buildIncremental 이 store cache-hit 으로 미변경 모듈 reparse 를 skip.
     transferModulesToStore(self, io, store);
     self.prepareForPreservedRebuild();
-    return buildIncremental(self, io, entry_points, store, changed_files);
+    const result = try buildIncremental(self, io, entry_points, store, changed_files);
+    const changed = changed_files orelse return result;
+    errdefer self.allocator.free(result.reparsed_indices);
+    // The preserved attempt may have parsed the changed modules already. The store then
+    // returns them as fresh, but their new code still has to reach the client.
+    var reparsed: std.ArrayListUnmanaged(types.ModuleIndex) = .empty;
+    errdefer reparsed.deinit(self.allocator);
+    try reparsed.appendSlice(self.allocator, result.reparsed_indices);
+    var paths = changed.keyIterator();
+    while (paths.next()) |path| {
+        const index = self.path_to_module.get(path.*) orelse continue;
+        if (std.mem.indexOfScalar(types.ModuleIndex, reparsed.items, index) == null) try reparsed.append(self.allocator, index);
+    }
+    const indices = try reparsed.toOwnedSlice(self.allocator);
+    self.allocator.free(result.reparsed_indices);
+    return .{ .graph_changed = result.graph_changed or indices.len > 0, .reparsed_indices = indices };
 }
 
 /// A failed retained graph cannot be transferred to the module store: its

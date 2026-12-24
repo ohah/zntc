@@ -1000,7 +1000,7 @@ pub fn Build(comptime Host: type) type {
             reuse_renames: bool = false,
             /// 재사용할 보존 스냅샷 (borrowed, IncrementalBundler 소유). `reuse_renames=true`
             /// 일 때만 의미. null 이면 가드 평가 없이 기존 computeRenames.
-            preserved_renames: ?*const @import("../domain/symbol/symbol.zig").PreservedRenames = null,
+            preserved_renames: ?*@import("../domain/symbol/symbol.zig").PreservedRenames = null,
             /// perf/hmr-graph-topology-reuse Phase B — 위상(topology) 보존 모드.
             /// `external_graph` (initWithGraph) 와 함께일 때만 의미. true 면 (1) bundle() 이 매
             /// 빌드 graph 를 전량 clear(prepareForPreservedRebuild)하지 않고 graph.buildIncrementalPreserved

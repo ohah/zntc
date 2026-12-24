@@ -232,16 +232,20 @@ pub const PreservedRenames = struct {
     /// 스냅샷 전용 arena — 모든 owned 문자열의 backing. `deinit` 이 일괄 해제.
     arena: std.heap.ArenaAllocator,
 
-    /// Exact cached SymbolIDs, valid only while their physical semantic owner
-    /// token matches. Reparsed graphs must recompute instead of guessing by name.
+    /// Exact cached SymbolIDs, valid only while their semantic owner token
+    /// matches. A reparsed module takes over its predecessor's token entry only
+    /// after its whole numbering was proved unchanged (`identity_hash`).
     entries: []Entry,
 
     /// 보존된 `reserved_globals` 키 집합 (owned). inject 시 Linker.reserved_globals 복원.
     /// `computeRenames` 의 `collectReservedGlobals` 를 skip 하므로 직접 복원해야 한다.
     reserved_globals: []const []const u8,
 
+    /// 중첩 스코프의 바인딩까지 개명된 모듈. metadata 는 이 모듈에서만 중첩 이름을 찾는다.
+    nested_rename_modules: []const u32 = &.{},
+
     /// per-index fingerprint. 인덱스 = ModuleIndex 정수. 가드가 현재 그래프와 대조.
-    fingerprint: []const ModuleFingerprint,
+    fingerprint: []ModuleFingerprint,
 
     /// 초기 빌드 모듈 수. 가드 G0 (모듈 추가/삭제) 1차 비교.
     module_count: u32,
@@ -275,6 +279,10 @@ pub const PreservedRenames = struct {
         /// G6 — nested shadow 비교의 다른 한쪽(import local name)과 wrap synthetic
         /// landscape(ESM↔CJS wrap flip 시 init_/exports_/require_ 이름 변동) 변화 감지.
         import_locals_wrap_hash: u64,
+        /// 모든 심볼·스코프·import·export 를 **번호 순서대로** 접은 해시. 다시 파싱한 모듈의
+        /// 값이 이것과 같으면 같은 SymbolID 가 같은 선언을 가리킨다. 이름으로 심볼을 찾는 것이
+        /// 아니라 번호 체계 전체가 그대로임을 확인하는 것이다. null = 판단하지 않는다.
+        identity_hash: ?u64 = null,
     };
 
     pub fn deinit(self: *PreservedRenames) void {

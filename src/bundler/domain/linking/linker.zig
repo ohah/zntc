@@ -321,6 +321,15 @@ pub const Linker = struct {
     /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 원본 스캔 fallback → byte-identical.
     nested_binding_cache: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(void)) = .empty,
 
+    /// computeRenames 동안만 사는 메모이즈: 그래프 전체의 소스 이름. 런타임 헬퍼는 어떤 스코프의
+    /// 이름과도 겹치면 안 되는데, 헬퍼 이름을 정할 때마다 모든 스코프를 다시 모으면
+    /// O(헬퍼 수 × 그래프) 가 된다. 이 구간에서 소스 이름은 바뀌지 않는다.
+    graph_source_names: ?GraphSourceNames = null,
+
+    /// `rename_table` 이 지난 빌드의 완결된 결과로 채워졌다. 헬퍼 이름도 이미 들어 있으니
+    /// 다시 고르지 않고 그 이름을 쓴다.
+    names_restored: bool = false,
+
     /// (#4533) `resolveWrapperConsumerShadows` 가 **nested(scope 1+)** 소비자 바인딩을 개명한
     /// **모듈 index 집합**. non-minify 에서 `buildMetadataForAst` 의 nested-scope rename_table
     /// 스캔은 이 rename 만 반영하므로, 이 집합에 없는 모듈(절대다수)은 그 O(nested 바인딩) 스캔을
@@ -485,6 +494,22 @@ pub const Linker = struct {
 
     const ChainCacheEntry = struct {
         result: ?SymbolRef,
+    };
+
+    const GraphSourceNames = struct {
+        all: std.StringHashMapUnmanaged(void) = .empty,
+        /// 둘 이상의 곳에서 쓰인 이름. 헬퍼 자신의 선언을 빼고도 남는 이름인지 가린다.
+        repeated: std.StringHashMapUnmanaged(void) = .empty,
+
+        fn add(self: *GraphSourceNames, allocator: std.mem.Allocator, name: []const u8) !void {
+            const entry = try self.all.getOrPut(allocator, name);
+            if (entry.found_existing) try self.repeated.put(allocator, name, {});
+        }
+
+        fn deinit(self: *GraphSourceNames, allocator: std.mem.Allocator) void {
+            self.all.deinit(allocator);
+            self.repeated.deinit(allocator);
+        }
     };
 
     pub const SharedNsInline = struct {
@@ -1624,6 +1649,10 @@ pub const Linker = struct {
         name_to_owners: *const NameToOwnersMap,
         only: ?[]const ModuleIndex,
     ) !void {
+        // Many modules ask for the same few spellings (`_this`, `_classThis`, helper
+        // names). Remember how far each one is used up instead of counting from 1 again.
+        var first_free: std.StringHashMapUnmanaged(u32) = .empty;
+        defer first_free.deinit(self.allocator);
         const count = if (only) |modules| modules.len else self.graph.moduleCount();
         for (0..count) |i| {
             const module_index = if (only) |modules| modules[i].toU32() else @as(u32, @intCast(i));
@@ -1752,8 +1781,8 @@ pub const Linker = struct {
                 ))
                     try self.allocator.dupe(u8, base)
                 else blk: {
-                    var suffix: u32 = 1;
-                    break :blk try self.findAvailableCandidate(base, module_index, &suffix, name_to_owners);
+                    const entry = try first_free.getOrPutValue(self.allocator, base, 1);
+                    break :blk try self.findHintCandidate(base, module_index, entry.value_ptr, name_to_owners);
                 };
                 try self.assignSymbolCanonical(symbol_id, selected);
                 if (!symbol.scope_id.isNone() and symbol.scope_id.toIndex() > 0)
@@ -1798,6 +1827,28 @@ pub const Linker = struct {
             }
         }
         return true;
+    }
+
+    /// `findAvailableCandidate` from suffix 1, skipping the suffixes below `first_free`.
+    /// Those are taken for the whole graph, and names are only added while hints are
+    /// assigned. A suffix taken only inside this module stays open for the others.
+    fn findHintCandidate(
+        self: *const Linker,
+        base_name: []const u8,
+        module_index: u32,
+        first_free: *u32,
+        name_to_owners: *const NameToOwnersMap,
+    ) ![]const u8 {
+        var suffix = first_free.*;
+        while (true) : (suffix += 1) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base_name, suffix });
+            const taken = self.isReservedOrGlobal(candidate) or name_to_owners.contains(candidate) or self.isCanonicalNameTaken(candidate);
+            const available = !taken and !self.hasNestedBinding(module_index, candidate);
+            // The caller assigns an available candidate, which takes it as well.
+            if ((taken or available) and suffix == first_free.*) first_free.* += 1;
+            if (available) return candidate;
+            self.allocator.free(candidate);
+        }
     }
 
     /// 충돌 없는 후보 이름을 찾아 반환. suffix를 증가시키며 검색.
@@ -2496,6 +2547,7 @@ pub const Linker = struct {
         base: []const u8,
         cross_chunk_export_name: ?[]const u8,
     ) ![]const u8 {
+        if (self.names_restored) if (self.rename_table.get(symbol_id)) |restored| return self.allocator.dupe(u8, restored);
         // Only this new class helper requires static direct-eval name hygiene.
         // Compare the already selected provider SID with its real export edge;
         // do not broaden every helper's allocation policy.
@@ -2520,62 +2572,27 @@ pub const Linker = struct {
         if (previous_name) |name| _ = self.canonical_names_used.fetchRemove(name);
         errdefer if (previous_name) |name| self.canonical_names_used.put(self.allocator, name, {}) catch {};
 
-        const previous_reserved_globals = self.reserved_globals;
-        self.reserved_globals = .empty;
-        var restore_reserved_globals = true;
-        defer if (restore_reserved_globals) {
-            self.reserved_globals.deinit(self.allocator);
-            self.reserved_globals = previous_reserved_globals;
-        };
+        const shared = !avoid_dynamic_eval and self.cross_chunk_global_names.count() == 0 and self.graph_source_names != null;
+        var own_names: GraphSourceNames = .{};
+        defer own_names.deinit(self.allocator);
+        const names = if (shared) &self.graph_source_names.? else &own_names;
+        if (names.all.count() == 0) try self.collectGraphSourceNames(names);
+        if (!shared) try self.reserveLinkSpecificNames(names, symbol_id, cross_chunk_export_name, avoid_dynamic_eval, eval_names.allocator());
 
-        for (self.global_identifiers) |name| try self.reserved_globals.put(self.allocator, name, {});
-        var cross_chunk_names = self.cross_chunk_global_names.iterator();
-        while (cross_chunk_names.next()) |module_entry| {
-            var export_names = module_entry.value_ptr.iterator();
-            while (export_names.next()) |export_entry| {
-                if (module_entry.key_ptr.* == module_index) {
-                    if (cross_chunk_export_name) |current_export| {
-                        if (std.mem.eql(u8, export_entry.key_ptr.*, current_export)) continue;
-                    }
-                }
-                try self.reserved_globals.put(self.allocator, export_entry.value_ptr.*, {});
+        // The helper's own declaration is not a collision with itself.
+        var declarations: std.ArrayList([]const u8) = .empty;
+        defer declarations.deinit(self.allocator);
+        defer for (declarations.items) |name| names.all.putAssumeCapacity(name, {});
+        if (owner_module.semantic) |sem| if (sem.scope_maps.len != 0) {
+            var entries = sem.scope_maps[0].iterator();
+            while (entries.next()) |entry| {
+                if (entry.value_ptr.* != @backingInt(symbol_id.inner) or names.repeated.contains(entry.key_ptr.*)) continue;
+                try declarations.append(self.allocator, entry.key_ptr.*);
+                _ = names.all.remove(entry.key_ptr.*);
             }
-        }
-        var modules = self.graph.modulesIterator();
-        while (modules.next()) |m| {
-            if (m.semantic) |sem| {
-                if (avoid_dynamic_eval) {
-                    if (m.ast) |*ast| {
-                        const EvalNames = struct { allocator: std.mem.Allocator, ast: *const Ast, scopes: []const @import("../../../semantic/scope.zig").Scope, semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null };
-                        var source: EvalNames = .{ .allocator = eval_names.allocator(), .ast = ast, .scopes = sem.scopes };
-                        try @import("../../../transformer/es_helpers.zig").collectDynamicEvalReservedNames(&source, &self.reserved_globals, self.allocator);
-                    }
-                }
-                var unresolved = sem.unresolved_references.keyIterator();
-                while (unresolved.next()) |name| try self.reserved_globals.put(self.allocator, name.*, {});
-                // Runtime callsites can be injected into nested expressions
-                // (for example dynamic-import rewrites). Avoid every source
-                // binding, not only module-scope declarations, so direct eval
-                // and nested shadowing keep observing the source binding. Skip
-                // only the helper declaration currently receiving this name.
-                for (sem.scope_maps, 0..) |scope_map, scope_idx| {
-                    var scope_names = scope_map.iterator();
-                    while (scope_names.next()) |entry| {
-                        if (m.index == symbol_id.module and scope_idx == 0 and
-                            entry.value_ptr.* == @backingInt(symbol_id.inner)) continue;
-                        try self.reserved_globals.put(self.allocator, entry.key_ptr.*, {});
-                    }
-                }
-            }
-            const wrapper_names = [_]?[]const u8{
-                m.getInitName(null),
-                m.getExportsName(null),
-                m.getRequireName(null),
-            };
-            for (wrapper_names) |name| {
-                if (name) |value| try self.reserved_globals.put(self.allocator, value, {});
-            }
-        }
+        };
+        std.mem.swap(std.StringHashMapUnmanaged(void), &self.reserved_globals, &names.all);
+        defer std.mem.swap(std.StringHashMapUnmanaged(void), &self.reserved_globals, &names.all);
 
         var name_to_owners: NameToOwnersMap = .empty;
         defer {
@@ -2592,12 +2609,72 @@ pub const Linker = struct {
         });
         try self.calculateRenames(&name_to_owners, false);
         const selected = self.rename_table.get(symbol_id) orelse return error.BundlerRuntimeHelperNameMissing;
-        const result = try self.allocator.dupe(u8, selected);
-        try self.reserved_globals.put(self.allocator, result, {});
-        self.reserved_globals.deinit(self.allocator);
-        self.reserved_globals = previous_reserved_globals;
-        restore_reserved_globals = false;
-        return result;
+        return self.allocator.dupe(u8, selected);
+    }
+
+    /// Runtime callsites can be injected into nested expressions (for example
+    /// dynamic-import rewrites). Avoid every source binding, not only
+    /// module-scope declarations, so direct eval and nested shadowing keep
+    /// observing the source binding.
+    fn collectGraphSourceNames(self: *Linker, names: *GraphSourceNames) !void {
+        for (self.global_identifiers) |name| {
+            try names.add(self.allocator, name);
+            try names.repeated.put(self.allocator, name, {});
+        }
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            if (module.semantic) |sem| {
+                var unresolved = sem.unresolved_references.keyIterator();
+                while (unresolved.next()) |name| try names.add(self.allocator, name.*);
+                for (sem.scope_maps) |scope_map| {
+                    var scope_names = scope_map.keyIterator();
+                    while (scope_names.next()) |name| try names.add(self.allocator, name.*);
+                }
+            }
+            for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |wrapper| {
+                if (wrapper) |name| try names.add(self.allocator, name);
+            }
+        }
+    }
+
+    /// Names that depend on the helper or the chunk being named, and so cannot
+    /// be shared between helpers.
+    fn reserveLinkSpecificNames(
+        self: *Linker,
+        names: *GraphSourceNames,
+        symbol_id: bundler_symbol.SymbolID,
+        cross_chunk_export_name: ?[]const u8,
+        avoid_dynamic_eval: bool,
+        eval_allocator: std.mem.Allocator,
+    ) !void {
+        var cross_chunk_names = self.cross_chunk_global_names.iterator();
+        while (cross_chunk_names.next()) |module_entry| {
+            var export_names = module_entry.value_ptr.iterator();
+            while (export_names.next()) |export_entry| {
+                if (module_entry.key_ptr.* == @backingInt(symbol_id.module)) {
+                    if (cross_chunk_export_name) |current_export| {
+                        if (std.mem.eql(u8, export_entry.key_ptr.*, current_export)) continue;
+                    }
+                }
+                try names.add(self.allocator, export_entry.value_ptr.*);
+                try names.repeated.put(self.allocator, export_entry.value_ptr.*, {});
+            }
+        }
+        if (!avoid_dynamic_eval) return;
+        var eval_names: std.StringHashMapUnmanaged(void) = .empty;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const sem = module.semantic orelse continue;
+            const ast = if (module.ast) |*value| value else continue;
+            const EvalNames = struct { allocator: std.mem.Allocator, ast: *const Ast, scopes: []const @import("../../../semantic/scope.zig").Scope, semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null };
+            var source: EvalNames = .{ .allocator = eval_allocator, .ast = ast, .scopes = sem.scopes };
+            try @import("../../../transformer/es_helpers.zig").collectDynamicEvalReservedNames(&source, &eval_names, eval_allocator);
+        }
+        var reserved = eval_names.keyIterator();
+        while (reserved.next()) |name| {
+            try names.add(self.allocator, name.*);
+            try names.repeated.put(self.allocator, name.*, {});
+        }
     }
 
     /// Cross-chunk runtime-helper names must be chosen before any chunk is emitted:
@@ -3083,8 +3160,17 @@ pub const Linker = struct {
         // linker that has no dev graph state. Preserve the canonical template
         // fallback for that legacy caller shape.
         if (!mutable.dev_mode and mutable.hmr_runtime_internal_names == null) return .{};
-        try mutable.prepareHmrRuntimeInternalNames();
+        try mutable.ensureHmrRuntimeInternalNames();
         return mutable.hmr_runtime_internal_names orelse return error.HmrRuntimeInternalNamesMissing;
+    }
+
+    /// `prepareHmrRuntimeInternalNames` for callers that run once per emitted
+    /// module. That function reads every symbol of the graph, which is fixed by
+    /// then; only the owner's own rows can still have lost their names.
+    pub fn ensureHmrRuntimeInternalNames(self: *Linker) !void {
+        if (!self.dev_mode) return;
+        if (self.hmr_runtime_internal_names_owned) return self.restoreHmrRuntimeInternalNames();
+        try self.prepareHmrRuntimeInternalNames();
     }
 
     /// Current selected names for synchronous output helpers. Emit entry points
@@ -3109,7 +3195,10 @@ pub const Linker = struct {
             if (module.parse_arena != null and parse_backed_anchor == null) parse_backed_anchor = module.index;
             const canonical = if (sem.runtime_identities) |roles| roles.hmr_internal else null;
             if (canonical == null) {
-                if (module.hmr_runtime_internal_symbols != null or @import("../graph/module.zig").hasHmrRuntimeRows(sem.symbols.items))
+                // A kept module was already checked by the build that installed it.
+                const kept = if (self.graph.changed_emit_paths) |changed| !changed.contains(module.path) else false;
+                if (module.hmr_runtime_internal_symbols != null or
+                    (!kept and @import("../graph/module.zig").hasHmrRuntimeRows(sem.symbols.items)))
                     return error.HmrRuntimeInternalSymbolsMissing;
                 continue;
             }
@@ -3628,6 +3717,12 @@ pub const Linker = struct {
         defer scope.end();
 
         self.nonminify_nested_shadow_modules.clearRetainingCapacity();
+        self.names_restored = false;
+        self.graph_source_names = .{};
+        defer {
+            if (self.graph_source_names) |*names| names.deinit(self.allocator);
+            self.graph_source_names = null;
+        }
 
         // 0. 모든 모듈의 미해결 참조를 수집 → reserved_globals
         try self.collectReservedGlobals();
@@ -4011,6 +4106,16 @@ pub const Linker = struct {
     /// invalid or a unique owner token cannot be assigned. The caller recomputes
     /// instead of dropping renames or recovering their identities by spelling.
     pub fn buildRenameSnapshot(self: *Linker, gpa: std.mem.Allocator) !?PreservedRenames {
+        return self.buildRenameSnapshotAfter(gpa, null);
+    }
+
+    /// `buildRenameSnapshot` for a graph kept since `previous`. Emission adds generated
+    /// code to a module after its names are chosen, so an untouched module no longer looks
+    /// as it did then, while a reparsed one does. Untouched modules keep the fingerprint
+    /// taken at that point.
+    pub fn buildRenameSnapshotAfter(self: *Linker, gpa: std.mem.Allocator, previous: ?*const PreservedRenames) !?PreservedRenames {
+        // Factory parameters live outside the rename table; there is nothing to restore them from.
+        if (self.external_param_names.count() != 0) return null;
         var snap: PreservedRenames = .{
             .arena = std.heap.ArenaAllocator.init(gpa),
             .entries = &.{},
@@ -4069,9 +4174,25 @@ pub const Linker = struct {
                     return null;
                 }
             }
+            if (previous) |old| if (i < old.fingerprint.len) {
+                const known = old.fingerprint[i];
+                const owner = if (mutable.semantic) |sem| sem.owner_token else null;
+                if (known.owner_token != null and owner != null and known.owner_token.? == owner.? and
+                    known.exec_index == m.exec_index and known.path_hash == modulePathHash(m.path))
+                {
+                    fps[i] = known;
+                    continue;
+                }
+            };
             fps[i] = try self.moduleFingerprint(m.*);
+            fps[i].identity_hash = try self.moduleIdentityHash(m);
         }
         snap.fingerprint = fps;
+
+        const nested = try a.alloc(u32, self.nonminify_nested_shadow_modules.count());
+        var nested_it = self.nonminify_nested_shadow_modules.keyIterator();
+        for (nested) |*slot| slot.* = nested_it.next().?.*;
+        snap.nested_rename_modules = nested;
 
         return snap;
     }
@@ -4141,6 +4262,130 @@ pub const Linker = struct {
             cur.import_locals_wrap_hash == old.import_locals_wrap_hash;
     }
 
+    fn modulePathHash(path: []const u8) u64 {
+        return std.hash.Wyhash.hash(0x5a, path);
+    }
+
+    /// Let modules that were parsed again keep their names when nothing the names depend
+    /// on changed. Editing a string or an expression leaves every declaration, scope and
+    /// import where it was, so each SymbolID in the snapshot still means the same
+    /// declaration; the module's new semantic owner then takes over the old one's entry.
+    /// A module that differs keeps the old token, and `renameReuseGuard` rejects the snapshot.
+    pub fn adoptReparsedModules(self: *Linker, snap: *PreservedRenames) !void {
+        const changed = self.graph.changed_emit_paths orelse return;
+        if (snap.fingerprint.len != self.graph.moduleCount()) return;
+        var paths = changed.keyIterator();
+        while (paths.next()) |path| {
+            const index = self.graph.path_to_module.get(path.*) orelse return;
+            const module = self.graph.moduleAtMut(index) orelse return;
+            const semantic = if (module.semantic) |*value| value else return;
+            const known = &snap.fingerprint[index.toUsize()];
+            const previous_owner = known.owner_token orelse return;
+            if (previous_owner == semantic.owner_token) continue;
+            const before = known.identity_hash orelse return;
+            const after = try self.moduleIdentityHash(module) orelse return;
+            if (before != after or known.path_hash != modulePathHash(module.path)) return;
+            known.owner_token = semantic.captureOwnerToken();
+        }
+    }
+
+    /// See `PreservedRenames.ModuleFingerprint.identity_hash`. Installed packages are not
+    /// edited while a dev server runs, so hashing them would only slow the first build.
+    fn moduleIdentityHash(self: *Linker, module: *const Module) !?u64 {
+        if (std.mem.indexOf(u8, module.path, "node_modules") != null) return null;
+        const semantic = if (module.semantic) |*value| value else return null;
+        // That pass places each generated global read in the syntax tree. Leave it to it.
+        if (try self.explicitGlobalNameIsBound(module)) return null;
+
+        var hasher: IdentityHasher = .{};
+        hasher.number(@backingInt(module.wrap_kind));
+        hasher.number(@backingInt(module.exports_kind));
+        hasher.number(@intFromBool(module.in_async_cone));
+        hasher.number(semantic.symbols.items.len);
+        for (semantic.symbols.items) |*symbol| {
+            hasher.text(symbol.nameText(module.source));
+            hasher.text(symbol.output_name_hint);
+            hasher.number(@backingInt(symbol.kind));
+            hasher.number(if (symbol.synthetic_kind) |kind| @as(u64, @backingInt(kind)) + 1 else 0);
+            hasher.number(if (symbol.synthetic_owner_id) |id| @as(u64, @backingInt(id)) + 1 else 0);
+            hasher.number(@backingInt(symbol.scope_id));
+            hasher.number(@backingInt(symbol.origin_scope));
+            hasher.number(@as(u16, @bitCast(symbol.decl_flags)));
+            hasher.number(@intFromBool(symbol.requires_uppercase_first_char));
+        }
+        hasher.number(semantic.scopes.len);
+        for (semantic.scopes) |scope| {
+            hasher.number(@backingInt(scope.parent));
+            hasher.number(@backingInt(scope.kind));
+            hasher.number(@intFromBool(scope.is_strict));
+            hasher.number(@intFromBool(scope.blocksMangling()));
+        }
+        for (semantic.scope_maps) |scope_map| {
+            var rows: u64 = 0;
+            var entries = scope_map.iterator();
+            while (entries.next()) |entry| rows +%= std.hash.Wyhash.hash(entry.value_ptr.*, entry.key_ptr.*);
+            hasher.number(rows);
+        }
+        var globals: u64 = 0;
+        var unresolved = semantic.unresolved_references.keyIterator();
+        while (unresolved.next()) |name| globals +%= std.hash.Wyhash.hash(0, name.*);
+        hasher.number(globals);
+        hasher.number(module.import_records.len);
+        for (module.import_records) |record| {
+            hasher.text(record.specifier);
+            hasher.number(@backingInt(record.kind));
+            hasher.number(@backingInt(record.resolved));
+            hasher.number(@intFromBool(record.is_external));
+        }
+        hasher.number(module.import_bindings.len);
+        for (module.import_bindings) |binding| {
+            hasher.text(binding.local_name);
+            hasher.text(binding.imported_name);
+            hasher.number(@backingInt(binding.kind));
+            hasher.number(@backingInt(binding.local_role));
+            hasher.number(binding.import_record_index);
+            hasher.number(@intFromBool(binding.is_helper));
+            const target = binding.callsite_target orelse continue;
+            // `resolveCallsiteReadShadows` looks outward from every scope that reads it.
+            hasher.number(@backingInt(target.role));
+            hasher.number(@backingInt(target.symbol.module));
+            hasher.number(@backingInt(target.symbol.inner));
+            const local = binding.local_symbol.semanticIndex() orelse return null;
+            var readers = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, semantic.scopes.len);
+            defer readers.deinit(self.allocator);
+            for (semantic.references) |reference| {
+                if (@backingInt(reference.symbol_id) != local or !reference.isValueUse()) continue;
+                if (reference.scope_id.isNone() or reference.scope_id.toIndex() >= semantic.scopes.len) return null;
+                readers.set(reference.scope_id.toIndex());
+            }
+            var scopes = readers.iterator(.{});
+            while (scopes.next()) |scope| hasher.number(scope);
+            hasher.number(std.math.maxInt(u64));
+        }
+        hasher.number(module.export_bindings.len);
+        for (module.export_bindings) |binding| {
+            hasher.text(binding.exported_name);
+            hasher.number(@backingInt(binding.kind));
+            hasher.number(if (binding.import_record_index) |index| @as(u64, index) + 1 else 0);
+            hasher.number(@intFromBool(binding.has_default_export_facade));
+            hasher.number(if (binding.symbol.semanticIndex()) |index| @as(u64, index) + 1 else 0);
+        }
+        return hasher.state.final();
+    }
+
+    const IdentityHasher = struct {
+        state: std.hash.Wyhash = .init(0x1d),
+
+        fn number(self: *IdentityHasher, value: u64) void {
+            self.state.update(std.mem.asBytes(&value));
+        }
+
+        fn text(self: *IdentityHasher, value: []const u8) void {
+            self.number(value.len);
+            self.state.update(value);
+        }
+    };
+
     /// A snapshot can contain only exact, in-range semantic identities.
     fn hasCurrentSymbolId(self: *const Linker, id: bundler_symbol.SymbolID) bool {
         const module = self.getModule(@backingInt(id.module)) orelse return false;
@@ -4170,7 +4415,7 @@ pub const Linker = struct {
     pub fn moduleFingerprint(self: *Linker, m: Module) !PreservedRenames.ModuleFingerprint {
         var fp: PreservedRenames.ModuleFingerprint = .{
             .owner_token = if (m.semantic) |sem| sem.owner_token else null,
-            .path_hash = std.hash.Wyhash.hash(0x5a, m.path),
+            .path_hash = modulePathHash(m.path),
             .exec_index = m.exec_index,
             .toplevel_name_set_hash = 0,
             .unresolved_refs_hash = 0,
@@ -4266,6 +4511,9 @@ pub const Linker = struct {
             // 소유라 emit 까지 유효하고, linker.deinit 가 free 하지 않는다.
             try self.assignSymbolCanonicalBorrowed(entry.id, entry.canonical);
         }
+        self.nonminify_nested_shadow_modules.clearRetainingCapacity();
+        for (snap.nested_rename_modules) |module| try self.nonminify_nested_shadow_modules.put(self.allocator, module, {});
+        self.names_restored = true;
     }
 
     /// import binding의 canonical name이 importer 모듈의 중첩 스코프에 같은 이름이
@@ -4284,6 +4532,26 @@ pub const Linker = struct {
         } else {
             for (0..self.graph.moduleCount()) |mod_i| try self.resolveNestedShadowForModule(@intCast(mod_i), name_to_owners, false);
         }
+    }
+
+    /// Whether any scope of the module declares a name that generated code reads as a
+    /// global. Without one there is nothing to shadow, wherever the reads are.
+    fn explicitGlobalNameIsBound(self: *const Linker, module: *const Module) !bool {
+        const cache = module.transform_cache orelse return false;
+        const semantic = if (module.semantic) |*value| value else return false;
+        const ast = if (module.ast) |*value| value else return false;
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        defer names.deinit(self.allocator);
+        for (cache.explicit_global_ref_nodes) |raw| {
+            if (raw >= ast.nodes.items.len or ast.nodes.items[raw].tag != .identifier_reference) continue;
+            try names.put(self.allocator, ast.getText(ast.nodes.items[raw].data.string_ref), {});
+        }
+        for (semantic.scope_maps) |scope_map| {
+            if (scope_map.count() == 0) continue;
+            var globals = names.keyIterator();
+            while (globals.next()) |name| if (scope_map.contains(name.*)) return true;
+        }
+        return false;
     }
 
     /// Rename each actual enclosing binding that would capture a generated
@@ -4319,6 +4587,7 @@ pub const Linker = struct {
         const transform_cache = module.transform_cache orelse return;
         if (transform_cache.explicit_global_ref_nodes.len == 0) return;
         if (semantic.scopes.len == 0 or semantic.scope_maps.len == 0) return;
+        if (!try self.explicitGlobalNameIsBound(module)) return;
 
         // Renaming a source binding visible to direct eval or `with` changes
         // dynamic name lookup. Preserve the existing dynamic-scope boundary.
@@ -7498,6 +7767,7 @@ pub const Linker = struct {
         for (self.canonical_strings.items) |s| self.allocator.free(s);
         self.canonical_strings.clearRetainingCapacity();
         self.canonical_names_used.clearRetainingCapacity();
+        self.names_restored = false;
         // 값이 방금 free 된 stale slice 를 가리키지 않도록 rename_table 도 함께 clear.
         self.rename_table.clear();
         // ns_export_cache 의 non-owned local 도 rename_table → canonical_strings 를 borrow 하므로

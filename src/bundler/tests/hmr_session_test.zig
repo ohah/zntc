@@ -1,0 +1,173 @@
+//! Saves in a running dev server: what a hot update reads again and what it sends.
+const std = @import("std");
+const Bundler = @import("../composition.zig").Bundler;
+const BundleResult = @import("../composition.zig").BundleResult;
+const IncrementalBundler = @import("../composition.zig").incremental.IncrementalBundler;
+const test_helpers = @import("test_helpers.zig");
+const writeFile = test_helpers.writeFile;
+const absPath = test_helpers.absPath;
+
+/// A React Native session: its modules are lowered to ES5 and linked with guarded calls,
+/// and every save goes through `IncrementalBundler` as it does in the watch worker.
+const Session = struct {
+    tmp: *std.testing.TmpDir,
+    ib: IncrementalBundler,
+
+    /// `before_main` stands for the setup module that runs before every app. The runtime's
+    /// own names belong to the first module, which no save in an app reads again.
+    fn init(tmp: *std.testing.TmpDir, entry: []const []const u8, before_main: []const []const u8) Session {
+        return .{ .tmp = tmp, .ib = IncrementalBundler.initWatch(std.testing.allocator, .{
+            .entry_points = entry,
+            .dev_mode = true,
+            .collect_module_codes = true,
+            .platform = .react_native,
+            .format = .iife,
+            .strict_execution_order = true,
+            .configurable_exports = true,
+            .entry_error_guard = true,
+            .run_before_main = before_main,
+        }, .live) };
+    }
+
+    fn start(self: *Session) !void {
+        var result = try self.ib.build(std.testing.io, .{});
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!result.hasErrors());
+        self.ib.acceptOutput(result.module_dev_codes.?);
+    }
+
+    fn save(self: *Session, name: []const u8, source: []const u8) !BundleResult {
+        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+        try writeFile(self.tmp.dir, name, source);
+        const path = try absPath(self.tmp, name);
+        defer std.testing.allocator.free(path);
+        var changed: std.StringHashMapUnmanaged(void) = .empty;
+        defer changed.deinit(std.testing.allocator);
+        try changed.put(std.testing.allocator, path, {});
+        var result = try self.ib.build(std.testing.io, .{ .changed_files = &changed, .changed_paths = &.{path} });
+        errdefer result.deinit(std.testing.allocator);
+        try std.testing.expect(!result.hasErrors());
+        return result;
+    }
+
+    /// The client receives `name`, and everything it receives is the code of a fresh build.
+    fn expectFreshUpdate(self: *Session, result: *const BundleResult, name: []const u8) !void {
+        const allocator = std.testing.allocator;
+        const updates = try self.ib.copyChanges(result.module_dev_codes.?, result.reparsed_paths);
+        defer BundleResult.ModuleDevCode.freeAll(updates, allocator);
+        var fresh = Bundler.init(allocator, self.ib.options);
+        defer fresh.deinit();
+        var expected = try fresh.bundle(std.testing.io);
+        defer expected.deinit(allocator);
+        var found = false;
+        for (updates) |update| {
+            if (std.mem.endsWith(u8, update.id, name)) found = true;
+            const code = for (expected.module_dev_codes.?) |candidate| {
+                if (std.mem.eql(u8, candidate.id, update.id)) break candidate.code;
+            } else return error.UnknownUpdatedModule;
+            try std.testing.expectEqualStrings(code, update.code);
+        }
+        try std.testing.expect(found);
+        self.ib.acceptOutput(result.module_dev_codes.?);
+    }
+};
+
+fn writeSessionFiles(dir: std.Io.Dir) !void {
+    try writeFile(dir, "index.js",
+        \\import { label } from './label';
+        \\import { steady } from './steady';
+        \\import legacy from './legacy';
+        \\import { Tally } from './tally';
+        \\console.log(label(), steady([1]), legacy.c, new Tally().count());
+    );
+    try writeFile(dir, "core.js", "globalThis.core = true;");
+    try writeFile(dir, "label.js", "export const label = () => 1;");
+    try writeFile(dir, "steady.js",
+        \\import { fn } from './fn';
+        \\export const steady = (xs) => { class S { #v = 1; get() { return [...xs, this.#v, fn()]; } } return new S().get(); };
+    );
+    // The cycle makes linking check reads and write guarded calls into these modules.
+    try writeFile(dir, "fn.js", "import { steady } from './steady';\nexport const fn = (...xs) => [...xs, typeof steady];");
+    // Its only imports are the helpers that lowering adds.
+    try writeFile(dir, "tally.js", "export class Tally { count() { return 1; } }");
+    try writeFile(dir, "legacy.js", "module.exports = { c: 1 };");
+}
+
+test "saving one file leaves the modules it does not reach as they were" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSessionFiles(tmp.dir);
+    const entry = try absPath(&tmp, "index.js");
+    defer allocator.free(entry);
+    const core = try absPath(&tmp, "core.js");
+    defer allocator.free(core);
+    var session = Session.init(&tmp, &.{entry}, &.{core});
+    defer session.ib.deinit();
+    try session.start();
+
+    const State = struct { nodes: usize, scopes: usize, references: usize };
+    var before: std.StringArrayHashMapUnmanaged(State) = .empty;
+    defer before.deinit(allocator);
+    const graph = &session.ib.persistent_graph.?;
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| {
+        const semantic = module.semantic orelse continue;
+        // The edited file and the module whose generated code names it are read again.
+        if (std.mem.endsWith(u8, module.path, "label.js") or std.mem.endsWith(u8, module.path, "index.js")) continue;
+        try before.put(allocator, module.path, .{
+            .nodes = module.ast.?.nodes.items.len,
+            .scopes = @intFromPtr(semantic.scopes.ptr),
+            .references = @intFromPtr(semantic.references.ptr),
+        });
+    }
+    // Three files of the program and the helpers that lowering imported.
+    try std.testing.expect(before.count() > 3);
+    // The first link added modules of its own, so names settle with the first save.
+    var names: ?*const anyopaque = null;
+
+    for ([_][]const u8{ "export const label = () => 2;", "export const label = () => 3;", "export const label = () => 4;" }) |source| {
+        const hits = graph.topology_preserved_hits;
+        var result = try session.save("label.js", source);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(hits + 1, graph.topology_preserved_hits);
+        // A value-only edit keeps every name that linking chose.
+        const current: *const anyopaque = session.ib.preserved_renames.?.fingerprint.ptr;
+        if (names) |known| try std.testing.expectEqual(known, current);
+        names = current;
+        for (before.keys(), before.values()) |path, state| {
+            const module = graph.getModule(graph.path_to_module.get(path).?).?;
+            try std.testing.expectEqual(state.nodes, module.ast.?.nodes.items.len);
+            try std.testing.expectEqual(state.scopes, @intFromPtr(module.semantic.?.scopes.ptr));
+            try std.testing.expectEqual(state.references, @intFromPtr(module.semantic.?.references.ptr));
+        }
+        try session.expectFreshUpdate(&result, "label.js");
+    }
+}
+
+test "a saved file reaches the client whatever its edit declares or imports" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSessionFiles(tmp.dir);
+    const entry = try absPath(&tmp, "index.js");
+    defer allocator.free(entry);
+    const core = try absPath(&tmp, "core.js");
+    defer allocator.free(core);
+    var session = Session.init(&tmp, &.{entry}, &.{core});
+    defer session.ib.deinit();
+    try session.start();
+    for ([_][]const u8{
+        "export const label = () => { const steady_ns = 1; let local = [steady_ns]; return local[0]; };",
+        "const __extend = 1, fn = 2, require_legacy = 3; export const label = () => __extend + fn + require_legacy;",
+        // The same modules with one more edge between them: the graph is discovered again.
+        "import { steady } from './steady';\nexport const label = () => steady([2]);",
+        "export const label = () => 5;",
+        "import legacy from './legacy';\nimport { fn as steady } from './fn';\nexport const label = () => legacy.c + steady();",
+        "export const label = () => 6;",
+    }) |source| {
+        var result = try session.save("label.js", source);
+        defer result.deinit(allocator);
+        try session.expectFreshUpdate(&result, "label.js");
+    }
+}

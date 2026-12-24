@@ -1066,14 +1066,20 @@ pub fn emitWithTreeShaking(
     // deferred-value publication. Keep this context entirely out of the cache.
     const active_compiled_cache = if (cache_mod.canCacheModule(per_module_options)) options.compiled_cache else null;
     std.debug.assert(per_module_options.compiler_literal_overrides == null or active_compiled_cache == null);
+    var holders_seeded = false;
     const options_hash: u64 = if (active_compiled_cache != null) blk: {
+        const native_async = graph.native_async_module_members.count() != 0;
+        const holders_only = options.dev_mode and !native_async;
         if (options.browser_worker_base == null) {
-            if (linker) |l| try holder_reservations.seed(l);
+            if (linker) |l| {
+                if (holders_only) try holder_reservations.seedHolderNames(l) else try holder_reservations.seed(l);
+                holders_seeded = true;
+            }
         }
         const base_hash = cache_mod.computeOptionsHash(options);
-        const seed_hash = holder_reservations.initialFingerprint();
+        const seed_hash = if (holders_only) holder_reservations.emissionFingerprint() else holder_reservations.initialFingerprint();
         const publication_hash: u64 = if (native_publication) |plan| plan.fingerprint() else 0;
-        const inputs = [_]u64{ base_hash, seed_hash, @intFromBool(graph.native_async_module_members.count() != 0), publication_hash };
+        const inputs = [_]u64{ base_hash, seed_hash, @intFromBool(native_async), publication_hash };
         break :blk std.hash.Wyhash.hash(0x4e53434143484531, std.mem.asBytes(&inputs));
     } else 0;
 
@@ -1139,7 +1145,9 @@ pub fn emitWithTreeShaking(
     // 참고: 0.15 의 Thread.Pool 은 --jobs 미반영(항상 병렬, #3966)이었으나, 0.16 은 io 의
     // async_limit 을 따르고 진입점이 --jobs 를 거기에 반영하므로(#4004) emit 도 --jobs=1
     // (.nothing)이면 inline=순차가 된다. determinism 은 index 슬롯으로 무관(#3564).
-    if (linker) |l| try holder_reservations.seed(l);
+    if (linker) |l| {
+        if (holders_seeded) try holder_reservations.reserveSharedNamespaces(l) else try holder_reservations.seed(l);
+    }
     const use_pool = sorted.items.len >= 2;
     if (use_pool) {
         // #4007: 모듈당 group.async 는 0.16 std.Io.Group 의 per-task dispatch 비용을 모듈 수만큼

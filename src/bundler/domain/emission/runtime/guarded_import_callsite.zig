@@ -297,6 +297,8 @@ fn eagerHelpers(graph: anytype, linker: anytype, module: *const Module, root: No
         }
         if (record.kind != .static_import) return &.{};
         var helpers: std.ArrayList(usize) = .empty;
+        // A rebuild keeps the calls that an earlier build wrote into an unchanged module.
+        var written_earlier = false;
         var ordinary: usize = 0;
         var eager_bindings: std.ArrayList(usize) = .empty;
         var eager_targets: std.ArrayList(SymbolID) = .empty;
@@ -304,6 +306,10 @@ fn eagerHelpers(graph: anytype, linker: anytype, module: *const Module, root: No
         for (module.import_bindings, 0..) |binding, index| {
             if (binding.import_record_index != record_index) continue;
             if (binding.is_helper) {
+                if (binding.guarded_eager_init_lowered) {
+                    written_earlier = true;
+                    continue;
+                }
                 if (binding.kind != .named or binding.importsDefault() or target.wrap_kind != .esm or !target.shouldGuard(true) or
                     !binding.symbol.isValid() or binding.symbol.semanticIndex() == null or binding.symbol.moduleIndex() != target.index) return &.{};
                 try helpers.append(a, index);
@@ -326,7 +332,7 @@ fn eagerHelpers(graph: anytype, linker: anytype, module: *const Module, root: No
         if (eager_bindings.items.len != 0) {
             for (eager_targets.items) |initializer| try result.append(a, .{ .record = record_index, .target = initializer, .bindings = eager_bindings.items });
         }
-        if (helpers.items.len == 0 and ordinary == 0 and eager_bindings.items.len == 0) return &.{};
+        if (helpers.items.len == 0 and ordinary == 0 and eager_bindings.items.len == 0 and !written_earlier) return &.{};
         if (helpers.items.len != 0) {
             try result.append(a, .{ .record = record_index, .target = try target.esmInitSymbol(), .bindings = helpers.items });
         }
@@ -368,18 +374,13 @@ fn projectStatementOwners(editor: anytype, root: NodeIndex, class_self_symbols: 
     for (editor.ast.nodes.items, 0..) |node, raw| {
         if (node.tag == .export_default_declaration) try wanted.put(a, @fromBackingInt(@as(u32, @intCast(raw))), {});
     }
+    // Collecting the coordinates already rejected a node that two statements share.
     var owners: std.AutoHashMapUnmanaged(NodeIndex, u32) = .empty;
-    const list = editor.ast.getNode(root).data.list;
-    var statements = editor.ast.iterateExtraList(list);
-    var index: u32 = 0;
-    while (statements.next()) |statement| : (index += 1) {
-        for (try walk.collectReachableNodeIndicesFrom(a, editor.ast, statement)) |raw| {
-            const node: NodeIndex = @fromBackingInt(raw);
-            if (!wanted.contains(node)) continue;
-            const found = try owners.getOrPut(a, node);
-            if (found.found_existing and found.value_ptr.* != index) return error.AmbiguousGuardedStatementOwner;
-            found.value_ptr.* = index;
-        }
+    var anchors = wanted.keyIterator();
+    while (anchors.next()) |node| {
+        if (@backingInt(node.*) >= statement_contexts.len) continue;
+        const context = statement_contexts[@backingInt(node.*)] orelse continue;
+        if (context.stmt_idx != Reference.NO_STMT) try owners.put(a, node.*, context.stmt_idx);
     }
     const OwnerContext = struct { node: NodeIndex, statement: u32 };
     var class_contexts: std.AutoHashMapUnmanaged(u32, OwnerContext) = .empty;
@@ -473,6 +474,31 @@ pub fn prepareClassicProvider(graph: anytype, linker: anytype, io: std.Io) !void
     }
 }
 
+/// The nodes still part of a module's program, and the parents a lowered read needs.
+const LiveNodes = struct {
+    nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+    call_by_callee: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
+    shorthand_by_value: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
+
+    fn collect(a: std.mem.Allocator, ast: *const ast_mod.Ast) !LiveNodes {
+        var self: LiveNodes = .{};
+        for (try walk.collectReachableNodeIndices(a, ast)) |node_raw| {
+            const node: NodeIndex = @fromBackingInt(node_raw);
+            try self.nodes.put(a, node, {});
+            const data = ast.getNode(node);
+            if (data.tag == .object_property and data.data.binary.right.isNone() and !data.data.binary.left.isNone()) {
+                const value = data.data.binary.left;
+                if (ast.getNode(value).tag == .identifier_reference) try self.shorthand_by_value.put(a, value, node);
+            }
+            if (data.tag == .call_expression) {
+                const callee = ast.readExtraNode(data.data.extra, 0);
+                if (!callee.isNone() and ast.getNode(callee).tag == .identifier_reference) try self.call_by_callee.put(a, callee, node);
+            }
+        }
+        return self;
+    }
+};
+
 pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@import("../../linking/linker.zig").Linker, shaker: ?@import("../../analysis/statement_updates.zig").Updates) !void {
     if (!linker.inline_requires) return;
     const guarded = linker.entry_error_guard;
@@ -482,6 +508,8 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
     const guard: ?SymbolID = if (guarded) try @import("runtime_entry_guard_ast.zig").exactBinding(graph) else null;
     const count = graph.moduleCount();
     var activated = false;
+    var scratch_arena = std.heap.ArenaAllocator.init(graph.allocator);
+    defer scratch_arena.deinit();
     for (0..count) |raw| {
         const module = graph.moduleAtMut(ModuleIndex.fromUsize(raw)) orelse continue;
         if (module.wrap_kind != .esm and module.wrap_kind != .none) continue;
@@ -492,23 +520,11 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
         const sem = if (module.semantic) |*value| value else continue;
         const a = module.parse_arena.?.allocator();
         const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
-        const live = try walk.collectReachableNodeIndices(a, ast);
-        var live_set: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-        var call_by_callee: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty;
-        var shorthand_by_value: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty;
-        for (live) |node_raw| {
-            const node: NodeIndex = @fromBackingInt(node_raw);
-            try live_set.put(a, node, {});
-            const data = ast.getNode(node);
-            if (data.tag == .object_property and data.data.binary.right.isNone() and !data.data.binary.left.isNone()) {
-                const value = data.data.binary.left;
-                if (ast.getNode(value).tag == .identifier_reference) try shorthand_by_value.put(a, value, node);
-            }
-            if (data.tag == .call_expression) {
-                const callee = ast.readExtraNode(data.data.extra, 0);
-                if (!callee.isNone() and ast.getNode(callee).tag == .identifier_reference) try call_by_callee.put(a, callee, node);
-            }
-        }
+        // Lowering is recorded on the module, so after the first build almost none has
+        // anything left to lower. Decide that before reading the syntax tree.
+        _ = scratch_arena.reset(.retain_capacity);
+        const scratch = scratch_arena.allocator();
+        var reachable: ?LiveNodes = null;
         var plans: std.ArrayList(Plan) = .empty;
         if (module.wrap_kind == .esm) {
             for (module.import_bindings, 0..) |binding, index| {
@@ -527,10 +543,12 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                 const targets: Initializers = if (selected_classic) |actual|
                     .{ .direct = actual.direct, .value = actual.value }
                 else if (classic) continue else try targetsFor(graph, linker, module, binding, sid) orelse continue;
+                if (reachable == null) reachable = try LiveNodes.collect(scratch, ast);
+                const live = &reachable.?;
                 var calls: std.ArrayList(Call) = .empty;
                 var supported = true;
                 for (sem.references) |reference| {
-                    if (@backingInt(reference.symbol_id) != sid or !reference.isValueUse() or !live_set.contains(reference.node_index)) continue;
+                    if (@backingInt(reference.symbol_id) != sid or !reference.isValueUse() or !live.nodes.contains(reference.node_index)) continue;
                     if (checked_classic) {
                         var exact_read = false;
                         for (module.legacy_lexical_reads) |receipt| {
@@ -542,17 +560,17 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                         supported = false;
                         break;
                     }
-                    const call = call_by_callee.get(reference.node_index);
+                    const call = live.call_by_callee.get(reference.node_index);
                     if (!reference.flags.read or reference.flags.write) {
                         supported = false;
                         break;
                     }
-                    try calls.append(a, .{ .node = call orelse reference.node_index, .callee = reference.node_index, .symbol = reference.symbol_id, .scope = reference.scope_id, .direct_call = call != null, .shorthand_property = shorthand_by_value.get(reference.node_index) });
+                    try calls.append(scratch, .{ .node = call orelse reference.node_index, .callee = reference.node_index, .symbol = reference.symbol_id, .scope = reference.scope_id, .direct_call = call != null, .shorthand_property = live.shorthand_by_value.get(reference.node_index) });
                 }
-                if (supported and calls.items.len != 0) try plans.append(a, .{ .binding = index, .calls = calls.items, .targets = targets, .classic = checked_classic });
+                if (supported and calls.items.len != 0) try plans.append(scratch, .{ .binding = index, .calls = calls.items, .targets = targets, .classic = checked_classic });
             }
         }
-        const eager: []const EagerHelper = if (classic) &.{} else try eagerHelpers(graph, linker, module, root, a);
+        const eager: []const EagerHelper = if (classic) &.{} else try eagerHelpers(graph, linker, module, root, scratch);
         // An alias read is admitted only if the read-only eager planner really
         // owns its provider. Another unsupported record may veto that plan.
         var plan_index = plans.items.len;

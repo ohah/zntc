@@ -18,6 +18,8 @@ inputs: std.ArrayList([]const u8) = .empty,
 files: std.ArrayList(File) = .empty,
 /// Successful prefix, even if the next write fails.
 written_count: usize = 0,
+/// What earlier transactions of the same session left on disk.
+kept: ?*Kept = null,
 
 const File = struct { name: []const u8, contents: []const u8, root: ?[]const u8 };
 
@@ -210,8 +212,49 @@ pub fn validate(self: *DiskOutput) !void {
     if (escaped) return error.InvalidOutputPath;
 }
 
+/// The files a watch session has written. A hot update stages every asset again,
+/// and checking that none of them replaces an input reads the state of every input.
+/// When all of them are already on disk there is nothing to write or to check.
+pub const Kept = struct {
+    allocator: std.mem.Allocator,
+    files: std.StringHashMapUnmanaged(State) = .empty,
+
+    const State = struct { contents: u64, len: u64, inode: std.Io.File.INode, mtime: std.Io.Timestamp };
+
+    pub fn deinit(self: *Kept) void {
+        var names = self.files.keyIterator();
+        while (names.next()) |name| self.allocator.free(name.*);
+        self.files.deinit(self.allocator);
+    }
+
+    fn holds(self: *const Kept, disk: *const DiskOutput) bool {
+        for (disk.files.items) |file| {
+            const state = self.files.get(file.name) orelse return false;
+            if (state.len != file.contents.len or state.contents != std.hash.Wyhash.hash(0, file.contents)) return false;
+            const stat = cwd().statFile(disk.io, file.name, .{ .follow_symlinks = false }) catch return false;
+            if (stat.kind != .file or stat.size != state.len or stat.inode != state.inode or !std.meta.eql(stat.mtime, state.mtime)) return false;
+        }
+        return true;
+    }
+
+    /// Losing a record only means that the file is written again.
+    fn record(self: *Kept, disk: *const DiskOutput) void {
+        for (disk.files.items) |file| {
+            const stat = cwd().statFile(disk.io, file.name, .{ .follow_symlinks = false }) catch continue;
+            const slot = self.files.getOrPut(self.allocator, file.name) catch return;
+            if (!slot.found_existing) slot.key_ptr.* = self.allocator.dupe(u8, file.name) catch {
+                self.files.removeByPtr(slot.key_ptr);
+                return;
+            };
+            slot.value_ptr.* = .{ .contents = std.hash.Wyhash.hash(0, file.contents), .len = file.contents.len, .inode = stat.inode, .mtime = stat.mtime };
+        }
+    }
+};
+
 pub fn flush(self: *DiskOutput) !void {
     self.written_count = 0;
+    if (self.kept) |kept| if (!self.clean and self.report == null and kept.holds(self)) return;
+    defer if (self.kept) |kept| if (self.written_count == self.files.items.len) kept.record(self);
     try self.validate();
     if (self.clean) try cwd().deleteTree(self.io, self.outdir);
     for (self.files.items) |file| {
@@ -222,6 +265,43 @@ pub fn flush(self: *DiskOutput) !void {
         }
         try cwd().writeFile(self.io, .{ .sub_path = file.name, .data = file.contents });
         self.written_count += 1;
+    }
+}
+
+test "a session leaves unchanged files alone and restores the ones that differ" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const outdir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(outdir);
+    var kept: Kept = .{ .allocator = allocator };
+    defer kept.deinit();
+    const Step = struct { icon: []const u8, before: enum { nothing, edit, delete } = .nothing, written: usize };
+    for ([_]Step{
+        .{ .icon = "one", .written = 2 },
+        .{ .icon = "one", .written = 0 },
+        .{ .icon = "two", .written = 2 },
+        .{ .icon = "two", .written = 0 },
+        .{ .icon = "two", .before = .edit, .written = 2 },
+        .{ .icon = "two", .before = .delete, .written = 2 },
+        .{ .icon = "two", .written = 0 },
+    }) |step| {
+        switch (step.before) {
+            .nothing => {},
+            .edit => try tmp.dir.writeFile(io, .{ .sub_path = "icon.png", .data = "changed" }),
+            .delete => try tmp.dir.deleteFile(io, "icon.png"),
+        }
+        var disk = init(allocator, io, outdir);
+        defer disk.deinit();
+        disk.kept = &kept;
+        try disk.writeFile("icon.png", step.icon);
+        try disk.writeFile("font.ttf", "font");
+        try disk.flush();
+        try std.testing.expectEqual(step.written, disk.written_count);
+        const actual = try tmp.dir.readFileAlloc(io, "icon.png", allocator, .limited(64));
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(step.icon, actual);
     }
 }
 

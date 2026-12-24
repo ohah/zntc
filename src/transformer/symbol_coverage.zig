@@ -2478,6 +2478,7 @@ const ExactCtx = struct {
     /// Scopes some reachable node owns, one bit per ScopeId. Without it each question walks
     /// every reachable node.
     owned_scopes: ?*const std.DynamicBitSet = null,
+    frame_bindings: *const FrameBindings,
     report: *ExactReport,
     name_positions: std.AutoHashMapUnmanaged(u32, void) = .empty,
     jsx_variable_roots: std.AutoHashMapUnmanaged(u32, void) = .empty,
@@ -3072,7 +3073,7 @@ const ExactCtx = struct {
             }
         }
         if (ctx.symbols[raw_id].synthetic_kind == .implicit_arguments) {
-            const native_owner = nativeArgumentsOwnerScope(ctx.ast, raw, ctx.scope_owner_map, ctx.parent_by_node, ctx.symbols);
+            const native_owner = nativeArgumentsOwnerScope(ctx.ast, raw, ctx.scope_owner_map, ctx.parent_by_node, ctx.frame_bindings);
             if (native_owner == null or native_owner.? != @backingInt(ctx.symbols[raw_id].scope_id)) {
                 ctx.report.scope_resolution_mismatch += 1;
                 if (ctx.emit_details) ctx.ast.emitDiagnostic(.raw, "zntc: implicit-arguments-native-owner node={d} symbol={d} symbol_scope={d} actual_owner={any}\n", .{ raw, raw_id, @backingInt(ctx.symbols[raw_id].scope_id), native_owner });
@@ -3232,11 +3233,14 @@ pub fn hasExactReachableReferenceResolution(
     const empty_origins: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     const empty_references: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty;
     const empty_counts: []const usize = &.{};
+    var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
+    defer frame_bindings.deinit(allocator);
     var report: ExactReport = .{};
     var ctx: ExactCtx = .{
         .allocator = allocator,
         .ast = ast,
         .root = root,
+        .frame_bindings = &frame_bindings,
         .parser_node_count = @intCast(ast.nodes.items.len),
         .parent_by_node = &parent_by_node,
         .scope_owner_map = scope_owner_map,
@@ -3434,6 +3438,7 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
         .explicit_global_nodes = &empty_u32_void,
         .origins = &empty_u32_u32,
         .reachable_nodes = &empty_u32_void,
+        .frame_bindings = &.{},
         .report = &report,
     };
 
@@ -6203,8 +6208,11 @@ fn checkExactImpl(
 
     var owned_scopes = try collectOwnedScopes(allocator, scopes.len, &reachable_nodes, scope_owner_map);
     defer owned_scopes.deinit();
+    var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
+    defer frame_bindings.deinit(allocator);
     var ctx: ExactCtx = .{
         .owned_scopes = &owned_scopes,
+        .frame_bindings = &frame_bindings,
         .all_references = references,
         .allocator = allocator,
         .ast = ast,
@@ -7396,6 +7404,7 @@ const StrictCtx = struct {
     node_scopes: *const std.AutoHashMapUnmanaged(u32, ScopeTrace),
     parent_traces: *const std.AutoHashMapUnmanaged(u32, ParentTrace),
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
+    frame_bindings: *const FrameBindings,
     references: *const std.AutoHashMapUnmanaged(u32, ReferenceEvidence),
     synthetic: ?*const std.AutoHashMapUnmanaged(u32, void),
     external_evidence: ?StrictExternalEvidence,
@@ -7534,7 +7543,7 @@ const StrictCtx = struct {
         if (@backingInt(evidence.reference.scope_id) != expected_scope) return .scope_mismatch;
         if (!visibleFrom(symbol.scope_id, evidence.reference.scope_id, self.scopes)) return .invisible_reference;
         if (symbol.synthetic_kind == .implicit_arguments) {
-            const native_owner = nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, self.parent_traces, self.symbols) orelse return .scope_unknown;
+            const native_owner = nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, self.parent_traces, self.frame_bindings) orelse return .scope_unknown;
             if (native_owner != @backingInt(symbol.scope_id)) return .invisible_reference;
         }
         return .bound;
@@ -7863,13 +7872,52 @@ fn strictBindingVisit(ctx: *StrictCtx, idx: NodeIndex, node: Node) ast_walk.Walk
     return .descend;
 }
 
+/// The bindings that decide which scope supplies native `arguments`, by
+/// ScopeId. Without it each question walks every symbol of the module.
+const FrameBindings = struct {
+    /// `native`: the one IIFE parameter leaves `arguments` to the engine.
+    const Iife = enum { native, other };
+
+    engine_arguments: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    enums: std.AutoHashMapUnmanaged(u32, Iife) = .empty,
+    namespaces: std.AutoHashMapUnmanaged(u32, Iife) = .empty,
+
+    fn collect(allocator: std.mem.Allocator, ast: *const Ast, symbols: []const Symbol) std.mem.Allocator.Error!FrameBindings {
+        var result: FrameBindings = .{};
+        errdefer result.deinit(allocator);
+        for (symbols) |symbol| {
+            const scope = @backingInt(symbol.scope_id);
+            const frames = switch (symbol.synthetic_kind orelse continue) {
+                .implicit_arguments => {
+                    try result.engine_arguments.put(allocator, scope, {});
+                    continue;
+                },
+                .enum_iife_parameter => &result.enums,
+                .namespace_iife_parameter => &result.namespaces,
+                else => continue,
+            };
+            const frame = try frames.getOrPut(allocator, scope);
+            const name = if (symbol.synthetic_name.len > 0) symbol.synthetic_name else ast.getText(symbol.name);
+            frame.value_ptr.* = if (frame.found_existing or symbol.kind != .parameter or
+                @import("../lexer/scanner.zig").Scanner.identifierNamesEqual(name, "arguments")) .other else .native;
+        }
+        return result;
+    }
+
+    fn deinit(self: *FrameBindings, allocator: std.mem.Allocator) void {
+        self.engine_arguments.deinit(allocator);
+        self.enums.deinit(allocator);
+        self.namespaces.deinit(allocator);
+    }
+};
+
 /// Enum/namespace IIFEs are emitted by their TypeScript creators. Their one
 /// real IIFE parameter role independently witnesses the ordinary native frame.
 fn nativeArgumentsFrameScope(
     ast: *const Ast,
     raw: u32,
     owners: *const std.AutoHashMapUnmanaged(u32, u32),
-    symbols: []const Symbol,
+    frames: *const FrameBindings,
 ) ?u32 {
     if (raw >= ast.nodes.items.len) return null;
     const node = ast.nodes.items[raw];
@@ -7883,25 +7931,13 @@ fn nativeArgumentsFrameScope(
                 // into the emitted body while retaining parameter-scope
                 // provenance. The output carrier is native only when its
                 // exact implicit-arguments identity still lives there.
-                for (symbols) |symbol| {
-                    if (symbol.synthetic_kind == .implicit_arguments and
-                        @backingInt(symbol.scope_id) == parameter_scope) return parameter_scope;
-                }
+                if (frames.engine_arguments.contains(parameter_scope)) return parameter_scope;
             };
             return body_scope;
         },
         .ts_enum_declaration, .ts_module_declaration => {
-            const required: SyntheticKind = if (node.tag == .ts_enum_declaration) .enum_iife_parameter else .namespace_iife_parameter;
-            var parameter: ?*const Symbol = null;
-            for (symbols) |*symbol| {
-                if (symbol.synthetic_kind != required or @backingInt(symbol.scope_id) != body_scope) continue;
-                if (parameter != null or symbol.kind != .parameter) return null;
-                parameter = symbol;
-            }
-            const actual = parameter orelse return null;
-            const name = if (actual.synthetic_name.len > 0) actual.synthetic_name else ast.getText(actual.name);
-            if (@import("../lexer/scanner.zig").Scanner.identifierNamesEqual(name, "arguments")) return null;
-            return body_scope;
+            const frame = (if (node.tag == .ts_enum_declaration) frames.enums else frames.namespaces).get(body_scope) orelse return null;
+            return if (frame == .native) body_scope else null;
         },
         else => return null,
     }
@@ -7914,7 +7950,7 @@ fn nativeArgumentsOwnerScope(
     raw: u32,
     owners: *const std.AutoHashMapUnmanaged(u32, u32),
     parents: anytype,
-    symbols: []const Symbol,
+    frames: *const FrameBindings,
 ) ?u32 {
     var child = raw;
     var decorator = false;
@@ -7935,7 +7971,7 @@ fn nativeArgumentsOwnerScope(
             decorator = false;
         }
         switch (node.tag) {
-            .ts_enum_declaration, .ts_module_declaration => return nativeArgumentsFrameScope(ast, parent, owners, symbols),
+            .ts_enum_declaration, .ts_module_declaration => return nativeArgumentsFrameScope(ast, parent, owners, frames),
             .function_declaration, .function_expression, .function, .method_definition => {
                 if (!ast.hasExtra(node.data.extra, 2)) return null;
                 const params = ast.readExtraNode(node.data.extra, 1);
@@ -7947,7 +7983,7 @@ fn nativeArgumentsOwnerScope(
                         continue;
                     }
                 }
-                return nativeArgumentsFrameScope(ast, parent, owners, symbols);
+                return nativeArgumentsFrameScope(ast, parent, owners, frames);
             },
             else => {},
         }
@@ -7959,25 +7995,29 @@ fn nativeArgumentsOwnerScope(
 /// Native ordinary functions supply this binding without an AST formal.
 /// Validate its actual function/parameter owner instead of accepting a marker
 /// alone; an arrow or a sibling/global scope cannot supply native arguments.
-fn hasNativeArgumentsOwner(
+fn isNativeArgumentsBinding(ast: *const Ast, symbol: *const Symbol, scopes: []const Scope) bool {
+    return symbol.synthetic_kind == .implicit_arguments and
+        (symbol.kind == .parameter or symbol.kind == .variable_var) and
+        !symbol.scope_id.isNone() and symbol.scope_id.toIndex() < scopes.len and
+        scopes[symbol.scope_id.toIndex()].kind == .function and
+        exactScopeMapKeyMatchesSymbol(ast, symbol, "arguments");
+}
+
+fn collectNativeArgumentsScopes(
+    allocator: std.mem.Allocator,
     ast: *const Ast,
-    symbol: *const Symbol,
-    scopes: []const Scope,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     reachable: *const std.AutoHashMapUnmanaged(u32, ScopeTrace),
-    symbols: []const Symbol,
-) bool {
-    if (symbol.synthetic_kind != .implicit_arguments or
-        (symbol.kind != .parameter and symbol.kind != .variable_var) or
-        symbol.scope_id.isNone() or symbol.scope_id.toIndex() >= scopes.len or
-        scopes[symbol.scope_id.toIndex()].kind != .function or
-        !exactScopeMapKeyMatchesSymbol(ast, symbol, "arguments")) return false;
+    frames: *const FrameBindings,
+) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, void) {
+    var result: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    errdefer result.deinit(allocator);
     var nodes = reachable.keyIterator();
     while (nodes.next()) |raw| {
-        const arguments_scope = nativeArgumentsFrameScope(ast, raw.*, scope_owner_map, symbols) orelse continue;
-        if (arguments_scope == @backingInt(symbol.scope_id)) return true;
+        const scope = nativeArgumentsFrameScope(ast, raw.*, scope_owner_map, frames) orelse continue;
+        try result.put(allocator, scope, {});
     }
-    return false;
+    return result;
 }
 
 pub fn checkStrict(
@@ -8107,7 +8147,13 @@ fn checkStrictImpl(
         for (reachable_nodes) |raw| try reachable.put(allocator, raw, {});
         output_bindings = try collectDeclarationNodes(allocator, ast, &reachable);
     }
+    var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
+    defer frame_bindings.deinit(allocator);
+    // Scopes the reachable functions give `arguments` to, found once a symbol asks.
+    var arguments_scopes: ?std.AutoHashMapUnmanaged(u32, void) = null;
+    defer if (arguments_scopes) |*known| known.deinit(allocator);
     var ctx: StrictCtx = .{
+        .frame_bindings = &frame_bindings,
         .allocator = allocator,
         .ast = ast,
         .parser_node_count = parser_node_count,
@@ -8145,7 +8191,10 @@ fn checkStrictImpl(
             symbol.synthetic_kind != null or
             symbol.name.start & Ast.STRING_TABLE_BIT != 0;
         if (!has_generated_name_provenance or raw_id > std.math.maxInt(u32)) continue;
-        if (hasNativeArgumentsOwner(ast, &symbol, scopes, scope_owner_map, &node_scopes, symbols)) continue;
+        if (isNativeArgumentsBinding(ast, &symbol, scopes)) {
+            if (arguments_scopes == null) arguments_scopes = try collectNativeArgumentsScopes(allocator, ast, scope_owner_map, &node_scopes, &frame_bindings);
+            if (arguments_scopes.?.contains(@backingInt(symbol.scope_id))) continue;
+        }
         // Virtual namespace/enum IIFE parameters have no emitted AST binding
         // node; checkExact validates them against reachable owner scopes.
         if (symbol.synthetic_kind == .namespace_iife_parameter or symbol.synthetic_kind == .enum_iife_parameter or
@@ -11552,6 +11601,7 @@ const NestedEnumAuditFixture = struct {
     reachable: std.AutoHashMapUnmanaged(u32, void) = .empty,
     empty_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty,
     empty_refs: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty,
+    frame_bindings: FrameBindings = .{},
     report: ExactReport = .{},
     ctx: ExactCtx = undefined,
 };
@@ -11621,6 +11671,7 @@ fn nestedEnumAuditFixture(a: std.mem.Allocator, source: []const u8) !*NestedEnum
         var children = ast_walk.children(transformer.ast, transformer.ast.nodes.items[raw]);
         while (children.next()) |child| try f.parents.put(a, @backingInt(child), raw);
     }
+    f.frame_bindings = try FrameBindings.collect(a, transformer.ast, f.edited.symbols.items);
     f.ctx = .{
         .allocator = a,
         .ast = transformer.ast,
@@ -11643,6 +11694,7 @@ fn nestedEnumAuditFixture(a: std.mem.Allocator, source: []const u8) !*NestedEnum
         .explicit_global_nodes = &transformer.explicit_global_reference_nodes,
         .origins = &transformer.reference_origin_map,
         .reachable_nodes = &f.reachable,
+        .frame_bindings = &f.frame_bindings,
         .report = &f.report,
     };
     return f;

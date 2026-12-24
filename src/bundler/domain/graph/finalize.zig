@@ -352,7 +352,10 @@ pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
             try ensureSyntheticModuleSemantic(self, m);
         }
         if (m.wrap_kind == .cjs) {
-            try registerCjsWrapperParameters(m);
+            if (!self.keeps_appended_modules or !module_mod.CjsWrapperRegistration.isCurrent(m)) {
+                try registerCjsWrapperParameters(m);
+                module_mod.CjsWrapperRegistration.record(m);
+            }
             if (!cjs_runtime_identity_registered and m.ast != null) {
                 try registerCjsRuntimeFactorySymbol(m);
                 cjs_runtime_identity_registered = true;

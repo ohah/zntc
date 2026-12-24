@@ -220,6 +220,7 @@ pub fn prepareNames(allocator: std.mem.Allocator, io: std.Io, l: *Linker, option
             const guard_ok = blk_guard: {
                 var g = profile.begin(.link_rename_reuse_guard);
                 defer g.end();
+                try l.adoptReparsedModules(snap);
                 break :blk_guard l.renameReuseGuard(snap);
             };
             if (guard_ok) {
@@ -257,7 +258,8 @@ pub fn prepareNames(allocator: std.mem.Allocator, io: std.Io, l: *Linker, option
     // 이때 rename_snapshot_out 은 null 로 두되 invalidated 플래그를 켜, caller 가
     // reuse-hit(=유지)과 구분해 stale preserved 를 drop 하게 한다.
     if (did_compute_renames and capture_eligible) {
-        if (try l.buildRenameSnapshot(allocator)) |snap| return .{ .snapshot = snap };
+        const previous = if (reuse_eligible) options.preserved_renames else null;
+        if (try l.buildRenameSnapshotAfter(allocator, previous)) |snap| return .{ .snapshot = snap };
         return .{ .invalidated = true };
     }
     return .{};

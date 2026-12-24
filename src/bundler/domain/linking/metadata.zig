@@ -709,7 +709,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         }
     }
     try self.prepareEsmInteropRuntimeNamesIfNeeded();
-    try @constCast(self).prepareHmrRuntimeInternalNames();
+    try @constCast(self).ensureHmrRuntimeInternalNames();
 
     // 래핑 모듈 + semantic 없음: require_rewrites만 구축하고 조기 반환.
     // semantic 있으면 import_bindings 처리 경로로 진행하여
@@ -2692,7 +2692,7 @@ pub fn buildDevMetadataForAst(
 
     const m = m_opt.?.*;
     try self.prepareEsmInteropRuntimeNamesIfNeeded();
-    try @constCast(self).prepareHmrRuntimeInternalNames();
+    try @constCast(self).ensureHmrRuntimeInternalNames();
 
     // CJS 래핑 모듈은 dev mode에서도 기존대로 유지
     if (m.wrap_kind == .cjs) {

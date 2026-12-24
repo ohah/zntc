@@ -514,6 +514,92 @@ pub const TransformCache = struct {
     ref_deltas: []const u32 = &.{},
 };
 
+/// CJS 래퍼 매개변수 등록이 끝난 순간의 모듈 상태. 저장소 주소는 의미 정보의 소유자가
+/// 같을 때만 뜻이 있다. 다시 파싱한 모듈은 우연히 같은 주소를 받을 수 있으나 소유자가 다르다.
+pub const CjsWrapperRegistration = struct {
+    owner: SemanticOwnerToken,
+    exports: SemanticSymbolId,
+    module: SemanticSymbolId,
+    symbol_ids: []const ?u32,
+    references: []const Reference,
+    scopes: []const Scope,
+    node_count: usize,
+    root: ?@import("../../../parser/ast.zig").NodeIndex,
+    cached_symbol_ids: ?[]const ?u32,
+
+    fn capture(module: *const Module) ?CjsWrapperRegistration {
+        const semantic = if (module.semantic) |*value| value else return null;
+        if (semantic.owner_token == .unassigned) return null;
+        return .{
+            .owner = semantic.owner_token,
+            .exports = module.cjs_wrapper_exports_parameter_symbol orelse return null,
+            .module = module.cjs_wrapper_module_parameter_symbol orelse return null,
+            .symbol_ids = semantic.symbol_ids,
+            .references = semantic.references,
+            .scopes = semantic.scopes,
+            .node_count = if (module.ast) |ast| ast.nodes.items.len else 0,
+            .root = if (module.ast) |ast| ast.transformed_root else null,
+            .cached_symbol_ids = if (module.transform_cache) |cache| cache.symbol_ids else null,
+        };
+    }
+
+    pub fn record(module: *Module) void {
+        if (module.semantic) |*semantic| _ = semantic.captureOwnerToken();
+        module.cjs_wrapper_registration = capture(module);
+    }
+
+    pub fn isCurrent(module: *const Module) bool {
+        const known = module.cjs_wrapper_registration orelse return false;
+        const now = capture(module) orelse return false;
+        const same_cache = if (known.cached_symbol_ids) |before|
+            if (now.cached_symbol_ids) |after| sameSlice(?u32, before, after) else false
+        else
+            now.cached_symbol_ids == null;
+        return known.owner == now.owner and known.exports == now.exports and known.module == now.module and
+            known.node_count == now.node_count and known.root == now.root and same_cache and
+            sameSlice(?u32, known.symbol_ids, now.symbol_ids) and
+            sameSlice(Reference, known.references, now.references) and
+            sameSlice(Scope, known.scopes, now.scopes);
+    }
+
+    fn sameSlice(comptime T: type, left: []const T, right: []const T) bool {
+        return left.len == right.len and (left.len == 0 or left.ptr == right.ptr);
+    }
+};
+
+/// The names of one module that a namespace holder could collide with, kept between
+/// rebuilds of a dev server. `State` tells whether the module still has the names,
+/// scopes and syntax tree they were read from.
+pub const HolderNames = struct {
+    state: State,
+    names: []const []const u8,
+
+    pub const State = struct {
+        owner: SemanticOwnerToken,
+        scope_maps: usize,
+        scopes: usize,
+        bindings: usize,
+        unresolved: usize,
+        nodes: usize,
+        node_count: usize,
+
+        pub fn capture(module: *Module) ?State {
+            const semantic = if (module.semantic) |*value| value else return null;
+            var bindings: usize = 0;
+            for (semantic.scope_maps) |scope| bindings += scope.count();
+            return .{
+                .owner = semantic.captureOwnerToken(),
+                .scope_maps = @intFromPtr(semantic.scope_maps.ptr),
+                .scopes = semantic.scope_maps.len,
+                .bindings = bindings,
+                .unresolved = semantic.unresolved_references.count(),
+                .nodes = if (module.ast) |ast| @intFromPtr(ast.nodes.items.ptr) else 0,
+                .node_count = if (module.ast) |ast| ast.nodes.items.len else 0,
+            };
+        }
+    };
+};
+
 /// `Module.parse_arena` 용 ArenaAllocator 를 heap 에 생성. 실패 시 null.
 /// 정리는 `destroyParseArena` 로.
 pub fn createParseArena(allocator: std.mem.Allocator) ?*std.heap.ArenaAllocator {
@@ -751,6 +837,11 @@ pub const Module = struct {
     /// graph finalize가 module scope에 합성 매개변수 SID를 등록한다.
     cjs_wrapper_exports_parameter_symbol: ?SemanticSymbolId = null,
     cjs_wrapper_module_parameter_symbol: ?SemanticSymbolId = null,
+    /// 위 두 매개변수를 등록할 때 읽은 입력. 유지된 그래프의 재빌드가 바뀌지 않은 모듈을
+    /// 다시 등록하지 않도록 한다. 등록은 모듈의 의미 정보를 통째로 복사하므로, 매번 하면
+    /// 시간뿐 아니라 parse_arena 도 저장할 때마다 커진다.
+    cjs_wrapper_registration: ?CjsWrapperRegistration = null,
+    holder_names: ?HolderNames = null,
     /// Synthetic identity for the graph-level `__commonJS`/`$cj` runtime
     /// factory preamble. The linker keeps this ID as the shared output binding
     /// across wrapper callsites, chunks, tree shaking, and cached graph rebuilds.

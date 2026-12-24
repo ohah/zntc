@@ -465,7 +465,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var outputs: WatchOutputs = .{ .allocator = allocator };
+    var outputs: WatchOutputs = .init(allocator);
     defer outputs.deinit();
     var reload = false;
     while (true) {

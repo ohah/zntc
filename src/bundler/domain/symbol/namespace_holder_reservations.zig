@@ -3,7 +3,9 @@ const std = @import("std");
 const SpinLock = @import("../../../util/spin_lock.zig").SpinLock;
 
 pub const NamespaceHolderReservations = struct {
-    const NameRole = enum { input, derived };
+    /// `selected` is an output name chosen by the linker, `input` any other name present
+    /// in the program, `derived` a holder allocated from them.
+    const NameRole = enum { selected, input, derived };
 
     allocator: std.mem.Allocator,
     names: std.StringHashMapUnmanaged(NameRole) = .empty,
@@ -20,19 +22,23 @@ pub const NamespaceHolderReservations = struct {
         self.names.deinit(self.allocator);
     }
 
-    pub fn reserve(self: *NamespaceHolderReservations, name: []const u8) !void {
+    pub fn reserve(self: *NamespaceHolderReservations, name: []const u8) std.mem.Allocator.Error!void {
         try self.reserveAs(name, .input);
+    }
+
+    fn reserveSelected(self: *NamespaceHolderReservations, name: []const u8) !void {
+        try self.reserveAs(name, .selected);
     }
 
     pub fn reserveDerived(self: *NamespaceHolderReservations, name: []const u8) !void {
         try self.reserveAs(name, .derived);
     }
 
-    fn reserveAs(self: *NamespaceHolderReservations, name: []const u8, role: NameRole) !void {
+    fn reserveAs(self: *NamespaceHolderReservations, name: []const u8, role: NameRole) std.mem.Allocator.Error!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.names.getPtr(name)) |existing| {
-            if (role == .input) existing.* = .input;
+            if (@backingInt(role) < @backingInt(existing.*)) existing.* = role;
             return;
         }
         const owned = try self.allocator.dupe(u8, name);
@@ -43,58 +49,102 @@ pub const NamespaceHolderReservations = struct {
     /// Snapshot actual selected names, including unified nested Phase B output.
     /// Source names reserve allocation only; no identity is recovered by text.
     pub fn seed(self: *NamespaceHolderReservations, linker: anytype) !void {
+        try self.seedInputs(linker, .every_name);
+    }
+
+    /// `seed` for output that only allocates namespace holders. A source name of another
+    /// shape cannot collide with one, so a rebuild need not collect it again.
+    pub fn seedHolderNames(self: *NamespaceHolderReservations, linker: anytype) !void {
+        try self.seedInputs(linker, .holder_names);
+    }
+
+    fn seedInputs(self: *NamespaceHolderReservations, linker: anytype, inputs: enum { every_name, holder_names }) !void {
         var selected = linker.rename_table.map.valueIterator();
-        while (selected.next()) |name| try self.reserve(name.*);
+        while (selected.next()) |name| try self.reserveSelected(name.*);
         if (linker.unified_result) |*result| {
             var nested = result.renames.valueIterator();
-            while (nested.next()) |name| try self.reserve(name.*);
+            while (nested.next()) |name| try self.reserveSelected(name.*);
         }
         var imports = linker.consumer_import_local.valueIterator();
         while (imports.next()) |targets| {
             var values = targets.valueIterator();
             while (values.next()) |target| {
-                if (target.role == .binding) try self.reserve(target.text);
+                if (target.role == .binding) try self.reserveSelected(target.text);
             }
         }
-        {
-            const mutable = @constCast(linker);
-            mutable.ns_cache_mutex.lock();
-            defer mutable.ns_cache_mutex.unlock();
-            var shared = linker.ns_shared_var_names.keyIterator();
-            while (shared.next()) |name| try self.reserveDerived(name.*);
-        }
+        try self.reserveSharedNamespaces(linker);
         var globals = linker.reserved_globals.keyIterator();
         while (globals.next()) |name| try self.reserve(name.*);
-        var eval_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer eval_arena.deinit();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
         var modules = linker.graph.modulesIterator();
         while (modules.next()) |module| {
-            if (module.semantic) |sem| {
-                for (sem.scope_maps) |scope| {
-                    var names = scope.keyIterator();
-                    while (names.next()) |name| try self.reserve(name.*);
-                }
-                var unresolved = sem.unresolved_references.keyIterator();
-                while (unresolved.next()) |name| try self.reserve(name.*);
-                if (module.ast) |*ast| {
-                    const EvalSource = struct {
-                        allocator: std.mem.Allocator,
-                        ast: *const @import("../../../parser/ast.zig").Ast,
-                        scopes: []const @import("../../../semantic/scope.zig").Scope,
-                        semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null,
-                    };
-                    var source: EvalSource = .{ .allocator = eval_arena.allocator(), .ast = ast, .scopes = sem.scopes };
-                    var eval_names: std.StringHashMapUnmanaged(void) = .empty;
-                    defer eval_names.deinit(self.allocator);
-                    try @import("../../../transformer/es_helpers.zig").collectDynamicEvalReservedNames(&source, &eval_names, self.allocator);
-                    var names = eval_names.keyIterator();
-                    while (names.next()) |name| try self.reserve(name.*);
-                }
+            switch (inputs) {
+                .every_name => try visitSourceNames(module, scratch.allocator(), self, reserve),
+                .holder_names => for (try holderNames(@constCast(module), scratch.allocator())) |name| try self.reserve(name),
             }
             for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |name| {
-                if (name) |value| try self.reserve(value);
+                if (name) |value| try self.reserveSelected(value);
             }
         }
+    }
+
+    /// Every name a module declares, reads or mentions in code it passes to `eval`.
+    fn visitSourceNames(module: anytype, scratch: std.mem.Allocator, context: anytype, comptime visit: fn (@TypeOf(context), []const u8) std.mem.Allocator.Error!void) !void {
+        const sem = module.semantic orelse return;
+        for (sem.scope_maps) |scope| {
+            var names = scope.keyIterator();
+            while (names.next()) |name| try visit(context, name.*);
+        }
+        var unresolved = sem.unresolved_references.keyIterator();
+        while (unresolved.next()) |name| try visit(context, name.*);
+        const ast = if (module.ast) |*value| value else return;
+        const EvalSource = struct {
+            allocator: std.mem.Allocator,
+            ast: *const @import("../../../parser/ast.zig").Ast,
+            scopes: []const @import("../../../semantic/scope.zig").Scope,
+            semantic_editor: ?@import("../../../semantic/editor.zig").SemanticEditor = null,
+        };
+        var source: EvalSource = .{ .allocator = scratch, .ast = ast, .scopes = sem.scopes };
+        var eval_names: std.StringHashMapUnmanaged(void) = .empty;
+        try @import("../../../transformer/es_helpers.zig").collectDynamicEvalReservedNames(&source, &eval_names, scratch);
+        var names = eval_names.keyIterator();
+        while (names.next()) |name| try visit(context, name.*);
+    }
+
+    const HolderNameList = struct {
+        allocator: std.mem.Allocator,
+        names: std.ArrayList([]const u8) = .empty,
+
+        fn add(self: *HolderNameList, name: []const u8) std.mem.Allocator.Error!void {
+            if (isHolderSpelling(name)) try self.names.append(self.allocator, try self.allocator.dupe(u8, name));
+        }
+    };
+
+    /// The source names of `module` spelled like a holder. The module remembers them.
+    fn holderNames(module: *@import("../graph/module.zig").Module, scratch: std.mem.Allocator) ![]const []const u8 {
+        const HolderNames = @import("../graph/module.zig").HolderNames;
+        const state = HolderNames.State.capture(module) orelse return &.{};
+        if (module.holder_names) |known| if (std.meta.eql(known.state, state)) return known.names;
+        const arena = module.parse_arena orelse {
+            var temporary: HolderNameList = .{ .allocator = scratch };
+            try visitSourceNames(module, scratch, &temporary, HolderNameList.add);
+            return temporary.names.items;
+        };
+        var list: HolderNameList = .{ .allocator = arena.allocator() };
+        try visitSourceNames(module, scratch, &list, HolderNameList.add);
+        module.holder_names = .{ .state = state, .names = list.names.items };
+        return list.names.items;
+    }
+
+    /// Restoring cached modules adds shared namespace objects after `seed`. Everything
+    /// else `seed` reads is fixed during emission.
+    pub fn reserveSharedNamespaces(self: *NamespaceHolderReservations, linker: anytype) !void {
+        const mutable = @constCast(linker);
+        mutable.ns_cache_mutex.lock();
+        defer mutable.ns_cache_mutex.unlock();
+        var shared = linker.ns_shared_var_names.keyIterator();
+        while (shared.next()) |name| try self.reserveDerived(name.*);
     }
 
     pub fn contains(self: *NamespaceHolderReservations, name: []const u8) bool {
@@ -112,11 +162,39 @@ pub const NamespaceHolderReservations = struct {
         var input_count: u64 = 0;
         var entries = self.names.iterator();
         while (entries.next()) |entry| {
-            if (entry.value_ptr.* != .input) continue;
+            if (entry.value_ptr.* == .derived) continue;
             input_count += 1;
             digest ^= std.hash.Wyhash.hash(0x4e53484f4c444552, entry.key_ptr.*);
         }
         return std.hash.Wyhash.hash(input_count, std.mem.asBytes(&digest));
+    }
+
+    /// `initialFingerprint` of the names that can change what a module's own emission
+    /// writes: the output names chosen by the linker, and those a holder could collide
+    /// with. Declaring an ordinary local in one file must not re-emit every other file.
+    pub fn emissionFingerprint(self: *NamespaceHolderReservations) u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var digest: u64 = 0;
+        var count: u64 = 0;
+        var entries = self.names.iterator();
+        while (entries.next()) |entry| {
+            const relevant = switch (entry.value_ptr.*) {
+                .selected => true,
+                .input => isHolderSpelling(entry.key_ptr.*),
+                .derived => false,
+            };
+            if (!relevant) continue;
+            count += 1;
+            digest ^= std.hash.Wyhash.hash(0x4e53484f4c444552, entry.key_ptr.*);
+        }
+        return std.hash.Wyhash.hash(count, std.mem.asBytes(&digest));
+    }
+
+    /// Every holder is spelled `{base}_ns`, `{base}_ns_{rank}`, or by `ownerBase` and
+    /// `sharedOwnerBase` below.
+    fn isHolderSpelling(name: []const u8) bool {
+        return std.mem.indexOf(u8, name, "_ns") != null or std.mem.startsWith(u8, name, "_zntc_");
     }
 
     /// Atomically reserves a fresh holder, returning a separate caller-owned name.
@@ -259,6 +337,34 @@ test "namespace holder hygiene reservation fingerprint freezes cache authority b
     try std.testing.expectEqual(immutable, left.initialFingerprint());
     try right.reserve("new_source_binding");
     try std.testing.expect(immutable != right.initialFingerprint());
+}
+
+test "namespace holder emission fingerprint ignores names no output depends on" {
+    const a = std.testing.allocator;
+    var names = NamespaceHolderReservations.init(a);
+    defer names.deinit();
+    try names.reserve("local");
+    try names.reserveSelected("renamed$1");
+    const before = names.emissionFingerprint();
+    const all = names.initialFingerprint();
+    try names.reserve("another_local");
+    try std.testing.expectEqual(before, names.emissionFingerprint());
+    try std.testing.expect(all != names.initialFingerprint());
+
+    // Each of these can change the text of a module that did not change itself.
+    try names.reserveSelected("local");
+    const selected = names.emissionFingerprint();
+    try std.testing.expect(before != selected);
+    for ([_][]const u8{ "dep_ns", "dep_ns_2", "_zntc_ns_m6d_t74", "_zntc_shared_p6d" }) |holder| {
+        const previous = names.emissionFingerprint();
+        try names.reserve(holder);
+        try std.testing.expect(previous != names.emissionFingerprint());
+    }
+    const owner = try ownerBase(a, "m", "t");
+    defer a.free(owner);
+    const shared = try sharedOwnerBase(a, "t");
+    defer a.free(shared);
+    try std.testing.expect(NamespaceHolderReservations.isHolderSpelling(owner) and NamespaceHolderReservations.isHolderSpelling(shared));
 }
 
 test "namespace holder hygiene exact path owner families stay disjoint" {

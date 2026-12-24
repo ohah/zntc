@@ -1047,6 +1047,7 @@ const WatchOutput = struct {
         defer disk.deinit();
         defer if (data.watch_roots.len > 0) outputs.recordWrites(&disk);
         disk.allow_overwrite = data.allow_overwrite;
+        disk.kept = &outputs.kept;
         disk.protectAll(data.protected_inputs) catch |err| return .{ .failure = err };
         disk.protectAll(data.restart_inputs) catch |err| return .{ .failure = err };
         if (result.outputs == null and data.has_outfile) disk.explicit_bundle_path = opts.output_filename;
@@ -1125,7 +1126,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     };
     defer tracked.deinit();
 
-    var outputs: watch_scan.Outputs = .{ .allocator = allocator };
+    var outputs: watch_scan.Outputs = .init(allocator);
     defer outputs.deinit();
     if (async_data.watch_roots.len > 0) {
         for (async_data.restart_inputs) |path| outputs.excludeRestartInput(common.io(), path);
