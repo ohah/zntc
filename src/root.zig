@@ -26,6 +26,7 @@ pub const server = @import("server/mod.zig");
 pub const app = @import("app/mod.zig");
 pub const transpile = @import("transpile.zig");
 pub const string_escape = @import("string_escape.zig");
+pub const repeat = @import("repeat.zig");
 pub const util = @import("util/mod.zig");
 pub const crash_handler = @import("crash_handler.zig");
 pub const debug_log = @import("debug_log.zig");

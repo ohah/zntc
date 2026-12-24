@@ -60,7 +60,7 @@ pub fn parseCommandName(name: []const u8) ?Command {
 
 pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, args: []const []const u8) !Options {
     // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
     var opts = Options{ .command = command };
     errdefer opts.deinit(allocator);
@@ -189,7 +189,7 @@ fn parseProxy(opts: *Options, allocator: std.mem.Allocator, value: []const u8, s
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.app.env.Shell) !void {
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
     const app_build = lib.app.build;
     const mode = opts.mode orelse if (opts.command == .build) "production" else "development";

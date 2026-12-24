@@ -22,7 +22,7 @@ pub fn watchFile(
     options: anytype,
     stderr: anytype,
 ) !void {
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
 
     // 초기 mtime 저장
@@ -77,7 +77,7 @@ pub fn watchDirectory(
     options: anytype,
     stderr: anytype,
 ) !void {
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
 
     // mtime 맵: 파일 경로(소유) -> mtime

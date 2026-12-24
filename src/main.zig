@@ -80,11 +80,11 @@ fn transpileFile(
 ) !void {
     const transpile_mod = lib.transpile;
     var stderr_buf: [2048]u8 = undefined;
-    var stderr_state = std.Io.File.stderr().writer(io, &stderr_buf);
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_state.interface;
     defer stderr.flush() catch {};
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_state = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_state.interface;
     defer stdout.flush() catch {};
 
@@ -160,11 +160,11 @@ fn walkAndTranspile(
     options: TranspileOptions,
 ) !void {
     var stderr_buf: [2048]u8 = undefined;
-    var stderr_state = std.Io.File.stderr().writer(io, &stderr_buf);
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_state.interface;
     defer stderr.flush() catch {};
     var stdout_buf: [8192]u8 = undefined;
-    var stdout_state = std.Io.File.stdout().writer(io, &stdout_buf);
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_state.interface;
     defer stdout.flush() catch {};
 
@@ -427,9 +427,9 @@ pub fn main(init: std.process.Init) !void {
     // stdout/stderr writer (0.16: deprecatedWriter 제거 → File.writer(io,buffer)).
     // length-0 buffer(`&.{}`)는 unbuffered — 쓰기 즉시 drain, flush 는 no-op. 따라서
     // std.process.exit 가 defer 를 우회해도 에러 메시지 유실이 없다 (std.debug 도 동일 패턴).
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
 
     lib.initDiagnostics(io);

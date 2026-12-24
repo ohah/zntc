@@ -8,9 +8,9 @@ const runner = lib.test262.runner;
 
 pub fn runTest262(allocator: std.mem.Allocator, io: std.Io, dir_path: ?[]const u8) !void {
     // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
     const raw_dir = dir_path orelse {
         try stderr.print("zntc: --test262 requires a directory path\n", .{});
@@ -44,9 +44,9 @@ pub fn runTest262(allocator: std.mem.Allocator, io: std.Io, dir_path: ?[]const u
 }
 
 pub fn runTokenize(allocator: std.mem.Allocator, io: std.Io, input_file: ?[]const u8) !void {
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
     const file_path = input_file orelse {
         try stderr.print("zntc: --tokenize requires a file path\n", .{});
@@ -87,7 +87,7 @@ pub const ServeOptions = struct {
 };
 
 pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !void {
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
 
     // --serve --bundle entry.ts → entry의 디렉토리를 root로 사용

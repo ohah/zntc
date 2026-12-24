@@ -143,7 +143,9 @@ pub fn validate(self: *DiskOutput) !void {
         const target = try self.canonical(file.name);
         const stat = try self.fileStat(file.name);
         if (stat) |s| {
-            if (s.kind != .file) return error.InvalidOutputPath;
+            // 직접 적은 경로는 `/dev/null` 같은 장치여도 된다. 결과를 버리고 시간이나 오류만 볼 때 쓴다.
+            const is_device = s.kind == .character_device and file.root == null;
+            if (s.kind != .file and !is_device) return error.InvalidOutputPath;
             if (s.permissions.readOnly()) return error.AccessDenied;
         }
         try paths.insert(a, target, stat);

@@ -56,9 +56,9 @@ fn parseBenchArgs(args: []const []const u8) !BenchArgs {
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     // 0.16: deprecatedWriter 제거. length-0 buffer(`&.{}`) = unbuffered → 쓰기 즉시
     // drain, std.process.exit 가 defer 우회해도 메시지 유실 없음 (flush 불필요).
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
 
     const opts = parseBenchArgs(args) catch |err| {

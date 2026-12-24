@@ -6,8 +6,8 @@
 //!   zig build test262-run -- expressions  # 특정 카테고리만
 
 const std = @import("std");
-const repeat = @import("../repeat.zig");
 const zntc = @import("zntc_lib");
+const repeat = zntc.repeat;
 const runner = zntc.test262.runner;
 
 pub fn main(init: std.process.Init) !void {
@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     const allocator = gpa.allocator();
 
     // 0.16: deprecatedWriter 제거 → File.writer(io, buffer). length-0 buffer = unbuffered.
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
 
     // 프로젝트 루트 기준 test262 경로

@@ -521,9 +521,9 @@ fn isPlatformNameConfusion(val: []const u8) bool {
 
 pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator, io: std.Io) !?CliOptions {
     // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
-    var stdout_state = std.Io.File.stdout().writer(io, &.{});
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
     const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writer(io, &.{});
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
 
     if (args.len < 2) {
