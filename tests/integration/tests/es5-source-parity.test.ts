@@ -1,0 +1,251 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createFixture, runZntcInDir } from './helpers';
+
+const targets = {
+  'react-native': ['--platform=react-native', '--target=es5', '--format=iife'],
+  browser: ['--platform=browser', '--target=es5', '--format=iife'],
+  'browser minified': ['--platform=browser', '--target=es5', '--format=iife', '--minify'],
+};
+
+/** Each source reports through `R(...)` and may use top-level `await`. */
+const cases: Record<string, string> = {
+  'constructor default reads a global': `
+    class A { constructor(a = Math, b = [a === Math], c = () => JSON) { this.v = [a === Math, b, c() === JSON, A.length, arguments.length]; } }
+    R(new A().v, new A(1, 2).v, new A(undefined, 3).v);`,
+  'derived constructor defaults, patterns and rest': `
+    class B { constructor(x) { this.x = x; } }
+    class A extends B { constructor(a = Infinity, { b = NaN, ...r } = { b: 2, z: Date.name }, ...rest) { super(a); this.v = [String(a), b, r, rest, new.target === A]; } }
+    R(new A().v, new A().x === Infinity, new A(1, { q: 1 }, 4, 5).v);`,
+  'constructor defaults run after the fields of a base class': `
+    const log = []; const mark = (x) => (log.push(x), x);
+    class A { p = mark('field'); constructor(a = mark('default'), { b = this.p } = {}, ...r) { mark('body'); this.v = [a, b, r, arguments.length, A.length]; } }
+    class C { q = { k: 1 }; constructor(a = this.q?.k ?? 9, b = [...'ab'], { c = this.q.k + 1, ...d } = { z: 1 }) { this.v = [a, b, c, d]; } }
+    R(log, new A().v, log, new C().v, new C(3, 4, { c: 5, e: 6 }).v);`,
+  'logical assignment to a computed member before its const is ready': `
+    const log = [];
+    const f = (k, v) => { log.push(m[k] ??= v, m[k] ||= 9, m[k] &&= v + 1, m.n **= 2, m[k] += 1); return Object.keys(m); };
+    const m = { n: 3 }; const keys = f('a', 4);
+    const seen = []; const o = { get p() { seen.push('get'); return null; }, set p(v) { seen.push('set' + v); } };
+    (() => { o.p ??= 5; o['p'] ||= 6; })();
+    class S { static q = {}; static t(k) { return S.q[k] ??= k + '!'; } }
+    R(log, keys, m, seen, S.t('z'), S.q);`,
+  'function declarations inside async and generator methods': `
+    class B { b() { return 'b'; } }
+    class A extends B {
+      async p(x) { function d(y) { return y + x; } await 0; return [d(1), super.b(), typeof d]; }
+      *g(n) { function* i() { yield n; } yield* i(); function n2() { return A.name; } yield n2(); }
+      static async s() { return h(); function h() { return 'hoisted'; } }
+      async #q() { function z() { return 7; } return z(); }
+      q() { return this.#q(); }
+    }
+    const a = new A(); R(await a.p(2), [...a.g(5)], await A.s(), await a.q());`,
+  'async arrow parameters with defaults': `
+    const f = async (options = [], rationale, ...r) => { await 0; return [options, rationale, r]; };
+    const g = async (a, { b = 1, c } = {}, d = c) => { await 0; return [a, b, c, d]; };
+    const h = async (x, y = x + 1) => { await 0; return () => x + y; };
+    R(await f(), await f(1, 2, 3), await g(1), await g(1, { b: 2, c: 3 }, 4), (await h(3))(), f.length, g.length, h.length);`,
+  'async arrow defaults read the outer this and arguments': `
+    const o = { v: 3, m() { return (async (a = this.v, b, c = arguments[0]) => { await 0; return [a, b, c, this.v]; })(undefined, 2); } };
+    R(await o.m(9));`,
+  'optional calls that follow optional calls': `
+    const log = [];
+    const leaf = { k: 4, v(x) { log.push('v'); return [this.k, x]; }, off: null };
+    const root = { n: 1, get() { log.push('get' + this.n); return leaf; }, none() { return null; } };
+    const run = (i, x) => [i?.get?.()?.v?.(x), i?.get?.()?.off?.(log.push('no')), i?.none?.()?.v?.(log.push('no')), i?.get?.().v?.(x), i?.['get']?.()?.['v']?.(x), i?.lost?.()?.v?.(x)];
+    R(run(root, 7), run(null, 8), run(undefined, 9), log);`,
+  'a skipped optional part skips the whole chain': `
+    const log = []; const key = 'f';
+    const mk = (d) => ({ n: d, f(...a) { log.push('f' + d + a); return d > 2 ? null : mk(d + 1); }, get o() { log.push('o' + d); return d > 2 ? undefined : mk(d + 1); } });
+    const r = mk(0);
+    const sync = [
+      () => r?.miss?.().g?.().f(), () => r.miss?.()?.o.f?.(), () => r.o?.o.o?.[key]?.().f?.(), () => r?.f?.(1).f?.(2).o.o.f?.(3)?.n,
+      () => r.f?.(...[1, 2]).n, () => r?.f?.(...[1])?.f(...[2]).n, () => delete r?.miss?.().g?.().f, (a = r?.miss?.()?.g?.(4)) => a,
+    ];
+    const show = (f) => { try { const v = f(); return v === undefined ? 'undefined' : v && typeof v === 'object' ? '#' + v.n : v; } catch (e) { return e.name; } };
+    async function inner(x) {
+      const nested = (q, a = q?.f?.()?.f?.()) => a;
+      return [r?.f?.(await x).n, r.miss?.o?.o.f?.(await x), r?.o?.f?.(...[await x])?.f?.(await 2).n, nested(r).n, nested(null)];
+    }
+    function* gen() { yield (() => r?.f?.()?.f?.())().n; }
+    R(sync.map(show), (await inner(5)).map((v) => (v === undefined ? 'undefined' : v)), [...gen()], log);`,
+  'functions inside async functions keep their parameter defaults': `
+    const outer = async (r) => {
+      function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
+      async function later(x) { const read = (q, a = q?.k) => a; const own = function (a = x) { return a; }; await x; return [read(r), read(null) === undefined, own(), own(3)]; }
+      function* each(x) { const twice = (a = x) => a * 2; yield twice(); yield twice(5); }
+      return [plain(2), await later(7), [...each(4)]];
+    };
+    R(await outer({ k: 'k' }));`,
+  'sibling blocks of a captured loop body reuse a name': `
+    const out = [];
+    for (const a of [1, 2]) {
+      const fs = [];
+      for (const i of [10, 20]) fs.push(() => a + i);
+      for (const i of [30]) fs.push(() => a * i);
+      if (a > 1) { const e = 'x' + a; fs.push(() => e); }
+      if (a) { const e = 'y' + a; fs.push(() => e); }
+      { let u; fs.push(() => u); u = a; }
+      out.push(() => fs.map((f) => f()));
+    }
+    R(out.map((f) => f()));`,
+  'a block-scoped let without a value starts undefined on every pass': `
+    const out = [];
+    for (const a of [1, 2]) {
+      out.push(() => a);
+      if (a) { let e; out.push(e === undefined); e = 5; }
+      if (a) { let e; out.push(e === undefined); e = 6; }
+      for (let k = 0; k < 2; k++) { let u; out.push(u === undefined); u = k; }
+    }
+    R(out.map((x) => (typeof x === 'function' ? x() : x)));`,
+  'do-while in an async function keeps the variables around it': `
+    async function s(max) {
+      const log = [];
+      { let r = 0; let n; do { await 0; n = { go: r < 5 }; if (n.go) { const t = () => 'tok' + r; log.push(t()); } r++; } while (n.go && r < max); log.push(r); }
+      return log;
+    }
+    async function each() { const fs = []; { let r = 0; do { const t = r; await 0; fs.push(() => [t, r]); r++; } while (r < 3); } return fs.map((f) => f()); }
+    function* g() { { let i = 0; do { const c = i; yield () => c; i += 2; } while (i < 6); yield () => i; } }
+    R(await s(3), await s(100), await each(), [...g()].map((f) => f()));`,
+  'loops of every kind share a variable across await': `
+    async function s() {
+      const o = [];
+      { let sum = 0;
+        for (let i = 0; i < 3; i++) { const c = i; await 0; o.push(() => c + i); sum += i; }
+        for (const x of [4, 5]) { await 0; o.push(() => x + sum); sum += x; }
+        for (const k in { a: 1, b: 2 }) { await 0; o.push(() => k + sum); }
+        o.push(sum); }
+      return o.map((f) => (typeof f === 'function' ? f() : f));
+    }
+    R(await s());`,
+};
+
+/** Programs of several modules, or scripts whose shape matters. They set `globalThis.OUT`. */
+const programs: Record<string, Record<string, string>> = {
+  'a var in a block shares its name with a function': {
+    'entry.js': `
+      function p(a) { if (a) { var fn = [1]; } function fn() { return 'f'; } return typeof fn; }
+      function q(a) { for (var g of a); function g() {} return typeof g; }
+      function r() { { var h; } function h() { return 2; } return h(); }
+      function s(x) { { var x; } return x; }
+      globalThis.OUT = JSON.stringify([p(0), p(1), q([1]), q([]), r(), s(5)]);`,
+  },
+  'a removed branch holds a nested function that uses arguments': {
+    'entry.js': `
+      function r() {
+        if (process.env.NODE_ENV !== 'production') {
+          (function () { function e(a) { for (var n = arguments.length, b = Array(n > 1 ? n - 1 : 0), i = 1; i < n; i++) b[i - 1] = arguments[i]; globalThis.seen = [a, b]; } e(1, 2, 3); })();
+        }
+        return 7;
+      }
+      globalThis.OUT = JSON.stringify([r()]);`,
+  },
+  'a namespace re-exported through two modules is used as a value': {
+    'entry.js': `
+      import { Value, N } from './value.js';
+      const use = () => [Value.Check(1), Object.keys(Value).sort(), N.k];
+      const g = (v) => v.Check(2);
+      globalThis.OUT = JSON.stringify([use(), g(Value), (() => { const { Check } = Value; return Check(3); })(), { Value }.Value === Value]);`,
+    'value.js': "export { Value } from './inner.js';\nexport * as N from './n.js';",
+    'inner.js': "export * as Value from './v.js';",
+    'v.js':
+      "import { reg } from './reg.js';\nexport function Check(x) { return reg(x); }\nexport const Z = 1;",
+    'reg.js':
+      "const m = new Map([[1, 'one'], [2, 'two'], [3, 'three']]);\nexport const reg = (x) => m.get(x);",
+    'n.js': "export const k = 'k';",
+  },
+  'an anonymous default export next to a CommonJS module': {
+    'entry.js': `
+      import make from './make.js';
+      globalThis.OUT = JSON.stringify([make({ q: 1, z: 2 })]);`,
+    'make.js':
+      "import lib from './pick.cjs';\nconst { pick } = lib;\nexport default function (value) { return pick(value, 'q'); }",
+    'pick.cjs':
+      'module.exports = { pick: (o, ...k) => k.flat().reduce((r, x) => { r[x] = o[x]; return r; }, {}) };',
+  },
+};
+
+describe('ES5 output behaves like its source', () => {
+  let cleanup: (() => Promise<void>) | undefined;
+  afterEach(async () => {
+    await cleanup?.();
+    cleanup = undefined;
+  });
+
+  async function outputs(files: Record<string, string>): Promise<Record<string, string>> {
+    const fixture = await createFixture({ ...files, 'package.json': '{"type":"module"}' });
+    cleanup = fixture.cleanup;
+    const names = Object.keys(targets) as (keyof typeof targets)[];
+    await Promise.all(
+      names.map(async (name, index) => {
+        const result = await runZntcInDir(fixture.dir, [
+          '--bundle',
+          'entry.js',
+          ...targets[name],
+          '-o',
+          `out${index}.cjs`,
+        ]);
+        expect(result.stderr).not.toContain('error');
+        expect(result.exitCode).toBe(0);
+      }),
+    );
+    writeFileSync(
+      join(fixture.dir, 'run.mjs'),
+      `import { readFileSync } from 'node:fs'; import vm from 'node:vm';
+      const all = {};
+      await import('./entry.js'); await globalThis.DONE; all.source = globalThis.OUT;
+      for (const [index, name] of ${JSON.stringify(names)}.entries()) {
+        const context = vm.createContext({ console, setTimeout, process: { env: {} } }); context.globalThis = context; context.global = context;
+        try { vm.runInContext(readFileSync('out' + index + '.cjs', 'utf8'), context); await context.DONE; all[name] = context.OUT; } catch (error) { all[name] = String(error); }
+      }
+      console.log(JSON.stringify(all));`,
+    );
+    const run = spawnSync('node', ['run.mjs'], { cwd: fixture.dir, encoding: 'utf8' });
+    expect(run.stderr).toBe('');
+    return JSON.parse(run.stdout);
+  }
+
+  function expectParity(all: Record<string, string>) {
+    expect(all.source).toBeString();
+    for (const name of Object.keys(targets)) expect([name, all[name]]).toEqual([name, all.source]);
+  }
+
+  for (const [name, source] of Object.entries(cases)) {
+    test(name, async () => {
+      expectParity(
+        await outputs({
+          'entry.js': `globalThis.DONE = (async () => { const R = (...a) => { globalThis.OUT = JSON.stringify(a); };${source}\n})();\nexport {};`,
+        }),
+      );
+    });
+  }
+
+  for (const [name, files] of Object.entries(programs)) {
+    test(name, async () => expectParity(await outputs(files)));
+  }
+
+  test('a namespace of an external package can be re-exported by name', async () => {
+    const fixture = await createFixture({
+      'entry.mjs': "import { Lib } from './lib.mjs';\nconsole.log(Lib.sep, typeof Lib.join);",
+      'lib.mjs': "import * as Lib from 'node:path';\nexport { Lib };",
+    });
+    cleanup = fixture.cleanup;
+    for (const format of ['esm', 'cjs']) {
+      const output = format === 'esm' ? 'out.mjs' : 'out.cjs';
+      const result = await runZntcInDir(fixture.dir, [
+        '--bundle',
+        'entry.mjs',
+        '--platform=node',
+        `--format=${format}`,
+        '--external:node:path',
+        '-o',
+        output,
+      ]);
+      expect(result.stderr).not.toContain('error');
+      const run = spawnSync('node', [output], { cwd: fixture.dir, encoding: 'utf8' });
+      expect([run.stderr, run.stdout]).toEqual(['', '/ function\n']);
+    }
+  });
+});

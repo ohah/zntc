@@ -1689,7 +1689,9 @@ pub const SemanticAnalyzer = struct {
         // 1st pass 가 origin 을 var_scope 로 세팅해 둔 경우에만 덮어쓴다.
         if (self.scope_maps.items[var_scope.toIndex()].get(name)) |sym_idx| {
             const sym = &self.symbols.items[sym_idx];
-            if (sym.origin_scope == var_scope) {
+            // A function or parameter of that name keeps the place it was
+            // declared at; `{ var f; } function f() {}` does not move `f`.
+            if (sym.kind == .variable_var and sym.origin_scope == var_scope) {
                 sym.origin_scope = self.current_scope;
             }
         }

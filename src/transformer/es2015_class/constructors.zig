@@ -61,6 +61,34 @@ pub fn Constructors(comptime Transformer: type) type {
             self.temp_var_counter = if (later_counter > after_fields) later_counter else before_fields;
         }
 
+        /// Whether evaluating a parameter default can run code or read `this`. The order of
+        /// anything else relative to the field initializers cannot be observed.
+        fn defaultsCanObserveFields(self: *Transformer, params: ast_mod.NodeList) Transformer.Error!bool {
+            const Work = struct { node: NodeIndex, in_default: bool };
+            var stack: std.ArrayList(Work) = .empty;
+            defer stack.deinit(self.allocator);
+            for (self.ast.extra_data.items[params.start .. params.start + params.len]) |raw|
+                try stack.append(self.allocator, .{ .node = @fromBackingInt(raw), .in_default = false });
+            while (stack.pop()) |work| {
+                if (work.node.isNone()) continue;
+                const node = self.ast.getNode(work.node);
+                switch (node.tag) {
+                    .function_expression, .function, .arrow_function_expression, .method_definition => continue,
+                    .this_expression, .call_expression, .new_expression, .static_member_expression, .computed_member_expression, .private_field_expression, .assignment_expression, .update_expression, .tagged_template_expression, .class_expression, .import_expression, .spread_element => if (work.in_default) return true,
+                    else => {},
+                }
+                const default: NodeIndex = switch (node.tag) {
+                    .assignment_pattern => node.data.binary.right,
+                    .formal_parameter => self.ast.readExtraNode(node.data.extra, ast_mod.FormalParameterExtra.default),
+                    else => .none,
+                };
+                var children = @import("../../parser/ast_walk.zig").children(self.ast, node);
+                while (children.next()) |child|
+                    try stack.append(self.allocator, .{ .node = child, .in_default = work.in_default or (!default.isNone() and child == default) });
+            }
+            return false;
+        }
+
         /// constructor method_definition에서 function_declaration 생성.
         pub fn buildFunctionFromConstructor(self: *Transformer, ctor_idx: NodeIndex, name: NodeIndex, instance_fields: []const NodeIndex, is_derived: bool, field_needs_this: bool, span: Span) Transformer.Error!NodeIndex {
             const saved_extracted_body = self.in_extracted_fn_body;
@@ -147,7 +175,17 @@ pub fn Constructors(comptime Transformer: type) type {
             // Pass 2 emits these initializers in the actual constructor body.
             // Move their lexical roots before visiting them: a deferred super
             // already needs the body-owned constructor cells during creation.
-            if (self.semantic_edit_enabled and es2015_params.ES2015Params(Transformer).hasDefaultOrRest(self, params_list_old)) {
+            // An engine with native defaults keeps them in the parameter list. What still
+            // leaves it there (object rest) is moved with its lowered statements below.
+            const native_defaults = !self.options.unsupported.default_params;
+            // A base class initializes its fields before its constructor evaluates a default.
+            // The fields are initialized by the body here, so such a default follows them.
+            if (native_defaults and !is_derived and instance_fields.len > 0 and try defaultsCanObserveFields(self, params_list_old))
+                self.options.unsupported.default_params = true;
+            errdefer self.options.unsupported.default_params = !native_defaults;
+            if (self.semantic_edit_enabled and self.options.unsupported.default_params and
+                es2015_params.ES2015Params(Transformer).hasDefaultOrRest(self, params_list_old))
+            {
                 if (self.outputOwnedScope(self.readNodeIdx(me, MethodExtra.params))) |parameter_scope| {
                     for (self.ast.extra_data.items[params_list_old.start .. params_list_old.start + params_list_old.len]) |raw| {
                         const parameter: NodeIndex = @fromBackingInt(raw);
@@ -174,6 +212,7 @@ pub fn Constructors(comptime Transformer: type) type {
                 });
             }
             defer if (param_lowering) |*lr| lr.deinit(self.allocator);
+            self.options.unsupported.default_params = !native_defaults;
 
             // Lowered default closures execute in the constructor body. Move
             // their exact lexical roots now, alongside the parameter storage,

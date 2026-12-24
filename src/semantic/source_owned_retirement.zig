@@ -110,6 +110,9 @@ pub fn validateWithIndex(
     defer argument_scopes.deinit();
     var source_owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer source_owners.deinit(allocator);
+    var removed_functions: std.AutoHashMapUnmanaged(@import("../lexer/token.zig").Span, void) = .empty;
+    defer removed_functions.deinit(allocator);
+    var removed_functions_known = false;
     const Generated = @import("generated_branch_retirement.zig");
     var generated: std.AutoHashMapUnmanaged(u32, Generated.Prepared) = .empty;
     defer {
@@ -269,9 +272,24 @@ pub fn validateWithIndex(
         const intrinsic_arguments = before.synthetic_kind == .implicit_arguments and before.kind == .parameter and
             std.mem.eql(u8, before.synthetic_name, "arguments") and before.scope_id == before.origin_scope;
         if ((before.isSynthetic() or before.synthetic_name.len != 0) and !intrinsic_arguments) return false;
-        if (intrinsic_arguments and (before.scope_id != witness.source_scope or
-            (witness.source_owner_node.tag != .function_expression and witness.source_owner_node.tag != .function_declaration) or
-            !std.meta.eql(before.declaration_span, witness.source_owner_node.span))) return false;
+        if (intrinsic_arguments) {
+            if (before.scope_id == witness.source_scope) {
+                if ((witness.source_owner_node.tag != .function_expression and witness.source_owner_node.tag != .function_declaration) or
+                    !std.meta.eql(before.declaration_span, witness.source_owner_node.span)) return false;
+            } else {
+                // A function nested in the removed one has its own `arguments`.
+                // It must name a function that left the output with it.
+                if (!removed_functions_known) {
+                    for (ast_ptr.nodes.items, 0..) |node, raw| {
+                        if (node.tag != .function_expression and node.tag != .function_declaration) continue;
+                        if (raw >= reachable.capacity() or reachable.isSet(raw)) continue;
+                        try removed_functions.put(allocator, node.span, {});
+                    }
+                    removed_functions_known = true;
+                }
+                if (scopes[before.scope_id.toIndex()].kind != .function or !removed_functions.contains(before.declaration_span)) return false;
+            }
+        }
         switch (witness.source_owner_node.tag) {
             .function_declaration, .function_expression, .arrow_function_expression => {},
             else => return false,

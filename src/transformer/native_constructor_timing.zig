@@ -31,11 +31,32 @@ pub fn publication(self: anytype, raw: u32) ?@import("transformer.zig").Statemen
 /// Follow a reference whose output scope differs from the one it was created in,
 /// such as a computed class key that is evaluated before its class. Returns false
 /// when no constructor published this node.
+///
+/// Generator lowering publishes every reference of the program once it changed the
+/// top-level statement list, to renumber statements. That owns the scope only of
+/// references inside the functions whose storage it moved.
 pub fn moveConstructorPublication(self: anytype, raw: u32, scope: ScopeId) bool {
-    if (self.generator_function_coordinate_handoffs.contains(raw)) return false;
-    const known = self.native_constructor_statement_handoffs.getPtr(raw) orelse return false;
+    const constructor = self.native_constructor_statement_handoffs.getPtr(raw);
+    if (self.generator_function_coordinate_handoffs.getPtr(raw)) |known| {
+        if (insideGeneratorStorage(self, known.scope) or insideGeneratorStorage(self, scope)) return false;
+        known.scope = scope;
+        if (constructor) |same| same.scope = scope;
+        return true;
+    }
+    const known = constructor orelse return false;
     known.scope = scope;
     return true;
+}
+
+fn insideGeneratorStorage(self: anytype, start: ScopeId) bool {
+    const scopes = self.semantic_editor.?.scopes.items;
+    var current = start;
+    var hops: usize = 0;
+    while (!current.isNone() and current.toIndex() < scopes.len and hops <= scopes.len) : (hops += 1) {
+        if (self.generator_function_storage_scopes.contains(@backingInt(current))) return true;
+        current = scopes[current.toIndex()].parent;
+    }
+    return false;
 }
 
 /// Publish placement after actual owner assembly. Never infer binding identity.

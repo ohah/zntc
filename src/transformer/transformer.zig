@@ -99,7 +99,9 @@ pub const DeferredGeneratorLoopMigration = struct {
     loop_function: NodeIndex,
     body: NodeIndex,
     enclosing_function_scope: ScopeId,
-    call_scope: ScopeId,
+    /// The loop's own header scope. A loop without one (`do`, `while`) is called from the
+    /// surrounding block, whose bindings do not move with the loop body: `.none`.
+    header_scope: ScopeId,
     header_symbol_ids: []const u32,
     parameter_symbol_ids: []const u32,
     state_callback: NodeIndex = .none,
@@ -1518,9 +1520,9 @@ pub const Transformer = struct {
     pub const rebindOutputReference = @import("transformer/semantic_edit.zig").rebindOutputReference;
     pub const sourceWriteUseScope = @import("transformer/semantic_edit.zig").sourceWriteUseScope;
     pub const relocateNodeScopeProvenance = @import("transformer/semantic_edit.zig").relocateNodeScopeProvenance;
+    pub const recordCopiedRead = @import("transformer/semantic_edit.zig").recordCopiedRead;
     pub const reparentGeneratedBodyScopes = @import("transformer/semantic_edit.zig").reparentGeneratedBodyScopes;
     pub const ensureSymbolDeclaration = @import("transformer/semantic_edit.zig").ensureSymbolDeclaration;
-    pub const recordCopiedRead = @import("transformer/semantic_edit.zig").recordCopiedRead;
     pub const materializeDefaultExportFacade = @import("transformer/semantic_edit.zig").materializeDefaultExportFacade;
     pub const reanchorRenamedSourceBinding = @import("transformer/semantic_edit.zig").reanchorRenamedSourceBinding;
     pub const ensureSymbolDeclarationAtNode = @import("transformer/semantic_edit.zig").ensureSymbolDeclarationAtNode;

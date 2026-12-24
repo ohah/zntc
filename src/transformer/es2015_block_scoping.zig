@@ -741,6 +741,18 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         /// 반환: { .loop_fn_decl, .call_stmt } — 호출부에서 조립.
         // Only the actual extracted body moves here. The source loop header and
         // its callsite retain their original owner outside the new function.
+        /// `{ let e } { let e }` lowers to two `var e`. The blocks never overlap, so the
+        /// output shares one variable, but each symbol stays with its own block: a scope
+        /// holds a single symbol per name. The first one took the function's scope.
+        fn sharesOutputVar(self: *Transformer, id: u32, owner: ScopeId, binding: NodeIndex) bool {
+            const editor = &self.semantic_editor.?;
+            const name = self.ast.getText(self.ast.getNode(binding).data.string_ref);
+            const occupant = editor.scope_maps.items[owner.toIndex()].get(name) orelse return false;
+            const scope = editor.symbols.items[id].scope_id;
+            return occupant != id and scope != owner and !scope.isNone() and
+                !editor.scopes.items[scope.toIndex()].kind.isVarScope();
+        }
+
         /// Transfer actual body var storage when its implementation function
         /// is created. Source vars intentionally shared outside were removed by
         /// hoistVarsOutOfBody; nested functions/classes own their declarations.
@@ -766,6 +778,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                             for (declared.items) |binding| {
                                 const id = self.getSymbolIdAt(binding) orelse std.debug.panic("extracted body var has no producer SID: node={d} name={s}", .{ @backingInt(binding), self.ast.getText(self.ast.getNode(binding).span) });
                                 const existing = self.semantic_editor.?.symbols.items[id];
+                                if (sharesOutputVar(self, id, owner, binding)) continue;
                                 if (existing.annex_b_alias.state != .lowered or existing.annex_b_alias.variable.isNone() or existing.scope_id != owner)
                                     try self.relocateOutputSymbolAs(id, owner, binding);
                                 const symbol = &self.semantic_editor.?.symbols.items[id];
@@ -1396,7 +1409,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     .loop_function = func_expr,
                     .body = visited_body,
                     .enclosing_function_scope = self.current_scope,
-                    .call_scope = call_scope,
+                    .header_scope = if (self.outputOwnedScope(source_loop) == call_scope) call_scope else .none,
                     .header_symbol_ids = try self.allocator.dupe(u32, header_symbol_ids.items),
                     .parameter_symbol_ids = try self.allocator.dupe(u32, parameter_symbol_ids.items),
                 });

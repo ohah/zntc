@@ -3244,13 +3244,16 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             }
         }
 
-        fn extractOptionalEvaluation(self: *Transformer, node: Node, base_idx: NodeIndex, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
+        /// Test the first `?.` that runs and evaluate the rest of the chain, with the
+        /// optional links it still has, only when that test passes.
+        fn extractOptionalEvaluation(self: *Transformer, node: Node, ops: *std.ArrayList(Operation), labels: *u32) Transformer.Error!NodeIndex {
+            const Optional = @import("es2020.zig").ES2020(Transformer);
             const start = ops.items.len;
             var optional_receiver: ?HoistedStateTemp = null;
+            const link = Optional.innermostOptionalLink(self, node) orelse unreachable;
+            const base_idx = Optional.getChainObject(self, link);
             const base_node = self.ast.getNode(es_helpers.unwrapTransparentWrappers(self, base_idx));
-            const member_call = node.tag == .call_expression and
-                (self.readU32(node.data.extra, 3) & ast_mod.CallFlags.optional_chain) != 0 and
-                isMemberTag(base_node.tag);
+            const member_call = link.tag == .call_expression and isMemberTag(base_node.tag);
             const base = if (member_call) blk: {
                 const reference = try prepareSuspensionReference(self, base_idx, ops, labels);
                 optional_receiver = reference.base;
@@ -3263,15 +3266,15 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const test_ref = try makeGeneratorTempRefForProducer(self, producer, node.span, .{ .read = true });
             try ops.append(self.allocator, .{ .code = .break_when_false, .arg = .{ .label_and_node = .{ .label = EXPR_LAZY_BRANCH_END_SENTINEL, .node = try es_helpers.makeNeqNull(self, test_ref, node.span) } } });
             const use = try makeGeneratorTempRefForProducer(self, producer, node.span, .{ .read = true });
-            const Optional = @import("es2020.zig").ES2020(Transformer);
-            const tail = if (optional_receiver) |receiver| blk: {
+            const resumed = if (optional_receiver) |receiver| blk: {
                 self.suspension_invoke_used = true;
                 const helper = try es_helpers.makeRuntimeHelperRef(self, "__suspensionInvoke");
                 const actual_receiver = try makeGeneratorTempRefForProducer(self, receiver, node.span, .{ .read = true });
-                const args: NodeList = .{ .start = self.readU32(node.data.extra, 1), .len = self.readU32(node.data.extra, 2) };
+                const args: NodeList = .{ .start = self.readU32(link.data.extra, 1), .len = self.readU32(link.data.extra, 2) };
                 const array = try self.ast.addNode(.{ .tag = .array_expression, .span = node.span, .data = .{ .list = args } });
                 break :blk try es_helpers.makeCallExpr(self, helper, &.{ use, actual_receiver, array }, node.span);
-            } else try Optional.replaceOptionalBoundaryForSuspension(self, node, base_idx, use);
+            } else try Optional.optionalLinkOn(self, link, use);
+            const tail = try Optional.replaceChainLink(self, node, link, resumed);
             const value = try visitExprWithYieldExtraction(self, tail, ops, labels);
             try appendAssignTempStmt(self, ops, result, value, node.span);
             const end = labels.*;
@@ -3487,8 +3490,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 return self.visitNode(expr_idx);
             }
 
-            if (@import("es2020.zig").ES2020(Transformer).findOptionalChainBase(self, node)) |base|
-                return extractOptionalEvaluation(self, node, base, ops, next_label);
+            if (@import("es2020.zig").ES2020(Transformer).findOptionalChainBase(self, node) != null)
+                return extractOptionalEvaluation(self, node, ops, next_label);
 
             // parenthesized_expression: 내부 재귀. paren 은 precedence 재유도가 처리 (#4042 PR8)
             if (node.tag == .parenthesized_expression) {
@@ -4035,7 +4038,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => std.debug.panic("generator case lost its reference row: {s}", .{@errorName(err)}),
                     };
-                    if (reference) |ref| {
+                    // The default of a lowered parameter moves into the function body. Its temps
+                    // were declared there, while the walk still sees the parameter scope around it.
+                    const placed = if (reference) |ref| ref.scope_id != scope and
+                        editor.scopes.items[ref.scope_id.toIndex()].parent == scope and
+                        editor.symbols.items[@backingInt(ref.symbol_id)].scope_id == ref.scope_id and
+                        !editor.visibleFrom(ref.symbol_id, scope) else false;
+                    if (reference) |ref| if (!placed) {
                         if (!ref.flags.declare and ref.scope_id != scope) {
                             if (@import("generator_native_lexical.zig").invisibleClass(self, work.node, scope)) |finding| {
                                 self.unsupported_generator_native_lexical = finding;
@@ -4055,7 +4064,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                                 std.debug.panic("generator helper tracker changed its exact reference identity", .{});
                             tracked.scope = scope;
                         }
-                    }
+                    };
                 }
                 var children = @import("../parser/ast_walk.zig").children(self.ast, node);
                 while (children.next()) |child| {

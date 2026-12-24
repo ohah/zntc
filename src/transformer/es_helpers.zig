@@ -2742,8 +2742,10 @@ fn makeSingleEvalExpr(
         };
     }
 
-    if (simple_identifier_is_reusable and old.tag == .identifier_reference) {
-        const visited = try self.visitNode(old_idx);
+    const visited = try self.visitNode(old_idx);
+    // Visiting can turn the name into an expression, such as a check that it is initialized.
+    // That is evaluated once, like any other object.
+    if (simple_identifier_is_reusable and old.tag == .identifier_reference and self.ast.getNode(visited).tag == .identifier_reference) {
         const value_read = try cloneNode(self, visited);
         const write_read = try cloneNode(self, visited);
         return .{
@@ -2754,7 +2756,6 @@ fn makeSingleEvalExpr(
         };
     }
 
-    const visited = try self.visitNode(old_idx);
     const identity = try reserveTrackedTempIdentity(self, span);
     const temp_span = identity.span;
     const temp_lhs = try makeTempVarRef(self, temp_span, span);

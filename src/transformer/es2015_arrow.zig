@@ -484,7 +484,9 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
             return arrowParamsToListRaw(self, params_idx);
         }
 
-        fn visitArrowParameter(self: *Transformer, idx: NodeIndex) Transformer.Error!NodeIndex {
+        /// `formals` is the scope that declares the parameters. It is the function's own
+        /// scope, or a separate one around the body when a parameter has a default.
+        fn visitArrowParameter(self: *Transformer, idx: NodeIndex, formals: @import("../semantic/scope.zig").ScopeId) Transformer.Error!NodeIndex {
             const node = self.ast.getNode(idx);
             // Cover grammar uses assignment-target leaves for actual arrow
             // formals. Publish their binding role before emitting an ordinary
@@ -494,7 +496,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
                 if (self.semantic_edit_enabled) {
                     const sid = self.getSymbolIdAt(idx) orelse @panic("arrow formal lost its source SID");
                     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
-                    if (sid >= symbols.len or symbols[sid].kind != .parameter or symbols[sid].scope_id != self.current_scope)
+                    if (sid >= symbols.len or symbols[sid].kind != .parameter or symbols[sid].scope_id != formals)
                         @panic("arrow formal has no exact parameter environment");
                     const owner_scope = symbols[sid].scope_id;
                     // The public rebind operation initializes a lazy editor
@@ -513,13 +515,13 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
             return self.visitParameterNode(pattern);
         }
 
-        fn visitArrowParameterList(self: *Transformer, list: NodeList) Transformer.Error!NodeList {
+        fn visitArrowParameterList(self: *Transformer, list: NodeList, formals: @import("../semantic/scope.zig").ScopeId) Transformer.Error!NodeList {
             const top = self.scratch.items.len;
             defer self.scratch.shrinkRetainingCapacity(top);
             var index: u32 = 0;
             while (index < list.len) : (index += 1) {
                 const parameter: NodeIndex = @fromBackingInt(self.ast.extra_data.items[list.start + index]);
-                try self.scratch.append(self.allocator, try visitArrowParameter(self, parameter));
+                try self.scratch.append(self.allocator, try visitArrowParameter(self, parameter, formals));
             }
             return self.ast.addNodeList(self.scratch.items[top..]);
         }
@@ -527,20 +529,21 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         fn arrowParamsToListRaw(self: *Transformer, params_idx: NodeIndex) Transformer.Error!NodeList {
             if (params_idx.isNone()) return self.ast.addNodeList(&.{});
             const params_node = self.ast.getNode(params_idx);
+            const formals = self.outputOwnedScope(params_idx) orelse self.current_scope;
             return switch (params_node.tag) {
-                .formal_parameters => visitArrowParameterList(self, params_node.data.list),
+                .formal_parameters => visitArrowParameterList(self, params_node.data.list, formals),
                 .parenthesized_expression => blk: {
                     const inner_idx = params_node.data.unary.operand;
                     if (inner_idx.isNone()) break :blk try self.ast.addNodeList(&.{});
                     const inner = self.ast.getNode(inner_idx);
                     if (inner.tag == .sequence_expression) {
-                        break :blk try visitArrowParameterList(self, inner.data.list);
+                        break :blk try visitArrowParameterList(self, inner.data.list, formals);
                     }
-                    const new_param = try visitArrowParameter(self, inner_idx);
+                    const new_param = try visitArrowParameter(self, inner_idx, formals);
                     break :blk try self.ast.addNodeList(if (!new_param.isNone()) &.{new_param} else &.{});
                 },
                 else => blk: {
-                    const new_param = try visitArrowParameter(self, params_idx);
+                    const new_param = try visitArrowParameter(self, params_idx, formals);
                     break :blk try self.ast.addNodeList(if (!new_param.isNone()) &.{new_param} else &.{});
                 },
             };

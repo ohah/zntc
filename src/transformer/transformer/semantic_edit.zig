@@ -796,7 +796,7 @@ fn migrateDeferredGeneratorLoopBodies(self: *Transformer, source_scope: ScopeId)
             migration.state_callback,
             @fromBackingInt(@intCast(function_scope_raw)),
             migration.state_callback_scope,
-            migration.call_scope,
+            migration.header_scope,
             migration.header_symbol_ids,
             migration.parameter_symbol_ids,
         );
@@ -1552,7 +1552,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         }
         const prior_publication = try @import("../native_arrow_statement_publication.zig").agree(self, @backingInt(reference.node), try @import("../class_initializer_publication.zig").agree(self, @backingInt(reference.node), try @import("../worklet_class_clone.zig").agreePublication(self, @backingInt(reference.node), constructor_publication orelse arguments_publication, reference.flags), reference.flags), reference.flags);
         const publication = try @import("../native_noop_graph.zig").agree(self, reference.node, resolved_id, reference.scope, reference.flags, prior_publication);
-        if (publication == null and self.generator_function_statement_value_nodes.contains(@backingInt(reference.node)) and try generatorStatementScopeParticipates(self, reference.scope)) {
+        // An arrow parameter, which the parser first read as an expression, looks like a
+        // read but declares its name. It has no reference row to place.
+        if (publication == null and maybe_reference != null and self.generator_function_statement_value_nodes.contains(@backingInt(reference.node)) and try generatorStatementScopeParticipates(self, reference.scope)) {
             self.ast.emitDiagnostic(.raw, "missing generator statement publication node={d} name={s} sid={d} scope={d} hasrow={any} rowscope={d}\n", .{ @backingInt(reference.node), outputReferenceName(self.ast, reference.node) orelse "", reference.raw_id, @backingInt(reference.scope), maybe_reference != null, if (maybe_reference) |row| @backingInt(row.scope_id) else std.math.maxInt(u32) });
             return error.InvalidNode;
         }
@@ -1857,7 +1859,7 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
 /// Reconcile the source body first, then its lowered state callback. Header
 /// parameters get fresh identities; every copied reference uses its recorded
 /// source node and the final AST scope trace.
-pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, final_body: NodeIndex, output_function_scope: ScopeId, output_body_scope: ScopeId, reparent_from_scope: ScopeId, header_symbol_ids: []const u32, parameter_symbol_ids: []const u32) Transformer.Error!void {
+pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, final_body: NodeIndex, output_function_scope: ScopeId, output_body_scope: ScopeId, header_scope: ScopeId, header_symbol_ids: []const u32, parameter_symbol_ids: []const u32) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     if (header_symbol_ids.len != parameter_symbol_ids.len)
         std.debug.panic("generator loop parameter migration arity mismatch", .{});
@@ -2049,8 +2051,8 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
         const source_binding_scope = editor.symbols.items[raw_id.*].scope_id;
         if (source_binding_scope.isNone() or source_binding_scope.toIndex() >= editor.scopes.items.len or
             editor.scopes.items[source_binding_scope.toIndex()].kind.isVarScope()) continue;
-        const is_call_scope_binding = source_binding_scope == reparent_from_scope;
-        if (!is_call_scope_binding and !moved_scope_frontiers.contains(source_binding_scope.toIndex())) continue;
+        const is_header_binding = source_binding_scope == header_scope;
+        if (!is_header_binding and !moved_scope_frontiers.contains(source_binding_scope.toIndex())) continue;
         var binding_node: ?NodeIndex = null;
         var binding_node_is_in_source = false;
         for (self.symbol_ids.items, 0..) |maybe_id, node_raw| {
@@ -2062,7 +2064,7 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
                 if (binding_node_is_in_source) break;
             }
         }
-        if (binding_node_is_in_source and !is_call_scope_binding) continue;
+        if (binding_node_is_in_source and !is_header_binding) continue;
         const binding = binding_node orelse std.debug.panic("live extracted loop binding has no output binding node", .{});
         editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id.*)), output_function_scope, binding) catch |err| return editError(err);
     }
@@ -2447,8 +2449,6 @@ pub fn relocateNodeScopeProvenance(self: *Transformer, node: NodeIndex, source: 
     self.node_scope_provenance_changed = true;
 }
 
-pub fn reparentGeneratedBodyScopes(self: *Transformer, source_scope: ScopeId, target_scope: ScopeId, body: NodeIndex) Transformer.Error!void {
-    if (!self.semantic_edit_enabled or source_scope.isNone() or target_scope.isNone() or body.isNone()) return;
 /// A copy of a read of a name bound nowhere in the module has no Reference. Its provenance
 /// records that it sits in `scope` while the original stays in place.
 pub fn recordCopiedRead(self: *Transformer, node: NodeIndex, scope: ScopeId) Transformer.Error!void {
@@ -2461,6 +2461,8 @@ pub fn recordCopiedRead(self: *Transformer, node: NodeIndex, scope: ScopeId) Tra
     self.node_scope_provenance_changed = true;
 }
 
+pub fn reparentGeneratedBodyScopes(self: *Transformer, source_scope: ScopeId, target_scope: ScopeId, body: NodeIndex) Transformer.Error!void {
+    if (!self.semantic_edit_enabled or source_scope.isNone() or target_scope.isNone() or body.isNone()) return;
     var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer live.deinit(self.allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;
@@ -4906,9 +4908,28 @@ pub fn duplicateUserReference(self: *Transformer, source: NodeIndex, clone: Node
     // cloneNode already carries their external origin through copySymbolId.
     // A resolved SymbolId still requires its exact Reference: do not swallow
     // ReferenceNotFound for a broken local binding.
-    if (self.getSymbolIdAt(source) == null) return;
+    if (self.getSymbolIdAt(source) == null) {
+        _ = try duplicateDeferredReference(self, &self.pending_temp_producer_refs, source, clone);
+        return;
+    }
     const editor = try editorFor(self);
-    editor.cloneReferenceAtSameLocation(source, clone) catch |err| return editError(err);
+    editor.cloneReferenceAtSameLocation(source, clone) catch |err| {
+        if (err == error.ReferenceNotFound and try duplicateDeferredReference(self, &self.generator_state_semantic_refs, source, clone)) return;
+        return editError(err);
+    };
+}
+
+/// Reads of a generated temp wait in a list until the function or state machine around
+/// them is complete. A copy of such a read has to wait there too.
+fn duplicateDeferredReference(self: *Transformer, waiting: anytype, source: NodeIndex, clone: NodeIndex) Transformer.Error!bool {
+    for (waiting.items) |reference| {
+        if (reference.node != source) continue;
+        var copy = reference;
+        copy.node = clone;
+        try waiting.append(self.allocator, copy);
+        return true;
+    }
+    return false;
 }
 
 /// An undeclared name has no Reference row to split: `zz ??= 1` becomes a read

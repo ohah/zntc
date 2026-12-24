@@ -386,9 +386,12 @@ pub fn ES2020(comptime Transformer: type) type {
             base_idx: NodeIndex,
             ctx: LowerCtx,
         ) Transformer.Error!NodeIndex {
+            if (callsThroughOptionalReceiver(self, node)) {
+                if (try lowerInnermostOptionalFirst(self, node, ctx)) |result| return result;
+            }
             if (ctx == .normal) {
                 if (findOptionalMemberInvocationReceiverBase(self, node)) |receiver_base| {
-                    return lowerOptionalMemberInvocationAfterReceiver(self, node, receiver_base);
+                    return lowerOptionalMemberInvocationAfterReceiver(self, node, receiver_base, ctx);
                 }
             }
 
@@ -528,26 +531,135 @@ pub fn ES2020(comptime Transformer: type) type {
             self: *Transformer,
             root: Node,
             receiver_base: NodeIndex,
+            ctx: LowerCtx,
         ) Transformer.Error!NodeIndex {
             const visited_base = try self.visitNode(receiver_base);
             const base_cap = try captureTrackedTemp(self, visited_base, root.span);
             const chain_base = try readTrackedTemp(self, base_cap, root.span);
             const rewritten = try replaceOptionalBoundaryWithTemp(self, root, receiver_base, chain_base);
-            const lowered_tail = try self.visitNode(rewritten);
-            const base_eq_null = try helpers.makeEqNull(self, base_cap.paren_assign, root.span);
+            return guardChainTail(self, base_cap, rewritten, root.span, ctx);
+        }
+
+        /// Whether an optional call reads its function from an earlier optional part of the
+        /// chain, as in `a?.b.c?.()` and `a.b?.()?.c?.()`. When that part is skipped, so is
+        /// everything after it; reading `c` from its `undefined` would throw instead.
+        fn callsThroughOptionalReceiver(self: *const Transformer, root: Node) bool {
+            var current = root;
+            while (true) {
+                switch (current.tag) {
+                    .static_member_expression, .computed_member_expression, .private_field_expression, .call_expression => {},
+                    else => return false,
+                }
+                const next = getChainObject(self, current);
+                if (next.isNone() or @backingInt(next) >= self.ast.nodes.items.len) return false;
+                const next_node = self.ast.getNode(next);
+                if (current.tag == .call_expression and hasOptionalFlag(self, current)) switch (next_node.tag) {
+                    .static_member_expression, .computed_member_expression => if (hasOptionalChainSegment(self, getChainObject(self, next_node))) return true,
+                    else => {},
+                };
+                current = next_node;
+            }
+        }
+
+        /// Guard the first `?.` that runs and lower the rest of the chain inside that guard.
+        /// Null leaves a chain that starts at `super` to its own path.
+        fn lowerInnermostOptionalFirst(self: *Transformer, root: Node, ctx: LowerCtx) Transformer.Error!?NodeIndex {
+            const link = innermostOptionalLink(self, root) orelse return null;
+            const base = getChainObject(self, link);
+            var source = base;
+            while (getChainObjectOrNull(self, self.ast.getNode(source))) |object| source = object;
+            if (isSuperExpression(self, source)) return null;
+
+            const base_node = self.ast.getNode(base);
+            var receiver: ?NodeIndex = null;
+            const value = if (link.tag == .call_expression and
+                (base_node.tag == .static_member_expression or base_node.tag == .computed_member_expression))
+            method: {
+                const extra = base_node.data.extra;
+                const object = try captureTrackedTemp(self, try self.visitNode(self.readNodeIdx(extra, 0)), root.span);
+                const property = try self.visitNode(self.readNodeIdx(extra, 1));
+                receiver = try readTrackedTemp(self, object, root.span);
+                const member_extra = try self.ast.addExtras(&.{ @backingInt(object.paren_assign), @backingInt(property), self.readU32(extra, 2) });
+                break :method try self.ast.addNode(.{ .tag = base_node.tag, .span = base_node.span, .data = .{ .extra = member_extra } });
+            } else try self.visitNode(base);
+
+            const guarded = try captureTrackedTemp(self, value, root.span);
+            const read = try readTrackedTemp(self, guarded, root.span);
+            const resumed = if (receiver) |object| blk: {
+                const args: ast_mod.NodeList = .{ .start = self.readU32(link.data.extra, 1), .len = self.readU32(link.data.extra, 2) };
+                const method = try helpers.makeStaticMember(self, read, try helpers.makePropertyName(self, "call"), link.span);
+                break :blk try helpers.makeCallExprPrepend(self, method, object, args, link.span);
+            } else try optionalLinkOn(self, link, read);
+            return try guardChainTail(self, guarded, try replaceChainLink(self, root, link, resumed), root.span, ctx);
+        }
+
+        fn getChainObjectOrNull(self: *const Transformer, node: Node) ?NodeIndex {
+            return switch (node.tag) {
+                .static_member_expression, .computed_member_expression, .private_field_expression, .call_expression => getChainObject(self, node),
+                else => null,
+            };
+        }
+
+        /// `(temp = value) == null ? void 0 : tail`, or `true` and a deleted tail for `delete`.
+        fn guardChainTail(self: *Transformer, guarded: TrackedTempCapture, tail: NodeIndex, span: Span, ctx: LowerCtx) Transformer.Error!NodeIndex {
+            const tail_node = self.ast.getNode(tail);
+            const lowered = switch (ctx) {
+                .normal => try self.visitNode(tail),
+                .delete => if (findOptionalChainBase(self, tail_node)) |base|
+                    try lowerOptionalChainCtx(self, tail_node, base, .delete)
+                else
+                    try makeDeleteOf(self, try self.visitNode(tail), span),
+            };
             return self.ast.addNode(.{
                 .tag = .conditional_expression,
-                .span = root.span,
+                .span = span,
                 .data = .{ .ternary = .{
-                    .a = base_eq_null,
-                    .b = try helpers.makeVoidZero(self, root.span),
-                    .c = lowered_tail,
+                    .a = try helpers.makeEqNull(self, guarded.paren_assign, span),
+                    .b = switch (ctx) {
+                        .normal => try helpers.makeVoidZero(self, span),
+                        .delete => try makeTrueLiteral(self, span),
+                    },
+                    .c = lowered,
                 } },
             });
         }
 
-        pub fn replaceOptionalBoundaryForSuspension(self: *Transformer, node: Node, source: NodeIndex, value: NodeIndex) Transformer.Error!NodeIndex {
-            return replaceOptionalBoundaryWithTemp(self, node, source, value);
+        /// The `?.` of the chain that runs first, if the chain has one.
+        pub fn innermostOptionalLink(self: *const Transformer, root: Node) ?Node {
+            var link: ?Node = null;
+            var current = root;
+            while (true) {
+                switch (current.tag) {
+                    .static_member_expression, .computed_member_expression, .private_field_expression, .call_expression => {},
+                    else => return link,
+                }
+                if (hasOptionalFlag(self, current)) link = current;
+                const next = getChainObject(self, current);
+                if (next.isNone() or @backingInt(next) >= self.ast.nodes.items.len) return link;
+                current = self.ast.getNode(next);
+            }
+        }
+
+        /// `link` on another object or callee, without its `?.`.
+        pub fn optionalLinkOn(self: *Transformer, link: Node, object: NodeIndex) Transformer.Error!NodeIndex {
+            const extra = link.data.extra;
+            const next = if (link.tag == .call_expression)
+                try self.ast.addExtras(&.{ @backingInt(object), self.readU32(extra, 1), self.readU32(extra, 2), self.readU32(extra, 3) & ~ast_mod.CallFlags.optional_chain })
+            else
+                try self.ast.addExtras(&.{ @backingInt(object), self.readU32(extra, 1), self.readU32(extra, 2) & ~ast_mod.MemberFlags.optional_chain });
+            return self.ast.addNode(.{ .tag = link.tag, .span = link.span, .data = .{ .extra = next } });
+        }
+
+        /// The chain `root` with `replacement` in the place of `link`.
+        pub fn replaceChainLink(self: *Transformer, root: Node, link: Node, replacement: NodeIndex) Transformer.Error!NodeIndex {
+            const extra = root.data.extra;
+            if (root.tag == link.tag and extra == link.data.extra) return replacement;
+            const object = try replaceChainLink(self, self.ast.getNode(self.readNodeIdx(extra, 0)), link, replacement);
+            const next = if (root.tag == .call_expression)
+                try self.ast.addExtras(&.{ @backingInt(object), self.readU32(extra, 1), self.readU32(extra, 2), self.readU32(extra, 3) })
+            else
+                try self.ast.addExtras(&.{ @backingInt(object), self.readU32(extra, 1), self.readU32(extra, 2) });
+            return self.ast.addNode(.{ .tag = root.tag, .span = root.span, .data = .{ .extra = next } });
         }
 
         fn replaceOptionalBoundaryWithTemp(
@@ -881,7 +993,7 @@ pub fn ES2020(comptime Transformer: type) type {
             const args_start = self.readU32(call_e, 1);
             const args_len = self.readU32(call_e, 2);
             const new_args = try self.visitExtraList(.{ .start = args_start, .len = args_len });
-            const call = try helpers.makeCallExprPrepend(self, call_member, receiver, new_args, span);
+            const call = try finishCall(self, try helpers.makeCallExprPrepend(self, call_member, receiver, new_args, span));
 
             return self.ast.addNode(.{
                 .tag = .conditional_expression,
@@ -1064,10 +1176,18 @@ pub fn ES2020(comptime Transformer: type) type {
             }
         }
 
-        fn getChainObject(self: *const Transformer, node: Node) NodeIndex {
+        pub fn getChainObject(self: *const Transformer, node: Node) NodeIndex {
             const extras = self.ast.extra_data.items;
             const e = node.data.extra;
             return @fromBackingInt(@intCast(extras[e]));
+        }
+
+        /// A rebuilt call has visited arguments. Only a spread among them is left to lower.
+        fn finishCall(self: *Transformer, call: NodeIndex) Transformer.Error!NodeIndex {
+            const node = self.ast.getNode(call);
+            const Spread = @import("es2015_spread.zig").ES2015Spread(Transformer);
+            if (!self.options.unsupported.spread or !Spread.hasSpreadArg(self, node)) return call;
+            return Spread.lowerSpreadCallWithPrevisitedArgs(self, node, self.readU32(node.data.extra, 2));
         }
 
         fn rebuildChainNode(self: *Transformer, old_node: Node, chain_base: NodeIndex) Transformer.Error!NodeIndex {
@@ -1098,7 +1218,7 @@ pub fn ES2020(comptime Transformer: type) type {
                     const new_args = try self.visitExtraList(.{ .start = args_start, .len = args_len });
                     const new_flags = flags & ~ast_mod.CallFlags.optional_chain;
                     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_callee), new_args.start, new_args.len, new_flags });
-                    return self.ast.addNode(.{ .tag = .call_expression, .span = old_node.span, .data = .{ .extra = new_extra } });
+                    return finishCall(self, try self.ast.addNode(.{ .tag = .call_expression, .span = old_node.span, .data = .{ .extra = new_extra } }));
                 },
                 else => unreachable,
             }
@@ -1139,7 +1259,7 @@ pub fn ES2020(comptime Transformer: type) type {
                     if (is_optional and old_callee == optional_call_callee_idx) {
                         const call_prop = try helpers.makePropertyName(self, "call");
                         const call_member = try helpers.makeStaticMember(self, chain_base, call_prop, old_node.span);
-                        return helpers.makeCallExprPrepend(self, call_member, receiver, new_args, old_node.span);
+                        return finishCall(self, try helpers.makeCallExprPrepend(self, call_member, receiver, new_args, old_node.span));
                     }
 
                     if (is_optional) {
@@ -1160,7 +1280,7 @@ pub fn ES2020(comptime Transformer: type) type {
                         try rebuildChainNodeWithOptionalMemberCallThis(self, self.ast.getNode(old_callee), chain_base, optional_call_callee_idx, receiver);
                     const new_flags = flags & ~ast_mod.CallFlags.optional_chain;
                     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_callee), new_args.start, new_args.len, new_flags });
-                    return self.ast.addNode(.{ .tag = .call_expression, .span = old_node.span, .data = .{ .extra = new_extra } });
+                    return finishCall(self, try self.ast.addNode(.{ .tag = .call_expression, .span = old_node.span, .data = .{ .extra = new_extra } }));
                 },
                 else => unreachable,
             }
@@ -1194,9 +1314,9 @@ pub fn ES2020(comptime Transformer: type) type {
                     receiver,
                 );
                 const obj_cap = try captureTrackedTemp(self, rebuilt_obj, old_call.span);
-                const obj_ref = try readTrackedTemp(self, obj_cap, old_call.span);
+                const call_receiver = try readTrackedTemp(self, obj_cap, old_call.span);
                 const prop = try self.visitNode(old_prop);
-                const member_obj = if (is_optional_member) obj_ref else obj_cap.paren_assign;
+                const member_obj = if (is_optional_member) try readTrackedTemp(self, obj_cap, old_call.span) else obj_cap.paren_assign;
                 const member = try self.ast.addNode(.{
                     .tag = old_callee_node.tag,
                     .span = old_callee_node.span,
@@ -1211,7 +1331,7 @@ pub fn ES2020(comptime Transformer: type) type {
                 const fn_eq_null = try helpers.makeEqNull(self, fn_cap.paren_assign, old_call.span);
                 const call_prop = try helpers.makePropertyName(self, "call");
                 const call_member = try helpers.makeStaticMember(self, fn_ref, call_prop, old_call.span);
-                const call = try helpers.makeCallExprPrepend(self, call_member, obj_ref, args, old_call.span);
+                const call = try finishCall(self, try helpers.makeCallExprPrepend(self, call_member, call_receiver, args, old_call.span));
                 const call_or_skip = try self.ast.addNode(.{
                     .tag = .conditional_expression,
                     .span = old_call.span,
@@ -1252,11 +1372,11 @@ pub fn ES2020(comptime Transformer: type) type {
                 args.len,
                 call_flags,
             });
-            const call = try self.ast.addNode(.{
+            const call = try finishCall(self, try self.ast.addNode(.{
                 .tag = .call_expression,
                 .span = old_call.span,
                 .data = .{ .extra = call_extra },
-            });
+            }));
             return try self.ast.addNode(.{
                 .tag = .conditional_expression,
                 .span = old_call.span,

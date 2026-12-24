@@ -264,9 +264,6 @@ pub const SemanticEditor = struct {
         try self.node_scope_provenance.put(self.allocator, node, entry);
     }
 
-    pub fn copyNodeScopeProvenance(self: *SemanticEditor, source: NodeIndex, target: NodeIndex) Error!void {
-        const scope = self.node_scope_provenance.get(source) orelse return error.InvalidScope;
-        if (!self.validScope(scope.scope) or target.isNone() or @backingInt(target) >= self.ast.nodes.items.len) return error.InvalidScope;
     /// `recordNodeScopeProvenance` for a copy of a read whose original stays where it is.
     pub fn recordCopiedRead(self: *SemanticEditor, node: NodeIndex, scope: ScopeId) Error!void {
         if (!self.validScope(scope)) return error.InvalidScope;
