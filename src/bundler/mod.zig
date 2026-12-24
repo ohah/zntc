@@ -58,6 +58,7 @@ pub const runtime = @import("ports/runtime.zig");
 pub const fs = @import("adapters/filesystem/filesystem.zig");
 pub const publication = @import("application/publication.zig");
 pub const report = @import("application/report.zig");
+pub const watch = @import("application/watch.zig");
 
 // 공개 타입 re-export
 pub const ModuleIndex = types.ModuleIndex;
@@ -113,6 +114,7 @@ test {
     _ = @import("domain/emission/runtime/native_module_namespace_runtime.zig");
     _ = publication;
     _ = report;
+    _ = watch;
     _ = json_to_esm;
     _ = types;
     _ = import_scanner;

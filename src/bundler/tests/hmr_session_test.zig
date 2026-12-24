@@ -33,7 +33,7 @@ const Session = struct {
         var result = try self.ib.build(std.testing.io, .{});
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(!result.hasErrors());
-        self.ib.acceptOutput(result.module_dev_codes.?);
+        self.ib.settle(&result, true);
     }
 
     fn save(self: *Session, name: []const u8, source: []const u8) !BundleResult {
@@ -53,8 +53,9 @@ const Session = struct {
     /// The client receives `name`, and everything it receives is the code of a fresh build.
     fn expectFreshUpdate(self: *Session, result: *const BundleResult, name: []const u8) !void {
         const allocator = std.testing.allocator;
-        const updates = try self.ib.copyChanges(result.module_dev_codes.?, result.reparsed_paths);
-        defer BundleResult.ModuleDevCode.freeAll(updates, allocator);
+        const delivery = try self.ib.deliver(result, .{ .reparsed_only = true });
+        defer delivery.deinit(allocator);
+        const updates = delivery.updates orelse return error.UnexpectedReload;
         var fresh = Bundler.init(allocator, self.ib.options);
         defer fresh.deinit();
         var expected = try fresh.bundle(std.testing.io);
@@ -68,7 +69,7 @@ const Session = struct {
             try std.testing.expectEqualStrings(code, update.code);
         }
         try std.testing.expect(found);
-        self.ib.acceptOutput(result.module_dev_codes.?);
+        self.ib.settle(result, true);
     }
 };
 

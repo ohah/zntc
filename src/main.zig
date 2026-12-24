@@ -9,10 +9,10 @@ const Codegen = lib.codegen.Codegen;
 const TsConfig = lib.config.TsConfig;
 const Bundler = lib.bundler.Bundler;
 const BundleOptions = lib.bundler.BundleOptions;
-const publication = lib.bundler.publication;
 const error_report = lib.bundler.report;
 const app_command = @import("cli/app.zig");
 const bench_command = @import("cli/bench.zig");
+const bundle_cli = @import("cli/bundle.zig");
 const standalone_modes = @import("cli/standalone.zig");
 const usage_cli = @import("cli/usage.zig");
 const cli_options = @import("cli/options.zig");
@@ -240,164 +240,6 @@ fn walkAndTranspile(
     if (had_errors) return error.WalkFailed;
 }
 
-const WatchOutputs = lib.server.watch_scan.Outputs;
-const BundlePublication = struct {
-    bytes: usize = 0,
-    failure: ?[]const u8 = null,
-};
-
-fn syncBundlePaths(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: *const cli_options.CliOptions,
-    mtimes: *std.StringHashMapUnmanaged(i128),
-    outputs: *const WatchOutputs,
-    entries: []const []const u8,
-    paths: ?[]const []const u8,
-) !void {
-    // Reconcile the graph without re-scanning folders or resetting the mtimes
-    // of their files. An edit while a build is running must remain observable.
-    var desired: std.StringHashMapUnmanaged(void) = .empty;
-    defer desired.deinit(allocator);
-    try desired.put(allocator, cli_config_path, {});
-    for (entries) |entry| try desired.put(allocator, entry, {});
-    for (paths orelse &.{}) |path| try desired.put(allocator, path, {});
-    var previous = mtimes.iterator();
-    while (previous.next()) |item| {
-        const p = item.key_ptr.*;
-        if (desired.contains(p)) continue;
-        for (opts.watch_roots_list.items) |root| {
-            if (item.value_ptr.* != std.math.minInt(i128) and !outputs.paths.contains(p) and lib.server.watch_scan.includesPath(root, p, .{
-                .include = opts.watch_include_list.items,
-                .exclude = opts.watch_exclude_list.items,
-            })) break;
-        } else {
-            _ = mtimes.remove(p);
-            allocator.free(p);
-        }
-    }
-    var next = desired.keyIterator();
-    while (next.next()) |p| {
-        if (!mtimes.contains(p.*)) watch_cli.upsertMtimePath(allocator, io, mtimes, p.*);
-    }
-}
-
-const BuildPhase = enum { initial, rebuild };
-
-/// Check the whole result before touching any output, including the metafile.
-/// Diagnostics borrow from result until the watch event has been written.
-fn publishBundle(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: *const cli_options.CliOptions,
-    result: *const lib.bundler.BundleResult,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    phase: BuildPhase,
-    outputs: *WatchOutputs,
-) !BundlePublication {
-    if (publication.firstBlockingError(result)) |message| return .{ .failure = message };
-    // A watched tsconfig can lose outDir. Never fall back to writing chunks
-    // into the working directory while waiting for the next valid generation.
-    if (opts.output_dir == null and (opts.splitting or opts.preserve_modules))
-        return .{ .failure = "splitting and preserve-modules require --outdir or tsconfig outDir" };
-    if (result.outputs == null and opts.output_file == null and publication.needsAdditionalFiles(result)) {
-        const message = "additional output files require an output path (-o or --outdir), stdout can only carry one file";
-        if (!opts.watch) {
-            try stderr.print("zntc: {s}\n", .{message});
-            try stderr.flush();
-        }
-        return .{ .failure = message };
-    }
-    var report: ?lib.app.DiskOutput.Report = if (opts.mangle_report_path != null and publication.canPublishReport(result))
-        .{ .path = opts.mangle_report_path.? }
-    else
-        null;
-    const bytes = writeBundle(allocator, io, opts, result, stdout, stderr, phase, outputs, if (report) |*r| r else null) catch |err| {
-        if (err == error.WouldOverwriteInput) {
-            const message = "output would overwrite input file (use --allow-overwrite to permit)";
-            if (!opts.watch) try stderr.print("zntc: {s}\n", .{message});
-            return .{ .failure = message };
-        }
-        if (!opts.watch or err == error.OutOfMemory) return err;
-        return .{ .failure = @errorName(err) };
-    };
-    // Publish optional instrumentation only after all mandatory writes.
-    if (report) |r| {
-        const written = if (result.mangle_report_json) |json|
-            r.replace(io, json)
-        else
-            error.ReportUnavailable;
-        if (written) |_| {
-            if (opts.watch_roots_list.items.len > 0) outputs.record(io, r.path);
-        } else |err| {
-            if (opts.log_level != .silent and opts.log_level != .@"error")
-                try stderr.print("warning: --mangle-report: cannot write '{s}': {s}\n", .{ r.path, @errorName(err) });
-        }
-    }
-    return .{ .bytes = bytes };
-}
-
-/// The `error` of a --watch-json event.
-fn writeFailureJson(allocator: std.mem.Allocator, stdout: *std.Io.Writer, result: *const lib.bundler.BundleResult, message: []const u8) !void {
-    if (!publication.hasBlockingError(result)) return lib.string_escape.writeJsonString(stdout, message);
-    const text = try error_report.text(allocator, result);
-    defer allocator.free(text);
-    try lib.string_escape.writeJsonString(stdout, text);
-}
-
-/// Both cold and incremental builds use the same file layout. Keep stdout
-/// (including the NDJSON channel) and human-readable status in the CLI.
-fn writeBundle(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    opts: *const cli_options.CliOptions,
-    result: *const lib.bundler.BundleResult,
-    stdout: *std.Io.Writer,
-    stderr: *std.Io.Writer,
-    phase: BuildPhase,
-    outputs: *WatchOutputs,
-    report: ?*lib.app.DiskOutput.Report,
-) !usize {
-    const split = result.outputs != null;
-    const outdir = if (split) opts.output_dir orelse "." else if (opts.output_file) |file| std.fs.path.dirname(file) orelse "." else ".";
-    var disk = lib.app.DiskOutput.init(allocator, io, outdir);
-    defer disk.deinit();
-    defer if (opts.watch_roots_list.items.len > 0) outputs.recordWrites(&disk);
-    disk.allow_overwrite = opts.allow_overwrite;
-    disk.report = report;
-    disk.clean = opts.clean and phase == .initial and opts.output_dir != null and std.mem.eql(u8, opts.output_dir.?, outdir);
-    if (!split and opts.output_dir == null) disk.explicit_bundle_path = opts.output_file;
-    if (opts.input_file) |entry| try disk.protect(entry);
-    try disk.protectAll(opts.extra_inputs.items);
-    try result.protectInputs(&disk);
-    if (opts.metafile_path) |file| if (result.metafile_json) |json| try disk.add(file, json, null);
-    if (!split and opts.output_file == null) {
-        try disk.flush();
-        if (phase == .initial and !opts.watch_json) try stdout.writeAll(result.output);
-        return result.output.len;
-    }
-    const stats = try publication.publish(allocator, result, .{
-        .single_path = disk.explicit_bundle_path orelse if (opts.output_file) |file| std.fs.path.basename(file) else null,
-    }, &disk);
-    try disk.flush();
-    if (!opts.watch_json) {
-        if (result.outputs) |chunks| {
-            if (phase == .initial) {
-                for (chunks) |chunk| {
-                    const path = try std.fs.path.join(allocator, &.{ outdir, chunk.path });
-                    defer allocator.free(path);
-                    try stdout.print("  {s} ({d} bytes)\n", .{ path, chunk.contents.len });
-                }
-                try stdout.print("Bundled → {d} chunks in {s}/\n", .{ chunks.len, outdir });
-            } else try stderr.print("[watch] Rebuilt → {d} chunks\n", .{chunks.len});
-        } else if (phase == .initial) {
-            try stdout.print("Bundled → {s} ({d} bytes)\n", .{ opts.output_file.?, stats.code_bytes });
-        } else try stderr.print("[watch] Rebuilt → {s} ({d} bytes)\n", .{ opts.output_file.?, stats.code_bytes });
-    }
-    return stats.code_bytes;
-}
-
 pub fn main(init: std.process.Init) !void {
     // Zig 0.16: juicy main — io / args / environ 을 Init 에서 받는다 (libc-free,
     // Zig start 가 채움). args 는 argsAlloc 제거로 Init.minimal.args 이터레이터
@@ -476,7 +318,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var outputs: WatchOutputs = .init(allocator);
+    var outputs: bundle_cli.Outputs = .init(allocator);
     defer outputs.deinit();
     var reload = false;
     while (true) {
@@ -491,8 +333,6 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-const cli_config_path = "zntc.config.json";
-
 /// CLI config can change both compilation and publication. Reparse from the
 /// original arguments so removed settings disappear and CLI overrides still win.
 /// Keep the process, output exclusion set and NDJSON stream across generations.
@@ -502,7 +342,7 @@ fn runCliSession(
     args: []const []const u8,
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
-    watch_outputs: *WatchOutputs,
+    watch_outputs: *bundle_cli.Outputs,
     reload: bool,
 ) !void {
     const io = threaded.io();
@@ -705,8 +545,8 @@ fn runCliSession(
     defer config_inputs.deinit(allocator);
     try config_inputs.appendSlice(allocator, tsconfig.input_paths.items);
     // Watch creation too. Even a failed build with no module list must recover.
-    const config_present = if (watch_bundle) true else if (std.Io.Dir.cwd().access(io, cli_config_path, .{})) |_| true else |_| false;
-    if (config_present) try config_inputs.append(allocator, cli_config_path);
+    const config_present = if (watch_bundle) true else if (std.Io.Dir.cwd().access(io, bundle_cli.config_path, .{})) |_| true else |_| false;
+    if (config_present) try config_inputs.append(allocator, bundle_cli.config_path);
     // --bundle
     if (opts.is_bundle) {
         const default_outfile = if (!opts.splitting and !opts.preserve_modules and opts.output_file == null and requested_outdir != null)
@@ -1020,7 +860,7 @@ fn runCliSession(
         }
         var session = lib.bundler.IncrementalBundler.initWatch(allocator, initial_opts, .disk);
         defer session.deinit();
-        const result = (if (opts.watch) watch_config.build(io, &session, .{}) else blk: {
+        var result = (if (opts.watch) watch_config.build(io, &session, .{}) else blk: {
             var bundler = Bundler.init(allocator, initial_opts);
             defer bundler.deinit();
             break :blk bundler.bundle(io);
@@ -1035,186 +875,30 @@ fn runCliSession(
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
 
-        const phase: BuildPhase = if (reload) .rebuild else .initial;
-        const initial = try publishBundle(allocator, io, &opts, &result, stdout, stderr, phase, watch_outputs);
-        if (initial.failure) |message| {
-            if (!opts.watch) std.process.exit(1);
-            if (!opts.watch_json and !publication.hasBlockingError(&result))
-                try stderr.print("[watch] Output failed: {s}\n", .{message});
-        }
-
-        // analyze 출력 (stderr)
-        if (opts.analyze) {
-            if (result.metafile_json) |mf| {
-                try stderr.print("\n{s}", .{mf});
-            }
-        }
-
-        // 산출물은 냈지만 에러 진단이 있었다 → exit 1 (위 게이트를 통과한 경우).
-        if (fail_after_output) std.process.exit(1);
-
-        // --watch: 파일 변경 감지 후 재번들
         if (opts.watch) {
-            var recovering = initial.failure != null;
-            if (!recovering and opts.watch_json) {
-                if (result.module_dev_codes) |codes| session.acceptOutput(codes);
-            }
-            // 초기 module_paths에서 mtime 수집
-            var mtime_map: std.StringHashMapUnmanaged(i128) = .empty;
-            defer {
-                var it = mtime_map.keyIterator();
-                while (it.next()) |k| allocator.free(k.*);
-                mtime_map.deinit(allocator);
-            }
-
-            try syncBundlePaths(allocator, io, &opts, &mtime_map, watch_outputs, bundle_opts.entry_points, result.module_paths);
-
-            var folders: watch_cli.WatchFolders = .{
+            // The session borrows the list of entries, so do not grow it.
+            const watched = try std.mem.concat(allocator, []const u8, &.{ entries_list.items, &.{bundle_cli.config_path} });
+            defer allocator.free(watched);
+            var watch: bundle_cli.Watch = .{
                 .allocator = allocator,
                 .io = io,
-                .files = &mtime_map,
+                .opts = &opts,
+                .config = &watch_config,
+                .session = &session,
+                .stdout = stdout,
+                .stderr = stderr,
                 .outputs = watch_outputs,
+                .entries = watched,
+                .requested_outdir = requested_outdir,
+                .reload = reload,
             };
-            defer folders.deinit();
-            const filter: lib.server.watch_scan.Filter = .{
-                .include = opts.watch_include_list.items,
-                .exclude = opts.watch_exclude_list.items,
-            };
-            try folders.refresh(opts.watch_roots_list.items, filter, stderr);
-
-            if (opts.watch_json) {
-                if (reload) {
-                    try stdout.writeAll("{\"type\":\"rebuild\",\"changed\":[\"" ++ cli_config_path ++ "\"],\"graph_changed\":true");
-                    if (!recovering) try stdout.writeAll(",\"success\":true");
-                } else {
-                    try stdout.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ mtime_map.count(), initial.bytes });
-                }
-                if (initial.failure) |message| {
-                    try stdout.writeAll(",\"success\":false,\"error\":");
-                    try writeFailureJson(allocator, stdout, &result, message);
-                }
-                try stdout.writeAll("}\n");
-            } else {
-                try stderr.print("[watch] Watching {d} files for changes...\n", .{mtime_map.count()});
-            }
-
-            // 폴링 간격 = --watch-delay (기본 16ms). 과거엔 500ms 하드코딩이라 watch
-            // 반응성이 폴링 대기에 묻혔다(watch_cli.pollIntervalMs 가 0/과소값 floor).
-            const watch_poll_ms = watch_cli.pollIntervalMs(opts.watch_delay_ms);
-            while (true) {
-                // 0.16: std.Thread.sleep 제거 → io.sleep(duration, clock).
-                io.sleep(std.Io.Duration.fromMilliseconds(watch_poll_ms), .awake) catch {};
-
-                if (folders.changed()) try folders.refresh(opts.watch_roots_list.items, filter, stderr);
-                // mtime 변경 확인 + 변경 파일 수집
-                var changed = false;
-                var changed_files: std.ArrayList([]const u8) = .empty;
-                defer changed_files.deinit(allocator);
-
-                var mit = mtime_map.iterator();
-                while (mit.next()) |entry| {
-                    const current_mtime = watch_cli.bundleInputMtime(io, entry.key_ptr.*);
-                    if (current_mtime != entry.value_ptr.*) {
-                        if (!opts.watch_json) {
-                            try stderr.print("[watch] Changed: {s}\n", .{entry.key_ptr.*});
-                        }
-                        if (std.mem.eql(u8, entry.key_ptr.*, cli_config_path)) return error.ReloadWatchConfig;
-                        entry.value_ptr.* = current_mtime;
-                        changed = true;
-                        try changed_files.append(allocator, entry.key_ptr.*);
-                    }
-                }
-
-                if (!changed) continue;
-
-                const rebuild_result = watch_config.build(io, &session, .{
-                    .changed_paths = changed_files.items,
-                    .retry_output = recovering,
-                }) catch |err| {
-                    recovering = true;
-                    if (opts.watch_json) {
-                        try stdout.print("{{\"type\":\"rebuild\",\"success\":false,\"error\":\"{}\"}}\n", .{err});
-                    } else {
-                        try stderr.print("[watch] Bundle failed: {}\n", .{err});
-                    }
-                    continue;
-                };
-                defer rebuild_result.deinit(allocator);
-
-                // A failed write must not advance the delivered HMR baseline. Still
-                // refresh the watch set below so new dependencies can trigger a retry.
-                var publish_opts = opts;
-                if (requested_outdir == null and watch_config.source != null) publish_opts.output_dir = watch_config.out_dir;
-                const published = try publishBundle(allocator, io, &publish_opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
-                // An unresolved import does not stop the output, so it has to be reported on its own.
-                if (rebuild_result.hasErrors() and opts.log_level != .silent)
-                    try error_report.write(stderr, &rebuild_result, .@"error", .{});
-                if (published.failure) |message| {
-                    if (opts.watch_json) {
-                        try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
-                        try writeFailureJson(allocator, stdout, &rebuild_result, message);
-                        try stdout.writeAll("}\n");
-                    } else if (opts.log_level != .silent and publication.hasBlockingError(&rebuild_result)) {
-                        try stderr.writeAll("[watch] Rebuild failed\n");
-                    } else {
-                        try stderr.print("[watch] Rebuild failed: {s}\n", .{message});
-                    }
-                }
-
-                // --watch-json: 재번들 성공 JSON 이벤트를 stdout에 NDJSON으로 출력
-                if (opts.watch_json and published.failure == null) {
-                    try stdout.print("{{\"type\":\"rebuild\",\"success\":true,\"changed\":[", .{});
-                    for (changed_files.items, 0..) |path, i| {
-                        if (i > 0) try stdout.print(",", .{});
-                        try lib.string_escape.writeJsonString(stdout, path);
-                    }
-                    try stdout.print("]", .{});
-
-                    // --dev 모드: 캐시 대비 diff → 변경된 모듈만 updates로 출력
-                    if (rebuild_result.module_dev_codes) |dev_codes| {
-                        if (session.full_reload or session.moduleSetChanged(dev_codes)) {
-                            // 모듈 집합 변경 (새 import 추가/삭제) → full reload
-                            try stdout.print(",\"graph_changed\":true", .{});
-                        } else {
-                            try stdout.print(",\"updates\":[", .{});
-                            var first = true;
-                            for (dev_codes) |dc| {
-                                if (!session.codeChanged(dc)) continue;
-                                if (!first) try stdout.print(",", .{});
-                                first = false;
-                                try stdout.print("{{\"id\":", .{});
-                                try lib.string_escape.writeJsonString(stdout, dc.id);
-                                try stdout.print(",\"code\":", .{});
-                                try lib.string_escape.writeJsonString(stdout, dc.code);
-                                if (dc.map) |m| {
-                                    try stdout.print(",\"map\":", .{});
-                                    try lib.string_escape.writeJsonString(stdout, m);
-                                }
-                                try stdout.print("}}", .{});
-                            }
-                            try stdout.print("]", .{});
-                        }
-                        session.acceptOutput(dev_codes);
-                    } else {
-                        // dev_mode가 아닌 경우 기존 modules 필드 유지 (하위 호환)
-                        try stdout.print(",\"modules\":[", .{});
-                        if (rebuild_result.module_paths) |paths| {
-                            for (paths, 0..) |p, i| {
-                                if (i > 0) try stdout.print(",", .{});
-                                try lib.string_escape.writeJsonString(stdout, p);
-                            }
-                        }
-                        try stdout.print("]", .{});
-                    }
-
-                    try stdout.print(",\"bytes\":{d}}}\n", .{published.bytes});
-                }
-                recovering = published.failure != null;
-
-                try syncBundlePaths(allocator, io, &opts, &mtime_map, watch_outputs, bundle_opts.entry_points, rebuild_result.module_paths);
-            }
+            return watch.run(&result);
         }
-
+        const published = try bundle_cli.publishBundle(allocator, io, &opts, &result, stdout, stderr, .initial, watch_outputs);
+        if (!published.ok()) std.process.exit(1);
+        try bundle_cli.writeAnalysis(stderr, &opts, &result);
+        // 산출물은 냈지만 에러 진단이 있었다 → exit 1 (위 게이트를 통과한 경우).
+        if (fail_after_output) std.process.exit(1);
         return;
     }
 

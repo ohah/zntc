@@ -148,7 +148,9 @@ src/
       phases.zig            #     탐색·링크·분석·출력 준비 순서
       worker.zig            #     Worker 하위 그래프와 결과 수집
       inputs.zig            #     감시·재빌드·덮어쓰기 보호에 쓸 입력 수집
-      incremental.zig       #     CLI·N-API·개발 서버 공통 증분 세션
+      incremental.zig       #     CLI·N-API·개발 서버 공통 증분 세션과 전달 상태
+      watch.zig             #     감시 빌드의 진행 순서와 감시할 입력 결정
+      report.zig            #     빌드 오류의 문구와 형식
       lifecycle.zig         #     플러그인 시작·종료
       publication.zig       #     진단 확인과 산출물 전달
     ports/                  #   호스트와 코어가 공유하는 계약
@@ -171,6 +173,8 @@ src/
   server/                   # Phase 6b: 개발 서버 + HMR ✅
     mod.zig                 #   서버 엔트리 + re-export
     dev_server.zig          #   HTTP + WebSocket 서버 (HMR, Fast Refresh, SSE, Control API)
+    dev_watch.zig           #   감시 빌드의 개발 서버 쪽 (페이지에 HMR·오류 전달, 독립 CSS 교체)
+    change_feed.zig         #   OS 이벤트를 내용이 바뀐 파일 묶음으로 변환 (N-API)
     file_watcher.zig        #   파일 변경 감지 (watch/serve, watchFolders 지원)
     watch_scan.zig          #   CLI·N-API 감시 폴더 순회, glob 필터 및 출력 제외
     tracked_file_set.zig    #   감시 대상 파일 추적 (StringHashMap 기반)

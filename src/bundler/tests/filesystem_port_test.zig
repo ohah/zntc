@@ -2,6 +2,7 @@
 //! in resolution, loading, polyfills, workers or rebuilds must fail the test.
 const std = @import("std");
 const t = std.testing;
+const rebuildPage = @import("test_helpers.zig").rebuildPage;
 const fs = @import("../ports/filesystem.zig");
 const api = @import("../composition.zig");
 const Graph = @import("../domain/graph/graph.zig").ModuleGraph;
@@ -112,13 +113,16 @@ test "filesystem port reads changed modules from the injected backend on a warm 
     defer ib.deinit();
     for (1..3) |version| {
         source.version = @intCast(version);
-        switch (try ib.rebuild(t.io)) {
+        switch (try rebuildPage(&ib, t.io, null)) {
             .success => |r| {
                 defer api.BundleResult.ModuleDevCode.freeAll(r.changed_modules, t.allocator);
                 try t.expect(r.paths.len >= 2);
                 if (version == 2) {
-                    for (r.changed_modules) |update| {
-                        if (std.mem.indexOf(u8, update.code, "MEMORY_TWO") != null) break;
+                    // The page starts over, so the new code is in its baseline and not an update.
+                    try t.expect(r.graph_changed);
+                    var it = ib.module_cache.valueIterator();
+                    while (it.next()) |module| {
+                        if (std.mem.indexOf(u8, module.code, "MEMORY_TWO") != null) break;
                     } else return error.MissingWarmUpdate;
                 }
             },
@@ -165,13 +169,13 @@ test "filesystem port switching a persistent build requires reset even at the au
     for ([_][]const u8{ "MEMORY_ONE", "MEMORY_TWO" }, 0..) |expected, i| {
         if (i == 1) {
             ib.options.filesystem = fs.FileSystem.init(&second);
-            try t.expectError(error.FilesystemOwnerMismatch, ib.rebuild(t.io));
+            try t.expectError(error.FilesystemOwnerMismatch, rebuildPage(&ib, t.io, null));
             try t.expect(ib.persistent_graph.?.filesystem.sameBackend(fs.FileSystem.init(&first)));
             try t.expectEqual(1, ib.rebuild_count);
             ib.reset();
             try t.expect(ib.persistent_graph == null and ib.resolve_cache == null);
         }
-        switch (try ib.rebuild(t.io)) {
+        switch (try rebuildPage(&ib, t.io, null)) {
             .success => |r| {
                 defer api.BundleResult.ModuleDevCode.freeAll(r.changed_modules, t.allocator);
                 try t.expectEqual(0, r.changed_modules.len);

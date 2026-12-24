@@ -54,6 +54,8 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         allow_delta: bool = true,
         /// Decision for the last build, including inputs dropped from the new graph.
         full_reload: bool = true,
+        /// The consumer did not get the last output. Until it does, every build is complete.
+        undelivered: bool = false,
         auxiliary: std.StringArrayHashMapUnmanaged(?FileStat) = .empty,
 
         pub const Output = enum { disk, live };
@@ -164,7 +166,6 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             /// Actual changes after filtering, including deleted files.
             changed_paths: ?[]const []const u8 = null,
             lazy_force_parse: ?[]const []const u8 = null,
-            retry_output: bool = false,
         };
 
         pub fn isAuxiliary(self: *const IncrementalBundler, path: []const u8) bool {
@@ -235,7 +236,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 if (self.resolve_cache != null) self.resetCompiler();
                 self.clearAuxiliary();
             }
-            self.full_reload = cold or request.retry_output;
+            self.full_reload = cold or self.undelivered;
             if (self.resolve_cache == null)
                 self.resolve_cache = Bundler.initResolveCacheFromOptions(self.allocator, self.options);
 
@@ -283,54 +284,49 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             return result;
         }
 
-        pub fn rebuild(self: *IncrementalBundler, io: std.Io) !RebuildResult {
-            return self.rebuildWithChanges(io, null);
+        /// How a consumer catches up with the last build.
+        pub const Delivery = struct {
+            /// It has to start over: a first or repaired output, or another set of modules.
+            full: bool = true,
+            /// Modules to replace in place. Null without module codes, or with `full`.
+            updates: ?[]const BundleResult.ModuleDevCode = null,
+
+            pub fn deinit(self: Delivery, allocator: std.mem.Allocator) void {
+                if (self.updates) |updates| BundleResult.ModuleDevCode.freeAll(updates, allocator);
+            }
+        };
+
+        pub const Policy = struct {
+            /// Leave out modules only the emitter changed, for a client that reloads on every
+            /// module nobody accepts.
+            reparsed_only: bool = false,
+            /// Start over for any new or dropped input, a stylesheet for example, and not only
+            /// for modules.
+            any_input: bool = false,
+        };
+
+        /// Compare a published result with what the consumer has. `settle` has to follow.
+        pub fn deliver(self: *IncrementalBundler, result: *const BundleResult, policy: Policy) !Delivery {
+            var full = self.full_reload;
+            if (policy.any_input) {
+                const changed = !self.pathSetsEqual(result.module_paths);
+                try self.updatePaths(result);
+                if (changed and !full) self.compiled_cache.clear();
+                full = full or changed;
+            }
+            const codes = result.module_dev_codes orelse return .{ .full = full };
+            if (full or self.moduleSetChanged(codes)) return .{};
+            return .{ .full = false, .updates = try self.copyChanges(codes, if (policy.reparsed_only) result.reparsed_paths else null) };
         }
 
-        /// Server facade. Only this consumer needs copied paths and diagnostics
-        /// together with the profile snapshot and owned module updates.
-        pub fn rebuildWithChanges(
-            self: *IncrementalBundler,
-            io: std.Io,
-            changed_files: ?*const std.StringHashMapUnmanaged(void),
-        ) !RebuildResult {
-            const profile = @import("../../profile.zig");
-            const profiling = profile.anyEnabled();
-            defer if (profiling) profile.resetCounters();
-            const result = self.build(io, .{ .changed_files = changed_files }) catch |err| switch (err) {
-                error.FilesystemOwnerMismatch, error.ResolveCacheOwnerMismatch => return err,
-                else => return .fatal,
-            };
-            defer result.deinit(self.allocator);
-            errdefer self.failed();
-            const profile_snapshot = if (profiling) profile.takeSnapshot() else null;
-            const graph_changed = self.full_reload or !self.pathSetsEqual(result.module_paths);
-            try self.updatePaths(&result);
-            if (result.hasErrors()) {
-                const message = @import("report.zig").overlay(self.allocator, &result) catch return .fatal;
-                return .{ .build_error = message };
-            }
-            if (graph_changed and !self.full_reload) self.compiled_cache.clear();
-
-            const changed: []const BundleResult.ModuleDevCode = if (result.module_dev_codes) |codes| blk: {
-                // Reload policy and the diff against the last delivered output
-                // are independent. A manifest and a module can change together.
-                const updates: []const BundleResult.ModuleDevCode = if (self.module_cache.count() == 0)
-                    &.{}
-                else
-                    try self.copyChanges(codes, null);
-                self.acceptOutput(codes);
-                break :blk updates;
-            } else &.{};
-
-            return .{
-                .success = .{
-                    .paths = self.last_paths orelse &.{},
-                    .changed_modules = changed,
-                    .graph_changed = graph_changed,
-                    .profile_snapshot = profile_snapshot,
-                },
-            };
+        /// Record whether the consumer got the output. `result` is its new baseline for
+        /// updates, null when it takes complete output only.
+        pub fn settle(self: *IncrementalBundler, result: ?*const BundleResult, delivered: bool) void {
+            self.undelivered = !delivered;
+            if (!delivered) return;
+            const codes = (result orelse return).module_dev_codes orelse return;
+            // Without a complete baseline the next delivery has to be complete as well.
+            self.storeOutput(codes) catch self.failed();
         }
 
         /// 빌드 결과의 모듈 경로 집합이 캐시와 동일한지 비교 (#951).
@@ -371,22 +367,20 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self.last_paths = if (result.module_paths == null) null else copied;
         }
 
-        pub fn moduleSetChanged(self: *const IncrementalBundler, codes: []const BundleResult.ModuleDevCode) bool {
+        fn moduleSetChanged(self: *const IncrementalBundler, codes: []const BundleResult.ModuleDevCode) bool {
             if (codes.len != self.module_cache.count()) return true;
             for (codes) |code| if (!self.module_cache.contains(code.id)) return true;
             return false;
         }
 
-        pub fn codeChanged(self: *const IncrementalBundler, code: BundleResult.ModuleDevCode) bool {
+        fn codeChanged(self: *const IncrementalBundler, code: BundleResult.ModuleDevCode) bool {
             // An emit cache hit carries only the module ID.
             if (!code.changed) return false;
             const old = self.module_cache.get(code.id) orelse return true;
             return !std.mem.eql(u8, old.code, code.code);
         }
 
-        /// Owned updates for asynchronous consumers. A reparse filter is
-        /// optional because not every host can ignore emitter-only changes.
-        pub fn copyChanges(
+        fn copyChanges(
             self: *const IncrementalBundler,
             codes: []const BundleResult.ModuleDevCode,
             reparsed_paths: ?[]const []const u8,
@@ -413,12 +407,6 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 try updates.append(self.allocator, .{ .id = id, .code = bytes, .map = map });
             }
             return updates.toOwnedSlice(self.allocator);
-        }
-
-        /// Commit a successfully published HMR baseline. A failed allocation
-        /// must force a complete delivery before any subsequent delta.
-        pub fn acceptOutput(self: *IncrementalBundler, codes: []const BundleResult.ModuleDevCode) void {
-            self.storeOutput(codes) catch self.failed();
         }
 
         fn storeOutput(self: *IncrementalBundler, codes: []const BundleResult.ModuleDevCode) !void {
@@ -454,26 +442,6 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 }
             }
         }
-
-        pub const RebuildSuccess = struct {
-            paths: []const []const u8,
-            /// Ownership 은 caller 에게 이전 — 각 엔트리의 `id`/`code`/`map` 은
-            /// `allocator.dupe` 복사본이므로 `BundleResult.ModuleDevCode.freeAll(_, allocator)`
-            /// 로 정리해야 한다. 단순히 slice 만 free 하면 leak.
-            changed_modules: []const BundleResult.ModuleDevCode,
-            graph_changed: bool,
-            /// RFC #3940 Sub-PR-L.0b — bundle 직후 profile snapshot. `ZNTC_PROFILE` 활성 시
-            /// 만 채워짐 (`anyEnabled()` true 일 때). caller (dev_server) 가 SSE event 의
-            /// `profile` 필드 또는 NAPI watch callback payload 에 포함. null 이면 미측정.
-            /// 측정 효율: snapshot 자체는 cheap (atomic load × num_categories).
-            profile_snapshot: ?@import("../../profile.zig").ProfileSnapshot = null,
-        };
-
-        pub const RebuildResult = union(enum) {
-            success: RebuildSuccess,
-            build_error: []const u8,
-            fatal,
-        };
     };
 }
 
@@ -508,7 +476,7 @@ test "watch session re-resolves package entry changes in both graph ownership mo
             try t.expect(session.isAuxiliary(path));
             try t.expectEqual(output == .live, session.persistent_graph != null);
             if (n == 0) try t.expect(std.mem.indexOf(u8, result.output, "CHOICE_ONE") != null);
-            if (result.module_dev_codes) |codes| session.acceptOutput(codes);
+            session.settle(&result, true);
         }
         try t.expectEqual(1, session.rebuild_count);
 
@@ -578,7 +546,8 @@ test "watch session detects auxiliary changes without events and keeps a failed 
     try t.expect(!repaired.hasErrors() and !session.needs_full_rebuild);
     try t.expect(session.full_reload and !repaired.module_delta);
     try t.expectEqual(1, session.rebuild_count);
-    const retry = try session.build(t.io, .{ .retry_output = true });
+    session.settle(&repaired, false);
+    const retry = try session.build(t.io, .{});
     defer retry.deinit(t.allocator);
     try t.expect(session.full_reload and !retry.module_delta);
     try t.expectEqual(2, session.rebuild_count);
@@ -591,9 +560,9 @@ test "published module baseline preserves cache hits and detects replacements wi
     const old: BundleResult.ModuleDevCode = .{ .id = "old", .code = "before" };
     const replacement: BundleResult.ModuleDevCode = .{ .id = "new", .code = "after" };
     const hit: BundleResult.ModuleDevCode = .{ .id = "old", .code = "", .changed = false };
-    session.acceptOutput(&.{old});
+    try session.storeOutput(&.{old});
     try std.testing.expect(!session.codeChanged(hit));
-    session.acceptOutput(&.{hit});
+    try session.storeOutput(&.{hit});
     try std.testing.expect(!session.codeChanged(old));
     try std.testing.expect(session.moduleSetChanged(&.{replacement}));
     try std.testing.expect(session.codeChanged(.{ .id = "old", .code = "unpublished" }));
@@ -604,7 +573,7 @@ test "published module baseline preserves cache hits and detects replacements wi
     try std.testing.expectEqual(1, updates.len);
     try std.testing.expectEqualStrings("updated", updates[0].code);
     try std.testing.expectEqualStrings("{}", updates[0].map.?);
-    session.acceptOutput(&.{replacement});
+    try session.storeOutput(&.{replacement});
     try std.testing.expect(!session.moduleSetChanged(&.{replacement}));
     try std.testing.expect(session.moduleSetChanged(&.{old}));
 }

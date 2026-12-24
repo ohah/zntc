@@ -47,8 +47,26 @@ Worker가 종료되기 전에 부모가 해당 경로를 복사한다. 모듈과
 [공통 증분 세션](../src/bundler/application/incremental.zig)은 CLI, N-API, 개발 서버가 사용하는
 해석기, 모듈 저장소, 그래프, 코드 캐시와 이름 스냅샷을 관리한다. 보조 입력이 바뀌거나
 빌드 오류 후 재시도할 때 이전 해석 결과와 그래프를 함께 버린다. 기본적으로 100회마다
-캐시를 새로 만든다. 각 호스트는 파일 변경 감지와 결과 전달을 담당한다.
-출력에 실패하면 마지막으로 전달한 모듈 코드를 유지하고 다음 변경에서 전체 출력을 요청한다.
+캐시를 새로 만든다.
+
+[감시 빌드](../src/bundler/application/watch.zig)는 세 호스트가 공유하는 진행 순서다. 변경을 받아
+빌드하고, 출력을 쓰고, 감시 목록을 새 입력에 맞춘 뒤 결과를 알린다. 소비자가 마지막으로 받은 모듈
+코드는 세션이 기억한다. 출력이나 전달에 실패하면 그 코드를 그대로 두고, 다시 도착할 때까지 전체
+출력을 만든다. 새로 고침이 필요한지, 모듈 몇 개만 바꾸면 되는지도 세션이 정한다. 호스트는 변경 감지,
+출력, 알림만 맡는다.
+
+| 호스트 | 변경 감지 | 알림 |
+| --- | --- | --- |
+| [네이티브 CLI](../src/cli/bundle.zig) | 수정 시각 확인 | 터미널 또는 NDJSON |
+| [N-API](../packages/core/src/napi/watch.zig) | [ChangeFeed](../src/server/change_feed.zig): OS 이벤트와 내용 해시 | JS 콜백 |
+| [개발 서버](../src/server/dev_watch.zig) | OS 이벤트. 번들에 없는 CSS는 빌드 없이 교체 | WebSocket과 SSE |
+
+빌드 오류의 문구는 [report.zig](../src/bundler/application/report.zig)가 정한다. 호스트는 한 줄 텍스트,
+터미널용 여러 줄, 오버레이 메시지 중 형식만 고른다. JS 쪽에서는
+[build-errors.ts](../packages/core/src/build-errors.ts)가 같은 역할을 한다. 경계 검사
+`scripts/audit-bundler-boundaries.zig`는 호스트가 진단을 직접 읽어 문구를 만들거나, 전달 상태를
+직접 다루거나, 파일 변경을 따로 기다리는 코드를 막는다.
+
 파일 기반 TypeScript 설정은 [호스트의 설정 관리 코드](../src/server/watch_config.zig)가 읽는다.
 명시한 프로젝트나 자동 탐색 결과와 함께 아직 없는 가까운 후보, `extends` 대상도 추적한다.
 설정이 바뀌면 새 옵션을 계산하고 이전 설정을 빌린 컴파일러를 먼저 해제한다.
@@ -110,7 +128,8 @@ JS CLI의 `--watch`와 `--bundle --serve`도 같은 세션을 사용한다. 네�
 | 실행 환경 | [Runtime](../src/bundler/ports/runtime.zig)이 그래프에 병렬도와 환경 설정을 넘기고 진단을 전달 | [기본 런타임](../src/bundler/adapters/runtime.zig)이 CPU 개수와 환경을 조회하고 경고와 심볼 진단을 출력 |
 | 모듈 캐시 | [ModuleCache](../src/bundler/ports/module_cache.zig)의 load와 store | 호스트가 주입한 구현 또는 [디스크 캐시](../src/bundler/adapters/cache/module_cache.zig). 읽기 실패 시 재파싱하고 저장 실패는 빌드에 영향을 주지 않는다. |
 | 플러그인 | [Plugin](../src/bundler/ports/plugin.zig)과 [ModuleLookup](../src/bundler/domain/types.zig) | 네이티브 훅과 N-API 브리지. manualChunks의 모듈 조회는 콜백이 끝나면 만료된다. |
-| 진단 | [diagnostic_policy.zig](../src/bundler/domain/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정 | CLI 진단, JS 오류 객체, WASM 오류 메시지 |
+| 진단 | [diagnostic_policy.zig](../src/bundler/domain/diagnostic_policy.zig)가 오류와 출력 차단 여부 결정, [report.zig](../src/bundler/application/report.zig)가 문구 결정 | 터미널, 오버레이, JS 오류 객체, WASM 오류 메시지 |
+| 감시 | [watch.zig](../src/bundler/application/watch.zig)의 `run`이 진행 순서를, `reconcile`이 감시할 입력을 결정 | CLI, N-API, 개발 서버의 변경 감지와 알림 |
 | 번들 출력 | [publication.zig](../src/bundler/application/publication.zig)의 `publish`가 단일 번들 또는 분할 청크, 각 소스맵, 자산 순서로 `write(Artifact)` 호출 | CLI와 앱의 [DiskOutput](../src/bundler/adapters/output/disk.zig), N-API의 `JsOutput`과 `WatchOutput`, WASM의 `ChunkJson` |
 | JS 파일 저장 | `writeOutputArtifacts`가 출력 경로와 입력 덮어쓰기를 검사하고 청크의 상대 경로 유지 | JS CLI와 `build`, `buildSync`가 공유 |
 

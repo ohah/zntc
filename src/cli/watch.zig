@@ -215,7 +215,7 @@ pub fn collectMtimes(
 }
 
 const scan = @import("zntc_lib").server.watch_scan;
-const Mtimes = std.StringHashMapUnmanaged(i128);
+pub const Mtimes = std.StringHashMapUnmanaged(i128);
 
 /// Directory changes trigger discovery. Existing file mtimes belong to the
 /// polling loop so rescanning during an edit never consumes the edit.

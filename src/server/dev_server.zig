@@ -3,13 +3,12 @@ const spin = @import("../util/spin_lock.zig");
 const builtin = @import("builtin");
 const http = std.http;
 const mime = @import("mime.zig");
-const FileWatcher = @import("file_watcher.zig").FileWatcher;
+const DevWatch = @import("dev_watch.zig").DevWatch;
 const tls = @import("tls.zig");
 const lib = @import("../root.zig");
 const Bundler = lib.bundler.Bundler;
 const BundleOptions = lib.bundler.BundleOptions;
 const BundleResult = lib.bundler.BundleResult;
-const IncrementalBundler = lib.bundler.IncrementalBundler;
 const watch_config = @import("watch_config.zig");
 const plugin_mod = lib.bundler.plugin;
 const server_events = @import("events.zig");
@@ -88,7 +87,7 @@ pub const DevServer = struct {
     /// thread spawn), deinit UAF 경고. caller 가 직접 `getLog().print(...)` 호출. 사용자가
     /// quiet=true 줘도 진단 못 보면 NAPI throwError 의 generic 메시지로는 root cause
     /// 추적 불가.
-    fn routineLog(self: *const DevServer, comptime fmt: []const u8, args: anytype) void {
+    pub fn routineLog(self: *const DevServer, comptime fmt: []const u8, args: anytype) void {
         if (self.quiet) return;
         getLog().print(fmt, args) catch {};
     }
@@ -115,7 +114,7 @@ pub const DevServer = struct {
     /// `loadSeq`/`nextSeq`가 atomic 대신 이 mutex로 직렬화한다 (아래 헬퍼 참조).
     seq_mutex: spin.SpinLock = .{},
     error_state: ErrorState = .{},
-    /// Control API `/reset-cache`가 설정; watchLoop가 다음 iteration에서 소비.
+    /// Control API `/reset-cache`가 설정; watch 스레드가 다음 iteration에서 소비.
     cache_reset_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// shutdown() 호출 시 set; acceptLoop가 다음 iteration에서 종료.
     shutdown_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -127,8 +126,8 @@ pub const DevServer = struct {
     /// handleConnection 의 fetchAdd/Sub 가 path 분기 전이라 모든 connection (plain
     /// HTTP / SSE / HMR WS) 통일 카운팅.
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    /// entry 모드의 watch 스레드(`watchLoop`) 핸들. `start()` 가 채우고 `deinit()` 이 join.
-    /// **#4063**: 예전엔 detach 라 deinit 이 frees 후에도 watchLoop 가 살아 self.* 를 건드려
+    /// entry 모드의 watch 스레드(`DevWatch.run`) 핸들. `start()` 가 채우고 `deinit()` 이 join.
+    /// **#4063**: 예전엔 detach 라 deinit 이 frees 후에도 watch 스레드가 살아 self.* 를 건드려
     /// UAF(segfault 0xF0). 이제 핸들을 보관해 shutdown 신호 후 join → 모든 자원 해제 전에 종료 보장.
     watch_thread: ?std.Thread = null,
     /// **#4066**: 활성 connection 의 socket fd 레지스트리. `shutdown()` 이 이들을 SHUT_RDWR 해
@@ -358,7 +357,6 @@ pub const DevServer = struct {
     const bundle_path = "/bundle.js";
     const hmr_path = "/__hmr";
     const app_dev_client_path = "/__zntc_app_dev_client__";
-    const watch_interval_ms = 500;
     /// dev overlay client 의 raw template — `__ZNTC_HMR_*__` sentinel 들이 박힌 상태.
     /// 그대로는 동작하지 않음. init 의 substituteOverlayPlaceholders 가 치환한 결과를
     /// self.overlay_client 에 보유한다. 정본은 한 파일 — JS 측 (@zntc/web) 도 이
@@ -465,10 +463,10 @@ pub const DevServer = struct {
         // accept() 를 깨움 (macOS/Linux 에서 listen socket close 만으론 accept 안 깨움).
         // 그 뒤 listen socket 정리.
         self.shutdown();
-        // #4063: watch 스레드를 *자원 해제 전* 에 join. shutdown_requested 를 본 watchLoop 가
-        // 늦어도 한 폴링 주기(500ms) 안에 종료한다. join 후 watchLoop 의 inc_bundler/watcher
+        // #4063: watch 스레드를 *자원 해제 전* 에 join. shutdown_requested 를 본 그 스레드가
+        // 늦어도 한 폴링 주기(500ms) 안에 종료한다. join 후 세션/watcher
         // (self.allocator·self.io 사용) defer 정리도 끝나 있어, 아래 frees 와 충돌(UAF) 없음.
-        // join 시점엔 abs_entry/lazy_state/root_dir 모두 아직 유효(아래에서 해제). watchLoop 가
+        // join 시점엔 abs_entry/lazy_state/root_dir 모두 아직 유효(아래에서 해제). 스레드가
         // 종료 직전 ws_clients.broadcast/lazy_state.mutex 를 잡아도 짧은 임계영역이라 join 지연은
         // 유한하고, deinit 스레드는 어떤 락도 안 쥐고 join 하므로 deadlock 불가.
         if (self.watch_thread) |t| {
@@ -633,7 +631,7 @@ pub const DevServer = struct {
         // entry가 있으면 watch 스레드 시작. #4063: detach 대신 핸들을 self 에 보관 →
         // deinit 이 shutdown 신호 후 join 해 자원 해제 전에 종료 보장(UAF 차단).
         if (self.abs_entry != null) {
-            self.watch_thread = std.Thread.spawn(.{}, watchLoop, .{self}) catch |err| {
+            self.watch_thread = std.Thread.spawn(.{}, DevWatch.run, .{ self, self.abs_entry.? }) catch |err| {
                 // **critical**: watch thread spawn fail — HMR / file watch 자체 안 됨.
                 // 사용자가 진단 봐야 함. quiet 와 무관 stderr.
                 getLog().print("zntc: failed to start watch thread: {}\n", .{err}) catch {};
@@ -989,381 +987,8 @@ pub const DevServer = struct {
         self.routineLog("  [ws] client disconnected\n", .{});
     }
 
-    fn watchLoop(self: *DevServer) void {
-        const abs_entry = self.abs_entry orelse return;
-
-        // 증분 번들러 초기화 (모듈 캐싱 + 변경 감지)
-        var config = watch_config.State.init(self.allocator, self.config_source);
-        defer config.deinit();
-        const entries = [_][]const u8{abs_entry};
-        var options = self.bundleOptions(&entries);
-        options.collect_module_codes = true;
-        config.apply(self.io, &options) catch return;
-        var inc_bundler = IncrementalBundler.init(self.allocator, options);
-        defer inc_bundler.deinit();
-
-        // 초기 번들
-        const initial = inc_bundler.rebuild(self.io) catch return;
-        var fallback_paths = [_][]const u8{abs_entry};
-        const initial_paths: []const []const u8 = switch (initial) {
-            .success => |r| r.paths,
-            .build_error => |err_msg| blk: {
-                self.logBuildErrors(err_msg);
-                self.error_state.setOwned(self.io, self.allocator, err_msg);
-                break :blk inc_bundler.last_paths orelse fallback_paths[0..];
-            },
-            .fatal => return,
-        };
-
-        // OS 네이티브 파일 감시 (kqueue/inotify, 미지원 OS는 mtime 폴백)
-        var watcher = FileWatcher.init(self.allocator, self.io) catch return;
-        defer watcher.deinit();
-
-        for (initial_paths) |p| {
-            watcher.addPath(p) catch {};
-            if (initial == .build_error or inc_bundler.isAuxiliary(p)) watcher.notifyOnRecovery(p);
-        }
-
-        // root_dir의 CSS 파일을 watch 대상에 추가
-        var css_paths: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (css_paths.items) |p| self.allocator.free(p);
-            css_paths.deinit(self.allocator);
-        }
-        // root_path의 realpath는 서버 실행 중 불변이므로 1회만 계산
-        const root_real = std.Io.Dir.cwd().realPathFileAlloc(self.io, self.root_path, self.allocator) catch null;
-        defer if (root_real) |r| self.allocator.free(r);
-        if (root_real) |root| {
-            collectCssFiles(self.allocator, self.io, self.root_dir, root, &css_paths);
-            // issue #3858 — dev mode 중 신규 .css 추가/삭제 감지를 위해 root_dir
-            // 자체도 watch. FileWatcher 의 dir-watch (PR-1) 가 dir entry 변화 시
-            // ChangeEvent{path=root} emit → watchLoop 가 rescan + 신규 path
-            // addPath + synthetic event 트리거.
-            watcher.addPath(root) catch {};
-        }
-        for (css_paths.items) |p| {
-            watcher.addPath(p) catch {};
-        }
-
-        // issue #3858 — rescan 시 빠른 중복 체크용 set. css_paths 의 path 와 동일
-        // 인스턴스 참조 (소유 X — css_paths 가 owner).
-        var css_path_set: std.StringHashMapUnmanaged(void) = .empty;
-        defer css_path_set.deinit(self.allocator);
-        for (css_paths.items) |p| css_path_set.put(self.allocator, p, {}) catch {};
-
-        self.routineLog("  [watch] watching {d} files for changes...\n", .{watcher.watchCount()});
-
-        // #4063: shutdown 시 종료. waitForChanges 는 watch_interval_ms(500ms) 타임아웃이라
-        // shutdown 후 늦어도 한 폴링 주기 안에 루프 top 으로 와 빠져나간다(deinit join 이 그만큼만 대기).
-        while (!self.shutdown_requested.load(.acquire)) {
-            const events = watcher.waitForChanges(watch_interval_ms) catch continue;
-            if (self.shutdown_requested.load(.acquire)) break; // 폴링 반환 직후 재확인 — rebuild 진입 회피
-
-            // Control API 경유 캐시 리셋 요청 처리 — 파일 변경 없어도 다음 rebuild를 전체 빌드로.
-            if (self.cache_reset_requested.swap(false, .acquire)) {
-                inc_bundler.reset();
-                self.publishEvent(EventType.cache_reset, "{\"type\":\"cache_reset\"}");
-                self.routineLog("  [ctrl] cache reset via /reset-cache\n", .{});
-            }
-
-            // A new .env can appear while an unrelated event replaces the
-            // watch set. Reconcile the bounded list against the last read.
-            const app = if (self.config_source) |source| source.app else null;
-            const missed = if (app) |active| active.changedInput(self.io) else null;
-            if (events.len == 0 and missed == null) continue;
-
-            var changed_paths: std.ArrayList([]const u8) = .empty;
-            defer changed_paths.deinit(self.allocator);
-            // issue #3858 — event 의 path 가 dir-watch (root_dir) 매치 시 rescan 트리거.
-            // PR-1 의 inotify dir-watch 가 file event 와 dir entry event 양쪽 emit 할
-            // 수 있어 dedup 가드 (StringHashMap 기반 set).
-            var changed_set: std.StringHashMapUnmanaged(void) = .empty;
-            defer changed_set.deinit(self.allocator);
-            // ev.path 는 watcher 내부 메모리 alias(kqueue: fd_to_path 슬라이스) — 같은 iteration 의
-            // rescan 삭제가 removePath→free(kv.key) 하면 dangling 된다. intake 에서 dupe 로 소유해
-            // changed_set key / changed_paths 가 이 dupe 를 참조하고, iteration 끝에서 일괄 free
-            // (deletion_dupes 와 동일 UAF-fix 패턴). #4299
-            var event_path_dupes: std.ArrayList([]const u8) = .empty;
-            defer {
-                for (event_path_dupes.items) |d| self.allocator.free(d);
-                event_path_dupes.deinit(self.allocator);
-            }
-            if (missed) |path| {
-                changed_set.put(self.allocator, path, {}) catch continue;
-                changed_paths.append(self.allocator, path) catch continue;
-            }
-            var needs_rescan = false;
-            for (events) |ev| {
-                self.routineLog("  [watch] changed: {s}\n", .{std.fs.path.basename(ev.path)});
-                if (root_real) |root| {
-                    if (std.mem.eql(u8, ev.path, root)) {
-                        needs_rescan = true;
-                        continue; // dir entry event 는 changed_paths 에 넣지 않음 (caller 가 file path 만 처리).
-                    }
-                }
-                const path_dupe = self.allocator.dupe(u8, ev.path) catch continue;
-                // 소유권을 먼저 free-list 에 등록 — 이후 어느 단계가 실패해도 iteration 끝에서
-                // 일괄 free 되어 leak/dangling 없음 (deletion_dupes 와 동일 순서).
-                event_path_dupes.append(self.allocator, path_dupe) catch {
-                    self.allocator.free(path_dupe);
-                    continue;
-                };
-                const gop = changed_set.getOrPut(self.allocator, path_dupe) catch continue;
-                if (gop.found_existing) continue; // dedup
-                changed_paths.append(self.allocator, path_dupe) catch {};
-
-                // SSE: watch_change 이벤트. 0.16: std.io.fixedBufferStream 제거
-                // → std.Io.Writer.fixed (고정 버퍼 writer, buffered() 로 결과 조회).
-                var ev_buf: [1024]u8 = undefined;
-                var w = std.Io.Writer.fixed(&ev_buf);
-                w.writeAll("{\"type\":\"watch_change\",\"file\":\"") catch continue;
-                writeJsonEscaped(&w, ev.path) catch continue;
-                w.writeAll("\"}") catch continue;
-                self.publishEvent(EventType.watch_change, w.buffered());
-            }
-
-            // issue #3858 — root_dir 의 dir entry 변화 시 rescan. collectCssFiles
-            // 재호출 + 신규 .css 발견 시 watcher.addPath + synthetic event.
-            // 삭제된 path 는 removePath + synthetic event (caller 가 정리).
-            //
-            // /code-review max #1 (HIGH UAF) fix: 삭제 path 를 free 하기 전에
-            // changed_paths 에 dupe 추가. broadcast 루프 종료 후 iteration 끝의
-            // defer 가 dupe 메모리 일괄 free.
-            var deletion_dupes: std.ArrayList([]const u8) = .empty;
-            defer {
-                for (deletion_dupes.items) |d| self.allocator.free(d);
-                deletion_dupes.deinit(self.allocator);
-            }
-
-            if (needs_rescan and root_real != null) {
-                const root = root_real.?;
-                var new_css_paths: std.ArrayList([]const u8) = .empty;
-                defer {
-                    for (new_css_paths.items) |p| self.allocator.free(p);
-                    new_css_paths.deinit(self.allocator);
-                }
-                collectCssFiles(self.allocator, self.io, self.root_dir, root, &new_css_paths);
-
-                // new_css_paths set 으로 빠른 lookup
-                var new_set: std.StringHashMapUnmanaged(void) = .empty;
-                defer new_set.deinit(self.allocator);
-                for (new_css_paths.items) |p| new_set.put(self.allocator, p, {}) catch {};
-
-                // (a) 신규 path detect — new_set 에 있으나 css_path_set 에 없음
-                for (new_css_paths.items) |p| {
-                    if (css_path_set.contains(p)) continue;
-                    const path_owned = self.allocator.dupe(u8, p) catch continue;
-                    css_paths.append(self.allocator, path_owned) catch {
-                        self.allocator.free(path_owned);
-                        continue;
-                    };
-                    css_path_set.put(self.allocator, path_owned, {}) catch {};
-                    watcher.addPath(path_owned) catch {};
-                    // synthetic event — caller 가 css-update broadcast 트리거하도록
-                    if (changed_set.getOrPut(self.allocator, path_owned) catch null) |gop| {
-                        if (!gop.found_existing) changed_paths.append(self.allocator, path_owned) catch {};
-                    }
-                    self.routineLog("  [watch] new file added: {s}\n", .{std.fs.path.basename(path_owned)});
-                }
-
-                // (b) 삭제 path detect — css_path_set 에 있으나 new_set 에 없음
-                var to_remove: std.ArrayList([]const u8) = .empty;
-                defer to_remove.deinit(self.allocator);
-                var it = css_path_set.keyIterator();
-                while (it.next()) |k| {
-                    if (!new_set.contains(k.*)) to_remove.append(self.allocator, k.*) catch {};
-                }
-                for (to_remove.items) |p| {
-                    watcher.removePath(p);
-                    // /code-review max #1 fix: p 의 dupe 를 deletion_dupes 에 보관,
-                    // changed_paths 에 dupe append. css_paths 의 원본 free 후에도
-                    // broadcast 루프 (line 714+) 가 dupe 를 안전하게 read.
-                    const path_dupe = self.allocator.dupe(u8, p) catch continue;
-                    deletion_dupes.append(self.allocator, path_dupe) catch {
-                        self.allocator.free(path_dupe);
-                        continue;
-                    };
-                    if (changed_set.getOrPut(self.allocator, path_dupe) catch null) |gop| {
-                        if (!gop.found_existing) changed_paths.append(self.allocator, path_dupe) catch {};
-                    }
-                    _ = css_path_set.remove(p);
-                    // css_paths 에서도 제거 (owner 라 free) — swap-remove 효율
-                    for (css_paths.items, 0..) |cp, i| {
-                        if (std.mem.eql(u8, cp, p)) {
-                            _ = css_paths.swapRemove(i);
-                            self.allocator.free(cp);
-                            break;
-                        }
-                    }
-                    self.routineLog("  [watch] file removed: {s}\n", .{std.fs.path.basename(path_dupe)});
-                }
-            }
-
-            if (changed_paths.items.len == 0) continue;
-            // Standalone stylesheets can update directly. A CSS file read by
-            // a worker or another auxiliary input must rebuild its parent.
-            var has_css = false;
-            var needs_bundle = false;
-            for (changed_paths.items) |cp| {
-                if (std.mem.endsWith(u8, cp, ".css") and !inc_bundler.isAuxiliary(cp)) {
-                    has_css = true;
-                    const rel = if (root_real) |root| blk: {
-                        if (std.mem.startsWith(u8, cp, root)) {
-                            var r = cp[root.len..];
-                            if (r.len > 0 and r[0] == '/') r = r[1..];
-                            break :blk r;
-                        }
-                        break :blk std.fs.path.basename(cp);
-                    } else std.fs.path.basename(cp);
-
-                    var msg_buf: [512]u8 = undefined;
-                    const css_msg = std.fmt.bufPrint(&msg_buf, "{{\"type\":\"css-update\",\"file\":\"/{s}\"}}", .{rel}) catch continue;
-                    self.ws_clients.broadcast(self.io, css_msg);
-                    self.routineLog("  [hmr] css update: {s}\n", .{std.fs.path.basename(cp)});
-                } else {
-                    needs_bundle = true;
-                }
-            }
-            if (has_css and !needs_bundle) continue;
-
-            // bundle_build_started 이벤트
-            const build_id = self.loadSeq();
-            {
-                var buf: [128]u8 = undefined;
-                if (std.fmt.bufPrint(&buf, "{{\"type\":\"bundle_build_started\",\"id\":\"{d}\"}}", .{build_id})) |json| {
-                    self.publishEvent(EventType.bundle_build_started, json);
-                } else |_| {}
-            }
-
-            // The shared session checks auxiliary inputs before applying graph hints.
-            const build_start_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
-            const rebuild_result = blk: {
-                config.refresh(self.io, &inc_bundler, changed_paths.items) catch break :blk IncrementalBundler.RebuildResult.fatal;
-                break :blk inc_bundler.rebuildWithChanges(self.io, &changed_set) catch IncrementalBundler.RebuildResult.fatal;
-            };
-            const build_duration_ms = @as(f64, @floatFromInt(std.Io.Timestamp.now(self.io, .awake).toNanoseconds() - build_start_ns)) / std.time.ns_per_ms;
-            switch (rebuild_result) {
-                .success => |result| {
-                    self.error_state.clear(self.io, self.allocator);
-                    self.ws_clients.broadcast(self.io, "{\"type\":\"clear-error\"}");
-
-                    // PR-4-i: 코드 변경이 있으면 lazy on-demand 청크 캐시 무효화(stale 방지).
-                    // graph_changed=full-reload(seed 도 다음 GET 에 갱신), changed_modules=HMR
-                    // update(seed 불변, 청크 바이트만 stale) 둘 다 청크 캐시는 비워야 한다.
-                    //
-                    // **이 watch 빌드는 eager**(inc_bundler 에 lazy_compilation/code_splitting 없음).
-                    // lazy defer 는 `dev_mode and code_splitting and lazy_compilation and dynamic_import`
-                    // 게이트라(PR-3a-i), eager 빌드에선 동적 import 타겟(heavy.ts)도 normal addModule
-                    // 로 *파싱·watch 대상* 이 된다. 따라서 lazy seed 모듈을 편집해도 여기 changed_modules
-                    // 에 잡혀 무효화가 발동한다(React.lazy 라우트 HMR 이 성립하는 것과 같은 이유).
-                    if (result.graph_changed or result.changed_modules.len > 0) {
-                        self.invalidateLazyChunksOnRebuild();
-                    }
-
-                    // bundle_build_done 이벤트. RFC #3940 Sub-PR-L.0c — ZNTC_PROFILE
-                    // 활성 시 profile snapshot 을 별도 JSON 으로 dump. profile 비활성 (default)
-                    // 이면 result.profile_snapshot 가 null → 기존 짧은 JSON 그대로.
-                    //
-                    // /code-review max followup #1 (CRITICAL) fix: profile JSON 작성 실패 시
-                    // unlabeled `break` 가 가장 가까운 loop (`while (true)` watchLoop) 로
-                    // 빠져나가 watch thread 가 silent 종료되는 버그. labeled block + bool 반환
-                    // 으로 emit 실패 시 short JSON fallback 사용, loop 는 그대로 유지.
-                    const emit_ok: bool = if (result.profile_snapshot) |snap| blk: {
-                        // profile 활성 path — 큰 JSON 가능. 0.16: ArrayList.writer 제거 →
-                        // Io.Writer.Allocating (snapshotToJson 이 *Io.Writer 그대로 받음).
-                        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-                        defer aw.deinit();
-                        const w = &aw.writer;
-                        w.print("{{\"type\":\"bundle_build_done\",\"id\":\"{d}\",\"totalModules\":{d},\"duration\":{d:.2},\"profile\":", .{ build_id, result.paths.len, build_duration_ms }) catch break :blk false;
-                        const _profile = @import("../profile.zig");
-                        _profile.snapshotToJson(snap, w, 0.1) catch break :blk false; // 0.1ms threshold — sub-100us noise skip
-                        w.writeByte('}') catch break :blk false;
-                        self.publishEvent(EventType.bundle_build_done, aw.writer.buffered());
-                        break :blk true;
-                    } else false;
-
-                    if (!emit_ok) {
-                        // profile 비활성 default 또는 profile JSON emit 실패 → 기존 짧은 JSON path
-                        var done_buf: [256]u8 = undefined;
-                        if (std.fmt.bufPrint(&done_buf, "{{\"type\":\"bundle_build_done\",\"id\":\"{d}\",\"totalModules\":{d},\"duration\":{d:.2}}}", .{ build_id, result.paths.len, build_duration_ms })) |json| {
-                            self.publishEvent(EventType.bundle_build_done, json);
-                        } else |_| {}
-                    }
-
-                    if (result.graph_changed) {
-                        // 그래프 구조 변경 → full-reload (새 import 추가 등)
-                        self.ws_clients.broadcast(self.io, "{\"type\":\"full-reload\"}");
-                        self.routineLog("  [hmr] graph changed, full-reload\n", .{});
-                    } else if (result.changed_modules.len > 0) {
-                        // 변경 모듈만 HMR update
-                        self.ws_clients.broadcast(self.io, "{\"type\":\"update-start\"}");
-                        const hmr_msg = buildHmrUpdateFromModules(
-                            self.allocator,
-                            result.changed_modules,
-                        );
-                        if (hmr_msg) |msg| {
-                            defer self.allocator.free(msg);
-                            self.ws_clients.broadcast(self.io, msg);
-                            self.routineLog("  [hmr] incremental update ({d} modules)\n", .{result.changed_modules.len});
-                        } else {
-                            self.ws_clients.broadcast(self.io, "{\"type\":\"full-reload\"}");
-                        }
-                        self.ws_clients.broadcast(self.io, "{\"type\":\"update-done\"}");
-                    } else {
-                        // 코드 diff 없음 (타입만 변경 등) → Vite와 동일하게 무시
-                        self.routineLog("  [hmr] no code change, skipping\n", .{});
-                    }
-
-                    // free changed_modules (id/code/map 각각 dupe 소유권 이전됨 — freeAll 필수).
-                    if (result.changed_modules.len > 0) {
-                        BundleResult.ModuleDevCode.freeAll(result.changed_modules, self.allocator);
-                    }
-
-                    // watch 대상 갱신
-                    // result.paths는 inc_bundler.last_paths를 가리키므로
-                    // 다음 rebuild에서 해제될 수 있다. watcher에 경로를 등록하면
-                    // watcher가 내부적으로 복사하므로 안전.
-                    watcher.clearPaths();
-                    if (root_real) |root| watcher.addPath(root) catch {};
-                    for (result.paths) |p| {
-                        watcher.addPath(p) catch {};
-                        if (inc_bundler.isAuxiliary(p)) watcher.notifyOnRecovery(p);
-                    }
-                    for (css_paths.items) |p| {
-                        watcher.addPath(p) catch {};
-                    }
-                    self.routineLog("  [watch] watching {d} files for changes...\n", .{watcher.watchCount()});
-                },
-                .build_error => |err_msg| {
-                    defer self.allocator.free(err_msg);
-                    if (inc_bundler.last_paths) |paths| {
-                        for (paths) |path| {
-                            watcher.addPath(path) catch {};
-                            watcher.notifyOnRecovery(path);
-                        }
-                    }
-                    self.error_state.setCopy(self.io, self.allocator, err_msg) catch {};
-                    self.ws_clients.broadcast(self.io, err_msg);
-                    self.logBuildErrors(err_msg);
-                    self.routineLog("  [watch] build error, overlay sent\n", .{});
-
-                    // bundle_build_failed 이벤트 (err_msg는 이미 JSON)
-                    var fail_buf: [256]u8 = undefined;
-                    if (std.fmt.bufPrint(&fail_buf, "{{\"type\":\"bundle_build_failed\",\"id\":\"{d}\"}}", .{build_id})) |json| {
-                        self.publishEvent(EventType.bundle_build_failed, json);
-                    } else |_| {}
-                },
-                .fatal => {
-                    const message = "{\"type\":\"error\",\"errors\":[{\"file\":\"\",\"message\":\"Bundle rebuild failed\"}]}";
-                    self.error_state.setCopy(self.io, self.allocator, message) catch {};
-                    self.ws_clients.broadcast(self.io, message);
-                },
-            }
-        }
-    }
-
     /// 변경 모듈 목록에서 HMR update JSON 메시지를 빌드한다.
-    fn buildHmrUpdateFromModules(
+    pub fn buildHmrUpdateFromModules(
         allocator: std.mem.Allocator,
         modules: []const BundleResult.ModuleDevCode,
     ) ?[]const u8 {
@@ -1389,7 +1014,7 @@ pub const DevServer = struct {
     }
 
     /// root_dir에서 .css 파일을 재귀 탐색하여 절대 경로 목록에 추가.
-    fn collectCssFiles(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, out: *std.ArrayList([]const u8)) void {
+    pub fn collectCssFiles(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, dir_path: []const u8, out: *std.ArrayList([]const u8)) void {
         var iter = dir.iterate();
         while (iter.next(io) catch null) |entry| {
             if (entry.kind == .directory) {
@@ -1470,7 +1095,7 @@ pub const DevServer = struct {
             @bitSizeOf(u64) <= @bitSizeOf(usize);
     }
 
-    fn loadSeq(self: *DevServer) u64 {
+    pub fn loadSeq(self: *DevServer) u64 {
         if (comptime seqUsesAtomic()) return self.event_seq.load(.monotonic);
         if (comptime !builtin.single_threaded) self.seq_mutex.lock();
         defer if (comptime !builtin.single_threaded) self.seq_mutex.unlock();
@@ -1626,7 +1251,7 @@ pub const DevServer = struct {
         };
     }
 
-    fn bundleOptions(self: *const DevServer, entries: []const []const u8) BundleOptions {
+    pub fn bundleOptions(self: *const DevServer, entries: []const []const u8) BundleOptions {
         return .{
             .entry_points = entries,
             .public_path = if (self.config_source != null and self.config_source.?.app != null) self.base_path else "",
@@ -1744,21 +1369,26 @@ pub const DevServer = struct {
         return true;
     }
 
-    fn reportBuildErrors(self: *DevServer, result: *const BundleResult) void {
-        const overlay = lib.bundler.report.overlay(self.allocator, result) catch return;
+    pub fn reportBuildErrors(self: *DevServer, result: *const BundleResult) void {
+        self.showError(lib.bundler.report.overlay(self.allocator, result) catch return);
+        const reason = lib.bundler.report.text(self.allocator, result) catch return;
+        defer self.allocator.free(reason);
+        var lines = std.mem.splitScalar(u8, reason, '\n');
+        while (lines.next()) |line| self.routineLog("  error: {s}\n", .{line});
+    }
+
+    /// A build ended without a result, so that there is no place to name.
+    pub fn reportBuildFailure(self: *DevServer, err: anyerror) void {
+        const reason = lib.bundler.report.failure(err);
+        self.routineLog("  error: bundle failed: {s}\n", .{reason});
+        self.showError(lib.bundler.report.failureOverlay(self.allocator, err) catch return);
+    }
+
+    /// Takes the message over. It is kept first, so that a page that connects meanwhile gets it.
+    fn showError(self: *DevServer, overlay: []const u8) void {
         defer self.allocator.free(overlay);
         self.error_state.setCopy(self.io, self.allocator, overlay) catch {};
         self.ws_clients.broadcast(self.io, overlay);
-        self.logBuildErrors(overlay);
-    }
-
-    /// The overlay message is all that is left of the errors once a rebuild has returned.
-    fn logBuildErrors(self: *const DevServer, overlay: []const u8) void {
-        if (self.quiet) return;
-        const Message = struct { errors: []const struct { file: []const u8, message: []const u8 } };
-        const parsed = std.json.parseFromSlice(Message, self.allocator, overlay, .{ .ignore_unknown_fields = true }) catch return;
-        defer parsed.deinit();
-        for (parsed.value.errors) |e| self.routineLog("  error: {s}: {s}\n", .{ e.file, e.message });
     }
 
     /// PR-3b-iii: serveBundle/serveLazyChunk 공용 — 빌드 에러를 진단 주석 JS 로 응답한다
@@ -1894,7 +1524,7 @@ pub const DevServer = struct {
     /// 않는다: HMR update(코드만 변경)는 seed 집합 불변이고, graph 변경(import 추가/삭제)은
     /// full-reload→다음 /bundle.js GET 의 `serveBundleLazy.setSeedPaths` 가 seed 갱신.
     /// lazy_compilation 아니면 no-op. **HTTP 무관 — 단위 테스트 공용.**
-    fn invalidateLazyChunksOnRebuild(self: *DevServer) void {
+    pub fn invalidateLazyChunksOnRebuild(self: *DevServer) void {
         if (!self.lazy_compilation) return;
         self.lazy_state.mutex.lock();
         defer self.lazy_state.mutex.unlock();
@@ -2624,7 +2254,7 @@ test "buildLazyChunkBytes: 중첩 import() 가 nested_seeds 로 노출(재귀 la
 // PR-4-iii: 그래프 변경(동적 import 타겟 교체) → entry 재계산 시 seed 집합이 재산출되고
 // PR-4-ii 로 누적됐던 stale nested seed 도 폐기되어야 한다. dev 서버는 /bundle.js GET 마다
 // serveBundleLazy 가 fresh 빌드 + setSeedPaths(replace) 하므로 graph 변경은 이 경로로 정합
-// (watchLoop graph_changed→full-reload→재GET). **범위**: 이 테스트는 그 핵심 불변(빌드→
+// (watch graph_changed→full-reload→재GET). **범위**: 이 테스트는 그 핵심 불변(빌드→
 // setSeedPaths 가 seed 집합을 재산출·stale 폐기)을 dev-server 레벨에서 고정한다 — watch→
 // full-reload→브라우저 재GET 전체 파이프라인의 e2e 는 아님(브라우저 준수는 별도).
 // entry 의 동적 import 를 heavy→other 로 바꿔 재빌드하면 seed_paths={other} (heavy/누적 stale 제거).

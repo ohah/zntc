@@ -5,6 +5,8 @@ const spin = @import("../../util/spin_lock.zig");
 const Bundler = @import("../composition.zig").Bundler;
 const BundleResult = @import("../composition.zig").BundleResult;
 const BundleOptions = @import("../composition.zig").BundleOptions;
+const IncrementalBundler = @import("../composition.zig").incremental.IncrementalBundler;
+const profile = @import("../../profile.zig");
 const resolve_cache_mod = @import("../domain/dependency/resolve_cache.zig");
 const OutputFile = @import("../domain/emission/emitter.zig").OutputFile;
 
@@ -160,4 +162,42 @@ pub fn expectOutputRuntime(source: []const u8, expected: []const u8) !void {
     try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
     try std.testing.expectEqualStrings("", actual.stderr);
     try std.testing.expectEqualStrings(expected, actual.stdout);
+}
+
+/// What one save means for the page of a dev server, without a server.
+pub const Rebuilt = union(enum) {
+    success: struct {
+        /// Borrowed until the next build.
+        paths: []const []const u8,
+        changed_modules: []const BundleResult.ModuleDevCode,
+        graph_changed: bool,
+        profile_snapshot: ?profile.ProfileSnapshot = null,
+    },
+    build_error: []const u8,
+    fatal,
+};
+
+pub fn rebuildPage(session: *IncrementalBundler, io: std.Io, changed_files: ?*const std.StringHashMapUnmanaged(void)) !Rebuilt {
+    const allocator = std.testing.allocator;
+    const profiling = profile.anyEnabled();
+    defer if (profiling) profile.resetCounters();
+    const result = session.build(io, .{ .changed_files = changed_files }) catch |err| switch (err) {
+        error.FilesystemOwnerMismatch, error.ResolveCacheOwnerMismatch => return err,
+        else => return .fatal,
+    };
+    defer result.deinit(allocator);
+    const snapshot = if (profiling) profile.takeSnapshot() else null;
+    const delivery = try session.deliver(&result, .{ .any_input = true });
+    if (result.hasErrors()) {
+        delivery.deinit(allocator);
+        session.settle(null, false);
+        return .{ .build_error = try @import("../application/report.zig").overlay(allocator, &result) };
+    }
+    session.settle(&result, true);
+    return .{ .success = .{
+        .paths = session.last_paths orelse &.{},
+        .changed_modules = delivery.updates orelse &.{},
+        .graph_changed = delivery.full,
+        .profile_snapshot = snapshot,
+    } };
 }

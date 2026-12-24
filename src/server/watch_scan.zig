@@ -108,6 +108,19 @@ pub fn includesPath(root: []const u8, path: []const u8, filter: Filter) bool {
     return rel.len != 0 and !hasSkippedSegment(rel) and passesFilter(rel, filter);
 }
 
+/// Folders a user watches besides the inputs of the graph.
+pub const Folders = struct {
+    roots: []const []const u8 = &.{},
+    filter: Filter = .{},
+
+    /// Whether a file stays watched after the graph dropped it. Our own output never does.
+    pub fn own(self: Folders, path: []const u8, outputs: *const Outputs) bool {
+        if (outputs.paths.contains(path)) return false;
+        for (self.roots) |root| if (includesPath(root, path, self.filter)) return true;
+        return false;
+    }
+};
+
 test "watch folder ownership respects path boundaries and filters" {
     const filter: Filter = .{ .include = &.{"*.json"}, .exclude = &.{"ignored.json"} };
     try std.testing.expect(includesPath("/app/", "/app/a.json", filter));

@@ -8,6 +8,7 @@ const module_store = @import("../domain/graph/module_store.zig");
 const test_helpers = @import("test_helpers.zig");
 const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
+const rebuildPage = test_helpers.rebuildPage;
 
 fn corruptTrackedFunctionSymbol(ctx: ?*anyopaque, api: *plugin_mod.AstTransformCtx, func: plugin_mod.FunctionInfo) plugin_mod.PluginError!void {
     const calls: *usize = @ptrCast(@alignCast(ctx orelse return error.PluginFailed));
@@ -65,7 +66,7 @@ test "IncrementalBundler: first build is full rebuild" {
     defer ib.deinit();
 
     // 첫 빌드: 전체 재빌드
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             try std.testing.expect(r.graph_changed); // 첫 빌드는 항상 graph_changed
@@ -92,7 +93,7 @@ test "IncrementalBundler: second build without changes has no changed modules" {
 
     // 첫 빌드
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| std.testing.allocator.free(e),
@@ -101,7 +102,7 @@ test "IncrementalBundler: second build without changes has no changed modules" {
     }
 
     // 두 번째 빌드: 변경 없음 → changed_modules 비어있어야 함
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -131,7 +132,7 @@ test "IncrementalBundler: detects code change in modified file" {
 
     // 첫 빌드
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| std.testing.allocator.free(e),
@@ -143,7 +144,7 @@ test "IncrementalBundler: detects code change in modified file" {
     try writeFile(tmp.dir, "util.ts", "export const x = 42;");
 
     // 증분 빌드: util.ts 변경 감지
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -181,7 +182,7 @@ test "IncrementalBundler: changed module code keeps bundle require rewrites" {
     defer ib.deinit();
 
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| {
@@ -199,7 +200,7 @@ test "IncrementalBundler: changed module code keeps bundle require rewrites" {
         \\console.log(label, icon, 2);
     );
 
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -283,7 +284,7 @@ test "IncrementalBundler: changed HMR module rewrites mixed alias imports" {
     defer ib.deinit();
 
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| {
@@ -303,7 +304,7 @@ test "IncrementalBundler: changed HMR module rewrites mixed alias imports" {
         \\}
     );
 
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -456,7 +457,7 @@ test "IncrementalBundler: detects graph change (new import)" {
 
     // 첫 빌드 (1개 모듈)
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| std.testing.allocator.free(e),
@@ -469,7 +470,7 @@ test "IncrementalBundler: detects graph change (new import)" {
     try writeFile(tmp.dir, "index.ts", "import { y } from './extra';\nconsole.log(y);");
 
     // 증분 빌드: 모듈 수 변경 → graph_changed
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -497,7 +498,7 @@ test "IncrementalBundler: detects graph change when import removed (module delet
 
     // 첫 빌드 (2개 모듈: index.ts + extra.ts)
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| std.testing.allocator.free(e),
@@ -509,7 +510,7 @@ test "IncrementalBundler: detects graph change when import removed (module delet
     try writeFile(tmp.dir, "index.ts", "console.log('no import');");
 
     // 증분 빌드: 모듈 수 변경 → graph_changed
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -543,7 +544,7 @@ test "IncrementalBundler: second file change should NOT trigger graph_changed (#
     // 1) 첫 빌드 (graph_changed=true 예상, 첫 빌드이므로)
     var first_path_count: usize = 0;
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 try std.testing.expect(s.graph_changed);
@@ -565,7 +566,7 @@ test "IncrementalBundler: second file change should NOT trigger graph_changed (#
     try writeFile(tmp.dir, "App.ts", "import { helper } from './util';\nexport const msg = helper() + ' v2';");
     var second_path_count: usize = 0;
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 defer freeChanged(s.changed_modules);
@@ -588,7 +589,7 @@ test "IncrementalBundler: second file change should NOT trigger graph_changed (#
     //    이슈 #951: 이 시점에서 graph_changed=true가 되어 full-reload가 발생함
     try writeFile(tmp.dir, "App.ts", "import { helper } from './util';\nexport const msg = helper() + ' v3';");
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 defer freeChanged(s.changed_modules);
@@ -609,7 +610,7 @@ test "IncrementalBundler: second file change should NOT trigger graph_changed (#
     std.testing.io.sleep(std.Io.Duration.fromMilliseconds(50), .awake) catch {};
     try writeFile(tmp.dir, "util.ts", "export const helper = () => 'v4';");
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 defer freeChanged(s.changed_modules);
@@ -640,7 +641,7 @@ test "IncrementalBundler: build error returns error message" {
 
     // 첫 빌드
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             .build_error => |e| std.testing.allocator.free(e),
@@ -652,7 +653,7 @@ test "IncrementalBundler: build error returns error message" {
     try writeFile(tmp.dir, "index.ts", "console.log(;);");
 
     // 재빌드 → 에러 또는 성공 (파서가 에러 복구할 수 있음)
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     // 파서 에러 복구 수준에 따라 build_error 또는 success
     switch (result) {
         .success => |r| {
@@ -694,7 +695,7 @@ test "IncrementalBundler: retained graph refresh failure forces a fresh same-inp
     // parser AST and empty transform cache must survive the failure, and the
     // next same-input rebuild must execute the hook again.
     {
-        const first = try ib.rebuild(std.testing.io);
+        const first = try rebuildPage(&ib, std.testing.io, null);
         switch (first) {
             .build_error => |message| {
                 defer std.testing.allocator.free(message);
@@ -722,7 +723,7 @@ test "IncrementalBundler: retained graph refresh failure forces a fresh same-inp
     // and execute the faulty hook again. The failed candidate never replaces
     // the installed parser AST or publishes its transform cache.
     {
-        const second = try ib.rebuild(std.testing.io);
+        const second = try rebuildPage(&ib, std.testing.io, null);
         switch (second) {
             .build_error => |message| {
                 defer std.testing.allocator.free(message);
@@ -918,7 +919,7 @@ test "IncrementalBundler: cache-hit 충돌 모듈의 rename 이 fresh 빌드와 
     });
     defer ib.deinit();
     for (0..2) |_| {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1071,7 +1072,7 @@ test "IncrementalBundler: compiled_cache populates on FIRST build (B3)" {
 
     // 첫 빌드 — 이제 mtime 이 주입되어 cache put 이 작동해야 함.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1100,7 +1101,7 @@ test "IncrementalBundler: first rebuild hits cache from first build (B3)" {
 
     // 첫 빌드 (cache populate).
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1111,7 +1112,7 @@ test "IncrementalBundler: first rebuild hits cache from first build (B3)" {
     // index.ts 만 수정, util.ts 는 그대로.
     try writeFile(tmp.dir, "index.ts", "import { x } from './util';\nconsole.log(x + 1);");
 
-    const r = try ib.rebuild(std.testing.io);
+    const r = try rebuildPage(&ib, std.testing.io, null);
     switch (r) {
         .success => |s| freeChanged(s.changed_modules),
         else => return error.TestUnexpectedResult,
@@ -1147,7 +1148,7 @@ test "BundleResult.reparsed_paths: cache-hit 모듈은 제외, cache-miss 만 �
 
     // build 1: 전체 파싱.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1157,7 +1158,7 @@ test "BundleResult.reparsed_paths: cache-hit 모듈은 제외, cache-miss 만 �
     // build 2 (incremental store seed): 파일은 변경 없지만 store 가 채워지는 시점.
     // IncrementalBundler 는 첫 빌드에서는 store 미전달, 두 번째부터 전달.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1215,7 +1216,7 @@ test "IncrementalBundler: changed_modules content stays valid after rebuild" {
 
     // 첫 빌드
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1230,7 +1231,7 @@ test "IncrementalBundler: changed_modules content stays valid after rebuild" {
     };
     for (payloads) |payload| {
         try writeFile(tmp.dir, "util.ts", payload);
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 defer freeChanged(s.changed_modules);
@@ -1265,7 +1266,7 @@ test "IncrementalBundler: compiled_cache populates on rebuild path" {
 
     // 첫 빌드 — mtime 이 Module 에 주입되지 않는 경로 (first-build). cache 비활성.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1274,7 +1275,7 @@ test "IncrementalBundler: compiled_cache populates on rebuild path" {
 
     // 두 번째 빌드 — rebuild 경로에서 mtime 주입 → cache miss + put.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1285,7 +1286,7 @@ test "IncrementalBundler: compiled_cache populates on rebuild path" {
     // 세 번째 빌드 — 동일 mtime/옵션 → cache hit 경로. 엔트리 개수 유지.
     const count_after_2 = ib.compiled_cache.entries.count();
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1312,7 +1313,7 @@ test "IncrementalBundler: compiled_cache invalidates on file change" {
 
     // 첫 빌드 (first-build: cache skip) + 두 번째 빌드 (rebuild: cache put).
     for (0..2) |_| {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1324,7 +1325,7 @@ test "IncrementalBundler: compiled_cache invalidates on file change" {
     // util.ts 수정 → mtime 변경 → cache miss → 새 emit + put (기존 엔트리 교체).
     try writeFile(tmp.dir, "util.ts", "export const x = 42;");
 
-    const result = try ib.rebuild(std.testing.io);
+    const result = try rebuildPage(&ib, std.testing.io, null);
     switch (result) {
         .success => |r| {
             defer freeChanged(r.changed_modules);
@@ -1362,7 +1363,7 @@ test "IncrementalBundler: ResolveCache resets after rebuild_reset_interval rebui
 
     // 첫 빌드 (resolve_cache 생성).
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1377,7 +1378,7 @@ test "IncrementalBundler: ResolveCache resets after rebuild_reset_interval rebui
     // 2-3 번째 rebuild: 같은 cache 재사용 → 같은 path intern 은 같은 slice 반환.
     var i: usize = 0;
     while (i < 2) : (i += 1) {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1390,7 +1391,7 @@ test "IncrementalBundler: ResolveCache resets after rebuild_reset_interval rebui
     // 내부 path_pool / cache_shards / dir_cache 모두 fresh. 다음 build 가 cold 지만
     // arena 무한 증가 차단.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1420,7 +1421,7 @@ test "IncrementalBundler: reset() Control API 도 resolve_cache 같이 비움 (#
 
     // 첫 빌드.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1461,7 +1462,7 @@ test "IncrementalBundler enable_persistence: 첫 빌드 + rebuild 정확성, per
     // 첫 빌드 — persistent_graph init
     try std.testing.expect(ib.persistent_graph == null);
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1475,7 +1476,7 @@ test "IncrementalBundler enable_persistence: 첫 빌드 + rebuild 정확성, per
     // index.ts 수정 → 정확한 build 결과 검증.
     try writeFile(tmp.dir, "index.ts", "import { x } from './util';\nconsole.log(x + 1);");
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1503,7 +1504,7 @@ test "IncrementalBundler enable_persistence=false: default off, persistent_graph
 
     try std.testing.expectEqual(false, ib.enable_persistence);
 
-    const r = try ib.rebuild(std.testing.io);
+    const r = try rebuildPage(&ib, std.testing.io, null);
     switch (r) {
         .success => |s| freeChanged(s.changed_modules),
         else => return error.TestUnexpectedResult,
@@ -1895,7 +1896,7 @@ test "Phase A: 보존 graph 반복 rebuild leak 0 (GPA) — IncrementalBundler e
 
     // 첫 빌드 + 여러 body-only rebuild.
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1910,7 +1911,7 @@ test "Phase A: 보존 graph 반복 rebuild leak 0 (GPA) — IncrementalBundler e
     for (payloads) |src| {
         std.testing.io.sleep(std.Io.Duration.fromMilliseconds(20), .awake) catch {};
         try writeFile(tmp.dir, "index.ts", src);
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -1947,7 +1948,7 @@ test "Phase A: enable_persistence + resolve_cache reset(interval) 교차 안전 
         const src = try std.fmt.allocPrint(std.testing.allocator, "import {{ x }} from './util';\nconsole.log(x, {d});", .{i});
         defer std.testing.allocator.free(src);
         try writeFile(tmp.dir, "index.ts", src);
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| freeChanged(s.changed_modules),
             else => return error.TestUnexpectedResult,
@@ -3546,7 +3547,7 @@ test "lNs partial-skip: reuse-hit namespace member-access rebuild 정상" {
 
     // cold
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| BundleResult.ModuleDevCode.freeAll(s.changed_modules, std.testing.allocator),
             else => return error.TestUnexpectedResult,
@@ -3558,7 +3559,7 @@ test "lNs partial-skip: reuse-hit namespace member-access rebuild 정상" {
     try changed.put(std.testing.allocator, m0, {});
     try writeFile(tmp.dir, "m0.ts", "import * as NS from './shared';\nexport const x0 = NS.a + NS.b + NS.c + 1;\n");
 
-    const r = try ib.rebuildWithChanges(std.testing.io, &changed);
+    const r = try rebuildPage(&ib, std.testing.io, &changed);
     switch (r) {
         .success => |s| {
             defer BundleResult.ModuleDevCode.freeAll(s.changed_modules, std.testing.allocator);
@@ -3606,7 +3607,7 @@ test "lImp/lReExp partial-skip: reuse-hit named-import via re-export barrel 정�
     defer ib.deinit();
 
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| BundleResult.ModuleDevCode.freeAll(s.changed_modules, std.testing.allocator),
             else => return error.TestUnexpectedResult,
@@ -3619,7 +3620,7 @@ test "lImp/lReExp partial-skip: reuse-hit named-import via re-export barrel 정�
     try changed.put(std.testing.allocator, m0, {});
     try writeFile(tmp.dir, "m0.ts", "import { a, b, c } from './barrel';\nexport const x0 = a + b + c + 1;\n");
 
-    const r = try ib.rebuildWithChanges(std.testing.io, &changed);
+    const r = try rebuildPage(&ib, std.testing.io, &changed);
     switch (r) {
         .success => |s| {
             defer BundleResult.ModuleDevCode.freeAll(s.changed_modules, std.testing.allocator);
@@ -4531,7 +4532,7 @@ test "reuse owner token HMR reparsing adopts the new owner while untouched seman
     ib.enable_persistence = true;
     defer ib.deinit();
     {
-        const initial = try ib.rebuild(std.testing.io);
+        const initial = try rebuildPage(&ib, std.testing.io, null);
         switch (initial) {
             .success => |s| BundleResult.ModuleDevCode.freeAll(s.changed_modules, alloc),
             else => return error.TestUnexpectedResult,
@@ -4548,7 +4549,7 @@ test "reuse owner token HMR reparsing adopts the new owner while untouched seman
     var changed: std.StringHashMapUnmanaged(void) = .empty;
     defer changed.deinit(alloc);
     try changed.put(alloc, dep, {});
-    const rebuilt = try ib.rebuildWithChanges(std.testing.io, &changed);
+    const rebuilt = try rebuildPage(&ib, std.testing.io, &changed);
     switch (rebuilt) {
         .success => |s| {
             defer BundleResult.ModuleDevCode.freeAll(s.changed_modules, alloc);
@@ -4654,7 +4655,7 @@ test "creating a file an import is waiting for repairs the build" {
     defer allocator.free(entry);
     var ib = IncrementalBundler.init(allocator, .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true });
     defer ib.deinit();
-    switch (try ib.rebuild(std.testing.io)) {
+    switch (try rebuildPage(&ib, std.testing.io, null)) {
         .build_error => |json| allocator.free(json),
         else => return error.ExpectedUnresolvedImport,
     }
@@ -4666,7 +4667,7 @@ test "creating a file an import is waiting for repairs the build" {
     var changed: std.StringHashMapUnmanaged(void) = .empty;
     defer changed.deinit(allocator);
     try changed.put(allocator, late, {});
-    switch (try ib.rebuildWithChanges(std.testing.io, &changed)) {
+    switch (try rebuildPage(&ib, std.testing.io, &changed)) {
         .success => |result| {
             defer freeChanged(result.changed_modules);
             try std.testing.expect(result.graph_changed);
@@ -4695,7 +4696,7 @@ test "auxiliary-only edits trigger reload and a missing input stays observable u
         .collect_module_codes = true,
     });
     defer ib.deinit();
-    const failed = try ib.rebuild(std.testing.io);
+    const failed = try rebuildPage(&ib, std.testing.io, null);
     switch (failed) {
         .build_error => |json| {
             defer allocator.free(json);
@@ -4709,7 +4710,7 @@ test "auxiliary-only edits trigger reload and a missing input stays observable u
     try changed.put(allocator, polyfill, {});
     for ([_][]const u8{ "globalThis.marker=1;", "globalThis.marker=2;" }) |source| {
         try writeFile(tmp.dir, "init.js", source);
-        switch (try ib.rebuildWithChanges(std.testing.io, &changed)) {
+        switch (try rebuildPage(&ib, std.testing.io, &changed)) {
             .success => |result| {
                 defer freeChanged(result.changed_modules);
                 try std.testing.expect(result.graph_changed);

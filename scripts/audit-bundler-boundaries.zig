@@ -16,7 +16,7 @@ fn starts(name: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, name, prefix);
 }
 
-const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, incremental, reporting, analysis, domain, dynamic_import, adapter, composition, tests };
+const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, incremental, watching, reporting, analysis, domain, dynamic_import, adapter, composition, tests };
 const Layer = enum { domain, port, application, adapter, composition, facade, tests, host, compiler };
 const bundler_root = "src/bundler/";
 const source_roots = [_][]const u8{ "src", "packages/core/src", "packages/wasm/src" };
@@ -170,6 +170,11 @@ fn checkMember(source: File, name: []const u8) ?Rule {
         })) return .incremental;
         if (source.owner == .host and eq(name, "ModuleGraph")) return .incremental;
         if (source.owner == .host and eq(name, "ResolveCache")) return .incremental;
+        // What a consumer has, and so what it needs next, is decided by bundler.watch.
+        if (source.owner == .host and among(name, &.{ "deliver", "settle", "undelivered", "full_reload", "last_paths" })) return .watching;
+        // Waiting for files in one more place would be one more course of a watched build.
+        if (source.owner == .host and eq(name, "waitForChanges") and
+            !among(file, &.{ "src/server/file_watcher.zig", "src/server/tracked_file_set.zig", "src/server/change_feed.zig", "src/server/dev_watch.zig" })) return .watching;
         // Hosts choose a form of bundler.report. Only the bindings that hand
         // diagnostics over as objects may read them one by one.
         if (source.owner == .host and (among(name, &.{ "bundlerErrorCode", "docsUrl" }) or
@@ -592,6 +597,11 @@ fn verifyRules(a: Allocator) !usize {
         .{ "domain/a.zig", "fn f() void { std.debug.assert(true); } test { std.debug.print(\"ok\", .{}); }", null },
         .{ "adapters/runtime.zig", "const flags = @import(\"../../env_flag.zig\"); const cpu = std.Thread.getCpuCount; const warn = std.log.warn;", null },
         .{ "src/main.zig", "const Store = @import(\"zntc_lib\").bundler.module_store.PersistentModuleStore;", .incremental },
+        .{ "src/cli/bundle.zig", "fn f() void { if (session.full_reload) reload(); }", .watching },
+        .{ "packages/core/src/napi/watch.zig", "fn f() void { session.settle(&result, true); }", .watching },
+        .{ "packages/core/src/napi/watch.zig", "fn f() void { while (true) handle(watcher.waitForChanges(200)); }", .watching },
+        .{ "src/server/change_feed.zig", "fn f() void { handle(tracked.waitForChanges(200)); }", null },
+        .{ "src/bundler/application/watch.zig", "fn f() void { session.settle(&result, true); }", null },
         .{ "src/main.zig", "fn f() void { for (result.getDiagnostics()) |d| print(d.message); }", .reporting },
         .{ "src/server/dev_server.zig", "const code = lib.rich_diagnostic.bundlerErrorCode(d.code);", .reporting },
         .{ "src/server/events.zig", "fn f() void { w.writeAll(\"\\\\\\\"\"); }", .reporting },

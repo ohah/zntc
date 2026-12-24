@@ -47,6 +47,7 @@ const BundleResult = @import("../../composition.zig").BundleResult;
 const test_helpers = @import("../test_helpers.zig");
 const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
+const rebuildPage = test_helpers.rebuildPage;
 const profile = @import("../../../profile.zig");
 
 /// fixture 규모 — CI 시간 vs 측정 신호 trade-off. 로컬 정밀 측정은 상향 가능.
@@ -253,7 +254,7 @@ test "link sub-phase bench: dev HMR 보존-hit link 분해 (#4176)" {
     var module_count: usize = 0;
     var cold: ?LinkBreakdown = null;
     {
-        const r = try ib.rebuild(std.testing.io);
+        const r = try rebuildPage(&ib, std.testing.io, null);
         switch (r) {
             .success => |s| {
                 defer BundleResult.ModuleDevCode.freeAll(s.changed_modules, allocator);
@@ -277,7 +278,7 @@ test "link sub-phase bench: dev HMR 보존-hit link 분해 (#4176)" {
         const src = try consumerSource(allocator, 0, 1);
         defer allocator.free(src);
         try writeFile(tmp.dir, "consumer0.js", src);
-        const r = try ib.rebuildWithChanges(std.testing.io, &changed);
+        const r = try rebuildPage(&ib, std.testing.io, &changed);
         switch (r) {
             .success => |s| BundleResult.ModuleDevCode.freeAll(s.changed_modules, allocator),
             .build_error => |e| {
@@ -294,7 +295,7 @@ test "link sub-phase bench: dev HMR 보존-hit link 분해 (#4176)" {
         const src = try consumerSource(allocator, 0, iter + 2);
         defer allocator.free(src);
         try writeFile(tmp.dir, "consumer0.js", src);
-        const r = try ib.rebuildWithChanges(std.testing.io, &changed);
+        const r = try rebuildPage(&ib, std.testing.io, &changed);
         switch (r) {
             .success => |s| {
                 defer BundleResult.ModuleDevCode.freeAll(s.changed_modules, allocator);
