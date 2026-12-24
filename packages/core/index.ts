@@ -434,6 +434,8 @@ export function envToDefine(
   return ensureNative().envToDefine(mode, baseUrl, Object.entries(env));
 }
 
+export { describeError, eventErrors, formatError, formatErrors } from './src/build-errors.ts';
+export type { BuildErrorLike, BuildOutcomeLike, ErrorPlace } from './src/build-errors.ts';
 export { KNOWN_CONFIG_KEYS, suggestKey, warnUnknownKeys } from './src/typo-suggest.ts';
 export {
   defineWorkspace,

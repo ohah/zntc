@@ -10,6 +10,7 @@ const TsConfig = lib.config.TsConfig;
 const Bundler = lib.bundler.Bundler;
 const BundleOptions = lib.bundler.BundleOptions;
 const publication = lib.bundler.publication;
+const error_report = lib.bundler.report;
 const app_command = @import("cli/app.zig");
 const bench_command = @import("cli/bench.zig");
 const standalone_modes = @import("cli/standalone.zig");
@@ -116,7 +117,7 @@ fn transpileFile(
         switch (err) {
             error.ParseError, error.SemanticError, error.ClassHeritageEval, error.ArrowPrivateDynamicScope, error.LoopDynamicScope, error.GeneratorNativeLexicalResume, error.GeneratorNativeLexicalNesting => {},
             error.StaticInitializerDynamicScope => {
-                try stderr.print("zntc: {s}: ZNTC1505: {s}\n", .{ file_path, lib.transformer.TransformOptions.static_initializer_dynamic_scope_msg });
+                try stderr.print("zntc: {s}: {s}\n", .{ file_path, error_report.failure(err) });
             },
             else => {
                 try stderr.print("zntc: {s}: {}\n", .{ file_path, err });
@@ -337,51 +338,12 @@ fn publishBundle(
     return .{ .bytes = bytes };
 }
 
-/// 진단 메시지 출력 (log-level 필터링)
-fn printDiagnostics(stderr: *std.Io.Writer, result: *const lib.bundler.BundleResult, log_level: @FieldType(cli_options.CliOptions, "log_level")) !void {
-    if (log_level == .silent) return;
-    for (result.getDiagnostics()) |*d| {
-        // log-level에 따른 필터링:
-        // error: error만, warning: error+warning, info/debug/verbose: 전부
-        const show = switch (log_level) {
-            .silent => false,
-            .@"error" => d.severity == .@"error",
-            .warning => d.severity == .@"error" or d.severity == .warning,
-            .info, .debug, .verbose => true,
-        };
-        if (!show) continue;
-
-        const sev_str: []const u8 = switch (d.severity) {
-            .@"error" => "error",
-            .warning => "warning",
-            .info => "info",
-        };
-        // 전용 ZNTC 코드가 있으면 `[ZNTCxxxx] sev: file: msg` + docs URL 로
-        // 렌더(transpile 진단과 동일하게 코드/문서 링크 노출). 아직 코드가
-        // 없는 진단은 기존 `[sev] file: msg` 평문 유지.
-        const zntc_code = lib.rich_diagnostic.bundlerErrorCode(d.code);
-        if (zntc_code) |zc| {
-            try stderr.print("[{s}] {s}: {f}: {s}\n", .{ zc.format(), sev_str, d.place(), d.message });
-        } else {
-            try stderr.print("[{s}] {f}: {s}\n", .{ sev_str, d.place(), d.message });
-        }
-        // (#3986) suggestion 은 *교정된 이름*이 아니라 unresolved specifier 또는
-        // 조언 문장(producer 가 record.specifier / 전체 문장을 넣음)이다. ZNTC 엔
-        // typo-detector 가 없어 'did you mean' 프레이밍은 항상 오도였다. app
-        // bundle 진단(app/build.zig:719 `hint:`)과 동일하게 중립 hint 로 렌더.
-        if (d.suggestion) |s| try stderr.print("  hint: {s}\n", .{s});
-        if (zntc_code) |zc| {
-            try stderr.print("  docs: {s}\n", .{zc.docsUrl()});
-        }
-    }
-}
-
 /// The `error` of a --watch-json event.
 fn writeFailureJson(allocator: std.mem.Allocator, stdout: *std.Io.Writer, result: *const lib.bundler.BundleResult, message: []const u8) !void {
-    if (!publication.hasBlockingError(result)) return watch_cli.writeJsonString(stdout, message);
-    const text = try result.describeErrors(allocator);
+    if (!publication.hasBlockingError(result)) return lib.string_escape.writeJsonString(stdout, message);
+    const text = try error_report.text(allocator, result);
     defer allocator.free(text);
-    try watch_cli.writeJsonString(stdout, text);
+    try lib.string_escape.writeJsonString(stdout, text);
 }
 
 /// Both cold and incremental builds use the same file layout. Keep stdout
@@ -1063,25 +1025,12 @@ fn runCliSession(
             defer bundler.deinit();
             break :blk bundler.bundle(io);
         }) catch |err| {
-            if (err == error.ClassHeritageEval)
-                try stderr.print("zntc: ZNTC1512: {s}\n", .{lib.transformer.TransformOptions.class_heritage_eval_msg})
-            else if (err == error.LoopDynamicScope)
-                try stderr.print("zntc: ZNTC1509: {s}\n", .{lib.transformer.TransformOptions.loop_dynamic_scope_msg})
-            else if (err == error.GeneratorNativeLexicalResume)
-                try stderr.print("zntc: ZNTC1510: {s}\n", .{lib.transformer.TransformOptions.generator_native_lexical_resume_msg})
-            else if (err == error.GeneratorNativeLexicalNesting)
-                try stderr.print("zntc: ZNTC1511: {s}\n", .{lib.transformer.TransformOptions.generator_native_lexical_nesting_msg})
-            else if (err == error.ArrowPrivateDynamicScope)
-                try stderr.print("zntc: ZNTC1506: {s}\n", .{lib.transformer.TransformOptions.arrow_private_dynamic_scope_msg})
-            else if (err == error.StaticInitializerDynamicScope)
-                try stderr.print("zntc: ZNTC1505: {s}\n", .{lib.transformer.TransformOptions.static_initializer_dynamic_scope_msg})
-            else
-                try stderr.print("zntc: bundle failed: {}\n", .{err});
+            try stderr.print("zntc: bundle failed: {s}\n", .{error_report.failure(err)});
             std.process.exit(1);
         };
         defer result.deinit(allocator);
 
-        try printDiagnostics(stderr, &result, opts.log_level);
+        try error_report.write(stderr, &result, opts.log_level, .{});
 
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
@@ -1199,7 +1148,7 @@ fn runCliSession(
                 const published = try publishBundle(allocator, io, &publish_opts, &rebuild_result, stdout, stderr, .rebuild, watch_outputs);
                 // An unresolved import does not stop the output, so it has to be reported on its own.
                 if (rebuild_result.hasErrors() and opts.log_level != .silent)
-                    try printDiagnostics(stderr, &rebuild_result, .@"error");
+                    try error_report.write(stderr, &rebuild_result, .@"error", .{});
                 if (published.failure) |message| {
                     if (opts.watch_json) {
                         try stdout.writeAll("{\"type\":\"rebuild\",\"success\":false,\"error\":");
@@ -1217,7 +1166,7 @@ fn runCliSession(
                     try stdout.print("{{\"type\":\"rebuild\",\"success\":true,\"changed\":[", .{});
                     for (changed_files.items, 0..) |path, i| {
                         if (i > 0) try stdout.print(",", .{});
-                        try watch_cli.writeJsonString(stdout, path);
+                        try lib.string_escape.writeJsonString(stdout, path);
                     }
                     try stdout.print("]", .{});
 
@@ -1234,12 +1183,12 @@ fn runCliSession(
                                 if (!first) try stdout.print(",", .{});
                                 first = false;
                                 try stdout.print("{{\"id\":", .{});
-                                try watch_cli.writeJsonString(stdout, dc.id);
+                                try lib.string_escape.writeJsonString(stdout, dc.id);
                                 try stdout.print(",\"code\":", .{});
-                                try watch_cli.writeJsonString(stdout, dc.code);
+                                try lib.string_escape.writeJsonString(stdout, dc.code);
                                 if (dc.map) |m| {
                                     try stdout.print(",\"map\":", .{});
-                                    try watch_cli.writeJsonString(stdout, m);
+                                    try lib.string_escape.writeJsonString(stdout, m);
                                 }
                                 try stdout.print("}}", .{});
                             }
@@ -1252,7 +1201,7 @@ fn runCliSession(
                         if (rebuild_result.module_paths) |paths| {
                             for (paths, 0..) |p, i| {
                                 if (i > 0) try stdout.print(",", .{});
-                                try watch_cli.writeJsonString(stdout, p);
+                                try lib.string_escape.writeJsonString(stdout, p);
                             }
                         }
                         try stdout.print("]", .{});

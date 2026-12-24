@@ -1,5 +1,6 @@
 const std = @import("std");
 const zntc_lib = @import("zntc_lib");
+const string_escape = zntc_lib.string_escape;
 
 const bundler_mod = zntc_lib.bundler;
 const BundleOptions = bundler_mod.BundleOptions;
@@ -606,26 +607,6 @@ pub const NapiPlugin = struct {
         return self.callHookFull(hook, arg1, arg2, null, null, null, null);
     }
 
-    /// JSON string field 인코딩 — `"` `\` 와 control char escape.
-    fn appendJsonString(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
-        try buf.append(alloc, '"');
-        for (s) |ch| switch (ch) {
-            '"' => try buf.appendSlice(alloc, "\\\""),
-            '\\' => try buf.appendSlice(alloc, "\\\\"),
-            '\n' => try buf.appendSlice(alloc, "\\n"),
-            '\r' => try buf.appendSlice(alloc, "\\r"),
-            '\t' => try buf.appendSlice(alloc, "\\t"),
-            else => if (ch < 0x20) {
-                var hex: [6]u8 = undefined;
-                const written = std.fmt.bufPrint(&hex, "\\u{x:0>4}", .{ch}) catch unreachable;
-                try buf.appendSlice(alloc, written);
-            } else {
-                try buf.append(alloc, ch);
-            },
-        };
-        try buf.append(alloc, '"');
-    }
-
     // ─── AST 훅 타입 alias (NapiPluginAdapter 가 NapiPlugin.AstTransformCtx / FunctionInfo 로 참조) ───
     const AstTransformCtx = zntc_lib.transformer.ast_plugin_mod.AstTransformCtx;
     const FunctionInfo = zntc_lib.transformer.ast_plugin_mod.FunctionInfo;
@@ -868,19 +849,19 @@ fn NapiPluginAdapter(comptime Self: type) type {
             defer json_buf.deinit(native_alloc);
             json_buf.append(native_alloc, '{') catch return null;
             json_buf.appendSlice(native_alloc, "\"dir\":") catch return null;
-            NapiPlugin.appendJsonString(&json_buf, native_alloc, dir) catch return null;
+            string_escape.appendJsonString(&json_buf, native_alloc, dir) catch return null;
             json_buf.appendSlice(native_alloc, ",\"recursive\":") catch return null;
             json_buf.appendSlice(native_alloc, if (recursive) "true" else "false") catch return null;
             if (filter_pattern) |fp| {
                 json_buf.appendSlice(native_alloc, ",\"filter\":") catch return null;
-                NapiPlugin.appendJsonString(&json_buf, native_alloc, fp) catch return null;
+                string_escape.appendJsonString(&json_buf, native_alloc, fp) catch return null;
             }
             if (filter_flags) |ff| {
                 json_buf.appendSlice(native_alloc, ",\"flags\":") catch return null;
-                NapiPlugin.appendJsonString(&json_buf, native_alloc, ff) catch return null;
+                string_escape.appendJsonString(&json_buf, native_alloc, ff) catch return null;
             }
             json_buf.appendSlice(native_alloc, ",\"importer\":") catch return null;
-            NapiPlugin.appendJsonString(&json_buf, native_alloc, importer) catch return null;
+            string_escape.appendJsonString(&json_buf, native_alloc, importer) catch return null;
             json_buf.append(native_alloc, '}') catch return null;
 
             const resp = self.callHookFull(.resolveContext, json_buf.items, null, null, null, null, null) orelse return null;
@@ -1436,7 +1417,7 @@ pub fn installManualChunksResolver(
     return resolver;
 }
 
-const appendJsonEscaped = zntc_lib.string_escape.appendEscaped;
+const appendJsonEscaped = string_escape.appendEscaped;
 
 /// FunctionInfo를 JSON 문자열로 직렬화한다.
 /// JS dispatcher에 arg1로 전달되어 JS 측에서 JSON.parse()로 역직렬화.

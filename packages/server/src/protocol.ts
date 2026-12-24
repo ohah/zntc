@@ -3,6 +3,8 @@
 // `hmr:update-start` / `hmr:update` / `hmr:update-done` / `hmr:reload` / `hmr:error` /
 // `log` 그대로 (RN 런타임의 HMRClient 가 소비). web 의 HMR_MSG 와 직교 (#2540).
 
+import { describeError } from '@zntc/core';
+
 export const HMR_MSG: Readonly<{
   Connected: 'connected';
   CssUpdate: 'css-update';
@@ -108,28 +110,13 @@ export const APP_DEV_REACT_REFRESH_PATH = '/__zntc_react_refresh__';
 // RFC 6455 §1.3 — handshake 에 쓰이는 fixed GUID. 변경 불가.
 export const HMR_WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
-interface RawError {
-  text?: unknown;
-  message?: unknown;
-  location?: { file?: unknown; line?: unknown; column?: unknown };
-}
-
-/** `file:line:column` as editors write it. A location counts its columns from zero. */
-export function formatErrorPlace(file: string, line?: unknown, column?: unknown): string {
-  if (!file || typeof line !== 'number') return file;
-  return `${file}:${line}:${(typeof column === 'number' ? column : 0) + 1}`;
-}
-
 export function normalizeHmrErrors(errors: readonly unknown[] | unknown): HmrError[] {
   if (!Array.isArray(errors) || errors.length === 0) {
     return [{ file: '', message: 'Unknown build error' }];
   }
   return errors.map((error: unknown) => {
-    const e = (error ?? {}) as RawError;
-    const at = e.location;
-    const file = typeof at?.file === 'string' ? formatErrorPlace(at.file, at.line, at.column) : '';
-    const message = String(e.text ?? e.message ?? error);
-    return { file, message };
+    const { place, message } = describeError(error);
+    return { file: place, message };
   });
 }
 

@@ -12,7 +12,7 @@ fn appendEntryKey(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator
     const keys = @import("../symbol/public_export_key.zig");
     const key = if (entry.public_key_literal) |literal| try keys.fromLiteralSyntax(allocator, literal) else try keys.fromSyntax(allocator, entry.exported);
     defer key.deinit(allocator);
-    try @import("emitter.zig").appendJsonString(out, allocator, key.text);
+    try @import("../../../string_escape.zig").appendJsonString(out, allocator, key.text);
 }
 
 fn entryIsDefault(allocator: std.mem.Allocator, entry: FinalExportEntry) !bool {
@@ -107,7 +107,7 @@ pub fn appendWrappedEsmEntryExports(
 fn appendPublicKeyLiteral(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, alias: []const u8) !void {
     if (alias.len >= 2 and (alias[0] == '\'' or alias[0] == '"') and alias[alias.len - 1] == alias[0]) {
         try out.appendSlice(allocator, alias);
-    } else try @import("emitter.zig").appendJsonString(out, allocator, alias);
+    } else try @import("../../../string_escape.zig").appendJsonString(out, allocator, alias);
 }
 
 /// Publish the public namespace without snapshotting wrapper-owned values.

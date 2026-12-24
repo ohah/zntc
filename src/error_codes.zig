@@ -289,6 +289,24 @@ pub const Code = enum(u16) {
         };
     }
 
+    /// The code of an error that ended a build or a transform before it had diagnostics.
+    pub fn ofFailure(err: anyerror) ?Code {
+        return switch (err) {
+            error.StaticInitializerDynamicScope => .static_initializer_dynamic_scope,
+            error.ArrowPrivateDynamicScope => .arrow_private_dynamic_scope,
+            error.LoopDynamicScope => .loop_dynamic_scope,
+            error.GeneratorNativeLexicalResume => .generator_native_lexical_resume,
+            error.GeneratorNativeLexicalNesting => .generator_native_lexical_nesting,
+            error.ClassHeritageEval => .class_heritage_eval,
+            error.CodeSplittingRequiresESM => .splitting_requires_esm_format,
+            error.PreserveModulesRequiresESM => .preserve_modules_requires_esm_format,
+            error.InvalidEntryModule, error.InvalidPath => .invalid_entry_path,
+            error.ModuleNotFound => .unresolved_import,
+            error.JsonParseError => .json_parse_error,
+            else => null,
+        };
+    }
+
     /// 이 코드에 해당하는 문서 URL. comptime const 반환, 할당 없음.
     /// 문서 사이트 라우트는 소문자 `zntc` 폴더를 사용 (사이트 빌더가 소문자 slug).
     pub fn docsUrl(self: Code) []const u8 {

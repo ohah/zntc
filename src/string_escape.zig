@@ -9,18 +9,88 @@
 
 const std = @import("std");
 
+/// Splits text into runs that need no escape, each followed by one escape. JSON forbids every
+/// raw control character, and a run can be copied at once.
+const Runs = struct {
+    rest: []const u8,
+    hex: [6]u8 = "\\u0000".*,
+
+    const Run = struct { plain: []const u8, escape: []const u8 };
+
+    fn next(self: *Runs) ?Run {
+        if (self.rest.len == 0) return null;
+        for (self.rest, 0..) |c, i| {
+            if (c >= 0x20 and c != '"' and c != '\\') continue;
+            const plain = self.rest[0..i];
+            self.rest = self.rest[i + 1 ..];
+            return .{ .plain = plain, .escape = switch (c) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                else => blk: {
+                    self.hex[4] = "01"[c >> 4];
+                    self.hex[5] = "0123456789abcdef"[c & 0xf];
+                    break :blk &self.hex;
+                },
+            } };
+        }
+        defer self.rest = "";
+        return .{ .plain = self.rest, .escape = "" };
+    }
+};
+
 /// buf에 이스케이프된 문자열을 append한다 (따옴표 미포함).
 /// JSON/JS 문자열 리터럴 내부에 사용.
 pub fn appendEscaped(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, input: []const u8) !void {
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(alloc, "\\\""),
-            '\\' => try buf.appendSlice(alloc, "\\\\"),
-            '\n' => try buf.appendSlice(alloc, "\\n"),
-            '\r' => try buf.appendSlice(alloc, "\\r"),
-            '\t' => try buf.appendSlice(alloc, "\\t"),
-            else => try buf.append(alloc, c),
-        }
+    var runs: Runs = .{ .rest = input };
+    while (runs.next()) |run| {
+        try buf.appendSlice(alloc, run.plain);
+        try buf.appendSlice(alloc, run.escape);
+    }
+}
+
+/// 따옴표까지 포함한 JSON 문자열.
+pub fn appendJsonString(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, input: []const u8) !void {
+    try buf.append(alloc, '"');
+    try appendEscaped(buf, alloc, input);
+    try buf.append(alloc, '"');
+}
+
+/// As `appendEscaped`, for a writer.
+pub fn writeEscaped(w: *std.Io.Writer, input: []const u8) std.Io.Writer.Error!void {
+    var runs: Runs = .{ .rest = input };
+    while (runs.next()) |run| {
+        try w.writeAll(run.plain);
+        try w.writeAll(run.escape);
+    }
+}
+
+pub fn writeJsonString(w: *std.Io.Writer, input: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    try writeEscaped(w, input);
+    try w.writeByte('"');
+}
+
+test "JSON strings escape every control character and keep the rest" {
+    const a = std.testing.allocator;
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*c, i| c.* = @intCast(i);
+    // Bytes above ASCII are only valid as UTF-8, which passes through unchanged.
+    for ([_][]const u8{ "", "plain", "\"", "a\"b\\c\nd\re\tf", "\x00\x08\x0c\x1f 한글 \u{2028}", all[0..128] }) |input| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try appendJsonString(&buf, a, input);
+        for (buf.items) |c| try std.testing.expect(c >= 0x20);
+        const parsed = try std.json.parseFromSlice([]const u8, a, buf.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(input, parsed.value);
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        try writeJsonString(&aw.writer, input);
+        try std.testing.expectEqualStrings(buf.items, aw.writer.buffered());
     }
 }
 

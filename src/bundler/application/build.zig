@@ -314,32 +314,6 @@ pub const BundleResult = struct {
         return @import("../domain/diagnostic_policy.zig").firstError(self.getDiagnostics(), .all) != null;
     }
 
-    /// The errors of a failed build, one per line as `file:line:column: message`, for a host
-    /// that reports a failure as text. Caller owns the result.
-    pub fn describeErrors(self: *const BundleResult, allocator: std.mem.Allocator) ![]u8 {
-        const max_shown = 10;
-        var text: std.ArrayList(u8) = .empty;
-        errdefer text.deinit(allocator);
-        var count: usize = 0;
-        for (self.getDiagnostics()) |*d| {
-            if (d.severity != .@"error") continue;
-            count += 1;
-            if (count > max_shown) continue;
-            if (count > 1) try text.append(allocator, '\n');
-            if (d.file_path.len > 0) try text.print(allocator, "{f}: ", .{d.place()});
-            try text.appendSlice(allocator, d.message);
-            if (d.suggestion) |suggestion| try text.print(allocator, " ({s})", .{suggestion});
-        }
-        if (count == 0) try text.appendSlice(allocator, "Build failed without a diagnostic");
-        if (count > max_shown) try text.print(allocator, "\n... and {d} more", .{count - max_shown});
-        return text.toOwnedSlice(allocator);
-    }
-
-    /// The errors as a message for the overlay of a dev server. Caller owns the result.
-    pub fn overlayErrors(self: *const BundleResult, allocator: std.mem.Allocator) ?[]const u8 {
-        return @import("incremental.zig").buildErrorJson(allocator, self);
-    }
-
     pub fn getDiagnostics(self: *const BundleResult) []const OwnedDiagnostic {
         return self.diagnostics orelse &[_]OwnedDiagnostic{};
     }
@@ -689,7 +663,7 @@ fn generateMetafileJson(
 // JSON 문자열 리터럴 단일 소스(metafile + mf-manifest 공유). emitter.zig
 // 가 정본 — 양쪽이 import 하는 중립 모듈(circular import 회피, types.zig
 // 패턴과 동일 규율).
-const appendJsonString = emitter.appendJsonString;
+const appendJsonString = @import("../../string_escape.zig").appendJsonString;
 
 fn appendInt(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, val: usize) !void {
     var tmp: [20]u8 = undefined;

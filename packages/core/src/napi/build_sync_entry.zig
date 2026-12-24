@@ -85,19 +85,7 @@ pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
     defer bundler.deinit();
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
     var result = bundler.bundle(io) catch |err| {
-        if (err == error.ClassHeritageEval)
-            return throwError(env, "ZNTC1512: class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context");
-        if (err == error.LoopDynamicScope)
-            return throwError(env, "ZNTC1509: direct eval observes a loop lexical environment requiring lowering");
-        if (err == error.GeneratorNativeLexicalResume)
-            return throwError(env, "ZNTC1510: retained class lexical cell cannot be preserved in the generated state callback");
-        if (err == error.GeneratorNativeLexicalNesting)
-            return throwError(env, "ZNTC1511: distinct source lexical cells collide in generated state storage");
-        if (err == error.ArrowPrivateDynamicScope)
-            return throwError(env, "ZNTC1506: retained dynamic capture contains private syntax requiring lowering for the target");
-        if (err == error.StaticInitializerDynamicScope)
-            return throwError(env, "ZNTC1505: static initializer cannot be moved out of its class dynamic lexical environment");
-        return throwError(env, @errorName(err));
+        return throwError(env, bundler_mod.report.failure(err));
     };
     defer result.deinit(native_alloc);
 
@@ -248,10 +236,11 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     }
 
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
-    var failure: std.ArrayList(u8) = .empty;
-    defer failure.deinit(native_alloc);
+    var failure: std.Io.Writer.Allocating = .init(native_alloc);
+    defer failure.deinit();
+    failure.writer.writeAll("Build failed\n") catch return throwError(env, "OutOfMemory");
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
-        .failure = &failure,
+        .failure = &failure.writer,
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -291,13 +280,11 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         .explicit = explicit,
         .plugins = plugins_slice,
     }) catch |err| {
-        if (err == error.BundleFailed and failure.items.len > 0) {
-            failure.insertSlice(native_alloc, 0, "Build failed\n") catch return throwError(env, "OutOfMemory");
-            // The last line break is not part of the message.
-            failure.items[failure.items.len - 1] = 0;
-            return throwError(env, failure.items[0 .. failure.items.len - 1 :0].ptr);
-        }
-        return throwError(env, @errorName(err));
+        if (err != error.BundleFailed) return throwError(env, bundler_mod.report.failure(err));
+        // The last line break is not part of the message.
+        const message = failure.writer.buffered();
+        message[message.len - 1] = 0;
+        return throwError(env, message[0 .. message.len - 1 :0].ptr);
     };
 
     var js_result: c.napi_value = undefined;

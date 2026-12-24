@@ -142,27 +142,6 @@ pub fn watchDirectory(
     }
 }
 
-/// JSON 문자열을 이스케이프하여 출력한다 (--watch-json용).
-pub fn writeJsonString(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => if (c < 0x20) {
-                // RFC 8259: 제어 문자 (0x00-0x1F)는 \u00XX로 이스케이프
-                try writer.print("\\u{x:0>4}", .{@as(u16, c)});
-            } else {
-                try writer.writeByte(c);
-            },
-        }
-    }
-    try writer.writeByte('"');
-}
-
 /// 파일의 mtime(수정 시각)을 i128 나노초 단위로 반환한다.
 pub fn getFileMtime(io: std.Io, path: []const u8) !i128 {
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{});

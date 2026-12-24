@@ -193,20 +193,6 @@ fn writeWsFrame(writer: *std.Io.Writer, data: []const u8) !void {
     try writer.flush();
 }
 
-/// JSON 문자열 값 내부의 특수 문자를 이스케이프한다.
-pub fn writeJsonEscaped(w: anytype, s: []const u8) !void {
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.print("\\\"", .{}),
-            '\\' => try w.print("\\\\", .{}),
-            '\n' => try w.print("\\n", .{}),
-            '\r' => try w.print("\\r", .{}),
-            '\t' => try w.print("\\t", .{}),
-            else => try w.writeByte(c),
-        }
-    }
-}
-
 // ============================================================
 // SSE / JSON 헬퍼 테스트
 // ============================================================
@@ -218,13 +204,6 @@ test "SseSink.writeFrame: 표준 SSE 형식 (event: + data: + 빈 줄)" {
     try sink.writeFrame("build_done", "{\"id\":42}");
     const out = buf[0..w.end];
     try std.testing.expectEqualStrings("event: build_done\ndata: {\"id\":42}\n\n", out);
-}
-
-test "writeJsonEscaped: 특수 문자 이스케이프" {
-    var buf: [256]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-    try writeJsonEscaped(&w, "a\"b\\c\nd\rt\te");
-    try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd\\rt\\te", buf[0..w.end]);
 }
 
 test "SseClients: broadcast — 다수 클라이언트에 SSE 형식으로 전송" {

@@ -16,7 +16,7 @@ fn starts(name: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, name, prefix);
 }
 
-const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, incremental, analysis, domain, dynamic_import, adapter, composition, tests };
+const Rule = enum { unclassified, host, cache, filesystem, application, lifecycle, incremental, reporting, analysis, domain, dynamic_import, adapter, composition, tests };
 const Layer = enum { domain, port, application, adapter, composition, facade, tests, host, compiler };
 const bundler_root = "src/bundler/";
 const source_roots = [_][]const u8{ "src", "packages/core/src", "packages/wasm/src" };
@@ -170,6 +170,10 @@ fn checkMember(source: File, name: []const u8) ?Rule {
         })) return .incremental;
         if (source.owner == .host and eq(name, "ModuleGraph")) return .incremental;
         if (source.owner == .host and eq(name, "ResolveCache")) return .incremental;
+        // Hosts choose a form of bundler.report. Only the bindings that hand
+        // diagnostics over as objects may read them one by one.
+        if (source.owner == .host and (among(name, &.{ "bundlerErrorCode", "docsUrl" }) or
+            (eq(name, "getDiagnostics") and !among(file, &.{ "packages/core/src/napi/result.zig", "packages/core/src/napi/watch.zig" })))) return .reporting;
         if (!source.pass()) return null;
     }
     if (!diskAccess(file) and among(name, &.{ "posix", "process", "getenv" })) return .host;
@@ -213,6 +217,8 @@ fn violation(a: Allocator, tree: *const Ast, file: File, pos: u32) !?Rule {
         const target = try importTarget(a, file, raw) orelse return .host;
         return checkImport(file, target);
     }
+    // A second JSON string writer once forgot the control characters.
+    if (file.owner == .host and tree.tokenTag(pos) == .string_literal and eq(tree.tokenSlice(pos), "\"\\\\\\\"\"")) return .reporting;
     if (tree.tokenTag(pos) != .identifier or pos == 0 or tree.tokenTag(pos - 1) != .period) return null;
     const name = try identifier(a, tree, pos);
     // The plugin bridge borrows the build's resolver for this.resolve().
@@ -586,6 +592,11 @@ fn verifyRules(a: Allocator) !usize {
         .{ "domain/a.zig", "fn f() void { std.debug.assert(true); } test { std.debug.print(\"ok\", .{}); }", null },
         .{ "adapters/runtime.zig", "const flags = @import(\"../../env_flag.zig\"); const cpu = std.Thread.getCpuCount; const warn = std.log.warn;", null },
         .{ "src/main.zig", "const Store = @import(\"zntc_lib\").bundler.module_store.PersistentModuleStore;", .incremental },
+        .{ "src/main.zig", "fn f() void { for (result.getDiagnostics()) |d| print(d.message); }", .reporting },
+        .{ "src/server/dev_server.zig", "const code = lib.rich_diagnostic.bundlerErrorCode(d.code);", .reporting },
+        .{ "src/server/events.zig", "fn f() void { w.writeAll(\"\\\\\\\"\"); }", .reporting },
+        .{ "packages/core/src/napi/result.zig", "fn f() void { for (result.getDiagnostics()) |d| add(d); }", null },
+        .{ "src/bundler/application/report.zig", "fn f() void { w.writeAll(code.docsUrl()); }", null },
         .{ "src/cli/watch.zig", "fn f() void { opts.preserve_topology = true; }", .incremental },
         .{ "src/cli/watch.zig", "const Store = @import(\"../bundler/domain/graph/module_store.zig\");", .domain },
         .{ "src/server/dev_server.zig", "const ctor = B.@\"initWith\\x47raph\";", .incremental },

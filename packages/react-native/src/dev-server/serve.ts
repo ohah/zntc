@@ -2,12 +2,13 @@
 // 가 RnDevServerOptions 만 만들면 cli-server-api / dev-middleware 부가 lazy
 // 로드 + per-platform watch + HMR bridge + terminal actions 까지 자동 통합.
 
+import { formatErrors } from '@zntc/core';
+
 import {
   createBunDevHttpServer,
   createDevHttpServer,
   type DevHttpServerHandle,
 } from './http-server.ts';
-import { formatBuildErrors } from './build-errors.ts';
 import { createHmrBridge, type HmrBridge } from './hmr-bridge.ts';
 import { logBundle, logError, logInfo, printZntcRnBanner } from './logger.ts';
 import { loadCliServerApi } from './middleware/cli-server-api.ts';
@@ -107,7 +108,7 @@ export async function serveRn(
       if (state.buildError) {
         logBundle('failed', state.platform, options.bundle.entry, state.buildError);
       } else if (event.errors?.length) {
-        logError(`Build error [${state.platform}]: ${formatBuildErrors(event.errors)}`);
+        logError(`Build error [${state.platform}]: ${formatErrors(event.errors)}`);
       }
     },
     onRebuild(state, event) {

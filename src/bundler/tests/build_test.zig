@@ -158,7 +158,7 @@ test "a failed build describes its errors with file, line and column" {
     defer bundler.deinit();
     const result = try bundler.bundle(std.testing.io);
     defer result.deinit(a);
-    const text = try result.describeErrors(a);
+    const text = try @import("../application/report.zig").text(a, &result);
     defer a.free(text);
     const syntax = try std.fmt.allocPrint(a, "{s}:2:9: Binding pattern expected", .{broken});
     defer a.free(syntax);

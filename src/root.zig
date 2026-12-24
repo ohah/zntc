@@ -41,6 +41,7 @@ pub fn initDiagnostics(io: std.Io) void {
 }
 
 test {
+    _ = string_escape;
     _ = lexer;
     _ = parser;
     _ = regexp;

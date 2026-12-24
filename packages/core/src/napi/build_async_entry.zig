@@ -73,20 +73,7 @@ fn buildWorkerThread(async_data: *BuildAsyncData) void {
     var bundler = Bundler.init(native_alloc, async_data.options);
     defer bundler.deinit();
     async_data.result = bundler.bundle(common.io()) catch |err| {
-        async_data.err_msg = if (err == error.ClassHeritageEval)
-            "ZNTC1512: class heritage direct eval cannot preserve strictness in a sloppy lowered evaluation context"
-        else if (err == error.LoopDynamicScope)
-            "ZNTC1509: direct eval observes a loop lexical environment requiring lowering"
-        else if (err == error.GeneratorNativeLexicalResume)
-            "ZNTC1510: retained class lexical cell cannot be preserved in the generated state callback"
-        else if (err == error.GeneratorNativeLexicalNesting)
-            "ZNTC1511: distinct source lexical cells collide in generated state storage"
-        else if (err == error.ArrowPrivateDynamicScope)
-            "ZNTC1506: retained dynamic capture contains private syntax requiring lowering for the target"
-        else if (err == error.StaticInitializerDynamicScope)
-            "ZNTC1505: static initializer cannot be moved out of its class dynamic lexical environment"
-        else
-            @errorName(err);
+        async_data.err_msg = bundler_mod.report.failure(err);
         // 완료 TSFN 호출
         _ = c.napi_call_threadsafe_function(async_data.completion_tsfn, @ptrCast(async_data), c.napi_tsfn_blocking);
         return;

@@ -276,14 +276,7 @@ pub const CliOptions = struct {
     const LegalCommentsEnum = @import("zntc_lib").bundler.types.LegalComments;
     const ManualChunkEntry = @import("zntc_lib").bundler.types.ManualChunkEntry;
 
-    const LogLevel = enum {
-        silent,
-        @"error",
-        warning,
-        info,
-        debug,
-        verbose,
-    };
+    const LogLevel = @import("zntc_lib").bundler.report.Level;
 
     pub fn deinit(self: *CliOptions, alloc: std.mem.Allocator) void {
         self.extra_inputs.deinit(alloc);

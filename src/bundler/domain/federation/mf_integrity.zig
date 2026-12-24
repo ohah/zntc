@@ -10,6 +10,7 @@
 //! `mf-manifest.json.integrity.json`(표준 runtime 미fetch, interop 불침습).
 const std = @import("std");
 const emitter = @import("../emission/emitter.zig");
+const string_escape = @import("../../../string_escape.zig");
 const OutputFile = emitter.OutputFile;
 
 /// 바이트 → SRI(`sha256-<base64>`). owned(caller free). 표준 Subresource
@@ -27,7 +28,7 @@ pub fn computeSri(allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
 /// `{version,algorithm,files:{<basename>:"sha256-<b64>"}}` JSON(owned).
 /// manifest + 모든 JS 출력 청크(`chunks`) 무결성. 결정성 위해 파일명 정렬.
 /// CSS/worker 청크 무결성은 1차 비-목표(후속). JSON 문자열 escape 는
-/// emitter.appendJsonString 단일 소스 재사용.
+/// string_escape.appendJsonString 단일 소스 재사용.
 pub fn buildSidecar(
     allocator: std.mem.Allocator,
     manifest_name: []const u8,
@@ -64,9 +65,9 @@ pub fn buildSidecar(
     try b.appendSlice(allocator, "{\"version\":1,\"algorithm\":\"sha256\",\"files\":{");
     for (entries.items, 0..) |e, i| {
         if (i > 0) try b.append(allocator, ',');
-        try emitter.appendJsonString(&b, allocator, e.name);
+        try string_escape.appendJsonString(&b, allocator, e.name);
         try b.append(allocator, ':');
-        try emitter.appendJsonString(&b, allocator, e.sri);
+        try string_escape.appendJsonString(&b, allocator, e.sri);
     }
     try b.appendSlice(allocator, "}}");
     return b.toOwnedSlice(allocator);
@@ -100,9 +101,9 @@ pub fn signSidecar(
     var b: std.ArrayListUnmanaged(u8) = .empty;
     errdefer b.deinit(allocator);
     try b.appendSlice(allocator, "{\"version\":1,\"alg\":\"ed25519\",\"signature\":");
-    try emitter.appendJsonString(&b, allocator, sig64);
+    try string_escape.appendJsonString(&b, allocator, sig64);
     try b.appendSlice(allocator, ",\"publicKey\":");
-    try emitter.appendJsonString(&b, allocator, pk64);
+    try string_escape.appendJsonString(&b, allocator, pk64);
     try b.append(allocator, '}');
     return b.toOwnedSlice(allocator);
 }

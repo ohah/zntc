@@ -9,12 +9,11 @@
 import type { IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 
-import type { WatchRebuildEvent } from '@zntc/core';
+import { eventErrors, formatErrors, type WatchRebuildEvent } from '@zntc/core';
 
 import type { BunHmrClient } from '@zntc/server';
 
 import { createMetroHmrAdapter, type MetroHmrAdapter } from '../metro-hmr-adapter.ts';
-import { formatBuildErrors } from './build-errors.ts';
 import { colors, formatLogBadge, logError, logInfo } from './logger.ts';
 import type { PlatformState, PlatformStateCallbacks } from './platform-state.ts';
 
@@ -68,7 +67,7 @@ function buildOnRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean } = {
     // A bundle with an unresolved import is still published. The import only fails
     // where it runs, so say what is wrong after the app has taken the new code.
     if (event.success && event.errors?.length) {
-      const errMsg = formatBuildErrors(event.errors);
+      const errMsg = formatErrors(event.errors);
       adapter.sendError(errMsg);
       if (!opts.silent) logError(`Build error [${state.platform}]: ${errMsg}`);
     }
@@ -78,7 +77,7 @@ function buildOnRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean } = {
 function publishRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean }) {
   return (state: PlatformState, event: WatchRebuildEvent): void => {
     if (!event.success) {
-      const errMsg = state.buildError ?? event.error ?? 'Unknown build error';
+      const errMsg = state.buildError ?? formatErrors(eventErrors(event));
       adapter.sendError(errMsg);
       if (!opts.silent) logError(`Build failed [${state.platform}]: ${errMsg}`);
       return;

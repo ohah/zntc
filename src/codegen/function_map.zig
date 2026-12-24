@@ -121,7 +121,7 @@ pub const FunctionMapBuilder = struct {
         try buf.appendSlice(self.allocator, "{\"names\":[");
         for (self.names.items, 0..) |n, i| {
             if (i > 0) try buf.append(self.allocator, ',');
-            try sourcemap.appendJsonStringTo(self.allocator, buf, n);
+            try @import("../string_escape.zig").appendJsonString(buf, self.allocator, n);
         }
         try buf.appendSlice(self.allocator, "],\"mappings\":\"");
         try buf.appendSlice(self.allocator, self.mappings.items);

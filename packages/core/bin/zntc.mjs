@@ -58,6 +58,9 @@ const {
   transpile,
   build,
   buildAppSync,
+  eventErrors,
+  formatError,
+  formatErrors,
   buildInputs,
   buildSync,
   watch,
@@ -573,13 +576,6 @@ function safeRealpath(p) {
   } catch {
     return resolve(p);
   }
-}
-
-/** `file:line:column: message`. Editors count columns from one, a location from zero. */
-function formatError({ location, text, specifier }) {
-  const { file, line, column } = location ?? {};
-  const place = line === undefined ? file : `${file}:${line}:${(column ?? 0) + 1}`;
-  return (place ? `${place}: ` : '') + text + (specifier ? ` (${specifier})` : '');
 }
 
 /**
@@ -1869,7 +1865,7 @@ async function watchBundle(opts, config, onInitial) {
         const ms = result.elapsedMs + Math.round(performance.now() - start);
         if (opts.watchJson) {
           const event = result.errors.length
-            ? { type: 'rebuild', success: false, error: result.errors.map(formatError).join('\n') }
+            ? { type: 'rebuild', success: false, error: formatErrors(result.errors) }
             : { type: 'rebuild', success: true, files: result.outputFiles.length, ms };
           console.log(JSON.stringify(event));
         } else if (!result.errors.length && opts.logLevel !== 'silent' && !opts.serve) {
@@ -1892,16 +1888,9 @@ async function watchBundle(opts, config, onInitial) {
   });
 }
 
-/** The overlay only reaches an open page. Returns the errors in the shape of a build result. */
+/** The overlay only reaches an open page. */
 function printWatchErrors(event, logLevel) {
-  const errors = (event?.errors ?? []).map(({ message, ...location }) => ({
-    text: message,
-    location,
-  }));
-  if (event?.outputError) errors.push({ text: `Output failed: ${event.outputError}` });
-  if (event?.success === false && !errors.length) {
-    errors.push({ text: event.error ?? 'Unknown build error' });
-  }
+  const errors = eventErrors(event ?? {});
   printResultDiagnostics({ errors, warnings: [] }, logLevel);
   return errors;
 }

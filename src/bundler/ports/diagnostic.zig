@@ -18,18 +18,24 @@ pub const OwnedDiagnostic = struct {
 
     /// Printed with `{f}` as `file:line:column`, or only `file` when the line is unknown.
     pub const Place = struct {
-        diagnostic: *const OwnedDiagnostic,
+        file: []const u8,
+        line: ?u32,
+        column: ?u32,
 
         pub fn format(self: Place, w: *std.Io.Writer) std.Io.Writer.Error!void {
-            const d = self.diagnostic;
-            try w.writeAll(d.file_path);
+            try w.writeAll(self.file);
             // Editors count columns from one.
-            if (d.line) |line| try w.print(":{d}:{d}", .{ line, (d.column orelse 0) + 1 });
+            if (self.line) |line| try w.print(":{d}:{d}", .{ line, (self.column orelse 0) + 1 });
         }
     };
 
     pub fn place(self: *const OwnedDiagnostic) Place {
-        return .{ .diagnostic = self };
+        return .{ .file = self.file_path, .line = self.line, .column = self.column };
+    }
+
+    /// The part of the place after the file name.
+    pub fn position(self: *const OwnedDiagnostic) Place {
+        return .{ .file = "", .line = self.line, .column = self.column };
     }
 };
 

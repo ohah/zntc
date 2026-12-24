@@ -4,7 +4,6 @@ const HtmlEdits = markup.Edits;
 const app_env = @import("env.zig");
 const DiskOutput = @import("mod.zig").DiskOutput;
 const bundler_mod = @import("../bundler/mod.zig");
-const rich_diagnostic = @import("../rich_diagnostic.zig");
 const transformer_mod = @import("../transformer/transformer.zig");
 
 const Bundler = bundler_mod.Bundler;
@@ -92,8 +91,8 @@ pub const AppBuildOptions = struct {
     /// 통해 전달. 비어 있으면 plugin 없는 build. bundle pipeline 의 Bundler.init 에
     /// 그대로 전달 (#2538 4-4 PR-1).
     plugins: []const Plugin = &.{},
-    /// Receives the errors behind `error.BundleFailed`. Without it they go to stderr.
-    failure: ?*std.ArrayList(u8) = null,
+    /// Receives the errors behind `error.BundleFailed`.
+    failure: ?*std.Io.Writer = null,
 };
 
 pub const AppDevPrepareOptions = struct {
@@ -329,10 +328,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     var result = try bundler.bundle(io);
     defer result.deinit(allocator);
     if (result.hasErrors()) {
-        var own: std.ArrayList(u8) = .empty;
-        defer own.deinit(allocator);
-        try writeBundleErrors(allocator, opts.failure orelse &own, result.getDiagnostics());
-        if (opts.failure == null) std.debug.print("{s}", .{own.items});
+        if (opts.failure) |w| try bundler_mod.report.write(w, &result, .@"error", .{ .place_below = true });
         return error.BundleFailed;
     }
 
@@ -999,25 +995,6 @@ fn findEntryOutputPath(outputs: []const bundler_mod.emitter.OutputFile, entry_pa
 
 fn isJavaScriptOutput(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".js") or std.mem.endsWith(u8, path, ".mjs");
-}
-
-/// `zntc --bundle` prints the same shape: code, message, place, hint and documentation.
-fn writeBundleErrors(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    diags: []const bundler_mod.BundleResult.OwnedDiagnostic,
-) !void {
-    for (diags) |*d| {
-        if (d.severity != .@"error") continue;
-        const code = rich_diagnostic.bundlerErrorCode(d.code);
-        if (code) |zc|
-            try out.print(allocator, "[{s}] error: {s}\n", .{ zc.format(), d.message })
-        else
-            try out.print(allocator, "error[{s}]: {s}\n", .{ @tagName(d.code), d.message });
-        if (d.file_path.len > 0) try out.print(allocator, "  at {f}\n", .{d.place()});
-        if (d.suggestion) |s| try out.print(allocator, "  hint: {s}\n", .{s});
-        if (code) |zc| try out.print(allocator, "  docs: {s}\n", .{zc.docsUrl()});
-    }
 }
 
 fn addReserved(

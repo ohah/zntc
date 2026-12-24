@@ -11,55 +11,6 @@ const CompiledOutputCache = @import("../domain/cache/compiled_cache.zig").Compil
 const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
 const PreservedRenames = @import("../domain/symbol/symbol.zig").PreservedRenames;
 
-/// JSON 문자열 값 내부의 특수 문자를 이스케이프한다 (RFC 8259 준수).
-fn writeJsonEscaped(writer: anytype, s: []const u8) !void {
-    for (s) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            else => if (c < 0x20) {
-                try writer.print("\\u{x:0>4}", .{@as(u16, c)});
-            } else {
-                try writer.writeByte(c);
-            },
-        }
-    }
-}
-
-/// BundleResult의 에러 진단을 dev overlay 가 받는 JSON 문자열로 변환한다.
-pub fn buildErrorJson(allocator: std.mem.Allocator, result: *const BundleResult) ?[]const u8 {
-    const diags = result.getDiagnostics();
-    // 0.16: ArrayList.writer 제거 → Io.Writer.Allocating. catch-return-null 경로라
-    // errdefer 가 동작 안 하므로 defer deinit + buffered() dupe.
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    w.print("{{\"type\":\"error\",\"errors\":[", .{}) catch return null;
-    var first = true;
-    for (diags) |d| {
-        if (d.severity != .@"error") continue;
-        if (!first) w.print(",", .{}) catch return null;
-        first = false;
-        w.print("{{\"file\":\"", .{}) catch return null;
-        writeJsonEscaped(w, d.file_path) catch return null;
-        if (d.line) |line| w.print(":{d}:{d}", .{ line, (d.column orelse 0) + 1 }) catch return null;
-        w.print("\",\"message\":\"", .{}) catch return null;
-        writeJsonEscaped(w, d.message) catch return null;
-        if (d.suggestion) |s| {
-            w.writeAll(" (") catch return null;
-            writeJsonEscaped(w, s) catch return null;
-            w.writeAll(")") catch return null;
-        }
-        w.print("\"}}", .{}) catch return null;
-    }
-    w.print("]}}", .{}) catch return null;
-    return allocator.dupe(u8, aw.writer.buffered()) catch null;
-}
-
 /// 증분 번들러. 모듈별 코드를 캐싱하여 변경 시 부분 재빌드.
 /// 파싱 캐시(PersistentModuleStore)와 resolve 캐시(ResolveCache)를 빌드 간 보존하여
 /// 변경되지 않은 모듈의 재파싱을 스킵한다.
@@ -356,7 +307,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             const graph_changed = self.full_reload or !self.pathSetsEqual(result.module_paths);
             try self.updatePaths(&result);
             if (result.hasErrors()) {
-                const message = buildErrorJson(self.allocator, &result) orelse return .fatal;
+                const message = @import("report.zig").overlay(self.allocator, &result) catch return .fatal;
                 return .{ .build_error = message };
             }
             if (graph_changed and !self.full_reload) self.compiled_cache.clear();
@@ -524,38 +475,6 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             fatal,
         };
     };
-}
-
-// ── writeJsonEscaped 유닛 테스트 ──
-
-test "writeJsonEscaped: 특수문자 이스케이프" {
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    try writeJsonEscaped(w, "he said \"hello\"\nnew\\line\ttab");
-    try std.testing.expectEqualStrings(
-        "he said \\\"hello\\\"\\nnew\\\\line\\ttab",
-        aw.writer.buffered(),
-    );
-}
-
-test "writeJsonEscaped: 빈 문자열" {
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    try writeJsonEscaped(w, "");
-    try std.testing.expectEqual(@as(usize, 0), aw.writer.buffered().len);
-}
-
-test "writeJsonEscaped: 일반 텍스트" {
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    try writeJsonEscaped(w, "hello world 123");
-    try std.testing.expectEqualStrings("hello world 123", aw.writer.buffered());
 }
 
 test "watch session re-resolves package entry changes in both graph ownership modes" {

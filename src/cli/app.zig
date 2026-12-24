@@ -209,6 +209,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
         .build => {
             const outdir = opts.outdir orelse "dist";
             const written = app_build.buildApp(allocator, io, .{
+                .failure = stderr,
                 .root = root,
                 .outdir = outdir,
                 .clean = opts.clean,
@@ -228,8 +229,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .asset_names = opts.asset_names,
                 .asset_inline_limit = opts.asset_inline_limit,
             }) catch |err| {
-                // The bundler has already printed what is wrong with the source.
-                if (err != error.BundleFailed) try stderr.print("zntc build: app build failed: {}\n", .{err});
+                // What is wrong with the source has been printed already.
+                if (err != error.BundleFailed) try stderr.print("zntc build: app build failed: {s}\n", .{lib.bundler.report.failure(err)});
                 std.process.exit(1);
             };
             try stderr.print("[build] wrote {d} files to {s}\n", .{ written, outdir });

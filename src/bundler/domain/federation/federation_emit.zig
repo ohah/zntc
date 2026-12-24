@@ -21,6 +21,7 @@ const types = @import("../types.zig");
 const federation = @import("federation.zig");
 const rt = @import("../emission/runtime/runtime_helpers.zig");
 const emitter = @import("../emission/emitter.zig");
+const string_escape = @import("../../../string_escape.zig");
 const mf_contract = @import("mf_contract.zig"); // P3-1 계약 검증 토대(P3-0)
 const semver = @import("../dependency/semver.zig"); // P3-2 shared 버전 호환 단일 소스
 
@@ -139,22 +140,22 @@ pub fn emitHostInit(
 
     // ── init prelude (멱등: runtime.init 자체 멱등) + 런타임 가드 정의 ──
     try out.appendSlice(allocator, "(function(){var R=globalThis." ++ MF_RUNTIME_GLOBAL ++ ";if(R&&R.init)R.init({\"name\":");
-    try emitter.appendJsonString(&out, allocator, mf.name orelse "host");
+    try string_escape.appendJsonString(&out, allocator, mf.name orelse "host");
     try out.appendSlice(allocator, ",\"remotes\":[");
     for (mf.remotes, 0..) |kv, i| {
         if (i > 0) try out.append(allocator, ',');
         const r = parseRemote(kv);
         try out.appendSlice(allocator, "{\"name\":");
-        try emitter.appendJsonString(&out, allocator, r.name);
+        try string_escape.appendJsonString(&out, allocator, r.name);
         try out.appendSlice(allocator, ",\"entry\":");
-        try emitter.appendJsonString(&out, allocator, r.entry);
+        try string_escape.appendJsonString(&out, allocator, r.entry);
         try out.append(allocator, '}');
     }
     // #2 (감사): shareStrategy 를 init 인자로 배선 — 표준
     // @module-federation/runtime 이 Options.shareStrategy 로 읽어 협상
     // 순서(version-first|loaded-first) 적용(D1 위임, zntc 자체 협상 X).
     try out.appendSlice(allocator, "],\"shareStrategy\":");
-    try emitter.appendJsonString(&out, allocator, mf.share_strategy);
+    try string_escape.appendJsonString(&out, allocator, mf.share_strategy);
     // P3-5: init 후 가드 정의(글로벌 — 모듈 스코프 재작성 코드가 호출).
     try out.appendSlice(allocator, "});" ++ GUARD_DEF ++ "})();");
 
@@ -175,7 +176,7 @@ pub fn emitHostInit(
         for (static_specs, 0..) |spec, si| {
             if (si > 0) try out.append(allocator, ',');
             try out.appendSlice(allocator, MF_GUARDED ++ "(");
-            try emitter.appendJsonString(&out, allocator, spec);
+            try string_escape.appendJsonString(&out, allocator, spec);
             try out.append(allocator, ')');
         }
         try out.appendSlice(allocator, "]).then(function(__mfm){");
@@ -751,7 +752,7 @@ pub fn wrapContainer(
 
 /// JSON 문자열 리터럴 — emitter.zig 단일 소스(metafile 과 공유, 0x08/
 /// 0x0C 포함 C0 전체 escape). 중립 모듈이라 circular import 없음.
-const appendJsonStr = emitter.appendJsonString;
+const appendJsonStr = string_escape.appendJsonString;
 
 /// mf-manifest.json (webpack/rspack MF 호환, `@module-federation/sdk@2.4.0`
 /// Manifest 타입 + runtime-core SnapshotHandler:161 필수필드 실측).

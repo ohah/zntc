@@ -20,6 +20,7 @@
 //! - references/swc/crates/swc_sourcemap/src/vlq.rs
 
 const std = @import("std");
+const string_escape = @import("../string_escape.zig");
 
 // ============================================================
 // VLQ Base64 인코딩 (D046)
@@ -378,9 +379,9 @@ pub const SourceMapBuilder = struct {
         }
 
         try self.buf.appendSlice(self.allocator, "\"file\":\"");
-        try self.buf.appendSlice(self.allocator, output_file);
+        try string_escape.appendEscaped(&self.buf, self.allocator, output_file);
         try self.buf.appendSlice(self.allocator, "\",\"sourceRoot\":\"");
-        try self.buf.appendSlice(self.allocator, self.source_root);
+        try string_escape.appendEscaped(&self.buf, self.allocator, self.source_root);
         try self.buf.appendSlice(self.allocator, "\",\"sources\":[");
 
         // sources 배열 (JSON 문자열 이스케이프 — \0 등 제어 문자 처리)
@@ -493,7 +494,7 @@ pub const SourceMapBuilder = struct {
 
     /// 문자열을 JSON 이스케이프하여 buf에 추가한다.
     fn appendJsonString(self: *SourceMapBuilder, s: []const u8) !void {
-        return appendJsonStringTo(self.allocator, &self.buf, s);
+        return string_escape.appendJsonString(&self.buf, self.allocator, s);
     }
 
     /// mappings 필드를 VLQ 인코딩.
@@ -548,32 +549,6 @@ pub const SourceMapBuilder = struct {
         }
     }
 };
-
-/// 문자열을 JSON 이스케이프하여 `buf`에 추가한다.
-/// `SourceMapBuilder.appendJsonString` 및 `FunctionMapBuilder.appendJson`에서 공유.
-pub fn appendJsonStringTo(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    try buf.appendSlice(allocator, "\\u00");
-                    const hex = "0123456789abcdef";
-                    try buf.append(allocator, hex[c >> 4]);
-                    try buf.append(allocator, hex[c & 0x0f]);
-                } else {
-                    try buf.append(allocator, c);
-                }
-            },
-        }
-    }
-    try buf.append(allocator, '"');
-}
 
 // ============================================================
 // 테스트

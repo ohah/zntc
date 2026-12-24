@@ -1018,9 +1018,9 @@ fn buildSourceMapComment(
     var json: std.ArrayList(u8) = .empty;
     defer json.deinit(allocator);
     try json.appendSlice(allocator, "{\"version\":3,\"sources\":[");
-    try sourcemap_mod.appendJsonStringTo(allocator, &json, filename);
+    try @import("../../string_escape.zig").appendJsonString(&json, allocator, filename);
     try json.appendSlice(allocator, "],\"sourcesContent\":[");
-    try sourcemap_mod.appendJsonStringTo(allocator, &json, source);
+    try @import("../../string_escape.zig").appendJsonString(&json, allocator, source);
     try json.appendSlice(allocator, "],\"mappings\":\"");
     try json.appendSlice(allocator, vlq_buf.items);
     try json.appendSlice(allocator, "\",\"names\":[]}");

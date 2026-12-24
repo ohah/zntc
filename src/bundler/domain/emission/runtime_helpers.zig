@@ -300,7 +300,7 @@ pub fn emitBundleRuntimeHelpers(
         if (options.react_refresh_runtime_dev_id) |rid| {
             try output.appendSlice(allocator, hmr_names.global);
             try output.appendSlice(allocator, ".__zntc_refresh_id=");
-            try parent.appendJsonString(output, allocator, rid);
+            try @import("../../../string_escape.zig").appendJsonString(output, allocator, rid);
             try output.appendSlice(allocator, ";\n");
         }
     } else if (options.react_refresh) {

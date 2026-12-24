@@ -3,6 +3,8 @@ const zntc_lib = @import("zntc_lib");
 
 const bundler_mod = zntc_lib.bundler;
 const publication = bundler_mod.publication;
+const error_report = bundler_mod.report;
+const Errors = error_report.Errors;
 const watch_scan = zntc_lib.server.watch_scan;
 const TrackedFileSet = zntc_lib.server.TrackedFileSet;
 const profile_mod = zntc_lib.profile;
@@ -337,7 +339,7 @@ const WatchReadyEvent = struct {
     /// (missing import 등 placeholder 처리된 partial build). 이전엔 worker 종료 — 잘못된 design.
     /// `success` 는 watch lifecycle 자체에 보존, errors 는 별도 노출. consumer (runServe) 가
     /// reportError 호출.
-    errors: ?[]const WatchRebuildEvent.ErrorEntry = null,
+    errors: Errors = .{},
     /// D105 PR-B-1: lazy 빌드의 미파싱 seed 절대경로 목록(`result.lazy_seed_paths` 소유권 이관).
     /// onReady 이벤트가 `lazySeeds: [{pathHash, path}]` 로 노출 → JS dev 서버 lazy 라우팅의 토대.
     /// null/빈 = lazy 아님. (rebuild 시 seed 변경 갱신은 PR-B-2 범위 — onReady 만 노출.)
@@ -362,13 +364,7 @@ const WatchReadyEvent = struct {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
         }
-        if (self.errors) |errs| {
-            for (errs) |e| {
-                allocator.free(e.file);
-                allocator.free(e.message);
-            }
-            allocator.free(errs);
-        }
+        self.errors.deinit(allocator);
         allocator.destroy(self);
     }
 };
@@ -457,7 +453,7 @@ const WatchRebuildEvent = struct {
     /// #3799 — bundler diagnostics 의 multi-error 보존. `@errorName(err)` 단일 문자열
     /// (`error_msg`) 와 달리 file path + message 둘 다 보존. caller (broadcastRebuildEvent)
     /// 가 우선 사용, 없으면 error_msg fallback.
-    errors: ?[]const ErrorEntry = null,
+    errors: Errors = .{},
     /// D105 PR-C-1: rebuild 의 lazy seed 절대경로 목록(`rebuild_result.lazy_seed_paths` 소유권 이관).
     /// onRebuild 이벤트가 `lazySeeds: [{pathHash, path}]` 로 노출 → dev 서버가 rebuild 중 새로
     /// 추가/제거된 동적 import seed 집합을 갱신(onReady 한정이던 PR-B-1 의 확장). onReady 와
@@ -473,15 +469,6 @@ const WatchRebuildEvent = struct {
     /// (#4675) ready 이벤트의 `css_modules` 와 같은 의미 — 이번 rebuild 기준 목록.
     /// JS 가 새로 import 한 CSS 에도 링크를 걸 수 있게 매 rebuild 마다 실어 보낸다.
     css_modules: ?[]const []const u8 = null,
-
-    /// #3799 — bundler diagnostics 의 1건. file/message 둘 다 native_alloc 으로 dupe.
-    const ErrorEntry = struct {
-        file: []const u8,
-        message: []const u8,
-        /// One-based line and zero-based byte column, as in a build result.
-        line: ?u32 = null,
-        column: ?u32 = null,
-    };
 
     fn deinit(self: *WatchRebuildEvent) void {
         if (self.cli) |cli| cli.finishDelivery();
@@ -499,13 +486,7 @@ const WatchRebuildEvent = struct {
         }
         if (self.updates) |upd| bundler_mod.BundleResult.ModuleDevCode.freeAll(upd, native_alloc);
         if (self.error_msg) |msg| native_alloc.free(msg);
-        if (self.errors) |errs| {
-            for (errs) |e| {
-                native_alloc.free(e.file);
-                native_alloc.free(e.message);
-            }
-            native_alloc.free(errs);
-        }
+        self.errors.deinit(native_alloc);
         if (self.lazy_seeds) |paths| {
             for (paths) |p| native_alloc.free(p);
             native_alloc.free(paths);
@@ -598,9 +579,7 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
     }
 
     // #3799 root-cause — errors: Array<{file, message}> (initial diagnostics 의 error 목록).
-    if (event.errors) |errs| {
-        setErrorsProp(env, js_event, errs);
-    }
+    setErrorsProp(env, js_event, event.errors);
 
     // (#4675) cssModules: string[] — 모듈 그래프에 들어온 CSS **소스** 경로.
     if (event.css_modules) |paths| setStringArrayProp(env, js_event, "cssModules", paths);
@@ -614,7 +593,9 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
 }
 
 /// `errors: Array<{file, message, line?, column?}>` of a ready or rebuild event.
-fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errs: []const WatchRebuildEvent.ErrorEntry) void {
+fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errors: Errors) void {
+    const errs = errors.items;
+    if (errs.len == 0) return;
     var js_errors: c.napi_value = undefined;
     if (c.napi_create_array_with_length(env, errs.len, &js_errors) != c.napi_ok) return;
     for (errs, 0..) |e, idx| {
@@ -802,9 +783,7 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
     }
     // #3799 root-cause — errors 는 success/false 두 분기에서 모두 채워질 수 있다. success=true
     // + errors 는 missing import 같은 partial build 시그널 (build 자체는 성공, output 있음).
-    if (event.errors) |errs| {
-        setErrorsProp(env, js_event, errs);
-    }
+    setErrorsProp(env, js_event, event.errors);
 
     // onRebuild(event) 호출
     var js_undefined: c.napi_value = undefined;
@@ -943,52 +922,6 @@ fn rescanWatchRootDirty(
     }
 }
 
-/// #3799 — `bundler.bundle()` 가 성공했지만 result.diagnostics 에 error severity 가 있으면
-/// `WatchRebuildEvent.errors` 로 변환. throw 케이스 (catch 분기) 는 별도 `error_msg` 사용.
-/// caller 가 entries 를 deinit 책임. 실패 (OOM 등) 시 null 반환.
-fn collectErrorsFromResult(
-    allocator: std.mem.Allocator,
-    result: *const bundler_mod.BundleResult,
-) ?[]const WatchRebuildEvent.ErrorEntry {
-    const diags = result.getDiagnostics();
-    var count: usize = 0;
-    for (diags) |d| {
-        if (d.severity == .@"error") count += 1;
-    }
-    if (count == 0) return null;
-    const entries = allocator.alloc(WatchRebuildEvent.ErrorEntry, count) catch return null;
-    var i: usize = 0;
-    var has_failed = false;
-    for (diags) |d| {
-        if (d.severity != .@"error") continue;
-        const file_dup = allocator.dupe(u8, d.file_path) catch {
-            has_failed = true;
-            break;
-        };
-        // An unresolved import is only recognizable with the name it was imported by.
-        const msg_dup = (if (d.suggestion) |s|
-            std.fmt.allocPrint(allocator, "{s} ({s})", .{ d.message, s })
-        else
-            allocator.dupe(u8, d.message)) catch {
-            allocator.free(file_dup);
-            has_failed = true;
-            break;
-        };
-        entries[i] = .{ .file = file_dup, .message = msg_dup, .line = d.line, .column = d.column };
-        i += 1;
-    }
-    if (has_failed) {
-        // 부분 free
-        for (entries[0..i]) |e| {
-            allocator.free(e.file);
-            allocator.free(e.message);
-        }
-        allocator.free(entries);
-        return null;
-    }
-    return entries;
-}
-
 /// Only copy names retained by the callback. Ready and full recovery need
 /// primary and asset names, incremental events only need asset names.
 /// Maps are sidecars, never part of either event's paths or byte count.
@@ -1100,7 +1033,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     var result = config.build(common.io(), &session, .{}) catch |err| {
         // 초기 빌드 실패 — rebuild 이벤트로 에러 전달
         const event = allocator.create(WatchRebuildEvent) catch return;
-        const err_name: [:0]const u8 = @errorName(err);
+        const err_name = error_report.failure(err);
         event.* = .{
             .success = false,
             .error_msg = allocator.dupe(u8, err_name) catch null,
@@ -1118,7 +1051,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
     // 실패 시 워치 스레드 진입 직전에 종료한다.
     var tracked = TrackedFileSet.init(allocator, common.io(), watch_hash_max_bytes) catch |err| {
         const event = allocator.create(WatchRebuildEvent) catch return;
-        const err_name: [:0]const u8 = @errorName(err);
+        const err_name = error_report.failure(err);
         event.* = .{ .success = false, .error_msg = allocator.dupe(u8, err_name) catch null };
         if (c.napi_call_threadsafe_function(async_data.rebuild_tsfn, @ptrCast(event), c.napi_tsfn_blocking) != c.napi_ok) {
             event.deinit();
@@ -1161,13 +1094,13 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
                 .bytes = report.bytes,
                 .outputs = report.paths,
                 .blocked = report.blocked,
-                .error_msg = if (report.blocked) result.describeErrors(allocator) catch null else null,
+                .error_msg = if (report.blocked) error_report.text(allocator, &result) catch null else null,
                 .output_error = report.failure,
                 .lazy_seeds = result.lazy_seed_paths,
                 .css_modules = takeCssModulePaths(&result),
                 // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
                 // success/lifecycle 영향 없음, consumer (runServe onReady) 가 reportError 처리.
-                .errors = if (result.hasErrors()) collectErrorsFromResult(allocator, &result) else null,
+                .errors = Errors.copy(allocator, &result) catch .{},
             };
             result.lazy_seed_paths = null;
         }
@@ -1341,7 +1274,7 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
             retry_output = true;
             // 재빌드 실패
             const event = allocator.create(WatchRebuildEvent) catch continue;
-            const err_name: [:0]const u8 = @errorName(err);
+            const err_name = error_report.failure(err);
             event.* = .{
                 .success = false,
                 .error_msg = allocator.dupe(u8, err_name) catch null,
@@ -1410,11 +1343,11 @@ fn watchWorkerThread(async_data: *WatchAsyncData) void {
         event.* = .{
             .success = !report.failed(),
             .graph_changed = full_reload and !report.failed(),
-            .error_msg = if (report.blocked) rebuild_result.describeErrors(allocator) catch null else null,
+            .error_msg = if (report.blocked) error_report.text(allocator, &rebuild_result) catch null else null,
             .output_error = report.failure,
             .bytes = report.bytes,
             // Compilation diagnostics and filesystem errors can coexist (#3799).
-            .errors = if (rebuild_result.hasErrors()) collectErrorsFromResult(allocator, &rebuild_result) else null,
+            .errors = Errors.copy(allocator, &rebuild_result) catch .{},
             .paths = report.paths,
             .primary_count = report.primary_count,
             .css_modules = takeCssModulePaths(&rebuild_result),

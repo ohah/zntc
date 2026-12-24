@@ -178,6 +178,25 @@ pub fn bundlerErrorCode(code: BundlerDiagnostic.ErrorCode) ?error_codes.Code {
     };
 }
 
+/// Why a build or a transform ended early: the code and an explanation, or only the name of
+/// an error that has no code.
+pub fn describeFailure(err: anyerror) [:0]const u8 {
+    const texts = @import("transformer/options.zig").TransformOptions;
+    return switch (err) {
+        error.StaticInitializerDynamicScope => coded(.static_initializer_dynamic_scope, texts.static_initializer_dynamic_scope_msg),
+        error.ArrowPrivateDynamicScope => coded(.arrow_private_dynamic_scope, texts.arrow_private_dynamic_scope_msg),
+        error.LoopDynamicScope => coded(.loop_dynamic_scope, texts.loop_dynamic_scope_msg),
+        error.GeneratorNativeLexicalResume => coded(.generator_native_lexical_resume, texts.generator_native_lexical_resume_msg),
+        error.GeneratorNativeLexicalNesting => coded(.generator_native_lexical_nesting, texts.generator_native_lexical_nesting_msg),
+        error.ClassHeritageEval => coded(.class_heritage_eval, texts.class_heritage_eval_msg),
+        else => @errorName(err),
+    };
+}
+
+fn coded(comptime code: error_codes.Code, comptime text: []const u8) [:0]const u8 {
+    return comptime std.fmt.comptimePrint("{s}: {s}", .{ code.format(), text });
+}
+
 // ─── 테스트 ───
 
 test "SourceInfo.getLineColumn: single line" {

@@ -103,20 +103,7 @@ const ErrorCode = error_codes.Code;
 /// 노출. unknown 은 Zig error name fallback.
 fn setLastErrorFromZigError(err: anyerror) void {
     const name = @errorName(err);
-    const mapped: ?ErrorCode = if (std.mem.eql(u8, name, "CodeSplittingRequiresESM"))
-        .splitting_requires_esm_format
-    else if (std.mem.eql(u8, name, "PreserveModulesRequiresESM"))
-        .preserve_modules_requires_esm_format
-    else if (std.mem.eql(u8, name, "InvalidEntryModule") or std.mem.eql(u8, name, "InvalidPath"))
-        .invalid_entry_path
-    else if (std.mem.eql(u8, name, "ModuleNotFound"))
-        .unresolved_import
-    else if (std.mem.eql(u8, name, "JsonParseError"))
-        .json_parse_error
-    else
-        null;
-
-    if (mapped) |code| {
+    if (ErrorCode.ofFailure(err)) |code| {
         setLastErrorDiag(code.message(), code.format(), code.help());
         return;
     }
@@ -199,29 +186,6 @@ fn parsePlatform(s: []const u8) ?Platform {
     return null;
 }
 
-/// JSON string literal 을 buf 에 직접 escape 처리해 추가 ("\"" 포함). RFC8259 §7
-/// 의 control char + quote + backslash escape. 외부 std.json.Stringify 의 *Io.Writer
-/// 요구가 ArrayList 와 호환 안 돼 작은 schema 직접 처리.
-fn appendJsonString(a: std.mem.Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(a, '"');
-    for (s) |c| switch (c) {
-        '"' => try buf.appendSlice(a, "\\\""),
-        '\\' => try buf.appendSlice(a, "\\\\"),
-        '\n' => try buf.appendSlice(a, "\\n"),
-        '\r' => try buf.appendSlice(a, "\\r"),
-        '\t' => try buf.appendSlice(a, "\\t"),
-        0x08 => try buf.appendSlice(a, "\\b"),
-        0x0c => try buf.appendSlice(a, "\\f"),
-        0x00...0x07, 0x0b, 0x0e...0x1f => {
-            var hex: [6]u8 = undefined;
-            const slice = std.fmt.bufPrint(&hex, "\\u{x:0>4}", .{c}) catch unreachable;
-            try buf.appendSlice(a, slice);
-        },
-        else => try buf.append(a, c),
-    };
-    try buf.append(a, '"');
-}
-
 /// options_json 을 파싱해 BundleOptions 의 일부 필드를 채운다. base 는 entry_points
 /// 설정된 기본값 (esm/browser). caller 가 entry_points 등 비-옵션 필드 미리 세팅.
 fn applyOptionsJson(
@@ -271,25 +235,11 @@ fn applyOptionsJson(
     if (o.sourcemap) |b| base.sourcemap.enable = b;
 }
 
-/// bundle() 결과의 fatal diagnostic 첫 번째를 last_error_msg 로 캡처 (있으면).
-/// ZNTC 표준 형식: `× [path: ]<message> [<code>][\n  hint: <suggestion>]`.
-/// caller 가 직후 arena.deinit 해도 메시지는 wasm_alloc 으로 dupe 되어 안전.
+/// bundle() 결과의 가장 중요한 진단을 last_error_msg 로 캡처 (있으면).
 fn captureDiagnostic(result: *const BundleResult) void {
-    if (bundler_mod.publication.primaryDiagnostic(result)) |diagnostic| {
-        const d = diagnostic.*;
-        clearLastError();
-        // CLI/app 진단과 동일하게 ZNTCxxxx 코드 노출(이전엔 enum tag 이름).
-        const tag_name = if (zntc_lib.rich_diagnostic.bundlerErrorCode(d.code)) |zc| zc.format() else @tagName(d.code);
-        last_error_msg = if (d.file_path.len > 0 and d.suggestion != null)
-            std.fmt.allocPrint(wasm_alloc, "× {s}: {s} [{s}]\n  hint: {s}", .{ d.file_path, d.message, tag_name, d.suggestion.? }) catch null
-        else if (d.file_path.len > 0)
-            std.fmt.allocPrint(wasm_alloc, "× {s}: {s} [{s}]", .{ d.file_path, d.message, tag_name }) catch null
-        else if (d.suggestion) |s|
-            std.fmt.allocPrint(wasm_alloc, "× {s} [{s}]\n  hint: {s}", .{ d.message, tag_name, s }) catch null
-        else
-            std.fmt.allocPrint(wasm_alloc, "× {s} [{s}]", .{ d.message, tag_name }) catch null;
-        return;
-    }
+    const message = (bundler_mod.report.headline(wasm_alloc, result) catch null) orelse return;
+    clearLastError();
+    last_error_msg = message;
 }
 
 /// build() — VFS entry path + 옵션 JSON 으로 bundler.bundle() 호출.
@@ -414,16 +364,16 @@ const ChunkJson = struct {
         const a = self.allocator;
         if (self.buf.items.len > 1) try self.buf.append(a, ',');
         try self.buf.appendSlice(a, "{\"path\":");
-        try appendJsonString(a, &self.buf, file.path);
+        try zntc_lib.string_escape.appendJsonString(&self.buf, a, file.path);
         try self.buf.appendSlice(a, ",\"code\":");
         if (file.kind == .asset and !std.unicode.utf8ValidateSlice(file.contents)) {
             // The transport must preserve arbitrary bytes, including invalid UTF-8.
             const encoder = std.base64.standard.Encoder;
             const data = try a.alloc(u8, encoder.calcSize(file.contents.len));
-            try appendJsonString(a, &self.buf, encoder.encode(data, file.contents));
+            try zntc_lib.string_escape.appendJsonString(&self.buf, a, encoder.encode(data, file.contents));
             try self.buf.appendSlice(a, ",\"encoding\":\"base64\"");
         } else {
-            try appendJsonString(a, &self.buf, file.contents);
+            try zntc_lib.string_escape.appendJsonString(&self.buf, a, file.contents);
         }
         if (file.kind == .asset) try self.buf.appendSlice(a, ",\"kind\":\"asset\"");
         if (file.kind == .sourcemap) try self.buf.appendSlice(a, ",\"kind\":\"sourcemap\"");

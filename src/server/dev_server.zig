@@ -19,7 +19,7 @@ const ErrorState = server_events.ErrorState;
 pub const SseSink = server_events.SseSink;
 const SseClients = server_events.SseClients;
 pub const EventType = server_events.EventType;
-const writeJsonEscaped = server_events.writeJsonEscaped;
+const writeJsonEscaped = lib.string_escape.writeEscaped;
 
 /// 0.16: `std.fs.File.DeprecatedWriter` 제거. critical 진단/배너는 io 가 없는
 /// 경로(thread 진입 전 init 등)에서도 찍어야 하므로, io 불필요한
@@ -1665,29 +1665,7 @@ pub const DevServer = struct {
         defer result.deinit(self.allocator);
 
         if (result.hasErrors()) {
-            const diags = result.getDiagnostics();
-            self.reportBuildErrors(&result);
-
-            var msg: std.ArrayList(u8) = .empty;
-            defer msg.deinit(self.allocator);
-            // 0.16: ArrayList.writer 제거 → ArrayList.print(gpa, ...) 직접 사용.
-            try msg.print(self.allocator, "// ZNTC Bundle Error\n", .{});
-            for (diags) |d| {
-                try msg.print(self.allocator, "// [{s}] {s}: {s}\n", .{
-                    @tagName(d.severity),
-                    d.file_path,
-                    d.message,
-                });
-            }
-            try msg.print(self.allocator, "console.error('ZNTC: bundle failed, see server logs');\n", .{});
-
-            try request.respond(msg.items, .{
-                .status = .internal_server_error,
-                .extra_headers = &js_headers,
-            });
-
-            self.routineLog("  500 {s} (bundle errors)\n", .{abs_entry});
-            return;
+            return self.respondBuildError(request, &result, abs_entry);
         }
         self.error_state.clear(self.io, self.allocator);
         self.ws_clients.broadcast(self.io, "{\"type\":\"clear-error\"}");
@@ -1767,7 +1745,7 @@ pub const DevServer = struct {
     }
 
     fn reportBuildErrors(self: *DevServer, result: *const BundleResult) void {
-        const overlay = result.overlayErrors(self.allocator) orelse return;
+        const overlay = lib.bundler.report.overlay(self.allocator, result) catch return;
         defer self.allocator.free(overlay);
         self.error_state.setCopy(self.io, self.allocator, overlay) catch {};
         self.ws_clients.broadcast(self.io, overlay);
@@ -1786,17 +1764,18 @@ pub const DevServer = struct {
     /// PR-3b-iii: serveBundle/serveLazyChunk 공용 — 빌드 에러를 진단 주석 JS 로 응답한다
     /// (브라우저가 console.error 로 표면화). overlay/WS 브로드캐스트도 수행.
     fn respondBuildError(self: *DevServer, request: *http.Server.Request, result: *BundleResult, label: []const u8) !void {
-        const diags = result.getDiagnostics();
         self.reportBuildErrors(result);
 
-        var msg: std.ArrayList(u8) = .empty;
-        defer msg.deinit(self.allocator);
-        try msg.print(self.allocator, "// ZNTC Bundle Error\n", .{});
-        for (diags) |d| {
-            try msg.print(self.allocator, "// [{s}] {s}: {s}\n", .{ @tagName(d.severity), d.file_path, d.message });
-        }
-        try msg.print(self.allocator, "console.error('ZNTC: bundle failed, see server logs');\n", .{});
-        try request.respond(msg.items, .{ .status = .internal_server_error, .extra_headers = &js_headers });
+        const reason = try lib.bundler.report.text(self.allocator, result);
+        defer self.allocator.free(reason);
+        var msg: std.Io.Writer.Allocating = .init(self.allocator);
+        defer msg.deinit();
+        const w = &msg.writer;
+        try w.writeAll("// ZNTC Bundle Error\n");
+        var lines = std.mem.splitScalar(u8, reason, '\n');
+        while (lines.next()) |line| try w.print("// [error] {s}\n", .{line});
+        try w.writeAll("console.error('ZNTC: bundle failed, see server logs');\n");
+        try request.respond(w.buffered(), .{ .status = .internal_server_error, .extra_headers = &js_headers });
         self.routineLog("  500 {s} (bundle errors)\n", .{label});
     }
 
