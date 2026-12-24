@@ -311,23 +311,12 @@ pub fn buildDecorateClassMemberCall(
 
     // arg3: "methodName" 또는 computed key expression
     const key_node = self.ast.getNode(md.key);
-    const key_string = if (key_node.tag == .computed_property_key)
+    const key_string = switch (key_node.tag) {
         // computed key: [expr] → 그대로 expression 전달
-        key_node.data.unary.operand
-    else blk: {
-        // 일반 key: identifier/string → 따옴표로 감싼 문자열 리터럴
-        const key_text = self.ast.getText(key_node.data.string_ref);
-        var quoted_buf: [256]u8 = undefined;
-        quoted_buf[0] = '"';
-        const copy_len = @min(key_text.len, quoted_buf.len - 2);
-        @memcpy(quoted_buf[1 .. 1 + copy_len], key_text[0..copy_len]);
-        quoted_buf[1 + copy_len] = '"';
-        const quoted_span = try self.ast.addString(quoted_buf[0 .. 2 + copy_len]);
-        break :blk try self.ast.addNode(.{
-            .tag = .string_literal,
-            .span = quoted_span,
-            .data = .{ .string_ref = quoted_span },
-        });
+        .computed_property_key => key_node.data.unary.operand,
+        // 이미 값인 이름은 그대로 쓴다. 멤버도 계속 쓰는 노드라 복사한다.
+        .string_literal, .numeric_literal, .bigint_literal => try self.ast.addNode(key_node),
+        else => try self.wrapInStringLiteral(self.ast.getText(key_node.data.string_ref)),
     };
 
     // arg4: kind (1=method, 2=property) — string_table에 숫자 텍스트 저장

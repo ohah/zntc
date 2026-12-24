@@ -1054,8 +1054,14 @@ fn classBodyNeedsNameForStatics(self: *Transformer, body_idx: NodeIndex, lowers_
         const member = self.ast.getNode(@fromBackingInt(@intCast(self.ast.extra_data.items[body.data.list.start + i])));
         switch (member.tag) {
             .static_block => if (self.options.unsupported.class_static_block) return true,
-            .property_definition => if (lowers_static_fields and
-                (self.readU32(member.data.extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static) != 0) return true,
+            .property_definition => {
+                const extra = member.data.extra;
+                if (!lowers_static_fields or (self.readU32(extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static) == 0) continue;
+                // 대입으로 낮출 때 초기값 없는 `static x: T` 는 아무 문장도 만들지 않는다.
+                const assigns_nothing = !self.options.use_define_for_class_fields and
+                    self.readNodeIdx(extra, ast_mod.PropertyExtra.init).isNone() and self.readU32(extra, ast_mod.PropertyExtra.deco_len) == 0;
+                if (!assigns_nothing) return true;
+            },
             else => {},
         }
     }

@@ -695,11 +695,9 @@ pub fn Members(comptime Transformer: type) type {
                 return classifyComputedAccessorProperty(self, cm, private_names, key_idx, init_idx, is_static, member.span, span);
             }
 
-            const raw_key = self.ast.getText(key_node.span);
-            const bare_name = stripQuotes(raw_key);
-
-            const storage_name_owned = try std.fmt.allocPrint(self.allocator, "#_{s}_acc", .{bare_name});
-            try cm.synthesized_private_names.append(self.allocator, storage_name_owned);
+            // `accessor 'a-b'` 나 `accessor 5` 의 이름은 변수 이름이 될 수 없다.
+            const is_literal = key_node.tag == .string_literal or key_node.tag == .numeric_literal or key_node.tag == .bigint_literal;
+            const storage_name_owned = try accessorStorageName(self, cm, if (is_literal) "" else self.ast.getText(key_node.span));
             const storage_span = try self.ast.addString(storage_name_owned);
 
             const pfi = PrivateFieldInfo{
@@ -715,7 +713,7 @@ pub fn Members(comptime Transformer: type) type {
                 try cm.instance_inits.append(self.allocator, .{ .private_field = idx });
             }
 
-            const getter_idx = try buildAccessorGetter(self, key_node.span, storage_span, is_static, span);
+            const getter_idx = try buildAccessorGetter(self, try copyAccessorKey(self, key_node), storage_span, is_static, span);
             try cm.accessors.append(self.allocator, .{
                 .member_idx = getter_idx,
                 .is_static = is_static,
@@ -725,7 +723,7 @@ pub fn Members(comptime Transformer: type) type {
                 .member_span = member.span,
             });
 
-            const setter = try buildAccessorSetter(self, key_node.span, storage_span, is_static, span);
+            const setter = try buildAccessorSetter(self, try copyAccessorKey(self, key_node), storage_span, is_static, span);
             try cm.accessors.append(self.allocator, .{
                 .member_idx = setter.method,
                 .generated_setter_parameter = setter.parameter,
@@ -764,8 +762,7 @@ pub fn Members(comptime Transformer: type) type {
             }
 
             const bare_private = orig_name[1..]; // "x" (# 제거)
-            const storage_name_owned = try std.fmt.allocPrint(self.allocator, "#_{s}_acc", .{bare_private});
-            try cm.synthesized_private_names.append(self.allocator, storage_name_owned);
+            const storage_name_owned = try accessorStorageName(self, cm, bare_private);
             const storage_span = try self.ast.addString(storage_name_owned);
 
             const pfi = PrivateFieldInfo{
@@ -925,12 +922,29 @@ pub fn Members(comptime Transformer: type) type {
             return self.buildSetterMethodWithHandles(computed_key, assign_target, is_static, span);
         }
 
-        /// `"foo"` / `'foo'` → `foo` (따옴표 제거). 따옴표 없으면 원본 반환.
-        fn stripQuotes(s: []const u8) []const u8 {
-            if (s.len >= 2 and (s[0] == '"' or s[0] == '\'') and s[s.len - 1] == s[0]) {
-                return s[1 .. s.len - 1];
+        /// 자동 접근자의 값을 담을 private 이름. `accessor x`, `static accessor x`, `accessor #x` 가
+        /// 한 클래스에 같이 있을 수 있어 겹치면 번호를 붙인다. `cm` 이 문자열을 소유한다.
+        fn accessorStorageName(self: *Transformer, cm: *ClassifiedMembers, base: []const u8) Transformer.Error![]const u8 {
+            var name = try std.fmt.allocPrint(self.allocator, "#_{s}_acc", .{base});
+            errdefer self.allocator.free(name);
+            var suffix: usize = 2;
+            while (for (cm.synthesized_private_names.items) |known| {
+                if (std.mem.eql(u8, known, name)) break true;
+            } else false) : (suffix += 1) {
+                const next = try std.fmt.allocPrint(self.allocator, "#_{s}{d}_acc", .{ base, suffix });
+                self.allocator.free(name);
+                name = next;
             }
-            return s;
+            try cm.synthesized_private_names.append(self.allocator, name);
+            return name;
+        }
+
+        /// getter 와 setter 가 하나씩 갖는 이름. 따옴표나 숫자로 쓴 이름은 그 모양 그대로다.
+        fn copyAccessorKey(self: *Transformer, key: Node) Transformer.Error!NodeIndex {
+            return switch (key.tag) {
+                .string_literal, .numeric_literal, .bigint_literal => self.ast.addNode(key),
+                else => es_helpers.makePropertyNameFromSpan(self, key.span),
+            };
         }
 
         /// `this.#storage` — private_field_expression 태그 필수 (static_member_expression으로 만들면
@@ -958,24 +972,22 @@ pub fn Members(comptime Transformer: type) type {
 
         fn buildAccessorGetter(
             self: *Transformer,
-            key_span: Span,
+            getter_key: NodeIndex,
             storage_span: Span,
             is_static: bool,
             span: Span,
         ) Transformer.Error!NodeIndex {
             const return_expr = try makePrivateFieldAccess(self, storage_span, span);
-            const getter_key = try es_helpers.makePropertyNameFromSpan(self, key_span);
             return self.buildGetterMethod(getter_key, return_expr, is_static, span);
         }
 
         fn buildAccessorSetter(
             self: *Transformer,
-            key_span: Span,
+            setter_key: NodeIndex,
             storage_span: Span,
             is_static: bool,
             span: Span,
         ) Transformer.Error!GeneratedSetterHandles {
-            const setter_key = try es_helpers.makePropertyNameFromSpan(self, key_span);
             const assign_target = try makePrivateFieldAccess(self, storage_span, span);
             return self.buildSetterMethodWithHandles(setter_key, assign_target, is_static, span);
         }
@@ -1084,6 +1096,9 @@ pub fn Members(comptime Transformer: type) type {
             }
             self.current_scope = output_scope;
             defer self.current_scope = source_scope;
+            const saved_temps = self.static_initializer_temps;
+            defer self.static_initializer_temps = saved_temps;
+            self.static_initializer_temps = @import("../class_strict_context.zig").initializerTemps(self, output_scope, null);
             const static_ctx = try es_helpers.enterStaticInitContext(self, class_name_span);
             defer es_helpers.leaveStaticInitContext(self, static_ctx);
             return buildStaticFieldDefineProperty(self, obj, key_idx, init_idx, span);

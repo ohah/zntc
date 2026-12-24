@@ -302,6 +302,8 @@ pub fn classifyClassMember(
         return;
     }
 
+    if (member.tag == .accessor_property) try collectFieldDecorators(self, member_idx, ctx.member_decorators);
+
     // 기타 멤버 (static_block, accessor_property 등): 그대로 방문
     const new_member = try self.visitNode(@fromBackingInt(@intCast(raw_idx)));
     if (!new_member.isNone()) {
@@ -322,24 +324,13 @@ pub fn classifyPropertyDefinition(
 ) Error!void {
     const class_members = ctx.class_members;
     const field_assignments = ctx.field_assignments;
-    const member_decorators = ctx.member_decorators;
     const me = member.data.extra;
     const flags = self.readU32(me, ast_mod.PropertyExtra.flags);
     const is_static = (flags & ast_mod.PropertyFlags.is_static) != 0;
     const type_only = (flags & ast_mod.PropertyFlags.type_only) != 0;
 
     // decorator 수집 (experimental decorators — 경로와 무관하게 한 번만)
-    if (self.options.experimental_decorators) {
-        const deco_start = self.readU32(me, ast_mod.PropertyExtra.deco_start);
-        const deco_len = self.readU32(me, ast_mod.PropertyExtra.deco_len);
-        if (deco_len > 0) {
-            const key_idx = self.readNodeIdx(me, ast_mod.PropertyExtra.key);
-            const new_key = (try es_helpers.makeLegacyDecoratorComputedKeyRef(self, key_idx)) orelse
-                try self.visitNode(key_idx);
-            const empty: ast_mod.NodeList = .{ .start = 0, .len = 0 };
-            try self.collectMemberDecorators(member_decorators, deco_start, deco_len, empty, new_key, is_static, 2, empty, @fromBackingInt(@intCast(raw_idx)));
-        }
-    }
+    try collectFieldDecorators(self, @fromBackingInt(raw_idx), ctx.member_decorators);
     // The type-only field itself emits nothing.
     if (self.options.strip_types and type_only) return;
 
@@ -667,6 +658,24 @@ pub fn orderMembersForDecoration(members: []MemberDecoratorInfo) void {
             return !a.is_static and b.is_static;
         }
     }.before);
+}
+
+/// experimentalDecorators: 필드(`x`)와 자동 접근자(`accessor x`)의 decorator 를 수집한다. 자동 접근자는
+/// 프로토타입의 getter/setter 라서 메서드처럼 descriptor 를 넘긴다.
+pub fn collectFieldDecorators(self: anytype, member_idx: NodeIndex, list: *std.ArrayList(MemberDecoratorInfo)) Error!void {
+    if (!self.options.experimental_decorators) return;
+    const member = self.ast.getNode(member_idx);
+    const extra = member.data.extra;
+    const deco_len = self.readU32(extra, ast_mod.PropertyExtra.deco_len);
+    if (deco_len == 0) return;
+    const deco_start = self.readU32(extra, ast_mod.PropertyExtra.deco_start);
+    const is_static = self.readU32(extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static != 0;
+    const key_idx = self.readNodeIdx(extra, ast_mod.PropertyExtra.key);
+    const new_key = (try es_helpers.makeLegacyDecoratorComputedKeyRef(self, key_idx)) orelse
+        try self.visitNode(key_idx);
+    const empty: ast_mod.NodeList = .{ .start = 0, .len = 0 };
+    const kind: u32 = if (member.tag == .accessor_property) 1 else 2;
+    try self.collectMemberDecorators(list, deco_start, deco_len, empty, new_key, is_static, kind, empty, member_idx);
 }
 
 /// experimentalDecorators: member/parameter decorator를 수집하여 MemberDecoratorInfo에 저장.

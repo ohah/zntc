@@ -86,6 +86,25 @@ fn attachClassNameWrite(self: *Transformer, node: NodeIndex, raw_id: u32, scope:
     };
 }
 
+/// `@d(() => C) class C {}` moves the decorator next to the wrapper's own `var C`,
+/// so what named the declared class names that variable now.
+fn rebindReferences(self: *Transformer, root: NodeIndex, from: u32, to: u32) Error!void {
+    if (from == to) return;
+    const nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
+    defer self.allocator.free(nodes);
+    for (nodes) |raw| {
+        const idx: NodeIndex = @fromBackingInt(raw);
+        const found = self.semantic_editor.?.referenceForNode(idx) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.debug.panic("class decorator lost its source Reference: {s}", .{@errorName(err)}),
+        };
+        const reference = found orelse continue;
+        if (reference.flags.declare or @backingInt(reference.symbol_id) != from) continue;
+        try self.rebindOutputReference(idx, to);
+        try self.trackExactOutputReference(idx, to);
+    }
+}
+
 fn generatedLetBinding(self: *Transformer, declaration_idx: NodeIndex) NodeIndex {
     const declaration = self.ast.getNode(declaration_idx);
     if (declaration.tag != .variable_declaration) std.debug.panic("Stage 3 generated local is not a variable declaration", .{});
@@ -1313,6 +1332,10 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
         const inner_symbol_id = self.getSymbolIdAt(inner_binding) orelse
             std.debug.panic("Stage 3 class wrapper binding has no exact SymbolId", .{});
         try attachClassNameWrite(self, return_name, inner_symbol_id, arrow_scope);
+        if (!class_name_origin.isNone() and !class_decorators_declaration.isNone()) {
+            if (self.getSymbolIdAt(class_name_origin)) |outer_symbol_id|
+                try rebindReferences(self, class_decorators_declaration, outer_symbol_id, inner_symbol_id);
+        }
         if (class_name_write_refs.items.len > 0) {
             if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 class reassign has no output scope", .{});
             for (class_name_write_refs.items) |reference| {
@@ -1968,7 +1991,8 @@ fn isPlainAutoAccessor(self: *Transformer, member_idx: NodeIndex) bool {
     if (member.tag != .accessor_property) return false;
     const pe = member.data.extra;
     if ((self.readU32(pe, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_declare) != 0) return false;
-    return self.readU32(pe, ast_mod.PropertyExtra.deco_len) == 0;
+    // A legacy decorator receives the property descriptor, as on a getter.
+    return self.options.experimental_decorators or self.readU32(pe, ast_mod.PropertyExtra.deco_len) == 0;
 }
 
 /// A member with no runtime trace. A legacy decorator on a `declare` field still
@@ -2052,6 +2076,9 @@ pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx:
         const decorated_key = try memoizeComputedMemberKey(self, if (computed) try self.visitNode(key) else key, true, false);
         const getter = try self.buildGetterMethod(decorated_key.key, try makeThisPrivateField(self, storage_span), is_static, member.span);
         if (self.semantic_edit_enabled) _ = try self.addGeneratedFunctionScope(class_scope, getter);
+        const getter_extra = self.ast.getNode(getter).data.extra;
+        self.ast.extra_data.items[getter_extra + ast_mod.MethodExtra.deco_start] = self.readU32(pe, ast_mod.PropertyExtra.deco_start);
+        self.ast.extra_data.items[getter_extra + ast_mod.MethodExtra.deco_len] = self.readU32(pe, ast_mod.PropertyExtra.deco_len);
         try members.append(self.allocator, getter);
 
         // Carry the exact producer identity through the setter's computed key.

@@ -546,7 +546,10 @@ pub fn visitAccessorProperty(self: *Transformer, node: Node) Error!NodeIndex {
             new_value = try styled_components_mod.wrapStyledTagInExpr(self, new_value, key_name);
         }
     }
-    const new_decos = try self.visitExtraList(.{ .start = self.readU32(e, 3), .len = self.readU32(e, 4) });
+    const new_decos = if (self.options.experimental_decorators)
+        NodeList{ .start = 0, .len = 0 }
+    else
+        try self.visitExtraList(.{ .start = self.readU32(e, 3), .len = self.readU32(e, 4) });
     return self.addExtraNode(.accessor_property, node.span, &.{
         @backingInt(new_key), @backingInt(new_value), self.readU32(e, 2),
         new_decos.start,      new_decos.len,

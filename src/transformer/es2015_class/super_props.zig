@@ -39,7 +39,7 @@ pub fn SuperProps(comptime Transformer: type) type {
             const temp_producer_id = self.temp_producer_id_by_counter.get(temp_counter_index) orelse
                 std.debug.panic("super temp has no allocator producer ID", .{});
             const binding = if (self.semantic_edit_enabled and self.state_machine_depth == 0) blk: {
-                const owner_scope = self.nearestVarScope(self.current_scope);
+                const owner_scope = @import("../class_strict_context.zig").temporaryScope(self);
                 const symbol_id = producer_symbol_id orelse
                     (try self.reserveSyntheticTempSymbolForProducerInScope(
                         temp_producer_id,

@@ -1532,30 +1532,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
                             @fromBackingInt(@intCast(raw_idx)),
                         );
                     }
-                } else if (member.tag == .property_definition) {
-                    // property decorator
-                    const pe = member.data.extra;
-                    const flags = self.readU32(pe, PropertyExtra.flags);
-                    const is_static = (flags & ast_mod.PropertyFlags.is_static) != 0;
-                    const deco_start = self.readU32(pe, PropertyExtra.deco_start);
-                    const deco_len = self.readU32(pe, PropertyExtra.deco_len);
-                    if (deco_len > 0) {
-                        const key_idx: NodeIndex = self.readNodeIdx(pe, PropertyExtra.key);
-                        const new_key = (try es_helpers.makeLegacyDecoratorComputedKeyRef(self, key_idx)) orelse
-                            try self.visitNode(key_idx);
-                        const empty: NodeList = .{ .start = 0, .len = 0 };
-                        try self.collectMemberDecorators(
-                            &member_decos,
-                            deco_start,
-                            deco_len,
-                            empty,
-                            new_key,
-                            is_static,
-                            2,
-                            empty,
-                            @fromBackingInt(@intCast(raw_idx)),
-                        );
-                    }
+                } else if (member.tag == .property_definition or member.tag == .accessor_property) {
+                    try @import("transformer/class_member_helpers.zig").collectFieldDecorators(self, @fromBackingInt(raw_idx), &member_decos);
                 }
             }
 
