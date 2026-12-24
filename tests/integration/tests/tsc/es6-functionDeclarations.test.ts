@@ -46,7 +46,7 @@ describe('TSC: es6/functionDeclarations', () => {
     );
   });
   test('FunctionDeclaration3_es6', async () => {
-    await expectPass(
+    await expectError(
       `function f(yield = yield) {
 }`,
       [],

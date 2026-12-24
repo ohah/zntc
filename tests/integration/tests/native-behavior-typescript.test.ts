@@ -14,7 +14,42 @@ const modes = [
   ['--target=es5', '--bundle', '--minify'],
 ];
 
+// The one group built without `--experimental-decorators`.
+const standardDecorators = 'standard class decorators that name their class';
+
 const programs: Record<string, [source: string, expected: string][]> = {
+  'names shared by types, values and keywords': [
+    [
+      'namespace A{export interface I{v:number}export type N=number}class A{v:A.N=1}const a:A.I=new A();console.log(a.v)',
+      '1',
+    ],
+    ['namespace A.B{export type T=1}enum A{x=4}console.log(A.x)', '4'],
+    [
+      'namespace N{export type T=1;export namespace M{export interface I{}}}import T=N.T;import I=N.M.I;const x:T=1;const y:I={};console.log(x,typeof y)',
+      '1 object',
+    ],
+    ['namespace N{export const v={a:2}}import A=N.v;import a=A.a;console.log(a)', '2'],
+    ['import type {A} from "./missing";function A(){return 1}const b:A=A();console.log(b)', '1'],
+    ['import {type A} from "./missing";class A{x=2}console.log(new A().x)', '2'],
+    ['import type A=require("./missing");let A=3;console.log(A)', '3'],
+    [
+      'class C{async:number=1;static:string="s";get?:number;set!:number;static static:number=2;static async<T>(v:T){return v}}const c=new C();console.log(c.async,c.static,C.static,C.async(5))',
+      '1 s 2 5',
+    ],
+    [
+      'class C{constructor(public readonly:number,private readonly async=2){}sum(){return this.readonly+this.async}}console.log(new C(1).sum())',
+      '3',
+    ],
+    [
+      'class C{static bare:number;static set:number=1}const D=class{static bare:number};console.log("bare" in C,C.set,"bare" in D)',
+      'false 1 false',
+    ],
+    [
+      'const t:boolean=true;const f=t?(1):(x:number)=>x;const g=t?(x:number):number=>x+1:0;const h=t?[(x:number):number=>x*2]:[];console.log(f,(g as any)(1),h[0](3))',
+      '1 2 6',
+    ],
+    ['type async=number;type of<T>=T;const a:async=1,b:of<string>="b";console.log(a,b)', '1 b'],
+  ],
   'class heritage runs before computed keys': [
     [
       'const l:any[]=[];const h=(v?:any)=>(l.push("h"),v||Object),k=(n="m")=>(l.push("k"+n),n);const O={get P(){l.push("P");return class{x=1}}};let q=1;class A extends h(){[k()]=1}console.log(l+"",new A().m)',
@@ -199,6 +234,62 @@ const programs: Record<string, [source: string, expected: string][]> = {
       '1 2',
     ],
   ],
+  'legacy decorators on accessor fields and quoted names': [
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};class C{@d("a")accessor b=1;@d("s")static accessor b=2;@d("q")accessor "x-y"=3;@d("n")accessor 5=4;@d("m")m(){}}const c:any=new C();console.log(l.join(),c.b,(C as any).b,c["x-y"],c[5])',
+      'a:object:b:function,q:object:x-y:function,n:object:5:function,m:object:m:undefined,s:function:b:function 1 2 3 4',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};const w=(t:any,k:any,p:any)=>({...p,get(){return p.get.call(this)+100}});class C{@w accessor b=1;@w static accessor s=1}const c=new C();c.b=5;C.s=7;console.log(c.b,C.s)',
+      '105 107',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};const f=(x:string)=>{l.push(x);return x};class C{[f("m")](){}@d("a")accessor [f("k")]=1;@d("b")static accessor [f("s")]=2}const c:any=new C();console.log(l.join(),c.k,(C as any).s)',
+      'm,k,s,a:object:k:function,b:function:s:function 1 2',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};class B{}@(d as any)("c")class C extends B{@d("a")accessor b=1;constructor(){super();this.b++}}console.log(l.join(),new C().b)',
+      'a:object:b:function,c:function:undefined:undefined 2',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};class C{@d("a")"q-k"(){}@d("b")5(){}@d("c")"p-q"=1;@d("e")6=2;@d("g")0x10(){}}console.log(l.join())',
+      'a:object:q-k:undefined,b:object:5:undefined,c:object:p-q:undefined,e:object:6:undefined,g:object:16:undefined',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any,p?:any)=>{l.push(n+":"+typeof t+":"+String(k)+":"+typeof p?.get)};class C{accessor #b=1;accessor b=2;static accessor b=3;accessor "x-y"=4;accessor x_y=5;g(){return this.#b}}const c:any=new C();c["x-y"]++;console.log(c.g(),c.b,(C as any).b,c["x-y"],c.x_y)',
+      '1 2 3 5 5',
+    ],
+    [
+      'const l:any[]=[];const d=(n:string)=>(t:any,k:any)=>{l.push(k.length)};class C{@d("a")nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn(){}}console.log(l.join())',
+      '300',
+    ],
+  ],
+  [standardDecorators]: [
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f};@d(()=>C)class C{static a=1}console.log(d.f()===C,C.a)',
+      'true 1',
+    ],
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f;return class extends c{z=1}};@d(()=>C)class C{}console.log(d.f()===C,(new C() as any).z)',
+      'true 1',
+    ],
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f};@d({v:()=>C})class C{static p:number;static q=(C.p=2)}console.log(d.f.v()===C,C.p)',
+      'true 2',
+    ],
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f};function g(){@d(()=>{const D=C;return D})class C{}return d.f()===C}console.log(g())',
+      'true',
+    ],
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f};@d(()=>{let C=5;return C})class C{}console.log(d.f())',
+      '5',
+    ],
+    [
+      'const d:any=(f:any)=>(c:any)=>{d.f=f};@d(()=>C)export class C{m(){return C}}console.log(d.f()===C,new C().m()===C)',
+      'true true',
+    ],
+  ],
   'decorators run in tsc order': [
     [
       'const l=[];const d=(n:string)=>{l.push("e:"+n);return (...a:any[])=>{l.push("a:"+n);}};@d("c1")@d("c2")class A{@d("i1")a=1;@d("s1")static b=(l.push("sb"),2);@d("m1")m(@d("p1")x:any,@d("p2")y:any){}@d("sm")static sm(){}static{l.push("blk")}@d("g")get g(){return 1}constructor(@d("cp")z:any){}@d("i2")c=1;static q=l.push("q")}console.log(l.join())',
@@ -259,7 +350,7 @@ describe('TypeScript programs behave as tsc output does', () => {
               const args = [
                 input,
                 ...mode,
-                '--experimental-decorators',
+                ...(group === standardDecorators ? [] : ['--experimental-decorators']),
                 '--use-define-for-class-fields=false',
               ];
               const build = await run(ZNTC_BIN, [...args, '-o', output], dir);

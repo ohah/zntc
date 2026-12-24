@@ -483,7 +483,8 @@ exports[`TSC: es6/for-ofStatements for-of47 1`] = `
 "//@target: ES6
 var x,y;
 var array = [{ x: "", y: true }];
-var E = /* @__PURE__ */ ((E) => {E[E["x"]=0]="x";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["x"]=0]="x";return E;})(E || {});
 for ({ x, y:y=E.x } of array) {
 	x;
 	y;
@@ -495,7 +496,8 @@ exports[`TSC: es6/for-ofStatements for-of48 1`] = `
 "//@target: ES6
 var x,y;
 var array = [{ x: "", y: true }];
-var E = /* @__PURE__ */ ((E) => {E[E["x"]=0]="x";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["x"]=0]="x";return E;})(E || {});
 for ({ x, y:y=E.x } of array) {
 	x;
 	y;

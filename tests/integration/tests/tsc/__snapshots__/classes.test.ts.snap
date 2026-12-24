@@ -134,7 +134,7 @@ class G extends A {
 `;
 
 exports[`TSC: classes classAbstractInAModule 1`] = `
-"var M;((_M) => {class A {
+"var M;(function(_M) {"use strict";class A {
 }_M.A=A;class B extends A {
 }_M.B=B;})(M || (M = {}));
 new M.A();
@@ -250,36 +250,6 @@ class G {
 class H {
 	// error -- not declared abstract
 }
-"
-`;
-
-exports[`TSC: classes classAbstractMergedDeclaration 1`] = `
-"class CM {
-}
-class MC {
-}
-class CI {
-}
-class IC {
-}
-class CC1 {
-}
-class CC1 {
-}
-class CC2 {
-}
-class CC2 {
-}
-new CM();
-new MC();
-new CI();
-new IC();
-new CC1();
-new CC2();
-new DCI();
-new DIC();
-new DCC1();
-new DCC2();
 "
 `;
 
@@ -448,24 +418,9 @@ exports[`TSC: classes classAndInterfaceWithSameName 1`] = `
 "class C {
 	foo;
 }
-var M;((_M) => {class D {
+var M;(function(_M) {"use strict";class D {
 	bar;
 }})(M || (M = {}));
-"
-`;
-
-exports[`TSC: classes classAndVariableWithSameName 1`] = `
-"class C {
-	foo;
-}
-// error
-var C = "";
-// error
-var M;((_M) => {class D {
-	// error
-	bar;
-}var D = 1;})(M || (M = {}));
-// error
 "
 `;
 
@@ -686,18 +641,18 @@ exports[`TSC: classes classExtendsItselfIndirectly2 1`] = `
 	foo;
 }
 // error
-var M;((_M) => {class D extends C {
+var M;(function(_M) {"use strict";class D extends C {
 	bar;
 }_M.D=D;})(M || (M = {}));
-var N;((_N) => {class E extends M.D {
+var N;(function(_N) {"use strict";class E extends M.D {
 	baz;
 }_N.E=E;})(N || (N = {}));
-var O;((_O) => {class C2 extends Q.E2 {
+var O;(function(_O) {"use strict";class C2 extends Q.E2 {
 	foo;
-}let P;((_P) => {// error
+}let P;(function(_P) {"use strict";// error
 class D2 extends C2 {
 	bar;
-}_P.D2=D2;})(P || (P = {}));let Q;((_Q) => {class E2 extends P.D2 {
+}_P.D2=D2;})(P || (P = {}));let Q;(function(_Q) {"use strict";class E2 extends P.D2 {
 	baz;
 }_Q.E2=E2;})(Q || (Q = {}));})(O || (O = {}));
 "
@@ -731,7 +686,7 @@ exports[`TSC: classes classExtendsShadowedConstructorFunction 1`] = `
 "class C {
 	foo;
 }
-var M;((_M) => {var C = 1;class D extends C {
+var M;(function(_M) {"use strict";var C = 1;class D extends C {
 	// error, C must evaluate to constructor function
 	bar;
 }})(M || (M = {}));
@@ -953,7 +908,7 @@ exports[`TSC: classes classExpression 1`] = `
 };
 var y = { foo: class C2 {
 } };
-var M;((_M) => {var z = class C4 {
+var M;(function(_M) {"use strict";var z = class C4 {
 };})(M || (M = {}));
 "
 `;
@@ -1065,15 +1020,15 @@ exports[`TSC: classes classWithStaticFieldInParameterInitializer.2 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 class C {
 }
-((b = class extends C {
+((b=class extends C {
 	static x = 1;
 }) => {
 	var C;
 })();
 const x = "";
-((b = class extends C {
+((b=class extends C {
 	static x = 1;
-}, d = x) => {
+}, d=x) => {
 	var x;
 })();
 "
@@ -1083,15 +1038,15 @@ exports[`TSC: classes classWithStaticFieldInParameterInitializer.3 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 class C {
 }
-((b = class extends C {
+((b=class extends C {
 	static x = 1;
 }) => {
 	var C;
 })();
 const x = "";
-((b = class extends C {
+((b=class extends C {
 	static x = 1;
-}, d = x) => {
+}, d=x) => {
 	var x;
 })();
 "
@@ -1099,7 +1054,7 @@ const x = "";
 
 exports[`TSC: classes classWithStaticFieldInParameterInitializer 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
-((b = class {
+((b=class {
 	static x = 1;
 }) => {
 })();
@@ -1275,31 +1230,6 @@ class C {
 	}
 }
 console.log(_C__1);
-"
-`;
-
-exports[`TSC: classes classStaticBlock16 1`] = `
-"let getX;
-class C {
-	#x = 1;
-	constructor(x) {
-		this.#x = x;
-	}
-	static {
-		// getX has privileged access to #x
-		getX = (obj) => obj.#x;
-		getY = (obj) => obj.#y;
-	}
-}
-let getY;
-class D {
-	#y = 1;
-	static {
-		// getY has privileged access to y
-		getX = (obj) => obj.#x;
-		getY = (obj) => obj.#y;
-	}
-}
 "
 `;
 
@@ -1769,7 +1699,7 @@ var d = new D(1);
 // error
 var e = new E(1);
 // error
-var Generic;((_Generic) => {class C {
+var Generic;(function(_Generic) {"use strict";class C {
 	constructor(x) {
 		this.x = x;
 	}
@@ -1817,8 +1747,7 @@ class BaseC {
 }
 class DerivedA extends BaseA {
 	constructor(x) {
-		super(x);
-		this.x = x;
+		super(x),this.x = x,this;
 	}
 	createInstance() {
 		new DerivedA(5);
@@ -1832,8 +1761,7 @@ class DerivedA extends BaseA {
 }
 class DerivedB extends BaseB {
 	constructor(x) {
-		super(x);
-		this.x = x;
+		super(x),this.x = x,this;
 	}
 	createInstance() {
 		new DerivedB(7);
@@ -1850,8 +1778,7 @@ class DerivedB extends BaseB {
 class DerivedC extends BaseC {
 	// error
 	constructor(x) {
-		super(x);
-		this.x = x;
+		super(x),this.x = x,this;
 	}
 	createInstance() {
 		new DerivedC(9);
@@ -2067,8 +1994,7 @@ exports[`TSC: classes classConstructorParametersAccessibility3 1`] = `
 }
 class Derived extends Base {
 	constructor(p) {
-		super(p);
-		this.p = p;
+		super(p),this.p = p,this;
 		this.p;
 		// OK
 	}
@@ -2076,26 +2002,6 @@ class Derived extends Base {
 var d;
 d.p;
 // public, OK
-"
-`;
-
-exports[`TSC: classes classWithTwoConstructorDefinitions 1`] = `
-"class C {
-	constructor() {
-	}
-	// error
-	constructor(x) {
-	}
-	// error
-}
-class D {
-	constructor(x) {
-	}
-	// error
-	constructor(x,y) {
-	}
-	// error
-}
 "
 `;
 
@@ -2290,8 +2196,7 @@ class C extends A {
 	// This is the usual behavior of readonly properties:
 	// if one is redeclared in a base class, then it can be assigned to.
 	constructor(x) {
-		super(x);
-		this.x = x;
+		super(x),this.x = x,this;
 		this.x = 1;
 	}
 }
@@ -2304,8 +2209,7 @@ class D {
 // Fails, can't redeclare readonly property
 class E extends D {
 	constructor(x) {
-		super(x);
-		this.x = x;
+		super(x),this.x = x,this;
 		this.x = 1;
 	}
 }
@@ -2453,14 +2357,12 @@ class Derived extends Base {
 class Derived2 extends Base {
 	constructor(y) {
 		var a = 1;
-		super();
-		this.y = y;
+		super(),this.y = y,this;
 	}
 }
 class Derived3 extends Base {
 	constructor(y) {
-		super();
-		this.y = y;
+		super(),this.y = y,this;
 		var a = 1;
 	}
 }
@@ -2543,15 +2445,13 @@ class Derived extends Base {
 }
 class Derived2 extends Base {
 	constructor(a) {
-		super(this);
-		this.a = a;
+		super(this),this.a = a,this;
 		// error
 	}
 }
 class Derived3 extends Base {
 	constructor(a) {
-		super(() => this);
-		this.a = a;
+		super(() => this),this.a = a,this;
 		// error
 	}
 }
@@ -2559,8 +2459,7 @@ class Derived4 extends Base {
 	constructor(a) {
 		super(function() {
 			return this;
-		});
-		this.a = a;
+		}),this.a = a,this;
 		// ok
 	}
 }
@@ -2680,7 +2579,7 @@ class DerivedWithArrowFunction extends Base {
 class DerivedWithArrowFunctionParameter extends Base {
 	prop = true;
 	constructor() {
-		const lambda = (param = this) => {
+		const lambda = (param=this) => {
 		};
 		super();
 	}
@@ -3100,20 +2999,18 @@ class DerivedInIf extends Object {
 class DerivedInBlockWithProperties extends Object {
 	prop = 1;
 	constructor(paramProp=2) {
-		this.paramProp = paramProp;
 		{
-			super();
+			super(),this.paramProp = paramProp,this;
 		}
 	}
 }
 class DerivedInConditionalWithProperties extends Object {
 	prop = 1;
 	constructor(paramProp=2) {
-		this.paramProp = paramProp;
 		if (Math.random()) {
-			super(1);
+			super(1),this.paramProp = paramProp,this;
 		} else {
-			super(0);
+			super(0),this.paramProp = paramProp,this;
 		}
 	}
 }
@@ -3128,8 +3025,7 @@ class Sub extends Base {
 	constructor(p) {
 		console.log("hi");
 		// should emit before super
-		super();
-		this.p = p;
+		super(),this.p = p,this;
 	}
 	field = 0;
 }
@@ -3139,8 +3035,7 @@ class Test extends Base {
 	constructor(p) {
 		1;
 		// should emit before super
-		super();
-		this.p = p;
+		super(),this.p = p,this;
 		this.prop = 1;
 	}
 }
@@ -3154,8 +3049,7 @@ class Sub extends Base {
 	// @ts-ignore
 	constructor(p) {
 		console.log("hi");
-		super();
-		this.p = p;
+		super(),this.p = p,this;
 	}
 	field = 0;
 }
@@ -3164,8 +3058,7 @@ class Test extends Base {
 	// @ts-ignore
 	constructor(p) {
 		1;
-		super();
-		this.p = p;
+		super(),this.p = p,this;
 		this.prop = 1;
 	}
 }
@@ -3486,7 +3379,7 @@ class C {
 	foo;
 	static bar;
 }
-((_C) => {_C.y=C.bar;})(C || (C = {}));
+(function(_C) {"use strict";_C.y=C.bar;})(C || (C = {}));
 // error
 "
 `;
@@ -3500,7 +3393,7 @@ class C {
 class D extends C {
 	baz;
 }
-((_D) => {_D.y=D.bar;})(D || (D = {}));
+(function(_D) {"use strict";_D.y=D.bar;})(D || (D = {}));
 // error
 "
 `;
@@ -4124,14 +4017,14 @@ class C {
 	static foo;
 	static bar;
 }
-((_C) => {_C.f=C.foo;_C.b=// OK
+(function(_C) {"use strict";_C.f=C.foo;_C.b=// OK
 C.bar;})(C || (C = {}));
 // error
 "
 `;
 
 exports[`TSC: classes genericSetterInClassType 1`] = `
-"var Generic;((_Generic) => {class C {
+"var Generic;(function(_Generic) {"use strict";class C {
 	get y() {
 		return 1;
 	}
@@ -4187,7 +4080,7 @@ var r3 = r.a;
 `;
 
 exports[`TSC: classes instancePropertiesInheritedIntoClassType 1`] = `
-"var NonGeneric;((_NonGeneric) => {class C {
+"var NonGeneric;(function(_NonGeneric) {"use strict";class C {
 	x;
 	get y() {
 		return 1;
@@ -4205,7 +4098,7 @@ exports[`TSC: classes instancePropertiesInheritedIntoClassType 1`] = `
 	e;
 }var d = new D(1, 2);var r = d.fn();var r2 = r.x;var r3 = r.y;r.y = 4;var r6 = d.y();})(NonGeneric || (NonGeneric = {}));
 // error
-var Generic;((_Generic) => {class C {
+var Generic;(function(_Generic) {"use strict";class C {
 	x;
 	get y() {
 		return null;
@@ -4227,7 +4120,7 @@ var Generic;((_Generic) => {class C {
 `;
 
 exports[`TSC: classes instancePropertyInClassType 1`] = `
-"var NonGeneric;((_NonGeneric) => {class C {
+"var NonGeneric;(function(_NonGeneric) {"use strict";class C {
 	x;
 	get y() {
 		return 1;
@@ -4243,7 +4136,7 @@ exports[`TSC: classes instancePropertyInClassType 1`] = `
 	}
 }var c = new C(1, 2);var r = c.fn();var r2 = r.x;var r3 = r.y;r.y = 4;var r6 = c.y();})(NonGeneric || (NonGeneric = {}));
 // error
-var Generic;((_Generic) => {class C {
+var Generic;(function(_Generic) {"use strict";class C {
 	x;
 	get y() {
 		return null;
@@ -4263,7 +4156,7 @@ var Generic;((_Generic) => {class C {
 `;
 
 exports[`TSC: classes staticPropertyNotInClassType 1`] = `
-"var NonGeneric;((_NonGeneric) => {class C {
+"var NonGeneric;(function(_NonGeneric) {"use strict";class C {
 	fn() {
 		return this;
 	}
@@ -4278,12 +4171,12 @@ exports[`TSC: classes staticPropertyNotInClassType 1`] = `
 	}
 	static foo;
 	// not reflected in class type
-}let C;((_C) => {_C.bar="";})(C || (C = {}));// not reflected in class type
+}(function(_C) {"use strict";_C.bar="";})(C || (C = {}));// not reflected in class type
 var c = new C(1, 2);var r = c.fn();var r4 = c.foo;// error
 var r5 = c.bar;// error
 var r6 = c.x;})(NonGeneric || (NonGeneric = {}));
 // error
-var Generic;((_Generic) => {class C {
+var Generic;(function(_Generic) {"use strict";class C {
 	fn() {
 		return this;
 	}
@@ -4298,7 +4191,7 @@ var Generic;((_Generic) => {class C {
 	}
 	static foo;
 	// not reflected in class type
-}let C;((_C2) => {_C2.bar="";})(C || (C = {}));// not reflected in class type
+}(function(_C2) {"use strict";_C2.bar="";})(C || (C = {}));// not reflected in class type
 var c = new C(1, "");var r = c.fn();var r4 = c.foo;// error
 var r5 = c.bar;// error
 var r6 = c.x;})(Generic || (Generic = {}));
@@ -4352,7 +4245,7 @@ var d6 = new D(1);
 `;
 
 exports[`TSC: classes classWithConstructors 1`] = `
-"var NonGeneric;((_NonGeneric) => {class C {
+"var NonGeneric;(function(_NonGeneric) {"use strict";class C {
 	constructor(x) {
 	}
 }var c = new C();// error
@@ -4368,7 +4261,7 @@ class D extends C2 {
 var d2 = new D(1);// ok
 var d3 = new D("");})(NonGeneric || (NonGeneric = {}));
 // ok
-var Generics;((_Generics) => {class C {
+var Generics;(function(_Generics) {"use strict";class C {
 	constructor(x) {
 	}
 }var c = new C();// error
@@ -4432,12 +4325,12 @@ var r3 = r.foo;
 `;
 
 exports[`TSC: classes constructorHasPrototypeProperty 1`] = `
-"var NonGeneric;((_NonGeneric) => {class C {
+"var NonGeneric;(function(_NonGeneric) {"use strict";class C {
 	foo;
 }class D extends C {
 	bar;
 }var r = C.prototype;r.foo;var r2 = D.prototype;r2.bar;})(NonGeneric || (NonGeneric = {}));
-var Generic;((_Generic) => {class C {
+var Generic;(function(_Generic) {"use strict";class C {
 	foo;
 	bar;
 }class D extends C {
@@ -5820,36 +5713,6 @@ exports[`TSC: classes privateNameAccessors 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNameAccessorsAccess 1`] = `
-"class A2 {
-	get #prop() {
-		return "";
-	}
-	set #prop(param) {
-	}
-	constructor() {
-		console.log(this.#prop);
-		let a = this;
-		a.#prop;
-		function foo() {
-			a.#prop;
-		}
-	}
-}
-new A2().#prop;
-// Error
-function foo() {
-	new A2().#prop;
-	// Error
-}
-class B2 {
-	m() {
-		new A2().#prop;
-	}
-}
-"
-`;
-
 exports[`TSC: classes privateNameAccessorsCallExpression 1`] = `
 "class A {
 	get #fieldFunc() {
@@ -5880,75 +5743,9 @@ exports[`TSC: classes privateNameAccessorsCallExpression 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNameAccessorssDerivedClasses 1`] = `
-"class Base {
-	get #prop() {
-		return 123;
-	}
-	static method(x) {
-		console.log(x.#prop);
-	}
-}
-class Derived extends Base {
-	static method(x) {
-		console.log(x.#prop);
-	}
-}
-"
-`;
-
 exports[`TSC: classes privateNameAmbientNoImplicitAny 1`] = `
 "class B {
 	#prop;
-}
-"
-`;
-
-exports[`TSC: classes privateNameAndAny 1`] = `
-"class A {
-	#foo = true;
-	static #baz = 10;
-	static #m() {
-	}
-	method(thing) {
-		thing.#foo;
-		// OK
-		thing.#m();
-		thing.#baz;
-		thing.#bar;
-		// Error
-		thing.#foo();
-	}
-	methodU(thing) {
-		thing.#foo;
-		thing.#m();
-		thing.#baz;
-		thing.#bar;
-		thing.#foo();
-	}
-	methodN(thing) {
-		thing.#foo;
-		thing.#m();
-		thing.#baz;
-		thing.#bar;
-		thing.#foo();
-	}
-}
-;
-"
-`;
-
-exports[`TSC: classes privateNameAndIndexSignature 1`] = `
-"class A {
-	#foo = 3;
-	["#bar"] = this["#bar"];
-	// Error (private identifiers should not prevent circularity checking for computeds)
-	constructor(message) {
-		this.#f = 3;
-		// Error (index signatures do not implicitly declare private names)
-		this["#foo"] = 3;
-		// Okay (type has index signature and "#foo" does not collide with private identifier #foo)
-	}
 }
 "
 `;
@@ -5978,29 +5775,6 @@ exports[`TSC: classes privateNameAndStaticInitializer 1`] = `
 	#foo = 1;
 	static inst = new A();
 	#prop = 2;
-}
-"
-`;
-
-exports[`TSC: classes privateNameBadAssignment 1`] = `
-"exports.#nope = 1;
-// Error (outside class body)
-function A() {
-}
-A.prototype.#no = 2;
-// Error (outside class body)
-class B {
-}
-B.#foo = 3;
-// Error (outside class body)
-class C {
-	#bar = 6;
-	constructor() {
-		exports.#bar = 6;
-		// Error
-		this.#foo = 3;
-		// Error (undeclared)
-	}
 }
 "
 `;
@@ -6181,476 +5955,6 @@ class C {
 "
 `;
 
-exports[`TSC: classes privateNameDuplicateField 1`] = `
-"function Field() {
-	// Error
-	class A_Field_Field {
-		#foo = "foo";
-		#foo = "foo";
-	}
-	// Error
-	class A_Field_Method {
-		#foo = "foo";
-		#foo() {
-		}
-	}
-	// Error
-	class A_Field_Getter {
-		#foo = "foo";
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Field_Setter {
-		#foo = "foo";
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_Field_StaticField {
-		#foo = "foo";
-		static #foo = "foo";
-	}
-	// Error
-	class A_Field_StaticMethod {
-		#foo = "foo";
-		static #foo() {
-		}
-	}
-	// Error
-	class A_Field_StaticGetter {
-		#foo = "foo";
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Field_StaticSetter {
-		#foo = "foo";
-		static set #foo(value) {
-		}
-	}
-}
-function Method() {
-	// Error
-	class A_Method_Field {
-		#foo() {
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_Method_Method {
-		#foo() {
-		}
-		#foo() {
-		}
-	}
-	// Error
-	class A_Method_Getter {
-		#foo() {
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Method_Setter {
-		#foo() {
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_Method_StaticField {
-		#foo() {
-		}
-		static #foo = "foo";
-	}
-	// Error
-	class A_Method_StaticMethod {
-		#foo() {
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_Method_StaticGetter {
-		#foo() {
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Method_StaticSetter {
-		#foo() {
-		}
-		static set #foo(value) {
-		}
-	}
-}
-function Getter() {
-	// Error
-	class A_Getter_Field {
-		get #foo() {
-			return "";
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_Getter_Method {
-		get #foo() {
-			return "";
-		}
-		#foo() {
-		}
-	}
-	// Error
-	class A_Getter_Getter {
-		get #foo() {
-			return "";
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	//OK
-	class A_Getter_Setter {
-		get #foo() {
-			return "";
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_Getter_StaticField {
-		get #foo() {
-			return "";
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_Getter_StaticMethod {
-		get #foo() {
-			return "";
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_Getter_StaticGetter {
-		get #foo() {
-			return "";
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Getter_StaticSetter {
-		get #foo() {
-			return "";
-		}
-		static set #foo(value) {
-		}
-	}
-}
-function Setter() {
-	// Error
-	class A_Setter_Field {
-		set #foo(value) {
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_Setter_Method {
-		set #foo(value) {
-		}
-		#foo() {
-		}
-	}
-	// OK
-	class A_Setter_Getter {
-		set #foo(value) {
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Setter_Setter {
-		set #foo(value) {
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_Setter_StaticField {
-		set #foo(value) {
-		}
-		static #foo = "foo";
-	}
-	// Error
-	class A_Setter_StaticMethod {
-		set #foo(value) {
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_Setter_StaticGetter {
-		set #foo(value) {
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_Setter_StaticSetter {
-		set #foo(value) {
-		}
-		static set #foo(value) {
-		}
-	}
-}
-function StaticField() {
-	// Error
-	class A_StaticField_Field {
-		static #foo = "foo";
-		#foo = "foo";
-	}
-	// Error
-	class A_StaticField_Method {
-		static #foo = "foo";
-		#foo() {
-		}
-	}
-	// Error
-	class A_StaticField_Getter {
-		static #foo = "foo";
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticField_Setter {
-		static #foo = "foo";
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_StaticField_StaticField {
-		static #foo = "foo";
-		static #foo = "foo";
-	}
-	// Error
-	class A_StaticField_StaticMethod {
-		static #foo = "foo";
-		static #foo() {
-		}
-	}
-	// Error
-	class A_StaticField_StaticGetter {
-		static #foo = "foo";
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticField_StaticSetter {
-		static #foo = "foo";
-		static set #foo(value) {
-		}
-	}
-}
-function StaticMethod() {
-	// Error
-	class A_StaticMethod_Field {
-		static #foo() {
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_StaticMethod_Method {
-		static #foo() {
-		}
-		#foo() {
-		}
-	}
-	// Error
-	class A_StaticMethod_Getter {
-		static #foo() {
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticMethod_Setter {
-		static #foo() {
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_StaticMethod_StaticField {
-		static #foo() {
-		}
-		static #foo = "foo";
-	}
-	// Error
-	class A_StaticMethod_StaticMethod {
-		static #foo() {
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_StaticMethod_StaticGetter {
-		static #foo() {
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticMethod_StaticSetter {
-		static #foo() {
-		}
-		static set #foo(value) {
-		}
-	}
-}
-function StaticGetter() {
-	// Error
-	class A_StaticGetter_Field {
-		static get #foo() {
-			return "";
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_StaticGetter_Method {
-		static get #foo() {
-			return "";
-		}
-		#foo() {
-		}
-	}
-	// Error
-	class A_StaticGetter_Getter {
-		static get #foo() {
-			return "";
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticGetter_Setter {
-		static get #foo() {
-			return "";
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_StaticGetter_StaticField {
-		static get #foo() {
-			return "";
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_StaticGetter_StaticMethod {
-		static get #foo() {
-			return "";
-		}
-		static #foo() {
-		}
-	}
-	// Error
-	class A_StaticGetter_StaticGetter {
-		static get #foo() {
-			return "";
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// OK
-	class A_StaticGetter_StaticSetter {
-		static get #foo() {
-			return "";
-		}
-		static set #foo(value) {
-		}
-	}
-}
-function StaticSetter() {
-	// Error
-	class A_StaticSetter_Field {
-		static set #foo(value) {
-		}
-		#foo = "foo";
-	}
-	// Error
-	class A_StaticSetter_Method {
-		static set #foo(value) {
-		}
-		#foo() {
-		}
-	}
-	// Error
-	class A_StaticSetter_Getter {
-		static set #foo(value) {
-		}
-		get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticSetter_Setter {
-		static set #foo(value) {
-		}
-		set #foo(value) {
-		}
-	}
-	// Error
-	class A_StaticSetter_StaticField {
-		static set #foo(value) {
-		}
-		static #foo = "foo";
-	}
-	// Error
-	class A_StaticSetter_StaticMethod {
-		static set #foo(value) {
-		}
-		static #foo() {
-		}
-	}
-	// OK
-	class A_StaticSetter_StaticGetter {
-		static set #foo(value) {
-		}
-		static get #foo() {
-			return "";
-		}
-	}
-	// Error
-	class A_StaticSetter_StaticSetter {
-		static set #foo(value) {
-		}
-		static set #foo(value) {
-		}
-	}
-}
-"
-`;
-
 exports[`TSC: classes privateNameEmitHelpers 1`] = `
 "export class C {
 	#a = 1;
@@ -6666,7 +5970,8 @@ exports[`TSC: classes privateNameEmitHelpers 1`] = `
 `;
 
 exports[`TSC: classes privateNameEnum 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["#x"]=0]="#x";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["#x"]=0]="#x";return E;})(E || {});
 "
 `;
 
@@ -6790,21 +6095,6 @@ exports[`TSC: classes privateNameFieldClassExpression 1`] = `
 	#foo2 = class Foo {
 		static otherClass = 123;
 	};
-}
-"
-`;
-
-exports[`TSC: classes privateNameFieldDerivedClasses 1`] = `
-"class Base {
-	#prop = 123;
-	static method(x) {
-		console.log(x.#prop);
-	}
-}
-class Derived extends Base {
-	static method(x) {
-		console.log(x.#prop);
-	}
 }
 "
 `;
@@ -6950,16 +6240,6 @@ exports[`TSC: classes privateNameFieldUnaryMutation 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNameImplicitDeclaration 1`] = `
-"class C {
-	constructor() {
-		/** @type {string} */
-		this.#x;
-	}
-}
-"
-`;
-
 exports[`TSC: classes privateNameInInExpressionUnused 1`] = `
 "class Foo {
 	#unused;
@@ -6986,29 +6266,6 @@ exports[`TSC: classes privateNameInLhsReceiverExpression 1`] = `
 			#x = 1;
 			s = "prop";
 		}().s].#y += 1;
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameInObjectLiteral-3 1`] = `""`;
-
-exports[`TSC: classes privateNameJsBadAssignment 1`] = `
-"exports.#nope = 1;
-// Error (outside class body)
-function A() {
-}
-A.prototype.#no = 2;
-// Error (outside class body)
-class B {
-}
-B.#foo = 3;
-// Error (outside class body)
-class C {
-	#bar = 6;
-	constructor() {
-		this.#foo = 3;
-		// Error (undeclared)
 	}
 }
 "
@@ -7051,34 +6308,6 @@ exports[`TSC: classes privateNameMethod 1`] = `
 		// Error
 		this.#method();
 		// Error
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameMethodAccess 1`] = `
-"class A2 {
-	#method() {
-		return "";
-	}
-	constructor() {
-		console.log(this.#method);
-		let a = this;
-		a.#method();
-		function foo() {
-			a.#method();
-		}
-	}
-}
-new A2().#method();
-// Error
-function foo() {
-	new A2().#method();
-	// Error
-}
-class B2 {
-	m() {
-		new A2().#method();
 	}
 }
 "
@@ -7160,27 +6389,6 @@ exports[`TSC: classes privateNameMethodCallExpression 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNameMethodClassExpression 1`] = `
-"const C = class {
-	#field = this.#method();
-	#method() {
-		return 42;
-	}
-	static getInstance() {
-		return new C();
-	}
-	getField() {
-		return this.#field;
-	}
-};
-console.log(C.getInstance().getField());
-C.getInstance().#method;
-// Error
-C.getInstance().#field;
-// Error
-"
-`;
-
 exports[`TSC: classes privateNameMethodInStaticFieldInit 1`] = `
 "class C {
 	static s = new C().#method();
@@ -7189,23 +6397,6 @@ exports[`TSC: classes privateNameMethodInStaticFieldInit 1`] = `
 	}
 }
 console.log(C.s);
-"
-`;
-
-exports[`TSC: classes privateNameMethodsDerivedClasses 1`] = `
-"class Base {
-	#prop() {
-		return 123;
-	}
-	static method(x) {
-		console.log(x.#prop());
-	}
-}
-class Derived extends Base {
-	static method(x) {
-		console.log(x.#prop());
-	}
-}
 "
 `;
 
@@ -7278,47 +6469,6 @@ exports[`TSC: classes privateNameNestedClassNameConflict 1`] = `
 		}
 	}
 }
-"
-`;
-
-exports[`TSC: classes privateNameNestedMethodAccess 1`] = `
-"class C {
-	#foo = 42;
-	#bar() {
-		new C().#baz;
-	}
-	get #baz() {
-		return 42;
-	}
-	m() {
-		return class D {
-			#bar() {
-			}
-			constructor() {
-				new C().#foo;
-				new C().#bar;
-				// Error
-				new C().#baz;
-				new D().#bar;
-			}
-			n(x) {
-				x.#foo;
-				x.#bar;
-				x.#unknown;
-				// Error
-			}
-		};
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameNotAccessibleOutsideDefiningClass 1`] = `
-"class A {
-	#foo = 3;
-}
-new A().#foo = 4;
-// Error
 "
 `;
 
@@ -7429,38 +6579,6 @@ class B extends A {
 		this.#foo = "some string";
 	}
 }
-"
-`;
-
-exports[`TSC: classes privateNamesAndGenericClasses-2 1`] = `
-"class C {
-	#foo;
-	#bar() {
-		return this.#foo;
-	}
-	constructor(t) {
-		this.#foo = t;
-		t = this.#bar();
-	}
-	set baz(t) {
-		this.#foo = t;
-	}
-	get baz() {
-		return this.#foo;
-	}
-}
-let a = new C(3);
-let b = new C("hello");
-a.baz = 5;
-// OK
-const x = a.baz;
-// OK
-a.#foo;
-// Error
-a = b;
-// Error
-b = a;
-// Error
 "
 `;
 
@@ -7757,68 +6875,6 @@ exports[`TSC: classes privateNamesIncompatibleModifiersJs 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNamesInGenericClasses 1`] = `
-"class C {
-	#foo;
-	#method() {
-		return this.#foo;
-	}
-	get #prop() {
-		return this.#foo;
-	}
-	set #prop(value) {
-		this.#foo = value;
-	}
-	bar(x) {
-		return x.#foo;
-	}
-	// OK
-	bar2(x) {
-		return x.#method();
-	}
-	// OK
-	bar3(x) {
-		return x.#prop;
-	}
-	// OK
-	baz(x) {
-		return x.#foo;
-	}
-	// OK
-	baz2(x) {
-		return x.#method;
-	}
-	// OK
-	baz3(x) {
-		return x.#prop;
-	}
-	// OK
-	quux(x) {
-		return x.#foo;
-	}
-	// OK
-	quux2(x) {
-		return x.#method;
-	}
-	// OK
-	quux3(x) {
-		return x.#prop;
-	}
-	// OK
-}
-a.#foo;
-// Error
-a.#method;
-// Error
-a.#prop;
-// Error
-a = b;
-// Error
-b = a;
-// Error
-"
-`;
-
 exports[`TSC: classes privateNamesInNestedClasses-1 1`] = `
 "class A {
 	#foo = "A's #foo";
@@ -7870,19 +6926,6 @@ exports[`TSC: classes privateNamesInNestedClasses-2 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNamesInterfaceExtendingClass 1`] = `
-"class C {
-	#prop;
-	func(x) {
-		x.#prop = 123;
-	}
-}
-function func(x) {
-	x.#prop = 123;
-}
-"
-`;
-
 exports[`TSC: classes privateNameStaticAccessors 1`] = `
 "class A1 {
 	static get #prop() {
@@ -7899,36 +6942,6 @@ exports[`TSC: classes privateNameStaticAccessors 1`] = `
 		// Error
 		console.log(A1.#prop);
 		console.log(A1.#roProp);
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameStaticAccessorsAccess 1`] = `
-"class A2 {
-	static get #prop() {
-		return "";
-	}
-	static set #prop(param) {
-	}
-	constructor() {
-		console.log(A2.#prop);
-		let a = A2;
-		a.#prop;
-		function foo() {
-			a.#prop;
-		}
-	}
-}
-A2.#prop;
-// Error
-function foo() {
-	A2.#prop;
-	// Error
-}
-class B2 {
-	m() {
-		A2.#prop;
 	}
 }
 "
@@ -7959,23 +6972,6 @@ exports[`TSC: classes privateNameStaticAccessorsCallExpression 1`] = `
 	}
 	static getClass() {
 		return A;
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameStaticAccessorssDerivedClasses 1`] = `
-"class Base {
-	static get #prop() {
-		return 123;
-	}
-	static method(x) {
-		console.log(x.#prop);
-	}
-}
-class Derived extends Base {
-	static method(x) {
-		console.log(x.#prop);
 	}
 }
 "
@@ -8098,26 +7094,6 @@ exports[`TSC: classes privateNameStaticFieldClassExpression 1`] = `
 		console.log(B.#foo.test);
 		B.#foo.test = 10;
 		new B.#foo().field;
-	}
-}
-"
-`;
-
-exports[`TSC: classes privateNameStaticFieldDerivedClasses 1`] = `
-"class Base {
-	static #prop = 123;
-	static method(x) {
-		Derived.#derivedProp;
-		// error
-		Base.#prop = 10;
-	}
-}
-class Derived extends Base {
-	static #derivedProp = 10;
-	static method(x) {
-		Derived.#derivedProp;
-		Base.#prop = 10;
-		// error
 	}
 }
 "
@@ -8278,27 +7254,6 @@ exports[`TSC: classes privateNameStaticMethodCallExpression 1`] = `
 "
 `;
 
-exports[`TSC: classes privateNameStaticMethodClassExpression 1`] = `
-"const C = class D {
-	static #field = D.#method();
-	static #method() {
-		return 42;
-	}
-	static getClass() {
-		return D;
-	}
-	static getField() {
-		return C.#field;
-	}
-};
-console.log(C.getClass().getField());
-C.getClass().#method;
-// Error
-C.getClass().#field;
-// Error
-"
-`;
-
 exports[`TSC: classes privateNameStaticMethodInStaticFieldInit 1`] = `
 "class C {
 	static s = C.#method();
@@ -8357,25 +7312,6 @@ const b = new B();
 "
 `;
 
-exports[`TSC: classes privateNamesUnique-3 1`] = `
-"class A {
-	#foo = 1;
-	static #foo = true;
-	// error (duplicate)
-	// because static and instance private names
-	// share the same lexical scope
-	// https://tc39.es/proposal-class-fields/#prod-ClassBody
-}
-class B {
-	static #foo = true;
-	test(x) {
-		x.#foo;
-		// error (#foo is a static property on B, not an instance property)
-	}
-}
-"
-`;
-
 exports[`TSC: classes privateNamesUnique-4 1`] = `
 "class A1 {
 }
@@ -8422,17 +7358,6 @@ class B {
 	#foo = this.#bar;
 	// Error
 	#bar = this.#foo;
-}
-"
-`;
-
-exports[`TSC: classes privateNameUncheckedJsOptionalChain 1`] = `
-"class C {
-	#bar;
-	constructor() {
-		this?.#foo;
-		this?.#bar;
-	}
 }
 "
 `;
@@ -8935,8 +7860,7 @@ exports[`TSC: classes mixinClassesAnnotated 1`] = `
 }
 class Derived extends Base {
 	constructor(x,y,z) {
-		super(x, y);
-		this.z = z;
+		super(x, y),this.z = z,this;
 	}
 }
 const Printable = (superClass) => class extends superClass {
@@ -8990,8 +7914,7 @@ exports[`TSC: classes mixinClassesAnonymous 1`] = `
 }
 class Derived extends Base {
 	constructor(x,y,z) {
-		super(x, y);
-		this.z = z;
+		super(x, y),this.z = z,this;
 	}
 }
 const Printable = (superClass) => class extends superClass {
@@ -9598,8 +8521,7 @@ exports[`TSC: classes autoAccessor11 1`] = `
 	a;
 	static accessor;
 	b;
-	static;
-	accessor;
+	static accessor;
 	c;
 	accessor accessor;
 	d;
@@ -9675,7 +8597,6 @@ class C3 extends C1 {
 
 exports[`TSC: classes autoAccessor7 1`] = `
 "class C1 {
-	accessor a;
 }
 class C2 extends C1 {
 	accessor a = 1;
@@ -9752,7 +8673,6 @@ exports[`TSC: classes autoAccessorAllowedModifiers 1`] = `
 	accessor b;
 	accessor c;
 	accessor d;
-	accessor e;
 	static accessor f;
 	static accessor g;
 	static accessor h;
@@ -9926,35 +8846,6 @@ let C2 = (() => {
 "
 `;
 
-exports[`TSC: classes autoAccessorNoUseDefineForClassFields 1`] = `
-"// https://github.com/microsoft/TypeScript/issues/51528
-class C1 {
-	static accessor x = 0;
-}
-class C2 {
-	static accessor #x = 0;
-}
-class C3 {
-	static accessor #x = 0;
-	accessor #y = 0;
-}
-class C3 {
-	accessor x = 0;
-}
-class C4 {
-	accessor #x = 0;
-}
-class C5 {
-	x = 0;
-	accessor #x = 1;
-}
-class C6 {
-	accessor #x = 0;
-	x = 1;
-}
-"
-`;
-
 exports[`TSC: classes constructorParameterShadowsOuterScopes 1`] = `
 "// Initializer expressions for instance member variables are evaluated in the scope of the class constructor 
 // body but are not permitted to reference parameters or local variables of the constructor.
@@ -10035,8 +8926,7 @@ class B {
 class C extends B {
 	z = this.ka;
 	constructor(ka) {
-		super();
-		this.ka = ka;
+		super(),this.ka = ka,this;
 	}
 	ki = this.ka;
 }
@@ -10743,8 +9633,7 @@ exports[`TSC: classes propertyOverridesAccessors5 1`] = `
 }
 class B extends A {
 	constructor(p) {
-		super();
-		this.p = p;
+		super(),this.p = p,this;
 	}
 }
 "
@@ -10798,8 +9687,7 @@ class Derived extends Base {
 	b = this.a;
 	/*undefined*/
 	constructor(a) {
-		super();
-		this.a = a;
+		super(),this.a = a,this;
 	}
 }
 "
@@ -11068,7 +9956,8 @@ class C12 {
 		this["c"] = 1;
 	}
 }
-var E = /* @__PURE__ */ ((E) => {E["A"]="A";E["B"]="B";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E["A"]="A";E["B"]="B";return E;})(E || {});
 class C13 {
 	[E.A];
 	constructor() {

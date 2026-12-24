@@ -317,13 +317,6 @@ fn collectAstFacts(allocator: std.mem.Allocator, ast: *const Ast) error{OutOfMem
                 facts.has_runtime_sensitive_syntax = true;
             },
 
-            // Flow match is fully lowered by the semantic editor: its generated
-            // function scope, parameter symbol, arm scopes, and references are
-            // already part of the transform graph.
-            .flow_match_expression => {
-                facts.has_runtime_sensitive_syntax = true;
-            },
-
             // Flow enum declaration and references have exact source SymbolIds;
             // codegen emits the declaration name through the same symbol-aware path.
             .flow_enum_declaration => {
@@ -438,7 +431,6 @@ fn isLenientUnhandledRuntimeSyntax(ast: *const Ast, node: ast_mod.Node) bool {
         .ts_import_equals_declaration,
         .ts_export_assignment,
         .ts_namespace_export_declaration,
-        .flow_match_expression,
         .flow_enum_declaration,
         .flow_component_wrapper,
         => true,
@@ -11833,7 +11825,7 @@ test "#4819 Flow match, enum, classes, private fields, and accessors reuse the t
 
     const runtime_sources = [_]struct { source: []const u8, path: []const u8, tag: ast_mod.Node.Tag }{
         .{ .source = "// @flow\nenum Color { Red }", .path = ".js", .tag = .flow_enum_declaration },
-        .{ .source = "// @flow\nfunction classify(value) { return match (value) { 1 => 'one', _ => 'other' }; }", .path = ".js", .tag = .flow_match_expression },
+        .{ .source = "// @flow\nfunction classify(value) { return match (value) { 1 => 'one', _ => 'other' }; }", .path = ".js", .tag = .conditional_expression },
         .{ .source = "// @flow\ncomponent Card(ref?: mixed, ...props: { label?: string }) { return null; }", .path = ".js", .tag = .flow_component_wrapper },
         .{ .source = "// @flow\nclass Box { read(value: number): number { return value; } }", .path = ".js", .tag = .class_declaration },
         .{ .source = "// @flow\nclass Vault { #value: number = 0; read(value: number) { this.#value = value; return this.#value; } }", .path = ".js", .tag = .private_field_expression },
@@ -11853,7 +11845,7 @@ test "#4819 Flow match, enum, classes, private fields, and accessors reuse the t
         }
         try std.testing.expect(has_runtime_tag);
         try std.testing.expectEqual(
-            item.tag == .flow_match_expression or
+            item.tag == .conditional_expression or
                 item.tag == .flow_enum_declaration or
                 item.tag == .flow_component_wrapper or
                 item.tag == .class_declaration or

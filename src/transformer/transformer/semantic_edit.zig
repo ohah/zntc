@@ -1810,11 +1810,6 @@ fn collectGeneratedLoopNodes(self: *Transformer, root: NodeIndex) Transformer.Er
             .property_definition, .accessor_property => try appendGeneratedLoopExtraList(self, &stack, parent.data.extra, ast_mod.PropertyExtra.deco_start, ast_mod.PropertyExtra.deco_len),
             .formal_parameter => try appendGeneratedLoopExtraList(self, &stack, parent.data.extra, ast_mod.FormalParameterExtra.deco_start, ast_mod.FormalParameterExtra.deco_len),
             .ts_enum_declaration, .flow_enum_declaration => try appendGeneratedLoopExtraList(self, &stack, parent.data.extra, 1, 2),
-            .flow_match_expression => {
-                const extra = self.ast.extra_data.items;
-                if (parent.data.extra < extra.len) try stack.append(self.allocator, @fromBackingInt(@intCast(extra[parent.data.extra])));
-                try appendGeneratedLoopExtraList(self, &stack, parent.data.extra, 1, 2);
-            },
             else => {},
         }
     }

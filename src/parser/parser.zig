@@ -67,11 +67,6 @@ pub const Parser = struct {
     /// 수집된 에러 목록 (D039: 다중 에러)
     errors: std.ArrayList(Diagnostic),
 
-    /// Unambiguous 모드에서 모듈 전용 에러를 지연 수집하는 버퍼.
-    /// 파싱 완료 후 모듈로 확정되면 errors에 병합, 스크립트면 폐기.
-    /// oxc의 deferred_module_errors와 동일한 역할.
-    deferred_module_errors: std.ArrayList(Diagnostic),
-
     /// 재사용 가능한 임시 버퍼 (리스트 수집용). 매 사용 시 clearRetainingCapacity.
     scratch: std.ArrayList(NodeIndex),
 
@@ -148,8 +143,8 @@ pub const Parser = struct {
     is_module: bool = false,
 
     /// Unambiguous 모드인지 (.ts/.tsx — 내용 기반 모듈 판별, oxc 방식).
-    /// true이면 is_module=true로 낙관적 파싱하되, 모듈 전용 에러를 지연 수집.
-    /// 파싱 완료 후 import/export 유무로 확정: 없으면 is_module=false + 에러 폐기.
+    /// true이면 is_module=true로 낙관적 파싱하고, 오류가 났는데 import/export 도 없으면
+    /// 스크립트로 다시 파싱한다 (statement.parse).
     is_unambiguous: bool = false,
 
     /// 번들러용: ES 모듈로 확정되면 모듈 자신의 `this` 를 `void 0` 으로 적는다. 다른 형식으로
@@ -163,6 +158,17 @@ pub const Parser = struct {
     moves_function_code: bool = false,
     /// `arguments` 라는 이름을 선언하거나 대입하는 곳이 있는지.
     binds_arguments: bool = false,
+
+    /// 지금 함수에서 `await` 를 이름으로 쓴 마지막 자리. `async (a = await)` 까지만 봐서는 함수
+    /// 호출일 수도 있어, 뒤에 `=>` 가 나온 다음에야 오류인지 알 수 있다.
+    await_as_name: ?Span = null,
+    /// 지금 읽은 문장 바로 앞에 놓을 선언. `export default component` 처럼 한 문장이 선언과
+    /// 내보내기 둘로 나뉠 때만 쓴다.
+    leading_statement: NodeIndex = .none,
+    /// Flow `match` 를 바꾸며 만든 이름의 수.
+    flow_match_names: u32 = 0,
+    /// 그 코드가 `Array` 나 `Number` 를 쓰는지 (`flow_match.protectGlobals`).
+    flow_match_uses_globals: bool = false,
 
     /// CommonJS 파일인지. Node 는 본문을 함수로 감싸 실행하므로 최상위 `return` 이 유효하다.
     is_commonjs: bool = false,
@@ -206,8 +212,7 @@ pub const Parser = struct {
     ///   1) `"use strict"` directive (script/module 둘 다 유효)
     ///   2) TS spec 의 implicit strict (`.ts/.tsx/.cts` — D16.1, import/export 유무
     ///      와 무관하게 strict 유지)
-    /// `addStrictModuleErrorCode` 가 unambiguous 모드에서 지연할지 즉시 발화할지 판단,
-    /// 그리고 `resolveModuleKind` 가 script fallback 시 strict 를 해제할지 결정한다.
+    /// `resolveModuleKind` 가 script 로 확정할 때 strict 를 해제할지 결정한다.
     strict_persistent: bool = false,
     /// 루프 안에 있는지 (continue 유효성 검증용)
     in_loop: bool = false,
@@ -256,10 +261,10 @@ pub const Parser = struct {
     /// if/with/labeled body에서 labelled function statement 금지 체크 중인지.
     /// IsLabelledFunction(Statement) is true → SyntaxError
     in_labelled_fn_check: bool = false,
-    /// ternary의 consequent 파싱 중인지.
-    /// true이면 `(identifier) :` 패턴을 typed arrow로 해석하지 않는다 — `:` 가
-    /// ternary separator일 수 있기 때문. `(identifier: Type)` 등 확실한 패턴은 여전히 허용.
-    in_ternary_consequent: bool = false,
+    /// 지금 읽는 식이 `:` 앞에서 끝나는지: 삼항의 가운데 식과 `case` 의 식.
+    /// true이면 `(x): T => y` 를 화살표 함수로 읽은 뒤에도 `:` 가 더 있어야 받아들인다.
+    /// 아니면 처음의 `:` 가 바깥 식의 것이다: `a ? (x) : b => c`.
+    ends_before_colon: bool = false,
     /// `trySkipTypeArgsSpeculative` 안에서 type-args 를 speculative 파싱 중인지.
     /// inner `parseType` → `<T>(x = expr) => R` 같은 generic function type 의
     /// parameter default 가 expression-mode 로 재진입하면, 그 안의 `<<` 가 또
@@ -331,7 +336,8 @@ pub const Parser = struct {
         allow_super_call: bool,
         allow_super_property: bool,
         in_formal_parameters: bool,
-        in_ternary_consequent: bool,
+        ends_before_colon: bool,
+        await_as_name: ?Span,
     };
 
     pub fn init(allocator: std.mem.Allocator, scanner: *Scanner) Parser {
@@ -339,7 +345,6 @@ pub const Parser = struct {
             .scanner = scanner,
             .ast = Ast.init(allocator, scanner.source),
             .errors = .empty,
-            .deferred_module_errors = .empty,
             .scratch = .empty,
             .param_name_spans = .empty,
             .bracket_stack = blk: {
@@ -441,12 +446,13 @@ pub const Parser = struct {
     /// initializer / function body / class field initializer 강제가 적용되지 않는다.
     /// `std.fs.path.extension()` 은 `.ts` 만 반환하므로 전체 경로 검사 필요.
     pub fn configureAmbientFromPath(self: *Parser, file_path: []const u8) void {
-        if (std.mem.endsWith(u8, file_path, ".d.ts") or
-            std.mem.endsWith(u8, file_path, ".d.mts") or
-            std.mem.endsWith(u8, file_path, ".d.cts"))
-        {
-            self.ctx.in_ambient = true;
-        }
+        const extension = std.fs.path.extension(file_path);
+        const is_script = std.mem.eql(u8, extension, ".ts");
+        if (!is_script and !std.mem.eql(u8, extension, ".mts") and !std.mem.eql(u8, extension, ".cts")) return;
+        // `x.html` 의 타입은 `x.d.html.ts` 에 적는다.
+        const stem = file_path[0 .. file_path.len - extension.len];
+        const described = stem[0 .. stem.len - std.fs.path.extension(stem).len];
+        self.ctx.in_ambient = std.mem.endsWith(u8, stem, ".d") or (is_script and std.mem.endsWith(u8, described, ".d"));
     }
 
     /// 파일 경로에서 .js.flow / .jsx.flow 이중 확장자를 감지하여 Flow 모드를 설정한다.
@@ -488,8 +494,6 @@ pub const Parser = struct {
         self.ast.deinit();
         for (self.errors.items) |err| if (err.labels.len > 0) self.allocator.free(err.labels);
         self.errors.deinit(self.allocator);
-        for (self.deferred_module_errors.items) |err| if (err.labels.len > 0) self.allocator.free(err.labels);
-        self.deferred_module_errors.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.scan_import_records.deinit(self.allocator);
         self.scan_import_bindings.deinit(self.allocator);
@@ -497,6 +501,26 @@ pub const Parser = struct {
         self.scan_import_binding_map.deinit(self.allocator);
         self.param_name_spans.deinit(self.allocator);
         self.bracket_stack.deinit(self.allocator);
+    }
+
+    /// `settings`(파싱 전에 복사해 둔 설정)만 남기고 처음부터 다시 읽을 수 있는 파서.
+    /// 파싱 결과를 담는 목록은 모두 새로 만든다. `scanner` 도 새것이어야 한다.
+    pub fn restarted(settings: Parser, scanner: *Scanner) Parser {
+        const empty = Parser.init(settings.allocator, scanner);
+        var parser = settings;
+        parser.scanner = scanner;
+        parser.ast = empty.ast;
+        parser.ast.trace = settings.ast.trace;
+        parser.ast.is_typescript = settings.ast.is_typescript;
+        parser.errors = empty.errors;
+        parser.scratch = empty.scratch;
+        parser.scan_import_records = empty.scan_import_records;
+        parser.scan_import_bindings = empty.scan_import_bindings;
+        parser.scan_export_bindings = empty.scan_export_bindings;
+        parser.scan_import_binding_map = empty.scan_import_binding_map;
+        parser.param_name_spans = empty.param_name_spans;
+        parser.bracket_stack = empty.bracket_stack;
+        return parser;
     }
 
     /// Speculative 파싱 실패 시 errors를 mark까지 롤백한다. 제거되는 에러가
@@ -693,54 +717,12 @@ pub const Parser = struct {
         });
     }
 
-    /// Unambiguous 모드에서 모듈 전용 에러를 지연 수집한다.
-    /// module에서만 에러인 항목 (top-level return, await in module 등)에 사용.
-    /// 파싱 후 resolveModuleKind()에서 모듈 확정 시 병합, 스크립트 확정 시 폐기.
-    pub fn addModuleError(self: *Parser, span: Span, message: []const u8) !void {
-        try self.addModuleErrorCode(span, message, null);
-    }
-
-    pub fn addModuleErrorCode(self: *Parser, span: Span, message: []const u8, code: ?ErrorCode) !void {
-        if (self.is_unambiguous) {
-            try self.deferred_module_errors.append(self.allocator, .{
-                .span = span,
-                .message = message,
-                .code = code,
-            });
-        } else {
-            try self.addErrorCode(span, message, code);
-        }
-    }
-
-    /// Unambiguous 모드에서 module-자동-strict에 의한 에러를 지연 수집한다.
-    /// "use strict" directive에 의한 strict이면 즉시 에러 (script에서도 유효하므로).
-    /// module 자동 strict이면 지연 (script 확정 시 폐기).
-    /// with문, yield/reserved word as identifier 등 strict-mode 에러에 사용.
-    pub fn addStrictModuleError(self: *Parser, span: Span, message: []const u8) !void {
-        try self.addStrictModuleErrorCode(span, message, null);
-    }
-
-    pub fn addStrictModuleErrorCode(self: *Parser, span: Span, message: []const u8, code: ?ErrorCode) !void {
-        if (self.is_unambiguous and !self.strict_persistent) {
-            try self.deferred_module_errors.append(self.allocator, .{
-                .span = span,
-                .message = message,
-                .code = code,
-            });
-        } else {
-            try self.addErrorCode(span, message, code);
-        }
-    }
-
     /// Unambiguous 모드 해결: 파싱 완료 후 import/export 유무로 module/script 확정.
-    /// module syntax가 있으면 → Module (지연 에러 병합)
-    /// module syntax가 없으면 → Script (지연 에러 폐기, is_module=false)
-    pub fn resolveModuleKind(self: *Parser) !void {
+    /// module syntax가 없으면 → Script (is_module=false)
+    pub fn resolveModuleKind(self: *Parser) void {
         if (!self.is_unambiguous) return;
 
-        if (self.has_module_syntax) {
-            try self.errors.appendSlice(self.allocator, self.deferred_module_errors.items);
-        } else {
+        if (!self.has_module_syntax) {
             self.is_module = false;
             self.scanner.is_module = false;
             // module 자동 strict 해제 (directive / TS spec strict 는 유지)
@@ -955,7 +937,6 @@ pub const Parser = struct {
     pub const coverObjectExpressionToTarget = cover.coverObjectExpressionToTarget;
     pub const collectCoverParamNames = cover.collectCoverParamNames;
     pub const isValidArrowParamForm = cover.isValidArrowParamForm;
-    pub const checkAsyncArrowParamsForAwait = cover.checkAsyncArrowParamsForAwait;
     pub const checkCoverParamDefaultForYieldAwait = cover.checkCoverParamDefaultForYieldAwait;
     pub const wrapAsFormalParameters = cover.wrapAsFormalParameters;
     pub const wrapAsFormalParametersFromList = cover.wrapAsFormalParametersFromList;
@@ -973,7 +954,7 @@ pub const Parser = struct {
         } else if (self.current().isReservedKeyword() or self.current().isLiteralKeyword()) {
             try self.addErrorCode(self.currentSpan(), "Reserved word cannot be used as identifier", .reserved_word_identifier);
         } else if (self.is_strict_mode and self.current().isStrictModeReserved()) {
-            try self.addStrictModuleErrorCode(self.currentSpan(), "Reserved word in strict mode cannot be used as identifier", .reserved_word_identifier_strict);
+            try self.addErrorCode(self.currentSpan(), "Reserved word in strict mode cannot be used as identifier", .reserved_word_identifier_strict);
         } else if (self.current() == .escaped_keyword) {
             // escaped reserved keyword는 식별자로 사용 불가 (예: \u0061wait in script)
             // 단, escaped await는 script mode의 non-async에서는 허용
@@ -982,7 +963,7 @@ pub const Parser = struct {
                 if (self.ctx.in_async) {
                     try self.addErrorCode(self.currentSpan(), "'await' cannot be used as identifier in this context", .await_identifier);
                 } else if (self.is_module and !self.in_namespace) {
-                    try self.addModuleErrorCode(self.currentSpan(), "'await' cannot be used as identifier in this context", .await_identifier);
+                    try self.addErrorCode(self.currentSpan(), "'await' cannot be used as identifier in this context", .await_identifier);
                 }
             } else {
                 try self.addErrorCode(self.currentSpan(), "Keywords cannot contain escape characters", .keywords_escape);
@@ -1008,7 +989,7 @@ pub const Parser = struct {
         if (self.current() == .kw_yield or self.current() == .kw_await) {
             _ = try self.checkYieldAwaitUse(span, "identifier");
         } else if (self.is_strict_mode and self.current().isStrictModeReserved()) {
-            try self.addStrictModuleErrorCode(span, "Reserved word in strict mode cannot be used as identifier", .reserved_word_identifier_strict);
+            try self.addErrorCode(span, "Reserved word in strict mode cannot be used as identifier", .reserved_word_identifier_strict);
         }
     }
 
@@ -1027,7 +1008,7 @@ pub const Parser = struct {
                 try self.addError(span, "'yield' cannot be used as " ++ context_noun ++ " in generator");
                 return true;
             } else if (self.is_strict_mode) {
-                try self.addStrictModuleError(span, "'yield' cannot be used as " ++ context_noun ++ " in strict mode");
+                try self.addError(span, "'yield' cannot be used as " ++ context_noun ++ " in strict mode");
                 return true;
             }
         } else if (is_await) {
@@ -1035,8 +1016,10 @@ pub const Parser = struct {
                 try self.addError(span, "'await' cannot be used as " ++ context_noun ++ " in async function");
                 return true;
             } else if (self.is_module and !self.in_namespace) {
-                try self.addModuleError(span, "'await' cannot be used as " ++ context_noun ++ " in module code");
+                try self.addError(span, "'await' cannot be used as " ++ context_noun ++ " in module code");
                 return true;
+            } else if (!self.in_class_field) {
+                self.await_as_name = span;
             }
         }
         return false;
@@ -1073,7 +1056,8 @@ pub const Parser = struct {
             .allow_super_call = self.allow_super_call,
             .allow_super_property = self.allow_super_property,
             .in_formal_parameters = self.in_formal_parameters,
-            .in_ternary_consequent = self.in_ternary_consequent,
+            .ends_before_colon = self.ends_before_colon,
+            .await_as_name = self.await_as_name,
         };
         self.ctx = self.ctx.enterFunction(is_async, is_generator);
         // Parser 필드 리셋 — 함수 경계에서 초기 상태로
@@ -1087,7 +1071,7 @@ pub const Parser = struct {
         self.in_static_initializer = false;
         self.allow_new_target = true; // 일반 함수에서는 new.target 허용
         self.in_formal_parameters = false;
-        self.in_ternary_consequent = false; // 함수 본문은 새로운 expression 컨텍스트
+        self.ends_before_colon = false; // 함수 본문은 새로운 expression 컨텍스트
         return saved;
     }
 
@@ -1105,7 +1089,8 @@ pub const Parser = struct {
         self.allow_super_call = saved.allow_super_call;
         self.allow_super_property = saved.allow_super_property;
         self.in_formal_parameters = saved.in_formal_parameters;
-        self.in_ternary_consequent = saved.in_ternary_consequent;
+        self.ends_before_colon = saved.ends_before_colon;
+        self.await_as_name = saved.await_as_name;
     }
 
     /// Context(u8)를 복원한다 (enterAllowInContext 등과 쌍).
@@ -1133,13 +1118,28 @@ pub const Parser = struct {
         return std.mem.eql(u8, inner, "use strict");
     }
 
+    /// 지시문이 올 수 있는 자리의 현재 토큰을 보고 "use strict" 면 strict 로 바꾼다.
+    /// 앞선 지시문의 옛 8진수 escape 는 이때 비로소 오류가 되므로 `octal` 에 기억해 둔다
+    /// (ECMAScript 12.8.4.1).
+    pub fn enterDirective(self: *Parser, octal: *?Span) ParseError2!bool {
+        if (self.isUseStrictDirective()) {
+            self.is_strict_mode = true;
+            if (octal.*) |span|
+                try self.addErrorCode(span, "Octal escape sequences are not allowed in strict mode", .octal_escape_strict);
+            return true;
+        }
+        if (self.current() == .string_literal and self.scanner.token.has_legacy_octal and octal.* == null)
+            octal.* = self.currentSpan();
+        return false;
+    }
+
     /// 파싱된 statement 가 bare `StringLiteral ;` 형태이면 `.directive` 노드로 재해석.
     /// oxc 의 post-parse 판정 방식 (crates/oxc_parser/src/js/statement.rs, `parse_directives_and_statements`):
     /// ASI/peek 예측 없이 실제 파스 결과를 검사하므로 정확하다.
     ///
     /// 괄호 방어: `("use strict");` 은 directive 아님. 현재 파서는 괄호를
-    /// `.parenthesized_expression` 로 보존하므로 operand tag 검사만으로 걸러지지만,
-    /// span.start 비교도 함께 둬 paren unwrapping 이 생길 경우에도 견딘다.
+    /// `.parenthesized_expression` 로 보존하므로 operand tag 검사만으로 걸러진다.
+    /// 옛 8진수 escape 를 바꿔 쓴 문자열은 span 이 원문을 가리키지 않아 위치는 비교하지 않는다.
     ///
     /// 효율: 새 노드를 할당하지 않고 기존 slot 의 tag/data 를 in-place 로 덮어쓴다
     /// (minify.zig 의 empty_statement 치환과 동일한 관행). 반환값은 directive 면
@@ -1152,7 +1152,6 @@ pub const Parser = struct {
         if (operand.isNone()) return NodeIndex.none;
         const expr = self.ast.getNode(operand);
         if (expr.tag != .string_literal) return NodeIndex.none;
-        if (stmt.span.start != expr.span.start) return NodeIndex.none;
         // span 은 문자열 리터럴 범위 (따옴표 포함). worklet 의 getText(span)[1..len-1]
         // 슬라이싱과 호환. codegen 은 `.directive` 출력 시 span + `;` 를 쓴다.
         self.ast.nodes.items[@backingInt(stmt_idx)] = .{
@@ -1427,39 +1426,21 @@ pub const Parser = struct {
 
         // directive prologue: 본문 시작의 문자열 리터럴 expression statement 중 "use strict" 감지
         var in_directive_prologue = true;
-        // directive prologue에서 "use strict" 이전의 문자열에 legacy octal이 있으면
-        // retroactive하게 에러 보고 (ECMAScript 12.8.4.1)
-        var has_prologue_octal = false;
-        var prologue_octal_span: Span = Span.EMPTY;
+        var prologue_octal: ?Span = null;
 
         while (self.current() != .r_curly and self.current() != .eof) {
             const loop_guard_pos = self.scanner.token.span.start;
 
             // Pre-parse: "use strict" 및 octal escape 감지는 파싱 결과에 영향을 주므로
             // parseStatement 호출 전에 수행. directive 노드로의 변환은 post-parse.
-            if (in_directive_prologue) {
-                if (self.isUseStrictDirective()) {
-                    // non-simple parameters + "use strict" → 에러
-                    // ECMAScript 14.1.2: function with non-simple parameter list
-                    // shall not contain a Use Strict Directive
-                    if (!self.has_simple_params) {
-                        try self.addErrorCode(self.currentSpan(), "\"use strict\" not allowed in function with non-simple parameters", .use_strict_non_simple);
-                    }
-                    self.is_strict_mode = true;
-                    // `strict_persistent` 는 일부러 설정하지 않음 — 함수 스코프 strict
-                    // 는 enterFunctionContext 의 save/restore 가 함수 종료 시 해제하므로
-                    // module/script 결정에 영향을 줄 수 없다. (프로그램 레벨 prologue 의
-                    // strict 는 statement.zig 에서 `strict_persistent=true` 로 처리.)
-                    if (has_prologue_octal) {
-                        try self.addErrorCode(prologue_octal_span, "Octal escape sequences are not allowed in strict mode", .octal_escape_strict);
-                    }
-                } else if (self.current() == .string_literal) {
-                    // directive prologue의 문자열 — octal escape 추적
-                    if (self.scanner.token.has_legacy_octal and !has_prologue_octal) {
-                        has_prologue_octal = true;
-                        prologue_octal_span = self.currentSpan();
-                    }
-                }
+            // `strict_persistent` 는 일부러 설정하지 않음 — 함수 스코프 strict 는
+            // enterFunctionContext 의 save/restore 가 함수 종료 시 해제하므로 module/script
+            // 결정에 영향을 줄 수 없다. (프로그램 레벨 prologue 의 strict 는 statement.zig
+            // 에서 `strict_persistent=true` 로 처리.)
+            if (in_directive_prologue and try self.enterDirective(&prologue_octal) and !self.has_simple_params) {
+                // ECMAScript 14.1.2: function with non-simple parameter list
+                // shall not contain a Use Strict Directive
+                try self.addErrorCode(self.currentSpan(), "\"use strict\" not allowed in function with non-simple parameters", .use_strict_non_simple);
             }
 
             const stmt = try self.parseStatement();
@@ -1508,9 +1489,8 @@ pub const Parser = struct {
     /// 쏟아낸다. 사용자에게 의미 있는 건 "너무 깊게 중첩됨" 하나뿐이므로, **초과 지점
     /// 이후의(span 기준) 진단만** 버리고 그 1건을 기록한다.
     ///
-    /// 길이(index) 워터마크가 아니라 **span 기준**인 이유: unambiguous 모드의 module 에러는
-    /// 파일 앞쪽에서 발생해도 파싱 끝에 한꺼번에 병합된다(resolveModuleKind). index 로 자르면
-    /// 깊은 타입보다 **앞줄에서 난 진짜 에러**(top-level return 등)까지 잘려 나간다.
+    /// 길이(index) 워터마크가 아니라 **span 기준**인 이유: 오류가 언제나 앞줄부터 쌓이지는
+    /// 않는다. index 로 자르면 깊은 타입보다 **앞줄에서 난 진짜 에러**까지 잘려 나갈 수 있다.
     fn pruneDiagnosticsAfterDepthOverflow(self: *Parser) !void {
         const overflow = self.depth_overflow orelse return;
 
@@ -1705,6 +1685,14 @@ pub const Parser = struct {
         return result;
     }
 
+    /// 다음 토큰이 단어 `name` 인지.
+    pub fn peekNextIsContextual(self: *Parser, name: []const u8) !bool {
+        const saved = self.saveState();
+        defer self.restoreState(saved);
+        try self.scanner.next();
+        return self.isContextual(name);
+    }
+
     /// peekNext의 Kind만 반환하는 편의 함수.
     pub fn peekNextKind(self: *Parser) !Kind {
         return (try self.peekNext()).kind;
@@ -1791,6 +1779,10 @@ pub const Parser = struct {
 
     pub fn parseBindingName(self: *Parser) ParseError2!NodeIndex {
         return binding_parser.parseBindingName(self);
+    }
+
+    pub fn parseDeclarationName(self: *Parser) ParseError2!NodeIndex {
+        return binding_parser.parseDeclarationName(self);
     }
 
     pub fn parseSimpleIdentifier(self: *Parser) ParseError2!NodeIndex {
@@ -1915,8 +1907,13 @@ pub const Parser = struct {
         return ts.tryParseReturnType(self);
     }
 
+    /// 타입 표기가 올 수 있는 소스인지. 순수 JavaScript 의 `:` 는 타입이 아니다.
+    pub fn mayHaveTypes(self: *const Parser) bool {
+        return self.source_mode != .js_strict or self.is_flow;
+    }
+
     fn rejectTypeScriptSyntaxInJavaScript(self: *Parser, message: []const u8) ParseError2!void {
-        if (self.source_mode != .js_strict or self.is_flow) return;
+        if (self.mayHaveTypes()) return;
         try self.addErrorCode(self.currentSpan(), message, .ts_syntax_in_js);
     }
 
@@ -2131,7 +2128,8 @@ pub const Parser = struct {
         // paren-expr 로 재파싱 (bare second `:` 가 없으면 어차피 JS syntax error
         // 이므로 `:` 존재가 arrow 의도를 증명). 진짜 ternary 는 `=>` 가 없어 위
         // 검사에서 이미 걸러지므로 had_return_type 케이스만 추가 확인.
-        if (self.in_ternary_consequent and had_return_type and self.current() != .colon) {
+        // 타입이 없는 JavaScript 에서는 언제나 바깥 식의 `:` 다.
+        if (self.ends_before_colon and had_return_type and (self.current() != .colon or !self.mayHaveTypes())) {
             self.restoreScratch(scratch_top);
             self.rollbackErrors(errors_before);
             self.restoreState(saved);

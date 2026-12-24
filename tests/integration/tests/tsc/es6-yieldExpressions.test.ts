@@ -921,7 +921,7 @@ function* test() {
     );
   });
   test('YieldExpression5_es6', async () => {
-    await expectPass(
+    await expectError(
       `function* foo() {
   yield*
 }`,
@@ -989,7 +989,7 @@ function* g() {
     await expectError(`yield *;`, []);
   });
   test('YieldStarExpression3_es6', async () => {
-    await expectPass(
+    await expectError(
       `function *g() {
     yield *;
 }`,

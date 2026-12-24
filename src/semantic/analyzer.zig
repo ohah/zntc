@@ -209,6 +209,9 @@ pub const SemanticAnalyzer = struct {
     enum_member_contexts: std.ArrayList(EnumMemberContext) = .empty,
     enum_outer_bindings: std.AutoHashMapUnmanaged(u32, void) = .empty,
     namespace_outer_bindings: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// `import type { A }` 와 `import { type A }` 가 만든 심볼. 출력에서 지워지므로 같은 이름의
+    /// 값을 선언해도 된다.
+    type_only_imports: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// 미해결 참조 (unresolved references). resolveIdentifier에서 스코프 체인을 다 올라가도
     /// 선언을 찾지 못한 이름. 번들러 linker가 scope hoisting 시 이 이름들을 예약하여
@@ -492,6 +495,7 @@ pub const SemanticAnalyzer = struct {
         self.enum_member_contexts.deinit(self.allocator);
         self.enum_outer_bindings.deinit(self.allocator);
         self.namespace_outer_bindings.deinit(self.allocator);
+        self.type_only_imports.deinit(self.allocator);
         self.exported_names.deinit(self.allocator);
         // #4221: 키는 전부 dupe 사본 (소유) — 함께 해제.
         var unres_it = self.unresolved_references.keyIterator();
@@ -930,7 +934,11 @@ pub const SemanticAnalyzer = struct {
         }
 
         // 재선언 검증: 같은 스코프에서 같은 이름의 심볼이 있는지 확인
-        if (!is_annex_b_fn) {
+        const replaces_type_import = if (self.findSymbolIndexInScope(target_scope, name_text)) |id|
+            self.type_only_imports.contains(@intCast(id))
+        else
+            false;
+        if (!is_annex_b_fn and !replaces_type_import) {
             if (self.findSymbolInScope(target_scope, name_text)) |existing| {
                 if (!self.canRedeclare(existing.kind, kind, target_scope)) {
                     try self.addRedeclarationError(decl_span, name_text, existing.declaration_span);
@@ -2177,8 +2185,6 @@ pub const SemanticAnalyzer = struct {
             // func_decl의 이름/params가 합성 span이라 visitFunctionDeclaration을
             // 직접 호출할 수 없으므로, body만 함수 스코프로 방문한다.
             .flow_component_wrapper => try self.visitFlowComponentWrapper(node),
-            .flow_match_expression => try self.visitFlowMatchExpression(node),
-            .flow_match_arm => try self.visitFlowMatchArm(node),
 
             // `@expr` — decorator의 expression을 방문해 identifier_reference resolve.
             // 누락 시 import binding이 resolve 안 돼 tree-shake에서 drop됨.
@@ -3550,6 +3556,10 @@ pub const SemanticAnalyzer = struct {
             // 방어선 2: helper marker spec skip (2nd-pass declareHelperImportSpec 위임).
             if (self.isHelperRefNode(local_idx)) continue;
             if (self.ast.getText(name_span).len == 0) continue;
+            const is_type_only = module_parser.readImportDeclExtras(self.ast, extra_start).is_type_only or
+                (spec_node.tag == .import_specifier and (spec_node.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) != 0);
+            // 같은 이름의 값이 먼저 선언됐으면 지워질 import 는 심볼을 만들지 않는다.
+            if (is_type_only and self.findSymbolIndexInScope(self.current_scope, self.ast.getText(name_span)) != null) continue;
 
             // 정공법: user import 를 진짜 import_binding symbol 로 등록.
             // checkStrictBindingName 은 2nd-pass visitImportDeclaration 가 수행
@@ -3558,6 +3568,7 @@ pub const SemanticAnalyzer = struct {
             // `import * as ns` 는 namespace 바인딩 표시 — checkImportMutation 의 `ns.x = v`
             // 판정용. named import(`import {obj}`)는 표시 안 함(객체 멤버 변형은 합법).
             if (spec_node.tag == .import_namespace_specifier) self.markNamespaceImport(name_span);
+            if (is_type_only) if (self.symbolIndexOfNode(local_idx)) |id| try self.type_only_imports.put(self.allocator, @intCast(id), {});
         }
     }
 
@@ -4137,134 +4148,6 @@ pub const SemanticAnalyzer = struct {
         if (!const_idx.isNone()) try self.visitNode(const_idx);
     }
 
-    fn visitFlowMatchExpression(self: *SemanticAnalyzer, node: Node) AllocError!void {
-        const e = node.data.extra;
-        if (!self.ast.hasExtra(e, 2)) return;
-        try self.visitNode(self.ast.readExtraNode(e, 0));
-
-        const start = self.ast.readExtra(e, 1);
-        const len = self.ast.readExtra(e, 2);
-        const extra = self.ast.extra_data.items;
-        if (start > extra.len or len > extra.len - start) return;
-        for (extra[start .. start + len]) |arm| {
-            try self.visitNode(@fromBackingInt(@intCast(arm)));
-        }
-    }
-
-    fn visitFlowMatchArm(self: *SemanticAnalyzer, node: Node) AllocError!void {
-        const pattern = node.data.binary.left;
-
-        // Pattern values execute before the arm's bindings are introduced.
-        // This also gives the original discriminant/pattern/body references
-        // SymbolIds before Flow lowering reuses their NodeIndexes.
-        try self.visitFlowMatchPatternValues(pattern);
-
-        const saved = try self.enterScope(.block, self.is_strict_mode);
-        try self.declareFlowMatchPatternBindings(pattern);
-        try self.visitFlowMatchPatternGuards(pattern);
-        try self.visitNode(node.data.binary.right);
-        self.exitScope(saved);
-    }
-
-    fn visitFlowMatchPatternValues(self: *SemanticAnalyzer, idx: NodeIndex) AllocError!void {
-        if (idx.isNone() or @backingInt(idx) >= self.ast.nodes.items.len) return;
-        const node = self.ast.getNode(idx);
-        switch (node.tag) {
-            .flow_match_binding_pattern, .flow_match_rest, .flow_match_opaque_pattern => {},
-            .flow_match_as_pattern, .flow_match_guard_pattern => {
-                try self.visitFlowMatchPatternValues(node.data.binary.left);
-            },
-            .flow_match_object_prop => {
-                try self.visitFlowMatchPatternValues(node.data.binary.right);
-            },
-            .flow_match_instance_pattern => {
-                try self.visitNode(node.data.binary.left);
-                try self.visitFlowMatchPatternValues(node.data.binary.right);
-            },
-            .flow_match_or_pattern, .flow_match_object_pattern, .flow_match_array_pattern => {
-                try self.visitFlowMatchPatternValueList(node.data.list);
-            },
-            .identifier_reference => {
-                if (!std.mem.eql(u8, self.ast.getText(node.span), "_")) try self.visitNode(idx);
-            },
-            else => try self.visitNode(idx),
-        }
-    }
-
-    fn visitFlowMatchPatternValueList(self: *SemanticAnalyzer, list: NodeList) AllocError!void {
-        const extra = self.ast.extra_data.items;
-        if (list.start > extra.len or list.len > extra.len - list.start) return;
-        var i: u32 = 0;
-        while (i < list.len) : (i += 1) {
-            try self.visitFlowMatchPatternValues(@fromBackingInt(@intCast(extra[list.start + i])));
-        }
-    }
-
-    fn declareFlowMatchPatternBindings(self: *SemanticAnalyzer, idx: NodeIndex) AllocError!void {
-        if (idx.isNone() or @backingInt(idx) >= self.ast.nodes.items.len) return;
-        const node = self.ast.getNode(idx);
-        switch (node.tag) {
-            .flow_match_binding_pattern => try self.declareSymbolWithNode(node.span, .variable_let, node.span, @backingInt(idx)),
-            .flow_match_rest => if (node.data.none != 0) {
-                try self.declareSymbolWithNode(node.span, .variable_let, node.span, @backingInt(idx));
-            },
-            .flow_match_as_pattern => {
-                try self.declareFlowMatchPatternBindings(node.data.binary.left);
-                const binding = node.data.binary.right;
-                if (!binding.isNone() and @backingInt(binding) < self.ast.nodes.items.len) {
-                    const binding_node = self.ast.getNode(binding);
-                    try self.declareSymbolWithNode(binding_node.span, .variable_let, binding_node.span, @backingInt(binding));
-                }
-            },
-            .flow_match_guard_pattern => try self.declareFlowMatchPatternBindings(node.data.binary.left),
-            .flow_match_object_prop => try self.declareFlowMatchPatternBindings(node.data.binary.right),
-            .flow_match_instance_pattern => try self.declareFlowMatchPatternBindings(node.data.binary.right),
-            .flow_match_object_pattern, .flow_match_array_pattern => try self.visitFlowMatchPatternBindingList(node.data.list),
-            // The current Flow lowering deliberately drops bindings inside OR
-            // alternatives, so do not create source identities that have no
-            // corresponding output binding.
-            .flow_match_or_pattern => {},
-            else => {},
-        }
-    }
-
-    fn visitFlowMatchPatternBindingList(self: *SemanticAnalyzer, list: NodeList) AllocError!void {
-        const extra = self.ast.extra_data.items;
-        if (list.start > extra.len or list.len > extra.len - list.start) return;
-        var i: u32 = 0;
-        while (i < list.len) : (i += 1) {
-            const raw = extra[list.start + i];
-            try self.declareFlowMatchPatternBindings(@fromBackingInt(@intCast(raw)));
-        }
-    }
-
-    fn visitFlowMatchPatternGuards(self: *SemanticAnalyzer, idx: NodeIndex) AllocError!void {
-        if (idx.isNone() or @backingInt(idx) >= self.ast.nodes.items.len) return;
-        const node = self.ast.getNode(idx);
-        switch (node.tag) {
-            .flow_match_guard_pattern => {
-                try self.visitFlowMatchPatternGuards(node.data.binary.left);
-                try self.visitNode(node.data.binary.right);
-            },
-            .flow_match_as_pattern => try self.visitFlowMatchPatternGuards(node.data.binary.left),
-            .flow_match_object_prop => try self.visitFlowMatchPatternGuards(node.data.binary.right),
-            .flow_match_instance_pattern => try self.visitFlowMatchPatternGuards(node.data.binary.right),
-            .flow_match_object_pattern, .flow_match_array_pattern, .flow_match_or_pattern => {
-                try self.visitFlowMatchPatternGuardList(node.data.list);
-            },
-            else => {},
-        }
-    }
-
-    fn visitFlowMatchPatternGuardList(self: *SemanticAnalyzer, list: NodeList) AllocError!void {
-        const extra = self.ast.extra_data.items;
-        if (list.start > extra.len or list.len > extra.len - list.start) return;
-        var i: u32 = 0;
-        while (i < list.len) : (i += 1) {
-            try self.visitFlowMatchPatternGuards(@fromBackingInt(@intCast(extra[list.start + i])));
-        }
-    }
-
     fn visitFunctionExpression(self: *SemanticAnalyzer, node: Node) AllocError!void {
         // extra: [name, params, body, flags]
         const extra_start = node.data.extra;
@@ -4704,9 +4587,13 @@ pub const SemanticAnalyzer = struct {
                 try self.addErrorMsgCodeWithPrevious(label_node.span, msg, .label_redeclared, existing.span);
             }
 
-            // body가 loop인지 판별 (continue label에 필요)
+            // body가 loop인지 판별 (continue label에 필요). `a: b: while (1) continue a;` 처럼
+            // 라벨이 겹쳐도 모두 그 loop의 라벨이다.
             const is_loop = if (!body_idx.isNone()) blk: {
-                const body_tag = self.ast.getNode(body_idx).tag;
+                var labelled = body_idx;
+                while (self.ast.getNode(labelled).tag == .labeled_statement and !self.ast.getNode(labelled).data.binary.right.isNone())
+                    labelled = self.ast.getNode(labelled).data.binary.right;
+                const body_tag = self.ast.getNode(labelled).tag;
                 break :blk body_tag == .for_statement or body_tag == .for_in_statement or
                     body_tag == .for_of_statement or body_tag == .for_await_of_statement or body_tag == .while_statement or
                     body_tag == .do_while_statement;

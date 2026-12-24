@@ -366,7 +366,7 @@ pub const TransformOptions = struct {
                     // They are otherwise invisible to the binding-pattern
                     // checks below, so ES5 could lower them only in the
                     // post-link emitter without running the graph pre-pass.
-                    if (u.default_params and arrowHasCoverDefaultParameter(ast, node)) return true;
+                    if (u.default_params and arrowHasDefaultParameter(ast, node)) return true;
                 },
                 .function_declaration,
                 .function_expression,
@@ -554,11 +554,9 @@ pub const TransformOptions = struct {
         return false;
     }
 
-    /// Arrow defaults remain cover-grammar assignment expressions directly in
-    /// the `formal_parameters` list. Treat malformed list links as a reason to
-    /// run the pre-pass too, so an invalid/mutated AST cannot hide a lowering
-    /// that needs graph ownership.
-    fn arrowHasCoverDefaultParameter(ast: *const Ast, arrow: ast_mod.Node) bool {
+    /// Treat malformed list links as a reason to run the pre-pass too, so an
+    /// invalid/mutated AST cannot hide a lowering that needs graph ownership.
+    fn arrowHasDefaultParameter(ast: *const Ast, arrow: ast_mod.Node) bool {
         if (arrow.tag != .arrow_function_expression) return true;
         const extra = arrow.data.extra;
         const extras = ast.extra_data.items;
@@ -573,7 +571,7 @@ pub const TransformOptions = struct {
         if (params.start > extras.len or params.len > extras.len - params.start) return true;
         for (extras[params.start .. params.start + params.len]) |raw_parameter| {
             if (raw_parameter >= ast.nodes.items.len) return true;
-            if (ast.nodes.items[raw_parameter].tag == .assignment_expression) return true;
+            if (ast.nodes.items[raw_parameter].tag == .assignment_pattern) return true;
         }
         return false;
     }

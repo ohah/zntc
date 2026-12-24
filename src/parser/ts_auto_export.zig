@@ -7,6 +7,71 @@ const ast_walk = @import("ast_walk.zig");
 const module_parser = @import("module.zig");
 const scan_results = @import("scan_results.zig");
 
+/// `import T = N.T` 를 타입으로만 쓰면 `type T = N.T` 와 같다. 값으로 남기면 실행할 때 없는
+/// `N` 을 읽을 수 있으므로 타입 선언으로 바꾼다. 데코레이터가 있는 파일은 타입이 실행 코드로
+/// 바뀔 수 있어(`emitDecoratorMetadata`) 그대로 둔다.
+fn eraseTypeAliases(allocator: std.mem.Allocator, ast: *Ast, program: ast_mod.NodeIndex) error{OutOfMemory}!void {
+    if (!ast.has_ts_import_equals or ast.has_decorator) return;
+    var exported: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer exported.deinit(allocator);
+    var aliases: std.ArrayList(u32) = .empty;
+    defer aliases.deinit(allocator);
+    for (ast.nodes.items, 0..) |node, raw| switch (node.tag) {
+        .export_named_declaration => try exported.put(allocator, @backingInt(module_parser.readExportNamedExtras(ast, node.data.extra).decl), {}),
+        .ts_import_equals_declaration => if (aliasRoot(ast, node) != null) try aliases.append(allocator, @intCast(raw)),
+        else => {},
+    };
+    if (aliases.items.len == 0) return;
+
+    // 이름마다 값으로 읽는 곳의 수. 가려진 같은 이름도 세므로 지우지 않는 쪽으로만 틀린다.
+    var reads: std.StringHashMapUnmanaged(u32) = .empty;
+    defer reads.deinit(allocator);
+    const references = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(allocator, ast, program);
+    defer allocator.free(references);
+    for (references) |reference| try countRead(allocator, &reads, ast.identifierNameText(ast.getNode(reference)));
+    if (ast.has_jsx) for (ast.nodes.items) |node| {
+        if (node.tag == .jsx_identifier) try countRead(allocator, &reads, ast.identifierNameText(node));
+    };
+
+    // 지운 별칭이 읽던 별칭도 이제 쓰이지 않을 수 있다: `import A = N.M; import B = A.T;`
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (aliases.items) |raw| {
+            const node = ast.nodes.items[raw];
+            if (node.tag != .ts_import_equals_declaration or exported.contains(raw)) continue;
+            const name = node.data.binary.left;
+            if ((reads.get(ast.identifierNameText(ast.getNode(name))) orelse 0) != 0) continue;
+            // `declare` 안의 별칭처럼 실행되지 않는 곳은 센 적이 없다.
+            if (reads.getPtr(ast.identifierNameText(ast.getNode(aliasRoot(ast, node).?)))) |count| count.* -|= 1;
+            ast.setTag(name, .binding_identifier);
+            const none = @backingInt(ast_mod.NodeIndex.none);
+            const extra = try ast.addExtras(&.{ @backingInt(name), none, none });
+            ast.nodes.items[raw] = .{ .tag = .ts_type_alias_declaration, .span = node.span, .data = .{ .extra = extra } };
+            changed = true;
+        }
+    }
+}
+
+/// `import T = A.B.C` 의 `A`. `import T = require("a")` 면 null.
+fn aliasRoot(ast: *const Ast, alias: ast_mod.Node) ?ast_mod.NodeIndex {
+    var value = alias.data.binary.right;
+    while (!value.isNone()) {
+        const node = ast.getNode(value);
+        switch (node.tag) {
+            .identifier_reference => return value,
+            .static_member_expression => value = @fromBackingInt(ast.extra_data.items[node.data.extra]),
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn countRead(allocator: std.mem.Allocator, reads: *std.StringHashMapUnmanaged(u32), name: []const u8) error{OutOfMemory}!void {
+    const entry = try reads.getOrPutValue(allocator, name, 0);
+    entry.value_ptr.* += 1;
+}
+
 /// Babel `preset-typescript` 의 자동 type-only export elision 을 모든 변환 경로에서
 /// 재현. transformer 의 `.export_specifier` 디스패치가 SPEC_FLAG_TYPE_ONLY 비트를 보고
 /// 자동 drop 하므로, 비트만 일관되게 마킹하면 .none / .bindings / .full 모두 동일 출력.
@@ -39,6 +104,7 @@ pub fn markAutoTypeOnlyExportSpecifiers(
         }
     }
     if (program_idx.isNone()) return;
+    try eraseTypeAliases(allocator, ast, program_idx);
     const prog_node = ast.getNode(program_idx);
     const stmt_start = prog_node.data.list.start;
     const stmt_len = prog_node.data.list.len;

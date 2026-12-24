@@ -34,19 +34,19 @@ const testOnlyHelpers = new Set([
 const constructorHelpers = new Set(constructors);
 
 const expected = {
-  revision: '47802e4eb + eval arguments alias',
-  total: 153,
-  files: 50,
-  functions: 101,
+  revision: '2798e2548 - Flow match lowering',
+  total: 152,
+  files: 49,
+  functions: 100,
   byConstructor: {
-    makeSyntheticBinding: 58,
+    makeSyntheticBinding: 57,
     makeExactSyntheticBinding: 44,
     makeExactSyntheticBindingFromSpan: 36,
     createSyntheticTempBinding: 9,
     makeUsingBinding: 4,
     createSyntheticTempBindingWithIdentity: 2,
   },
-  fingerprint: 'd92ed2a594dd62352ee0faf43330778463ef6ca47de0dd47cd4776657a21778b',
+  fingerprint: '77670d813148d934ed47af381c0b5e983520c1ac9eb0a3c01f73c215db0199e8',
 };
 
 const historicalBaseline = {

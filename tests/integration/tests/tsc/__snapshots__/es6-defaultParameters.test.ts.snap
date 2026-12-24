@@ -28,7 +28,7 @@ function bar1(y=10,...rest) {
 
 exports[`TSC: es6/defaultParameters emitDefaultParametersFunctionExpression 1`] = `
 "// @strict: false
-var lambda1 = (y = "hello") => {
+var lambda1 = (y="hello") => {
 };
 var lambda2 = (x, y="hello") => {
 };
@@ -47,7 +47,7 @@ var z = (function(num,boo=false,...rest) {
 
 exports[`TSC: es6/defaultParameters emitDefaultParametersFunctionExpressionES6 1`] = `
 "// @strict: false
-var lambda1 = (y = "hello") => {
+var lambda1 = (y="hello") => {
 };
 var lambda2 = (x, y="hello") => {
 };

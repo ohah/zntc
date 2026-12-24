@@ -142,27 +142,29 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // invariant5850셀은 문제0이다. census-attribution의 producer·행별 증거를 보존한다.
 // TDZ 검사·객체 spread·super 헬퍼 도입과 다운레벨 결함 수정으로 합성 노드 수가 달라져 다시 고정했다.
 // 불일치 항목은 모두 0이고, 같은 fixture의 실행 결과는 downlevel-oracle이 Node와 비교한다.
+// 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
+// 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  '9465f4463064a6808c5cc4318746e85146ad0e953b5fe26ac84f30828adc0dd0';
+  '36d1736ba51f58f6ec6531bc52fc6d9eb2fa4f52abc696916856f8ba3dc233cd';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 16203,
-  'exact.generated_references': 55626,
-  'exact.generated_scope_owners_checked': 13719,
+  'exact.generated_bindings': 16095,
+  'exact.generated_references': 55338,
+  'exact.generated_scope_owners_checked': 13575,
   'exact.external': 14577,
   'exact.declaration_anchors_checked': 50988,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
-  'coverage.new_user_idents': 9801,
-  'strict.bound': 70689,
-  'strict.external': 1011,
-  'strict.marked_synthetic': 61065,
-  'post.bindings': 52587,
-  'post.references': 125186,
+  'coverage.new_user_idents': 9711,
+  'strict.bound': 70311,
+  'strict.external': 993,
+  'strict.marked_synthetic': 60777,
+  'post.bindings': 52599,
+  'post.references': 125234,
   'post.external': 14577,
   'post.helpers': 12711,
   'post.preserved_transform_refs': 1419,

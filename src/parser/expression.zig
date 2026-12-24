@@ -22,6 +22,8 @@ const Span = token_mod.Span;
 const Parser = @import("parser.zig").Parser;
 const ParseError2 = @import("parser.zig").ParseError2;
 const flow = @import("flow.zig");
+const legacy_octal = @import("legacy_octal.zig");
+const flow_match = @import("flow_match.zig");
 const profile = @import("../profile.zig");
 const generic_arrow = @import("expression/generic_arrow.zig");
 const scan = @import("expression/scan.zig");
@@ -208,16 +210,24 @@ pub fn parseArrowBody(self: *Parser, is_async: bool, param_idx: NodeIndex) Parse
         try self.parseFunctionBodyExpr()
     else blk: {
         // expression body에서는 외부 ternary context를 유지해야 함.
-        // enterFunctionContext가 in_ternary_consequent를 false로 리셋하지만,
+        // enterFunctionContext가 ends_before_colon를 false로 리셋하지만,
         // 화살표 expression body에서 `:` 를 만나면 외부 삼항의 separator일 수 있음.
         // `a ? v => (expr) : v => (expr2)` — `:` 는 외부 삼항의 separator.
-        self.in_ternary_consequent = saved_ctx.in_ternary_consequent;
+        self.ends_before_colon = saved_ctx.ends_before_colon;
         // ConciseBody[?In]: `for (let f = (e) => e in o; ;)` 의 `in` 은 여전히 for-in 키워드.
         self.ctx.allow_in = saved_ctx.ctx.allow_in;
         break :blk try parseAssignmentExpression(self);
     };
     self.restoreFunctionContext(saved_ctx);
     return body;
+}
+
+/// 매개변수를 다 읽고 나서야 async 화살표 함수인 줄 알게 되므로, 그 안에서 이름으로 쓴 `await` 를
+/// 이제 오류로 알린다 (ECMAScript 15.9.1).
+fn finishAsyncArrow(self: *Parser, arrow: NodeIndex) ParseError2!NodeIndex {
+    if (self.await_as_name) |span|
+        try self.addErrorCode(span, "'await' is not allowed in async arrow function parameters", .await_in_async_arrow_params);
+    return arrow;
 }
 
 /// 깊이 가드 초크포인트 ① (#4519). 괄호/배열/객체/호출인자/첨자/템플릿/arrow body/ternary/
@@ -243,6 +253,9 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .kw_async) {
         const async_span = self.currentSpan();
         const peek = try self.peekNext();
+        const outer_await = self.await_as_name;
+        self.await_as_name = null;
+        defer self.await_as_name = outer_await;
 
         if (!peek.has_newline_before) {
             // TS async 제네릭 arrow: async <T>() => body
@@ -251,7 +264,7 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
                 if (!self.is_jsx or try generic_arrow.isTsxGenericArrowAfterAsync(self)) {
                     const saved = self.saveState();
                     try self.advance(); // skip 'async'
-                    if (try generic_arrow.tryParseGenericArrow(self, true)) |arrow| return arrow;
+                    if (try generic_arrow.tryParseGenericArrow(self, true)) |arrow| return finishAsyncArrow(self, arrow);
                     self.restoreState(saved);
                 }
             }
@@ -261,10 +274,12 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
                 const saved = self.saveState();
                 try self.advance(); // skip 'async'
                 const id_span = self.currentSpan();
+                const is_reserved = self.is_strict_mode and self.current().isStrictModeReserved();
                 try self.advance(); // skip identifier
                 if (self.current() == .arrow and !self.scanner.token.has_newline_before) {
                     // ECMAScript 14.2.1: strict mode에서 eval/arguments를 arrow 파라미터로 사용 금지
                     try self.checkStrictBinding(id_span);
+                    if (is_reserved) try self.addErrorCode(id_span, "Reserved word in strict mode cannot be used as identifier", .reserved_word_identifier_strict);
                     try self.advance(); // skip =>
                     const param = try self.ast.addNode(.{
                         .tag = .binding_identifier,
@@ -294,7 +309,7 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
                 // TS typed arrow 먼저 시도: async (a: Type): ReturnType => body
                 // 빈 파라미터 + 리턴 타입 (async (): void => {})도 isTypedArrowFunction이 감지
                 if (try self.isTypedArrowFunction()) {
-                    if (try self.parseTypedArrowParams(async_span.start, true)) |arrow| return arrow;
+                    if (try self.parseTypedArrowParams(async_span.start, true)) |arrow| return finishAsyncArrow(self, arrow);
                     self.restoreState(saved);
                 } else if (self.current() == .l_paren and try self.peekNextKind() == .r_paren) {
                     // () 빈 파라미터 체크 (타입 없는 경우)
@@ -320,17 +335,15 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
                     const params_expr = try parseConditionalExpression(self);
                     if (self.current() == .arrow and !self.scanner.token.has_newline_before) {
                         const normalized_params = try self.coverExpressionToArrowParams(params_expr);
-                        // async arrow: 파라미터에 'await' 식별자 사용 금지
-                        try self.checkAsyncArrowParamsForAwait(params_expr);
                         try self.advance(); // skip =>
                         const body = try parseArrowBody(self, true, normalized_params);
                         {
                             const ae = try self.ast.addExtras(&.{ @backingInt(normalized_params), @backingInt(body), 0x01 });
-                            return try self.ast.addNode(.{
+                            return finishAsyncArrow(self, try self.ast.addNode(.{
                                 .tag = .arrow_function_expression,
                                 .span = .{ .start = async_span.start, .end = self.currentSpan().start },
                                 .data = .{ .extra = ae },
-                            });
+                            }));
                         }
                     }
                     self.restoreState(saved);
@@ -415,7 +428,8 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
         var operand = NodeIndex.none;
         // yield 뒤에 줄바꿈 없이 expression이 오면 yield의 인자
         // 뒤따르는 토큰이 expression 시작이 아니면 bare yield (operand 없음)
-        if (!self.scanner.token.has_newline_before and
+        // `yield*` 의 인자는 생략할 수 없고 다음 줄에 있어도 된다.
+        if (yield_flags != 0 or !self.scanner.token.has_newline_before and
             self.current() != .semicolon and self.current() != .r_curly and
             self.current() != .r_paren and self.current() != .r_bracket and
             self.current() != .colon and self.current() != .comma and
@@ -443,10 +457,11 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
     // `a ? b : (e = f) : T => g` — the alternate `(e = f)` followed by `: T =>` is a typed arrow.
     // Only try this when NOT inside a ternary consequent (to avoid consuming
     // the outer ternary's `:` separator in nested ternaries).
-    if (self.current() == .colon and !self.in_ternary_consequent and !left.isNone()) {
+    // 타입이 없는 JavaScript 의 `case (a): b => c` 는 화살표 함수의 반환 타입이 아니다.
+    if (self.current() == .colon and !self.ends_before_colon and self.mayHaveTypes() and !left.isNone()) {
         const left_node = self.ast.getNode(left);
         if (left_node.tag == .parenthesized_expression) {
-            if (try tryReinterpretAsTypedArrow(self, left)) |arrow| {
+            if (try tryReinterpretAsTypedArrow(self, left, null)) |arrow| {
                 return arrow;
             }
         }
@@ -544,12 +559,13 @@ fn parseConditionalExpression(self: *Parser) ParseError2!NodeIndex {
         // ternary consequent에서 `(x): T =>` 패턴의 typed arrow 감지를 억제한다.
         // `:` 가 return type annotation인지 ternary separator인지 모호하기 때문.
         // 대신 아래 tryReinterpretAsTypedArrow에서 speculative하게 시도한다.
-        const saved_in_ternary = self.in_ternary_consequent;
-        self.in_ternary_consequent = true;
+        const saved_in_ternary = self.ends_before_colon;
+        self.ends_before_colon = true;
         if (known_scan_condition == false) self.scan_dead_depth += 1;
+        const consequent_start: AstLengths = .{ .nodes = self.ast.nodes.items.len, .extra = self.ast.extra_data.items.len };
         var consequent = try parseAssignmentExpression(self);
         if (known_scan_condition == false) self.scan_dead_depth -= 1;
-        self.in_ternary_consequent = saved_in_ternary;
+        self.ends_before_colon = saved_in_ternary;
         self.restoreContext(cond_saved); // alternate는 원래 context로 복원
 
         // TS typed arrow in ternary consequent:
@@ -558,10 +574,11 @@ fn parseConditionalExpression(self: *Parser) ParseError2!NodeIndex {
         // After parsing the consequent as a parenthesized expression and seeing `:`,
         // speculatively try `: Type => body` to see if it forms a typed arrow.
         // If successful, the arrow becomes the consequent; the next `:` is the ternary separator.
-        if (self.current() == .colon and !consequent.isNone()) {
+        // 타입이 없는 JavaScript 에서는 언제나 `a ? (b) : c => d` 의 `:` 가 삼항의 것이다.
+        if (self.mayHaveTypes() and self.current() == .colon and !consequent.isNone()) {
             const cons_node = self.ast.getNode(consequent);
             if (cons_node.tag == .parenthesized_expression) {
-                if (try tryReinterpretAsTypedArrow(self, consequent)) |arrow| {
+                if (try tryReinterpretAsTypedArrow(self, consequent, consequent_start)) |arrow| {
                     consequent = arrow;
                 }
             }
@@ -581,11 +598,17 @@ fn parseConditionalExpression(self: *Parser) ParseError2!NodeIndex {
     return expr;
 }
 
+const AstLengths = struct { nodes: usize, extra: usize };
+
 /// Speculatively try to reinterpret a parenthesized expression followed by `: Type =>`
 /// as a typed arrow function. Used in ternary consequent position where `:` is ambiguous
 /// between return type annotation and ternary separator.
 /// Returns the arrow node on success, null on failure (state fully restored).
-fn tryReinterpretAsTypedArrow(self: *Parser, paren_expr: NodeIndex) ParseError2!?NodeIndex {
+///
+/// `consequent_start`: 삼항의 가운데 식이면 그 식을 읽기 시작할 때의 AST 길이. `a ? (b) : c => d`
+/// 처럼 화살표 함수 뒤에 `:` 가 더 없으면 처음의 `:` 가 삼항의 것이었으므로, 매개변수로 바꾼
+/// 노드까지 되돌리고 null 을 준다.
+fn tryReinterpretAsTypedArrow(self: *Parser, paren_expr: NodeIndex, consequent_start: ?AstLengths) ParseError2!?NodeIndex {
     const checkpoint = Parser.SpeculationCheckpoint.save(self);
 
     // Consume `:` (speculatively — might be return type or ternary separator)
@@ -613,7 +636,13 @@ fn tryReinterpretAsTypedArrow(self: *Parser, paren_expr: NodeIndex) ParseError2!
         return null;
     }
 
-    // Confirmed typed arrow! Determine params from the parenthesized expression.
+    const paren_start = consequent_start orelse AstLengths{ .nodes = checkpoint.nodes_len, .extra = checkpoint.extra_len };
+    const nodes_before = try self.allocator.dupe(Node, self.ast.nodes.items[paren_start.nodes..checkpoint.nodes_len]);
+    defer self.allocator.free(nodes_before);
+    const extra_before = try self.allocator.dupe(u32, self.ast.extra_data.items[paren_start.extra..checkpoint.extra_len]);
+    defer self.allocator.free(extra_before);
+
+    // Determine params from the parenthesized expression.
     const paren_node = self.ast.getNode(paren_expr);
     const arrow_start = paren_node.span.start;
 
@@ -627,6 +656,13 @@ fn tryReinterpretAsTypedArrow(self: *Parser, paren_expr: NodeIndex) ParseError2!
 
     try self.advance(); // skip =>
     const body = try parseArrowBody(self, false, normalized_params);
+
+    if (consequent_start != null and self.current() != .colon) {
+        checkpoint.rollback(self);
+        @memcpy(self.ast.nodes.items[paren_start.nodes..checkpoint.nodes_len], nodes_before);
+        @memcpy(self.ast.extra_data.items[paren_start.extra..checkpoint.extra_len], extra_before);
+        return null;
+    }
 
     const ae = try self.ast.addExtras(&.{ @backingInt(normalized_params), @backingInt(body), 0 });
     return try self.ast.addNode(.{
@@ -835,6 +871,8 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             if (self.ctx.in_async or (self.is_module and !self.in_namespace and !self.ctx.in_function)) {
                 const start = self.currentSpan().start;
                 try self.advance();
+                // await 뒤의 /는 나눗셈이 아니라 정규식의 시작이다.
+                if (self.current() == .slash or self.current() == .slash_eq) self.scanner.rescanAsRegexp();
                 const operand = try parseUnaryExpression(self);
                 return try self.ast.addNode(.{
                     .tag = .await_expression,
@@ -1019,9 +1057,7 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                 if (self.ctx.in_decorator) break;
                 // 계산된 멤버 접근: a[b] — `in` 연산자 허용 (ECMAScript: [+In])
                 try self.advance();
-                const cm_saved = self.enterAllowInContext(true);
-                const prop = try parseExpression(self);
-                self.restoreContext(cm_saved);
+                const prop = try parseBracketedExpression(self);
                 try self.expect(.r_bracket);
                 {
                     const me = try self.ast.addExtras(&.{ @backingInt(expr), @backingInt(prop), 0 });
@@ -1061,9 +1097,7 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                 if (self.current() == .l_bracket) {
                     // a?.[expr] — `in` 연산자 허용 (ECMAScript: [+In])
                     try self.advance();
-                    const oc_saved = self.enterAllowInContext(true);
-                    const prop = try parseExpression(self);
-                    self.restoreContext(oc_saved);
+                    const prop = try parseBracketedExpression(self);
                     try self.expect(.r_bracket);
                     {
                         const me = try self.ast.addExtras(&.{ @backingInt(expr), @backingInt(prop), 1 }); // 1 = optional
@@ -1458,9 +1492,7 @@ fn parseNewCallee(self: *Parser, out_callee_optional: *bool) ParseError2!NodeInd
                 // computed-member subscript 는 항상 [+In] (ECMAScript MemberExpression
                 // `[ Expression ]`). for-init 등 allow_in=false 컨텍스트에서도 `new a[b in c]`
                 // 의 `in` 을 허용해야 한다 — postfix `.l_bracket` 경로와 동일.
-                const cm_saved = self.enterAllowInContext(true);
-                const prop = try parseExpression(self);
-                self.restoreContext(cm_saved);
+                const prop = try parseBracketedExpression(self);
                 try self.expect(.r_bracket);
                 {
                     const me = try self.ast.addExtras(&.{ @backingInt(expr), @backingInt(prop), 0 });
@@ -1485,9 +1517,7 @@ fn parseNewCallee(self: *Parser, out_callee_optional: *bool) ParseError2!NodeInd
                 if (self.current() == .l_bracket) {
                     // `?.[expr]` → computed (subscript 는 [+In]).
                     try self.advance();
-                    const cm_saved = self.enterAllowInContext(true);
-                    const prop = try parseExpression(self);
-                    self.restoreContext(cm_saved);
+                    const prop = try parseBracketedExpression(self);
                     try self.expect(.r_bracket);
                     const me = try self.ast.addExtras(&.{ @backingInt(expr), @backingInt(prop), 0 });
                     expr = try self.ast.addNode(.{
@@ -1574,28 +1604,6 @@ fn parseNewCallee(self: *Parser, out_callee_optional: *bool) ParseError2!NodeInd
     return expr;
 }
 
-fn isFlowMatchExpressionStart(self: *Parser) ParseError2!bool {
-    const saved = self.saveState();
-    defer self.restoreState(saved);
-
-    try self.scanner.next(); // skip 'match'
-    if (self.current() != .l_paren) return false;
-
-    var paren_depth: u32 = 1;
-    while (paren_depth > 0) {
-        try self.scanner.next();
-        switch (self.current()) {
-            .eof => return false,
-            .l_paren => paren_depth += 1,
-            .r_paren => paren_depth -= 1,
-            else => {},
-        }
-    }
-
-    try self.scanner.next();
-    return self.current() == .l_curly;
-}
-
 fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
     const span = self.currentSpan();
 
@@ -1606,11 +1614,8 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
         !self.current().isLiteralKeyword() and self.current() != .kw_async)
     {
         // Flow match expression: match (expr) { Pattern => expr, ... }
-        if (self.is_flow and self.isContextual("match")) {
-            if (try isFlowMatchExpressionStart(self)) {
-                return try flow.parseMatchExpression(self);
-            }
-        }
+        if (self.is_flow and self.isContextual("match") and try flow_match.isStart(self))
+            return flow_match.parseExpression(self);
 
         if (self.current() == .identifier) {
             if (self.in_class_field or self.in_static_initializer) {
@@ -1635,16 +1640,7 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
 
     switch (self.current()) {
         .decimal, .float, .hex, .octal, .binary, .positive_exponential, .negative_exponential => {
-            // strict mode에서 legacy octal 숫자 금지 (ECMAScript 12.8.3.1)
-            if (self.scanner.token.has_legacy_octal and self.is_strict_mode) {
-                try self.addErrorCode(span, "Octal literals are not allowed in strict mode", .octal_literal_strict);
-            }
-            try self.advance();
-            return try self.ast.addNode(.{
-                .tag = .numeric_literal,
-                .span = span,
-                .data = .{ .none = 0 },
-            });
+            return parseNumericLiteral(self);
         },
         .decimal_bigint, .binary_bigint, .octal_bigint, .hex_bigint => {
             try self.advance();
@@ -1655,16 +1651,7 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
             });
         },
         .string_literal => {
-            // strict mode에서 legacy octal escape 금지 (ECMAScript 12.8.4.1)
-            if (self.scanner.token.has_legacy_octal and self.is_strict_mode) {
-                try self.addErrorCode(span, "Octal escape sequences are not allowed in strict mode", .octal_escape_strict);
-            }
-            try self.advance();
-            return try self.ast.addNode(.{
-                .tag = .string_literal,
-                .span = span,
-                .data = .{ .string_ref = span },
-            });
+            return parseStringLiteral(self);
         },
         .kw_true, .kw_false => {
             try self.advance();
@@ -1784,10 +1771,10 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
             // 이 false 라 여기 도달했으므로 이 `(`는 arrow params 가 아님. 안의
             // `((b): T => b)` 같은 inner arrow 가 D22 commit gate 에 잘못 걸리지
             // 않도록 reset.
-            const saved_paren_ternary = self.in_ternary_consequent;
-            self.in_ternary_consequent = false;
+            const saved_paren_ternary = self.ends_before_colon;
+            self.ends_before_colon = false;
             const expr = try parseExpressionOrRest(self);
-            self.in_ternary_consequent = saved_paren_ternary;
+            self.ends_before_colon = saved_paren_ternary;
             self.ctx.in_decorator = saved_in_decorator;
             self.restoreContext(paren_saved);
 
@@ -2024,10 +2011,10 @@ fn parseTemplateLiteral(self: *Parser, is_tagged: bool) ParseError2!NodeIndex {
         // D22: template substitution 도 새 expression 컨텍스트 — 바깥 ternary
         // separator 무관 (oxc allow_return_type 복원).
         const tmpl_saved = self.enterAllowInContext(true);
-        const saved_tmpl_ternary = self.in_ternary_consequent;
-        self.in_ternary_consequent = false;
+        const saved_tmpl_ternary = self.ends_before_colon;
+        self.ends_before_colon = false;
         const expr = try parseExpression(self);
-        self.in_ternary_consequent = saved_tmpl_ternary;
+        self.ends_before_colon = saved_tmpl_ternary;
         self.restoreContext(tmpl_saved);
         try self.scratch.append(self.allocator, expr);
 
@@ -2072,6 +2059,48 @@ fn parseTemplateLiteral(self: *Parser, is_tagged: bool) ParseError2!NodeIndex {
     });
 }
 
+/// 숫자 리터럴. 옛 8진수 표기는 느슨한 모드에서만 되고(ECMAScript 12.8.3.1), 요즘 표기로 바꾼다.
+fn parseNumericLiteral(self: *Parser) ParseError2!NodeIndex {
+    var span = self.currentSpan();
+    if (self.scanner.token.has_legacy_octal) {
+        if (self.is_strict_mode) {
+            try self.addErrorCode(span, "Octal literals are not allowed in strict mode", .octal_literal_strict);
+        } else {
+            const text = try legacy_octal.number(self.allocator, self.ast.source[span.start..span.end]);
+            defer self.allocator.free(text);
+            span = try self.ast.addString(text);
+        }
+    }
+    try self.advance();
+    return self.ast.addNode(.{ .tag = .numeric_literal, .span = span, .data = .{ .none = 0 } });
+}
+
+/// 문자열 리터럴. 옛 8진수 escape 도 같은 규칙이다 (ECMAScript 12.8.4.1).
+fn parseStringLiteral(self: *Parser) ParseError2!NodeIndex {
+    var span = self.currentSpan();
+    if (self.scanner.token.has_legacy_octal) {
+        if (self.is_strict_mode) {
+            try self.addErrorCode(span, "Octal escape sequences are not allowed in strict mode", .octal_escape_strict);
+        } else {
+            const text = try legacy_octal.string(self.allocator, self.ast.source[span.start..span.end]);
+            defer self.allocator.free(text);
+            span = try self.ast.addString(text);
+        }
+    }
+    try self.advance();
+    return self.ast.addNode(.{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } });
+}
+
+/// 괄호 안의 식. 바깥 문맥(`for (… in …)` 의 `in` 금지, 삼항의 `:`)과 무관하다.
+fn parseBracketedExpression(self: *Parser) ParseError2!NodeIndex {
+    const saved = self.enterAllowInContext(true);
+    defer self.restoreContext(saved);
+    const outer = self.ends_before_colon;
+    self.ends_before_colon = false;
+    defer self.ends_before_colon = outer;
+    return parseExpression(self);
+}
+
 fn parseArrayExpression(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.advance(); // skip [
@@ -2079,9 +2108,9 @@ fn parseArrayExpression(self: *Parser) ParseError2!NodeIndex {
     // D22: array element 는 새 expression 컨텍스트 — 바깥 ternary separator `:`
     // 무관 (oxc allow_return_type 복원). `cond ? [(b): T => b] : 0` 의 element
     // arrow 가 D22 commit gate 에 잘못 걸리지 않도록 reset (call-args/paren 과 동일).
-    const saved_in_ternary = self.in_ternary_consequent;
-    self.in_ternary_consequent = false;
-    defer self.in_ternary_consequent = saved_in_ternary;
+    const saved_in_ternary = self.ends_before_colon;
+    self.ends_before_colon = false;
+    defer self.ends_before_colon = saved_in_ternary;
 
     var elements: std.ArrayList(NodeIndex) = .empty;
     defer elements.deinit(self.allocator);
@@ -2231,11 +2260,11 @@ fn parseArgumentList(self: *Parser) ParseError2!NodeList {
     // D22: call/new argument 는 새 expression 컨텍스트 — 바깥 ternary 의 separator
     // `:` 영향을 받지 않는다 (oxc allow_return_type_in_arrow_function 복원).
     // `cond ? f((b): T => b) : 0` 에서 인자 arrow 의 `: T` 는 return type 이고
-    // body 다음은 `)` 이므로, in_ternary_consequent 를 reset 하지 않으면 D22
+    // body 다음은 `)` 이므로, ends_before_colon 를 reset 하지 않으면 D22
     // commit gate 가 잘못 rollback 한다.
-    const saved_in_ternary = self.in_ternary_consequent;
-    self.in_ternary_consequent = false;
-    defer self.in_ternary_consequent = saved_in_ternary;
+    const saved_in_ternary = self.ends_before_colon;
+    self.ends_before_colon = false;
+    defer self.ends_before_colon = saved_in_ternary;
 
     const scratch_top = self.saveScratch();
     while (self.current() != .r_paren and self.current() != .eof) {
@@ -2287,22 +2316,8 @@ pub fn parsePropertyKey(self: *Parser) ParseError2!NodeIndex {
                 .data = .{ .string_ref = span },
             });
         },
-        .string_literal => {
-            try self.advance();
-            return try self.ast.addNode(.{
-                .tag = .string_literal,
-                .span = span,
-                .data = .{ .string_ref = span },
-            });
-        },
-        .decimal, .float, .hex, .octal, .binary, .positive_exponential, .negative_exponential => {
-            try self.advance();
-            return try self.ast.addNode(.{
-                .tag = .numeric_literal,
-                .span = span,
-                .data = .{ .none = 0 },
-            });
-        },
+        .string_literal => return parseStringLiteral(self),
+        .decimal, .float, .hex, .octal, .binary, .positive_exponential, .negative_exponential => return parseNumericLiteral(self),
         .decimal_bigint, .binary_bigint, .octal_bigint, .hex_bigint => {
             try self.advance();
             return try self.ast.addNode(.{

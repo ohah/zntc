@@ -2776,8 +2776,7 @@ pub const SemanticEditor = struct {
                     if (anchor.symbol_id != event.symbol_id or !std.meta.eql(anchor.before_node.span, event.before.name) or
                         !sameRetirementNodePayload(candidate.ast.nodes.items[raw], anchor.before_node)) return error.InvalidSymbol;
                     switch (anchor.before_node.tag) {
-                        .binding_identifier, .flow_match_binding_pattern, .identifier_reference => {},
-                        .flow_match_rest => if (anchor.before_node.data.none == 0) return error.InvalidSymbol,
+                        .binding_identifier, .identifier_reference => {},
                         else => return error.InvalidSymbol,
                     }
                     matches += 1;

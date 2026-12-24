@@ -37,7 +37,7 @@ pub fn sourcePlan(a: std.mem.Allocator, tree: *const ast.Ast, sem: *const sem_mo
                 class = @fromBackingInt(raw);
                 classes += 1;
             },
-            .class_expression, .private_identifier, .with_statement, .await_expression, .flow_enum_declaration, .flow_match_expression, .flow_component_wrapper => return null,
+            .class_expression, .private_identifier, .with_statement, .await_expression, .flow_enum_declaration, .flow_component_wrapper => return null,
             .property_definition => fields += 1,
             else => {},
         }

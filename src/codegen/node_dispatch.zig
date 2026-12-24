@@ -410,13 +410,6 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
 
         .formal_parameter => try binding_emit.emitFormalParam(self, node),
 
-        // Flow match expression — transformer에서 if-else IIFE로 변환됨
-        // 변환되지 않은 경우 (non-bundle 등) span 텍스트 그대로 출력
-        .flow_match_expression => {
-            try self.addSourceMapping(node.span);
-            try self.writeNodeSpan(node);
-        },
-
         // JSX: 일반적으로 Transformer 의 jsx_lowering 이 call_expression 으로 변환.
         // jsx_runtime == .preserve 면 JSX 노드가 codegen 까지 도달 — **AST 로** 출력한다
         // (#4470). 예전엔 소스 span 통째 복사라 JSX 안에서만 rename / TS strip / define

@@ -246,7 +246,7 @@ test "ast_codec: type_only_binding_names + jsx_pragma round-trip 보존" {
 test "ast_codec: Flow runtime-transform admission survives parse cache and AST clone" {
     const alloc = testing.allocator;
     const cases = [_]struct { source: []const u8, runtime_transform: bool, flow_enum: bool }{
-        .{ .source = "// @flow\nconst result = match (1) { 1 => 'yes', _ => 'no' };", .runtime_transform = true, .flow_enum = false },
+        .{ .source = "// @flow\nconst result = match (1) { 1 => 'yes', _ => 'no' };", .runtime_transform = false, .flow_enum = false },
         .{ .source = "// @flow\ncomponent Card(ref?: mixed, ...props: any) { return props; }", .runtime_transform = true, .flow_enum = false },
         .{ .source = "// @flow\nenum Color { Red }", .runtime_transform = true, .flow_enum = true },
         .{ .source = "// @flow\ncomponent Card(label: string) { return label; }", .runtime_transform = false, .flow_enum = false },

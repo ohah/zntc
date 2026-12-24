@@ -1351,21 +1351,6 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
     },
   );
 
-  test('plain Flow match enables graph prepass and preserves output without minification', () => {
-    runPlainFlowBuild(
-      'flow-match-prepass-gate',
-      [
-        '// @flow',
-        "const fallback = 'outer';",
-        'function classify(value) {',
-        "  return match (value) { 0 => 'zero', _ => fallback };",
-        '}',
-        'console.log(classify(0), classify(1));',
-      ].join('\n'),
-      'zero outer\n',
-    );
-  });
-
   test('plain Flow ref component enables graph prepass and preserves output without minification', () => {
     runPlainFlowBuild(
       'flow-component-prepass-gate',

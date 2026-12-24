@@ -138,8 +138,7 @@ pub const SemanticJournal = struct {
             const symbol = maps.symbols[sid];
             if ((symbol.kind != .variable_let and symbol.kind != .variable_const) or !std.meta.eql(node.span, symbol.name)) continue;
             switch (node.tag) {
-                .binding_identifier, .flow_match_binding_pattern, .identifier_reference => {},
-                .flow_match_rest => if (node.data.none == 0) continue,
+                .binding_identifier, .identifier_reference => {},
                 else => continue,
             }
             if (row_nodes.isSet(raw)) continue;

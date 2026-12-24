@@ -17,13 +17,61 @@ const VariableDeclarationKind = ast_mod.VariableDeclarationKind;
 const token_mod = @import("../lexer/token.zig");
 const Kind = token_mod.Kind;
 const Span = token_mod.Span;
+const flow = @import("flow.zig");
+const flow_match = @import("flow_match.zig");
+const Scanner = @import("../lexer/scanner.zig").Scanner;
 const Parser = @import("parser.zig").Parser;
 const ParseError2 = @import("parser.zig").ParseError2;
 const import_scanner = @import("../bundler/domain/dependency/import_scanner.zig");
 const profile = @import("../profile.zig");
 
-/// 소스 전체를 파싱하여 AST를 반환한다.
+/// 파일 하나를 읽는다. 모듈인지 스크립트인지 모르는 파일은 모듈로 먼저 읽고, 오류가 났는데
+/// `import`/`export` 도 없었다면 스크립트로 다시 읽는다. `08`, `var let`, `await` 라는 변수처럼
+/// 스크립트에서만 맞는 코드가 있기 때문이다.
 pub fn parse(self: *Parser) !NodeIndex {
+    if (!self.is_unambiguous) return parseProgram(self);
+    const settings = self.*;
+    const scans_flow_comments = self.scanner.has_flow_pragma;
+    const program = try parseProgram(self);
+    if (self.errors.items.len == 0 or self.has_module_syntax or self.depth_overflow != null) return program;
+    return try parseAsScript(self, settings, scans_flow_comments) orelse program;
+}
+
+/// 스크립트로 다시 읽어 오류가 없으면 파서를 그 결과로 바꾼다. 아니면 파서를 그대로 두고 null.
+/// 둘 다 틀렸으면 더 멀리까지 읽은 쪽의 오류를 남긴다. 그쪽이 파일의 진짜 종류일 가능성이 크다.
+fn parseAsScript(self: *Parser, settings: Parser, scans_flow_comments: bool) !?NodeIndex {
+    const module_attempt = self.*;
+    const module_scanner = self.scanner.*;
+    self.scanner.* = try Scanner.init(module_scanner.allocator, module_scanner.source);
+    self.scanner.has_flow_pragma = scans_flow_comments;
+    self.* = settings.restarted(self.scanner);
+    self.is_module = false;
+    self.is_unambiguous = false;
+    // CommonJS 파일일 수 있으므로 최상위 `return` 을 허용한다.
+    self.is_commonjs = true;
+
+    const program = try parseProgram(self);
+    const accepted = self.depth_overflow == null and
+        (self.errors.items.len == 0 or firstErrorOffset(self) > firstErrorOffset(&module_attempt));
+    var discarded_parser = if (accepted) module_attempt else self.*;
+    var discarded_scanner = if (accepted) module_scanner else self.scanner.*;
+    if (!accepted) {
+        self.* = module_attempt;
+        self.scanner.* = module_scanner;
+    }
+    discarded_parser.deinit();
+    discarded_scanner.deinit();
+    return if (accepted) program else null;
+}
+
+fn firstErrorOffset(self: *const Parser) u32 {
+    var offset: u32 = std.math.maxInt(u32);
+    for (self.errors.items) |err| offset = @min(offset, err.span.start);
+    return offset;
+}
+
+/// 소스 전체를 파싱하여 AST를 반환한다.
+fn parseProgram(self: *Parser) !NodeIndex {
     var program_scope = profile.begin(.parse_program);
     defer program_scope.end();
 
@@ -54,6 +102,7 @@ pub fn parse(self: *Parser) !NodeIndex {
 
     // directive prologue 감지: 프로그램 시작 부분의 "use strict"
     var in_directive_prologue = true;
+    var prologue_octal: ?Span = null;
 
     while (self.current() != .eof) {
         const loop_guard_pos = self.scanner.token.span.start;
@@ -61,19 +110,21 @@ pub fn parse(self: *Parser) !NodeIndex {
         // Pre-parse: "use strict" 는 파싱 결과가 strict mode 파싱에 영향을 주므로
         // parseStatement 호출 전에 미리 감지해 플래그를 세팅한다. directive 노드로의
         // 실제 변환은 post-parse (tryConvertToDirective) 에서 수행.
-        if (in_directive_prologue and self.isUseStrictDirective()) {
-            self.is_strict_mode = true;
+        if (in_directive_prologue and try self.enterDirective(&prologue_octal))
             self.strict_persistent = true;
-        }
 
         const stmt = try parseStatement(self);
+        if (!self.leading_statement.isNone()) {
+            try stmts.append(self.allocator, self.leading_statement);
+            self.leading_statement = .none;
+        }
         try self.appendStatementTrackingPrologue(&stmts, stmt, &in_directive_prologue);
 
         if (try self.ensureLoopProgress(loop_guard_pos)) break;
     }
 
     // Unambiguous 모드 해결: import/export 유무로 module/script 확정 (oxc 방식)
-    try self.resolveModuleKind();
+    self.resolveModuleKind();
 
     // per-file JSX pragma (D026) — scanner 가 주석 스캔 중 누적한 값을 AST 로 carry.
     // 파일 어디의 주석이든 (esbuild 와 동일) 마지막 값이 적용된다.
@@ -84,6 +135,7 @@ pub fn parse(self: *Parser) !NodeIndex {
 
     if (self.writes_module_this and (self.has_module_syntax or self.is_known_module)) try writeModuleThis(self, stmts.items);
     try @import("arguments_variable.zig").rename(self, &stmts);
+    try @import("flow_match.zig").protectGlobals(self);
 
     const list = try self.ast.addNodeList(stmts.items);
     return try self.ast.addNode(.{
@@ -122,10 +174,13 @@ pub fn parseStatementChecked(self: *Parser, comptime is_loop_body: bool) ParseEr
         .kw_let => {
             if (self.is_strict_mode) {
                 try self.addErrorCode(self.currentSpan(), "Lexical declaration is not allowed in statement position", .lexical_in_statement);
-            } else if (try isLetDeclarationStart(self)) {
-                // sloppy mode에서도 `let`이 LexicalDeclaration으로 해석되면 에러
-                // isLetDeclarationStart: 줄바꿈 없이 identifier/[/{, 또는 줄바꿈 있어도 [
-                try self.addErrorCode(self.currentSpan(), "Lexical declaration is not allowed in statement position", .lexical_in_statement);
+            } else {
+                // 선언이 올 수 없는 자리라서 `let` 은 변수 이름이고, 다음 줄은 다른 문장이다.
+                // 같은 줄에 이름이 오거나 `let [` 이면 선언으로 읽혀 오류가 된다.
+                const next = try self.peekNext();
+                if (next.has_newline_before and next.kind != .l_bracket) return parseExpressionStatement(self);
+                if (try isLetDeclarationStart(self))
+                    try self.addErrorCode(self.currentSpan(), "Lexical declaration is not allowed in statement position", .lexical_in_statement);
             }
         },
         .kw_class => {
@@ -141,7 +196,7 @@ pub fn parseStatementChecked(self: *Parser, comptime is_loop_body: bool) ParseEr
                 try self.addErrorCode(self.currentSpan(), "Function declaration is not allowed in statement position", .function_in_statement);
             } else if (self.is_strict_mode) {
                 // if/else/labeled body에서는 strict mode에서만 금지
-                try self.addStrictModuleErrorCode(self.currentSpan(), "Function declaration is not allowed in statement position in strict mode", .function_in_statement_strict);
+                try self.addErrorCode(self.currentSpan(), "Function declaration is not allowed in statement position in strict mode", .function_in_statement_strict);
             }
         },
         .kw_async => {
@@ -174,12 +229,12 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
         .semicolon => parseEmptyStatement(self),
         .kw_var => parseVariableDeclaration(self),
         // ECMAScript: sloppy mode에서 `let`은 LexicalDeclaration으로 취급되려면
-        // 뒤에 줄바꿈 없이 BindingIdentifier, `[`, `{`가 와야 한다.
+        // 뒤에 BindingIdentifier, `[`, `{`가 와야 한다.
         // 그렇지 않으면 식별자로 취급하여 expression statement로 파싱한다.
         .kw_let => if (self.is_strict_mode or try isLetDeclarationStart(self))
             parseVariableDeclaration(self)
         else
-            parseExpressionStatement(self),
+            parseExpressionOrLabeledStatement(self),
         .kw_const => if (try self.peekNextKind() == .kw_enum)
             self.parseConstEnum()
         else
@@ -206,7 +261,12 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
         .kw_throw => parseThrowStatement(self),
         .kw_try => parseTryStatement(self),
         .kw_debugger => parseSimpleStatement(self, .debugger_statement),
-        .kw_async => self.parseAsyncStatement(),
+        .kw_async => if (try self.peekNextKind() == .colon)
+            parseExpressionOrLabeledStatement(self)
+        else if (self.is_flow and try flow.isComponentDeclarationStart(self))
+            self.parseFlowComponentDeclaration()
+        else
+            self.parseAsyncStatement(),
         .kw_function => self.parseFunctionDeclaration(),
         .kw_class => self.parseClassDeclaration(),
         .kw_import => blk: {
@@ -230,14 +290,15 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
             //
             // **IMPORTANT**: 새 contextual keyword 추가 시 아래 switch 와 length 범위 둘 다
             // 업데이트할 것. 누락 시 silent skip → 회귀.
-            // 현재 contextual 후보 (9개, length 4..9):
+            // 현재 contextual 후보 (10개, length 4..9):
             //   - type (4) / declare (7) / global (6)        : mode 무관
-            //   - opaque (6) / component (9) / hook (4)      : Flow 전용
+            //   - opaque (6) / component (9) / hook (4) / match (5) : Flow 전용
             //   - namespace (9) / module (6) / abstract (8)  : TS 전용
             const may_be_contextual: bool = text.len >= 4 and text.len <= 9 and switch (text[0]) {
                 't', 'd', 'g' => true,
                 'o', 'c', 'h' => self.is_flow,
-                'n', 'm', 'a' => !self.is_flow,
+                'm' => true,
+                'n', 'a' => !self.is_flow,
                 else => false,
             };
             if (!may_be_contextual) break :blk parseExpressionOrLabeledStatement(self);
@@ -249,7 +310,7 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
                 // esbuild: !p.lexer.HasNewlineBefore && p.lexer.Token == TIdentifier
                 const next = try self.peekNext();
                 if (!next.has_newline_before and
-                    (next.kind == .identifier or next.kind == .l_curly or next.kind == .string_literal))
+                    (next.kind.canStartName() or next.kind == .l_curly or next.kind == .string_literal))
                 {
                     if (self.is_flow) {
                         break :blk self.parseFlowTypeAliasDeclaration();
@@ -266,34 +327,30 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
                 // namespace/module — TS 전용 (Flow에서는 일반 식별자)
                 const next_ns = try self.peekNext();
                 if (!next_ns.has_newline_before and
-                    (next_ns.kind == .identifier or next_ns.kind == .l_curly or next_ns.kind == .string_literal))
+                    (next_ns.kind.canStartName() or next_ns.kind == .l_curly or next_ns.kind == .string_literal))
                 {
                     break :blk self.parseTsModuleDeclaration();
                 }
             } else if (std.mem.eql(u8, text, "declare")) {
                 const next_decl = try self.peekNext();
+                // 선언을 시작하는 단어가 뒤따를 때만 수식어다. 나머지는 `declare` 라는 이름의
+                // 변수나 레이블이다: `declare ? a : b`, `declare++`, `declare: for (;;) {}`.
                 if (!next_decl.has_newline_before and switch (next_decl.kind) {
-                    .semicolon,
-                    .l_paren,
-                    .l_bracket,
-                    .eq,
-                    .dot,
-                    .question_dot,
-                    .plus,
-                    .minus,
-                    .star,
-                    .slash,
-                    .pipe,
-                    .amp,
-                    .comma,
-                    .plus_eq,
-                    .minus_eq,
-                    .star_eq,
-                    .slash_eq,
-                    .eof,
-                    .r_curly,
-                    => false,
-                    else => true,
+                    .kw_var,
+                    .kw_let,
+                    .kw_const,
+                    .kw_using,
+                    .kw_function,
+                    .kw_async,
+                    .kw_class,
+                    .kw_enum,
+                    .kw_interface,
+                    .kw_import,
+                    .kw_export,
+                    => true,
+                    // `declare as T` 처럼 연산자가 되는 단어도 있어서 선언을 시작하는 것만 고른다.
+                    .identifier => declaration_words.has(try nextTokenText(self)),
+                    else => false,
                 }) {
                     if (self.is_flow) {
                         break :blk self.parseFlowDeclareStatement();
@@ -306,6 +363,8 @@ pub fn parseStatement(self: *Parser) ParseError2!NodeIndex {
                 if (!next_comp.has_newline_before and next_comp.kind == .identifier) {
                     break :blk self.parseFlowComponentDeclaration();
                 }
+            } else if (self.is_flow and std.mem.eql(u8, text, "match")) {
+                if (try flow_match.isStart(self)) break :blk flow_match.parseStatement(self);
             } else if (!self.is_flow and std.mem.eql(u8, text, "abstract")) {
                 // abstract — TS 전용 (Flow에서는 일반 식별자)
                 const next = try self.peekNext();
@@ -410,26 +469,14 @@ pub fn parseExpressionStatement(self: *Parser) ParseError2!NodeIndex {
 
 /// expression statement 또는 labeled statement를 파싱한다.
 /// ECMAScript: sloppy mode에서 `let`이 LexicalDeclaration의 시작인지 판별한다.
-/// `let` 뒤에 줄바꿈 없이 BindingIdentifier, `[`, `{`가 오면 LexicalDeclaration이다.
+/// `let` 뒤에 BindingIdentifier, `[`, `{`가 오면 LexicalDeclaration이다. 줄바꿈은 상관없다:
+/// `let\n  a = 1,\n  b = 2;` 도 선언이다. 이름으로 쓸 수 없는 단어였다면 이름을 읽을 때 오류가 난다.
 /// 그 외에는 `let`을 식별자로 취급한다 (expression statement).
 fn isLetDeclarationStart(self: *Parser) ParseError2!bool {
-    const next = try self.peekNext();
-    if (next.has_newline_before) {
-        // `let` 뒤에 줄바꿈이 있으면, 일반적으로 ASI가 적용되어 `let`은 식별자.
-        // 예외 1: `let [` → ExpressionStatement lookahead 제한으로 항상 LexicalDeclaration.
-        // 예외 2: `let\nlet`, `let\nyield`(generator), `let\nawait`(async) →
-        //         spec 5.3에 의해 ASI 전에 production 매칭 → LexicalDeclaration으로 해석.
-        //         static semantics에서 에러 보고 (let은 binding 불가 등).
-        if (next.kind == .l_bracket) return true;
-        if (next.kind == .kw_let) return true;
-        if (next.kind == .kw_yield and self.ctx.in_generator) return true;
-        if (next.kind == .kw_await and self.ctx.in_async) return true;
-        return false;
-    }
-    // 줄바꿈 없이 바로 오는 경우: identifier, [, {, escaped_strict_reserved → LexicalDeclaration
-    return next.kind == .l_bracket or next.kind == .l_curly or
-        next.kind == .escaped_strict_reserved or
-        (next.kind.canBeBindingName() and !next.kind.isLiteralKeyword());
+    const next = try self.peekNextKind();
+    return next == .l_bracket or next == .l_curly or
+        next == .escaped_strict_reserved or next == .kw_await or
+        next.canStartName();
 }
 
 /// `using` 뒤에 줄바꿈 없이 identifier가 오면 UsingDeclaration으로 해석한다.
@@ -437,6 +484,16 @@ fn isUsingDeclarationStart(self: *Parser) ParseError2!bool {
     const next = try self.peekNext();
     if (next.has_newline_before) return false;
     return next.kind.canBeBindingName() and !next.kind.isLiteralKeyword();
+}
+
+/// `for (` 다음의 `using of` 에서 `of` 가 반복문의 `of` 인지. `of` 라는 변수를 선언하는 거라면
+/// 바로 뒤에 초기값이 온다.
+fn isUsingBeforeOf(self: *Parser) ParseError2!bool {
+    if (try self.peekNextKind() != .kw_of) return false;
+    const saved = self.saveState();
+    defer self.restoreState(saved);
+    try self.advance(); // skip 'using'
+    return try self.peekNextKind() != .eq;
 }
 
 /// `await` + `using` + identifier (줄바꿈 없이) → AwaitUsingDeclaration
@@ -460,6 +517,19 @@ fn parseAwaitUsingDeclaration(self: *Parser) ParseError2!NodeIndex {
     return parseVariableDeclaration(self); // 'using'부터 parseVariableDeclaration 진행
 }
 
+/// 단어 토큰(`.identifier`) 중 `declare` 뒤에서 선언을 시작하는 것.
+const declaration_words = std.StaticStringMap(void).initComptime(.{
+    .{"type"},   .{"namespace"}, .{"module"}, .{"global"}, .{"abstract"},
+    .{"opaque"}, .{"component"}, .{"hook"},   .{"record"},
+});
+
+fn nextTokenText(self: *Parser) ParseError2![]const u8 {
+    const saved = self.saveState();
+    defer self.restoreState(saved);
+    try self.scanner.next();
+    return self.tokenText();
+}
+
 /// `identifier:` 패턴이면 labeled statement, 아니면 expression statement.
 fn parseExpressionOrLabeledStatement(self: *Parser) ParseError2!NodeIndex {
     // identifier/keyword: statement — labeled statement 판별
@@ -481,15 +551,15 @@ fn parseExpressionOrLabeledStatement(self: *Parser) ParseError2!NodeIndex {
                     if (self.ctx.in_async) {
                         try self.addErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label", .escaped_reserved_label);
                     } else if (self.is_module and !self.in_namespace) {
-                        try self.addModuleErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label", .escaped_reserved_label);
+                        try self.addErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label", .escaped_reserved_label);
                     }
                 } else {
                     try self.addErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label", .escaped_reserved_label);
                 }
             } else if (self.current() == .escaped_strict_reserved and self.is_strict_mode) {
-                try self.addStrictModuleErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label in strict mode", .escaped_reserved_label_strict);
+                try self.addErrorCode(self.currentSpan(), "Escaped reserved word cannot be used as label in strict mode", .escaped_reserved_label_strict);
             } else if (self.is_strict_mode and self.current().isStrictModeReserved()) {
-                try self.addStrictModuleErrorCode(self.currentSpan(), "Reserved word in strict mode cannot be used as label", .reserved_label_strict);
+                try self.addErrorCode(self.currentSpan(), "Reserved word in strict mode cannot be used as label", .reserved_label_strict);
             }
             return parseLabeledStatement(self);
         }
@@ -526,7 +596,7 @@ fn parseLabeledStatement(self: *Parser) ParseError2!NodeIndex {
 /// strict mode에서는 SyntaxError (D054)
 fn parseWithStatement(self: *Parser) ParseError2!NodeIndex {
     if (self.is_strict_mode) {
-        try self.addStrictModuleErrorCode(self.currentSpan(), "'with' is not allowed in strict mode", .with_strict);
+        try self.addErrorCode(self.currentSpan(), "'with' is not allowed in strict mode", .with_strict);
     }
     const start = self.currentSpan().start;
     try self.advance(); // skip 'with'
@@ -558,14 +628,13 @@ fn parseVariableDeclaration(self: *Parser) ParseError2!NodeIndex {
     };
     try self.advance(); // skip var/let/const/using
 
-    // let/const 선언에서 바인딩 이름 'let'은 금지 (ECMAScript 14.3.1.1)
-    // 'let let = 1' → SyntaxError (non-strict에서도)
-    if (kind.isLexical() and self.current() == .kw_let) {
-        try self.addErrorCode(self.currentSpan(), "'let' is not allowed as variable name in lexical declaration", .let_in_lexical);
-    }
-
     const scratch_top = self.saveScratch();
     while (true) {
+        // let/const 선언에서 바인딩 이름 'let'은 금지 (ECMAScript 14.3.1.1)
+        // 'let let = 1' → SyntaxError (non-strict에서도)
+        if (kind.isLexical() and self.current() == .kw_let) {
+            try self.addErrorCode(self.currentSpan(), "'let' is not allowed as variable name in lexical declaration", .let_in_lexical);
+        }
         const decl = try parseVariableDeclarator(self);
         // const without initializer → SyntaxError (ECMAScript 14.3.1)
         // for-in/for-of에서는 const 이니셜라이저 불필요 (for (const x of ...))
@@ -659,7 +728,7 @@ fn parseReturnStatement(self: *Parser) ParseError2!NodeIndex {
     if (self.in_static_initializer and !self.ctx.in_function) {
         try self.addErrorCode(self.currentSpan(), "'return' outside of function", .return_outside_function);
     } else if (!self.ctx.in_function and !self.is_commonjs) {
-        try self.addModuleErrorCode(self.currentSpan(), "'return' outside of function", .return_outside_function);
+        try self.addErrorCode(self.currentSpan(), "'return' outside of function", .return_outside_function);
     }
     const start = self.currentSpan().start;
     try self.advance(); // skip 'return'
@@ -808,7 +877,9 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
 
     // for ( using x ... ) — TC39 Explicit Resource Management.
     // `using` 뒤에 줄바꿈 없이 identifier 가 오면 UsingDeclaration.
-    const is_using_decl = self.current() == .kw_using and try isUsingDeclarationStart(self);
+    // `for (using of list)` 의 `using` 은 변수 이름이다. `for (using of = f();;)` 만 선언이다.
+    const is_using_decl = self.current() == .kw_using and try isUsingDeclarationStart(self) and
+        !try isUsingBeforeOf(self);
     // for ( await using x ... ) — async variant.
     const is_await_using_decl = self.current() == .kw_await and try isAwaitUsingDeclarationStart(self);
 
@@ -989,9 +1060,10 @@ fn parseSimpleStatement(self: *Parser, tag: Tag) ParseError2!NodeIndex {
     // `parser_breakTarget1.ts` (`target: break target;`) 등.
     var label = NodeIndex.none;
     if ((tag == .break_statement or tag == .continue_statement) and
-        self.current().canBeBindingName() and !self.current().isLiteralKeyword() and
+        (self.current().canStartName() or self.current() == .kw_await) and
         !self.scanner.token.has_newline_before)
     {
+        _ = try self.checkYieldAwaitUse(self.currentSpan(), "label");
         label = try self.ast.addNode(.{
             .tag = .identifier_reference,
             .span = self.currentSpan(),
@@ -1079,7 +1151,10 @@ fn parseSwitchCase(self: *Parser) ParseError2!NodeIndex {
 
     var test_expr = NodeIndex.none;
     if (try self.eat(.kw_case)) {
+        const outer = self.ends_before_colon;
+        self.ends_before_colon = true;
         test_expr = try self.parseExpression();
+        self.ends_before_colon = outer;
         try self.expect(.colon);
     } else if (try self.eat(.kw_default)) {
         try self.expect(.colon);

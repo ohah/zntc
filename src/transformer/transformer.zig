@@ -1580,7 +1580,6 @@ pub const Transformer = struct {
     // ================================================================
     // Flow syntax 변환 — transformer/flow.zig로 위임
     // ================================================================
-    pub const visitFlowMatch = flow_mod.visitFlowMatch;
     pub const visitFlowComponentWrapper = flow_mod.visitFlowComponentWrapper;
 
     // ================================================================

@@ -404,42 +404,13 @@ fn hasConfiguredStylePluginImport(self: anytype, ast: *const ast_mod.Ast) bool {
     return false;
 }
 
-/// Type erasure, Flow match/enum/component lowering, and local TS import-equals
+/// Type erasure, Flow enum/component lowering, and local TS import-equals
 /// aliases preserve the module graph. For the restricted no-plugin/no-helper
 /// case, the transform editor already carries exact binding/reference/scope
 /// edges; Flow enum runtime imports are materialized before this pre-pass.
 /// Keep the predicate deliberately narrow: non-static external import-equals,
 /// other runtime Flow extensions, import rewriting, JSX, runtime helpers, and
 /// semantic-changing transforms continue through the full resync path.
-const FlowMatchGeneratedGlobals = struct {
-    has_match: bool = false,
-    array: bool = false,
-    object: bool = false,
-};
-
-fn flowMatchGeneratedGlobals(ast: *const ast_mod.Ast) FlowMatchGeneratedGlobals {
-    var globals: FlowMatchGeneratedGlobals = .{};
-    for (ast.nodes.items) |node| {
-        switch (node.tag) {
-            .flow_match_expression => globals.has_match = true,
-            .flow_match_array_pattern => globals.array = true,
-            .flow_match_object_pattern => {
-                const list = node.data.list;
-                for (0..list.len) |i| {
-                    const child_raw = ast.extra_data.items[list.start + i];
-                    const child = ast.getNode(@fromBackingInt(@intCast(child_raw)));
-                    if (child.tag == .flow_match_rest and child.data.none == 1) {
-                        globals.object = true;
-                        break;
-                    }
-                }
-            },
-            else => {},
-        }
-    }
-    return globals;
-}
-
 fn addGeneratedGlobal(
     allocator: std.mem.Allocator,
     semantic: *ModuleSemanticData,
@@ -482,18 +453,6 @@ fn hasExplicitGlobalReferenceNamed(
         if (std.mem.eql(u8, ast.getText(node.span), name)) return true;
     }
     return false;
-}
-
-/// Flow match array/object-rest lowering emits these free references without
-/// parser nodes. The full analyzer normally discovers them after lowering;
-/// when keeping the editor graph, preserve the same linker reservation facts.
-fn addFlowMatchGeneratedGlobals(
-    allocator: std.mem.Allocator,
-    semantic: *ModuleSemanticData,
-    globals: FlowMatchGeneratedGlobals,
-) !void {
-    if (globals.array) try addGeneratedGlobal(allocator, semantic, "Array");
-    if (globals.object) try addGeneratedGlobal(allocator, semantic, "Object");
 }
 
 fn failRetainedGraphRefresh(self: anytype, module: *Module, detail: []const u8) void {
@@ -1634,7 +1593,6 @@ fn canRetainFlowMappedValueImports(self: anytype, module: *const Module, ast: *c
         .await_expression,
         .yield_expression,
         .import_expression,
-        .flow_match_expression,
         .flow_component_wrapper,
         .flow_enum_declaration,
         => return false,
@@ -8699,8 +8657,8 @@ fn collectSimpleArrowDefaultParameterNodes(
         const parameter = ast.getNode(parameter_idx);
         var binding = parameter_idx;
         var default_value: ast_mod.NodeIndex = .none;
-        if (parameter.tag == .assignment_expression) {
-            if (parameter.data.binary.flags != @backingInt(token_mod.Kind.eq)) return false;
+        if (parameter.tag == .assignment_pattern) {
+            if (parameter.data.binary.flags != 0) return false;
             binding = parameter.data.binary.left;
             default_value = parameter.data.binary.right;
         }
@@ -8722,7 +8680,7 @@ fn collectSimpleArrowDefaultParameterNodes(
     for (extras[params.start .. params.start + params.len]) |raw_parameter| {
         if (raw_parameter >= ast.nodes.items.len) return false;
         const parameter = ast.nodes.items[raw_parameter];
-        if (parameter.tag == .assignment_expression) defaults.put(ast.allocator, raw_parameter, {}) catch return false;
+        if (parameter.tag == .assignment_pattern) defaults.put(ast.allocator, raw_parameter, {}) catch return false;
     }
     return true;
 }
@@ -11129,7 +11087,9 @@ fn canRetainGraphForAuditedSyntaxSubset(
                 // function defaults lower to exact references to their
                 // existing parameter SID. Nested binding defaults remain on
                 // their independently gated paths.
-                if (options.unsupported.default_params or options.unsupported.destructuring) {
+                if (lowered_simple_arrow_default_nodes.contains(raw_idx)) {
+                    found_lowered_simple_arrow_parameter_default = true;
+                } else if (options.unsupported.default_params or options.unsupported.destructuring) {
                     if (lowered_simple_constructor_default_nodes.contains(raw_idx)) {
                         // The owning retained class already passed its body,
                         // parameter, and scope preflight above.
@@ -11224,10 +11184,6 @@ fn canRetainGraphForAuditedSyntaxSubset(
             },
             .assignment_expression => {
                 const operator: token_mod.Kind = @fromBackingInt(@intCast(node.data.binary.flags));
-                if (lowered_simple_arrow_default_nodes.contains(raw_idx)) {
-                    if (operator != .eq) return false;
-                    found_lowered_simple_arrow_parameter_default = true;
-                }
                 if (options.unsupported.exponentiation and operator == .star2_eq) {
                     // Ordinary member temps and direct super-property temps
                     // are registered by their respective semantic editors.
@@ -13058,10 +13014,9 @@ fn canKeepPrepassSemanticGraphPrepared(
         canRetainTypeOnlyImportsWithNativeClasses(ast, options);
     for (ast.nodes.items, 0..) |node, raw_node_idx| {
         const tag_name = @tagName(node.tag);
-        const is_flow_match_tag = std.mem.startsWith(u8, tag_name, "flow_match_");
         const is_flow_enum_tag = node.tag == .flow_enum_declaration or node.tag == .flow_enum_member;
         const is_flow_component_wrapper = node.tag == .flow_component_wrapper;
-        if (std.mem.startsWith(u8, tag_name, "flow_") and !is_flow_match_tag and
+        if (std.mem.startsWith(u8, tag_name, "flow_") and
             !is_flow_enum_tag and !is_flow_component_wrapper and
             !isTypeErasureTag(node.tag)) return false;
         if (isTypeErasureTag(node.tag)) {
@@ -13069,11 +13024,6 @@ fn canKeepPrepassSemanticGraphPrepared(
             found_other_transform = true;
         }
         switch (node.tag) {
-            .flow_match_expression => {
-                found_transform = true;
-                found_other_transform = true;
-                found_non_type_transform = true;
-            },
             // Flow enum bindings and member initializer references already
             // have exact parser identities; lowering preserves those edges.
             .flow_enum_declaration => {
@@ -14426,14 +14376,13 @@ fn minifiedGraphMutationIsRejected(mutation: MinifiedGraphMutation) !MinifiedGra
 }
 
 fn shouldRecordPrepassExplicitGlobalsForTest(
-    flow_match_has_generated_globals: bool,
     has_lowered_object_spread: bool,
     has_lowered_exponentiation: bool,
     safe_builtin_worklet: bool,
     lowered_simple_static_class_field_global: bool,
 ) bool {
     if (!@import("builtin").is_test) @compileError("legacy selective global recording is a test-only oracle");
-    return flow_match_has_generated_globals or has_lowered_object_spread or has_lowered_exponentiation or
+    return has_lowered_object_spread or has_lowered_exponentiation or
         safe_builtin_worklet or lowered_simple_static_class_field_global;
 }
 
@@ -15469,7 +15418,7 @@ test "define source reads with exact local owners can enter output graph audit" 
         null,
     );
     try std.testing.expect(primitive_graph_retained);
-    try std.testing.expect(!shouldRecordPrepassExplicitGlobalsForTest(false, false, false, false, false));
+    try std.testing.expect(!shouldRecordPrepassExplicitGlobalsForTest(false, false, false, false));
     const compound_graph_candidate = canKeepPrepassSemanticGraph(
         &test_context,
         &module,
@@ -15480,13 +15429,12 @@ test "define source reads with exact local owners can enter output graph audit" 
         null,
     );
     try std.testing.expect(compound_graph_candidate);
-    try std.testing.expect(!shouldRecordPrepassExplicitGlobalsForTest(false, false, false, false, false));
+    try std.testing.expect(!shouldRecordPrepassExplicitGlobalsForTest(false, false, false, false));
 }
 
 test "prepass records generated globals and never needs define sidecars for exact literals" {
     const Case = struct {
         name: []const u8,
-        flow: bool = false,
         object_spread: bool = false,
         exponentiation: bool = false,
         worklet: bool = false,
@@ -15497,7 +15445,6 @@ test "prepass records generated globals and never needs define sidecars for exac
         .{ .name = "no generated global", .expected = false },
         .{ .name = "object spread global survives reanalysis", .object_spread = true, .expected = true },
         .{ .name = "exponentiation global survives reanalysis", .exponentiation = true, .expected = true },
-        .{ .name = "Flow helper global survives reanalysis", .flow = true, .expected = true },
         .{ .name = "built-in worklet global survives reanalysis", .worklet = true, .expected = true },
         .{ .name = "downlevel class global survives reanalysis", .static_class = true, .expected = true },
         .{ .name = "multiple lowerer globals survive reanalysis", .object_spread = true, .exponentiation = true, .expected = true },
@@ -15507,7 +15454,6 @@ test "prepass records generated globals and never needs define sidecars for exac
         try std.testing.expectEqual(
             case.expected,
             shouldRecordPrepassExplicitGlobalsForTest(
-                case.flow,
                 case.object_spread,
                 case.exponentiation,
                 case.worklet,
@@ -22466,7 +22412,6 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const lowered_simple_static_class_field_global = can_keep_semantic_graph and
         (downlevel_static_public_class_field_scan orelse
             (opts.unsupported.class or opts.unsupported.class_field));
-    const flow_match_generated_globals = flowMatchGeneratedGlobals(ast_ptr);
     // If reachability allocation fails, retained-graph admission is already
     // closed. Still record any generated Object reference conservatively in
     // the staged candidate; it will not publish without a complete graph proof.
@@ -23200,7 +23145,6 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         // Generated built-ins are not source references. Complete the same
         // candidate's unresolved-name metadata before its final identity proof;
         // no analyzer fallback may publish another identity space.
-        addFlowMatchGeneratedGlobals(arena_alloc, &module.semantic.?, flow_match_generated_globals) catch {};
         if (lowered_object_spread_global)
             addGeneratedGlobal(arena_alloc, &module.semantic.?, "Object") catch {};
         if (lowered_exponentiation_global)
@@ -23215,8 +23159,6 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         if (worklet_global_reference)
             addGeneratedGlobal(arena_alloc, &module.semantic.?, "global") catch {};
         const generated_globals_recorded =
-            (!flow_match_generated_globals.array or module.semantic.?.unresolved_references.contains("Array")) and
-            (!flow_match_generated_globals.object or module.semantic.?.unresolved_references.contains("Object")) and
             (!lowered_object_spread_global or module.semantic.?.unresolved_references.contains("Object")) and
             (!lowered_exponentiation_global or module.semantic.?.unresolved_references.contains("Math")) and
             (!lowered_simple_static_class_field_global or module.semantic.?.unresolved_references.contains("Object")) and
@@ -29206,7 +29148,7 @@ test "retained graph admits only strict simple synchronous arrow literal default
         const params = output_fixture.ast.functionParamsList(node);
         for (output_fixture.ast.extra_data.items[params.start .. params.start + params.len]) |raw_param| {
             const parameter = output_fixture.ast.nodes.items[raw_param];
-            if (parameter.tag != .assignment_expression) continue;
+            if (parameter.tag != .assignment_pattern) continue;
             const binding = parameter.data.binary.left;
             if (Scanner.identifierNamesEqual(output_fixture.ast.getText(output_fixture.ast.getNode(binding).span), "value")) {
                 source_parameter_binding = @backingInt(binding);
@@ -29334,7 +29276,7 @@ test "retained graph admits only strict simple synchronous arrow literal default
     for (poisoned.ast.extra_data.items[params_list.start .. params_list.start + params_list.len]) |raw_parameter| {
         const parameter_idx: ast_mod.NodeIndex = @fromBackingInt(@intCast(raw_parameter));
         const parameter = poisoned.ast.getNode(parameter_idx);
-        const binding = if (parameter.tag == .assignment_expression) parameter.data.binary.left else parameter_idx;
+        const binding = if (parameter.tag == .assignment_pattern) parameter.data.binary.left else parameter_idx;
         const name = poisoned.ast.getText(poisoned.ast.getNode(binding).span);
         if (std.mem.eql(u8, name, "value")) value_raw = @backingInt(binding);
         if (std.mem.eql(u8, name, "other")) other_raw = @backingInt(binding);

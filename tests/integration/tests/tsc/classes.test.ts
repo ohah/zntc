@@ -374,7 +374,7 @@ class H { // error -- not declared abstract
     );
   });
   test('classAbstractMergedDeclaration', async () => {
-    await expectPass(
+    await expectError(
       `abstract class CM {}
 namespace CM {}
 
@@ -718,7 +718,7 @@ namespace M {
     );
   });
   test('classAndVariableWithSameName', async () => {
-    await expectPass(
+    await expectError(
       `class C { foo: string; } // error
 var C = ''; // error
 
@@ -1786,7 +1786,7 @@ console.log(_C__1)
     );
   });
   test('classStaticBlock16', async () => {
-    await expectPass(
+    await expectError(
       `
 let getX: (c: C) => number;
 class C {
@@ -2967,7 +2967,7 @@ d.p;  // public, OK`,
     );
   });
   test('classWithTwoConstructorDefinitions', async () => {
-    await expectPass(
+    await expectError(
       `class C {
     constructor() { } // error
     constructor(x) { } // error
@@ -6728,7 +6728,7 @@ class A1 {
     );
   });
   test('privateNameAccessorsAccess', async () => {
-    await expectPass(
+    await expectError(
       `
 class A2 {
     get #prop() { return ""; }
@@ -6783,7 +6783,7 @@ class A {
     );
   });
   test('privateNameAccessorssDerivedClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class Base {
     get #prop(): number { return  123; }
@@ -6811,7 +6811,7 @@ class B {
     );
   });
   test('privateNameAndAny', async () => {
-    await expectPass(
+    await expectError(
       `
 class A {
     #foo = true;
@@ -6844,7 +6844,7 @@ class A {
     );
   });
   test('privateNameAndIndexSignature', async () => {
-    await expectPass(
+    await expectError(
       `
 class A {
     [k: string]: any;
@@ -6919,7 +6919,7 @@ class A {
     );
   });
   test('privateNameBadAssignment', async () => {
-    await expectPass(
+    await expectError(
       `
 exports.#nope = 1;           // Error (outside class body)
 function A() { }
@@ -7186,7 +7186,7 @@ interface C {
     );
   });
   test('privateNameDuplicateField', async () => {
-    await expectPass(
+    await expectError(
       `
 function Field() {
 
@@ -7746,7 +7746,7 @@ class B {
     );
   });
   test('privateNameFieldDerivedClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class Base {
     #prop: number = 123;
@@ -7931,7 +7931,7 @@ class C {
     );
   });
   test('privateNameImplicitDeclaration', async () => {
-    await expectPass(
+    await expectError(
       `
 class C {
     constructor() {
@@ -8162,7 +8162,7 @@ class Test {
     );
   });
   test('privateNameInObjectLiteral-3', async () => {
-    await expectPass(
+    await expectError(
       `const obj = {
     get #foo() {
         return ""
@@ -8172,7 +8172,7 @@ class Test {
     );
   });
   test('privateNameJsBadAssignment', async () => {
-    await expectPass(
+    await expectError(
       `
 exports.#nope = 1;           // Error (outside class body)
 function A() { }
@@ -8258,7 +8258,7 @@ class A1 {
     );
   });
   test('privateNameMethodAccess', async () => {
-    await expectPass(
+    await expectError(
       `
 class A2 {
     #method() { return "" }
@@ -8354,7 +8354,7 @@ class AA {
     );
   });
   test('privateNameMethodClassExpression', async () => {
-    await expectPass(
+    await expectError(
       `
 const C = class {
     #field = this.#method();
@@ -8382,7 +8382,7 @@ console.log(C.s);`,
     );
   });
   test('privateNameMethodsDerivedClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class Base {
     #prop(): number{ return  123; }
@@ -8474,7 +8474,7 @@ class A {
     );
   });
   test('privateNameNestedMethodAccess', async () => {
-    await expectPass(
+    await expectError(
       `
 class C {
     #foo = 42;
@@ -8503,7 +8503,7 @@ class C {
     );
   });
   test('privateNameNotAccessibleOutsideDefiningClass', async () => {
-    await expectPass(
+    await expectError(
       `
 class A {
     #foo: number = 3;
@@ -8571,7 +8571,7 @@ class B extends A {
     );
   });
   test('privateNamesAndGenericClasses-2', async () => {
-    await expectPass(
+    await expectError(
       `
 class C<T> {
     #foo: T;
@@ -8952,7 +8952,7 @@ class A {
     );
   });
   test('privateNamesInGenericClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class C<T> {
     #foo: T;
@@ -9038,7 +9038,7 @@ class A {
     );
   });
   test('privateNamesInterfaceExtendingClass', async () => {
-    await expectPass(
+    await expectError(
       `
 class C {
     #prop;
@@ -9105,7 +9105,7 @@ class A1 {
     );
   });
   test('privateNameStaticAccessorsAccess', async () => {
-    await expectPass(
+    await expectError(
       `export {}
 class A2 {
     static get #prop() { return ""; }
@@ -9161,7 +9161,7 @@ class A {
     );
   });
   test('privateNameStaticAccessorssDerivedClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class Base {
     static get #prop(): number { return  123; }
@@ -9310,7 +9310,7 @@ class B {
     );
   });
   test('privateNameStaticFieldDerivedClasses', async () => {
-    await expectPass(
+    await expectError(
       `
 class Base {
     static #prop: number = 123;
@@ -9504,7 +9504,7 @@ class AA {
     );
   });
   test('privateNameStaticMethodClassExpression', async () => {
-    await expectPass(
+    await expectError(
       `
 const C = class D {
     static #field = D.#method();
@@ -9584,7 +9584,7 @@ const b: A = new B();     // Error: Property #foo is missing
     );
   });
   test('privateNamesUnique-3', async () => {
-    await expectPass(
+    await expectError(
       `
 class A {
     #foo = 1;
@@ -9658,7 +9658,7 @@ class B {
     );
   });
   test('privateNameUncheckedJsOptionalChain', async () => {
-    await expectPass(
+    await expectError(
       `
 class C {
     #bar;
@@ -11220,7 +11220,7 @@ class C2 {
     );
   });
   test('autoAccessorNoUseDefineForClassFields', async () => {
-    await expectPass(
+    await expectError(
       `
 // https://github.com/microsoft/TypeScript/issues/51528
 class C1 {

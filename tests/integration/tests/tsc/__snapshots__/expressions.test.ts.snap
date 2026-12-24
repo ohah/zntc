@@ -2,8 +2,12 @@
 
 exports[`TSC: expressions arrayLiteralInference 1`] = `
 "// Repro from #31204
-export var AppType = /* @__PURE__ */ ((AppType) => {AppType["HeaderDetail"]="HeaderDetail";AppType["HeaderMultiDetail"]="HeaderMultiDetail";AppType["AdvancedList"]="AdvancedList";AppType["Standard"]="Standard";AppType["Relationship"]="Relationship";AppType["Report"]="Report";AppType["Composite"]="Composite";AppType["ListOnly"]="ListOnly";AppType["ModuleSettings"]="ModuleSettings";return AppType;})(AppType || {});
-export var AppStyle = /* @__PURE__ */ ((AppStyle) => {AppStyle[AppStyle["Tree"]=0]="Tree";AppStyle[AppStyle["TreeEntity"]=1]="TreeEntity";AppStyle[AppStyle["Standard"]=2]="Standard";AppStyle[AppStyle["MiniApp"]=3]="MiniApp";AppStyle[AppStyle["PivotTable"]=4]="PivotTable";return AppStyle;})(AppStyle || {});
+var AppType;
+AppType = /* @__PURE__ */ (function(AppType) {"use strict";AppType["HeaderDetail"]="HeaderDetail";AppType["HeaderMultiDetail"]="HeaderMultiDetail";AppType["AdvancedList"]="AdvancedList";AppType["Standard"]="Standard";AppType["Relationship"]="Relationship";AppType["Report"]="Report";AppType["Composite"]="Composite";AppType["ListOnly"]="ListOnly";AppType["ModuleSettings"]="ModuleSettings";return AppType;})(AppType || {});
+export { AppType };
+var AppStyle;
+AppStyle = /* @__PURE__ */ (function(AppStyle) {"use strict";AppStyle[AppStyle["Tree"]=0]="Tree";AppStyle[AppStyle["TreeEntity"]=1]="TreeEntity";AppStyle[AppStyle["Standard"]=2]="Standard";AppStyle[AppStyle["MiniApp"]=3]="MiniApp";AppStyle[AppStyle["PivotTable"]=4]="PivotTable";return AppStyle;})(AppStyle || {});
+export { AppStyle };
 const appTypeStylesWithError = new Map([[AppType.Standard, [AppStyle.Standard, AppStyle.MiniApp]], [AppType.Relationship, [AppStyle.Standard, AppStyle.Tree, AppStyle.TreeEntity]], [AppType.AdvancedList, [AppStyle.Standard, AppStyle.MiniApp]]]);
 // Repro from #31204
 let b1 = foo({ x: true }, { x: false });
@@ -330,7 +334,8 @@ arr.push({ x: "ok" });
 `;
 
 exports[`TSC: expressions compoundAdditionAssignmentLHSCanBeAssigned 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 x1 += a;
 x1 += b;
 x1 += true;
@@ -368,7 +373,8 @@ x7 += a;
 
 exports[`TSC: expressions compoundAdditionAssignmentLHSCannotBeAssigned 1`] = `
 "// string can add every type, and result string cannot be assigned to below types
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 x1 += "";
 x2 += "";
 x3 += "";
@@ -378,7 +384,8 @@ x5 += "";
 `;
 
 exports[`TSC: expressions compoundAdditionAssignmentWithInvalidOperands 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 x1 += a;
 x1 += true;
 x1 += 0;
@@ -410,7 +417,8 @@ x5 += {};
 `;
 
 exports[`TSC: expressions compoundArithmeticAssignmentLHSCanBeAssigned 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 x1 *= a;
 x1 *= b;
 x1 *= c;
@@ -430,7 +438,8 @@ x3 *= undefined;
 `;
 
 exports[`TSC: expressions compoundArithmeticAssignmentWithInvalidOperands 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 x1 *= a;
 x1 *= b;
 x1 *= true;
@@ -516,8 +525,9 @@ class C {
 	static foo() {
 	}
 }
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
-var M;((_M) => {})(M || (M = {}));
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var a;
 var b;
 var c;
@@ -575,8 +585,9 @@ class C {
 	static foo() {
 	}
 }
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
-var M;((_M) => {})(M || (M = {}));
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var M;(function(_M) {"use strict";})(M || (M = {}));
 // boolean + every type except any and string
 var r1 = a + a;
 var r2 = a + b;
@@ -629,7 +640,8 @@ var r11 = null + (() => {
 
 exports[`TSC: expressions additionOperatorWithNullValueAndValidOperator 1`] = `
 "// If one operand is the null or undefined value, it is treated as having the type of the other operand.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 // null + any
 var r1 = null + a;
 var r2 = a + null;
@@ -653,8 +665,10 @@ var r16 = "" + null;
 `;
 
 exports[`TSC: expressions additionOperatorWithNumberAndEnum 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
-var F = /* @__PURE__ */ ((F) => {F[F["c"]=0]="c";F[F["d"]=1]="d";return F;})(F || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var F;
+F = /* @__PURE__ */ (function(F) {"use strict";F[F["c"]=0]="c";F[F["d"]=1]="d";return F;})(F || {});
 var a;
 var b;
 var c;
@@ -685,7 +699,8 @@ var r4 = undefined + undefined;
 `;
 
 exports[`TSC: expressions additionOperatorWithStringAndEveryType 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 var a;
 var b;
 var c;
@@ -723,7 +738,8 @@ var r20 = x + [];
 
 exports[`TSC: expressions additionOperatorWithTypeParameter 1`] = `
 "// type parameter type is not a valid operand of addition operator
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 function foo(t,u) {
 	let a;
 	let b;
@@ -788,7 +804,8 @@ var r11 = undefined + (() => {
 
 exports[`TSC: expressions additionOperatorWithUndefinedValueAndValidOperator 1`] = `
 "// If one operand is the null or undefined value, it is treated as having the type of the other operand.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 // undefined + any
 var r1 = undefined + a;
 var r2 = a + undefined;
@@ -909,7 +926,8 @@ var rj8 = b | b;
 
 exports[`TSC: expressions arithmeticOperatorWithEnum 1`] = `
 "// operands of an enum type are treated as having the primitive type Number.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 var a;
 var b;
 var c;
@@ -1048,8 +1066,10 @@ var rj12 = 1 | E.b;
 
 exports[`TSC: expressions arithmeticOperatorWithEnumUnion 1`] = `
 "// operands of an enum type are treated as having the primitive type Number.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
-var F = /* @__PURE__ */ ((F) => {F[F["c"]=0]="c";F[F["d"]=1]="d";return F;})(F || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var F;
+F = /* @__PURE__ */ (function(F) {"use strict";F[F["c"]=0]="c";F[F["d"]=1]="d";return F;})(F || {});
 var a;
 var b;
 var c;
@@ -1189,7 +1209,8 @@ var rj12 = 1 | E.b;
 exports[`TSC: expressions arithmeticOperatorWithInvalidOperands 1`] = `
 "// these operators require their operands to be of type Any, the Number primitive type, or
 // an enum type
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 // All of the below should be an error unless otherwise noted
 // operator *
 var r1a1 = a * a;
@@ -1903,7 +1924,8 @@ var r10d3 = {} | null;
 exports[`TSC: expressions arithmeticOperatorWithNullValueAndValidOperands 1`] = `
 "// If one operand is the null or undefined value, it is treated as having the type of the
 // other operand.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 // operator *
 var ra1 = null * a;
 var ra2 = null * b;
@@ -2312,7 +2334,8 @@ var r10d3 = {} | undefined;
 exports[`TSC: expressions arithmeticOperatorWithUndefinedValueAndValidOperands 1`] = `
 "// If one operand is the undefined or undefined value, it is treated as having the type of the
 // other operand.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";return E;})(E || {});
 // operator *
 var ra1 = undefined * a;
 var ra2 = undefined * b;
@@ -2575,7 +2598,8 @@ var r8b7 = b6 !== a6;
 `;
 
 exports[`TSC: expressions comparisonOperatorWithIdenticalPrimitiveType 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 // operator <
 var ra1 = a < a;
 var ra2 = b < b;
@@ -3357,7 +3381,8 @@ var r8b2 = b2 !== a2;
 `;
 
 exports[`TSC: expressions comparisonOperatorWithNoRelationshipPrimitiveType 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 // operator <
 var r1a1 = a < b;
 var r1a1 = a < c;
@@ -3546,7 +3571,8 @@ var r8e1 = e !== d;
 `;
 
 exports[`TSC: expressions comparisonOperatorWithNoRelationshipTypeParameter 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 var a;
 var b;
 var c;
@@ -3733,7 +3759,8 @@ x !== 0;
 
 exports[`TSC: expressions comparisonOperatorWithOneOperandIsAny 1`] = `
 "var x;
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 function foo(t) {
 	var foo_r1 = t < x;
 	var foo_r2 = t > x;
@@ -3883,7 +3910,8 @@ var r8b7 = g !== x;
 `;
 
 exports[`TSC: expressions comparisonOperatorWithOneOperandIsNull 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 function foo(t) {
 	var foo_r1 = t < null;
 	var foo_r2 = t > null;
@@ -4027,7 +4055,8 @@ var r8b7 = g !== null;
 
 exports[`TSC: expressions comparisonOperatorWithOneOperandIsUndefined 1`] = `
 "var x;
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 function foo(t) {
 	var foo_r1 = t < x;
 	var foo_r2 = t > x;
@@ -4177,7 +4206,8 @@ var r8b7 = g !== x;
 `;
 
 exports[`TSC: expressions comparisonOperatorWithSubtypeEnumAndNumber 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 var a;
 var b;
 // operator <
@@ -5239,7 +5269,8 @@ t,u,v) {
 exports[`TSC: expressions inOperatorWithInvalidOperands 1`] = `
 "class Foo {
 }
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";return E;})(E || {});
 var x;
 // invalid left operands
 // the left operand is required to be of type Any, the String primitive type, or the Number primitive type
@@ -5589,7 +5620,8 @@ const z8 = z && z;
 exports[`TSC: expressions logicalAndOperatorWithEveryType 1`] = `
 "// The && operator permits the operands to be of any type and produces a result of the same
 // type as the second operand.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 var a1;
 var ra1 = a1 && a1;
 var ra2 = a2 && a1;
@@ -5739,7 +5771,8 @@ exports[`TSC: expressions logicalOrOperatorWithEveryType 1`] = `
 // If the || expression is not contextually typed, the right operand is contextually typed
 // by the type of the left operand and the result is of the best common type of the two
 // operand types.
-var E = /* @__PURE__ */ ((E) => {E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["a"]=0]="a";E[E["b"]=1]="b";E[E["c"]=2]="c";return E;})(E || {});
 var a1;
 var ra1 = a1 || a1;
 // any       || any is any
@@ -6646,7 +6679,8 @@ exports[`TSC: expressions functionExpressionContextualTyping1 1`] = `
 "// @strict: false
 // When a function expression with no type parameters and no parameter type annotations 
 // is contextually typed (section 4.19) by a type T and a contextual signature S can be extracted from T
-var E = /* @__PURE__ */ ((E) => {E[E["red"]=0]="red";E[E["blue"]=1]="blue";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["red"]=0]="red";E[E["blue"]=1]="blue";return E;})(E || {});
 // A contextual signature S is extracted from a function type T as follows:
 //      If T is a function type with exactly one call signature, and if that call signature is non- generic, S is that signature.
 var a0 = (num, str) => {
@@ -6679,10 +6713,10 @@ b2 = (foo, bar) => {
 var b3;
 b3 = (name, number) => {
 };
-var b4 = (number = 1) => {
+var b4 = (number=1) => {
 	return "hello";
 };
-var b5 = (number = "string") => {
+var b5 = (number="string") => {
 	return "hello";
 };
 // A contextual signature S is extracted from a function type T as follows:
@@ -7530,54 +7564,54 @@ var x180 = function() {
 		return [d1, d2];
 	} };
 };
-var x181;((_x181) => {var t = () => [d1, d2];})(x181 || (x181 = {}));
-var x182;((_x182) => {var t = function() {
+var x181;(function(_x181) {"use strict";var t = () => [d1, d2];})(x181 || (x181 = {}));
+var x182;(function(_x182) {"use strict";var t = function() {
 	return [d1, d2];
 };})(x182 || (x182 = {}));
-var x183;((_x183) => {var t = function named() {
+var x183;(function(_x183) {"use strict";var t = function named() {
 	return [d1, d2];
 };})(x183 || (x183 = {}));
-var x184;((_x184) => {var t = () => [d1, d2];})(x184 || (x184 = {}));
-var x185;((_x185) => {var t = function() {
+var x184;(function(_x184) {"use strict";var t = () => [d1, d2];})(x184 || (x184 = {}));
+var x185;(function(_x185) {"use strict";var t = function() {
 	return [d1, d2];
 };})(x185 || (x185 = {}));
-var x186;((_x186) => {var t = function named() {
+var x186;(function(_x186) {"use strict";var t = function named() {
 	return [d1, d2];
 };})(x186 || (x186 = {}));
-var x187;((_x187) => {var t = [d1, d2];})(x187 || (x187 = {}));
-var x188;((_x188) => {var t = [d1, d2];})(x188 || (x188 = {}));
-var x189;((_x189) => {var t = [d1, d2];})(x189 || (x189 = {}));
-var x190;((_x190) => {var t = { n: [d1, d2] };})(x190 || (x190 = {}));
-var x191;((_x191) => {var t = (n) => {
+var x187;(function(_x187) {"use strict";var t = [d1, d2];})(x187 || (x187 = {}));
+var x188;(function(_x188) {"use strict";var t = [d1, d2];})(x188 || (x188 = {}));
+var x189;(function(_x189) {"use strict";var t = [d1, d2];})(x189 || (x189 = {}));
+var x190;(function(_x190) {"use strict";var t = { n: [d1, d2] };})(x190 || (x190 = {}));
+var x191;(function(_x191) {"use strict";var t = (n) => {
 	var n;
 	return null;
 };})(x191 || (x191 = {}));
-var x192;((_x192) => {var t = { func: (n) => {
+var x192;(function(_x192) {"use strict";var t = { func: (n) => {
 	return [d1, d2];
 } };})(x192 || (x192 = {}));
-var x193;((_x193) => {_x193.t=() => [d1, d2];})(x193 || (x193 = {}));
-var x194;((_x194) => {_x194.t=function() {
+var x193;(function(_x193) {"use strict";_x193.t=() => [d1, d2];})(x193 || (x193 = {}));
+var x194;(function(_x194) {"use strict";_x194.t=function() {
 	return [d1, d2];
 };})(x194 || (x194 = {}));
-var x195;((_x195) => {_x195.t=function named() {
+var x195;(function(_x195) {"use strict";_x195.t=function named() {
 	return [d1, d2];
 };})(x195 || (x195 = {}));
-var x196;((_x196) => {_x196.t=() => [d1, d2];})(x196 || (x196 = {}));
-var x197;((_x197) => {_x197.t=function() {
+var x196;(function(_x196) {"use strict";_x196.t=() => [d1, d2];})(x196 || (x196 = {}));
+var x197;(function(_x197) {"use strict";_x197.t=function() {
 	return [d1, d2];
 };})(x197 || (x197 = {}));
-var x198;((_x198) => {_x198.t=function named() {
+var x198;(function(_x198) {"use strict";_x198.t=function named() {
 	return [d1, d2];
 };})(x198 || (x198 = {}));
-var x199;((_x199) => {_x199.t=[d1, d2];})(x199 || (x199 = {}));
-var x200;((_x200) => {_x200.t=[d1, d2];})(x200 || (x200 = {}));
-var x201;((_x201) => {_x201.t=[d1, d2];})(x201 || (x201 = {}));
-var x202;((_x202) => {_x202.t={ n: [d1, d2] };})(x202 || (x202 = {}));
-var x203;((_x203) => {_x203.t=(n) => {
+var x199;(function(_x199) {"use strict";_x199.t=[d1, d2];})(x199 || (x199 = {}));
+var x200;(function(_x200) {"use strict";_x200.t=[d1, d2];})(x200 || (x200 = {}));
+var x201;(function(_x201) {"use strict";_x201.t=[d1, d2];})(x201 || (x201 = {}));
+var x202;(function(_x202) {"use strict";_x202.t={ n: [d1, d2] };})(x202 || (x202 = {}));
+var x203;(function(_x203) {"use strict";_x203.t=(n) => {
 	var n;
 	return null;
 };})(x203 || (x203 = {}));
-var x204;((_x204) => {_x204.t={ func: (n) => {
+var x204;(function(_x204) {"use strict";_x204.t={ func: (n) => {
 	return [d1, d2];
 } };})(x204 || (x204 = {}));
 var x206 = function() {
@@ -8292,7 +8326,8 @@ tempTag2\`\${(x) => {
 `;
 
 exports[`TSC: expressions stringEnumInElementAccess01 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E["A"]="a";E["B"]="b";E["C"]="c";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E["A"]="a";E["B"]="b";E["C"]="c";return E;})(E || {});
 const snb = item[e];
 "
 `;
@@ -8581,7 +8616,7 @@ class D extends C {
 `;
 
 exports[`TSC: expressions forgottenNew 1`] = `
-"var Tools;((_Tools) => {class NullLogger {
+"var Tools;(function(_Tools) {"use strict";class NullLogger {
 }_Tools.NullLogger=NullLogger;})(Tools || (Tools = {}));
 var logger = Tools.NullLogger();
 "
@@ -9398,8 +9433,10 @@ var s;
 // Calls below should infer string for T and then assign that type to the value parameter
 foo({ read: () => s, write: (value) => s = value });
 foo({ write: (value) => s = value, read: () => s });
-var E1 = /* @__PURE__ */ ((E1) => {E1[E1["X"]=0]="X";return E1;})(E1 || {});
-var E2 = /* @__PURE__ */ ((E2) => {E2[E2["X"]=0]="X";return E2;})(E2 || {});
+var E1;
+E1 = /* @__PURE__ */ (function(E1) {"use strict";E1[E1["X"]=0]="X";return E1;})(E1 || {});
+var E2;
+E2 = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["X"]=0]="X";return E2;})(E2 || {});
 // Check that we infer from both a.r and b before fixing T in a.w
 var v1;
 var v1 = f1({ w: (x) => x, r: () => 0 }, 0);
@@ -9433,13 +9470,14 @@ var arr = [(n) => ""];
 var arr;
 // Incorrect error here (bug 829597)
 // Arrow function as enum value
-var E = /* @__PURE__ */ ((E) => {E[E["x"]=() => 4]="x";E[E["y"]=// Error expected
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["x"]=() => 4]="x";E[E["y"]=// Error expected
 (() => this).length]="y";return E;})(E || {});
 // error, can't use this in enum
 // Arrow function as module variable initializer
-var M;((_M) => {_M.a=(s) => "";var b = (s) => s;})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.a=(s) => "";var b = (s) => s;})(M || (M = {}));
 // Repeat above for module members that are functions? (necessary to redo all of them?)
-var M2;((_M2) => {// Arrow function as argument to super call
+var M2;(function(_M2) {"use strict";// Arrow function as argument to super call
 class Base {
 	constructor(n) {
 	}
@@ -9452,8 +9490,8 @@ window.setTimeout(() => null, 100);// Arrow function as value in array literal
 var obj = (n) => "";var obj;// OK
 var arr = [(n) => ""];var arr;// Incorrect error here (bug 829597)
 // Arrow function as enum value
-var E = /* @__PURE__ */ ((E2) => {E2[E2["x"]=() => 4]="x";E2[E2["y"]=// Error expected
-(() => this).length]="y";return E2;})(E || {});let M;((_M3) => {_M3.a=// Arrow function as module variable initializer
+let E;E = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["x"]=() => 4]="x";E2[E2["y"]=// Error expected
+(() => this).length]="y";return E2;})(E || {});let M;(function(_M3) {"use strict";_M3.a=// Arrow function as module variable initializer
 (s) => "";var b = (s) => s;})(M || (M = {}));})(M2 || (M2 = {}));
 // <Identifier>(ParamList) => { ... } is a generic arrow function
 var generic1 = (n) => [n];
@@ -9612,8 +9650,8 @@ exports[`TSC: expressions contextuallyTypedIife 1`] = `
 ((a, b, c) => {
 })("foo", 101, false);
 // default parameters
-((m = 10) => m + 1)(12);
-((n = 10) => n + 1)();
+((m=10) => m + 1)(12);
+((n=10) => n + 1)();
 // optional parameters
 ((j) => j + 1)(12);
 ((k) => k + 1)();
@@ -9658,8 +9696,8 @@ exports[`TSC: expressions contextuallyTypedIifeStrict 1`] = `
 ((a, b, c) => {
 })("foo", 101, false);
 // default parameters
-((m = 10) => m + 1)(12);
-((n = 10) => n + 1)();
+((m=10) => m + 1)(12);
+((n=10) => n + 1)();
 // optional parameters
 ((j) => j + 1)(12);
 ((k) => k + 1)();
@@ -9711,7 +9749,7 @@ class C {
 		var q = this;
 	};
 }
-var M;((_M) => {function fn() {
+var M;(function(_M) {"use strict";function fn() {
 	var p = this;
 	var p;
 }var t = function() {
@@ -9733,8 +9771,8 @@ gg = o.method;
 exports[`TSC: expressions scopeResolutionIdentifiers 1`] = `
 "// EveryType used in a nested scope of a different EveryType with the same name, type of the identifier is the one defined in the inner scope
 var s;
-var M1;((_M1) => {_M1.s=0;var n = _M1.s;var n;})(M1 || (M1 = {}));
-var M2;((_M2) => {var s = 0;var n = s;var n;})(M2 || (M2 = {}));
+var M1;(function(_M1) {"use strict";_M1.s=0;var n = _M1.s;var n;})(M1 || (M1 = {}));
+var M2;(function(_M2) {"use strict";var s = 0;var n = s;var n;})(M2 || (M2 = {}));
 function fn() {
 	var s = false;
 	var n = s;
@@ -9748,7 +9786,7 @@ class C {
 		var p;
 	}
 }
-var M3;((_M3) => {var s;let M4;((_M4) => {var n = s;var n;})(M4 || (M4 = {}));})(M3 || (M3 = {}));
+var M3;(function(_M3) {"use strict";var s;let M4;(function(_M4) {"use strict";var n = s;var n;})(M4 || (M4 = {}));})(M3 || (M3 = {}));
 "
 `;
 
@@ -10013,11 +10051,11 @@ const a = () => undefined;
 exports[`TSC: expressions nullishCoalescingOperatorInParameterInitializer.2 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 const a = () => undefined;
-((b = a() ?? "d") => {
+((b=a() ?? "d") => {
 	var a;
 })();
 const x = "";
-((b = a() ?? "d", d = x) => {
+((b=a() ?? "d", d=x) => {
 	var x;
 })();
 "
@@ -10026,7 +10064,7 @@ const x = "";
 exports[`TSC: expressions nullishCoalescingOperatorInParameterInitializer 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 const a = () => undefined;
-((b = a() ?? "d") => {
+((b=a() ?? "d") => {
 })();
 "
 `;
@@ -10436,11 +10474,11 @@ const a = () => undefined;
 exports[`TSC: expressions optionalChainingInParameterInitializer.2 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 const a = () => undefined;
-((b = a()?.d) => {
+((b=a()?.d) => {
 	var a;
 })();
 const x = "";
-((b = a()?.d, d = x) => {
+((b=a()?.d, d=x) => {
 	var x;
 })();
 "
@@ -10449,7 +10487,7 @@ const x = "";
 exports[`TSC: expressions optionalChainingInParameterInitializer 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/36295
 const a = () => undefined;
-((b = a()?.d) => {
+((b=a()?.d) => {
 })();
 "
 `;
@@ -10529,7 +10567,8 @@ exports[`TSC: expressions propertyAccess 1`] = `
 class B extends A {
 	b;
 }
-var Compass = /* @__PURE__ */ ((Compass) => {Compass[Compass["North"]=0]="North";Compass[Compass["South"]=1]="South";Compass[Compass["East"]=2]="East";Compass[Compass["West"]=3]="West";return Compass;})(Compass || {});
+var Compass;
+Compass = /* @__PURE__ */ (function(Compass) {"use strict";Compass[Compass["North"]=0]="North";Compass[Compass["South"]=1]="South";Compass[Compass["East"]=2]="East";Compass[Compass["West"]=3]="West";return Compass;})(Compass || {});
 var numIndex = { 3: "three", "three": "three" };
 var strIndex = { "N": Compass.North, "E": Compass.East };
 function noIndex() {
@@ -10676,10 +10715,9 @@ function v() {
 class Derived extends Base {
 	//super call in class constructor of derived type
 	constructor(q) {
-		super("");
-		this.q = q;
+		super(""),this.q = q,this;
 		//type of super call expression is void
-		var p = super("");
+		var p = (super(""),this.q = q,this);
 		var p = v();
 	}
 }
@@ -10859,7 +10897,7 @@ class ClassWithInitializer extends BaseErrClass {
 		// Error
 	}
 }
-var M;((_M) => {//'this' in module variable
+var M;(function(_M) {"use strict";//'this' in module variable
 var x = this;})(M || (M = {}));
 // Error
 //'this' as type parameter constraint
@@ -10872,7 +10910,8 @@ genericFunc(undefined);
 class ErrClass3 extends this {
 }
 //'this' as a computed enum value
-var SomeEnum = /* @__PURE__ */ ((SomeEnum) => {SomeEnum[SomeEnum["A"]=this]="A";SomeEnum[SomeEnum["B"]=// Should not be allowed
+var SomeEnum;
+SomeEnum = /* @__PURE__ */ (function(SomeEnum) {"use strict";SomeEnum[SomeEnum["A"]=this]="A";SomeEnum[SomeEnum["B"]=// Should not be allowed
 this.spaaaace]="B";return SomeEnum;})(SomeEnum || {});
 // Also should not be allowed
 "
@@ -10899,7 +10938,7 @@ class ClassWithInitializer extends BaseErrClass {
 		// Error
 	}
 }
-var M;((_M) => {//'this' in module variable
+var M;(function(_M) {"use strict";//'this' in module variable
 var x = this;})(M || (M = {}));
 // Error
 //'this' as type parameter constraint
@@ -10912,7 +10951,8 @@ genericFunc(undefined);
 class ErrClass3 extends this {
 }
 //'this' as a computed enum value
-var SomeEnum = /* @__PURE__ */ ((SomeEnum) => {SomeEnum[SomeEnum["A"]=this]="A";SomeEnum[SomeEnum["B"]=// Should not be allowed
+var SomeEnum;
+SomeEnum = /* @__PURE__ */ (function(SomeEnum) {"use strict";SomeEnum[SomeEnum["A"]=this]="A";SomeEnum[SomeEnum["B"]=// Should not be allowed
 this.spaaaace]="B";return SomeEnum;})(SomeEnum || {});
 // Also should not be allowed
 module.exports = this;
@@ -11077,7 +11117,7 @@ var q1 = function(s=this) {
 	this.spaaaaace = 4;
 };
 //type of 'this' in a fat arrow expression param list is typeof globalThis
-var q2 = (s = this) => {
+var q2 = (s=this) => {
 	var s;
 	s.spaaaaaaace = 4;
 	//type of 'this' in a fat arrow expression body is typeof globalThis
@@ -11225,8 +11265,10 @@ exports[`TSC: expressions nullOrUndefinedTypeGuardIsOrderIndependent 1`] = `
 `;
 
 exports[`TSC: expressions typeGuardEnums 1`] = `
-"var E = /* @__PURE__ */ ((E) => {return E;})(E || {});
-var V = /* @__PURE__ */ ((V) => {return V;})(V || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";return E;})(E || {});
+var V;
+V = /* @__PURE__ */ (function(V) {"use strict";return V;})(V || {});
 let x;
 if (typeof x === "number") {
 	x;
@@ -13247,7 +13289,7 @@ function foo5(x) {
 		}
 	}
 }
-var m;((_m) => {var x;let m2;((_m2) => {var b = x;// new scope - number | boolean | string
+var m;(function(_m) {"use strict";var x;let m2;(function(_m2) {"use strict";var b = x;// new scope - number | boolean | string
 var y;if (typeof x === "string") {
 	y = x;
 	// string;
@@ -13256,7 +13298,7 @@ var y;if (typeof x === "string") {
 	x.toString();
 	// number
 }})(m2 || (m2 = {}));})(m || (m = {}));
-var m1;((_m1) => {var x;let m2;((_m22) => {let m3;((_m3) => {var b = x;// new scope - number | boolean | string
+var m1;(function(_m1) {"use strict";var x;let m2;(function(_m22) {"use strict";let m3;(function(_m3) {"use strict";var b = x;// new scope - number | boolean | string
 var y;if (typeof x === "string") {
 	y = x;
 	// string;
@@ -13446,7 +13488,7 @@ var num;
 var strOrNum;
 var var1;
 // Inside module
-var m1;((_m1) => {// global vars in function declaration
+var m1;(function(_m1) {"use strict";// global vars in function declaration
 num = typeof var1 === "string" && var1.length;// string
 // variables in module declaration
 var var2;if (typeof var2 === "string") {
@@ -13464,7 +13506,7 @@ if (typeof _m1.var3 === "string") {
 	// string | number
 }})(m1 || (m1 = {}));
 // local module
-var m2;((_m2) => {var var2;let m3;((_m3) => {// global vars in function declaration
+var m2;(function(_m2) {"use strict";var var2;let m3;(function(_m3) {"use strict";// global vars in function declaration
 num = typeof var1 === "string" && var1.length;// string
 // local variables from outer module declaration
 num = typeof var2 === "string" && var2.length;// string
@@ -13486,7 +13528,7 @@ if (typeof _m3.var5 === "string") {
 	// string | number
 }})(m3 || (m3 = {}));})(m2 || (m2 = {}));
 // Dotted module
-var m3;((_m32) => {let m4;((_m4) => {// global vars in function declaration
+var m3;(function(_m32) {"use strict";let m4;(function(_m4) {"use strict";// global vars in function declaration
 num = typeof var1 === "string" && var1.length;// string
 // variables in module declaration
 var var2;if (typeof var2 === "string") {
@@ -14211,7 +14253,8 @@ function saySize(message) {
 `;
 
 exports[`TSC: expressions TypeGuardWithEnumUnion 1`] = `
-"var Color = /* @__PURE__ */ ((Color) => {Color[Color["R"]=0]="R";Color[Color["G"]=1]="G";Color[Color["B"]=2]="B";return Color;})(Color || {});
+"var Color;
+Color = /* @__PURE__ */ (function(Color) {"use strict";Color[Color["R"]=0]="R";Color[Color["G"]=1]="G";Color[Color["B"]=2]="B";return Color;})(Color || {});
 function f1(x) {
 	if (typeof x === "number") {
 		var y = x;
@@ -14272,9 +14315,9 @@ g(s) {
 
 exports[`TSC: expressions typeSatisfaction_contextualTyping3 1`] = `
 "// see https://github.com/microsoft/TypeScript/issues/53920#issuecomment-1516616255
-const obj = { foo: (param = "default") => param };
-const obj2 = { foo: (param = "default") => param };
-const fn = ((x = "ok") => null);
+const obj = { foo: (param="default") => param };
+const obj2 = { foo: (param="default") => param };
+const fn = ((x="ok") => null);
 fn();
 fn(32);
 "
@@ -14448,7 +14491,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 // any other type var
 var ResultIsNumber = ~ANY1;
 var ResultIsNumber1 = ~ANY2;
@@ -14498,7 +14541,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsNumber1 = ~BOOLEAN;
@@ -14524,7 +14567,8 @@ var ResultIsNumber8 = ~~BOOLEAN;
 
 exports[`TSC: expressions bitwiseNotOperatorWithEnumType 1`] = `
 "// ~ operator on enum type
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsNumber1 = ~ENUM1;
@@ -14553,7 +14597,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsNumber1 = ~NUMBER;
@@ -14597,7 +14641,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsNumber1 = ~STRING;
@@ -14636,7 +14680,7 @@ var obj = { x: 1, y: null };
 class A {
 	a;
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsNumber1 = --ANY;
@@ -14672,7 +14716,8 @@ M.n--;
 
 exports[`TSC: expressions decrementOperatorWithEnumType 1`] = `
 "// -- operator on enum type
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // expression
 var ResultIsNumber1 = --ENUM1["A"];
@@ -14690,7 +14735,7 @@ var NUMBER1 = [1, 2];
 class A {
 	a;
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsNumber1 = --NUMBER;
@@ -14724,7 +14769,7 @@ var obj = { x: 1, y: null };
 class A {
 	a;
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsNumber1 = ++ANY;
@@ -14760,7 +14805,8 @@ M.n++;
 
 exports[`TSC: expressions incrementOperatorWithEnumType 1`] = `
 "// ++ operator on enum type
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // expression
 var ResultIsNumber1 = ++ENUM1["B"];
@@ -14778,7 +14824,7 @@ var NUMBER1 = [1, 2];
 class A {
 	a;
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsNumber1 = ++NUMBER;
@@ -14821,7 +14867,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsBoolean1 = !ANY1;
@@ -14869,7 +14915,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsBoolean1 = !BOOLEAN;
@@ -14895,9 +14941,11 @@ var ResultIsBoolean = !!BOOLEAN;
 
 exports[`TSC: expressions logicalNotOperatorWithEnumType 1`] = `
 "// ! operator on enum type
-var ENUM = /* @__PURE__ */ ((ENUM) => {ENUM[ENUM["A"]=0]="A";ENUM[ENUM["B"]=1]="B";ENUM[ENUM["C"]=2]="C";return ENUM;})(ENUM || {});
+var ENUM;
+ENUM = /* @__PURE__ */ (function(ENUM) {"use strict";ENUM[ENUM["A"]=0]="A";ENUM[ENUM["B"]=1]="B";ENUM[ENUM["C"]=2]="C";return ENUM;})(ENUM || {});
 ;
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsBoolean1 = !ENUM;
@@ -14927,7 +14975,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsBoolean1 = !NUMBER;
@@ -14971,7 +15019,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsBoolean1 = !STRING;
@@ -15021,7 +15069,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsNumber1 = -ANY1;
@@ -15063,7 +15111,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsNumber1 = -BOOLEAN;
@@ -15087,9 +15135,11 @@ var ResultIsNumber7 = -A.foo();
 
 exports[`TSC: expressions negateOperatorWithEnumType 1`] = `
 "// - operator on enum type
-var ENUM = /* @__PURE__ */ ((ENUM) => {return ENUM;})(ENUM || {});
+var ENUM;
+ENUM = /* @__PURE__ */ (function(ENUM) {"use strict";return ENUM;})(ENUM || {});
 ;
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsNumber1 = -ENUM;
@@ -15116,7 +15166,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsNumber1 = -NUMBER;
@@ -15157,7 +15207,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {_M.n="";})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.n="";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsNumber1 = -STRING;
@@ -15202,7 +15252,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {_M.n=undefined;})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.n=undefined;})(M || (M = {}));
 var objA = new A();
 // any other type var
 var ResultIsNumber1 = +ANY1;
@@ -15247,7 +15297,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {_M.n=false;})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.n=false;})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsNumber1 = +BOOLEAN;
@@ -15271,9 +15321,11 @@ var ResultIsNumber7 = +A.foo();
 
 exports[`TSC: expressions plusOperatorWithEnumType 1`] = `
 "// + operator on enum type
-var ENUM = /* @__PURE__ */ ((ENUM) => {return ENUM;})(ENUM || {});
+var ENUM;
+ENUM = /* @__PURE__ */ (function(ENUM) {"use strict";return ENUM;})(ENUM || {});
 ;
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsNumber1 = +ENUM;
@@ -15301,7 +15353,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {_M.n=0;})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.n=0;})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsNumber1 = +NUMBER;
@@ -15342,7 +15394,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {_M.n="";})(M || (M = {}));
+var M;(function(_M) {"use strict";_M.n="";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsNumber1 = +STRING;
@@ -15386,7 +15438,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsString1 = typeof ANY1;
@@ -15447,7 +15499,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsString1 = typeof BOOLEAN;
@@ -15481,9 +15533,11 @@ z:typeof M.n;
 
 exports[`TSC: expressions typeofOperatorWithEnumType 1`] = `
 "// typeof  operator on enum type
-var ENUM = /* @__PURE__ */ ((ENUM) => {return ENUM;})(ENUM || {});
+var ENUM;
+ENUM = /* @__PURE__ */ (function(ENUM) {"use strict";return ENUM;})(ENUM || {});
 ;
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsString1 = typeof ENUM;
@@ -15500,7 +15554,8 @@ typeof ENUM1;
 typeof ENUM1["B"];
 typeof ENUM,ENUM1;
 // use typeof in type query
-var z = /* @__PURE__ */ ((z) => {return z;})(z || {});
+var z;
+z = /* @__PURE__ */ (function(z) {"use strict";return z;})(z || {});
 ;
 z:typeof ENUM;
 z:typeof ENUM1;
@@ -15519,7 +15574,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsString1 = typeof NUMBER;
@@ -15572,7 +15627,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsString1 = typeof STRING;
@@ -15627,7 +15682,7 @@ class A {
 		return a;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // any type var
 var ResultIsAny1 = void ANY1;
@@ -15676,7 +15731,7 @@ class A {
 		return false;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // boolean type var
 var ResultIsAny1 = void BOOLEAN;
@@ -15702,9 +15757,11 @@ void M.n;
 
 exports[`TSC: expressions voidOperatorWithEnumType 1`] = `
 "// void  operator on enum type
-var ENUM = /* @__PURE__ */ ((ENUM) => {return ENUM;})(ENUM || {});
+var ENUM;
+ENUM = /* @__PURE__ */ (function(ENUM) {"use strict";return ENUM;})(ENUM || {});
 ;
-var ENUM1 = /* @__PURE__ */ ((ENUM1) => {ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
+var ENUM1;
+ENUM1 = /* @__PURE__ */ (function(ENUM1) {"use strict";ENUM1[ENUM1["A"]=0]="A";ENUM1[ENUM1["B"]=1]="B";ENUM1[ENUM1[""]=2]="";return ENUM1;})(ENUM1 || {});
 ;
 // enum type var
 var ResultIsAny1 = void ENUM;
@@ -15736,7 +15793,7 @@ class A {
 		return 1;
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // number type var
 var ResultIsAny1 = void NUMBER;
@@ -15781,7 +15838,7 @@ class A {
 		return "";
 	}
 }
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 var objA = new A();
 // string type var
 var ResultIsAny1 = void STRING;
@@ -15827,7 +15884,8 @@ class C {
 }
 C = null;
 // Error
-var E = /* @__PURE__ */ ((E) => {E[E["A"]=0]="A";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["A"]=0]="A";return E;})(E || {});
 E = null;
 // Error
 E.A = null;
@@ -15858,7 +15916,7 @@ x = "";
 // Error
 x = "";
 // Error
-var M;((_M) => {})(M || (M = {}));
+var M;(function(_M) {"use strict";})(M || (M = {}));
 M.y = 3;
 // OK
 M.y = 3;
@@ -15875,7 +15933,7 @@ M = { y: 3 };
 // Error
 M = { y: 3 };
 // Error
-var M2;((_M2) => {let M3;((_M3) => {})(M3 = _M2.M3 || (_M2.M3 = {}));M3 = { x: 3 };})(M2 || (M2 = {}));
+var M2;(function(_M2) {"use strict";let M3;(function(_M3) {"use strict";})(M3 = _M2.M3 || (_M2.M3 = {}));M3 = { x: 3 };})(M2 || (M2 = {}));
 // Error
 M2.M3 = { x: 3 };
 // OK
@@ -15893,7 +15951,7 @@ function fn() {
 }
 fn = () => 3;
 // Bug 823548: Should be error (fn is not a reference)
-fn = () => 3;
+(fn) = () => 3;
 // Should be error
 function fn2(x,y) {
 	x = 3;
@@ -15924,7 +15982,8 @@ function fn2(x,y) {
 	y["t"] = "";
 	// Error
 }
-var E = /* @__PURE__ */ ((E) => {E[E["A"]=0]="A";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["A"]=0]="A";return E;})(E || {});
 E = undefined;
 // Error
 E = undefined;

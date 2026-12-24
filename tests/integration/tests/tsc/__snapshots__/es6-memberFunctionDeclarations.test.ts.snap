@@ -24,13 +24,6 @@ exports[`TSC: es6/memberFunctionDeclarations MemberFunctionDeclaration3_es6 1`] 
 "
 `;
 
-exports[`TSC: es6/memberFunctionDeclarations MemberFunctionDeclaration6_es6 1`] = `
-"class C {
-	foo;
-}
-"
-`;
-
 exports[`TSC: es6/memberFunctionDeclarations MemberFunctionDeclaration7_es6 1`] = `
 "class C {
 	*foo() {

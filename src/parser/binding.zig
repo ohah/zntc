@@ -43,40 +43,15 @@ pub fn parseBindingPattern(self: *Parser) ParseError2!NodeIndex {
     // TS parameter property: public x, private x, protected x, readonly x, override x
     // flags 비트: 0x01=public, 0x02=private, 0x04=protected, 0x08=readonly, 0x10=override
     // readonly와 override는 contextual keyword (identifier로 토큰화됨)
-    const is_readonly = self.isContextual("readonly");
-    const is_override = self.isContextual("override");
-    if (self.current() == .kw_public or self.current() == .kw_private or
-        self.current() == .kw_protected or is_readonly or is_override)
-    {
+    if (self.in_formal_parameters) {
         const modifier_span = self.currentSpan();
-        const next = try self.peekNextKind();
-        // modifier 뒤에 binding name 이 오면 parameter property — contextual keyword
-        // (`kw_source`/`kw_async`/`kw_from`/`kw_of`/`kw_let` 등) 도 받는다. ES reserved
-        // (await/yield/...) 만 제외 (strict mode binding 규칙). destructuring 패턴
-        // (`{...}` / `[...]`) 도 modifier 뒤에 올 수 있다.
-        if (next.canBeBindingName() or next == .l_bracket or next == .l_curly) {
-            var modifier_flags: u32 = if (is_readonly)
-                0x08
-            else if (is_override)
-                0x10
-            else switch (self.current()) {
-                .kw_public => 0x01,
-                .kw_private => 0x02,
-                .kw_protected => 0x04,
-                else => 0,
-            };
-            try self.advance(); // skip first modifier
-
-            // 두 번째 modifier: public readonly x, override readonly x
-            if (self.isContextual("readonly")) {
-                modifier_flags |= 0x08;
-                try self.advance();
-            } else if (self.isContextual("override")) {
-                modifier_flags |= 0x10;
-                try self.advance();
-            }
-
-            const inner = try parseBindingPattern(self);
+        var modifier_flags: u32 = 0;
+        while (try parameterModifier(self)) |modifier| {
+            modifier_flags |= modifier;
+            try self.advance();
+        }
+        if (modifier_flags != 0) {
+            const inner = try parseBindingPatternInner(self);
             // formal_parameter: extra = [pattern, type_ann, default, flags, deco_start, deco_len]
             // type_ann과 default는 inner에 이미 포함 (binding_identifier + tryWrapDefaultValue)
             const none = @backingInt(NodeIndex.none);
@@ -109,6 +84,20 @@ pub fn parseBindingPattern(self: *Parser) ParseError2!NodeIndex {
     }
 
     return parseBindingPatternInner(self);
+}
+
+/// 현재 단어가 매개변수 수식어면 그 플래그. 뒤에 이름이나 패턴이 와야 수식어고, 아니면
+/// `constructor(readonly)` 처럼 매개변수 이름이다.
+fn parameterModifier(self: *Parser) ParseError2!?u32 {
+    const flag: u32 = switch (self.current()) {
+        .kw_public => 0x01,
+        .kw_private => 0x02,
+        .kw_protected => 0x04,
+        .identifier => if (self.isContextual("readonly")) 0x08 else if (self.isContextual("override")) 0x10 else return null,
+        else => return null,
+    };
+    const next = try self.peekNextKind();
+    return if (next.canBeBindingName() or next == .l_bracket or next == .l_curly) flag else null;
 }
 
 /// decorator/modifier 처리 후의 순수 바인딩 패턴 파싱.
@@ -297,6 +286,14 @@ pub fn parseBindingName(self: *Parser) ParseError2!NodeIndex {
             return NodeIndex.none;
         },
     }
+}
+
+/// 함수와 클래스의 이름. 매개변수와 달리 수식어·타입 표기·기본값이 붙지 않아서
+/// `class readonly {}` 의 `readonly` 도 이름이다.
+pub fn parseDeclarationName(self: *Parser) ParseError2!NodeIndex {
+    if (self.current() == .escaped_keyword or self.current() == .escaped_strict_reserved) return parseBindingPatternInner(self);
+    if (self.current() == .identifier) try self.checkStrictBinding(self.currentSpan());
+    return parseSimpleIdentifier(self);
 }
 
 /// 단순 식별자 이름만 파싱한다 (타입 어노테이션/기본값 없이).

@@ -17,6 +17,31 @@ function run(command: string, args: string[], cwd: string): Promise<string> {
 
 /** The first file of each graph is its entry. */
 const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
+  'names that strict code reserves': {
+    modes: [
+      ['--format=esm'],
+      ['--format=esm', '--target=es5'],
+      ['--format=esm', '--minify'],
+      ['--format=cjs'],
+      ['--format=iife'],
+    ],
+    files: [
+      {
+        'e.mjs': "import {v,f} from './dep.cjs';console.log(v,JSON.stringify(f(2)));\n",
+        'package.json': '{"name":"p"}',
+        'dep.cjs':
+          "var package=require('./package.json');exports.v=package.name||'none';exports.f=function(static){var let=static+1;return {static,let,package:typeof package}};\n",
+      },
+      {
+        'e.js':
+          'var await=1,yield=2,package$1=3,package=4;function g(await,public){return await+public}console.log(await,yield,package$1,package,g(5,010));\n',
+      },
+      {
+        'e.cjs':
+          "class A{static static=1}try{throw 08}catch(static){console.log(static,A.static,'\\101')}\n",
+      },
+    ],
+  },
   'dead branches in wrapped modules': {
     modes: [
       [],

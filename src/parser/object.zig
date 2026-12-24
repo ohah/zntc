@@ -18,6 +18,10 @@ const ParseError2 = @import("parser.zig").ParseError2;
 pub fn parseObjectExpression(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.advance(); // skip {
+    // 속성 값은 새 식이라 바깥 삼항의 `:` 와 무관하다: `a ? { f: (x): T => y } : z`
+    const outer = self.ends_before_colon;
+    self.ends_before_colon = false;
+    defer self.ends_before_colon = outer;
 
     var props: std.ArrayList(NodeIndex) = .empty;
     defer props.deinit(self.allocator);
@@ -67,9 +71,7 @@ pub fn parseObjectProperty(self: *Parser) ParseError2!NodeIndex {
     // method (Babel/tsc 동작). class member parser 는 동일 분기를 이미 처리.
     if (self.current() == .kw_get or self.current() == .kw_set) {
         const peek = try self.peekNextKind();
-        if (peek != .colon and peek != .l_paren and peek != .comma and peek != .r_curly and
-            peek != .l_angle)
-        {
+        if (!endsPropertyName(peek)) {
             const method_flags: u16 = if (self.current() == .kw_get) 0x02 else 0x04;
             if (method_flags == 0x02) self.ast.has_object_getter = true;
             try self.advance(); // skip get/set
@@ -84,10 +86,7 @@ pub fn parseObjectProperty(self: *Parser) ParseError2!NodeIndex {
     // D17: { async<T>() {} } 도 'async' 이름의 generic method.
     if (self.current() == .kw_async) {
         const peek = try self.peekNext();
-        if (peek.kind != .colon and peek.kind != .comma and
-            peek.kind != .r_curly and peek.kind != .l_paren and peek.kind != .l_angle and
-            !peek.has_newline_before)
-        {
+        if (!endsPropertyName(peek.kind) and !peek.has_newline_before) {
             var method_flags: u16 = 0x08; // async
             try self.advance(); // skip 'async'
             // async generator: { async *foo() {} }
@@ -137,6 +136,7 @@ pub fn parseObjectProperty(self: *Parser) ParseError2!NodeIndex {
         if (!key.isNone()) {
             const key_node = self.ast.getNode(key);
             switch (key_node.tag) {
+                .identifier_reference => try checkShorthandName(self, key_node.span),
                 .numeric_literal, .bigint_literal, .string_literal, .computed_property_key => {
                     try self.addErrorCode(key_node.span, "Invalid shorthand property initializer", .property_colon_expected);
                 },
@@ -151,26 +151,7 @@ pub fn parseObjectProperty(self: *Parser) ParseError2!NodeIndex {
         if (!key.isNone()) {
             const key_node = self.ast.getNode(key);
             switch (key_node.tag) {
-                .identifier_reference => {
-                    const key_text = self.resolveIdentifierText(key_node.span);
-                    if (token_mod.keywords.get(key_text)) |kw| {
-                        // await/yield は contextual keyword — 特定のコンテキストでのみ reserved
-                        const is_context_reserved = if (kw == .kw_await)
-                            // await은 module 또는 async context에서만 reserved
-                            false // kw_await 전용 체크는 아래에서 별도 처리
-                        else
-                            kw.isReservedKeyword() or kw.isLiteralKeyword();
-                        if (is_context_reserved) {
-                            try self.addErrorCode(key_node.span, "Reserved word cannot be used as shorthand property", .reserved_shorthand);
-                        } else if (self.is_strict_mode and kw.isStrictModeReserved()) {
-                            try self.addErrorCode(key_node.span, "Reserved word in strict mode cannot be used as shorthand property", .reserved_shorthand_strict);
-                        } else if (kw == .kw_yield and self.ctx.in_generator) {
-                            try self.addErrorCode(key_node.span, "'yield' cannot be used as shorthand property in generator", .yield_shorthand_generator);
-                        } else if (kw == .kw_await and (self.ctx.in_async or (self.is_module and !self.in_namespace))) {
-                            try self.addErrorCode(key_node.span, "'await' cannot be used as shorthand property in async/module", .await_shorthand_async);
-                        }
-                    }
-                },
+                .identifier_reference => try checkShorthandName(self, key_node.span),
                 // non-identifier keys (numeric, bigint, string, computed) 는 shorthand 불가
                 .numeric_literal, .bigint_literal, .string_literal, .computed_property_key => {
                     try self.addErrorCode(key_node.span, "Expected ':' after property key", .property_colon_expected);
@@ -185,6 +166,33 @@ pub fn parseObjectProperty(self: *Parser) ParseError2!NodeIndex {
         .span = .{ .start = start, .end = self.currentSpan().start },
         .data = .{ .binary = .{ .left = key, .right = value, .flags = prop_flags } },
     });
+}
+
+/// `get`/`set`/`async` 바로 뒤가 이 토큰이면 그 단어가 속성 이름이다: `{ async: 1 }`,
+/// `{ get() {} }`, `({ async = false } = options)`.
+fn endsPropertyName(kind: token_mod.Kind) bool {
+    return switch (kind) {
+        .colon, .comma, .r_curly, .l_paren, .l_angle, .eq => true,
+        else => false,
+    };
+}
+
+/// `{ name }` 과 `{ name = 1 }` 의 이름은 변수를 읽거나 쓰므로 예약어일 수 없다.
+fn checkShorthandName(self: *Parser, span: token_mod.Span) ParseError2!void {
+    const kw = token_mod.keywords.get(self.resolveIdentifierText(span)) orelse return;
+    // await 는 module 또는 async 안에서만 예약어다.
+    if (kw == .kw_await) {
+        if (self.ctx.in_async or (self.is_module and !self.in_namespace))
+            try self.addErrorCode(span, "'await' cannot be used as shorthand property in async/module", .await_shorthand_async)
+        else if (!self.in_class_field)
+            self.await_as_name = span;
+    } else if (kw.isReservedKeyword() or kw.isLiteralKeyword()) {
+        try self.addErrorCode(span, "Reserved word cannot be used as shorthand property", .reserved_shorthand);
+    } else if (self.is_strict_mode and kw.isStrictModeReserved()) {
+        try self.addErrorCode(span, "Reserved word in strict mode cannot be used as shorthand property", .reserved_shorthand_strict);
+    } else if (kw == .kw_yield and self.ctx.in_generator) {
+        try self.addErrorCode(span, "'yield' cannot be used as shorthand property in generator", .yield_shorthand_generator);
+    }
 }
 
 /// 객체 리터럴 메서드의 파라미터와 본문을 파싱한다.

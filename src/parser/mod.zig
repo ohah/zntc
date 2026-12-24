@@ -20,6 +20,8 @@ test {
     _ = ast_walk;
     _ = parser;
 
+    _ = @import("legacy_octal.zig");
+
     // test files
     _ = @import("parser_test.zig");
     _ = @import("ast_test.zig");

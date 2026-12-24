@@ -391,43 +391,6 @@ pub const Node = struct {
         /// 멤버 머지 (#2348 후속, #2416). flow_object_type / flow_exact_object_type 의
         /// members list 에 flow_property_signature 와 혼합 출현.
         flow_object_spread_property,
-        /// match (expr) { ... } — Flow match expression
-        flow_match_expression,
-        /// match expression 의 개별 arm: `pattern => body`. binary = { left=pattern,
-        /// right=body }. `visitFlowMatch` 가 arms list 를 iterate 하며 각 arm 의
-        /// binary.left/right 를 읽는다. `#1822` 에서 outer expr 와 tag 분리.
-        flow_match_arm,
-        /// OR pattern `p1 | p2 | ...` — list = subpatterns. 매치 = 하나라도 매치.
-        /// Flow spec 상 OR 내부 binding 금지 (transformer 가 binding 무시).
-        flow_match_or_pattern,
-        /// binding pattern `const x` (let/var 도 문법상 허용). leaf, span = 식별자.
-        /// 항상 매치하고 식별자를 discriminant 로 바인딩.
-        flow_match_binding_pattern,
-        /// as pattern `pattern as x` / `pattern as const x`.
-        /// binary = { left=inner pattern, right=binding identifier }.
-        flow_match_as_pattern,
-        /// guarded pattern `pattern if (cond)`. binary = { left=inner pattern,
-        /// right=guard expression }. transformer 가 inner 매치 && guard 로 변환.
-        flow_match_guard_pattern,
-        /// object/array match pattern 의 opaque placeholder (정밀 lowering 후속).
-        /// transformer 가 `false` 로 lower — 해당 arm 은 매치 안 됨 (valid JS).
-        flow_match_opaque_pattern,
-        /// object match pattern `{ k: p, const x, ...r }`. list = props
-        /// (flow_match_object_prop | flow_match_rest).
-        flow_match_object_pattern,
-        /// object pattern 의 한 property. binary = { left=key(identifier_reference
-        /// /string_literal), right=value pattern }. shorthand `const x` 는
-        /// value=flow_match_binding_pattern.
-        flow_match_object_prop,
-        /// array match pattern `[ p, ...r ]`. list = elements
-        /// (pattern | flow_match_rest, rest 는 항상 마지막).
-        flow_match_array_pattern,
-        /// rest element `...` / `...const x`. leaf. data.none = 1 이면 binding
-        /// 있음(span=식별자), 0 이면 inexact marker(수집 안 함).
-        flow_match_rest,
-        /// instance pattern `Ctor { ... }`. binary = { left=ctor expression,
-        /// right=flow_match_object_pattern }.
-        flow_match_instance_pattern,
         /// Flow component with ref → React.forwardRef wrapper
         /// extra = [func_decl, const_decl]
         /// func_decl: function Name_withRef({...props}, ref) { body }
@@ -629,12 +592,6 @@ pub const Node = struct {
                 .flow_this_type,
                 .flow_mixed_keyword,
                 .flow_empty_keyword,
-                // flow_match_binding_pattern: leaf, span = 식별자
-                .flow_match_binding_pattern,
-                // flow_match_opaque_pattern: leaf, opaque (transformer 가 false 로 lower)
-                .flow_match_opaque_pattern,
-                // flow_match_rest: leaf, data.none = has-binding flag
-                .flow_match_rest,
                 => .{ .kind = .leaf, .leaf_width = 4 },
 
                 // === unary ===
@@ -716,17 +673,6 @@ pub const Node = struct {
                 // `import(x)` 는 right=none. `import(x, { with: {...} })` 는 options 를
                 // 일반 ObjectExpression 으로 보존. codegen 이 right 유무로 ", opts" 출력 결정.
                 .import_expression,
-                // flow_match_arm: binary = { left=pattern, right=body, flags }
-                // outer flow_match_expression (extra layout) 의 arms list 구성원.
-                .flow_match_arm,
-                // flow_match_as_pattern: binary = { left=inner, right=binding id }
-                .flow_match_as_pattern,
-                // flow_match_guard_pattern: binary = { left=inner, right=guard expr }
-                .flow_match_guard_pattern,
-                // flow_match_object_prop: binary = { left=key, right=value pattern }
-                .flow_match_object_prop,
-                // flow_match_instance_pattern: binary = { left=ctor, right=object pat }
-                .flow_match_instance_pattern,
                 => .{ .kind = .binary },
 
                 // === ternary ===
@@ -768,12 +714,6 @@ pub const Node = struct {
                 .flow_exact_object_type,
                 .flow_type_parameter_declaration,
                 .flow_type_parameter_instantiation,
-                // flow_match_or_pattern: list = subpatterns
-                .flow_match_or_pattern,
-                // flow_match_object_pattern: list = props/rest
-                .flow_match_object_pattern,
-                // flow_match_array_pattern: list = elements/rest
-                .flow_match_array_pattern,
                 => .{ .kind = .list },
 
                 // === extra: 태그별 NodeIndex 오프셋 명시 ===
@@ -800,8 +740,6 @@ pub const Node = struct {
                 .for_statement => .{ .kind = .extra, .extra_words = 4, .child_offsets = &.{ 0, 1, 2, 3 } },
                 // switch_statement: extra = [discriminant(0), cases_start(1), cases_len(2)]
                 .switch_statement => .{ .kind = .extra, .extra_words = 3, .child_offsets = &.{0}, .list_offsets = &.{.{ 1, 2 }} },
-                // flow_match_expression: extra = [discriminant(0), arms_start(1), arms_len(2)]
-                .flow_match_expression => .{ .kind = .extra, .extra_words = 3, .child_offsets = &.{0}, .list_offsets = &.{.{ 1, 2 }} },
                 // switch_case: extra = [test(0), stmts_start(1), stmts_len(2)]
                 .switch_case => .{ .kind = .extra, .extra_words = 3, .child_offsets = &.{0}, .list_offsets = &.{.{ 1, 2 }} },
                 // variable_declaration: extra = [kind_flags, list_start(1), list_len(2)]

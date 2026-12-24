@@ -1203,8 +1203,7 @@ test "Parser: 타입 중첩 한계 경계값 (#4146)" {
 
 test "Parser: 깊은 타입보다 앞에서 난 진단은 보존된다 (#4146)" {
     // 초과 이후의 복구 캐스케이드만 버리고, **초과 지점보다 앞(span 기준)** 의 진짜 진단은
-    // 남겨야 한다. index 워터마크로 자르면, 파일 앞줄에서 났지만 파싱 끝에 한꺼번에 병합되는
-    // deferred module 에러(top-level return 등)까지 잘려 나간다 — 그래서 span 기준으로 자른다.
+    // 남겨야 한다. 앞줄에서 난 진짜 에러(top-level return 등)가 잘려 나가지 않도록 span 기준으로 자른다.
     const n: usize = 1000;
     const alloc = std.testing.allocator;
     var src: std.ArrayList(u8) = .empty;
@@ -1215,7 +1214,7 @@ test "Parser: 깊은 타입보다 앞에서 난 진단은 보존된다 (#4146)" 
     try src.appendSlice(alloc, "T");
     i = 0;
     while (i < n) : (i += 1) try src.appendSlice(alloc, ")");
-    try src.appendSlice(alloc, ";\nexport {};\n"); // export → module 확정 → deferred 에러 병합
+    try src.appendSlice(alloc, ";\nexport {};\n"); // export → module 확정
 
     var scanner = try Scanner.init(alloc, src.items);
     defer scanner.deinit();
@@ -1223,7 +1222,6 @@ test "Parser: 깊은 타입보다 앞에서 난 진단은 보존된다 (#4146)" 
     parser.configureFromExtension(".ts");
     defer parser.deinit();
     _ = try parser.parse();
-    try parser.resolveModuleKind();
 
     // 앞줄 에러 + ZNTC0919, 정확히 2건 (중간의 복구 캐스케이드는 제거).
     try std.testing.expectEqual(@as(usize, 2), parser.errors.items.len);
@@ -4354,7 +4352,7 @@ test "TS: await as identifier in script-mode TS file (D16.1)" {
     // ECMAScript 12.1.1: `await` 는 module-only reserved word — strict mode 와 무관.
     // TS spec: import/export 없는 TS 파일은 script (auto module detection). 따라서
     // await 는 식별자로 사용 가능. tsc/babel/swc 모두 통과 (asyncFunctionDeclaration2/4/11,
-    // asyncArrowFunction4/5 TSC conformance).
+    // asyncArrowFunction4 TSC conformance). async 화살표 함수의 매개변수만은 언제나 예외다.
     //
     // 회귀 가드: `.ts` 를 module 로 고정 (`is_unambiguous=false`) 하면 await identifier
     // 가 즉시 거부됨. await 는 module-only 이므로 strict 영구화와 분리해 처리해야 한다.
@@ -4362,7 +4360,7 @@ test "TS: await as identifier in script-mode TS file (D16.1)" {
     try expectNoParseErrorWithExt("function await() {}", ".ts");
     try expectNoParseErrorWithExt("async function await(): Promise<void> {}", ".ts");
     try expectNoParseErrorWithExt("var await = () => {};", ".ts");
-    try expectNoParseErrorWithExt("var foo = async (await): Promise<void> => {};", ".ts");
+    try expectParseErrorWithExt("var foo = async (await): Promise<void> => {};", ".ts", .{ .message_contains = "await" });
     // import/export 가 있으면 module 확정 → await 거부 (회귀 가드)
     try expectParseErrorWithExt("export {}; function f(await) {}", ".ts", .{ .message_contains = "await" });
 }
@@ -4466,7 +4464,7 @@ test "Flow: typed arrow in ternary consequent" {
 test "TS: untyped-param arrow with return type in ternary consequent (D22 — effect core.ts)" {
     // effect `internal/core.ts:988` / `Schema.ts:10519` —
     // `cond ? flatMap(self, (b): Effect<A,E,R> => x) : y`. isTypedArrowFunction
-    // 의 `!in_ternary_consequent` 가드가 무타입 param + return-type annotation
+    // 의 `!ends_before_colon` 가드가 무타입 param + return-type annotation
     // 화살표의 `:` 를 ternary separator 로 오인 → `× )`. param 에 타입이 있으면
     // typed-arrow 일찍 확정돼 우회됨. oxc 방식: shape 로 detect 후 commit 을
     // ternary-separator 규칙으로 gate (param 타입 유무 무관 일관 처리).
@@ -5525,4 +5523,188 @@ test "Parser regression #4515: 정상 CoverInitializedName 은 그대로 통과 
     try expectNoParseError(
         \\const o = {}; let t; ({ "s": t = 1 } = o);
     );
+}
+
+test "Parser: 수식어로도 쓰이는 단어는 클래스 멤버 이름이 될 수 있다" {
+    for ([_][]const u8{ "async", "static", "accessor", "get", "set" }) |word| {
+        for ([_][]const u8{ "class C { @ = 1 }", "class C { @; x; }", "class C { @ }", "class C { static @ = 1 }", "class C { static @() {} }" }) |shape| {
+            const source = try std.mem.replaceOwned(u8, std.testing.allocator, shape, "@", word);
+            defer std.testing.allocator.free(source);
+            try expectNoParseErrorWithExt(source, ".js");
+        }
+        for ([_][]const u8{ "class C { @: T }", "class C { @?: T }", "class C { @!: T }", "class C { @<T>() {} }", "class C { readonly @: T }", "class C { [@: string]: T }" }) |shape| {
+            const source = try std.mem.replaceOwned(u8, std.testing.allocator, shape, "@", word);
+            defer std.testing.allocator.free(source);
+            if (std.mem.eql(u8, word, "static") and std.mem.indexOfScalar(u8, shape, '[') != null) continue; // strict 예약어
+            try expectNoParseErrorWithExt(source, ".ts");
+        }
+    }
+    // 메서드에만 붙는 수식어를 필드에 붙이면 오류다.
+    for ([_][]const u8{ "class C { async x }", "class C { *x = 1 }", "class C { get x; }", "class C { static async x }" }) |source|
+        try expectParseErrorWithExt(source, ".js", .{});
+}
+
+test "Parser: 모듈 구문이 없는 .js 는 스크립트로도 읽는다" {
+    for ([_][]const u8{
+        "var x = 08 + 010;",
+        "var await = 1; await: for (;;) { break await }",
+        "var let = 1, static = 2; let = static;",
+        "function f(a, a) {} with (f) {}",
+        "return 1;",
+        "async: while (1) { break async }",
+    }) |source| try expectNoParseErrorWithExt(source, ".js");
+    try expectParseErrorWithExt("var x = 08; export {};", ".js", .{});
+    try expectParseErrorWithExt("var x = 08;", ".mjs", .{});
+}
+
+test "Parser: yield* 의 인자는 생략할 수 없다" {
+    for ([_][]const u8{ "function* g() { yield* }", "function* g() { yield *; }", "function* g() { (yield*) }" }) |source|
+        try expectParseErrorWithExt(source, ".js", .{});
+    for ([_][]const u8{ "function* g() { yield*\n[1] }", "function* g() { yield\n1 }", "function* g() { [yield, yield] }" }) |source|
+        try expectNoParseErrorWithExt(source, ".js");
+}
+
+test "Parser: use strict 앞의 지시문도 8진수 escape 를 쓸 수 없다" {
+    for ([_][]const u8{ "'\\1'; 'use strict';", "function f() { 'a'; '\\08'; 'use strict' }", "(function () { '\\8'\n'use strict' })" }) |source|
+        try expectParseErrorWithExt(source, ".cjs", .{});
+    for ([_][]const u8{ "'\\1'; ('use strict'); 010;", "'\\1'; f(); 'use strict'; 010;", "function f() { 'use strict' } '\\1'" }) |source|
+        try expectNoParseErrorWithExt(source, ".cjs");
+}
+
+test "Parser: async 화살표 함수의 매개변수에서는 await 를 이름으로 쓸 수 없다" {
+    for ([_][]const u8{
+        "async (await) => {}",
+        "async (a = await) => {}",
+        "async ({ await }) => {}",
+        "async (a = { await }) => {}",
+        "async ({ a: [await] }) => {}",
+        "async (...await) => {}",
+        "async (a = `${await}`) => {}",
+        "async (a = await.b) => {}",
+        "async (a = class { [await]() {} }) => {}",
+    }) |source| {
+        try expectParseErrorWithExt(source, ".js", .{});
+        try expectParseErrorWithExt(source, ".ts", .{});
+    }
+    try expectParseErrorWithExt("async (a = await): T => {}", ".ts", .{});
+    try expectParseErrorWithExt("async <T>(a = await) => {}", ".ts", .{});
+    for ([_][]const u8{
+        "async (a = { await: 1 }, b = a.await) => {}",
+        "async (a = function () { await }) => {}",
+        "async (a = function await() {}) => {}",
+        "async (a = () => await) => {}",
+        "async (a = await); async(await, 1); (a = await) => {}",
+        "await = 1; async (a) => {}",
+        "function f(await = await) {} var v = { [await]: 1 }",
+    }) |source| try expectNoParseErrorWithExt(source, ".js");
+}
+
+test "Parser: 삼항과 case 의 콜론은 반환 타입이 아니다" {
+    for ([_][]const u8{
+        "a ? (b) : c => d;",
+        "a ? (b, c) : d => e;",
+        "a ? b ? (c) : d : e => f;",
+        "a ? (b) : async c => d;",
+        "f(a ? (b) : c => d, e);",
+        "switch (a) { case (b): c => d; }",
+    }) |source| {
+        try expectNoParseErrorWithExt(source, ".js");
+        try expectNoParseErrorWithExt(source, ".ts");
+    }
+    // TypeScript 에서는 `(c): d => e` 가 반환 타입을 적은 화살표 함수로 읽힌다.
+    try expectNoParseErrorWithExt("a ? b ? (c) : d => e : f;", ".js");
+    try expectParseErrorWithExt("a ? b ? (c) : d => e : f;", ".ts", .{});
+    for ([_][]const u8{
+        "a ? (b): T => c : d;",
+        "a ? [(b): T => c] : d;",
+        "a ? { f: (b): T => c } : d;",
+        "a ? b[(c): T => d] : e;",
+    }) |source| try expectNoParseErrorWithExt(source, ".ts");
+}
+
+test "Parser: 느슨한 모드의 let 은 줄이 바뀌어도 선언이다" {
+    const allocator = std.testing.allocator;
+    var scanner = try Scanner.init(allocator, "let\n  a = 1,\n  b = 2;");
+    defer scanner.deinit();
+    var parser = Parser.init(allocator, &scanner);
+    defer parser.deinit();
+    parser.configureFromExtension(".cjs");
+    _ = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    try std.testing.expectEqual(VariableDeclarationKind.let, parser.ast.variableDeclarationKind(firstVariableDeclaration(&parser)));
+}
+
+test "Parser: 타입만 든 namespace 와 타입 import 는 값의 이름을 차지하지 않는다" {
+    for ([_][]const u8{
+        "namespace A { export interface I {} } class A {}",
+        "namespace A.B { export type T = 1 } enum A { x }",
+        "import type { A } from 'a'; function A() {}",
+        "import { type A } from 'a'; const A = 1;",
+        "import type A = require('a'); let A = 1;",
+    }) |source| try expectNoParseErrorWithExt(source, ".ts");
+    try expectNoParseErrorWithPath("export const x: number;", "style.d.css.ts");
+}
+
+test "Flow: React Native 0.89 이 쓰는 타입 문법" {
+    for ([_][]const u8{
+        "type A = { readonly x: T, writeonly y: T, readonly: T, readonly 1: T };",
+        "type A<in T, out U> = { [K in T]?: U, [K in T]-?: U };",
+        "function f(x: mixed): implies x is string { return true; }",
+        "class A { readonly x: T; static readonly y: T; readonly: T; }",
+        "type A = Obj?.['a']?.['b']['c']; type B = ??C; type D = typeof (x); type E = [A, ...];",
+        "const f = (): { x: string => void } => ({ x() {} });",
+        "opaque type A super B extends C = D;",
+        "declare class A<T> extends B<T> mixins C implements D { a: T, proto b: T; static c(): void }",
+        "declare function f(string, x: T, ...Array<T>): void; declare export function g(number): x is T;",
+        "declare hook useA(): void; declare export default component(x: T);",
+        "export default component A(ref: R, ...{ b, c }: P) {}",
+        "export default hook useA(x: T) {}",
+        "export default enum A { B }",
+        "async component A(for as x: T = 1) {} async hook useA() { await 0; }",
+    }) |source| try expectNoParseErrorFlow(source);
+}
+
+test "Flow: match 가 쓰는 전역 이름은 파일이 만든 같은 이름에 가려지지 않는다" {
+    const allocator = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{
+        .{ "match (a) { [1] => b, _ => c };", false },
+        .{ "match (a) { [1] => b, _ => Array };", false },
+        .{ "function f(Array) { return match (a) { [1] => b, _ => c } }", true },
+        .{ "match (a) { [1] => b, _ => c }; class Array {}", true },
+        .{ "import Array from 'a'; match (a) { [1] => b, _ => c };", true },
+        .{ "import { b as Array } from 'a'; match (a) { [1] => b, _ => c };", true },
+        .{ "import * as Number from 'a'; match (a) { NaN => b, _ => c };", true },
+    }) |case| {
+        var scanner = try Scanner.init(allocator, case[0]);
+        defer scanner.deinit();
+        var parser = Parser.init(allocator, &scanner);
+        defer parser.deinit();
+        parser.is_flow = true;
+        parser.is_module = true;
+        _ = try parser.parse();
+        try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+        try std.testing.expectEqual(case[1], std.mem.indexOf(u8, parser.ast.string_table.items, "constructor") != null);
+    }
+}
+
+test "Flow: match 는 파싱하면서 평범한 JavaScript 가 된다" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { source: []const u8, tag: Tag }{
+        .{ .source = "x = match (a) { 1 => b, _ => c };", .tag = .conditional_expression },
+        .{ .source = "x = match (a) { { b: const c } => c, _ => 0 };", .tag = .arrow_function_expression },
+        .{ .source = "match (a) { 1 => { b() } _ => {} }", .tag = .labeled_statement },
+        .{ .source = "x = match (a) { 1 => { b: 1 }, _ => { b: 2 } };", .tag = .object_expression },
+        .{ .source = "match (a); { b }", .tag = .call_expression },
+    };
+    for (cases) |case| {
+        var scanner = try Scanner.init(allocator, case.source);
+        defer scanner.deinit();
+        var parser = Parser.init(allocator, &scanner);
+        defer parser.deinit();
+        parser.is_flow = true;
+        _ = try parser.parse();
+        try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+        try std.testing.expectEqual(case.tag, findFirstNodeWithTag(&parser, case.tag).tag);
+    }
+    try expectParseErrorFlow("match (a) { const x | 1 => {} }");
 }

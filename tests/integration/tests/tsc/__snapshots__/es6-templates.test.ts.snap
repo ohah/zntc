@@ -470,6 +470,7 @@ exports[`TSC: es6/templates taggedTemplateStringsWithTagNamedDeclare 1`] = `
 "// @target: es2015
 function declare(x,...ys) {
 }
+declare\`Hello \${0} world!\`;
 "
 `;
 
@@ -477,6 +478,7 @@ exports[`TSC: es6/templates taggedTemplateStringsWithTagNamedDeclareES6 1`] = `
 "//@target: es6
 function declare(x,...ys) {
 }
+declare\`Hello \${0} world!\`;
 "
 `;
 

@@ -36,7 +36,7 @@ fn detectAbstractDeclare(self: *Parser) u16 {
 }
 
 fn isModifierTerminator(kind: Kind) bool {
-    return kind == .l_paren or kind == .colon or kind == .eq or
+    return kind == .l_paren or kind == .colon or kind == .eq or kind == .eof or
         kind == .semicolon or kind == .r_curly or kind == .bang or kind == .question or
         // `<` / `<<` (re-lex 가능) — `static public<T>() {}` 패턴에서 `public`
         // 은 modifier 아닌 method name. peek-next 가 `<` 면 generic 시작이므로
@@ -102,7 +102,7 @@ fn parseFunctionDeclarationWithFlags(self: *Parser, extra_flags: u32) ParseError
     // ECMAScript 14.1: 함수 선언의 BindingIdentifier는 외부 context([?Yield, ?Await])에서 파싱.
     // enterFunctionContext 이전에 이름을 파싱해야 올바른 yield/await 검증이 된다.
     // 예: function* foo() { function yield() {} } — "yield"는 외부(generator) context에서 에러.
-    const name = try self.parseBindingIdentifier();
+    const name = try self.parseDeclarationName();
 
     const saved_ctx = self.enterFunctionContext(is_async, is_generator);
 
@@ -212,7 +212,7 @@ fn parseFunctionDeclarationWithFlagsOptionalName(self: *Parser, extra_flags: u32
     const name = if (self.current().canBeBindingName() or
         self.current() == .kw_yield or self.current() == .kw_await or
         self.current() == .escaped_keyword or self.current() == .escaped_strict_reserved)
-        try self.parseBindingIdentifier()
+        try self.parseDeclarationName()
     else
         NodeIndex.none;
 
@@ -297,7 +297,7 @@ pub fn parseFunctionExpressionWithFlags(self: *Parser, extra_flags: u32) ParseEr
     if (self.current().canBeBindingName() or
         self.current() == .kw_yield or self.current() == .kw_await)
     {
-        name = try self.parseBindingIdentifier();
+        name = try self.parseDeclarationName();
     }
 
     // TS 제네릭 타입 파라미터: (function<T>() {})
@@ -382,17 +382,17 @@ fn parseClass(self: *Parser, tag: Tag, decorators: NodeList, name_rule: enum { r
     self.is_strict_mode = true;
 
     // 클래스 이름 (선언은 필수, 표현식은 선택). kw_yield/kw_await 는 context 별
-    // 식별자 가능(자체 절). canBeFlowDeclName: 비-strict-reserved contextual
-    // keyword + Flow-lenient `interface`/`of` 수용, strict-reserved(let/static/
-    // implements 등)는 제외 — main 의 거부 동작 보존.
+    // 식별자 가능(자체 절). 클래스는 언제나 strict 라서 let/static/implements 같은
+    // 이름은 안 된다. Flow 는 `interface` 만 예외로 받는다.
     var name = NodeIndex.none;
     if (self.current() == .identifier or
         (self.current() == .kw_yield and !self.ctx.in_generator) or
         (self.current() == .kw_await and !self.ctx.in_async and (!self.is_module or self.in_namespace)) or
         self.current() == .escaped_keyword or self.current() == .escaped_strict_reserved or
-        self.current().canBeFlowDeclName())
+        (self.is_flow and self.current() == .kw_interface) or
+        (self.current().canStartName() and !self.current().isStrictModeReserved()))
     {
-        name = try self.parseBindingIdentifier();
+        name = try self.parseDeclarationName();
     } else if (name_rule == .required) {
         try self.addErrorCode(self.currentSpan(), "Identifier expected", .identifier_expected);
     }
@@ -496,6 +496,11 @@ fn parseClassBody(self: *Parser) ParseError2!NodeIndex {
     });
 }
 
+/// Flow `readonly x: T` 는 `+x: T` 와, `writeonly x: T` 는 `-x: T` 와 같다.
+fn isFlowVarianceKeyword(self: *Parser) bool {
+    return self.is_flow and @import("flow.zig").isPropertyVarianceKeyword(self);
+}
+
 fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
 
@@ -516,15 +521,15 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     var flags: u16 = 0;
     while (self.current() == .kw_public or self.current() == .kw_private or
         self.current() == .kw_protected or
-        self.isContextualAny(ts_class_modifiers))
+        self.isContextualAny(ts_class_modifiers) or isFlowVarianceKeyword(self))
     {
         const next = try self.peekNext();
         if (isModifierTerminator(next.kind)) break;
-        // abstract/declare 뒤에 줄바꿈이 있으면 수식어가 아니라 멤버 이름 (ASI)
+        // 줄바꿈이 뒤따르면 수식어가 아니라 멤버 이름이다 (ASI).
         // 예: class A { abstract\nfoo(): void {} } → abstract는 필드 이름
-        // esbuild: !p.lexer.HasNewlineBefore
-        if (next.has_newline_before and detectAbstractDeclare(self) != 0) break;
+        if (next.has_newline_before) break;
         flags |= detectAbstractDeclare(self);
+        if (isFlowVarianceKeyword(self)) flags |= @intCast(ast_mod.PropertyFlags.flow_variance);
         try self.advance(); // skip modifier (스트리핑 대상이므로 AST에 저장 불필요)
     }
 
@@ -587,14 +592,9 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
                 .data = .{ .unary = .{ .operand = body, .flags = 0 } },
             });
         }
-        // static 뒤에 (, =, ;, } 가 오거나 줄바꿈이 있으면 static은 메서드/프로퍼티 이름
-        // 예: class C { static } — "static"이라는 이름의 필드
-        // 예: class C { static = 1 } — "static"이라는 이름의 필드 (초기화)
-        // 예: class C { static\n } — ASI로 "static" 필드
-        if (next != .l_paren and next != .eq and next != .semicolon and
-            next != .r_curly and next != .eof and
-            !(try self.peekNext()).has_newline_before)
-        {
+        // `static = 1`, `static: T`, `static() {}` 의 static 은 멤버 이름이다. 줄바꿈은 상관없다:
+        // `static\n x() {}` 는 정적 메서드 x 다.
+        if (!isModifierTerminator(next)) {
             flags |= @intCast(ast_mod.MethodFlags.is_static);
             try self.advance();
         }
@@ -612,13 +612,13 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     // 주의: 첫 번째 루프와 동일하게 멤버 이름으로 사용되는 경우를 처리
     while (self.current() == .kw_public or self.current() == .kw_private or
         self.current() == .kw_protected or
-        self.isContextualAny(ts_class_modifiers))
+        self.isContextualAny(ts_class_modifiers) or isFlowVarianceKeyword(self))
     {
         const next2 = try self.peekNext();
         if (isModifierTerminator(next2.kind)) break;
-        // abstract/declare 뒤에 줄바꿈이 있으면 수식어가 아니라 멤버 이름 (ASI)
-        if (next2.has_newline_before and detectAbstractDeclare(self) != 0) break;
+        if (next2.has_newline_before) break;
         flags |= detectAbstractDeclare(self);
+        if (isFlowVarianceKeyword(self)) flags |= @intCast(ast_mod.PropertyFlags.flow_variance);
         try self.advance();
     }
 
@@ -630,10 +630,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     var is_accessor = false;
     if (self.current() == .kw_accessor) {
         const next = try self.peekNext();
-        if (!next.has_newline_before and
-            next.kind != .l_paren and next.kind != .eq and next.kind != .semicolon and
-            next.kind != .r_curly and next.kind != .eof)
-        {
+        if (!next.has_newline_before and !isModifierTerminator(next.kind)) {
             is_accessor = true;
             try self.advance(); // skip 'accessor'
         }
@@ -661,12 +658,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
         // D21: `get`/`set` 이 필드 이름인 경우 — `get: T` / `get?: T` (optional) /
         // `get!: T` (definite assignment) 도 accessor 가 아닌 일반 필드 (effect
         // internal/ref.ts). ECMAScript MethodDefinition contextual keyword 규칙.
-        const is_accessor_target = next_tok.kind != .l_paren and
-            next_tok.kind != .l_angle and
-            next_tok.kind != .semicolon and next_tok.kind != .eq and
-            next_tok.kind != .colon and next_tok.kind != .question and
-            next_tok.kind != .bang and
-            next_tok.kind != .r_curly and next_tok.kind != .eof;
+        const is_accessor_target = !isModifierTerminator(next_tok.kind);
         const newline_blocks = next_tok.has_newline_before and
             (next_tok.kind == .star or next_tok.kind == .kw_async);
         if (is_accessor_target and !newline_blocks) {
@@ -677,14 +669,13 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
 
     // async (선택): async [no LineTerminator here] MethodName.
     // 스펙: async와 다음 토큰(*/PropertyName) 사이에 줄바꿈이 없어야 함.
-    // D17: `async<T>()` 는 'async' 이름의 generic method (async modifier 아님) —
-    // 다음 토큰이 `<` 면 일반 method 로 fallback. object literal 의 동일 fix 와 paired.
-    if (self.current() == .kw_async and try self.peekNextKind() != .l_paren and
-        try self.peekNextKind() != .l_angle and
-        !(try self.peekNext()).has_newline_before)
-    {
-        flags |= @intCast(ast_mod.MethodFlags.is_async);
-        try self.advance();
+    // `async = false`, `async: T`, `async<T>()` 의 async 는 멤버 이름이다.
+    if (self.current() == .kw_async) {
+        const next_tok = try self.peekNext();
+        if (!isModifierTerminator(next_tok.kind) and !next_tok.has_newline_before) {
+            flags |= @intCast(ast_mod.MethodFlags.is_async);
+            try self.advance();
+        }
     }
 
     // generator (선택): *method() {}
@@ -698,7 +689,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .l_bracket) {
         const saved = self.saveState();
         try self.advance(); // skip [
-        if (self.current() == .identifier or self.current() == .kw_this) {
+        if (self.current().canStartName() or self.current() == .kw_this) {
             try self.advance(); // skip identifier
             if (self.current() == .colon) {
                 // [identifier : 패턴 확인 → 인덱스 시그니처
@@ -736,6 +727,11 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .l_angle) {
         _ = try self.parseTsTypeParameterDeclaration();
     }
+
+    // get/set/async/* 는 메서드에만 붙는다: `async x`, `*x = 1`, `get x;` 는 오류다.
+    const method_only = ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter |
+        ast_mod.MethodFlags.is_async | ast_mod.MethodFlags.is_generator;
+    if (self.current() != .l_paren and (flags & method_only) != 0) try self.expect(.l_paren);
 
     // 메서드 (파라미터 리스트가 있으면)
     if (self.current() == .l_paren) {

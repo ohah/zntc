@@ -232,7 +232,8 @@ class Foo {
     });
 
     test('legacyDecorators-contextualTypes - inline arrow decorators', async () => {
-      await expectPass(`
+      await expectPass(
+        `
 @((t) => { })
 class C {
     constructor(@((t, k, i) => {}) p: any) {}
@@ -265,7 +266,9 @@ class C {
 
     static h(@((t, k, i) => {}) p: any) {}
     h(@((t, k, i) => {}) p: any) {}
-}`);
+}`,
+        ['--experimental-decorators'],
+      );
     });
 
     test('missingDecoratorType - missing lib types', async () => {
@@ -609,7 +612,8 @@ class Foo {
     });
 
     test('decoratorOnClassMethod19 - private field with decorator using private access', async () => {
-      await expectPass(`
+      await expectPass(
+        `
 declare var decorator: any;
 
 class C1 {
@@ -623,7 +627,9 @@ class C2 {
     #x
 
     y(@decorator((x: C2) => x.#x) p) {}
-}`);
+}`,
+        ['--experimental-decorators'],
+      );
     });
 
     test('decoratorOnClassMethodOverload1 - decorator on first overload', async () => {
@@ -755,12 +761,15 @@ class C {
   // ---------------------------------------------------------------------------
   describe('multi-file cases', () => {
     test('decoratorOnClassConstructor2 - extends with param decorator', async () => {
-      await expectPass(`
+      await expectPass(
+        `
 class base {}
 function foo(target: Object, propertyKey: string | symbol, parameterIndex: number) {}
 class C extends base {
     constructor(@foo prop: any) { super(); }
-}`);
+}`,
+        ['--experimental-decorators'],
+      );
     });
 
     test('decoratedClassFromExternalModule', async () => {

@@ -3255,10 +3255,7 @@ const GraphSourceSymbolIdentity = struct {
 
 const expected_flow_enum_runtime_specifier = "flow-enums-runtime";
 
-const FlowGeneratedRole = enum {
-    match_parameter,
-    ref_component_helper,
-};
+const FlowGeneratedRole = enum { ref_component_helper };
 
 fn flowScopeContains(scopes: []const @import("../../../semantic/scope.zig").Scope, ancestor: ScopeId, child: ScopeId) bool {
     if (ancestor.isNone() or child.isNone() or ancestor.toIndex() >= scopes.len or child.toIndex() >= scopes.len) return false;
@@ -3535,7 +3532,6 @@ fn expectFlowGeneratedIdentityForSymbol(
     module: *const Module,
     reachable: []const u32,
     symbol_id: u32,
-    role: FlowGeneratedRole,
 ) !FlowGraphIdentity {
     const ast = &module.ast.?;
     const semantic = &module.semantic.?;
@@ -3548,7 +3544,7 @@ fn expectFlowGeneratedIdentityForSymbol(
     var ast_reference_count: u32 = 0;
     for (reachable) |raw| {
         const node = ast.nodes.items[raw];
-        if (node.tag == .flow_match_expression or node.tag == .flow_component_wrapper)
+        if (node.tag == .flow_component_wrapper)
             return error.UnloweredFlowRuntimeNode;
         if (node.tag == .binding_identifier and raw < semantic.symbol_ids.len and semantic.symbol_ids[raw] == symbol_id) {
             binding_count += 1;
@@ -3583,44 +3579,11 @@ fn expectFlowGeneratedIdentityForSymbol(
     try std.testing.expectEqual(symbol.reference_count, semantic_read_count);
     try std.testing.expectEqual(symbol.write_count, semantic_write_count);
 
-    if (role == .match_parameter) {
-        var exact_function_owners: usize = 0;
-        var owners = semantic.scope_owner_map.iterator();
-        while (owners.next()) |entry| {
-            const raw = entry.key_ptr.*;
-            if (raw >= ast.nodes.items.len or entry.value_ptr.* != @backingInt(symbol.scope_id)) continue;
-            if (ast.nodes.items[raw].tag == .function_expression) exact_function_owners += 1;
-        }
-        try std.testing.expectEqual(@as(usize, 1), exact_function_owners);
-    }
-
     return .{
         .symbol_id = symbol_id,
         .scope_id = @backingInt(symbol.scope_id),
         .reference_count = semantic_read_count,
     };
-}
-
-fn isFlowMatchParameter(module: *const Module, reachable: []const u32, symbol_id: u32) bool {
-    const ast = &module.ast.?;
-    const semantic = &module.semantic.?;
-    const symbol = semantic.symbols.items[symbol_id];
-    if (symbol.kind != .parameter or symbol.synthetic_name.len == 0) return false;
-
-    for (reachable) |raw| {
-        const call = ast.nodes.items[raw];
-        if (call.tag != .call_expression) continue;
-        const callee_idx = ast.readExtraNode(call.data.extra, 0);
-        if (callee_idx.isNone()) continue;
-        const callee = ast.getNode(callee_idx);
-        if (callee.tag != .function_expression) continue;
-        const params = ast.functionParamsList(callee);
-        if (params.len != 1) continue;
-        const parameter: ast_mod.NodeIndex = @fromBackingInt(ast.extra_data.items[params.start]);
-        const parameter_raw: u32 = @intCast(@backingInt(parameter));
-        if (parameter_raw < semantic.symbol_ids.len and semantic.symbol_ids[parameter_raw] == symbol_id) return true;
-    }
-    return false;
 }
 
 fn expectFlowGeneratedIdentities(module: *const Module, role: FlowGeneratedRole) ![]FlowGraphIdentity {
@@ -3633,11 +3596,10 @@ fn expectFlowGeneratedIdentities(module: *const Module, role: FlowGeneratedRole)
     var identities: std.ArrayList(FlowGraphIdentity) = .empty;
     for (semantic.symbols.items, 0..) |symbol, raw| {
         const matches_role = switch (role) {
-            .match_parameter => isFlowMatchParameter(module, reachable, @intCast(raw)),
             .ref_component_helper => symbol.kind == .function_decl and std.mem.startsWith(u8, symbol.synthetic_name, "Card_withRef"),
         };
         if (!matches_role) continue;
-        try identities.append(std.testing.allocator, try expectFlowGeneratedIdentityForSymbol(module, reachable, @intCast(raw), role));
+        try identities.append(std.testing.allocator, try expectFlowGeneratedIdentityForSymbol(module, reachable, @intCast(raw)));
     }
     if (identities.items.len == 0) return error.MissingFlowGeneratedSymbol;
     return identities.toOwnedSlice(std.testing.allocator);
@@ -5146,25 +5108,6 @@ test "graph pre-pass predicate: Flow enums trigger graph ownership" {
     try expectPrePassDecision(false, "export const value = 42;", "plain-js.js", .{});
 }
 
-test "graph pre-pass predicate: Flow match lowering triggers graph ownership" {
-    const sources = [_][]const u8{
-        "// @flow\nconst result = match (value) { 1 => 'one', _ => 'other' };",
-        "// @flow\nfunction read(mode: number) { return match (mode) { 0 => 'a', 1 => 'b', _ => 'c' }; }",
-        "// @flow\nconst result = match (value) { { type: 'a', value: const item } => item, _ => null };",
-        "// @flow\nconst result = match (value) { [const head, ...const tail] => tail, _ => []; }",
-        "// @flow\nconst result = match (value) { { type: 'a', ...const rest } if (rest.ok) => rest, _ => null };",
-        "// @flow\nconst result = match (value) { 1 | 2 | 3 => 'small', _ => 'other' };",
-        "// @flow\nconst result = match (value) { const item if (item > 0) => item, _ => 0 };",
-        "// @flow\nconst result = match (value) { Status.Ready => 1, Status.Done => 2, _ => 0 };",
-        "// @flow\nfunction read(value) { return match (value) { 1 => value + 1, _ => 0 }; }",
-        "// @flow\nfunction read(value) { return match (value) { 1 => match (2) { 2 => value, _ => 0 }, _ => 0 }; }",
-    };
-    for (sources) |source| try expectPrePassDecision(true, source, "flow-match.js", .{});
-
-    try expectPrePassDecision(false, "// @flow\nconst value = 42;", "flow-match-unused.js", .{});
-    try expectPrePassDecision(false, "const value = match(input);", "plain-match-call.js", .{});
-}
-
 test "graph pre-pass predicate: Flow ref components trigger graph ownership" {
     const sources = [_][]const u8{
         "// @flow\ncomponent Card(ref?: mixed, ...props: any) { return props; }",
@@ -5210,7 +5153,6 @@ test "graph Flow caller: match and ref-component identities survive cold and cac
         "match (value) { 1 => match (2) { 2 => value, _ => 0 }, _ => fallback }",
         "match (value) { [1, 2] => 'pair', _ => fallback }",
     };
-    const match_parameter_counts = [_]usize{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1 };
     const component_declarations = [_][]const u8{
         "component Card(ref?: mixed, ...props: any) { return props; }",
         "component Card(ref?: mixed, label: string, ...props: { extra?: boolean }) { return label; }",
@@ -5293,13 +5235,6 @@ test "graph Flow caller: match and ref-component identities survive cold and cac
     var disk = try @import("../../adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_root);
     defer disk.deinit();
 
-    var cold_match_identities: [match_expressions.len][]FlowGraphIdentity = undefined;
-    for (&cold_match_identities) |*identities| identities.* = &.{};
-    defer {
-        for (cold_match_identities) |identities| {
-            if (identities.len > 0) std.testing.allocator.free(identities);
-        }
-    }
     var cold_component_identities: [component_count]FlowGraphIdentity = undefined;
     const profile = @import("../../../profile.zig");
     defer profile.resetForTest();
@@ -5341,31 +5276,17 @@ test "graph Flow caller: match and ref-component identities survive cold and cac
         try std.testing.expectEqual(@as(usize, 1) + @as(usize, @intFromBool((try exactGraphTdzProvider(&graph)) != null)), runtime_module_count);
         try std.testing.expectEqual(@as(u32, 0), profile.count(.graph_resync_semantic));
 
-        for (match_entries, 0..) |entry, index| {
+        for (match_entries) |entry| {
             const module = graph.findModuleByPath(entry) orelse return error.MissingFlowMatchGraphModule;
             try std.testing.expectEqual(Module.State.ready, module.state);
-            try std.testing.expect(module.ast.?.has_flow_runtime_transform);
             try std.testing.expect(module.transform_cache != null);
             try std.testing.expect(module.semantic != null);
-            const identities = try expectFlowGeneratedIdentities(module, .match_parameter);
-            defer std.testing.allocator.free(identities);
-            try std.testing.expectEqual(match_parameter_counts[index], identities.len);
             const root = module.ast.?.transformed_root orelse return error.MissingFlowMatchGraphRoot;
             const reachable = try ast_walk.collectReachableNodeIndicesFrom(std.testing.allocator, &module.ast.?, root);
             defer std.testing.allocator.free(reachable);
             _ = try expectFlowSourceBindingIdentity(module, reachable, "fallback");
             _ = try expectFlowSourceBindingIdentity(module, reachable, "_a");
             _ = try expectFlowSourceBindingIdentity(module, reachable, "_b");
-            if (expected_load_hits == 0) {
-                cold_match_identities[index] = try std.testing.allocator.dupe(FlowGraphIdentity, identities);
-            } else {
-                try std.testing.expectEqual(cold_match_identities[index].len, identities.len);
-                for (cold_match_identities[index], identities) |cold, warm| {
-                    try std.testing.expectEqual(cold.symbol_id, warm.symbol_id);
-                    try std.testing.expectEqual(cold.scope_id, warm.scope_id);
-                    try std.testing.expectEqual(cold.reference_count, warm.reference_count);
-                }
-            }
         }
         for (component_entries, 0..) |entry, index| {
             const module = graph.findModuleByPath(entry) orelse return error.MissingFlowComponentGraphModule;
@@ -6086,7 +6007,6 @@ test "Flow match identities survive ES5 lowering and syntax minification on cold
         "match (value) { 1 => match (2) { 2 => value, _ => 0 }, _ => fallback }",
         "match (value) { [1, 2] => 'pair', _ => fallback }",
     };
-    const match_parameter_counts = [_]usize{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1 };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -6114,15 +6034,11 @@ test "Flow match identities survive ES5 lowering and syntax minification on cold
     var disk = try @import("../../adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_root);
     defer disk.deinit();
 
-    var cold_identities: [match_expressions.len][]FlowGraphIdentity = undefined;
-    for (&cold_identities) |*identities| identities.* = &.{};
-    defer for (cold_identities) |identities| {
-        if (identities.len > 0) std.testing.allocator.free(identities);
-    };
-
     const profile = @import("../../../profile.zig");
     defer profile.resetForTest();
-    for ([_]usize{ 0, entries.len }) |expected_load_hits| {
+    // Taking the rest of an object needs one runtime helper module.
+    const module_count = entries.len + 1;
+    for ([_]usize{ 0, module_count }) |expected_load_hits| {
         profile.resetForTest();
         profile.setIoForTest(std.testing.io);
         profile.addFromCsv("graph.resync.semantic");
@@ -6143,17 +6059,13 @@ test "Flow match identities survive ES5 lowering and syntax minification on cold
         try graph.build(std.testing.io, &entries);
 
         try expectGraphDiskHitsWithExactTdzProvider(&graph, expected_load_hits);
-        try expectGraphCountWithExactTdzProvider(&graph, entries.len);
+        try expectGraphCountWithExactTdzProvider(&graph, module_count);
         try std.testing.expectEqual(@as(u32, 0), profile.count(.graph_resync_semantic));
-        for (entries, 0..) |entry, index| {
+        for (entries) |entry| {
             const module = graph.findModuleByPath(entry) orelse return error.MissingFlowMatchMinifyModule;
             try std.testing.expectEqual(Module.State.ready, module.state);
-            try std.testing.expect(module.ast.?.has_flow_runtime_transform);
             try std.testing.expect(module.transform_cache != null);
             try std.testing.expect(module.semantic != null);
-            const identities = try expectFlowGeneratedIdentities(module, .match_parameter);
-            defer std.testing.allocator.free(identities);
-            try std.testing.expectEqual(match_parameter_counts[index], identities.len);
             const root = module.ast.?.transformed_root orelse return error.MissingFlowMatchMinifyRoot;
             const reachable = try ast_walk.collectReachableNodeIndicesFrom(std.testing.allocator, &module.ast.?, root);
             defer std.testing.allocator.free(reachable);
@@ -6163,16 +6075,6 @@ test "Flow match identities survive ES5 lowering and syntax minification on cold
                 if (node.tag == .assignment_pattern) return error.ES5DefaultParameterWasNotLowered;
                 if (node.tag == .binding_identifier and std.mem.eql(u8, module.ast.?.getText(node.data.string_ref), "unused"))
                     return error.SyntaxMinifyKeptUnusedBinding;
-            }
-            if (expected_load_hits == 0) {
-                cold_identities[index] = try std.testing.allocator.dupe(FlowGraphIdentity, identities);
-            } else {
-                try std.testing.expectEqual(cold_identities[index].len, identities.len);
-                for (cold_identities[index], identities) |cold, warm| {
-                    try std.testing.expectEqual(cold.symbol_id, warm.symbol_id);
-                    try std.testing.expectEqual(cold.scope_id, warm.scope_id);
-                    try std.testing.expectEqual(cold.reference_count, warm.reference_count);
-                }
             }
             for (graph.diagnostics.items) |diagnostic| try std.testing.expect(diagnostic.severity != .@"error");
         }

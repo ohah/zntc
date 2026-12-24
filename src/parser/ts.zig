@@ -243,6 +243,7 @@ fn parseTsModuleBody(self: *Parser, start: u32) ParseError2!NodeIndex {
     // 중첩: namespace A.B.C { }
     if (try self.eat(.dot)) {
         const inner = try parseTsModuleBody(self, start);
+        if (inner.isNone()) return eraseTypeNamespace(self, name);
         return try self.ast.addNode(.{
             .tag = .ts_module_declaration,
             .span = .{ .start = start, .end = self.currentSpan().start },
@@ -254,12 +255,41 @@ fn parseTsModuleBody(self: *Parser, start: u32) ParseError2!NodeIndex {
     // in_namespace: await를 식별자로 사용 가능 (IIFE 변환 대상)
     // is_top_level: export/import 허용
     const body = try parseNamespaceBodyInContext(self);
+    if (ambient_flag == 0 and hasOnlyTypes(self, body)) return eraseTypeNamespace(self, name);
 
     return try self.ast.addNode(.{
         .tag = .ts_module_declaration,
         .span = .{ .start = start, .end = self.currentSpan().start },
         .data = .{ .binary = .{ .left = name, .right = body, .flags = ambient_flag } },
     });
+}
+
+/// 타입만 든 namespace 는 `interface` 처럼 실행되는 코드가 없고 값의 이름도 만들지 않는다.
+/// 그래서 `namespace A { export interface I {} }` 뒤에 `class A {}` 가 와도 된다.
+fn hasOnlyTypes(self: *const Parser, body: NodeIndex) bool {
+    const block = self.ast.getNode(body);
+    if (block.tag != .block_statement) return false;
+    for (self.ast.extra_data.items[block.data.list.start..][0..block.data.list.len]) |raw|
+        if (!isTypeDeclaration(self, @fromBackingInt(raw))) return false;
+    return true;
+}
+
+fn isTypeDeclaration(self: *const Parser, statement: NodeIndex) bool {
+    const node = self.ast.getNode(statement);
+    return switch (node.tag) {
+        .ts_interface_declaration, .ts_type_alias_declaration => true,
+        .export_named_declaration => blk: {
+            const declaration = @import("module.zig").readExportNamedExtras(&self.ast, node.data.extra).decl;
+            break :blk !declaration.isNone() and isTypeDeclaration(self, declaration);
+        },
+        else => false,
+    };
+}
+
+/// 노드는 만들지 않고, `export { A }` 도 지울 수 있게 이름만 기록한다.
+fn eraseTypeNamespace(self: *Parser, name: NodeIndex) ParseError2!NodeIndex {
+    if (!self.in_namespace) try putAstDeclareName(self, name);
+    return NodeIndex.none;
 }
 
 /// namespace body 블록 파싱 — parseBlockStatement와 동일하되 is_top_level을 유지

@@ -3,9 +3,11 @@
 Flow 타입 스트리핑 설계 + 결정 기록 (방식 A 채택, 2026-03-30/31 구현 완료).
 
 ## 목표
+
 React Native 앱 번들링 (Metro 대체). RN 코어 + 서드파티 라이브러리 전체가 Flow로 작성되어 있으므로 Flow 타입 스트리핑이 필수.
 
 ## Flow 현황 (2024-2025)
+
 - Meta 내부에서 계속 투자 중 — Facebook/Instagram/WhatsApp 전체가 Flow
 - Hermes 엔진이 Flow를 네이티브로 실행 (트랜스파일 불필요)
 - 최근 추가된 구문: `component` 선언 (2023), `hook` 선언 (2023), `match` 표현식 (2024)
@@ -13,6 +15,7 @@ React Native 앱 번들링 (Metro 대체). RN 코어 + 서드파티 라이브러
 - **결론: Flow는 죽지 않았고 스펙이 계속 확장 중 → 전체 스펙 지원이 필요할 수 있음**
 
 ## Metro 소스 분석 결과 (520개 JS 파일, 450개 @flow)
+
 ```
 TIER 1 (필수 — 수천 회 사용):
   타입 어노테이션 (: Type), ?Type (2,094회), 제네릭 <T> (3,176회),
@@ -28,6 +31,7 @@ TIER 3 (미사용 또는 극히 드뭄):
 ```
 
 ## 선택지 비교
+
 ```
 ┌─────────────────────┬──────────┬──────────┬──────────────────────────┐
 │ 방식                 │ 초기 비용 │ 유지보수  │ 특징                      │
@@ -52,12 +56,14 @@ TIER 3 (미사용 또는 극히 드뭄):
 ```
 
 ## 핵심 트레이드오프
+
 - **A (직접 구현)**: 초기 가장 빠르지만, Flow 스펙이 계속 확장되면 유지보수 부담 누적
 - **B (Hermes C++ 링크)**: Meta가 스펙을 유지보수하지만, C++ 빌드 시스템 통합이 복잡
 - **C (WASM 런타임)**: B와 비슷하지만 성능 오버헤드 + Emscripten 인터페이스 해석 필요
 - Zig는 C/C++을 `build.zig`로 직접 컴파일 가능 → B 방식에서 CMake 불필요
 
 ## Hermes C++ 파서 의존성 (B 방식 시 필요한 파일)
+
 ```
 lib/Parser/     9개 cpp  — 파서 본체 (Flow/JSX/TS 포함)
 lib/AST/       11개 cpp  — AST 노드 정의
@@ -70,9 +76,10 @@ external/llvh/ 70개 cpp  — LLVM 포크 (SmallVector 등)
 
 ## ✅ 결정 완료 (2026-03-30 ~ 2026-03-31)
 
-**방식 A (직접 구현) 채택.** flow.zig 독립 파싱 체인, flow_ 접두사 AST 태그.
+**방식 A (직접 구현) 채택.** flow.zig 독립 파싱 체인, flow\_ 접두사 AST 태그.
 
 ### 구현 완료 항목
+
 - [x] `is_flow` 인프라: @flow pragma 감지, .js.flow 확장자, --flow CLI
 - [x] 기본 타입: string, number, boolean, bool, mixed, empty, ?Type, union, intersection, generics, T[]
 - [x] type alias, opaque type (supertype constraint 포함)
@@ -82,11 +89,32 @@ external/llvh/ 70개 cpp  — LLVM 포크 (SmallVector 등)
 - [x] as TypeCast, (expr: Type) TypeCast
 - [x] {| |} exact object type
 - [x] %checks predicate
-- [x] /*:: */ 블록 flow comment, /*: */ 인라인 flow comment
+- [x] /_:: _/ 블록 flow comment, /_: _/ 인라인 flow comment
 - [x] Metro 410/410 @flow 파일 파싱+스트리핑 성공
 - [x] --resolve-extensions, --main-fields (RN 플랫폼 확장자 해석)
 
-### 미구현 (Metro 미사용, 필요 시 추가)
-- [ ] component 선언 (Flow 2023)
-- [ ] hook 선언 (Flow 2023)
-- [ ] match 표현식 (Flow 2024)
+- [x] component/hook 선언 (`async`, `export default` 포함), `declare component`/`declare hook`
+- [x] enum (`export default enum` 포함)
+- [x] match 식과 문장
+- [x] React Native 0.89 가 쓰는 문법: `readonly`/`writeonly`, `in T`/`out T`, `[K in X]?:`,
+      `implies x is T`, `T?.['key']`, `[T, ...]`, `opaque type A super B extends C`
+
+component 와 match 는 파서가 읽으면서 바로 평범한 JavaScript 로 바꾼다 (`flow.zig`, `flow_match.zig`).
+뒤 단계에는 Flow 전용 처리가 필요 없고, match 갈래 안의 `return`·`break`·`this`·`await` 도 원래
+뜻 그대로 동작한다.
+
+### 검증 (2026-12-24)
+
+hermes-parser 0.37.0 의 수락/거부와 비교한다.
+
+| 대상                  |  파일 | 결과                                   |
+| --------------------- | ----: | -------------------------------------- |
+| react-native 0.89.1   |   632 | 모두 읽음                              |
+| react-native 0.83.9   |   610 | 모두 읽음                              |
+| Flow 공식 파서 테스트 | 1,770 | 유효한 파일 중 44개를 거부 (아래 참고) |
+
+### 미구현
+
+- [ ] record 선언과 `R {a: 1}` 식 (실험 기능). 위 44개 중 18개다.
+- 나머지는 대부분 hermes 가 느슨한 경우다. 같은 이름을 두 번 내보내거나, 없는 이름을 내보내거나,
+  멤버 사이의 `;` 를 빠뜨린 코드를 hermes 는 받지만 우리는 오류로 알린다.

@@ -403,62 +403,6 @@ pub fn isValidArrowParamForm(self: *const Parser, idx: NodeIndex) bool {
     };
 }
 
-/// async arrow 파라미터에서 'await' 식별자 사용을 금지한다.
-/// async arrow의 파라미터는 async context 진입 전에 파싱되므로 await가 identifier로 파싱된다.
-/// 이 함수는 cover grammar 변환 후 호출하여 identifier 이름이 "await"인 경우를 검출한다.
-pub fn checkAsyncArrowParamsForAwait(self: *Parser, idx: NodeIndex) ParseError2!void {
-    if (idx.isNone()) return;
-    if (@backingInt(idx) >= self.ast.nodes.items.len) return;
-    const node = self.ast.getNode(idx);
-    switch (node.tag) {
-        .identifier_reference, .binding_identifier, .assignment_target_identifier => {
-            const name = self.ast.source[node.span.start..node.span.end];
-            if (std.mem.eql(u8, name, "await")) {
-                try self.addErrorCode(node.span, "'await' is not allowed in async arrow function parameters", .await_in_async_arrow_params);
-            }
-        },
-        .parenthesized_expression,
-        .spread_element,
-        .assignment_target_rest,
-        .rest_element,
-        .binding_rest_element,
-        => {
-            try self.checkAsyncArrowParamsForAwait(node.data.unary.operand);
-        },
-        .sequence_expression,
-        .array_expression,
-        .object_expression,
-        .array_assignment_target,
-        .object_assignment_target,
-        .formal_parameters,
-        => {
-            const list = node.data.list;
-            var i: u32 = 0;
-            while (i < list.len) : (i += 1) {
-                const elem_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[list.start + i]));
-                try self.checkAsyncArrowParamsForAwait(elem_idx);
-            }
-        },
-        .assignment_expression,
-        .assignment_pattern,
-        .assignment_target_with_default,
-        .object_property,
-        .assignment_target_property_identifier,
-        .assignment_target_property_property,
-        .binding_property,
-        => {
-            try self.checkAsyncArrowParamsForAwait(node.data.binary.left);
-            try self.checkAsyncArrowParamsForAwait(node.data.binary.right);
-        },
-        // 중첩 arrow: params (extra[0]) 만 검사 — body 는 별개 scope 라 무관.
-        .arrow_function_expression => {
-            const params_idx = self.ast.readExtraNode(node.data.extra, 0);
-            try self.checkAsyncArrowParamsForAwait(params_idx);
-        },
-        else => {},
-    }
-}
-
 /// arrow 파라미터 default value 내부에 yield/await가 있는지 검사한다.
 /// 이름 수집은 하지 않고 yield/await expression만 검출한다.
 pub fn checkCoverParamDefaultForYieldAwait(self: *Parser, idx: NodeIndex) ParseError2!void {
@@ -585,6 +529,7 @@ pub fn coverExpressionToArrowParams(self: *Parser, idx: NodeIndex) ParseError2!N
                 self.ast.setTag(elem_idx, .rest_element);
             } else {
                 _ = try self.coverExpressionToAssignmentTarget(elem_idx, false);
+                coverDefaultToPattern(self, elem_idx);
             }
             try self.scratch.append(self.allocator, elem_idx);
         }
@@ -598,8 +543,21 @@ pub fn coverExpressionToArrowParams(self: *Parser, idx: NodeIndex) ParseError2!N
         try self.scratch.append(self.allocator, idx);
     } else {
         _ = try self.coverExpressionToAssignmentTarget(idx, false);
+        coverDefaultToPattern(self, idx);
         try self.scratch.append(self.allocator, idx);
     }
 
     return self.wrapAsFormalParameters(self.scratch.items[scratch_top..], node.span);
+}
+
+/// `(a = 1) => …` 의 `a = 1` 을 일반 함수의 기본값과 같은 모양으로 바꾼다. 대입식으로 남겨 두면
+/// 매개변수를 훑는 뒤 단계가 `a` 를 놓친다.
+fn coverDefaultToPattern(self: *Parser, idx: NodeIndex) void {
+    const node = self.ast.getNode(idx);
+    if (node.tag != .assignment_expression) return;
+    self.ast.nodes.items[@backingInt(idx)] = .{
+        .tag = .assignment_pattern,
+        .span = node.span,
+        .data = .{ .binary = .{ .left = node.data.binary.left, .right = node.data.binary.right, .flags = 0 } },
+    };
 }

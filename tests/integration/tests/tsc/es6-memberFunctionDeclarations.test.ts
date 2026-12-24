@@ -43,7 +43,7 @@ describe('TSC: es6/memberFunctionDeclarations', () => {
     );
   });
   test('MemberFunctionDeclaration6_es6', async () => {
-    await expectPass(
+    await expectError(
       `class C {
    *foo
 }`,

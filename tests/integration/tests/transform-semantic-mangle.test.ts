@@ -3627,14 +3627,8 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     ] as const) {
       const result = await bundle(entry, suffix, [...extraArgs]);
       const identity = expectPrepassGraph(result.stderr, entry);
-      const hasExternalShadow = suffix.includes('-shadow-kept');
-      expect(identity, suffix).toMatch(
-        new RegExp(`shadowed_external_reference=${hasExternalShadow ? 1 : 0}(?:\\s|$)`),
-      );
-      expect(identity, suffix).toMatch(new RegExp(`clean=${hasExternalShadow ? 0 : 1}(?:\\s|$)`));
-      for (const counter of EXACT_ZERO_COUNTERS.filter(
-        (name) => name !== 'shadowed_external_reference',
-      )) {
+      expect(identity, suffix).toMatch(/clean=1(?:\s|$)/);
+      for (const counter of EXACT_ZERO_COUNTERS) {
         expect(identity, `${suffix}: ${counter}`).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
       }
       const transformed = await runNode(result.output);

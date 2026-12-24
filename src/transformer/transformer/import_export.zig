@@ -103,8 +103,12 @@ pub fn captureImportErasureBindings(self: *Transformer, declaration: NodeIndex) 
         };
         if (local.isNone() or @backingInt(local) >= self.symbol_ids.items.len)
             std.debug.panic("import erasure has no physical source binding slot", .{});
-        const sid = self.symbol_ids.items[@backingInt(local)] orelse
+        const inline_type = spec.tag == .import_specifier and (spec.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) != 0;
+        const sid = self.symbol_ids.items[@backingInt(local)] orelse {
+            // A value declared earlier owns the name, so the type import has no symbol.
+            if (x.is_type_only or inline_type) continue;
             std.debug.panic("import erasure has no attached source binding", .{});
+        };
         if (sid >= symbols.len) std.debug.panic("import erasure binding is out of range", .{});
         const before = symbols[sid];
         if (before.kind != .import_binding or before.isSynthetic() or before.scope_id.isNone() or before.scope_id.toIndex() >= scopes.len)
@@ -117,7 +121,6 @@ pub fn captureImportErasureBindings(self: *Transformer, declaration: NodeIndex) 
             declaration_row = row;
         }
         const row = declaration_row orelse std.debug.panic("import erasure has no birth declaration row", .{});
-        const inline_type = spec.tag == .import_specifier and (spec.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) != 0;
         try captured.append(self.allocator, .{
             .symbol_id = @fromBackingInt(sid),
             .before = before,

@@ -3441,7 +3441,7 @@ test "#4819 Flow match bindings resolve in guards and arm bodies" {
 
     var item_id: ?u32 = null;
     for (analyzer.symbols.items, 0..) |symbol, index| {
-        if (symbol.kind == .variable_let and std.mem.eql(u8, symbol.nameText(source), "item")) {
+        if (symbol.kind == .variable_const and std.mem.eql(u8, symbol.nameText(source), "item")) {
             try std.testing.expect(item_id == null);
             item_id = @intCast(index);
         }

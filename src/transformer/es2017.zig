@@ -141,14 +141,6 @@ pub fn ES2017(comptime Transformer: type) type {
                             try appendBodyExtraList(self, &stack, e, 1, 2);
                     },
                     .flow_enum_declaration => try appendBodyExtraList(self, &stack, node.data.extra, 1, 2),
-                    .flow_match_expression => {
-                        const e = node.data.extra;
-                        const extra = self.ast.extra_data.items;
-                        if (e < extra.len and extra.len - e >= 3) {
-                            try stack.append(self.allocator, @fromBackingInt(@intCast(extra[e])));
-                            try appendBodyExtraList(self, &stack, e, 1, 2);
-                        }
-                    },
                     else => {},
                 }
             }

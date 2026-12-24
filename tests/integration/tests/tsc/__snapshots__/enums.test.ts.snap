@@ -2,7 +2,8 @@
 
 exports[`TSC: enums enumBasics 1`] = `
 "// Enum without initializers have first member = 0 and successive members = N + 1
-var E1 = /* @__PURE__ */ ((E1) => {E1[E1["A"]=0]="A";E1[E1["B"]=1]="B";E1[E1["C"]=2]="C";return E1;})(E1 || {});
+var E1;
+E1 = /* @__PURE__ */ (function(E1) {"use strict";E1[E1["A"]=0]="A";E1[E1["B"]=1]="B";E1[E1["C"]=2]="C";return E1;})(E1 || {});
 // Enum type is a subtype of Number
 var x = E1.A;
 // Enum object type is anonymous with properties of the enum type and numeric indexer
@@ -13,22 +14,30 @@ var e;
 var s = E1[e.A];
 var s;
 // Enum with only constant members
-var E2 = /* @__PURE__ */ ((E2) => {E2[E2["A"]=1]="A";E2[E2["B"]=2]="B";E2[E2["C"]=3]="C";return E2;})(E2 || {});
+var E2;
+E2 = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["A"]=1]="A";E2[E2["B"]=2]="B";E2[E2["C"]=3]="C";return E2;})(E2 || {});
 // Enum with only computed members
-var E3 = /* @__PURE__ */ ((E3) => {E3[E3["X"]="foo".length]="X";E3[E3["Y"]=4 + 3]="Y";E3[E3["Z"]=+"foo"]="Z";return E3;})(E3 || {});
+var E3;
+E3 = /* @__PURE__ */ (function(E3) {"use strict";E3[E3["X"]="foo".length]="X";E3[E3["Y"]=4 + 3]="Y";E3[E3["Z"]=+"foo"]="Z";return E3;})(E3 || {});
 // Enum with constant members followed by computed members
-var E4 = /* @__PURE__ */ ((E4) => {E4[E4["X"]=0]="X";E4[E4["Y"]=1]="Y";E4[E4["Z"]="foo".length]="Z";return E4;})(E4 || {});
+var E4;
+E4 = /* @__PURE__ */ (function(E4) {"use strict";E4[E4["X"]=0]="X";E4[E4["Y"]=1]="Y";E4[E4["Z"]="foo".length]="Z";return E4;})(E4 || {});
 // Enum with > 2 constant members with no initializer for first member, non zero initializer for second element
-var E5 = /* @__PURE__ */ ((E5) => {E5[E5["A"]=0]="A";E5[E5["B"]=3]="B";E5[E5["C"]=4]="C";return E5;})(E5 || {});
+var E5;
+E5 = /* @__PURE__ */ (function(E5) {"use strict";E5[E5["A"]=0]="A";E5[E5["B"]=3]="B";E5[E5["C"]=4]="C";return E5;})(E5 || {});
 // 4
-var E6 = /* @__PURE__ */ ((E6) => {E6[E6["A"]=0]="A";E6[E6["B"]=0]="B";E6[E6["C"]=1]="C";return E6;})(E6 || {});
+var E6;
+E6 = /* @__PURE__ */ (function(E6) {"use strict";E6[E6["A"]=0]="A";E6[E6["B"]=0]="B";E6[E6["C"]=1]="C";return E6;})(E6 || {});
 // 1
 // Enum with computed member initializer of type 'any'
-var E7 = /* @__PURE__ */ ((E7) => {E7[E7["A"]="foo"["foo"]]="A";return E7;})(E7 || {});
+var E7;
+E7 = /* @__PURE__ */ (function(E7) {"use strict";E7[E7["A"]="foo"["foo"]]="A";return E7;})(E7 || {});
 // Enum with computed member initializer of type number
-var E8 = /* @__PURE__ */ ((E8) => {E8[E8["B"]="foo"["foo"]]="B";return E8;})(E8 || {});
+var E8;
+E8 = /* @__PURE__ */ (function(E8) {"use strict";E8[E8["B"]="foo"["foo"]]="B";return E8;})(E8 || {});
 //Enum with computed member intializer of same enum type
-var E9 = /* @__PURE__ */ ((E9) => {E9[E9["A"]=0]="A";E9[E9["B"]=0 /* A */]="B";return E9;})(E9 || {});
+var E9;
+E9 = /* @__PURE__ */ (function(E9) {"use strict";E9[E9["A"]=0]="A";E9[E9["B"]=0 /* A */]="B";return E9;})(E9 || {});
 // (refer to .js to validate)
 // Enum constant members are propagated
 var doNotPropagate = [E8.B, E7.A, E4.Z, E3.X, E3.Y, E3.Z];
@@ -43,114 +52,155 @@ exports[`TSC: enums enumClassification 1`] = `
 // the enum type is classified as a literal enum type. An enum type that doesn't adhere
 // to this pattern is classified as a numeric enum type.
 // Examples of literal enum types
-var E01 = /* @__PURE__ */ ((E01) => {E01[E01["A"]=0]="A";return E01;})(E01 || {});
-var E02 = /* @__PURE__ */ ((E02) => {E02[E02["A"]=123]="A";return E02;})(E02 || {});
-var E03 = /* @__PURE__ */ ((E03) => {E03["A"]="hello";return E03;})(E03 || {});
-var E04 = /* @__PURE__ */ ((E04) => {E04[E04["A"]=0]="A";E04[E04["B"]=1]="B";E04[E04["C"]=2]="C";return E04;})(E04 || {});
-var E05 = /* @__PURE__ */ ((E05) => {E05[E05["A"]=0]="A";E05[E05["B"]=10]="B";E05[E05["C"]=11]="C";return E05;})(E05 || {});
-var E06 = /* @__PURE__ */ ((E06) => {E06["A"]="one";E06["B"]="two";E06["C"]="three";return E06;})(E06 || {});
-var E07 = /* @__PURE__ */ ((E07) => {E07[E07["A"]=0]="A";E07[E07["B"]=1]="B";E07["C"]="hi";E07[E07["D"]=10]="D";E07[E07["E"]=11]="E";E07["F"]="bye";return E07;})(E07 || {});
-var E08 = /* @__PURE__ */ ((E08) => {E08[E08["A"]=10]="A";E08["B"]="hello";E08[E08["C"]=10 /* A */]="C";E08["D"]="hello" /* B */;E08[E08["E"]=10 /* C */]="E";return E08;})(E08 || {});
+var E01;
+E01 = /* @__PURE__ */ (function(E01) {"use strict";E01[E01["A"]=0]="A";return E01;})(E01 || {});
+var E02;
+E02 = /* @__PURE__ */ (function(E02) {"use strict";E02[E02["A"]=123]="A";return E02;})(E02 || {});
+var E03;
+E03 = /* @__PURE__ */ (function(E03) {"use strict";E03["A"]="hello";return E03;})(E03 || {});
+var E04;
+E04 = /* @__PURE__ */ (function(E04) {"use strict";E04[E04["A"]=0]="A";E04[E04["B"]=1]="B";E04[E04["C"]=2]="C";return E04;})(E04 || {});
+var E05;
+E05 = /* @__PURE__ */ (function(E05) {"use strict";E05[E05["A"]=0]="A";E05[E05["B"]=10]="B";E05[E05["C"]=11]="C";return E05;})(E05 || {});
+var E06;
+E06 = /* @__PURE__ */ (function(E06) {"use strict";E06["A"]="one";E06["B"]="two";E06["C"]="three";return E06;})(E06 || {});
+var E07;
+E07 = /* @__PURE__ */ (function(E07) {"use strict";E07[E07["A"]=0]="A";E07[E07["B"]=1]="B";E07["C"]="hi";E07[E07["D"]=10]="D";E07[E07["E"]=11]="E";E07["F"]="bye";return E07;})(E07 || {});
+var E08;
+E08 = /* @__PURE__ */ (function(E08) {"use strict";E08[E08["A"]=10]="A";E08["B"]="hello";E08[E08["C"]=10 /* A */]="C";E08["D"]="hello" /* B */;E08[E08["E"]=10 /* C */]="E";return E08;})(E08 || {});
 // Examples of numeric enum types with only constant members
-var E10 = /* @__PURE__ */ ((E10) => {return E10;})(E10 || {});
-var E11 = /* @__PURE__ */ ((E11) => {E11[E11["A"]=+0]="A";E11[E11["B"]=1]="B";E11[E11["C"]=2]="C";return E11;})(E11 || {});
-var E12 = /* @__PURE__ */ ((E12) => {E12[E12["A"]=1 << 0]="A";E12[E12["B"]=1 << 1]="B";E12[E12["C"]=1 << 2]="C";return E12;})(E12 || {});
+var E10;
+E10 = /* @__PURE__ */ (function(E10) {"use strict";return E10;})(E10 || {});
+var E11;
+E11 = /* @__PURE__ */ (function(E11) {"use strict";E11[E11["A"]=+0]="A";E11[E11["B"]=1]="B";E11[E11["C"]=2]="C";return E11;})(E11 || {});
+var E12;
+E12 = /* @__PURE__ */ (function(E12) {"use strict";E12[E12["A"]=1 << 0]="A";E12[E12["B"]=1 << 1]="B";E12[E12["C"]=1 << 2]="C";return E12;})(E12 || {});
 // Examples of numeric enum types with constant and computed members
-var E20 = /* @__PURE__ */ ((E20) => {E20[E20["A"]="foo".length]="A";E20[E20["B"]=E20.A + 1]="B";E20[E20["C"]=+"123"]="C";E20[E20["D"]=Math.sin(1)]="D";return E20;})(E20 || {});
+var E20;
+E20 = /* @__PURE__ */ (function(E20) {"use strict";E20[E20["A"]="foo".length]="A";E20[E20["B"]=E20.A + 1]="B";E20[E20["C"]=+"123"]="C";E20[E20["D"]=Math.sin(1)]="D";return E20;})(E20 || {});
 "
 `;
 
 exports[`TSC: enums enumConstantMembers 1`] = `
 "// Constant members allow negatives, but not decimals. Also hex literals are allowed
-var E1 = /* @__PURE__ */ ((E1) => {E1[E1["a"]=1]="a";E1[E1["b"]=2]="b";return E1;})(E1 || {});
-var E2 = /* @__PURE__ */ ((E2) => {E2[E2["a"]=-1]="a";E2[E2["b"]=0]="b";return E2;})(E2 || {});
-var E3 = /* @__PURE__ */ ((E3) => {E3[E3["a"]=0.1]="a";E3[E3["b"]=1.1]="b";return E3;})(E3 || {});
+var E1;
+E1 = /* @__PURE__ */ (function(E1) {"use strict";E1[E1["a"]=1]="a";E1[E1["b"]=2]="b";return E1;})(E1 || {});
+var E2;
+E2 = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["a"]=-1]="a";E2[E2["b"]=0]="b";return E2;})(E2 || {});
+var E3;
+E3 = /* @__PURE__ */ (function(E3) {"use strict";E3[E3["a"]=0.1]="a";E3[E3["b"]=1.1]="b";return E3;})(E3 || {});
 // Error because 0.1 is not a constant
 // Not a constant
-var E5 = /* @__PURE__ */ ((E5) => {E5[E5["a"]=1 / 0]="a";E5[E5["b"]=2 / 0.0]="b";E5[E5["c"]=1.0 / 0.0]="c";E5[E5["d"]=0.0 / 0.0]="d";E5[E5["e"]=NaN]="e";E5[E5["f"]=Infinity]="f";E5[E5["g"]=-Infinity]="g";return E5;})(E5 || {});
+var E5;
+E5 = /* @__PURE__ */ (function(E5) {"use strict";E5[E5["a"]=1 / 0]="a";E5[E5["b"]=2 / 0.0]="b";E5[E5["c"]=1.0 / 0.0]="c";E5[E5["d"]=0.0 / 0.0]="d";E5[E5["e"]=NaN]="e";E5[E5["f"]=Infinity]="f";E5[E5["g"]=-Infinity]="g";return E5;})(E5 || {});
 "
 `;
 
 exports[`TSC: enums enumConstantMemberWithString 1`] = `
-"var T1 = /* @__PURE__ */ ((T1) => {T1["a"]="1";T1[T1["b"]="1" + "2"]="b";T1[T1["c"]="1" + "2" + "3"]="c";T1[T1["d"]="a" - "a"]="d";T1[T1["e"]="a" + 1]="e";return T1;})(T1 || {});
-var T2 = /* @__PURE__ */ ((T2) => {T2["a"]="1";T2[T2["b"]="1" + "2"]="b";return T2;})(T2 || {});
-var T3 = /* @__PURE__ */ ((T3) => {T3["a"]="1";T3[T3["b"]="1" + "2"]="b";T3[T3["c"]=1]="c";T3[T3["d"]=1 + 2]="d";return T3;})(T3 || {});
-var T4 = /* @__PURE__ */ ((T4) => {T4["a"]="1";return T4;})(T4 || {});
-var T5 = /* @__PURE__ */ ((T5) => {T5[T5["a"]="1" + "2"]="a";return T5;})(T5 || {});
+"var T1;
+T1 = /* @__PURE__ */ (function(T1) {"use strict";T1["a"]="1";T1[T1["b"]="1" + "2"]="b";T1[T1["c"]="1" + "2" + "3"]="c";T1[T1["d"]="a" - "a"]="d";T1[T1["e"]="a" + 1]="e";return T1;})(T1 || {});
+var T2;
+T2 = /* @__PURE__ */ (function(T2) {"use strict";T2["a"]="1";T2[T2["b"]="1" + "2"]="b";return T2;})(T2 || {});
+var T3;
+T3 = /* @__PURE__ */ (function(T3) {"use strict";T3["a"]="1";T3[T3["b"]="1" + "2"]="b";T3[T3["c"]=1]="c";T3[T3["d"]=1 + 2]="d";return T3;})(T3 || {});
+var T4;
+T4 = /* @__PURE__ */ (function(T4) {"use strict";T4["a"]="1";return T4;})(T4 || {});
+var T5;
+T5 = /* @__PURE__ */ (function(T5) {"use strict";T5[T5["a"]="1" + "2"]="a";return T5;})(T5 || {});
 "
 `;
 
 exports[`TSC: enums enumConstantMemberWithStringEmitDeclaration 1`] = `
-"var T1 = /* @__PURE__ */ ((T1) => {T1["a"]="1";T1[T1["b"]="1" + "2"]="b";T1[T1["c"]="1" + "2" + "3"]="c";return T1;})(T1 || {});
-var T2 = /* @__PURE__ */ ((T2) => {T2["a"]="1";T2[T2["b"]="1" + "2"]="b";return T2;})(T2 || {});
-var T3 = /* @__PURE__ */ ((T3) => {T3["a"]="1";T3[T3["b"]="1" + "2"]="b";return T3;})(T3 || {});
-var T4 = /* @__PURE__ */ ((T4) => {T4["a"]="1";return T4;})(T4 || {});
-var T5 = /* @__PURE__ */ ((T5) => {T5[T5["a"]="1" + "2"]="a";return T5;})(T5 || {});
+"var T1;
+T1 = /* @__PURE__ */ (function(T1) {"use strict";T1["a"]="1";T1[T1["b"]="1" + "2"]="b";T1[T1["c"]="1" + "2" + "3"]="c";return T1;})(T1 || {});
+var T2;
+T2 = /* @__PURE__ */ (function(T2) {"use strict";T2["a"]="1";T2[T2["b"]="1" + "2"]="b";return T2;})(T2 || {});
+var T3;
+T3 = /* @__PURE__ */ (function(T3) {"use strict";T3["a"]="1";T3[T3["b"]="1" + "2"]="b";return T3;})(T3 || {});
+var T4;
+T4 = /* @__PURE__ */ (function(T4) {"use strict";T4["a"]="1";return T4;})(T4 || {});
+var T5;
+T5 = /* @__PURE__ */ (function(T5) {"use strict";T5[T5["a"]="1" + "2"]="a";return T5;})(T5 || {});
 "
 `;
 
 exports[`TSC: enums enumConstantMemberWithTemplateLiterals 1`] = `
-"var T1 = /* @__PURE__ */ ((T1) => {T1[T1["a"]=\`1\`]="a";return T1;})(T1 || {});
-var T2 = /* @__PURE__ */ ((T2) => {T2[T2["a"]=\`1\`]="a";T2["b"]="2";T2[T2["c"]=3]="c";return T2;})(T2 || {});
-var T3 = /* @__PURE__ */ ((T3) => {T3[T3["a"]=\`1\` + \`1\`]="a";return T3;})(T3 || {});
-var T4 = /* @__PURE__ */ ((T4) => {T4[T4["a"]=\`1\`]="a";T4[T4["b"]=\`1\` + \`1\`]="b";T4[T4["c"]=\`1\` + "2"]="c";T4[T4["d"]="2" + \`1\`]="d";T4[T4["e"]="2" + \`1\` + \`1\`]="e";return T4;})(T4 || {});
-var T5 = /* @__PURE__ */ ((T5) => {T5[T5["a"]=\`1\`]="a";T5[T5["b"]=\`1\` + \`2\`]="b";T5[T5["c"]=\`1\` + \`2\` + \`3\`]="c";T5[T5["d"]=1]="d";T5[T5["e"]=\`1\` - \`1\`]="e";T5[T5["f"]=\`1\` + 1]="f";T5[T5["g"]=\`1\${"2"}3\`]="g";T5[T5["h"]=\`1\`.length]="h";return T5;})(T5 || {});
-var T6 = /* @__PURE__ */ ((T6) => {T6[T6["a"]=1]="a";T6[T6["b"]=\`12\`.length]="b";return T6;})(T6 || {});
+"var T1;
+T1 = /* @__PURE__ */ (function(T1) {"use strict";T1[T1["a"]=\`1\`]="a";return T1;})(T1 || {});
+var T2;
+T2 = /* @__PURE__ */ (function(T2) {"use strict";T2[T2["a"]=\`1\`]="a";T2["b"]="2";T2[T2["c"]=3]="c";return T2;})(T2 || {});
+var T3;
+T3 = /* @__PURE__ */ (function(T3) {"use strict";T3[T3["a"]=\`1\` + \`1\`]="a";return T3;})(T3 || {});
+var T4;
+T4 = /* @__PURE__ */ (function(T4) {"use strict";T4[T4["a"]=\`1\`]="a";T4[T4["b"]=\`1\` + \`1\`]="b";T4[T4["c"]=\`1\` + "2"]="c";T4[T4["d"]="2" + \`1\`]="d";T4[T4["e"]="2" + \`1\` + \`1\`]="e";return T4;})(T4 || {});
+var T5;
+T5 = /* @__PURE__ */ (function(T5) {"use strict";T5[T5["a"]=\`1\`]="a";T5[T5["b"]=\`1\` + \`2\`]="b";T5[T5["c"]=\`1\` + \`2\` + \`3\`]="c";T5[T5["d"]=1]="d";T5[T5["e"]=\`1\` - \`1\`]="e";T5[T5["f"]=\`1\` + 1]="f";T5[T5["g"]=\`1\${"2"}3\`]="g";T5[T5["h"]=\`1\`.length]="h";return T5;})(T5 || {});
+var T6;
+T6 = /* @__PURE__ */ (function(T6) {"use strict";T6[T6["a"]=1]="a";T6[T6["b"]=\`12\`.length]="b";return T6;})(T6 || {});
 "
 `;
 
 exports[`TSC: enums enumConstantMemberWithTemplateLiteralsEmitDeclaration 1`] = `
-"var T1 = /* @__PURE__ */ ((T1) => {T1[T1["a"]=\`1\`]="a";return T1;})(T1 || {});
-var T2 = /* @__PURE__ */ ((T2) => {T2[T2["a"]=\`1\`]="a";T2["b"]="2";T2[T2["c"]=3]="c";return T2;})(T2 || {});
-var T3 = /* @__PURE__ */ ((T3) => {T3[T3["a"]=\`1\` + \`1\`]="a";return T3;})(T3 || {});
-var T4 = /* @__PURE__ */ ((T4) => {T4[T4["a"]=\`1\`]="a";T4[T4["b"]=\`1\` + \`1\`]="b";T4[T4["c"]=\`1\` + "2"]="c";T4[T4["d"]="2" + \`1\`]="d";T4[T4["e"]="2" + \`1\` + \`1\`]="e";return T4;})(T4 || {});
-var T5 = /* @__PURE__ */ ((T5) => {T5[T5["a"]=\`1\`]="a";T5[T5["b"]=\`1\` + \`2\`]="b";T5[T5["c"]=\`1\` + \`2\` + \`3\`]="c";T5[T5["d"]=1]="d";return T5;})(T5 || {});
-var T6 = /* @__PURE__ */ ((T6) => {T6[T6["a"]=1]="a";T6[T6["b"]=\`12\`.length]="b";return T6;})(T6 || {});
+"var T1;
+T1 = /* @__PURE__ */ (function(T1) {"use strict";T1[T1["a"]=\`1\`]="a";return T1;})(T1 || {});
+var T2;
+T2 = /* @__PURE__ */ (function(T2) {"use strict";T2[T2["a"]=\`1\`]="a";T2["b"]="2";T2[T2["c"]=3]="c";return T2;})(T2 || {});
+var T3;
+T3 = /* @__PURE__ */ (function(T3) {"use strict";T3[T3["a"]=\`1\` + \`1\`]="a";return T3;})(T3 || {});
+var T4;
+T4 = /* @__PURE__ */ (function(T4) {"use strict";T4[T4["a"]=\`1\`]="a";T4[T4["b"]=\`1\` + \`1\`]="b";T4[T4["c"]=\`1\` + "2"]="c";T4[T4["d"]="2" + \`1\`]="d";T4[T4["e"]="2" + \`1\` + \`1\`]="e";return T4;})(T4 || {});
+var T5;
+T5 = /* @__PURE__ */ (function(T5) {"use strict";T5[T5["a"]=\`1\`]="a";T5[T5["b"]=\`1\` + \`2\`]="b";T5[T5["c"]=\`1\` + \`2\` + \`3\`]="c";T5[T5["d"]=1]="d";return T5;})(T5 || {});
+var T6;
+T6 = /* @__PURE__ */ (function(T6) {"use strict";T6[T6["a"]=1]="a";T6[T6["b"]=\`12\`.length]="b";return T6;})(T6 || {});
 "
 `;
 
 exports[`TSC: enums enumErrorOnConstantBindingWithInitializer 1`] = `
 "const { value:value="123" } = thing;
-var E = /* @__PURE__ */ ((E) => {E[E["test"]=value]="test";return E;})(E || {});
+var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["test"]=value]="test";return E;})(E || {});
 "
 `;
 
 exports[`TSC: enums enumExportMergingES6 1`] = `
-"export var Animals = /* @__PURE__ */ ((Animals) => {Animals[Animals["Cat"]=1]="Cat";return Animals;})(Animals || {});
-export var Animals = /* @__PURE__ */ ((Animals2) => {Animals2[Animals2["Dog"]=2]="Dog";return Animals2;})(Animals || {});
-export var Animals = /* @__PURE__ */ ((Animals3) => {Animals3[Animals3["CatDog"]=3]="CatDog";return Animals3;})(Animals || {});
+"var Animals;
+Animals = /* @__PURE__ */ (function(Animals) {"use strict";Animals[Animals["Cat"]=1]="Cat";return Animals;})(Animals || {});
+export { Animals };
+Animals = /* @__PURE__ */ (function(Animals2) {"use strict";Animals2[Animals2["Dog"]=2]="Dog";return Animals2;})(Animals || {});
+Animals = /* @__PURE__ */ (function(Animals3) {"use strict";Animals3[Animals3["CatDog"]=3]="CatDog";return Animals3;})(Animals || {});
 "
 `;
 
 exports[`TSC: enums enumMerging 1`] = `
 "// Enum with only constant members across 2 declarations with the same root module
 // Enum with initializer in all declarations with constant members with the same root module
-var M1;((_M1) => {var EImpl1 = /* @__PURE__ */ ((EImpl1) => {EImpl1[EImpl1["A"]=0]="A";EImpl1[EImpl1["B"]=1]="B";EImpl1[EImpl1["C"]=2]="C";return EImpl1;})(EImpl1 || {});var EImpl1 = /* @__PURE__ */ ((EImpl12) => {EImpl12[EImpl12["D"]=1]="D";EImpl12[EImpl12["E"]=2]="E";EImpl12[EImpl12["F"]=3]="F";return EImpl12;})(EImpl1 || {});var EConst1 = /* @__PURE__ */ ((EConst1) => {EConst1[EConst1["A"]=3]="A";EConst1[EConst1["B"]=2]="B";EConst1[EConst1["C"]=1]="C";return EConst1;})(EConst1=_M1.EConst1 || (_M1.EConst1 = {}));var EConst1 = /* @__PURE__ */ ((EConst12) => {EConst12[EConst12["D"]=7]="D";EConst12[EConst12["E"]=9]="E";EConst12[EConst12["F"]=8]="F";return EConst12;})(EConst1=_M1.EConst1 || (_M1.EConst1 = {}));var x = [EConst1.A, EConst1.B, EConst1.C, EConst1.D, EConst1.E, EConst1.F];})(M1 || (M1 = {}));
+var M1;(function(_M1) {"use strict";let EImpl1;EImpl1 = /* @__PURE__ */ (function(EImpl1) {"use strict";EImpl1[EImpl1["A"]=0]="A";EImpl1[EImpl1["B"]=1]="B";EImpl1[EImpl1["C"]=2]="C";return EImpl1;})(EImpl1 || {});EImpl1 = /* @__PURE__ */ (function(EImpl12) {"use strict";EImpl12[EImpl12["D"]=1]="D";EImpl12[EImpl12["E"]=2]="E";EImpl12[EImpl12["F"]=3]="F";return EImpl12;})(EImpl1 || {});let EConst1;EConst1 = /* @__PURE__ */ (function(EConst1) {"use strict";EConst1[EConst1["A"]=3]="A";EConst1[EConst1["B"]=2]="B";EConst1[EConst1["C"]=1]="C";return EConst1;})(EConst1=_M1.EConst1 || (_M1.EConst1 = {}));EConst1 = /* @__PURE__ */ (function(EConst12) {"use strict";EConst12[EConst12["D"]=7]="D";EConst12[EConst12["E"]=9]="E";EConst12[EConst12["F"]=8]="F";return EConst12;})(EConst1=_M1.EConst1 || (_M1.EConst1 = {}));var x = [EConst1.A, EConst1.B, EConst1.C, EConst1.D, EConst1.E, EConst1.F];})(M1 || (M1 = {}));
 // Enum with only computed members across 2 declarations with the same root module 
-var M2;((_M2) => {var EComp2 = /* @__PURE__ */ ((EComp2) => {EComp2[EComp2["A"]="foo".length]="A";EComp2[EComp2["B"]="foo".length]="B";EComp2[EComp2["C"]="foo".length]="C";return EComp2;})(EComp2=_M2.EComp2 || (_M2.EComp2 = {}));var EComp2 = /* @__PURE__ */ ((EComp22) => {EComp22[EComp22["D"]="foo".length]="D";EComp22[EComp22["E"]="foo".length]="E";EComp22[EComp22["F"]="foo".length]="F";return EComp22;})(EComp2=_M2.EComp2 || (_M2.EComp2 = {}));var x = [EComp2.A, EComp2.B, EComp2.C, EComp2.D, EComp2.E, EComp2.F];})(M2 || (M2 = {}));
+var M2;(function(_M2) {"use strict";let EComp2;EComp2 = /* @__PURE__ */ (function(EComp2) {"use strict";EComp2[EComp2["A"]="foo".length]="A";EComp2[EComp2["B"]="foo".length]="B";EComp2[EComp2["C"]="foo".length]="C";return EComp2;})(EComp2=_M2.EComp2 || (_M2.EComp2 = {}));EComp2 = /* @__PURE__ */ (function(EComp22) {"use strict";EComp22[EComp22["D"]="foo".length]="D";EComp22[EComp22["E"]="foo".length]="E";EComp22[EComp22["F"]="foo".length]="F";return EComp22;})(EComp2=_M2.EComp2 || (_M2.EComp2 = {}));var x = [EComp2.A, EComp2.B, EComp2.C, EComp2.D, EComp2.E, EComp2.F];})(M2 || (M2 = {}));
 // Enum with initializer in only one of two declarations with constant members with the same root module
-var M3;((_M3) => {var EInit = /* @__PURE__ */ ((EInit) => {EInit[EInit["A"]=0]="A";EInit[EInit["B"]=1]="B";return EInit;})(EInit || {});var EInit = /* @__PURE__ */ ((EInit2) => {EInit2[EInit2["C"]=1]="C";EInit2[EInit2["D"]=2]="D";EInit2[EInit2["E"]=3]="E";return EInit2;})(EInit || {});})(M3 || (M3 = {}));
+var M3;(function(_M3) {"use strict";let EInit;EInit = /* @__PURE__ */ (function(EInit) {"use strict";EInit[EInit["A"]=0]="A";EInit[EInit["B"]=1]="B";return EInit;})(EInit || {});EInit = /* @__PURE__ */ (function(EInit2) {"use strict";EInit2[EInit2["C"]=1]="C";EInit2[EInit2["D"]=2]="D";EInit2[EInit2["E"]=3]="E";return EInit2;})(EInit || {});})(M3 || (M3 = {}));
 // Enums with same name but different root module
-var M4;((_M4) => {var Color = /* @__PURE__ */ ((Color2) => {Color2[Color2["Red"]=0]="Red";Color2[Color2["Green"]=1]="Green";Color2[Color2["Blue"]=2]="Blue";return Color2;})(Color=_M4.Color || (_M4.Color = {}));})(M4 || (M4 = {}));
-var M5;((_M5) => {var Color = /* @__PURE__ */ ((Color3) => {Color3[Color3["Red"]=0]="Red";Color3[Color3["Green"]=1]="Green";Color3[Color3["Blue"]=2]="Blue";return Color3;})(Color=_M5.Color || (_M5.Color = {}));})(M5 || (M5 = {}));
-var M6;((_M6) => {let A;((_A) => {var Color = /* @__PURE__ */ ((Color4) => {Color4[Color4["Red"]=0]="Red";Color4[Color4["Green"]=1]="Green";Color4[Color4["Blue"]=2]="Blue";return Color4;})(Color=_A.Color || (_A.Color = {}));})(A = _M6.A || (_M6.A = {}));})(M6 || (M6 = {}));
-var M6;((_M62) => {let A;((_A2) => {var Color = /* @__PURE__ */ ((Color5) => {Color5[Color5["Yellow"]=1]="Yellow";return Color5;})(Color=_A2.Color || (_A2.Color = {}));})(A = _M62.A || (_M62.A = {}));var t = A.Color.Yellow;t = A.Color.Red;})(M6 || (M6 = {}));
+var M4;(function(_M4) {"use strict";let Color;Color = /* @__PURE__ */ (function(Color2) {"use strict";Color2[Color2["Red"]=0]="Red";Color2[Color2["Green"]=1]="Green";Color2[Color2["Blue"]=2]="Blue";return Color2;})(Color=_M4.Color || (_M4.Color = {}));})(M4 || (M4 = {}));
+var M5;(function(_M5) {"use strict";let Color;Color = /* @__PURE__ */ (function(Color3) {"use strict";Color3[Color3["Red"]=0]="Red";Color3[Color3["Green"]=1]="Green";Color3[Color3["Blue"]=2]="Blue";return Color3;})(Color=_M5.Color || (_M5.Color = {}));})(M5 || (M5 = {}));
+var M6;(function(_M6) {"use strict";let A;(function(_A) {"use strict";let Color;Color = /* @__PURE__ */ (function(Color4) {"use strict";Color4[Color4["Red"]=0]="Red";Color4[Color4["Green"]=1]="Green";Color4[Color4["Blue"]=2]="Blue";return Color4;})(Color=_A.Color || (_A.Color = {}));})(A = _M6.A || (_M6.A = {}));})(M6 || (M6 = {}));
+(function(_M62) {"use strict";let A;(function(_A2) {"use strict";let Color;Color = /* @__PURE__ */ (function(Color5) {"use strict";Color5[Color5["Yellow"]=1]="Yellow";return Color5;})(Color=_A2.Color || (_A2.Color = {}));})(A = _M62.A || (_M62.A = {}));var t = A.Color.Yellow;t = A.Color.Red;})(M6 || (M6 = {}));
 "
 `;
 
 exports[`TSC: enums enumMergingErrors 1`] = `
 "// Enum with constant, computed, constant members split across 3 declarations with the same root module
-var M;((_M) => {var E1 = /* @__PURE__ */ ((E12) => {E12[E12["A"]=0]="A";return E12;})(E1=_M.E1 || (_M.E1 = {}));var E2 = /* @__PURE__ */ ((E22) => {E22[E22["C"]=0]="C";return E22;})(E2=_M.E2 || (_M.E2 = {}));var E3 = /* @__PURE__ */ ((E32) => {E32[E32["A"]=0]="A";return E32;})(E3=_M.E3 || (_M.E3 = {}));})(M || (M = {}));
-((_M2) => {var E1 = /* @__PURE__ */ ((E13) => {E13[E13["B"]="foo".length]="B";return E13;})(E1=_M2.E1 || (_M2.E1 = {}));var E2 = /* @__PURE__ */ ((E23) => {E23[E23["B"]="foo".length]="B";return E23;})(E2=_M2.E2 || (_M2.E2 = {}));var E3 = /* @__PURE__ */ ((E33) => {E33[E33["C"]=0]="C";return E33;})(E3=_M2.E3 || (_M2.E3 = {}));})(M || (M = {}));
-((_M3) => {var E1 = /* @__PURE__ */ ((E14) => {E14[E14["C"]=0]="C";return E14;})(E1=_M3.E1 || (_M3.E1 = {}));var E2 = /* @__PURE__ */ ((E24) => {E24[E24["A"]=0]="A";return E24;})(E2=_M3.E2 || (_M3.E2 = {}));var E3 = /* @__PURE__ */ ((E34) => {E34[E34["B"]="foo".length]="B";return E34;})(E3=_M3.E3 || (_M3.E3 = {}));})(M || (M = {}));
+var M;(function(_M) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E12) {"use strict";E12[E12["A"]=0]="A";return E12;})(E1=_M.E1 || (_M.E1 = {}));let E2;E2 = /* @__PURE__ */ (function(E22) {"use strict";E22[E22["C"]=0]="C";return E22;})(E2=_M.E2 || (_M.E2 = {}));let E3;E3 = /* @__PURE__ */ (function(E32) {"use strict";E32[E32["A"]=0]="A";return E32;})(E3=_M.E3 || (_M.E3 = {}));})(M || (M = {}));
+(function(_M2) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E13) {"use strict";E13[E13["B"]="foo".length]="B";return E13;})(E1=_M2.E1 || (_M2.E1 = {}));let E2;E2 = /* @__PURE__ */ (function(E23) {"use strict";E23[E23["B"]="foo".length]="B";return E23;})(E2=_M2.E2 || (_M2.E2 = {}));let E3;E3 = /* @__PURE__ */ (function(E33) {"use strict";E33[E33["C"]=0]="C";return E33;})(E3=_M2.E3 || (_M2.E3 = {}));})(M || (M = {}));
+(function(_M3) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E14) {"use strict";E14[E14["C"]=0]="C";return E14;})(E1=_M3.E1 || (_M3.E1 = {}));let E2;E2 = /* @__PURE__ */ (function(E24) {"use strict";E24[E24["A"]=0]="A";return E24;})(E2=_M3.E2 || (_M3.E2 = {}));let E3;E3 = /* @__PURE__ */ (function(E34) {"use strict";E34[E34["B"]="foo".length]="B";return E34;})(E3=_M3.E3 || (_M3.E3 = {}));})(M || (M = {}));
 // Enum with no initializer in either declaration with constant members with the same root module
-var M1;((_M1) => {var E1 = /* @__PURE__ */ ((E15) => {E15[E15["A"]=0]="A";return E15;})(E1=_M1.E1 || (_M1.E1 = {}));})(M1 || (M1 = {}));
-((_M12) => {var E1 = /* @__PURE__ */ ((E16) => {E16[E16["B"]=0]="B";return E16;})(E1=_M12.E1 || (_M12.E1 = {}));})(M1 || (M1 = {}));
-((_M13) => {var E1 = /* @__PURE__ */ ((E17) => {E17[E17["C"]=0]="C";return E17;})(E1=_M13.E1 || (_M13.E1 = {}));})(M1 || (M1 = {}));
+var M1;(function(_M1) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E15) {"use strict";E15[E15["A"]=0]="A";return E15;})(E1=_M1.E1 || (_M1.E1 = {}));})(M1 || (M1 = {}));
+(function(_M12) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E16) {"use strict";E16[E16["B"]=0]="B";return E16;})(E1=_M12.E1 || (_M12.E1 = {}));})(M1 || (M1 = {}));
+(function(_M13) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E17) {"use strict";E17[E17["C"]=0]="C";return E17;})(E1=_M13.E1 || (_M13.E1 = {}));})(M1 || (M1 = {}));
 // Enum with initializer in only one of three declarations with constant members with the same root module
-var M2;((_M22) => {var E1 = /* @__PURE__ */ ((E18) => {E18[E18["A"]=0]="A";return E18;})(E1=_M22.E1 || (_M22.E1 = {}));})(M2 || (M2 = {}));
-((_M23) => {var E1 = /* @__PURE__ */ ((E19) => {E19[E19["B"]=0]="B";return E19;})(E1=_M23.E1 || (_M23.E1 = {}));})(M2 || (M2 = {}));
-((_M24) => {var E1 = /* @__PURE__ */ ((E110) => {E110[E110["C"]=0]="C";return E110;})(E1=_M24.E1 || (_M24.E1 = {}));})(M2 || (M2 = {}));
+var M2;(function(_M22) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E18) {"use strict";E18[E18["A"]=0]="A";return E18;})(E1=_M22.E1 || (_M22.E1 = {}));})(M2 || (M2 = {}));
+(function(_M23) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E19) {"use strict";E19[E19["B"]=0]="B";return E19;})(E1=_M23.E1 || (_M23.E1 = {}));})(M2 || (M2 = {}));
+(function(_M24) {"use strict";let E1;E1 = /* @__PURE__ */ (function(E110) {"use strict";E110[E110["C"]=0]="C";return E110;})(E1=_M24.E1 || (_M24.E1 = {}));})(M2 || (M2 = {}));
 "
 `;
 
@@ -158,17 +208,21 @@ exports[`TSC: enums enumShadowedInfinityNaN 1`] = `
 "// https://github.com/microsoft/TypeScript/issues/54981
 {
 	let Infinity = {};
-	var En = /* @__PURE__ */ ((En) => {En[En["X"]=Infinity]="X";return En;})(En || {});
+	let En;
+	En = /* @__PURE__ */ (function(En) {"use strict";En[En["X"]=Infinity]="X";return En;})(En || {});
 }
 {
 	let NaN = {};
-	var En = /* @__PURE__ */ ((En2) => {En2[En2["X"]=NaN]="X";return En2;})(En || {});
+	let En;
+	En = /* @__PURE__ */ (function(En2) {"use strict";En2[En2["X"]=NaN]="X";return En2;})(En || {});
 }
 "
 `;
 
 exports[`TSC: enums parserRealSource2-style bit-mask enum (30 members) finishes promptly 1`] = `
-"export var E = /* @__PURE__ */ ((E) => {E[E["A0"]=1 << 0]="A0";E[E["A1"]=1 << 1]="A1";E[E["A2"]=1 << 2]="A2";E[E["A3"]=1 << 3]="A3";E[E["A4"]=1 << 4]="A4";E[E["A5"]=1 << 5]="A5";E[E["A6"]=1 << 6]="A6";E[E["A7"]=1 << 7]="A7";E[E["A8"]=1 << 8]="A8";E[E["A9"]=1 << 9]="A9";E[E["A10"]=1 << 10]="A10";E[E["A11"]=1 << 11]="A11";E[E["A12"]=1 << 12]="A12";E[E["A13"]=1 << 13]="A13";E[E["A14"]=1 << 14]="A14";E[E["A15"]=1 << 15]="A15";E[E["A16"]=1 << 16]="A16";E[E["A17"]=1 << 17]="A17";E[E["A18"]=1 << 18]="A18";E[E["A19"]=1 << 19]="A19";E[E["A20"]=1 << 20]="A20";E[E["A21"]=1 << 21]="A21";E[E["A22"]=1 << 22]="A22";E[E["A23"]=1 << 23]="A23";E[E["A24"]=1 << 24]="A24";E[E["A25"]=1 << 25]="A25";E[E["A26"]=1 << 26]="A26";E[E["A27"]=1 << 27]="A27";E[E["A28"]=1 << 28]="A28";E[E["A29"]=1 << 29]="A29";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["A0"]=1 << 0]="A0";E[E["A1"]=1 << 1]="A1";E[E["A2"]=1 << 2]="A2";E[E["A3"]=1 << 3]="A3";E[E["A4"]=1 << 4]="A4";E[E["A5"]=1 << 5]="A5";E[E["A6"]=1 << 6]="A6";E[E["A7"]=1 << 7]="A7";E[E["A8"]=1 << 8]="A8";E[E["A9"]=1 << 9]="A9";E[E["A10"]=1 << 10]="A10";E[E["A11"]=1 << 11]="A11";E[E["A12"]=1 << 12]="A12";E[E["A13"]=1 << 13]="A13";E[E["A14"]=1 << 14]="A14";E[E["A15"]=1 << 15]="A15";E[E["A16"]=1 << 16]="A16";E[E["A17"]=1 << 17]="A17";E[E["A18"]=1 << 18]="A18";E[E["A19"]=1 << 19]="A19";E[E["A20"]=1 << 20]="A20";E[E["A21"]=1 << 21]="A21";E[E["A22"]=1 << 22]="A22";E[E["A23"]=1 << 23]="A23";E[E["A24"]=1 << 24]="A24";E[E["A25"]=1 << 25]="A25";E[E["A26"]=1 << 26]="A26";E[E["A27"]=1 << 27]="A27";E[E["A28"]=1 << 28]="A28";E[E["A29"]=1 << 29]="A29";return E;})(E || {});
+export { E };
 "
 `;
 

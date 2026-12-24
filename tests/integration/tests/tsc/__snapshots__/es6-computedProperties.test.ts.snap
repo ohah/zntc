@@ -409,12 +409,12 @@ exports[`TSC: es6/computedProperties computedPropertyNames18_ES6 1`] = `
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames19_ES5 1`] = `
-"var M;((_M) => {var obj = { [this.bar]: 0 };})(M || (M = {}));
+"var M;(function(_M) {"use strict";var obj = { [this.bar]: 0 };})(M || (M = {}));
 "
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames19_ES6 1`] = `
-"var M;((_M) => {var obj = { [this.bar]: 0 };})(M || (M = {}));
+"var M;(function(_M) {"use strict";var obj = { [this.bar]: 0 };})(M || (M = {}));
 "
 `;
 
@@ -1199,21 +1199,26 @@ exports[`TSC: es6/computedProperties computedPropertyNames46_ES6 1`] = `
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames47_ES5 1`] = `
-"var E1 = /* @__PURE__ */ ((E1) => {E1[E1["x"]=0]="x";return E1;})(E1 || {});
-var E2 = /* @__PURE__ */ ((E2) => {E2[E2["x"]=0]="x";return E2;})(E2 || {});
+"var E1;
+E1 = /* @__PURE__ */ (function(E1) {"use strict";E1[E1["x"]=0]="x";return E1;})(E1 || {});
+var E2;
+E2 = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["x"]=0]="x";return E2;})(E2 || {});
 var o = { [E1.x || E2.x]: 0 };
 "
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames47_ES6 1`] = `
-"var E1 = /* @__PURE__ */ ((E1) => {E1[E1["x"]=0]="x";return E1;})(E1 || {});
-var E2 = /* @__PURE__ */ ((E2) => {E2[E2["x"]=0]="x";return E2;})(E2 || {});
+"var E1;
+E1 = /* @__PURE__ */ (function(E1) {"use strict";E1[E1["x"]=0]="x";return E1;})(E1 || {});
+var E2;
+E2 = /* @__PURE__ */ (function(E2) {"use strict";E2[E2["x"]=0]="x";return E2;})(E2 || {});
 var o = { [E1.x || E2.x]: 0 };
 "
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames48_ES5 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["x"]=0]="x";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["x"]=0]="x";return E;})(E || {});
 var a;
 extractIndexer({ [a]: "" });
 // Should return string
@@ -1225,7 +1230,8 @@ extractIndexer({ ["" || 0]: "" });
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames48_ES6 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["x"]=0]="x";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["x"]=0]="x";return E;})(E || {});
 var a;
 extractIndexer({ [a]: "" });
 // Should return string
@@ -1366,13 +1372,15 @@ exports[`TSC: es6/computedProperties computedPropertyNames6_ES6 1`] = `
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames7_ES5 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["member"]=0]="member";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["member"]=0]="member";return E;})(E || {});
 var v = { [E.member]: 0 };
 "
 `;
 
 exports[`TSC: es6/computedProperties computedPropertyNames7_ES6 1`] = `
-"var E = /* @__PURE__ */ ((E) => {E[E["member"]=0]="member";return E;})(E || {});
+"var E;
+E = /* @__PURE__ */ (function(E) {"use strict";E[E["member"]=0]="member";return E;})(E || {});
 var v = { [E.member]: 0 };
 "
 `;

@@ -3688,6 +3688,7 @@ pub const Linker = struct {
 
         // 4. 주입된 래퍼 참조(require_x())가 소비자의 스코프 바인딩에 가려지는 것 방지 (#4533).
         try self.resolveWrapperConsumerShadows(&name_to_owners, null);
+        try self.renameStrictReservedBindings(&name_to_owners, null);
         try self.preparePinnedClassDescriptorHelperNames();
     }
 
@@ -3834,6 +3835,26 @@ pub const Linker = struct {
                 }
             };
             try self.forEachWrapperImportTarget(c, Ctx{ .self = self, .ci = ci, .c = c, .csem = csem, .nto = name_to_owners }, C.cb);
+        }
+    }
+
+    /// 느슨한 모드의 코드는 `var package = require("./package.json")` 처럼 strict 코드에서 예약된
+    /// 단어를 이름으로 쓸 수 있다. 번들은 그런 파일을 ES 모듈 안에 넣기도 하고, 거기서는 이 이름
+    /// 하나 때문에 번들 전체가 로드되지 않는다. 그래서 그 바인딩만 개명한다.
+    fn renameStrictReservedBindings(self: *Linker, name_to_owners: *const NameToOwnersMap, only: ?[]const ModuleIndex) !void {
+        if (self.manglerActive()) return; // mangler 가 모든 바인딩의 이름을 바꾼다.
+        const count = if (only) |o| o.len else self.graph.moduleCount();
+        for (0..count) |i| {
+            const index: u32 = if (only) |o| o[i].toU32() else @intCast(i);
+            const module = self.getModule(index) orelse continue;
+            const semantic = if (module.semantic) |*s| s else continue;
+            if (semantic.scopes.len == 0 or semantic.scopes[0].is_strict or semantic.scopes[0].blocksMangling()) continue;
+            for (semantic.symbols.items) |*symbol| {
+                const name = symbol.nameText(module.source);
+                const word = @import("../../../lexer/token.zig").keywords.get(name) orelse continue;
+                if (word != .kw_await and !word.isStrictModeReserved()) continue;
+                try self.renameConsumerScopeBindings(index, module, semantic, name, name_to_owners, 0);
+            }
         }
     }
 
@@ -7918,6 +7939,7 @@ pub const Linker = struct {
         // 이 per-chunk 경로만 타므로 여기서도 불러야 한다(전역 computeRenames 는 안 탄다). 소비자
         // 바인딩을 리네임하는 방식이라 그 소비자가 이 청크에 있어야 반영된다 → module_indices 대상.
         try self.resolveWrapperConsumerShadows(&name_to_owners, module_indices);
+        try self.renameStrictReservedBindings(&name_to_owners, module_indices);
         try self.preparePinnedClassDescriptorHelperNames();
 
         // 2.5 #4101 cross-chunk 전역 네이밍 override — 이 청크가 export 하는 cross-chunk 심볼을

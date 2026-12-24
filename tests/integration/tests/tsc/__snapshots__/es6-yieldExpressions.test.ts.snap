@@ -17,7 +17,7 @@ exports[`TSC: es6/yieldExpressions generatorInAmbientContext5 1`] = `
 `;
 
 exports[`TSC: es6/yieldExpressions generatorInAmbientContext6 1`] = `
-"var M;((_M) => {function* generator() {
+"var M;(function(_M) {"use strict";function* generator() {
 }_M.generator=generator;})(M || (M = {}));
 "
 `;
@@ -33,7 +33,7 @@ exports[`TSC: es6/yieldExpressions generatorNoImplicitReturns 1`] = `
 `;
 
 exports[`TSC: es6/yieldExpressions generatorOverloads1 1`] = `
-"var M;((_M) => {function* f(s) {
+"var M;(function(_M) {"use strict";function* f(s) {
 }})(M || (M = {}));
 "
 `;
@@ -57,7 +57,7 @@ exports[`TSC: es6/yieldExpressions generatorOverloads4 1`] = `
 `;
 
 exports[`TSC: es6/yieldExpressions generatorOverloads5 1`] = `
-"var M;((_M) => {function* f(s) {
+"var M;(function(_M) {"use strict";function* f(s) {
 }})(M || (M = {}));
 "
 `;
@@ -848,13 +848,6 @@ exports[`TSC: es6/yieldExpressions YieldExpression4_es6 1`] = `
 "
 `;
 
-exports[`TSC: es6/yieldExpressions YieldExpression5_es6 1`] = `
-"function* foo() {
-	yield*;
-}
-"
-`;
-
 exports[`TSC: es6/yieldExpressions YieldExpression6_es6 1`] = `
 "function* foo() {
 	yield* foo;
@@ -889,13 +882,6 @@ function* g() {
 	while (true) {
 		o = yield* o;
 	}
-}
-"
-`;
-
-exports[`TSC: es6/yieldExpressions YieldStarExpression3_es6 1`] = `
-"function* g() {
-	yield*;
 }
 "
 `;

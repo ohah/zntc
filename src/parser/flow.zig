@@ -77,14 +77,23 @@ pub fn tryParseReturnType(self: *Parser) ParseError2!NodeIndex {
     // 선행 %checks: 타입 없는 inferred predicate. parseType 전에 처리하지
     // 않으면 parseType(`%`) 가 실패해 arrow 감지가 붕괴된다 (#3527).
     if (try consumeChecksPredicate(self)) return NodeIndex.none;
-    var ty = try parseType(self);
-    // type predicate: value is Type — Flow type guard (TS와 동일 구문)
-    if (self.current() == .identifier and self.isContextual("is")) {
-        try self.advance(); // skip 'is'
-        ty = try parseType(self);
-    }
+    const ty = try parseReturnedType(self);
     _ = try consumeChecksPredicate(self); // 후행 %checks
     return ty;
+}
+
+/// 함수가 돌려주는 타입. 타입 가드(`x is T` · `implies x is T` · `asserts x`)는
+/// 이 자리에만 올 수 있다. 가드는 가리키는 타입만 남긴다.
+fn parseReturnedType(self: *Parser) ParseError2!NodeIndex {
+    if (self.isContextual("implies") or self.isContextual("asserts")) {
+        // 뒤에 이름이 없으면 `implies` 자체가 타입 이름이다.
+        const next = try self.peekNext();
+        if (!next.has_newline_before and (next.kind == .kw_this or next.kind.canBeBindingName())) try self.advance();
+    }
+    const ty = try parseType(self);
+    if (self.current() != .identifier or self.scanner.token.has_newline_before or !self.isContextual("is")) return ty;
+    try self.advance(); // skip 'is'
+    return parseType(self);
 }
 
 /// Flow 타입을 파싱한다.
@@ -134,7 +143,7 @@ pub fn parseType(self: *Parser) ParseError2!NodeIndex {
     // arrow 파라미터의 반환 타입 컨텍스트에서는 금지 — (): any => {} / (): any => 1
     if (self.current() == .arrow and !self.flow_in_return_type) {
         try self.advance();
-        const return_type = try parseType(self);
+        const return_type = try parseReturnedType(self);
         // shorthand 의 단일 positional param 은 t (이미 파싱된 type) 자체 — name 없음.
         const params = try self.ast.addNodeList(&.{t});
         return makeFunctionType(self, self.ast.getNode(t).span.start, NodeIndex.none, params, return_type);
@@ -243,7 +252,8 @@ fn parsePrefixType(self: *Parser) ParseError2!NodeIndex {
     self.type_depth += 1;
     defer self.type_depth -= 1;
 
-    if (self.current() == .question) {
+    // `??T` 는 `?(?T)` 이고 뜻은 `?T` 와 같다.
+    if (self.current() == .question or self.current() == .question2) {
         const start = self.currentSpan().start;
         try self.advance(); // skip '?'
         const inner = try parsePrefixType(self);
@@ -261,6 +271,8 @@ fn parsePostfixType(self: *Parser) ParseError2!NodeIndex {
     var base = try parsePrimaryType(self);
 
     while (true) {
+        // 선택적 인덱스 접근 `T?.['key']` 는 지워지는 타입이라 `T['key']` 와 같이 읽는다.
+        if (self.current() == .question_dot and try self.peekNextKind() == .l_bracket) try self.advance();
         if (self.current() == .l_bracket) {
             if (self.scanner.token.has_newline_before) break;
             const start = self.ast.getNode(base).span.start;
@@ -278,7 +290,9 @@ fn parsePostfixType(self: *Parser) ParseError2!NodeIndex {
             } else {
                 // Indexed access type: Type['key'] / Type[number]
                 try self.advance(); // skip [
+                const outer = enterBrackets(self);
                 _ = try parseType(self);
+                leaveBrackets(self, outer);
                 try self.expect(.r_bracket);
                 base = try self.ast.addNode(.{
                     .tag = .flow_literal_type,
@@ -514,7 +528,7 @@ fn parsePrimaryType(self: *Parser) ParseError2!NodeIndex {
             const params = try parseFunctionTypeParamList(self);
             try self.expect(.r_paren);
             try self.expect(.arrow);
-            const return_type = try parseType(self);
+            const return_type = try parseReturnedType(self);
             return makeFunctionType(self, span.start, type_params, params, return_type);
         },
         // 튜플 타입: [T, U]
@@ -522,7 +536,11 @@ fn parsePrimaryType(self: *Parser) ParseError2!NodeIndex {
         // typeof T
         .kw_typeof => {
             try self.advance();
+            // `typeof (x)` 처럼 괄호로 감쌀 수도 있다.
+            var parens: u32 = 0;
+            while (try self.eat(.l_paren)) parens += 1;
             _ = try parseTypeReference(self);
+            while (parens > 0) : (parens -= 1) try self.expect(.r_paren);
             return try self.ast.addEmptyExtraNode(
                 .flow_type_query,
                 .{ .start = span.start, .end = self.currentSpan().start },
@@ -637,8 +655,8 @@ pub fn parseTypeArgumentsInExpression(self: *Parser) ParseError2!NodeIndex {
 // Type Parameter Declaration
 // ================================================================
 
-/// 타입 파라미터 선언: <T, U extends V, +W, -X>
-/// Flow는 variance(+/-)를 타입 파라미터에 직접 지정할 수 있다.
+/// 타입 파라미터 선언: <T, U extends V, +W, -X, out Y, in Z>
+/// Flow는 variance를 타입 파라미터에 직접 지정할 수 있다.
 pub fn parseTypeParameterDeclaration(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.expectOpeningAngleBracket();
@@ -673,8 +691,11 @@ fn parseTypeParameter(self: *Parser) ParseError2!NodeIndex {
         try self.advance(); // skip 'const'
     }
 
-    // variance: +T (covariant) 또는 -T (contravariant)
-    if (self.current() == .plus or self.current() == .minus) {
+    // variance: +T (covariant) 또는 -T (contravariant). 키워드 표기는 `out T` / `in T`.
+    // `out` 뒤에 이름이 없으면 `out` 이 파라미터 이름이다.
+    if (self.current() == .plus or self.current() == .minus or self.current() == .kw_in or
+        (self.isContextual("out") and (try self.peekNextKind()).canBeBindingName()))
+    {
         try self.advance();
     }
 
@@ -728,7 +749,7 @@ fn parseParenOrFunctionType(self: *Parser) ParseError2!NodeIndex {
         try self.advance();
         try self.expect(.arrow);
         self.flow_in_return_type = prev_in_ret;
-        const return_type = try parseType(self);
+        const return_type = try parseReturnedType(self);
         return makeFunctionType(self, start, NodeIndex.none, .{ .start = 0, .len = 0 }, return_type);
     }
 
@@ -750,7 +771,7 @@ fn parseParenOrFunctionType(self: *Parser) ParseError2!NodeIndex {
         try self.expect(.r_paren);
         try self.expect(.arrow);
         self.flow_in_return_type = prev_in_ret;
-        const return_type = try parseType(self);
+        const return_type = try parseReturnedType(self);
         return makeFunctionType(self, start, NodeIndex.none, params, return_type);
     }
 
@@ -785,7 +806,7 @@ fn parseParenOrFunctionType(self: *Parser) ParseError2!NodeIndex {
         try self.expect(.r_paren);
         try self.expect(.arrow);
         self.flow_in_return_type = prev_in_ret;
-        const return_type = try parseType(self);
+        const return_type = try parseReturnedType(self);
         const items = self.scratch.items[scratch_top..];
         const params = try self.ast.addNodeList(items);
         self.scratch.shrinkRetainingCapacity(scratch_top);
@@ -798,7 +819,7 @@ fn parseParenOrFunctionType(self: *Parser) ParseError2!NodeIndex {
         try self.advance();
         if (self.current() == .arrow and !prev_in_ret) {
             try self.advance();
-            const return_type = try parseType(self);
+            const return_type = try parseReturnedType(self);
             const params = try self.ast.addNodeList(&.{first_type});
             return makeFunctionType(self, start, NodeIndex.none, params, return_type);
         }
@@ -828,6 +849,22 @@ fn makeFunctionType(
         .span = .{ .start = start, .end = self.currentSpan().start },
         .data = .{ .extra = extra },
     });
+}
+
+/// 괄호로 둘러싸인 타입 안의 `=>` 는 바깥 화살표 함수의 본문이 아니고, 안의 `extends` 는 바깥
+/// 조건부 타입의 것이 아니다. 둘러싼 문맥을 잠시 잊고, 나올 때 되돌린다.
+const OuterType = struct { return_type: bool, allow_conditional: bool };
+
+fn enterBrackets(self: *Parser) OuterType {
+    const outer: OuterType = .{ .return_type = self.flow_in_return_type, .allow_conditional = self.flow_allow_conditional_type };
+    self.flow_in_return_type = false;
+    self.flow_allow_conditional_type = true;
+    return outer;
+}
+
+fn leaveBrackets(self: *Parser, outer: OuterType) void {
+    self.flow_in_return_type = outer.return_type;
+    self.flow_allow_conditional_type = outer.allow_conditional;
 }
 
 fn makeLiteralType(self: *Parser, start: u32) !NodeIndex {
@@ -934,7 +971,9 @@ fn parseObjectType(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.advance(); // skip '{'
 
+    const outer = enterBrackets(self);
     const members = try parseFlowObjectMembers(self, .r_curly);
+    leaveBrackets(self, outer);
     try self.expect(.r_curly);
 
     return try self.ast.addListNode(
@@ -968,7 +1007,9 @@ fn parseExactObjectType(self: *Parser) ParseError2!NodeIndex {
 
     // 일반 케이스: `{|` 다음 멤버 다음 `|}`.
     try self.expect(.pipe); // skip '|'
+    const outer = enterBrackets(self);
     const members = try parseFlowObjectMembers(self, .pipe);
+    leaveBrackets(self, outer);
     try self.expect(.pipe);
     try self.expect(.r_curly);
 
@@ -1055,11 +1096,15 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
     //
     // 의미 차이 주의: TS readonly = "재할당 불가", Flow `+` = "covariant" (반환만 가능).
     // 출력 위치에서는 동등하게 read-only 처럼 동작하므로 동일 비트로 매핑 가능.
+    // `readonly key` / `writeonly key` 는 `+key` / `-key` 의 키워드 표기다.
     var is_readonly = false;
     if (self.current() == .plus) {
         is_readonly = true;
         try self.advance();
     } else if (self.current() == .minus) {
+        try self.advance();
+    } else if (isPropertyVarianceKeyword(self) and !endsMemberName(try self.peekNextKind())) {
+        is_readonly = self.isContextual("readonly");
         try self.advance();
     }
 
@@ -1094,18 +1139,22 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .l_bracket and try self.peekNextKind() == .l_bracket) {
         try skipBalanced(self, .l_bracket, .r_bracket); // `[[ name ]]` 통째
         _ = try self.eat(.question);
+        if (self.isAtOpeningAngleBracket()) _ = try parseTypeParameterDeclaration(self);
         if (self.current() == .l_paren) {
             try skipBalancedParens(self);
-            if (try self.eat(.colon)) _ = try parseType(self);
+            if (try self.eat(.colon)) _ = try parseReturnedType(self);
         } else if (try self.eat(.colon)) {
             _ = try parseType(self);
         }
         return NodeIndex.none;
     }
 
-    // Indexer (`[key: T]: U`) 또는 call/construct signature (`(args): R`) — skip.
+    // Indexer (`[key: T]: U`), mapped type (`[K in T]?: U`) 또는 call/construct
+    // signature (`(args): R`) — skip. mapped type 은 선택 표시를 `?` · `+?` · `-?` 로 쓴다.
     if (self.current() == .l_bracket) {
         try skipBalanced(self, .l_bracket, .r_bracket);
+        if (self.current() == .plus or self.current() == .minus) try self.advance();
+        _ = try self.eat(.question);
         if (try self.eat(.colon)) _ = try parseType(self);
         return NodeIndex.none;
     }
@@ -1115,13 +1164,13 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
         _ = try parseTypeParameterDeclaration(self);
         if (self.current() == .l_paren) {
             try skipBalancedParens(self);
-            if (try self.eat(.colon)) _ = try parseType(self);
+            if (try self.eat(.colon)) _ = try parseReturnedType(self);
         }
         return NodeIndex.none;
     }
     if (self.current() == .l_paren) {
         try skipBalancedParens(self);
-        if (try self.eat(.colon)) _ = try parseType(self);
+        if (try self.eat(.colon)) _ = try parseReturnedType(self);
         return NodeIndex.none;
     }
 
@@ -1134,12 +1183,13 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
     const c = self.current();
     const is_ident_like = c == .identifier or c == .escaped_keyword or
         c == .escaped_strict_reserved or c.isKeyword();
-    const is_string_key = c == .string_literal;
-    if (!is_ident_like and !is_string_key) return NodeIndex.none;
+    const is_literal_key = c == .string_literal or c.isNumericLiteral();
+    if (!is_ident_like and !is_literal_key) return NodeIndex.none;
     const key_span = self.currentSpan();
     try self.advance();
+    // 숫자 키의 이름도 문자열이다: `{ 1: T }` 는 `{ '1': T }` 와 같다.
     const key = try self.ast.addNode(.{
-        .tag = if (is_string_key) Tag.string_literal else Tag.binding_identifier,
+        .tag = if (is_literal_key) Tag.string_literal else Tag.binding_identifier,
         .span = key_span,
         .data = .{ .string_ref = key_span },
     });
@@ -1151,7 +1201,7 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
     }
     if (self.current() == .l_paren) {
         try skipBalancedParens(self);
-        if (try self.eat(.colon)) _ = try parseType(self);
+        if (try self.eat(.colon)) _ = try parseReturnedType(self);
         return NodeIndex.none;
     }
 
@@ -1179,6 +1229,18 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
     });
 }
 
+pub fn isPropertyVarianceKeyword(self: *Parser) bool {
+    return self.isContextual("readonly") or self.isContextual("writeonly");
+}
+
+/// 수식어로도 쓰이는 단어 뒤에 이 토큰이 오면 그 단어가 속성 이름이다 (`{ readonly: T }`).
+fn endsMemberName(kind: Kind) bool {
+    return switch (kind) {
+        .colon, .question, .l_paren, .l_angle, .shift_left, .comma, .semicolon, .r_curly, .pipe, .eof => true,
+        else => false,
+    };
+}
+
 // ================================================================
 // Tuple Type
 // ================================================================
@@ -1192,6 +1254,8 @@ fn parseFlowTypeMember(self: *Parser) ParseError2!NodeIndex {
 fn parseTupleType(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
     try self.advance(); // skip '['
+    const outer = enterBrackets(self);
+    defer leaveBrackets(self, outer);
 
     const scratch_top = self.saveScratch();
     while (self.current() != .r_bracket and self.current() != .eof) {
@@ -1218,7 +1282,10 @@ fn parseTupleType(self: *Parser) ParseError2!NodeIndex {
 /// (라벨은 type strip 컨텍스트에서 메타데이터일 뿐이라 결과 AST 에는 element type 만 보존).
 fn parseTupleElement(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .dot3) {
+        const start = self.currentSpan().start;
         try self.advance();
+        // `[T, ...]`: 원소가 더 있을 수 있다는 표시.
+        if (self.current() == .r_bracket or self.current() == .comma) return makeLiteralType(self, start);
         const first = try parseType(self);
         if (try self.eat(.colon)) {
             return try parseType(self); // 첫 type 은 라벨이었음
@@ -1233,7 +1300,7 @@ fn parseTupleElement(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .plus or self.current() == .minus) {
         try self.advance();
         consumed_variance = true;
-    } else if (self.isContextual("readonly") or self.isContextual("writeonly")) {
+    } else if (isPropertyVarianceKeyword(self)) {
         const next = try self.peekNextKind();
         if (!rejectsVarianceInterpretation(next)) {
             try self.advance();
@@ -1326,6 +1393,14 @@ pub fn parseFlowOpaqueType(self: *Parser) ParseError2!NodeIndex {
         try self.advance();
         supertype = try parseType(self);
     }
+    // 새 표기: opaque type Foo super Lower extends Upper
+    if (try self.eat(.kw_super)) {
+        const prev = self.flow_allow_conditional_type;
+        self.flow_allow_conditional_type = false;
+        defer self.flow_allow_conditional_type = prev;
+        _ = try parseType(self);
+    }
+    if (try self.eat(.kw_extends)) supertype = try parseType(self);
 
     // ambient context (declare [export] opaque type) 에서는 `= value` 가 없을 수 있음.
     // Hermes parseDeclareOpaqueTypeFlow 와 일치 — declare context 면 value 생략 허용.
@@ -1481,8 +1556,10 @@ fn parseFlowComponentOrHookType(self: *Parser) ParseError2!NodeIndex {
 /// - rest만 있으면 (...props):
 ///   `function View(props) { ... }` (destructuring 아닌 단일 param)
 /// - hook은 ref 처리 없이 일반 함수 (component와 동일한 파라미터 파싱)
+/// - 앞에 `async` 가 붙으면 그 함수도 async 다.
 pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
+    const is_async = try self.eat(.kw_async);
     const keyword_text = self.ast.source[self.currentSpan().start..self.currentSpan().end];
     const is_hook = std.mem.eql(u8, keyword_text, "hook");
     try self.advance(); // skip 'component' / 'hook'
@@ -1513,7 +1590,7 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
         // rest: ...props: Type → binding_rest_element
         if (self.current() == .dot3) {
             try self.advance();
-            const rest_name = try self.parseSimpleIdentifier();
+            const rest_name = try self.parseBindingName();
             if (self.current() == .colon) {
                 try self.advance();
                 _ = try parseType(self);
@@ -1535,7 +1612,11 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
                     .span = sp,
                     .data = .{ .string_ref = sp },
                 });
-            } else try self.parseSimpleIdentifier();
+            } else if (try self.peekNextIsContextual("as"))
+                // `for as target`: 바깥 이름은 속성 이름이라 예약어여도 된다.
+                try self.parseIdentifierName()
+            else
+                try self.parseSimpleIdentifier();
             const prop_text = self.ast.source[self.ast.getNode(prop_name).span.start..self.ast.getNode(prop_name).span.end];
 
             // `as` local binding — identifier / object / array pattern.
@@ -1593,7 +1674,12 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
     } else {
         // object_pattern 생성 (ref 제외한 props)
         if (has_rest) {
-            try self.scratch.append(self.allocator, rest_node);
+            const rest_target = self.ast.getNode(self.ast.getNode(rest_node).data.unary.operand);
+            if (rest_target.tag == .object_pattern) {
+                // `...{a, b}` 는 나머지에서 a, b 를 꺼내는 것이라 그냥 속성으로 이어 쓴다.
+                const properties = rest_target.data.list;
+                for (0..properties.len) |i| try self.scratch.append(self.allocator, @fromBackingInt(self.ast.extra_data.items[properties.start + i]));
+            } else try self.scratch.append(self.allocator, rest_node);
         }
         const all_prop_items = self.scratch.items[scratch_top..];
         const prop_list = try self.ast.addNodeList(all_prop_items);
@@ -1621,9 +1707,10 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
     _ = try tryParseReturnType(self);
 
     // 함수 컨텍스트 진입 (return 허용)
-    const saved_ctx = self.enterFunctionContext(false, false);
+    const saved_ctx = self.enterFunctionContext(is_async, false);
     const body = try self.parseBlockStatement();
     self.restoreFunctionContext(saved_ctx);
+    const function_flags: u32 = if (is_async) ast_mod.FunctionFlags.is_async else 0;
 
     if (has_ref) {
         // ref가 있으면 파서에서 2개 statement를 직접 생성:
@@ -1654,7 +1741,7 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
         const func_extra = try self.ast.addExtra(@backingInt(with_ref_name));
         _ = try self.ast.addExtra(@backingInt(params_node));
         _ = try self.ast.addExtra(@backingInt(body));
-        _ = try self.ast.addExtra(0); // flags
+        _ = try self.ast.addExtra(function_flags);
         _ = try self.ast.addExtra(none); // return_type
         const func_decl = try self.ast.addNode(.{
             .tag = .function_declaration,
@@ -1747,7 +1834,7 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
     const extra_start = try self.ast.addExtra(@backingInt(name));
     _ = try self.ast.addExtra(@backingInt(params_node));
     _ = try self.ast.addExtra(@backingInt(body));
-    _ = try self.ast.addExtra(0);
+    _ = try self.ast.addExtra(function_flags);
     _ = try self.ast.addExtra(none);
 
     return try self.ast.addNode(.{
@@ -1755,6 +1842,41 @@ pub fn parseFlowComponentDeclaration(self: *Parser) ParseError2!NodeIndex {
         .span = .{ .start = start, .end = self.currentSpan().start },
         .data = .{ .extra = extra_start },
     });
+}
+
+/// 현재 위치가 `[async] component Name` / `[async] hook name` 의 시작인지.
+pub fn isComponentDeclarationStart(self: *Parser) ParseError2!bool {
+    const saved = self.saveState();
+    defer self.restoreState(saved);
+    if (try self.eat(.kw_async) and self.scanner.token.has_newline_before) return false;
+    if (!self.isContextual("component") and !self.isContextual("hook")) return false;
+    const name = try self.peekNext();
+    return !name.has_newline_before and name.kind.canStartName();
+}
+
+/// `export default` 뒤의 component/hook/enum. 함수가 되면 그대로 내보내고, `const Name = …` 이
+/// 되는 것은 선언을 먼저 두고 `export default Name` 으로 이름을 내보낸다. 아니면 null.
+pub fn parseDefaultExportedDeclaration(self: *Parser) ParseError2!?NodeIndex {
+    const declaration = if (self.current() == .kw_enum)
+        try parseFlowEnumDeclaration(self)
+    else if (try isComponentDeclarationStart(self))
+        try parseFlowComponentDeclaration(self)
+    else
+        return null;
+    const node = self.ast.getNode(declaration);
+    const name: NodeIndex = switch (node.tag) {
+        .function_declaration => return declaration,
+        .flow_component_wrapper => blk: {
+            const constant = self.ast.getNode(self.ast.readExtraNode(node.data.extra, 1));
+            const declarator = self.ast.getNode(@fromBackingInt(self.ast.extra_data.items[self.ast.extra_data.items[constant.data.extra + 1]]));
+            break :blk self.ast.readExtraNode(declarator.data.extra, 0);
+        },
+        .flow_enum_declaration => self.ast.readExtraNode(node.data.extra, 0),
+        else => return declaration,
+    };
+    self.leading_statement = declaration;
+    const span = self.ast.getNode(name).span;
+    return try self.ast.addNode(.{ .tag = .identifier_reference, .span = span, .data = .{ .string_ref = span } });
 }
 
 // ================================================================
@@ -1778,6 +1900,42 @@ fn skipDeclareComponentOrHookSignature(self: *Parser) ParseError2!void {
     }
     try trySkipRendersClause(self);
     _ = try self.eat(.semicolon);
+}
+
+/// `declare class A<T> extends B<T> mixins C, D implements E { … }`. 모두 지워지므로 머리만 읽고
+/// 본문은 괄호 짝만 맞춘다. 본문에는 `proto x: T` 나 `,` 구분처럼 클래스에 없는 표기도 온다.
+fn skipDeclareClass(self: *Parser) ParseError2!void {
+    try self.advance(); // skip 'class'
+    if (self.current() != .l_curly and self.current() != .kw_extends) _ = try self.parseSimpleIdentifier();
+    if (self.isAtOpeningAngleBracket()) _ = try parseTypeParameterDeclaration(self);
+    while (self.current() == .kw_extends or self.current() == .kw_implements or self.isContextual("mixins")) {
+        try self.advance();
+        _ = try parsePrimaryType(self);
+        while (try self.eat(.comma)) _ = try parsePrimaryType(self);
+    }
+    try skipBalancedBraces(self);
+}
+
+/// `declare function f<T>(string, x: T): R %checks(x);`. 매개변수는 이름 없이 타입만 올 수도 있다.
+fn skipDeclareFunction(self: *Parser) ParseError2!void {
+    try self.advance(); // skip 'function'
+    if (self.current() != .l_paren and !self.isAtOpeningAngleBracket()) _ = try self.parseSimpleIdentifier();
+    if (self.isAtOpeningAngleBracket()) _ = try parseTypeParameterDeclaration(self);
+    try self.expect(.l_paren);
+    _ = try parseFunctionTypeParamList(self);
+    try self.expect(.r_paren);
+    _ = try tryParseReturnType(self);
+    _ = try self.eat(.semicolon);
+}
+
+/// `declare` 나 `declare export [default]` 뒤의 class/function 을 읽었으면 true.
+fn skipDeclaredClassOrFunction(self: *Parser) ParseError2!bool {
+    switch (self.current()) {
+        .kw_class => try skipDeclareClass(self),
+        .kw_function => try skipDeclareFunction(self),
+        else => return false,
+    }
+    return true;
 }
 
 /// `declare export ...` 의 sub-form 디스패치. Hermes parseDeclareExportFlow (line 2576+) 미러.
@@ -1852,6 +2010,7 @@ fn parseFlowDeclareExport(self: *Parser) ParseError2!NodeIndex {
 
     // declare export class / function / interface / var / let / const / enum
     // → ambient context (caller 가 이미 set) 에서 일반 statement 로 처리.
+    if (try skipDeclaredClassOrFunction(self)) return NodeIndex.none;
     _ = try self.parseStatement();
     return NodeIndex.none;
 }
@@ -1861,13 +2020,11 @@ fn parseFlowDeclareExport(self: *Parser) ParseError2!NodeIndex {
 fn parseFlowDeclareExportDefault(self: *Parser) ParseError2!NodeIndex {
     // declare export default function foo(): T;
     // declare export default class Foo {}
-    if (self.current() == .kw_function or self.current() == .kw_class) {
-        _ = try self.parseStatement();
-        return NodeIndex.none;
-    }
+    if (try skipDeclaredClassOrFunction(self)) return NodeIndex.none;
 
-    // declare export default component/hook ...
-    if (self.isContextual("component") or self.isContextual("hook")) {
+    // declare export default component/hook Foo(...). 이름이 없으면 아래의 타입이다:
+    // `declare export default component(x: T);`
+    if ((self.isContextual("component") or self.isContextual("hook")) and (try self.peekNextKind()).canStartName()) {
         try skipDeclareComponentOrHookSignature(self);
         return NodeIndex.none;
     }
@@ -1945,6 +2102,7 @@ pub fn parseFlowDeclareStatement(self: *Parser) ParseError2!NodeIndex {
 
     // declare type/class/function/var/interface — 공통 처리
     // 내부 선언을 파싱 (AST 노드 생성됨)하지만 반환값은 .none (전체 제거)
+    if (try skipDeclaredClassOrFunction(self)) return NodeIndex.none;
     _ = try self.parseStatement();
     return NodeIndex.none;
 }
@@ -2004,332 +2162,6 @@ pub fn parseFlowInterfaceDeclaration(self: *Parser) ParseError2!NodeIndex {
         .span = .{ .start = start, .end = self.currentSpan().start },
         .data = .{ .extra = extra },
     });
-}
-
-// ================================================================
-// Flow Match Expression
-// ================================================================
-
-/// Flow match expression: match (expr) { Pattern [if (guard)] => body, ... }
-/// Hermes parseMatchExpressionFlow / parseMatchPatternFlow (JSParserImpl-flow.cpp
-/// line 1020-1599) 미러. pattern 종류를 정확히 소비 (syntax error 0). AST 는
-/// 기존 expression 노드 재활용 — 단순 literal/identifier pattern 은 transformer
-/// 의 `_m === pattern` 변환이 정확하고, 복합 pattern (object/array/binding/or/as)
-/// 은 소비만 정확하며 정밀 lowering 은 후속 (transformer 무변경).
-pub fn parseMatchExpression(self: *Parser) ParseError2!NodeIndex {
-    const start = self.currentSpan().start;
-    try self.advance(); // skip 'match'
-
-    // discriminant: (expr)
-    try self.expect(.l_paren);
-    const discriminant = try self.parseAssignmentExpression();
-    try self.expect(.r_paren);
-
-    // match body: { arm1, arm2, ... }
-    try self.expect(.l_curly);
-    const scratch_top = self.saveScratch();
-
-    while (self.current() != .r_curly and self.current() != .eof) {
-        const loop_guard_pos = self.scanner.token.span.start;
-
-        var pattern = try parseMatchPattern(self);
-
-        // case guard: `Pattern if (expr) =>` → flow_match_guard_pattern 으로 wrap.
-        if (self.current() == .kw_if) {
-            const g_start = self.currentSpan().start;
-            try self.advance();
-            try self.expect(.l_paren);
-            const guard_expr = try self.parseAssignmentExpression();
-            try self.expect(.r_paren);
-            pattern = try self.ast.addBinaryNode(
-                .flow_match_guard_pattern,
-                .{ .start = g_start, .end = self.currentSpan().start },
-                pattern,
-                guard_expr,
-                0,
-            );
-        }
-
-        try self.expect(.arrow);
-
-        // body: { ... } (block) 또는 expression. 둘 다 trailing comma optional.
-        var body: NodeIndex = .none;
-        if (self.current() == .l_curly) {
-            body = try self.parseBlockStatement();
-        } else {
-            body = try self.parseAssignmentExpression();
-        }
-        _ = try self.eat(.comma);
-
-        // arm: binary { left=pattern, right=body }. 별도 tag (`flow_match_arm`)
-        // 로 outer `flow_match_expression` (extra layout) 과 분리 — 이전엔 tag
-        // 를 재사용해서 audit cosmetic exemption 이 필요했다 (#1802). #1822
-        // 에서 분리 후 audit exemption 제거.
-        const arm = try self.ast.addBinaryNode(
-            .flow_match_arm,
-            .{ .start = loop_guard_pos, .end = self.currentSpan().start },
-            pattern,
-            body,
-            0,
-        );
-        try self.scratch.append(self.allocator, arm);
-
-        if (try self.ensureLoopProgress(loop_guard_pos)) break;
-    }
-    try self.expect(.r_curly);
-
-    const arms = self.scratch.items[scratch_top..];
-    const arms_list = try self.ast.addNodeList(arms);
-    self.scratch.shrinkRetainingCapacity(scratch_top);
-
-    // flow_match_expression: extra = [discriminant, arms_start, arms_len]
-    const extra = try self.ast.addExtras(&.{
-        @backingInt(discriminant),
-        arms_list.start,
-        arms_list.len,
-    });
-    const match = try self.ast.addNode(.{
-        .tag = .flow_match_expression,
-        .span = .{ .start = start, .end = self.currentSpan().start },
-        .data = .{ .extra = extra },
-    });
-    self.ast.has_flow_runtime_transform = true;
-    return match;
-}
-
-/// wildcard `_` placeholder. transformer 가 span 텍스트 `_` 를 보고 else-branch
-/// (무조건 매치) 로 처리하므로 identifier_reference 로 유지해야 한다.
-fn matchWildcard(self: *Parser, span: anytype) ParseError2!NodeIndex {
-    return try self.ast.addNode(.{
-        .tag = .identifier_reference,
-        .span = span,
-        .data = .{ .string_ref = span },
-    });
-}
-
-/// object/array/instance match pattern 의 opaque placeholder. 정밀 구조분해
-/// lowering 은 후속 PR — 이번엔 transformer 가 `false` 로 lower 해 해당 arm 을
-/// 매치 안 시킴 (valid JS, 동작은 보수적).
-fn matchOpaquePattern(self: *Parser, span: anytype) ParseError2!NodeIndex {
-    return try self.ast.addNode(.{
-        .tag = .flow_match_opaque_pattern,
-        .span = span,
-        .data = .{ .none = 0 },
-    });
-}
-
-/// binding 키워드(`const`/`var`/`let`) 면 소비하고 true. subpattern binding /
-/// object shorthand / rest 에서 공유.
-fn tryConsumeMatchBinding(self: *Parser) ParseError2!bool {
-    switch (self.current()) {
-        .kw_const, .kw_var, .kw_let => {
-            try self.advance();
-            return true;
-        },
-        else => return false,
-    }
-}
-
-/// match pattern (top-level). Hermes parseMatchPatternFlow (line 1104) 미러:
-///   [`|`] subpattern (`|` subpattern)*  [`as` (const|var|let)? ident]
-/// OR → flow_match_or_pattern, as → flow_match_as_pattern 으로 구조 보존.
-fn parseMatchPattern(self: *Parser) ParseError2!NodeIndex {
-    const prev_in_match = self.flow_in_match_pattern;
-    self.flow_in_match_pattern = true;
-    defer self.flow_in_match_pattern = prev_in_match;
-
-    const start = self.currentSpan().start;
-    _ = try self.eat(.pipe); // 선행 `|` 허용
-    const first = try parseMatchSubpattern(self);
-
-    var pat = first;
-    if (self.current() == .pipe) {
-        const scratch_top = self.saveScratch();
-        try self.scratch.append(self.allocator, first);
-        while (self.current() == .pipe) {
-            try self.advance();
-            try self.scratch.append(self.allocator, try parseMatchSubpattern(self));
-        }
-        const list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
-        self.scratch.shrinkRetainingCapacity(scratch_top);
-        pat = try self.ast.addListNode(
-            .flow_match_or_pattern,
-            .{ .start = start, .end = self.currentSpan().start },
-            list,
-        );
-    }
-
-    // `as` binding: `pattern as x`, `pattern as const x`
-    if (self.isContextual("as")) {
-        try self.advance();
-        _ = try tryConsumeMatchBinding(self);
-        const id_span = self.currentSpan();
-        _ = try self.parseSimpleIdentifier();
-        const id = try self.ast.addNode(.{
-            .tag = .identifier_reference,
-            .span = id_span,
-            .data = .{ .string_ref = id_span },
-        });
-        pat = try self.ast.addBinaryNode(
-            .flow_match_as_pattern,
-            .{ .start = start, .end = self.currentSpan().start },
-            pat,
-            id,
-            0,
-        );
-    }
-    return pat;
-}
-
-/// match subpattern. Hermes parseMatchSubpatternFlow (line 1149) 미러.
-/// 모든 종류를 정확히 소비. AST 는 기존 expression 노드 재활용.
-fn parseMatchSubpattern(self: *Parser) ParseError2!NodeIndex {
-    switch (self.current()) {
-        // binding pattern: const x / var x / let x → flow_match_binding_pattern
-        .kw_const, .kw_var, .kw_let => {
-            try self.advance(); // skip const/var/let
-            const id_span = self.currentSpan();
-            _ = try self.parseSimpleIdentifier(); // 소비 + 검증
-            return try self.ast.addNode(.{
-                .tag = .flow_match_binding_pattern,
-                .span = id_span,
-                .data = .{ .none = 0 },
-            });
-        },
-        // parenthesized pattern: ( pattern )
-        .l_paren => {
-            try self.advance();
-            const inner = try parseMatchPattern(self);
-            try self.expect(.r_paren);
-            return inner;
-        },
-        // object pattern: { key: pat, const x, ...rest }
-        .l_curly => return try parseMatchObjectPattern(self),
-        // array pattern: [ pat, ...rest ]
-        .l_bracket => return try parseMatchArrayPattern(self),
-        // unary literal pattern: +1, -2.5 — parseUnaryExpression 으로 파싱해
-        // `|` 가 binary 로 흡수되지 않게 (OR-pattern 구분자로 남김).
-        .plus, .minus => return try self.parseUnaryExpression(),
-        // identifier: wildcard `_` / member / instance pattern
-        .identifier => {
-            const s = self.currentSpan();
-            const text = self.ast.source[s.start..s.end];
-            if (std.mem.eql(u8, text, "_")) {
-                try self.advance();
-                return try matchWildcard(self, s);
-            }
-            // identifier + (.member | [literal])* — parseUnaryExpression 이 member
-            // chain 까지 소비하고 binary(`|`)/optional-`{` 는 안 먹는다.
-            const expr = try self.parseUnaryExpression();
-            if (self.current() == .l_curly) {
-                // instance pattern `Ctor { ... }`
-                const obj = try parseMatchObjectPattern(self);
-                return try self.ast.addBinaryNode(
-                    .flow_match_instance_pattern,
-                    .{ .start = s.start, .end = self.currentSpan().start },
-                    expr,
-                    obj,
-                    0,
-                );
-            }
-            return expr; // member/identifier value compare (`_m === expr`)
-        },
-        // literal pattern (null/true/false/number/string/bigint) —
-        // parseUnaryExpression 으로 단일 리터럴만 (binary `|` 미흡수).
-        else => return try self.parseUnaryExpression(),
-    }
-}
-
-/// object match pattern: `{ key: pat, const x, ...rest }`.
-/// list = [flow_match_object_prop... , flow_match_rest?]
-fn parseMatchObjectPattern(self: *Parser) ParseError2!NodeIndex {
-    const s = self.currentSpan();
-    try self.expect(.l_curly);
-    const scratch_top = self.saveScratch();
-    while (self.current() != .r_curly and self.current() != .eof) {
-        const guard_pos = self.scanner.token.span.start;
-        if (self.current() == .dot3) {
-            try self.scratch.append(self.allocator, try parseMatchRestPattern(self));
-            break;
-        }
-        const prop_start = self.currentSpan().start;
-        var key: NodeIndex = .none;
-        var value: NodeIndex = .none;
-        if (try tryConsumeMatchBinding(self)) {
-            // shorthand `const x` == `x: const x`
-            const id_span = self.currentSpan();
-            _ = try self.parseSimpleIdentifier();
-            key = try self.ast.addNode(.{ .tag = .identifier_reference, .span = id_span, .data = .{ .string_ref = id_span } });
-            value = try self.ast.addNode(.{ .tag = .flow_match_binding_pattern, .span = id_span, .data = .{ .none = 0 } });
-        } else {
-            // key : subpattern — key 는 identifier/string/number/bigint
-            const k = self.current();
-            const key_span = self.currentSpan();
-            if (k == .identifier or k == .string_literal or k.isNumericLiteral() or k.isBigIntLiteral()) {
-                try self.advance();
-            } else break;
-            const key_tag: Tag = if (k == .string_literal) .string_literal else .identifier_reference;
-            key = try self.ast.addNode(.{ .tag = key_tag, .span = key_span, .data = .{ .string_ref = key_span } });
-            try self.expect(.colon);
-            value = try parseMatchPattern(self);
-        }
-        try self.scratch.append(self.allocator, try self.ast.addBinaryNode(
-            .flow_match_object_prop,
-            .{ .start = prop_start, .end = self.currentSpan().start },
-            key,
-            value,
-            0,
-        ));
-        if (!try self.eat(.comma)) break;
-        if (try self.ensureLoopProgress(guard_pos)) break;
-    }
-    try self.expect(.r_curly);
-    const list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
-    self.scratch.shrinkRetainingCapacity(scratch_top);
-    return try self.ast.addListNode(
-        .flow_match_object_pattern,
-        .{ .start = s.start, .end = self.currentSpan().start },
-        list,
-    );
-}
-
-/// array match pattern: `[ pat, pat, ...rest ]`.
-/// list = [pattern... , flow_match_rest?]
-fn parseMatchArrayPattern(self: *Parser) ParseError2!NodeIndex {
-    const s = self.currentSpan();
-    try self.expect(.l_bracket);
-    const scratch_top = self.saveScratch();
-    while (self.current() != .r_bracket and self.current() != .eof) {
-        const guard_pos = self.scanner.token.span.start;
-        if (self.current() == .dot3) {
-            try self.scratch.append(self.allocator, try parseMatchRestPattern(self));
-            break;
-        }
-        try self.scratch.append(self.allocator, try parseMatchPattern(self));
-        if (!try self.eat(.comma)) break;
-        if (try self.ensureLoopProgress(guard_pos)) break;
-    }
-    try self.expect(.r_bracket);
-    const list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
-    self.scratch.shrinkRetainingCapacity(scratch_top);
-    return try self.ast.addListNode(
-        .flow_match_array_pattern,
-        .{ .start = s.start, .end = self.currentSpan().start },
-        list,
-    );
-}
-
-/// rest pattern: `...` / `...const x`. flow_match_rest — data.none=1(binding,
-/// span=식별자) / 0(inexact marker, 수집 안 함).
-fn parseMatchRestPattern(self: *Parser) ParseError2!NodeIndex {
-    const s = self.currentSpan();
-    try self.expect(.dot3);
-    if (try tryConsumeMatchBinding(self)) {
-        const id_span = self.currentSpan();
-        _ = try self.parseSimpleIdentifier();
-        return try self.ast.addNode(.{ .tag = .flow_match_rest, .span = id_span, .data = .{ .none = 1 } });
-    }
-    return try self.ast.addNode(.{ .tag = .flow_match_rest, .span = s, .data = .{ .none = 0 } });
 }
 
 // ===== Flow enum (#2401) =====

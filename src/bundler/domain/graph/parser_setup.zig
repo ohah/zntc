@@ -62,7 +62,7 @@ pub fn init(
     //   .cjs → script (Node CommonJS — `import`/`export` 거부, top-level await 거부).
     //   .cts → module 유지 (TypeScript CJS — ESM 구문을 TS 가 module.exports 로 transpile.
     //          tsc 와 동일한 정책. configureForBundlerKind 가 이미 is_module=true 로 set).
-    //   .unknown → Unambiguous (낙관적 module + 에러 지연 → 파싱 후 resolveModuleKind 가 확정)
+    //   .unknown → Unambiguous (낙관적 module → 오류가 났고 모듈 구문도 없으면 script 로 다시 파싱)
     // .mjs/.mts/.ts/.tsx 는 configureForBundler 단계에서 이미 is_module=true.
     switch (module.def_format) {
         .cjs => {

@@ -12,8 +12,6 @@
 //! The AST metadata deliberately omits some syntax-specific children; export
 //! specifiers and decorator lists are added explicitly. Const and ambient enum
 //! initializers are skipped because their declarations have no runtime IIFE.
-//! Flow `match` needs contextual edges: value patterns are references, while
-//! wildcard and newly bound names are not.
 //! JSX names use `jsx_identifier`, a different tag, and are outside this API.
 
 const std = @import("std");
@@ -54,27 +52,21 @@ const Boundaries = enum { all, heritage_members, heritage_evaluation };
 fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries) error{OutOfMemory}![]NodeIndex {
     // Only subtree nodes enter this map. Repeating this walk for many loops
     // must not clear arrays proportional to the entire transformed AST.
-    // Bits: value visit, match-pattern visit, result emitted.
-    var states: std.AutoHashMapUnmanaged(u32, u8) = .empty;
-    defer states.deinit(allocator);
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(allocator);
 
     var result: std.ArrayList(NodeIndex) = .empty;
     errdefer result.deinit(allocator);
-    var stack: std.ArrayList(Edge) = .empty;
+    var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
-    var children: std.ArrayList(Edge) = .empty;
+    var children: std.ArrayList(NodeIndex) = .empty;
     defer children.deinit(allocator);
-    try stack.append(allocator, .{ .idx = root, .context = .value });
+    try stack.append(allocator, root);
 
-    while (stack.pop()) |edge| {
-        const idx = edge.idx;
+    while (stack.pop()) |idx| {
         if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
         const raw: u32 = @backingInt(idx);
-        const bit: u8 = if (edge.context == .value) 1 else 2;
-        const gop = try states.getOrPut(allocator, raw);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        if ((gop.value_ptr.* & bit) != 0) continue;
-        gop.value_ptr.* |= bit;
+        if ((try visited.getOrPut(allocator, raw)).found_existing) continue;
         const node = ast.nodes.items[raw];
         if (boundaries != .all) switch (node.tag) {
             .class_declaration, .class_expression => {
@@ -85,12 +77,7 @@ fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIn
             else => {},
         };
         if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier) {
-            const is_wildcard = edge.context == .match_pattern and
-                std.mem.eql(u8, ast.identifierNameText(node), "_");
-            if (!is_wildcard and (gop.value_ptr.* & 4) == 0) {
-                try result.append(allocator, idx);
-                gop.value_ptr.* |= 4;
-            }
+            try result.append(allocator, idx);
             continue;
         }
         if (isTypeOnly(node.tag) or node.tag == .import_declaration or
@@ -108,12 +95,7 @@ fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIn
         var it = ast_walk.children(ast, node);
         while (it.next()) |child| {
             const slot = it.cursor - 1;
-            if (acceptChild(ast, node, slot, child)) {
-                try children.append(allocator, .{
-                    .idx = child,
-                    .context = childContext(node.tag, slot),
-                });
-            }
+            if (acceptChild(ast, node, slot, child)) try children.append(allocator, child);
         }
         try appendExtraEdges(ast, node, &children, allocator);
         var i = children.items.len;
@@ -123,20 +105,6 @@ fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIn
         }
     }
     return result.toOwnedSlice(allocator);
-}
-
-const Context = enum { value, match_pattern };
-const Edge = struct { idx: NodeIndex, context: Context };
-
-fn childContext(tag: Node.Tag, slot: u32) Context {
-    return switch (tag) {
-        .flow_match_arm, .flow_match_guard_pattern => if (slot == 0) .match_pattern else .value,
-        .flow_match_as_pattern, .flow_match_or_pattern, .flow_match_object_pattern, .flow_match_array_pattern, .flow_match_object_prop => .match_pattern,
-        .flow_match_instance_pattern => if (slot == 0) .value else .match_pattern,
-        // Generic expression nodes inside patterns evaluate their children as
-        // values. In particular `obj[_]` is a value expression, not wildcard.
-        else => .value,
-    };
 }
 
 pub fn isTypeOnly(tag: Node.Tag) bool {
@@ -216,8 +184,7 @@ fn acceptChild(ast: *const Ast, parent: Node, slot: u32, child: NodeIndex) bool 
     if (child.isNone() or @backingInt(child) >= ast.nodes.items.len) return false;
     return switch (parent.tag) {
         .object_property => slot != 0 or parent.data.binary.right.isNone() or isComputed(ast, child),
-        .binding_property, .assignment_target_property_property, .flow_match_object_prop => slot != 0 or isComputed(ast, child),
-        .flow_match_as_pattern => slot != 1,
+        .binding_property, .assignment_target_property_property => slot != 0 or isComputed(ast, child),
         // Shorthand target's left is the write; right is its default value.
         .assignment_target_property_identifier => true,
         .method_definition, .property_definition, .accessor_property => slot != 0 or isComputed(ast, child),
@@ -240,8 +207,7 @@ fn appendExtraList(
     e: u32,
     start_off: u32,
     len_off: u32,
-    context: Context,
-    out: *std.ArrayList(Edge),
+    out: *std.ArrayList(NodeIndex),
     allocator: std.mem.Allocator,
 ) error{OutOfMemory}!void {
     const extra = ast.extra_data.items;
@@ -249,13 +215,13 @@ fn appendExtraList(
     const start = extra[e + start_off];
     const len = extra[e + len_off];
     if (start > extra.len or len > extra.len - start) return;
-    for (extra[start .. start + len]) |raw| try out.append(allocator, .{ .idx = @fromBackingInt(@intCast(raw)), .context = context });
+    for (extra[start .. start + len]) |raw| try out.append(allocator, @fromBackingInt(@intCast(raw)));
 }
 
 fn appendExtraEdges(
     ast: *const Ast,
     node: Node,
-    out: *std.ArrayList(Edge),
+    out: *std.ArrayList(NodeIndex),
     allocator: std.mem.Allocator,
 ) error{OutOfMemory}!void {
     switch (node.tag) {
@@ -267,21 +233,13 @@ fn appendExtraEdges(
             if (e < extra.len and extra.len - e >= 4 and
                 @as(NodeIndex, @fromBackingInt(@intCast(extra[e + 3]))).isNone())
             {
-                try appendExtraList(ast, e, 1, 2, .value, out, allocator);
+                try appendExtraList(ast, e, 1, 2, out, allocator);
             }
         },
-        .class_declaration, .class_expression => try appendExtraList(ast, node.data.extra, ast_mod.ClassExtra.deco_start, ast_mod.ClassExtra.deco_len, .value, out, allocator),
-        .method_definition => try appendExtraList(ast, node.data.extra, ast_mod.MethodExtra.deco_start, ast_mod.MethodExtra.deco_len, .value, out, allocator),
-        .property_definition, .accessor_property => try appendExtraList(ast, node.data.extra, ast_mod.PropertyExtra.deco_start, ast_mod.PropertyExtra.deco_len, .value, out, allocator),
-        .formal_parameter => try appendExtraList(ast, node.data.extra, ast_mod.FormalParameterExtra.deco_start, ast_mod.FormalParameterExtra.deco_len, .value, out, allocator),
-        .flow_match_expression => {
-            const e = node.data.extra;
-            const extra = ast.extra_data.items;
-            if (e < extra.len and extra.len - e >= 3) {
-                try out.append(allocator, .{ .idx = @fromBackingInt(@intCast(extra[e])), .context = .value });
-                try appendExtraList(ast, e, 1, 2, .value, out, allocator);
-            }
-        },
+        .class_declaration, .class_expression => try appendExtraList(ast, node.data.extra, ast_mod.ClassExtra.deco_start, ast_mod.ClassExtra.deco_len, out, allocator),
+        .method_definition => try appendExtraList(ast, node.data.extra, ast_mod.MethodExtra.deco_start, ast_mod.MethodExtra.deco_len, out, allocator),
+        .property_definition, .accessor_property => try appendExtraList(ast, node.data.extra, ast_mod.PropertyExtra.deco_start, ast_mod.PropertyExtra.deco_len, out, allocator),
+        .formal_parameter => try appendExtraList(ast, node.data.extra, ast_mod.FormalParameterExtra.deco_start, ast_mod.FormalParameterExtra.deco_len, out, allocator),
         else => {},
     }
 }
@@ -458,45 +416,6 @@ test "#4819 reference walk: original Flow match subject, value patterns, guard a
         "const out = match (subject) { Choice[computed] => bodyRef, _ => fallbackRef };",
         &.{ "subject", "Choice", "computed", "bodyRef", "fallbackRef" },
     );
-}
-
-test "#4819 reference walk: original Flow match bindings are positions only where used" {
-    try expectFlowNames(
-        "const out = match (subject) { const bound if (guardRef) => bound + outer, _ => fallback };",
-        &.{ "subject", "guardRef", "bound", "outer", "fallback" },
-    );
-    try expectFlowNames(
-        "const out = match (subject) { valuePattern as alias => alias + outer, _ => fallback };",
-        &.{ "subject", "valuePattern", "alias", "outer", "fallback" },
-    );
-    try expectFlowNames(
-        "const out = match (subject) { Ctor {kind: valuePattern, nested: [const inner, ...const rest]} if (guardRef) => inner + rest + bodyRef, _ => fallback };",
-        &.{ "subject", "Ctor", "valuePattern", "guardRef", "inner", "rest", "bodyRef", "fallback" },
-    );
-    try expectFlowNames(
-        "const out = match (subject) { _ => _, };",
-        &.{ "subject", "_" },
-    );
-
-    // A leaf first seen as a wildcard can be reused as a value. Contextual
-    // visited bits must not hide that value position.
-    var scanner = try Scanner.init(std.testing.allocator, "const out = match (subject) { _ => 0 }; ");
-    defer scanner.deinit();
-    var parser = Parser.init(std.testing.allocator, &scanner);
-    defer parser.deinit();
-    parser.is_flow = true;
-    _ = try parser.parse();
-    for (parser.ast.nodes.items) |*node| {
-        if (node.tag == .flow_match_arm) {
-            node.data.binary.right = node.data.binary.left;
-            break;
-        }
-    }
-    const ast = &parser.ast;
-    const root: NodeIndex = @fromBackingInt(@intCast(@as(u32, @intCast(ast.nodes.items.len - 1))));
-    const refs = try collectIdentifierReferences(std.testing.allocator, ast, root);
-    defer std.testing.allocator.free(refs);
-    try std.testing.expectEqual(@as(usize, 2), refs.len);
 }
 
 test "#4819 reference walk: value Reference node set matches analyzer on resolved loop-like body" {

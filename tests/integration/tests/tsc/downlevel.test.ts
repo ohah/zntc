@@ -1238,14 +1238,14 @@ class A {
       );
     });
     test('asyncArrowFunction2_es5', async () => {
-      await expectError(
+      await expectPass(
         `var f = (await) => {
 }`,
         ['--target=es5'],
       );
     });
     test('asyncArrowFunction3_es5', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         ['--target=es5'],
@@ -1259,7 +1259,7 @@ class A {
       );
     });
     test('asyncArrowFunction5_es5', async () => {
-      await expectPass(
+      await expectError(
         `
 var foo = async (await): Promise<void> => {
 }`,
@@ -1930,7 +1930,7 @@ const f5 = async str => {
       );
     });
     test('asyncFunctionDeclaration3_es5', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         ['--target=es5'],
@@ -1968,7 +1968,7 @@ const f5 = async str => {
       );
     });
     test('asyncFunctionDeclaration8_es5', async () => {
-      await expectError(`var v = { [await]: foo }`, ['--target=es5']);
+      await expectPass(`var v = { [await]: foo }`, ['--target=es5']);
     });
     test('asyncFunctionDeclaration9_es5', async () => {
       await expectError(
@@ -2030,14 +2030,14 @@ var foo = async (): Promise<void> => {
       );
     });
     test('asyncArrowFunction2_es6', async () => {
-      await expectError(
+      await expectPass(
         `var f = (await) => {
 }`,
         [],
       );
     });
     test('asyncArrowFunction3_es6', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         [],
@@ -2051,7 +2051,7 @@ var foo = async (): Promise<void> => {
       );
     });
     test('asyncArrowFunction5_es6', async () => {
-      await expectPass(
+      await expectError(
         `
 var foo = async (await): Promise<void> => {
 }`,
@@ -3124,7 +3124,7 @@ async function fn19() { await thenable; } // error
       );
     });
     test('asyncFunctionDeclaration3_es6', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         [],
@@ -3162,7 +3162,7 @@ async function fn19() { await thenable; } // error
       );
     });
     test('asyncFunctionDeclaration8_es6', async () => {
-      await expectError(`var v = { [await]: foo }`, []);
+      await expectPass(`var v = { [await]: foo }`, []);
     });
     test('asyncFunctionDeclaration9_es6', async () => {
       await expectError(
@@ -3287,14 +3287,14 @@ var foo = async (): Promise<void> => {
       );
     });
     test('asyncArrowFunction2_es2017', async () => {
-      await expectError(
+      await expectPass(
         `var f = (await) => {
 }`,
         [],
       );
     });
     test('asyncArrowFunction3_es2017', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         [],
@@ -3308,7 +3308,7 @@ var foo = async (): Promise<void> => {
       );
     });
     test('asyncArrowFunction5_es2017', async () => {
-      await expectPass(
+      await expectError(
         `
 var foo = async (await): Promise<void> => {
 }`,
@@ -3992,7 +3992,7 @@ async function f() {
       );
     });
     test('asyncFunctionDeclaration3_es2017', async () => {
-      await expectError(
+      await expectPass(
         `function f(await = await) {
 }`,
         [],
@@ -4030,7 +4030,7 @@ async function f() {
       );
     });
     test('asyncFunctionDeclaration8_es2017', async () => {
-      await expectError(`var v = { [await]: foo }`, []);
+      await expectPass(`var v = { [await]: foo }`, []);
     });
     test('asyncFunctionDeclaration9_es2017', async () => {
       await expectError(

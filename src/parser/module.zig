@@ -19,6 +19,7 @@ const Span = token_mod.Span;
 const Parser = @import("parser.zig").Parser;
 const ParseError2 = @import("parser.zig").ParseError2;
 const binding_mod = @import("binding.zig");
+const flow = @import("flow.zig");
 const scan_results_mod = @import("scan_results.zig");
 const ast_walk = @import("ast_walk.zig");
 const import_scanner = @import("../bundler/domain/dependency/import_scanner.zig");
@@ -304,7 +305,8 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
     if (self.current() == .kw_defer or self.current() == .kw_source) {
         const next = try self.peekNextKind();
         // defer/source 뒤에 from 또는 , 가 오면 default import (defer가 binding name)
-        if (next != .kw_from and next != .comma) {
+        // `import source = require("a")` 의 source 도 이름이다.
+        if (next != .kw_from and next != .comma and next != .eq) {
             phase = if (self.current() == .kw_defer) .defer_ else .source;
             try self.advance(); // skip defer/source
         }
@@ -371,8 +373,17 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
             try self.advance(); // skip name
             try self.advance(); // skip =
             // require('y') 또는 Namespace.Member
+            const scanned_records = self.scan_import_records.items.len;
+            const scan_result = self.scan_result;
             const value = try self.parseAssignmentExpression();
             _ = try self.eat(.semicolon);
+            // `import type X = require("a")` 는 모듈을 읽지 않는다. 이름만 남긴다.
+            if (is_type_only) {
+                self.scan_import_records.shrinkRetainingCapacity(scanned_records);
+                self.scan_result = scan_result;
+                if (!self.in_namespace) try self.ast.type_only_binding_names.put(self.ast.allocator, self.ast.getText(name_span), {});
+                return NodeIndex.none;
+            }
             return try self.ast.addNode(.{
                 .tag = .ts_import_equals_declaration,
                 .span = .{ .start = start, .end = self.currentSpan().start },
@@ -402,6 +413,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
         const next = try self.peekNextKind();
         if (next == .comma or next == .kw_from) {
             const spec_span = self.currentSpan();
+            if (!is_type_only) try checkImportedName(self, spec_span);
             try self.advance();
             const spec = try self.ast.addNode(.{
                 .tag = .import_default_specifier,
@@ -472,7 +484,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
         try self.advance(); // skip {
         while (self.current() != .r_curly and self.current() != .eof) {
             const loop_guard_pos = self.scanner.token.span.start;
-            const spec = try parseImportSpecifier(self);
+            const spec = try parseImportSpecifier(self, is_type_only);
             try self.scratch.append(self.allocator, spec);
             if (!try self.eat(.comma)) break;
 
@@ -513,7 +525,20 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
     );
 }
 
-fn parseImportSpecifier(self: *Parser) ParseError2!NodeIndex {
+/// 들여온 이름은 모듈의 최상위 변수다. 모듈은 언제나 strict 라서 `let` 이나 `static` 도 쓸 수 없다.
+fn checkImportedName(self: *Parser, span: Span) ParseError2!void {
+    const text = self.resolveIdentifierText(span);
+    if (std.mem.eql(u8, text, "eval") or std.mem.eql(u8, text, "arguments")) {
+        try self.addErrorCode(span, "Assignment to 'eval' or 'arguments' is not allowed in strict mode", .assignment_eval_arguments_strict);
+        return;
+    }
+    const word = token_mod.keywords.get(text) orelse return;
+    if (word.isReservedKeyword() or word.isLiteralKeyword() or word.isStrictModeReserved())
+        try self.addErrorCode(span, "Reserved word cannot be used as identifier", .reserved_word_identifier);
+}
+
+/// `in_type_import`: `import type { … }` 안이면 이름이 지워지므로 예약어도 된다.
+fn parseImportSpecifier(self: *Parser, in_type_import: bool) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
 
     // inline type import: import { type Config } from './config'
@@ -585,6 +610,10 @@ fn parseImportSpecifier(self: *Parser) ParseError2!NodeIndex {
     {
         // string literal without `as` — binding 이름이 없으므로 에러
         try self.addErrorCode(self.ast.getNode(imported).span, "String literal in import specifier requires 'as' binding", .import_string_requires_as);
+    }
+    if (is_type_only == 0 and !in_type_import and !local.isNone()) {
+        const local_node = self.ast.getNode(local);
+        if (local_node.tag != .string_literal) try checkImportedName(self, local_node.span);
     }
 
     return try self.ast.addNode(.{
@@ -665,6 +694,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                 break :blk try self.parseDefaultExportClass(all_decorators);
             },
             else => blk: {
+                if (self.is_flow) if (try flow.parseDefaultExportedDeclaration(self)) |declaration| break :blk declaration;
                 // export default interface Foo {} — TS 전용, 런타임에 제거
                 if (self.current() == .kw_interface) {
                     const iface_idx = try self.parseTsInterfaceDeclaration();

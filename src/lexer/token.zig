@@ -382,6 +382,12 @@ pub const Kind = enum(u8) {
         return self == .identifier or (self.isKeyword() and !self.isReservedKeyword());
     }
 
+    /// 이름 자리에 올 수 있는 토큰인지. `let`·`static` 처럼 strict 코드에서만 예약된 단어도
+    /// 이름으로 읽고, 쓸 수 없는 자리였다는 오류는 이름을 읽는 쪽이 낸다.
+    pub fn canStartName(self: Kind) bool {
+        return self.canBeBindingName() and !self.isLiteralKeyword();
+    }
+
     /// class/interface 선언 이름(BindingIdentifier) 자리에 올 수 있는 토큰인지
     /// — babel `@babel/parser` flow 와 동일: `.identifier`, 비-strict-reserved
     /// contextual keyword(`of`/`async`/`from`/`type` 등), 그리고 Flow 가
@@ -467,6 +473,8 @@ pub const Kind = enum(u8) {
             .kw_defer,
             .kw_using,
             .kw_let,
+            // 스크립트에서는 식별자 → division. await 식의 정규식은 파서가 다시 읽는다.
+            .kw_await,
             // strict mode reserved도 non-strict에서 식별자 → division
             .kw_implements,
             .kw_interface,
