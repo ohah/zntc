@@ -1573,10 +1573,12 @@ pub fn buildMetadataForAstWithHolderReservations(
                             if (cib.kind == .namespace and std.mem.eql(u8, cib.local_name, export_local)) {
                                 // namespace import → 인라인 객체로 처리
                                 const imp_sym = importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index) orelse break;
-                                const ns_target_mod = if (cib.import_record_index < cmod2_ptr.import_records.len)
-                                    @backingInt(cmod2_ptr.import_records[cib.import_record_index].resolved)
-                                else
-                                    break;
+                                if (cib.import_record_index >= cmod2_ptr.import_records.len) break;
+                                // The namespace of a package outside the bundle is the provider's
+                                // own import; there are no exports to build an object from.
+                                const ns_target = cmod2_ptr.import_records[cib.import_record_index].resolved;
+                                if (ns_target.isNone()) break;
+                                const ns_target_mod = @backingInt(ns_target);
                                 const inline_name = try self.registerNamespaceRewrites(
                                     &ns_rewrite_list,
                                     &ns_inline_list,
@@ -1694,6 +1696,11 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try owned_nested_renames.append(self.allocator, rename_value);
                         rename_owned_by_list = true;
                         try renames.put(self.allocator, sym_idx, rename_value);
+                        if (lazy_prefix and ns_inline_target_name != null) {
+                            for (ns_inline_list.items) |*entry| {
+                                if (entry.symbol_id != null and entry.symbol_id.? == sym_idx) entry.initialized_at_use = true;
+                            }
+                        }
                     } else {
                         try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, rename_value);
                     }
@@ -2101,7 +2108,7 @@ pub fn buildMetadataForAstWithHolderReservations(
     for (ns_inline_list.items) |entry| {
         const sid = entry.symbol_id orelse continue;
         const rename = renames.get(sid) orelse return error.MissingNamespaceInlineObjectRename;
-        if (!std.mem.eql(u8, rename, entry.var_name)) return error.InvalidNamespaceInlineObjectRename;
+        if (!entry.isWrittenAs(rename)) return error.InvalidNamespaceInlineObjectRename;
     }
     const ns_result = blk: {
         var ns_scope = profile.begin(.metadata_finalize_ns);

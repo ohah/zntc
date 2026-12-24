@@ -1297,7 +1297,9 @@ pub fn emitWithTreeShaking(
         collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
         const code = results[i].code orelse continue;
-        if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null)
+        // A wrapped module only defines its factory here. The names must be in place before
+        // the first body that runs, which is that of an unwrapped module.
+        if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null and m.wrap_kind == .none)
             return error.MissingDefaultNameHelperInitialization;
 
         // Metro 는 factory 정의를 먼저 등록하고 append script 에서 runBeforeMainModule 을

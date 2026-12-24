@@ -128,6 +128,16 @@ pub const LinkingMetadata = struct {
             /// shared bundle preamble 경로에서 이 entry 가 참조하는 source module.
             /// null이면 기존 per-module preamble/declaration-only entry.
             shared_target_mod_idx: ?u32 = null,
+            /// The use site first runs the initializers of the modules behind the object:
+            /// `(init_a(), X_ns)` instead of `X_ns`.
+            initialized_at_use: bool = false,
+
+            /// Whether `rename`, the text written for the symbol, still yields this object.
+            pub fn isWrittenAs(self: *const Entry, rename: []const u8) bool {
+                if (!self.initialized_at_use) return std.mem.eql(u8, rename, self.var_name);
+                return std.mem.startsWith(u8, rename, "(") and std.mem.endsWith(u8, rename, ")") and
+                    std.mem.endsWith(u8, rename[0 .. rename.len - 1], self.var_name);
+            }
         };
 
         pub fn get(self: *const NsInlineObjects, sym_id: u32) ?*const Entry {

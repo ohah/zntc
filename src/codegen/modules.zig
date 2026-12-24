@@ -710,7 +710,7 @@ pub fn tryEmitNsVarAssignment(self: anytype, def_name: []const u8, inner: NodeIn
     const sid = self.resolveSymbolId(inner, md) orelse return false;
     const entry = md.ns_inline_objects.get(sid) orelse return false;
     const inline_name = md.renames.get(sid) orelse return error.MissingNamespaceInlineObjectRename;
-    if (!std.mem.eql(u8, inline_name, entry.var_name)) return error.InvalidNamespaceInlineObjectRename;
+    if (!entry.isWrittenAs(inline_name)) return error.InvalidNamespaceInlineObjectRename;
 
     if (!self.options.esm_var_assign_only) try self.write(if (self.options.pm_cjs_native_default) "const " else "var ");
     try self.write(def_name);
