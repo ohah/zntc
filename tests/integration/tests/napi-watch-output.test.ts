@@ -23,6 +23,7 @@ import {
   type WatchRebuildEvent,
 } from '../../../packages/core/index';
 import { createFixture, runNode } from './helpers';
+import { decodeMappings, lookupMapping } from './sourcemap-helpers';
 
 function source(value: string) {
   return `import "./style.css"; export const marker = "${value}";`;
@@ -812,6 +813,21 @@ describe('NAPI watch output publication', () => {
     expect(ready.outputError).toBeUndefined();
     expectPublished(await rebuild(source('RECOVERED')), 'bundle.js');
     rmdirSync(mapPath);
+  });
+
+  test('the source map of an update points at the lines of the file', async () => {
+    await start({ devMode: true, collectModuleCodes: true, sourcemap: true });
+    const { updates } = await rebuild(`\n\n${source('MOVED')}\nexport const last = 'LAST_LINE';`);
+    const { id, code } = updates!.find((update) => update.code.includes('MOVED'))!;
+    const mappings = decodeMappings(JSON.parse(handle!.getHmrSourceMap(id)!).mappings);
+    const lines = code.split('\n');
+    for (const [text, srcLine] of [
+      ['MOVED', 2],
+      ['LAST_LINE', 3],
+    ] as const) {
+      const line = lines.findIndex((other) => other.includes(text));
+      expect(lookupMapping(mappings, line, lines[line]!.indexOf(text))?.srcLine).toBe(srcLine);
+    }
   });
 
   test('unpublished HMR updates cannot replace the last served source maps', async () => {

@@ -1571,9 +1571,7 @@ pub fn emitWithTreeShaking(
 
             // 모듈별 standalone sourcemap (Issue #1248): HMR 클라이언트가 전체 번들
             // sourcemap을 재처리하지 않고 변경 모듈만 매핑할 수 있게 한다.
-            // 위 hmr_code preamble은 항상 정확히 2줄 — IIFE 시작 + var alias 줄.
             // eager 는 stack 유지. lazy (Issue #1727) 는 return 직전 heap 으로 얕은 복사 이동.
-            const HMR_PREAMBLE_LINES: u32 = 2;
             var module_map: ?[]const u8 = null;
             var module_sm_builder: ?*SourceMap.SourceMapBuilder = null;
             if (options.sourcemap.enable) {
@@ -1588,7 +1586,7 @@ pub fn emitWithTreeShaking(
                         .source = m.ownSource(),
                         .maps = copied_mappings orelse moved_mappings.items,
                         .module_names = results[i].names,
-                        .start = .{ .line = HMR_PREAMBLE_LINES },
+                        .start = .{ .line = hmr_preamble_lines },
                         .sources_content = options.sourcemap.sources_content,
                         .pre_lines = 0, // HMR preamble path 는 region marker 없음
                         .total_code_lines = @intCast(std.mem.count(u8, code_after_rewrite, "\n")),
@@ -2041,6 +2039,9 @@ pub fn devUrl(allocator: std.mem.Allocator, options: *const EmitOptions, hmr_nam
     if (!options.dev_mode or !options.collect_module_codes or options.code_splitting or options.platform != .browser) return null;
     return try std.fmt.allocPrint(allocator, "{s}.__zntc_url", .{hmr_names.global});
 }
+
+/// The lines that `wrapDevModuleCode` puts before a module.
+const hmr_preamble_lines = 3;
 
 /// dev HMR per-module code wrap: IIFE + 런타임 헬퍼 로컬 alias.
 /// `__zntc_apply_update` 가 eval 하는 단위. 단일 번들(emitWithTreeShaking)과
