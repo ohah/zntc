@@ -403,6 +403,12 @@ pub fn registerNamespaceRewrites(
         }
     }
 
+    // What the members of a namespace that is an exports object are read from, where no variable has them.
+    const exports_object: ?[]const u8 = if (self.exportsAreNamespace(target_mod_idx))
+        try ownExportsNamespace(self, target_mod_idx, owned_rewrite_values)
+    else
+        null;
+
     // (#3982) 2+ `export *` 소스가 있는 barrel 만 ambiguity 검사(흔한 0~1 star 는 비용 0).
     const ambiguity_possible = self.starReExportCount(@fromBackingInt(@intCast(target_mod_idx))) >= 2;
 
@@ -414,6 +420,7 @@ pub fn registerNamespaceRewrites(
         };
         if (is_shadow) {
             has_shadow = true;
+            if (exports_object) |object| try mapToExportsMember(self, &inner_map, object, exp.exported, owned_rewrite_values);
             continue;
         }
         // (#3982) 같은 이름이 2+ distinct star 소스에서 도달하면 ESM spec 상 ambiguous —
@@ -448,7 +455,9 @@ pub fn registerNamespaceRewrites(
                     continue;
                 }
             }
-            const ns_var = if (ns_target_to_var.get(target)) |cached|
+            const ns_var = if (self.exportsAreNamespace(target) and self.readsNamespaceObject(importer_mod_idx, target))
+                try ownExportsNamespace(self, target, owned_rewrite_values)
+            else if (ns_target_to_var.get(target)) |cached|
                 cached
             else blk: {
                 if (self.readsNamespaceObject(importer_mod_idx, target)) {
@@ -459,6 +468,7 @@ pub fn registerNamespaceRewrites(
                 // The importer uses the outer namespace as a whole, so it has that object to read from.
                 if (self.ns_preamble_chunked and !self.dev_mode) {
                     has_shadow = true;
+                    if (exports_object) |object| try mapToExportsMember(self, &inner_map, object, exp.exported, owned_rewrite_values);
                     continue;
                 }
                 const fresh = try holder_reservations.allocate(self.allocator, self.getModule(importer_mod_idx).?.path, self.getModule(target).?.path);
@@ -520,7 +530,9 @@ pub fn registerNamespaceRewrites(
     // 후자의 경우 codegen fallback 이 namespace 객체 access 로 emit 할 수 있도록 객체가 필요.
     var inline_name: ?[]const u8 = null;
     if (force_inline or has_shadow) {
-        if (self.readsNamespaceObject(importer_mod_idx, target_mod_idx)) {
+        if (exports_object) |object| {
+            inline_name = object;
+        } else if (self.readsNamespaceObject(importer_mod_idx, target_mod_idx)) {
             inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, &seen_exports, holder_reservations);
         } else {
             // 비-shared 경로 — importer self-preamble(= importer 청크) 이 emitter.
@@ -673,8 +685,36 @@ fn declareNestedNamespaces(self: *const Linker, target: u32) WrapperNameError!vo
     }
     try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target)), 0);
     for (exports.items) |pair| if (nestedNamespace(self, target, pair)) |nested| {
-        _ = try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)));
+        if (!self.exportsAreNamespace(nested)) _ = try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)));
     };
+}
+
+/// The text that reads the namespace of `target`. `owned` keeps it when it is not a variable.
+pub fn namespaceRead(self: *const Linker, target: u32, owned: *std.ArrayListUnmanaged([]const u8)) WrapperNameError![]const u8 {
+    if (self.exportsAreNamespace(target)) return ownExportsNamespace(self, target, owned);
+    return ensureSharedNsVar(self, @fromBackingInt(@intCast(target)));
+}
+
+fn mapToExportsMember(
+    self: *const Linker,
+    map: *std.StringHashMapUnmanaged([]const u8),
+    object: []const u8,
+    member: []const u8,
+    owned: *std.ArrayListUnmanaged([]const u8),
+) WrapperNameError!void {
+    const key = try std.json.Stringify.valueAlloc(self.allocator, member, .{});
+    defer self.allocator.free(key);
+    const text = try std.fmt.allocPrint(self.allocator, "{s}[{s}]", .{ object, key });
+    errdefer self.allocator.free(text);
+    try owned.append(self.allocator, text);
+    try map.put(self.allocator, member, text);
+}
+
+fn ownExportsNamespace(self: *const Linker, target: u32, owned: *std.ArrayListUnmanaged([]const u8)) WrapperNameError![]const u8 {
+    const text = try self.allocExportsNamespace(target);
+    errdefer self.allocator.free(text);
+    try owned.append(self.allocator, text);
+    return text;
 }
 
 /// The module whose shared object the member `pair` is, for an object that is written in the file
@@ -1355,7 +1395,7 @@ pub fn buildInlineObjectStr(
         const variable = if (importedNamespace(self, emitter_mod_idx, target_mod_idx, exp)) |name|
             name
         else if (nestedNamespace(self, emitter_mod_idx, exp)) |nested|
-            try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)))
+            try namespaceRead(self, nested, &owned_member_exprs)
         else
             null;
         if (variable) |name| {

@@ -1769,6 +1769,13 @@ fn readNamespaceObject(
 ) !void {
     const home = chunk_graph.getModuleChunk(target);
     if (home.isNone() or !try @constCast(lnk).addNamespaceReader(.{ .chunk = chunk.index, .target = target })) return;
+    if (lnk.exportsAreNamespace(target.toU32())) {
+        if (home == chunk.index) return;
+        const owner = lnk.graph.getModule(target) orelse return error.InvalidWrapperEdge;
+        for ([_]wrapper.Role{ .esm_init, .esm_namespace }) |role|
+            try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, home, owner, role, false);
+        return;
+    }
     // computeCrossChunkLinks 가 namespace 메타데이터보다 먼저 도는 timing
     // seam — ensureSharedNsVar 가 선제 materialize. 상세는 그 doc 참조.
     const ns_var = try lnk.ensureSharedNsVar(target);
@@ -1815,7 +1822,7 @@ fn shareNamespaceObjects(
                 const whole = binding.namespace_used_properties == null or for (module.export_bindings) |exported| {
                     if (exported.symbol.isValid() and exported.symbol.eql(binding.local_symbol)) break true;
                 } else false;
-                if (whole and own_objects)
+                if (whole and own_objects and !lnk.exportsAreNamespace(target.toU32()))
                     try readInnerNamespaces(allocator, chunk_graph, graph, chunk, &seen_static, lnk, target)
                 else if (whole)
                     try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, target);

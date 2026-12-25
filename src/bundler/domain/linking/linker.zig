@@ -5884,6 +5884,22 @@ pub const Linker = struct {
         return self.format == .cjs and !self.graph.preserve_modules and !self.useDevModuleRegistry();
     }
 
+    /// Whether the exports object of the module is its namespace for every reader, because
+    /// `import * as` reads that one. Other modules have an object of their own.
+    pub fn exportsAreNamespace(self: *const Linker, target: u32) bool {
+        if (self.format != .cjs or self.useDevModuleRegistry()) return false;
+        const module = self.getModule(target) orelse return false;
+        return module.wrap_kind == .esm;
+    }
+
+    /// Reads that object behind a file that only passes it on, and so does not run the module.
+    pub fn allocExportsNamespace(self: *const Linker, target: u32) ![]const u8 {
+        const module = self.getModule(target) orelse return error.MissingWrapperSymbol;
+        const init_name = module.getInitName(&self.rename_table) orelse return error.MissingWrapperSymbol;
+        const exports_name = module.getExportsName(&self.rename_table) orelse return error.MissingWrapperSymbol;
+        return std.fmt.allocPrint(self.allocator, "({s}(),{s})", .{ init_name, exports_name });
+    }
+
     /// Whether a CommonJS consumer in another file must read `export_name` of a
     /// lazily initialized ES module through that module's namespace object.
     /// Copying the value would freeze an export that its module assigns again.

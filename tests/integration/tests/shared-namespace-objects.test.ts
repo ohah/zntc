@@ -40,7 +40,9 @@ const mains: Record<string, string> = {
   'a file that require() reads':
     "Promise.all([import('./read.cjs'), import('./two.js')]).then(([{ default: a }, b]) => console.log(a.inner().date(), Object.keys(a.whole()).sort().join(), a.inner() === b.inner(), a.whole() === b.whole()));",
   'a file that require() reads next to import *':
-    "import a from './read.cjs'; import * as iso from './iso.js'; import('./two.js').then((b) => console.log(a.inner() === iso, b.inner() === iso, a.whole().iso === iso, iso.time()));",
+    "import a from './read.cjs'; import * as iso from './iso.js'; import('./two.js').then((b) => console.log(a.inner() === iso, b.inner() === iso, a.whole().iso === iso, Object(iso).time()));",
+  'a wrapped file behind files that pass it on':
+    "import { z } from './index.js'; import a from './read.cjs'; globalThis.later = () => require('./all.js'); console.log(Object(z).iso.time(), z.date(), z.iso.date(), a.whole() === z, Object.keys(Object(z)).sort().join());",
   'two files that export each other':
     "import * as left from './left.js'; const all = Object(left); console.log(all.right.left === all, all.right.left.right.side, all.side);",
 };

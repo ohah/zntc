@@ -1663,7 +1663,9 @@ pub fn buildMetadataForAstWithHolderReservations(
             // minify_identifiers 로 로컬이 `n` 으로 mangle 되면 `second` 는 자유 변수가 되어
             // 런타임 `ReferenceError` (빌드·파싱은 통과). 형제 호출부(cjs_interop / entry
             // exports)는 이미 `isCrossChunkConsumer` 로 게이트한다 — 여기만 빠져 있었다.
-            var effective_target_role: Linker.ConsumerImportRole = .binding;
+            // `(init_x(),exports_x)` of a wrapped module, or the variable of the object.
+            const reads_exports = if (ns_inline_target_name) |text| text[0] == '(' else false;
+            var effective_target_role: Linker.ConsumerImportRole = if (reads_exports) .namespace_member_expression else .binding;
             const effective_target = if (live_target) |live| live else if (ns_inline_target_name) |inline_name| inline_name else if (resolved) |rb| blk_eff: {
                 const canon_mi = @backingInt(rb.canonical.module_index);
                 if (!self.isCrossChunkConsumer(module_index, canon_mi)) break :blk_eff target_name;
@@ -1844,7 +1846,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // The name of a namespace read from the exports object is the variable of its
                     // own module. An assignment here would replace it. The object that chunks share is
                     // imported or declared already, and a second declaration is a SyntaxError.
-                    if (!has_namespace or self.readsThroughDevExports(tmod) or shared_namespaces.contains(tidx) or (self.tree_shaker_active and !tmod.is_included)) {
+                    if (!has_namespace or self.readsThroughDevExports(tmod) or shared_namespaces.contains(tidx) or
+                        self.exportsAreNamespace(tidx) or (self.tree_shaker_active and !tmod.is_included))
+                    {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
                 }
@@ -2450,7 +2454,7 @@ pub fn buildFinalExports(
                 continue;
             }
             if (p.ns_target_mod) |nt| {
-                const ns_var = try self.ensureSharedNsVar(@fromBackingInt(@intCast(nt)));
+                const ns_var = try @import("shared_namespace.zig").namespaceRead(self, @intCast(nt), owned_strings);
                 entries.appendAssumeCapacity(.{ .local = ns_var, .exported = p.exported });
                 continue;
             }
