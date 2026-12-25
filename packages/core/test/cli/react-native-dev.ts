@@ -71,6 +71,19 @@ describe('CLI: dev --platform=react-native (#2605 PR #J)', () => {
       expect(stdout).not.toContain('[ios]');
       expect(await load('ios')).toContain('for ios');
 
+      // LogBox asks for the source of every frame. The package has to bring a source map reader.
+      const text = await load('ios');
+      const line = text.split('\n').findIndex((code) => code.includes('"for ios"')) + 1;
+      const file = `http://127.0.0.1:${port}/index.bundle?platform=ios`;
+      const frame = { file, lineNumber: line, column: 0, methodName: 'global' };
+      const response = await fetch(`http://127.0.0.1:${port}/symbolicate?platform=ios`, {
+        method: 'POST',
+        body: JSON.stringify({ stack: [frame] }),
+      });
+      const { stack, codeFrame } = await response.json();
+      expect(stack[0].file).toEndWith('/plain/index.ios.js');
+      expect(codeFrame.content).toBe('console.log("for ios");');
+
       const second = runCli(['dev', '--platform=react-native', `--port=${port}`], { cwd: root });
       expect(second.stdout).toContain(`already runs on port ${port}`);
       expect(second.exitCode).toBe(0);

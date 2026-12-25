@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
 
 import type { WatchHandle } from '@zntc/core';
@@ -145,6 +148,40 @@ describe('handleSymbolicateRequest', () => {
     expect(res.statusCode).toBe(200);
     const stack = (res.payload as { stack: Array<{ file: string }> }).stack;
     expect(stack[0]?.file).toContain('foo.ts');
+  });
+
+  test('the code frame quotes sources of the bundle, not files that the client names', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'zntc-rn-symbolicate-')));
+    try {
+      writeFileSync(join(dir, 'app.ts'), 'boom();\n');
+      writeFileSync(join(dir, '.env'), 'SECRET=1\n');
+      // Only the first line is mapped.
+      const map = { version: 3, sources: ['app.ts'], names: [], mappings: 'AAAA' };
+      const ask = async (...stack: object[]) => {
+        const res = makeRes();
+        await handleSymbolicateRequest(
+          streamReq(JSON.stringify({ stack })) as never,
+          res as unknown as ServerResponse,
+          new URL('http://x/symbolicate'),
+          fixedRegistry(makeState(JSON.stringify(map))),
+          'ios',
+          dir,
+          undefined,
+        );
+        return (res.payload as { codeFrame: { fileName: string; content: string } | null })
+          .codeFrame;
+      };
+      const secret = { file: join(dir, '.env'), lineNumber: 9, column: 0 };
+      expect(await ask({ ...secret, lineNumber: 1, column: null }, secret)).toMatchObject({
+        fileName: join(dir, 'app.ts'),
+      });
+      writeFileSync(join(dir, '.env'), Array(9).fill('SECRET=1').join('\n'));
+      expect(await ask(secret)).toBeNull();
+      const mapped = await ask(secret, { file: 'index.bundle', lineNumber: 1, column: 0 });
+      expect(mapped).toMatchObject({ fileName: join(dir, 'app.ts'), content: 'boom();\n' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('customizeFrame collapse:true → 응답에 collapse 포함', async () => {

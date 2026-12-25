@@ -3,6 +3,7 @@
 // non-bundle frame 의 code frame.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { resolve } from 'node:path';
 
 import { readJsonBody, sendJson } from '../http-utils.ts';
 import type { CustomizeFrame } from '../options.ts';
@@ -79,7 +80,11 @@ export async function handleSymbolicateRequest(
         return applyCustomizeFrame(resolved, customizeFrame);
       }),
     );
-    const codeFrame = await extractCodeFrame(symbolicated);
+    // The client names the files of the frames that the map does not know. Only the sources of
+    // the bundle may be quoted, not any file of this machine.
+    const sources = new Set(consumer.sources.map((source) => resolve(projectRoot, source)));
+    const own = symbolicated.filter(({ file }) => file !== null && sources.has(file));
+    const codeFrame = await extractCodeFrame(own);
     if (debug) {
       for (const f of symbolicated.slice(0, 5)) {
         process.stderr.write(

@@ -24,6 +24,7 @@ export interface SymbolicateResponse {
 }
 
 interface SourceMapConsumerLike {
+  readonly sources: readonly string[];
   originalPositionFor(input: { line: number; column: number }): {
     source: string | null;
     line: number | null;
