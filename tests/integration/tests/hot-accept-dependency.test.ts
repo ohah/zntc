@@ -136,6 +136,19 @@ describe('import.meta.hot.accept with dependencies', () => {
     }
   }, 30000);
 
+  test.each(['esm', 'iife'] as const)('an entry that is the only module (%s)', async (format) => {
+    const main = (text: string) => `log('${text}'); import.meta.hot.accept();`;
+    const page = await session({ 'main.js': main('first') }, format);
+    try {
+      expect(page.log).toEqual(['first']);
+      for (const text of ['second', 'third']) {
+        expect(await page.edit('main.js', main(text))).toEqual([text]);
+      }
+    } finally {
+      await page.stop();
+    }
+  });
+
   test('a change goes up to the modules that accept it', async () => {
     const main = `import './panel.js'; import { title } from './title.js'; log(title);
         import.meta.hot.accept('./title.js', (next) => log('accepted', next.title));

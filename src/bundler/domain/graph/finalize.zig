@@ -159,6 +159,12 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
         var it = self.modules.iterator(0);
         while (it.next()) |m| {
             if (m.wrap_kind != .none) continue;
+            // Pass 2 left an entry without import and export as it is, because nobody imports it.
+            // It can be replaced like any other module.
+            if (self.dev_mode and m.is_entry_point and m.exports_kind == .none and m.semantic != null) {
+                m.exports_kind = if (isImplicitCjs(m)) .commonjs else .esm;
+                if (m.exports_kind == .commonjs) m.wrap_kind = .cjs;
+            }
             // 분기 순서 invariant: Pass 1 과 동일 — mixed 분기는 반드시 `.isEsm()`
             // 분기보다 위. Pass 3 의 wrap-all 로 흘러올 때도 같은 함정.
             if (shouldUseMetroCjsForMixedModule(self, m)) {
