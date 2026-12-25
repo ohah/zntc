@@ -20,8 +20,8 @@ const cases: Record<string, { files: Record<string, string>; read: string; expec
       'index.js':
         "const p = 'private'; export { p as q, default as whole } from 'pkg'; export { count } from 'pkg'; export * as ns from 'pkg'; console.log('index'); export const own = p;",
     },
-    read: 'm.ns.bump(); console.log(m.q, m.count, m.whole === m.ns, m.own);',
-    expected: 'pkg\nindex\n1 1 true private',
+    read: 'm.ns.bump(); console.log(m.q, m.count, m.whole.p, m.ns.default === m.whole, m.own);',
+    expected: 'pkg\nindex\n1 1 1 true private',
   },
   'the default of a package alone': {
     files: { 'index.js': "export { default } from 'pkg';" },

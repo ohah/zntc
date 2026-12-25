@@ -40,7 +40,7 @@ const isMetroNonInlinedRequireSpecifier = linker_mod.isMetroNonInlinedRequireSpe
 
 /// CJS default import 의 interop 모드. **`isNodeEsm`** 을 쓴다 — `isEsm` 이 아니다.
 /// `"module"` 필드로 해석된 ESM 빌드는 Node 기준 CJS 라 Babel 모드가 맞다 (#4659).
-inline fn cjsInteropMode(self: *const Linker, importer: *const Module) types.Interop {
+pub inline fn cjsInteropMode(self: *const Linker, importer: *const Module) types.Interop {
     if (self.graph.resolve_cache.platform == .react_native) return .babel;
     return if (importer.def_format.isNodeEsm()) .node else .babel;
 }
@@ -1158,12 +1158,13 @@ pub fn buildMetadataForAstWithHolderReservations(
                         // - canonical rename 은 emitter 측에서 동일 ImportBinding 을 보고 적용.
                     } else {
                         // CJS / 그 외: require() preamble 생성.
-                        if (assigned and ib.kind == .namespace) {
+                        const interop = if (@import("external_default.zig").importNeedsInterop(self, ib, &rec)) cjsInteropMode(self, &m) else null;
+                        if (assigned and ib.kind == .namespace and interop == null) {
                             try preamble.writeUnresolvedNamespace(preamble_name, rec.externalName());
                         } else if (assigned) {
-                            try preamble.writeUnresolvedRequireAssignOnly(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace);
+                            try preamble.writeUnresolvedRequireAssignOnly(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace, interop);
                         } else {
-                            try preamble.writeUnresolvedRequire(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace);
+                            try preamble.writeUnresolvedRequire(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace, interop);
                         }
                     }
                 }
@@ -2524,7 +2525,8 @@ pub fn buildFinalExports(
             if (self.format == .esm and !external.namespace and external.several == null) continue;
             try owned_strings.append(self.allocator, p.local);
             p.owned = false;
-            if (self.format == .esm and external.several != null) {
+            // A variable keeps it the same object at each read.
+            if ((self.format == .esm and external.several != null) or (self.format == .cjs and external.namespace)) {
                 var name = try std.fmt.allocPrint(self.allocator, "external_{d}", .{entries.items.len});
                 errdefer self.allocator.free(name);
                 while (self.nameExistsAnywhere(name)) {

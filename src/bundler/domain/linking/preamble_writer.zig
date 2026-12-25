@@ -174,8 +174,9 @@ pub const PreambleWriter = struct {
         specifier: []const u8,
         imported_name: []const u8,
         is_namespace: bool,
+        interop: ?types.Interop,
     ) !void {
-        return self.writeUnresolvedRequireInner(local_name, specifier, imported_name, is_namespace, false);
+        return self.writeUnresolvedRequireInner(local_name, specifier, imported_name, is_namespace, interop, false);
     }
 
     /// ESM-wrapped 모듈의 synthetic JSX binding 등에서 사용.
@@ -187,8 +188,9 @@ pub const PreambleWriter = struct {
         specifier: []const u8,
         imported_name: []const u8,
         is_namespace: bool,
+        interop: ?types.Interop,
     ) !void {
-        return self.writeUnresolvedRequireInner(local_name, specifier, imported_name, is_namespace, true);
+        return self.writeUnresolvedRequireInner(local_name, specifier, imported_name, is_namespace, interop, true);
     }
 
     /// `import * as ns` of an external module, for a variable that is declared elsewhere.
@@ -207,15 +209,23 @@ pub const PreambleWriter = struct {
         specifier: []const u8,
         imported_name: []const u8,
         is_namespace: bool,
+        interop: ?types.Interop,
         assign_only: bool,
     ) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(" = require(\"");
+        try self.write(" = ");
+        if (interop != null) {
+            try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
+            try self.write("(");
+        }
+        try self.write("require(\"");
         try self.write(specifier);
         try self.write("\")");
-        // named import만 .property 접근 추가 (namespace/default는 모듈 전체)
-        if (!is_namespace and !std.mem.eql(u8, imported_name, "default")) {
+        if (interop) |mode| {
+            try self.write(if (mode == .node) ", 1)" else ")");
+            if (!is_namespace) try self.write(".default");
+        } else if (!is_namespace and !std.mem.eql(u8, imported_name, "default")) {
             try self.writeMemberAccess(imported_name);
         }
         try self.write(";\n");

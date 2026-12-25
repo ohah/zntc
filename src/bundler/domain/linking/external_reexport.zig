@@ -103,7 +103,8 @@ const Pairs = struct {
 
 /// The expression that reads `name` of an external module, or all of it without a name. Null if
 /// the output has no way to reach the module. The caller owns the text.
-pub fn read(linker: *const Linker, record: *const ImportRecord, name: ?[]const u8) !?[]const u8 {
+/// `file` is the one that passes the name on.
+pub fn read(linker: *const Linker, record: *const ImportRecord, name: ?[]const u8, file: ModuleIndex) !?[]const u8 {
     const a = linker.allocator;
     const package = switch (linker.format) {
         .cjs => try std.fmt.allocPrint(a, "require({f})", .{std.json.fmt(record.externalName(), .{})}),
@@ -111,12 +112,32 @@ pub fn read(linker: *const Linker, record: *const ImportRecord, name: ?[]const u
         else => try @import("metadata.zig").mappedExternalParam(linker, linker.format, record.*, a) orelse return null,
     };
     const member = name orelse return package;
-    // Without ES modules the default export of a package is the package itself, like in `import x from`.
-    if (linker.format != .esm and isDefaultExportName(member)) return package;
+    if (linker.format != .esm and isDefaultExportName(member)) {
+        // The global variable of a package is its default.
+        if (!@import("external_default.zig").needsInterop(linker, record)) return package;
+        defer a.free(package);
+        const module = try interop(a, linker, package, file) orelse return null;
+        defer a.free(module);
+        return try std.mem.concat(a, u8, &.{ module, ".default" });
+    }
     defer a.free(package);
     const access = try @import("preamble_writer.zig").allocMemberAccess(a, member);
     defer a.free(access);
     return try std.mem.concat(a, u8, &.{ package, access });
+}
+
+/// The same for all of the module, as an object that has a default as in Node.
+pub fn readNamespace(linker: *const Linker, record: *const ImportRecord, file: ModuleIndex) !?[]const u8 {
+    const package = try read(linker, record, null, file) orelse return null;
+    if (linker.format != .cjs) return package;
+    defer linker.allocator.free(package);
+    return interop(linker.allocator, linker, package, file);
+}
+
+fn interop(a: std.mem.Allocator, linker: *const Linker, package: []const u8, file: ModuleIndex) !?[]const u8 {
+    const module = linker.graph.getModule(file) orelse return null;
+    const node = @import("metadata.zig").cjsInteropMode(linker, module) == .node;
+    return try std.fmt.allocPrint(a, "{s}({s}{s})", .{ (try linker.currentEsmInteropRuntimeNames()).get(.to_esm), package, if (node) ",1" else "" });
 }
 
 /// The value of `name` from the first module that has it, for a name that several `export *` of
@@ -131,7 +152,7 @@ pub fn readSeveral(linker: *const Linker, hub: ModuleIndex, name: []const u8) ![
     for (sources, 0..) |source, i| {
         try out.appendSlice(a, if (i == 0) "([" else ",");
         switch (source) {
-            .external => |record| if (try read(linker, record, null)) |package| {
+            .external => |record| if (try read(linker, record, null, hub)) |package| {
                 defer a.free(package);
                 try out.appendSlice(a, package);
             } else try out.appendSlice(a, "void 0"),
@@ -157,7 +178,7 @@ pub fn readAssumed(linker: *const Linker, target: ModuleIndex, name: []const u8)
     if (!origin.assumed) return null;
     if (origin.several) |hub| return try readSeveral(linker, hub, name);
     const module = linker.graph.getModule(origin.module) orelse return null;
-    return read(linker, &module.import_records[origin.record], name);
+    return read(linker, &module.import_records[origin.record], name, origin.module);
 }
 
 /// Whether `import * as ns` reads names that only the running program knows, because they come from
@@ -177,6 +198,27 @@ pub fn namespaceNeedsCopies(linker: *const Linker, binding: ImportBinding, targe
         const provided = linker.resolveExportChain(target, name, 0);
         if (provided == null) if (try find(linker, target, name)) |origin| if (origin.assumed) return true;
     }
+    return false;
+}
+
+/// Whether `target` passes on the default or all of an external package under one of `names`, or
+/// under any name without a list.
+pub fn passesDefault(linker: *const Linker, target: ModuleIndex, names: ?[]const []const u8) !bool {
+    if (linker.external_namespaces.count() == 0) return false;
+    const needsInterop = @import("external_default.zig").needsInterop;
+    if (names) |used| {
+        for (used) |name| {
+            const origin = try find(linker, target, name) orelse continue;
+            const module = linker.graph.getModule(origin.module) orelse continue;
+            if (origin.kind == .namespace or (isDefaultExportName(origin.name) and needsInterop(linker, &module.import_records[origin.record]))) return true;
+        }
+        return false;
+    }
+    var pairs = try Pairs.collect(linker, target);
+    defer pairs.deinit(linker);
+    for (pairs.items.items) |pair| if (pair.external) |external| {
+        if (external.namespace or (isDefaultExportName(external.name) and needsInterop(linker, external.record))) return true;
+    };
     return false;
 }
 

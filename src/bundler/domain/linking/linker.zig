@@ -571,7 +571,7 @@ pub const Linker = struct {
         /// (기존 `local` 사용) — 순수 additive.
         cjs_interop: ?SymbolRef = null,
         /// `export { x } from` or `export * as x from` an external package.
-        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8, several: ?ModuleIndex = null } = null,
+        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8, file: ModuleIndex, several: ?ModuleIndex = null } = null,
     };
 
     /// re-export 체인 순환 방지 깊이 제한.
@@ -7885,6 +7885,7 @@ pub const Linker = struct {
                     .record = &m.import_records[record_index],
                     .namespace = eb.kind == .re_export_namespace or std.mem.eql(u8, eb.local_name, "*"),
                     .name = eb.local_name,
+                    .file = m.index,
                 };
             };
             if (external == null and eb.kind == .re_export and self.external_namespaces.count() > 0) {
@@ -7894,14 +7895,17 @@ pub const Linker = struct {
                         .record = &self.graph.getModule(origin.module).?.import_records[origin.record],
                         .namespace = origin.kind == .namespace,
                         .name = origin.name,
+                        .file = origin.module,
                         .several = origin.several,
                     };
                 }
             }
             if (external) |value| if (if (value.several) |hub|
                 try external_reexport.readSeveral(self, hub, value.name)
+            else if (value.namespace)
+                try external_reexport.readNamespace(self, value.record, value.file)
             else
-                try external_reexport.read(self, value.record, if (value.namespace) null else value.name)) |expression|
+                try external_reexport.read(self, value.record, value.name, value.file)) |expression|
             {
                 try exports.append(self.allocator, .{
                     .exported = eb.exported_name,

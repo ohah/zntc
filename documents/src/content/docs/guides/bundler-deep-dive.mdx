@@ -184,6 +184,8 @@ CJS 모듈을 ESM 컨텍스트에서 import 하면 ZNTC 는 두 가지 모드 �
 | `.mjs` / `.mts` / `package.json` `"type": "module"` | **Node 모드** | `__toESM(require(), 1)` — Node.js 기본 동작과 동일 |
 | 기타 (`.js` / `.ts` / 일반 import) | **Babel 모드** | `__toESM(require())` — `__esModule` 플래그를 존중, default 추출 |
 
+`--format=cjs` 출력에서 번들에 넣지 않은(external) 패키지의 default 를 읽을 때도 같은 규칙을 적용합니다. Node 내장 모듈은 `require()` 결과를 그대로 씁니다.
+
 ### `default` import vs namespace import
 
 ```ts

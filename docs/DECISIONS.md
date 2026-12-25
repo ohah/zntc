@@ -756,6 +756,7 @@
 - **이유**: esbuild의 암묵적 인자(isNodeMode 유무)보다 타입으로 의도 표현이 유지보수에 유리. ZNTC가 하드코딩 `1`로 버그가 발생했던 사례.
 - **설계**: importer의 def_format(확장자/package.json)으로 interop 모드 결정. ESM importer → Node 모드, 기타 → Babel 모드.
 - **참고**: Rolldown `normal_module.rs:interop()`, esbuild는 `isNodeMode` 인자 생략으로 Babel 모드
+- **외부 패키지에도 같은 규칙** (2026-12-26): `--format=cjs` 출력의 `require("외부 패키지")`에서 default를 읽을 때도 importer가 모드를 정한다. Babel 모드에서는 `__esModule`이 있는 패키지의 default가 `exports.default`다. 전에는 언제나 `module.exports`여서 `import styled from 'styled-components'`가 객체 전체였다. Node 내장 모듈에는 `__esModule`이 없으므로 `require`를 그대로 쓴다. `export { default } from`, `export * as ns from`, 여러 파일을 거친 import도 같다.
 
 ### D091: 번들러 .js 파싱 — Unambiguous 모드 (2026-03-27)
 - **결정**: 번들러에서 .js/.jsx를 Unambiguous 모드로 파싱 (oxc 방식). .ts/.tsx는 확정 module.

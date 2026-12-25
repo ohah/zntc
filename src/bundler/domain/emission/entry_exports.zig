@@ -326,7 +326,7 @@ pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sourc
     for (sources, 0..) |source, i| {
         try out.append(allocator, if (i == 0) '[' else ',');
         switch (source) {
-            .external => |record| if (try @import("../linking/external_reexport.zig").read(linker, record, null)) |package| {
+            .external => |record| if (try @import("../linking/external_reexport.zig").read(linker, record, null, .none)) |package| {
                 defer linker.allocator.free(package);
                 try out.appendSlice(allocator, package);
             } else try out.appendSlice(allocator, "void 0"),

@@ -76,7 +76,7 @@ test "writeUnresolvedRequire: external CJS 의 비-식별자 멤버명 (#4510)" 
     var w = PreambleWriter.init(alloc);
     defer w.deinit();
 
-    try w.writeUnresolvedRequire("x", "pkg", "\"foo-bar\"", false);
+    try w.writeUnresolvedRequire("x", "pkg", "\"foo-bar\"", false, null);
     try std.testing.expectEqualStrings("var x = require(\"pkg\")[\"foo-bar\"];\n", w.buf.items);
 }
 

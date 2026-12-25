@@ -184,6 +184,8 @@ Importing a CJS module from ESM picks one of two modes:
 | `.mjs` / `.mts` / `package.json` `"type": "module"` | **Node mode** | `__toESM(require(), 1)` — matches Node.js native behavior |
 | Everything else (`.js` / `.ts` / regular import) | **Babel mode** | `__toESM(require())` — honors `__esModule`, extracts default |
 
+The same rule applies to the default export of an external package in `--format=cjs` output. Built-in modules of Node are used as `require()` returns them.
+
 ### `default` import vs namespace import
 
 ```ts
