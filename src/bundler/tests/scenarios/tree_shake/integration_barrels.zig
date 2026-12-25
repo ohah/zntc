@@ -276,7 +276,7 @@ test "Integration: lazy barrel skips local re-export with explicit extensions" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "js-barrel.js") == null);
 }
 
-test "Integration: lazy barrel skips local re-export with side-effect import preserved" {
+test "Integration: a barrel without side effects does not run what it imports" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
@@ -290,8 +290,8 @@ test "Integration: lazy barrel skips local re-export with side-effect import pre
     );
     try writeFile(tmp.dir, "side.ts", "console.log('LAZY_BARREL_LOCAL_SIDE_EFFECT');");
     try writeFile(tmp.dir, "real.ts", "export const value = 'LAZY_BARREL_LOCAL_SIDE_VALUE';");
-    // The project package.json applies to its own files (#5634): the barrel
-    // and real.ts are declared pure, side.ts keeps its side effect.
+    // The project package.json applies to its own files (#5634): the barrel and real.ts are
+    // declared pure. Only the barrel imports side.ts, and nothing of the barrel itself is used.
     try writeFile(tmp.dir, "package.json", "{\"sideEffects\": [\"./side.ts\"]}");
 
     const entry = try absPath(&tmp, "entry.ts");
@@ -307,10 +307,9 @@ test "Integration: lazy barrel skips local re-export with side-effect import pre
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "LAZY_BARREL_LOCAL_SIDE_EFFECT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "LAZY_BARREL_LOCAL_SIDE_EFFECT") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "LAZY_BARREL_LOCAL_SIDE_VALUE") != null);
-    // The barrel stays in the graph because it imports a side-effectful module,
-    // but none of its own code is emitted: only an empty region remains.
+    // None of the code of the barrel is emitted: at most an empty region remains.
     const region = "//#region barrel.ts\n//#endregion\n";
     if (std.mem.indexOf(u8, result.output, "barrel.ts")) |_| {
         try std.testing.expect(std.mem.indexOf(u8, result.output, region) != null);

@@ -105,9 +105,10 @@ test "Bundler: sideEffects glob pattern — matched file kept, unmatched tree-sh
         \\export function setup() { globalThis.__POLYFILL__ = true; }
         \\setup();
     );
+    // The package is used, so its files run. Without that, nothing of it is needed.
     try writeFile(tmp.dir, "entry.js",
-        \\import './node_modules/pkg/index.js';
-        \\console.log('app');
+        \\import { unused } from './node_modules/pkg/index.js';
+        \\console.log('app', unused());
     );
 
     const entry = try absPath(&tmp, "entry.js");

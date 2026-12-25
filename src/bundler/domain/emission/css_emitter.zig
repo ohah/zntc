@@ -658,6 +658,7 @@ pub fn planCssChunks(
         if (ci.isNone()) continue;
         visited.clearRetainingCapacity();
         for (m.dependencies.items) |dep| {
+            if (isUnusedSheet(graph, m, dep)) continue;
             try walkCssOwner(allocator, graph, chunk_graph, dep, ci, &chunk_mods, &chunk_seen, &visited);
         }
     }
@@ -979,8 +980,17 @@ fn walkCssOwner(
     // chunk 미할당(tree-shaken side-effect proxy)만 통과해 너머 CSS 를 찾는다.
     if (!chunk_graph.getModuleChunk(mod.index).isNone()) return;
     for (mod.dependencies.items) |dep| {
+        if (isUnusedSheet(graph, mod, dep)) continue;
         try walkCssOwner(allocator, graph, chunk_graph, dep, ci, chunk_mods, chunk_seen, visited);
     }
+}
+
+/// A component that nobody uses does not bring its styles along, if its package says that its scripts
+/// have no side effects: `"sideEffects": ["*.css"]`.
+fn isUnusedSheet(graph: *const ModuleGraph, importer: *const Module, dependency: ModuleIndex) bool {
+    if (importer.imports_run or importer.module_type == .css) return false;
+    const target = graph.getModule(dependency) orelse return false;
+    return target.module_type == .css;
 }
 
 /// JS 청크에 대응하는 CSS 출력 경로. `css_names` 패턴([name]/[hash]) 을 적용한다.
@@ -1140,6 +1150,7 @@ fn visitCssModules(
 
     // 의존성 먼저 방문 (DFS)
     for (mod.dependencies.items) |dep_idx| {
+        if (isUnusedSheet(graph, mod, dep_idx)) continue;
         try visitCssModules(allocator, graph, dep_idx, result, visited, dynamic_roots);
     }
     try dynamic_roots.appendSlice(allocator, mod.dynamic_imports.items);

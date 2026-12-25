@@ -1,0 +1,210 @@
+import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'bun';
+import { readdirSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { createFixture, runZntc } from './helpers';
+
+// "sideEffects": false says that nobody misses a file when nothing of it is used. Then it is not run,
+// and neither is what only it imports. "pure" and "effect" are packages of their own.
+const useA = "import { a } from 'barrel';\nconsole.log(a());";
+const star = "export * from 'pure';\nexport * from 'effect';";
+type Case = {
+  index: string;
+  entry?: string;
+  more?: Record<string, string>;
+  sideEffects?: unknown;
+  runs: boolean;
+};
+const cases: Record<string, Case> = {
+  'a name from another file is used': { index: star, runs: false },
+  'a bare import': { index: "import 'effect';\nexport { a } from 'pure';", runs: false },
+  'the default is passed on': {
+    index: "export { a as default } from 'pure';\nexport * from 'effect';",
+    entry: "import a from 'barrel';\nconsole.log(a());",
+    runs: false,
+  },
+  'a member of the namespace is used': {
+    index: star,
+    entry: "import * as all from 'barrel';\nconsole.log(all.a());",
+    runs: false,
+  },
+  'nothing is used': { index: `import 'effect';\n${star}`, entry: "import 'barrel';", runs: false },
+  'a barrel in a barrel': {
+    index: "export * from 'inner';",
+    more: {
+      'node_modules/inner/package.json': '{"type":"module","main":"inner.js","sideEffects":false}',
+      'node_modules/inner/inner.js': star,
+    },
+    runs: false,
+  },
+  'the effect needs the barrel': {
+    index: star,
+    more: {
+      'node_modules/effect/effect.js':
+        "import { a } from 'barrel';\nconsole.log('effect ' + a());\nexport const b = () => 'b';",
+    },
+    runs: false,
+  },
+  'only other files have effects': {
+    index: "import './setup.js';\nexport { a } from 'pure';",
+    more: { 'node_modules/barrel/setup.js': "console.log('effect');" },
+    sideEffects: ['*.css'],
+    runs: false,
+  },
+  'an unused file of the package has the import': {
+    index: "export * from 'pure';\nexport * from './part.js';",
+    more: { 'node_modules/barrel/part.js': "import 'effect';\nexport const part = 1;" },
+    runs: false,
+  },
+  // Here something of the file is needed, so it is run.
+  'an export of its own is used': {
+    index: "export * from 'effect';\nexport const a = () => 'a';",
+    runs: true,
+  },
+  'an export of its own is used, and a bare import': {
+    index: "import 'effect';\nexport const a = () => 'a';",
+    runs: true,
+  },
+  'an export of its own has another file in it': {
+    index:
+      "import { a as pure } from 'pure';\nimport 'effect';\nconst a = () => pure();\nexport { a };",
+    runs: true,
+  },
+  'the namespace is a value': {
+    index: star,
+    entry: "import * as all from 'barrel';\nconsole.log(Object.keys(all).join());",
+    runs: true,
+  },
+  'import()': {
+    index: star,
+    entry: "import('barrel').then((all) => console.log(all.a()));",
+    runs: true,
+  },
+  'require()': { index: star, entry: "console.log(require('barrel').a());", runs: true },
+  'a name of the effect is used': {
+    index: star,
+    entry: "import { b } from 'barrel';\nconsole.log(b());",
+    runs: true,
+  },
+  'the entry imports the effect, too': {
+    index: star,
+    entry: `import 'effect';\n${useA}`,
+    runs: true,
+  },
+  'a used file of the package has the import': {
+    index: "export * from 'pure';\nexport * from './part.js';",
+    entry: "import { part } from 'barrel';\nconsole.log(part());",
+    more: {
+      'node_modules/barrel/part.js': "import 'effect';\nexport const part = () => 'part';",
+    },
+    runs: true,
+  },
+  'the package lists the file itself': { index: star, sideEffects: ['./barrel.js'], runs: true },
+  'the package says nothing': { index: star, sideEffects: null, runs: true },
+};
+
+const filesOf = ({ index, entry = useA, more, sideEffects = false }: Case) => ({
+  'package.json': '{"type":"module"}',
+  'entry.js': entry,
+  'node_modules/barrel/package.json': JSON.stringify({
+    type: 'module',
+    main: 'barrel.js',
+    ...(sideEffects === null ? {} : { sideEffects }),
+  }),
+  'node_modules/barrel/barrel.js': index,
+  'node_modules/pure/package.json': '{"type":"module","main":"pure.js","sideEffects":false}',
+  'node_modules/pure/pure.js': "export const a = () => 'a';",
+  'node_modules/effect/package.json': '{"type":"module","main":"effect.js","sideEffects":true}',
+  'node_modules/effect/effect.js': "console.log('effect');\nexport const b = () => 'b';",
+  ...more,
+});
+
+describe('a file without side effects of which nothing is used', () => {
+  const forms = {
+    esm: ['--format=esm'],
+    minified: ['--format=esm', '--minify'],
+    split: ['--format=esm', '--splitting'],
+    'cjs for node': ['--format=cjs', '--platform=node'],
+    es5: ['--format=iife', '--target=es5'],
+  };
+  for (const [form, flags] of Object.entries(forms)) {
+    test(`does not run what it imports: ${form}`, async () => {
+      const results: Record<string, string> = {};
+      const expected: Record<string, string> = {};
+      for (const [name, one] of Object.entries(cases)) {
+        const { dir, cleanup } = await createFixture(filesOf(one));
+        try {
+          const out = join(dir, 'out');
+          const target = flags.includes('--splitting')
+            ? ['--outdir', out]
+            : ['-o', join(out, 'entry.js')];
+          const built = await runZntc(['--bundle', join(dir, 'entry.js'), ...target, ...flags]);
+          expect(built.exitCode, name + built.stderr).toBe(0);
+          const type = flags.includes('--format=esm') ? 'module' : 'commonjs';
+          writeFileSync(join(out, 'package.json'), JSON.stringify({ type }));
+          const { stdout, stderr } = spawnSync(['node', join(out, 'entry.js')]);
+          const lines = stdout.toString().trim().split('\n').filter(Boolean);
+          const effects = lines.filter((line) => line.startsWith('effect')).length;
+          results[name] = `${stderr}${effects ? 'runs' : 'does not run'}, ${lines.at(-1) ?? ''}`;
+          // Node runs everything. What the program itself prints has to stay the same.
+          const source = spawnSync(['node', join(dir, 'entry.js')]);
+          const last = one.entry?.includes('require(')
+            ? 'a'
+            : (source.stdout.toString().trim().split('\n').at(-1) ?? '');
+          expected[name] =
+            `${one.runs ? 'runs' : 'does not run'}, ${/^effect/.test(last) ? '' : last}`;
+        } finally {
+          await cleanup();
+        }
+      }
+      expect(results).toEqual(expected);
+    }, 120000);
+  }
+
+  test('keeps all files with --preserve-modules', async () => {
+    const { dir, cleanup } = await createFixture(
+      filesOf(cases['a name from another file is used']!),
+    );
+    try {
+      const out = join(dir, 'out');
+      const args = ['--bundle', join(dir, 'entry.js'), '--outdir', out, '--format=esm'];
+      const built = await runZntc([...args, '--preserve-modules']);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const files = readdirSync(out, { recursive: true }).map((name) => basename(String(name)));
+      expect(files.sort()).toEqual(['barrel.js', 'effect.js', 'entry.js', 'pure.js']);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('keeps the styles of the components that are used, and of no others', async () => {
+    const component = (name: string) => ({
+      [`node_modules/barrel/${name}.js`]: `import './${name}.css';\nexport const ${name} = () => '${name}';`,
+      [`node_modules/barrel/${name}.css`]: `.${name} { color: red }`,
+    });
+    const { dir, cleanup } = await createFixture({
+      ...filesOf({
+        index: "import './global.css';\nexport * from './button.js';\nexport * from './dialog.js';",
+        entry: "import { button } from 'barrel';\nconsole.log(button());",
+        more: {
+          ...component('button'),
+          ...component('dialog'),
+          'node_modules/barrel/global.css': '.global { color: red }',
+        },
+        sideEffects: ['*.css'],
+        runs: false,
+      }),
+    });
+    try {
+      const out = join(dir, 'out');
+      const args = ['--bundle', join(dir, 'entry.js'), '--outdir', out, '--format=esm'];
+      const built = await runZntc([...args, '--splitting']);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const css = await Bun.file(join(out, 'entry.css')).text();
+      expect(css).toContain('.button');
+      expect(css).not.toMatch(/dialog|global/);
+    } finally {
+      await cleanup();
+    }
+  });
+});

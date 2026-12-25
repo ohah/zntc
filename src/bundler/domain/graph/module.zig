@@ -973,6 +973,9 @@ pub const Module = struct {
     /// `TreeShaker.analyze` 가 finalize 후 set. 기본 false 라 tree-shaking 비활성 시
     /// 의미 없음 — chunk gen 단계에서도 `m.side_effects or entry_set.isSet` 으로 항상 alive 처리.
     is_included: bool = false,
+    /// Whether loading this file runs what it imports. Not so for one with `"sideEffects": false` of
+    /// which nothing is used (`TreeShaker.moduleRuns`): its style sheets are not needed either.
+    imports_run: bool = true,
     /// counter$4 fix: tree_shaker.analyze 가 finalize 시점에 mirror — true 면 tree-shaker 가
     /// active 라 `is_included`/`reachable_stmts` 가 의미 있다. false 면 tree_shaking=false /
     /// dev_mode → 두 field 의 default 가 false/null 이라 잘못 dead 판정하면 안 됨 (fallback alive).

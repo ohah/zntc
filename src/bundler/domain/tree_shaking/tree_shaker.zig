@@ -7,8 +7,8 @@
 //!   - 1단계: export 사용 추적 (모듈 수준)
 //!   - 진입점 모듈의 모든 export → "사용됨"
 //!   - import binding → 해당 export "사용됨" 마킹
-//!   - side_effects=true인 모듈 → 항상 포함
-//!   - 사용되는 export 없고 side_effects=false → 번들에서 제거
+//!   - side_effects=true인 모듈 → 번들에 남는 모듈이 import 하면 포함
+//!   - 사용되는 export 없고 side_effects=false → 번들에서 제거. 그 모듈의 import 도 실행되지 않는다
 //!
 //! 참고:
 //!   - references/rolldown/crates/rolldown/src/stages/link_stage/tree_shaking/
@@ -671,8 +671,10 @@ pub const TreeShaker = struct {
                     if (!self.included.isSet(i)) continue;
                     const m = self.getModule(@intCast(i)) orelse continue;
                     const live_idx: ?u32 = if (m.wrap_kind == .esm) null else @intCast(i);
+                    const runs = self.moduleRuns(@intCast(i));
                     for (m.import_records, 0..) |rec, rec_i| {
                         if (rec.resolved.isNone()) continue;
+                        if (!runs and rec.kind != .require) continue;
                         const target = @backingInt(rec.resolved);
                         const tmod = self.graph.getModule(rec.resolved) orelse continue;
 
@@ -761,6 +763,7 @@ pub const TreeShaker = struct {
             for (0..mod_count) |i| {
                 const m = self.moduleAtMut(@intCast(i)) orelse continue;
                 m.is_included = self.included.isSet(i);
+                m.imports_run = !m.isUserDeclaredPure() or (m.is_included and self.moduleRuns(@intCast(i)));
                 // counter$4 fix: tree_shaker_active=true mirror — isStatementAliveBySym /
                 // isBindingAliveBySymbol 가 reachable_stmts=null + is_included=false 케이스를
                 // *진짜 dead* 로 처리하기 위한 신호. tree_shaking=false 면 이 mirror 자체가
@@ -2501,6 +2504,7 @@ pub const TreeShaker = struct {
             var ns_usage: ReExportNsConsumerUsage = .{};
             var ns_usage_built = false;
             defer ns_usage.deinit(self.allocator);
+            const runs = self.moduleRuns(@intCast(i));
             for (m.export_bindings) |eb| {
                 if (!eb.kind.isAnyReExport()) continue;
                 const rec_idx = eb.import_record_index orelse continue;
@@ -2513,7 +2517,7 @@ pub const TreeShaker = struct {
                 // `export *` 의 named import 는 seedExport 가 canonical source 로 직접 시드하므로,
                 // 전체 namespace 가 사용되지 않는 한 unrelated star source 까지 fan out 하지 않는다.
                 const reexport_is_used = all_exports_used or self.isExportUsed(@intCast(i), eb.exported_name);
-                if (check_used and !module_effects.hasEvaluationEffect(src_module)) {
+                if (check_used and (!runs or !module_effects.hasEvaluationEffect(src_module))) {
                     const probe_name = if (eb.kind == .re_export_star) ALL_EXPORTS_SENTINEL else eb.exported_name;
                     if (!all_exports_used and !self.isExportUsed(@intCast(i), probe_name)) continue;
                 }
@@ -2637,6 +2641,40 @@ pub const TreeShaker = struct {
             try self.markExportUsed(src_mod, key.*);
         }
         return true;
+    }
+
+    /// Whether an included file is run, and so evaluates what it imports. One with
+    /// `"sideEffects": false` is run for something of its own. When it only passes on what other
+    /// files export, those are used directly, and nothing else that it imports is needed:
+    /// `import { mean } from 'd3'` does not run d3-transition.
+    fn moduleRuns(self: *const TreeShaker, module_index: u32) bool {
+        const m = self.getModule(module_index) orelse return true;
+        if (!m.isUserDeclaredPure() or m.wrap_kind.isWrapped() or m.is_context_dep) return true;
+        if (self.graph.preserve_modules or self.entry_set.isSet(module_index)) return true;
+        // Its namespace object is used: `import()`, `require()`, `import * as ns` as a value.
+        if (self.isExportUsed(module_index, ALL_EXPORTS_SENTINEL)) return true;
+        for (m.export_bindings) |eb| {
+            if (!eb.kind.isAnyReExport() and self.isExportUsed(module_index, eb.exported_name)) return true;
+        }
+        return self.hasReachableOwnStmt(m, module_index);
+    }
+
+    /// Whether anything but `import` and `export ... from` is needed in a file.
+    fn hasReachableOwnStmt(self: *const TreeShaker, m: *const Module, module_index: u32) bool {
+        const ast = if (m.ast) |*tree| tree else return true;
+        if (module_index >= self.module_stmt_infos.len or module_index >= self.reachable_stmts.len) return true;
+        const infos = self.module_stmt_infos[module_index] orelse return true;
+        const reachable = self.reachable_stmts[module_index] orelse return false;
+        for (infos.stmts, 0..) |stmt, i| {
+            if (!reachable.isSet(i)) continue;
+            const node = ast.getNode(@fromBackingInt(@intCast(stmt.node_idx)));
+            switch (node.tag) {
+                .import_declaration, .export_all_declaration, .empty_statement, .directive => {},
+                .export_named_declaration => if (!ast.readExtraNode(node.data.extra, 0).isNone()) return true,
+                else => return true,
+            }
+        }
+        return false;
     }
 
     /// import binding → export 마킹 + canonical 모듈 포함.
