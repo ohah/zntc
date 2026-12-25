@@ -1105,6 +1105,21 @@ fn generatorStatementScopeParticipates(self: *Transformer, scope: ScopeId) Edito
     return false;
 }
 
+/// The name of a function expression has a scope of its own around the function, which no node
+/// owns. It belongs where the function stands in the output, also when the block around it in
+/// the source is gone.
+fn placeFunctionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node, function_scope: ScopeId, outer: ScopeId) EditorError!void {
+    const name = self.readNodeIdx(node.data.extra, ast_mod.FunctionExtra.name);
+    if (name.isNone() or outer.isNone()) return;
+    const id = outputSymbolIdAt(self, editor, name) orelse return;
+    if (id >= editor.symbols.items.len or !editor.symbols.items[id].kind.isFunctionLike()) return;
+    const name_scope = editor.symbols.items[id].scope_id;
+    const scopes = editor.scopes.items;
+    if (name_scope.isNone() or scopes[name_scope.toIndex()].kind != .block or editor.scope_maps.items[name_scope.toIndex()].count() != 1) return;
+    if (scopes[name_scope.toIndex()].parent == outer or !scopeWithin(scopes, function_scope, name_scope) or scopeWithin(scopes, outer, name_scope)) return;
+    editor.reparentScope(name_scope, outer) catch |err| return editError(err);
+}
+
 pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex, root_scope: ScopeId) EditorError!void {
     if (self.native_arrow_statement_batch) |batch| {
         @import("../native_arrow_statement_publication.zig").validateCommitted(self, batch, root) catch |err| switch (err) {
@@ -1218,6 +1233,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             try bridgeOutputParentToSourceParent(editor, work.scope, source_parent);
             editor.reparentScope(scope, work.scope) catch |err| return editError(err);
         }
+        if (node.tag == .function_expression) try placeFunctionNameScope(self, editor, node, scope, work.scope);
         // A namespace name node denotes the outer namespace object. Codegen's
         // IIFE parameter is a separate virtual binding already represented in
         // the namespace function scope; relocating this source SymbolId would

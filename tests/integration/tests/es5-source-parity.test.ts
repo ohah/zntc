@@ -255,6 +255,20 @@ const cases: Record<string, string> = {
     }
     R(kept.map((read) => read()), seen, classes.map((Kept) => new Kept().value));
   `,
+  'class expressions with fields in blocks of async and generator functions': `
+    const made = [];
+    async function later() {
+      { const it = 1; made.push(class { z = it; }); await 0; }
+      { const it = 2; made.push(class extends Object { z = it; }); }
+      { const it = 3; made.push(function self(n = it) { return new.target ? { z: self() } : n; }); }
+    }
+    function* each() {
+      try { const it = 4; made.push(class { z = it; }); yield it; }
+      finally { const it = 5; made.push(class { z = it; }); }
+    }
+    await later();
+    R([...each()], made.map((Made) => new Made().z));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
