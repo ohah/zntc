@@ -259,6 +259,7 @@ pub fn emitEsmWrappedModule(
     else
         rt_names.defaultEsmInteropRuntimeNames(options.minify_whitespace);
     const hmr_names = if (linker) |l| l.currentHmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
+    const rc_init_refs = try parent.requireContextInitRefs(arena_alloc, module, linker, options);
 
     const init_name = try module.allocInitName(allocator, rename_tbl);
     defer allocator.free(init_name);
@@ -699,6 +700,7 @@ pub fn emitEsmWrappedModule(
             .sources_content = options.sourcemap.sources_content,
             .import_records = module.import_records,
             .require_context_module_id_root = options.root_dir,
+            .require_context_init_refs = rc_init_refs,
             .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
         });
         if (options.sourcemap.enable) {
@@ -1045,6 +1047,7 @@ pub fn emitEsmWrappedModule(
         .sources_content = options.sourcemap.sources_content,
         .import_records = module.import_records,
         .require_context_module_id_root = options.root_dir,
+        .require_context_init_refs = rc_init_refs,
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
     // 소스맵: 소스 파일 등록 + line_offsets 설정
@@ -1084,6 +1087,7 @@ pub fn emitEsmWrappedModule(
             .sources_content = options.sourcemap.sources_content,
             .import_records = module.import_records,
             .require_context_module_id_root = options.root_dir,
+            .require_context_init_refs = rc_init_refs,
             .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
         });
         if (options.sourcemap.enable) {
