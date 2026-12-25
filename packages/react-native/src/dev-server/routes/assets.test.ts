@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 import { handleAssetRequest, isAssetRoute, resolveAssetPath } from './assets.ts';
 
@@ -84,6 +84,35 @@ describe('resolveAssetPath — direct', () => {
       nodeModulesPaths: [],
     });
     expect(path).toBe(join(dir, 'img/sub/logo.png'));
+  });
+
+  test('the scale and the name that the app asks for', () => {
+    mkdirSync(join(dir, 'names'));
+    for (const name of [
+      'logo.png',
+      'logo@3x.png',
+      'only4@4x.png',
+      'half@1.5x.png',
+      '내 사진 1.png',
+    ]) {
+      writeFileSync(join(dir, 'names', name), PNG_BYTES);
+    }
+    const file = (name: string) => {
+      const path = resolveAssetPath(`/assets/names/${name}`, {
+        projectRoot: dir,
+        nodeModulesPaths: [],
+      });
+      return path && relative(join(dir, 'names'), path);
+    };
+    expect(file('logo.png')).toBe('logo.png');
+    expect(file('logo@3x.png')).toBe('logo@3x.png');
+    expect(file('logo@2x.png')).toBe('logo.png');
+    expect(file('only4@4x.png')).toBe('only4@4x.png');
+    expect(file('half@1.5x.png')).toBe('half@1.5x.png');
+    expect(file(encodeURIComponent('내 사진 1.png'))).toBe('내 사진 1.png');
+    expect(file('%')).toBeNull();
+    // Encoded separators do not lead out of the project.
+    expect(file('..%2f..%2f..%5cicon.png')).toBe('../icon.png');
   });
 
   test('scale suffix (@2x.png) 제거', () => {

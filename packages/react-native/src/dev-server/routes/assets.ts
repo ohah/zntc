@@ -1,6 +1,6 @@
 // GET /assets/* + /node_modules/* — Metro 호환 asset registry. RN runtime 의
-// `require('./icon.png')` 가 dev server 의 /assets/icon.png 로 요청. scale
-// variant (`@2x.png` → `.png`) 제거 후 projectRoot + nodeModulesPaths 에서
+// `require('./icon.png')` 가 dev server 의 /assets/icon.png 로 요청. 기기의 scale 에 맞는
+// 파일(`icon@2x.png`), 없으면 `icon.png` 를 projectRoot + nodeModulesPaths 에서
 // 다단계 strategy 로 resolve (hoisted / scoped / pnpm / bun / non-hoisted /
 // monorepo / require.resolve fallback).
 
@@ -69,24 +69,25 @@ function sanitizeRelativePath(input: string): string {
   return out.join('/');
 }
 
+/** The file for a request of an app, which names the scale it wants: `/assets/icon@2x.png`. */
+export function resolveAssetPath(urlPathname: string, opts: AssetResolverOptions): string | null {
+  let path: string;
+  try {
+    path = decodeURIComponent(urlPathname).replace(/\\/g, '/');
+  } catch {
+    return null;
+  }
+  if (path.startsWith('/assets/')) path = path.slice('/assets/'.length);
+  else if (!path.startsWith('/node_modules/')) return null;
+  path = sanitizeRelativePath(path);
+  return findAsset(path, opts) ?? findAsset(path.replace(/@[\d.]+x\./, '.'), opts);
+}
+
 /**
  * Metro 호환 multi-strategy resolution. node_modules 경로 안 패키지는
  * hoisted/scoped/pnpm/bun/non-hoisted/monorepo/require.resolve 7단계로 시도.
  */
-export function resolveAssetPath(urlPathname: string, opts: AssetResolverOptions): string | null {
-  let assetRelativePath: string;
-  if (urlPathname.startsWith('/assets/')) {
-    assetRelativePath = sanitizeRelativePath(urlPathname.slice('/assets/'.length));
-  } else if (urlPathname.startsWith('/node_modules/')) {
-    assetRelativePath = `node_modules/${urlPathname.slice('/node_modules/'.length)}`;
-  } else {
-    return null;
-  }
-
-  // RN bundler 가 `@2x` / `@3x` scale suffix 를 붙인 요청 — 실제 파일은 base
-  // 이름. (`icon@2x.png` → `icon.png`)
-  assetRelativePath = assetRelativePath.replace(/@\d+x\./, '.');
-  assetRelativePath = assetRelativePath.replace(/\\/g, '/');
+function findAsset(assetRelativePath: string, opts: AssetResolverOptions): string | null {
   const normalizedPath = assetRelativePath.replace(/\//g, sep);
 
   let resolved = resolve(opts.projectRoot, normalizedPath);
