@@ -1959,8 +1959,8 @@ fn tdzName(linker: *const Linker) ?[]const u8 {
 /// reads, whoever wrote the reference.
 pub const UpdateImports = struct {
     by_name: std.StringHashMapUnmanaged(*const Module) = .empty,
-
-    const PREFIX = "exports_";
+    /// What all of these names start with. Short names have nothing in common.
+    prefix: []const u8 = "exports_",
 
     pub fn deinit(self: *UpdateImports, allocator: std.mem.Allocator) void {
         var names = self.by_name.keyIterator();
@@ -1975,6 +1975,7 @@ pub const UpdateImports = struct {
             if (!linker.readsThroughDevExports(module)) continue;
             const name = try module.allocExportsName(allocator, &linker.rename_table);
             errdefer allocator.free(name);
+            if (!std.mem.startsWith(u8, name, self.prefix)) self.prefix = "";
             const entry = try self.by_name.getOrPut(allocator, name);
             if (entry.found_existing) allocator.free(name) else entry.value_ptr.* = module;
         }
@@ -2054,8 +2055,14 @@ pub const UpdateImports = struct {
         seen: std.AutoHashMapUnmanaged(*const Module, void) = .empty,
 
         fn next(self: *Reads, allocator: std.mem.Allocator) !?struct { name: []const u8, owner: *const Module } {
-            while (std.mem.indexOfPos(u8, self.code, self.at, PREFIX)) |start| {
-                var end = start + PREFIX.len;
+            while (true) {
+                const prefix = self.imports.prefix;
+                const start = if (prefix.len > 0)
+                    std.mem.indexOfPos(u8, self.code, self.at, prefix) orelse return null
+                else for (self.code[self.at..], self.at..) |byte, i| {
+                    if (isNameByte(byte)) break i;
+                } else return null;
+                var end = start + prefix.len;
                 while (end < self.code.len and isNameByte(self.code[end])) end += 1;
                 self.at = end;
                 if (start > 0 and isNameByte(self.code[start - 1])) continue;
@@ -2063,7 +2070,6 @@ pub const UpdateImports = struct {
                 if ((try self.seen.getOrPut(allocator, owner)).found_existing) continue;
                 return .{ .name = self.code[start..end], .owner = owner };
             }
-            return null;
         }
     };
 
