@@ -496,7 +496,8 @@ fn rewriteCallOrNewUnused(ast: *Ast, ctx: MinifyCtx, ni: u32, node: Node, change
 
     // purity 는 전체 expression 단위. pure 가 아니면 args drop 자체도 안전하지 않음.
     // (callee 가 impure 면 인자 evaluate 순서/횟수 관측 가능).
-    if (!purity.isExprPure(ast, @fromBackingInt(@intCast(ni)), ctx.unresolved_globals)) return false;
+    if (!purity.isMarkedCallRemovable(ast, node, ctx.unresolved_globals) and
+        !purity.isExprPure(ast, @fromBackingInt(@intCast(ni)), ctx.unresolved_globals)) return false;
 
     const args_start = ast.extra_data.items[e + 1];
     const args_len = ast.extra_data.items[e + 2];

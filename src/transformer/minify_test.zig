@@ -2563,19 +2563,22 @@ test "inline: undefined keyword — 보존 (undefined 은 identifier_reference)"
     );
 }
 
-test "inline: static template literal — 보존 (보수적 skip)" {
-    // no-substitution vs interpolated 를 extern union 런타임에서 안전 구분 어려워
-    // 전체 template_literal 은 isConstantExpr 에서 false 반환.
+test "inline: static template literal — inline" {
     try expectMinifyDead(
         "const s = `hello`; console.log(s);",
-        "function run() {\n\tconst s = `hello`;\n\tconsole.log(s);\n}\nrun();",
+        "function run() {\n\t;\n\tconsole.log(`hello`);\n}\nrun();",
     );
 }
 
-test "inline: template with expression — 보존" {
+test "inline: template with expression — 사이에 바꿀 수 있는 코드가 없을 때만 inline" {
     try expectMinifyDead(
         "function f(n) { const s = `v=${n}`; return s; } f(1);",
-        "function run() {\n\tfunction f(n) {\n\t\tconst s = `v=${n}`;\n\t\treturn s;\n\t}\n\tf(1);\n}\nrun();",
+        "function run() {\n\tfunction f(n) {\n\t\t;\n\t\treturn `v=${n}`;\n\t}\n\tf(1);\n}\nrun();",
+    );
+    // toString() 의 결과가 달라질 수 있다.
+    try expectMinifyDeadCompact(
+        "return function (n) { const s = `v=${n}`; n.x = 1; return s; };",
+        "function run() {return function(n){const s=`v=${n}`;n.x=1;return s;};}run();",
     );
 }
 
@@ -2729,10 +2732,16 @@ test "inline: new expression init — 보존" {
     );
 }
 
-test "inline: this 표현식 — 보존" {
+test "inline: this 표현식 — 같은 함수 안에서만 inline" {
     try expectMinifyDead(
         "function f() { const t = this; return t; } f();",
-        "function run() {\n\tfunction f() {\n\t\tconst t = this;\n\t\treturn t;\n\t}\n\tf();\n}\nrun();",
+        "function run() {\n\tfunction f() {\n\t\t;\n\t\treturn this;\n\t}\n\tf();\n}\nrun();",
+    );
+    try expectMinifyDeadCompact("return function () { const t = this; return () => t; };", "function run() {return function(){const t=this;return () => t;};}run();");
+    // super() 앞에서 읽은 this 는 오류다. 뒤로 옮기면 그 오류가 사라진다.
+    try expectMinifyDeadCompact(
+        "return class extends Object { constructor() { const t = this; super(); return t; } };",
+        "function run() {return class extends Object{constructor(){const t=this;super();return t;}};}run();",
     );
 }
 

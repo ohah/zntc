@@ -317,15 +317,62 @@ test "object literal: impure value with pure computed key is impure" {
     try expectPure(&ctx, 1, false);
 }
 
-test "object literal: spread element is impure" {
-    const alloc = std.testing.allocator;
-    const src =
-        \\const obj = { ...source };
-    ;
-    var ctx = try setup(alloc, src);
-    defer ctx.deinit();
-
-    try expectPure(&ctx, 0, false);
+test "what an expression evaluates decides, wherever it stands" {
+    // The same table runs in tests/integration/tests/unused-expressions.test.ts.
+    const Case = struct { code: []const u8, pure: bool };
+    const cases = [_]Case{
+        // A member read is harmless, but what it reads from is evaluated before.
+        .{ .code = "o.x", .pure = true },
+        .{ .code = "o.x[o.y]", .pure = true },
+        .{ .code = "this.x", .pure = true },
+        .{ .code = "import.meta.env.MODE", .pure = true },
+        .{ .code = "f().x", .pure = false },
+        .{ .code = "(f()).x.y", .pure = false },
+        .{ .code = "f()?.x", .pure = false },
+        .{ .code = "f()[0]", .pure = false },
+        .{ .code = "o[f()]", .pure = false },
+        .{ .code = "o?.[f()]", .pure = false },
+        .{ .code = "({ get x() { return f(); } }).x", .pure = false },
+        .{ .code = "({ get x() { return f(); } } as any).x", .pure = false },
+        // Types say nothing at run time.
+        .{ .code = "{ a: 1 } as const", .pure = true },
+        .{ .code = "<any>{ a: 1 }", .pure = true },
+        .{ .code = "o! satisfies object", .pure = true },
+        .{ .code = "f() as any", .pure = false },
+        .{ .code = "f()!", .pure = false },
+        .{ .code = "`a`", .pure = true },
+        .{ .code = "`a ${o.x} b`", .pure = true },
+        .{ .code = "`a ${f()} b`", .pure = false },
+        .{ .code = "`${{ toString() { return f(); } }}`", .pure = false },
+        .{ .code = "tag`a`", .pure = false },
+        .{ .code = "(1, o.x)", .pure = true },
+        .{ .code = "(1, f())", .pure = false },
+        // Copying the members of an object reads them. An iterator is code of its own.
+        .{ .code = "{ ...o }", .pure = true },
+        .{ .code = "{ ...f() }", .pure = false },
+        .{ .code = "{ ...{ get x() { return f(); } } }", .pure = false },
+        .{ .code = "[...[1, o.x], ...'ab']", .pure = true },
+        .{ .code = "[...o]", .pure = false },
+        // A mark speaks about its call, not about the arguments.
+        .{ .code = "/* @__PURE__ */ f(o.x, { ...o }, ...[1])", .pure = true },
+        .{ .code = "/* @__PURE__ */ f(f())", .pure = false },
+        .{ .code = "/* @__PURE__ */ f(f().x)", .pure = false },
+        .{ .code = "/* @__PURE__ */ f(...o)", .pure = false },
+        .{ .code = "/* @__PURE__ */ new o.F(f())", .pure = false },
+        .{ .code = "/* @__PURE__ */ o[f()]()", .pure = false },
+        .{ .code = "/* @__PURE__ */ (0, o.f)(1)", .pure = true },
+        .{ .code = "/* @__PURE__ */ f(1).x", .pure = true },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "const unused = {s};", .{case.code});
+        defer std.testing.allocator.free(source);
+        var ctx = try setup(std.testing.allocator, source);
+        defer ctx.deinit();
+        expectPure(&ctx, 0, case.pure) catch |err| {
+            std.debug.print("{s}\n", .{case.code});
+            return err;
+        };
+    }
 }
 
 test "object literal: method with impure computed key is impure" {
@@ -669,15 +716,12 @@ test "Error: string literal arg — pure (non-Symbol 보장)" {
     try expectPure(&ctx, 0, true);
 }
 
-test "Error: template literal arg — currently 보존 (isNodePureDepth 미지원)" {
-    // template_literal 은 canBeSymbol 상으로 non-Symbol (항상 string) 이지만
-    // 일반 isNodePureDepth 경로가 template_literal 을 처리하지 않아 보수적 impure.
-    // 별도 PR 에서 isNodePureDepth 에 template_literal 추가 시 pure 가능.
+test "Error: template literal arg — pure (항상 문자열이라 Symbol 이 아니다)" {
     const alloc = std.testing.allocator;
     const src = "const a = new RangeError(`value: ${1}`);";
     var ctx = try setup(alloc, src);
     defer ctx.deinit();
-    try expectPure(&ctx, 0, false);
+    try expectPure(&ctx, 0, true);
 }
 
 test "Error: numeric literal arg — pure" {

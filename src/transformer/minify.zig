@@ -1622,6 +1622,8 @@ const InitMove = struct {
             .private_field_expression,
             .spread_element,
             .template_literal,
+            // Only after `super()` there is one.
+            .this_expression,
             => self.move.reads_state = true,
             .binary_expression => switch (@as(Kind, @fromBackingInt(@intCast(node.data.binary.flags)))) {
                 // 형 변환 없이 비교한다.
@@ -1736,10 +1738,7 @@ fn isConstantExpr(ast: *const Ast, idx: NodeIndex) bool {
         .null_literal,
         .regexp_literal,
         => true,
-        // template_literal: no-substitution (`.{ .none = 0 }`) vs interpolated (`.list`)
-        // 을 extern union 에서 런타임 구분할 안전한 수단이 없어 (data.list.len 읽으면
-        // `.none` 에서 padding 읽기) 보수적으로 전부 skip. 실사용 impact 은 미미.
-        .template_literal => false,
+        .template_literal => node.data.list.len == 0,
         .array_expression => blk: {
             const list = node.data.list;
             var j: u32 = 0;

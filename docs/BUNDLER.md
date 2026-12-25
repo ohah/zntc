@@ -543,10 +543,13 @@ pub const ModuleStmtInfos = struct {
 
 ### 순수성 분석 (`purity.zig`)
 
-esbuild / rolldown 과 동일 기준. 재귀 깊이 128 제한.
+재귀 깊이 128 제한. 무엇이 평가되는지로 판단한다. `make().x` 는 `make()` 를 부르므로 순수하지 않다.
 
-- **순수**: literal, identifier, function/arrow expression, `@__PURE__` 호출
-- **객체/배열**: 원소 모두 순수 (computed key 도 key+value 둘 다)
+- **순수**: literal, identifier, `this`, function/arrow expression
+- **객체/배열/템플릿/콤마**: 원소 모두 순수 (computed key 도 key+value 둘 다). 배열 spread 는 iterator 를 돌리므로 배열·문자열 리터럴만
+- **멤버 읽기**(객체 spread 포함): 객체와 computed key 가 순수하면 순수. getter 는 무시한다. esbuild · Rolldown · Rspack 은 쓰지 않는 `x.y` 도 남긴다
+- **타입 표기**: `as`, `satisfies`, `!`, Flow cast 는 안쪽 표현식과 같다
+- **`@__PURE__` 호출**: 인자가 순수하면 순수. 표시는 호출에 대한 것이고, 인자는 그 전에 평가된다
 - **Builtin pure constructor** (unresolved global 컨텍스트만):
   - `Set/Map/WeakSet/WeakMap`: `new` 전용, 인자는 무인자/null/undefined/ArrayExpression 만 (iterator protocol side-effect 회피)
   - `Array/Date/String`: 인자 재귀 pure 검사
@@ -554,6 +557,9 @@ esbuild / rolldown 과 동일 기준. 재귀 깊이 128 제한.
   - `Object.freeze`/`Object.assign`: fresh literal 제약 special case
 - **Statement 순수**: function/class declaration, pure variable initialization, side-effect-free export
 - **`@__PURE__` 주석**: 렉서가 다음 call/new 노드의 `is_pure` 플래그 설정 → tree_shaker / statement_shaker 가 무시
+
+모든 규칙은 `tests/integration/tests/unused-expressions.test.ts` 가 Node 로 실행해서 확인한다.
+이미 실행되기로 정해진 코드를 지우는 패스(문 자리 DCE, dead store)는 더 엄격한 `isRemovableAtStmtPos` 를 쓴다.
 
 `sideEffects` 필드:
 

@@ -5,10 +5,12 @@
 //!
 //! 판정 기준 (esbuild/rolldown 동일):
 //!   - 리터럴, 식별자 참조, 함수/arrow 표현식 → 순수
-//!   - 객체/배열 리터럴 → 원소가 모두 순수이면 순수 (computed key는 key/value 모두 순수할 때 허용, spread 제외)
-//!   - 삼항/이항/논리/단항 → 재귀 검사 (delete 제외)
-//!   - 멤버 접근 → 순수 (getter side effect는 실전에서 극히 드물어 무시, esbuild 동일)
-//!   - @__PURE__ call/new → 순수
+//!   - 객체/배열 리터럴 → 원소가 모두 순수이면 순수 (computed key는 key/value 모두 순수할 때 허용)
+//!   - spread → 객체 spread 는 멤버 읽기와 같다. 배열 spread 는 배열·문자열 리터럴만 (iterator 는 사용자 코드다)
+//!   - 삼항/이항/논리/단항/템플릿/콤마 → 재귀 검사 (delete 제외)
+//!   - 멤버 접근 → 객체와 computed key 가 순수이면 순수. getter 는 무시한다 (실전에서 극히 드물다)
+//!   - @__PURE__ call/new → 인자가 순수이면 순수. 표시는 호출에 대한 것이고 인자는 그 전에 평가된다
+//!   - 타입 표기(`as`, `satisfies`, `!`, Flow cast) → 안쪽 표현식과 같다
 //!   - 빌트인 pure 생성자 (Set/Map/WeakMap/WeakSet 등): callee가 unresolved
 //!     global이고 인자가 모두 pure이면 순수 (esbuild isPrimitiveConstructor,
 //!     rolldown is_primitive_constructor 동일). `unresolved_globals` 전달 시 활성화.
@@ -147,7 +149,11 @@ fn isNodePureDepth(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
         .regexp_literal,
         => true,
 
-        .identifier_reference => true,
+        .identifier_reference,
+        .this_expression,
+        .super_expression,
+        .meta_property,
+        => true,
 
         .function_expression,
         .arrow_function_expression,
@@ -161,7 +167,31 @@ fn isNodePureDepth(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
 
         .call_expression, .new_expression => isCallOrNewPure(ast, node, unresolved_globals, d),
 
-        .parenthesized_expression => isExprPureDepth(ast, node.data.unary.operand, unresolved_globals, d),
+        .parenthesized_expression,
+        .ts_as_expression,
+        .ts_satisfies_expression,
+        .ts_non_null_expression,
+        .ts_type_assertion,
+        .ts_instantiation_expression,
+        .flow_as_expression,
+        .flow_type_cast_expression,
+        => isExprPureDepth(ast, node.data.unary.operand, unresolved_globals, d),
+
+        .template_literal, .sequence_expression => {
+            const list = node.data.list;
+            if (list.len == 0) return true;
+            if (list.start + list.len > ast.extra_data.items.len) return false;
+            for (ast.extra_data.items[list.start .. list.start + list.len]) |raw| {
+                const part: NodeIndex = @fromBackingInt(@intCast(raw));
+                if (part.isNone() or raw >= ast.nodes.items.len) return false;
+                const tag = ast.nodes.items[raw].tag;
+                if (tag == .template_element) continue;
+                // Its text comes from "toString", which can be written right here.
+                if (node.tag == .template_literal and tag == .object_expression) return false;
+                if (!isExprPureDepth(ast, part, unresolved_globals, d)) return false;
+            }
+            return true;
+        },
 
         .conditional_expression => {
             const t = node.data.ternary;
@@ -186,7 +216,12 @@ fn isNodePureDepth(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
         // 멤버 접근은 순수로 본다 — 단, getter 가 있는 객체 리터럴(또는 그것으로 초기화한
         // 모듈 최상위 바인딩)을 읽으면 getter 가 돈다 (#5665, rollup 동일). esbuild 는 모든
         // 속성 읽기를 보존하지만, 그만큼 보수적이면 tree shaking 이 크게 약해진다.
-        .static_member_expression, .computed_member_expression => !memberReadMayRunGetter(ast, node),
+        // 읽는 대상과 computed key 는 그 전에 평가된다: `make().x` 는 `make()` 를 부른다.
+        .static_member_expression => isExprPureDepth(ast, ast.readExtraNode(node.data.extra, 0), unresolved_globals, d) and
+            !memberReadMayRunGetter(ast, node),
+        .computed_member_expression => isExprPureDepth(ast, ast.readExtraNode(node.data.extra, 0), unresolved_globals, d) and
+            isExprPureDepth(ast, ast.readExtraNode(node.data.extra, 1), unresolved_globals, d) and
+            !memberReadMayRunGetter(ast, node),
 
         else => false,
     };
@@ -199,8 +234,13 @@ pub fn memberReadMayRunGetter(ast: *const Ast, node: Node) bool {
     if (!ast.has_object_getter) return false;
     const e = node.data.extra;
     if (!ast.hasExtra(e, 0)) return true;
-    var object = ast.readExtraNode(e, 0);
-    while (!object.isNone() and ast.getNode(object).tag == .parenthesized_expression) object = ast.getNode(object).data.unary.operand;
+    return objectHasGetter(ast, ast.readExtraNode(e, 0));
+}
+
+fn objectHasGetter(ast: *const Ast, index: NodeIndex) bool {
+    if (!ast.has_object_getter) return false;
+    var object = index;
+    while (!object.isNone() and Node.Tag.isTransparentWrapper(ast.getNode(object).tag)) object = ast.getNode(object).data.unary.operand;
     if (object.isNone()) return false;
     const object_node = ast.getNode(object);
     return switch (object_node.tag) {
@@ -251,7 +291,7 @@ fn topLevelBindingHasGetter(ast: *const Ast, name: []const u8) bool {
 /// call/new expression 순수성. (oxc `known_globals.rs` 포팅)
 ///
 /// 판정 순서:
-///   1. `@__PURE__` 플래그 → 무조건 pure
+///   1. `@__PURE__` 플래그 → 인자가 pure 면 pure
 ///   2. callee 가 identifier_reference + unresolved global 이어야 함 (사용자 shadow 차단)
 ///   3. 이름별 category 판정:
 ///      - collection (Set/Map/WeakSet/WeakMap): `new` 전용 (call 은 throw). 인자는
@@ -262,8 +302,9 @@ fn topLevelBindingHasGetter(ast: *const Ast, name: []const u8) bool {
 ///        new/call 양쪽 safe. 인자는 재귀 pure 검사.
 fn isCallOrNewPure(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
     // (1) @__PURE__ 플래그
-    if (ast.hasExtra(node.data.extra, 3)) {
-        if ((ast.readExtra(node.data.extra, 3) & CallFlags.is_pure) != 0) return true;
+    if (isMarkedCall(ast, node, unresolved_globals, depth)) {
+        const extra = node.data.extra;
+        return allArgsPure(ast, ast.readExtra(extra, 1), ast.readExtra(extra, 2), unresolved_globals, depth);
     }
 
     // (2) 빌트인 화이트리스트 — unresolved_globals 컨텍스트 + identifier_reference callee
@@ -301,6 +342,39 @@ fn isCallOrNewPure(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
         .error_ctor => isPureErrorArgs(ast, args_start, args_len, unresolved_globals, depth),
         .unconditional, .either => allArgsPure(ast, args_start, args_len, unresolved_globals, depth),
     };
+}
+
+/// Whether a mark says that nobody misses this call when its value is not used. It says so for the
+/// whole chain in front of it (`/* @__PURE__ */ a.b(x).c(y)`), but not for the arguments: they are
+/// evaluated before. Those of the call itself are for the caller to look at.
+pub fn isMarkedCallRemovable(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet) bool {
+    return isMarkedCall(ast, node, unresolved_globals, 0);
+}
+
+fn isMarkedCall(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
+    const extra = node.data.extra;
+    if (!ast.hasExtra(extra, 3) or (ast.readExtra(extra, 3) & CallFlags.is_pure) == 0) return false;
+    var callee = ast.readExtraNode(extra, 0);
+    while (!callee.isNone()) {
+        const part = ast.getNode(callee);
+        const part_extra = part.data.extra;
+        switch (part.tag) {
+            .call_expression, .new_expression => {
+                if (!allArgsPure(ast, ast.readExtra(part_extra, 1), ast.readExtra(part_extra, 2), unresolved_globals, depth)) return false;
+                callee = ast.readExtraNode(part_extra, 0);
+            },
+            .static_member_expression, .private_field_expression => callee = ast.readExtraNode(part_extra, 0),
+            .computed_member_expression => {
+                if (!isExprPureDepth(ast, ast.readExtraNode(part_extra, 1), unresolved_globals, depth)) return false;
+                callee = ast.readExtraNode(part_extra, 0);
+            },
+            else => {
+                if (!Node.Tag.isTransparentWrapper(part.tag)) return isExprPureDepth(ast, callee, unresolved_globals, depth);
+                callee = part.data.unary.operand;
+            },
+        }
+    }
+    return true;
 }
 
 fn isKnownPureStaticCall(
@@ -543,7 +617,7 @@ fn isPureErrorArgs(
     return isNodePureDepth(ast, arg, unresolved_globals, depth);
 }
 
-/// 인자 전체가 pure + spread 없음 체크. collection 외 category 용.
+/// 인자 전체가 pure 인지. collection 외 category 용.
 fn allArgsPure(
     ast: *const Ast,
     args_start: u32,
@@ -556,11 +630,21 @@ fn allArgsPure(
     for (ast.extra_data.items[args_start .. args_start + args_len]) |raw| {
         const arg_idx: NodeIndex = @fromBackingInt(@intCast(raw));
         if (arg_idx.isNone() or @backingInt(arg_idx) >= ast.nodes.items.len) continue;
-        const arg = ast.nodes.items[@backingInt(arg_idx)];
-        if (arg.tag == .spread_element) return false;
-        if (!isNodePureDepth(ast, arg, unresolved_globals, depth)) return false;
+        if (!isElementPure(ast, ast.nodes.items[@backingInt(arg_idx)], unresolved_globals, depth)) return false;
     }
     return true;
+}
+
+/// An argument or an element of an array. A spread runs the iterator of its operand, and only the
+/// one of a literal is known.
+fn isElementPure(ast: *const Ast, element: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
+    if (element.tag != .spread_element) return isNodePureDepth(ast, element, unresolved_globals, depth);
+    const operand = element.data.unary.operand;
+    if (operand.isNone()) return false;
+    return switch (ast.getNode(operand).tag) {
+        .array_expression, .string_literal => isExprPureDepth(ast, operand, unresolved_globals, depth),
+        else => false,
+    };
 }
 
 fn isObjectPure(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
@@ -580,6 +664,11 @@ fn isObjectPure(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalR
             },
             .method_definition => {
                 if (objectMethodHasSideEffects(ast, prop, unresolved_globals)) return false;
+            },
+            // It reads members, and that counts as harmless everywhere here.
+            .spread_element => {
+                const operand = prop.data.unary.operand;
+                if (objectHasGetter(ast, operand) or !isExprPureDepth(ast, operand, unresolved_globals, depth)) return false;
             },
             else => return false,
         }
@@ -617,9 +706,7 @@ fn isArrayPure(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRe
     for (indices) |raw_idx| {
         const elem_idx: NodeIndex = @fromBackingInt(@intCast(raw_idx));
         if (elem_idx.isNone() or @backingInt(elem_idx) >= ast.nodes.items.len) continue;
-        const elem = ast.nodes.items[@backingInt(elem_idx)];
-        if (elem.tag == .spread_element) return false;
-        if (!isNodePureDepth(ast, elem, unresolved_globals, depth)) return false;
+        if (!isElementPure(ast, ast.nodes.items[@backingInt(elem_idx)], unresolved_globals, depth)) return false;
     }
     return true;
 }
@@ -1046,7 +1133,7 @@ pub const max_stmt_removable_depth: u32 = 128;
 ///     Symbol 피연산자면 TypeError. 변환이 아예 없는 `===` / `!==` 만 허용.
 ///   - 단항 `-` / `+` / `~` — ToNumeric 이 valueOf 를 부른다. `!` / `void` / `typeof` 만 허용.
 ///   - 치환이 있는 template literal — ToString 이 toString 을 부른다.
-///   - pure call/new 의 **인자** — pure 판정은 callee 만 본다. 인자는 따로 엄격 검사.
+///   - pure call/new 의 **인자** — pure 판정은 인자에도 완화된 기준을 쓴다. 따로 엄격 검사.
 pub fn isRemovableAtStmtPos(ast: *const Ast, idx: NodeIndex, ctx: StmtRemovalCtx) bool {
     return isRemovableAtStmtPosDepth(ast, idx, ctx, 0);
 }
@@ -1141,8 +1228,8 @@ pub fn isRemovableAtStmtPosDepth(ast: *const Ast, idx: NodeIndex, ctx: StmtRemov
             break :blk true;
         },
 
-        // `@__PURE__` 또는 빌트인 화이트리스트로 pure 가 확정된 call/new. 그 판정은 **callee**
-        // 만 보므로 인자는 여기서 따로 엄격 검사한다 — `String(o.p)` 의 getter, `new Set([o.p])`
+        // `@__PURE__` 또는 빌트인 화이트리스트로 pure 가 확정된 call/new. 그 판정은 인자에도 완화된
+        // 기준(멤버 읽기 = 순수)을 쓰므로 여기서 따로 엄격 검사한다 — `String(o.p)` 의 getter, `new Set([o.p])`
         // 의 getter 가 그대로 사라지기 때문(#4514 와 같은 계열).
         .call_expression, .new_expression => isExprPure(ast, idx, ctx.unresolved_globals) and
             argsRemovableAtStmtPos(ast, node, ctx, d),
@@ -1243,7 +1330,7 @@ fn isArrayRemovableAtStmtPos(ast: *const Ast, node: Node, ctx: StmtRemovalCtx, d
 }
 
 /// pure 로 확정된 call/new 의 **인자** 가 전부 삭제 가능한지. `isExprPure` 의 인자 검사는
-/// 완화된 tree-shaking 기준(member = pure)이고 `@__PURE__` 는 인자를 아예 안 본다.
+/// 완화된 tree-shaking 기준(member = pure)이다.
 fn argsRemovableAtStmtPos(ast: *const Ast, node: Node, ctx: StmtRemovalCtx, depth: u32) bool {
     const e = node.data.extra;
     if (!ast.hasExtra(e, 2)) return false;
