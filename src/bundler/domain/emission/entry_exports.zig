@@ -7,6 +7,7 @@ const Linker = linker_mod.Linker;
 const LinkingMetadata = linker_mod.LinkingMetadata;
 const OutputExports = @import("../types.zig").OutputExports;
 const FinalExportEntry = LinkingMetadata.FinalExportEntry;
+const Source = @import("../linking/star_sources.zig").Source;
 
 fn appendEntryKey(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, entry: FinalExportEntry) !void {
     const keys = @import("../symbol/public_export_key.zig");
@@ -317,6 +318,31 @@ pub fn emitReadyNamespaceExports(
 ///   none    : 빈 출력
 ///
 /// caller-owned slice 반환. 빈 결과는 빈 string (null 아님 — caller 가 final_exports 자리에 넣음).
+/// Copies the names of modules that are only known at run time to `exports`. Names that the file
+/// exports itself are there already and win.
+pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sources: []const Source, configurable_exports: bool) ![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (sources, 0..) |source, i| {
+        try out.append(allocator, if (i == 0) '[' else ',');
+        switch (source) {
+            .external => |specifier| try out.print(allocator, "require({f})", .{std.json.fmt(specifier, .{})}),
+            .commonjs => |module| {
+                const name = try module.allocRequireName(allocator, &linker.rename_table);
+                defer allocator.free(name);
+                try out.print(allocator, "{s}()", .{name});
+            },
+        }
+    }
+    try out.print(allocator, "].forEach(function(m){{Object.keys(Object(m)).forEach(function(k){{" ++
+        "if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call(exports,k))" ++
+        "Object.defineProperty(exports,k,{{enumerable:true{s},get:function(){{return m[k];}}}});}});}});\n", .{if (configurable_exports) ",configurable:true" else ""});
+    // Node looks for this call to tell the names to `import`. It never runs.
+    for (sources) |source| if (source == .external)
+        try out.print(allocator, "0&&__exportStar(require({f}),exports);\n", .{std.json.fmt(source.external, .{})});
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn emitCjsEntryExports(
     allocator: std.mem.Allocator,
     entries: []const FinalExportEntry,

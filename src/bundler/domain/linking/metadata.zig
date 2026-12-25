@@ -2063,9 +2063,24 @@ pub fn buildMetadataForAstWithHolderReservations(
         var bare_targets: std.AutoArrayHashMapUnmanaged(ModuleIndex, bool) = .empty;
         defer bare_targets.deinit(self.allocator);
         for (m.import_records) |rec| {
+            // `import "x"`, `export * from "x"` and `export { y } from "x"` declare nothing here.
+            if (format != .cjs or !rec.is_external or rec.ts_elided or rec.callsite_lowered) continue;
+            if (rec.kind != .side_effect and rec.kind != .re_export) continue;
+            const load = try std.fmt.allocPrint(self.allocator, "require({f});\n", .{std.json.fmt(rec.externalName(), .{})});
+            defer self.allocator.free(load);
+            try preamble.write(load);
+        }
+        for (m.import_records) |rec| {
             if (rec.kind != .side_effect) continue;
             if (rec.resolved.isNone()) continue;
             try self.addBareImportTargets(self.allocator, rec.resolved, &bare_targets);
+        }
+        for (m.export_bindings) |binding| {
+            if (binding.kind != .re_export_star) continue;
+            const record_index = binding.import_record_index orelse continue;
+            if (record_index >= m.import_records.len) continue;
+            const target = self.graph.getModule(m.import_records[record_index].resolved) orelse continue;
+            if (target.wrap_kind == .cjs) try self.addBareImportTargets(self.allocator, target.index, &bare_targets);
         }
         for (bare_targets.keys(), bare_targets.values()) |target_index, runs| {
             if (!runs) continue;
@@ -2427,6 +2442,22 @@ fn exportProviderDropped(self: *const Linker, module_index: u32, pair: Linker.Ns
     return !provider.is_external and !provider.is_disabled and !reachable.isIncluded(provider_index.toU32());
 }
 
+/// What a re-export of an external package reads. An `import` declaration provides the name in
+/// ES module output, so there is nothing to read there.
+fn externalExportRead(self: *const Linker, record: *const types.ImportRecord, name: ?[]const u8) !?[]const u8 {
+    const package = if (self.format == .cjs)
+        try std.fmt.allocPrint(self.allocator, "require({f})", .{std.json.fmt(record.externalName(), .{})})
+    else
+        try mappedExternalParam(self, self.format, record.*, self.allocator) orelse return null;
+    // The default export of a package is the package itself, like in `import x from`.
+    const member = name orelse return package;
+    if (std.mem.eql(u8, member, "default")) return package;
+    defer self.allocator.free(package);
+    const access = try @import("preamble_writer.zig").allocMemberAccess(self.allocator, member);
+    defer self.allocator.free(access);
+    return try std.mem.concat(self.allocator, u8, &.{ package, access });
+}
+
 pub fn buildFinalExports(
     self: *const Linker,
     is_entry: bool,
@@ -2467,6 +2498,11 @@ pub fn buildFinalExports(
         if (exportProviderDropped(self, module_index, p.*)) continue;
         // 두 `export *` 가 서로 다른 값을 같은 이름으로 주면 그 이름은 export 되지 않는다.
         if (self.isAmbiguousStarExport(@fromBackingInt(module_index), p.exported)) continue;
+        if (p.external) |external| if (try externalExportRead(self, external.record, if (external.namespace) null else external.name)) |read| {
+            try owned_strings.append(self.allocator, read);
+            entries.appendAssumeCapacity(.{ .local = read, .exported = p.exported });
+            continue;
+        };
         // owned=true 는 buildInlineObjectStr 가 만든 namespace inline literal.
         // ownership 을 caller 의 owned_rename_values 로 이전해 LinkingMetadata.deinit
         // 시 free 되도록 — entries 의 .local 은 그 slice 를 borrow.

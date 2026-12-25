@@ -3791,6 +3791,11 @@ pub fn emitModuleWithHolderReservations(
     const final_export_entries = if (metadata) |md| md.final_export_entries else null;
     const raw_final_exports = if (metadata) |md| md.final_exports else null;
 
+    var star_sources: []const @import("../linking/star_sources.zig").Source = &.{};
+    if (options.format == .cjs and options.output_exports != .none and (is_entry or options.preserve_modules)) if (linker) |l| {
+        star_sources = try @import("../linking/star_sources.zig").collect(arena_alloc, l, module);
+    };
+
     // 래핑 포맷 (IIFE/UMD/AMD): entry export entries → factory 반환값.
     // 래핑 + globalName 없음: export 구문은 syntax error → 제거.
     // CJS: export 구문은 불필요 (CJS 래핑이 exports 처리).
@@ -3866,7 +3871,9 @@ pub fn emitModuleWithHolderReservations(
                 }
             }
             // mode (auto/named/default_/none) 별 emit 분기는 emitCjsEntryExports 에서 결정.
-            final_exports_buf = emitCjsEntryExports(allocator, entries, options.output_exports, &hoisted_fn_names, if (try entry_exports.needsCjsEntryDescriptors(allocator, entries, options.output_exports)) try (linker orelse return error.MissingCjsEntryDescriptorIdentity).esmInteropRuntimeHelperName(.def_prop) else null, options.configurable_exports) catch |err| switch (err) {
+            // 실행해야 아는 이름이 더 있으면 default 하나뿐이어도 `exports` 를 그대로 쓴다.
+            const mode = if (star_sources.len > 0 and options.output_exports == .auto) .named else options.output_exports;
+            final_exports_buf = emitCjsEntryExports(allocator, entries, mode, &hoisted_fn_names, if (try entry_exports.needsCjsEntryDescriptors(allocator, entries, mode)) try (linker orelse return error.MissingCjsEntryDescriptorIdentity).esmInteropRuntimeHelperName(.def_prop) else null, options.configurable_exports) catch |err| switch (err) {
                 error.OutputExportsDefaultRequiresSingleDefault => {
                     // default mode 인데 named 섞임 — Rollup 도 동일 케이스 throw.
                     // graph diagnostic 으로 emit (result.errors 노출, 사용자 fail-fast).
@@ -3881,7 +3888,7 @@ pub fn emitModuleWithHolderReservations(
         break :blk final_exports_buf;
     } else raw_final_exports;
 
-    if (preamble != null or final_exports != null) {
+    if (preamble != null or final_exports != null or star_sources.len > 0) {
         // RSC: 디렉티브가 preamble보다 위에 와야 인식 (preserve-modules에서 자체 파일이 되는 경우).
         var dir_buf: std.ArrayList(u8) = .empty;
         defer dir_buf.deinit(allocator);
@@ -3902,6 +3909,7 @@ pub fn emitModuleWithHolderReservations(
             preamble orelse "",
             code_no_dir,
             final_exports orelse "",
+            if (star_sources.len > 0) try entry_exports.emitStarCopies(arena_alloc, linker.?, star_sources, options.configurable_exports) else "",
         });
     }
 

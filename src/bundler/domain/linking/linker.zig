@@ -566,6 +566,8 @@ pub const Linker = struct {
         /// <interop>;` materialize + 식별자 export 한다. 다른 caller(shared ns / fan-out)는 무시
         /// (기존 `local` 사용) — 순수 additive.
         cjs_interop: ?SymbolRef = null,
+        /// `export { x } from` or `export * as x from` an external package.
+        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8 } = null,
     };
 
     /// re-export 체인 순환 방지 깊이 제한.
@@ -7837,6 +7839,14 @@ pub const Linker = struct {
             var cjs_interop: ?SymbolRef = null;
             var binding_symbol: bundler_symbol.SymbolRef = .invalid;
             var canonical_import: ?CanonicalImportTarget = null;
+            var external: @FieldType(NsExportPair, "external") = null;
+            if (eb.kind == .re_export or eb.kind == .re_export_namespace) if (eb.import_record_index) |record_index| {
+                if (record_index < m.import_records.len and m.import_records[record_index].is_external) external = .{
+                    .record = &m.import_records[record_index],
+                    .namespace = eb.kind == .re_export_namespace or std.mem.eql(u8, eb.local_name, "*"),
+                    .name = eb.local_name,
+                };
+            };
             var init_mod: ?u32 = if (m.wrap_kind == .esm) mod_i else null;
             if (eb.kind == .local and m.exportBindingSemanticIndex(eb) != null) {
                 binding_symbol = eb.symbol;
@@ -7945,6 +7955,7 @@ pub const Linker = struct {
                 .init_mod = init_mod,
                 .ns_target_mod = ns_target_mod,
                 .cjs_interop = cjs_interop,
+                .external = external,
             });
         }
 

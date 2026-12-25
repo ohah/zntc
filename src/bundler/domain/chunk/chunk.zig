@@ -2420,6 +2420,24 @@ pub fn computeCrossChunkLinks(
                         try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                 }
 
+                // `export *` of CommonJS modules is copied by the file that has the `exports` object.
+                const is_exporter = chunk.kind == .entry_point and chunk.kind.entry_point.module == mod_idx;
+                for (m.export_bindings) |binding| {
+                    if (binding.kind != .re_export_star) continue;
+                    const sources = try @import("../linking/star_sources.zig").collect(allocator, lnk, m);
+                    defer allocator.free(sources);
+                    for (sources) |source| {
+                        const provider = if (source == .commonjs) source.commonjs else continue;
+                        const direct = for (m.import_records) |record| {
+                            if (record.resolved == provider.index) break true;
+                        } else false;
+                        const source_chunk = chunk_graph.getModuleChunk(provider.index);
+                        if (source_chunk.isNone() or source_chunk == chunk.index or !(is_exporter or direct)) continue;
+                        try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
+                    }
+                    break;
+                }
+
                 for (m.export_bindings) |binding| {
                     const source = m.esmReExportWrapperSource(binding) orelse continue;
                     const provider = graph.getModule(source) orelse continue;
