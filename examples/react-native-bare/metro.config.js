@@ -20,6 +20,8 @@ const config = {
   resolver: {
     assetExts: defaultConfig.resolver.assetExts.filter((ext) => ext !== 'svg'),
     sourceExts: [...defaultConfig.resolver.sourceExts, 'svg'],
+    // `~/x` is `src/x`, as in tsconfig.json and zntc.config.ts.
+    extraNodeModules: { '~': path.resolve(__dirname, 'src') },
     nodeModulesPaths: [
       path.resolve(__dirname, 'node_modules'),
       path.resolve(monorepoRoot, 'node_modules'),
