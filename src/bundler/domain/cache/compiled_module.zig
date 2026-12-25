@@ -26,6 +26,8 @@ pub const CompiledModule = struct {
     /// parent emitter가 첫 user module 실행 전에 직접 emit하므로 ESM-wrap 본문에는
     /// 포함하지 않는다 (#3345).
     entry_chain: ?[]const u8 = null,
+    /// `code` 안에서 exports 객체를 만드는 자리. 래핑된 ES 모듈에만 있다.
+    exports_object: ?@import("../emission/unused_exports.zig").ExportsObject = null,
     /// 이 module code 가 참조하는 shared namespace object 선언 목록.
     /// compiled output cache hit 시 linker 의 bundle preamble registry 를 복원하는 데 사용.
     shared_ns_decls: []const SharedNsDecl = &.{},
@@ -97,6 +99,7 @@ pub const CompiledModule = struct {
             .names = names,
             .fn_map_json = fn_map,
             .entry_chain = ec,
+            .exports_object = self.exports_object,
             .shared_ns_decls = shared,
         };
     }

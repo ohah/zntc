@@ -1,0 +1,367 @@
+//! Exports objects that nothing reads.
+//!
+//! A wrapped module offers its exports as an object with a getter for each name. An import of
+//! one name uses the variable itself, so only `require()`, `import()` and namespaces that are
+//! used as a value need the object. The finished code of all modules tells who does.
+//!
+//! `export { a } from './a'` gives a getter that reads another object. It takes over what the
+//! getter over there returns; both stand at the top of the bundle and see the same variables.
+const std = @import("std");
+const Module = @import("../graph/module.zig").Module;
+const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
+const Mapping = @import("../../../codegen/sourcemap.zig").Mapping;
+const TextEdits = @import("../../../codegen/text_moves.zig").TextEdits;
+
+/// Where the code of a module creates its exports object.
+pub const ExportsObject = struct {
+    /// `var exports_a = {};`
+    declaration: Range = .{},
+    /// `__export(exports_a, { … });`
+    definition: Range = .{},
+    name: Range = .{},
+
+    pub const Range = struct {
+        start: u32 = 0,
+        end: u32 = 0,
+
+        pub fn since(start: usize, text: *const std.ArrayList(u8)) Range {
+            return .{ .start = @intCast(start), .end = @intCast(text.items.len) };
+        }
+
+        fn of(self: Range, text: []const u8) []const u8 {
+            return text[self.start..self.end];
+        }
+    };
+
+    /// The code got `length` more bytes at its start.
+    pub fn moved(self: ExportsObject, length: usize) ExportsObject {
+        var result = self;
+        inline for (.{ &result.declaration, &result.definition, &result.name }) |range| {
+            range.start += @intCast(length);
+            range.end += @intCast(length);
+        }
+        return result;
+    }
+};
+
+const Search = struct {
+    allocator: std.mem.Allocator,
+    /// The modules with an object that nothing is known to read, by the name of the object.
+    unread: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The first and last bytes of these names, and their lengths. Most words of a bundle
+    /// need no look-up in the map.
+    ends: std.StaticBitSet(1 << 16) = .empty,
+    shortest: usize = std.math.maxInt(usize),
+    longest: usize = 0,
+    /// Modules with an object that is read. Its getters read other objects.
+    read: std.ArrayListUnmanaged(u32) = .empty,
+
+    fn add(self: *Search, name: []const u8, module: u32) !void {
+        try self.unread.put(self.allocator, name, module);
+        self.ends.set(endsOf(name));
+        self.shortest = @min(self.shortest, name.len);
+        self.longest = @max(self.longest, name.len);
+    }
+
+    fn endsOf(name: []const u8) u16 {
+        return @as(u16, name[0]) << 8 | name[name.len - 1];
+    }
+
+    fn visit(self: *Search, text: []const u8) !void {
+        var i: usize = 0;
+        while (i < text.len) {
+            if (!isNamePart(text[i])) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < text.len and isNamePart(text[i])) i += 1;
+            const word = text[start..i];
+            if (word.len < self.shortest or word.len > self.longest or !self.ends.isSet(endsOf(word))) continue;
+            const found = self.unread.fetchRemove(word) orelse continue;
+            try self.read.append(self.allocator, found.value);
+        }
+    }
+
+    const name_parts = parts: {
+        var set: [256]bool = undefined;
+        for (&set, 0..) |*part, byte| part.* = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or byte >= 0x80;
+        break :parts set;
+    };
+
+    fn isNamePart(byte: u8) bool {
+        return name_parts[byte];
+    }
+};
+
+/// The getters in the text of a definition, as `appendExportGetter` in esm_wrap.zig writes them.
+const Getters = struct {
+    text: []const u8,
+    at: usize,
+
+    const Getter = struct { name: []const u8, value: ExportsObject.Range };
+
+    fn init(definition: []const u8) Getters {
+        const start = std.mem.indexOfScalar(u8, definition, '{') orelse definition.len;
+        return .{ .text = definition, .at = @min(start + 1, definition.len) };
+    }
+
+    fn next(self: *Getters) ?Getter {
+        while (self.at < self.text.len and (self.text[self.at] == '\t' or self.text[self.at] == '\n')) self.at += 1;
+        const key = self.at;
+        if (key >= self.text.len or self.text[key] == '}') return null;
+        const name = if (self.text[key] == '"' or self.text[key] == '[') name: {
+            const quote = std.mem.indexOfScalarPos(u8, self.text, key, '"') orelse return null;
+            self.at = stringEnd(self.text, quote);
+            break :name self.text[quote + 1 .. self.at - 1];
+        } else name: {
+            while (self.at < self.text.len and Search.isNamePart(self.text[self.at])) self.at += 1;
+            break :name self.text[key..self.at];
+        };
+        if (self.text[key] == '[') self.at += 1;
+        const rest = self.text[self.at..];
+        const opening: usize = for ([_][]const u8{ ": () => ", ":()=>", ": function() { return ", ":function(){return " }) |form| {
+            if (std.mem.startsWith(u8, rest, form)) break form.len;
+        } else return null;
+        const start = self.at + opening;
+        self.at = start;
+        var depth: usize = 0;
+        while (self.at < self.text.len) switch (self.text[self.at]) {
+            '"', '\'', '`' => self.at = stringEnd(self.text, self.at),
+            '(', '[', '{' => {
+                depth += 1;
+                self.at += 1;
+            },
+            ')', ']', '}' => {
+                if (depth == 0) break;
+                depth -= 1;
+                self.at += 1;
+            },
+            ',', ';' => {
+                if (depth == 0) break;
+                self.at += 1;
+            },
+            else => self.at += 1,
+        };
+        const end = self.at;
+        // A minified definition has no comma after the last getter.
+        self.at = if (std.mem.indexOfScalarPos(u8, self.text, end, ',')) |comma| comma + 1 else self.text.len;
+        return .{ .name = name, .value = .{ .start = @intCast(start), .end = @intCast(end) } };
+    }
+
+    fn stringEnd(text: []const u8, start: usize) usize {
+        var i = start + 1;
+        while (i < text.len and text[i] != text[start]) i += if (text[i] == '\\') 2 else 1;
+        return @min(i + 1, text.len);
+    }
+};
+
+/// What the getters of all objects return in the end.
+const Values = struct {
+    allocator: std.mem.Allocator,
+    objects: std.StringHashMapUnmanaged(*Object) = .empty,
+
+    const Value = struct { text: []const u8, state: enum { written, busy, final } = .written };
+    const Object = struct {
+        definition: []const u8,
+        getters: std.StringHashMapUnmanaged(Value) = .empty,
+    };
+
+    fn add(self: *Values, name: []const u8, definition: []const u8) !void {
+        const object = try self.allocator.create(Object);
+        object.* = .{ .definition = definition };
+        var getters: Getters = .init(definition);
+        while (getters.next()) |getter|
+            try object.getters.put(self.allocator, getter.name, .{ .text = getter.value.of(definition) });
+        try self.objects.put(self.allocator, name, object);
+    }
+
+    fn final(self: *Values, value: *Value) std.mem.Allocator.Error![]const u8 {
+        if (value.state != .written) return value.text;
+        value.state = .busy;
+        value.text = try self.withoutObjects(value.text);
+        value.state = .final;
+        return value.text;
+    }
+
+    /// `text` with the values of the getters in place of `exports_a.name`.
+    fn withoutObjects(self: *Values, text: []const u8) ![]const u8 {
+        var result: std.ArrayList(u8) = .empty;
+        var copied: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            if (text[i] == '"' or text[i] == '\'' or text[i] == '`') {
+                i = Getters.stringEnd(text, i);
+                continue;
+            }
+            if (!Search.isNamePart(text[i])) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < text.len and Search.isNamePart(text[i])) i += 1;
+            if (start > 0 and text[start - 1] == '.') continue;
+            const object = self.objects.get(text[start..i]) orelse continue;
+            const member = memberAt(text, i) orelse continue;
+            const value = object.getters.getPtr(member.name) orelse continue;
+            // Two modules that only pass on each other's name have no value.
+            if (value.state == .busy) continue;
+            const replacement = try self.final(value);
+            const closed = start == 0 and member.end == text.len or for (replacement) |byte| {
+                if (!Search.isNamePart(byte) and byte != '.') break false;
+            } else true;
+            try result.appendSlice(self.allocator, text[copied..start]);
+            if (!closed) try result.append(self.allocator, '(');
+            try result.appendSlice(self.allocator, replacement);
+            if (!closed) try result.append(self.allocator, ')');
+            copied = member.end;
+            i = member.end;
+        }
+        if (copied == 0) return text;
+        try result.appendSlice(self.allocator, text[copied..]);
+        return result.items;
+    }
+
+    fn memberAt(text: []const u8, at: usize) ?struct { name: []const u8, end: usize } {
+        if (at + 1 >= text.len) return null;
+        if (text[at] == '.') {
+            var end = at + 1;
+            while (end < text.len and Search.isNamePart(text[end])) end += 1;
+            return .{ .name = text[at + 1 .. end], .end = end };
+        }
+        if (!std.mem.startsWith(u8, text[at..], "[\"")) return null;
+        const end = Getters.stringEnd(text, at + 1);
+        if (end >= text.len or text[end] != ']') return null;
+        return .{ .name = text[at + 2 .. end - 1], .end = end + 1 };
+    }
+
+    fn definitionOf(self: *Values, name: []const u8) ![]const u8 {
+        const object = self.objects.get(name).?;
+        const old = object.definition;
+        var result: std.ArrayList(u8) = .empty;
+        var copied: usize = 0;
+        var getters: Getters = .init(old);
+        while (getters.next()) |getter| {
+            const text = try self.final(object.getters.getPtr(getter.name).?);
+            if (text.ptr == getter.value.of(old).ptr) continue;
+            try result.appendSlice(self.allocator, old[copied..getter.value.start]);
+            try result.appendSlice(self.allocator, text);
+            copied = getter.value.end;
+        }
+        if (copied == 0) return old;
+        try result.appendSlice(self.allocator, old[copied..]);
+        return result.items;
+    }
+};
+
+/// `rest` is the other code of the bundle that can read an exports object.
+pub fn remove(allocator: std.mem.Allocator, modules: []const *const Module, results: []CompiledModule, rest: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var search: Search = .{ .allocator = arena.allocator() };
+    var values: Values = .{ .allocator = arena.allocator() };
+    for (modules, results, 0..) |module, result, index| {
+        const object = result.exports_object orelse continue;
+        const code = result.code orelse continue;
+        try values.add(object.name.of(code), object.definition.of(code));
+        // The code for their readers is written later.
+        if (module.is_entry_point or module.dynamic_importers.items.len != 0) continue;
+        try search.add(object.name.of(code), @intCast(index));
+    }
+    if (values.objects.count() == 0) return;
+
+    try search.visit(rest);
+    for (results) |result| {
+        const code = result.code orelse continue;
+        if (result.entry_chain) |chain| try search.visit(chain);
+        const object = result.exports_object orelse {
+            try search.visit(code);
+            continue;
+        };
+        try search.visit(code[0..object.declaration.start]);
+        try search.visit(code[object.declaration.end..object.definition.start]);
+        try search.visit(code[object.definition.end..]);
+        const name = object.name.of(code);
+        if (!search.unread.contains(name)) try search.visit(try values.definitionOf(name));
+    }
+    while (search.read.pop()) |index| {
+        const result = results[index];
+        try search.visit(try values.definitionOf(result.exports_object.?.name.of(result.code.?)));
+    }
+
+    var edits: TextEdits = .{};
+    defer edits.deinit(allocator);
+    for (results) |*result| {
+        const object = result.exports_object orelse continue;
+        const code = result.code orelse continue;
+        const name = object.name.of(code);
+        const unread = search.unread.contains(name);
+        const definition = if (unread) "" else try values.definitionOf(name);
+        if (unread or definition.ptr != object.definition.of(code).ptr)
+            try rewriteObject(allocator, result, &edits, if (unread) "" else object.declaration.of(code), definition);
+    }
+}
+
+fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *TextEdits, declaration: []const u8, definition: []const u8) !void {
+    const code = result.code.?;
+    const object = result.exports_object.?;
+    const rewritten = try std.mem.concat(allocator, u8, &.{
+        code[0..object.declaration.start],
+        declaration,
+        code[object.declaration.end..object.definition.start],
+        definition,
+        code[object.definition.end..],
+    });
+    errdefer allocator.free(rewritten);
+    if (result.mappings) |mappings| {
+        edits.clear();
+        for ([_]ExportsObject.Range{ object.declaration, object.definition }, [_][]const u8{ declaration, definition }) |range, text|
+            try edits.replace(allocator, code, range.start, range.end - range.start, text);
+        const kept = try allocator.alloc(Mapping, mappings.len);
+        errdefer allocator.free(kept);
+        var count: usize = 0;
+        for (mappings) |mapping| {
+            kept[count] = edits.move(mapping) orelse continue;
+            count += 1;
+        }
+        result.mappings = try allocator.realloc(kept, count);
+        allocator.free(mappings);
+    }
+    allocator.free(code);
+    result.code = rewritten;
+    result.exports_object = null;
+}
+
+fn expectDefinition(comptime definitions: []const [2][]const u8, name: []const u8, expected: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var values: Values = .{ .allocator = arena.allocator() };
+    for (definitions) |definition| try values.add(definition[0], definition[1]);
+    try std.testing.expectEqualStrings(expected, try values.definitionOf(name));
+}
+
+test "a getter takes over the value of the getter that it reads" {
+    try expectDefinition(&.{
+        .{ "exports_a", "__export(exports_a, {\n\tone: () => one$1,\n\t\"default\": () => (init_a(), _default),\n\t\"b-c\": () => dashed,\n});\n" },
+        .{ "exports_b", "__export(exports_b, {\n\tone: () => exports_a.one,\n\ttwo: () => exports_a.default,\n});\n" },
+        .{ "exports_c", "__export(exports_c, {\n\tdashed: () => exports_a[\"b-c\"],\n\tlost: () => exports_a.lost,\n\tone: () => (init_b(), exports_b.one),\n\ttwo: () => exports_b.two,\n});\n" },
+    }, "exports_c", "__export(exports_c, {\n\tdashed: () => dashed,\n\tlost: () => exports_a.lost,\n\tone: () => (init_b(), one$1),\n\ttwo: () => (init_a(), _default),\n});\n");
+}
+
+test "getters of minified and ES5 code" {
+    try expectDefinition(&.{
+        .{ "a", "$x(a,{x:()=>(f)===true?(v):void 0,y:()=>r().y});" },
+        .{ "b", "$x(b,{x:()=>a.x,y:()=>a.y,z:()=>q.a.x});" },
+    }, "b", "$x(b,{x:()=>(f)===true?(v):void 0,y:()=>r().y,z:()=>q.a.x});");
+    try expectDefinition(&.{
+        .{ "a", "$x(a,{x:function(){return ({get k(){return 1;}})},s:function(){return r()[\",}\"]}});" },
+        .{ "b", "$x(b,{s:function(){return a.s},x:function(){return a.x}});" },
+    }, "b", "$x(b,{s:function(){return r()[\",}\"]},x:function(){return ({get k(){return 1;}})}});");
+}
+
+test "two modules that only pass on each other's name" {
+    try expectDefinition(&.{
+        .{ "a", "$x(a,{x:()=>b.x});" },
+        .{ "b", "$x(b,{x:()=>a.x});" },
+    }, "a", "$x(a,{x:()=>a.x});");
+}

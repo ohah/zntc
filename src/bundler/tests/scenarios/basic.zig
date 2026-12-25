@@ -2855,7 +2855,7 @@ test "Re-export resolves to canonical local (not global-identifier reserved, #13
         \\export class URL { constructor() { this.tag = "url"; } }
     );
     try writeFile(tmp.dir, "entry.ts",
-        \\import * as M from './URL';
+        \\const M = require('./URL');
         \\console.log(new M.URLSearchParams().tag);
     );
     const entry = try absPath(&tmp, "entry.ts");

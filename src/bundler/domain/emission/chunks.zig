@@ -434,7 +434,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     module_options.synchronous_module_environment = .{ .environment_name = environment.final_name, .dependencies = dependencies, .prefix = prefix.items };
     var body_mappings: ?[]const SourceMap.Mapping = null;
     var body_names: []const []const u8 = &.{};
-    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
+    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
     var emission: ?@import("../../../codegen/compiler_statement_insertions.zig").Emission = null;
     const frame = try wrapper.emitValueTracked(a, body, options.minify_whitespace, &emission);
     const own_key = try helperRelativeArtifactKey(a, chunk_graph, helper.module, chunk, options);
@@ -757,6 +757,7 @@ fn emitChunkModuleRange(
             null,
             if (with_sourcemap) &results[i].mappings else null,
             if (with_sourcemap) &results[i].names else null,
+            null,
             null,
             null,
             null,

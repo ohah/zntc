@@ -214,6 +214,7 @@ const stmt_info_mod = @import("../analysis/stmt_info.zig");
 const ExportBinding = @import("../symbol/binding_scanner.zig").ExportBinding;
 const plugin_mod = @import("../../ports/plugin.zig");
 const external_imports = @import("external_imports.zig");
+const unused_exports = @import("unused_exports.zig");
 const line_wrap = @import("line_wrap.zig");
 const dead_store = @import("dead_store.zig");
 const entry_exports = @import("entry_exports.zig");
@@ -1285,7 +1286,7 @@ pub fn emitWithTreeShaking(
             if (hit_mask[i]) continue;
             const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
+            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
                 emit_errors[i] = err;
                 break :blk null;
             };
@@ -1302,6 +1303,14 @@ pub fn emitWithTreeShaking(
             if (results[i].code == null) continue;
             cache.put(m.path, input_hashes[i], results[i]) catch continue;
         }
+    }
+
+    // The cache keeps the whole code: another build may read the object.
+    if (!options.dev_mode and !options.preserve_modules and native_publication == null and graph.native_async_module_members.count() == 0) {
+        var shared: std.ArrayList(u8) = .empty;
+        defer shared.deinit(allocator);
+        if (linker) |l| if (l.use_shared_ns_preamble) try l.appendSharedNamespacePreamble(&shared);
+        try unused_exports.remove(allocator, sorted.items, results, shared.items);
     }
 
     module_pass_scope.end();
@@ -2708,7 +2717,7 @@ fn emitRangeThread(
         const m = sorted_items[i];
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
         const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
+        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
             emit_errors[i] = err;
             break :blk null;
         };
@@ -2733,7 +2742,7 @@ pub fn emitModule(
     entry_chain_out: ?*?[]const u8,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
 ) !?[]const u8 {
-    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, shared_ns_decls_out, null);
+    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
 }
 
 pub fn emitModuleWithHolderReservations(
@@ -2749,6 +2758,7 @@ pub fn emitModuleWithHolderReservations(
     names_out: ?*[]const []const u8,
     fn_map_json_out: ?*?[]const u8,
     entry_chain_out: ?*?[]const u8,
+    exports_object_out: ?*?unused_exports.ExportsObject,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
     holder_reservations: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
 ) !?[]const u8 {
@@ -3436,6 +3446,7 @@ pub fn emitModuleWithHolderReservations(
             // out 을 받지 않으면 owned chain 을 누수 — 안전하게 free.
             allocator.free(c);
         }
+        if (exports_object_out) |out| out.* = esm_result.exports_object;
         if (inline_legal and module.legal_comments.len > 0) {
             // The statements are spread over several functions, so the comments go first.
             var with_comments: std.ArrayList(u8) = .empty;
@@ -3445,6 +3456,9 @@ pub fn emitModuleWithHolderReservations(
             }
             if (esm_result.mappings) |maps| text_moves.placeMappings(maps, (text_moves.TextPosition{}).after(with_comments.items), false);
             try with_comments.appendSlice(arena_alloc, wrapped_code);
+            if (exports_object_out) |out| if (out.*) |object| {
+                out.* = object.moved(with_comments.items.len - wrapped_code.len);
+            };
             const code = try allocator.dupe(u8, with_comments.items);
             allocator.free(wrapped_code);
             return code;

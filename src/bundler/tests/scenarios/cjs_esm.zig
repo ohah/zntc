@@ -2166,6 +2166,7 @@ test "ESM re-export: named re-export from CJS binds via require getter (#1425)" 
     try writeFile(tmp.dir, "entry.js",
         \\import { registerAsset } from './AssetRegistry.js';
         \\registerAsset({ name: 'test' });
+        \\console.log(require('./AssetRegistry.js').getAssetByID(1).name);
     );
 
     const entry = try absPath(&tmp, "entry.js");
@@ -2183,6 +2184,7 @@ test "ESM re-export: named re-export from CJS binds via require getter (#1425)" 
     // __export getter가 require_registry().X 패턴을 사용해야 함 (자유변수 참조 X)
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require_registry().registerAsset") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require_registry().getAssetByID") != null);
+    try test_helpers.expectOutputRuntime(result.output, "test\n");
 }
 
 test "CJS raw require namespace keeps lazy getter require target" {
@@ -2500,7 +2502,7 @@ test "ESM re-export: named re-export from ESM binds via exports getter (#1425)" 
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { helper } from './barrel.js';
-        \\console.log(helper());
+        \\console.log(helper(), require('./barrel.js').helper());
     );
 
     const entry = try absPath(&tmp, "entry.js");
@@ -2515,8 +2517,9 @@ test "ESM re-export: named re-export from ESM binds via exports getter (#1425)" 
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // ESM 래핑 source: exports_source.helper 패턴
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_source.helper") != null);
+    try test_helpers.expectOutputRuntime(result.output, "42 42\n");
+    // barrel 의 getter 는 source 의 객체를 거치지 않고 그 변수를 읽는다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_source") == null);
 }
 
 test "RN namespace re-export: type-only neighbor keeps value getter live" {
@@ -2569,8 +2572,7 @@ test "RN namespace re-export: type-only neighbor keeps value getter live" {
     try writeFile(tmp.dir, "entry.ts",
         \\import { useSharedValue } from 'react-native-reanimated';
         \\import { run } from './consumer';
-        \\globalThis.shared = useSharedValue();
-        \\globalThis.result = run();
+        \\console.log(useSharedValue(), run());
     );
 
     const entry = try absPath(&tmp, "entry.ts");
@@ -2585,11 +2587,7 @@ test "RN namespace re-export: type-only neighbor keeps value getter live" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    const hook_start = std.mem.indexOf(u8, result.output, "var exports_react_native_reanimated_src_hook_index").?;
-    const hook_end = std.mem.indexOfPos(u8, result.output, hook_start, "//#endregion").?;
-    const hook_output = result.output[hook_start..hook_end];
-    try std.testing.expect(std.mem.indexOf(u8, hook_output, "useEvent:") != null);
-    try std.testing.expect(std.mem.indexOf(u8, hook_output, "useSharedValue:") != null);
+    try test_helpers.expectOutputRuntime(result.output, "shared event\n");
 }
 
 test "ESM re-export: local import alias getter uses source value in RN ESM wrap" {
@@ -2618,7 +2616,7 @@ test "ESM re-export: local import alias getter uses source value in RN ESM wrap"
     try writeFile(tmp.dir, "consumer.cjs",
         \\const E = require('./elements.js');
         \\const Other = require('./other.js');
-        \\globalThis.__zntcPathNames = [E.Path.displayName, Other.Path.displayName].join(',');
+        \\console.log(E.Path.displayName, Other.Path.displayName);
     );
     try writeFile(tmp.dir, "entry.js",
         \\require('./consumer.cjs');
@@ -2636,11 +2634,7 @@ test "ESM re-export: local import alias getter uses source value in RN ESM wrap"
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    const elements_start = std.mem.indexOf(u8, result.output, "//#region elements.js").?;
-    const elements_end = std.mem.indexOfPos(u8, result.output, elements_start, "//#endregion").?;
-    const elements_output = result.output[elements_start..elements_end];
-    try std.testing.expect(std.mem.indexOf(u8, elements_output, "Path: function() { return Path$") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_Path.default") != null);
+    try test_helpers.expectOutputRuntime(result.output, "Path OtherPath\n");
 }
 
 test "ESM re-export: self re-export emits circular_reexport diagnostic (#1425 follow-up)" {

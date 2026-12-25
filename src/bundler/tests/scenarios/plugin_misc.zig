@@ -5005,9 +5005,7 @@ test "react_native release: namespace member rewrite initializes export-star sou
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "init_product") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "return init_product") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, ", getVisible)") != null);
+    try expectRnObservedValue(result.output, "globalThis.__zntcSelectorResult", "true");
 }
 
 test "react_native inlineRequires: namespace import from export-star barrel initializes source getters" {

@@ -24,6 +24,7 @@ const cg_options = @import("../../../codegen/options.zig");
 const Linker = @import("../linking/linker.zig").Linker;
 const wrapped_external = @import("../linking/wrapped_external.zig");
 const import_usage = @import("../analysis/import_usage.zig");
+const ExportsObject = @import("unused_exports.zig").ExportsObject;
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
 
@@ -241,6 +242,7 @@ pub const EsmEmitResult = struct {
     /// `CompiledModule.entry_chain` 참조. runBeforeMain은 parent emitter가 module
     /// output 앞쪽에 직접 emit하므로 ESM-wrap 본문에는 넣지 않는다 (#3345).
     entry_chain: ?[]const u8 = null,
+    exports_object: ?ExportsObject = null,
 };
 
 // NOTE: 본 함수의 hoisted_var_names 수집 사이트 들은 모두 `arena_alloc.dupe` 로
@@ -672,6 +674,7 @@ pub fn emitEsmWrappedModule(
 
     var wrapped: std.ArrayList(u8) = .empty;
     defer wrapped.deinit(allocator);
+    var exports_object: ExportsObject = .{};
 
     // 1. The same namespace binding may already be initialized before CJS requires.
     // Never replace that object: a cyclic consumer can already hold its identity.
@@ -680,7 +683,10 @@ pub fn emitEsmWrappedModule(
     } else {
         try wrapped.appendSlice(allocator, "var ");
         try wrapped.appendSlice(allocator, exports_name);
-        try wrapped.appendSlice(allocator, " = {};\n");
+        exports_object.name = .since(wrapped.items.len - exports_name.len, &wrapped);
+        try wrapped.appendSlice(allocator, if (options.minify_whitespace) "={};" else " = {};\n");
+        exports_object.declaration = .since(0, &wrapped);
+        exports_object.definition = .since(wrapped.items.len, &wrapped);
     }
 
     // 2. 호이스팅된 var 선언 (중복 제거: import binding과 export default가 같은 심볼을 가리킬 수 있음)
@@ -708,10 +714,10 @@ pub fn emitEsmWrappedModule(
         if (hoisted_var_names.items.len > 0) {
             try wrapped.appendSlice(allocator, "var ");
             for (hoisted_var_names.items, 0..) |name, i| {
-                if (i > 0) try wrapped.appendSlice(allocator, ", ");
+                if (i > 0) try wrapped.appendSlice(allocator, if (options.minify_whitespace) "," else ", ");
                 try wrapped.appendSlice(allocator, name);
             }
-            try wrapped.appendSlice(allocator, ";\n");
+            try wrapped.appendSlice(allocator, if (options.minify_whitespace) ";" else ";\n");
         }
     }
 
@@ -890,10 +896,11 @@ pub fn emitEsmWrappedModule(
 
         if (direct_exports.count() > 0 or star_entries.items.len > 0) {
             const export_name = esm_interop_names.get(.export_helper);
+            const definition_start = wrapped.items.len;
             try wrapped.appendSlice(allocator, export_name);
             try wrapped.appendSlice(allocator, "(");
             try wrapped.appendSlice(allocator, exports_name);
-            try wrapped.appendSlice(allocator, ", {\n");
+            try wrapped.appendSlice(allocator, if (options.minify_whitespace) ",{" else ", {\n");
 
             for (module.export_bindings) |eb| {
                 if (eb.kind == .local or eb.kind == .re_export) {
@@ -1051,7 +1058,9 @@ pub fn emitEsmWrappedModule(
                 try appendExportGetter(&wrapped, allocator, entry.name, entry.getter_value, options);
             }
 
-            try wrapped.appendSlice(allocator, "});\n");
+            if (options.minify_whitespace and std.mem.endsWith(u8, wrapped.items, ",")) wrapped.shrinkRetainingCapacity(wrapped.items.len - 1);
+            try wrapped.appendSlice(allocator, if (options.minify_whitespace) "});" else "});\n");
+            exports_object.definition = .since(definition_start, &wrapped);
         }
     }
 
@@ -1578,6 +1587,7 @@ pub fn emitEsmWrappedModule(
         .mappings = mappings,
         .names = names_merged,
         .entry_chain = entry_chain_owned,
+        .exports_object = if (exports_object.name.end != 0) exports_object else null,
     };
 }
 
@@ -1862,7 +1872,9 @@ fn makeEsmExportGetterValue(
 ) ![]const u8 {
     const ev = try allocEsmExportsRef(allocator, src_mod, options, rename_tbl, hmr_names);
     defer allocator.free(ev);
-    const target = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ev, name });
+    const access = try @import("../linking/preamble_writer.zig").allocMemberAccess(allocator, name);
+    defer allocator.free(access);
+    const target = try std.mem.concat(allocator, u8, &.{ ev, access });
     defer allocator.free(target);
     return makeLazyEsmGetterValue(allocator, src_mod, target, options, rename_tbl, hmr_names);
 }
@@ -1959,7 +1971,9 @@ fn makeStarGetterValue(
                 if (canonical_mod.wrap_kind == .esm) {
                     const ev = try allocEsmExportsRef(allocator, canonical_mod, options, rename_tbl, hmr_names);
                     defer allocator.free(ev);
-                    return try std.fmt.allocPrint(allocator, "{s}.{s}", .{ ev, resolved.export_name });
+                    const access = try @import("../linking/preamble_writer.zig").allocMemberAccess(allocator, resolved.export_name);
+                    defer allocator.free(access);
+                    return try std.mem.concat(allocator, u8, &.{ ev, access });
                 }
                 if (canonical_mod.wrap_kind == .cjs) {
                     return try makeCjsExportGetterValue(allocator, l, src_mod, canonical_mod, resolved.export_name, options);

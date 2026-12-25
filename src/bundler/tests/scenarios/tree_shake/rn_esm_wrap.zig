@@ -378,7 +378,7 @@ test "TreeShaking: RN .esm wrap used namespace re-export includes namespace targ
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "USED_LOGGER_MARKER") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "init_pkg_logs_public_api") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_pkg_logs_public_api") != null);
+    try @import("../../test_helpers.zig").expectOutputRuntime(result.output, "USED_LOGGER_MARKER\n");
 }
 
 test "TreeShaking: RN .esm wrap export-star drops getter for pruned source" {

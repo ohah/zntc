@@ -167,6 +167,8 @@ test "Default: barrel re-export default chain preserves bindings (#1321)" {
     try writeFile(tmp.dir, "entry.ts",
         \\import Svg, { Shape, Path } from './index';
         \\console.log(new Svg().kind, new Shape().kind, new Path().kind);
+        \\const barrel = require('./index');
+        \\console.log(barrel.default === Svg, barrel.Shape === Shape, barrel.Path === Path);
     );
     try writeFile(tmp.dir, "index.ts",
         \\export * from './barrel';
@@ -195,10 +197,7 @@ test "Default: barrel re-export default chain preserves bindings (#1321)" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "Shape: function() { return Shape$") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "Path: function() { return Path$") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_Shape.default") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_Path.default") != null);
+    try test_helpers.expectOutputRuntime(result.output, "Svg Shape Path\ntrue true true\n");
 }
 
 test "Default: export { X as default } where X is default-import (#1321 edge)" {
@@ -270,7 +269,7 @@ test "Default: mixed default + named imports re-exported from single source (#13
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
         \\import D, { named } from './barrel';
-        \\console.log(D, named);
+        \\console.log(D, named, require('./barrel').named);
     );
     try writeFile(tmp.dir, "barrel.ts",
         \\import Def, { named } from './src';
@@ -298,7 +297,7 @@ test "Default: mixed default + named imports re-exported from single source (#13
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"NAMEDVAL\"") != null);
     // #4630: arrow 미지원 선언 시 getter 가 function expression.
     try expectPublicCallableGetter(result.output, "named", true);
-    try expectDefaultRuntimeOutput(result.output, "DEFVAL NAMEDVAL\n");
+    try expectDefaultRuntimeOutput(result.output, "DEFVAL NAMEDVAL NAMEDVAL\n");
 }
 
 test "Default: named re-export of default literal emits safe getter" {
@@ -310,7 +309,7 @@ test "Default: named re-export of default literal emits safe getter" {
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
         \\import { MAX } from './index';
-        \\console.log(MAX);
+        \\console.log(MAX === require('./index').MAX);
     );
     try writeFile(tmp.dir, "index.ts", "export { default as MAX } from './max';");
     try writeFile(tmp.dir, "max.ts", "export default 'ffffffff-ffff-ffff-ffff-ffffffffffff';");
@@ -329,6 +328,7 @@ test "Default: named re-export of default literal emits safe getter" {
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "return default;") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "MAX") != null);
+    try expectDefaultRuntimeOutput(result.output, "true\n");
 }
 
 test "Default: namespace use does not emit dangling default re-export getter" {
@@ -870,7 +870,7 @@ test "Default: export default from namespace import assigns ns var" {
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
         \\import Animated from './mod';
-        \\console.log(Animated.foo);
+        \\console.log(Animated.foo, require('./mod').default.foo);
     );
     try writeFile(tmp.dir, "mod.ts",
         \\import * as X from './lib';
@@ -947,7 +947,7 @@ test "Default: export default from namespace import assigns ns var" {
     }
     try std.testing.expectEqual(@as(usize, 1), namespaces);
     try expectPublicCallableGetter(result.output, "default", false);
-    try expectDefaultRuntimeOutput(result.output, "barvalue\n");
+    try expectDefaultRuntimeOutput(result.output, "barvalue barvalue\n");
 }
 
 test "Default: export default namespace — IIFE bundle resolves member access" {
