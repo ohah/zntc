@@ -110,6 +110,48 @@ test "graph: chain A → B → C — correct exec order" {
     try std.testing.expect(b.exec_index < a.exec_index);
 }
 
+test "graph: files of a barrel run in the order of its statements, not of the questions" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // "last" is asked for at once, "first" only after four more files are read.
+    try writeFile(tmp.dir, "entry.ts", "import { last } from 'lib'; import './one'; console.log(last);");
+    try writeFile(tmp.dir, "one.ts", "import './two';");
+    try writeFile(tmp.dir, "two.ts", "import './three';");
+    try writeFile(tmp.dir, "three.ts", "import './four';");
+    try writeFile(tmp.dir, "four.ts", "import { first } from 'lib'; console.log(first);");
+    try writeFile(tmp.dir, "node_modules/lib/package.json", "{\"name\":\"lib\",\"main\":\"index.js\",\"sideEffects\":false}");
+    try writeFile(tmp.dir, "node_modules/lib/index.js", "export { first } from './first.js'; export { unused } from './unused.js'; export { last } from './last.js';");
+    for ([_][]const u8{ "first", "unused", "last" }) |name| {
+        var path: [64]u8 = undefined;
+        var code: [64]u8 = undefined;
+        try writeFile(tmp.dir, try std.fmt.bufPrint(&path, "node_modules/lib/{s}.js", .{name}), try std.fmt.bufPrint(&code, "export const {s} = 1;", .{name}));
+    }
+
+    const dp = try dirPath(&tmp);
+    defer std.testing.allocator.free(dp);
+    const entry = try std.fs.path.resolve(std.testing.allocator, &.{ dp, "entry.ts" });
+    defer std.testing.allocator.free(entry);
+
+    var cache = resolve_cache_mod.ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+
+    try graph.build(std.testing.io, &.{entry});
+
+    var first: ?u32 = null;
+    var last: ?u32 = null;
+    for (0..graph.moduleCount()) |index| {
+        const module = graph.getModule(ModuleIndex.fromUsize(index)).?;
+        if (std.mem.endsWith(u8, module.path, "first.js")) first = module.exec_index;
+        if (std.mem.endsWith(u8, module.path, "last.js")) last = module.exec_index;
+        try std.testing.expect(!std.mem.endsWith(u8, module.path, "unused.js"));
+    }
+    try std.testing.expect(first.? < last.?);
+}
+
 test "graph: diamond A→B,C; B→D; C→D — no duplicate" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

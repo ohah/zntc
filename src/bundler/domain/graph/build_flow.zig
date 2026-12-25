@@ -180,6 +180,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
     try demandPmModule(self, io, &runtime_indices);
     try demandNativeAsyncModuleFactory(self, io, &runtime_indices);
     try injectEmittedChunks(self, io);
+    try orderBarrelDependencies(self);
     try linkExecutionRoots(self, entry_points, inject_indices.items, runtime_indices.items, run_before_main_indices.items);
     discover_scope.end();
 
@@ -861,6 +862,43 @@ fn discoverPendingModulesSequential(self: *ModuleGraph, io: std.Io, start_index:
             try graph_resolve_imports.applyContextDepResults(self, io, i);
         }
         parse_start = parse_end;
+    }
+}
+
+/// The files of a barrel are linked when somebody asks for one of their exports, and which
+/// question comes first depends on the threads. They run in the order of the import
+/// statements, like the files of every other module.
+fn orderBarrelDependencies(self: *ModuleGraph) !void {
+    var unplaced: std.AutoHashMapUnmanaged(ModuleIndex, u32) = .empty;
+    defer unplaced.deinit(self.allocator);
+    var ordered: std.ArrayList(ModuleIndex) = .empty;
+    defer ordered.deinit(self.allocator);
+    for (0..self.modules.count()) |index| {
+        const module = self.modules.at(index);
+        const dependencies = module.dependencies.items;
+        if (dependencies.len < 2 or !graph_requested_exports.isLazyBarrelCandidate(self, module)) continue;
+        unplaced.clearRetainingCapacity();
+        for (dependencies) |dependency| {
+            const entry = try unplaced.getOrPutValue(self.allocator, dependency, 0);
+            entry.value_ptr.* += 1;
+        }
+        ordered.clearRetainingCapacity();
+        for (module.import_records) |record| {
+            if (record.kind == .dynamic_import) continue;
+            const target = if (record.is_external) self.path_to_module.get(record.specifier) orelse continue else record.resolved;
+            const count = unplaced.getPtr(target) orelse continue;
+            if (count.* == 0) continue;
+            count.* -= 1;
+            try ordered.append(self.allocator, target);
+        }
+        // What no import statement asks for stays behind them.
+        for (dependencies) |dependency| {
+            const count = unplaced.getPtr(dependency).?;
+            if (count.* == 0) continue;
+            count.* -= 1;
+            try ordered.append(self.allocator, dependency);
+        }
+        @memcpy(dependencies, ordered.items);
     }
 }
 
@@ -1581,6 +1619,7 @@ pub fn buildIncremental(
     // 한계(orthogonal, 미해결): emit 하는 transform 이 cache-hit 으로 skip 되면 emit_store.chunks 가
     // 비어 그 chunk 가 재플래그 안 돼 main 으로 합쳐진다(emit-on-transform + 증분캐시 모델 속성).
     // 이 fix 는 "신규 emit chunk 모듈이 reparsed 누락" 만 해결 — cache-hit-collapse 는 별도 follow-up.
+    try orderBarrelDependencies(self);
     try linkExecutionRoots(self, entry_points, inject_indices.items, runtime_indices.items, run_before_main_indices.items);
 
     discover_scope.end();
