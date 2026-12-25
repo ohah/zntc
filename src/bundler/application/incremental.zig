@@ -54,8 +54,13 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         allow_delta: bool = true,
         /// Decision for the last build, including inputs dropped from the new graph.
         full_reload: bool = true,
-        /// The consumer did not get the last output. Until it does, every build is complete.
-        undelivered: bool = false,
+        /// Updates do not fit what the consumer runs: it has no output yet, did not get the last
+        /// one, or auxiliary inputs changed since. Decided by the last build.
+        start_over: bool = true,
+        /// The same for the next build, whatever changes. Every build is complete until then.
+        behind: bool = false,
+        /// The last build failed, so the consumer still runs the output in front of it.
+        build_failed: bool = false,
         auxiliary: std.StringArrayHashMapUnmanaged(?FileStat) = .empty,
 
         pub const Output = enum { disk, live };
@@ -132,6 +137,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self.resetCompiler();
             self.options = options;
             self.needs_full_rebuild = true;
+            self.build_failed = false;
             self.full_reload = true;
         }
 
@@ -225,6 +231,12 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self.dropRenames();
         }
 
+        fn buildFailed(self: *IncrementalBundler) void {
+            self.failed();
+            self.build_failed = true;
+            self.behind = self.start_over;
+        }
+
         /// The caller owns the returned result, including diagnostics. Reuse
         /// state is advanced here, independently of host delivery and callbacks.
         pub fn build(self: *IncrementalBundler, io: std.Io, request: Request) !BundleResult {
@@ -237,14 +249,16 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                     if (!self.options.filesystem.sameBackend(g.filesystem)) return error.FilesystemOwnerMismatch;
                 }
             }
-            errdefer self.failed();
-            const cold = self.needs_full_rebuild or self.auxiliaryChanged(io, request) or self.inputRemoved(io, request);
+            const other_inputs = self.auxiliaryChanged(io, request);
+            const cold = self.needs_full_rebuild or other_inputs or self.inputRemoved(io, request);
+            self.start_over = self.behind or other_inputs or (self.needs_full_rebuild and !self.build_failed);
+            errdefer self.buildFailed();
             const periodic = self.rebuild_reset_interval > 0 and self.rebuild_count >= self.rebuild_reset_interval;
             if (cold or periodic) {
                 if (self.resolve_cache != null) self.resetCompiler();
                 self.clearAuxiliary();
             }
-            self.full_reload = cold or self.undelivered;
+            self.full_reload = cold or self.start_over;
             if (self.resolve_cache == null)
                 self.resolve_cache = Bundler.initResolveCacheFromOptions(self.allocator, self.options);
 
@@ -273,11 +287,14 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             if (self.output == .disk) self.options.disk_cache_dir = null;
             try self.rememberAuxiliary(io, result.full_reload_inputs);
             // An auxiliary path can enter or leave the graph on this build.
-            self.full_reload = self.full_reload or self.touchedAuxiliary(request);
+            self.start_over = self.start_over or self.touchedAuxiliary(request);
+            self.full_reload = self.full_reload or self.start_over;
             if (result.hasErrors()) {
-                self.failed();
+                self.buildFailed();
                 return result;
             }
+            self.build_failed = false;
+            self.behind = false;
 
             // A null snapshot indicates reuse unless capture explicitly failed.
             if (result.rename_snapshot) |snapshot| {
@@ -315,7 +332,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
 
         /// Compare a published result with what the consumer has. `settle` has to follow.
         pub fn deliver(self: *IncrementalBundler, result: *const BundleResult, policy: Policy) !Delivery {
-            var full = self.full_reload;
+            var full = self.start_over;
             if (policy.any_input) {
                 const changed = !self.pathSetsEqual(result.module_paths);
                 try self.updatePaths(result);
@@ -330,8 +347,11 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// Record whether the consumer got the output. `result` is its new baseline for
         /// updates, null when it takes complete output only.
         pub fn settle(self: *IncrementalBundler, result: ?*const BundleResult, delivered: bool) void {
-            self.undelivered = !delivered;
-            if (!delivered) return;
+            if (!delivered) {
+                // A failed build replaced nothing. Its repair can be an update.
+                if (!self.build_failed) self.behind = true;
+                return;
+            }
             const codes = (result orelse return).module_dev_codes orelse return;
             // Without a complete baseline the next delivery has to be complete as well.
             self.storeOutput(codes) catch self.failed();
@@ -559,6 +579,59 @@ test "watch session detects auxiliary changes without events and keeps a failed 
     defer retry.deinit(t.allocator);
     try t.expect(session.full_reload and !retry.module_delta);
     try t.expectEqual(2, session.rebuild_count);
+}
+
+test "a repair updates what runs, unless other inputs changed as well" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.js", "import { word } from './dep'; console.log(word);");
+    try helpers.writeFile(tmp.dir, "init.js", "globalThis.marker=1;");
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    const polyfill = try helpers.absPath(&tmp, "init.js");
+    defer t.allocator.free(polyfill);
+    const dep = try helpers.absPath(&tmp, "dep.js");
+    defer t.allocator.free(dep);
+    var session = Session.initWatch(t.allocator, .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .collect_module_codes = true,
+        .polyfills = &.{polyfill},
+    }, .live);
+    defer session.deinit();
+    const Round = struct { text: []const u8, polyfill: ?[]const u8 = null, full: bool = false, updates: usize = 0 };
+    for ([_]Round{
+        .{ .text = "export const word = 'one';", .full = true },
+        .{ .text = "export const word = ;" },
+        .{ .text = "export const word = 'one';" },
+        .{ .text = "export const word = ;" },
+        .{ .text = "export const word = ; // twice" },
+        .{ .text = "export const word = 'two';", .updates = 1 },
+        // What runs has the old polyfill, also after the build that saw the change failed.
+        .{ .text = "export const word = ;", .polyfill = "globalThis.marker='OTHER';" },
+        .{ .text = "export const word = 'two';", .full = true },
+        .{ .text = "export const word = 'three';", .updates = 1 },
+    }) |round| {
+        try helpers.writeFile(tmp.dir, "dep.js", round.text);
+        if (round.polyfill) |text| try helpers.writeFile(tmp.dir, "init.js", text);
+        const changed: []const []const u8 = if (round.polyfill == null) &.{dep} else &.{ dep, polyfill };
+        const result = try session.build(t.io, .{ .changed_paths = changed });
+        defer result.deinit(t.allocator);
+        const broken = std.mem.indexOf(u8, round.text, "= ;") != null;
+        try t.expectEqual(broken, result.hasErrors());
+        if (broken) {
+            session.settle(&result, false);
+            continue;
+        }
+        const delivery = try session.deliver(&result, .{});
+        defer delivery.deinit(t.allocator);
+        try t.expectEqual(round.full, delivery.full);
+        try t.expectEqual(round.updates, if (delivery.updates) |updates| updates.len else 0);
+        session.settle(&result, true);
+    }
 }
 
 test "published module baseline preserves cache hits and detects replacements with the same count" {

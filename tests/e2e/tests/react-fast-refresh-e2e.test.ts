@@ -125,6 +125,13 @@ test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
     writeFileSync(join(dir, 'src/App.tsx'), APP_V1.replace('COUNTER_V1', 'COUNTER_V3'));
     await expect(page.getByTestId('ver')).toHaveText('COUNTER_V3', { timeout: 15000 });
     await expect(page.getByTestId('title')).toHaveText('TITLE_V2');
+
+    // 오타를 저장했다가 고쳐도 상태가 남는다.
+    writeFileSync(join(dir, 'src/App.tsx'), `${APP_V1}\nconst broken = ;\n`);
+    await expect(page.locator('#zntc-error-overlay')).toBeAttached({ timeout: 15000 });
+    writeFileSync(join(dir, 'src/App.tsx'), APP_V1.replace('COUNTER_V1', 'COUNTER_V4'));
+    await expect(page.getByTestId('ver')).toHaveText('COUNTER_V4', { timeout: 15000 });
+    await expect(page.locator('#zntc-error-overlay')).not.toBeAttached();
     expect(await page.evaluate(() => (window as { __rfMarker?: string }).__rfMarker)).toBe(
       'KEEP_ME',
     );

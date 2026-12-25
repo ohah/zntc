@@ -434,8 +434,14 @@ describe('--watch-json', () => {
         expect(recovered.success).toBe(true);
         expect(readOutputs()[0]).toContain('RECOVERED');
         if (dev) {
-          expect(recovered.graph_changed).toBe(true);
-          expect(recovered.updates).toBeUndefined();
+          // The failure replaced nothing, so the repair updates what runs since `first`.
+          expect(recovered.graph_changed).toBeUndefined();
+          expect(recovered.updates).toEqual([
+            expect.objectContaining({
+              id: expect.stringMatching(/dep\.js$/),
+              code: expect.stringContaining('RECOVERED'),
+            }),
+          ]);
           const next = await rebuild(4, 'export const value = "NEXT";');
           expect(next.graph_changed).toBeUndefined();
           expect(next.updates).toBeArray();
