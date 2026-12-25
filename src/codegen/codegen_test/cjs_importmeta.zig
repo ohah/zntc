@@ -160,6 +160,12 @@ test "import.meta: CJS browser — standalone import.meta" {
     try std.testing.expectEqualStrings("const m={};", r.output);
 }
 
+test "import.meta: CJS — at the start of a statement or an arrow body" {
+    var r = try e2eWithOptions(std.testing.allocator, "import.meta.hot?.accept(); const f = () => import.meta;", .{ .minify_whitespace = true, .module_format = .cjs, .platform = .browser });
+    defer r.deinit();
+    try std.testing.expectEqualStrings("({}).hot?.accept();const f=()=>({});", r.output);
+}
+
 test "import.meta.url: CJS node" {
     var r = try e2eWithOptions(std.testing.allocator, "const u = import.meta.url;", .{ .minify_whitespace = true, .module_format = .cjs, .platform = .node });
     defer r.deinit();

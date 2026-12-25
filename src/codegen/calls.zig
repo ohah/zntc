@@ -596,11 +596,11 @@ pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
     const text = self.ast.getText(node.span);
     if (std.mem.eql(u8, text, "import.meta")) {
         if (shouldReplaceImportMeta(self)) {
-            if (self.options.platform == .node) {
-                try self.write(IMPORT_META_NODE_OBJECT);
-            } else {
-                try self.write("{}");
-            }
+            // An object at the start of a statement or an arrow body would be a block.
+            const wrap = self.atStmtOrArrowStart();
+            if (wrap) try self.writeByte('(');
+            try self.write(if (self.options.platform == .node) IMPORT_META_NODE_OBJECT else "{}");
+            if (wrap) try self.writeByte(')');
             return;
         }
     }

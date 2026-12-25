@@ -3408,4 +3408,24 @@ module.exports = { helper: function() { return "ok"; } };
     expect(result.exitCode).toBe(0);
     expect(result.runOutput).toBe('function:ok');
   });
+
+  test.each(['browser', 'node', 'react-native'])(
+    'import.meta starts a statement or an arrow body outside ESM (%s)',
+    async (platform) => {
+      const result = await bundleAndRun(
+        {
+          'index.js': `
+import.meta.hot?.accept();
+const meta = () => import.meta;
+console.log(typeof meta());
+`,
+        },
+        'index.js',
+        [`--platform=${platform}`, '--format=iife'],
+      );
+      cleanup = result.cleanup;
+      expect(result.runStderr).toBe('');
+      expect(result.runOutput).toBe('object');
+    },
+  );
 });
