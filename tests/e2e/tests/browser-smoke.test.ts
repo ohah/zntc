@@ -693,7 +693,7 @@ for (const c of cases) {
 
     await writeFile(
       join(caseDir, 'index.html'),
-      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><script src="./bundle.js"></script></body></html>`,
+      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><script type="module" src="./bundle.js"></script></body></html>`,
     );
 
     const { server, port } = await serve(caseDir);

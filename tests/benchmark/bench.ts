@@ -256,6 +256,7 @@ function benchBundle(): BenchResult[] {
           execBin(esbuildBin, [
             entry,
             '--bundle',
+            '--format=esm',
             `--outfile=${join(outDir, 'esbuild.js')}`,
             '--loader:.ts=ts',
           ]);

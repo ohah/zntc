@@ -113,7 +113,7 @@ Options:
 
 | 옵션                                              | 설명                                                               |
 | ------------------------------------------------- | ------------------------------------------------------------------ |
-| `--format=esm\|cjs\|iife\|umd\|amd`               | 모듈 포맷 (기본: 출력 파일이 `.mjs` 면 `esm`, `.cjs` 면 `cjs`, 그 밖에는 `esm`, React Native 번들은 `iife`)                 |
+| `--format=esm\|cjs\|iife\|umd\|amd`               | 모듈 포맷. `format`을 쓰지 않으면 출력 파일의 확장자를 따르고(`.mjs`는 `esm`, `.cjs`는 `cjs`), 그 밖에는 `esm`이다. 파일이 하나인 React Native 번들만 `iife`다.                 |
 | `--platform=browser\|node\|neutral\|react-native` | 타겟 플랫폼                                                        |
 | `--rn-platform=ios\|android`                      | RN 서브 플랫폼 (`.ios.*`/`.android.*` 확장자)                      |
 | `--target=<spec>`                                 | ES 타겟: `es2015`~`esnext` 또는 엔진 버전 (`chrome80,safari14` 등) |

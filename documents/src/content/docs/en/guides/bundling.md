@@ -35,14 +35,13 @@ zntc --bundle src/index.ts --preserve-modules --preserve-modules-root=src --outd
 ## Platforms
 
 ```bash
-zntc --bundle entry.ts --platform=browser       # Default, IIFE wrapping
+zntc --bundle entry.ts --platform=browser       # Default
 zntc --bundle entry.ts --platform=node          # Node built-ins are external
 zntc --bundle entry.ts --platform=react-native  # RN preset
 ```
 
 ### browser (default)
 
-- Defaults to IIFE format when `--format` is not specified
 - Automatically defines `process.env.NODE_ENV` as `"production"`
 - Replaces Node built-in modules with empty modules
 
@@ -401,6 +400,10 @@ zntc --bundle entry.ts -o bundle.js --target=es5 --runtime-polyfills=auto --runt
 
 Modes (`auto`/`usage`/`entry`/`off`), the `runtimePolyfills` config object, the `@babel/preset-env useBuiltIns` mapping, execution order — see → **[Runtime Polyfills (core-js)](/zntc/en/guides/runtime-polyfills/)**.
 ## Output Format
+
+Without a format, the extension of the output file decides (`.mjs` is `esm`, `.cjs` is `cjs`), otherwise it is `esm`. Only a React Native bundle in one file is `iife`.
+
+A browser loads the file with `<script type="module">`. With a plain `<script>` all top-level variables of the bundle become global variables, and a bundle with `import` or `export` does not run. Use `--format=iife` for a classic script.
 
 ```bash
 zntc --bundle entry.ts --format=esm    # ESM (default)

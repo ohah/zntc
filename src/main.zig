@@ -776,6 +776,7 @@ fn runCliSession(
             .config_inputs = config_inputs.items,
             .config_warnings = tsconfig.warnings.items,
             .format = opts.bundle_format,
+            .format_is_default = !opts.bundle_format_explicit,
             .platform = opts.platform,
             .external = opts.external_list.items,
             .mf = opts.mf, // Module Federation (#3318 P1-1). null=비-MF.

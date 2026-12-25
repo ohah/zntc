@@ -59,7 +59,7 @@ describe('bundle reports redeclaration errors (#5807)', () => {
       cleanup = created.cleanup;
       const expected = spawnSync('node', [join(created.dir, file)], { encoding: 'utf8' });
       expect(expected.status, expected.stderr).toBe(0);
-      const out = join(created.dir, 'out.js');
+      const out = join(created.dir, file.endsWith('.mjs') ? 'out.mjs' : 'out.js');
       const result = await runZntc(['--bundle', join(created.dir, file), '-o', out]);
       expect(result.exitCode, result.stderr).toBe(0);
       const run = spawnSync('node', [out], { encoding: 'utf8' });

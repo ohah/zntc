@@ -115,6 +115,15 @@ describe('the extension of the output file', () => {
     expect(text({ outfile: at('a.cjs'), format: 'iife' })[1]).toBe(0);
     expect(existsSync(at('a.cjs'))).toBe(false);
 
+    // Without a format nobody has a use for the name. One of several outputs can have it.
+    expect(text({ globalName: 'App' })).toEqual([expect.stringMatching(/^export /m), 1]);
+    expect(text({ globals: { react: 'React' } })[1]).toBe(1);
+    expect(text({ globalName: 'App', format: 'esm' })[1]).toBe(0);
+    expect(text({ globalName: 'App', format: 'iife' })).toEqual([
+      expect.stringContaining('App'),
+      0,
+    ]);
+
     const source = 'export const own = 1;';
     expect(transpile(source, { outfile: 'a.cjs' }).code).toContain('exports.own');
     expect(transpile(source, { outfile: 'a.cjs', format: 'esm' }).code).toContain(

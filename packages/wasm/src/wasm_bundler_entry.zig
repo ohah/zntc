@@ -216,6 +216,7 @@ fn applyOptionsJson(
     if (o.codeSplitting) |b| base.code_splitting = b;
     if (o.preserveModules) |b| base.preserve_modules = b;
     // The result has no file name here.
+    base.format_is_default = o.format == null;
     if (o.format == null) base.format = zntc_lib.bundler.defaultFormat(base.platform, base.code_splitting, base.preserve_modules, null);
 
     // transpile 계열 옵션 — 각 모듈 transform 단계 적용.

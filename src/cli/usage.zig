@@ -29,7 +29,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  --keep-names                     Preserve `.name` of fn/class under minification (__name helper)
         \\  --target=<spec>                  ES version or engine matrix (esnext|es2015..|chrome80,safari14,...)
         \\  --browserslist=<query>           Engine targets in Browserslist syntax ('chrome >= 87, firefox 78'). Stat queries (defaults / last 2 versions) need the JS wrapper.
-        \\  --format=esm|cjs|iife|umd|amd    Module format (default: esm)
+        \\  --format=esm|cjs|iife|umd|amd    Module format (default: by the extension of the
+        \\                                    output, .mjs is esm and .cjs is cjs, otherwise esm;
+        \\                                    iife for a React Native bundle in one file)
         \\  --drop=console                   Remove console.* calls
         \\  --drop=debugger                  Remove debugger statements
         \\  --drop-labels=A,B                Remove labeled blocks named A or B

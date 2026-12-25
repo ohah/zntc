@@ -947,9 +947,8 @@ export interface ModuleFederationConfig {
 interface BuildOptionsCommon {
   entryPoints: string[];
   /**
-   * Default: by the extension of `outfile` or `outExtension`, `esm` for `.mjs` and `cjs` for `.cjs`.
-   * For other extensions `esm`, but `iife` for a React Native bundle in one file, because its variables
-   * would be globals otherwise.
+   * Without a format, the extension of the output file decides (`.mjs` is `esm`, `.cjs` is `cjs`),
+   * otherwise it is `esm`. Only a React Native bundle in one file is `iife`.
    */
   format?: 'esm' | 'cjs' | 'iife' | 'umd' | 'amd';
   external?: string[];

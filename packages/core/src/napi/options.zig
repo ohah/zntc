@@ -331,11 +331,13 @@ fn parsePlatform(env: c.napi_env, obj: c.napi_value) Platform {
     return if (std.mem.eql(u8, name, "node")) .node else if (std.mem.eql(u8, name, "neutral")) .neutral else .browser;
 }
 
-fn parseFormat(env: c.napi_env, obj: c.napi_value, platform: Platform) EmitFormat {
-    if (getObjectString(env, obj, "format", native_alloc)) |name| {
-        defer native_alloc.free(name);
-        return std.meta.stringToEnum(EmitFormat, name) orelse .esm;
-    }
+fn explicitFormat(env: c.napi_env, obj: c.napi_value) ?EmitFormat {
+    const name = getObjectString(env, obj, "format", native_alloc) orelse return null;
+    defer native_alloc.free(name);
+    return std.meta.stringToEnum(EmitFormat, name) orelse .esm;
+}
+
+fn defaultFormat(env: c.napi_env, obj: c.napi_value, platform: Platform) EmitFormat {
     const output = getObjectString(env, obj, "outfile", native_alloc) orelse getObjectString(env, obj, "outExtension", native_alloc);
     defer if (output) |name| native_alloc.free(name);
     return bundler_mod.defaultFormat(
@@ -352,7 +354,7 @@ pub fn napiOutputFormat(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     var argv: [1]c.napi_value = undefined;
     if (c.napi_get_cb_info(env, info, &argc, &argv, null, null) != c.napi_ok or argc < 1)
         return throwError(env, "outputFormat requires options");
-    const name = @tagName(parseFormat(env, argv[0], parsePlatform(env, argv[0])));
+    const name = @tagName(explicitFormat(env, argv[0]) orelse defaultFormat(env, argv[0], parsePlatform(env, argv[0])));
     var value: c.napi_value = undefined;
     if (c.napi_create_string_utf8(env, name.ptr, name.len, &value) != c.napi_ok) return throwError(env, "failed to create format");
     return value;
@@ -408,7 +410,8 @@ pub fn parseOptions(
     if (rn_version_str) |s| if (!trackStr(owned_strings, s)) return null;
     const rn_version_matrix: ?compat.UnsupportedFeatures = if (rn_version_str) |s| compat.fromReactNativeVersionSpec(s) else null;
     const platform = parsePlatform(env, opts_obj);
-    const format = parseFormat(env, opts_obj, platform);
+    const explicit_format = explicitFormat(env, opts_obj);
+    const format = explicit_format orelse defaultFormat(env, opts_obj, platform);
 
     // #4438 디스크 캐시 (opt-in): cacheDir(경로) 우선, diskCache(bool)면 기본 node_modules/.cache/zntc.
     // bundler 가 이 경로로 내부 DiskModuleStore 를 생성/소유(disk_cache.init 이 root dupe — borrowed 안전).
@@ -947,6 +950,7 @@ pub fn parseOptions(
         .config_inputs = config_inputs,
         .config_warnings = config_warnings,
         .format = format,
+        .format_is_default = explicit_format == null,
         .platform = platform,
         .rn_version_matrix = rn_version_matrix,
         .disk_cache_dir = disk_cache_dir,

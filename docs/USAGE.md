@@ -360,13 +360,17 @@ ESM의 청크 분할 또는 모듈 보존 출력에서 타깃이 top-level await
 
 ### 출력 포맷의 기본값
 
-`--format` 을 쓰지 않으면 출력 파일의 확장자가 먼저 정한다. `-o out.mjs` 는 `esm`, `-o out.cjs` 는 `cjs` 다. 파일이 여러 개면
-`--out-extension:.js=.mjs` 의 확장자를 본다. Node 는 두 확장자를 한 가지로만 읽으므로, `--format` 을 직접 써서 확장자와 어긋나면 경고한다.
-한 파일 변환(`zntc a.ts -o a.cjs`), `build()` 의 `outfile`, `transpile()` 의 `outfile` 도 같다.
+`format`을 쓰지 않으면 출력 파일의 확장자를 따르고(`.mjs`는 `esm`, `.cjs`는 `cjs`), 그 밖에는 `esm`이다. 파일이 하나인 React Native 번들만 `iife`다.
+파일이 여러 개면 `--out-extension:.js=.mjs`의 확장자를 본다. 한 파일 변환(`zntc a.ts -o a.cjs`), `build()`와 `transpile()`의 `outfile`도 같다.
+Node는 두 확장자를 한 가지로만 읽으므로, `--format`을 직접 써서 확장자와 어긋나면 경고한다. 이유는 [DECISIONS D107](./DECISIONS.md)
+
+브라우저에서는 `<script type="module">`로 불러온다. 그냥 `<script>`로 부르면 번들의 최상위 변수가 모두 전역 변수가 되고, `import`나 `export`가 있는 번들은 실행되지 않는다. 클래식 스크립트가 필요하면 `--format=iife`를 쓴다.
+
+`globalName`과 `globals`는 `iife`와 `umd`에서만 쓰인다(`globals`는 `amd`도). 포맷 없이 쓰면 무시된다고 경고한다.
 
 ### 플랫폼 프리셋
 
-- `--platform=browser` + `--bundle` → IIFE 출력 + `NODE_ENV=production` 자동 define + Node 빌트인 빈 모듈 대체
+- `--platform=browser` + `--bundle` → `NODE_ENV=production` 자동 define + Node 빌트인 빈 모듈 대체
 - `--platform=node` → Node 빌트인(`node:fs`, `fs`, 서브패스 포함) 자동 external
 - `--platform=react-native` → RN 프리셋: `.ios.*` / `.android.*` / `.native.*` 확장자, `react-native` main-field / exports 조건, `--flow` 자동 활성화
   - `--format` 을 쓰지 않으면 번들 전체를 함수로 감싼다(`iife`). 최상위 변수가 전역(`ErrorUtils`, `Event` 등)을 덮어쓰지 않게 하기 위해서다. `--splitting` · `--preserve-modules` 는 `esm` 이다. 이유는 [DECISIONS D106](./DECISIONS.md)

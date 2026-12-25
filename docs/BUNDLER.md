@@ -282,7 +282,7 @@ CSS 스펙상 `url()` 의 상대 참조는 **스타일시트 자신의 URL** 이
 > ⚠️ **`paths` 를 배제하지는 않는다.** #4604 의 2차 시도는 URL 참조에서 `paths` 를 통째로
 > 껐는데, esbuild 는 `url(@/assets/logo.png)` 를 `paths` 로 정상 해석한다(실측). 배제하면
 > `"@/*": ["src/*"]` 같은 가장 흔한 prefix 매핑이 URL 참조에서만 깨져 자산 404 가 되고,
-> CLI 기본 IIFE 포맷에선 `new URL("@/w.ts", "")` 가 TypeError 로 번들 전체를 죽인다.
+> IIFE 포맷에선 `new URL("@/w.ts", "")` 가 TypeError 로 번들 전체를 죽인다.
 
 > ⚠️ **지정자를 재작성하는 방식으로 구현하면 안 된다.** #4604 의 1차 시도는 `"./" ++ spec` 을
 > 만들어 resolve 를 한 번 더 돌렸는데, 그러면 alias·`--fallback`·패키지 `browser` 필드·external

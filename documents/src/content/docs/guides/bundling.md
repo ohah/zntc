@@ -35,14 +35,13 @@ zntc --bundle src/index.ts --preserve-modules --preserve-modules-root=src --outd
 ## 플랫폼
 
 ```bash
-zntc --bundle entry.ts --platform=browser   # 기본, IIFE 래핑
+zntc --bundle entry.ts --platform=browser   # 기본
 zntc --bundle entry.ts --platform=node      # Node 내장 모듈 external
 zntc --bundle entry.ts --platform=react-native  # RN 프리셋
 ```
 
 ### browser (기본)
 
-- `--format` 미지정 시 IIFE 자동 설정
 - `process.env.NODE_ENV` → `"production"` 자동 define
 - Node 내장 모듈 빈 모듈로 대체
 
@@ -291,6 +290,10 @@ zntc --bundle entry.ts -o bundle.js --target=es5 --runtime-polyfills=auto --runt
 
 모드(`auto`/`usage`/`entry`/`off`), `runtimePolyfills` 설정 객체, `@babel/preset-env useBuiltIns` 대응, 실행 순서 등 전체 내용은 → **[런타임 폴리필 (core-js)](/zntc/guides/runtime-polyfills/)**.
 ## 출력 포맷
+
+`format`을 쓰지 않으면 출력 파일의 확장자를 따르고(`.mjs`는 `esm`, `.cjs`는 `cjs`), 그 밖에는 `esm`이다. 파일이 하나인 React Native 번들만 `iife`다.
+
+브라우저에서는 `<script type="module">`로 불러온다. 그냥 `<script>`로 부르면 번들의 최상위 변수가 모두 전역 변수가 되고, `import`나 `export`가 있는 번들은 실행되지 않는다. 클래식 스크립트가 필요하면 `--format=iife`를 쓴다.
 
 ```bash
 zntc --bundle entry.ts --format=esm    # ESM (기본)

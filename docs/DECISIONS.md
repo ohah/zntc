@@ -931,5 +931,15 @@
 - **지키는 테스트**: `tests/integration/tests/react-native-globals.test.ts` 는 번들을 실행한 뒤 전역 객체가 그대로인지 본다. **감싸는 함수를 다시 빼려면** 이 테스트가 통과하는 다른 격리 방법이 먼저 있어야 한다.
 - **바뀌는 것**: 번들의 최상위 변수를 전역으로 읽던 코드는 더 이상 읽지 못한다. 필요하면 `globalThis.name = …` 으로 직접 올린다. 진입 파일의 `export` 는 출력에 남지 않는다. 다른 번들러가 읽을 라이브러리를 만들 때는 `format: 'esm'` 을 적는다. ES 모듈은 이제 명세대로 strict 로 실행된다(전에는 `esm` 출력을 스크립트로 실행해서 아니었다).
 
+### D107: 기본 포맷은 esm 이다 (2026-12-26, 소유자 결정)
+- **결정**: `format`을 쓰지 않으면 출력 파일의 확장자를 따르고(`.mjs`는 `esm`, `.cjs`는 `cjs`), 그 밖에는 `esm`이다. 파일이 하나인 React Native 번들만 `iife`다. 네이티브 CLI · npm CLI · JavaScript API · WASM 이 모두 같고, 플랫폼(browser · node · neutral)과 파일 수도 가리지 않는다. 규칙은 `defaultFormat`(`src/bundler/application/build.zig`) 한 곳에만 있다.
+- **이전**: 네이티브 CLI 만 브라우저 번들을 `iife` 로 냈다. npm CLI · API · WASM 은 `esm` 이었다. 같은 명령이 설치 방법에 따라 다른 파일을 만들었고, 문서도 둘로 갈렸다.
+- **비교**: Rolldown 과 Bun 은 언제나 `esm` 이다. esbuild 는 브라우저면 `iife`, Node 면 `cjs`, neutral 이면 `esm` 이다.
+- **이유**: 플랫폼이나 파일 수에 따라 포맷이 바뀌지 않아야 결과를 예측할 수 있다. 라이브러리의 `export` 가 말없이 사라지지 않는다. Node 에서는 최상위 `await` 가 되고, `"type": "module"` 패키지에서도 그대로 실행된다.
+- **React Native 는 왜 다른가**: 번들을 클래식 스크립트로만 실행한다. `esm` 이면 최상위 변수가 전역이 되어 앱이 멈춘다(D106).
+- **확장자가 먼저인 이유**: Node 는 `.mjs` 와 `.cjs` 를 package.json 과 상관없이 한 가지로만 읽는다. `-o out.cjs` 에 `import` 문을 쓰면 실행할 수 없는 파일이 된다. `--format` 을 직접 쓰면 그대로 따르고, 확장자와 어긋나면 경고한다.
+- **`globalName` · `globals`**: 포맷을 정하지 않는다. `iife` 와 `umd` 중 어느 쪽인지 알 수 없고, 다른 옵션이 포맷을 바꾸면 위의 규칙이 한 문장으로 끝나지 않는다. 포맷 없이 쓰면 효과가 없다고 경고한다. 포맷을 직접 쓴 경우에는 경고하지 않는다. 여러 포맷을 한 설정으로 낼 때 `esm` 출력에도 같은 옵션이 들어가기 때문이다. esbuild 와 Rolldown 은 두 경우 모두 말없이 무시한다.
+- **바뀌는 것**: 네이티브 CLI 로 만든 브라우저 번들은 `<script type="module">` 로 불러와야 한다. 예전처럼 쓰려면 `--format=iife` 를 적는다. 이전 동작을 위한 옵션은 두지 않는다.
+
 ### Phase 6 (Advanced) 미결정 사항
 - 개발 서버 고급 기능 (증분 재빌드, 프레임워크 통합)

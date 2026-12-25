@@ -1170,9 +1170,6 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
         }
     }
 
-    // --bundle + --platform=browser + --format 미지정이면 IIFE로 기본 설정 (esbuild 호환).
-    // 브라우저 <script> 태그에서 로드할 때 top-level 선언이 글로벌을 오염시키지 않도록
-    // 번들 전체를 IIFE로 래핑한다. ESM 출력이 필요하면 --format=esm을 명시해야 한다.
     // --rn-version 은 react-native 를 뜻한다.
     const bundle_platform = if (opts.rn_version != null) .react_native else opts.platform;
     const output_name = opts.output_file orelse opts.out_extension_js orelse "";
@@ -1180,10 +1177,7 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
     opts.format_decided = opts.bundle_format_explicit or named_format != null;
     if (!opts.bundle_format_explicit) {
         opts.module_format = named_format orelse opts.module_format;
-        opts.bundle_format = if (bundle_platform == .browser and !opts.preserve_modules and named_format == null and opts.is_bundle)
-            .iife
-        else
-            lib.bundler.defaultFormat(bundle_platform, opts.splitting, opts.preserve_modules, output_name);
+        opts.bundle_format = lib.bundler.defaultFormat(bundle_platform, opts.splitting, opts.preserve_modules, output_name);
     }
 
     // #2209/#4595: single-file output 모드에서 dynamic import 는 인라인만이 유일한 처리다

@@ -64,12 +64,34 @@ pub const ReactNativeBoolPreset = struct {
 pub const RN_BOOL_PRESET: ReactNativeBoolPreset = .{};
 
 /// The format of a bundle without an explicit one. The name of the output, if there is one, decides
-/// first. React Native runs its bundle as a classic script, where every top-level variable is a
-/// property of the global object. One that has the name of a global replaces it: `import ErrorUtils`
-/// took React Native its error handler.
+/// first. Otherwise it is an ES module (D107), except for React Native: it runs its bundle as a classic
+/// script, where every top-level variable is a property of the global object. One that has the name
+/// of a global replaces it: `import ErrorUtils` took React Native its error handler.
 pub fn defaultFormat(platform: Platform, code_splitting: bool, preserve_modules: bool, output: ?[]const u8) EmitOptions.Format {
     if (output) |name| if (output_format.ofFile(EmitOptions.Format, name)) |format| return format;
     return if (platform == .react_native and !code_splitting and !preserve_modules) .iife else .esm;
+}
+
+fn reportFormatConflicts(graph: *ModuleGraph, options: anytype) !void {
+    const names = [_][]const u8{ options.output_filename, options.out_extension_js orelse "" };
+    const messages = [_]?[]const u8{
+        output_format.conflict(EmitOptions.Format, names[0], options.format),
+        output_format.conflict(EmitOptions.Format, names[1], options.format),
+        // With an explicit format it can be one of several outputs that share their options.
+        if (options.format_is_default and (options.format == .esm or options.format == .cjs) and
+            (options.global_name != null or options.globals.len > 0))
+            "globalName and globals have no effect without a format that has a global name. Set the format to iife or umd"
+        else
+            null,
+    };
+    for (messages, [_][]const u8{ names[0], names[1], names[0] }) |message, name| if (message) |text| try graph.addOwnedDiagnostic(.{
+        .code = .output_format_conflict,
+        .severity = .warning,
+        .message = text,
+        .file_path = name,
+        .span = @import("../../lexer/token.zig").Span.EMPTY,
+        .step = .emit,
+    });
 }
 
 /// RN 프리셋에서 asset_registry 미지정 시 사용할 기본 AssetRegistry 모듈 경로.
@@ -707,6 +729,8 @@ pub fn Build(comptime Host: type) type {
             runtime: @import("../ports/runtime.zig").Runtime = Host.runtime,
             entry_points: []const []const u8,
             format: EmitOptions.Format = .esm,
+            /// Nobody asked for this format, see `defaultFormat`.
+            format_is_default: bool = false,
             platform: Platform = .browser,
             external: []const []const u8 = &.{},
             /// Module Federation (#3318 P1-1). null = 비-MF 빌드(영향 0).
@@ -1697,16 +1721,7 @@ pub fn Build(comptime Host: type) type {
                     .span = @import("../../lexer/token.zig").Span.EMPTY,
                     .step = .resolve,
                 });
-                for ([_][]const u8{ self.options.output_filename, self.options.out_extension_js orelse "" }) |name| {
-                    if (output_format.conflict(EmitOptions.Format, name, self.options.format)) |message| try graph.addOwnedDiagnostic(.{
-                        .code = .output_extension_conflict,
-                        .severity = .warning,
-                        .message = message,
-                        .file_path = name,
-                        .span = @import("../../lexer/token.zig").Span.EMPTY,
-                        .step = .emit,
-                    });
-                }
+                try reportFormatConflicts(graph, &self.options);
 
                 const current_rbm = self.options.run_before_main;
                 const startup = try application.startupOrder(self.allocator, graph, current_rbm);

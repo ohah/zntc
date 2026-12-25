@@ -132,7 +132,7 @@ const runners: Runner[] = [
     name: 'ZNTC',
     run(dir, entry) {
       const out = join(dir, 'zntc.js');
-      const r = spawnSync(ZNTC_BIN, ['--bundle', entry, '--minify', '-o', out], {
+      const r = spawnSync(ZNTC_BIN, ['--bundle', entry, '--minify', '--format=iife', '-o', out], {
         encoding: 'utf8',
       });
       if (r.status !== 0) return null;

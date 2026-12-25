@@ -126,7 +126,7 @@ Options:
 
 | Option                                            | Description                                                           |
 | ------------------------------------------------- | --------------------------------------------------------------------- |
-| `--format=esm\|cjs\|iife\|umd\|amd`               | Module format (default: `esm` for an `.mjs` output file, `cjs` for `.cjs`, otherwise `esm`, React Native bundles: `iife`)          |
+| `--format=esm\|cjs\|iife\|umd\|amd`               | Module format. Without a format, the extension of the output file decides (`.mjs` is `esm`, `.cjs` is `cjs`), otherwise it is `esm`. Only a React Native bundle in one file is `iife`.          |
 | `--platform=browser\|node\|neutral\|react-native` | Target platform                                                       |
 | `--rn-platform=ios\|android`                      | RN sub-platform (`.ios.*`/`.android.*` extensions)                    |
 | `--target=<spec>`                                 | ES target: `es2015`–`esnext` or engine versions (`chrome80,safari14`) |
