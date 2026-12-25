@@ -168,6 +168,9 @@ pub const BundleResult = struct {
     /// The end of full_reload_inputs: files that do not exist, any of which
     /// would have satisfied an import that failed.
     missing_inputs: []const []const u8 = &.{},
+    /// Folders in which a new file could be found instead of another one. Set by a session, see
+    /// `IncrementalBundler.arrivals`.
+    followed_folders: []const []const u8 = &.{},
     /// PR-3b-iii (lazy compilation): 이 빌드에서 미파싱 lazy seed 로 남은 동적 import
     /// 타겟들의 절대 경로(`graph.lazy_seeds[].path`). `lazy_compilation` 빌드에서만 채워짐
     /// (아니면 null). dev server 가 on-demand 라우트의 *역참조* 에 쓴다 — 요청된 청크 이름
@@ -264,8 +267,10 @@ pub const BundleResult = struct {
             }
             allocator.free(diags);
         }
-        for (self.css_module_paths) |path| allocator.free(path);
-        allocator.free(self.css_module_paths);
+        for ([_][]const []const u8{ self.css_module_paths, self.followed_folders }) |paths| {
+            for (paths) |path| allocator.free(path);
+            allocator.free(paths);
+        }
         if (self.module_paths) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);

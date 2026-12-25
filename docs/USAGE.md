@@ -455,6 +455,7 @@ Options:
 
 - `--watch` / `--serve` — 증분 빌드 (PersistentModuleStore + ResolveCache 보존, 변경 모듈만 재파싱)
 - 번들 감시 중 `tsconfig.json`이나 `extends` 대상이 바뀌면 경로 별칭과 JSX 설정을 다시 읽고 전체 번들을 갱신한다. 자동 탐색 중 더 가까운 설정 파일을 만들거나 삭제해도 반영된다. CLI에서 직접 지정한 값이 우선하며 `--tsconfig-raw`를 쓰면 파일 기반 TypeScript 설정을 탐색하지 않는다.
+- 지금 쓰는 파일보다 import가 먼저 찾을 파일이 생기면 다시 번들한다. `Button.js` 옆에 만든 `Button.ios.js`나 `Button.ts`, `index`가 있는 폴더 옆에 만든 파일, `paths`에서 앞에 적은 폴더에 만든 파일이 그렇다. 지우면 원래 파일로 돌아간다. `node_modules` 안에서는 살피지 않는다.
 - 네이티브 CLI의 분할 및 모듈 보존 빌드에서 `--outdir`을 생략하면 감시 중에도 `tsconfig`의 `outDir`을 따른다. `outDir`이 사라지면 출력 오류를 보고하고, 유효한 경로가 돌아온 뒤 저장을 재개한다. `sourceMap`을 켜면 새 빌드와 같은 작업 디렉터리를 기준으로 원본 경로를 기록한다.
 - 네이티브 CLI의 `--bundle --watch`는 작업 디렉터리에서 `zntc.config.json`을 만들거나 변경하거나 삭제하면 원래 인자로 설정을 다시 계산한다. `--clean`은 최초 실행 때만 적용된다. `--watch-json`은 설정 변경 시 두 번째 `ready` 없이 `rebuild`와 `graph_changed: true`를 보낸다.
 - JS API `watch()` — `onReady` / `onRebuild`는 Promise 반환 가능. 플러그인 lifecycle은 초기 build와 매 rebuild마다 `buildStart → (NAPI build/rebuild) → buildEnd → onReady/onRebuild → closeBundle` 순서로 호출

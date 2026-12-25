@@ -207,6 +207,38 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             return false;
         }
 
+        /// Whether a change of `path` says that something came or went in a folder where imports look
+        /// for files. Hosts ask `arrivals` then and do not pass the folder on.
+        pub fn followsFolder(self: *const IncrementalBundler, path: []const u8) bool {
+            const cache = if (self.resolve_cache) |*rc| &rc.dir_cache else return false;
+            return cache.follows(path);
+        }
+
+        /// New files in a followed folder that an import would find now. The caller owns the paths.
+        pub fn arrivals(self: *IncrementalBundler, io: std.Io, folder: []const u8, allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) !void {
+            const cache = if (self.resolve_cache) |*rc| &rc.dir_cache else return;
+            try cache.reread(io, folder, allocator, list);
+        }
+
+        /// The imports that missed a file have to be resolved again once it is there.
+        fn inputArrived(self: *IncrementalBundler, io: std.Io, request: Request) !bool {
+            const cache = if (self.resolve_cache) |*rc| &rc.dir_cache else return false;
+            if (request.changed_paths) |paths| {
+                for (paths) |path| if (cache.missed(path)) return true;
+                return false;
+            }
+            if (request.changed_files) |files| {
+                var it = files.keyIterator();
+                while (it.next()) |path| if (cache.missed(path.*)) return true;
+                return false;
+            }
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            var found: std.ArrayList([]const u8) = .empty;
+            for (try cache.followedFolders(arena.allocator())) |folder| try cache.reread(io, folder, arena.allocator(), &found);
+            return found.items.len > 0;
+        }
+
         fn rememberAuxiliary(self: *IncrementalBundler, io: std.Io, paths: []const []const u8) !void {
             if (self.auxiliary.count() == paths.len) {
                 for (self.auxiliary.keys(), paths) |previous, path| {
@@ -250,7 +282,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 }
             }
             const other_inputs = self.auxiliaryChanged(io, request);
-            const cold = self.needs_full_rebuild or other_inputs or self.inputRemoved(io, request);
+            const cold = self.needs_full_rebuild or other_inputs or self.inputRemoved(io, request) or try self.inputArrived(io, request);
             self.start_over = self.behind or other_inputs or (self.needs_full_rebuild and !self.build_failed);
             errdefer self.buildFailed();
             const periodic = self.rebuild_reset_interval > 0 and self.rebuild_count >= self.rebuild_reset_interval;
@@ -259,8 +291,10 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 self.clearAuxiliary();
             }
             self.full_reload = cold or self.start_over;
-            if (self.resolve_cache == null)
+            if (self.resolve_cache == null) {
                 self.resolve_cache = Bundler.initResolveCacheFromOptions(self.allocator, self.options);
+                self.resolve_cache.?.dir_cache.keeps_absent = true;
+            }
 
             var opts = self.options;
             if (request.lazy_force_parse) |paths| opts.lazy_force_parse = paths;
@@ -286,6 +320,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             // Disk-cache bootstrap is for the first CLI build only.
             if (self.output == .disk) self.options.disk_cache_dir = null;
             try self.rememberAuxiliary(io, result.full_reload_inputs);
+            result.followed_folders = try self.resolve_cache.?.dir_cache.followedFolders(self.allocator);
             // An auxiliary path can enter or leave the graph on this build.
             self.start_over = self.start_over or self.touchedAuxiliary(request);
             self.full_reload = self.full_reload or self.start_over;
@@ -811,6 +846,55 @@ test "a barrel is sent when the files behind it export something else, and only 
             }
         }
         session.settle(&result, true);
+    }
+}
+
+test "a file that an import would find now is asked for by its folder" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.js", "import './ui/button'; import 'package';");
+    try helpers.writeFile(tmp.dir, "ui/button.js", "console.log('OLD');");
+    try helpers.writeFile(tmp.dir, "node_modules/package/index.js", "import './other';");
+    try helpers.writeFile(tmp.dir, "node_modules/package/other.js", "");
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    const folder = try helpers.absPath(&tmp, "ui");
+    defer t.allocator.free(folder);
+    var session = Session.initWatch(t.allocator, .{ .entry_points = &.{entry} }, .disk);
+    defer session.deinit();
+    for (0..4) |round| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var found: std.ArrayList([]const u8) = .empty;
+        const added = try std.fs.path.join(arena.allocator(), &.{ folder, "button.ts" });
+        switch (round) {
+            0 => {},
+            1 => {
+                try helpers.writeFile(tmp.dir, "ui/button.css", "");
+                try session.arrivals(t.io, folder, arena.allocator(), &found);
+                try t.expectEqual(0, found.items.len);
+                try helpers.writeFile(tmp.dir, "ui/button.ts", "console.log('NEW');");
+                try session.arrivals(t.io, folder, arena.allocator(), &found);
+                try t.expectEqual(1, found.items.len);
+                try t.expectEqualStrings(added, found.items[0]);
+            },
+            2 => try tmp.dir.deleteFile(t.io, "ui/button.ts"),
+            // Without a list of changes the session looks for itself.
+            else => try helpers.writeFile(tmp.dir, "ui/button.ts", "console.log('NEW');"),
+        }
+        const result = try session.build(t.io, .{ .changed_paths = switch (round) {
+            0, 3 => null,
+            1 => found.items,
+            else => &.{added},
+        } });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors());
+        try t.expect(std.mem.indexOf(u8, result.output, if (round % 2 == 0) "OLD" else "NEW") != null);
+        try t.expect(session.followsFolder(folder));
+        for (result.followed_folders) |path| try t.expect(std.mem.indexOf(u8, path, "node_modules") == null);
     }
 }
 

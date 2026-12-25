@@ -112,9 +112,20 @@ pub const DirEntryCache = struct {
     allocator: std.mem.Allocator,
     /// 0.16: listDir 가 io 를 요구. Resolver.resolve 진입 시 주입 (per-instance).
     io: std.Io = undefined,
+    /// For a session that uses the answers again. An import finds a name first that it looked for
+    /// in vain as soon as it exists, so every folder outside of node_modules keeps such names.
+    keeps_absent: bool = false,
+    const Kind = enum { file, dir };
     const EntrySet = struct {
         files: std.StringHashMapUnmanaged(void) = .empty,
         dirs: std.StringHashMapUnmanaged(void) = .empty,
+        /// Hashes of the names that are neither.
+        absent: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        absent_lock: spin.SpinLock = .{},
+
+        fn hash(kind: Kind, name: []const u8) u64 {
+            return std.hash.Wyhash.hash(@backingInt(kind), name);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, filesystem: fs.FileSystem) DirEntryCache {
@@ -141,19 +152,95 @@ pub const DirEntryCache = struct {
         var dit = set.dirs.keyIterator();
         while (dit.next()) |k| self.allocator.free(k.*);
         set.dirs.deinit(self.allocator);
+        set.absent.deinit(self.allocator);
         self.allocator.destroy(set);
     }
 
     /// 디렉토리 내 파일 존재 확인. 캐시 미스 시 readdir() 후 캐시.
     pub fn hasFile(self: *DirEntryCache, dir_path: []const u8, file_name: []const u8) bool {
-        const set = self.getOrLoad(dir_path) orelse return false;
-        return set.files.contains(file_name);
+        return self.has(dir_path, .file, file_name);
     }
 
     /// 디렉토리 내 서브디렉토리 존재 확인.
     pub fn hasDir(self: *DirEntryCache, dir_path: []const u8, dir_name: []const u8) bool {
-        const set = self.getOrLoad(dir_path) orelse return false;
-        return set.dirs.contains(dir_name);
+        return self.has(dir_path, .dir, dir_name);
+    }
+
+    fn has(self: *DirEntryCache, dir_path: []const u8, kind: Kind, name: []const u8) bool {
+        if (self.getOrLoad(dir_path)) |set| if (switch (kind) {
+            .file => set.files.contains(name),
+            .dir => set.dirs.contains(name),
+        }) return true;
+        self.keepAbsent(dir_path, kind, name);
+        return false;
+    }
+
+    /// An import looked for this name in vain.
+    fn keepAbsent(self: *DirEntryCache, dir_path: []const u8, kind: Kind, name: []const u8) void {
+        if (!self.keeps_absent or std.mem.eql(u8, name, "node_modules") or
+            std.mem.indexOf(u8, dir_path, std.fs.path.sep_str ++ "node_modules") != null) return;
+        const set = self.getOrLoad(dir_path) orelse {
+            // The folder has to come first.
+            const parent = std.fs.path.dirname(dir_path) orelse return;
+            return self.keepAbsent(parent, .dir, std.fs.path.basename(dir_path));
+        };
+        set.absent_lock.lock();
+        defer set.absent_lock.unlock();
+        set.absent.put(self.allocator, EntrySet.hash(kind, name), {}) catch {};
+    }
+
+    /// Folders in which a new file can take the place of the one an import finds now. The caller
+    /// owns the list and its paths. Not while other threads resolve.
+    pub fn followedFolders(self: *const DirEntryCache, allocator: std.mem.Allocator) ![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (list.items) |path| allocator.free(path);
+            list.deinit(allocator);
+        }
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            const set = entry.value_ptr.* orelse continue;
+            if (set.absent.count() == 0) continue;
+            try list.ensureUnusedCapacity(allocator, 1);
+            list.appendAssumeCapacity(try allocator.dupe(u8, entry.key_ptr.*));
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    pub fn follows(self: *const DirEntryCache, dir_path: []const u8) bool {
+        const set = (self.cache.get(dir_path) orelse return false) orelse return false;
+        return set.absent.count() > 0;
+    }
+
+    /// Whether an import looked for `path` in vain.
+    pub fn missed(self: *const DirEntryCache, path: []const u8) bool {
+        const set = (self.cache.get(std.fs.path.dirname(path) orelse ".") orelse return false) orelse return false;
+        const name = std.fs.path.basename(path);
+        return set.absent.contains(EntrySet.hash(.file, name)) or set.absent.contains(EntrySet.hash(.dir, name));
+    }
+
+    /// Reads a folder again and adds what is new in it and was missed to `list`. The caller owns
+    /// the paths. Not while other threads resolve.
+    pub fn reread(self: *DirEntryCache, io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) !void {
+        const slot = self.cache.getPtr(dir_path) orelse return;
+        const old = slot.* orelse return;
+        self.io = io;
+        const now = self.buildEntrySet(dir_path) orelse return;
+        for ([_]Kind{ .file, .dir }) |kind| {
+            const names, const known = switch (kind) {
+                .file => .{ &now.files, &old.files },
+                .dir => .{ &now.dirs, &old.dirs },
+            };
+            var it = names.keyIterator();
+            while (it.next()) |name| {
+                if (known.contains(name.*) or !old.absent.contains(EntrySet.hash(kind, name.*))) continue;
+                try list.ensureUnusedCapacity(allocator, 1);
+                list.appendAssumeCapacity(try std.fs.path.join(allocator, &.{ dir_path, name.* }));
+            }
+        }
+        std.mem.swap(@TypeOf(old.absent), &now.absent, &old.absent);
+        slot.* = now;
+        self.destroyEntrySet(old);
     }
 
     /// 디렉토리 자체가 존재하는지 확인.
@@ -167,7 +254,7 @@ pub const DirEntryCache = struct {
         return self.hasDir(parent, name);
     }
 
-    fn getOrLoad(self: *DirEntryCache, dir_path: []const u8) ?*const EntrySet {
+    fn getOrLoad(self: *DirEntryCache, dir_path: []const u8) ?*EntrySet {
         // 1. fast path — shared lock 으로 조회.
         {
             self.rwlock.lockShared();
@@ -458,6 +545,8 @@ pub const Resolver = struct {
     main_fields: []const []const u8 = &.{},
     /// 디렉토리 엔트리 캐시. null이면 캐시 없이 매번 stat() 호출 (테스트용).
     dir_cache: ?*DirEntryCache = null,
+    /// The cache keeps the names that were missed, also when a lookup asks the disk instead of it.
+    absent: ?*DirEntryCache = null,
     /// Directory-level realpath 캐시. null 이면 매번 fs.realpath() 호출 (테스트용).
     /// 같은 디렉토리의 N 개 파일 → 1 realpath syscall. 대형 그래프에서 큰 비중.
     realpath_cache: ?*RealpathCache = null,
@@ -902,7 +991,7 @@ pub const Resolver = struct {
     pub fn resolve(self: *Resolver, io: std.Io, source_dir: []const u8, specifier: []const u8) ResolveError!ResolveResult {
         self.io = io;
         // 하위 캐시에도 io 전파 (per-instance; resolve_cache thread-safe 경로는 복사본).
-        if (self.dir_cache) |dc| dc.io = io;
+        if (self.dir_cache orelse self.absent) |dc| dc.io = io;
         if (self.realpath_cache) |rc| rc.io = io;
 
         // Vite query-suffix (`./a.txt?raw`, `./w.js?worker`) — 파일시스템을 치기 전에
@@ -1678,6 +1767,7 @@ pub const Resolver = struct {
             const stat = self.filesystem.statFile(self.io, joined) catch break :blk false;
             break :blk stat.kind == .file;
         };
+        if (!result and self.dir_cache == null) if (self.absent) |cache| cache.keepAbsent(dir_path, .file, file_name);
         if (audit.on) self.trace.print(.resolve_audit, "exists cache={d} hit={d} dir_len={d} name_len={d} ns={d}\n", .{ @intFromBool(self.dir_cache != null), @intFromBool(result), dir_path.len, file_name.len, audit.elapsedNs() });
         return result;
     }
@@ -1686,8 +1776,10 @@ pub const Resolver = struct {
         if (self.dir_cache) |cache| {
             return @constCast(cache).dirExists(path);
         }
-        const stat = self.filesystem.statFile(self.io, path) catch return false;
-        return stat.is_dir;
+        const stat = self.filesystem.statFile(self.io, path) catch null;
+        if (stat) |entry| if (entry.is_dir) return true;
+        if (self.absent) |cache| cache.keepAbsent(std.fs.path.dirname(path) orelse ".", .dir, std.fs.path.basename(path));
+        return false;
     }
 };
 

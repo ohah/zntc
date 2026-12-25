@@ -111,6 +111,10 @@ pub const DevWatch = struct {
             };
             var root_changed = false;
             for (events) |event| {
+                if (self.session.followsFolder(event.path)) {
+                    try self.findArrivals(event.path);
+                    if (!self.isRoot(event.path)) continue;
+                }
                 server.routineLog("  [watch] changed: {s}\n", .{std.fs.path.basename(event.path)});
                 if (self.isRoot(event.path)) {
                     root_changed = true;
@@ -122,6 +126,18 @@ pub const DevWatch = struct {
             return .{ .paths = self.changed.items, .set = &self.changed_set };
         }
         return null;
+    }
+
+    /// New files that an import would find now.
+    fn findArrivals(self: *DevWatch, folder: []const u8) !void {
+        const allocator = self.server.allocator;
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (paths.items) |path| allocator.free(path);
+            paths.deinit(allocator);
+        }
+        try self.session.arrivals(self.server.io, folder, allocator, &paths);
+        for (paths.items) |path| if (try self.addChange(path)) self.announce(path);
     }
 
     fn isRoot(self: *const DevWatch, path: []const u8) bool {
@@ -369,7 +385,8 @@ pub const DevWatch = struct {
         }
 
         pub fn remove(self: Inputs, path: []const u8) void {
-            self.watch.watcher.removePath(path);
+            // The root stays watched for its stylesheets.
+            if (!self.watch.isRoot(path)) self.watch.watcher.removePath(path);
             if (self.watch.watched.fetchRemove(path)) |entry| self.watch.server.allocator.free(entry.key);
         }
 

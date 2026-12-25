@@ -194,6 +194,13 @@ pub const Watch = struct {
                 const path = entry.key_ptr.*;
                 const mtime = watch_cli.bundleInputMtime(self.io, path);
                 if (mtime == entry.value_ptr.*) continue;
+                if (self.session.followsFolder(path)) {
+                    entry.value_ptr.* = mtime;
+                    const known = self.changed.items.len;
+                    try self.session.arrivals(self.io, path, self.allocator, &self.changed);
+                    if (!self.opts.watch_json) for (self.changed.items[known..]) |file| try self.stderr.print("[watch] Found: {s}\n", .{file});
+                    continue;
+                }
                 if (!self.opts.watch_json) try self.stderr.print("[watch] Changed: {s}\n", .{path});
                 if (std.mem.eql(u8, path, config_path)) return error.ReloadWatchConfig;
                 entry.value_ptr.* = mtime;
@@ -207,6 +214,10 @@ pub const Watch = struct {
     fn clearChanged(self: *Watch) void {
         for (self.changed.items) |path| self.allocator.free(path);
         self.changed.clearRetainingCapacity();
+    }
+
+    fn fileCount(self: *const Watch, result: *const BundleResult) usize {
+        return self.mtimes.count() -| result.followed_folders.len;
     }
 
     fn refreshFolders(self: *Watch) !void {
@@ -302,7 +313,7 @@ pub const Watch = struct {
                     try self.stderr.print("[watch] Output failed: {s}\n", .{message});
             }
             try writeAnalysis(self.stderr, self.opts, round.result);
-            try self.stderr.print("[watch] Watching {d} files for changes...\n", .{self.mtimes.count()});
+            try self.stderr.print("[watch] Watching {d} files for changes...\n", .{self.fileCount(round.result)});
             return true;
         }
         try writeAnalysis(self.stderr, self.opts, round.result);
@@ -311,7 +322,7 @@ pub const Watch = struct {
             try w.writeAll("{\"type\":\"rebuild\",\"changed\":[\"" ++ config_path ++ "\"],\"graph_changed\":true");
             if (published.ok()) try w.writeAll(",\"success\":true");
         } else {
-            try w.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ self.mtimes.count(), published.bytes });
+            try w.print("{{\"type\":\"ready\",\"files\":{d},\"bytes\":{d}", .{ self.fileCount(round.result), published.bytes });
         }
         if (published.failure) |message| {
             try w.writeAll(",\"success\":false,\"error\":");

@@ -89,6 +89,7 @@ pub fn reconcile(allocator: std.mem.Allocator, set: anytype, entries: []const []
     defer desired.deinit(allocator);
     for (entries) |path| try desired.put(allocator, path, {});
     for (result.module_paths orelse &.{}) |path| try desired.put(allocator, path, {});
+    for (result.followed_folders) |path| try desired.put(allocator, path, {});
 
     var stale: std.ArrayList([]const u8) = .empty;
     defer stale.deinit(allocator);

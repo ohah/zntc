@@ -649,6 +649,7 @@ pub const ResolveCache = struct {
         // Use a local resolver even on the linking thread. It must see fresh
         // stats, but every read must be attributed to the same cache owner.
         local_resolver.inputs = &self.inputs;
+        if (self.dir_cache.keeps_absent) local_resolver.absent = &self.dir_cache;
         if (thread_safe or retry_worker_negative) {
             if (!retry_worker_negative) local_resolver.dir_cache = &self.dir_cache;
             local_resolver.realpath_cache = &self.realpath_cache;

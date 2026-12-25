@@ -50,6 +50,8 @@ pub const ChangeFeed = struct {
     unreadable: ?Unreadable = null,
     touched: Paths = .empty,
     deleted: Paths = .empty,
+    /// New files that an import would find now.
+    found: Paths = .empty,
     changed: std.ArrayList([]const u8) = .empty,
 
     /// kqueue re-arms a missing file without sending a creation event. Only
@@ -71,7 +73,7 @@ pub const ChangeFeed = struct {
     }
 
     pub fn deinit(self: *ChangeFeed) void {
-        for ([_]*Paths{ &self.arrived, &self.touched, &self.deleted }) |paths| {
+        for ([_]*Paths{ &self.arrived, &self.touched, &self.deleted, &self.found }) |paths| {
             self.clear(paths);
             paths.deinit(self.allocator);
         }
@@ -86,6 +88,7 @@ pub const ChangeFeed = struct {
         while (!self.stopped()) {
             self.clear(&self.touched);
             self.clear(&self.deleted);
+            self.clear(&self.found);
             self.changed.clearRetainingCapacity();
             const events = self.tracked.waitForChanges(if (self.arrived.count() == 0) poll_timeout_ms else 0) catch &[_]ChangeEvent{};
             if (self.stopped()) return null;
@@ -100,6 +103,7 @@ pub const ChangeFeed = struct {
             if (self.touched.count() == 0 and !demanded) continue;
             self.drain();
             if (self.stopped()) return null;
+            self.findArrivals(session);
             self.rescan();
             self.filter(session);
             if (self.changed.items.len == 0 and !demanded) continue;
@@ -165,6 +169,28 @@ pub const ChangeFeed = struct {
             self.touch(more);
             if (self.now() - start > debounce_max_ns) break;
         }
+    }
+
+    /// A folder is touched whenever a file in it comes or goes, also when an editor replaces one.
+    fn findArrivals(self: *ChangeFeed, session: anytype) void {
+        var folders: std.ArrayList([]const u8) = .empty;
+        defer folders.deinit(self.allocator);
+        var it = self.touched.keyIterator();
+        while (it.next()) |path| {
+            if (session.followsFolder(path.*)) folders.append(self.allocator, path.*) catch {};
+        }
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (paths.items) |path| self.allocator.free(path);
+            paths.deinit(self.allocator);
+        }
+        for (folders.items) |folder| {
+            session.arrivals(self.io, folder, self.allocator, &paths) catch {};
+            // Folders of the user are still to be scanned.
+            if (self.tracked.isDirPath(folder)) continue;
+            if (self.touched.fetchRemove(folder)) |entry| self.allocator.free(entry.key);
+        }
+        for (paths.items) |path| add(self.allocator, &self.found, path);
     }
 
     /// issue #3858 — an event of a folder only says that something below it came or went.
@@ -274,13 +300,15 @@ pub const ChangeFeed = struct {
     fn filter(self: *ChangeFeed, session: anytype) void {
         var it = self.touched.keyIterator();
         while (it.next()) |path| {
-            if (self.deleted.contains(path.*)) continue;
+            if (self.deleted.contains(path.*) or self.found.contains(path.*)) continue;
             if (self.tracked.markIfChanged(path.*) or self.changedOtherwise(path.*, session))
                 self.changed.append(self.allocator, path.*) catch {};
         }
         // The host tells an added from a deleted file by looking for it.
-        it = self.deleted.keyIterator();
-        while (it.next()) |path| self.changed.append(self.allocator, path.*) catch {};
+        for ([_]*const Paths{ &self.deleted, &self.found }) |paths| {
+            it = paths.keyIterator();
+            while (it.next()) |path| self.changed.append(self.allocator, path.*) catch {};
+        }
     }
 
     /// The content hash cannot describe a deletion, or a file
