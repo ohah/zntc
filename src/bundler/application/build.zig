@@ -115,55 +115,34 @@ pub const ModuleCache = @import("../ports/module_cache.zig").ModuleCache;
 /// (federation.zig ↔ bundler.zig circular import 회피, types 는 양쪽 공통).
 pub const MfBundleConfig = types.MfBundleConfig;
 
-/// 기본(--jobs 미지정) worker 풀 상한. graph discovery 가 같은 디렉토리의 모듈 파일을
-/// 여러 워커로 동시 `openat` 하면 **커널 디렉토리 vnode 락에서 직렬화**된다(macOS `sample`
-/// 실증: 단일 dir 5000파일에서 jobs=15 의 `__openat` 누적 시간이 jobs=4 대비 17×, 50개
-/// dir 로 분산하면 7× 감소). 이전 기본 상한 8도 고코어 환경에서 경합을 남겼다. 2026-10-14
-/// macOS fast 동일 10/100/200/1000/5000-module splitting fixture를 9쌍 교차 측정:
-/// cap 8→4가 각각 1.01×/1.11×/1.15×/1.40×/1.52× 빨랐고 출력 해시는 모두 같았다. 별도
-/// jobs sweep 에서 jobs=2는 5000 modules에서 jobs=4와 비슷했지만, jobs=4가 100~1000 modules
-/// 에서 더 빨라 4를 기본 총 스레드 수로 선택한다. cpu ≤ 4이면 기존 기본(cpu 수) 그대로;
-/// 명시 --jobs 는 계속 존중한다.
-const DEFAULT_THREAD_CAP = 4;
+/// The most threads a build takes without `--jobs`. Transforming and writing modules gains from
+/// every core: a React Native app of 1,000 modules took 580 ms with 4 threads, 480 with 8 and
+/// 425 with 12 (M4 Max). 16, with the efficiency cores, were not slower, and the memory stayed
+/// the same within 1 percent. 4 used to be the limit because the threads got in each other's
+/// way while they opened files; the filesystem adapter limits just that now. More than 16
+/// threads have not been measured.
+const max_default_threads = 16;
 
-/// 기본(--jobs 미지정) async_limit *값* 을 cpu 수로 계산. null = 기본(cpu-1) 유지.
-/// 순수 함수라 머신 독립적으로 단위 테스트 가능(아래 test). 총 스레드 = async_limit+1.
-fn defaultAsyncLimitValue(cpu_count: usize) ?u32 {
-    if (cpu_count <= DEFAULT_THREAD_CAP) return null; // 총 cpu ≤ cap → 기본 유지(무변경)
-    return DEFAULT_THREAD_CAP - 1; // 메인 + (cap-1) 워커 = 총 DEFAULT_THREAD_CAP
-}
-
-/// `--jobs`(max_threads) → io 의 `async_limit` 매핑 (#4004). `bundle(io)` 는 io 를
-/// 인터페이스로만 받아 동시성을 못 바꾸므로, io 를 *소유* 한 진입점(CLI main / NAPI
-/// common)에서 빌드 전 `Threaded.setAsyncLimit` 으로 적용한다. async_limit 은 "메인 스레드
-/// 제외 최대 풀 크기"라(총 스레드 = async_limit+1):
-///   --jobs=0(미지정) → high-core 면 [[DEFAULT_THREAD_CAP]] 로 cap, 아니면 기본(cpu-1) 유지
-///   --jobs=1 → `.nothing`(=0, inline 순차, 디버깅) / --jobs=N → `.limited(N-1)`.
-/// 명시 `--jobs` 는 그대로 존중한다(cap 미적용 — 사용자가 의도적으로 고른 값).
+/// `--jobs` (`max_threads`) as the `async_limit` of an `Io`. A build gets its `Io` from outside
+/// and cannot change it, so the owner, the CLI or the addon, sets the limit before the build
+/// (#4004). The limit does not count the calling thread: with 1 job everything runs on that one.
+/// A number that the user gives is taken as it is. Null: the number of cores is unknown, keep
+/// the limit.
 pub fn asyncLimitForJobs(max_threads: u32, cpu_count: ?usize) ?std.Io.Limit {
     if (max_threads != 0) return .limited(max_threads - 1);
-    // 기본: vnode open 경합 회피로 총 스레드를 cap. getCpuCount 실패 시 기본 유지.
-    const cpu = cpu_count orelse return null;
-    const val = defaultAsyncLimitValue(cpu) orelse return null;
-    return .limited(val);
+    const cores = @max(1, cpu_count orelse return null);
+    return .limited(@min(cores, max_default_threads) - 1);
 }
 
-test "asyncLimitForJobs: 명시 --jobs 매핑 (#4004)" {
-    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(3)), asyncLimitForJobs(4, null));
-    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(0)), asyncLimitForJobs(1, 16)); // inline 순차
-    try std.testing.expectEqual(@as(?std.Io.Limit, null), asyncLimitForJobs(0, null));
-    try std.testing.expectEqual(@as(?std.Io.Limit, .limited(DEFAULT_THREAD_CAP - 1)), asyncLimitForJobs(0, 16));
-}
-
-test "defaultAsyncLimitValue: high-core 만 cap (vnode open 경합 회피)" {
-    // 총 cpu ≤ cap(4) → 무변경(null). cap 초과 → 총 4 스레드(async_limit=3) 로 제한.
-    try std.testing.expectEqual(@as(?u32, null), defaultAsyncLimitValue(2));
-    try std.testing.expectEqual(@as(?u32, null), defaultAsyncLimitValue(4)); // 전형적 CI 러너
-    try std.testing.expectEqual(@as(?u32, DEFAULT_THREAD_CAP - 1), defaultAsyncLimitValue(5));
-    try std.testing.expectEqual(@as(?u32, DEFAULT_THREAD_CAP - 1), defaultAsyncLimitValue(8));
-    try std.testing.expectEqual(@as(?u32, DEFAULT_THREAD_CAP - 1), defaultAsyncLimitValue(9));
-    try std.testing.expectEqual(@as(?u32, DEFAULT_THREAD_CAP - 1), defaultAsyncLimitValue(16));
-    try std.testing.expectEqual(@as(?u32, DEFAULT_THREAD_CAP - 1), defaultAsyncLimitValue(64));
+test asyncLimitForJobs {
+    const Limit = ?std.Io.Limit;
+    try std.testing.expectEqual(@as(Limit, .limited(3)), asyncLimitForJobs(4, null));
+    try std.testing.expectEqual(@as(Limit, .limited(0)), asyncLimitForJobs(1, 16));
+    try std.testing.expectEqual(@as(Limit, .limited(99)), asyncLimitForJobs(100, 16));
+    try std.testing.expectEqual(@as(Limit, null), asyncLimitForJobs(0, null));
+    try std.testing.expectEqual(@as(Limit, .limited(0)), asyncLimitForJobs(0, 1));
+    try std.testing.expectEqual(@as(Limit, .limited(7)), asyncLimitForJobs(0, 8));
+    try std.testing.expectEqual(@as(Limit, .limited(max_default_threads - 1)), asyncLimitForJobs(0, 64));
 }
 
 pub const BundleResult = struct {

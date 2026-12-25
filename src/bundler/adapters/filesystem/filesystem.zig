@@ -29,6 +29,11 @@ pub fn realpath(io: std.Io, alloc: std.mem.Allocator, path: []const u8) FsError!
     return system.realpath(io, alloc, path);
 }
 
+/// macOS lets one thread of a process open a file at a time, in whatever folder: the others spin
+/// in the kernel. With 12 threads and 5,000 small files that took 910 ms of processor time, with
+/// at most 4 threads opening 365 ms. Other systems have no such lock.
+const max_opening: ?usize = if (builtin.os.tag.isDarwin()) 4 else null;
+
 pub const RealReadFileCache = struct {
     dirs: std.StringHashMapUnmanaged(std.Io.Dir) = .empty,
     // 0.16: getOrOpenDir 가 openDir(blocking syscall)을 락 *밖* double-check 로 빼서
@@ -40,6 +45,7 @@ pub const RealReadFileCache = struct {
     /// getOrOpenDir 진입 시 저장 → deinit 이 self.io 로 fd 정리. dirs 가 비면
     /// 루프가 돌지 않아 undefined io 접근 없음.
     io: std.Io = undefined,
+    opening: std.Io.Semaphore = .{ .permits = max_opening orelse 0 },
 
     pub fn deinit(self: *RealReadFileCache, allocator: std.mem.Allocator) void {
         var value_it = self.dirs.valueIterator();
@@ -161,6 +167,8 @@ pub const RealReadFileCache = struct {
             break :blk self.dirs.contains(dir_path);
         } else false;
         const dir = try self.getOrOpenDir(io, allocator, dir_path);
+        if (max_opening != null) self.opening.waitUncancelable(io);
+        defer if (max_opening != null) self.opening.post(io);
         const f = try dir.openFile(io, file_name, .{});
         if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(dir_cache_hit), audit.elapsedNs() });
         return f;
