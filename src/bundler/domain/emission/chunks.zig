@@ -769,30 +769,101 @@ fn emitChunkModuleRange(
     }
 }
 
-/// 동적 청크가 자기 CSS 를 런타임 `<link>` 로 로드하는 prologue 를 buf 에 append.
+/// ESM 이 아닌 청크가 자기 CSS 를 런타임 `<link>` 로 로드하는 prologue 를 buf 에 append.
 /// 비-DOM(node/worker)에선 no-op. content-hash 계산 전에 호출돼야 JS 청크 해시가
 /// prologue 를 포함해 무결성이 유지된다.
 ///
-/// `path` 는 outdir 기준 CSS 경로. ESM 청크는 `import.meta.url`(=청크 자신 URL) 옆에서
-/// 찾으므로 public path 와 무관하다 (css_names 가 디렉터리를 포함하는 비평면 출력은
-/// 후속 과제 — basename 가정). 다른 포맷의 청크는 classic script 라 `import.meta` 가
-/// 있으면 청크 전체가 문법 오류로 죽는다 → JS 청크 로더와 같은 public path 를 쓴다.
+/// `path` 는 outdir 기준 CSS 경로. 이 포맷의 청크는 classic script 라 `import.meta` 가 있으면 청크 전체가
+/// 문법 오류로 죽는다 → JS 청크 로더와 같은 public path 를 쓴다. ESM 은 `appendCssLoading` 이 맡는다.
 fn appendCssLinkPrologue(
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     path: []const u8,
-    format: types.Format,
 ) !void {
-    try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=");
+    try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=(globalThis.__zntc_public_path||\"\")+");
     const address = try url_path.encode(allocator, path, .script);
     defer allocator.free(address);
-    if (format == .esm) {
-        try buf.print(allocator, "new URL(\"./{s}\",import.meta.url).href", .{std.fs.path.basenamePosix(address)});
-    } else {
-        try buf.appendSlice(allocator, "(globalThis.__zntc_public_path||\"\")+");
+    try parent.appendJsStringLiteral(allocator, buf, address);
+    try buf.appendSlice(allocator, ";document.head.appendChild(__zntc_css);}\n");
+}
+
+/// 청크 앞에 `__zntc_css` 와 그 첫 호출을 넣는다(ESM). 필요 없으면 아무것도 넣지 않는다.
+///
+/// - `import()` 로만 부르는 청크와 공용 청크는 부르는 쪽이 시트를 기다리므로 스스로 불러오지 않는다.
+/// - 나머지(사용자 진입점, federation expose, 플러그인이 낸 청크)는 누가 부를지 모른다. HTML 이 이미 건 시트는
+///   `__zntc_css` 가 건너뛴다.
+fn appendCssLoading(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    graph: *const ModuleGraph,
+    chunk_graph: *const ChunkGraph,
+    chunk: *const Chunk,
+    options: *const EmitOptions,
+) !void {
+    const sheets = options.chunk_css_sheets orelse return;
+    const own = sheets[@backingInt(chunk.index)];
+    const loads_own = own.len > 0 and switch (chunk.kind) {
+        .entry_point => |info| !info.is_import_call and (info.is_dynamic or !options.page_links_css),
+        .common, .manual => false,
+    };
+    if (!loads_own and !callsPageWithCss(graph, chunk_graph, chunk, sheets)) return;
+    try buf.appendSlice(allocator, rt.CSS_LOADER_RUNTIME);
+    if (!loads_own) return;
+    var path: std.ArrayListUnmanaged(u8) = .empty;
+    defer path.deinit(allocator);
+    try appendChunkOutputPath(chunk, &path, allocator, options);
+    try appendCssCall(allocator, buf, own, std.fs.path.dirname(path.items) orelse "", options.public_path);
+    try buf.appendSlice(allocator, ";\n");
+}
+
+fn callsPageWithCss(
+    graph: *const ModuleGraph,
+    chunk_graph: *const ChunkGraph,
+    chunk: *const Chunk,
+    sheets: []const []const []const u8,
+) bool {
+    const own = sheets[@backingInt(chunk.index)];
+    for (chunk.modules.items) |index| {
+        const module = graph.getModule(index) orelse continue;
+        for (module.import_records) |record| {
+            if (record.kind != .dynamic_import or record.resolved == .none) continue;
+            const target = chunk_graph.getModuleChunk(record.resolved);
+            if (target.isNone()) continue;
+            for (sheets[@backingInt(target)]) |sheet| if (!hasSheet(own, sheet)) return true;
+        }
+    }
+    return false;
+}
+
+fn hasSheet(sheets: []const []const u8, wanted: []const u8) bool {
+    for (sheets) |sheet| if (std.mem.eql(u8, sheet, wanted)) return true;
+    return false;
+}
+
+/// `__zntc_css(["./a.css"],import.meta.url)`. 주소는 JS 청크와 같은 규칙이다: public path 가 있으면 그 아래,
+/// 없으면 부르는 청크의 폴더(`src_dir`)에서 본 상대 경로.
+fn appendCssCall(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    sheets: []const []const u8,
+    src_dir: []const u8,
+    public_path: []const u8,
+) !void {
+    try buf.appendSlice(allocator, "__zntc_css([");
+    for (sheets, 0..) |sheet, i| {
+        if (i > 0) try buf.append(allocator, ',');
+        const place = if (public_path.len > 0)
+            try allocator.dupe(u8, sheet)
+        else
+            try computeRelativePath(allocator, src_dir, sheet, "");
+        defer allocator.free(place);
+        const encoded = try url_path.encode(allocator, place, .script);
+        defer allocator.free(encoded);
+        const address = try std.mem.concat(allocator, u8, &.{ public_path, encoded });
+        defer allocator.free(address);
         try parent.appendJsStringLiteral(allocator, buf, address);
     }
-    try buf.appendSlice(allocator, ";document.head.appendChild(__zntc_css);}\n");
+    try buf.appendSlice(allocator, "],import.meta.url)");
 }
 
 /// 심볼 수준 cross-chunk import 의 **바인딩명**(destructuring 우변/로컬 식별자).
@@ -2605,10 +2676,12 @@ fn emitChunksWithoutFacades(
                 "\": function(exports, module, require) {\n");
         }
 
-        // CSS 코드스플리팅: 이 청크가 소유한 CSS 를 런타임 <link> 로 주입.
+        // CSS 코드스플리팅. ESM: 부르는 쪽이 시트를 기다린다. 그 밖: 청크가 자기 CSS 를 <link> 로 넣는다.
         if (options.chunk_css_hrefs) |hrefs| {
-            if (ci < hrefs.len) {
-                if (hrefs[ci]) |path| try appendCssLinkPrologue(allocator, &chunk_output, path, options.format);
+            if (options.format == .esm) {
+                try appendCssLoading(allocator, &chunk_output, graph, chunk_graph, chunk, options);
+            } else if (ci < hrefs.len) {
+                if (hrefs[ci]) |path| try appendCssLinkPrologue(allocator, &chunk_output, path);
             }
         }
 
@@ -4842,7 +4915,7 @@ fn emitChunksWithoutFacades(
     // 2패스: content hash 계산 및 placeholder 치환.
     // 각 청크의 content에서 placeholder를 찾아 content hash로 교체한다.
     // esbuild도 동일한 2패스 접근을 사용 (placeholder → content hash).
-    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, graph, options.entry_name_salt, host);
+    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, options.chunk_css_sheets, graph, options.entry_name_salt, host);
 
     // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
     // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
@@ -5426,13 +5499,30 @@ fn rewriteDynamicImports(
         // 문자열 리터럴 선행 occurrence / import attributes 에서 **specifier 가 통째로
         // 미치환** 되어 ERR_MODULE_NOT_FOUND 다(#4295 회귀). specifier 교체는 아래 기존
         // positional-walk 경로와 **같은 규칙**으로 하고 suffix 만 덧붙인다.
-        if (cjs_dyn_unwrap) {
+        // 뒤에 붙는 함수의 인자는 import() 와 함께 계산되므로 스크립트와 시트를 동시에 받는다.
+        var after: std.ArrayList(u8) = .empty;
+        defer after.deinit(allocator);
+        if (cjs_dyn_unwrap) try after.appendSlice(allocator, ".then((m)=>m.default)");
+        if (emit_options.chunk_css_sheets) |sheets| {
+            // 부르는 청크는 실행 중이니 그 청크의 시트는 이미 있고, 새 시트보다 먼저다.
+            const loaded: []const []const u8 = if (src_chunk_idx.isNone()) &.{} else sheets[@backingInt(src_chunk_idx)];
+            var missing: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer missing.deinit(allocator);
+            for (sheets[@backingInt(target_chunk_idx)]) |sheet|
+                if (!hasSheet(loaded, sheet)) try missing.append(allocator, sheet);
+            if (missing.items.len > 0) {
+                try after.appendSlice(allocator, ".then(");
+                try appendCssCall(allocator, &after, missing.items, src_chunk_dir, public_path);
+                try after.append(allocator, ')');
+            }
+        }
+        if (after.items.len > 0) {
             if (try rewriteImportCallAppendSuffix(
                 allocator,
                 result,
                 rec.specifier,
                 replacement,
-                ".then((m)=>m.default)",
+                after.items,
                 moved,
             )) |new_result| {
                 allocator.free(result);
@@ -6116,6 +6206,20 @@ const PlaceholderInfo = struct {
     real_hash: [HASH_PLACEHOLDER_LEN]u8,
 };
 
+fn dupePaths(allocator: std.mem.Allocator, paths: []const []const u8) ![]const []const u8 {
+    const copies = try allocator.alloc([]const u8, paths.len);
+    var done: usize = 0;
+    errdefer {
+        for (copies[0..done]) |copy| allocator.free(copy);
+        allocator.free(copies);
+    }
+    for (paths) |path| {
+        copies[done] = try allocator.dupe(u8, path);
+        done += 1;
+    }
+    return copies;
+}
+
 /// content hash 계산 + placeholder 치환 (2패스).
 /// 모든 청크의 출력이 완성된 후 호출.
 /// 각 청크의 placeholder hash를 content hash로 교체한다.
@@ -6126,6 +6230,7 @@ fn resolveContentHashes(
     chunk_graph: *const ChunkGraph,
     restrict_to_chunk: ?usize,
     physical_imports: *const PhysicalImportsByChunk,
+    sheets: ?[]const []const []const u8,
     graph: *const ModuleGraph,
     entry_name_salt: ?u64,
     host: ?HostTransform,
@@ -6179,6 +6284,7 @@ fn resolveContentHashes(
         chunks_to_outputs[out_idx] = ci;
         out_idx += 1;
     }
+    if (sheets) |lists| try separateEmptyChunks(allocator, own_hashes[0..out_idx], chunks_to_outputs[0..out_idx], lists);
     try nameByReachable(allocator, outputs[0..out_idx], own_hashes[0..out_idx], infos[0..out_idx], chunks_to_outputs[0..out_idx], chunk_graph, graph);
 
     // 2단계: 모든 출력에서 모든 placeholder를 content hash로 단일패스 치환.
@@ -6221,6 +6327,9 @@ fn resolveContentHashes(
 
     for (chunks_to_outputs[0..out_idx], 0..) |ci, oi| {
         const chunk = &chunk_graph.chunks.items[ci];
+        if (sheets) |lists| if (chunk.kind == .entry_point and lists[ci].len > 0) {
+            outputs[oi].stylesheets = try dupePaths(allocator, lists[ci]);
+        };
         // Environment chunks explicitly record emitted require sites. Other
         // writers keep the existing graph-edge metadata convention unchanged.
         const imports = physical_imports.get(ci) orelse chunk.cross_chunk_imports.items;
@@ -6601,6 +6710,26 @@ fn isUserEntry(chunk: *const Chunk) bool {
         .entry_point => |info| !info.is_dynamic,
         .common, .manual => false,
     };
+}
+
+/// 코드가 모두 사라지고 시트만 남은 청크들은 내용이 같다. 그럴 때만 시트의 이름을 더해 서로 다른 파일로 만든다.
+/// 언제나 더하면 시트만 바뀌어도 스크립트의 이름이 바뀐다.
+fn separateEmptyChunks(
+    allocator: std.mem.Allocator,
+    own: []u64,
+    chunks: []const usize,
+    sheets: []const []const []const u8,
+) !void {
+    var count: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer count.deinit(allocator);
+    for (own) |hash| {
+        const entry = try count.getOrPutValue(allocator, hash, 0);
+        entry.value_ptr.* += 1;
+    }
+    for (own, chunks) |*hash, ci| {
+        if (count.get(hash.*).? == 1) continue;
+        for (sheets[ci]) |sheet| hash.* = std.hash.Wyhash.hash(hash.*, sheet);
+    }
 }
 
 /// 각 파일의 최종 해시를 정한다. 파일 안에 이름이 나오는 청크가 바뀌면 그 파일의 내용도 바뀌므로, 거기서
@@ -7616,24 +7745,27 @@ test "extractLeadingDirectives: tab/space 들여쓰기된 디렉티브 (스펙�
     );
 }
 
-test "appendCssLinkPrologue: DOM-guarded link injection for href" {
+test "appendCssLinkPrologue: classic scripts cannot contain import.meta" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
-    try appendCssLinkPrologue(std.testing.allocator, &buf, "route-a-1a2b3c4d.css", .esm);
-    const s = buf.items;
-    try std.testing.expect(std.mem.indexOf(u8, s, "typeof document!==\"undefined\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "rel=\"stylesheet\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "new URL(\"./route-a-1a2b3c4d.css\",import.meta.url)") != null);
-    try std.testing.expect(std.mem.endsWith(u8, s, "appendChild(__zntc_css);}\n"));
+    try appendCssLinkPrologue(std.testing.allocator, &buf, "css/route#a.css");
+    try std.testing.expect(std.mem.startsWith(u8, buf.items, "if(typeof document!==\"undefined\"){"));
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "(globalThis.__zntc_public_path||\"\")+\"css/route%23a.css\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "import.meta") == null);
 }
 
-test "appendCssLinkPrologue: classic scripts cannot contain import.meta" {
-    for ([_]types.Format{ .iife, .umd, .amd, .cjs }) |format| {
+test "appendCssCall: next to the calling chunk, or below the public path" {
+    const sheets = [_][]const u8{ "css/shared.css", "pages/a#b.css" };
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", "", "__zntc_css([\"./css/shared.css\",\"./pages/a%23b.css\"],import.meta.url)" },
+        .{ "pages", "", "__zntc_css([\"../css/shared.css\",\"./a%23b.css\"],import.meta.url)" },
+        .{ "pages", "https://cdn.test/x/", "__zntc_css([\"https://cdn.test/x/css/shared.css\",\"https://cdn.test/x/pages/a%23b.css\"],import.meta.url)" },
+    };
+    for (cases) |case| {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(std.testing.allocator);
-        try appendCssLinkPrologue(std.testing.allocator, &buf, "css/route.css", format);
-        try std.testing.expect(std.mem.indexOf(u8, buf.items, "import.meta") == null);
-        try std.testing.expect(std.mem.indexOf(u8, buf.items, "(globalThis.__zntc_public_path||\"\")+\"css/route.css\";") != null);
+        try appendCssCall(std.testing.allocator, &buf, &sheets, case[0], case[1]);
+        try std.testing.expectEqualStrings(case[2], buf.items);
     }
 }
 

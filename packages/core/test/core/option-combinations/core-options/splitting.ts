@@ -39,8 +39,8 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
   // 청크만 owner 가 되고 다른 청크 `.css` 에서는 shared 규칙이 누락되던
   // single-owner dedup 버그. esbuild/webpack 처럼 도달 가능한 모든 청크에
   // shared CSS 를 인라인 복제(cascade 보존, 페이지 독립 로드 가능)해야 한다.
-  // 동적 청크도 자기가 import 한 CSS 가 별도 `.css` 로 emit 되고, JS 청크에
-  // `<link>` prologue 가 주입돼야 단독 로드 시 스타일 적용된다.
+  // 동적 청크도 자기가 import 한 CSS 가 별도 `.css` 로 emit 되고, `import()` 하는
+  // 쪽이 그 파일을 불러오고 기다린다 (docs/DECISIONS.md, D110).
   test('splitting + CSS — shared CSS 가 도달 모든 청크에 인라인 + 동적 청크도 자기 CSS 가짐', async () => {
     writeFileSync(join(dir, 'a.css'), '.a { color: red; }\n');
     writeFileSync(join(dir, 'b.css'), '.b { color: blue; }\n');
@@ -101,17 +101,14 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
     expect(dynCss).toBeDefined();
     expect(dynCss!.text).toContain('.common');
 
-    // ★ 회귀 가드 3: 동적 청크 JS 에 `<link>` prologue(런타임 CSS 로더)가
-    // 주입돼야 동적 import 시 자기 CSS 가 로드된다. emitter 가 chunk_css_hrefs
-    // 를 동적 청크까지 채워야 한다(엔트리뿐 아니라).
+    // ★ 회귀 가드 3: `import()` 하는 a-entry 가 dyn-a 의 CSS 를 정확한 이름으로 부른다.
+    // 이름의 일부(예: 'dyn-a')는 주석이나 모듈 경로에도 나오므로 전체를 본다.
     expect(dynJs).toBeDefined();
-    expect(dynJs!.text).toMatch(/document\.createElement\(["']link["']\)/);
-    // 그리고 prologue 의 *정확한* URL 토큰이 dyn-a 자체 CSS basename 을
-    // 가리켜야 한다. 단순 substring(예: 'dyn-a') 은 chunk header/주석/모듈
-    // path 에도 등장해 prologue href 오류를 잡지 못한다(tautology). prologue
-    // 는 `new URL("./<basename>",import.meta.url)` 형태이므로 그대로 검증.
-    const dynCssFullBase = dynCss!.path.split(/[\\/]/).pop() ?? '';
-    expect(dynJs!.text).toContain(`new URL("./${dynCssFullBase}",import.meta.url)`);
+    const nameOf = ({ path }: { path: string }) => path.split(/[\\/]/).pop();
+    expect(findJs('a-entry')!.text).toContain(
+      `import("./${nameOf(dynJs!)}").then(__zntc_css(["./${nameOf(dynCss!)}"],import.meta.url))`,
+    );
+    expect(dynJs!.text).not.toContain('.css');
   });
 
   // 회귀 가드: 두 entry 가 같은 stem(예: pages/a/index.tsx + pages/b/index.tsx)
@@ -173,8 +170,8 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
     expect(bJs).toBeDefined();
     const aCssBase = aCss!.path.split(/[\\/]/).pop()!;
     const bCssBase = bCss!.path.split(/[\\/]/).pop()!;
-    expect(aJs!.text).toContain(`new URL("./${aCssBase}",import.meta.url)`);
-    expect(bJs!.text).toContain(`new URL("./${bCssBase}",import.meta.url)`);
+    expect(aJs!.text).toContain(`__zntc_css(["./${aCssBase}"],import.meta.url)`);
+    expect(bJs!.text).toContain(`__zntc_css(["./${bCssBase}"],import.meta.url)`);
     // 그리고 cross-reference 가 *없어야* 한다 — aJs 에 bCss basename, bJs 에
     // aCss basename 이 들어가면 disambiguator 가 잘못된 그룹을 매핑한 것.
     expect(aJs!.text).not.toContain(bCssBase);

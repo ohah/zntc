@@ -431,6 +431,27 @@ pub fn appendZntcResolveBrowser(buf: *std.ArrayList(u8), allocator: std.mem.Allo
         (if (minify) ZNTC_IIFE_RESOLVE_BROWSER_CLASSIC_MIN else ZNTC_IIFE_RESOLVE_BROWSER_CLASSIC));
 }
 
+/// 스플릿 ESM 출력에서 시트를 불러온다: `__zntc_css([시트 주소…], 기준 주소)`. 주소는 실행 순서대로다.
+///
+/// - 문서에 이미 있는 시트는 다시 넣지 않는다. 없는 시트는 목록에서 그다음에 오는 시트 앞에 넣어, 페이지를
+///   여는 순서가 달라도 규칙의 순서가 같다.
+/// - 돌려주는 함수는 받은 값을 시트가 모두 온 뒤에 넘긴다. `import(…).then(__zntc_css(…))` 로 쓰면 인자가 먼저
+///   계산되므로 스크립트와 시트를 함께 받는다.
+/// - 실패한 시트는 치워서 다음 호출이 다시 받게 하고, 모듈은 그대로 넘긴다.
+/// - 문서가 없으면(Node, 워커) 아무것도 하지 않는다. `globalThis.__zntc_nonce` 는 스크립트와 똑같이 붙인다.
+///
+/// 모든 타겟이 같은 글자를 쓰도록 ES5 문법으로만 적는다.
+pub const CSS_LOADER_RUNTIME = "var __zntc_css=function(names,base){var waits=[];if(typeof document!==\"undefined\"){" ++
+    "var links=document.querySelectorAll(\"link[rel=stylesheet]\"),next=null,i=names.length;" ++
+    "while(i--)(function(href){var link=null,j=links.length;" ++
+    "while(j--)if(links[j].href.split(\"?\")[0]===href)link=links[j];" ++
+    "if(!link){link=document.createElement(\"link\");link.rel=\"stylesheet\";link.href=href;" ++
+    "if(globalThis.__zntc_nonce)link.setAttribute(\"nonce\",globalThis.__zntc_nonce);" ++
+    "link.__zntc_css=new Promise(function(done){link.onload=done;link.onerror=function(){link.remove();done()}});" ++
+    "if(next)next.parentNode.insertBefore(link,next);else document.head.appendChild(link)}" ++
+    "if(link.__zntc_css)waits.push(link.__zntc_css);next=link})(new URL(names[i],base).href)}" ++
+    "return function(value){return Promise.all(waits).then(function(){return value})}};\n";
+
 /// __export: ESM namespace 객체에 live getter 등록 (esbuild 호환).
 /// var foo_exports = {}; __export(foo_exports, { greet: () => greet });
 /// __defProp은 __toESM 런타임에 이미 정의됨.

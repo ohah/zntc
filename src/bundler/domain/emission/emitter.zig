@@ -346,10 +346,15 @@ pub const EmitOptions = struct {
     globals: []const types.GlobalEntry = &.{},
     /// 출력 파일 확장자 오버라이드 (.mjs, .cjs 등)
     out_extension_js: ?[]const u8 = null,
-    /// 청크 인덱스 → 해당 청크의 CSS href(basename). non-null 인 청크는
-    /// 동적 로드 시 자기 CSS 를 `<link>` 로 주입하는 prologue 를 emit 한다.
+    /// 청크 인덱스 → 해당 청크의 CSS 경로(outdir 기준). ESM 이 아닌 출력에서 non-null 인
+    /// 청크는 자기 CSS 를 `<link>` 로 주입하는 prologue 를 emit 한다.
     /// content-hash 계산 전에 주입되어 JS 청크 해시 무결성을 유지한다.
     chunk_css_hrefs: ?[]const ?[]const u8 = null,
+    /// 청크 인덱스 → 그 청크를 실행하는 데 필요한 모든 시트(`css_emitter.planChunkSheets`). ESM 출력은
+    /// 이것으로 `import()` 와 진입점이 불러올 시트를 정한다.
+    chunk_css_sheets: ?[]const []const []const u8 = null,
+    /// 진입점이 정적으로 쓰는 시트를 HTML 이 건다(`zntc build`). 진입 파일이 스스로 불러오지 않아도 된다.
+    page_links_css: bool = false,
     /// 이름이 정해진 뒤 진입 파일에 붙는 코드(federation container)를 정하는 옵션의 해시. 이름의
     /// 해시에 들어간다.
     entry_name_salt: ?u64 = null,

@@ -952,6 +952,8 @@ pub fn Build(comptime Host: type) type {
             /// PR B-4b sub-2: entry_names 와 일관성을 위해 같이 `[dir]/[name]`. CSS
             /// 측 [dir] 토큰 처리는 PR B-2 / B-3 의 applyCssChunkNameWithDir 가 담당.
             css_names: []const u8 = "[dir]/[name]",
+            /// The page links the style sheets that the entries need at the start.
+            page_links_css: bool = false,
             /// 확장자별 로더 오버라이드 (--loader:.png=file)
             loader_overrides: []const types.LoaderOverride = &.{},
             /// legal comments 처리 모드 (--legal-comments)
@@ -2293,9 +2295,8 @@ pub fn Build(comptime Host: type) type {
 
                     if (self.options.mf) |*mf| emit_opts.entry_name_salt = mf.containerHash();
 
-                    // CSS 코드스플리팅 계획을 emitChunks *전* 에 세워, 동적 청크가
-                    // 자기 CSS 를 런타임 <link> 로 로드하는 prologue 를 content-hash
-                    // 계산 전에 주입한다(JS 청크 해시 무결성). CSS 실패는 번들 실패로
+                    // CSS 코드스플리팅 계획을 emitChunks *전* 에 세워, 시트를 불러오는 코드를
+                    // content-hash 계산 전에 넣는다(JS 청크 해시 무결성). CSS 실패는 번들 실패로
                     // 번지지 않게 흡수(기존 css emit 의 관용과 동일).
                     const css_emit = @import("../domain/emission/css_emitter.zig");
                     var css_plan: ?[]css_emit.CssChunkPlanEntry = null;
@@ -2305,11 +2306,18 @@ pub fn Build(comptime Host: type) type {
                     };
                     var css_hrefs: ?[]?[]const u8 = null;
                     errdefer if (css_hrefs) |h| self.allocator.free(h);
+                    var css_sheets: ?css_emit.ChunkSheets = null;
+                    defer if (css_sheets) |sheets| sheets.deinit(self.allocator);
                     if (!self.options.preserve_modules) {
                         css_plan = css_emit.planCssChunks(self.allocator, graph, &chunk_graph, self.options.css_names, legal_mode) catch null;
                         if (css_plan) |p| {
                             css_hrefs = css_emit.planChunkHrefs(self.allocator, p, chunk_graph.chunkCount()) catch null;
                             emit_opts.chunk_css_hrefs = css_hrefs;
+                            if (p.len > 0) if (css_hrefs) |hrefs| {
+                                css_sheets = try css_emit.planChunkSheets(self.allocator, &chunk_graph, hrefs);
+                                emit_opts.chunk_css_sheets = css_sheets.?.lists;
+                                emit_opts.page_links_css = self.options.page_links_css;
+                            };
                         }
                     }
 

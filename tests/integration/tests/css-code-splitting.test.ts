@@ -1,7 +1,8 @@
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Script } from 'node:vm';
-import { createFixture } from './helpers';
+import { createFixture, runZntcInDir } from './helpers';
 import { init, close, build } from '../../../packages/core/index';
 
 // P0-1: code splitting 시 JS 청크별로 CSS 를 분리 emit 하는지 검증.
@@ -315,45 +316,86 @@ describe('CSS code splitting (per-chunk CSS)', () => {
     expect(css.some((c) => c.text.includes('seagreen'))).toBe(true);
   });
 
-  // P0-3②: 동적 import 된 청크는 자기 CSS 를 런타임 <link> 로 주입한다.
-  test('동적 청크 JS 에 CSS <link> 주입 prologue 가 들어간다', async () => {
+  // 시트를 기다리는 것은 부르는 쪽이다. 브라우저 동작은 tests/e2e 의 css-lazy-pages-e2e 가 본다.
+  test('import() 하는 쪽이 대상 청크와 그 공용 청크의 시트를 불러온다', async () => {
     const fixture = await createFixture({
       'entry.ts': `
-        export async function load() {
-          return (await import('./route-a')).default;
-        }
+        export const a = () => import('./route-a');
+        export const b = () => import('./route-b');
+        export const plain = () => import('./plain');
       `,
-      'route-a.ts': `import './a.css';\nexport default "ROUTE_A_MARKER";`,
+      'shared.ts': `import './shared.css';\nexport const shared = 'SHARED_MARKER';`,
+      'route-a.ts': `import { shared } from './shared';\nimport './a.css';\nexport default 'ROUTE_A_MARKER' + shared;`,
+      'route-b.ts': `import { shared } from './shared';\nexport default 'ROUTE_B_MARKER' + shared;`,
+      'plain.ts': `export default 'PLAIN_MARKER';`,
+      'shared.css': `.shared { color: teal; }`,
       'a.css': `.route-a { color: crimson; }`,
     });
     cleanup = fixture.cleanup;
 
-    const result = await build({
-      entryPoints: [join(fixture.dir, 'entry.ts')],
-      splitting: true,
-    });
-
+    const result = await build({ entryPoints: [join(fixture.dir, 'entry.ts')], splitting: true });
+    expect(result.errors).toEqual([]);
     const outs = result.outputFiles!;
-    const aCss = outs.find((o) => o.path.endsWith('.css') && o.text.includes('crimson'))!;
-    expect(aCss).toBeDefined();
-    const cssBase = aCss.path.split('/').pop()!;
+    const nameOf = (text: string, type: string) =>
+      outs
+        .find((o) => o.path.endsWith(type) && o.text.includes(text))!
+        .path.split('/')
+        .pop()!;
+    const [shared, own] = [nameOf('teal', '.css'), nameOf('crimson', '.css')];
+    const js = (marker: string) => nameOf(marker, '.js');
+    const entry = outs.find((o) => o.path.endsWith('entry.js'))!.text;
 
-    // route-a 모듈을 담은 JS 청크에 link 주입 prologue + 정확한 CSS basename
-    const routeChunk = outs.find(
-      (o) => o.path.endsWith('.js') && o.text.includes('ROUTE_A_MARKER'),
-    )!;
-    expect(routeChunk).toBeDefined();
-    expect(routeChunk.text).toContain('document.createElement("link")');
-    expect(routeChunk.text).toContain('rel="stylesheet"');
-    expect(routeChunk.text).toContain(`new URL("./${cssBase}",import.meta.url)`);
-    expect(routeChunk.text).toContain('typeof document!=="undefined"');
+    // 실행 순서대로: 공용 시트가 먼저다.
+    expect(entry).toContain(
+      `import("./${js('ROUTE_A_MARKER')}").then(__zntc_css(["./${shared}","./${own}"],import.meta.url))`,
+    );
+    expect(entry).toContain(
+      `import("./${js('ROUTE_B_MARKER')}").then(__zntc_css(["./${shared}"],import.meta.url))`,
+    );
+    expect(entry).toContain(`import("./${js('PLAIN_MARKER')}")`);
+    expect(entry).not.toContain(`import("./${js('PLAIN_MARKER')}").then`);
+    expect(entry.match(/var __zntc_css=/g)).toHaveLength(1);
 
-    // entry 청크(자기 CSS 없음)에는 주입이 없어야 함
-    const entryChunk = outs.find(
-      (o) => o.path.endsWith('.js') && o.text.includes('async function load'),
-    )!;
-    expect(entryChunk).toBeDefined();
-    expect(entryChunk.text).not.toContain('document.createElement("link")');
+    // 불려 오는 청크에는 시트를 다루는 코드가 없다.
+    for (const marker of ['ROUTE_A_MARKER', 'ROUTE_B_MARKER', 'SHARED_MARKER'])
+      expect(outs.find((o) => o.path.endsWith(js(marker)))!.text).not.toContain('__zntc_css');
+  });
+
+  for (const bin of ['zig', 'js'] as const) {
+    test(`앱 빌드의 HTML 은 진입점이 쓰는 시트만, 실행 순서대로 건다 (${bin})`, async () => {
+      const fixture = await createFixture({
+        'index.html': `<html><head></head><body><script type="module" src="/main.js"></script></body></html>`,
+        'main.js': `import { button } from './button';\nimport './main.css';\nconsole.log(button);\nimport('./page');`,
+        'button.js': `import './button.css';\nexport const button = 'button';`,
+        'page.js': `import { button } from './button';\nimport './page.css';\nconsole.log('page', button);`,
+        'main.css': `.main { color: teal; }`,
+        'button.css': `.button { color: crimson; }`,
+        'page.css': `.page { color: olive; }`,
+      });
+      cleanup = fixture.cleanup;
+      const { exitCode, stderr } = await runZntcInDir(fixture.dir, ['build', '.'], { bin });
+      expect(exitCode, stderr).toBe(0);
+
+      const dist = join(fixture.dir, 'dist');
+      const nameOf = (text: string) =>
+        readdirSync(dist).find(
+          (name) => name.endsWith('.css') && readFileSync(join(dist, name), 'utf8').includes(text),
+        );
+      const html = readFileSync(join(dist, 'index.html'), 'utf8');
+      const links = [...html.matchAll(/<link rel="stylesheet" href="\/([^"]+)"/g)].map((m) => m[1]);
+      expect(links).toEqual([nameOf('crimson')!, nameOf('teal')!]);
+      expect(nameOf('olive')).toBeDefined();
+    });
+  }
+
+  test('CSS 가 없으면 시트를 불러오는 코드도 없다', async () => {
+    const fixture = await createFixture({
+      'entry.ts': `export const load = () => import('./route');`,
+      'route.ts': `export default 1;`,
+    });
+    cleanup = fixture.cleanup;
+    const result = await build({ entryPoints: [join(fixture.dir, 'entry.ts')], splitting: true });
+    for (const { text } of result.outputFiles!) expect(text).not.toContain('__zntc_css');
   });
 
   test('a classic script chunk links its CSS without import.meta', async () => {

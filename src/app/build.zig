@@ -412,6 +412,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .asset_inline_limit = opts.asset_inline_limit,
         .loader_overrides = opts.loader_overrides,
         .css_names = "[name]",
+        .page_links_css = true,
         .output_filename = "bundle.js",
         .root_dir = root,
         .styled_components = opts.styled_components,
@@ -488,6 +489,9 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     // its chunk via `module_ids` (chunk → entry path) so the script `src` is
     // rewritten to the correct hashed output even when one entry imports another.
     const default_script_output = if (result.outputs) |outs| outs[0].path else "bundle.js";
+    // The style sheets that the page needs before anybody opens a lazy page, in the order of the rules.
+    var page_css: std.ArrayList([]const u8) = .empty;
+    defer page_css.deinit(allocator);
     for (scripts.items) |src| {
         const path = (try resolveHtmlRef(allocator, root, html_dir, src)).?;
         defer allocator.free(path);
@@ -497,6 +501,16 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
             default_script_output;
         const parts = splitUrl(src);
         try edits.replaceUrl(src, base, script_output, parts.suffix);
+        if (result.outputs) |outs| for (outs) |out| {
+            if (!std.mem.eql(u8, out.path, script_output)) continue;
+            for (out.stylesheets) |sheet| if (!containsPath(page_css.items, sheet)) try page_css.append(allocator, sheet);
+        };
+    }
+    // What no script brings, for example a file of a plugin, is linked as well. What only a lazy page
+    // needs is not: its `import()` loads it.
+    for (emitted_css.items) |path| {
+        if (containsPath(page_css.items, path) or isSheetOfChunk(result.outputs, path)) continue;
+        try page_css.append(allocator, path);
     }
 
     const public_abs = if (opts.public_dir) |dir| try std.fs.path.resolve(allocator, &.{ root, dir }) else null;
@@ -529,7 +543,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         }
     }
 
-    for (emitted_css.items) |css_path| {
+    for (page_css.items) |css_path| {
         const css_url = try markup.url(allocator, base, css_path, "");
         defer allocator.free(css_url);
         if (htmlReferencesPath(html, css_path) or htmlReferencesPath(html, css_url[base.len..])) continue;
@@ -1117,6 +1131,16 @@ fn htmlReferencesPath(html: []const u8, rel_path: []const u8) bool {
     if (std.mem.indexOf(u8, html, rel_path) != null) return true;
     const base = std.fs.path.basename(rel_path);
     return std.mem.indexOf(u8, html, base) != null;
+}
+
+fn containsPath(paths: []const []const u8, wanted: []const u8) bool {
+    for (paths) |path| if (std.mem.eql(u8, path, wanted)) return true;
+    return false;
+}
+
+fn isSheetOfChunk(outputs: ?[]const bundler_mod.emitter.OutputFile, path: []const u8) bool {
+    for (outputs orelse return false) |out| if (containsPath(out.stylesheets, path)) return true;
+    return false;
 }
 
 fn injectIntoHtml(allocator: std.mem.Allocator, html: []const u8, tag: []const u8) ![]const u8 {

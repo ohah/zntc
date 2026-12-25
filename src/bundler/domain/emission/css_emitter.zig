@@ -916,6 +916,57 @@ pub fn planChunkHrefs(
     return hrefs;
 }
 
+/// 청크마다, 그 청크를 실행하는 데 필요한 모든 시트를 실행 순서대로 담는다. 정적 import 로 이어진 청크의
+/// 시트가 먼저고 자기 시트가 마지막이다. 경로는 `hrefs` 에서 빌리고, 목록만 이 구조체가 가진다.
+pub const ChunkSheets = struct {
+    lists: []const []const []const u8,
+
+    pub fn deinit(self: ChunkSheets, allocator: std.mem.Allocator) void {
+        for (self.lists) |list| allocator.free(list);
+        allocator.free(self.lists);
+    }
+};
+
+pub fn planChunkSheets(
+    allocator: std.mem.Allocator,
+    chunk_graph: *const ChunkGraph,
+    hrefs: []const ?[]const u8,
+) !ChunkSheets {
+    const lists = try allocator.alloc([]const []const u8, hrefs.len);
+    var done: usize = 0;
+    errdefer {
+        for (lists[0..done]) |list| allocator.free(list);
+        allocator.free(lists);
+    }
+    var visited = try std.DynamicBitSetUnmanaged.initEmpty(allocator, hrefs.len);
+    defer visited.deinit(allocator);
+    for (lists, 0..) |*list, index| {
+        visited.unsetAll();
+        var sheets: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer sheets.deinit(allocator);
+        try collectSheets(allocator, chunk_graph, hrefs, index, &visited, &sheets);
+        list.* = try sheets.toOwnedSlice(allocator);
+        done += 1;
+    }
+    return .{ .lists = lists };
+}
+
+fn collectSheets(
+    allocator: std.mem.Allocator,
+    chunk_graph: *const ChunkGraph,
+    hrefs: []const ?[]const u8,
+    index: usize,
+    visited: *std.DynamicBitSetUnmanaged,
+    sheets: *std.ArrayListUnmanaged([]const u8),
+) !void {
+    if (index >= hrefs.len or visited.isSet(index)) return;
+    visited.set(index);
+    // 모듈처럼, import 한 청크가 적힌 순서대로 먼저 실행된다.
+    for (chunk_graph.chunks.items[index].cross_chunk_imports.items) |dependency|
+        try collectSheets(allocator, chunk_graph, hrefs, @backingInt(dependency), visited, sheets);
+    if (hrefs[index]) |path| try sheets.append(allocator, path);
+}
+
 /// `planCssChunks` 결과를 OutputFile 목록으로 변환한다(기존 호출부 호환).
 pub fn emitCssChunks(
     allocator: std.mem.Allocator,

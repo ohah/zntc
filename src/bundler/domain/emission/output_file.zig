@@ -22,6 +22,8 @@ pub const OutputFile = struct {
     module_ids: []const []const u8 = &.{},
     /// 이 chunk 가 import 하는 다른 chunk 들의 출력 path 목록.
     imports: []const []const u8 = &.{},
+    /// 진입점과 `import()` 대상 chunk: 실행하는 데 필요한 모든 시트의 출력 path. 실행 순서대로.
+    stylesheets: []const []const u8 = &.{},
     /// 이 chunk 가 export 하는 심볼 이름 (cross-chunk 검증용).
     exports: []const []const u8 = &.{},
     /// "chunk" (JS/TS 번들 결과) / "asset" (binary/text/file/dataurl 로더 output).
@@ -58,6 +60,8 @@ pub const OutputFile = struct {
         if (self.module_ids.len > 0) allocator.free(self.module_ids);
         for (self.imports) |im| allocator.free(im);
         if (self.imports.len > 0) allocator.free(self.imports);
+        for (self.stylesheets) |path| allocator.free(path);
+        if (self.stylesheets.len > 0) allocator.free(self.stylesheets);
         for (self.exports) |ex| allocator.free(ex);
         if (self.exports.len > 0) allocator.free(self.exports);
         if (self.legal_text) |text| allocator.free(text);

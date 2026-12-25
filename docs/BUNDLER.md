@@ -634,13 +634,16 @@ pub const CjsExportFact = struct {
 - 공통 모듈 추출: 여러 진입점이 공유하는 모듈 → 별도 청크
 - 작은 common 청크 자동 병합: `minChunkSize` (Rollup `experimentalMinChunkSize` 류).
   `src.bits ⊆ dst.bits`(over-fetch 없음)인 경우만 병합, entry/manual/dynamic 보존
-- CSS 청크: JS 청크별 CSS 분리, CSS→CSS `@import` 는 쓰는 청크마다 인라인,
-  동적 청크는 런타임 `<link>` 자동 주입. **알려진 한계**: `cssNames` 가
-  _동일 entry 의 JS 와 다른 디렉터리_ 를 강제하면(예: `entryNames: '[name]'`
-  - `cssNames: 'assets/[name]'`) 동적 청크의 런타임 `<link>` href 는
-    basename 만 사용해 경로가 어긋남 (ESM 출력만. 그 외 포맷은 `publicPath` 기준 전체 경로). 새 default `[dir]/[name]` 는 entry-relative
-    dir 을 양쪽에 동일 적용해 자연 정합. 의도적인 dir 분리는 후속 과제 (publicPath
-    기반 절대 href 또는 cross-dir 상대 path 계산)
+- CSS 청크: JS 청크별 CSS 분리, CSS→CSS `@import` 는 쓰는 청크마다 인라인. ESM 출력에서 시트를 불러오는 쪽은
+  셋이다 ([D110](./DECISIONS.md)):
+  - `zntc build`의 HTML은 진입점이 정적으로 쓰는 시트만 실행 순서대로 건다.
+  - `import()`는 대상 페이지와 그 공용 청크의 시트를 스크립트와 함께 받고, 모두 온 뒤에 끝난다.
+  - `zntc bundle`의 진입점은 HTML에 빠진 시트를 스스로 넣는다(HTML을 직접 쓰는 경우). `zntc build`의 진입점에는 그런
+    코드가 없다.
+
+  문서에 있는 시트는 다시 넣지 않고, 없는 시트는 다음에 올 시트 앞에 넣는다. 주소는 JS 청크와 같은 규칙이라
+  `cssNames`가 `entryNames`와 다른 폴더여도 맞는다. 다른 포맷(IIFE 등)은 청크가 자기 시트를 `<link>`로 넣고
+  기다리지 않는다.
 - 이름공간 객체(`import * as ns` 를 값으로 쓸 때의 `ns`): 모듈이 있는 청크에 하나만 만들고, 쓰는 청크가
   import 한다. 이름공간 안의 이름공간(`export * as`)도 같다. 어느 청크가 어느 객체를 읽는지는 출력을 쓰기
   전에 정한다(`chunk.zig` 의 `shareNamespaceObjects`). **알려진 한계**: 다음 두 경우에는 객체가 여러 개라서
