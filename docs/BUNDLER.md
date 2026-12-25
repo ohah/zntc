@@ -119,6 +119,11 @@ await build({
 전체를 보존해야 하며, `outfile` 하나나 `inlineDynamicImports`로 보장하는 단일파일
 출력을 대신하는 자동 fallback이 아닙니다.
 
+각 파일은 원본 모듈이 자기 안에서 선언한 이름을 모두 내보냅니다. 번들 안에서 쓰지 않는 이름도
+남으며 `--minify`도 지우지 않습니다. 다시 내보내기만 하는 이름은 원본 모듈이 출력에 없으면
+함께 빠집니다. JSON 모듈은 같은 이름의 스크립트와 겹치지 않도록 확장자를 남겨 `data.json.js`가
+됩니다.
+
 선택된 출력에서 native 비동기 자원 모듈의 경계가 사라지는 조합은
 `top_level_await_target` / `ZNTC0001` 오류와 위 대안을 반환하고 해당 JS를 게시하지
 않습니다. native 선언을 그대로 보존할 수 있는 유일한 unwrapped ESM entry와

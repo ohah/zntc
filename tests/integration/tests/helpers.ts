@@ -13,7 +13,7 @@ import { readFileSync, statSync, openSync, closeSync, mkdirSync, writeFileSync }
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, extname, join, relative, resolve } from 'node:path';
 
 const PROJECT_ROOT = resolve(import.meta.dir, '../../..');
 export const ZNTC_BIN = join(PROJECT_ROOT, 'zig-out/bin/zntc');
@@ -642,4 +642,64 @@ ev(${JSON.stringify(entryFile)});
 `,
   );
   return driver;
+}
+
+// ─── 출력 배치 × 형식 실행 헬퍼 ───
+
+export type OutputLayout = 'single' | 'splitting' | 'preserve-modules';
+export type OutputFormat = 'esm' | 'cjs' | 'iife' | 'umd';
+
+export const OUTPUT_LAYOUTS: [OutputLayout, OutputFormat][] = [
+  ...(['esm', 'cjs', 'iife', 'umd'] as const).map((f): [OutputLayout, OutputFormat] => [
+    'single',
+    f,
+  ]),
+  ...(['esm', 'cjs', 'iife', 'umd'] as const).map((f): [OutputLayout, OutputFormat] => [
+    'splitting',
+    f,
+  ]),
+  ...(['esm', 'cjs'] as const).map((f): [OutputLayout, OutputFormat] => ['preserve-modules', f]),
+];
+
+/** `dir` 의 엔트리를 묶고 결과를 Node 로 실행한다. 반환값은 엔트리마다의 stdout.
+ *  나뉜 IIFE/UMD 청크는 `<script>` 로 불러오는 출력이라 `writeIifeDriver` 로 실행한다.
+ *  빌드나 실행이 실패하면 throw. */
+export async function buildAndRunEntries(
+  dir: string,
+  entries: string[],
+  [layout, format]: [OutputLayout, OutputFormat],
+  args: string[] = [],
+): Promise<string[]> {
+  const out = await mkdtemp(join(dir, 'out-'));
+  await writeFile(
+    join(out, 'package.json'),
+    JSON.stringify({ type: format === 'esm' ? 'module' : 'commonjs' }),
+  );
+  const outputName = (entry: string) => entry.slice(0, -extname(entry).length) + '.js';
+  const built = await runZntc([
+    '--bundle',
+    ...entries.map((entry) => join(dir, entry)),
+    `--format=${format}`,
+    '--platform=node',
+    ...(layout === 'single'
+      ? ['-o', join(out, outputName(entries[0]))]
+      : [`--${layout}`, '--outdir', out]),
+    ...(layout === 'preserve-modules' ? [`--preserve-modules-root=${dir}`] : []),
+    ...args,
+  ]);
+  if (built.exitCode !== 0) throw new Error(`build failed: ${built.stderr}`);
+
+  const outputs: string[] = [];
+  for (const entry of entries) {
+    const file = outputName(entry);
+    if (layout !== 'splitting' || format === 'esm' || format === 'cjs') {
+      outputs.push((await runNode(join(out, file))).stdout);
+      continue;
+    }
+    const scripts = (await readdir(out)).filter(
+      (name) => name.endsWith('.js') && !entries.some((e) => e !== entry && outputName(e) === name),
+    );
+    outputs.push((await runNode(writeIifeDriver(out, file, scripts, 'worker'))).stdout);
+  }
+  return outputs;
 }

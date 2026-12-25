@@ -3818,7 +3818,7 @@ fn emitChunksWithoutFacades(
                 const module_preamble_lines = module_result.preamble_lines;
 
                 // 동적 import 경로 리라이트: import('./page') → import('./page.js')
-                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, ext, options, reg_ids, linker, &compiler_snippets);
+                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets);
                 defer if (rewritten_code) |code| allocator.free(code);
                 const code = rewritten_code orelse raw_code;
 
@@ -5034,7 +5034,6 @@ fn rewriteDynamicImports(
     graph: *const ModuleGraph,
     chunk_graph: *const ChunkGraph,
     public_path: []const u8,
-    out_ext: []const u8,
     emit_options: *const EmitOptions,
     reg_ids: []const []const u8,
     linker: ?*const Linker,
@@ -5186,21 +5185,25 @@ fn rewriteDynamicImports(
         // PR7-2d: 명시 fileName chunk 는 verbatim(패턴/hash 우회) — public_path 만 prefix.
         // PR B-4b-1 blocker #1: dynamic import 도 [dir] 토큰 활성화 시 dep_stem
         // 이 dir 포함 — importer chunk dir 기준 relative 계산.
-        try chunkPlaceholderStem(target_chunk, &stem_buf, allocator, emit_options);
-        const stem = stem_buf.items;
-        const replacement = if (target_chunk.explicit_file_name) |efn|
-            (if (public_path.len > 0)
-                try std.fmt.allocPrint(allocator, "{s}{s}", .{ public_path, efn })
-            else
-                try computeRelativePath(allocator, src_chunk_dir, efn, ""))
-        else if (public_path.len > 0)
-            try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ public_path, stem, out_ext })
-        else blk: {
+        try appendChunkOutputPath(target_chunk, &stem_buf, allocator, emit_options);
+        const replacement = if (public_path.len > 0)
+            try std.fmt.allocPrint(allocator, "{s}{s}", .{ public_path, stem_buf.items })
+        else
             // dynamic import 도 importer chunk dir 기준 상대 경로 — pattern
             // baked-in slash (`'static/[name]'`) 케이스에서 runtime resolve 정합.
-            break :blk try computeRelativePath(allocator, src_chunk_dir, stem, out_ext);
-        };
+            try computeRelativePath(allocator, src_chunk_dir, stem_buf.items, "");
         defer allocator.free(replacement);
+
+        // 데이터 파일은 스크립트로 나가므로 `with: { type: "json" }` 을 붙여 부르면 실패한다.
+        const from_data = if (graph.getModule(rec.resolved)) |m| !m.module_type.isJavaScriptLike() else false;
+        if (from_data) {
+            const bare = try std.fmt.allocPrint(allocator, "import(\"{s}\")", .{rec.specifier});
+            defer allocator.free(bare);
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, bare)) |new_result| {
+                allocator.free(result);
+                result = new_result;
+            }
+        }
 
         // (#4522) 대상이 **CJS 인 dynamic entry 청크**면 그 청크는 namespace 를 `default`
         // 슬롯에 통째로 실어 보낸다(위 `cjs_dyn_entry` 참조 — CJS 의 named 멤버는 ESM
@@ -5233,9 +5236,7 @@ fn rewriteDynamicImports(
         const reg_split = emit_options.format.isWrappedFormat() and !emit_options.preserve_modules;
         if (reg_split) {
             const target_id = reg_ids[@backingInt(target_chunk_idx)]; // borrow
-            const chunkfile = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, out_ext });
-            defer allocator.free(chunkfile);
-            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return __zntc_require(\"{s}\"){s}}})", .{ chunkfile, target_id, unwrap });
+            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return __zntc_require(\"{s}\"){s}}})", .{ stem_buf.items, target_id, unwrap });
             defer allocator.free(wrapper);
             if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper)) |new_result| {
                 allocator.free(result);
@@ -5364,7 +5365,7 @@ fn rewriteDynamicImports(
 
         // ESM: 네이티브 import() 유지 — specifier 만 청크 파일명으로 교체.
         // 단 CJS dynamic entry 청크면 namespace 를 한 겹 벗겨야 한다(#4522).
-        // ⚠️ 여기서 `rewriteImportCallToWrapper`(첫 indexOf 1회 + attributes 미지원)를 쓰면
+        // ⚠️ 여기서 `rewriteImportCallToWrapper`(첫 indexOf 1회 + 계산하는 attributes 미지원)를 쓰면
         // 문자열 리터럴 선행 occurrence / import attributes 에서 **specifier 가 통째로
         // 미치환** 되어 ERR_MODULE_NOT_FOUND 다(#4295 회귀). specifier 교체는 아래 기존
         // positional-walk 경로와 **같은 규칙**으로 하고 suffix 만 덧붙인다.
@@ -5381,6 +5382,17 @@ fn rewriteDynamicImports(
                 continue;
             }
             // 폴백: suffix 를 못 붙였으면 최소한 specifier 는 고친다(아래 공통 경로).
+        }
+
+        // 실행 중에 정하는 옵션은 원본 데이터 파일에 대한 것일 수 있어 그 호출은 그대로 둔다.
+        if (from_data) {
+            const call = try std.fmt.allocPrint(allocator, "import(\"{s}\")", .{replacement});
+            defer allocator.free(call);
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, call)) |new_result| {
+                allocator.free(result);
+                result = new_result;
+            }
+            continue;
         }
 
         // 실제 `import("specifier")` 호출 안의 specifier 만 교체 (prefix 충돌/문자열 리터럴 회피).
@@ -5453,10 +5465,8 @@ fn dynamicCjsNamespaceExpr(
 }
 
 /// `import("specifier")` 호출 전체를 미리 만들어진 expression 으로 교체.
-/// 매칭 실패 시 null. codegen 출력 형태 (`import("./x")`) 만 처리 — import attributes
-/// 같은 second-arg 폼(`import("./x", {…})`)은 호출 전체 치환이라 닫는 `)` 위치를
-/// balance-scan 해야 해 현재 미지원(별도 이슈). specifier 만 바꾸는 경로는
-/// `rewriteImportSpecifier` 가 attributes 도 처리한다.
+/// 매칭 실패 시 null. codegen 출력 형태 (`import("./x")`) 만 처리한다. 문자열만 적은 import
+/// attributes 는 호출과 함께 사라지고, 실행 중에 계산하는 옵션이 붙은 호출은 바꾸지 않는다.
 /// Single-file output 용 dynamic import 재작성 (chunk_graph 없음 가정).
 /// `emit` (라인 258) 가 사용하는 single-file path 는 chunk 분리 없이 모든 모듈을
 /// 한 파일에 합치므로 *동일 bundle = same_chunk* 라는 단순 가정만 필요. dynamic
@@ -5678,7 +5688,7 @@ fn wrapperNamesFor(
 /// 안전하다.
 ///
 /// ⚠️ `rewriteImportCallToWrapper` 를 쓰면 안 된다 — 첫 `indexOf` 1회만 보고(문자열 리터럴이
-/// 앞에 있으면 그걸 잡고 실패) attributes 도 의도적으로 미지원이라, 둘 다 **specifier 미치환
+/// 앞에 있으면 그걸 잡고 실패) 실행 중에 계산하는 attributes 도 의도적으로 미지원이라, 둘 다 **specifier 미치환
 /// → ERR_MODULE_NOT_FOUND** 다(#4295 가 고쳤던 바로 그 miscompile).
 ///
 /// 호출 끝을 못 찾으면 null — caller 는 기존 specifier-only 경로로 폴백한다.
@@ -5840,14 +5850,32 @@ fn importSpecifierCloseAt(code: []const u8, pos: usize, spec_len: usize) ?usize 
 }
 
 /// `code` 의 `pos` 에서 길이 `spec_len` 인 토큰이 실제 `import("…")`/`import('…')` *호출 1개*
-/// (인자 1개, 닫는 quote 직후 `)`) 안인지 검증. 맞으면 호출 전체 span(`call_start..call_end`,
-/// 닫는 `)` 포함), 아니면 null. 호출 전체를 다른 식으로 치환하는 wrapper 가 사용 — 정확한
-/// `call_end` 가 필요하므로 import attributes(`, {…})`)가 붙은 호출은 의도적으로 미지원(닫는
-/// `)` 위치가 attributes object 너머라 balance-scan 이 필요, 별도 이슈).
+/// 안인지 검증. 맞으면 호출 전체 span(`call_start..call_end`, 닫는 `)` 포함), 아니면 null.
+/// 호출 전체를 다른 식으로 치환하는 wrapper 가 사용하므로, 실행 중에 계산하는 옵션이 붙은
+/// 호출은 null 이다(지우면 그 계산도 사라진다).
 fn importCallSpanAt(code: []const u8, pos: usize, spec_len: usize) ?ImportCallSpan {
     const close = importSpecifierCloseAt(code, pos, spec_len) orelse return null;
-    if (code[close] != ')') return null;
-    return .{ .call_start = pos - "import(\"".len, .call_end = close + 1 };
+    const end = importCallEndFrom(code, close) orelse return null;
+    if (end != close and !isLiteralImportOptions(code[close..end])) return null;
+    return .{ .call_start = pos - "import(\"".len, .call_end = end + 1 };
+}
+
+/// `, { with: { type: "json" } }` 처럼 문자열만 적은 옵션인가.
+fn isLiteralImportOptions(text: []const u8) bool {
+    const options = std.mem.trimStart(u8, text, ", \t\r\n");
+    if (options.len == 0 or options[0] != '{') return false;
+    var i: usize = 0;
+    while (i < options.len) : (i += 1) switch (options[i]) {
+        '{', '}', ':', ',', ' ', '\t', '\r', '\n' => {},
+        '"', '\'' => i = std.mem.indexOfScalarPos(u8, options, i + 1, options[i]) orelse return false,
+        'a'...'z', 'A'...'Z', '_', '$' => {
+            // 이름은 속성 이름으로만 허용한다. 값 자리의 이름은 실행해야 알 수 있다.
+            while (i < options.len and (std.ascii.isAlphanumeric(options[i]) or options[i] == '_' or options[i] == '$')) i += 1;
+            if (i == options.len or options[i] != ':') return false;
+        },
+        else => return false,
+    };
+    return true;
 }
 
 /// `import("<specifier>")` / `import('<specifier>')` 호출 안의 specifier 텍스트만 replacement
@@ -7128,7 +7156,10 @@ fn computePreserveModulesPath(
     out_ext: []const u8,
     root: ?[]const u8,
 ) ![]const u8 {
-    const stem = std.fs.path.stem(std.fs.path.basename(abs_path));
+    // `x.json` 과 `x.js` 가 같은 파일을 쓰지 않도록 JSON 은 원래 확장자를 남긴다 (`x.json.js`).
+    const source_ext = std.fs.path.extension(abs_path);
+    const dropped = if (std.mem.eql(u8, source_ext, ".json")) 0 else source_ext.len;
+    const stem = std.fs.path.basename(abs_path[0 .. abs_path.len - dropped]);
 
     if (root) |r| {
         // root 경로를 기준으로 상대 경로 계산
@@ -7139,7 +7170,7 @@ fn computePreserveModulesPath(
             // 선행 '/' 제거
             if (rel.len > 0 and rel[0] == '/') rel = rel[1..];
             // 확장자를 교체
-            const rel_stem = rel[0 .. rel.len - (std.fs.path.extension(rel).len)];
+            const rel_stem = rel[0 .. rel.len - dropped];
             return std.fmt.allocPrint(allocator, "{s}{s}", .{ rel_stem, out_ext });
         }
     }
@@ -7477,6 +7508,32 @@ test "rewriteImportSpecifier: import attributes specifier 교체 + 인자 보존
     }
 }
 
+test "import() 전체를 바꿀 때 문자열만 적은 옵션은 버리고 계산하는 옵션은 남긴다" {
+    const a = std.testing.allocator;
+    const literal = [_][]const u8{
+        "import(\"./x\")",
+        "import(\"./x\", { with: { type: \"json\" } })",
+        "import('./x',{with:{'type':'json',a_1:\")\"}})",
+        "import(\"./x\", {\n\twith: {}\n})",
+    };
+    for (literal) |call| {
+        const code = try std.fmt.allocPrint(a, "f({s}).y", .{call});
+        defer a.free(code);
+        const actual = (try rewriteImportCallToWrapper(a, code, "./x", "X")).?;
+        defer a.free(actual);
+        try std.testing.expectEqualStrings("f(X).y", actual);
+    }
+    const computed = [_][]const u8{
+        "import(\"./x\", options)",
+        "import(\"./x\", { with: attributes })",
+        "import(\"./x\", { with: { type } })",
+        "import(\"./x\", { with: read() })",
+        "import(\"./x\", { ...options })",
+        "import(\"./x\", { get with() { return {} } })",
+    };
+    for (computed) |code| try std.testing.expect(try rewriteImportCallToWrapper(a, code, "./x", "X") == null);
+}
+
 test "preserved output paths agree for virtual providers and nested source modules" {
     const cases = [_]struct { source: []const u8, dependency: []const u8, root: ?[]const u8, expected: []const u8 }{
         .{ .source = "/project/src/entry.mjs", .dependency = "runtime-split-entry-guard", .root = null, .expected = "./runtime-split-entry-guard.js" },
@@ -7484,6 +7541,8 @@ test "preserved output paths agree for virtual providers and nested source modul
         .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.mjs", .root = null, .expected = "./value.js" },
         .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.mjs", .root = "/project", .expected = "../lib/value.js" },
         .{ .source = "runtime-helper", .dependency = "/project/lib/value.mjs", .root = "/project", .expected = "./lib/value.js" },
+        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.json", .root = null, .expected = "./value.json.js" },
+        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.json", .root = "/project", .expected = "../lib/value.json.js" },
     };
     for (cases) |case| {
         const actual = try computeRelativeImportPath(std.testing.allocator, case.source, case.dependency, ".js", case.root);

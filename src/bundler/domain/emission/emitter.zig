@@ -749,7 +749,7 @@ pub fn emitWithTreeShaking(
         if (graph.interop_ast_provider) |provider| if (provider.module_index == m.index) continue;
         if (graph.dynamic_import_ast_provider) |provider| if (provider.module_index == m.index) continue;
         const is_asset = m.loader.isAsset() and m.source.len > 0;
-        const is_js = (m.module_type.isJavaScriptLike() or m.module_type == .json) and (m.ast != null or m.is_disabled or is_asset);
+        const is_js = m.module_type.emitsJavaScript() and (m.ast != null or m.is_disabled or is_asset);
         if (is_js) {
             // CSS `url()` 로만 참조된 asset 은 JS 출력에서 뺀다 (#4466).
             if (isCssOnlyAsset(m)) continue;

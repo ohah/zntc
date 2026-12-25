@@ -624,6 +624,36 @@ test "generateChunks: shared module creates common chunk" {
     try std.testing.expect(!cg.getChunk(shared_chunk_idx).isEntryPoint());
 }
 
+test "chunks hold JSON modules like scripts, but no stylesheets" {
+    // main.ts 와 other.ts 가 data.json 을 함께 쓴다.
+    const alloc = std.testing.allocator;
+    var modules: [4]Module = .{
+        makeTestModule(alloc, 0, "main.ts"),
+        makeTestModule(alloc, 1, "other.ts"),
+        makeTestModule(alloc, 2, "data.json"),
+        makeTestModule(alloc, 3, "style.css"),
+    };
+    modules[2].module_type = .json;
+    modules[3].module_type = .css;
+    for (modules[0..2]) |*entry| {
+        try entry.dependencies.append(alloc, @fromBackingInt(@intCast(2)));
+        try entry.dependencies.append(alloc, @fromBackingInt(@intCast(3)));
+    }
+    const entries = &.{ "main.ts", "other.ts" };
+
+    var tg = try TestGraph.init(alloc, &modules);
+    defer tg.deinit(alloc);
+    var split = try chunk_mod.generateChunks(alloc, &tg.graph, entries, .{});
+    defer split.deinit();
+    var preserved = try chunk_mod.generatePreserveModulesChunks(alloc, &tg.graph, entries, null);
+    defer preserved.deinit();
+    for ([_]*const ChunkGraph{ &split, &preserved }) |chunks| {
+        try std.testing.expectEqual(@as(usize, 3), chunks.chunkCount());
+        try std.testing.expect(!chunks.getModuleChunk(@fromBackingInt(@intCast(2))).isNone());
+        try std.testing.expect(chunks.getModuleChunk(@fromBackingInt(@intCast(3))).isNone());
+    }
+}
+
 test "generateChunks: diamond dependency" {
     // 구조: A(a.ts) → B(b.ts) → D(d.ts)
     //       A(a.ts) → C(c.ts) → D(d.ts)

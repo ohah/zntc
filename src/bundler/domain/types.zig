@@ -555,6 +555,12 @@ pub const ModuleType = enum {
         };
     }
 
+    /// Whether the module becomes statements of a JavaScript output. JSON does: it is
+    /// parsed into an ESM AST and shares every later step with a script.
+    pub fn emitsJavaScript(self: ModuleType) bool {
+        return self.isJavaScriptLike() or self == .json;
+    }
+
     pub fn isTypeScript(self: ModuleType) bool {
         return switch (self) {
             .ts, .tsx => true,

@@ -130,7 +130,7 @@ pub fn planBundleInterop(graph: *ModuleGraph, linker: *Linker, format: @import("
     while (modules.next()) |module| {
         if (module.index == provider.module_index) continue;
         if (shaker) |s| if (!s.isIncluded(module.index.toU32())) continue;
-        if (!module.module_type.isJavaScriptLike() and module.module_type != .json) continue;
+        if (!module.module_type.emitsJavaScript()) continue;
         const module_wrapped = module.wrap_kind == .esm;
         var live_dynamic = false;
         if (graph.inline_dynamic_imports) {

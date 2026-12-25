@@ -2308,6 +2308,17 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
     return target.text;
 }
 
+/// preserve-modules 는 모듈의 export 를 모두 내보내지만, 아무도 쓰지 않는 re-export 의 원본 모듈은
+/// 출력에서 빠질 수 있다. 그 이름을 남기면 선언 없는 이름을 내보내 파일 전체가 SyntaxError 가 된다.
+/// CJS 는 getter 라 읽을 때만 문제이고, 이름을 빼면 default 하나만 남은 파일의 모양이 달라진다.
+fn exportProviderDropped(self: *const Linker, module_index: u32, exported: []const u8) bool {
+    if (!self.graph.preserve_modules or self.format != .esm) return false;
+    const reachable = if (self.reachability) |*view| view else return false;
+    const canonical = self.resolveExportChainUncached(@fromBackingInt(module_index), exported) orelse return false;
+    const provider = self.graph.getModule(canonical.module_index) orelse return false;
+    return !provider.is_external and !provider.is_disabled and !reachable.isIncluded(canonical.module_index.toU32());
+}
+
 pub fn buildFinalExports(
     self: *const Linker,
     is_entry: bool,
@@ -2345,6 +2356,7 @@ pub fn buildFinalExports(
     errdefer entries.deinit(self.allocator);
     try entries.ensureTotalCapacityPrecise(self.allocator, pairs.items.len);
     for (pairs.items) |*p| {
+        if (exportProviderDropped(self, module_index, p.exported)) continue;
         // owned=true 는 buildInlineObjectStr 가 만든 namespace inline literal.
         // ownership 을 caller 의 owned_rename_values 로 이전해 LinkingMetadata.deinit
         // 시 free 되도록 — entries 의 .local 은 그 slice 를 borrow.
