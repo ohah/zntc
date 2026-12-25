@@ -5,8 +5,37 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-/** How an entry loads the package. */
-export const KINDS = ['static', 'dynamic', 'require'];
+/** How an entry loads the package. `named` imports a single export, so that the rest can be dropped. */
+export const KINDS = ['static', 'dynamic', 'require', 'named'];
+
+/** The kinds of one package: there is a `named` for each of its chosen exports. */
+export const kindsOf = ({ named = [] }) => [
+  ...KINDS.filter((kind) => kind !== 'named'),
+  ...named.map((name) => `named ${name}`),
+];
+export const groupOf = (kind) => kind.split(' ')[0];
+
+/** The format does not change what is dropped from a package, so a few modes are enough for `named`. */
+export const isBuilt = (kind, mode) =>
+  groupOf(kind) !== 'named' ||
+  (mode.format === 'esm' &&
+    !mode.target &&
+    (!mode.splitting || (mode.minify && mode.platform === 'browser')));
+
+/** The first, the middle and the last export, the default, and the ones that everybody uses. */
+export function chooseNames(reference, wellKnown) {
+  if (!reference) return [];
+  const names = Object.keys(reference.names).filter(
+    (name) =>
+      name !== 'default' &&
+      reference.names[name] !== 'undefined:undefined' &&
+      /^[a-z_$][\w$]*$/i.test(name),
+  );
+  const chosen = [names[0], names[names.length >> 1], names.at(-1)].filter(Boolean);
+  chosen.push(...wellKnown.filter((name) => names.includes(name)));
+  if (reference.default !== 'undefined:undefined') chosen.push('default');
+  return [...new Set(chosen)];
+}
 
 export function allModes() {
   const all = [];
@@ -30,9 +59,13 @@ export const modeName = (mode) =>
     .filter(Boolean)
     .join('+');
 
-/** Top-level await only exists in ES modules. */
-export const entryFile = (index, kind, format) =>
-  `${index}.${kind === 'dynamic' && format !== 'esm' ? 'then' : kind}.${kind === 'require' ? 'cjs' : 'mjs'}`;
+export function entryFile(index, { named }, kind, format) {
+  // Names that differ only in case are the same file on some systems.
+  if (groupOf(kind) === 'named') return `${index}.named${named.indexOf(kind.slice(6))}.mjs`;
+  // Top-level await only exists in ES modules.
+  if (kind === 'dynamic' && format !== 'esm') return `${index}.then.mjs`;
+  return `${index}.${kind}.${kind === 'require' ? 'cjs' : 'mjs'}`;
+}
 
 /** An output must not find the packages. What it does not contain is missing for its users, too. */
 export const inputs = (work) => join(work, 'in');
@@ -47,8 +80,7 @@ export function writeEntries(work, packages, installed) {
   fs.mkdirSync(inputs(work));
   fs.symlinkSync(resolve(installed, 'node_modules'), join(inputs(work), 'node_modules'));
   for (const [index, { name }] of packages.entries()) {
-    // With a slash it is the package, not the module of Node with the same name.
-    const from = JSON.stringify(/^(buffer|events|process|util)$/.test(name) ? `${name}/` : name);
+    const from = specifier(name);
     const write = (kind, code) =>
       fs.writeFileSync(join(inputs(work), `${index}.${kind}`), `${code}\n`);
     write('static.mjs', `import * as m from ${from}; __report(m);`);
@@ -58,6 +90,20 @@ export function writeEntries(work, packages, installed) {
   }
   fs.writeFileSync(join(work, 'report.cjs'), REPORT);
 }
+
+/** The same for `named`, once Node has shown what the packages export. */
+export function writeNamedEntries(work, packages) {
+  for (const [index, { name, named }] of packages.entries()) {
+    for (const [position, export_] of named.entries()) {
+      const code = `import { ${export_} as value } from ${specifier(name)}; __reportValue(value);\n`;
+      fs.writeFileSync(join(inputs(work), `${index}.named${position}.mjs`), code);
+    }
+  }
+}
+
+/** With a slash it is the package, not the module of Node with the same name. */
+const specifier = (name) =>
+  JSON.stringify(/^(buffer|events|process|util)$/.test(name) ? `${name}/` : name);
 
 /** Loaded before each output. Prints the names of the package and what kind of value each has. */
 const REPORT = `
@@ -78,6 +124,12 @@ globalThis.__report = (exported) => {
   let value;
   try { value = exported?.default; } catch (error) { value = 'throws ' + error.name; }
   print({ names: namesOf(exported), default: kindOf(value), defaultNames: namesOf(value) });
+};
+globalThis.__reportValue = (value) => {
+  const shape = typeof value === 'function' && {
+    called: value.name, length: value.length, members: Object.getOwnPropertyNames(value.prototype ?? {}).sort(),
+  };
+  print({ value: kindOf(value), names: namesOf(value), ...shape });
 };
 process.on('uncaughtException', (error) => print({ error: (error?.name + ': ' + error?.message).split('\\n')[0].slice(0, 140) }));
 `;
@@ -136,15 +188,25 @@ const typeOf = (value) => value?.split(':')[0];
 
 /** What a bundled package lacks compared to Node, or null. More names are fine: Node only finds the
  *  names of a CommonJS package that it can see without running it. */
-function missing(result, node) {
+function missing(result, node, mode) {
   if (!result) return 'no result';
   if (result.build) return `does not build: ${result.build}`;
   if (result.error) return `does not run: ${result.error}`;
+  if (typeOf(result.value) !== typeOf(node.value))
+    return `the value is ${result.value}, not ${typeOf(node.value)}`;
+  // Short names are the point of minify, and two functions of one file cannot have the same.
+  if (node.called && !mode.minify && result.called?.replace(/\$\d+$/, '') !== node.called)
+    return `the function is called "${result.called}", not "${node.called}"`;
+  if (result.length !== node.length)
+    return `the function has ${result.length} parameters, not ${node.length}`;
+  const lost = node.members?.find((member) => !result.members.includes(member));
+  if (lost) return `the prototype has no ${lost}`;
   for (const [name, kind] of Object.entries(node.names)) {
     if (name === 'default' || kind === 'undefined:undefined') continue;
     if (typeOf(result.names[name]) !== typeOf(kind))
       return `${name} is ${result.names[name] ?? 'missing'}, not ${typeOf(kind)}`;
   }
+  if (node.value) return null;
   if (typeOf(result.default) !== typeOf(node.default))
     return `default is ${result.default}, not ${typeOf(node.default)}`;
   for (const name of Object.keys(node.defaultNames))
@@ -158,7 +220,7 @@ function differs(results, name, kind, mode) {
   const result = results[[name, kind, modeName(mode)].join('|')];
   const usual =
     results[[name, 'static', modeName({ platform: mode.platform, format: 'esm' })].join('|')];
-  if (!result?.names || !usual?.names || kind === 'require') return null;
+  if (!result?.names || !usual?.names || kind === 'require' || result.value) return null;
   for (const [export_, value] of Object.entries(usual.names)) {
     if (value === 'undefined:undefined') continue;
     if (typeOf(result.names[export_]) !== typeOf(value))
@@ -169,12 +231,13 @@ function differs(results, name, kind, mode) {
 
 export function problem(results, nodes, name, kind, mode) {
   const result = results[[name, kind, modeName(mode)].join('|')];
-  const problems = references(nodes, name, kind).map((node) => missing(result, node));
+  const problems = references(nodes, name, kind).map((node) => missing(result, node, mode));
   if (problems.every(Boolean)) {
     // Without a default of its own, the package has another file for ES modules.
     const own = results[[name, 'static', modeName(mode)].join('|')];
     const otherFile =
       kind !== 'require' &&
+      !result?.value &&
       result?.default === 'undefined:undefined' &&
       own?.default === result.default;
     if (!otherFile || !problems[0].startsWith('default')) return problems[0];
@@ -186,7 +249,7 @@ export function findRule(rules, text, name, kind, mode) {
   return rules.find(
     (rule) =>
       (!rule.packages || rule.packages.includes(name)) &&
-      (!rule.kinds || rule.kinds.includes(kind)) &&
+      (!rule.kinds || rule.kinds.includes(groupOf(kind))) &&
       (!rule.message || text.includes(rule.message)) &&
       Object.entries(rule.mode ?? {}).every(([key, value]) => mode[key] === value),
   );

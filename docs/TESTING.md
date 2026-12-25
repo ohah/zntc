@@ -181,7 +181,9 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
 ```
 
 - `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
-  번들한다. `splitting`, `minify`, es5도 포함해 버전마다 약 9,000번이다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
+  번들한다. `splitting`, `minify`, es5도 포함한다. 그리고 패키지마다 export 를 하나만 import 하는 파일도 만든다(`named`: 첫째 · 가운데 · 마지막 · default 와
+  json 의 `named`에 있는 잘 알려진 이름). 나머지를 버릴 때 필요한 것까지 버리는지, 버려야 할 것이 남아 커지는지는 여기서 드러난다. 모두
+  버전마다 약 13,000번이고, `--kinds named`처럼 골라서 할 수 있다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
 - 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다. 출력은 `node_modules`가 보이지 않는
   폴더에서 실행하므로, 번들에 들어가지 않은 패키지가 있으면 실패한다.
 - Node가 불러오지 못하는 것은 비교하지 않고 이유와 함께 따로 적는다. 이유가 json의 `skipped`에 없으면 `FAIL`이다. 마지막에 실제로

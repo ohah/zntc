@@ -3,6 +3,7 @@
 // Node itself and with a published version. See "실제 패키지 비교" in docs/TESTING.md.
 //
 //   node scripts/compare-packages.mjs [--only react,axios] [--modes browser+esm,node+cjs] [--jobs 3]
+//     [--kinds static,dynamic,require,named]
 //     [--core packages/core] [--addon <file>] [--max-growth 2%] [--details] [--keep <dir>]
 //     [--packages <folder with package.json and node_modules>]
 //     [--against <folder of another @zntc/core>] [--against-addon <file>]
@@ -26,17 +27,22 @@ import { parseArgs } from 'node:util';
 import {
   allModes,
   checkVersions,
+  chooseNames,
   entryFile,
   findRule,
   firstLine,
+  groupOf,
   inputs,
+  isBuilt,
   KINDS,
+  kindsOf,
   modeName,
   packageOf,
   problem,
   references,
   run,
   writeEntries,
+  writeNamedEntries,
 } from './compare-packages/check.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -44,6 +50,7 @@ const { values: options } = parseArgs({
   options: {
     only: { type: 'string' },
     modes: { type: 'string' },
+    kinds: { type: 'string', default: KINDS.join(',') },
     jobs: { type: 'string', default: '3' },
     core: { type: 'string', default: join(root, 'packages/core') },
     addon: { type: 'string' },
@@ -126,18 +133,19 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
     task.finally(() => running.delete(task));
   };
   for (let index = shard; index < packages.length; index += jobs) {
-    const { name, kinds = KINDS } = packages[index];
+    const { name, kinds } = packages[index];
     for (const mode of core ? MODES : [{ format: 'esm' }]) {
       for (const kind of kinds) {
         const id = core ? [name, kind, modeName(mode)].join('|') : [name, kind].join('|');
-        const entry = join(inputs(folder), entryFile(index, kind, mode.format));
-        if (known.has(id)) continue;
+        const file = entryFile(index, packages[index], kind, mode.format);
+        const entry = join(inputs(folder), file);
+        if (known.has(id) || (core && !isBuilt(kind, mode))) continue;
         if (!core) {
           await later(id, { main: entry }, folder);
           continue;
         }
         fs.writeFileSync(`${log}.now`, id);
-        const parts = [engine, name.replaceAll('/', '_'), kind, modeName(mode)];
+        const parts = [engine, name.replaceAll('/', '_'), file, modeName(mode)];
         const out = join(folder, 'out', parts.join('-'));
         const output = build(core, entry, out, mode);
         if (output.build) put(id, output);
@@ -179,6 +187,9 @@ function build(core, entry, outdir, mode) {
 }
 
 async function main() {
+  const wantedKinds = options.kinds.split(',');
+  const unknownKind = wantedKinds.find((kind) => !KINDS.includes(kind));
+  if (unknownKind) throw new Error(`no kind "${unknownKind}", there are ${KINDS.join(', ')}`);
   const unknown = options.modes
     ?.split(',')
     .find((name) => !allModes().some((mode) => modeName(mode) === name));
@@ -219,22 +230,36 @@ async function main() {
   const names = list.packages.filter((name) => wanted({ name }));
   const versions = checkVersions(names, options.packages);
   let packages = names.map((name) => ({ name, version: versions[packageOf(name)] }));
+  const save = (kinds) => {
+    packages = packages.map((entry) => ({ ...entry, kinds: kindsOf(entry).filter(kinds(entry)) }));
+    fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(packages));
+  };
   const folder = fs.mkdtempSync(join(options.keep ? resolve(options.keep) : tmpdir(), 'packages-'));
   try {
     writeEntries(folder, packages, options.packages);
-    fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(packages));
     const engine = (name, more) =>
       runEngine({ name, ...more }, Math.max(1, Number(options.jobs)), folder);
-    const nodes = [
+    // What the first run has shown is not repeated in the second one.
+    const runNode = async () => [
       await engine('node', {}),
       await engine('node-production', { env: { NODE_ENV: 'production' } }),
     ];
-    packages = packages.map(({ name, version }) => ({
-      name,
-      version,
-      kinds: KINDS.filter((kind) => references(nodes, name, kind).length > 0),
-    }));
-    fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(packages));
+    save(() => () => true);
+    let nodes = await runNode();
+    if (wantedKinds.includes('named')) {
+      packages = packages.map((entry) => {
+        const [reference] = references(nodes, entry.name, 'static');
+        return { ...entry, named: chooseNames(reference, list.named) };
+      });
+      writeNamedEntries(folder, packages);
+      save(() => () => true);
+      nodes = await runNode();
+    }
+    save(
+      ({ name }) =>
+        (kind) =>
+          wantedKinds.includes(groupOf(kind)) && references(nodes, name, kind).length > 0,
+    );
     const results = { other: await engine('other', other), ours: await engine('ours', ours) };
     const loaded = (name) => fs.readFileSync(join(folder, `${name}.loaded`), 'utf8');
     if (loaded('ours') === loaded('other')) throw new Error(`both versions use ${loaded('ours')}`);
@@ -258,9 +283,10 @@ function report(packages, nodes, { ours, other }, list) {
   for (const mode of MODES) {
     const count = { builds: 0, right: 0, other: 0, expected: 0 };
     const problems = [];
-    for (const { name } of packages) {
-      for (const kind of KINDS) {
-        if (references(nodes, name, kind).length === 0) continue;
+    if (!packages.some(({ kinds }) => kinds.some((kind) => isBuilt(kind, mode)))) continue;
+    for (const { name, kinds } of packages) {
+      for (const kind of kinds) {
+        if (!isBuilt(kind, mode)) continue;
         const now = problem(ours, nodes, name, kind, mode);
         const rule = now && findRule(list.expected, now, name, kind, mode);
         if (rule) {
@@ -281,9 +307,10 @@ function report(packages, nodes, { ours, other }, list) {
         }
         if (!wrongInOther) problems.push(`${name}, ${kind}: ${now}`);
         const group = groups[wrongInOther ? 'wrong in both' : 'worse'];
-        const key = `${name}: ${now.replace(/\$\d+/g, '')}`;
+        const single = groupOf(kind) === 'named' ? ` { ${kind.slice(6)} }` : '';
+        const key = `${name}${single}: ${now.replace(/\$\d+/g, '')}`;
         const where = group.get(key) ?? group.set(key, new Set()).get(key);
-        where.add(`${kind} ${modeName(mode)}`);
+        where.add(`${groupOf(kind)} ${modeName(mode)}`);
       }
     }
     worse += problems.length;
@@ -303,7 +330,7 @@ function report(packages, nodes, { ours, other }, list) {
   const grown = reportSizes(sizes, list.growth, used);
   const unknown = reportSkipped(packages, nodes, list.skipped, used);
   const ran = new Set(packages.map(({ name }) => name));
-  const complete = !options.modes;
+  const complete = !options.modes && options.kinds === KINDS.join(',');
   const done = [...list.expected, ...list.growth, ...list.skipped].filter(
     (rule) => complete && !used.has(rule) && rule.packages?.some((name) => ran.has(name)),
   );
@@ -318,9 +345,15 @@ function reportSkipped(packages, nodes, known, used) {
   let compared = 0;
   let unknown = 0;
   const lines = [];
-  for (const { name } of packages) {
-    const without = KINDS.filter((kind) => references(nodes, name, kind).length === 0);
-    if (without.length < KINDS.length) compared++;
+  let builds = 0;
+  for (const { name, named, kinds } of packages) {
+    if (kinds.length > 0) compared++;
+    for (const kind of kinds) builds += MODES.filter((mode) => isBuilt(kind, mode)).length;
+    const without = kindsOf({ named }).filter(
+      (kind) =>
+        options.kinds.split(',').includes(groupOf(kind)) &&
+        references(nodes, name, kind).length === 0,
+    );
     for (const kind of without) {
       const rule = findRule(known, '', name, kind, {});
       if (rule) used.add(rule);
@@ -329,9 +362,8 @@ function reportSkipped(packages, nodes, known, used) {
       lines.push(`${rule ? 'ok  ' : 'FAIL'} ${name}, ${kind}: not compared, because ${reason}`);
     }
   }
-  const builds = packages.length * KINDS.length - lines.length;
   console.log(
-    `\nCompared ${compared} of ${packages.length} packages, ${builds * MODES.length} builds for each version`,
+    `\nCompared ${compared} of ${packages.length} packages, ${builds} builds for each version`,
   );
   for (const line of lines) console.log(line);
   const versions = packages.map(({ name, version }) => `${packageOf(name)} ${version}`);
@@ -359,7 +391,7 @@ function reportSizes(sizes, accepted, used) {
       continue;
     }
     // The platform decides which files of a package are read, not how they are written.
-    add(forms, `${kind} ${modeName({ ...mode, platform: undefined })}`, size);
+    add(forms, `${groupOf(kind)} ${modeName({ ...mode, platform: undefined })}`, size);
     add(packages, name, size);
     const most = worst.get(name);
     if (!most || size.after - size.before > most.after - most.before) worst.set(name, size);
