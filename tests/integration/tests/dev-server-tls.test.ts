@@ -25,19 +25,8 @@ import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { findFreePort } from '@zntc/test-helpers';
 import { ZNTC_BIN } from './helpers';
-
-async function findFreePort(): Promise<number> {
-  const { createServer } = await import('node:net');
-  return new Promise<number>((resolve, reject) => {
-    const srv = createServer();
-    srv.listen(0, () => {
-      const port = (srv.address() as { port: number }).port;
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
 
 async function waitForHttps(port: number, maxRetries = 50, intervalMs = 100): Promise<void> {
   for (let i = 0; i < maxRetries; i++) {

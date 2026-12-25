@@ -24,6 +24,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { waitForServer as sharedWaitForServer } from '@zntc/test-helpers';
 
+export { findFreePort } from '@zntc/test-helpers';
+
 export const BIN_DIR = resolve(import.meta.dir, '../../bin');
 export const CLI = resolve(BIN_DIR, 'zntc.mjs');
 export const RUNTIME = 'node';
@@ -51,15 +53,6 @@ export async function waitForText(read: () => string, text: string, timeoutMs = 
     await new Promise((r) => setTimeout(r, 10));
   }
   throw new Error(`Timed out waiting for text: ${text}\nObserved: ${read()}`);
-}
-
-// Ask the OS for an unused port. Guessing consecutive numbers can make
-// readiness probes accept an unrelated local server before the CLI binds.
-export function findFreePort(): number {
-  const socket = Bun.listen({ hostname: '0.0.0.0', port: 0, socket: { data() {} } });
-  const port = socket.port;
-  socket.stop(true);
-  return port;
 }
 
 export async function occupyPort(port: number) {

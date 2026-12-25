@@ -38,7 +38,7 @@ describe('CLI: dev --platform=react-native (#2605 PR #J)', () => {
   });
 
   test('reloads an inherited server option while a Metro client is connected', async () => {
-    const port = findFreePort();
+    const port = await findFreePort();
     const root = join(dir, 'src');
     const config = join(root, 'zntc.config.json');
     const base = join(dir, 'base.mjs');

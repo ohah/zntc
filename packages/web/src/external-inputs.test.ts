@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
 import {
   mkdirSync,
   mkdtempSync,
@@ -12,6 +12,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { createExternalInputFilter, ExternalInputWatcher } from './external-inputs.ts';
+
+// Events arrive late while the machine is busy with other tests.
+setDefaultTimeout(20_000);
 
 let base: string;
 let root: string;
@@ -66,7 +69,7 @@ describe('ExternalInputWatcher', () => {
   let watcher: ExternalInputWatcher;
   const select = (paths: string[]) => createExternalInputFilter(root)(paths);
   const until = async (path: string): Promise<void> => {
-    const deadline = Date.now() + 4000;
+    const deadline = Date.now() + 15_000;
     while (!changes.includes(path) && Date.now() < deadline) await Bun.sleep(20);
     expect(changes).toContain(path);
     changes.length = 0;

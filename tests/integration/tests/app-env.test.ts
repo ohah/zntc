@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import { buildAppSync, loadEnv, prepareAppDevSync } from '@zntc/core';
 import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { findFreePort } from '@zntc/test-helpers';
 import { createFixture, ZNTC_BIN } from './helpers';
 
 const files = {
@@ -48,19 +48,8 @@ test('app API consults the live shell only for declared keys and keeps loadEnv f
   }
 });
 
-async function availablePort(): Promise<number> {
-  const socket = createServer();
-  return new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.listen(0, '127.0.0.1', () => {
-      const { port } = socket.address() as { port: number };
-      socket.close(() => resolve(port));
-    });
-  });
-}
-
 test('native dev observes env creation during output directory changes, edits and deletion', async () => {
-  const port = await availablePort();
+  const port = await findFreePort();
   const fx = await createFixture(files);
   const proc = Bun.spawn({
     cmd: [ZNTC_BIN, 'dev', '.', '--host=127.0.0.1', '--port=' + port, '--clean'],

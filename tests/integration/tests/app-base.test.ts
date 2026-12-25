@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import { envToDefine } from '@zntc/core';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { findFreePort } from '@zntc/test-helpers';
 import { createFixture, runZntcInDir, ZNTC_BIN, ZNTC_JS_CLI } from './helpers';
 
 const comment = '<!-- <img src="/img.png"> -->';
@@ -84,17 +84,6 @@ for (const bin of ['zig', 'js'] as const) {
   );
 }
 
-async function portNumber(): Promise<number> {
-  const socket = createServer();
-  return new Promise((resolve, reject) => {
-    socket.once('error', reject);
-    socket.listen(0, '127.0.0.1', () => {
-      const { port } = socket.address() as { port: number };
-      socket.close(() => resolve(port));
-    });
-  });
-}
-
 async function poll(url: string, marker: string) {
   const limit = Date.now() + 6000;
   let body = '';
@@ -119,7 +108,7 @@ for (const [bin, raw, configured] of [
   test(
     bin + ' dev serves assets under ' + raw + (configured ? ' via publicPath' : ''),
     async () => {
-      const port = await portNumber();
+      const port = await findFreePort();
       const fx = await createFixture(files);
       const base = raw === '.' ? '' : '/demo/';
       if (configured) {

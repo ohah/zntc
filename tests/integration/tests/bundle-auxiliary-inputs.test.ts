@@ -7,8 +7,8 @@ import {
   linkSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { findFreePort } from '@zntc/test-helpers';
 import { createFixture, runNode, runZntcInDir, ZNTC_BIN } from './helpers';
 
 describe('bundle inputs outside the parent module registry', () => {
@@ -261,15 +261,6 @@ describe('bundle inputs outside the parent module registry', () => {
     expect(existsSync(join(fixture.dir, 'dist', 'entry.js'))).toBe(false);
   });
 
-  async function freePort() {
-    const listener = createServer();
-    await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
-    const address = listener.address();
-    if (!address || typeof address === 'string') throw new Error('Missing ephemeral port');
-    await new Promise<void>((resolve) => listener.close(() => resolve()));
-    return address.port;
-  }
-
   test('auxiliary input triggers a live server reload with updated Refresh bytes', async () => {
     fixture = await createFixture({
       'entry.js': 'import "alias"; console.log("ENTRY_UNCHANGED");',
@@ -279,7 +270,7 @@ describe('bundle inputs outside the parent module registry', () => {
       [refresh]: 'exports.tag = "FIRST_RUNTIME";',
     });
     const { dir } = fixture;
-    const port = await freePort();
+    const port = await findFreePort();
     const proc = Bun.spawn({
       cmd: [ZNTC_BIN, '--serve', '--bundle', join(dir, 'entry.js'), '--port', String(port)],
       cwd: dir,
@@ -341,7 +332,7 @@ describe('bundle inputs outside the parent module registry', () => {
     fixture = await createFixture({ 'entry.js': 'console.log(globalThis.MARKER);' });
     const { dir } = fixture;
     const poly = join(dir, 'prelude.js');
-    const port = await freePort();
+    const port = await findFreePort();
     const proc = Bun.spawn({
       cmd: [
         ZNTC_BIN,

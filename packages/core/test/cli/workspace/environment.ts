@@ -198,7 +198,7 @@ test('workspace app build and dev share JS and %KEY% values and separate file-on
     const html = readFileSync(join(app, 'dist/index.html'), 'utf8');
     const script = join(app, 'dist', scriptPathFromHtml(html).slice(1));
     check(html, readFileSync(script, 'utf8'), 'built');
-    const port = findFreePort();
+    const port = await findFreePort();
     const proc = spawn(
       RUNTIME,
       [CLI, 'dev', ...args, '--outdir', 'dev-dist', '--strict-port', '--port=' + port],

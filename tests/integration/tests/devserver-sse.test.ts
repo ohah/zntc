@@ -6,21 +6,13 @@
 // IMPORTANT: 반드시 tests/integration 디렉토리에서 `bun test`로 실행할 것.
 
 import { describe, test, expect, afterEach } from 'bun:test';
-import { waitForServer } from '@zntc/test-helpers';
+import { findFreePort, waitForServer } from '@zntc/test-helpers';
 import { createFixture, ZNTC_BIN } from './helpers';
 import { join } from 'node:path';
 
 interface Server {
   port: number;
   kill: () => Promise<void>;
-}
-
-async function findFreePort(): Promise<number> {
-  // 임의의 미사용 포트 — listen + close 후 OS가 곧바로 재할당
-  const sock = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const port = sock.port;
-  sock.stop(true);
-  return port;
 }
 
 async function startServer(args: string[]): Promise<Server> {
