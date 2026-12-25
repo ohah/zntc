@@ -173,3 +173,35 @@ test "a saved file reaches the client whatever its edit declares or imports" {
         try session.expectFreshUpdate(&result, "label.js");
     }
 }
+
+// The runtime is written twice by hand, once to be read and once to be small.
+test "both versions of the update runtime behave the same" {
+    const rt = @import("../domain/emission/runtime/runtime_helpers.zig");
+    const names = @import("../../runtime_helper_names.zig");
+    const a = std.testing.allocator;
+    const scenario = @embedFile("hmr_runtime_scenario.js");
+    const marker = "/* RUNTIME */";
+    const at = std.mem.indexOf(u8, scenario, marker).?;
+    var printed: [2][]const u8 = undefined;
+    for ([_]bool{ false, true }, &printed, 0..) |minify, *text, i| {
+        errdefer for (printed[0..i]) |earlier| a.free(earlier);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(a);
+        try source.appendSlice(a, scenario[0..at]);
+        try rt.appendHmrRuntimeWithInternalNames(&source, a, minify, "__commonJS", "__esm", names.defaultEsmInteropRuntimeNames(false), .{});
+        try source.appendSlice(a, scenario[at + marker.len ..]);
+        try writeFile(tmp.dir, "page.cjs", source.items);
+        const path = try absPath(&tmp, "page.cjs");
+        defer a.free(path);
+        const result = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", path } });
+        defer a.free(result.stderr);
+        errdefer a.free(result.stdout);
+        try std.testing.expectEqualStrings("", result.stderr);
+        text.* = result.stdout;
+    }
+    defer for (printed) |text| a.free(text);
+    try std.testing.expectEqualStrings(printed[0], printed[1]);
+    try std.testing.expect(std.mem.endsWith(u8, printed[0], "ready\nwaited w=w2,late=late\n"));
+}
