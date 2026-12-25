@@ -5988,6 +5988,8 @@ pub const Linker = struct {
         if (owner.wrap_kind != .esm) return false;
         if (self.usesCjsLiveWrapperNamespaces()) return true;
         if (self.format != .cjs or self.useDevModuleRegistry()) return false;
+        // In a circle the consumer runs while the owner is still running and has not set the export.
+        if (owner.isInCycle()) return true;
         const binding = owner.findExportBinding(export_name) orelse return false;
         const index = owner.exportBindingSemanticIndex(binding.*) orelse return false;
         const semantic = owner.semantic orelse return false;

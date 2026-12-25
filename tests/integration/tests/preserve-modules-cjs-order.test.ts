@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type OutputFormat, buildAndRunEntries, createFixture, runNode } from './helpers';
+import { type OutputFormat, buildAndRunEntries, createFixture, runNode, runZntc } from './helpers';
 
 // 보존된 CommonJS 파일은 본문을 함수로 감싼다. import 하는 파일은 그 함수를 자기 import 가 모두 실행된 뒤에야 부를
 // 수 있어서, 사이에 있는 CommonJS 파일이 늘 마지막에 실행됐다.
@@ -56,3 +57,34 @@ for (const [name, code] of Object.entries(programs)) {
     }
   });
 }
+
+// `all.js` 가 끝나기 전에 `a.js` 가 실행된다. `late` 의 값을 그때 복사해 두면 끝까지 undefined 다.
+test('a preserved CommonJS file reads a value that a circular file sets later', async () => {
+  const fixture = await createFixture({
+    'package.json': '{"type":"module"}',
+    'a.js': "import { late } from './all.js'; log.push('a'); export const read = () => late;",
+    'all.js':
+      "import './f.cjs'; import { read } from './a.js'; export const late = 3; log.push('all', read());",
+    'f.cjs': "log.push('f');",
+    'main.js': "globalThis.log = []; require('./all.js'); console.log(log.join());",
+  });
+  cleanup = fixture.cleanup;
+  for (const args of [[], ['--minify']]) {
+    const out = join(fixture.dir, 'out');
+    const built = await runZntc([
+      '--bundle',
+      join(fixture.dir, 'main.js'),
+      '--preserve-modules',
+      '--format=cjs',
+      '--platform=node',
+      '--outdir',
+      out,
+      ...args,
+    ]);
+    expect(built.exitCode, built.stderr).toBe(0);
+    await writeFile(join(out, 'package.json'), '{"type":"commonjs"}');
+    const result = await runNode(join(out, 'main.js'));
+    expect(result.stdout, args.join(' ')).toBe('f,a,all,3');
+    expect(result.stderr).toBe('');
+  }
+});

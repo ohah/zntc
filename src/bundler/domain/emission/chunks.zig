@@ -3058,10 +3058,13 @@ fn emitChunksWithoutFacades(
                     if (names.b) |b| {
                         try chunk_output.appendSlice(allocator, if (options.transform_options_base.unsupported.block_scoping) "var " else "let ");
                         try chunk_output.appendSlice(allocator, b);
-                        try chunk_output.appendSlice(allocator, if (min) "=require(\"" else " = require(\"");
-                        try chunk_output.appendSlice(allocator, bind_arg);
-                        try chunk_output.appendSlice(allocator, if (min) "\")." else "\").");
-                        try chunk_output.appendSlice(allocator, b);
+                        // In a circle the other file may have no exports yet, and Node warns about the read.
+                        if (!dm.isInCycle()) {
+                            try chunk_output.appendSlice(allocator, if (min) "=require(\"" else " = require(\"");
+                            try chunk_output.appendSlice(allocator, bind_arg);
+                            try chunk_output.appendSlice(allocator, if (min) "\")." else "\").");
+                            try chunk_output.appendSlice(allocator, b);
+                        }
                         try chunk_output.appendSlice(allocator, if (min) ";" else ";\n");
                     }
 
