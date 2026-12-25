@@ -407,4 +407,34 @@ describe('ES5 output behaves like its source', () => {
     const run = spawnSync('node', ['out.mjs'], { cwd: fixture.dir, encoding: 'utf8' });
     expect([run.stderr, run.stdout]).toEqual(['', '2,4,function\n']);
   });
+
+  // Files that are lowered without a bundle.
+  const alone: Record<string, string> = {
+    'a default export without a name next to functions in functions': `
+      export default class { static n = 1; }
+      async function later() { { function inner() { return 2; } return inner(); } }
+      later().then((value) => console.log(value));`,
+    'a default value and a dropped statement next to an async function': `
+      (async () => { function inner() { return 3; } console.log(inner()); })();
+      export default 0;
+      export {};`,
+  };
+  for (const [name, source] of Object.entries(alone)) {
+    test(`on its own: ${name}`, async () => {
+      const fixture = await createFixture({ 'entry.mjs': source });
+      cleanup = fixture.cleanup;
+      const node = (file: string) => {
+        const run = spawnSync('node', [file], { cwd: fixture.dir, encoding: 'utf8' });
+        return [run.stderr, run.stdout];
+      };
+      const expected = node('entry.mjs');
+      expect(expected[1]).not.toBe('');
+      for (const target of ['es5', 'es2015']) {
+        const args = ['entry.mjs', `--target=${target}`, '-o', 'out.mjs'];
+        const result = await runZntcInDir(fixture.dir, args);
+        expect(result.exitCode, result.stderr).toBe(0);
+        expect([target, ...node('out.mjs')]).toEqual([target, ...expected]);
+      }
+    });
+  }
 });

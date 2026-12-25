@@ -4597,11 +4597,16 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             var copied_owners = self.transformed_scope_owner_map.iterator();
             while (copied_owners.next()) |entry|
                 try output_owners.put(self.allocator, entry.key_ptr.*, entry.value_ptr.*);
+            // The same goes for the names of copied nodes, such as an `export default` statement.
+            const output_ids = try self.allocator.alloc(?u32, self.ast.nodes.items.len);
+            defer self.allocator.free(output_ids);
+            for (output_ids, 0..) |*id, raw| id.* = self.getSymbolIdAt(@fromBackingInt(@as(u32, @intCast(raw)))) orelse
+                if (raw < editor.symbol_ids.items.len) editor.symbol_ids.items[raw] else null;
             const view = .{
                 .references = selected.items,
                 .symbols = editor.symbols,
                 .scopes = editor.scopes.items,
-                .symbol_ids = editor.symbol_ids.items,
+                .symbol_ids = output_ids,
                 .scope_owner_map = output_owners,
                 .class_self_symbol_map = self.class_self_symbol_map,
             };
