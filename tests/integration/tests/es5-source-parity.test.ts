@@ -119,6 +119,15 @@ const cases: Record<string, string> = {
       *rest({ k } = { k: 2 }) { for (; k && this.#h; k--) yield this.#h + this.#a + this.#b(); }
     }
     R(new P().run([1, 2]), new P().run([9]), [...new P().all()], [...new P().rest()]);`,
+  'loops in functions inside of async and generator functions': `
+    async function run() {
+      const seen = []; const add = () => { for (let i = 0; i < 3; i++) seen.push(() => i); };
+      class A { m() { for (let i = 3; i < 5; i++) { if (i === 4) return 'four'; seen.push(() => i); } } }
+      await 0; add();
+      return [new A().m(), seen.map((read) => read())];
+    }
+    function* each() { const seen = []; const o = { m() { for (let i = 5, end = 7; i < end; i++) seen.push(() => i + end); } }; o.m(); yield seen.map((read) => read()); }
+    R(await run(), [...each()]);`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

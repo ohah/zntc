@@ -1095,8 +1095,11 @@ pub fn entryInitialization(self: anytype, source_header: NodeIndex, value: NodeI
         const target = try self.makeIdentifierRefWithSymbolAt(name, original.span, cell.binding);
         // Retained native loops are owned by the ordinary capture producer,
         // which consumes this reference immediately when splitting storage.
-        // Only this exact state collector may defer its final reference scope.
-        if (self.state_machine_depth > 0 and self.generator_native_region_state_depth != self.state_machine_depth) {
+        // Only this exact state collector may defer its final reference scope. A loop in an
+        // ordinary function inside of the generator is not collected.
+        if (self.state_machine_depth > 0 and self.generator_native_region_state_depth != self.state_machine_depth and
+            self.nearestVarScope(cell.scope) == self.generator_state_machine_scope)
+        {
             try self.trackGeneratorStateReference(target, @fromBackingInt(sid), cell.scope, .{ .write = true });
         } else {
             try self.trackUserWriteFromBinding(target, cell.binding, cell.scope);
