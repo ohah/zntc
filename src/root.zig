@@ -79,4 +79,6 @@ test {
     _ = @import("config_test.zig");
     _ = @import("config_options_dto_test.zig");
     _ = @import("napi_parity_test.zig");
+    _ = @import("test_fixtures.zig");
+    _ = @import("test_regression.zig");
 }

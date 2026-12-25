@@ -57,7 +57,8 @@ API 를 오염시키지 말 것).
 | 번들러 | `src/bundler/tests/scenarios/*.zig` + 모듈별 `*_test.zig` | 통합 + unit |
 | 정규식 | `src/regexp/{parser,ast,flags,unicode_property}_test.zig` | regex AST/플래그 |
 | 서버 | `src/server/{dev_server,file_watcher,mime}_test.zig` | HTTP/HMR/MIME |
-| 회귀 | `src/test_regression.zig` | 라운드 1/2/4 광역 fuzz 영구 보존 |
+| 변환 fixture | `src/test_fixtures.zig` + `src/fixtures/transform/` | 입력 파일과 기대 출력 파일 비교 |
+| 회귀 | `src/test_regression.zig` | 예전에 고친 파서·코드젠 버그. 진단 문구와 출력 전체를 비교 |
 | DTO sync | `src/config_options_dto_test.zig` | Zig DTO ↔ TS BuildOptions 필드 검증 |
 
 ## 통합 테스트 (Bun)

@@ -1,1 +1,1 @@
-const f=(x)=>x + 1;
+const f=x=>x+1;

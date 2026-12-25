@@ -1,1 +1,1 @@
-var Color;((Color) => {Color[Color["Red"]=0]="Red";Color[Color["Green"]=1]="Green";Color[Color["Blue"]=2]="Blue";})(Color || (Color = {}));
+var Color = /* @__PURE__ */ (function(Color) {"use strict";Color[Color["Red"]=0]="Red";Color[Color["Green"]=1]="Green";Color[Color["Blue"]=2]="Blue";return Color;})(Color || {});

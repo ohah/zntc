@@ -1,1 +1,1 @@
-async function fetchData(){await fetch('/api');}
+async function fetchData(){await fetch("/api");}

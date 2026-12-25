@@ -1,1 +1,1 @@
-class Foo{bar(){return 'hello';}}
+class Foo{bar(){return"hello";}}

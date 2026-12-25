@@ -25,8 +25,8 @@ src/
   runtime_helper_modules.zig  # __esm/__commonJS/__export 등 헬퍼 가상 모듈 정의
   runtime_helper_names.zig    # 헬퍼 식별자 매핑
   test_arena.zig            # 테스트 Arena 헬퍼
-  test_fixtures.zig         # 통합 테스트용 fixture 로더
-  test_regression.zig       # round1/2/4 회귀 fuzz 테스트 진입점
+  test_fixtures.zig         # fixtures/transform 입력을 변환해 기대 출력 파일과 비교
+  test_regression.zig       # 예전에 고친 파서·코드젠 버그의 회귀 테스트
   fixtures/                 # Zig 단위 테스트 입력 자료 (transform 등)
   app/                      # zntc.app builder (Vite 대체 진입 — entry HTML/CSS/asset)
     mod.zig                 #   builder 엔트리

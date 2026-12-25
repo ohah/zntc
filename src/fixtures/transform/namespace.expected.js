@@ -1,1 +1,1 @@
-var Foo;((Foo) => {const x=1;Foo.x=x;})(Foo || (Foo = {}));
+var Foo;(function(_Foo) {"use strict";_Foo.x=1;})(Foo || (Foo = {}));

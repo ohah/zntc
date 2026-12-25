@@ -1,1 +1,1 @@
-import {foo} from './bar';foo();
+import {foo} from "./bar";foo();
