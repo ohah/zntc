@@ -80,7 +80,7 @@ export function createAssetPlugin(config: PluginConfig): ZntcPlugin {
 
       const hasSvgSource = config.sourceExts.some((e) => normalizeExt(e).toLowerCase() === '.svg');
       if (hasSvgSource) {
-        build.onLoad({ filter: /\.svg$/i }, (args) => ({
+        build.onLoad({ filter: /\.svg$/i, namespace: 'file' }, (args) => ({
           contents: createSvgComponentModule(readFileSync(args.path, 'utf8'), args.path),
         }));
       }
@@ -99,7 +99,7 @@ export function createAssetPlugin(config: PluginConfig): ZntcPlugin {
 
         if (customExts) {
           const customExtPattern = new RegExp(`\\.(${customExts})$`);
-          build.onLoad({ filter: customExtPattern }, async (args) => {
+          build.onLoad({ filter: customExtPattern, namespace: 'file' }, async (args) => {
             try {
               if (!customTransformer) {
                 customTransformer = requireFromCli(

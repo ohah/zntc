@@ -25,6 +25,8 @@ pub const LoadResult = struct {
     contents: []const u8,
     loader: ?types.Loader = null,
     module_type: ?types.ModuleType = null,
+    /// Folder the imports of the module are resolved from, instead of its own.
+    resolve_dir: ?[]const u8 = null,
     /// plugin 이 반환한 `{ meta }` (JSON 문자열). null = 미설정. caller(parse_arena) 소유 (#1880 PR2).
     meta: ?[]const u8 = null,
     /// Rollup `syntheticNamedExports` (#3664 P2). null = 미설정. 그 외 = fallback 대상 export 이름

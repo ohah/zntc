@@ -151,6 +151,17 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
             module.plugin_source_maps = load_source_maps;
         }
 
+        if (plugin_result.resolve_dir) |dir| {
+            const owned = self.allocator.dupe(u8, dir) catch {
+                module_mod.destroyParseArena(self.allocator, tmp_arena);
+                module.parse_arena = null;
+                module.state = .ready;
+                return .done;
+            };
+            if (module.resolve_dir) |previous| self.allocator.free(previous);
+            module.resolve_dir = owned;
+        }
+
         // plugin 이 부여한 meta (JSON 문자열) 를 모듈에 귀속 (#1880 PR2).
         // plugin_result.meta 는 pluginLoad 가 parse_arena(tmp_arena) 로 dupe 했으므로 그대로 borrow.
         if (plugin_result.meta) |m| module.plugin_meta = m;

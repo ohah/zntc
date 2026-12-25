@@ -81,7 +81,7 @@ export function css(options: CssPluginOptions = {}): CssZntcPlugin {
 
       // `.module.css` 는 CSS Modules 처리 path 라 본 plugin 의 raw PostCSS 통과
       // 대상에서 제외. negative-lookbehind 로 `.module.css` 매치 방지.
-      build.onLoad({ filter: /(?<!\.module)\.css$/ }, async (args) => {
+      build.onLoad({ filter: /(?<!\.module)\.css$/, namespace: 'file' }, async (args) => {
         // 파일 read — onLoad 의 caller 가 contents 직접 안 줌. 우리가 fs 호출.
         const input = readFileSync(args.path, 'utf8');
 

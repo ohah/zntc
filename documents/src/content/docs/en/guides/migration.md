@@ -115,21 +115,13 @@ const myPlugin = {
   },
 };
 
-// ZNTC plugin — same esbuild style (use path prefix instead of namespace)
+// ZNTC plugin — works as it is
 import type { ZntcPlugin } from '@zntc/core';
 
-const myPlugin: ZntcPlugin = {
-  name: 'my-plugin',
-  setup(build) {
-    build.onResolve({ filter: /^virtual:/ }, (args) => ({
-      path: '\0' + args.path,
-    }));
-    build.onLoad({ filter: /^\0virtual:/ }, (args) => ({
-      contents: 'export default 42',
-    }));
-  },
-};
+const zntcPlugin: ZntcPlugin = myPlugin;
 ```
+
+`namespace` and `resolveDir` mean the same. An `onLoad` that returns no `resolveDir` is not an error: imports are then looked up from the working directory.
 
 If you want to use Rollup/Vite-style plugins (`resolveId`/`load`/`transform`) as-is, wrap them with `vitePlugin()`.
 

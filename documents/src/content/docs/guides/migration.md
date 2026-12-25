@@ -115,21 +115,13 @@ const myPlugin = {
   },
 };
 
-// ZNTC 플러그인 — esbuild 스타일 동일 (namespace 대신 path prefix로 구분)
+// ZNTC 플러그인 — 그대로 동작합니다
 import type { ZntcPlugin } from '@zntc/core';
 
-const myPlugin: ZntcPlugin = {
-  name: 'my-plugin',
-  setup(build) {
-    build.onResolve({ filter: /^virtual:/ }, (args) => ({
-      path: '\0' + args.path,
-    }));
-    build.onLoad({ filter: /^\0virtual:/ }, (args) => ({
-      contents: 'export default 42',
-    }));
-  },
-};
+const zntcPlugin: ZntcPlugin = myPlugin;
 ```
+
+`namespace` 와 `resolveDir` 의 뜻도 같습니다. `onLoad` 가 `resolveDir` 을 돌려주지 않아도 오류가 아니며, 이때는 작업 폴더에서 import 를 찾습니다.
 
 Rollup/Vite 스타일 플러그인(`resolveId`/`load`/`transform`)을 그대로 쓰고 싶다면 `vitePlugin()` 래퍼로 감쌉니다.
 

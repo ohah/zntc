@@ -69,7 +69,14 @@ build.onResolve({ filter: /^virtual:settings$/ }, () => ({
 }));
 ```
 
-The `\0` prefix is an esbuild/Rollup convention for "not a real file". Because a NUL byte cannot appear in any real filesystem path, ZNTC's native resolver never even attempts an fs lookup — virtual IDs cannot accidentally collide with real files.
+A `namespace` works as in esbuild. A module is known by its `namespace` and `path`, and only an `onLoad` for the same `namespace` receives it.
+
+```typescript
+build.onResolve({ filter: /^virtual:settings$/ }, () => ({ path: "settings", namespace: "virtual" }));
+build.onLoad({ filter: /^settings$/, namespace: "virtual" }, () => ({ contents: "export const debug = true" }));
+```
+
+The `\0` prefix is a Rollup convention for "not a real file". Because a NUL byte cannot appear in any real filesystem path, ZNTC's native resolver never even attempts an fs lookup — virtual IDs cannot accidentally collide with real files.
 
 ### 3. `load` — synthesize module contents
 

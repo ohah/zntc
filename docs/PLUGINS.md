@@ -109,6 +109,25 @@ const result = await build({
 });
 ```
 
+**네임스페이스**: 파일이 아닌 모듈은 `onResolve`에서 `namespace`를 돌려줘 구분한다. 모듈은
+`namespace`와 `path`로 식별하므로, 같은 `path`라도 네임스페이스가 다르면 다른 모듈이다.
+
+```typescript
+build.onResolve({ filter: /^env:/ }, args => ({ path: args.path.slice(4), namespace: "env" }));
+build.onLoad({ filter: /.*/, namespace: "env" }, args => ({
+  contents: `export default ${JSON.stringify(process.env[args.path])}`,
+}));
+```
+
+- `onLoad`와 `onTransform`에 `namespace`를 적으면 그 네임스페이스의 모듈만 받는다. 적지 않으면 파일과
+  다른 네임스페이스를 모두 받고, `args.namespace`로 구분한다. 파일은 `"file"`이다. 디스크에서 읽는
+  플러그인은 `namespace: "file"`을 적는 것이 안전하다.
+- `onResolve`에 적으면 그 네임스페이스의 모듈 안에 있는 import만 받는다. 진입점은 `"file"`에 속한다.
+- 로더를 정하지 않으면 `js`로 읽는다. 내용을 돌려주는 `onLoad`가 없으면 빌드 오류다.
+- 모듈 안의 상대 경로와 패키지는 `onLoad`가 돌려준 `resolveDir`에서 찾는다. 없으면 `path`가 절대
+  경로일 때는 그 폴더, 아니면 작업 폴더에서 찾는다.
+- 출력, 소스맵, `vitePlugin()`에는 `env:PORT`처럼 `네임스페이스:경로`로 나온다.
+
 **제한사항**: `buildSync()`에서는 **async 플러그인 훅**이 미지원 (메인 스레드 데드락). sync 훅은 sync dispatcher 로 동작한다. async 훅이 필요하면 `build()` / `watch()`를 사용.
 
 ### 4단계: Vite/Rollup 호환 어댑터 ✅ 완료 (#992, #1004, #1007)

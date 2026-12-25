@@ -1742,9 +1742,20 @@ type PluginFailureResult = {
 
 export interface PluginBuild {
   onResolve(
-    options: { filter: RegExp },
-    callback: (args: { path: string; importer: string | null }) => HookResult<{
+    /** With `namespace`, only imports written in modules of that namespace. */
+    options: { filter: RegExp; namespace?: string },
+    callback: (args: {
+      path: string;
+      importer: string | null;
+      /** The namespace of the importer. `file` for files and entry points. */
+      namespace: string;
+      /** The folder that relative paths and packages are looked up from. */
+      resolveDir: string;
+    }) => HookResult<{
       path?: string;
+      /** The module is not a file but `path` within this namespace, and an `onLoad` has to
+       * supply it. The same `path` in another namespace is another module (esbuild-compatible). */
+      namespace?: string;
       /** Keep the import statement as-is — resolved at runtime (esbuild-compatible). */
       external?: boolean;
       /** Substitute the module with an empty object (`module.exports = {}`).
@@ -1755,18 +1766,27 @@ export interface PluginBuild {
     }>,
   ): void;
   onLoad(
-    options: { filter: RegExp },
-    callback: (args: { path: string }) => HookResult<{
+    /** With `namespace`, only modules of that namespace. `file` stands for files. */
+    options: { filter: RegExp; namespace?: string },
+    callback: (args: { path: string; namespace: string }) => HookResult<{
       contents: string | Uint8Array;
+      /** Defaults to `js` in a namespace. */
       loader?: string;
+      /** The folder the imports of this module are looked up from. Defaults to the folder of
+       * `path`, or to the working directory if `path` is not absolute. */
+      resolveDir?: string;
       map?: unknown;
       /** Rollup `ModuleInfo.meta` 호환 — getModuleInfo(id).meta 로 노출 (#1880 PR2). */
       meta?: Record<string, unknown>;
     }>,
   ): void;
   onTransform(
-    options: { filter: RegExp },
-    callback: (args: { code: string; path: string }) => HookResult<{ code: string; map?: unknown }>,
+    options: { filter: RegExp; namespace?: string },
+    callback: (args: {
+      code: string;
+      path: string;
+      namespace: string;
+    }) => HookResult<{ code: string; map?: unknown }>,
   ): void;
   onRenderChunk(
     options: { filter: RegExp },
@@ -2206,7 +2226,15 @@ function mapMaybePromise<T, U>(value: T | PromiseLike<T>, mapper: (value: T) => 
   return mapper(value);
 }
 
-type HookEntry = { pluginName: string; filter: RegExp; callback: (...args: any[]) => any };
+type HookOptions = { filter: RegExp; namespace?: string };
+type HookEntry = {
+  pluginName: string;
+  filter: RegExp;
+  namespace?: string;
+  callback: (...args: any[]) => any;
+};
+/** What a module is called towards plugins, and the plugin that put it into a namespace. */
+type ModuleName = { path: string; namespace: string; pluginName?: string };
 type PluginDispatcherLifecycle = {
   takeLifecycleFailures(): PluginFailureResult[];
   /** plugin hook 의 `this.warn(...)` 으로 수집된 경고를 꺼내 result.warnings 로 surfacing. */
@@ -2253,6 +2281,10 @@ type PluginRegistry = {
   pluginWarnings: Diagnostic[];
   /** plugin 이름별 context(`this` 바인딩) 캐시 — 한 빌드 동안 동일 plugin 은 같은 context 를 본다. */
   contexts: Map<string, RollupPluginContext>;
+  /** Modules outside the `file` namespace, by the id the native side knows them by. */
+  namespaced: Map<string, ModuleName>;
+  /** The `resolveDir` that `onLoad` returned, by module id. */
+  resolveDirs: Map<string, string>;
 };
 
 function collectPluginRegistry(plugins: ZntcPlugin[]): PluginRegistry {
@@ -2272,30 +2304,26 @@ function collectPluginRegistry(plugins: ZntcPlugin[]): PluginRegistry {
     lifecycleFailures: [],
     pluginWarnings: [],
     contexts: new Map(),
+    namespaced: new Map(),
+    resolveDirs: new Map(),
   };
 
   for (const plugin of plugins) {
+    const entry = (opts: HookOptions, callback: HookEntry['callback']): HookEntry => ({
+      pluginName: plugin.name,
+      filter: stripStatefulFilterFlags(opts.filter),
+      namespace: opts.namespace,
+      callback,
+    });
     const build: PluginBuild = {
       onResolve(opts, cb) {
-        registry.hooks.resolveId.push({
-          pluginName: plugin.name,
-          filter: stripStatefulFilterFlags(opts.filter),
-          callback: cb,
-        });
+        registry.hooks.resolveId.push(entry(opts, cb));
       },
       onLoad(opts, cb) {
-        registry.hooks.load.push({
-          pluginName: plugin.name,
-          filter: stripStatefulFilterFlags(opts.filter),
-          callback: cb,
-        });
+        registry.hooks.load.push(entry(opts, cb));
       },
       onTransform(opts, cb) {
-        registry.hooks.transform.push({
-          pluginName: plugin.name,
-          filter: stripStatefulFilterFlags(opts.filter),
-          callback: cb,
-        });
+        registry.hooks.transform.push(entry(opts, cb));
       },
       onRenderChunk(opts, cb) {
         registry.hooks.renderChunk.push({
@@ -2337,13 +2365,47 @@ function collectPluginRegistry(plugins: ZntcPlugin[]): PluginRegistry {
   return registry;
 }
 
-// hookName → { filter 대상, 콜백 인자 } 매핑
-const pluginArgBuilders: Record<string, (arg1: string, arg2: string | null) => [string, unknown]> =
-  {
-    resolveId: (arg1, arg2) => [arg1, { path: arg1, importer: arg2 }],
-    load: (arg1, _) => [arg1, { path: arg1 }],
-    renderChunk: (arg1, arg2) => [arg2 ?? '', { code: arg1, chunk: arg2 }],
-  };
+function moduleName(reg: PluginRegistry, id: string): ModuleName {
+  return reg.namespaced.get(id) ?? { path: id, namespace: 'file' };
+}
+
+function moduleId(name: ModuleName): string {
+  return name.namespace === 'file' ? name.path : `${name.namespace}:${name.path}`;
+}
+
+function moduleResolveDir(reg: PluginRegistry, id: string | null): string {
+  if (id === null) return process.cwd();
+  const { path } = moduleName(reg, id);
+  return reg.resolveDirs.get(id) ?? (isAbsolute(path) ? dirname(path) : process.cwd());
+}
+
+function hookMatches(hook: HookEntry, target: string, namespace: string): boolean {
+  return (!hook.namespace || hook.namespace === namespace) && hook.filter.test(target);
+}
+
+/** What an `onResolve` or `onLoad` callback returned, in the terms of the native side. */
+function nativeHookResult(
+  reg: PluginRegistry,
+  hookName: string,
+  pluginName: string,
+  id: string,
+  result: object,
+): object {
+  if (hookName === 'resolveId') {
+    const { path, namespace } = result as { path?: string; namespace?: string };
+    if (!path || !namespace || namespace === 'file') return result;
+    const name = { path, namespace, pluginName };
+    reg.namespaced.set(moduleId(name), name);
+    return { ...result, path: moduleId(name), virtual: true };
+  }
+  const { resolveDir, loader } = result as { resolveDir?: string; loader?: string };
+  if (resolveDir) reg.resolveDirs.set(id, resolve(resolveDir));
+  else reg.resolveDirs.delete(id);
+  if (!reg.namespaced.has(id)) {
+    return resolveDir ? { ...result, resolveDir: moduleResolveDir(reg, id) } : result;
+  }
+  return { ...result, loader: loader ?? 'js', resolveDir: moduleResolveDir(reg, id) };
+}
 
 /**
  * Dispatcher 가 한 번에 실행하고 싶은 plugin hook 호출 단위. generator 가 yield 하면
@@ -2564,11 +2626,15 @@ function* dispatchHook(
     // #1880 #3664 P1: transform chain 의 여러 plugin meta 를 deep merge(나중 plugin 우선, nested
     // 보존). 단일 결과로 native 에 전달 → Zig 가 load meta 와 다시 deep merge. transform 만 해당.
     let mergedMeta: Record<string, unknown> | undefined;
+    const name =
+      hookName === 'transform'
+        ? moduleName(reg, arg2 ?? '')
+        : { path: arg2 ?? '', namespace: 'file' };
     for (const h of hookList) {
-      if (!h.filter.test(arg2 ?? '')) continue;
+      if (!hookMatches(h, name.path, name.namespace)) continue;
       const cbArgs =
         hookName === 'transform'
-          ? { code: currentCode, path: arg2 }
+          ? { code: currentCode, path: name.path, namespace: name.namespace }
           : { code: currentCode, chunk: arg2 };
       const result = yield {
         callback: () => h.callback.call(getPluginContext(reg, h.pluginName), cbArgs),
@@ -2620,14 +2686,21 @@ function* dispatchHook(
   }
 
   // resolveId/load: 첫 번째 매칭 plugin 의 non-null 반환을 채택.
-  const hookList = reg.hooks[hookName];
-  if (!hookList) return null;
-  const buildArgs = pluginArgBuilders[hookName];
-  if (!buildArgs) return null;
-  const [filterTarget, cbArgs] = buildArgs(arg1 as string, arg2);
-  for (const h of hookList) {
-    if (!h.filter.test(filterTarget)) continue;
-    const fallbackFile = hookName === 'resolveId' ? arg2 : filterTarget;
+  if (hookName !== 'resolveId' && hookName !== 'load') return null;
+  const isLoad = hookName === 'load';
+  const fallbackFile = isLoad ? (arg1 as string) : arg2;
+  const subject = moduleName(reg, fallbackFile ?? '');
+  const path = isLoad ? subject.path : (arg1 as string);
+  const cbArgs = isLoad
+    ? { path, namespace: subject.namespace }
+    : {
+        path,
+        importer: arg2 === null ? null : subject.path,
+        namespace: subject.namespace,
+        resolveDir: moduleResolveDir(reg, arg2),
+      };
+  for (const h of reg.hooks[hookName]) {
+    if (!hookMatches(h, path, subject.namespace)) continue;
     const result = yield {
       callback: () => h.callback.call(getPluginContext(reg, h.pluginName), cbArgs),
       pluginName: h.pluginName,
@@ -2639,7 +2712,10 @@ function* dispatchHook(
       // #1880 PR2: meta object → JSON string. native parseJsResult 가 string 으로 수신.
       // meta 는 object 일 때만 직렬화(Rollup 호환 — primitive meta 무시) + circular/BigInt 등
       // JSON.stringify throw 는 plugin failure 로 정규화 (safeSerializeSourceMap 과 동일 정책).
-      let withMeta: unknown = result;
+      let withMeta: unknown =
+        typeof result === 'object'
+          ? nativeHookResult(reg, hookName, h.pluginName, fallbackFile ?? '', result)
+          : result;
       const rawMeta =
         typeof result === 'object' && result !== null
           ? (result as { meta?: unknown }).meta
@@ -2651,7 +2727,7 @@ function* dispatchHook(
         } catch (err) {
           return normalizePluginFailure(h.pluginName, hookName, err, fallbackFile);
         }
-        withMeta = { ...(result as object), meta: metaJson };
+        withMeta = { ...(withMeta as object), meta: metaJson };
       }
       if (hookName === 'load' && typeof withMeta === 'object' && 'map' in (withMeta as object)) {
         const r = safeSerializeSourceMap((withMeta as { map?: unknown }).map);
@@ -2663,6 +2739,10 @@ function* dispatchHook(
       }
       return withMeta;
     }
+  }
+  if (isLoad && subject.pluginName !== undefined) {
+    const message = 'no onLoad callback returned the contents of this module';
+    return normalizePluginFailure(subject.pluginName, hookName, message, fallbackFile);
   }
   return null;
 }
@@ -2824,7 +2904,7 @@ function arrayAliasToPlugin(
           // resolution 이라 plugin resolveId 를 다시 타지 않는다 (무한 재귀 없음).
           const nativeResolve = nativePorts(this)?.resolve;
           if (typeof nativeResolve === 'function') {
-            const resolved = nativeResolve(rewritten, args.importer ?? null);
+            const resolved = nativeResolve(rewritten, join(args.resolveDir, 'importer'));
             if (resolved?.id) return { path: resolved.id, external: resolved.external };
           }
           // resolver 주입이 없는 경로 (lifecycle hook 등) 에서는 치환만 적용한다.
@@ -4003,7 +4083,8 @@ export function vitePlugin(rollupPlugin: RollupPlugin): ZntcPlugin {
       if (resolveId) {
         build.onResolve({ filter: /.*/ }, function (this: RollupPluginContext, args) {
           forwardEmitContext(this, context);
-          const result = resolveId.call(context, args.path, args.importer);
+          const importer = args.importer && moduleId({ ...args, path: args.importer });
+          const result = resolveId.call(context, args.path, importer);
           return mapMaybePromise(result, (result) => {
             if (result == null) return null;
             if (typeof result === 'string') return { path: result };
@@ -4019,7 +4100,7 @@ export function vitePlugin(rollupPlugin: RollupPlugin): ZntcPlugin {
       if (load) {
         build.onLoad({ filter: /.*/ }, function (this: RollupPluginContext, args) {
           forwardEmitContext(this, context);
-          const result = load.call(context, args.path);
+          const result = load.call(context, moduleId(args));
           return mapMaybePromise(result, (result) => {
             if (result == null) return null;
             if (typeof result === 'string') return { contents: result };
@@ -4038,7 +4119,7 @@ export function vitePlugin(rollupPlugin: RollupPlugin): ZntcPlugin {
       if (transform) {
         build.onTransform({ filter: /.*/ }, function (this: RollupPluginContext, args) {
           forwardEmitContext(this, context);
-          const result = transform.call(context, args.code, args.path);
+          const result = transform.call(context, args.code, moduleId(args));
           return mapMaybePromise(result, (result) => {
             if (result == null) return null;
             if (typeof result === 'string') return { code: result };

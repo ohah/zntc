@@ -69,7 +69,14 @@ build.onResolve({ filter: /^virtual:settings$/ }, () => ({
 }));
 ```
 
-`\0` prefix 는 esbuild/Rollup 관례로 "실제 파일이 아닌 가상 ID" 를 의미합니다. NUL byte 는 어떤 파일 시스템 경로에도 등장할 수 없기에 ZNTC 의 native resolver 가 fs lookup 자체를 시도하지 않습니다 — 가상 ID 가 우연히 진짜 파일과 충돌할 위험이 없습니다.
+esbuild 처럼 `namespace` 로 구분할 수도 있습니다. 모듈은 `namespace` 와 `path` 로 식별하고, 같은 `namespace` 를 적은 `onLoad` 만 그 모듈을 받습니다.
+
+```typescript
+build.onResolve({ filter: /^virtual:settings$/ }, () => ({ path: "settings", namespace: "virtual" }));
+build.onLoad({ filter: /^settings$/, namespace: "virtual" }, () => ({ contents: "export const debug = true" }));
+```
+
+`\0` prefix 는 Rollup 관례로 "실제 파일이 아닌 가상 ID" 를 의미합니다. NUL byte 는 어떤 파일 시스템 경로에도 등장할 수 없기에 ZNTC 의 native resolver 가 fs lookup 자체를 시도하지 않습니다 — 가상 ID 가 우연히 진짜 파일과 충돌할 위험이 없습니다.
 
 ### 3. `load` — 모듈 본문 만들기
 

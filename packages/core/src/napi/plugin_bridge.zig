@@ -107,6 +107,10 @@ pub const NapiPlugin = struct {
         /// 빈 모듈로 처리 (Metro `{ type: 'empty' }`, webpack `false` 폴백 매핑용).
         /// resolveId가 `{ disabled: true }` 반환 시 ZNTC가 `module.exports = {}` 처리.
         is_disabled: bool = false,
+        /// The id names a module of a namespace, so no file is behind it.
+        is_virtual: bool = false,
+        /// onLoad: where the imports of the module are looked up.
+        resolve_dir: ?[]const u8 = null,
         code: ?[]const u8 = null,
         /// AST plugin: 제거할 디렉티브 이름
         strip_directive: ?[]const u8 = null,
@@ -182,6 +186,7 @@ pub const NapiPlugin = struct {
         }
         resp.is_external = getObjectBool(env, js_result, "external", false);
         resp.is_disabled = getObjectBool(env, js_result, "disabled", false);
+        resp.is_virtual = getObjectBool(env, js_result, "virtual", false);
         // plugin onLoad 의 `contents` — string / Uint8Array / Buffer 모두 받음. binary safe.
         // 빈 string 도 의도적 (loader: 'empty' 등) — allow empty.
         if (getObjectBytes(env, js_result, "contents", native_alloc)) |contents| {
@@ -241,6 +246,7 @@ pub const NapiPlugin = struct {
                     resp.loader_module_type = parsed_loader.module_type;
                 }
             }
+            resp.resolve_dir = getObjectString(env, js_result, "resolveDir", native_alloc);
         }
         return resp;
     }
@@ -250,6 +256,7 @@ pub const NapiPlugin = struct {
     /// 개별 hook 에서 필드별 defer 를 늘어놓을 때 빠뜨리기 쉬운 leak 를 한 곳에서 막는다.
     fn freeResponseFields(resp: PluginResponse) void {
         if (resp.resolved_path) |s| native_alloc.free(s);
+        if (resp.resolve_dir) |s| native_alloc.free(s);
         if (resp.code) |s| native_alloc.free(s);
         if (resp.strip_directive) |s| native_alloc.free(s);
         if (resp.trailing_code) |tc| {
@@ -807,7 +814,7 @@ fn NapiPluginAdapter(comptime Self: type) type {
                 // 격상해 plugin 의 load hook 이 본문을 채울 때까지 그래프에 등록만 한다.
                 // (#3022 — vue/svelte SFC 의 `\0plugin-vue:...` 및 `?vue&type=style&lang.css`)
                 // 술어는 graph/plugins.zig 와 동일 — 한 곳에서만 정의 (drift 방지).
-                if (graph_plugins_mod.isPluginVirtualId(path)) {
+                if (resp.is_virtual or graph_plugins_mod.isPluginVirtualId(path)) {
                     return try buildOwnedVirtual(alloc, path);
                 }
                 return try buildOwnedFile(alloc, path);
@@ -833,7 +840,8 @@ fn NapiPluginAdapter(comptime Self: type) type {
             const meta_dup: ?[]const u8 = if (resp.meta) |m| (alloc.dupe(u8, m) catch return error.OutOfMemory) else null;
             // syntheticNamedExports 도 동일하게 parse_arena 로 dupe (#3664 P2).
             const synth_dup: ?[]const u8 = if (resp.synthetic_named_exports) |s| (alloc.dupe(u8, s) catch return error.OutOfMemory) else null;
-            return .{ .contents = contents, .loader = resp.loader_override, .module_type = resp.loader_module_type, .meta = meta_dup, .synthetic_named_exports = synth_dup };
+            const resolve_dir = if (resp.resolve_dir) |dir| try alloc.dupe(u8, dir) else null;
+            return .{ .contents = contents, .loader = resp.loader_override, .module_type = resp.loader_module_type, .resolve_dir = resolve_dir, .meta = meta_dup, .synthetic_named_exports = synth_dup };
         }
 
         fn pluginTransform(
