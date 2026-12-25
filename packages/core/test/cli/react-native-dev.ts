@@ -82,7 +82,7 @@ describe('CLI: dev --platform=react-native (#2605 PR #J)', () => {
       });
       const { stack, codeFrame } = await response.json();
       expect(stack[0].file).toEndWith('/plain/index.ios.js');
-      expect(codeFrame.content).toBe('console.log("for ios");');
+      expect(codeFrame.content).toBe('> 1 | console.log("for ios");\n    | ^');
 
       const second = runCli(['dev', '--platform=react-native', `--port=${port}`], { cwd: root });
       expect(second.stdout).toContain(`already runs on port ${port}`);

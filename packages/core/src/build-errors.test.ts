@@ -14,6 +14,8 @@ test('no other file writes the place of an error', () => {
     'core/bin/verify.mjs',
     // The place inside the message of a plugin, next to the one of the diagnostic.
     'core/index.ts:pluginFailureText',
+    // The form in which LogBox of React Native recognizes a syntax error.
+    'react-native/src/metro-hmr-adapter.ts:formatBuildError',
   ]);
   const found: string[] = [];
   for (const root of [
