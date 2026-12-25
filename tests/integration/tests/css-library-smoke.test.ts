@@ -211,7 +211,8 @@ describe.skipIf(!hasEmotionReact)('CSS Library Smoke — @emotion/react', () => 
     // emotion 은 react 만 쓰므로 `var MyLib = ((React) => {` + `})(React);` 패턴.
     // (react-dom import 가 없으면 globals 매핑이 있어도 factory 에서 생략)
     expect(js).toMatch(/var MyLib = \(\(React\)? (?:=>|\)\s*=>)/);
-    expect(js).toMatch(/\}\)\(React[^)]*\);\s*$/);
+    // 그 뒤, 파일 끝에는 react-is 의 라이선스 주석이 남는다.
+    expect(js).toMatch(/\}\)\(React[^)]*\);\s*\/\*\* @license React [\s\S]*\*\/\s*$/);
     expect(js.length).toBeGreaterThan(10000);
   });
 });
