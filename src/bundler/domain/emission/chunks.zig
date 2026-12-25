@@ -240,16 +240,53 @@ fn synchronousExportRead(a: std.mem.Allocator, l: *const Linker, module: *const 
     // FinalExports resolves ambiguity. Match the exact resolved binding through
     // a real direct star edge; do not fabricate an edge to a transitive owner.
     const wanted = l.resolveExportChainUncached(module.index, exported) orelse return error.InvalidSynchronousModuleExport;
-    for (module.export_bindings) |binding| {
-        if (binding.kind != .re_export_star) continue;
-        const record_index = binding.import_record_index orelse return error.InvalidSynchronousModuleExport;
-        if (record_index >= module.import_records.len) return error.InvalidSynchronousModuleExport;
-        const target = module.import_records[record_index].resolved;
-        const candidate = l.resolveExportChainUncached(target, exported) orelse continue;
-        if (candidate.module_index == wanted.module_index and std.mem.eql(u8, candidate.export_name, wanted.export_name))
-            return synchronousMember(a, environment, dependencies, target, exported);
+    const target = try nearestStarSource(a, l.graph, module, exported, wanted) orelse return error.InvalidSynchronousModuleExport;
+    return synchronousMember(a, environment, dependencies, target, exported);
+}
+
+/// The `export *` of `module` with the shortest way to the module that owns `exported`.
+/// Every file on the way picks its own source like this. In a cycle any other choice can lead
+/// back to a file that is already being read.
+fn nearestStarSource(a: std.mem.Allocator, graph: *const ModuleGraph, module: *const Module, exported: []const u8, wanted: @import("../analysis/analysis_links.zig").SymbolRef) !?ModuleIndex {
+    const Step = struct { source: ModuleIndex, module: ModuleIndex, name: []const u8 };
+    var steps: std.ArrayList(Step) = .empty;
+    defer steps.deinit(a);
+    var seen: std.HashMapUnmanaged(@import("../symbol/symbol.zig").ExportKey, void, @import("../symbol/symbol.zig").ExportKeyContext, 80) = .empty;
+    defer seen.deinit(a);
+    var next: usize = 0;
+    var current = module;
+    var name = exported;
+    var source: ?ModuleIndex = null;
+    while (true) {
+        const explicit = current.findExportBinding(name);
+        for (current.export_bindings) |*binding| {
+            if (explicit) |known| if (known != binding) continue;
+            if (explicit == null and binding.kind != .re_export_star) continue;
+            var record = binding.import_record_index;
+            var wanted_name = if (binding.kind == .re_export) binding.local_name else name;
+            // `import { x } from ...; export { x };`
+            if (binding.kind == .local) for (current.import_bindings) |imported| {
+                if (imported.kind == .namespace or !@import("../symbol/canonical_export.zig").sameImportedSourceLocal(current, binding.*, imported)) continue;
+                record = imported.import_record_index;
+                wanted_name = imported.imported_name;
+                break;
+            };
+            const record_index = record orelse continue;
+            if (record_index >= current.import_records.len) return error.InvalidSynchronousModuleExport;
+            const target = current.import_records[record_index].resolved;
+            if (target.isNone()) continue;
+            if ((try seen.getOrPut(a, .{ .module_index = target.toU32(), .name = wanted_name })).found_existing) continue;
+            const first = source orelse target;
+            if (target == wanted.module_index and std.mem.eql(u8, wanted_name, wanted.export_name)) return first;
+            try steps.append(a, .{ .source = first, .module = target, .name = wanted_name });
+        }
+        if (next == steps.items.len) return null;
+        const step = steps.items[next];
+        next += 1;
+        current = graph.getModule(step.module) orelse return error.InvalidSynchronousModuleExport;
+        name = step.name;
+        source = step.source;
     }
-    return error.InvalidSynchronousModuleExport;
 }
 
 const PhysicalChunkImports = struct {

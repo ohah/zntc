@@ -2383,6 +2383,8 @@ pub fn buildFinalExports(
     try entries.ensureTotalCapacityPrecise(self.allocator, pairs.items.len);
     for (pairs.items) |*p| {
         if (exportProviderDropped(self, module_index, p.exported)) continue;
+        // 두 `export *` 가 서로 다른 값을 같은 이름으로 주면 그 이름은 export 되지 않는다.
+        if (self.isAmbiguousStarExport(@fromBackingInt(module_index), p.exported)) continue;
         // owned=true 는 buildInlineObjectStr 가 만든 namespace inline literal.
         // ownership 을 caller 의 owned_rename_values 로 이전해 LinkingMetadata.deinit
         // 시 free 되도록 — entries 의 .local 은 그 slice 를 borrow.

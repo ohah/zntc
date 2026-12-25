@@ -49,6 +49,27 @@ const cases: Record<string, { files: Record<string, string>; read: string; expec
     read: 'console.log(m.x.k, m.show());',
     expected: '5 private',
   },
+  // 어느 쪽인지 정할 수 없는 이름은 export 되지 않는다. 같은 값에 두 길로 닿는 것은 괜찮다.
+  'two files with the same name': {
+    files: {
+      'index.js': "export * from './a.js'; export * from './b.js'; export * from './again.js';",
+      'a.js': `${source} export const both = 'a';`,
+      'b.js': "export const both = 'b'; export const b = 2;",
+      'again.js': "export { x } from './a.js';",
+    },
+    read: "console.log('both' in m, m.x.k, m.b);",
+    expected: 'false 5 2',
+  },
+  'files that import each other': {
+    files: {
+      'index.js': "export * from './b.js'; export const own = 1;",
+      'b.js':
+        "export * from './index.js'; export * from './a.js'; import * as whole from './index.js'; export const b = () => whole.own + whole.x.k;",
+      'a.js': source,
+    },
+    read: 'm.inc(); console.log(m.x.k, m.n, m.own, m.b());',
+    expected: '5 2 1 6',
+  },
   'the file uses the names as well': {
     files: {
       'index.js':
