@@ -498,7 +498,7 @@ pub const Transformer = struct {
     /// Creator records consumed by takeDeclaration; active lifecycle stays empty.
     completed_static_class_captures: std.AutoHashMapUnmanaged(u32, @import("static_class_capture.zig").Capture) = .empty,
     pending_static_initializer_transfers: std.ArrayList(@import("class_strict_context.zig").PendingInitializer) = .empty,
-    static_initializer_temps: ?@import("class_strict_context.zig").InitializerTemps = null,
+    initializer_temps: ?@import("class_strict_context.zig").InitializerTemps = null,
     /// Manual generator operation collection carries lexical insertion context
     /// separately from `current_scope`, which remains the visitor's source scope.
     generator_operation_scope: ScopeId = .none,

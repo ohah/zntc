@@ -138,7 +138,7 @@ pub fn ES2020(comptime Transformer: type) type {
             }
 
             if (self.syntheticTempOutputScopeIsDeferred(self.current_scope)) return null;
-            return .{ .reservation_scope = self.current_scope, .reference_scope = self.current_scope };
+            return .{ .reservation_scope = @import("class_strict_context.zig").temporaryScope(self), .reference_scope = self.current_scope };
         }
 
         fn functionOwnerForScope(self: *Transformer, scope: ScopeId) ?NodeIndex {

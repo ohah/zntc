@@ -817,15 +817,24 @@ pub fn trackKnownHoistedComputedKeyRef(self: anytype, key: NodeIndex, scope: Sco
     _ = try trackKnownHoistedTempRef(self, ref, scope, .{ .read = true });
 }
 
+/// The variable of a field initializer is declared further out than the constructor it runs in,
+/// and no function in between may hide it.
 fn collidesWithCurrentVarScopeSymbol(self: anytype, name: []const u8) bool {
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     const scope_maps = if (self.semantic_editor) |*editor| editor.scope_maps.items else self.scope_maps;
     var scope = self.current_scope;
+    const last: ?@import("../semantic/scope.zig").ScopeId = if (self.semantic_edit_enabled and self.initializer_temps != null and !scope.isNone())
+        @import("class_strict_context.zig").temporaryScope(self)
+    else
+        null;
     var hops: usize = 0;
     while (!scope.isNone() and hops < scopes.len) : (hops += 1) {
         const idx = scope.toIndex();
         if (idx >= scopes.len or idx >= scope_maps.len) return false;
-        if (scopes[idx].kind.isVarScope()) return scope_maps[idx].contains(name);
+        if (scopes[idx].kind.isVarScope()) {
+            if (scope_maps[idx].contains(name)) return true;
+            if (last == null or scope == last.?) return false;
+        }
         scope = scopes[idx].parent;
     }
     return false;

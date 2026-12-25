@@ -1096,9 +1096,9 @@ pub fn Members(comptime Transformer: type) type {
             }
             self.current_scope = output_scope;
             defer self.current_scope = source_scope;
-            const saved_temps = self.static_initializer_temps;
-            defer self.static_initializer_temps = saved_temps;
-            self.static_initializer_temps = @import("../class_strict_context.zig").initializerTemps(self, output_scope, null);
+            const saved_temps = self.initializer_temps;
+            defer self.initializer_temps = saved_temps;
+            self.initializer_temps = @import("../class_strict_context.zig").initializerTemps(self, output_scope, null);
             const static_ctx = try es_helpers.enterStaticInitContext(self, class_name_span);
             defer es_helpers.leaveStaticInitContext(self, static_ctx);
             return buildStaticFieldDefineProperty(self, obj, key_idx, init_idx, span);

@@ -719,6 +719,9 @@ pub fn ES2022(comptime Transformer: type) type {
                             const saved_scope = self.current_scope;
                             self.current_scope = constructor_scope;
                             defer self.current_scope = saved_scope;
+                            const saved_temps = self.initializer_temps;
+                            defer self.initializer_temps = saved_temps;
+                            self.initializer_temps = @import("class_strict_context.zig").initializerTemps(self, constructor_scope, saved_scope);
                             break :blk try buildPrivateFieldSetInit(self, fm, fi, span, source_class_scope);
                         };
                         try ctor_init_stmts.append(self.allocator, init_stmt);
@@ -786,6 +789,9 @@ pub fn ES2022(comptime Transformer: type) type {
                                     const saved_scope = self.current_scope;
                                     self.current_scope = constructor_scope;
                                     defer self.current_scope = saved_scope;
+                                    const saved_temps = self.initializer_temps;
+                                    defer self.initializer_temps = saved_temps;
+                                    self.initializer_temps = @import("class_strict_context.zig").initializerTemps(self, constructor_scope, saved_scope);
                                     break :blk try buildPublicFieldSetInit(self, key, key_ref, init_val, name_ref, span, source_class_scope);
                                 };
                                 try ctor_init_stmts.append(self.allocator, init_stmt);

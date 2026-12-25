@@ -61,19 +61,24 @@ pub fn moveSourceReferences(self: anytype, root: NodeIndex, source: ScopeId, pre
     return moveSourceReferencesIntoFactory(self, root, source, previous_output, target, null);
 }
 
-/// A static initializer runs in a generated function, but the temporaries its
-/// lowering allocates are declared with those of the code around the class.
+/// A field initializer runs in a generated function or in the constructor, but the
+/// temporaries its lowering allocates are declared with those of the code around the class.
 pub const InitializerTemps = struct { function: ScopeId, owner: ScopeId };
 
 /// For code moved into `function`, which was generated inside `outer`.
 pub fn initializerTemps(self: anytype, function: ScopeId, outer: ?ScopeId) ?InitializerTemps {
     if (!self.semantic_edit_enabled) return null;
-    return .{ .function = function, .owner = self.nearestVarScope(outer orelse self.outputScopeParent(function)) };
+    // The class can stand in the initializer of another one.
+    return .{ .function = function, .owner = temporaryScopeOf(self, outer orelse self.outputScopeParent(function)) };
 }
 
 pub fn temporaryScope(self: anytype) ScopeId {
-    const nearest = self.nearestVarScope(self.current_scope);
-    const moved: InitializerTemps = self.static_initializer_temps orelse return nearest;
+    return temporaryScopeOf(self, self.current_scope);
+}
+
+pub fn temporaryScopeOf(self: anytype, scope: ScopeId) ScopeId {
+    const nearest = self.nearestVarScope(scope);
+    const moved: InitializerTemps = self.initializer_temps orelse return nearest;
     return if (nearest == moved.function) moved.owner else nearest;
 }
 
@@ -225,9 +230,9 @@ pub fn visitInitializer(self: anytype, source: NodeIndex, class_scope: ScopeId, 
         const saved_scope = self.current_scope;
         self.current_scope = output_scope;
         defer self.current_scope = saved_scope;
-        const saved_temps = self.static_initializer_temps;
-        defer self.static_initializer_temps = saved_temps;
-        self.static_initializer_temps = initializerTemps(self, output_scope, null);
+        const saved_temps = self.initializer_temps;
+        defer self.initializer_temps = saved_temps;
+        self.initializer_temps = initializerTemps(self, output_scope, null);
         return self.visitNode(source);
     }
     const span = self.ast.getNode(source).span;
@@ -250,9 +255,9 @@ pub fn visitInitializer(self: anytype, source: NodeIndex, class_scope: ScopeId, 
     const saved_scope = self.current_scope;
     self.current_scope = factory_scope;
     defer self.current_scope = saved_scope;
-    const saved_temps = self.static_initializer_temps;
-    defer self.static_initializer_temps = saved_temps;
-    self.static_initializer_temps = initializerTemps(self, factory_scope, output_scope);
+    const saved_temps = self.initializer_temps;
+    defer self.initializer_temps = saved_temps;
+    self.initializer_temps = initializerTemps(self, factory_scope, output_scope);
     const pending_top = self.pending_nodes.items.len;
     defer self.pending_nodes.shrinkRetainingCapacity(pending_top);
     const trailing_top = self.trailing_nodes.items.len;

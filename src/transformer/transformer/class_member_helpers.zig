@@ -367,6 +367,10 @@ pub fn classifyPropertyDefinition(
                 try @import("../class_strict_context.zig").moveSourceReferences(self, init_idx, saved_initializer_scope, saved_initializer_scope, ctx.field_initializer_plan.scope);
                 self.current_scope = ctx.field_initializer_plan.scope;
             }
+            const saved_temps = self.initializer_temps;
+            defer self.initializer_temps = saved_temps;
+            if (!ctx.field_initializer_plan.scope.isNone())
+                self.initializer_temps = @import("../class_strict_context.zig").initializerTemps(self, ctx.field_initializer_plan.scope, saved_initializer_scope);
             const field_capture_env = if (!ctx.field_initializer_plan.scope.isNone() and self.options.unsupported.arrow and !self.options.unsupported.class)
                 es_helpers.pushArrowEnv(self)
             else

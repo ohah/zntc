@@ -3291,7 +3291,7 @@ pub fn reserveSyntheticTempIdentityForReference(
     if (parameter_output_scope == null and syntheticTempOutputScopeIsDeferred(self, reference_scope)) return null;
 
     const output_scope = parameter_output_scope orelse reference_scope;
-    const symbol_id = try reserveSyntheticTempSymbolInScope(self, name_span, declaration_span, output_scope) orelse return null;
+    const symbol_id = try reserveSyntheticTempSymbolInScope(self, name_span, declaration_span, @import("../class_strict_context.zig").temporaryScopeOf(self, output_scope)) orelse return null;
     return .{ .symbol_id = symbol_id, .reference_scope = output_scope };
 }
 
