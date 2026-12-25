@@ -7,10 +7,12 @@ pub const default_prefixes: []const []const u8 = &.{ "VITE_", "ZNTC_" };
 pub const EnvMap = std.StringArrayHashMapUnmanaged([]const u8);
 
 /// Translate a raw CLI or app option into the prefix used by URLs and BASE_URL.
-/// The empty output for "." is already resolved and must never be parsed again.
-pub fn normalizeBase(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
-    if (raw.len == 0) return allocator.dupe(u8, "/");
-    if (std.mem.eql(u8, raw, ".")) return allocator.dupe(u8, "");
+/// The empty output for "." and "./" is already resolved and must never be parsed again.
+pub fn normalizeBase(allocator: std.mem.Allocator, option: []const u8) ![]const u8 {
+    if (option.len == 0) return allocator.dupe(u8, "/");
+    var raw = option;
+    while (std.mem.startsWith(u8, raw, "./")) raw = raw[2..];
+    if (raw.len == 0 or std.mem.eql(u8, raw, ".")) return allocator.dupe(u8, "");
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     if (raw[0] != '/') try out.append(allocator, '/');

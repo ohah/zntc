@@ -42,6 +42,7 @@ for (const bin of ['zig', 'js'] as const) {
       try {
         for (const [raw, base] of [
           ['.', ''],
+          ['./', ''],
           ['/', '/'],
           ['demo', '/demo/'],
           ['/demo/', '/demo/'],
@@ -100,6 +101,7 @@ async function poll(url: string, marker: string) {
 
 for (const [bin, raw, configured] of [
   ['zig', '.', false],
+  ['zig', './', false],
   ['zig', 'demo', false],
   ['js', '.', false],
   ['js', 'demo', false],
@@ -110,7 +112,7 @@ for (const [bin, raw, configured] of [
     async () => {
       const port = await findFreePort();
       const fx = await createFixture(files);
-      const base = raw === '.' ? '' : '/demo/';
+      const base = raw.startsWith('.') ? '' : '/demo/';
       if (configured) {
         writeFileSync(join(fx.dir, 'zntc.config.json'), JSON.stringify({ publicPath: base }));
         writeFileSync(

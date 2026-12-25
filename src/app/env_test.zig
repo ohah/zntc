@@ -95,7 +95,10 @@ test "app env builds separate JS and HTML views in one pass and cleans up on all
 
 test "app env URL prefix and HTML use the same builtins as the JS object" {
     const t = std.testing;
-    for ([_][]const u8{ "", ".", "/", "app", "/app", "app/", "/app/" }, [_][]const u8{ "/", "", "/", "/app/", "/app/", "/app/", "/app/" }) |raw, expected| {
+    for (
+        [_][]const u8{ "", ".", "./", "././", "/", "app", "/app", "app/", "/app/", "./app", "./app/" },
+        [_][]const u8{ "/", "", "", "", "/", "/app/", "/app/", "/app/", "/app/", "/app/", "/app/" },
+    ) |raw, expected| {
         const base = try env.normalizeBase(t.allocator, raw);
         defer t.allocator.free(base);
         try t.expectEqualStrings(expected, base);

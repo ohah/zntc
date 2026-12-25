@@ -289,7 +289,7 @@ console.log(import.meta.env.BASE_URL); // --base / publicPath 기반 URL
 ```
 
 앱 빌드와 개발 서버에서 기본 URL은 `/`이다. `--base demo`와 `--base /demo/`는 모두
-`/demo/`로 정규화한다. `--base .`을 지정하면 HTML과 CSS의 자산 경로는 상대 경로가 되고
+`/demo/`로 정규화한다. `--base .`이나 `--base ./`를 지정하면 HTML과 CSS의 자산 경로는 상대 경로가 되고
 `%BASE_URL%`과 `import.meta.env.BASE_URL`은 빈 문자열이 된다.
 `envToDefine`을 직접 호출하는 경우에는 전달한 URL을 그대로 사용한다.
 
