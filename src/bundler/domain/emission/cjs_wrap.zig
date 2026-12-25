@@ -211,7 +211,7 @@ pub fn emitCjsWrapperWithFactoryName(
         try buf.appendSlice(allocator, " = ");
         try buf.appendSlice(allocator, factory_name);
         try buf.appendSlice(allocator, "({\n\t");
-        try rt.appendWrapperMemberHeader(&buf, allocator, std.fs.path.basename(module.path), "exports, module", false, syn.shorthand, false);
+        try rt.appendWrapperMemberHeader(&buf, allocator, module.wrapperId(), "exports, module", false, syn.shorthand, false);
         try buf.appendSlice(allocator, "\nmodule.exports=");
         try buf.appendSlice(allocator, source);
         try buf.appendSlice(allocator, ";\n\t}\n});\n");
