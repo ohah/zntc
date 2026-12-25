@@ -72,7 +72,8 @@ export function parseRequestUrl(
   req: IncomingMessage,
   fallbackHost: string,
   fallbackPort: number,
+  protocol: 'http' | 'https' = 'http',
 ): URL {
   const hostHeader = req.headers.host || `${fallbackHost}:${fallbackPort}`;
-  return new URL(req.url || '/', `http://${hostHeader}`);
+  return new URL(req.url || '/', `${protocol}://${hostHeader}`);
 }

@@ -402,6 +402,7 @@ zntc dev --platform=react-native --rn-platform=ios index.js \
 - With `--rn-platform` that platform is built while the server starts. Without it, a platform is built when an app first asks for it.
 - The port comes from `--port`, `server.port` in the config, the `RCT_METRO_PORT` environment variable, or is 8081. If a server of the same project already runs there, the command says so and ends. A port that something else uses is an error.
 - The default address is `localhost`, which only this machine can reach. Pass `--host=0.0.0.0` for a real device on the same Wi-Fi.
+- With `--certfile <path> --keyfile <path>` (PEM) the server speaks https. The app has to trust the certificate.
 
 Endpoints (Metro-compatible):
 

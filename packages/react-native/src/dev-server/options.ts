@@ -11,6 +11,8 @@ export interface RnDevServerOptions {
   port: number;
   /** Address to listen on. Empty for every interface, so that devices in the network connect. */
   host: string;
+  /** Certificate and private key in PEM format. The server speaks https with them. */
+  https?: { cert: string; key: string };
   /** Builds `bundle.rnPlatform` before the first request. Off, a platform waits for its app. */
   prebuild: boolean;
   /** Asset resolution 의 fallback (monorepo / pnpm / bun 의 .bun 디렉토리 등). */
@@ -37,6 +39,7 @@ export function buildRnDevServerOptions(input: RnDevServerOptionsInput): RnDevSe
     bundle: input.bundle,
     port: input.port ?? 8081,
     host: input.host ?? 'localhost',
+    https: input.https,
     prebuild: input.prebuild ?? true,
     nodeModulesPaths: input.nodeModulesPaths ?? [],
     enhanceMiddleware: input.enhanceMiddleware,

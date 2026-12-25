@@ -68,6 +68,8 @@ export function resolveDevMiddlewarePath(projectRoot: string): string | null {
 
 export interface LoadDevMiddlewareOptions {
   port: number;
+  /** The server speaks https. */
+  https?: boolean;
   projectRoot: string;
 }
 
@@ -95,7 +97,7 @@ export async function loadDevMiddleware(
       }) => DevMiddleware;
     };
     return mod.createDevMiddleware({
-      serverBaseUrl: `http://localhost:${options.port}`,
+      serverBaseUrl: `${options.https ? 'https' : 'http'}://localhost:${options.port}`,
       projectRoot: options.projectRoot,
       logger: {
         info: () => {},

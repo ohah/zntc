@@ -14,6 +14,7 @@ import {
   CLI,
   RUNTIME,
   findFreePort,
+  execSync,
   spawn,
   occupyPort,
   stopSpawnedProcess,
@@ -99,6 +100,32 @@ describe('CLI: dev --platform=react-native (#2605 PR #J)', () => {
       await stopSpawnedProcess(proc);
     }
   });
+
+  test('speaks https with a certificate, also in the links of the bundle', async () => {
+    const root = join(dir, 'https');
+    mkdirSync(root);
+    writeFileSync(join(root, 'index.js'), '1;');
+    execSync(
+      'openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 1 -nodes -subj "/CN=localhost" 2>/dev/null',
+      { cwd: root },
+    );
+    const port = await findFreePort();
+    const tls = ['--certfile', 'cert.pem', '--keyfile', 'key.pem'];
+    const proc = startPlain(root, port, ...tls);
+    try {
+      await waitForServer(port, 100, 100, 'https');
+      const response = await fetch(`https://localhost:${port}/index.bundle?platform=ios`, {
+        tls: { rejectUnauthorized: false },
+      } as RequestInit);
+      const bundle = await response.text();
+      expect(bundle).toContain(`//# sourceMappingURL=https://localhost:${port}/index.map`);
+      expect(bundle).toContain(`//# sourceURL=https://localhost:${port}/index.bundle`);
+      const second = ['dev', '--platform=react-native', `--port=${port}`, ...tls];
+      expect(runCli(second, { cwd: root }).stdout).toContain('already runs on port');
+    } finally {
+      await stopSpawnedProcess(proc);
+    }
+  }, 20000);
 
   test('a port that something else uses is an error', async () => {
     const port = await findFreePort();

@@ -10,7 +10,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
 import { createServer, get } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer as createHttpsServer, get as getHttps } from 'node:https';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -1199,14 +1199,18 @@ async function runRnBundle(opts, config) {
 }
 
 /** Who answers on the port. Binding does not tell: another address of it may still be free. */
-function findPortOwner({ port, bundle }) {
+function findPortOwner({ port, https, bundle }) {
+  const address = { host: 'localhost', port, path: '/status', timeout: 2000 };
   return new Promise((done) => {
-    const request = get({ host: 'localhost', port, path: '/status', timeout: 2000 }, (response) => {
-      response.resume();
-      const root = response.headers['x-react-native-project-root'];
-      if (root === bundle.projectRoot) done('this project');
-      else done(root ? `the dev server of ${root}` : 'another process');
-    });
+    const request = (https ? getHttps : get)(
+      { ...address, rejectUnauthorized: false },
+      (response) => {
+        response.resume();
+        const root = response.headers['x-react-native-project-root'];
+        if (root === bundle.projectRoot) done('this project');
+        else done(root ? `the dev server of ${root}` : 'another process');
+      },
+    );
     request.on('timeout', () => request.destroy(new Error('timeout')));
     request.on('error', ({ code }) => {
       done(code === 'ECONNREFUSED' || code === 'EADDRNOTAVAIL' ? undefined : 'another process');

@@ -2,7 +2,7 @@
 // 별도 module 로 분리해 단위 테스트가 zntc.mjs 의 entry main() 트리거 없이
 // helper 만 import 가능.
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 /**
@@ -245,6 +245,10 @@ export function buildRnDevServerInput(opts, config) {
     // `run-ios` and `run-android` pass the port of the app in this variable.
     port: opts.port ?? server.port ?? (Number(process.env.RCT_METRO_PORT) || 8081),
     host: opts.host ?? server.host ?? 'localhost',
+    https:
+      opts.certfile && opts.keyfile
+        ? { cert: readFileSync(opts.certfile, 'utf8'), key: readFileSync(opts.keyfile, 'utf8') }
+        : undefined,
     // Without a chosen platform every app that connects gets its own build, and nothing else.
     prebuild: opts.rnPlatform !== undefined,
     nodeModulesPaths: resolver.nodeModulesPaths ?? [],

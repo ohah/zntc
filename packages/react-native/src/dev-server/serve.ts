@@ -2,6 +2,9 @@
 // 가 RnDevServerOptions 만 만들면 cli-server-api / dev-middleware 부가 lazy
 // 로드 + per-platform watch + HMR bridge + terminal actions 까지 자동 통합.
 
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+
 import { formatErrors } from '@zntc/core';
 
 import {
@@ -80,7 +83,11 @@ export async function serveRn(
       host: options.host || 'localhost',
       projectRoot: options.bundle.projectRoot,
     }),
-    loadDevMiddleware({ port: options.port, projectRoot: options.bundle.projectRoot }),
+    loadDevMiddleware({
+      port: options.port,
+      https: options.https !== undefined,
+      projectRoot: options.bundle.projectRoot,
+    }),
   ]);
 
   const broadcast: Broadcast = cliServerApi?.broadcast ?? makeNoopBroadcast();
@@ -147,15 +154,17 @@ export async function serveRn(
       onDevMenu: () => broadcast('devMenu'),
       onOpenDevTools: () => {
         // 5s timeout — dev-middleware 미설치/hang 시 무한 대기 회피.
-        fetch(`${httpHandle.url}/open-debugger`, {
-          method: 'POST',
-          signal: AbortSignal.timeout(5000),
-        }).catch((err) => {
-          logError(
-            `Failed to open DevTools: ${(err as Error).message ?? err}. ` +
-              `'@react-native/dev-middleware' peer dependency 설치 확인.`,
-          );
-        });
+        const signal = AbortSignal.timeout(5000);
+        const init = { method: 'POST', signal, rejectUnauthorized: false }; // our own certificate
+        const request = options.https ? httpsRequest : httpRequest;
+        request(`${httpHandle.url}/open-debugger`, init, (response) => response.resume())
+          .on('error', (err) => {
+            logError(
+              `Failed to open DevTools: ${err.message}. ` +
+                `'@react-native/dev-middleware' peer dependency 설치 확인.`,
+            );
+          })
+          .end();
       },
       onClearCache: () => {
         for (const state of platforms.platforms.values()) {

@@ -66,10 +66,10 @@ export async function handleBundleRequest(
 
   // sourceURL = jscSafeUrl 형태 (Hermes 가 source map 매칭 시 jscSafe URL 기대).
   const host = req.headers.host || `localhost:${port}`;
-  const fullUrl = `http://${host}${url.pathname}${url.search}${url.hash || ''}`;
+  const fullUrl = `${url.protocol}//${host}${url.pathname}${url.search}${url.hash || ''}`;
   const bundleUrl = jscSafeUrl.toJscSafeUrl(fullUrl);
   const mapPathname = url.pathname.replace(/\.bundle(\.js)?$/, '.map');
-  const mapUrl = `http://${host}${mapPathname}${url.search}`;
+  const mapUrl = `${url.protocol}//${host}${mapPathname}${url.search}`;
   const bundle = `${state.bundle}\n//# sourceMappingURL=${mapUrl}\n//# sourceURL=${bundleUrl}`;
 
   if (req.headers.accept === 'multipart/mixed') {

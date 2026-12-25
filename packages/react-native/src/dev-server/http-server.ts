@@ -3,6 +3,7 @@
 // enhanceMiddleware) 가 처리.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import type { Socket } from 'node:net';
 
 import * as jscSafeUrl from 'jsc-safe-url';
@@ -51,6 +52,16 @@ export interface DevHttpServerHandle {
   stop(): Promise<void>;
 }
 
+/** The scheme and name under which this machine reaches the server. */
+function serverOrigin({ host, https }: RnDevServerOptions): string {
+  return `${https ? 'https' : 'http'}://${host || 'localhost'}`;
+}
+
+function requestUrl(req: IncomingMessage, options: RnDevServerOptions): URL {
+  const { host, port, https } = options;
+  return parseRequestUrl(req, host || 'localhost', port, https ? 'https' : 'http');
+}
+
 /** Where `options.host` listens. An Android emulator only reaches the IPv4 side of localhost. */
 function listenAddress(host: string): string | undefined {
   return host === 'localhost' ? '127.0.0.1' : host || undefined;
@@ -75,7 +86,7 @@ export function createBaseMiddleware(
         : normalized;
       req.url = jscSafeUrl.toNormalUrl(rewritten);
     }
-    const url = parseRequestUrl(req, options.host || 'localhost', options.port);
+    const url = requestUrl(req, options);
     const pathname = url.pathname;
     const method = req.method;
 
@@ -185,7 +196,7 @@ function attachWebSocketEndpoints(
   const listener: UpgradeListener = (req, socket, head) => {
     upgraded.add(socket);
     socket.once('close', () => upgraded.delete(socket));
-    const url = parseRequestUrl(req, options.host || 'localhost', options.port);
+    const url = requestUrl(req, options);
     if (hmr && (url.pathname === hmr.path || url.pathname.startsWith(`${hmr.path}?`))) {
       hmr.acceptUpgrade(req, socket as never);
       return;
@@ -221,7 +232,7 @@ export async function createDevHttpServer(
 ): Promise<DevHttpServerHandle> {
   // server 를 먼저 instantiate (unbound) 해서 enhanceMiddleware 에 ref 전달. 첫
   // request 가 들어오는 시점에는 listen 완료 — listen 전 capture 만 하므로 안전.
-  const server: Server = createServer();
+  const server: Server = options.https ? createHttpsServer(options.https) : createServer();
   const baseMiddleware = createBaseMiddleware(options, deps);
   const enhanced = options.enhanceMiddleware
     ? options.enhanceMiddleware(baseMiddleware, { httpServer: server })
@@ -246,7 +257,7 @@ export async function createDevHttpServer(
 
   return {
     server,
-    url: `http://${options.host || 'localhost'}:${options.port}`,
+    url: `${serverOrigin(options)}:${options.port}`,
     port: options.port,
     stop: () =>
       new Promise<void>((resolve, reject) => {
@@ -349,6 +360,7 @@ export async function createBunDevHttpServer(
   const serveOpts: Record<string, unknown> = {
     port: options.port,
     hostname: listenAddress(options.host),
+    tls: options.https,
     // fetch 는 동기적으로 server.upgrade(req) 를 먼저 시도(첫 await 전)해야 native
     // WebSocket 업그레이드가 성립한다. /hot 이외는 어댑터로 미들웨어 체인 실행.
     async fetch(req: Request, server: BunServer): Promise<Response | undefined> {
@@ -384,7 +396,7 @@ export async function createBunDevHttpServer(
     // node Server 가 아니라 Bun server — DevHttpServerHandle.server 타입과 다르지만
     // serve.ts 는 url/port/stop 만 사용한다. 타입 호환을 위해 cast.
     server: server as unknown as Server,
-    url: `http://${options.host || 'localhost'}:${server.port}`,
+    url: `${serverOrigin(options)}:${server.port}`,
     port: server.port,
     stop: () =>
       new Promise<void>((resolve) => {

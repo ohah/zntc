@@ -142,6 +142,10 @@ describe('loadDevMiddleware', () => {
         serverBaseUrl: 'http://localhost:8123',
         projectRoot: dir,
       });
+      await loadDevMiddleware({ port: 8123, https: true, projectRoot: dir });
+      expect(state.__zntcDevMiddlewareInput).toMatchObject({
+        serverBaseUrl: 'https://localhost:8123',
+      });
     } finally {
       delete state.__zntcDevMiddlewareInput;
     }
