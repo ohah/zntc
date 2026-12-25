@@ -500,6 +500,12 @@ pub const TreeShaker = struct {
             }
         }
 
+        // 첫 표시보다 먼저 만들어야 한다. 빠진 표시는 다시 기록되지 않고, 이름공간만 내보내는 파일이
+        // 마지막에 쓰지 않는 파일로 지워진다.
+        const has_due = try self.allocator.alloc(bool, mod_count);
+        @memset(has_due, false);
+        self.has_direct_used_export = has_due;
+
         // dynamic import()의 target 모듈 집합. 정적 import_binding이 없어 심볼 도달성
         // 분석에서 누락되므로 별도 추적해 prune 단계에서 보호한다 (#1260).
         var dyn_import_targets = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
@@ -523,10 +529,7 @@ pub const TreeShaker = struct {
                 }
             }
 
-            // has_direct_used_export / has_specific_used_export 배열 초기화 (O(1) 조회용)
-            const has_due = try self.allocator.alloc(bool, mod_count);
-            @memset(has_due, false);
-            self.has_direct_used_export = has_due;
+            // CJS 모듈은 여기부터의 표시만 센다. `import()` 로 여는 CJS 모듈은 이름을 가리지 않고 모두 남긴다.
             const has_specific = try self.allocator.alloc(bool, mod_count);
             @memset(has_specific, false);
             self.has_specific_used_export = has_specific;
@@ -2243,6 +2246,8 @@ pub const TreeShaker = struct {
         reachable_stmts: []?std.DynamicBitSet,
     ) std.mem.Allocator.Error!void {
         if (mod_idx >= module_stmt_infos.len) return;
+        // 문장 정보가 없는 모듈은 import 를 직접 시드한다. 여기서 방문 표시만 남기면 아무도 시드하지 않는다.
+        if (module_stmt_infos[mod_idx] == null) return self.seedOpaqueModule(mod_idx, queue, module_stmt_infos, reachable_stmts);
         // 순환 export * 방지: opaque_visited로 이미 처리한 모듈 skip
         if (self.opaque_visited) |ov| {
             if (ov.isSet(mod_idx)) return;
