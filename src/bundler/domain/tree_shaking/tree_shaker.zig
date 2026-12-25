@@ -1936,6 +1936,9 @@ pub const TreeShaker = struct {
     ) std.mem.Allocator.Error!void {
         try self.markExportUsed(mod_idx, export_name);
         self.included.set(mod_idx);
+        // Without the marker the default is `module.exports`, even if that has a `default`.
+        if (std.mem.eql(u8, export_name, "default")) if (self.getModule(mod_idx)) |m| if (!m.has_esmodule_marker)
+            return self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
         const infos = if (mod_idx < module_stmt_infos.len) module_stmt_infos[mod_idx] else null;
         const target_infos = infos orelse {
             try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
@@ -2224,6 +2227,9 @@ pub const TreeShaker = struct {
                         // `export * as ns from` (re_export_namespace): namespace 객체 자체가 named export
                         // 라 소비자가 `ns.foo` 로 escape 가능 → 정밀화 불가, 보수적으로 markAll.
                         try self.markAndSeedAllStmts(@intCast(src), queue, module_stmt_infos, reachable_stmts);
+                    } else if (self.graph.getModule(src_idx).?.wrap_kind == .cjs) {
+                        // `module.exports = …` has no export of that name to follow.
+                        try self.seedCjsExportOrAll(@intCast(src), m.exportBindingLocalName(eb), queue, module_stmt_infos, reachable_stmts);
                     } else {
                         try self.seedExport(src, m.exportBindingLocalName(eb), queue, module_stmt_infos, reachable_stmts);
                     }

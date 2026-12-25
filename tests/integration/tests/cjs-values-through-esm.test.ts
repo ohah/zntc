@@ -10,6 +10,8 @@ const barrels: Record<string, string> = {
     "import X, { named } from './f.cjs';\nexport { X, named };\nexport const own = 'own';",
   'the same value twice': "import X from './f.cjs';\nexport { X };\nexport default X;",
   'an export star': "export * from './inner.js';",
+  'an object with a default':
+    "export { default as X } from './o.cjs';\nexport { named } from './o.cjs';",
 };
 const shared = {
   'package.json': '{"type":"module"}',
@@ -26,6 +28,7 @@ const uses: Record<string, string> = {
   'a constructor':
     "import * as ns from './barrel.js';\nconsole.log(typeof ns.X === 'function' ? new ns.X(3).v + new ns.X(4).v : 0);",
   'a named import': "import { X } from './barrel.js';\nconsole.log(typeof X, show({ X }).join());",
+  'import()': "import('./barrel.js').then((ns) => console.log(show(ns).join()));",
 };
 const outputs = {
   esm: ['--format=esm', '-o', 'out.mjs'],
