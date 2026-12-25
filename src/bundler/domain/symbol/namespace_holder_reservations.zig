@@ -12,6 +12,8 @@ pub const NamespaceHolderReservations = struct {
     /// The folder that holds all entries. Holders are named after paths from here.
     root: []const u8 = "",
     mutex: SpinLock = .{},
+    /// Set by `seedCollisions`: names of another shape are not kept.
+    holders_only: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) NamespaceHolderReservations {
         return .{ .allocator = allocator };
@@ -37,6 +39,7 @@ pub const NamespaceHolderReservations = struct {
     }
 
     fn reserveAs(self: *NamespaceHolderReservations, name: []const u8, role: NameRole) std.mem.Allocator.Error!void {
+        if (self.holders_only and !isHolderSpelling(name)) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.names.getPtr(name)) |existing| {
@@ -57,6 +60,13 @@ pub const NamespaceHolderReservations = struct {
     /// `seed` for output that only allocates namespace holders. A source name of another
     /// shape cannot collide with one, so a rebuild need not collect it again.
     pub fn seedHolderNames(self: *NamespaceHolderReservations, linker: anytype) !void {
+        try self.seedInputs(linker, .holder_names);
+    }
+
+    /// The names that a namespace holder can collide with, and no others. This is all that
+    /// output without a cache needs: only a cache key depends on the rest.
+    pub fn seedCollisions(self: *NamespaceHolderReservations, linker: anytype) !void {
+        self.holders_only = true;
         try self.seedInputs(linker, .holder_names);
     }
 
@@ -407,4 +417,14 @@ test "namespace holder hygiene input provenance dominates a same-spelled derived
     try std.testing.expectEqual(promoted, input_first.initialFingerprint());
     try std.testing.expectEqual(@as(usize, 1), derived_first.names.count());
     try std.testing.expectEqual(@as(usize, 1), input_first.names.count());
+}
+
+test "a reservation for holders alone keeps the names that a holder could take" {
+    var reservations = NamespaceHolderReservations.init(std.testing.allocator);
+    defer reservations.deinit();
+    reservations.holders_only = true;
+    for ([_][]const u8{ "dep_ns", "dep_ns_2", "_zntc_shared_0123", "dep", "ns", "exports_dep" }) |name| try reservations.reserve(name);
+    try reservations.reserveSelected("other_ns");
+    for ([_][]const u8{ "dep_ns", "dep_ns_2", "_zntc_shared_0123", "other_ns" }) |name| try std.testing.expect(reservations.contains(name));
+    try std.testing.expectEqual(@as(u32, 4), reservations.names.count());
 }

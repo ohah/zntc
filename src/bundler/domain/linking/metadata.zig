@@ -582,7 +582,12 @@ fn synchronizeClassSelfNames(
     renames: *std.AutoHashMapUnmanaged(u32, []const u8),
     allocator: std.mem.Allocator,
 ) !void {
-    if (sem.class_self_symbol_map.count() == 0) return;
+    // Below, only a class that is still a declaration with a name of its own counts.
+    var classes = sem.class_self_symbol_map.iterator();
+    while (classes.next()) |entry| {
+        if (entry.key_ptr.* >= ast.nodes.items.len or entry.value_ptr.* >= sem.symbols.items.len) break;
+        if (ast.nodes.items[entry.key_ptr.*].tag == .class_declaration and !classSelfWasLowered(sem, entry.value_ptr.*)) break;
+    } else return;
     // Prepass transforms can retain semantic anchors for the original source
     // class after replacing its declaration with a named class expression.
     // Match the preserved anchor to an emitted declaration by the exact outer
@@ -695,11 +700,12 @@ pub fn buildMetadataForAstWithHolderReservations(
     var local_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(self.allocator);
     defer local_reservations.deinit();
     const holder_reservations = reservations orelse &local_reservations;
-    if (reservations == null) try holder_reservations.seed(self);
+    const m_opt = self.getModule(module_index);
+    // Only a module that imports or re-exports something can get a namespace holder.
+    if (reservations == null and m_opt != null and m_opt.?.import_records.len != 0) try holder_reservations.seed(self);
     var scope = @import("../../../profile.zig").begin(.metadata);
     defer scope.end();
 
-    const m_opt = self.getModule(module_index);
     if (native_self_default_owner) |owner| {
         if (m_opt == null or owner != m_opt.?) return error.InvalidDefaultNameProducer;
     }

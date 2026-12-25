@@ -36,6 +36,10 @@ const ast_walk = @import("../parser/ast_walk.zig");
 
 /// 모든 class 의 private field 이름을 mangle 한다. ast 를 in-place 수정.
 pub fn manglePrivateFields(ast: *Ast, root: NodeIndex) void {
+    // Most files have no private name at all, and the list of nodes tells so without a walk.
+    for (ast.nodes.items) |node| {
+        if (node.tag == .private_identifier) break;
+    } else return;
     var ctx = MangleReachableClassesCtx{
         .ast = ast,
         .processed_bodies = .empty,

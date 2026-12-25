@@ -141,7 +141,14 @@ pub fn planBundleInterop(graph: *ModuleGraph, linker: *Linker, format: @import("
         if (!module.module_type.emitsJavaScript()) continue;
         const module_wrapped = module.wrap_kind == .esm;
         var live_dynamic = false;
-        if (graph.inline_dynamic_imports) {
+        // Finding the calls that are left reads the whole module, so first look whether the
+        // answer matters.
+        const opens_commonjs = graph.inline_dynamic_imports and for (module.import_records) |record| {
+            if (record.kind != .dynamic_import or record.resolved.isNone()) continue;
+            const target = graph.getModule(record.resolved) orelse continue;
+            if (target.wrap_kind == .cjs) break true;
+        } else false;
+        if (opens_commonjs) {
             var actual_origins = try @import("runtime/interop_callsite.zig").collectLiveDynamicOrigins(graph.allocator, module);
             defer actual_origins.deinit(graph.allocator);
             for (module.import_records, 0..) |record, index| {

@@ -1277,7 +1277,11 @@ pub fn emitWithTreeShaking(
     // async_limit 을 따르고 진입점이 --jobs 를 거기에 반영하므로(#4004) emit 도 --jobs=1
     // (.nothing)이면 inline=순차가 된다. determinism 은 index 슬롯으로 무관(#3564).
     if (linker) |l| {
-        if (holders_seeded) try holder_reservations.reserveSharedNamespaces(l) else try holder_reservations.seed(l);
+        if (holders_seeded) {
+            try holder_reservations.reserveSharedNamespaces(l);
+        } else if (options.browser_worker_base == null and graph.native_async_module_members.count() == 0) {
+            try holder_reservations.seedCollisions(l);
+        } else try holder_reservations.seed(l);
     }
     const use_pool = sorted.items.len >= 2;
     if (use_pool) {
@@ -2089,7 +2093,7 @@ pub const UpdateImports = struct {
             while (true) {
                 const prefix = self.imports.prefix;
                 const start = if (prefix.len > 0)
-                    std.mem.indexOfPos(u8, self.code, self.at, prefix) orelse return null
+                    find(self.code, self.at, prefix) orelse return null
                 else for (self.code[self.at..], self.at..) |byte, i| {
                     if (isNameByte(byte)) break i;
                 } else return null;
@@ -2106,15 +2110,36 @@ pub const UpdateImports = struct {
 
     fn reads(code: []const u8, name: []const u8) bool {
         var at: usize = 0;
-        while (std.mem.indexOfPos(u8, code, at, name)) |start| {
+        while (find(code, at, name)) |start| {
             at = start + name.len;
             if ((start == 0 or !isNameByte(code[start - 1])) and (at == code.len or !isNameByte(code[at]))) return true;
         }
         return false;
     }
 
+    /// `std.mem.indexOfPos` for a name in code. Every module is searched, so this looks for a rare
+    /// letter of the name, which takes one comparison for many bytes of code at a time.
+    fn find(code: []const u8, from: usize, name: []const u8) ?usize {
+        const rare = std.mem.indexOfAny(u8, name, "zqxjkvw") orelse 0;
+        var at = from + rare;
+        while (std.mem.indexOfScalarPos(u8, code, at, name[rare])) |found| {
+            if (std.mem.startsWith(u8, code[found - rare ..], name)) return found - rare;
+            at = found + 1;
+        }
+        return null;
+    }
+
     fn isNameByte(byte: u8) bool {
         return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or byte >= 0x80;
+    }
+
+    test find {
+        const code = "exports_a; xexports_b; exports";
+        try std.testing.expectEqual(@as(?usize, 0), find(code, 0, "exports_"));
+        try std.testing.expectEqual(@as(?usize, 12), find(code, 1, "exports_"));
+        try std.testing.expectEqual(@as(?usize, null), find(code, 13, "exports_"));
+        try std.testing.expectEqual(@as(?usize, null), find(code, code.len + 1, "exports_"));
+        try std.testing.expectEqual(@as(?usize, 9), find(code, 0, ";"));
     }
 };
 

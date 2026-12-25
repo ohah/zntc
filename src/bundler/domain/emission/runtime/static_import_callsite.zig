@@ -40,6 +40,13 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
         const ast = if (module.ast) |*value| value else continue;
         const sem = if (module.semantic) |*value| value else continue;
         const a = module.parse_arena.?.allocator();
+        // Below, only an import of a wrapped CommonJS module gets a plan.
+        const imports_commonjs = for (module.import_records) |record| {
+            if (record.callsite_lowered or record.ts_elided or record.resolved.isNone()) continue;
+            const target = graph.getModule(record.resolved) orelse continue;
+            if (target.wrap_kind == .cjs and target.is_included) break true;
+        } else false;
+        if (!imports_commonjs) continue;
         const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
         const live = try walk.collectReachableNodeIndices(a, ast);
         var live_set: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
