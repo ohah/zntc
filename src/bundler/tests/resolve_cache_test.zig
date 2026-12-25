@@ -79,6 +79,10 @@ test "isNodeBuiltin" {
     try std.testing.expect(isNodeBuiltin("node:util"));
     try std.testing.expect(isNodeBuiltin("util/types"));
     try std.testing.expect(isNodeBuiltin("fs/promises"));
+    try std.testing.expect(isNodeBuiltin("node:util/types"));
+    // The npm packages with these names.
+    try std.testing.expect(!isNodeBuiltin("util/"));
+    try std.testing.expect(!isNodeBuiltin("buffer/index.js"));
     try std.testing.expect(!isNodeBuiltin("react"));
     try std.testing.expect(!isNodeBuiltin("lodash"));
     try std.testing.expect(!isNodeBuiltin("@babel/core"));

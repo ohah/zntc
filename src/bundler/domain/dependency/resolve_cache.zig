@@ -46,6 +46,14 @@ pub const node_builtins: []const []const u8 = &.{
     "worker_threads", "zlib",
 };
 
+/// 빌트인의 하위 경로는 이것뿐이다. `events/` 나 `buffer/index.js` 는 이름이 같은 npm 패키지다.
+const node_builtin_paths: []const []const u8 = &.{
+    "assert/strict",      "dns/promises",     "fs/promises",
+    "inspector/promises", "path/posix",       "path/win32",
+    "readline/promises",  "stream/consumers", "stream/promises",
+    "stream/web",         "timers/promises",  "util/types",
+};
+
 /// resolve 결과 캐시 샤드 수 (2의 거듭제곱). 병렬 discover 에서 worker 들이 mutex 한 개에
 /// 직렬화되던 걸 분산 — `hash(cache_key) % N` 로 샤드를 골라 서로 다른 cache line 을 쓰게 한다.
 const num_resolve_cache_shards = 16;
@@ -1166,10 +1174,8 @@ pub const ResolveCache = struct {
         const is_path = resolver_mod.isRelativeOrAbsolute(specifier);
 
         // worker / css_url 의 지정자는 **URL 상대 참조**지 모듈 지정자가 아니다 → Node builtin
-        // 판정을 적용하면 안 된다 (#4483 / #4485). `isNodeBuiltin` 은 sub-path 도 builtin 으로
-        // 치기 때문에(`util/types`) `url(path/logo.png)` / `url(url/x.png)` 처럼 첫 세그먼트가
-        // builtin 이름과 겹치는 자산 디렉토리가 `--platform=node` 에서 통째로 external 로 빠져
-        // 원문 방출(= 404) 됐다. CSS 의 `url()` 이 `require("path")` 를 가리킬 리는 없다.
+        // 판정을 적용하면 안 된다 (#4483 / #4485). 이름이 builtin 과 같은 파일이
+        // `--platform=node` 에서 external 로 빠져 원문 방출(= 404) 된다. CSS 의 `url()` 이 `require("path")` 를 가리킬 리는 없다.
         const is_url_relative_kind = kind == .worker or kind.isAssetUrl();
 
         // 상대/절대 경로는 Node builtin 이 될 수 없으므로 builtin 목록 선형 탐색을 피한다.
@@ -1308,18 +1314,10 @@ fn isBareUrlRelativeSpecifier(specifier: []const u8) bool {
 /// specifier가 Node.js 빌트인 모듈인지 판별.
 /// "util", "fs", "node:fs", "util/types" 등을 인식.
 pub fn isNodeBuiltin(specifier: []const u8) bool {
-    // node: 프리픽스 제거
-    const raw = if (std.mem.startsWith(u8, specifier, "node:"))
-        specifier["node:".len..]
-    else
-        specifier;
-    // 서브패스("util/types" 등)에서 기본 이름 추출
-    const base = if (std.mem.indexOf(u8, raw, "/")) |slash|
-        raw[0..slash]
-    else
-        raw;
-    for (node_builtins) |builtin| {
-        if (std.mem.eql(u8, base, builtin)) return true;
+    const name = if (std.mem.startsWith(u8, specifier, "node:")) specifier["node:".len..] else specifier;
+    const has_path = std.mem.indexOfScalar(u8, name, '/') != null;
+    for (if (has_path) node_builtin_paths else node_builtins) |builtin| {
+        if (std.mem.eql(u8, name, builtin)) return true;
     }
     return false;
 }

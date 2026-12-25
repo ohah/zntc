@@ -407,9 +407,8 @@ pub fn applyResolveResult(
         }
         // ModuleNotFound — browser에서 Node 빌트인은 빈 CJS로 대체.
         // `.css_url` 은 제외한다 (#4485): CSS `url()` 의 대상은 **파일**이지 모듈이 아니라
-        // Node builtin 일 수가 없다. `isNodeBuiltin` 이 sub-path 도 builtin 으로 치기 때문에
-        // (`util/types`) `url(path/gone.png)` 같은 참조가 여기서 빈 CJS stub 으로 삼켜져
-        // "Cannot resolve CSS url()" 경고가 사라졌다 — bare url() 이 형제 파일로 해석되는
+        // Node builtin 일 수가 없다. `url(path)` 같은 참조가 여기서 빈 CJS stub 으로 삼켜지면
+        // "Cannot resolve CSS url()" 경고가 사라진다 — bare url() 이 형제 파일로 해석되는
         // 지금은 그 경고가 오탈자를 잡아주는 유일한 안전망이라 삼키면 안 된다.
         // 사용자가 그 빌트인을 `--alias`/`--fallback` 으로 **명시 매핑**했는데 대상이 없으면
         // 빈 모듈로 삼키지 않는다 (#4606) — 아래 일반 실패 경로로 보내 오류로 보고한다.
