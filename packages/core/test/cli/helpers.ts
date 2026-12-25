@@ -1,5 +1,5 @@
 export { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-export { execSync, spawn, spawnSync } from 'node:child_process';
+export { execSync, spawnSync } from 'node:child_process';
 export type { ChildProcess } from 'node:child_process';
 export { createServer as createNetServer } from 'node:net';
 export {
@@ -16,7 +16,8 @@ export {
 export { tmpdir } from 'node:os';
 export { join, resolve } from 'node:path';
 
-import { spawn, spawnSync } from 'node:child_process';
+import { afterAll } from 'bun:test';
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -31,11 +32,23 @@ export const CLI = resolve(BIN_DIR, 'zntc.mjs');
 export const RUNTIME = 'node';
 export const PROJECT_ROOT = resolve(import.meta.dir, '../../../..');
 
+// A test that fails before its own cleanup must not leave a server running.
+const started = new Set<ChildProcess>();
+afterAll(() => {
+  for (const child of started) child.kill();
+});
+export const spawn = ((...args: Parameters<typeof nodeSpawn>) => {
+  const child = nodeSpawn(...args);
+  started.add(child);
+  child.once('exit', () => started.delete(child));
+  return child;
+}) as typeof nodeSpawn;
+
 // 정본은 `@zntc/test-helpers`. 호출처 (positional `(port, maxRetries, interval, protocol)`)
 // 호환을 위해 wrapper 유지 — 옵션화 마이그레이션은 별도 PR.
 export async function waitForServer(
   port: number,
-  maxRetries = 50,
+  maxRetries = 80,
   interval = 100,
   protocol: 'http' | 'https' = 'http',
 ) {
