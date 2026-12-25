@@ -7682,6 +7682,11 @@ pub const Linker = struct {
                                 }
                             }
                         }
+                        // `import * as ns from "./a.js"; export { ns }` in the file behind it.
+                        if (ns_target_mod == null) {
+                            if (@import("../chunk/chunk.zig").nsReExportTarget(self.graph, canonical.module_index, canonical.export_name)) |target|
+                                ns_target_mod = target.toU32();
+                        }
                     }
                     if (ns_target_mod == null) {
                         canonical_import = self.ordinaryCanonicalImportTarget(canonical);

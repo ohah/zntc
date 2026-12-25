@@ -858,7 +858,8 @@ pub fn emitEsmWrappedModule(
                     // export * as ns from './dep' → namespace re-export
                     // getter는 소스 모듈의 exports 객체 자체를 참조
                     const getter_val = switch (src_mod.wrap_kind) {
-                        .esm, .none => try makeNamespaceGetterValue(allocator, src_mod, options, rename_tbl, hmr_names),
+                        .esm => try makeNamespaceGetterValue(allocator, src_mod, options, rename_tbl, hmr_names),
+                        .none => try makeHoistedNamespaceValue(allocator, l, src_mod),
                         .cjs => cjs: {
                             const call = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
                             // Imports read this getter in dev, and a namespace has a default export.
@@ -1888,6 +1889,14 @@ fn makeNamespaceGetterValue(
     return makeLazyEsmGetterValue(allocator, src_mod, ev, options, rename_tbl, hmr_names);
 }
 
+/// A module that is not wrapped has no `exports_x`. Its namespace is the object that all of the bundle shares.
+fn makeHoistedNamespaceValue(allocator: std.mem.Allocator, l: *const Linker, source: *const Module) ![]const u8 {
+    if (l.use_shared_ns_preamble) return allocator.dupe(u8, try l.ensureSharedNsVar(source.index));
+    const object = try l.buildNamespaceInlineObject(source.index.toU32(), source.index.toU32(), 0);
+    defer l.allocator.free(object);
+    return std.fmt.allocPrint(allocator, "({s})", .{object});
+}
+
 /// The imported name determines default interop, regardless of the public alias.
 /// Keep the direct module.exports fast path in sync with runtime helper selection.
 fn makeCjsExportGetterValue(
@@ -1931,6 +1940,15 @@ fn makeStarGetterValue(
 
     switch (src_mod.wrap_kind) {
         .none => {
+            // An exported namespace has no variable in the file that exports it.
+            if (@import("../chunk/chunk.zig").nsReExportTarget(l.graph, src_mod.index, name)) |target| {
+                const provider = l.graph.getModule(target) orelse return null;
+                switch (provider.wrap_kind) {
+                    .esm => return try makeNamespaceGetterValue(allocator, provider, options, rename_tbl, hmr_names),
+                    .none => return try makeHoistedNamespaceValue(allocator, l, provider),
+                    .cjs => {},
+                }
+            }
             // scope-hoisted: export의 local_name을 찾아 canonical name으로 변환
             for (src_mod.export_bindings) |src_eb| {
                 if (!std.mem.eql(u8, src_eb.exported_name, name)) continue;

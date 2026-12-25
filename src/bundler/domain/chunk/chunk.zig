@@ -1804,6 +1804,37 @@ fn linkNamespaceCrossChunk(
     try fanOutModuleExports(allocator, chunk_graph, chunk, seen_static, lnk, target, module_count);
 }
 
+/// entry 가 내보내는 namespace(`export * as ns`)의 객체를 만든다. 마지막 export 문은 청크의 이름과
+/// 선언이 다 정해진 뒤에 만들어지므로, 그때 처음 요청하면 선언 없는 이름을 내보내게 된다.
+fn linkEntryNamespaces(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    seen_ns_target: *std.AutoHashMapUnmanaged(u32, void),
+    lnk: *const Linker,
+    module_count: usize,
+) !void {
+    var exports: std.ArrayList(Linker.NsExportPair) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer {
+        for (exports.items) |pair| if (pair.owned) lnk.allocator.free(pair.local);
+        exports.deinit(lnk.allocator);
+        seen.deinit(lnk.allocator);
+        visited.deinit(lnk.allocator);
+    }
+    try lnk.collectExportsRecursive(&exports, &seen, &visited, chunk.kind.entry_point.module, 0);
+    for (exports.items) |pair| {
+        const target = ModuleIndex.fromUsize(pair.ns_target_mod orelse continue);
+        if (chunk_graph.getModuleChunk(target) == chunk.index) {
+            _ = try lnk.ensureSharedNsVar(target);
+        } else {
+            try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, seen_static, seen_ns_target, lnk, target, module_count);
+        }
+    }
+}
+
 /// RFC #3940 / 이슈 #4101 — cross-chunk 심볼에 **전역 일관 이름**을 배정한다.
 /// 모든 청크의 imports_from(`CrossChunkSym`=canonical_module+export_name)을 enumerate 해
 /// `(canonical_module, export_name)` 집합을 만들고, **occupied(per-chunk rename 입력)와 무관
@@ -2179,6 +2210,9 @@ pub fn computeCrossChunkLinks(
                 try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source, owner, role, true);
             };
         }
+
+        if (chunk.kind == .entry_point) if (linker) |lnk|
+            try linkEntryNamespaces(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, module_count);
 
         for (chunk.modules.items) |mod_idx| {
             // 청크에 포함된 모듈은 반드시 graph 범위 내에 있어야 함
