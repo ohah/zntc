@@ -300,6 +300,20 @@ test "#4491 nextBase54Name: CJS 래퍼 파라미터 이름($e/$m)도 건너뛴�
     try std.testing.expect(mangler.isReservedOrGlobal("$e"));
 }
 
+test "nextBase54Name: a bundle with very many names does not get a name of the runtime" {
+    const rt = @import("../runtime_helper_names.zig");
+    var buf: [8]u8 = undefined;
+    var counter: u32 = 0;
+    var last_of_three = false;
+    // All names with up to three letters: 54 + 54 * 64 + 54 * 64 * 64.
+    while (counter < 224_694) {
+        const name = mangler.nextBase54Name(&counter, &buf);
+        last_of_three = last_of_three or name.len == 3 and name[0] == '$';
+        for (rt.RESERVED_SHORT_NAMES) |s| try std.testing.expect(!std.mem.eql(u8, name, s));
+    }
+    try std.testing.expect(last_of_three);
+}
+
 test "nextBase54Name: skips all runtime helper short names" {
     const rt = @import("../runtime_helper_names.zig");
     const nextBase54Name = mangler.nextBase54Name;

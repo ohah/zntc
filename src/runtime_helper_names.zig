@@ -319,6 +319,14 @@ pub const CJS_WRAPPER_PARAM_NAMES = [_][]const u8{
     NAMES.CJS_WRAPPER_MODULE_MIN,
 };
 
+/// minify 된 런타임 텍스트가 쓰는 짧은 이름 전부. mangler 는 이 이름을 다른 것에 주지 않는다.
+/// 빠진 이름은 `runtime_helpers.zig` 의 "every short name in a runtime text is reserved" 가 찾는다.
+/// 나머지 고정 이름(`__zntc_modules`, `__zntc_require`, …)은 길어서 mangler 가 만들지 않는다.
+pub const RESERVED_SHORT_NAMES = ALL_SHORT_NAMES ++ CJS_WRAPPER_PARAM_NAMES ++ [_][]const u8{
+    // `GUARDED_RUNTIME_MIN`: the calls that report errors to React Native.
+    "$zg", "$zgG", "$zi",
+};
+
 /// tslib UMD 가 global 에 노출하는 private class helper 이름.
 /// 출처: `node_modules/tslib/tslib.js` 의 `exporter("__classPrivate*", ...)`.
 /// 시그니처가 ZNTC inline 과 다를 수 있으므로, `PAIRS` 에 같은 base 가 있으면

@@ -3523,6 +3523,39 @@ fn appendHmrTemplateNamed(
     try buf.append(allocator, ';');
 }
 
+test "every short name in a runtime text is reserved" {
+    const isReserved = @import("../../../../codegen/mangler.zig").isReservedOrGlobal;
+    const source = @embedFile("runtime_helpers.zig");
+    const isPart = struct {
+        fn of(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '$' or c == '_';
+        }
+    }.of;
+    var found: usize = 0;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) continue;
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, line, i, '$')) |start| {
+            i = start + 1;
+            while (i < line.len and isPart(line[i])) i += 1;
+            const name = line[start..i];
+            if (name.len < 2 or name.len > 5 or std.ascii.isDigit(name[1]) or (start > 0 and isPart(line[start - 1]))) continue;
+            found += 1;
+            if (!isReserved(name)) {
+                std.debug.print("not in RESERVED_SHORT_NAMES: {s}\n", .{name});
+                return error.UnreservedRuntimeName;
+            }
+        }
+    }
+    try std.testing.expect(found > 10);
+    // The other texts take their names from there.
+    inline for (@typeInfo(NAMES).@"struct".decl_names) |name| {
+        const value = @field(NAMES, name);
+        if (value[0] == '$') try std.testing.expect(isReserved(value));
+    }
+}
+
 test "guard name selection keeps split raw callsites on the public binding" {
     try std.testing.expectEqualStrings("$zg", guardFunctionName(true, false));
     try std.testing.expectEqualStrings(GUARD_FN_NAME, guardFunctionName(true, true));
