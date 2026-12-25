@@ -18,9 +18,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { cpus, loadavg, release as osRelease, tmpdir, totalmem } from 'node:os';
+import { cpus, loadavg, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+
+import { Busy, machine, median, quiet, refuseLoad, table } from './lib/bench-report.mjs';
 
 const { values: options } = parseArgs({
   options: {
@@ -44,7 +46,6 @@ if (!options.app?.length || !options.out) {
 const { platform, entry } = options;
 const runs = Number(options.runs);
 const saves = Number(options.saves);
-const maxLoad = Number(options['max-load']);
 /** The share of all cores that other work may use when a measurement starts. */
 const maxBusy = Number(options['max-busy']);
 const origin = `localhost:${options.port}`;
@@ -52,8 +53,10 @@ const out = resolve(options.out);
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
 // Other work on the machine would be measured, too.
-if (loadavg()[0] > maxLoad) {
-  console.error(`The load is ${loadavg()[0].toFixed(1)}, more than ${maxLoad}. Try again later.`);
+try {
+  refuseLoad(Number(options['max-load']));
+} catch (error) {
+  console.error(`${error.message} Try again later.`);
   process.exit(3);
 }
 
@@ -173,7 +176,7 @@ function run(command, args, extra = {}) {
   });
 }
 
-/** Resident memory of the server and all its workers, in MB. */
+/** Resident memory of the server and all its workers, in bytes. */
 async function memory(pid) {
   const list = await run('ps', ['-axo', 'pgid=,rss=']);
   let kilobytes = 0;
@@ -181,27 +184,8 @@ async function memory(pid) {
     const [group, rss] = line.trim().split(/\s+/).map(Number);
     if (group === pid) kilobytes += rss;
   }
-  return kilobytes / 1024;
+  return kilobytes * 1024;
 }
-
-/** Waits until nothing else keeps the machine busy. Its own load average would lag behind. */
-async function quiet() {
-  const times = () =>
-    cpus().reduce(
-      (sum, { times: t }) => [sum[0] + t.idle, sum[1] + t.user + t.nice + t.sys + t.irq + t.idle],
-      [0, 0],
-    );
-  for (let i = 0; i < 100; i++) {
-    const before = times();
-    await wait(1000);
-    const after = times();
-    const busy = 1 - (after[0] - before[0]) / (after[1] - before[1]);
-    if (busy < maxBusy) return Number(busy.toFixed(3));
-    await wait(2000);
-  }
-  throw new Busy();
-}
-class Busy extends Error {}
 
 // ---- What is measured
 
@@ -306,16 +290,10 @@ function hermesc(app) {
 
 // ---- The runs
 
-const machine = {
-  cpu: cpus()[0].model,
-  cores: cpus().length,
-  memoryGB: Math.round(totalmem() / 2 ** 30),
-  system: `${process.platform} ${osRelease()}`,
-  node: process.version,
-};
 const report = {
+  kind: 'react-native',
   date: new Date().toISOString(),
-  machine,
+  machine: machine(),
   settings: { runs, saves, platform, loadAtStart: loadavg()[0] },
   apps: [],
 };
@@ -324,12 +302,12 @@ async function measure(app, bundler) {
   const sample = { busy: [] };
   useCommandsOf(bundler, app);
   try {
-    sample.busy.push(await quiet());
+    sample.busy.push(await quiet(maxBusy));
     sample.emptyCache = (await startServer(app, bundler, true)).ms;
     // Metro writes its cache after it has answered.
     await wait(3000);
     await stopServer();
-    sample.busy.push(await quiet());
+    sample.busy.push(await quiet(maxBusy));
     const { ms, bytes, pid } = await startServer(app, bundler, false);
     sample.warmCache = ms;
     sample.devBytes = bytes;
@@ -339,7 +317,7 @@ async function measure(app, bundler) {
     await stopServer();
     restore();
     useCommandsOf(bundler, app);
-    sample.busy.push(await quiet());
+    sample.busy.push(await quiet(maxBusy));
     sample.release = await measureRelease(app, bundler);
     return sample;
   } finally {
@@ -348,65 +326,58 @@ async function measure(app, bundler) {
   }
 }
 
-const median = (list) => {
-  const sorted = [...list].sort((a, b) => a - b);
-  const half = sorted.length >> 1;
-  return sorted.length % 2 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2;
-};
-const seconds = (ms) => `${(ms / 1000).toFixed(2)} s`;
-const milliseconds = (ms) => `${ms.toFixed(0)} ms`;
-const megabytes = (bytes) => `${(bytes / 1e6).toFixed(2)} MB`;
-const resident = (mb) => `${mb.toFixed(0)} MB`;
 const ROWS = [
-  ['Dev server to first bundle, empty cache', (s) => s.emptyCache, seconds],
-  ['Dev server to first bundle, warm cache', (s) => s.warmCache, seconds],
-  ['Save to update message', (s) => median(s.saves), milliseconds],
-  ['Memory after the first bundle', (s) => s.memoryAfterStart, resident],
-  ['Memory after the saves', (s) => s.memoryAfterSaves, resident],
-  ['Release bundle, empty cache', (s) => s.release.ms, seconds],
-  ['Release JavaScript', (s) => s.release.js, megabytes],
-  ['Release Hermes bytecode', (s) => s.release.bytecode, megabytes],
-  ['Release source map', (s) => s.release.map, megabytes],
+  ['개발 서버를 켜서 첫 번들까지, 빈 캐시', 'ms', (s) => s.emptyCache],
+  ['개발 서버를 켜서 첫 번들까지, 남아 있는 캐시', 'ms', (s) => s.warmCache],
+  ['저장에서 갱신 메시지까지', 'ms', (s) => median(s.saves), 'announces'],
+  ['첫 번들 뒤의 메모리', 'bytes', (s) => s.memoryAfterStart],
+  ['저장한 뒤의 메모리', 'bytes', (s) => s.memoryAfterSaves],
+  ['릴리스 번들, 빈 캐시', 'ms', (s) => s.release.ms],
+  ['릴리스 JavaScript', 'bytes', (s) => s.release.js],
+  ['릴리스 Hermes 바이트코드', 'bytes', (s) => s.release.bytecode],
+  ['릴리스 소스맵', 'bytes', (s) => s.release.map],
 ];
+/** The same in every run. */
+const EXACT = ['릴리스 JavaScript', '릴리스 Hermes 바이트코드', '릴리스 소스맵'];
 
 function writeResults() {
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, 'results.json'), `${JSON.stringify(report, null, 2)}\n`);
+  const { cpu, cores, memoryGB, system, node } = report.machine;
   const lines = [
-    '# React Native bundlers',
+    '# React Native 번들러',
     '',
-    `${report.date}. ${machine.cpu}, ${machine.cores} cores, ${machine.memoryGB} GB, ${machine.system}, Node.js ${machine.node}. Load at the start: ${report.settings.loadAtStart.toFixed(1)}.`,
+    `${report.date}. ${cpu}, 코어 ${cores}개, ${memoryGB} GB, ${system}, Node.js ${node}. 시작할 때 부하 ${report.settings.loadAtStart.toFixed(1)}.`,
     '',
-    `Median (lowest to highest) of up to ${runs} runs, in turns. A run counts the median of its ${saves} saves. Release bundles are not minified, as Xcode asks for them with Hermes. Memory is the resident memory of the server and its workers, and counts what they share more than once.`,
+    `번갈아 최대 ${runs}번 잰 값의 중앙값(가장 낮은 값~가장 높은 값)이다. 저장은 한 번 잴 때 ${saves}번 하고 그 중앙값을 쓴다. 릴리스 번들은 Hermes를 쓰는 Xcode 빌드처럼 압축하지 않는다. 메모리는 서버와 작업 프로세스가 차지한 물리 메모리이고, 같이 쓰는 부분은 여러 번 센다.`,
   ];
   for (const app of report.apps) {
     const measured = Object.entries(app.bundlers).filter(([, { samples }]) => samples.length > 0);
     lines.push('', `## ${app.name} (React Native ${app.reactNative})`, '');
     if (measured.length > 0) {
-      const heads = measured.map(([name, { versions, samples }]) => {
-        const list = Object.entries(versions).map(([key, version]) => `${key} ${version}`);
-        return `${name}<br>${list.join('<br>')}<br>${samples.length} run${samples.length === 1 ? '' : 's'}`;
-      });
-      lines.push(`| | ${heads.join(' | ')} |`, `| --- |${' --- |'.repeat(heads.length)}`);
-      for (const [title, read, show] of ROWS) {
-        const cells = measured.map(([name, { samples }]) => {
-          const list = samples.map(read).filter((value) => value !== undefined);
-          if (list.length === 0) return '-';
-          const low = show(Math.min(...list));
-          const high = show(Math.max(...list));
-          const note = title.startsWith('Save') && BUNDLERS[name].announces ? ' [1]' : '';
-          return `${show(median(list))}${low === high ? '' : ` (${low} to ${high})`}${note}`;
-        });
-        lines.push(`| ${title} | ${cells.join(' | ')} |`);
-      }
+      const rows = ROWS.map(([title, unit, read, note]) => ({
+        title,
+        unit,
+        exact: EXACT.includes(title),
+        values: Object.fromEntries(
+          measured.map(([name, { samples }]) => [
+            name,
+            samples.map(read).filter((value) => value !== undefined),
+          ]),
+        ),
+        notes: Object.fromEntries(
+          measured.filter(([name]) => note && BUNDLERS[name][note]).map(([name]) => [name, 1]),
+        ),
+      }));
+      const heads = measured.map(([name, { versions }]) => ({ name, versions }));
+      lines.push(...table(heads, rows));
     }
     for (const [name, { problem }] of Object.entries(app.bundlers)) {
       if (problem) lines.push('', `${name}: ${problem.replace(/\s+/g, ' ').slice(0, 300)}`);
     }
   }
   if (lines.some((line) => line.includes('[1]'))) {
-    const note = '[1] The message only announces the update. The app asks for the code afterwards.';
-    lines.push('', note);
+    lines.push('', '[1] 갱신이 있다고 알리기만 한다. 앱이 그 뒤에 코드를 따로 받는다.');
   }
   writeFileSync(join(out, 'results.md'), `${lines.join('\n')}\n`);
 }
@@ -444,7 +415,7 @@ try {
           if (round > 0) result.samples.push(sample);
           const { emptyCache, warmCache, saves: times, release } = sample;
           console.log(
-            `${entryOf.name} ${bundler} ${round || 'warm-up'}: ${seconds(emptyCache)}, ${seconds(warmCache)}, ${milliseconds(median(times))}, release ${seconds(release.ms)}`,
+            `${entryOf.name} ${bundler} ${round || 'warm-up'}: ${[emptyCache, warmCache, median(times), release.ms].map((ms) => `${Math.round(ms)} ms`).join(', ')}`,
           );
         } catch (error) {
           if (error instanceof Busy) throw error;

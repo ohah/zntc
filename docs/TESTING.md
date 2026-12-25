@@ -290,7 +290,8 @@ node scripts/bench-rn.mjs --out <결과 폴더> \
   5분이 지나도 그대로면 그때까지의 결과만 남기고 멈춘다.
 - 재는 동안 앱의 `react-native.config.js`와 `App.tsx`(`--edit`)를 바꾸고 끝나면 되돌린다.
 
-결과 폴더에 `results.json`(모든 값, 버전, 기기, 부하)과 `results.md`(표)가 남는다.
+결과 폴더에 `results.json`(모든 값, 버전, 기기, 부하)과 `results.md`(표)가 남는다. 표의 마지막 두 칸은 1위와 ZNTC의 순위이고, 값의 범위가
+겹치면 같은 순위로 본다.
 
 ## 기타 벤치 / 분석
 - `bench.ts` / `pipeline.ts` — 합성 벤치 (200 모듈, 단계별 시간)
