@@ -4848,7 +4848,7 @@ fn emitChunksWithoutFacades(
     // 2패스: content hash 계산 및 placeholder 치환.
     // 각 청크의 content에서 placeholder를 찾아 content hash로 교체한다.
     // esbuild도 동일한 2패스 접근을 사용 (placeholder → content hash).
-    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, host);
+    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, graph, options.entry_name_salt, host);
 
     // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
     // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
@@ -6111,6 +6111,8 @@ fn resolveContentHashes(
     chunk_graph: *const ChunkGraph,
     restrict_to_chunk: ?usize,
     physical_imports: *const PhysicalImportsByChunk,
+    graph: *const ModuleGraph,
+    entry_name_salt: ?u64,
     host: ?HostTransform,
 ) !void {
     if (outputs.len == 0) return;
@@ -6128,6 +6130,8 @@ fn resolveContentHashes(
 
     var chunks_to_outputs = try allocator.alloc(usize, outputs.len);
     defer allocator.free(chunks_to_outputs);
+    const own_hashes = try allocator.alloc(u64, outputs.len);
+    defer allocator.free(own_hashes);
 
     var out_idx: usize = 0;
     for (sorted_indices) |ci| {
@@ -6153,10 +6157,14 @@ fn resolveContentHashes(
             }
         }
         buildPlaceholder(chunk, &infos[out_idx].placeholder);
-        contentHash(outputs[out_idx].contents, &infos[out_idx].real_hash);
+        own_hashes[out_idx] = hashWithoutNames(outputs[out_idx].contents);
+        if (entry_name_salt) |salt| {
+            if (isUserEntry(chunk)) own_hashes[out_idx] = std.hash.Wyhash.hash(salt, std.mem.asBytes(&own_hashes[out_idx]));
+        }
         chunks_to_outputs[out_idx] = ci;
         out_idx += 1;
     }
+    try nameByReachable(allocator, outputs[0..out_idx], own_hashes[0..out_idx], infos[0..out_idx], chunks_to_outputs[0..out_idx], chunk_graph, graph);
 
     // 2단계: 모든 출력에서 모든 placeholder를 content hash로 단일패스 치환.
     // O(N*M) → O(M) (M=content 길이, N=청크 수).
@@ -6549,31 +6557,77 @@ fn chunkIndexHash(chunk: *const Chunk) u64 {
     return hasher.final();
 }
 
-/// content hash 계산: 청크의 최종 출력 코드를 Wyhash하여 8자리 hex 반환.
-/// placeholder 바이트를 건너뛰어 자기 참조 순환을 방지한다.
+/// 다른 파일을 가리키지 않는 파일의 content hash. 8자리 hex.
 pub fn contentHash(content: []const u8, buf: *[HASH_PLACEHOLDER_LEN]u8) void {
-    // ph_total 은 *placeholder* 를 건너뛰기 위한 폭이므로 PLACEHOLDER_HASH_LEN(16). 출력 buf 는
-    // content hash 폭(HASH_PLACEHOLDER_LEN=8) 유지.
-    const ph_total = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
+    formatHash(hashWithoutNames(content), buf);
+}
+
+fn formatHash(hash: u64, buf: *[HASH_PLACEHOLDER_LEN]u8) void {
+    _ = std.fmt.bufPrint(buf, "{x:0>8}", .{@as(u32, @truncate(hash))}) catch unreachable;
+}
+
+const PLACEHOLDER_LEN = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
+
+/// 다른 청크의 이름(placeholder)을 뺀 나머지 글자의 해시. 이름은 `chunk_hashes` 가 따로 넣는다.
+fn hashWithoutNames(content: []const u8) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    var i: usize = 0;
-    var run_start: usize = 0; // 현재 non-placeholder 구간의 시작
-    while (i < content.len) {
-        if (i + ph_total <= content.len and
-            std.mem.eql(u8, content[i..][0..HASH_PLACEHOLDER_PREFIX.len], HASH_PLACEHOLDER_PREFIX))
-        {
-            // placeholder 앞까지의 구간을 벌크 해싱
-            if (i > run_start) hasher.update(content[run_start..i]);
-            i += ph_total;
-            run_start = i;
-        } else {
-            i += 1;
-        }
+    var start: usize = 0;
+    while (std.mem.indexOfPos(u8, content, start, HASH_PLACEHOLDER_PREFIX)) |at| {
+        if (at + PLACEHOLDER_LEN > content.len) break;
+        if (at > start) hasher.update(content[start..at]);
+        start = at + PLACEHOLDER_LEN;
     }
-    // 마지막 구간 벌크 해싱
-    if (i > run_start) hasher.update(content[run_start..i]);
-    const h = hasher.final();
-    _ = std.fmt.bufPrint(buf, "{x:0>8}", .{@as(u32, @truncate(h))}) catch unreachable;
+    if (content.len > start) hasher.update(content[start..]);
+    return hasher.final();
+}
+
+fn isUserEntry(chunk: *const Chunk) bool {
+    return switch (chunk.kind) {
+        .entry_point => |info| !info.is_dynamic,
+        .common, .manual => false,
+    };
+}
+
+/// 각 파일의 최종 해시를 정한다. 파일 안에 이름이 나오는 청크가 바뀌면 그 파일의 내용도 바뀌므로, 거기서
+/// 닿을 수 있는 모든 청크가 해시에 들어간다.
+fn nameByReachable(
+    allocator: std.mem.Allocator,
+    outputs: []const OutputFile,
+    own: []const u64,
+    infos: []PlaceholderInfo,
+    chunks: []const usize,
+    chunk_graph: *const ChunkGraph,
+    graph: *const ModuleGraph,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var by_name: std.AutoHashMapUnmanaged([PLACEHOLDER_LEN]u8, u32) = .empty;
+    for (infos, 0..) |info, i| try by_name.put(a, info.placeholder, @intCast(i));
+
+    // federation container 는 이름이 정해진 뒤에 진입 파일에 붙고, 거기에 expose 청크의 이름이 들어간다.
+    var exposed: std.ArrayListUnmanaged(u32) = .empty;
+    for (chunks, 0..) |ci, i| switch (chunk_graph.chunks.items[ci].kind) {
+        .entry_point => |info| if (graph.getModule(info.module)) |module| {
+            if (module.is_federation_expose) try exposed.append(a, @intCast(i));
+        },
+        .common, .manual => {},
+    };
+
+    const refs = try a.alloc([]const u32, outputs.len);
+    for (outputs, refs, chunks) |file, *list, ci| {
+        var named: std.ArrayListUnmanaged(u32) = .empty;
+        if (isUserEntry(&chunk_graph.chunks.items[ci])) try named.appendSlice(a, exposed.items);
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, file.contents, start, HASH_PLACEHOLDER_PREFIX)) |at| {
+            if (at + PLACEHOLDER_LEN > file.contents.len) break;
+            start = at + PLACEHOLDER_LEN;
+            if (by_name.get(file.contents[at..][0..PLACEHOLDER_LEN].*)) |target| try named.append(a, target);
+        }
+        list.* = named.items;
+    }
+    const hashes = try @import("chunk_hashes.zig").combine(a, own, refs);
+    for (hashes, infos) |hash, *info| formatHash(hash, &info.real_hash);
 }
 
 /// 모든 placeholder를 단일패스로 치환한다.

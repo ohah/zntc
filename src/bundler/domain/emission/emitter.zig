@@ -349,6 +349,9 @@ pub const EmitOptions = struct {
     /// 동적 로드 시 자기 CSS 를 `<link>` 로 주입하는 prologue 를 emit 한다.
     /// content-hash 계산 전에 주입되어 JS 청크 해시 무결성을 유지한다.
     chunk_css_hrefs: ?[]const ?[]const u8 = null,
+    /// 이름이 정해진 뒤 진입 파일에 붙는 코드(federation container)를 정하는 옵션의 해시. 이름의
+    /// 해시에 들어간다.
+    entry_name_salt: ?u64 = null,
     /// 출력 파일명 (소스맵 참조용, 예: "out.js")
     output_filename: []const u8 = "bundle.js",
     /// UTF-8 문자를 이스케이프하지 않고 그대로 출력

@@ -328,7 +328,7 @@
 | **D069** | External 옵션 | 문자열 + `*` 글롭 | esbuild | Rolldown 정규식 (Zig에 엔진 없음, CLI에서 불편) |
 | **D070** | 모듈 ID | `ModuleIndex = enum(u32)` | esbuild, Bun, Rolldown, SWC | Rollup 문자열 (해시맵 필요, 비교 O(n)) |
 | **D071** | 소스맵 체이닝 | AST 직접 매핑 + 플러그인 collapse | Rolldown (~60줄) | Rollup 트리 (메모리 증가), Vite (JS 의존성) |
-| **D072** | 청크 해싱 | 플레이스홀더 2단계 (현행 해시=Wyhash+hex, 원안 xxhash64+base64url 미반영) | Rolldown | xxhash128 (불필요), md4 (느림) |
+| **D072** | 청크 해싱 | 플레이스홀더 2단계, 닿을 수 있는 청크까지 해시 (Wyhash+hex) | Rolldown | xxhash128 (불필요), md4 (느림) |
 | **D073** | 모듈 타입/에셋 | ModuleType enum + ParserAndGenerator | rspack | esbuild 로더 (확장 불가), Rollup 전부 플러그인 (DX 나쁨) |
 | **D074** | CSS | B1 복사 → B3 Lightning CSS C ABI | Rolldown, Vite v8 | 자체 파서 (수개월), PostCSS (JS 전용) |
 | **D075** | 개발 서버 | 번들 모드 + SSE → WebSocket HMR | esbuild --serve, Vite v8 방향 | 언번들 ESM (대형 프로젝트 느림, Vite도 전환 중) |
@@ -524,8 +524,12 @@
 - **참고**: `references/rolldown/crates/rolldown_sourcemap/src/lib.rs`, `references/esbuild/internal/sourcemap/sourcemap.go`
 
 ### D072: 청크 네이밍/해싱
+- **현재 결정 (2026-12-26)**: `[name]-[hash].js`. 이름의 해시는 **그 파일과, 거기서 닿을 수 있는 모든 청크**의 내용을 담는다(`emission/chunk_hashes.zig`). Wyhash, 8자 hex.
+  - 같은 이름이면 내용이 같다. 청크 안에는 다른 청크의 이름이 들어 있어서, 자기 글자만 해시하면 지연 페이지가 바뀔 때 진입 파일은 내용이 바뀌고도 이름이 그대로였다. 옛 파일을 캐시에 가진 브라우저는 서버에 없는 페이지를 요청해 앱이 멈춘다(0.1.10까지).
+  - 바뀐 청크에 닿지 못하는 청크는 이름이 그대로다.
+  - 서로 import 하는 청크들은 상대의 해시를 기다릴 수 없으므로, 이름을 뺀 글자를 함께 해시하고 하나가 바뀌면 모두 바뀐다. esbuild와 Rolldown도 같다.
+  - 자산, 워커, 시트의 이름은 청크를 해시하기 전에 정해지므로 청크의 글자에 이미 들어 있다. 소스맵의 이름은 청크 이름을 따라간다. 소스맵의 내용은 해시에 넣지 않는다: 주석만 고쳤을 때 스크립트를 다시 받게 하지 않는다.
 - **결정(원안)**: Rolldown 호환 `[name]-[hash].js` + xxhash64 + base64url + 플레이스홀더 2단계
-- **현행화 (2026-06-15)**: 패턴(`[name]-[hash].js`)과 플레이스홀더 2단계는 그대로지만, **해시 함수와 인코딩이 다르다** — 실제 `contentHash`(`emitter/chunks.zig`)는 `std.hash.Wyhash` + hex(`{x:0>8}`) 를 쓴다 (xxhash64/base64url 아님). 번들러 전체에 xxhash 코드가 없다. 외부 의존성 0 / content hash 라는 목표는 충족하나 알고리즘 명세는 stale.
 - **비교**: esbuild(xxhash64, goroutine별 격리) vs Rollup/Rolldown(xxhash128, 플레이스홀더 `!~{idx}~`) vs webpack/rspack(md4→xxhash64 전환 중, `[contenthash]`)
 - **이유**: `[hash]` = content hash (Rollup/Rolldown/esbuild 공통). Zig 표준 라이브러리 내장 해시로 외부 의존성 0. Rolldown 플레이스홀더 방식이 순환 import 해시 문제를 우아하게 해결.
 - **배제 이유**:
@@ -534,8 +538,8 @@
   - esbuild goroutine 격리: Go에 최적화된 설계. Zig에서는 플레이스홀더가 더 자연스러움
 - **설계**:
   - 기본 패턴: `[name]-[hash].js` (entry/chunk), `assets/[name]-[hash][ext]` (asset)
-  - 해시: (현행) Wyhash, 8자 hex. (원안은 xxhash64 + base64url 였으나 미반영)
-  - 2단계: 코드젠 시 `!~{idx}~` 플레이스홀더 삽입 → 전체 청크 완성 후 content hash 계산 → 치환
+  - 해시: Wyhash, 8자 hex. (원안은 xxhash64 + base64url 였으나 미반영)
+  - 2단계: 코드젠 시 플레이스홀더 삽입 → 전체 청크 완성 후 해시 계산 → 치환
   - 사용자 설정: `entryFileNames`, `chunkFileNames`, `assetFileNames` (Rollup 호환)
 - **참고**: `references/rolldown/crates/rolldown_utils/src/hash_placeholder.rs`, `references/esbuild/internal/xxhash/`
 

@@ -2245,6 +2245,8 @@ pub fn Build(comptime Host: type) type {
                         }
                     }
 
+                    if (self.options.mf) |*mf| emit_opts.entry_name_salt = mf.containerHash();
+
                     // CSS 코드스플리팅 계획을 emitChunks *전* 에 세워, 동적 청크가
                     // 자기 CSS 를 런타임 <link> 로 로드하는 prologue 를 content-hash
                     // 계산 전에 주입한다(JS 청크 해시 무결성). CSS 실패는 번들 실패로

@@ -97,6 +97,15 @@ pub const MfBundleConfig = struct {
     /// 기본 "version-first"(runtime default 와 동일). mfBundleFromDto 가
     /// 항상 owned dup(freeMfBundle 대칭, share_scope 동일 패턴).
     share_strategy: []const u8 = "version-first",
+
+    /// Everything in the container that does not come from a module. The places of the exposed files
+    /// stay out: they are not in the output, and depend on the folder of the project.
+    pub fn containerHash(self: *const MfBundleConfig) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        std.hash.autoHashStrat(&hasher, .{ self.name, self.remotes, self.shared, self.share_scope, self.share_strategy }, .Deep);
+        for (self.exposes) |expose| std.hash.autoHashStrat(&hasher, expose.key, .Deep);
+        return hasher.final();
+    }
 };
 
 pub const ModuleIndex = enum(u32) {
