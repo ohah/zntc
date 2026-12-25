@@ -2278,6 +2278,10 @@ pub const Scanner = struct {
         for (expected) |byte| {
             if (byte >= 0x80) return false;
         }
+        // Every escape is longer than its character. So only a longer name can need the
+        // decoding, and the first character already tells most of them apart.
+        if (raw.len <= expected.len) return std.mem.eql(u8, raw, expected);
+        if (expected.len == 0 or (raw[0] != expected[0] and raw[0] != '\\')) return false;
         const resolved = decodeIdentifierEscapesInto(raw, decode_buf) orelse return false;
         return std.mem.eql(u8, resolved, expected);
     }

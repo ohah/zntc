@@ -1587,6 +1587,10 @@ test "Scanner: ASCII identifier StringValue comparison resolves Unicode escapes"
     try std.testing.expect(Scanner.identifierTextEqualsAscii("\\u{24}m", "$m", &scratch));
     try std.testing.expect(Scanner.identifierTextEqualsAscii("$e", "$e", &scratch));
     try std.testing.expect(!Scanner.identifierTextEqualsAscii("\\u0024e", "$e2", &scratch));
+    try std.testing.expect(!Scanner.identifierTextEqualsAscii("$e2", "$e", &scratch));
+    try std.testing.expect(!Scanner.identifierTextEqualsAscii("$", "$e", &scratch));
+    try std.testing.expect(!Scanner.identifierTextEqualsAscii("\\u{24}", "$m", &scratch));
+    try std.testing.expect(Scanner.identifierTextEqualsAscii("$\\u0065", "$e", &scratch));
     try std.testing.expect(!Scanner.identifierTextEqualsAscii("\\u{1F600}", "😀", &scratch));
 }
 
