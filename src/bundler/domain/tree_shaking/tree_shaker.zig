@@ -593,7 +593,6 @@ pub const TreeShaker = struct {
                                     ast,
                                     sem.symbols.items,
                                     sem.scopes,
-                                    sem.symbol_ids,
                                     sem.references,
                                     &sem.unresolved_references,
                                     false,

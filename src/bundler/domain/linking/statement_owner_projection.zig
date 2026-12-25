@@ -443,7 +443,7 @@ pub fn refresh(module: *@import("../graph/module.zig").Module, shaker: ?@import(
     const a = module.parse_arena.?.allocator();
     const ast = &module.ast.?;
     const sem = &module.semantic.?;
-    const rebuilt = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.symbol_ids, sem.references, &sem.unresolved_references, false, false) orelse return;
+    const rebuilt = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.references, &sem.unresolved_references, false, false) orelse return;
     if (shaker) |state| try state.refresh(module, rebuilt, newly_live);
     module.prebuilt_stmt_info = rebuilt;
 }

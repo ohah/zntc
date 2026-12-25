@@ -96,6 +96,8 @@ const dropped = [
   'function () { effect("a"); }',
   'class { x = effect("a"); y() { effect("a"); } static z = 1; }',
   'new Map([["a", 1]])',
+  'class extends known.Box {}',
+  'class extends EventTarget { x = effect("a"); }',
   'new Date(0)',
   // Types say nothing at run time.
   '{ a: 1 } as const',
@@ -233,5 +235,33 @@ describe('an expression whose value nobody uses', () => {
       },
       60000,
     );
+  }
+});
+
+test('an unused class goes together with what it extends', async () => {
+  const { dir, cleanup } = await createFixture({
+    'entry.js': "import { used } from './shapes.js';\nconsole.log(used());",
+    'shapes.js': [
+      "import { Shape } from './shape.js';",
+      'const Target = typeof EventTarget === "undefined" ? class {} : EventTarget;',
+      'export class Square extends Shape { area() { return this.size ** 2; } }',
+      'export class Watched extends Target {}',
+      'class Local {}',
+      'export class Child extends Local {}',
+      "export const used = () => 'used';",
+    ].join('\n'),
+    'shape.js':
+      "import { helper } from './helper.js';\nexport class Shape { constructor() { this.size = helper(); } }",
+    'helper.js': "export const helper = () => 'HELPER';",
+  });
+  try {
+    const out = join(dir, 'out.js');
+    const built = await runZntc(['--bundle', join(dir, 'entry.js'), '-o', out, '--format=esm']);
+    expect(built.exitCode, built.stderr).toBe(0);
+    const text = await Bun.file(out).text();
+    expect(text).not.toMatch(/class |HELPER/);
+    expect(spawnSync(['node', out]).stdout.toString().trim()).toBe('used');
+  } finally {
+    await cleanup();
   }
 });

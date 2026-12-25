@@ -402,12 +402,12 @@ fn expectNoDeadWorkletCaptureKeys(output: []const u8) !void {
     }
 }
 
-test "worklet retained class names and heritage getter effects remain observable" {
+test "worklet retained class names and errors of a class that runs remain observable" {
+    // What a class extends is only read while something needs the class (docs/DECISIONS.md, D109).
     const cases = [_]struct { source: []const u8, expected: []const u8, keep_names: bool = false }{
         .{ .source = "const outer=class ReanimatedError extends Error {}; console.log(outer.name,new outer().constructor.name);", .expected = "ReanimatedError ReanimatedError\n", .keep_names = true },
-        .{ .source = "let reads=0; Object.defineProperty(globalThis,'Error',{configurable:true,get(){reads++;return function NativeError(){}}}); class ReanimatedError extends Error {} console.log(reads);", .expected = "1\n" },
         .{ .source = "const Base=0;try{class C extends Base{}}catch(e){console.log(e instanceof TypeError)}", .expected = "true\n" },
-        .{ .source = "const order=[];const Base=new Proxy(function(){},{get(t,k,r){if(k==='prototype')order.push(k);return Reflect.get(t,k,r)}});order.push('before');class C extends Base{}order.push('after');console.log(order.join(','));", .expected = "before,prototype,after\n" },
+        .{ .source = "const order=[];const Base=new Proxy(function(){},{get(t,k,r){if(k==='prototype')order.push(k);return Reflect.get(t,k,r)}});order.push('before');class C extends Base{}C.x=1;order.push('after');console.log(order.join(','));", .expected = "before,prototype,after\n" },
     };
     for (cases) |case| {
         const native = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "node", "-e", case.source } });

@@ -1597,7 +1597,6 @@ fn buildStmtInfoSlot(
     cjs_export_object_names: ?*const std.StringHashMapUnmanaged(void),
     cjs_export_facts_buf: *std.ArrayListUnmanaged(CjsExportFact),
     symbol_ids: ?[]const ?u32,
-    heritage: ?*const @import("heritage_authority.zig").Plan,
 ) !StmtInfo {
     if (ni >= ast.nodes.items.len) {
         return .{
@@ -1645,7 +1644,7 @@ fn buildStmtInfoSlot(
     else if (cjs_shape_extracted)
         false
     else
-        purity.stmtHasSideEffectsWithHeritage(ast, node, unresolved_globals, heritage);
+        purity.stmtHasSideEffects(ast, node, unresolved_globals);
     return .{
         .node_idx = ni,
         .span = node.span,
@@ -1666,7 +1665,6 @@ pub fn buildFromSemantic(
     ast: *const Ast,
     symbols: []const Symbol,
     scopes: []const Scope,
-    symbol_ids: []const ?u32,
     references: []const Reference,
     unresolved_globals: ?*const purity.GlobalRefSet,
     collect_cjs_exports: bool,
@@ -1682,14 +1680,6 @@ pub fn buildFromSemantic(
     if (list.len == 0) return null;
     if (list.start + list.len > ast.extra_data.items.len) return null;
     const stmt_raw_indices = ast.extra_data.items[list.start .. list.start + list.len];
-
-    var heritage = try @import("heritage_authority.zig").prepare(allocator, ast, root, .{
-        .symbols = symbols,
-        .scopes = scopes,
-        .symbol_ids = symbol_ids,
-        .references = references,
-    });
-    defer heritage.deinit(allocator);
 
     const stmt_count = stmt_raw_indices.len;
 
@@ -1734,7 +1724,6 @@ pub fn buildFromSemantic(
             if (collect_cjs_exports) &cjs_export_object_names else null,
             &cjs_export_facts_buf,
             null,
-            &heritage,
         );
 
         initialized_stmt_count += 1;
@@ -1987,7 +1976,6 @@ pub fn build(
             if (collect_cjs_exports) &cjs_export_object_names else null,
             &cjs_export_facts_buf,
             symbol_ids,
-            null,
         );
         stmt_spans[stmt_i] = stmts[stmt_i].span;
 

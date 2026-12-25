@@ -34,23 +34,6 @@ pub fn markUnusedStatements(
     skip_nodes: *std.DynamicBitSet,
     unresolved_globals: ?*const purity.GlobalRefSet,
 ) !void {
-    return markUnusedStatementsWithIdentity(allocator, ast, root, used_export_names, skip_nodes, unresolved_globals, null);
-}
-
-pub fn markUnusedStatementsWithIdentity(
-    allocator: std.mem.Allocator,
-    ast: *const Ast,
-    root: NodeIndex,
-    used_export_names: []const []const u8,
-    skip_nodes: *std.DynamicBitSet,
-    unresolved_globals: ?*const purity.GlobalRefSet,
-    identity: ?@import("../analysis/heritage_authority.zig").Identity,
-) !void {
-    var authority = if (identity) |view|
-        try @import("../analysis/heritage_authority.zig").prepare(allocator, ast, root, view)
-    else
-        @import("../analysis/heritage_authority.zig").Plan{ .ast = ast };
-    defer authority.deinit(allocator);
     const root_ni = @backingInt(root);
     if (root_ni >= ast.nodes.items.len) return;
     const root_node = ast.nodes.items[root_ni];
@@ -86,7 +69,7 @@ pub fn markUnusedStatementsWithIdentity(
 
         // 선언 이름 추출 + side effects 판정
         try extractDeclaredNames(ast, node, @intCast(i), &name_to_stmt, allocator);
-        stmts[i].has_side_effects = purity.stmtHasSideEffectsWithHeritage(ast, node, unresolved_globals, &authority);
+        stmts[i].has_side_effects = purity.stmtHasSideEffects(ast, node, unresolved_globals);
         if (!stmts[i].has_side_effects) removable_count += 1;
     }
 

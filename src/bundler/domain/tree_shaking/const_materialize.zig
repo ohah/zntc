@@ -812,7 +812,7 @@ fn prepareJournalConstMinification(
     try @import("../graph/transform_prepass.zig").resyncModuleGraphMetadataAfterAstMutation(self.graph, m, a);
     try @import("../graph/requested_exports.zig").populateExportIndexByName(m, self.graph.allocator);
     for (m.export_bindings) |binding| _ = try m.ordinaryQuotedExportLiteral(binding);
-    m.prebuilt_stmt_info = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.symbol_ids, sem.references, &sem.unresolved_references, false, m.memberAugmentGate(self.graph.transform_options_base.minify_syntax));
+    m.prebuilt_stmt_info = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.references, &sem.unresolved_references, false, m.memberAugmentGate(self.graph.transform_options_base.minify_syntax));
     var unresolved: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var explicit: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const source_unresolved = try captureConstSourceExternals(a, prepared.source);

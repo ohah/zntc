@@ -236,8 +236,8 @@ test "assignment statement: module-local assignment target identifier is removab
 
     const globals = &ctx.analyzer.unresolved_references;
     try std.testing.expect(!purity.stmtHasSideEffects(&ctx.ast, topLevelStmt(&ctx, 1), globals));
-    // The conditional does not prove repeated heritage access or prototype lookup pure.
-    try std.testing.expect(purity.stmtHasSideEffects(&ctx.ast, topLevelStmt(&ctx, 2), globals));
+    // Nor does it matter what the class extends (docs/DECISIONS.md, D109).
+    try std.testing.expect(!purity.stmtHasSideEffects(&ctx.ast, topLevelStmt(&ctx, 2), globals));
 }
 
 test "assignment statement: global, member, computed, and destructuring LHS stay side-effectful" {
@@ -1413,17 +1413,22 @@ test "native using declaration effects survive pure initializers" {
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
 
-test "purity class heritage preserves identifier validation and literal constructors" {
+test "what a class extends is as pure as anywhere else" {
+    // Errors of a class that nobody uses are not preserved (docs/DECISIONS.md, D109).
     const cases = [_]struct { source: []const u8, pure: bool }{
-        .{ .source = "const C=class extends Error{};", .pure = false },
-        .{ .source = "const C=class extends Missing{};", .pure = false },
-        .{ .source = "const C=class extends 0{};", .pure = false },
-        .{ .source = "const C=class extends (()=>{}){};", .pure = false },
-        .{ .source = "const C=class extends (async function(){}){};", .pure = false },
-        .{ .source = "const C=class extends (function*(){}){};", .pure = false },
+        .{ .source = "const C=class extends Error{};", .pure = true },
+        .{ .source = "const C=class extends Missing{};", .pure = true },
+        .{ .source = "const C=class extends ns.Base{};", .pure = true },
         .{ .source = "const C=class extends null{};", .pure = true },
         .{ .source = "const C=class extends (function(){}){};", .pure = true },
         .{ .source = "const C=class extends (class {}){};", .pure = true },
+        .{ .source = "const C=class extends mixin(Base){};", .pure = false },
+        .{ .source = "const C=class extends mixin().Base{};", .pure = false },
+        .{ .source = "const C=class extends (class { static { f(); } }){};", .pure = false },
+        .{ .source = "const C=class extends Base { static x = f(); };", .pure = false },
+        .{ .source = "const C=class extends Base { static { f(); } };", .pure = false },
+        .{ .source = "const C=class extends Base { [f()]() {} };", .pure = false },
+        .{ .source = "const C=class extends Base { x = f(); static y = 1; };", .pure = true },
     };
     for (cases) |case| {
         var ctx = try setup(std.testing.allocator, case.source);

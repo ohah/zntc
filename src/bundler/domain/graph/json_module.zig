@@ -65,7 +65,6 @@ pub fn parse(self: *ModuleGraph, io: std.Io, module: *Module) void {
                 &(module.ast.?),
                 analyzer.symbols.items,
                 analyzer.scopes.items,
-                analyzer.symbol_ids.items,
                 analyzer.references.items,
                 if (module.semantic) |*s| &s.unresolved_references else null,
                 false,

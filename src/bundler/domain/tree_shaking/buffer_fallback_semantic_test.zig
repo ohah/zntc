@@ -1011,7 +1011,7 @@ test "Buffer statement info preparation cleans only initialized rows on OOM" {
     var f = try Fixture.init(a, sources[0]);
     const sem = f.module.semantic.?;
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, @import("../analysis/stmt_info.zig").buildFromSemantic(failing.allocator(), &f.module.ast.?, sem.symbols.items, sem.scopes, sem.symbol_ids, sem.references, &sem.unresolved_references, false, false));
+    try std.testing.expectError(error.OutOfMemory, @import("../analysis/stmt_info.zig").buildFromSemantic(failing.allocator(), &f.module.ast.?, sem.symbols.items, sem.scopes, sem.references, &sem.unresolved_references, false, false));
 }
 
 test "Buffer transaction actual owner plan stages AST graph metadata before commit" {

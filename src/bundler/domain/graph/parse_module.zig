@@ -498,7 +498,6 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
                     &parser.ast,
                     analyzer.symbols.items,
                     analyzer.scopes.items,
-                    analyzer.symbol_ids.items,
                     analyzer.references.items,
                     if (module.semantic) |*s| &s.unresolved_references else null,
                     false,
