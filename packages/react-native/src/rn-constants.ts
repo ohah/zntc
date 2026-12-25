@@ -60,6 +60,8 @@ export const RN_SINGLETON_PACKAGES = [
 /**
  * RN reserved global identifiers (RN 0.83 기준 — minor 마다 변할 수 있어 audit 필요).
  * `polyfillGlobal()` 로 등록되는 native global — scope hoisting 시 shadowing 회피.
+ * 번들 최상위의 `var Location` 은 다시 정의할 수 없는 전역 변수가 되므로, 같은 이름을
+ * `Object.defineProperty(global, …)` 로 설치하는 코드가 실패한다.
  */
 export const RN_GLOBAL_IDENTIFIERS = [
   // polyfillPromise
@@ -93,6 +95,15 @@ export const RN_GLOBAL_IDENTIFIERS = [
   'clearInterval',
   'requestAnimationFrame',
   'cancelAnimationFrame',
+  // setUpGlobals, setUpPerformance, setUpNavigator, setUpAlert, setUpEventTarget
+  'window',
+  'self',
+  'process',
+  'performance',
+  'navigator',
+  'alert',
+  'Event',
+  'event',
   // setUpDOM
   'DOMRect',
   'DOMRectReadOnly',
@@ -122,4 +133,12 @@ export const RN_GLOBAL_IDENTIFIERS = [
   'PerformanceObserverEntryList',
   'PerformanceResourceTiming',
   'TaskAttributionTiming',
+  // Expo — expo/src/winter, @expo/metro-runtime
+  'TextDecoder',
+  'TextDecoderStream',
+  'TextEncoderStream',
+  'structuredClone',
+  'DOMException',
+  'Location',
+  'location',
 ] as const;

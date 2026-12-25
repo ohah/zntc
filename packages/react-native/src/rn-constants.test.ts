@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+
+import { build } from '@zntc/core';
 
 import { resolveRnPolyfills, RN_GLOBAL_IDENTIFIERS, tryResolve } from './rn-constants.ts';
 
@@ -139,6 +142,34 @@ describe('RN_GLOBAL_IDENTIFIERS', () => {
     expect(RN_GLOBAL_IDENTIFIERS).toContain('XMLHttpRequest');
     expect(RN_GLOBAL_IDENTIFIERS).toContain('WebSocket');
     expect(RN_GLOBAL_IDENTIFIERS).toContain('regeneratorRuntime');
+  });
+
+  test('같은 이름을 쓰는 모듈이 있어도 전역에 설치할 수 있다', async () => {
+    // import 를 require 로 읽게 해, 모듈 변수가 번들 최상위의 `var` 가 되는 모양을 만든다.
+    const requires = RN_GLOBAL_IDENTIFIERS.map((name, i) => {
+      writeFileSync(
+        join(dir, `m${i}.js`),
+        `class ${name} {}
+export { ${name} };
+Object.defineProperty(globalThis, '${name}', { value: ${name}, configurable: true });`,
+      );
+      return `require('./m${i}.js');`;
+    });
+    writeFileSync(join(dir, 'entry.js'), requires.join('\n'));
+    const result = await build({
+      entryPoints: [join(dir, 'entry.js')],
+      platform: 'react-native',
+      globalIdentifiers: [...RN_GLOBAL_IDENTIFIERS],
+      write: false,
+    });
+    const context = createContext({});
+    runInContext(result.outputFiles[0].text, context);
+    expect(RN_GLOBAL_IDENTIFIERS.filter((name) => typeof context[name] !== 'function')).toEqual([]);
+  });
+
+  test('Expo 가 설치하는 이름을 포함한다', () => {
+    for (const name of ['Location', 'TextDecoderStream', 'TextEncoderStream', 'DOMException'])
+      expect(RN_GLOBAL_IDENTIFIERS).toContain(name);
   });
 
   test('중복 없음', () => {
