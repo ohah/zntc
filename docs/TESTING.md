@@ -211,6 +211,21 @@ node scripts/rn-ios-smoke/run.mts --project <앱 폴더> --device <udid> \
 
 결과 폴더의 `report.md`에 항목별 통과 여부가, 그 옆에 화면 사진이 남는다. 시뮬레이터가 150초 안에 부팅되지 않으면 그 사실만 적고 멈춘다.
 
+## 기기 없이 React Native 앱 켜 보기
+
+React Native 앱을 개발용과 릴리스용으로 번들하고, 두 번들을 첫 화면까지 실행한다. 네이티브 쪽은 `scripts/rn-start/host.js`가 흉내 낸다.
+앱이 아예 켜지지 않는 고장을 몇 초 만에 찾는다. 기본 테스트에는 들어 있지 않으니 릴리스 전에 직접 실행하고, 화면과 네이티브 동작은 위의 iOS
+시뮬레이터 스모크로 본다.
+
+```bash
+node scripts/rn-start.mjs --app examples/react-native-bare              # Node.js 의 엔진으로 실행
+node scripts/rn-start.mjs --app <앱 폴더> --hermes <Hermes 실행 파일>   # Hermes 로 실행
+```
+
+개발용과 릴리스용마다 한 줄을 쓰고, 하나라도 첫 화면을 그리지 못하면 종료 코드가 1이다. `--hermes`에는 넘겨받은 파일을 차례로 실행하고 `print`와
+`setTimeout`이 있는 프로그램을 준다. 앱에 의존성이 설치되어 있어야 하고, 먼저 `packages/core`와 `packages/react-native`를 빌드해야 한다.
+다른 패키지 폴더와 애드온은 `--packages`와 `--addon`으로 고른다.
+
 ## 번들 perf 도구 비교
 ```bash
 # ZNTC / Rolldown / Rspack 을 같은 fixture 로 실측 비교
