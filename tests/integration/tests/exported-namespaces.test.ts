@@ -20,7 +20,6 @@ const library = {
   // 이름공간 안의 이름공간. 두 파일이 서로를 담아도 된다.
   'nested.js':
     "import * as outer from './import.js'; import * as A from './a.js'; export { outer, A }; export const same = () => outer.A === A;",
-  // 나눈 출력에서는 파일마다 객체를 따로 만들어서 서로를 담지 못한다.
   'ring1.js': "export * as two from './ring2.js'; export * as A from './a.js';",
   'ring2.js': "export * as one from './ring1.js'; export const own = 3;",
 };
@@ -57,7 +56,9 @@ describe('a module that exports the namespace of another one', () => {
       for (const [i, use] of Object.keys(consumers).entries()) {
         const expected = (await runNode(join(fixture.dir, `main${i}.js`))).stdout;
         for (const [layout, format] of OUTPUT_LAYOUTS) {
-          if (name === 'ring1' && layout !== 'single') continue;
+          // ES 모듈이 아닌 나눈 출력에서 서로를 부르는 두 청크는 먼저 불린 쪽이 상대의 빈 `exports` 를 읽는다.
+          // 이름공간과 무관하고, 부르는 순서에 따라 다르다.
+          if (name === 'ring1' && layout === 'splitting' && format !== 'esm') continue;
           for (const args of [[], ['--minify'], ['--target=es5']]) {
             expect(
               await buildAndRunEntries(fixture.dir, [`main${i}.js`], [layout, format], args),
@@ -76,7 +77,6 @@ describe('a module that exports the namespace of another one', () => {
       const expected = (await runNode(join(fixture.dir, 'user.js'))).stdout;
       for (const format of ['esm', 'cjs']) {
         for (const layout of [['-o', `out/${name}.js`], ['--splitting'], ['--preserve-modules']]) {
-          if (name === 'ring1' && layout[0] !== '-o') continue;
           for (const args of [[], ['--minify'], ['--target=es5']]) {
             const out = join(fixture.dir, 'out');
             const built = await runZntc([

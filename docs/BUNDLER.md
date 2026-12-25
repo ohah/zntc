@@ -634,6 +634,14 @@ pub const CjsExportFact = struct {
     basename 만 사용해 경로가 어긋남 (ESM 출력만. 그 외 포맷은 `publicPath` 기준 전체 경로). 새 default `[dir]/[name]` 는 entry-relative
     dir 을 양쪽에 동일 적용해 자연 정합. 의도적인 dir 분리는 후속 과제 (publicPath
     기반 절대 href 또는 cross-dir 상대 path 계산)
+- 이름공간 객체(`import * as ns` 를 값으로 쓸 때의 `ns`): 모듈이 있는 청크에 하나만 만들고, 쓰는 청크가
+  import 한다. 이름공간 안의 이름공간(`export * as`)도 같다. 어느 청크가 어느 객체를 읽는지는 출력을 쓰기
+  전에 정한다(`chunk.zig` 의 `shareNamespaceObjects`). **알려진 한계**: 다음 두 경우에는 객체가 여러 개라서
+  이름과 값은 같아도 `===` 는 거짓일 수 있다.
+  - 모듈이 엔트리이거나 `import()` 로도 열리는 경우. 그 청크의 export 는 밖에서 그대로 보이므로 객체를 더
+    내보내면 `import()` 의 결과에 없던 이름이 생긴다. 그래서 읽는 청크마다 하나씩 만든다.
+  - `--preserve-modules --format=cjs`. 다른 파일에서 받는 것은 `exports` 이고, 이름이 정렬되어 있지 않고
+    default 만 있는 파일에서는 그 값 자체이다. 그래서 `import * as` 를 값으로 쓰는 파일마다 하나씩 만든다.
 
 ### Naming 옵션 default (esbuild parity)
 

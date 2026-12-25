@@ -273,6 +273,8 @@ pub fn registerNamespaceRewrites(
     holder_reservations: *@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
     force_inline: bool,
     force_target_init: bool,
+    /// The members that the importer reads by name, when it is known that it reads nothing else.
+    used_properties: ?[]const []const u8,
     importer_mod_idx: u32,
     symbol_id: u32,
     target_mod_idx: u32,
@@ -422,6 +424,12 @@ pub fn registerNamespaceRewrites(
             continue;
         }
         if (exp.ns_target_mod) |target| {
+            // Nobody reads it here, and an object for it would only be dead code.
+            if (used_properties) |used| {
+                for (used) |name| {
+                    if (std.mem.eql(u8, name, exp.exported)) break;
+                } else continue;
+            }
             // (#3975) target 이 CJS 면 정적 ns-object(buildInlineObjectStr=빈 {})로는
             // 동적 멤버를 못 담는다. 멤버를 `__toESM(require_cjs())` 표현식으로 재작성 →
             // `ns.inner` → `__toESM(require_cjs())`, 접근 시점 평가(CJS wrapper 정의 후)라
@@ -443,10 +451,15 @@ pub fn registerNamespaceRewrites(
             const ns_var = if (ns_target_to_var.get(target)) |cached|
                 cached
             else blk: {
-                if (self.useSharedNsInline(target)) {
+                if (self.readsNamespaceObject(importer_mod_idx, target)) {
                     const ns_var_name = try appendSharedNsInlineEntry(self, ns_inline_list, null, target, &seen_exports, holder_reservations);
                     try ns_target_to_var.put(self.allocator, target, ns_var_name);
                     break :blk ns_var_name;
+                }
+                // The importer uses the outer namespace as a whole, so it has that object to read from.
+                if (self.ns_preamble_chunked and !self.dev_mode) {
+                    has_shadow = true;
+                    continue;
                 }
                 const fresh = try holder_reservations.allocate(self.allocator, self.getModule(importer_mod_idx).?.path, self.getModule(target).?.path);
                 var transferred = false;
@@ -507,7 +520,7 @@ pub fn registerNamespaceRewrites(
     // 후자의 경우 codegen fallback 이 namespace 객체 access 로 emit 할 수 있도록 객체가 필요.
     var inline_name: ?[]const u8 = null;
     if (force_inline or has_shadow) {
-        if (self.useSharedNsInline(target_mod_idx)) {
+        if (self.readsNamespaceObject(importer_mod_idx, target_mod_idx)) {
             inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, &seen_exports, holder_reservations);
         } else {
             // 비-shared 경로 — importer self-preamble(= importer 청크) 이 emitter.
@@ -665,11 +678,11 @@ fn declareNestedNamespaces(self: *const Linker, target: u32) WrapperNameError!vo
 }
 
 /// The module whose shared object the member `pair` is, for an object that is written in the file
-/// of `emitter`.
+/// of `emitter`. A file that cannot read the shared one gets a copy.
 fn nestedNamespace(self: *const Linker, emitter: u32, pair: NsExportPair) ?u32 {
     const target = pair.ns_target_mod orelse return null;
     const module = self.getModule(target) orelse return null;
-    if (module.wrap_kind == .cjs or !self.useSharedNsInline(target) or self.chunkOfModule(emitter) != self.chunkOfModule(target)) return null;
+    if (module.wrap_kind == .cjs or !self.readsNamespaceObject(emitter, target)) return null;
     return target;
 }
 
@@ -748,7 +761,8 @@ pub fn appendSharedNamespacePreamble(self: *const Linker, out: *std.ArrayList(u8
 pub fn appendSharedNamespacePreambleFiltered(
     self: *const Linker,
     out: *std.ArrayList(u8),
-    target_filter: ?*const std.AutoHashMapUnmanaged(u32, void),
+    /// The namespaces to declare, each with a module of the file that the text goes to.
+    target_filter: ?*const std.AutoHashMapUnmanaged(u32, u32),
 ) WrapperNameError!void {
     var declared: usize = 0;
     while (true) : (declared += 1) {
@@ -795,7 +809,8 @@ pub fn appendSharedNamespacePreambleFiltered(
         // ns preamble insert 참조). 따라서 emitter=target 으로 만들면 getter 가 (같은 청크 선언 → 확정된
         // chunk-local 이름 / 다른 청크 선언 → cross-chunk 전역 공개명) 을 정확히 고른다. 결과는
         // `(청크, target)` 키로 캐시되므로 청크당 1회.
-        const obj_literal = try buildInlineObjectStr(self, target_mod_idx, target_mod_idx, 0);
+        const emitter = if (target_filter) |filter| filter.get(target_mod_idx).? else target_mod_idx;
+        const obj_literal = try buildInlineObjectStr(self, emitter, target_mod_idx, 0);
         defer self.allocator.free(obj_literal);
         if (self.minify_whitespace) {
             if (try tryRewriteGetterObjToArrowExport(self.allocator, obj_literal)) |arrow_map| {

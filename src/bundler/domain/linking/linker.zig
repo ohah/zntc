@@ -482,19 +482,20 @@ pub const Linker = struct {
     /// (흔한 `index.ts` 무리)의 spurious 재emit 을 막는다. lazy 1회 build(ensureNsTargetSet).
     ns_target_set: std.AutoHashMapUnmanaged(u32, void) = .empty,
     ns_target_set_built: bool = false,
-    /// computeCrossChunkLinks(메타데이터 前 실행, chunk graph 보유)가 채우는
-    /// "정의자 청크가 다른" namespace re-export target 집합. registerNamespace
-    /// Rewrites 는 metadata 시점에 chunk 정보가 없으므로 이 집합으로 shared
-    /// (cross-chunk, #3366) vs 비-shared(same-chunk self-contained, 타이밍
-    /// 무관) inline 경로를 가른다 (#3367). 비어 있으면(splitting off 등)
-    /// 전부 비-shared — 기존 단일번들 동작 유지.
-    ns_cross_chunk_targets: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Which chunk reads the namespace object of which module by its variable, because it
+    /// declares or imports it. A module elsewhere has to write an object of its own.
+    /// `computeCrossChunkLinks` fills it, before anything is emitted in parallel.
+    ns_object_readers: std.AutoArrayHashMapUnmanaged(NamespaceReader, void) = .empty,
+    /// The readers that declare the object themselves, although the module is in another chunk.
+    /// Everybody can see the exports of an entry and of a chunk that `import()` opens, so the
+    /// object cannot be one of them.
+    ns_object_copies: std.AutoHashMapUnmanaged(NamespaceReader, void) = .empty,
+    /// The chunk of every module, borrowed from the chunk graph. `module_to_chunk` is empty for
+    /// preserved modules.
+    ns_chunks: []const types.ChunkIndex = &.{},
     use_shared_ns_preamble: bool = false,
-    /// chunked(splitting) emit 경로 여부. 이 경로는 shared ns preamble 을
-    /// per-module metadata **이전**에 emit 하므로, same-chunk target 은 정의자
-    /// 청크 pre-materialize(#3366)가 닿지 않아 shared 가 타이밍상 빈다(#3367).
-    /// 단일번들 경로(metadata 後 emit)는 무관해 false. useSharedNsInline 이 이
-    /// 플래그로 경로를 가른다.
+    /// chunked(splitting) emit 경로 여부. 이 경로는 shared ns preamble 을 per-module metadata
+    /// **이전**에 emit 하므로, 그 전에 `ns_object_readers` 에 오른 객체만 나눠 쓴다.
     ns_preamble_chunked: bool = false,
     /// ns_export_cache / ns_inline_cache 동시 접근 보호.
     /// emitter 가 `emitModuleThread` 로 buildMetadataForAst 를 병렬 호출하므로 필수.
@@ -688,7 +689,8 @@ pub const Linker = struct {
         self.ns_shared_global_names.deinit(self.allocator);
         self.ns_base_rank.deinit(self.allocator);
         self.ns_target_set.deinit(self.allocator);
-        self.ns_cross_chunk_targets.deinit(self.allocator);
+        self.ns_object_readers.deinit(self.allocator);
+        self.ns_object_copies.deinit(self.allocator);
         // #1791 fatal diag message 해제 (allocPrint owned)
         for (self.fatal_diagnostics.items) |d| self.allocator.free(d.message);
         self.fatal_diagnostics.deinit(self.allocator);
@@ -7440,24 +7442,21 @@ pub const Linker = struct {
     /// per-module 런타임 구성에서 사용). buildInlineObjectStr 노출.
     pub const buildNamespaceInlineObject = shared_namespace.buildInlineObjectStr;
 
-    /// computeCrossChunkLinks 가 cross-chunk namespace re-export target 마킹
-    /// (#3367). metadata 시점엔 chunk 정보 부재 — registerNamespaceRewrites 가
-    /// 이 마킹으로 shared(cross-chunk) vs 비-shared(same-chunk) 경로 선택.
-    /// **불변식**: computeCrossChunkLinks(단일스레드, emitChunks 前 완료)에서만
-    /// write. 이후 병렬 metadata 가 read-only 로 본다 — 그 뒤 write 시 데이터
-    /// 레이스.
-    pub fn markNsCrossChunk(self: *Linker, target: ModuleIndex) std.mem.Allocator.Error!void {
-        try self.ns_cross_chunk_targets.put(self.allocator, target.toU32(), {});
+    pub const NamespaceReader = struct { chunk: types.ChunkIndex, target: ModuleIndex };
+
+    /// Only for `computeCrossChunkLinks`: everything that runs in parallel later just reads it.
+    /// Returns false when the reader is known already.
+    pub fn addNamespaceReader(self: *Linker, reader: NamespaceReader) std.mem.Allocator.Error!bool {
+        return !(try self.ns_object_readers.getOrPut(self.allocator, reader)).found_existing;
     }
 
-    /// shared(정의자 청크 preamble) vs 비-shared(모듈 self-preamble) namespace
-    /// inline 경로 결정. 단일번들(metadata 後 emit, 다중 importer dedup #1940)·
-    /// chunked-cross-chunk(#3366)는 shared. chunked-same-chunk 만 비-shared
-    /// self-contained — chunked preamble 이 metadata 前이라 same-chunk
-    /// pre-materialize 부재(#3367).
-    pub fn useSharedNsInline(self: *const Linker, target_mod_idx: u32) bool {
-        return self.use_shared_ns_preamble and
-            (!self.ns_preamble_chunked or self.ns_cross_chunk_targets.contains(target_mod_idx));
+    /// Whether the code of `module_index` can use the variable that holds the namespace of
+    /// `target`. One file has all of them; between chunks only what was linked can be read.
+    pub fn readsNamespaceObject(self: *const Linker, module_index: u32, target: u32) bool {
+        if (!self.use_shared_ns_preamble) return false;
+        if (!self.ns_preamble_chunked) return true;
+        return module_index < self.ns_chunks.len and
+            self.ns_object_readers.contains(.{ .chunk = self.ns_chunks[module_index], .target = @fromBackingInt(target) });
     }
 
     /// dev 모듈 레지스트리(`__zntc_modules[dev_id].fn()`)로 모듈 참조를 lowering 할지.

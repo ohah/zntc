@@ -1791,17 +1791,129 @@ fn linkNamespaceCrossChunk(
     if (tgt_chunk.isNone()) return;
     if (tgt_chunk == chunk.index) return; // 같은 청크 → 배선 불필요
 
-    // cross-chunk 확정 — registerNamespaceRewrites 가 shared 경로를 쓰도록
-    // 마킹. same-chunk(여기 도달 안 함)는 비-shared self-contained 경로 (#3367).
-    try @constCast(lnk).markNsCrossChunk(target);
+    try readNamespaceObject(allocator, chunk_graph, chunk, seen_static, lnk, target);
+    try fanOutModuleExports(allocator, chunk_graph, chunk, seen_static, lnk, target, module_count);
+}
 
+/// `chunk` 가 `target` 의 namespace 객체를 변수로 읽게 한다. 객체는 `target` 의 청크에 하나만 있고, 그 청크의
+/// export 가 밖에서 보일 때만 읽는 청크가 같은 이름으로 따로 선언한다.
+fn readNamespaceObject(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    lnk: *const Linker,
+    target: ModuleIndex,
+) !void {
+    const home = chunk_graph.getModuleChunk(target);
+    if (home.isNone() or !try @constCast(lnk).addNamespaceReader(.{ .chunk = chunk.index, .target = target })) return;
     // computeCrossChunkLinks 가 namespace 메타데이터보다 먼저 도는 timing
     // seam — ensureSharedNsVar 가 선제 materialize. 상세는 그 doc 참조.
     const ns_var = try lnk.ensureSharedNsVar(target);
+    if (home == chunk.index) return;
+    if (!chunk_graph.preserve_modules and !lnk.dev_mode and chunk_graph.getChunk(home).kind == .entry_point) {
+        try @constCast(lnk).ns_object_copies.put(lnk.allocator, .{ .chunk = chunk.index, .target = target }, {});
+        return fanOutModuleExports(allocator, chunk_graph, chunk, seen_static, lnk, target, lnk.graph.moduleCount());
+    }
     // ns_var 는 합성 namespace 변수명(예약어 아님) → canonical_module 미사용.
     const output_ref = lnk.sharedNamespaceOutputRef(target) orelse return error.SharedNamespaceOwnerMissing;
-    try addCrossChunkSymbol(allocator, chunk_graph, chunk, lnk, seen_static, tgt_chunk, ns_var, @backingInt(target), .{ .shared_namespace = output_ref });
-    try fanOutModuleExports(allocator, chunk_graph, chunk, seen_static, lnk, target, module_count);
+    try addCrossChunkSymbol(allocator, chunk_graph, chunk, lnk, seen_static, home, ns_var, @backingInt(target), .{ .shared_namespace = output_ref });
+}
+
+/// `module` 의 export `name` 이 가리키는 namespace 의 모듈. 여러 파일을 거쳐도 따라간다.
+fn exportedNamespace(graph: *const ModuleGraph, lnk: *const Linker, module: ModuleIndex, name: []const u8) ?ModuleIndex {
+    const canonical = lnk.resolveExportChain(module, name, 0) orelse return nsReExportTarget(graph, module, name);
+    return nsReExportTarget(graph, canonical.module_index, canonical.export_name);
+}
+
+/// namespace 를 값으로 쓰는 청크는 모두 그 모듈의 청크에 있는 객체 하나를 읽는다. 소비자마다 객체를 만들면
+/// `===` 가 거짓이 되고, 객체 안의 이름은 소비자 청크에서 다른 것을 가리키거나 아예 없다.
+/// 모든 청크의 import 가 정해진 뒤에 부른다.
+fn shareNamespaceObjects(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    graph: *const ModuleGraph,
+    lnk: *const Linker,
+) !void {
+    // 보존된 CommonJS 파일이 다른 파일에서 받는 것은 `exports` 이다. 이름이 정렬되어 있지 않고 default 만 있는
+    // 파일에서는 그 값 자체라서, `import * as` 를 값으로 쓰는 파일은 자기 객체를 만든다.
+    const own_objects = chunk_graph.preserve_modules and lnk.format == .cjs;
+    for (chunk_graph.chunks.items) |*chunk| {
+        var seen_static = try staticImportsOf(allocator, chunk);
+        defer seen_static.deinit(allocator);
+        for (chunk.modules.items) |module_index| {
+            const module = graph.getModule(module_index) orelse continue;
+            for (module.import_bindings) |binding| {
+                if (binding.source_type_only == true or binding.is_helper or binding.import_record_index >= module.import_records.len) continue;
+                const source = graph.getModule(module.import_records[binding.import_record_index].resolved) orelse continue;
+                if (lnk.reachability) |view| if (!view.isImportBindingLive(module, binding)) continue;
+                const target = if (binding.kind != .namespace)
+                    exportedNamespace(graph, lnk, source.index, binding.imported_name) orelse continue
+                else if (source.wrap_kind != .cjs) source.index else continue;
+                const whole = binding.namespace_used_properties == null or for (module.export_bindings) |exported| {
+                    if (exported.symbol.isValid() and exported.symbol.eql(binding.local_symbol)) break true;
+                } else false;
+                if (whole and own_objects)
+                    try readInnerNamespaces(allocator, chunk_graph, graph, chunk, &seen_static, lnk, target)
+                else if (whole)
+                    try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, target);
+                const used = binding.namespace_used_properties orelse continue;
+                // `ns.inner.x` 에서 `ns` 의 멤버는 풀리지만 `inner` 는 그 객체를 읽는다.
+                for (used) |name| if (exportedNamespace(graph, lnk, target, name)) |inner|
+                    try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, inner);
+            }
+        }
+    }
+
+    // 객체의 멤버가 다시 namespace 이면 객체가 있는 청크도 그 객체를 읽는다.
+    var expanded: std.AutoHashMapUnmanaged(Linker.NamespaceReader, void) = .empty;
+    defer expanded.deinit(allocator);
+    var next: usize = 0;
+    while (next < lnk.ns_object_readers.count()) : (next += 1) {
+        const reader = lnk.ns_object_readers.keys()[next];
+        const target = reader.target;
+        const home = if (lnk.ns_object_copies.contains(reader)) reader.chunk else chunk_graph.getModuleChunk(target);
+        if ((try expanded.getOrPut(allocator, .{ .chunk = home, .target = target })).found_existing) continue;
+        // 보존된 모듈을 다른 파일은 `import * as` 나 `require()` 로 읽는다. 자기 파일에서 쓸 때만 객체가 있다.
+        if (chunk_graph.preserve_modules and !lnk.ns_object_readers.contains(.{ .chunk = home, .target = target })) continue;
+        const chunk = &chunk_graph.chunks.items[@backingInt(home)];
+        var seen_static = try staticImportsOf(allocator, chunk);
+        defer seen_static.deinit(allocator);
+        try readInnerNamespaces(allocator, chunk_graph, graph, chunk, &seen_static, lnk, target);
+    }
+}
+
+/// `target` 의 namespace 안에 있는 namespace 를 `chunk` 가 읽게 한다.
+fn readInnerNamespaces(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    graph: *const ModuleGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    lnk: *const Linker,
+    target: ModuleIndex,
+) !void {
+    var exports: std.ArrayList(Linker.NsExportPair) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer {
+        for (exports.items) |pair| if (pair.owned) lnk.allocator.free(pair.local);
+        exports.deinit(lnk.allocator);
+        seen.deinit(lnk.allocator);
+        visited.deinit(lnk.allocator);
+    }
+    try lnk.collectExportsRecursive(&exports, &seen, &visited, target, 0);
+    for (exports.items) |pair| {
+        const inner = graph.getModule(@fromBackingInt(pair.ns_target_mod orelse continue)) orelse continue;
+        if (inner.wrap_kind != .cjs) try readNamespaceObject(allocator, chunk_graph, chunk, seen_static, lnk, inner.index);
+    }
+}
+
+fn staticImportsOf(allocator: std.mem.Allocator, chunk: *const Chunk) !std.AutoHashMapUnmanaged(u32, void) {
+    var imports: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    errdefer imports.deinit(allocator);
+    for (chunk.cross_chunk_imports.items) |provider| try imports.put(allocator, @backingInt(provider), {});
+    return imports;
 }
 
 /// entry 가 내보내는 namespace(`export * as ns`)의 객체를 만든다. 마지막 export 문은 청크의 이름과
@@ -1828,7 +1940,7 @@ fn linkEntryNamespaces(
     for (exports.items) |pair| {
         const target = ModuleIndex.fromUsize(pair.ns_target_mod orelse continue);
         if (chunk_graph.getModuleChunk(target) == chunk.index) {
-            _ = try lnk.ensureSharedNsVar(target);
+            try readNamespaceObject(allocator, chunk_graph, chunk, seen_static, lnk, target);
         } else {
             try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, seen_static, seen_ns_target, lnk, target, module_count);
         }
@@ -2157,6 +2269,11 @@ pub fn computeCrossChunkLinks(
     if (linker) |l| if (l.graph != graph) return error.InvalidChunkGraphOwner;
     try chunk_graph.indexMembership(graph);
     const module_count = graph.moduleCount();
+    if (linker) |l| {
+        @constCast(l).ns_object_readers.clearRetainingCapacity();
+        @constCast(l).ns_object_copies.clearRetainingCapacity();
+        @constCast(l).ns_chunks = chunk_graph.module_to_chunk;
+    }
 
     // 먼저 모든 청크의 기존 데이터를 초기화 (exports_to는 다른 청크에서 기록하므로 분리)
     for (chunk_graph.chunks.items) |*chunk| {
@@ -2194,7 +2311,7 @@ pub fn computeCrossChunkLinks(
         var seen_ns_target: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer seen_ns_target.deinit(allocator);
         // (#4560) direct-leaf `import * as ns` fan-out 은 **부분 작업**(fanOutModuleExports 만)이라
-        // linkNamespaceCrossChunk 의 풀 작업(markNsCrossChunk+ensureSharedNsVar+ns 객체 등록)과 dedup
+        // linkNamespaceCrossChunk 의 풀 작업(readNamespaceObject)과 dedup
         // 도메인이 다르다. seen_ns_target 을 공유하면 이 브랜치가 먼저 dep 를 넣어 뒤이은
         // linkNamespaceCrossChunkOnce(같은 청크의 `export * as ns`·값-사용)를 조기 return 시켜 ns 객체
         // 합성이 누락된다(code-review). 별도 set 으로 격리 — fanOut 은 seen_static 으로 멱등이라 안전.
@@ -2444,9 +2561,11 @@ pub fn computeCrossChunkLinks(
                 }
             }
         }
-        // Finalize once. Output formats can render the same immutable plan.
-        chunk.wrappers.finalizeImports();
     }
+    // In dev a namespace is the `exports` object of its module.
+    if (linker) |lnk| if (!lnk.dev_mode) try shareNamespaceObjects(allocator, chunk_graph, graph, lnk);
+    // Finalize once. Output formats can render the same immutable plan.
+    for (chunk_graph.chunks.items) |*chunk| chunk.wrappers.finalizeImports();
 }
 
 test "BitSet.isSubsetOf: empty is subset of anything; self is subset of self" {

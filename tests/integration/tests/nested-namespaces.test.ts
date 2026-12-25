@@ -36,11 +36,9 @@ describe('a namespace inside of a namespace', () => {
       const expected = (await runNode(join(fixture.dir, 'main.js'))).stdout;
       expect(expected).toMatch(/^true /);
       for (const [layout, format] of OUTPUT_LAYOUTS) {
-        // 나눈 출력에서는 이름공간을 쓰는 파일마다 객체가 따로 있다. 값은 그래도 같아야 한다.
-        const separate = layout !== 'single';
-        if (separate && name === 'a circle') continue;
-        if (layout === 'preserve-modules') continue;
-        const values = (text: string) => (separate ? text.replace(/^\w+ /, '') : text);
+        // 보존된 CommonJS 파일은 객체를 따로 만든다. 값은 같아야 한다.
+        const separate = layout === 'preserve-modules' && format === 'cjs';
+        const values = (text: string) => (separate ? text.replace(/\b(true|false)\b/g, '') : text);
         for (const args of [[], ['--minify'], ['--target=es5']]) {
           const actual = await buildAndRunEntries(fixture.dir, ['main.js'], [layout, format], args);
           expect(actual.map(values), [layout, format, ...args].join(' ')).toEqual([

@@ -3567,11 +3567,16 @@ fn emitChunksWithoutFacades(
         // 생성해 위에서 잡아 둔 자리에 삽입. getter 본문이 (같은 청크 선언 → 확정 local 명 /
         // 다른 청크 선언 → cross-chunk 전역 공개명) 으로 정확히 해석된다.
         if (ns_preamble_pos) |pos| if (linker) |l| {
-            var chunk_targets: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var chunk_targets: std.AutoHashMapUnmanaged(u32, u32) = .empty;
             defer chunk_targets.deinit(allocator);
             try chunk_targets.ensureTotalCapacity(allocator, @intCast(chunk.modules.items.len));
             for (chunk.modules.items) |mod_idx| {
-                chunk_targets.putAssumeCapacity(@backingInt(mod_idx), {});
+                chunk_targets.putAssumeCapacity(@backingInt(mod_idx), @backingInt(mod_idx));
+            }
+            if (chunk.modules.items.len > 0) {
+                var copies = l.ns_object_copies.keyIterator();
+                while (copies.next()) |copy| if (copy.chunk == chunk.index)
+                    try chunk_targets.put(allocator, copy.target.toU32(), chunk.modules.items[0].toU32());
             }
             // appendSharedNamespacePreambleFiltered 는 linker 의 allocator 로 append 하므로
             // deinit 도 같은 allocator 로 (기존엔 chunk_output 에 직접 append 했었다).
