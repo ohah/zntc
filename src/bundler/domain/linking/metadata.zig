@@ -1467,10 +1467,9 @@ pub fn buildMetadataForAstWithHolderReservations(
             // 를 소비자 preamble 에 주입한다. 안 하면 forwarding 썽크(`let X; const init_X = ...`)가 호출
             // 안 돼 소비자가 undefined X 를 참조(`X is not a function`) — 배럴이 wrap dep 을 re-export 하는
             // 흔한 위상. canon 이 wrap 인 케이스는 위 블록이 이미 처리하므로 여기선 non-wrap 만.
-            // ⚠️ **preserve-modules 한정**: 각 모듈이 별도 파일이라 forwarding 썽크(init_X)가 소비자
-            // 파일에 로컬 정의된다. splitting 은 init_X 가 cross-chunk 라 이 청크서 undefined 일 수 있어
-            // (그쪽은 cross-chunk 네이밍이 별도 처리) 여기선 제외 (code-review).
-            if (self.graph.preserve_modules and !ib.guarded_eager_init_lowered and
+            // 배럴이 출력에 없으면 여기 말고는 그 모듈을 실행하는 곳이 없다. 다른 청크의 init_X 는
+            // `addCrossChunkSymbol` 이 이름과 함께 가져온다. dev 는 레지스트리에서 읽을 때 실행한다.
+            if (!self.dev_mode and !ib.guarded_eager_init_lowered and
                 !(canonical_m_opt != null and canonical_m_opt.?.wrap_kind == .esm))
             {
                 if (resolved) |rb| {
@@ -2193,6 +2192,15 @@ pub fn buildMetadataForAstWithHolderReservations(
             const target = self.graph.getModule(m.import_records[record_index].resolved) orelse continue;
             if (target.wrap_kind == .cjs) try self.addBareImportTargets(self.allocator, target.index, &bare_targets);
         }
+        // `export … from` runs the other file as well, whoever uses the names.
+        if (!self.dev_mode) for (m.import_records) |rec| {
+            if (rec.kind != .re_export or rec.resolved.isNone()) continue;
+            const target_mod = self.graph.getModule(rec.resolved) orelse continue;
+            if (target_mod.wrap_kind != .esm or (self.tree_shaker_active and !target_mod.is_included) or
+                esm_init_set.contains(rec.resolved.toU32())) continue;
+            try esm_init_set.put(self.allocator, rec.resolved.toU32(), {});
+            try appendEsmInitCall(self, &preamble, target_mod, &m);
+        };
         for (bare_targets.keys(), bare_targets.values()) |target_index, runs| {
             if (!runs) continue;
             const target_mod = self.graph.getModule(target_index) orelse continue;

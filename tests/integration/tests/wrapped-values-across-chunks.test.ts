@@ -8,6 +8,8 @@ const files = {
   'package.json': '{"type":"module"}',
   'time.js':
     "export const time = () => 'time'; export let n = 1; export const up = () => { n++; }; export default class Clock { read() { return n; } }",
+  'barrel.js':
+    "export * from './time.js'; export { default as Clock } from './time.js'; export * as space from './time.js';",
   'lazy.js': "import { time, n } from './time.js'; export const read = () => time() + n;",
 };
 const programs: Record<string, string> = {
@@ -15,6 +17,12 @@ const programs: Record<string, string> = {
   default: "import Clock from './time.js'; console.log(new Clock().read());",
   'members of import *':
     "import * as t from './time.js'; t.up(); console.log(t.time(), t.n, new t.default().read());",
+  'names of another file':
+    "import { time, n, up, Clock } from './barrel.js'; up(); console.log(time(), n, new Clock().read());",
+  'a namespace of another file':
+    "import { space } from './barrel.js'; space.up(); console.log(space.time(), space.n, Object.keys(space).length);",
+  'export from':
+    "export { time, n } from './barrel.js'; import { up, n as now } from './barrel.js'; up(); console.log(now);",
 };
 
 let cleanup: (() => Promise<void>) | undefined;

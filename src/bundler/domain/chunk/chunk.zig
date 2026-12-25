@@ -2570,9 +2570,12 @@ pub fn computeCrossChunkLinks(
                 }
 
                 for (m.import_records) |record| {
-                    const use = Module.esmRecordWrapperUse(record.kind);
-                    if (use == .none or record.resolved.isNone()) continue;
+                    if (record.resolved.isNone()) continue;
                     const provider = graph.getModule(record.resolved) orelse continue;
+                    // A plain file runs a wrapped one that it only passes on.
+                    const passes_on = record.kind == .re_export and m.wrap_kind == .none and provider.wrap_kind == .esm;
+                    const use = if (passes_on) .init_only else Module.esmRecordWrapperUse(record.kind);
+                    if (use == .none) continue;
                     const source_chunk = chunk_graph.getModuleChunk(record.resolved);
                     if (source_chunk.isNone() or source_chunk == chunk.index) continue;
                     // Raw require and bare imports have no binding to drive the
