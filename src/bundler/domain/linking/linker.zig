@@ -790,10 +790,14 @@ pub const Linker = struct {
         path: []const u8,
         /// Exact semantic/output identity for this spelling.
         symbol_id: ?bundler_symbol.SymbolID = null,
-        /// Existing output owners and ES5-hoisted block owners keep their
-        /// preferred spelling ahead of ordinary module-scope declarations.
-        /// Exact identity by itself does not imply that priority.
+        /// Existing output owners keep their preferred spelling ahead of ordinary
+        /// module-scope declarations. Exact identity by itself does not imply that
+        /// priority.
         preserve_preferred_spelling: bool = false,
+        /// A variable of a block that ES5 output hoists. It gives way to all others: where
+        /// its module has a variable of the same name outside of the block, the transformer
+        /// keeps the `name` of its function. A renamed top-level function loses it.
+        is_hoisted_block: bool = false,
     };
 
     /// name_to_owners HashMap의 타입 별칭.
@@ -1633,9 +1637,7 @@ pub const Linker = struct {
             fn add(c: @This(), name: []const u8, symbol_index: u32) anyerror!void {
                 var block_owner = c.owner;
                 block_owner.symbol_id = bundler_symbol.SymbolID.make(@fromBackingInt(@intCast(c.owner.module_index)), symbol_index);
-                // Preserve the existing priority that exact hoisted-block
-                // owners already had before ordinary source owners gained IDs.
-                block_owner.preserve_preferred_spelling = true;
+                block_owner.is_hoisted_block = true;
                 try c.linker.addNameOwner(c.map, name, block_owner);
             }
         };
@@ -1918,7 +1920,7 @@ pub const Linker = struct {
                     var suffix: u32 = 1;
                     const candidate = try self.findAvailableCandidate(name, owner.module_index, &suffix, name_to_owners);
                     try self.putCanonicalNameForOwner(owner, candidate);
-                } else if (owners[0].preserve_preferred_spelling) {
+                } else if (owners[0].preserve_preferred_spelling or owners[0].is_hoisted_block) {
                     // Output-owned symbols need an explicit final name mapping
                     // even when their preferred spelling stays unchanged.
                     try self.putCanonicalNameForOwner(owners[0], try self.allocator.dupe(u8, name));
@@ -1938,6 +1940,7 @@ pub const Linker = struct {
                     if (a_is_marker != b_is_marker) return a_is_marker;
                     if (a.preserve_preferred_spelling != b.preserve_preferred_spelling)
                         return a.preserve_preferred_spelling;
+                    if (a.is_hoisted_block != b.is_hoisted_block) return b.is_hoisted_block;
                     if (a.exec_index != b.exec_index) return a.exec_index < b.exec_index;
                     return types.stringLessThan({}, a.path, b.path);
                 }
@@ -1959,7 +1962,7 @@ pub const Linker = struct {
                 try self.putCanonicalNameForOwner(owner, candidate);
                 suffix += 1;
             }
-            if (!name_is_reserved and owners[0].preserve_preferred_spelling) {
+            if (!name_is_reserved and (owners[0].preserve_preferred_spelling or owners[0].is_hoisted_block)) {
                 // The runtime identity sorts ahead of source declarations for
                 // the same spelling and keeps the preferred name. Persist that
                 // unchanged spelling and reserve it for subsequent mangle.

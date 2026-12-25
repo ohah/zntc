@@ -32,6 +32,21 @@ const cases = [
     },
   },
   {
+    name: 'names of expressions in several modules',
+    files: {
+      'a.js': `export const a = []; export const u = function foo() { return foo.name; }; export const g = () => {}; export class D {}
+        { const v = function bar() {}; a.push(v.name); { const w = class Baz {}; a.push(w.name); } }
+        if (1) { const g = class {}; class D {} const h = () => {}; a.push(g.name, D.name, h.name); }`,
+      'b.js': `export const b = []; export const u = function foo() { return foo.name; };
+        { const v = function bar() {}, w = class Baz {}; b.push(v.name, w.name, (function* gen() {}).name); }
+        { const d = class {}; { const d = class {}; b.push(d.name); } b.push(d.name); }
+        for (const e of [class {}, (async function wait() {})]) b.push(e.name);
+        switch (1) { default: const k = class {}, l = (function gen() {}); b.push(k.name, l.name); }`,
+      'entry.js': `import { a, u, g, D } from './a.js'; import { b, u as second } from './b.js'; const own = class {};
+        console.log(a.concat(b, u(), second(), g.name, D.name, own.name).join());`,
+    },
+  },
+  {
     // ES5 lowers defaults to `x === void 0 ? value : x`, outside NamedEvaluation.
     name: 'default values and later assignments keep their names',
     files: {
