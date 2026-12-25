@@ -402,18 +402,16 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .code_splitting = opts.splitting,
         .sourcemap = .{ .enable = opts.sourcemap },
         .public_path = base,
-        // PR B-4b sub-2: zntc bundler default 가 `[dir]/[name]` 으로 변경됐으나
-        // app-builder 는 HTML link rewrite(`href="/src/main.css"`) 호환 위해
-        // flat `[name]` 유지 — 별도 명시. 동기화는 sub-3 에서 (app-builder
-        // semver/UX 정책 결정과 함께).
-        .entry_names = if (opts.splitting) "[name]-[hash]" else "[name]",
-        .chunk_names = "[name]-[hash]",
+        // Everything that the page loads has a hash in its name: a browser may keep such a file for ever,
+        // and an old style sheet never meets a new script.
+        .entry_names = hashed_names,
+        .chunk_names = hashed_names,
+        .css_names = hashed_names,
+        .page_links_css = true,
         .asset_names = opts.asset_names,
         .asset_inline_limit = opts.asset_inline_limit,
         .loader_overrides = opts.loader_overrides,
-        .css_names = "[name]",
-        .page_links_css = true,
-        .output_filename = "bundle.js",
+        .output_filename = try SingleScript.nameWithoutHash(arena.allocator(), entry_points[0]),
         .root_dir = root,
         .styled_components = opts.styled_components,
         .styled_components_ssr = opts.styled_components_ssr,
@@ -478,7 +476,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .reserved_keys = &reserved_keys,
         .emitted_css = &emitted_css,
     };
-    const stats = try bundler_mod.publication.publish(allocator, &result, .{}, &sink);
+    var single: ?SingleScript = null;
+    if (result.outputs == null) single = try SingleScript.init(arena.allocator(), &result, bundle_options.output_filename);
+    const published = if (single) |*script| &script.result else &result;
+    const single_path = if (single) |script| script.path else null;
+    const stats = try bundler_mod.publication.publish(allocator, published, .{ .single_path = single_path }, &sink);
     var output_count = stats.files;
 
     var edits = HtmlEdits{ .allocator = allocator, .source = raw_html };
@@ -488,7 +490,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     // not by `entry_points` array order. Match each `<script type="module">` to
     // its chunk via `module_ids` (chunk → entry path) so the script `src` is
     // rewritten to the correct hashed output even when one entry imports another.
-    const default_script_output = if (result.outputs) |outs| outs[0].path else "bundle.js";
+    const default_script_output = if (result.outputs) |outs| outs[0].path else single_path.?;
     // The style sheets that the page needs before anybody opens a lazy page, in the order of the rules.
     var page_css: std.ArrayList([]const u8) = .empty;
     defer page_css.deinit(allocator);
@@ -723,6 +725,16 @@ const PageAssets = struct {
 
     fn styles(self: PageAssets, edits: *HtmlEdits, hrefs: []const []const u8, sheets: ?*std.ArrayList(AppDevPrepareResult.Stylesheet)) !void {
         const allocator = self.allocator;
+        // The page can link a sheet more than once.
+        var names: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer {
+            var it = names.iterator();
+            while (it.next()) |entry| {
+                allocator.free(entry.key_ptr.*);
+                allocator.free(entry.value_ptr.*);
+            }
+            names.deinit(allocator);
+        }
         for (hrefs) |href| {
             if (try resolveHtmlRef(allocator, self.root, self.html_dir, href)) |style_path| {
                 defer allocator.free(style_path);
@@ -736,22 +748,31 @@ const PageAssets = struct {
                 const rel = try stylesheetRelFromRoot(allocator, self.root, css_path);
                 defer allocator.free(rel);
                 const href_parts = splitUrl(href);
-                const already_emitted = self.reserved.contains(rel);
-                if (!already_emitted) {
-                    const rewritten_css = try self.stylesheet(style_path, rel);
-                    defer allocator.free(rewritten_css);
-                    try self.disk.writeFile(rel, rewritten_css);
-                    try addReserved(allocator, self.reserved, self.reserved_keys, rel);
-                    if (sheets) |list| {
-                        const source = try allocator.dupe(u8, style_path);
-                        errdefer allocator.free(source);
-                        const output = try allocator.dupe(u8, rel);
-                        errdefer allocator.free(output);
-                        try list.append(allocator, .{ .source = source, .output = output });
+                const name_of_sheet = names.get(rel) orelse blk: {
+                    const contents = try self.stylesheet(style_path, rel);
+                    defer allocator.free(contents);
+                    // The development server finds a sheet by its name.
+                    const output = if (self.dev) try allocator.dupe(u8, rel) else try hashedName(allocator, rel, contents);
+                    errdefer allocator.free(output);
+                    // A script can import the same sheet.
+                    if (!self.reserved.contains(output)) {
+                        try self.disk.writeFile(output, contents);
+                        try addReserved(allocator, self.reserved, self.reserved_keys, output);
+                        self.output_count.* += 1;
+                        if (sheets) |list| {
+                            const source = try allocator.dupe(u8, style_path);
+                            errdefer allocator.free(source);
+                            const listed = try allocator.dupe(u8, output);
+                            errdefer allocator.free(listed);
+                            try list.append(allocator, .{ .source = source, .output = listed });
+                        }
                     }
-                    self.output_count.* += 1;
-                }
-                try edits.replaceUrl(href, self.base, rel, href_parts.suffix);
+                    const key = try allocator.dupe(u8, rel);
+                    errdefer allocator.free(key);
+                    try names.put(allocator, key, output);
+                    break :blk output;
+                };
+                try edits.replaceUrl(href, self.base, name_of_sheet, href_parts.suffix);
             }
         }
     }
@@ -1158,6 +1179,45 @@ fn injectIntoHtml(allocator: std.mem.Allocator, html: []const u8, tag: []const u
     }
     return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ tag, html });
 }
+
+const hashed_names = "[name]-[hash]";
+
+/// Puts the hash of `contents` into the name of a file, as `hashed_names` does it for the bundler.
+fn hashedName(allocator: std.mem.Allocator, path: []const u8, contents: []const u8) ![]const u8 {
+    var hash: [8]u8 = undefined;
+    bundler_mod.emitter.contentHash(contents, &hash);
+    const extension = std.fs.path.extension(path);
+    return std.fmt.allocPrint(allocator, "{s}-{s}{s}", .{ path[0 .. path.len - extension.len], hash, extension });
+}
+
+/// Without splitting there is one script. Its text contains its own name (the comment for the source map),
+/// so it is written with a placeholder for the hash first.
+const SingleScript = struct {
+    path: []const u8,
+    /// Borrows from the result of the bundler, apart from what contains the name.
+    result: bundler_mod.BundleResult,
+
+    const placeholder = "zntc3f9d61c07be25a48";
+
+    fn nameWithoutHash(allocator: std.mem.Allocator, entry: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(allocator, "{s}-{s}.js", .{ std.fs.path.stem(entry), placeholder });
+    }
+
+    fn init(allocator: std.mem.Allocator, result: *const bundler_mod.BundleResult, name: []const u8) !SingleScript {
+        var hash: [8]u8 = undefined;
+        const without_name = try std.mem.replaceOwned(u8, allocator, result.output, placeholder, "");
+        bundler_mod.emitter.contentHash(without_name, &hash);
+        var named = result.*;
+        named.output = try std.mem.replaceOwned(u8, allocator, result.output, placeholder, &hash);
+        if (result.sourcemap) |map| named.sourcemap = try std.mem.replaceOwned(u8, allocator, map, placeholder, &hash);
+        if (result.asset_outputs) |files| {
+            const assets = try allocator.dupe(bundler_mod.emitter.OutputFile, files);
+            for (assets) |*asset| asset.path = try std.mem.replaceOwned(u8, allocator, asset.path, placeholder, &hash);
+            named.asset_outputs = assets;
+        }
+        return .{ .path = try std.mem.replaceOwned(u8, allocator, name, placeholder, &hash), .result = named };
+    }
+};
 
 fn injectModulePreloads(
     allocator: std.mem.Allocator,

@@ -59,7 +59,9 @@ for (const bin of ['zig', 'js'] as const) {
           expect(html).toContain(inlineScript);
           expect(html).toContain(`<img alt='src="/wrong.png"' src="${base}img.png">`);
           // Every attribute naming the same file keeps the same address.
-          expect(html.split('href="' + base + 'deep/nest/a.css?v"')).toHaveLength(3);
+          const sheet = html.match(/deep\/nest\/a-[0-9a-f]{8}\.css/)?.[0];
+          if (!sheet) throw Error(html);
+          expect(html.split('href="' + base + sheet + '?v"')).toHaveLength(3);
           expect(html).toContain(`srcset="${base}img.png 1x, ${base}img.png?img#1 2x"`);
           const entry = html.match(/<script type="module" src="([^"]+)"/)?.[1];
           if (!entry) throw Error(html);
@@ -70,7 +72,7 @@ for (const bin of ['zig', 'js'] as const) {
           const [label, direct, env] = JSON.parse(result.stdout.toString());
           expect([label, direct, env.BASE_URL]).toEqual(['prefix', base, base]);
           expect(env).toMatchObject({ MODE: 'production', PROD: true, DEV: false, SSR: false });
-          const css = read('deep/nest/a.css');
+          const css = read(sheet);
           const prefix = base || '../../';
           expect(css).toContain('url("' + prefix + 'bg.png?one#x")');
           expect(css).toContain('url("' + prefix + 'public.png?v=1")');

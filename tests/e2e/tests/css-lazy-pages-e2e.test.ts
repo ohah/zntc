@@ -291,3 +291,31 @@ test('a preloaded sheet still has to be applied', async ({ page }) => {
     expect(errors).toEqual([]);
   });
 });
+
+test('a page of the last build keeps its own files beside the new ones', async ({ page }) => {
+  const index = join(root, 'dist/index.html');
+  buildApp();
+  const before = await readdir(join(root, 'dist'));
+  await writeFile(join(root, 'dist/old.html'), await readFile(index, 'utf8'));
+  // Only sheets change: the one of the entry, and one of a lazy page.
+  await writeFile(join(root, 'src/main.css'), '.text { color: rgb(3, 3, 3); }');
+  await writeFile(join(root, 'src/second.css'), '.text { color: rgb(33, 33, 33); }');
+  buildApp();
+  const added = (await readdir(join(root, 'dist'))).filter((name) => !before.includes(name));
+  // The entry names the sheet of the lazy page. No other script changes.
+  const names = added.map((name) => name.replace(/-[0-9a-f]{8}\./, '.')).sort();
+  expect(names.filter((name) => name.endsWith('.js'))).toEqual(['main.js']);
+  expect(names.filter((name) => name.endsWith('.css'))).toHaveLength(2);
+
+  await withSite(async (site) => {
+    for (const [name, start, lazy] of [
+      ['old.html', 'rgb(0, 0, 0)', SECOND],
+      ['', 'rgb(3, 3, 3)', 'rgb(33, 33, 33)'],
+    ]) {
+      const errors = await open(page, site.url + name);
+      expect(await color(page, '.text')).toBe(start);
+      expect(await show(page, 'c')).toEqual(['c2', lazy]);
+      expect(errors).toEqual([]);
+    }
+  });
+});

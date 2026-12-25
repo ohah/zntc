@@ -34,7 +34,10 @@ zntc preview [outdir]
 
 기본 앱 구조는 `index.html`, `public/`, `src/main.ts(x)`, `.env*` 이다.
 `zntc build`는 HTML의 `<script type="module" src>`를 엔트리로 사용하고,
-hashed JS/CSS/assets와 rewritten `dist/index.html`을 출력한다. `public/` 파일은
+이름에 해시가 든 스크립트와 시트(`main-1a2b3c4d.js`, `main-1a2b3c4d.css`), 자산, 그 주소로 고친
+`dist/index.html`을 출력한다. `--no-splitting`이어도 같고, HTML이 `<link>`로 거는 CSS도
+`src/main-1a2b3c4d.css`처럼 해시가 든다. 스크립트와 시트는 이름이 같으면 내용도 같으므로 오래 캐시해도 된다.
+HTML이나 HTML이 거는 CSS에 적은 이미지는 `logo.png`처럼 원래 이름을 쓴다. `public/` 파일은
 변환 없이 outdir 루트로 복사하며 번들 산출물과 충돌하면 에러를 낸다.
 
 > **`@zntc/web` 필요** (#2539) — `zntc dev` / `zntc preview` / `zntc build` (app 모드) 는

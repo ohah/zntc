@@ -11,6 +11,7 @@ import {
   test,
   tmpdir,
   writeFileSync,
+  builtFile,
 } from '../helpers';
 
 describe('CLI: Vite-style app builder > build HTML/assets', () => {
@@ -37,12 +38,11 @@ describe('CLI: Vite-style app builder > build HTML/assets', () => {
     expect(exitCode).toBe(0);
 
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
-    // stylesheet source 의 root-기준 relative path 가 link href 에 보존된다.
-    expect(html).toContain('href="/app/src/style.css?v=1"');
+    // stylesheet source 의 root-기준 폴더가 link href 에 보존된다.
+    const style = builtFile(outdir, 'src/style.css');
+    expect(html).toContain(`href="/app/${style}?v=1"`);
     expect(html).toContain('src="/app/logo.png?raw#x"');
-    expect(readFileSync(join(outdir, 'src', 'style.css'), 'utf8')).toContain(
-      'url("/app/bg.png?v=2#hash")',
-    );
+    expect(readFileSync(join(outdir, style), 'utf8')).toContain('url("/app/bg.png?v=2#hash")');
     expect(existsSync(join(outdir, 'bg.png'))).toBe(true);
     expect(existsSync(join(outdir, 'logo.png'))).toBe(true);
     rmSync(dir, { recursive: true, force: true });

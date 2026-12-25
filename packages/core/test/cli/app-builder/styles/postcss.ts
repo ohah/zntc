@@ -13,6 +13,7 @@ import {
   join,
   PROJECT_ROOT,
   runCli,
+  builtFile,
 } from '../helpers';
 
 // 실 css() factory 의 file URL — fixture 가 monorepo 안 packages/web/dist 의
@@ -50,8 +51,8 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     expect(stderr).toContain('[postcss] processed 1 CSS file');
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
     expect(html).toContain('rel="stylesheet"');
-    expect(html).toContain('href="/main.css"');
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    expect(html).toContain(`href="/${builtFile(outdir, 'main.css')}"`);
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     expect(css).toContain('.postcss-ok');
     rmSync(dir, { recursive: true, force: true });
   });
@@ -97,7 +98,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     expect(exitCode).toBe(0);
     // caller-side pre-warm path 도 동일 메시지 출력 (postcss.ts:logPostcssProcessed)
     expect(stderr).toContain('[postcss] processed 1 CSS file');
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     expect(css).toContain('.override-applied');
     rmSync(dir, { recursive: true, force: true });
   });
@@ -140,7 +141,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const outdir = join(dir, 'dist');
     const { exitCode } = runCli(['build', dir, '--outdir', outdir], { cwd: dir });
     expect(exitCode).toBe(0);
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     // disabled 가 자동발견 차단 → marker 안 나타남
     expect(css).not.toContain('.should-not-appear');
     expect(css).toContain('.card');
@@ -175,7 +176,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const outdir = join(dir, 'dist');
     const { exitCode } = runCli(['build', dir, '--outdir', outdir], { cwd: dir });
     expect(exitCode).toBe(0);
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     expect(css).toContain('.winner-marker'); // findLast = 마지막 winner
     expect(css).not.toContain('.default-marker');
     rmSync(dir, { recursive: true, force: true });
@@ -228,7 +229,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const { exitCode, stderr } = runCli(['build', appDir, '--outdir', outdir], { cwd: appDir });
     expect(exitCode).toBe(0);
     expect(stderr).toContain('[postcss] processed 1 CSS file');
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     // monorepo root 의 postcss.config 가 적용됨 → marker 존재
     expect(css).toContain('.monorepo-applied');
     expect(css).toContain('.card');
@@ -265,7 +266,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const outdir = join(appDir, 'dist');
     const { exitCode } = runCli(['build', appDir, '--outdir', outdir], { cwd: appDir });
     expect(exitCode).toBe(0);
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     // monorepo root 의 marker 가 적용되지 않아야 (search base = app root)
     expect(css).not.toContain('.should-not-apply');
     expect(css).toContain('.card');
@@ -293,7 +294,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
     const { exitCode, stderr } = runCli(['build', dir, '--outdir', outdir], { cwd: dir });
     expect(exitCode).toBe(0);
     expect(stderr).toContain('[postcss] processed 1 CSS file');
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     expect(css).toContain('.text-red-500');
     expect(css).not.toContain('@import "tailwindcss"');
 

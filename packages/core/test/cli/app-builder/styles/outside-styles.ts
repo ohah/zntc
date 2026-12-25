@@ -129,7 +129,7 @@ import card from "@shared/card.module.css"; console.log(card.card, "keep/this.sc
       },
       { links: UI_LINK },
     );
-    expect(output).toContain('href="/look.css"');
+    expect(output).toMatch(/href="\/look-[0-9a-f]{8}\.css"/);
     // Only links are followed, not text that looks like one.
     expect(output).toContain('window.docs = "guide/look.scss"');
     for (const name of ['look', 'theme', 'base', 'nested', 'inner', 'part']) {

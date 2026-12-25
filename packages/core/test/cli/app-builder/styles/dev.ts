@@ -19,6 +19,7 @@ import {
   existsSync,
   readFileSync,
   runCli,
+  builtFile,
 } from '../helpers';
 
 describe('CLI: Vite-style app builder > styles > dev', () => {
@@ -224,7 +225,8 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       expect(built.stderr).not.toContain('ENOENT');
       expect(built.exitCode).toBe(0);
       // 산출 CSS 에 두 소스가 모두 들어가야 한다 (dev 잔재가 아니라 진짜 빌드 결과).
-      const css = readFileSync(join(dir, 'dist', 'main.css'), 'utf8');
+      const dist = join(dir, 'dist');
+      const css = readFileSync(join(dist, builtFile(dist, 'main.css')), 'utf8');
       expect(css).toContain('background:red');
       expect(css).toContain('color:navy');
     } finally {

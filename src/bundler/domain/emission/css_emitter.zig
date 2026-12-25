@@ -63,11 +63,7 @@ pub fn emitCssBundle(
     const entry_abs_dir = std.fs.path.dirname(entry_path) orelse "";
     const raw_dir = chunk_mod.entryRelativeDir(graph.entry_dir, entry_abs_dir);
     const css_path = applyCssNamingPattern(allocator, css_names, entry_path, raw_dir) catch return null;
-    // 이 함수는 error union 이 아니라 `?OutputFile` 을 반환한다 — `errdefer` 는 아래의
-    // 여러 `catch return null` 경로에서 **발동하지 않아** css_path 가 샌다.
-    // 성공적으로 OutputFile 에 넘길 때만 소유권을 놓는 flag 로 관리한다.
-    var css_path_owned = true;
-    defer if (css_path_owned) allocator.free(css_path);
+    defer allocator.free(css_path);
     const css_dir = std.fs.path.dirnamePosix(css_path) orelse "";
 
     var prefix_decls = PrefixDeclCollector.init();
@@ -91,9 +87,15 @@ pub fn emitCssBundle(
         if (legal_text) |text| allocator.free(text);
         return null;
     };
-    css_path_owned = false; // 아래 OutputFile 로 소유권 이전
+    // The hash is of what is written, so it comes last. Only the folder of the name matters before.
+    const hash = wyhash.hashHex8(contents);
+    const named_path = std.mem.replaceOwned(u8, allocator, css_path, "[hash]", &hash) catch {
+        if (legal_text) |text| allocator.free(text);
+        allocator.free(contents);
+        return null;
+    };
     return .{
-        .path = css_path,
+        .path = named_path,
         .contents = contents,
         .legal_text = legal_text,
     };
@@ -1215,8 +1217,7 @@ fn visitCssModules(
 /// CSS 출력 파일명 패턴 적용.
 /// `[name]` → 엔트리 파일의 basename (확장자 제거).
 /// `[dir]`  → entry_dir-relative dir (caller 가 entryRelativeDir 로 계산해 전달).
-/// `[hash]` 는 본 entry-단위 single-bundle 경로에선 미지원 — content-hash 가
-/// 필요한 사용자는 splitting:true (planCssChunks 경로) 사용.
+/// `[hash]` 는 그대로 둔다. 내용이 정해진 뒤 `emitCssBundle` 이 바꾼다.
 /// 빈 `dir` 폴백: 토큰 + 인접 `/` 함께 skip — esbuild parity (applyCssChunkNameWithDir 와 동일 규칙).
 fn applyCssNamingPattern(
     allocator: std.mem.Allocator,

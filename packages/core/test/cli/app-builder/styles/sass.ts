@@ -11,6 +11,7 @@ import {
   tmpdir,
   join,
   runCli,
+  builtFile,
 } from '../helpers';
 
 describe('CLI: Vite-style app builder > styles > Sass', () => {
@@ -33,8 +34,8 @@ describe('CLI: Vite-style app builder > styles > Sass', () => {
     expect(exitCode).toBe(0);
     expect(stderr).toContain('[sass] processed 2 Sass/SCSS file');
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
-    expect(html).toContain('href="/main.css"');
-    const css = readFileSync(join(outdir, 'main.css'), 'utf8');
+    expect(html).toContain(`href="/${builtFile(outdir, 'main.css')}"`);
+    const css = readFileSync(join(outdir, builtFile(outdir, 'main.css')), 'utf8');
     expect(css).toContain('rgb(12, 34, 56)');
     expect(css).toContain('.panel .inner');
     rmSync(dir, { recursive: true, force: true });
@@ -63,8 +64,8 @@ describe('CLI: Vite-style app builder > styles > Sass', () => {
     expect(exitCode).toBe(0);
     expect(stderr).toContain('[sass] processed 1 Sass/SCSS file');
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
-    expect(html).toContain('href="/app/src/page.css"');
-    const css = readFileSync(join(outdir, 'src', 'page.css'), 'utf8');
+    expect(html).toContain(`href="/app/${builtFile(outdir, 'src/page.css')}"`);
+    const css = readFileSync(join(outdir, builtFile(outdir, 'src/page.css')), 'utf8');
     expect(css).toContain('rgb(31, 41, 59)');
     expect(css).toContain('.page .title');
     rmSync(dir, { recursive: true, force: true });
