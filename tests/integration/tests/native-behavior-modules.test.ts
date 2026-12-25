@@ -17,6 +17,47 @@ function run(command: string, args: string[], cwd: string): Promise<string> {
 
 /** The first file of each graph is its entry. */
 const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
+  'a namespace exported by a module that require() loads': {
+    modes: [
+      ['--format=cjs'],
+      ['--format=cjs', '--minify'],
+      ['--format=iife'],
+      ['--format=cjs', '--target=es5'],
+      ['--format=cjs', '--platform=react-native'],
+      ['--format=cjs', '--platform=react-native', '--minify'],
+    ],
+    files: [
+      {
+        'e.cjs':
+          "const o={get Reg(){return require('./reg.mjs').Reg}};console.log(o.Reg.f(),o.Reg.v,Object.keys(o.Reg).join());\n",
+        'reg.mjs': "import * as Reg from './impl.mjs';globalThis.reg=Reg;Reg.f();export {Reg};\n",
+        'impl.mjs': 'export function f(){return v+1};export let v=1;\n',
+      },
+      {
+        'e.cjs': "const {Reg}=require('./reg.mjs');Reg.inc();console.log(Reg.v);\n",
+        'reg.mjs': "import * as Reg from './impl.mjs';export {Reg};\n",
+        'impl.mjs': 'export let v=1;export const inc=()=>++v;\n',
+      },
+      {
+        'e.cjs':
+          "const m=require('./reg.mjs');console.log(m.Other.v,m.default.v,Object.keys(m).filter(k=>k!=='__esModule').join());\n",
+        'reg.mjs':
+          "import * as Reg from './impl.mjs';console.log(typeof Reg);export {Reg as Other,Reg as default};\n",
+        'impl.mjs': 'export let v=1;\n',
+      },
+      {
+        'e.cjs': "const {Reg}=require('./reg.mjs');console.log(Reg.a,Reg.v);\n",
+        'reg.mjs': "import * as Reg from './impl.mjs';console.log(typeof Reg);export {Reg};\n",
+        'impl.mjs': "export * from './c.cjs';export let v=1;\n",
+        'c.cjs': 'exports.a=5;\n',
+      },
+      {
+        'e.cjs': "const {Reg}=require('./reg.mjs');console.log(Reg.a,Reg.default.a);\n",
+        'reg.mjs': "import * as Reg from './c.cjs';console.log(typeof Reg);export {Reg};\n",
+        'c.cjs': 'exports.a=5;\n',
+      },
+    ],
+  },
   'modules that only import() reaches': {
     modes: [
       ['--format=esm'],

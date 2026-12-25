@@ -325,8 +325,8 @@ pub const PreambleWriter = struct {
         try self.write("\");\n");
     }
 
-    pub fn writeNamespaceObject(self: *PreambleWriter, var_name: []const u8, object_literal: []const u8) !void {
-        try self.write("var ");
+    pub fn writeNamespaceObject(self: *PreambleWriter, var_name: []const u8, object_literal: []const u8, assign_only: bool) !void {
+        if (!assign_only) try self.write("var ");
         try self.write(var_name);
         try self.write(" = ");
         try self.write(object_literal);

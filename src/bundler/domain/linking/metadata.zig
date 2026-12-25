@@ -1405,7 +1405,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // emitter = 이 모듈(자기 self-preamble 로 들어감) → getter 이름이 이 청크 기준.
                     const obj = try self.buildNamespaceInlineObject(module_index, @intCast(canonical_mod), 0);
                     defer self.allocator.free(obj);
-                    try preamble.writeNamespaceObject(preamble_name, obj);
+                    // A wrapped module declares the variable outside of its factory.
+                    try preamble.writeNamespaceObject(preamble_name, obj, m.wrap_kind == .esm);
                     // 각 `export * from <CJS>` 의 동적 멤버를 런타임 복사.
                     const cm = cjs_star_target.?;
                     for (cm.export_bindings) |eb| {
@@ -2671,7 +2672,7 @@ pub fn finalizeNamespaceData(
     defer ns_preamble.deinit();
     for (ns_inlines.entries) |entry| {
         if (entry.object_literal.len == 0) continue;
-        try ns_preamble.writeNamespaceObject(entry.var_name, entry.object_literal);
+        try ns_preamble.writeNamespaceObject(entry.var_name, entry.object_literal, false);
     }
     const combined_preamble = try ns_preamble.concatWith(cjs_import_preamble);
 

@@ -915,7 +915,14 @@ pub fn emitEsmWrappedModule(
                                 const l = linker orelse break :imported_local;
                                 for (module.import_bindings) |ib| {
                                     if (!sameImportedSourceLocal(module, eb, ib)) continue;
-                                    if (ib.kind == .namespace) break :imported_local;
+                                    if (ib.kind == .namespace) {
+                                        // The variable that holds the namespace has a name of its own.
+                                        const identity = try module.checkedImportBindingIdentity(ib);
+                                        if (metadata) |md| if (identity.symbol.semanticIndex()) |sid| {
+                                            if (md.renames.get(sid)) |name| break :blk name;
+                                        };
+                                        break :blk try checkedImportBindingOutputName(module, ib, l);
+                                    }
                                     if (ib.import_record_index >= module.import_records.len) break :imported_local;
                                     const src_idx = module.import_records[ib.import_record_index].resolved;
                                     if (src_idx.isNone() or src_idx == module.index) break :imported_local;
