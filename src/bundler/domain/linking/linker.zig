@@ -5456,10 +5456,15 @@ pub const Linker = struct {
                     try appendSem(self.allocator, &ir_buf, self.graph, sr);
                 }
                 for (m.import_records) |record| {
-                    const use = Module.esmRecordWrapperUse(record.kind);
-                    if (use == .none or record.resolved.isNone()) continue;
+                    if (record.resolved.isNone()) continue;
                     const owner = self.getModule(@backingInt(record.resolved)) orelse continue;
-                    if (owner.wrap_kind != .esm or (self.tree_shaker_active and !owner.is_included)) continue;
+                    if (self.tree_shaker_active and !owner.is_included) continue;
+                    // `require_X()` stands where the source said `require()`, in any function.
+                    if (owner.wrap_kind == .cjs) if (owner.require_symbol) |id| {
+                        try appendSem(self.allocator, &ir_buf, self.graph, bundler_symbol.SymbolID.make(owner.index, @backingInt(id)).toRef());
+                    };
+                    const use = Module.esmRecordWrapperUse(record.kind);
+                    if (use == .none or owner.wrap_kind != .esm) continue;
                     try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmInitSymbol()).toRef());
                     if (use == .init_and_namespace)
                         try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef());
