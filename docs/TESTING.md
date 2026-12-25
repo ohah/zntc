@@ -271,6 +271,22 @@ bun run tests/benchmark/bundle-perf.ts --output ./bundle-perf.json
 - ZNTC `--profile=all` total 은 내부 phase 진단용으로만 별도 기록한다
 - CI: `benchmark.yml`은 `performance` 라벨 PR, 매일 17:35 UTC, 수동 실행에서 Ubuntu로 측정한다. 입력은 벤치마크가 직접 생성하므로 `vendor/mimalloc`·`vendor/boringssl`만 checkout하고 Test262 corpus는 받지 않는다. 회귀 보고서와 표는 실행 요약, JSON은 artifact로 남긴다.
 
+## 첫 빌드 비교
+
+첫 빌드의 시간과 최대 메모리를 배포된 버전과 비교한다. 기능 테스트는 느려진 빌드를 알아채지 못하므로, 릴리스 전과 파서·변환기·번들러의 큰 변경 뒤에 실행한다.
+
+```bash
+bun run --cwd packages/core build:local && bun run --cwd packages/react-native build   # 재려는 애드온과 dist
+node scripts/check-first-build.mjs                                                   # npm의 최신 버전과 비교
+node scripts/check-first-build.mjs --against 0.1.10 --app examples/react-native-large
+```
+
+- 재는 것: React 웹 앱 하나와 React Native 앱(`--app`, 기본은 의존성이 설치된 `examples/react-native-bare`)의 개발 빌드와 릴리스 빌드.
+- 빌드마다 새 프로세스를 쓰고 두 버전을 번갈아 돌린다. 첫 바퀴는 버리고 중앙값을 적는다(`--runs`, 기본 5번).
+- 시간이나 메모리 중 하나라도 배포된 버전의 1.1배를 넘으면 `OVER`를 붙이고 종료 코드가 1이다(`--limit`).
+- 배포된 버전은 임시 폴더에 npm으로 설치한다. 이미 설치한 폴더가 있으면 `--against <폴더>`, 다른 애드온은 `--addon`으로 고른다.
+- 릴리스마다 조금씩 나빠지는 것은 최신 버전과만 비교하면 보이지 않는다. `--against`로 오래된 버전과도 비교한다.
+
 ## React Native 번들러 비교
 
 같은 앱에서 ZNTC, Metro, Re.Pack(Rspack)을 번갈아 잰다. 기본 테스트에는 들어 있지 않다.
