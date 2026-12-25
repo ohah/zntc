@@ -773,7 +773,10 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
                     const prop_node = self.ast.getNode(property);
                     const prop_text = self.ast.getText(prop_node.data.string_ref);
                     if (inner_map.get(prop_text)) |canonical_name| {
-                        if (canonical_name.len > 0 and canonical_name[0] == '{') {
+                        // `new ns.X()`: a call in the callee would take the arguments of `new`.
+                        if ((canonical_name.len > 0 and canonical_name[0] == '{') or
+                            (flags.forbid_call and std.mem.indexOfScalar(u8, canonical_name, '(') != null))
+                        {
                             try self.writeByte('(');
                             try self.write(canonical_name);
                             try self.writeByte(')');

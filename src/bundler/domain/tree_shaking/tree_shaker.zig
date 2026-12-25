@@ -1797,6 +1797,8 @@ pub const TreeShaker = struct {
             defer cjs_scope.end();
 
             if (canon_mod != target_mod) {
+                // The runtime helpers depend on what is read through this module.
+                try self.markExportUsed(@intCast(target_mod), imported_name);
                 try self.markAndSeedAllStmts(canon_mod, queue, module_stmt_infos, reachable_stmts);
                 return;
             }

@@ -402,6 +402,7 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
             if (namespaceTargetHasCjsStar(target, graph)) return true;
             // The getters of the namespace object read the defaults that the target re-exports.
             if (graph.preserve_modules and try moduleReExportsCjsDefaultNeedsToEsm(allocator, target, graph, linker)) return true;
+            if (linker) |l| if (namespaceReadsCjsDefault(l, target)) return true;
             continue;
         }
 
@@ -445,6 +446,52 @@ fn cjsCrossChunkDefaultNeedsToEsm(m: *const Module, linker: ?*const Linker) bool
     return l.getCrossChunkGlobalName(m.index.toU32(), "default") != null;
 }
 
+/// Whether a member that is read from the namespace of `target` is the default of a CommonJS
+/// module. This may be the only use of the helper: `target` itself can be gone.
+fn namespaceReadsCjsDefault(l: *const Linker, target: *const Module) bool {
+    // The target and what it exports with `export *`.
+    var modules: [64]*const Module = undefined;
+    modules[0] = target;
+    var count: usize = 1;
+    var next: usize = 0;
+    while (next < count) : (next += 1) {
+        const module = modules[next];
+        for (module.export_bindings) |eb| {
+            if (eb.kind == .re_export_star and std.mem.eql(u8, eb.exported_name, "*")) {
+                const record = eb.import_record_index orelse continue;
+                if (record >= module.import_records.len or module.import_records[record].resolved.isNone()) continue;
+                const source = l.graph.getModule(module.import_records[record].resolved) orelse continue;
+                if (std.mem.indexOfScalar(*const Module, modules[0..count], source) != null) continue;
+                if (count == modules.len) return true;
+                modules[count] = source;
+                count += 1;
+                continue;
+            }
+            if (l.reachability) |shaker| if (!shaker.isExportUsed(target.index.toU32(), eb.exported_name)) continue;
+            if (eb.kind == .re_export and isInteropDefault(l, module.index, eb.exported_name)) return true;
+            if (exportsCjsNamespace(l, module, eb)) return true;
+        }
+    }
+    return false;
+}
+
+/// `import * as x from './x.cjs'; export { x }` or `export * as x from './x.cjs'`.
+fn exportsCjsNamespace(l: *const Linker, module: *const Module, eb: @import("../symbol/binding_scanner.zig").ExportBinding) bool {
+    const record = if (eb.kind == .re_export_namespace) eb.import_record_index orelse return false else for (module.import_bindings) |ib| {
+        if (ib.kind == .namespace and @import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, eb, ib)) break ib.import_record_index;
+    } else return false;
+    if (record >= module.import_records.len or module.import_records[record].resolved.isNone()) return false;
+    const source = l.graph.getModule(module.import_records[record].resolved) orelse return false;
+    return source.wrap_kind == .cjs;
+}
+
+fn isInteropDefault(l: *const Linker, module: ModuleIndex, exported_name: []const u8) bool {
+    const canonical = l.resolveExportChain(module, exported_name, 0) orelse return false;
+    if (!std.mem.eql(u8, canonical.export_name, "default")) return false;
+    const provider = l.graph.getModule(canonical.module_index) orelse return false;
+    return provider.wrap_kind == .cjs and !provider.can_skip_cjs_default_interop;
+}
+
 /// (#4120) 모듈 `m` 이 CJS default 를 ESM re-export(`export { default } from './cjs'`) 하고 그
 /// default 가 __toESM interop 을 거쳐야 하면 true. entry/dynamic 청크의 buildFinalExports 가
 /// `var _default = __toESM(require_X()).default` 를 materialize 하므로 __toESM 헬퍼가 필요하다.
@@ -469,12 +516,7 @@ fn moduleReExportsCjsDefaultNeedsToEsm(allocator: std.mem.Allocator, m: *const M
             if (graph.interop_ast_provider != null) {
                 if (l.reachability) |shaker| if (!shaker.isExportUsed(source.index.toU32(), eb.exported_name)) continue;
             }
-            const canon = l.resolveExportChain(source.index, eb.exported_name, 0) orelse continue;
-            if (!std.mem.eql(u8, canon.export_name, "default")) continue;
-            const cm = graph.getModule(canon.module_index) orelse continue;
-            if (cm.wrap_kind != .cjs) continue;
-            if (cm.can_skip_cjs_default_interop) continue;
-            return true;
+            if (isInteropDefault(l, source.index, eb.exported_name)) return true;
         }
     }
     return false;
