@@ -1238,6 +1238,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return ref;
                 }
             }
+            if (try @import("../lexical_tdz.zig").headRead(self, idx)) |failure| return failure;
             if (try self.tryRenameIdentifierLike(idx, .identifier_reference)) |i| {
                 if (try self.namespaceExportAccess(i)) |access| return access;
                 return @import("../lexical_tdz.zig").read(self, idx, i);

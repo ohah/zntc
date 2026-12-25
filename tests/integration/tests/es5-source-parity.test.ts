@@ -433,6 +433,30 @@ describe('ES5 output behaves like its source', () => {
     expect([run.stderr, run.stdout]).toEqual(['', '2,4,function\n']);
   });
 
+  test('a function in the head of a loop reads the variable of the loop', async () => {
+    const source = `
+      const x = 1, out = [];
+      let saved;
+      const read = () => { try { return saved(); } catch (error) { return error.name; } };
+      for (const x of ((saved = () => x), [2, 3])) out.push(() => x);
+      out.push(read());
+      for (const { x } of ((saved = () => x++), [{ x: 4 }])) out.push(() => x);
+      out.push(read());
+      for (const x in ((saved = () => typeof x), { a: 5 })) { function name() { return typeof x; } out.push(name, () => x); }
+      out.push(read(), x);
+      console.log(out.map((value) => (typeof value === 'function' ? value() : value)).join());`;
+    const fixture = await createFixture({ 'entry.mjs': source });
+    cleanup = fixture.cleanup;
+    for (const [target, ...form] of [['es5'], ['es5', '--bundle'], ['es2015', '--bundle']]) {
+      const args = [...form, 'entry.mjs', `--target=${target}`, '-o', 'out.mjs'];
+      const result = await runZntcInDir(fixture.dir, args);
+      expect(result.exitCode, result.stderr).toBe(0);
+      const run = spawnSync('node', ['out.mjs'], { cwd: fixture.dir, encoding: 'utf8' });
+      const expected = '2,3,ReferenceError,4,ReferenceError,string,a,ReferenceError,1\n';
+      expect([target, form, run.stderr, run.stdout]).toEqual([target, form, '', expected]);
+    }
+  });
+
   // Files that are lowered without a bundle.
   const alone: Record<string, string> = {
     'a default export without a name next to functions in functions': `

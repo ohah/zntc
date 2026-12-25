@@ -424,13 +424,17 @@ pub const Plan = struct {
     }
 };
 
+/// A read in the head of a loop over values never reaches a variable of the loop. Asked before
+/// the name is replaced: that moves the reference to a copy, in a scope without the variable.
+pub fn headRead(self: anytype, source: NodeIndex) !?NodeIndex {
+    const plan = self.lexical_tdz_plan orelse return null;
+    const role = plan.iterable_references.get(@backingInt(source)) orelse return null;
+    try consumeIterableReference(self, source, role);
+    return try iterableFailure(self, role, self.ast.getNode(source).span);
+}
+
 pub fn read(self: anytype, source: NodeIndex, value: NodeIndex) !NodeIndex {
     const plan = self.lexical_tdz_plan orelse return value;
-    if (plan.iterable_references.get(@backingInt(source))) |role| {
-        try consumeIterableReference(self, source, role);
-        if (value != source) try self.removeSemanticReference(value);
-        return iterableFailure(self, role, self.ast.getNode(source).span);
-    }
     const sid = plan.reads.get(@backingInt(source)) orelse return value;
     const cell = plan.cells.get(sid) orelse return value;
     if (!cell.demand or cell.written) return value;
