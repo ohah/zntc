@@ -716,7 +716,7 @@ pub const Scanner = struct {
                 self.brace_depth += 1;
                 break :blk .l_curly;
             },
-            '\'', '"' => self.scanJSXStringLiteral(c),
+            '\'', '"' => try self.scanJSXStringLiteral(c),
             '.' => .dot,
             ':' => .colon,
             else => blk: {
@@ -802,14 +802,15 @@ pub const Scanner = struct {
     }
 
     /// JSX 속성 문자열을 스캔한다.
-    /// JS 문자열과 달리 이스케이프 시퀀스를 처리하지 않는다 (\ 는 리터럴).
-    fn scanJSXStringLiteral(self: *Scanner, quote: u8) Kind {
+    /// JS 문자열과 달리 이스케이프 시퀀스를 처리하지 않고 (\ 는 리터럴) 줄을 바꿀 수 있다.
+    fn scanJSXStringLiteral(self: *Scanner, quote: u8) !Kind {
         while (!self.isAtEnd()) {
-            if (self.peek() == quote) {
+            const c = self.peek();
+            if (c == quote) {
                 self.current += 1;
                 return .string_literal;
             }
-            self.current += 1;
+            if (!isNewlineStart(c) or !try self.handleNewline()) self.current += 1;
         }
         return .syntax_error;
     }

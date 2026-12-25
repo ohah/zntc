@@ -98,21 +98,23 @@ fn parseJSXChildren(self: *Parser) ParseError2!ast_mod.NodeList {
 /// children 내부에서 호출되는 JSX element.
 /// closing tag 뒤에 nextJSXChild()로 JSX children 모드를 복원한다.
 fn parseJSXElementAsChild(self: *Parser) ParseError2!NodeIndex {
-    return parseJSXElementImpl(self, true);
+    return parseJSXElementImpl(self, .child);
 }
 
 /// <Tag ...>children</Tag> 또는 <Tag ... /> 또는 <>...</>
 pub fn parseJSXElement(self: *Parser) ParseError2!NodeIndex {
-    return parseJSXElementImpl(self, false);
+    return parseJSXElementImpl(self, .expression);
 }
 
+/// JSX element 가 놓인 자리. 닫는 태그 다음을 어떻게 읽을지 정한다.
+const Place = enum { expression, child, attribute };
+
 /// JSX element/fragment closing tag 이후 스캐너 모드 복원.
-/// as_child이면 부모 children 모드(nextJSXChild), 아니면 일반 모드(next).
-inline fn advanceAfterJSXClose(self: *Parser, as_child: bool) !void {
-    if (as_child) {
-        try self.scanner.nextJSXChild();
-    } else {
-        try self.scanner.next();
+inline fn advanceAfterJSXClose(self: *Parser, place: Place) !void {
+    switch (place) {
+        .expression => try self.scanner.next(),
+        .child => try self.scanner.nextJSXChild(),
+        .attribute => try self.scanner.nextInsideJSXElement(),
     }
 }
 
@@ -120,7 +122,7 @@ inline fn advanceAfterJSXClose(self: *Parser, as_child: bool) !void {
 /// children → parseJSXElementAsChild → 여기로 되돌아오는 사이클이라 expression.zig 의 4개
 /// 초크포인트(assignment/binary/unary/newCallee)를 하나도 지나지 않는다. 같은 카운터
 /// (`expr_depth`) 로 여기서도 세지 않으면 깊은 JSX 트리가 그대로 SIGSEGV.
-fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
+fn parseJSXElementImpl(self: *Parser, place: Place) ParseError2!NodeIndex {
     if (self.expr_depth >= expression.max_expr_depth) return expression.exprDepthOverflow(self);
     self.expr_depth += 1;
     defer self.expr_depth -= 1;
@@ -132,7 +134,7 @@ fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
     // Fragment: <>
     if (self.current() == .r_angle) {
         try self.scanner.nextJSXChild(); // '>' 이후 children 모드
-        return parseJSXFragment(self, start, as_child);
+        return parseJSXFragment(self, start, place);
     }
 
     // Opening tag: <TagName
@@ -168,7 +170,7 @@ fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
     // Self-closing: />
     if (self.current() == .slash) {
         try self.scanner.nextInsideJSXElement(); // skip /
-        try advanceAfterJSXClose(self, as_child);
+        try advanceAfterJSXClose(self, place);
 
         // 항상 5 fields: [tag, attrs_start, attrs_len, children_start, children_len]
         // self-closing은 children_len=0으로 통일하여 transformer에서 heuristic 불필요
@@ -202,7 +204,7 @@ fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
             if (isAtJSXName(self)) try self.scanner.nextInsideJSXElement();
         }
     }
-    try advanceAfterJSXClose(self, as_child);
+    try advanceAfterJSXClose(self, place);
 
     const extra_start = try self.ast.addExtra(@backingInt(tag_name));
     _ = try self.ast.addExtra(attrs.start);
@@ -217,13 +219,13 @@ fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
     });
 }
 
-fn parseJSXFragment(self: *Parser, start: u32, as_child: bool) ParseError2!NodeIndex {
+fn parseJSXFragment(self: *Parser, start: u32, place: Place) ParseError2!NodeIndex {
     const children = try parseJSXChildren(self);
 
     // </>
     try self.scanner.nextInsideJSXElement(); // <
     try self.scanner.nextInsideJSXElement(); // /
-    try advanceAfterJSXClose(self, as_child);
+    try advanceAfterJSXClose(self, place);
 
     return try self.ast.addNode(.{
         .tag = .jsx_fragment,
@@ -349,6 +351,7 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
     });
 
     var value = NodeIndex.none;
+    var flags: u16 = 0;
     if (self.current() == .eq) {
         try self.scanner.nextInsideJSXElement(); // skip =
         if (self.current() == .string_literal) {
@@ -359,6 +362,9 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
                 .span = val_span,
                 .data = .{ .string_ref = val_span },
             });
+            flags = ast_mod.JsxAttributeFlags.quoted;
+        } else if (self.current() == .l_angle) {
+            value = try parseJSXElementImpl(self, .attribute);
         } else if (self.current() == .l_curly) {
             try self.advance();
             value = try self.parseAssignmentExpression();
@@ -377,6 +383,6 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
     return try self.ast.addNode(.{
         .tag = .jsx_attribute,
         .span = .{ .start = start, .end = self.currentSpan().start },
-        .data = .{ .binary = .{ .left = name, .right = value, .flags = 0 } },
+        .data = .{ .binary = .{ .left = name, .right = value, .flags = flags } },
     });
 }

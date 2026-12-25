@@ -2135,6 +2135,13 @@ pub const UnaryFlags = struct {
     }
 };
 
+/// jsx_attribute 의 binary.flags.
+pub const JsxAttributeFlags = struct {
+    /// `name="value"`. JS 문자열이 아니다: `\` 는 글자이고 HTML entity 를 쓴다.
+    /// `name={"value"}` 도 string_literal 노드라 이 표시로만 구분된다.
+    pub const quoted: u16 = 0x01;
+};
+
 /// arrow_function_expression의 flags (D082).
 /// 실제 extra 레이아웃은 `ArrowExtra` 참고.
 pub const ArrowFlags = struct {

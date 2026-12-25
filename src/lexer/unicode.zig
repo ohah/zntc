@@ -70,6 +70,19 @@ pub fn decodeUtf8(bytes: []const u8) Utf8Decoded {
     return invalid;
 }
 
+/// ECMAScript LineTerminator (LF, CR, U+2028, U+2029).
+pub fn isLineTerminator(cp: u21) bool {
+    return cp == '\n' or cp == '\r' or cp == 0x2028 or cp == 0x2029;
+}
+
+/// ECMAScript WhiteSpace (TAB, VT, FF, U+FEFF, Unicode Space_Separator). 줄바꿈은 아니다.
+pub fn isWhiteSpace(cp: u21) bool {
+    return switch (cp) {
+        '\t', 0x0B, 0x0C, ' ', 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        else => false,
+    };
+}
+
 /// ECMAScript IdentifierStart 문자인지 판별한다.
 /// Unicode ID_Start + $ + _ + \ (유니코드 이스케이프 시작)
 pub fn isIdentifierStart(cp: u21) bool {

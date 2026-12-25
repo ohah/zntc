@@ -23,6 +23,7 @@ const Ast = ast_mod.Ast;
 const CallFlags = ast_mod.CallFlags;
 const token_mod = @import("../lexer/token.zig");
 const Span = token_mod.Span;
+const unicode = @import("../lexer/unicode.zig");
 const SymbolId = @import("../semantic/symbol.zig").SymbolId;
 const helpers = @import("es_helpers.zig");
 const es2015_spread = @import("es2015_spread.zig");
@@ -115,31 +116,21 @@ pub fn JsxLowering(comptime Transformer: type) type {
             };
         }
 
-        /// jsx_text → string_literal 변환. 공백만인 텍스트는 .none 반환.
+        /// jsx_text → string_literal 변환. 소스의 줄 맞춤일 뿐인 텍스트는 .none 반환.
         pub fn lowerJSXText(self: *Transformer, node: Node) Transformer.Error!NodeIndex {
-            const source = self.ast.source;
-            const raw = source[node.span.start..node.span.end];
+            const text = self.ast.source[node.span.start..node.span.end];
+            if (isLayoutText(text)) return .none;
+            return makeString(self, try processJSXText(self, text));
+        }
 
-            // 공백 트리밍 (esbuild 호환)
-            const trimmed = std.mem.trim(u8, raw, " \t\n\r");
-            if (trimmed.len == 0) return .none;
-
-            // 줄바꿈이 없으면 원본 텍스트 사용 (entity 디코딩만 수행)
-            const has_newline = std.mem.indexOfAny(u8, raw, "\n\r") != null;
-            const effective_text = if (!has_newline) raw else trimmed;
-
-            // JSX 텍스트를 정규화하여 string_literal로 변환
-            const processed = try processJSXText(self, effective_text);
-            if (processed.len == 0) return .none;
-
-            // 따옴표로 감싸기 (codegen의 writeStringLiteral이 "..." 형태를 기대)
-            // 내부의 " 와 \ 를 이스케이프
-            const quoted = try quoteString(self, processed);
-            const str_span = try self.ast.addString(quoted);
+        /// `text` 가 값인 문자열 노드.
+        fn makeString(self: *Transformer, text: []const u8) Transformer.Error!NodeIndex {
+            // codegen의 writeStringLiteral이 "..." 형태를 기대한다.
+            const span = try self.ast.addString(try quoteString(self, text));
             return self.ast.addNode(.{
                 .tag = .string_literal,
-                .span = str_span,
-                .data = .{ .string_ref = str_span },
+                .span = span,
+                .data = .{ .string_ref = span },
             });
         }
 
@@ -732,13 +723,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
             const key_node = if (isValidIdentifierName(name_text)) blk: {
                 break :blk try helpers.makePropertyName(self, name_text);
             } else blk: {
-                const quoted = try quoteString(self, name_text);
-                const str_span = try self.ast.addString(quoted);
-                break :blk try self.ast.addNode(.{
-                    .tag = .string_literal,
-                    .span = str_span,
-                    .data = .{ .string_ref = str_span },
-                });
+                break :blk try makeString(self, name_text);
             };
 
             // emotion autoLabel hook — visitNode 전에 실행해야 binding 이 없는 inline
@@ -756,7 +741,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
                     .span = true_span,
                     .data = .{ .none = 0 },
                 });
-            } else try self.visitNode(effective_value_idx);
+            } else try visitAttributeValue(self, attr, effective_value_idx);
 
             return self.ast.addNode(.{
                 .tag = .object_property,
@@ -765,11 +750,21 @@ pub fn JsxLowering(comptime Transformer: type) type {
             });
         }
 
+        fn visitAttributeValue(self: *Transformer, attr: Node, value_idx: NodeIndex) Transformer.Error!NodeIndex {
+            if (attr.data.binary.flags & ast_mod.JsxAttributeFlags.quoted != 0) {
+                const quoted = self.ast.getText(self.ast.getNode(value_idx).span);
+                const text = quoted[1 .. quoted.len - 1];
+                // 그 밖의 값은 JS 문자열로도 같은 뜻이라 적힌 그대로 둔다.
+                if (std.mem.indexOfAny(u8, text, "&\\\r\n") != null) return makeString(self, try decodeEntities(self, text));
+            }
+            return self.visitNode(value_idx);
+        }
+
         // ================================================================
         // Children 처리
         // ================================================================
 
-        /// children 노드를 수집하여 NodeIndex 슬라이스로 반환 (공백 텍스트, 빈 expression 제외)
+        /// children 노드를 수집하여 NodeIndex 슬라이스로 반환 (줄 맞춤 text, 빈 expression 제외)
         fn collectChildren(self: *Transformer, start: u32, len: u32) Transformer.Error![]const NodeIndex {
             if (len == 0) return &.{};
 
@@ -916,7 +911,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
             return .none;
         }
 
-        /// 유효 children 수 카운트 (공백만인 text와 빈 expression 제외)
+        /// 유효 children 수 카운트 (줄 맞춤 text와 빈 expression 제외)
         fn countEffective(self: *Transformer, start: u32, len: u32) u32 {
             if (len == 0) return 0;
             var count: u32 = 0;
@@ -924,9 +919,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
             for (indices) |raw_idx| {
                 const child = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
                 if (child.tag == .jsx_text) {
-                    const text = self.ast.getText(child.span);
-                    const trimmed = std.mem.trim(u8, text, " \t\n\r");
-                    if (trimmed.len == 0) continue;
+                    if (isLayoutText(self.ast.getText(child.span))) continue;
                 } else if (child.tag == .jsx_expression_container and child.data.unary.operand.isNone()) {
                     continue;
                 }
@@ -948,8 +941,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
             for (indices) |raw_idx| {
                 const child = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
                 if (child.tag == .jsx_text) {
-                    const trimmed = std.mem.trim(u8, self.ast.getText(child.span), " \t\n\r");
-                    if (trimmed.len == 0) continue;
+                    if (isLayoutText(self.ast.getText(child.span))) continue;
                 } else if (child.tag == .jsx_expression_container and child.data.unary.operand.isNone()) {
                     continue;
                 }
@@ -1006,7 +998,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
                     .data = .{ .none = 0 },
                 });
             }
-            return self.visitNode(value_idx);
+            return visitAttributeValue(self, attr, value_idx);
         }
 
         // ================================================================
@@ -1116,73 +1108,66 @@ pub fn JsxLowering(comptime Transformer: type) type {
         // JSX 텍스트 처리
         // ================================================================
 
-        /// JSX 텍스트를 정규화: 라인별 trim, 라인 간 공백 1개, entity 디코딩
-        fn processJSXText(self: *Transformer, text: []const u8) Transformer.Error![]const u8 {
-            // 최대 출력 크기: 원본 + entity 확장 여유
-            var buf = try self.allocator.alloc(u8, text.len * 4 + 16);
-            var out_len: usize = 0;
-            var has_output = false;
-            var line_start: usize = 0;
-            var line_idx: usize = 0;
-
-            while (line_start < text.len) {
-                var line_end = line_start;
-                while (line_end < text.len and text[line_end] != '\n' and text[line_end] != '\r') {
-                    line_end += 1;
-                }
-
-                const line = text[line_start..line_end];
-                const is_first_line = (line_idx == 0);
-
-                var next_start = line_end;
-                if (next_start < text.len) {
-                    next_start += 1;
-                    if (text[line_end] == '\r' and next_start < text.len and text[next_start] == '\n') {
-                        next_start += 1;
-                    }
-                }
-                const is_last_line = (next_start >= text.len);
-
-                const trimmed = std.mem.trim(u8, line, " \t");
-                if (trimmed.len > 0) {
-                    if (has_output) {
-                        buf[out_len] = ' ';
-                        out_len += 1;
-                    }
-                    has_output = true;
-
-                    const output_text = if (is_first_line and is_last_line)
-                        line
-                    else if (is_first_line)
-                        std.mem.trimEnd(u8, line, " \t")
-                    else if (is_last_line)
-                        std.mem.trimStart(u8, line, " \t")
-                    else
-                        trimmed;
-
-                    // entity 디코딩 + 출력
-                    var i: usize = 0;
-                    while (i < output_text.len) {
-                        const c = output_text[i];
-                        if (c == '&') {
-                            if (tryDecodeHTMLEntity(output_text, i)) |result| {
-                                const n = std.unicode.utf8Encode(result.codepoint, buf[out_len..][0..4]) catch 0;
-                                out_len += n;
-                                i = result.end;
-                                continue;
-                            }
-                        }
-                        buf[out_len] = c;
-                        out_len += 1;
-                        i += 1;
-                    }
-                }
-
-                line_start = next_start;
-                line_idx += 1;
+        /// 소스의 줄을 맞추려고 넣은 공백인가. 화면에 나가는 글이 아니다.
+        /// 줄바꿈 없는 공백(`{a} {b}`)은 글이다.
+        fn isLayoutText(text: []const u8) bool {
+            var has_break = false;
+            var i: usize = 0;
+            while (i < text.len) {
+                const c = unicode.decodeUtf8(text[i..]);
+                if (unicode.isLineTerminator(c.codepoint)) {
+                    has_break = true;
+                } else if (!unicode.isWhiteSpace(c.codepoint)) return false;
+                i += c.len;
             }
+            return has_break;
+        }
 
-            return buf[0..out_len];
+        /// 화면에 나갈 글. 줄바꿈은 그 둘레의 공백과 함께 빈칸 하나가 되고, 빈 줄은 사라진다.
+        /// 글의 맨 앞과 맨 뒤 공백은 줄바꿈에 닿지 않으면 남는다: 옆에 `{value}` 가 있을 수 있다.
+        fn processJSXText(self: *Transformer, text: []const u8) Transformer.Error![]const u8 {
+            var lines: std.ArrayList(u8) = try .initCapacity(self.allocator, text.len);
+            var start: ?usize = 0;
+            var end: usize = 0; // 이 줄의 마지막 글자 뒤. 글자가 없으면 0
+            var i: usize = 0;
+            while (i < text.len) {
+                const c = unicode.decodeUtf8(text[i..]);
+                if (unicode.isLineTerminator(c.codepoint)) {
+                    if (end > 0) try appendLine(self, &lines, text[start.?..end]);
+                    start = null;
+                    end = 0;
+                } else if (!unicode.isWhiteSpace(c.codepoint)) {
+                    if (start == null) start = i;
+                    end = i + c.len;
+                }
+                i += c.len;
+            }
+            if (start) |last| try appendLine(self, &lines, text[last..]);
+            return decodeEntities(self, lines.items);
+        }
+
+        fn appendLine(self: *Transformer, lines: *std.ArrayList(u8), line: []const u8) Transformer.Error!void {
+            if (lines.items.len > 0) try lines.append(self.allocator, ' ');
+            try lines.appendSlice(self.allocator, line);
+        }
+
+        fn decodeEntities(self: *Transformer, text: []const u8) Transformer.Error![]const u8 {
+            if (std.mem.indexOfScalar(u8, text, '&') == null) return text;
+            // entity 는 가장 짧아도 (`&lt;`) 그 글자의 UTF-8 만큼 길다.
+            var out: std.ArrayList(u8) = try .initCapacity(self.allocator, text.len);
+            var i: usize = 0;
+            while (i < text.len) {
+                if (text[i] == '&') if (tryDecodeHTMLEntity(text, i)) |entity| {
+                    var bytes: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(entity.codepoint, &bytes) catch 0;
+                    try out.appendSlice(self.allocator, bytes[0..len]);
+                    i = entity.end;
+                    continue;
+                };
+                try out.append(self.allocator, text[i]);
+                i += 1;
+            }
+            return out.items;
         }
 
         /// ASCII 식별자 (ES IdentifierName) 규칙으로 JSX attribute name 검증.

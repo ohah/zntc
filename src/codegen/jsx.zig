@@ -118,11 +118,8 @@ pub fn emitJsxAttribute(self: anytype, node: Node) !void {
     // 그 경로로 내보내면 `d="a\"b"` 가 되는데, JSX 는 그 백슬래시를 escape 로 읽지 않아
     // 문자열이 `a\` 에서 끊긴다. 이런 값은 `{}` 로 감싸 **JS 표현식**으로 넘긴다.
     //
-    // 판별: 합성 노드의 string_ref 는 string table 을 가리키며 STRING_TABLE_BIT 가 켜져
-    // 있다. 원본 소스 노드는 source span 이라 이 비트가 없다.
-    const is_source_string = value.tag == .string_literal and
-        (value.data.string_ref.start & ast_mod.Ast.STRING_TABLE_BIT) == 0;
-    if (is_source_string) {
+    // `id={"a\"b"}` 도 마찬가지로 표현식이다. 둘은 파서가 남긴 표시로 구분한다.
+    if (b.flags & ast_mod.JsxAttributeFlags.quoted != 0) {
         try self.writeNodeSpan(value);
         return;
     }
