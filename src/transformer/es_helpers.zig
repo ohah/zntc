@@ -1370,14 +1370,13 @@ pub fn castOperandNeedsParen(ast: *const @import("../parser/ast.zig").Ast, opera
     };
 }
 
-/// `computed_property_key(identifier_reference(var_span))` 노드 생성.
-/// 임시 변수에 캡쳐된 computed key 식을 다시 key 위치로 참조할 때 사용 (#1511, static field key memoization).
-pub fn makeComputedKeyRef(self: anytype, var_span: Span, span: Span) !NodeIndex {
-    const id_ref = try makeSyntheticRefFromSpan(self, var_span);
+/// `computed_property_key(ref)` 노드 생성. `ref` 는 임시 변수에 캡쳐된 key 를 읽는 참조다
+/// (#1511, static field key memoization).
+pub fn makeComputedKeyRef(self: anytype, ref: NodeIndex, span: Span) !NodeIndex {
     return self.ast.addNode(.{
         .tag = .computed_property_key,
         .span = span,
-        .data = .{ .unary = .{ .operand = id_ref, .flags = 0 } },
+        .data = .{ .unary = .{ .operand = ref, .flags = 0 } },
     });
 }
 
@@ -1451,8 +1450,8 @@ pub fn memoizeComputedKey(self: anytype, key_expr: NodeIndex, span: Span, field_
     const visited = try self.visitNode(key_expr);
     const temp_init = if (field_key) try makeToPropertyKey(self, visited, span) else visited;
     const temp_decl = try makeDeclarator(self, temp_binding, temp_init, span);
-    const computed_key = try makeComputedKeyRef(self, temp_span, span);
-    const computed_ref = self.ast.getNode(computed_key).data.unary.operand;
+    const computed_ref = try makeSyntheticRefFromSpan(self, temp_span);
+    const computed_key = try makeComputedKeyRef(self, computed_ref, span);
     if (self.semantic_edit_enabled)
         try self.trackDeferredTempProducerReference(
             temp_producer_id,

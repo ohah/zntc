@@ -875,8 +875,8 @@ pub fn Members(comptime Transformer: type) type {
             try cm.accessor_key_memos.append(self.allocator, var_decl);
 
             // computed key 노드: computed_property_key(identifier_reference("_acc_key_N")) — getter/setter 각 1개씩.
-            const getter_key = try es_helpers.makeComputedKeyRef(self, mem_var_span, span);
-            const getter_ref = self.ast.getNode(getter_key).data.unary.operand;
+            const getter_ref = try es_helpers.makeExactSyntheticRefFromSpan(self, mem_var_span);
+            const getter_key = try es_helpers.makeComputedKeyRef(self, getter_ref, span);
             const getter_return = try makePrivateFieldAccess(self, storage_span, span);
             const getter_idx = try buildComputedAccessorGetter(self, getter_key, getter_return, is_static, span);
             try cm.accessors.append(self.allocator, .{
@@ -886,8 +886,8 @@ pub fn Members(comptime Transformer: type) type {
                 .member_span = member_span,
             });
 
-            const setter_key = try es_helpers.makeComputedKeyRef(self, mem_var_span, span);
-            const setter_ref = self.ast.getNode(setter_key).data.unary.operand;
+            const setter_ref = try es_helpers.makeExactSyntheticRefFromSpan(self, mem_var_span);
+            const setter_key = try es_helpers.makeComputedKeyRef(self, setter_ref, span);
             const setter_target = try makePrivateFieldAccess(self, storage_span, span);
             const setter = try buildComputedAccessorSetter(self, setter_key, setter_target, is_static, span);
             try cm.accessors.append(self.allocator, .{

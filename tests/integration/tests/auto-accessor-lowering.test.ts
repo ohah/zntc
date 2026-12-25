@@ -21,6 +21,11 @@ const cases: Record<string, { source: string; expected: string }> = {
       "function d(t, c) { return { get() { return t.get.call(this) * 2; } }; }\nfunction md(f) { return function () { return f.call(this) + '!'; }; }\nclass A { accessor plain = 1; @d accessor dec = 2; @md m() { return 'm'; } }\nconst a = new A(); a.plain = 7; console.log(a.plain, a.dec, a.m());\n",
     expected: '7 4 m!\n',
   },
+  'names of the storage of computed accessors': {
+    source:
+      "const k = (s = '') => 'c' + s;\nclass A {\n  accessor _acc_key_0 = 1;\n  accessor [k()] = 2;\n  static accessor [k('s')] = 3;\n  #_comp_0_acc = 4;\n  #m() { return 5; }\n  get() { let _acc_key_02 = 6; return [this._acc_key_0, this.c, this.#_comp_0_acc, #m in this && this.#m(), _acc_key_02].join(); }\n}\nconst a = new A(); a.c++; console.log(a.get(), A.cs);\n",
+    expected: '1,3,4,5,6 3\n',
+  },
   'a private getter/setter pair': {
     source:
       'class A { #s = 3; get #p() { return this.#s; } set #p(v) { this.#s = v; } get p() { return this.#p; } set p(v) { this.#p = v; } }\nconst a = new A(); a.p = 30; console.log(a.p);\n',
