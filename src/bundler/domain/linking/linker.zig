@@ -75,6 +75,7 @@ const rt_names = @import("../../../runtime_helper_names.zig");
 const preamble_writer = @import("preamble_writer.zig");
 const namespace_access = @import("namespace_access.zig");
 const shared_namespace = @import("shared_namespace.zig");
+const external_reexport = @import("external_reexport.zig");
 pub const PreambleWriter = preamble_writer.PreambleWriter;
 pub const cjsImportNeedsToEsmInterop = preamble_writer.cjsImportNeedsToEsmInterop;
 pub const LinkingMetadata = @import("metadata_types.zig").LinkingMetadata;
@@ -227,6 +228,11 @@ pub const Linker = struct {
 
     /// import→export 바인딩 결과: (module_index, local_span_key) → ResolvedBinding
     resolved_bindings: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
+    /// The variable that holds all exports of an external module in ES module output, for modules that
+    /// a bundled file passes on. No other binding of the bundle has this name.
+    external_namespaces: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Imports from bundled files whose value comes from an external module.
+    external_imports: std.AutoHashMapUnmanaged(BindingKey, external_reexport.Origin) = .empty,
 
     diagnostics: std.ArrayList(BundlerDiagnostic),
     /// #1791 사용자 노출용 치명 진단 (예: IIFE 포맷에서 unresolved import).
@@ -264,8 +270,6 @@ pub const Linker = struct {
     /// so source bindings cannot shadow the parameter.
     external_param_names: std.StringHashMapUnmanaged(ExternalParamNames) = .empty,
     external_param_strings: std.ArrayList([]u8) = .empty,
-    /// The variable that holds an external module re-exported by a wrapped module.
-    external_namespaces: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     /// CJS factory is currently emitted from raw runtime text. The single-bundle
     /// identity name comes from the normal rename pass; this cached spelling is
@@ -567,7 +571,7 @@ pub const Linker = struct {
         /// (기존 `local` 사용) — 순수 additive.
         cjs_interop: ?SymbolRef = null,
         /// `export { x } from` or `export * as x from` an external package.
-        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8 } = null,
+        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8, several: ?ModuleIndex = null } = null,
     };
 
     /// re-export 체인 순환 방지 깊이 제한.
@@ -633,6 +637,10 @@ pub const Linker = struct {
         self.semantic_import_fanout.deinit(self.allocator);
         self.canonical_export_receipts.deinit(self.canonical_export_allocator);
         self.resolved_bindings.deinit(self.allocator);
+        self.external_imports.deinit(self.allocator);
+        var external_names = self.external_namespaces.valueIterator();
+        while (external_names.next()) |name| self.allocator.free(name.*);
+        self.external_namespaces.deinit(self.allocator);
         for (self.canonical_strings.items) |s| self.allocator.free(s);
         self.canonical_strings.deinit(self.allocator);
         self.canonical_names_used.deinit(self.allocator);
@@ -641,7 +649,6 @@ pub const Linker = struct {
         self.clearCjsMemberLocals();
         self.cjs_member_locals.deinit(self.allocator);
         self.external_param_names.deinit(self.allocator);
-        self.external_namespaces.deinit(self.allocator);
         for (self.external_param_strings.items) |s| self.allocator.free(s);
         self.external_param_strings.deinit(self.allocator);
         if (self.cjs_factory_runtime_name) |name| self.allocator.free(name);
@@ -774,6 +781,44 @@ pub const Linker = struct {
         }
 
         try self.resolveImports();
+        try self.nameExternalNamespaces();
+    }
+
+    fn nameExternalNamespaces(self: *Linker) !void {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| for (m.export_bindings) |binding| {
+            const index = binding.import_record_index orelse continue;
+            if (index >= m.import_records.len or !m.import_records[index].is_external) continue;
+            const external = m.import_records[index].externalName();
+            if (self.external_namespaces.contains(external)) continue;
+            const base = try types.specifierToParamName(self.allocator, external);
+            defer self.allocator.free(base);
+            var name = try std.fmt.allocPrint(self.allocator, "import_{s}", .{base});
+            errdefer self.allocator.free(name);
+            var suffix: u32 = 1;
+            while (self.nameExistsAnywhere(name)) : (suffix += 1) {
+                self.allocator.free(name);
+                name = try std.fmt.allocPrint(self.allocator, "import_{s}${d}", .{ base, suffix });
+            }
+            try self.external_namespaces.put(self.allocator, external, name);
+        };
+    }
+
+    /// The variable for all exports of an external module that a bundled file passes on.
+    pub fn externalNamespace(self: *const Linker, external_name: []const u8) ?[]const u8 {
+        if (self.format == .esm or self.format == .cjs) return self.external_namespaces.get(external_name);
+        return if (self.externalParamNamesFor(external_name)) |names| names.parameter_name else null;
+    }
+
+    pub fn nameExistsAnywhere(self: *const Linker, name: []const u8) bool {
+        var names = self.external_namespaces.valueIterator();
+        while (names.next()) |other| if (std.mem.eql(u8, other.*, name)) return true;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| if (m.semantic) |semantic| {
+            if (semantic.unresolved_references.contains(name)) return true;
+            for (semantic.scope_maps) |scope| if (scope.contains(name)) return true;
+        };
+        return false;
     }
 
     /// Top-level owner enumeration keeps exact lexical identity separate from
@@ -827,6 +872,7 @@ pub const Linker = struct {
         if (self.importBindingIsExternalParam(m, ib)) return false;
         if (ib.kind == .namespace) return true;
         if (ib.import_record_index >= m.import_records.len) return false;
+        if (self.externalImport(m, ib) != null) return true;
         const rec = m.import_records[ib.import_record_index];
         if (rec.resolved.isNone()) return !rec.is_lazy_resolved and !rec.ts_elided;
         const target_idx = @backingInt(rec.resolved);
@@ -860,10 +906,12 @@ pub const Linker = struct {
     /// 파라미터 그 자체다. metadata 가 `var React = React;` self-assign 을 생략하므로
     /// top-level 이름을 점유하지 않는다. owner 로 등록하면 파라미터 예약 이름과 충돌한
     /// 것으로 보여 `var React$1 = React;` 별칭이 생긴다(#5448).
-    fn importBindingIsExternalParam(self: *const Linker, m: *const Module, ib: ImportBinding) bool {
+    fn importBindingIsExternalParam(self: *const Linker, m: *const Module, source_binding: ImportBinding) bool {
+        if (source_binding.import_record_index >= m.import_records.len) return false;
+        const direct = self.externalImport(m, source_binding);
+        const ib = if (direct) |import| import.binding else source_binding;
         if (ib.kind != .namespace and !ib.importsDefault()) return false;
-        if (ib.import_record_index >= m.import_records.len) return false;
-        const rec = m.import_records[ib.import_record_index];
+        const rec = if (direct) |import| import.record else m.import_records[ib.import_record_index];
         if (!rec.is_external) return false;
         const names = self.externalParamNamesFor(rec.externalName()) orelse return false;
         return std.mem.eql(u8, names.parameter_name, ib.local_name);
@@ -2051,7 +2099,10 @@ pub const Linker = struct {
         // generated bindings. Plan them after runtime and module wrapper names
         // are known, before source renames and metadata generation.
         try self.collectExternalParamNames();
-        try self.collectExternalNamespaces();
+        if (self.format == .esm or self.format == .cjs) {
+            var external_names = self.external_namespaces.valueIterator();
+            while (external_names.next()) |name| try self.reserved_globals.put(self.allocator, name.*, {});
+        }
     }
 
     /// 한 모듈의 래퍼 심볼 이름(`require_X`/`init_X`/`exports_X`)을 `reserved_globals` 에 예약한다 —
@@ -2420,7 +2471,6 @@ pub const Linker = struct {
 
     fn clearExternalParamNames(self: *Linker) void {
         self.external_param_names.clearRetainingCapacity();
-        self.external_namespaces.clearRetainingCapacity();
         for (self.external_param_strings.items) |s| self.allocator.free(s);
         self.external_param_strings.clearRetainingCapacity();
     }
@@ -2438,8 +2488,9 @@ pub const Linker = struct {
         var modules = self.graph.modulesIterator();
         while (modules.next()) |m| {
             if (self.tree_shaker_active and !m.is_included) continue;
-            for (m.import_records) |rec| {
-                if (!rec.is_external or rec.kind == .worker or rec.kind.isAssetUrl()) continue;
+            const records = try external_reexport.loaded(self.allocator, self, m);
+            defer self.allocator.free(records);
+            for (records) |rec| {
                 const external_name = rec.externalName();
                 if (self.external_param_names.contains(external_name)) continue;
 
@@ -2489,38 +2540,6 @@ pub const Linker = struct {
         }
     }
 
-    fn collectExternalNamespaces(self: *Linker) !void {
-        if (self.format != .esm and self.format != .cjs) return;
-        var modules = self.graph.modulesIterator();
-        while (modules.next()) |m| {
-            if (self.tree_shaker_active and !m.is_included) continue;
-            for (0..m.import_records.len) |index| {
-                const rec = @import("wrapped_external.zig").reExported(m, @intCast(index)) orelse continue;
-                if (self.external_namespaces.contains(rec.externalName())) continue;
-                const base = try types.specifierToParamName(self.allocator, rec.externalName());
-                defer self.allocator.free(base);
-                var suffix: u32 = 0;
-                const name = while (true) : (suffix += 1) {
-                    const candidate = if (suffix == 0)
-                        try std.fmt.allocPrint(self.allocator, "import_{s}", .{base})
-                    else
-                        try std.fmt.allocPrint(self.allocator, "import_{s}${d}", .{ base, suffix });
-                    if (!self.reserved_globals.contains(candidate) and !self.generatedLocalNameIsUsed(candidate)) break candidate;
-                    self.allocator.free(candidate);
-                };
-                defer self.allocator.free(name);
-                const owned = try self.ownExternalParamString(name);
-                try self.external_namespaces.put(self.allocator, rec.externalName(), owned);
-                try self.reserved_globals.put(self.allocator, owned, {});
-            }
-        }
-    }
-
-    /// The variable that holds all exports of an external module, if there is one.
-    pub fn externalNamespace(self: *const Linker, external_name: []const u8) ?[]const u8 {
-        if (self.external_namespaces.get(external_name)) |name| return name;
-        return if (self.externalParamNamesFor(external_name)) |names| names.parameter_name else null;
-    }
     fn externalParamNameIsUsed(self: *const Linker, name: []const u8) bool {
         var it = self.external_param_names.valueIterator();
         while (it.next()) |entry| {
@@ -5117,7 +5136,7 @@ pub const Linker = struct {
                 else |_|
                     ib.local_name;
                 try reserved.put(self.allocator, local_name, {});
-                if (m.import_records[ib.import_record_index].is_external) {
+                if (m.import_records[ib.import_record_index].is_external or self.externalImport(m, ib) != null) {
                     try exported.put(self.allocator, local_name, {});
                 }
             }
@@ -6518,11 +6537,18 @@ pub const Linker = struct {
                 // re-export 체인을 따라가서 canonical export 찾기. synthetic_named_exports(직접 import
                 // 또는 barrel re-export forwarding)는 resolveExportChain 이 canonical.synthetic_member 로
                 // 전달한다(한 곳 통합).
-                const canonical = self.resolveExportChain(
-                    source_record.resolved,
-                    ib.imported_name,
-                    0,
-                ) orelse {
+                const provided = self.resolveExportChain(source_record.resolved, ib.imported_name, 0);
+                const bk = BindingKey{
+                    .module_index = @intCast(i),
+                    .span_key = types.spanKey(ib.local_span),
+                };
+                if (provided == null or external_reexport.isNamespace(self, provided.?.module_index, provided.?.export_name)) {
+                    if (try external_reexport.find(self, source_record.resolved, ib.imported_name)) |origin| {
+                        try self.external_imports.put(self.allocator, bk, origin);
+                        continue;
+                    }
+                }
+                const canonical = provided orelse {
                     // export를 찾을 수 없음 — 내부 진단(self.diagnostics, 테스트/디버그용) 유지.
                     self.addDiag(
                         .missing_export,
@@ -6588,10 +6614,6 @@ pub const Linker = struct {
                     continue;
                 };
 
-                const bk = BindingKey{
-                    .module_index = @intCast(i),
-                    .span_key = types.spanKey(ib.local_span),
-                };
                 try self.resolved_bindings.put(self.allocator, bk, .{
                     .local_name = ib.local_name,
                     .local_span = ib.local_span,
@@ -6618,10 +6640,11 @@ pub const Linker = struct {
         }
     }
 
-    /// No file and no plugin provides the name for certain.
+    /// No file, no plugin and no external module provides the name for certain.
     fn lacksExport(self: *const Linker, source: ModuleIndex, name: []const u8) bool {
-        return !self.shim_missing_exports and self.resolveExportChain(source, name, 0) == null and
-            !self.moduleHasExportName(source, name, 0);
+        if (self.shim_missing_exports or self.resolveExportChain(source, name, 0) != null) return false;
+        const outside = external_reexport.find(self, source, name) catch return false;
+        return outside == null and !self.moduleHasExportName(source, name, 0);
     }
 
     fn reportMissingExport(self: *Linker, m: *const Module, name: []const u8, span: Span) !void {
@@ -6636,6 +6659,23 @@ pub const Linker = struct {
             .step = .link,
             .suggestion = name,
         });
+    }
+
+    /// What the import would be if the file named the external module itself. Null if it does not
+    /// lead to one through other files.
+    pub fn externalImport(self: *const Linker, m: *const Module, ib: ImportBinding) ?external_reexport.Direct {
+        if (self.external_imports.count() == 0 or ib.callsite_target != null) return null;
+        const origin = self.external_imports.get(.{
+            .module_index = m.index.toU32(),
+            .span_key = types.spanKey(ib.local_span),
+        }) orelse return null;
+        const provider = self.graph.getModule(origin.module) orelse return null;
+        if (origin.record >= provider.import_records.len or ib.import_record_index >= m.import_records.len) return null;
+        var direct: external_reexport.Direct = .{ .binding = ib, .record = provider.import_records[origin.record], .several = origin.several };
+        direct.binding.kind = origin.kind;
+        direct.binding.imported_name = origin.name;
+        direct.record.span = m.import_records[ib.import_record_index].span;
+        return direct;
     }
 
     /// re-export 체인을 따라가서 canonical export를 찾는다.
@@ -7846,6 +7886,32 @@ pub const Linker = struct {
                     .namespace = eb.kind == .re_export_namespace or std.mem.eql(u8, eb.local_name, "*"),
                     .name = eb.local_name,
                 };
+            };
+            if (external == null and eb.kind == .re_export and self.external_namespaces.count() > 0) {
+                const provided = self.resolveExportChain(module_idx, eb.exported_name, 0);
+                if (provided == null or external_reexport.isNamespace(self, provided.?.module_index, provided.?.export_name)) {
+                    if (try external_reexport.find(self, module_idx, eb.exported_name)) |origin| external = .{
+                        .record = &self.graph.getModule(origin.module).?.import_records[origin.record],
+                        .namespace = origin.kind == .namespace,
+                        .name = origin.name,
+                        .several = origin.several,
+                    };
+                }
+            }
+            if (external) |value| if (if (value.several) |hub|
+                try external_reexport.readSeveral(self, hub, value.name)
+            else
+                try external_reexport.read(self, value.record, if (value.namespace) null else value.name)) |expression|
+            {
+                try exports.append(self.allocator, .{
+                    .exported = eb.exported_name,
+                    .local = expression,
+                    .owned = true,
+                    .init_mod = null,
+                    .ns_target_mod = null,
+                    .external = external,
+                });
+                continue;
             };
             var init_mod: ?u32 = if (m.wrap_kind == .esm) mod_i else null;
             if (eb.kind == .local and m.exportBindingSemanticIndex(eb) != null) {

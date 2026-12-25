@@ -318,15 +318,18 @@ pub fn emitReadyNamespaceExports(
 ///   none    : 빈 출력
 ///
 /// caller-owned slice 반환. 빈 결과는 빈 string (null 아님 — caller 가 final_exports 자리에 넣음).
-/// Copies the names of modules that are only known at run time to `exports`. Names that the file
-/// exports itself are there already and win.
-pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sources: []const Source, configurable_exports: bool) ![]const u8 {
+/// Copies the names of modules that are only known at run time to the object `target`. Names that it
+/// has already win.
+pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sources: []const Source, target: []const u8, configurable_exports: bool) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     for (sources, 0..) |source, i| {
         try out.append(allocator, if (i == 0) '[' else ',');
         switch (source) {
-            .external => |specifier| try out.print(allocator, "require({f})", .{std.json.fmt(specifier, .{})}),
+            .external => |record| if (try @import("../linking/external_reexport.zig").read(linker, record, null)) |package| {
+                defer linker.allocator.free(package);
+                try out.appendSlice(allocator, package);
+            } else try out.appendSlice(allocator, "void 0"),
             .commonjs => |module| {
                 const name = try module.allocRequireName(allocator, &linker.rename_table);
                 defer allocator.free(name);
@@ -335,11 +338,11 @@ pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sourc
         }
     }
     try out.print(allocator, "].forEach(function(m){{Object.keys(Object(m)).forEach(function(k){{" ++
-        "if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call(exports,k))" ++
-        "Object.defineProperty(exports,k,{{enumerable:true{s},get:function(){{return m[k];}}}});}});}});\n", .{if (configurable_exports) ",configurable:true" else ""});
+        "if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call({s},k))" ++
+        "Object.defineProperty({s},k,{{enumerable:true{s},get:function(){{return m[k];}}}});}});}});\n", .{ target, target, if (configurable_exports) ",configurable:true" else "" });
     // Node looks for this call to tell the names to `import`. It never runs.
-    for (sources) |source| if (source == .external)
-        try out.print(allocator, "0&&__exportStar(require({f}),exports);\n", .{std.json.fmt(source.external, .{})});
+    if (std.mem.eql(u8, target, "exports")) for (sources) |source| if (source == .external)
+        try out.print(allocator, "0&&__exportStar(require({f}),exports);\n", .{std.json.fmt(source.external.externalName(), .{})});
     return out.toOwnedSlice(allocator);
 }
 

@@ -4,12 +4,11 @@
 //! The variables they read have to be there too, and the factory only assigns them. In ESM
 //! output nothing is assigned: the import statements of the file declare the same names.
 const Module = @import("../graph/module.zig").Module;
-const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
 const types = @import("../types.zig");
 
-pub fn isAssigned(m: *const Module, ib: ImportBinding, format: types.Format) bool {
-    if (m.wrap_kind != .esm or ib.import_record_index >= m.import_records.len) return false;
-    const rec = m.import_records[ib.import_record_index];
+/// `rec` is the record that provides the value, which can be one of a file in between.
+pub fn isAssigned(m: *const Module, rec: types.ImportRecord, format: types.Format) bool {
+    if (m.wrap_kind != .esm) return false;
     if (!rec.resolved.isNone() or rec.is_lazy_resolved or rec.callsite_lowered or !rec.kind.isEagerEvalDependency()) return false;
     return format != .esm or !rec.is_external;
 }

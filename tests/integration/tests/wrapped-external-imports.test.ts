@@ -89,8 +89,9 @@ describe('an ES module that is loaded on demand reads external modules', () => {
         const cwd = join(fixture.dir, format!);
         const expected = run(cwd, source);
         expect(expected).toMatch(/^\{.*\}\n$/);
-        for (const options of [[], ['--minify'], ['--target=es5']]) {
-          const output = `out-${base}.${extension}`;
+        for (const options of [[], ['--minify'], ['--target=es5'], ['--splitting']]) {
+          const splits = options[0] === '--splitting';
+          const output = splits ? `split/${base}.${extension}` : `out-${base}.${extension}`;
           const built = await runZntcInDir(cwd, [
             '--bundle',
             source,
@@ -99,8 +100,9 @@ describe('an ES module that is loaded on demand reads external modules', () => {
             '--external',
             'ext',
             ...options,
-            '-o',
-            output,
+            ...(splits
+              ? ['--outdir', 'split', `--out-extension:.js=.${extension}`]
+              : ['-o', output]),
           ]);
           expect(built.exitCode, built.stderr).toBe(0);
           expect(run(cwd, output), `${format} ${options}`).toBe(expected);

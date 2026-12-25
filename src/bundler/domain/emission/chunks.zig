@@ -3546,6 +3546,7 @@ fn emitChunksWithoutFacades(
                 allocator,
                 options.format == .esm,
                 chunk_mods.items,
+                if (chunk.kind == .entry_point) graph.getModule(chunk.kind.entry_point.module) else null,
                 linker,
                 options.minify_whitespace,
             );

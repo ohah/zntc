@@ -7,8 +7,8 @@ const ModuleIndex = @import("../types.zig").ModuleIndex;
 const Linker = @import("linker.zig").Linker;
 
 pub const Source = union(enum) {
-    /// The specifier to load.
-    external: []const u8,
+    /// The import record of the file that has the `export *`.
+    external: *const @import("../types.zig").ImportRecord,
     commonjs: *const Module,
 };
 
@@ -30,8 +30,8 @@ fn visit(a: std.mem.Allocator, linker: *const Linker, module: *const Module, sou
         if (index >= module.import_records.len) continue;
         const record = &module.import_records[index];
         if (record.is_external) {
-            for (sources.items) |known| if (known == .external and std.mem.eql(u8, known.external, record.externalName())) continue :next;
-            try sources.append(a, .{ .external = record.externalName() });
+            for (sources.items) |known| if (known == .external and std.mem.eql(u8, known.external.externalName(), record.externalName())) continue :next;
+            try sources.append(a, .{ .external = record });
             continue;
         }
         const target = linker.graph.getModule(record.resolved) orelse continue;

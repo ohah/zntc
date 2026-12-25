@@ -104,7 +104,7 @@ fn getOrCreateCjsRequireRef(
 ///   - UMD/AMD: 매핑 우선, 없으면 specifier 의 PascalCase 자동 추정 (rollup/rolldown 관행).
 ///     emitter 가 동일 정책으로 wrapper 의 factory param 을 만들기 때문에 일관 유지.
 /// 반환 slice 는 allocator 소유 — 호출자가 free.
-inline fn mappedExternalParam(
+pub inline fn mappedExternalParam(
     self: *const Linker,
     format: types.Format,
     rec: types.ImportRecord,
@@ -934,7 +934,8 @@ pub fn buildMetadataForAstWithHolderReservations(
         }
 
         // import 바인딩 → canonical 이름
-        for (m.import_bindings) |ib| {
+        for (m.import_bindings) |source_binding| {
+            var ib = source_binding;
             if (ib.callsite_target) |target| {
                 const local = @import("../symbol/binding_scanner.zig").resolveImportLocalSymbol(ib, .{ .module_index = m.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
                 const raw = local.semanticIndex() orelse return error.InvalidCallsiteBinding;
@@ -992,12 +993,29 @@ pub fn buildMetadataForAstWithHolderReservations(
             }
 
             if (ib.import_record_index >= m.import_records.len) continue;
-            const rec = m.import_records[ib.import_record_index];
+            var rec = m.import_records[ib.import_record_index];
             if (rec.callsite_lowered) continue;
+            // The variable belongs to the import statement of this file, wherever the value comes from.
+            const statement = ib;
+            if (self.externalImport(&m, ib)) |direct| {
+                if (direct.several) |hub| {
+                    if (!self.verbatim_module_syntax and isImportElided(&m, &sem, statement)) continue;
+                    const value = try @import("external_reexport.zig").readSeveral(self, hub, direct.binding.imported_name);
+                    defer self.allocator.free(value);
+                    if (m.wrap_kind != .esm) try preamble.write("var ");
+                    try preamble.write(try importBindingNameFromMetadataIdentity(self, module_index, statement, &m, &sem, &module_scope));
+                    try preamble.write(" = ");
+                    try preamble.write(value);
+                    try preamble.write(";\n");
+                    continue;
+                }
+                ib = direct.binding;
+                rec = direct.record;
+            }
 
             // Phase D elision: transformer 가 AST 에서 specifier 를 drop 하는 것과 대칭으로
             // linker 도 preamble 생성을 건너뛴다. verbatim_module_syntax=true 면 양쪽 모두 보존.
-            if (!self.verbatim_module_syntax and isImportElided(&m, &sem, ib)) continue;
+            if (!self.verbatim_module_syntax and isImportElided(&m, &sem, statement)) continue;
 
             // resolve 미완료: external 또는 resolve 실패.
             if (rec.resolved.isNone()) {
@@ -1016,7 +1034,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         anchored_binding.local_symbol = source_ref;
                         const fallback = m.checkedImportBindingLocalName(anchored_binding) catch ib.local_name;
                         break :blk importBindingName(self, module_index, anchored_binding, fallback);
-                    } else importBindingNameFromMetadataIdentity(self, module_index, ib, &m, &sem, &module_scope) catch {
+                    } else importBindingNameFromMetadataIdentity(self, module_index, statement, &m, &sem, &module_scope) catch {
                         // The other imports stay as they are, but the output would read a variable
                         // that nothing declares.
                         const msg = try std.fmt.allocPrint(self.allocator, "internal error: the import \"{s}\" from \"{s}\" was lost", .{ ib.local_name, rec.specifier });
@@ -1033,7 +1051,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         continue;
                     };
                     // A wrapped module declares the variable outside of its factory (esm_wrap).
-                    const assigned = @import("wrapped_external.zig").isAssigned(&m, ib, format);
+                    const assigned = @import("wrapped_external.zig").isAssigned(&m, rec, format);
                     const declare: []const u8 = if (assigned) "" else "var ";
                     const Mapped = struct { name: []const u8, remote: bool };
                     const mapped: ?Mapped = blk: {
@@ -1426,6 +1444,25 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // 처리하므로 여기서 중복 emit 하지 않는다 — 그쪽에 CJS-star copyProps 추가.
                 const cjs_star_target = self.getModule(canonical_mod);
                 const target_included = if (cjs_star_target) |cm| cm.is_included else true;
+                // Another preserved ES module is read as it is; a preserved CommonJS file writes an object.
+                if (!self.dev_mode and (!self.graph.preserve_modules or format == .cjs) and
+                    try @import("external_reexport.zig").namespaceNeedsCopies(self, ib, rec.resolved))
+                {
+                    const preamble_name = importBindingName(self, module_index, ib, local_name);
+                    const obj = try self.buildNamespaceInlineObject(module_index, @intCast(canonical_mod), 0);
+                    defer self.allocator.free(obj);
+                    try preamble.writeNamespaceObject(preamble_name, obj, m.wrap_kind == .esm);
+                    const sources = try @import("star_sources.zig").collect(self.allocator, self, cjs_star_target.?);
+                    defer self.allocator.free(sources);
+                    const copies = try @import("../emission/entry_exports.zig").emitStarCopies(self.allocator, self, sources, preamble_name, false);
+                    defer self.allocator.free(copies);
+                    try preamble.write(copies);
+                    const hoisted = try self.allocator.dupe(u8, preamble_name);
+                    errdefer self.allocator.free(hoisted);
+                    try ns_var_list.append(self.allocator, hoisted);
+                    try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, preamble_name);
+                    continue;
+                }
                 if (!self.dev_mode and namespaceHasCjsStar(self, canonical_mod) and
                     !(self.tree_shaker_active and !target_included))
                 {
@@ -2442,22 +2479,6 @@ fn exportProviderDropped(self: *const Linker, module_index: u32, pair: Linker.Ns
     return !provider.is_external and !provider.is_disabled and !reachable.isIncluded(provider_index.toU32());
 }
 
-/// What a re-export of an external package reads. An `import` declaration provides the name in
-/// ES module output, so there is nothing to read there.
-fn externalExportRead(self: *const Linker, record: *const types.ImportRecord, name: ?[]const u8) !?[]const u8 {
-    const package = if (self.format == .cjs)
-        try std.fmt.allocPrint(self.allocator, "require({f})", .{std.json.fmt(record.externalName(), .{})})
-    else
-        try mappedExternalParam(self, self.format, record.*, self.allocator) orelse return null;
-    // The default export of a package is the package itself, like in `import x from`.
-    const member = name orelse return package;
-    if (std.mem.eql(u8, member, "default")) return package;
-    defer self.allocator.free(package);
-    const access = try @import("preamble_writer.zig").allocMemberAccess(self.allocator, member);
-    defer self.allocator.free(access);
-    return try std.mem.concat(self.allocator, u8, &.{ package, access });
-}
-
 pub fn buildFinalExports(
     self: *const Linker,
     is_entry: bool,
@@ -2498,9 +2519,28 @@ pub fn buildFinalExports(
         if (exportProviderDropped(self, module_index, p.*)) continue;
         // 두 `export *` 가 서로 다른 값을 같은 이름으로 주면 그 이름은 export 되지 않는다.
         if (self.isAmbiguousStarExport(@fromBackingInt(module_index), p.exported)) continue;
-        if (p.external) |external| if (try externalExportRead(self, external.record, if (external.namespace) null else external.name)) |read| {
-            try owned_strings.append(self.allocator, read);
-            entries.appendAssumeCapacity(.{ .local = read, .exported = p.exported });
+        if (p.external) |external| if (p.owned) {
+            // `emitChunkExternalImports` writes `export { x } from "pkg"`.
+            if (self.format == .esm and !external.namespace and external.several == null) continue;
+            try owned_strings.append(self.allocator, p.local);
+            p.owned = false;
+            if (self.format == .esm and external.several != null) {
+                var name = try std.fmt.allocPrint(self.allocator, "external_{d}", .{entries.items.len});
+                errdefer self.allocator.free(name);
+                while (self.nameExistsAnywhere(name)) {
+                    const longer = try std.fmt.allocPrint(self.allocator, "{s}$", .{name});
+                    self.allocator.free(name);
+                    name = longer;
+                }
+                const statement = try std.fmt.allocPrint(self.allocator, "var {s} = {s};\n", .{ name, p.local });
+                errdefer self.allocator.free(statement);
+                try owned_strings.ensureUnusedCapacity(self.allocator, 2);
+                owned_strings.appendAssumeCapacity(name);
+                owned_strings.appendAssumeCapacity(statement);
+                entries.appendAssumeCapacity(.{ .local = name, .exported = p.exported, .materialize = statement });
+                continue;
+            }
+            entries.appendAssumeCapacity(.{ .local = p.local, .exported = p.exported });
             continue;
         };
         // owned=true 는 buildInlineObjectStr 가 만든 namespace inline literal.

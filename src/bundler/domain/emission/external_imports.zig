@@ -18,6 +18,7 @@ const Module = @import("../graph/module.zig").Module;
 const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
 const Linker = @import("../linking/linker.zig").Linker;
 const wrapped_external = @import("../linking/wrapped_external.zig");
+const external_reexport = @import("../linking/external_reexport.zig");
 const isImportBindingTypeOnly = @import("../analysis/import_usage.zig").isImportBindingTypeOnly;
 
 const NamedBinding = struct {
@@ -41,10 +42,13 @@ const SpecifierGroup = struct {
     side_effect_only: bool = false,
     /// `export * from '<external>'` — ESM 이 정적으로 표현 가능해 그대로 통과시킨다 (#4621).
     star_reexport: bool = false,
+    /// `export { name as exported } from '<external>'`. `local` holds the exported name.
+    reexported: std.ArrayListUnmanaged(NamedBinding) = .empty,
     aliases: std.ArrayListUnmanaged(AliasBinding) = .empty,
 
     fn deinit(self: *SpecifierGroup, allocator: std.mem.Allocator) void {
         self.named.deinit(allocator);
+        self.reexported.deinit(allocator);
         self.aliases.deinit(allocator);
     }
 };
@@ -60,6 +64,8 @@ pub fn emitChunkExternalImports(
     allocator: std.mem.Allocator,
     is_esm: bool,
     modules: []const *const Module,
+    /// The module whose exports are the exports of the file.
+    exposed: ?*const Module,
     linker: ?*const Linker,
     minify_whitespace: bool,
 ) !void {
@@ -79,9 +85,13 @@ pub fn emitChunkExternalImports(
         // (1) named/default/namespace bindings — import_bindings 에서 추출.
         // type-only binding 은 elide (linker 의 metadata 경로와 대칭, #1791 Phase D).
         const verbatim = if (linker) |l| l.verbatim_module_syntax else false;
-        for (m.import_bindings) |ib| {
-            if (ib.import_record_index >= m.import_records.len) continue;
-            const rec = m.import_records[ib.import_record_index];
+        for (m.import_bindings) |source_binding| {
+            if (source_binding.import_record_index >= m.import_records.len) continue;
+            const direct = if (linker) |l| l.externalImport(m, source_binding) else null;
+            // The module sets such a variable itself, from the namespaces below.
+            if (direct) |import| if (import.several != null) continue;
+            const ib = if (direct) |import| import.binding else source_binding;
+            const rec = if (direct) |import| import.record else m.import_records[ib.import_record_index];
             if (!rec.is_external) continue;
             if (rec.kind != .static_import and rec.kind != .re_export) continue;
             // Preserve the explicit graphless ordinary-import skip. An analyzed
@@ -92,7 +102,7 @@ pub fn emitChunkExternalImports(
             // A JS import of an external keeps it for its side effects (#5571).
             if (!verbatim) {
                 if (m.semantic) |sem| {
-                    if (@import("../analysis/import_usage.zig").isImportElided(m, &sem, ib)) continue;
+                    if (@import("../analysis/import_usage.zig").isImportElided(m, &sem, source_binding)) continue;
                 }
             }
 
@@ -103,7 +113,7 @@ pub fn emitChunkExternalImports(
                     if (l.getModule(m.index.toU32()) != m) return error.InvalidExternalImportOwner;
                 }
             }
-            const local_identity = try m.checkedImportBindingIdentity(ib);
+            const local_identity = try m.checkedImportBindingIdentity(source_binding);
             const local_name = if (linker) |l|
                 (l.getCanonicalByRef(local_identity.symbol) orelse local_identity.name)
             else
@@ -115,47 +125,18 @@ pub fn emitChunkExternalImports(
             try addBinding(gop.value_ptr, allocator, ib.kind, ib.imported_name, local_name);
         }
 
-        // (2.5) **external re-export** (#4621). `export { x } from '<external>'` 은
-        // ImportBinding 을 만들지 않고 ExportBinding 만 만들어서, 위 (1) 루프는 이걸 볼 수
-        // 없다. 그래서 예전엔 import 가 생성되지 않고 export 절만 방출돼
-        // `export { x };` 가 바인딩 없이 남아 **SyntaxError** 였고, `export *` 는 통째로
-        // 사라졌다. (esbuild·rolldown 실측 일치: named 는 import+export, star 는 그대로 통과)
+        // (2.5) `export … from` of a file that only passes the names on still loads the module (#4621).
         for (m.export_bindings) |eb| {
             const rec_idx = eb.import_record_index orelse continue;
             if (rec_idx >= m.import_records.len) continue;
             const rec = m.import_records[rec_idx];
-            if (!rec.is_external) continue;
-            if (rec.kind != .re_export) continue;
-
+            if (!rec.is_external or rec.kind != .re_export) continue;
             const gop = try per_spec.getOrPut(allocator, rec.externalName());
-            if (!gop.found_existing) gop.value_ptr.* = .{};
-
-            if (wrapped_external.reExported(m, eb.import_record_index) != null) {
-                // The exports object of the module reads all of them from one namespace.
-                if (linker) |l| if (l.externalNamespace(rec.externalName())) |name| {
-                    try addBinding(gop.value_ptr, allocator, .namespace, "*", name);
-                };
-                if (eb.kind == .re_export_star and m.is_entry_point) gop.value_ptr.star_reexport = true;
-                continue;
-            }
-
-            if (eb.kind == .re_export_star) {
-                // `export * from '…'` — 이름 목록을 정적으로 알 수 없으므로 그대로 내보낸다.
-                gop.value_ptr.star_reexport = true;
-                continue;
-            }
-            if (eb.kind == .re_export_namespace) {
-                // `export * as ns from '…'` → `import * as ns from '…'; export { ns };`
-                try addBinding(gop.value_ptr, allocator, .namespace, "*", eb.exported_name);
-                continue;
-            }
-            if (eb.kind != .re_export) continue;
-            // `export { a as b } from '…'` → `import { a } from '…'; export { a as b };`
-            //
-            // ⚠️ import 로컬명은 **export 절이 참조하는 이름**(`local_name`)이어야 한다.
-            // `exported_name` 으로 잡으면 `import { a as b }` 가 되어 로컬은 `b` 인데
-            // export 절은 `a` 를 참조해 여전히 바인딩이 없다 (실측으로 잡음).
-            try addBinding(gop.value_ptr, allocator, .named, eb.local_name, eb.local_name);
+            if (!gop.found_existing) gop.value_ptr.* = .{ .side_effect_only = true };
+            // The exports object of a wrapped module reads all of them from one namespace.
+            if (wrapped_external.reExported(m, eb.import_record_index) != null) if (linker) |l| {
+                if (l.externalNamespace(rec.externalName())) |name| try addBinding(gop.value_ptr, allocator, .namespace, "*", name);
+            };
         }
 
         // (2) side-effect import (specs 0개) — import_records 에서 직접 감지.
@@ -169,6 +150,36 @@ pub fn emitChunkExternalImports(
             }
             // bindings 가 이미 있는 specifier 는 side_effect 만 별도로 표시할 필요 없음
             // (어차피 import 구문 한 줄로 동시 표현되므로).
+        }
+    }
+
+    if (linker) |l| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var namespaces: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (modules) |m| if (m.wrap_kind != .cjs) try external_reexport.namespaceReads(a, l, m, &namespaces);
+        if (exposed) |module| {
+            try external_reexport.exportReads(a, l, module.index, &namespaces);
+            for (try external_reexport.forwards(a, l, module.index)) |forward| {
+                if (forward.namespace) {
+                    try namespaces.put(a, forward.specifier, {});
+                    continue;
+                }
+                const gop = try per_spec.getOrPut(allocator, forward.specifier);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                try gop.value_ptr.reexported.append(allocator, .{ .imported = forward.name, .local = forward.exported });
+            }
+            for (try @import("../linking/star_sources.zig").collect(a, l, module)) |source| if (source == .external) {
+                const gop = try per_spec.getOrPut(allocator, source.external.externalName());
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.star_reexport = true;
+            };
+        }
+        for (namespaces.keys()) |specifier| {
+            const gop = try per_spec.getOrPut(allocator, specifier);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            try addBinding(gop.value_ptr, allocator, .namespace, "*", l.external_namespaces.get(specifier).?);
         }
     }
 
@@ -270,8 +281,18 @@ fn emitOneImport(
         try output.appendSlice(allocator, eol);
     }
 
+    if (group.reexported.items.len > 0) {
+        try output.appendSlice(allocator, if (minify_whitespace) "export{" else "export { ");
+        for (group.reexported.items, 0..) |nb, i| {
+            if (i > 0) try output.appendSlice(allocator, list_sep);
+            try output.appendSlice(allocator, nb.imported);
+            if (!std.mem.eql(u8, nb.imported, nb.local)) try output.print(allocator, " as {s}", .{nb.local});
+        }
+        try output.print(allocator, "{s}{s}\"{s}\";{s}", .{ brace_close, if (minify_whitespace) "from" else " from ", spec, eol });
+    }
+
     // side-effect only: `import "spec";`
-    if (!has_any and group.side_effect_only) {
+    if (!has_any and group.side_effect_only and !group.star_reexport and group.reexported.items.len == 0) {
         try output.appendSlice(allocator, "import\"");
         try output.appendSlice(allocator, spec);
         try output.appendSlice(allocator, "\";");

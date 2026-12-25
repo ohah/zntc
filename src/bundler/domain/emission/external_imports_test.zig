@@ -46,7 +46,7 @@ test "external exact import identities use name data rather than diagnostic span
         if (!std.mem.eql(u8, bindings[0].local_name, "local")) failures += 1;
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(aa);
-        emitChunkExternalImports(&output, aa, true, &.{&module}, null, false) catch {
+        emitChunkExternalImports(&output, aa, true, &.{&module}, null, null, false) catch {
             failures += 1;
             std.debug.print("IMPORT_NAME_DATUM case={d} result=error\n", .{index});
             continue;
@@ -93,7 +93,7 @@ test "external exact import writer accepts an anchored missing helper SID and re
     module.import_bindings = &selected;
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(a);
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     try testing.expect(std.mem.indexOf(u8, output.items, "value as local") != null);
     const attacks = enum { foreign_owner, other_import_sid, missing_anchor, other_anchor, none_anchor, out_of_bounds_anchor, missing_node_sid, empty_node_map, nonbinding_anchor, missing_declaration, wrong_imported_name, wrong_kind, wrong_source_node };
     inline for (std.meta.tags(attacks)) |attack| {
@@ -118,7 +118,7 @@ test "external exact import writer accepts an anchored missing helper SID and re
             .wrong_source_node => records[0].source_node = exact.local_symbol_node.?,
         }
         output.clearRetainingCapacity();
-        const result = emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+        const result = emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
         analyzer.symbol_ids.items[raw] = saved_sid;
         module.semantic.?.symbol_ids = saved_ids;
         records[0].source_node = saved_source;
@@ -127,7 +127,7 @@ test "external exact import writer accepts an anchored missing helper SID and re
     selected[0] = exact;
     selected[0].local_symbol = .invalid;
     output.clearRetainingCapacity();
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     try testing.expect(std.mem.indexOf(u8, output.items, "value as local") != null);
     try testing.expect(!selected[0].local_symbol.isValid());
     selected[0] = exact;
@@ -146,14 +146,14 @@ test "external exact import writer accepts an anchored missing helper SID and re
     try linker.rename_table.put(a, @import("../symbol/symbol.zig").SymbolID.make(module.index, exact.local_symbol.semanticIndex().?), "chosen_local");
     const installed = graph.getModule(module.index).?;
     output.clearRetainingCapacity();
-    try emitChunkExternalImports(&output, a, true, &.{installed}, &linker, false);
+    try emitChunkExternalImports(&output, a, true, &.{installed}, null, &linker, false);
     try testing.expect(std.mem.indexOf(u8, output.items, "value as chosen_local") != null);
     // The same source, module index and SID in a copied Module do not grant
     // the foreign Linker's canonical-name authority.
-    try testing.expectError(error.InvalidExternalImportOwner, emitChunkExternalImports(&output, a, true, &.{&module}, &linker, false));
+    try testing.expectError(error.InvalidExternalImportOwner, emitChunkExternalImports(&output, a, true, &.{&module}, null, &linker, false));
     // A canonical result cannot authorize a malformed stored identity.
     selected[0].local_symbol_node = null;
-    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{installed}, &linker, false));
+    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{installed}, null, &linker, false));
     selected[0] = exact;
     selected[0].is_helper = false;
     selected[0].source_type_only = true;
@@ -161,7 +161,7 @@ test "external exact import writer accepts an anchored missing helper SID and re
     selected[0].local_symbol_node = null;
     module.module_type = .ts;
     output.clearRetainingCapacity();
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     try testing.expectEqual(@as(usize, 0), output.items.len);
     // Graphless low-level compatibility stays explicit and helper-only.
     module.semantic = null;
@@ -169,11 +169,11 @@ test "external exact import writer accepts an anchored missing helper SID and re
     selected[0].local_symbol = .invalid;
     selected[0].local_symbol_node = null;
     output.clearRetainingCapacity();
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     try testing.expect(std.mem.indexOf(u8, output.items, "value as local") != null);
     selected[0].is_helper = false;
     output.clearRetainingCapacity();
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     try testing.expectEqual(@as(usize, 0), output.items.len);
 }
 
@@ -243,7 +243,7 @@ test "external ESM import uses exact source anchor when cached SID is missing" {
 
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(a);
-    try emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, &linker, false);
+    try emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, null, &linker, false);
     try testing.expect(std.mem.indexOf(u8, output.items, "basename as chosen_local") != null);
     try testing.expect(std.mem.indexOf(u8, output.items, "basename as second") == null);
     try testing.expect(!bindings[0].local_symbol.isValid());
@@ -264,7 +264,7 @@ test "external ESM import uses exact source anchor when cached SID is missing" {
     // A valid but wrong same-kind SID cannot override the exact source anchor.
     bindings[0].local_symbol = @import("../symbol/symbol.zig").SymbolRef.makeSemantic(module.index, second_sid);
     output.clearRetainingCapacity();
-    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, &linker, false));
+    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, null, &linker, false));
 
     // A correct-looking scope-map row cannot recover identity once the exact
     // scanner anchor is gone.
@@ -273,7 +273,7 @@ test "external ESM import uses exact source anchor when cached SID is missing" {
     bindings[0].local_symbol_node = null;
     try analyzer.scope_maps.items[0].put(alloc, "selected", selected_sid);
     output.clearRetainingCapacity();
-    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, &linker, false));
+    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{graph.getModule(module.index).?}, null, &linker, false));
     bindings[0].local_symbol_node = selected_anchor;
 }
 
@@ -313,7 +313,7 @@ fn checkExternalRuntime(imports: []const u8, body: []const u8) !void {
     for ([_]bool{ false, true }) |minify| {
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(a);
-        try emitChunkExternalImports(&output, a, true, &.{&module}, null, minify);
+        try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, minify);
         try output.appendSlice(a, body);
         try @import("../../tests/test_helpers.zig").writeFile(tmp.dir, "output.mjs", output.items);
         const path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "output.mjs");
@@ -330,7 +330,7 @@ fn checkExternalRuntime(imports: []const u8, body: []const u8) !void {
         bindings[0].imported_name = "wrong-property";
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(a);
-        try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{&module}, null, false));
+        try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false));
     }
 }
 
@@ -378,7 +378,7 @@ fn checkPairedForeignImportCarrier(source: []const u8) !void {
     module.import_bindings = &selected;
     var output: std.ArrayList(u8) = .empty;
     defer output.deinit(a);
-    try emitChunkExternalImports(&output, a, true, &.{&module}, null, false);
+    try emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false);
     // Both values are genuine scanner/analyzer identities. Preserve the first
     // record/source/declaration/imported key while substituting the second pair.
     selected[0].local_symbol_node = bindings[1].local_symbol_node;
@@ -387,7 +387,7 @@ fn checkPairedForeignImportCarrier(source: []const u8) !void {
     try testing.expectEqual(bindings[0].import_record_index, selected[0].import_record_index);
     try testing.expectEqualStrings(bindings[0].imported_name, selected[0].imported_name);
     output.clearRetainingCapacity();
-    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{&module}, null, false));
+    try testing.expectError(error.InvalidImportLocalSymbol, emitChunkExternalImports(&output, a, true, &.{&module}, null, null, false));
 }
 
 test "external exact import writer rejects paired foreign declaration anchor and SID" {

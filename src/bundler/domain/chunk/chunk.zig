@@ -1602,6 +1602,8 @@ fn linkReExportName(
 ) !void {
     const canon = lnk.resolveExportChain(mod_idx, name, 0) orelse return;
     if (@backingInt(canon.module_index) >= module_count) return;
+    // Every file reads an external module itself.
+    if (@import("../linking/external_reexport.zig").isNamespace(lnk, canon.module_index, canon.export_name)) return;
     const src_chunk_idx = chunk_graph.getModuleChunk(canon.module_index);
     if (src_chunk_idx.isNone()) return;
     if (src_chunk_idx == chunk.index) return; // 같은 청크 → 스킵

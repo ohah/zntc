@@ -626,12 +626,17 @@ pub fn emitEsmWrappedModule(
     // 형태면 호이스팅된 함수에서 접근 불가 (#1209). `var _jsxDEV;` 를 top-level 에
     // 선언하고 init 안에서 `_jsxDEV = ...` (할당만) 으로 처리.
     for (module.import_bindings) |ib| {
-        if (ib.import_record_index < module.import_records.len) {
-            const rec = module.import_records[ib.import_record_index];
-            // The import statements of the file declare it.
-            if (rec.is_external and options.format == .esm) continue;
-        }
-        if (!ib.is_helper and wrapped_external.isAssigned(module, ib, options.format)) {
+        const direct = if (linker) |l| l.externalImport(module, ib) else null;
+        const provider_record: ?types.ImportRecord = if (direct) |import|
+            import.record
+        else if (ib.import_record_index < module.import_records.len)
+            module.import_records[ib.import_record_index]
+        else
+            null;
+        // The import statements of the file declare it.
+        const several = if (direct) |import| import.several != null else false;
+        if (provider_record) |rec| if (rec.is_external and options.format == .esm and !several) continue;
+        if (!ib.is_helper and provider_record != null and (several or wrapped_external.isAssigned(module, provider_record.?, options.format))) {
             if (module.semantic) |*sem| if (linker) |l| {
                 if (!l.verbatim_module_syntax and import_usage.isImportElided(module, sem, ib)) continue;
             };

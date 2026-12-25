@@ -520,6 +520,15 @@ pub fn registerNamespaceRewrites(
         }
         try inner_map.put(self.allocator, exp.exported, member_name);
     }
+    if (used_properties) |used| for (used) |name| {
+        if (inner_map.contains(name)) continue;
+        const value = try @import("external_reexport.zig").readAssumed(self, @fromBackingInt(@intCast(target_mod_idx)), name) orelse continue;
+        owned_rewrite_values.append(self.allocator, value) catch |err| {
+            self.allocator.free(value);
+            return err;
+        };
+        try inner_map.put(self.allocator, name, value);
+    };
     try ns_rewrite_list.append(self.allocator, .{
         .symbol_id = symbol_id,
         .map = inner_map,
