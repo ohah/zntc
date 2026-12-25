@@ -438,14 +438,33 @@ test "anchorless class self follows the exact current class body owner" {
     try std.testing.expect((try project(std.testing.allocator, &parser.ast, output_root, &semantic)) == null);
 }
 
+const Module = @import("../graph/module.zig").Module;
+const Updates = @import("../analysis/statement_updates.zig").Updates;
+
 /// Statement metadata may change; SymbolId/ScopeId and source read identities do not.
-pub fn refresh(module: *@import("../graph/module.zig").Module, shaker: ?@import("../analysis/statement_updates.zig").Updates, newly_live: []const NodeIndex) !void {
+pub fn refresh(module: *Module, shaker: ?Updates, newly_live: []const NodeIndex) !void {
+    if (try rebuild(module, shaker, newly_live)) |statements| try publish(module, shaker, statements);
+}
+
+pub const Statements = struct {
+    infos: @import("../analysis/stmt_info.zig").ModuleStmtInfos,
+    kept: ?std.DynamicBitSet,
+};
+
+/// The first half of `refresh`. It reads and writes this module only, so it can run for several
+/// modules at once.
+pub fn rebuild(module: *const Module, shaker: ?Updates, newly_live: []const NodeIndex) !?Statements {
     const a = module.parse_arena.?.allocator();
     const ast = &module.ast.?;
     const sem = &module.semantic.?;
-    const rebuilt = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.references, &sem.unresolved_references, false, false) orelse return;
-    if (shaker) |state| try state.refresh(module, rebuilt, newly_live);
-    module.prebuilt_stmt_info = rebuilt;
+    const infos = try @import("../analysis/stmt_info.zig").buildFromSemantic(a, ast, sem.symbols.items, sem.scopes, sem.references, &sem.unresolved_references, false, false) orelse return null;
+    return .{ .infos = infos, .kept = if (shaker) |state| try state.kept(module, infos, newly_live) else null };
+}
+
+/// The second half: the shaker keeps the state of all modules together.
+pub fn publish(module: *Module, shaker: ?Updates, statements: Statements) !void {
+    if (statements.kept) |kept| try shaker.?.publish(module, statements.infos, kept);
+    module.prebuilt_stmt_info = statements.infos;
 }
 
 test "native Annex B alias entry projection requires exact declaration scope and unique owner" {

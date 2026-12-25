@@ -1881,7 +1881,7 @@ pub fn Build(comptime Host: type) type {
                     shaker = try application.analyze(self.allocator, graph, &linker.?, self.options.entry_points);
                 }
                 if (linker) |*l| {
-                    try application.prepareEmission(graph, l, &self.options, if (shaker) |*active| active else null);
+                    try application.prepareEmission(io, graph, l, &self.options, if (shaker) |*active| active else null);
                 } else if (graph.entry_guard_invocations.items.len != 0) {
                     try @import("../domain/emission/runtime/runtime_entry_guard_ast.zig").activate(graph, null);
                 }

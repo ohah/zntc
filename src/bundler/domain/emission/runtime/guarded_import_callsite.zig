@@ -11,6 +11,13 @@ const SymbolID = @import("../../symbol/symbol.zig").SymbolID;
 const Binding = @import("../../symbol/binding_scanner.zig").ImportBinding;
 const Builder = @import("runtime_callsite_builder.zig").Builder;
 const walk = @import("../../../../parser/ast_walk.zig");
+const SemanticEditor = @import("../../../../semantic/editor.zig").SemanticEditor;
+const Receipt = @import("../../graph/legacy_lexical_reads.zig").Receipt;
+const ModuleGraph = @import("../../graph/graph.zig").ModuleGraph;
+const Linker = @import("../../linking/linker.zig").Linker;
+const Updates = @import("../../analysis/statement_updates.zig").Updates;
+const strict_functions = @import("../../linking/strict_function_context.zig");
+const module_workers = @import("../../graph/module_workers.zig");
 
 test "guarded statement projection preserves native arguments identity and actual entry coordinates" {
     const sources = [_][]const u8{
@@ -476,122 +483,254 @@ pub fn prepareClassicProvider(graph: anytype, linker: anytype, io: std.Io) !void
     }
 }
 
-/// The nodes still part of a module's program, and the parents a lowered read needs.
-const LiveNodes = struct {
-    nodes: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty,
+/// What lowering decides about one module. The decision reads the providers of the module, so
+/// all modules are decided on before the first one changes.
+const ModulePlan = struct {
+    module: *Module,
+    reads: []const PlannedRead,
+    eager: []const EagerHelper,
+};
+const PlannedRead = struct { binding: usize, symbol: u32, targets: Initializers, classic: bool };
+
+/// The edit of one module, made next to those of other modules and published after all of them.
+const Edited = struct {
+    semantic: SemanticEditor.Result,
+    receipts: []Receipt,
+    added: []const NodeIndex,
+    edges: []const ModuleIndex,
+};
+
+const no_plan = std.math.maxInt(u32);
+
+/// The nodes of a program, and the parents of the planned reads in it.
+const LiveReads = struct {
+    nodes: std.DynamicBitSetUnmanaged,
     call_by_callee: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
     shorthand_by_value: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
 
-    fn collect(a: std.mem.Allocator, ast: *const ast_mod.Ast) !LiveNodes {
-        var self: LiveNodes = .{};
-        for (try walk.collectReachableNodeIndices(a, ast)) |node_raw| {
-            const node: NodeIndex = @fromBackingInt(node_raw);
-            try self.nodes.put(a, node, {});
-            const data = ast.getNode(node);
-            if (data.tag == .object_property and data.data.binary.right.isNone() and !data.data.binary.left.isNone()) {
-                const value = data.data.binary.left;
-                if (ast.getNode(value).tag == .identifier_reference) try self.shorthand_by_value.put(a, value, node);
+    fn collect(a: std.mem.Allocator, ast: *const ast_mod.Ast, root: NodeIndex, planned: *const std.DynamicBitSetUnmanaged) !LiveReads {
+        const nodes = ast.nodes.items;
+        var self: LiveReads = .{ .nodes = try .initEmpty(a, nodes.len) };
+        var pending: std.ArrayList(NodeIndex) = .empty;
+        try pending.append(a, root);
+        while (pending.pop()) |index| {
+            if (index.isNone() or @backingInt(index) >= nodes.len or self.nodes.isSet(@backingInt(index))) continue;
+            self.nodes.set(@backingInt(index));
+            const node = nodes[@backingInt(index)];
+            switch (node.tag) {
+                .object_property => if (node.data.binary.right.isNone()) {
+                    const value = node.data.binary.left;
+                    if (!value.isNone() and planned.isSet(@backingInt(value))) try self.shorthand_by_value.put(a, value, index);
+                },
+                .call_expression => {
+                    const callee = ast.readExtraNode(node.data.extra, 0);
+                    if (!callee.isNone() and planned.isSet(@backingInt(callee))) try self.call_by_callee.put(a, callee, index);
+                },
+                else => {},
             }
-            if (data.tag == .call_expression) {
-                const callee = ast.readExtraNode(data.data.extra, 0);
-                if (!callee.isNone() and ast.getNode(callee).tag == .identifier_reference) try self.call_by_callee.put(a, callee, node);
-            }
+            var children = walk.children(ast, node);
+            while (children.next()) |child| try pending.append(a, child);
         }
         return self;
     }
 };
 
-pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@import("../../linking/linker.zig").Linker, shaker: ?@import("../../analysis/statement_updates.zig").Updates) !void {
+/// The reads of the planned bindings that the program still contains, one plan per binding.
+fn planCalls(a: std.mem.Allocator, module: *const Module, root: NodeIndex, reads: []const PlannedRead) ![]const Plan {
+    if (reads.len == 0) return &.{};
+    const ast = &module.ast.?;
+    const sem = &module.semantic.?;
+    const plan_of_symbol = try a.alloc(u32, sem.symbols.items.len);
+    @memset(plan_of_symbol, no_plan);
+    const Collected = struct { calls: std.ArrayList(Call) = .empty, supported: bool = true };
+    const collected = try a.alloc(Collected, reads.len);
+    var exact_reads: std.AutoHashMapUnmanaged(NodeIndex, SymbolId) = .empty;
+    for (reads, collected, 0..) |read, *slot, index| {
+        slot.* = .{};
+        plan_of_symbol[read.symbol] = @intCast(index);
+    }
+    for (module.legacy_lexical_reads) |receipt| {
+        if (receipt.guarded_projection == null) try exact_reads.put(a, receipt.value, receipt.source_local);
+    }
+    var planned = try std.DynamicBitSetUnmanaged.initEmpty(a, ast.nodes.items.len);
+    for (sem.references) |reference| {
+        if (plannedRead(plan_of_symbol, reference) == null) continue;
+        if (@backingInt(reference.node_index) < planned.bit_length) planned.set(@backingInt(reference.node_index));
+    }
+    var live = try LiveReads.collect(a, ast, root, &planned);
+    for (sem.references) |reference| {
+        const index = plannedRead(plan_of_symbol, reference) orelse continue;
+        const slot = &collected[index];
+        const node = reference.node_index;
+        if (!slot.supported or @backingInt(node) >= live.nodes.bit_length or !live.nodes.isSet(@backingInt(node))) continue;
+        if (reads[index].classic and exact_reads.get(node) != reference.symbol_id) continue;
+        if (ast.getNode(node).tag != .identifier_reference or !reference.flags.read or reference.flags.write) {
+            slot.supported = false;
+            continue;
+        }
+        const call = live.call_by_callee.get(node);
+        try slot.calls.append(a, .{ .node = call orelse node, .callee = node, .symbol = reference.symbol_id, .scope = reference.scope_id, .direct_call = call != null, .shorthand_property = live.shorthand_by_value.get(node) });
+    }
+    var plans: std.ArrayList(Plan) = .empty;
+    for (reads, collected) |read, slot| {
+        if (slot.supported and slot.calls.items.len != 0)
+            try plans.append(a, .{ .binding = read.binding, .calls = slot.calls.items, .targets = read.targets, .classic = read.classic });
+    }
+    return plans.items;
+}
+
+fn plannedRead(plan_of_symbol: []const u32, reference: Reference) ?u32 {
+    if (reference.symbol_id.isNone() or @backingInt(reference.symbol_id) >= plan_of_symbol.len) return null;
+    const index = plan_of_symbol[@backingInt(reference.symbol_id)];
+    return if (index == no_plan or reference.node_index.isNone() or !reference.isValueUse()) null else index;
+}
+
+pub fn lower(graph: *ModuleGraph, linker: *Linker, shaker: ?Updates) !void {
+    return lowerBeforeStrict(null, graph, linker, shaker, null);
+}
+
+/// `later`: the strict functions are lowered next. That pass computes the statements of the
+/// modules it changes itself, so this one only notes there what it added.
+pub fn lowerBeforeStrict(io: ?std.Io, graph: *ModuleGraph, linker: *Linker, shaker: ?Updates, later: ?*strict_functions.AddedStatements) !void {
     if (!linker.inline_requires) return;
     const guarded = linker.entry_error_guard;
-    const classic_output = !graph.preserve_modules or graph.dev_mode or (linker.format != .esm and linker.format != .cjs);
-    const classic = !guarded and classic_output;
     if (guarded and graph.entry_guard_ast_provider == null) return;
     const guard: ?SymbolID = if (guarded) try @import("runtime_entry_guard_ast.zig").exactBinding(graph) else null;
-    const count = graph.moduleCount();
-    var activated = false;
-    var scratch_arena = std.heap.ArenaAllocator.init(graph.allocator);
-    defer scratch_arena.deinit();
-    for (0..count) |raw| {
+    var arena = std.heap.ArenaAllocator.init(graph.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var plans: std.ArrayList(ModulePlan) = .empty;
+    for (0..graph.moduleCount()) |raw| {
         const module = graph.moduleAtMut(ModuleIndex.fromUsize(raw)) orelse continue;
-        if (module.wrap_kind != .esm and module.wrap_kind != .none) continue;
-        if (!guarded and !classic and module.in_async_cone) continue;
-        if (classic and (module.wrap_kind != .esm or module.legacy_lexical_reads.len == 0)) continue;
         if (shaker) |s| if (!s.view.isIncluded(@intCast(raw))) continue;
-        const ast = if (module.ast) |*value| value else continue;
-        const sem = if (module.semantic) |*value| value else continue;
-        const a = module.parse_arena.?.allocator();
-        const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
-        // Lowering is recorded on the module, so after the first build almost none has
-        // anything left to lower. Decide that before reading the syntax tree.
-        _ = scratch_arena.reset(.retain_capacity);
-        const scratch = scratch_arena.allocator();
-        var reachable: ?LiveNodes = null;
-        var plans: std.ArrayList(Plan) = .empty;
-        if (module.wrap_kind == .esm) {
-            for (module.import_bindings, 0..) |binding, index| {
-                const local = @import("../../symbol/binding_scanner.zig").resolveImportLocalSymbol(binding, .{ .module_index = module.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
-                const sid = local.semanticIndex() orelse continue;
-                var checked = false;
-                for (module.legacy_lexical_reads) |receipt| {
-                    if (@backingInt(receipt.source_local) == sid and receipt.guarded_projection == null) checked = true;
-                }
-                if (classic and !checked) continue;
-                const selected_classic = if (classic_output and checked)
-                    try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, exportsOwnLocal(module, sid))
-                else
-                    null;
-                const checked_classic = selected_classic != null;
-                const targets: Initializers = if (selected_classic) |actual|
-                    .{ .direct = actual.direct, .value = actual.value }
-                else if (classic) continue else try targetsFor(graph, linker, module, binding, sid) orelse continue;
-                if (reachable == null) reachable = try LiveNodes.collect(scratch, ast);
-                const live = &reachable.?;
-                var calls: std.ArrayList(Call) = .empty;
-                var supported = true;
-                for (sem.references) |reference| {
-                    if (@backingInt(reference.symbol_id) != sid or !reference.isValueUse() or !live.nodes.contains(reference.node_index)) continue;
-                    if (checked_classic) {
-                        var exact_read = false;
-                        for (module.legacy_lexical_reads) |receipt| {
-                            if (@backingInt(receipt.source_local) == sid and receipt.value == reference.node_index and receipt.guarded_projection == null) exact_read = true;
-                        }
-                        if (!exact_read) continue;
-                    }
-                    if (ast.getNode(reference.node_index).tag != .identifier_reference) {
-                        supported = false;
-                        break;
-                    }
-                    const call = live.call_by_callee.get(reference.node_index);
-                    if (!reference.flags.read or reference.flags.write) {
-                        supported = false;
-                        break;
-                    }
-                    try calls.append(scratch, .{ .node = call orelse reference.node_index, .callee = reference.node_index, .symbol = reference.symbol_id, .scope = reference.scope_id, .direct_call = call != null, .shorthand_property = live.shorthand_by_value.get(reference.node_index) });
-                }
-                if (supported and calls.items.len != 0) try plans.append(scratch, .{ .binding = index, .calls = calls.items, .targets = targets, .classic = checked_classic });
+        if (try planModule(graph, linker, module, a)) |plan| try plans.append(a, plan);
+    }
+    // An edit names its targets by the owner of their symbols. Give every target its owner now,
+    // so that the threads only read other modules.
+    if (guard) |target| try captureOwner(graph, target);
+    for (plans.items) |plan| {
+        for (plan.reads) |read| for ([_]SymbolID{ read.targets.direct, read.targets.value }) |target| try captureOwner(graph, target);
+        for (plan.eager) |owned| try captureOwner(graph, owned.target);
+    }
+    const edits = try a.alloc(anyerror!?Edited, plans.items.len);
+    const work: Work = .{ .graph = graph, .guard = guard, .plans = plans.items, .edits = edits, .later = later != null };
+    module_workers.forEach(io, graph.runtime.parallelism(graph.max_threads), plans.items.len, &work, Work.step);
+    var activated = false;
+    var failure: ?anyerror = null;
+    for (plans.items, edits) |plan, edit| {
+        const edited = (edit catch |err| {
+            if (failure == null) failure = err;
+            continue;
+        }) orelse continue;
+        const module = plan.module;
+        const sem = &module.semantic.?;
+        for (edited.edges) |target| try Builder.linkOnce(graph, module, target);
+        sem.applyEdit(edited.semantic);
+        module.legacy_lexical_reads = edited.receipts;
+        if (later != null and strict_functions.changes(module)) {
+            later.?.by_module[module.index.toU32()] = edited.added;
+        } else try refreshStatementInfo(module, shaker, edited.added);
+        if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;
+        // Publish record ownership only after its real AST calls, semantic
+        // rows and statement metadata have all been validated and committed.
+        for (plan.eager) |owned| if (owned.owns_record) {
+            module.import_records[owned.record].callsite_lowered = true;
+        };
+        activated = true;
+    }
+    if (failure) |err| return err;
+    if (activated and guarded) try @import("runtime_entry_guard_ast.zig").activate(graph, shaker);
+}
+
+fn captureOwner(graph: *ModuleGraph, target: SymbolID) !void {
+    const module = graph.moduleAtMut(target.module) orelse return error.InvalidCallsiteTarget;
+    const semantic = if (module.semantic) |*value| value else return error.InvalidCallsiteTarget;
+    _ = semantic.captureOwnerToken();
+}
+
+fn classicOutput(graph: *const ModuleGraph, linker: *const Linker) bool {
+    return !graph.preserve_modules or graph.dev_mode or (linker.format != .esm and linker.format != .cjs);
+}
+
+/// Lowering is recorded on the module, so after the first build almost none has
+/// anything left to lower. This decides it without reading the syntax tree.
+fn planModule(graph: *ModuleGraph, linker: *Linker, module: *Module, a: std.mem.Allocator) !?ModulePlan {
+    const guarded = linker.entry_error_guard;
+    const classic_output = classicOutput(graph, linker);
+    const classic = !guarded and classic_output;
+    if (module.wrap_kind != .esm and module.wrap_kind != .none) return null;
+    if (!guarded and !classic and module.in_async_cone) return null;
+    if (classic and (module.wrap_kind != .esm or module.legacy_lexical_reads.len == 0)) return null;
+    const ast = if (module.ast) |*value| value else return null;
+    const sem = if (module.semantic) |*value| value else return null;
+    var reads: std.ArrayList(PlannedRead) = .empty;
+    if (module.wrap_kind == .esm) {
+        for (module.import_bindings, 0..) |binding, index| {
+            const local = @import("../../symbol/binding_scanner.zig").resolveImportLocalSymbol(binding, .{ .module_index = module.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
+            const sid = local.semanticIndex() orelse continue;
+            var checked = false;
+            for (module.legacy_lexical_reads) |receipt| {
+                if (@backingInt(receipt.source_local) == sid and receipt.guarded_projection == null) checked = true;
             }
+            if (classic and !checked) continue;
+            const selected_classic = if (classic_output and checked)
+                try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, exportsOwnLocal(module, sid))
+            else
+                null;
+            const targets: Initializers = if (selected_classic) |actual|
+                .{ .direct = actual.direct, .value = actual.value }
+            else if (classic) continue else try targetsFor(graph, linker, module, binding, sid) orelse continue;
+            try reads.append(a, .{ .binding = index, .symbol = sid, .targets = targets, .classic = selected_classic != null });
         }
-        const eager: []const EagerHelper = if (classic) &.{} else try eagerHelpers(graph, linker, module, root, scratch);
+    }
+    const eager: []const EagerHelper = if (classic) &.{} else try eagerHelpers(graph, linker, module, programRoot(ast), a);
+    if (reads.items.len == 0 and eager.len == 0) return null;
+    return .{ .module = module, .reads = reads.items, .eager = eager };
+}
+
+fn programRoot(ast: *const ast_mod.Ast) NodeIndex {
+    return ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
+}
+
+const Work = struct {
+    graph: *ModuleGraph,
+    guard: ?SymbolID,
+    plans: []const ModulePlan,
+    edits: []anyerror!?Edited,
+    later: bool,
+
+    fn step(self: *const Work, index: usize) void {
+        var scratch = std.heap.ArenaAllocator.init(self.graph.allocator);
+        defer scratch.deinit();
+        self.edits[index] = self.editModule(self.plans[index], scratch.allocator());
+    }
+
+    fn editModule(self: *const Work, planned: ModulePlan, scratch: std.mem.Allocator) !?Edited {
+        const module = planned.module;
+        const eager = planned.eager;
+        const ast = &module.ast.?;
+        const sem = &module.semantic.?;
+        const a = module.parse_arena.?.allocator();
+        const root = programRoot(ast);
         // An alias read is admitted only if the read-only eager planner really
         // owns its provider. Another unsupported record may veto that plan.
-        var plan_index = plans.items.len;
-        while (plan_index != 0) {
-            plan_index -= 1;
-            const plan = plans.items[plan_index];
-            if (plan.classic or module.import_bindings[plan.binding].symbol != .alias) continue;
-            var provider_owned = false;
-            for (eager) |owned| if (owned.target.eql(plan.targets.direct)) {
-                provider_owned = true;
-            };
-            if (!provider_owned) _ = plans.orderedRemove(plan_index);
+        var plans: std.ArrayList(Plan) = .empty;
+        for (try planCalls(scratch, module, root, planned.reads)) |plan| {
+            if (!plan.classic and module.import_bindings[plan.binding].symbol == .alias) {
+                const provider_owned = for (eager) |owned| {
+                    if (owned.target.eql(plan.targets.direct)) break true;
+                } else false;
+                if (!provider_owned) continue;
+            }
+            try plans.append(scratch, plan);
         }
-        if (plans.items.len == 0 and eager.len == 0) continue;
-        const lexical_receipts = try a.dupe(@import("../../graph/legacy_lexical_reads.zig").Receipt, module.legacy_lexical_reads);
+        if (plans.items.len == 0 and eager.len == 0) return null;
+        const lexical_receipts = try a.dupe(Receipt, module.legacy_lexical_reads);
+        var edges: std.ArrayList(ModuleIndex) = .empty;
         var editor = try sem.beginEdit(a, ast);
         defer editor.deinit();
-        var builder: Builder = .{ .allocator = a, .module = module, .graph = graph, .ast = ast, .editor = &editor };
-        const guard_local: ?SymbolId = if (guard) |target| try builder.imported(target, .entry_guard) else null;
+        var builder: Builder = .{ .allocator = a, .module = module, .graph = self.graph, .ast = ast, .editor = &editor, .edges = &edges };
+        const guard_local: ?SymbolId = if (self.guard) |target| try builder.imported(target, .entry_guard) else null;
         var initializer_locals: std.AutoHashMapUnmanaged(SymbolID, SymbolId) = .empty;
         var prologue: std.ArrayList(NodeIndex) = .empty;
         var initialized: std.AutoHashMapUnmanaged(SymbolID, void) = .empty;
@@ -627,7 +766,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                 }
                 // A checked lexical read must initialize before its flag test,
                 // not merely inside the successful value arm of that test.
-                var lexical_read: ?*@import("../../graph/legacy_lexical_reads.zig").Receipt = null;
+                var lexical_read: ?*Receipt = null;
                 if (!call.direct_call) for (lexical_receipts) |*receipt| {
                     if (receipt.value != call.node) continue;
                     if (lexical_read != null or receipt.guarded_projection != null or
@@ -690,24 +829,14 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
         try editor.remapScopeOwner(root, replacement);
         try @import("../../linking/strict_function_context.zig").remapProgram(&sem.strict_output_context, root, replacement);
         ast.transformed_root = replacement;
-        try projectStatementOwners(&editor, replacement, &sem.class_self_symbol_map, a);
+        if (!self.later or !strict_functions.changes(module)) try projectStatementOwners(&editor, replacement, &sem.class_self_symbol_map, a);
         try builder.validate();
-        sem.applyEdit(try editor.finish());
-        module.legacy_lexical_reads = lexical_receipts;
         var added: std.ArrayList(NodeIndex) = .empty;
         try added.appendSlice(a, prologue.items);
         try added.appendSlice(a, builder.declarations.items);
-        try refreshStatementInfo(module, shaker, added.items);
-        if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;
-        // Publish record ownership only after its real AST calls, semantic
-        // rows and statement metadata have all been validated and committed.
-        for (eager) |owned| if (owned.owns_record) {
-            module.import_records[owned.record].callsite_lowered = true;
-        };
-        activated = true;
+        return .{ .semantic = try editor.finishTrusted(), .receipts = lexical_receipts, .added = added.items, .edges = edges.items };
     }
-    if (activated and guarded) try @import("runtime_entry_guard_ast.zig").activate(graph, shaker);
-}
+};
 
 test "guarded lazy source calls preserve original callee identity and actual nested scope" {
     try expectSourceCallScope(true);

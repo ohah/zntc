@@ -21,6 +21,9 @@ pub const Builder = struct {
     records: std.ArrayList(@import("../../types.zig").ImportRecord) = .empty,
     bindings: std.ArrayList(@import("../../symbol/binding_scanner.zig").ImportBinding) = .empty,
     storage_initialized: bool = false,
+    /// Set while other threads edit other modules: the edges to link afterwards. An edge
+    /// belongs to both of its modules.
+    edges: ?*std.ArrayList(@import("../../types.zig").ModuleIndex) = null,
     references: std.ArrayList(struct { node: NodeIndex, symbol: SymbolId, scope: ScopeId, kind: @import("../../../../semantic/symbol.zig").SymbolKind = .import_binding }) = .empty,
 
     // The module arena owns these arrays. Keep amortized capacity across alias
@@ -156,9 +159,17 @@ pub const Builder = struct {
         self.module.import_records = self.records.items;
         self.module.import_bindings = self.bindings.items;
         // A module kept for the next build keeps this edge too.
-        if (link_dependency and std.mem.indexOfScalar(@TypeOf(target.module), self.module.dependencies.items, target.module) == null)
-            try self.graph.linkDependency(self.module.index, target.module);
+        if (link_dependency) if (self.edges) |edges|
+            try edges.append(self.allocator, target.module)
+        else
+            try linkOnce(self.graph, self.module, target.module);
         return sid;
+    }
+
+    /// Adds the edge to `target` unless the module has it.
+    pub fn linkOnce(graph: *@import("../../graph/graph.zig").ModuleGraph, module: *Module, target: @import("../../types.zig").ModuleIndex) !void {
+        if (std.mem.indexOfScalar(@TypeOf(target), module.dependencies.items, target) == null)
+            try graph.linkDependency(module.index, target);
     }
 
     pub fn call(self: *Builder, callee: NodeIndex, args: []const NodeIndex) !NodeIndex {

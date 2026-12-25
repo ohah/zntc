@@ -23,20 +23,31 @@ pub const Updates = struct {
             index >= s.reachable_stmts.len or index >= s.included.capacity()) return error.InvalidGuardedStatementState;
     }
 
-    pub fn refresh(s: Updates, module: *Module, rebuilt: Infos, newly_live: []const NodeIndex) !void {
+    /// Which of the `rebuilt` statements the output keeps. It reads the state of this module
+    /// only, so several modules can be asked at once. Null: the module has no statements of
+    /// its own to choose from.
+    pub fn kept(s: Updates, module: *const Module, rebuilt: Infos, newly_live: []const NodeIndex) !?std.DynamicBitSet {
         try s.validate(module);
-        const a = module.parse_arena.?.allocator();
         const index = module.index.toU32();
         if (index >= s.module_stmt_infos.len) return error.InvalidGuardedStatementState;
-        const old = s.module_stmt_infos[index] orelse return; // Preserve opaque wrapped-module policy.
-        var alive: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        const old = s.module_stmt_infos[index] orelse return null; // Preserve opaque wrapped-module policy.
+        var alive = try std.DynamicBitSetUnmanaged.initEmpty(s.allocator, module.ast.?.nodes.items.len);
+        defer alive.deinit(s.allocator);
         if (s.reachable_stmts[index]) |reachable| {
-            for (old.stmts, 0..) |statement, i| if (i < reachable.capacity() and reachable.isSet(i)) try alive.put(a, statement.node_idx, {});
+            for (old.stmts, 0..) |statement, i| if (i < reachable.capacity() and reachable.isSet(i)) alive.set(statement.node_idx);
         }
-        for (newly_live) |statement| try alive.put(a, @backingInt(statement), {});
-        var replacement = try std.DynamicBitSet.initEmpty(s.allocator, rebuilt.stmts.len);
+        for (newly_live) |statement| alive.set(@backingInt(statement));
+        var result = try std.DynamicBitSet.initEmpty(s.allocator, rebuilt.stmts.len);
+        for (rebuilt.stmts, 0..) |statement, i| if (alive.isSet(statement.node_idx)) result.set(i);
+        return result;
+    }
+
+    /// Takes over the statements and what `kept` chose of them.
+    pub fn publish(s: Updates, module: *Module, rebuilt: Infos, chosen: std.DynamicBitSet) !void {
+        var replacement = chosen;
         errdefer replacement.deinit();
-        for (rebuilt.stmts, 0..) |statement, i| if (alive.contains(statement.node_idx)) replacement.set(i);
+        const index = module.index.toU32();
+        const old = s.module_stmt_infos[index].?;
         if (s.prebuilt_mask.*) |*mask| {
             if (index >= mask.capacity()) return error.InvalidGuardedStatementState;
             if (!mask.isSet(index)) {

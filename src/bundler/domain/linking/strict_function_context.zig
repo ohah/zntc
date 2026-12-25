@@ -5,6 +5,8 @@ const NodeIndex = ast_mod.NodeIndex;
 const ScopeId = @import("../../../semantic/scope.zig").ScopeId;
 const SymbolId = @import("../../../semantic/symbol.zig").SymbolId;
 const Module = @import("../graph/module.zig").Module;
+const Updates = @import("../analysis/statement_updates.zig").Updates;
+const projection = @import("statement_owner_projection.zig");
 
 /// Same-graph anchors, persisted with their semantic arrays. Public property
 /// spelling supplies NamedEvaluation; it never selects a binding identity.
@@ -149,7 +151,7 @@ pub fn mergeOutputDeclarations(ast: *ast_mod.Ast, semantic: anytype, root: NodeI
     for (semantic.strict_output_context.functions) |role| {
         if (role.kind == .factory) try preserved.append(allocator, role.declaration);
     }
-    if (preserved.items.len != 0) try validateContext(ast, semantic, allocator);
+    if (std.debug.runtime_safety and preserved.items.len != 0) try validateContext(ast, semantic, allocator);
     @import("../../../transformer/minify.zig").mergeDeclsWithPolicy(ast, root, skip_nodes, preserved.items, allocator, coalesce_exports);
 }
 
@@ -270,16 +272,72 @@ pub fn validate(ast: *const ast_mod.Ast, semantic: anytype, role: Role, allocato
     if (std.mem.eql(u8, public_name, "__proto__") and property_key.tag != .computed_property_key) return error.InvalidStrictFunctionRole;
 }
 
-pub fn lower(graph: *@import("../graph/graph.zig").ModuleGraph, shaker: ?@import("../analysis/statement_updates.zig").Updates) !bool {
-    var changed = false;
+/// What an earlier pass added to the program of a module that `lower` changes next, by module.
+/// The earlier pass leaves the statements of these modules to `lower`: they are computed once.
+pub const AddedStatements = struct { by_module: []?[]const NodeIndex };
+
+/// Whether `lower` changes this module.
+pub fn changes(module: *const Module) bool {
+    if (!module.is_included or module.wrap_kind != .esm or module.ast == null) return false;
+    const semantic = if (module.semantic) |*value| value else return false;
+    return semantic.scopes.len != 0 and semantic.scopes[0].is_strict;
+}
+
+/// A module is lowered from its own data alone, so the threads of `io` share the modules.
+/// What the shaker knows about the statements is replaced after all of them.
+pub fn lower(io: ?std.Io, graph: *@import("../graph/graph.zig").ModuleGraph, shaker: ?Updates, added: AddedStatements) !bool {
+    const a = graph.allocator;
+    var modules: std.ArrayList(*Module) = .empty;
+    defer modules.deinit(a);
     for (0..graph.moduleCount()) |index| {
         const module = graph.moduleAtMut(@import("../types.zig").ModuleIndex.fromUsize(index)) orelse continue;
-        if (!module.is_included) continue;
-        const before = if (module.ast) |ast| ast.nodes.items.len + ast.extra_data.items.len else 0;
-        try lowerModuleWithShaker(module, shaker);
-        if (module.ast) |ast| changed = changed or before != ast.nodes.items.len + ast.extra_data.items.len;
+        if (std.debug.runtime_safety and module.is_included) try proveContext(module);
+        if (changes(module)) try modules.append(a, module);
     }
+    const Work = struct {
+        modules: []const *Module,
+        results: []Result,
+        shaker: ?Updates,
+        added: AddedStatements,
+
+        const Result = struct { changed: bool = false, statements: anyerror!?projection.Statements = null };
+
+        fn step(self: *const @This(), index: usize) void {
+            const module = self.modules[index];
+            const size = treeSize(module);
+            self.results[index].statements = lowerProgram(module, self.shaker, self.added.by_module[module.index.toU32()] orelse &.{});
+            self.results[index].changed = size != treeSize(module);
+        }
+    };
+    const results = try a.alloc(Work.Result, modules.items.len);
+    defer a.free(results);
+    @memset(results, .{});
+    const work: Work = .{ .modules = modules.items, .results = results, .shaker = shaker, .added = added };
+    @import("../graph/module_workers.zig").forEach(io, graph.runtime.parallelism(graph.max_threads), results.len, &work, Work.step);
+    var changed = false;
+    var failure: ?anyerror = null;
+    for (modules.items, results) |module, result| {
+        changed = changed or result.changed;
+        const statements = (result.statements catch |err| {
+            if (failure == null) failure = err;
+            continue;
+        }) orelse continue;
+        try projection.publish(module, shaker, statements);
+    }
+    if (failure) |err| return err;
     return changed;
+}
+
+fn treeSize(module: *const Module) usize {
+    const ast = &module.ast.?;
+    return ast.nodes.items.len + ast.extra_data.items.len;
+}
+
+/// The roles are records of this file about its own edits. Builds with safety prove them.
+fn proveContext(module: *const Module) !void {
+    const ast = if (module.ast) |*value| value else return;
+    const semantic = if (module.semantic) |*value| value else return;
+    try validateContext(ast, semantic.*, module.parse_arena.?.allocator());
 }
 
 fn hasSimpleParameters(ast: *const ast_mod.Ast, node: ast_mod.Node) !bool {
@@ -313,12 +371,48 @@ fn addStrictDirective(ast: *ast_mod.Ast, body_index: NodeIndex, allocator: std.m
 }
 
 pub fn lowerModule(module: *Module) !void {
-    return lowerModuleWithShaker(module, null);
+    if (std.debug.runtime_safety) try proveContext(module);
+    const semantic = if (module.semantic) |*value| value else return;
+    if (module.ast == null or module.wrap_kind != .esm or semantic.scopes.len == 0 or !semantic.scopes[0].is_strict) return;
+    if (try lowerProgram(module, null, &.{})) |statements| try projection.publish(module, null, statements);
+}
+
+/// Whether each import that the module declares still stands in the program. Nearly all modules
+/// pass, and only for the others it matters which nodes the program holds elsewhere.
+fn everyImportIsStatement(editor: anytype, root: NodeIndex, allocator: std.mem.Allocator) !bool {
+    const ast = editor.ast;
+    var declared = try std.DynamicBitSetUnmanaged.initEmpty(allocator, ast.nodes.items.len);
+    defer declared.deinit(allocator);
+    const list = ast.getNode(root).data.list;
+    for (try checkedExtras(ast, list.start, list.len)) |raw| {
+        const statement = try checkedNode(ast, @fromBackingInt(raw));
+        if (statement.tag != .import_declaration) continue;
+        const extra = @import("../../../parser/module.zig").readImportDeclExtras(ast, statement.data.extra);
+        for (try checkedExtras(ast, extra.specs_start, extra.specs_len)) |specifier_raw| {
+            const specifier = try checkedNode(ast, @fromBackingInt(specifier_raw));
+            const local: NodeIndex = switch (specifier.tag) {
+                .import_specifier => if (specifier.data.binary.right.isNone()) specifier.data.binary.left else specifier.data.binary.right,
+                .import_default_specifier, .import_namespace_specifier => @fromBackingInt(specifier_raw),
+                else => continue,
+            };
+            if (!local.isNone()) declared.set(@backingInt(local));
+        }
+    }
+    for (editor.references.items) |reference| {
+        if (!reference.flags.declare or reference.declaration_node_index.isNone()) continue;
+        const sid = @backingInt(reference.symbol_id);
+        if (sid >= editor.symbols.items.len or @backingInt(reference.declaration_node_index) >= ast.nodes.items.len) return false;
+        const symbol = editor.symbols.items[sid];
+        if (symbol.kind != .import_binding or symbol.scope_id.toIndex() != 0 or reference.scope_id.toIndex() != 0) continue;
+        if (!declared.isSet(@backingInt(reference.declaration_node_index))) return false;
+    }
+    return true;
 }
 
 fn restoreSourceImportDeclarations(module: *Module, editor: anytype, root: NodeIndex, allocator: std.mem.Allocator) ![]const NodeIndex {
     const ast = editor.ast;
-    const contexts = try @import("statement_owner_projection.zig").collect(allocator, ast, root);
+    if (try everyImportIsStatement(editor, root, allocator)) return &.{};
+    const contexts = try projection.collect(allocator, ast, root);
     const Local = struct { node: NodeIndex, symbol: u32 };
     const Owner = struct { record: u32, declaration: ?NodeIndex };
     var bindings: std.AutoHashMapUnmanaged(Local, Owner) = .empty;
@@ -446,11 +540,10 @@ fn rewriteDefaultAlias(module: *Module, editor: anytype, source_export: NodeInde
     }
 }
 
-fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statement_updates.zig").Updates) !void {
-    const ast = if (module.ast) |*value| value else return;
-    const semantic = if (module.semantic) |*value| value else return;
-    try validateContext(ast, semantic.*, module.parse_arena.?.allocator());
-    if (module.wrap_kind != .esm or semantic.scopes.len == 0 or !semantic.scopes[0].is_strict) return;
+/// Returns the statements of the new program for `projection.publish`.
+fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?projection.Statements {
+    const ast = &module.ast.?;
+    const semantic = &module.semantic.?;
     const allocator = module.parse_arena.?.allocator();
     const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
     const list = ast.getNode(root).data.list;
@@ -584,17 +677,17 @@ fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statemen
     coordinate_input.scope_owner_map = editor.scope_owner_map;
     coordinate_input.symbol_ids = editor.symbol_ids.items;
     coordinate_input.references = editor.references.items;
-    const projected = (try @import("statement_owner_projection.zig").project(allocator, ast, root, &coordinate_input)) orelse return error.InvalidStrictFunctionRole;
+    const projected = (try projection.project(allocator, ast, root, &coordinate_input)) orelse return error.InvalidStrictFunctionRole;
     editor.references.deinit(allocator);
     editor.references = .fromOwnedSlice(projected);
-    const edited = try editor.finish();
-    semantic.applyEdit(edited);
+    semantic.applyEdit(try editor.finishTrusted());
     semantic.strict_output_context = .{ .program = root, .directive = module_directive, .functions = try roles.toOwnedSlice(allocator) };
-    try validateContext(ast, semantic.*, allocator);
+    if (std.debug.runtime_safety) try validateContext(ast, semantic.*, allocator);
+    try newly_live.appendSlice(allocator, added);
     try newly_live.append(allocator, module_directive);
     try newly_live.appendSlice(allocator, restored_imports);
-    try @import("statement_owner_projection.zig").refresh(module, shaker, newly_live.items);
     if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
+    return projection.rebuild(module, shaker, newly_live.items);
 }
 
 test "strict ESM function factories retain source SID scope and mutable references across ten forms" {

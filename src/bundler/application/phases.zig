@@ -288,7 +288,7 @@ pub fn analyze(allocator: std.mem.Allocator, graph: *ModuleGraph, linker: *Linke
 
 /// Both paths must lower the same calls in the same order. Reachability
 /// belongs to the post-analysis snapshot, never to an earlier link.
-pub fn prepareEmission(graph: *ModuleGraph, linker: *Linker, options: anytype, shaker: ?*TreeShaker) !void {
+pub fn prepareEmission(io: std.Io, graph: *ModuleGraph, linker: *Linker, options: anytype, shaker: ?*TreeShaker) !void {
     const updates = if (shaker) |active| try active.statementUpdates(graph) else null;
     {
         const old = linker.reachability;
@@ -305,9 +305,13 @@ pub fn prepareEmission(graph: *ModuleGraph, linker: *Linker, options: anytype, s
     try @import("../domain/emission/runtime/pm_dynamic_namespace.zig").lower(graph, options.format);
     try @import("../domain/emission/runtime/interop_callsite.zig").lower(graph, linker, updates);
     try @import("../domain/emission/runtime/static_import_callsite.zig").lower(graph, linker);
-    try @import("../domain/emission/runtime/guarded_import_callsite.zig").lower(graph, linker, updates);
     const strict = !options.code_splitting and options.format != .esm;
-    const changed = strict and try @import("../domain/linking/strict_function_context.zig").lower(graph, updates);
+    const strict_functions = @import("../domain/linking/strict_function_context.zig");
+    var added: strict_functions.AddedStatements = .{ .by_module = try graph.allocator.alloc(?[]const @import("../../parser/ast.zig").NodeIndex, graph.moduleCount()) };
+    defer graph.allocator.free(added.by_module);
+    @memset(added.by_module, null);
+    try @import("../domain/emission/runtime/guarded_import_callsite.zig").lowerBeforeStrict(io, graph, linker, updates, if (strict) &added else null);
+    const changed = strict and try strict_functions.lower(io, graph, updates, added);
     if (strict or shaker == null) try linker.publishCanonicalStrictFunctionReceipts();
     if (shaker) |active| {
         if (changed) active.ast_mutated_after_link = true;
