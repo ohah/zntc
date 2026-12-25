@@ -3483,6 +3483,13 @@ fn emitChunksWithoutFacades(
                     const global = try crossChunkPublicName(l, edge, options.preserve_modules);
                     try appendOwnedOccupied(allocator, &occupied, global);
                 }
+                // The helpers in front of the modules have chosen a name for `createRequire`.
+                for (sorted_mods) |module_index| {
+                    const m = graph.getModule(module_index) orelse continue;
+                    const shim = m.require_shim_local_symbol orelse continue;
+                    const name = l.rename_table.get(SymbolID.make(m.index, @backingInt(shim))) orelse continue;
+                    try appendOwnedOccupied(allocator, &occupied, name);
+                }
             }
         }
 
