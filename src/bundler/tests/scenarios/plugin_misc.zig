@@ -4171,8 +4171,8 @@ test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"
     defer std.testing.allocator.free(probe);
     try test_helpers.expectOutputRuntime(probe, "[1,1,[]]\n");
 
-    const guard = try @import("../../domain/emission/runtime/runtime_entry_guard_ast.zig").exactBinding(&graph);
-    const guard_name = graph.getModule(guard.module).?.symbolName(guard.inner).?;
+    // dev 의 import 는 exports 객체에서 읽으므로 guard 를 AST 로 넣지 않고 출력할 때 쓴다.
+    const guard_name = @import("../../domain/emission/runtime/runtime_helpers.zig").guardFunctionName(false, false);
     const entry_module = graph.getModule(graph.path_to_module.get(entry).?).?;
     var registry_owners: usize = 0;
     for (0..graph.moduleCount()) |index| {
@@ -4262,6 +4262,37 @@ test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"
     try std.testing.expect(provider_calls > 0);
     try std.testing.expectEqual(@as(usize, 1), entry_calls);
     try std.testing.expect(provider_depth > entry_depth.?);
+}
+
+test "entry_error_guard #19b: dev_mode 는 entry 와 의존성이 던진 오류를 ErrorUtils 에 보고한다" {
+    const Case = struct { entry: []const u8, dep: []const u8 = "export const d = 1;", reported: []const u8 };
+    for ([_]Case{
+        .{ .entry = "import { d } from './dep.js'; throw new Error('entry ' + d);", .reported = "[\"Error: entry 1\"]\n" },
+        .{ .entry = "import { d } from './dep.js'; globalThis.used = d;", .dep = "throw new Error('dep'); export const d = 1;", .reported = "[\"Error: dep\"]\n" },
+        .{ .entry = "import './dep.js'; globalThis.used = 1;", .dep = "throw new Error('side effect');", .reported = "[\"Error: side effect\"]\n" },
+        .{ .entry = "import d from './dep.js'; globalThis.used = d;", .dep = "module.exports = 1; throw new Error('cjs');", .reported = "[\"Error: cjs\"]\n" },
+        .{ .entry = "import { d } from './dep.js'; globalThis.used = d;", .reported = "[]\n" },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeFile(tmp.dir, "dep.js", case.dep);
+        try writeFile(tmp.dir, "entry.js", case.entry);
+        const entry = try absPath(&tmp, "entry.js");
+        defer std.testing.allocator.free(entry);
+        var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .react_native, .format = .iife, .entry_error_guard = true, .dev_mode = true });
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!result.hasErrors());
+        const probe = try std.fmt.allocPrint(std.testing.allocator,
+            \\var reported=[];
+            \\globalThis.ErrorUtils={{reportFatalError:function(e){{reported.push(String(e));}}}};
+            \\{s}
+            \\console.log(JSON.stringify(reported));
+        , .{result.output});
+        defer std.testing.allocator.free(probe);
+        try test_helpers.expectOutputRuntime(probe, case.reported);
+    }
 }
 
 test "entry_error_guard #20: silent_console_error_patterns 정확도 — 실제 expo 메시지 형식과 매치" {
