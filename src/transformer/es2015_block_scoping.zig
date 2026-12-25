@@ -797,6 +797,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     const existing = editor.symbols.items[id];
                     const in_block = !existing.scope_id.isNone() and !editor.scopes.items[existing.scope_id.toIndex()].kind.isVarScope();
                     if (in_block == without_block) continue;
+                    if (without_block and try @import("transformer/control_flow.zig").separateLoopHeads(self, id, declared.items, body, owner)) continue;
                     if (sharesOutputVar(self, id, owner, binding)) continue;
                     if (existing.annex_b_alias.state != .lowered or existing.annex_b_alias.variable.isNone() or existing.scope_id != owner)
                         try self.relocateOutputSymbolAs(id, owner, binding);

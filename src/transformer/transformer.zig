@@ -636,6 +636,9 @@ pub const Transformer = struct {
     generator_collected_function_declarations: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     generator_annex_b_var_bindings: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty,
     /// Setter values are created at the known outer Annex B variable owner.
+    /// The head variables of loops that became functions, by symbol. Loops next to each other
+    /// share the `var`, and with it the symbol.
+    loop_head_bindings: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(NodeIndex)) = .empty,
     loop_annex_b_setters: std.AutoHashMapUnmanaged(u32, struct { binding: NodeIndex, value: NodeIndex, symbol: SymbolId, owner: ScopeId }) = .empty,
     generator_function_storage_changed: bool = false,
     generator_function_storage_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty,

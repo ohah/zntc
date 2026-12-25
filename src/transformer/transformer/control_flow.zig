@@ -107,6 +107,38 @@ fn findLoopCallbackParameter(self: *Transformer, function: NodeIndex, raw_id: u3
     return .none;
 }
 
+pub fn recordLoopHead(self: *Transformer, storage_id: u32, binding: NodeIndex) Error!void {
+    const heads = try self.loop_head_bindings.getOrPut(self.allocator, storage_id);
+    if (!heads.found_existing) heads.value_ptr.* = .empty;
+    try heads.value_ptr.append(self.allocator, binding);
+}
+
+/// Gives the head variables in `body` a symbol of their own if they share it with a loop outside
+/// of `body`, which is about to become a function with the scope `owner`. Returns whether it did.
+pub fn separateLoopHeads(self: *Transformer, storage_id: u32, declared: []const NodeIndex, body: NodeIndex, owner: ScopeId) Error!bool {
+    const heads = self.loop_head_bindings.getPtr(storage_id) orelse return false;
+    var inside: std.ArrayList(NodeIndex) = .empty;
+    defer inside.deinit(self.allocator);
+    var outside: usize = 0;
+    for (heads.items) |binding| {
+        if (std.mem.indexOfScalar(NodeIndex, declared, binding) != null) try inside.append(self.allocator, binding) else outside += 1;
+    }
+    if (outside == 0 or inside.items.len == 0) return false;
+    var kept: usize = 0;
+    for (heads.items) |binding| {
+        if (std.mem.indexOfScalar(NodeIndex, inside.items, binding) != null) continue;
+        heads.items[kept] = binding;
+        kept += 1;
+    }
+    heads.shrinkRetainingCapacity(kept);
+    for (inside.items) |binding| {
+        const own = try self.splitOutputBindingAsVar(binding, storage_id, owner, self.ast.getNode(binding).span);
+        try recordLoopHead(self, own, binding);
+        try rebindLoopStorageReferences(self, body, storage_id, own);
+    }
+    return true;
+}
+
 fn rebindLoopStorageReferences(self: *Transformer, root: NodeIndex, source_id: u32, storage_id: u32) Error!void {
     if (root.isNone()) return;
     var stack: std.ArrayList(NodeIndex) = .empty;
@@ -164,6 +196,7 @@ fn splitCapturedLoopHeaderSymbols(
         if (parameter.isNone()) continue;
 
         const storage_id = try self.splitOutputBindingAsVar(output_binding, source_id, storage_scope, span);
+        try recordLoopHead(self, storage_id, output_binding);
         for (header_roots) |root| try rebindLoopStorageReferences(self, root, source_id, storage_id);
         try self.relocateOutputSymbolAs(source_id, function_scope, parameter);
     }

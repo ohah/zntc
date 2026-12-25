@@ -281,6 +281,19 @@ const cases: Record<string, string> = {
     const loop = new Loop(), parameter = new Parameter('inner');
     R(loop.z, loop.p, loop.y, loop.a, loop.later(), loop.b, new Case(), new Body(), parameter.z(), parameter.y, made.map((Made) => new Made().z));
   `,
+  'loops with the same variable next to a loop and inside of another one': `
+    class Other { field = 1; }
+    const kept = [];
+    for (let j = 0; j < 2; j++) { const copy = j; kept.push(() => copy); }
+    for (let i = 0; i < 2; i++) {
+      kept.push(() => i);
+      for (let j = 5; j < 7; j++) { const copy = j; kept.push(() => copy + i); }
+      for (let j = 7; j < 9; j++) { const copy = j; kept.push(() => copy * i); }
+    }
+    for (const it of ['a']) { const copy = it; kept.push(() => copy); }
+    for (const key of ['b', 'c']) { kept.push(() => key); for (const it of ['d']) { const copy = it; kept.push(() => copy + key); } }
+    R(kept.map((read) => read()), new Other());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
