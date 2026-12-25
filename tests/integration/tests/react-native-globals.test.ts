@@ -12,6 +12,7 @@ import {
   type WatchRebuildEvent,
 } from '../../../packages/core/index';
 import { createFixture, ZNTC_BIN } from './helpers';
+import { decodeMappings, lookupMapping } from './sourcemap-helpers';
 
 // React Native runs a bundle as one classic script. A top-level variable of such a script is a
 // property of the global object, and one that is called like a global of React Native would
@@ -155,6 +156,38 @@ describe('globals of React Native', () => {
     const { app, reported } = start(readFileSync(out, 'utf8'));
     expect(app.show()).toBe(shown('v1'));
     expect(reported).toEqual(['reported']);
+  });
+
+  // Hermes compiles a function when it is called for the first time, and that takes longer the more
+  // variables there are around it.
+  test('and other modules are out of sight in development', async () => {
+    fixture = await createFixture({
+      'index.js': `import { value } from './other';
+        const own = 'own';
+        globalThis.show = (name) => eval('typeof ' + name) + value + own;`,
+      'other.js': "\n\nconst hidden = 'MARKER'; export const value = ` ${hidden} `;",
+    });
+    const { outputFiles } = await build({
+      entryPoints: [join(fixture.dir, 'index.js')],
+      platform: 'react-native',
+      target: 'es5',
+      devMode: true,
+      sourcemap: true,
+      write: false,
+    });
+    const text = (end: string) => outputFiles.find(({ path }) => path.endsWith(end))!.text;
+    const app = createContext({ setTimeout });
+    runInContext(text('.js'), app);
+    expect(['own', 'hidden'].map((name) => app.show(name))).toEqual([
+      'string MARKER own',
+      'undefined MARKER own',
+    ]);
+    const lines = text('.js').split('\n');
+    const line = lines.findIndex((code) => code.includes('"MARKER"'));
+    const { mappings, sources } = JSON.parse(text('.map'));
+    expect(sources.some((source: string) => source.endsWith('other.js'))).toBe(true);
+    const place = lookupMapping(decodeMappings(mappings), line, lines[line]!.indexOf('"MARKER"'));
+    expect(place).toMatchObject({ srcLine: 2, srcCol: 15 });
   });
 
   test('survive an update, which finds everything it needs', async () => {

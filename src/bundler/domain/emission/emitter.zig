@@ -36,6 +36,7 @@ const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").R
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
 const OuterScopes = @import("outer_scopes.zig").OuterScopes;
+const blankDeclaration = @import("outer_scopes.zig").blankDeclaration;
 const passed_exports = @import("passed_exports.zig");
 pub const CompiledOutputCache = cache_mod.CompiledOutputCache;
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
@@ -1022,6 +1023,8 @@ pub fn emitWithTreeShaking(
     defer outer_scopes.deinit();
     const may_nest = options.platform == .react_native and options.format == .iife and options.global_name == null and
         ext_param_names.len == 0 and !factory_async;
+    // Modules of a development bundle reach each other through the registry and exports objects.
+    const scopes_modules = may_nest and options.useDevModuleRegistry() and linker != null;
     try emitFormatPrologue(&output, allocator, options.format, options.global_name, factory_fn, ext_specifiers.items, ext_global_names, ext_param_names, allBundledModulesStrict(sorted.items));
     if (linker) |l| {
         if (options.format == .esm) try reportWithInEsmOutput(l, sorted.items);
@@ -1480,6 +1483,12 @@ pub fn emitWithTreeShaking(
             null;
         defer if (copied_mappings) |maps| allocator.free(maps);
 
+        const scope: ?[]const u8 = if (scopes_modules and !skip_bundle_concat and m.wrap_kind != .none)
+            try update_imports.allocScope(allocator, linker.?, m, code_to_append, linker.?.currentHmrRuntimeInternalNames().make_hot)
+        else
+            null;
+        defer if (scope) |text| allocator.free(text);
+
         // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
         // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
         if (bundle_sm) |*sm| {
@@ -1487,7 +1496,7 @@ pub fn emitWithTreeShaking(
                 // The code after the hoisted directives keeps its own positions.
                 try moved_mappings.replaceStart(code_after_rewrite, code_after_rewrite.len - code_to_append.len, "");
                 if (joins_declaration) try moved_mappings.replaceStart(code_to_append, "var ".len, "");
-                const marker_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                const marker_lines = @as(u32, @intFromBool(!options.minify_whitespace)) + @intFromBool(scope != null);
                 try addModuleMappings(.{
                     .sm = sm,
                     .module_id = sourcemapSourcePath(m.path, options),
@@ -1509,13 +1518,19 @@ pub fn emitWithTreeShaking(
         }
 
         if (!skip_bundle_concat) {
+            if (scope) |start| try module_output.appendSlice(allocator, start);
             const code_at = module_output.items.len;
             if (joins_declaration)
                 try joinVarDeclaration(&module_output, allocator, code_to_append)
             else
                 try module_output.appendSlice(allocator, code_to_append);
             prev_was_cjs_var_minify = is_cjs_var_minify;
-            if (may_nest) {
+            if (scopes_modules and m.wrap_kind != .none) {
+                const is_called = is_entry or m.is_entry_point or for (options.run_before_main) |path| {
+                    if (std.mem.eql(u8, path, m.path)) break true;
+                } else false;
+                try closeScope(&module_output, allocator, linker.?, m, code_at, scope != null, is_called);
+            } else if (may_nest) {
                 const names = if (m.wrap_kind != .none) 1 else if (m.semantic) |*sem|
                     (if (sem.scope_maps.len > 0) sem.scope_maps[0].count() else 0)
                 else
@@ -1982,21 +1997,72 @@ pub const UpdateImports = struct {
         // are registered.
         var lookups: std.Io.Writer.Allocating = .init(allocator);
         defer lookups.deinit();
-        var declared: std.AutoHashMapUnmanaged(*const Module, void) = .empty;
-        defer declared.deinit(allocator);
-        var at: usize = 0;
-        while (std.mem.indexOfPos(u8, code, at, PREFIX)) |start| {
-            at = start + PREFIX.len;
-            while (at < code.len and isNameByte(code[at])) at += 1;
-            if (start > 0 and isNameByte(code[start - 1])) continue;
-            const owner = self.by_name.get(code[start..at]) orelse continue;
-            if (owner == module or (try declared.getOrPut(allocator, owner)).found_existing) continue;
-            try out.writer.print(",{s}", .{code[start..at]});
-            try lookups.writer.print("{s}={s}[\"{s}\"].exports;", .{ code[start..at], hmr_names.modules, owner.dev_id });
+        var found: Reads = .{ .imports = self, .code = code };
+        defer found.seen.deinit(allocator);
+        while (try found.next(allocator)) |read| {
+            if (read.owner == module) continue;
+            try out.writer.print(",{s}", .{read.name});
+            try lookups.writer.print("{s}={s}[\"{s}\"].exports;", .{ read.name, hmr_names.modules, read.owner.dev_id });
         }
-        if (declared.count() > 0) try out.writer.print(";{s}.link(function(){{{s}}})", .{ hmr_names.make_hot, lookups.written() });
+        if (lookups.written().len > 0) try out.writer.print(";{s}.link(function(){{{s}}})", .{ hmr_names.make_hot, lookups.written() });
         return out.toOwnedSlice();
     }
+
+    /// The first line of a function around a module of the bundle, which the caller closes with
+    /// `});`, or null for a CommonJS module that reads no exports object. Hermes compiles a bundle
+    /// in development piece by piece, and every piece costs time for all variables around it. So a
+    /// module sees only its own and the exports objects it reads, which
+    /// `__zntc_make_hot.scope` keeps by the numbers of their modules.
+    fn allocScope(
+        self: *UpdateImports,
+        allocator: std.mem.Allocator,
+        linker: *const Linker,
+        module: *const Module,
+        code: []const u8,
+        make_hot: []const u8,
+    ) !?[]const u8 {
+        try self.fill(allocator, linker);
+        var parameter: std.ArrayList(u8) = .empty;
+        defer parameter.deinit(allocator);
+        try parameter.appendSlice(allocator, "__zntc_exports");
+        while (reads(code, parameter.items)) try parameter.append(allocator, '$');
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        try out.writer.print("{s}.scope(function({s}) {{", .{ make_hot, parameter.items });
+        var found: Reads = .{ .imports = self, .code = code };
+        defer found.seen.deinit(allocator);
+        while (try found.next(allocator)) |read| {
+            const before = if (found.seen.count() == 1) " var" else ",";
+            try out.writer.print("{s} {s} = {s}({d})", .{ before, read.name, parameter.items, read.owner.index.toU32() });
+        }
+        if (found.seen.count() == 0 and module.wrap_kind == .cjs) {
+            out.deinit();
+            return null;
+        }
+        try out.writer.writeAll(if (found.seen.count() > 0) ";\n" else "\n");
+        return try out.toOwnedSlice();
+    }
+
+    /// The exports objects of the bundle that `code` reads, each once.
+    const Reads = struct {
+        imports: *const UpdateImports,
+        code: []const u8,
+        at: usize = 0,
+        seen: std.AutoHashMapUnmanaged(*const Module, void) = .empty,
+
+        fn next(self: *Reads, allocator: std.mem.Allocator) !?struct { name: []const u8, owner: *const Module } {
+            while (std.mem.indexOfPos(u8, self.code, self.at, PREFIX)) |start| {
+                var end = start + PREFIX.len;
+                while (end < self.code.len and isNameByte(self.code[end])) end += 1;
+                self.at = end;
+                if (start > 0 and isNameByte(self.code[start - 1])) continue;
+                const owner = self.imports.by_name.get(self.code[start..end]) orelse continue;
+                if ((try self.seen.getOrPut(allocator, owner)).found_existing) continue;
+                return .{ .name = self.code[start..end], .owner = owner };
+            }
+            return null;
+        }
+    };
 
     fn reads(code: []const u8, name: []const u8) bool {
         var at: usize = 0;
@@ -2011,6 +2077,30 @@ pub const UpdateImports = struct {
         return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or byte >= 0x80;
     }
 };
+
+/// Ends what `UpdateImports.allocScope` began for the code from `at` on. Only the calls at the end
+/// of the bundle use the name of a wrapper.
+fn closeScope(
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    linker: *const Linker,
+    module: *const Module,
+    at: usize,
+    in_function: bool,
+    is_called: bool,
+) !void {
+    const names = &linker.rename_table;
+    const wrapper = (if (module.wrap_kind == .cjs) module.getRequireName(names) else module.getInitName(names)) orelse
+        return error.MissingWrapperSymbol;
+    if (!in_function) {
+        if (!is_called) blankDeclaration(output.items[at..], wrapper, " = ");
+        return;
+    }
+    if (module.getExportsName(names)) |name| blankDeclaration(output.items[at..], name, " = {};\n");
+    if (output.items[output.items.len - 1] != '\n') try output.append(allocator, '\n');
+    try output.appendSlice(allocator, "});\n");
+    if (is_called) try output.print(allocator, "var {s} = {s}[\"{s}\"].fn;\n", .{ wrapper, linker.currentHmrRuntimeInternalNames().modules, module.dev_id });
+}
 
 /// What `import.meta.hot` of `module` becomes. It learns the IDs of its imports if it may accept
 /// updates of them.

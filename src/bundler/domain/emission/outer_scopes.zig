@@ -27,7 +27,7 @@ pub const OuterScopes = struct {
     pub fn visit(self: *OuterScopes, code: []u8, exports: ?[]const u8, others: usize) !void {
         self.inner += others;
         const name = exports orelse return;
-        const object = objectOf(code, name) orelse return;
+        const object = declarationOf(code, name, " = {};\n") orelse return;
         const hoisted = namesOf(code[object.end..]);
         const count = 1 + if (hoisted.len == 0) 0 else 1 + std.mem.count(u8, hoisted, ",");
         if (self.inner + count <= max_inner) {
@@ -59,16 +59,22 @@ pub const OuterScopes = struct {
     }
 };
 
-/// The statement `var <name> = {};`.
-fn objectOf(code: []const u8, name: []const u8) ?struct { start: usize, end: usize } {
+/// A line that starts with `var <name><value>`.
+fn declarationOf(code: []const u8, name: []const u8, value: []const u8) ?struct { start: usize, end: usize } {
     var from: usize = 0;
     while (std.mem.indexOfPos(u8, code, from, "var ")) |start| : (from = start + 1) {
         if (start > 0 and code[start - 1] != '\n') continue;
         const rest = code[start + "var ".len ..];
-        if (!std.mem.startsWith(u8, rest, name) or !std.mem.startsWith(u8, rest[name.len..], " = {};\n")) continue;
-        return .{ .start = start, .end = start + "var ".len + name.len + " = {};\n".len };
+        if (!std.mem.startsWith(u8, rest, name) or !std.mem.startsWith(u8, rest[name.len..], value)) continue;
+        return .{ .start = start, .end = start + "var ".len + name.len + value.len };
     }
     return null;
+}
+
+/// Replaces `var <name><value>` at the start of a line by blanks, up to the end of the line.
+pub fn blankDeclaration(code: []u8, name: []const u8, value: []const u8) void {
+    const declaration = declarationOf(code, name, value) orelse return;
+    @memset(code[declaration.start .. declaration.end - @intFromBool(code[declaration.end - 1] == '\n')], ' ');
 }
 
 /// The names in a leading `var a, b;` that gives none of them a value.

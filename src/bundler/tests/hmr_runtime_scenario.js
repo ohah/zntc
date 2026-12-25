@@ -115,6 +115,13 @@ log.push(
   $RefreshSig$()('type'),
   __zntc_url,
 );
+// Modules of a bundle in one file take exports objects by number, in any order.
+__zntc_make_hot.scope((object) => {
+  const later = object(7);
+  globalThis.readLater = () => [show(later), later === object(7), object(8) === later].join();
+});
+__zntc_make_hot.scope((object) => __export(object(7), { a: () => 'later' }));
+log.push(readLater());
 // Names that a module gets while it runs, as from `export * from './names.cjs'`.
 const star = (version) =>
   esm(

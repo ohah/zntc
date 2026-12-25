@@ -36,6 +36,8 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
   React Native에서는 편집 뒤에 변수 번호가 달라진다. 그래서 dev 코드는 다른 모듈의 값을 레지스트리로만 읽는다.
   - ES 모듈: 그 모듈의 exports 객체 (`(0,exports_x.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
     `--splitting --lazy`에서는 `__zntc_modules["id"].exports`를 바로 읽는다.
+    React Native 번들에서는 모듈마다 함수가 따로 있고, 그 맨 앞에서 쓰는 객체를 번호로 받는다(`__zntc_make_hot.scope`).
+    Hermes는 함수를 처음 부를 때 컴파일하는데, 그 시간이 둘레에 보이는 변수의 수에 비례하기 때문이다.
   - CommonJS 모듈: `__zntc_modules["id"].fn()`
   - `import()`: 호출할 때 레지스트리에서 대상을 찾아 실행하고 그 exports 객체를 준다. 한 파일로 만드는 dev 번들에는
     따로 불러올 파일이 없다. `--splitting --lazy`에서는 청크를 불러온다.
