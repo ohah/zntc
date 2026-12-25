@@ -199,7 +199,7 @@ pub const TransformOptions = struct {
     /// false이면 TS 4.x 이전 동작 — field를 constructor body로 이동 ([[Set]] semantics).
     use_define_for_class_fields: bool = true,
     /// experimentalDecorators: legacy decorator를 __decorateClass 호출로 변환.
-    /// false(기본값)이면 decorator를 TC39 Stage 3 형태로 그대로 출력.
+    /// false(기본값)이면 decorator를 TC39 Stage 3 의미대로 낮춘다.
     /// true이면 class/method/property decorator를 esbuild 호환 __decorateClass 호출로 변환.
     experimental_decorators: bool = false,
     /// emitDecoratorMetadata: __metadata("design:paramtypes", [...]) 호출 주입.
@@ -310,13 +310,6 @@ pub const TransformOptions = struct {
     /// 비-ESM es5 대체 경로(`tla_async_init_fallback`)일 때.
     pub fn asyncInitWrappersAllowed(self: *const TransformOptions) bool {
         return !self.unsupported.async_await or self.tla_async_init_fallback;
-    }
-
-    /// `isAwaitableInit` 에 넘길 기능 집합 — 대체 경로에서는 async 래퍼를 허용한 것으로 본다.
-    pub fn tlaWaitUnsupported(self: *const TransformOptions) compat.UnsupportedFeatures {
-        var unsupported = self.unsupported;
-        if (self.tla_async_init_fallback) unsupported.async_await = false;
-        return unsupported;
     }
 
     /// Legacy decorators use assign field semantics in every Transformer
@@ -870,6 +863,9 @@ pub const TransformOptions = struct {
     /// `arguments`, and strict code cannot declare a variable of that name.
     pub const lowered_eval_arguments_msg =
         "direct eval in a lowered arrow, async function or generator cannot read the arguments of the function around it in strict code; read arguments outside eval or select a target with native arrows and generators.";
+
+    pub const lowered_eval_new_target_msg =
+        "direct eval in a lowered arrow, async function or generator cannot read new.target of the function around it; read new.target outside eval or select a target with native arrows and generators.";
 
     /// Dynamic source passed to direct eval can observe an arbitrary generated
     /// lexical-capture name, so retain the arrow instead of guessing a suffix.

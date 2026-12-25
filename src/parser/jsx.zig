@@ -13,6 +13,7 @@ const NodeIndex = ast_mod.NodeIndex;
 const Parser = @import("parser.zig").Parser;
 const ParseError2 = @import("parser.zig").ParseError2;
 const Kind = @import("../lexer/token.zig").Kind;
+const Span = @import("../lexer/token.zig").Span;
 const expression = @import("expression.zig");
 
 /// JSX children 루프: <tag>...</tag> 또는 <>...</> 내부의 자식 노드들을 파싱.
@@ -193,14 +194,12 @@ fn parseJSXElementImpl(self: *Parser, as_child: bool) ParseError2!NodeIndex {
     try self.scanner.nextInsideJSXElement(); // skip <
     try self.scanner.nextInsideJSXElement(); // skip /
     // skip tag name — member expression (a.b.c) 포함
-    if (self.current() == .jsx_identifier or self.current() == .identifier or self.current().isKeyword()) {
+    if (isAtJSXName(self)) {
         try self.scanner.nextInsideJSXElement();
-        // member expression: .identifier 반복
-        while (self.current() == .dot) {
-            try self.scanner.nextInsideJSXElement(); // skip .
-            if (self.current() == .jsx_identifier or self.current() == .identifier or self.current().isKeyword()) {
-                try self.scanner.nextInsideJSXElement(); // skip member name
-            }
+        // `svg:path`, `a.b.c`
+        while (self.current() == .colon or self.current() == .dot) {
+            try self.scanner.nextInsideJSXElement();
+            if (isAtJSXName(self)) try self.scanner.nextInsideJSXElement();
         }
     }
     try advanceAfterJSXClose(self, as_child);
@@ -233,22 +232,55 @@ fn parseJSXFragment(self: *Parser, start: u32, as_child: bool) ParseError2!NodeI
     });
 }
 
+/// JSX 이름: identifier, jsx_identifier, 키워드 모두 허용 (JS 예약어 제한 없음).
+fn isAtJSXName(self: *const Parser) bool {
+    return self.current() == .jsx_identifier or self.current() == .identifier or self.current().isKeyword();
+}
+
+/// `svg:path`, `xlink:href` 의 콜론부터 뒤쪽 이름까지 읽는다. 콜론이 없으면 null.
+/// 이름 전체의 글자를 가리키는 span 을 돌려준다. 콜론 둘레의 공백은 이름에 들어가지 않는다.
+fn parseJSXNameAfterColon(self: *Parser, namespace: Span) ParseError2!?struct { local: Span, joined: Span } {
+    if (self.current() != .colon) return null;
+    try self.scanner.nextInsideJSXElement(); // skip ':'
+    const local = self.currentSpan();
+    if (!isAtJSXName(self)) {
+        try self.addErrorCode(local, "Identifier expected", .identifier_expected);
+        return null;
+    }
+    try self.scanner.nextInsideJSXElement();
+    if (local.start == namespace.end + 1) return .{ .local = local, .joined = .{ .start = namespace.start, .end = local.end } };
+    const text = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ self.ast.getText(namespace), self.ast.getText(local) });
+    defer self.allocator.free(text);
+    return .{ .local = local, .joined = try self.ast.addString(text) };
+}
+
 fn parseJSXTagName(self: *Parser) ParseError2!NodeIndex {
     const span = self.currentSpan();
-    // JSX 태그 이름: identifier, jsx_identifier, 키워드 모두 허용
-    // 예: <div>, <const>, <in>, <return> 등 — JSX에서는 JS 예약어 제한 없음
-    if (self.current() == .jsx_identifier or self.current() == .identifier or self.current().isKeyword()) {
+    // 예: <div>, <const>, <in>, <return>, <svg:path>
+    if (isAtJSXName(self)) {
         try self.scanner.nextInsideJSXElement();
         var result = try self.ast.addNode(.{
             .tag = .jsx_identifier,
             .span = span,
             .data = .{ .string_ref = span },
         });
+        if (try parseJSXNameAfterColon(self, span)) |name| {
+            const local = try self.ast.addNode(.{
+                .tag = .jsx_identifier,
+                .span = name.local,
+                .data = .{ .string_ref = name.local },
+            });
+            return self.ast.addNode(.{
+                .tag = .jsx_namespaced_name,
+                .span = name.joined,
+                .data = .{ .binary = .{ .left = result, .right = local, .flags = 0 } },
+            });
+        }
         // JSX member expression: <Foo.Bar.Baz>
         while (self.current() == .dot) {
             try self.scanner.nextInsideJSXElement(); // skip '.'
             const member_span = self.currentSpan();
-            if (self.current() == .jsx_identifier or self.current() == .identifier or self.current().isKeyword()) {
+            if (isAtJSXName(self)) {
                 try self.scanner.nextInsideJSXElement();
                 const member = try self.ast.addNode(.{
                     .tag = .jsx_identifier,
@@ -260,7 +292,10 @@ fn parseJSXTagName(self: *Parser) ParseError2!NodeIndex {
                     .span = .{ .start = span.start, .end = member_span.end },
                     .data = .{ .binary = .{ .left = result, .right = member, .flags = 0 } },
                 });
-            } else break;
+            } else {
+                try self.addErrorCode(member_span, "Identifier expected", .identifier_expected);
+                break;
+            }
         }
         return result;
     }
@@ -298,8 +333,10 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
     }
 
     // name="value" or name={expr}
-    const name_span = self.currentSpan();
+    var name_span = self.currentSpan();
+    if (!isAtJSXName(self)) try self.addErrorCode(name_span, "Identifier expected", .identifier_expected);
     try self.scanner.nextInsideJSXElement(); // skip attribute name
+    if (try parseJSXNameAfterColon(self, name_span)) |name| name_span = name.joined;
 
     if (saw_spread.* and std.mem.eql(u8, self.ast.getText(name_span), "key")) {
         self.ast.has_jsx_key_after_spread = true;

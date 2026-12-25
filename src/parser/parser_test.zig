@@ -5346,6 +5346,40 @@ test "TS: parenthesized decorator allows computed member access inside parens" {
     try std.testing.expectEqual(@as(usize, 0), r.parser.errors.items.len);
 }
 
+test "TS: an index signature parameter can have any identifier as its name" {
+    inline for (.{ "from", "source", "set", "get", "of", "async", "target", "using", "type", "key" }) |name| {
+        try expectNoParseErrorWithExt("type A = {[" ++ name ++ ": string]: number};", ".ts");
+        try expectNoParseErrorWithExt("interface A {readonly [" ++ name ++ ": string]: number}", ".ts");
+    }
+    try expectNoParseErrorWithExt("function f(asserts: any): asserts is string { return true }", ".ts");
+}
+
+test "TS: a declaration without a body can name a parameter arguments or eval" {
+    try expectNoParseErrorWithExt("declare function f(...arguments: any[]): void; declare function eval(x: string): any; export {};", ".ts");
+    try expectNoParseErrorWithPath("declare function f(...arguments: any[]): void;", "lib.d.ts");
+    try expectParseErrorWithExt("export function f(arguments: any) {}", ".ts", .{ .message_contains = "'arguments'" });
+}
+
+test "a pattern is a target of = only" {
+    for ([_][]const u8{ "[a] += 1;", "({a} -= 1);", "[a] ??= 1;", "[a]++;", "++[a];", "x = [] /= y / g;" }) |source|
+        try expectParseError(source, .{ .message = "Invalid assignment target" });
+    try expectNoParseError("[a] = b; ({a} = b); a += 1; a[0]++;");
+}
+
+test "let is never the name of a lexical binding" {
+    const message = "'let' is not allowed as variable name in lexical declaration";
+    for ([_][]const u8{ "let let;", "let [let] = a;", "const {let} = a;", "let {a: [let = 1]} = a;" }) |source|
+        try expectParseError(source, .{ .message = message });
+    try expectParseError("for (let.x of a);", .{ .message = "'let' is not allowed as identifier in for-of left-hand side" });
+    try expectNoParseError("var let = 1; var [let] = a; for (let.x in a); for ((let).x of a);");
+}
+
+test "JSX names may contain one colon" {
+    try expectNoParseErrorWithExt("x = <svg:path xlink:href={1} a : b=\"1\"><a : b/></svg : path>;", ".tsx");
+    for ([_][]const u8{ "x = <a ./>;", "x = <a b:/>;", "x = <a =\"1\"/>;" }) |source|
+        try expectParseErrorWithExt(source, ".tsx", .{ .message = "Identifier expected" });
+}
+
 fn countRegexpLiterals(source: []const u8) !usize {
     var scanner = try Scanner.init(std.testing.allocator, source);
     defer scanner.deinit();

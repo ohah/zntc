@@ -251,7 +251,7 @@ test "TypeScript ambient function exports retain their declaration metadata" {
     parser.enable_scan = true;
     _ = try parser.parse();
     try std.testing.expect(parser.ast.type_only_binding_names.contains("external"));
-    try ts_auto_export.markAutoTypeOnlyExportSpecifiers(alloc, &parser.ast, &parser.scan_export_bindings);
+    try ts_auto_export.markAutoTypeOnlyExportSpecifiers(alloc, &parser.ast, &parser.scan_export_bindings, &parser.scan_import_records, false);
     try std.testing.expectEqual(@as(usize, 0), parser.scan_export_bindings.items.len);
 
     var dts_scanner = try Scanner.init(alloc, "export function external(x: number): number;");
@@ -328,7 +328,7 @@ test "export binding: inferred type-only local aliases are omitted from scan and
     scanner.is_module = true;
     _ = try parser.parse();
 
-    try ts_auto_export.markAutoTypeOnlyExportSpecifiers(alloc, &parser.ast, &parser.scan_export_bindings);
+    try ts_auto_export.markAutoTypeOnlyExportSpecifiers(alloc, &parser.ast, &parser.scan_export_bindings, &parser.scan_import_records, false);
     try std.testing.expectEqual(@as(usize, 0), parser.scan_export_bindings.items.len);
 
     const records = try import_scanner.extractImports(alloc, &parser.ast);

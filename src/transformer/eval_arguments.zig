@@ -39,6 +39,8 @@ const Moved = struct {
 const Reads = struct {
     arguments: bool = true,
     this: bool = true,
+    /// No code can pass this on, so only text that names it gets a warning.
+    new_target: bool = false,
 };
 
 const Alias = struct { name: Span, symbol: SymbolId };
@@ -55,7 +57,7 @@ pub fn apply(self: *Transformer, root: NodeIndex) Error!void {
         const node: NodeIndex = @fromBackingInt(raw);
         if (!@import("static_class_capture.zig").isDirectEvalCall(self, self.ast.getNode(node))) continue;
         const reads = try codeReads(self, node);
-        if (reads.arguments or reads.this) try calls.append(self.allocator, .{ .call = node, .reads = reads });
+        if (reads.arguments or reads.this or reads.new_target) try calls.append(self.allocator, .{ .call = node, .reads = reads });
     }
     if (calls.items.len == 0) return;
     _ = try semantic_edit.editorFor(self);
@@ -76,6 +78,7 @@ pub fn apply(self: *Transformer, root: NodeIndex) Error!void {
             if (!(try bound.getOrPut(self.allocator, @backingInt(item.function))).found_existing) try bindThis(self, &parents, item.function);
         };
         const source = source_function orelse continue;
+        if (moved.items.len != 0 and call.reads.new_target) self.used_unsupported_lowered_eval_new_target = true;
         if (moved.items.len == 0 or !call.reads.arguments) continue;
         const inner = moved.items[0].function;
         const scope = self.outputOwnedScope(inner) orelse continue;
@@ -116,6 +119,7 @@ fn codeReads(self: *Transformer, call: NodeIndex) Error!Reads {
     return .{
         .arguments = std.mem.indexOf(u8, code, "arguments") != null,
         .this = std.mem.indexOf(u8, code, "this") != null,
+        .new_target = std.mem.indexOf(u8, code, "new.target") != null,
     };
 }
 

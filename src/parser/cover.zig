@@ -77,6 +77,14 @@ fn memberChainHasOptional(self: *const Parser, start: NodeIndex) bool {
     return false;
 }
 
+/// `+=` 와 `++` 는 읽은 값을 바꿔 쓰므로 구조 분해 패턴을 대상으로 삼을 수 없다.
+pub fn coverExpressionToSimpleTarget(self: *Parser, idx: NodeIndex) ParseError2!void {
+    const node = self.ast.getNode(idx);
+    if (node.tag == .array_expression or node.tag == .object_expression)
+        return self.addErrorCode(node.span, "Invalid assignment target", .invalid_assignment_target);
+    _ = try self.coverExpressionToAssignmentTarget(idx, true);
+}
+
 pub fn coverExpressionToAssignmentTarget(self: *Parser, idx: NodeIndex, is_top: bool) ParseError2!bool {
     if (idx.isNone()) return false;
     const node = self.ast.getNode(idx);

@@ -867,6 +867,8 @@ pub const Parser = struct {
     /// strict mode에서 eval/arguments를 바인딩 이름으로 사용하면 에러.
     /// escaped 형태 (\u0065val → "eval")도 검증한다.
     pub fn checkStrictBinding(self: *Parser, span: Span) ParseError2!void {
+        // 선언만 있고 실행되지 않는 이름이다: `declare function f(...arguments: any[]): void`.
+        if (self.ctx.in_ambient) return;
         if (span.end - span.start == "arguments".len and std.mem.eql(u8, self.ast.getText(span), "arguments")) self.binds_arguments = true;
         if (!self.is_strict_mode) return;
         const text = self.resolveIdentifierText(span);
@@ -930,6 +932,7 @@ pub const Parser = struct {
     const cover = @import("cover.zig");
 
     pub const coverExpressionToAssignmentTarget = cover.coverExpressionToAssignmentTarget;
+    pub const coverExpressionToSimpleTarget = cover.coverExpressionToSimpleTarget;
     pub const unwrapWriteTarget = cover.unwrapWriteTarget;
     pub const writtenTarget = cover.writtenTarget;
     pub const coverSpreadElementToTarget = cover.coverSpreadElementToTarget;

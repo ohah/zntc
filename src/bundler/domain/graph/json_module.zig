@@ -9,6 +9,7 @@ const binding_scanner_mod = @import("../symbol/binding_scanner.zig");
 const stmt_info_mod = @import("../analysis/stmt_info.zig");
 const SemanticAnalyzer = @import("../../../semantic/analyzer.zig").SemanticAnalyzer;
 const Span = @import("../../../lexer/token.zig").Span;
+const Scanner = @import("../../../lexer/scanner.zig").Scanner;
 const ScopeId = @import("../../../semantic/scope.zig").ScopeId;
 const graph_loaders = @import("loaders.zig");
 const graph_parse_helpers = @import("parse_helpers.zig");
@@ -27,8 +28,11 @@ pub fn parse(self: *ModuleGraph, io: std.Io, module: *Module) void {
     const arena_alloc = module.parse_arena.?.allocator();
     module.source = graph_loaders.readModuleSourceWithMtime(self, io, module, arena_alloc, 10 * 1024 * 1024, .parse) orelse return;
 
-    module.ast = json_to_esm.convert(arena_alloc, module.source) catch {
-        self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Invalid JSON", null);
+    var failed_at: u32 = 0;
+    module.ast = json_to_esm.convert(arena_alloc, module.source, &failed_at) catch |err| {
+        module.line_offsets = Scanner.computeLineOffsets(arena_alloc, module.source) catch &.{};
+        const at: Span = .{ .start = failed_at, .end = @min(failed_at + 1, @as(u32, @intCast(module.source.len))) };
+        self.addDiag(.json_parse_error, .@"error", module.path, at, .parse, json_to_esm.describe(err), null);
         module.state = .ready;
         return;
     };

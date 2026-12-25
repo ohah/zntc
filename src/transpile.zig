@@ -5039,7 +5039,7 @@ fn transpileConfigured(
     // Flow 는 별도 type system 이라 제외 (flow_ 태그 처리는 별도 영역). non-TS 입력은
     // type alias 자체가 없어 helper 가 early return.
     if (parser.source_mode == .ts and !parser.is_flow) {
-        try ts_auto_export.markAutoTypeOnlyExportSpecifiers(arena_alloc, &parser.ast, null);
+        try ts_auto_export.markAutoTypeOnlyExportSpecifiers(arena_alloc, &parser.ast, null, null, options.verbatim_module_syntax);
     }
 
     var analyzer_storage: ?SemanticAnalyzer = null;
@@ -5058,6 +5058,7 @@ fn transpileConfigured(
         // Every full graph carries its source declaration witnesses before any edit.
         // Syntax-only lowering consumes the same graph as identifier minification.
         analyzer.enable_exact_declaration_anchors = true;
+        analyzer.reject_parameter_decorators = !options.experimental_decorators;
         analyzer.analyze() catch return error.SemanticError;
         // tsc 호환: 시맨틱 에러가 있어도 codegen 을 진행한다 — 콜백으로 stderr 통지 후
         // 변환 결과도 함께 반환.
@@ -5416,6 +5417,9 @@ fn transpileConfigured(
     }
     if (transformer.used_unsupported_arrow_dynamic_eval) {
         snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.arrow_dynamic_eval_msg });
+    }
+    if (transformer.used_unsupported_lowered_eval_new_target) {
+        snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.lowered_eval_new_target_msg });
     }
     if (transformer.used_unsupported_lowered_eval_arguments) {
         snapshot.diagnostics.emit(.warn, "zntc: {s}: {s}", .{ file_path, TransformOptions.lowered_eval_arguments_msg });

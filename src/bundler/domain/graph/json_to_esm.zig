@@ -19,12 +19,19 @@ const unicode = @import("../../../lexer/unicode.zig");
 ///
 /// allocator: AST 내부 ArrayList용 할당자 (parse_arena.allocator())
 /// source: JSON 원본 텍스트 (AST.source로 설정, span이 직접 참조)
-pub fn convert(allocator: std.mem.Allocator, source: []const u8) !Ast {
+/// 실패하면 `failed_at` 에 읽지 못한 자리를 남긴다.
+pub fn convert(allocator: std.mem.Allocator, source: []const u8, failed_at: ?*u32) ConvertError!Ast {
     var ast = Ast.init(allocator, source);
     errdefer ast.deinit();
 
-    var pos: u32 = 0;
+    // 편집기가 붙인 UTF-8 BOM 은 내용이 아니다.
+    var pos: u32 = if (std.mem.startsWith(u8, source, "\xEF\xBB\xBF")) 3 else 0;
+    errdefer if (failed_at) |at| {
+        at.* = pos;
+    };
     const value_node = try convertValue(&ast, source, &pos);
+    skipWhitespace(source, &pos);
+    if (pos < source.len) return error.UnexpectedToken;
 
     // export default <value>;
     const export_default = try ast.addNode(.{
@@ -161,32 +168,46 @@ fn isJsReservedWord(s: []const u8) bool {
 /// JSON 변환 에러.
 pub const ConvertError = error{
     UnexpectedEndOfInput,
-    InvalidJsonValue,
-    ExpectedString,
-    UnterminatedString,
-    InvalidBoolean,
-    InvalidNull,
+    UnexpectedToken,
+    ExpectedPropertyName,
     ExpectedColon,
-    UnterminatedObject,
     ExpectedCommaOrBrace,
-    UnterminatedArray,
     ExpectedCommaOrBracket,
+    InvalidString,
+    UnterminatedString,
     OutOfMemory,
 };
+
+pub fn describe(err: ConvertError) []const u8 {
+    return switch (err) {
+        error.UnexpectedEndOfInput => "Unexpected end of JSON",
+        error.UnexpectedToken => "Unexpected token in JSON",
+        error.ExpectedPropertyName => "Expected a double-quoted property name in JSON",
+        error.ExpectedColon => "Expected ':' after a property name in JSON",
+        error.ExpectedCommaOrBrace => "Expected ',' or '}' in JSON",
+        error.ExpectedCommaOrBracket => "Expected ',' or ']' in JSON",
+        error.InvalidString => "Invalid character or escape sequence in a JSON string",
+        error.UnterminatedString => "Unterminated string in JSON",
+        error.OutOfMemory => "Out of memory while reading JSON",
+    };
+}
+
+/// 지금 자리의 글자. 내용이 끝났으면 오류다.
+fn peek(source: []const u8, pos: *const u32) ConvertError!u8 {
+    return if (pos.* < source.len) source[pos.*] else error.UnexpectedEndOfInput;
+}
 
 /// JSON 값을 재귀적으로 AST 노드로 변환한다.
 fn convertValue(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeIndex {
     skipWhitespace(source, pos);
-    if (pos.* >= source.len) return error.UnexpectedEndOfInput;
-
-    return switch (source[pos.*]) {
+    return switch (try peek(source, pos)) {
         '"' => convertString(ast, source, pos),
         '{' => convertObject(ast, source, pos),
         '[' => convertArray(ast, source, pos),
         't', 'f' => convertBoolean(ast, source, pos),
         'n' => convertNull(ast, source, pos),
         '-', '0'...'9' => convertNumber(ast, source, pos),
-        else => error.InvalidJsonValue,
+        else => error.UnexpectedToken,
     };
 }
 
@@ -194,16 +215,28 @@ fn convertValue(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeIndex
 /// span은 따옴표를 포함한 원본 텍스트를 참조.
 fn convertString(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeIndex {
     const start = pos.*;
-    if (source[pos.*] != '"') return error.ExpectedString;
+    if (try peek(source, pos) != '"') return error.ExpectedPropertyName;
     pos.* += 1;
 
     while (pos.* < source.len) {
         const ch = source[pos.*];
         if (ch == '\\') {
-            if (pos.* + 1 >= source.len) return error.UnterminatedString;
-            pos.* += 2;
+            if (pos.* + 1 >= source.len) break;
+            switch (source[pos.* + 1]) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => pos.* += 2,
+                'u' => {
+                    if (pos.* + 6 > source.len) break;
+                    for (source[pos.* + 2 ..][0..4]) |digit| if (!std.ascii.isHex(digit)) return error.InvalidString;
+                    pos.* += 6;
+                },
+                else => return error.InvalidString,
+            }
             continue;
         }
+        if (ch < 0x20) return if (ch == '\n' or ch == '\r') {
+            pos.* = start;
+            return error.UnterminatedString;
+        } else error.InvalidString;
         if (ch == '"') {
             pos.* += 1;
             return ast.addNode(.{
@@ -214,6 +247,7 @@ fn convertString(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInde
         }
         pos.* += 1;
     }
+    pos.* = start;
     return error.UnterminatedString;
 }
 
@@ -224,20 +258,20 @@ fn convertNumber(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInde
     // optional '-'
     if (pos.* < source.len and source[pos.*] == '-') pos.* += 1;
 
-    // integer part
-    while (pos.* < source.len and source[pos.*] >= '0' and source[pos.*] <= '9') pos.* += 1;
+    // integer part: 0 으로 시작하면 한 자리뿐이다
+    if (pos.* < source.len and source[pos.*] == '0') pos.* += 1 else try skipDigits(source, pos);
 
     // fractional part
     if (pos.* < source.len and source[pos.*] == '.') {
         pos.* += 1;
-        while (pos.* < source.len and source[pos.*] >= '0' and source[pos.*] <= '9') pos.* += 1;
+        try skipDigits(source, pos);
     }
 
     // exponent part
     if (pos.* < source.len and (source[pos.*] == 'e' or source[pos.*] == 'E')) {
         pos.* += 1;
         if (pos.* < source.len and (source[pos.*] == '+' or source[pos.*] == '-')) pos.* += 1;
-        while (pos.* < source.len and source[pos.*] >= '0' and source[pos.*] <= '9') pos.* += 1;
+        try skipDigits(source, pos);
     }
 
     return ast.addNode(.{
@@ -245,6 +279,12 @@ fn convertNumber(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInde
         .span = .{ .start = start, .end = pos.* },
         .data = .{ .none = 0 },
     });
+}
+
+/// 숫자가 하나 이상 와야 한다.
+fn skipDigits(source: []const u8, pos: *u32) ConvertError!void {
+    if (!std.ascii.isDigit(try peek(source, pos))) return error.UnexpectedToken;
+    while (pos.* < source.len and std.ascii.isDigit(source[pos.*])) pos.* += 1;
 }
 
 /// JSON boolean → boolean_literal 노드.
@@ -255,7 +295,7 @@ fn convertBoolean(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInd
     } else if (source.len >= pos.* + 5 and std.mem.eql(u8, source[pos.* .. pos.* + 5], "false")) {
         pos.* += 5;
     } else {
-        return error.InvalidBoolean;
+        return error.UnexpectedToken;
     }
     return ast.addNode(.{
         .tag = .boolean_literal,
@@ -275,7 +315,7 @@ fn convertNull(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeIndex 
             .data = .{ .none = 0 },
         });
     }
-    return error.InvalidNull;
+    return error.UnexpectedToken;
 }
 
 /// JSON 오브젝트 → object_expression 노드.
@@ -287,13 +327,13 @@ fn convertObject(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInde
     var props: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer props.deinit(ast.allocator);
 
-    if (pos.* < source.len and source[pos.*] != '}') {
+    if (try peek(source, pos) != '}') {
         while (true) {
             skipWhitespace(source, pos);
             const key_node = try convertString(ast, source, pos);
             skipWhitespace(source, pos);
 
-            if (pos.* >= source.len or source[pos.*] != ':') return error.ExpectedColon;
+            if (try peek(source, pos) != ':') return error.ExpectedColon;
             pos.* += 1;
 
             const value_node = try convertValue(ast, source, pos);
@@ -310,8 +350,7 @@ fn convertObject(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeInde
             try props.append(ast.allocator, prop);
 
             skipWhitespace(source, pos);
-            if (pos.* >= source.len) return error.UnterminatedObject;
-            if (source[pos.*] == '}') break;
+            if (try peek(source, pos) == '}') break;
             if (source[pos.*] != ',') return error.ExpectedCommaOrBrace;
             pos.* += 1;
         }
@@ -336,14 +375,13 @@ fn convertArray(ast: *Ast, source: []const u8, pos: *u32) ConvertError!NodeIndex
     var elems: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer elems.deinit(ast.allocator);
 
-    if (pos.* < source.len and source[pos.*] != ']') {
+    if (try peek(source, pos) != ']') {
         while (true) {
             const elem = try convertValue(ast, source, pos);
             try elems.append(ast.allocator, elem);
 
             skipWhitespace(source, pos);
-            if (pos.* >= source.len) return error.UnterminatedArray;
-            if (source[pos.*] == ']') break;
+            if (try peek(source, pos) == ']') break;
             if (source[pos.*] != ',') return error.ExpectedCommaOrBracket;
             pos.* += 1;
         }
@@ -373,10 +411,38 @@ fn skipWhitespace(source: []const u8, pos: *u32) void {
 // 테스트
 // ============================================================
 
+test "invalid JSON fails where it stops being JSON" {
+    const cases = [_]struct { source: []const u8, err: ConvertError, at: u32 }{
+        .{ .source = "{\"a\":[1,,2]}", .err = error.UnexpectedToken, .at = 8 },
+        .{ .source = "{\"a\":1", .err = error.UnexpectedEndOfInput, .at = 6 },
+        .{ .source = "{", .err = error.UnexpectedEndOfInput, .at = 1 },
+        .{ .source = "", .err = error.UnexpectedEndOfInput, .at = 0 },
+        .{ .source = "{\"a\" 1}", .err = error.ExpectedColon, .at = 5 },
+        .{ .source = "{\"a\":1,}", .err = error.ExpectedPropertyName, .at = 7 },
+        .{ .source = "{\"a\":1 2}", .err = error.ExpectedCommaOrBrace, .at = 7 },
+        .{ .source = "[1 2]", .err = error.ExpectedCommaOrBracket, .at = 3 },
+        .{ .source = "[\"a\\x\"]", .err = error.InvalidString, .at = 3 },
+        .{ .source = "[\"a\n\"]", .err = error.UnterminatedString, .at = 1 },
+        .{ .source = "01", .err = error.UnexpectedToken, .at = 1 },
+        .{ .source = "1.", .err = error.UnexpectedEndOfInput, .at = 2 },
+        .{ .source = "{} x", .err = error.UnexpectedToken, .at = 3 },
+    };
+    for (cases) |case| {
+        var at: u32 = 0;
+        try std.testing.expectError(case.err, convert(std.testing.allocator, case.source, &at));
+        try std.testing.expectEqual(case.at, at);
+    }
+}
+
+test "a byte order mark is not part of the JSON value" {
+    var ast = try convert(std.testing.allocator, "\xEF\xBB\xBF{\"a\":-0.5E-3}", null);
+    defer ast.deinit();
+}
+
 test "convert simple object" {
     const allocator = std.testing.allocator;
     const source = "{\"name\": \"zntc\", \"version\": 1}";
-    var ast = try convert(allocator, source);
+    var ast = try convert(allocator, source, null);
     defer ast.deinit();
 
     // 마지막 노드가 program
@@ -403,7 +469,7 @@ test "convert simple object" {
 test "convert array" {
     const allocator = std.testing.allocator;
     const source = "[1, \"hello\", true, null]";
-    var ast = try convert(allocator, source);
+    var ast = try convert(allocator, source, null);
     defer ast.deinit();
 
     const program = ast.nodes.items[ast.nodes.items.len - 1];
@@ -427,7 +493,7 @@ test "convert array" {
 test "convert nested object" {
     const allocator = std.testing.allocator;
     const source = "{\"a\": {\"b\": [1, 2]}}";
-    var ast = try convert(allocator, source);
+    var ast = try convert(allocator, source, null);
     defer ast.deinit();
 
     const program = ast.nodes.items[ast.nodes.items.len - 1];
@@ -456,7 +522,7 @@ test "convert scalar values" {
 
     // number
     {
-        var ast = try convert(allocator, "42");
+        var ast = try convert(allocator, "42", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -467,7 +533,7 @@ test "convert scalar values" {
 
     // negative number
     {
-        var ast = try convert(allocator, "-3.14e+2");
+        var ast = try convert(allocator, "-3.14e+2", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -478,7 +544,7 @@ test "convert scalar values" {
 
     // string
     {
-        var ast = try convert(allocator, "\"hello\"");
+        var ast = try convert(allocator, "\"hello\"", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -489,7 +555,7 @@ test "convert scalar values" {
 
     // true
     {
-        var ast = try convert(allocator, "true");
+        var ast = try convert(allocator, "true", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -499,7 +565,7 @@ test "convert scalar values" {
 
     // null
     {
-        var ast = try convert(allocator, "null");
+        var ast = try convert(allocator, "null", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -512,7 +578,7 @@ test "convert empty object and array" {
     const allocator = std.testing.allocator;
 
     {
-        var ast = try convert(allocator, "{}");
+        var ast = try convert(allocator, "{}", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -522,7 +588,7 @@ test "convert empty object and array" {
     }
 
     {
-        var ast = try convert(allocator, "[]");
+        var ast = try convert(allocator, "[]", null);
         defer ast.deinit();
         const program = ast.nodes.items[ast.nodes.items.len - 1];
         const stmt_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[program.data.list.start]));
@@ -534,7 +600,7 @@ test "convert empty object and array" {
 
 test "JSON named nested values own distinct statement subtrees" {
     const a = std.testing.allocator;
-    var ast = try convert(a, "{\"scripts\":{\"test\":\"zntc\"},\"items\":[{\"deep\":[1,null,true]}]}");
+    var ast = try convert(a, "{\"scripts\":{\"test\":\"zntc\"},\"items\":[{\"deep\":[1,null,true]}]}", null);
     defer ast.deinit();
     const root: NodeIndex = @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1)));
     const program = ast.getNode(root);
@@ -559,7 +625,7 @@ test "JSON named nested values own distinct statement subtrees" {
 test "JSON named nested values release every failed allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(a: std.mem.Allocator) !void {
-            var ast = try convert(a, "{\"scripts\":{\"test\":\"zntc\"},\"items\":[{\"deep\":[1,null,true]}]}");
+            var ast = try convert(a, "{\"scripts\":{\"test\":\"zntc\"},\"items\":[{\"deep\":[1,null,true]}]}", null);
             defer ast.deinit();
             const root: NodeIndex = @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1)));
             const coordinates = try @import("../../../semantic/statement_coordinates.zig").collect(a, &ast, root);

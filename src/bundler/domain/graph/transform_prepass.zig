@@ -22820,6 +22820,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     if (transformer.used_unsupported_arrow_dynamic_eval) {
         self.addDiag(.arrow_dynamic_eval, .warning, module.path, Span.EMPTY, .parse, TransformOptions.arrow_dynamic_eval_msg, null);
     }
+    if (transformer.used_unsupported_lowered_eval_new_target) {
+        self.addDiag(.lowered_eval_arguments, .warning, module.path, Span.EMPTY, .parse, TransformOptions.lowered_eval_new_target_msg, null);
+    }
     if (transformer.used_unsupported_lowered_eval_arguments) {
         self.addDiag(.lowered_eval_arguments, .warning, module.path, Span.EMPTY, .parse, TransformOptions.lowered_eval_arguments_msg, null);
     }

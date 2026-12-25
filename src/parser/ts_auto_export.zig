@@ -7,10 +7,16 @@ const ast_walk = @import("ast_walk.zig");
 const module_parser = @import("module.zig");
 const scan_results = @import("scan_results.zig");
 
-/// `import T = N.T` 를 타입으로만 쓰면 `type T = N.T` 와 같다. 값으로 남기면 실행할 때 없는
-/// `N` 을 읽을 수 있으므로 타입 선언으로 바꾼다. 데코레이터가 있는 파일은 타입이 실행 코드로
-/// 바뀔 수 있어(`emitDecoratorMetadata`) 그대로 둔다.
-fn eraseTypeAliases(allocator: std.mem.Allocator, ast: *Ast, program: ast_mod.NodeIndex) error{OutOfMemory}!void {
+/// `import T = N.T` 와 `import T = require("t")` 를 타입으로만 쓰면 `type T = …` 와 같다. 값으로
+/// 남기면 실행할 때 없는 `N` 이나 타입만 있는 모듈을 읽을 수 있으므로 타입 선언으로 바꾼다.
+/// 데코레이터가 있는 파일은 타입이 실행 코드로 바뀔 수 있어(`emitDecoratorMetadata`) 그대로 둔다.
+fn eraseTypeAliases(
+    allocator: std.mem.Allocator,
+    ast: *Ast,
+    program: ast_mod.NodeIndex,
+    keep_unused_imports: bool,
+    import_records: ?*std.ArrayListUnmanaged(scan_results.ScanImportRecord),
+) error{OutOfMemory}!void {
     if (!ast.has_ts_import_equals or ast.has_decorator) return;
     var exported: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer exported.deinit(allocator);
@@ -18,7 +24,7 @@ fn eraseTypeAliases(allocator: std.mem.Allocator, ast: *Ast, program: ast_mod.No
     defer aliases.deinit(allocator);
     for (ast.nodes.items, 0..) |node, raw| switch (node.tag) {
         .export_named_declaration => try exported.put(allocator, @backingInt(module_parser.readExportNamedExtras(ast, node.data.extra).decl), {}),
-        .ts_import_equals_declaration => if (aliasRoot(ast, node) != null) try aliases.append(allocator, @intCast(raw)),
+        .ts_import_equals_declaration => if (aliasRoot(ast, node) != null or !keep_unused_imports) try aliases.append(allocator, @intCast(raw)),
         else => {},
     };
     if (aliases.items.len == 0) return;
@@ -34,23 +40,118 @@ fn eraseTypeAliases(allocator: std.mem.Allocator, ast: *Ast, program: ast_mod.No
     };
 
     // 지운 별칭이 읽던 별칭도 이제 쓰이지 않을 수 있다: `import A = N.M; import B = A.T;`
+    var declared: ?DeclaredNames = null;
+    defer if (declared) |*names| names.deinit(allocator);
     var changed = true;
     while (changed) {
         changed = false;
         for (aliases.items) |raw| {
             const node = ast.nodes.items[raw];
-            if (node.tag != .ts_import_equals_declaration or exported.contains(raw)) continue;
+            if (node.tag != .ts_import_equals_declaration) continue;
+            const root = aliasRoot(ast, node);
             const name = node.data.binary.left;
             if ((reads.get(ast.identifierNameText(ast.getNode(name))) orelse 0) != 0) continue;
-            // `declare` 안의 별칭처럼 실행되지 않는 곳은 센 적이 없다.
-            if (reads.getPtr(ast.identifierNameText(ast.getNode(aliasRoot(ast, node).?)))) |count| count.* -|= 1;
-            ast.setTag(name, .binding_identifier);
-            const none = @backingInt(ast_mod.NodeIndex.none);
-            const extra = try ast.addExtras(&.{ @backingInt(name), none, none });
-            ast.nodes.items[raw] = .{ .tag = .ts_type_alias_declaration, .span = node.span, .data = .{ .extra = extra } };
+            // `export import T = N.T` 는 `N` 이 타입만 담은 namespace 일 때만 타입이다.
+            if (exported.contains(raw)) {
+                const namespace = root orelse continue;
+                if (declared == null) declared = try countDeclarations(allocator, ast);
+                const count = declared.?.get(ast.identifierNameText(ast.getNode(namespace))) orelse continue;
+                if (!count.isTypeOnly()) continue;
+            }
+            if (root) |identifier| {
+                // `declare` 안의 별칭처럼 실행되지 않는 곳은 센 적이 없다.
+                if (reads.getPtr(ast.identifierNameText(ast.getNode(identifier)))) |count| count.* -|= 1;
+            } else if (import_records) |records| {
+                var kept: usize = 0;
+                for (records.items) |record| {
+                    if (record.span.start >= node.span.start and record.span.end <= node.span.end) continue;
+                    records.items[kept] = record;
+                    kept += 1;
+                }
+                records.items.len = kept;
+            }
+            const erased = try ast.erasedTypeAlias(name, node.span);
+            ast.nodes.items[raw] = erased;
+            if (declared) |*names| {
+                try countDeclaration(allocator, ast, names, erased);
+                try countDeclaration(allocator, ast, names, ast.getNode(name));
+            }
             changed = true;
         }
     }
+}
+
+/// 한 이름이 이 파일에서 선언된 횟수.
+const Declared = struct {
+    types: u32 = 0,
+    bindings: u32 = 0,
+
+    /// 값 선언이 하나라도 있으면 아니다. 타입 선언의 이름도 `binding_identifier` 로 한 번 더 세어진다.
+    fn isTypeOnly(self: Declared) bool {
+        return self.types > 0 and self.bindings <= self.types;
+    }
+};
+const DeclaredNames = std.StringHashMapUnmanaged(Declared);
+
+fn countDeclarations(allocator: std.mem.Allocator, ast: *const Ast) error{OutOfMemory}!DeclaredNames {
+    var names: DeclaredNames = .empty;
+    errdefer names.deinit(allocator);
+    for (ast.nodes.items) |node| try countDeclaration(allocator, ast, &names, node);
+    return names;
+}
+
+fn countDeclaration(allocator: std.mem.Allocator, ast: *const Ast, names: *DeclaredNames, node: ast_mod.Node) error{OutOfMemory}!void {
+    const is_type = node.tag == .ts_type_alias_declaration or node.tag == .ts_interface_declaration;
+    const declared = switch (node.tag) {
+        .binding_identifier => node,
+        .ts_module_declaration => ast.getNode(node.data.binary.left),
+        .ts_type_alias_declaration, .ts_interface_declaration => ast.getNode(@fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]))),
+        else => return,
+    };
+    if (declared.tag == .string_literal) return;
+    const entry = try names.getOrPutValue(allocator, ast.identifierNameText(declared), .{});
+    if (is_type) entry.value_ptr.types += 1 else entry.value_ptr.bindings += 1;
+}
+
+/// `export default T` 와 `export = T` 의 `T` 가 타입이면 내보낼 값이 없으므로 문장을 지운다.
+fn eraseTypeOnlyExports(
+    ast: *Ast,
+    program: ast_mod.NodeIndex,
+    value_names: *const std.StringHashMapUnmanaged(void),
+    type_only_names: *const std.StringHashMapUnmanaged(void),
+    scan_export_bindings: ?*std.ArrayListUnmanaged(scan_results.ScanExportBinding),
+) void {
+    const list = ast.getNode(program).data.list;
+    const statements = ast.extra_data.items[list.start .. list.start + list.len];
+    var kept: u32 = 0;
+    for (statements) |raw| {
+        if (raw < ast.nodes.items.len and exportsType(ast, ast.nodes.items[raw], value_names, type_only_names)) {
+            ast.nodes.items[raw].tag = .empty_statement;
+            ast.nodes.items[raw].data = .{ .none = 0 };
+            if (scan_export_bindings) |bindings| for (bindings.items, 0..) |binding, index| {
+                if (binding.default_export_node_index != raw) continue;
+                _ = bindings.orderedRemove(index);
+                break;
+            };
+            continue;
+        }
+        statements[kept] = raw;
+        kept += 1;
+    }
+    ast.nodes.items[@backingInt(program)].data.list.len = kept;
+}
+
+fn exportsType(
+    ast: *const Ast,
+    statement: ast_mod.Node,
+    value_names: *const std.StringHashMapUnmanaged(void),
+    type_only_names: *const std.StringHashMapUnmanaged(void),
+) bool {
+    if (statement.tag != .export_default_declaration and statement.tag != .ts_export_assignment) return false;
+    const operand = statement.data.unary.operand;
+    if (operand.isNone() or ast.getNode(operand).tag != .identifier_reference) return false;
+    const name = ast.getText(ast.getNode(operand).span);
+    return type_only_names.contains(name) and !value_names.contains(name);
 }
 
 /// `import T = A.B.C` 의 `A`. `import T = require("a")` 면 null.
@@ -93,6 +194,8 @@ pub fn markAutoTypeOnlyExportSpecifiers(
     allocator: std.mem.Allocator,
     ast: *Ast,
     scan_export_bindings: ?*std.ArrayListUnmanaged(scan_results.ScanExportBinding),
+    scan_import_records: ?*std.ArrayListUnmanaged(scan_results.ScanImportRecord),
+    keep_unused_imports: bool,
 ) error{OutOfMemory}!void {
     // program 의 top-level statements 만 본다. ES module spec: export 는 모듈 scope
     // binding 만 reference. nested function 의 local var/type alias 는 export 와 무관.
@@ -104,7 +207,7 @@ pub fn markAutoTypeOnlyExportSpecifiers(
         }
     }
     if (program_idx.isNone()) return;
-    try eraseTypeAliases(allocator, ast, program_idx);
+    try eraseTypeAliases(allocator, ast, program_idx, keep_unused_imports, scan_import_records);
     const prog_node = ast.getNode(program_idx);
     const stmt_start = prog_node.data.list.start;
     const stmt_len = prog_node.data.list.len;
@@ -176,6 +279,7 @@ pub fn markAutoTypeOnlyExportSpecifiers(
     if (scan_export_bindings) |bindings| {
         try pruneMarkedScanExportBindings(allocator, ast, bindings);
     }
+    if (type_only_names.count() != 0) eraseTypeOnlyExports(ast, program_idx, &value_names, &type_only_names, scan_export_bindings);
 }
 
 /// Parser inline scan이 semantic 분류 전에 기록한 export 중, 방금 type-only로

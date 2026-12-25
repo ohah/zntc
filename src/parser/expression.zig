@@ -488,9 +488,9 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
     if (self.current().isAssignment()) {
         // cover grammar: expression → assignment target 검증 (ECMAScript 13.15.1)
         // 구조적 유효성 + rest-init + escaped keyword + strict eval/arguments를 단일 walk로 검증
-        _ = try self.coverExpressionToAssignmentTarget(left, true);
-        const left_start = self.ast.getNode(left).span.start;
         const operator = self.current();
+        if (operator == .eq) _ = try self.coverExpressionToAssignmentTarget(left, true) else try self.coverExpressionToSimpleTarget(left);
+        const left_start = self.ast.getNode(left).span.start;
         const flags: u16 = @backingInt(operator);
         const written = left;
         left = if (operator == .eq) self.writtenTarget(left) else self.unwrapWriteTarget(left);
@@ -834,7 +834,7 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             try self.advance();
             const operand = try parseUnaryExpression(self);
             // ++/-- operand는 유효한 assignment target이어야 함
-            _ = try self.coverExpressionToAssignmentTarget(operand, true);
+            try self.coverExpressionToSimpleTarget(operand);
             {
                 const ue = try self.ast.addExtras(&.{ @backingInt(self.unwrapWriteTarget(operand)), @backingInt(kind) });
                 return try self.ast.addNode(.{
@@ -904,7 +904,7 @@ fn parsePostfixExpression(self: *Parser) ParseError2!NodeIndex {
         !self.scanner.token.has_newline_before)
     {
         // ++/-- operand는 유효한 assignment target이어야 함
-        _ = try self.coverExpressionToAssignmentTarget(expr, true);
+        try self.coverExpressionToSimpleTarget(expr);
         const expr_start = self.ast.getNode(expr).span.start;
         const kind = self.current();
         try self.advance();

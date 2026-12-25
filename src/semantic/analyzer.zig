@@ -319,6 +319,9 @@ pub const SemanticAnalyzer = struct {
     /// async functions. Set when the target supports neither: such an await
     /// is reported as ZNTC0001 instead of leaking a top-level `yield` (#5564).
     reject_exported_top_level_await: bool = false,
+    /// 표준 데코레이터에는 매개변수 자리가 없다. `experimentalDecorators` 없이 쓰면 변환기가
+    /// 옮길 곳이 없으므로 위치와 함께 알린다.
+    reject_parameter_decorators: bool = false,
     export_declaration_depth: u32 = 0,
     /// 현재 순회 중인 top-level statement 인덱스. visitProgram 2nd pass 에서만 설정되고
     /// 함수/블록 진입 후에도 유지 — 내부 참조를 enclosing top-level stmt 로 귀속시키는 용도.
@@ -544,6 +547,7 @@ pub const SemanticAnalyzer = struct {
         const root_idx: NodeIndex = self.ast.transformed_root orelse
             @as(NodeIndex, @fromBackingInt(@intCast(@as(u32, @intCast(self.ast.nodes.items.len - 1)))));
         try self.visitNode(root_idx);
+        if (self.reject_parameter_decorators and self.ast.has_decorator) try self.rejectParameterDecorators();
 
         // void visitor 내부에서 삼킨 allocation 실패를 여기서 표면화 — symbol/reference 가
         // 누락된 분석 결과가 transform/codegen 으로 흘러가 silent miscompile 되는 것 방지.
@@ -3196,6 +3200,19 @@ pub const SemanticAnalyzer = struct {
                 // default value 표현식을 순회하지 않는다.
                 try self.predeclareBindingNames(binding_idx, sym_kind);
             }
+        }
+    }
+
+    fn rejectParameterDecorators(self: *SemanticAnalyzer) AllocError!void {
+        for (self.ast.nodes.items) |node| {
+            if (node.tag != .formal_parameter or !self.ast.hasExtra(node.data.extra, ast_mod.FormalParameterExtra.deco_len)) continue;
+            if (self.ast.readExtra(node.data.extra, ast_mod.FormalParameterExtra.deco_len) == 0) continue;
+            const first = self.ast.extra_data.items[self.ast.readExtra(node.data.extra, ast_mod.FormalParameterExtra.deco_start)];
+            try self.errors.append(self.allocator, .{
+                .span = self.ast.nodes.items[first].span,
+                .message = try self.allocator.dupe(u8, "Parameter decorators are only available with experimentalDecorators"),
+                .kind = .semantic,
+            });
         }
     }
 

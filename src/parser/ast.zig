@@ -1425,6 +1425,14 @@ pub const Ast = struct {
         self.nodes.items[@backingInt(index)].tag = new_tag;
     }
 
+    /// `name` 만 남긴 타입 별칭. 지워진 타입 선언의 자리에 놓으며 출력에는 나오지 않는다.
+    pub fn erasedTypeAlias(self: *Ast, name: NodeIndex, span: Span) !Node {
+        self.setTag(name, .binding_identifier);
+        const none = @backingInt(NodeIndex.none);
+        const extra = try self.addExtras(&.{ @backingInt(name), none, none });
+        return .{ .tag = .ts_type_alias_declaration, .span = span, .data = .{ .extra = extra } };
+    }
+
     /// `binary` shape 노드 (예: `import_specifier` / `export_specifier`) 의 flags
     /// bitfield 만 갱신. semantic 단계에서 type-only 같은 후속 정보를 marker 로
     /// 박을 때 사용 (전체 node 교체 회피).

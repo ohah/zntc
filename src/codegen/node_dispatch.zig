@@ -421,8 +421,8 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
         .jsx_expression_container => try jsx_emit.emitJsxExpressionContainer(self, node),
         .jsx_text => try jsx_emit.emitJsxText(self, node),
         .jsx_member_expression => try jsx_emit.emitJsxMemberExpression(self, node),
-        // 파서가 만들지 않는 태그들 (jsx_element 가 opening/closing 을 흡수, namespaced
-        // name 미지원). 방어적으로 원문 유지 — 도달하면 그대로 통과시킨다.
+        // opening/closing 은 jsx_element 가 흡수해 파서가 만들지 않는다. `svg:path` 는 이름
+        // 하나라 원문 그대로 낸다.
         .jsx_opening_element,
         .jsx_closing_element,
         .jsx_namespaced_name,

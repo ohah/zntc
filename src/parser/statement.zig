@@ -629,12 +629,8 @@ fn parseVariableDeclaration(self: *Parser) ParseError2!NodeIndex {
 
     const scratch_top = self.saveScratch();
     while (true) {
-        // let/const 선언에서 바인딩 이름 'let'은 금지 (ECMAScript 14.3.1.1)
-        // 'let let = 1' → SyntaxError (non-strict에서도)
-        if (kind.isLexical() and self.current() == .kw_let) {
-            try self.addErrorCode(self.currentSpan(), "'let' is not allowed as variable name in lexical declaration", .let_in_lexical);
-        }
         const decl = try parseVariableDeclarator(self);
+        if (kind.isLexical() and !decl.isNone()) try checkLexicalNames(self, decl);
         // const without initializer → SyntaxError (ECMAScript 14.3.1)
         // for-in/for-of에서는 const 이니셜라이저 불필요 (for (const x of ...))
         // TS declare에서도 불필요 (declare const x: number)
@@ -672,6 +668,19 @@ fn parseVariableDeclaration(self: *Parser) ParseError2!NodeIndex {
         .span = .{ .start = start, .end = end },
         .data = .{ .extra = extra_start },
     });
+}
+
+/// let/const 선언은 어디에서도 'let' 이라는 이름을 만들 수 없다 (ECMAScript 14.3.1.1).
+/// `let let`, `let [let]`, `const {a: let}` 모두 non-strict에서도 SyntaxError다.
+fn checkLexicalNames(self: *Parser, declarator: NodeIndex) ParseError2!void {
+    if (self.is_strict_mode) return; // 이름을 읽을 때 이미 예약어로 거부했다
+    self.param_name_spans.clearRetainingCapacity();
+    defer self.param_name_spans.clearRetainingCapacity();
+    try self.collectBoundNames(self.ast.readExtraNode(self.ast.getNode(declarator).data.extra, 0));
+    for (self.param_name_spans.items) |span| {
+        if (std.mem.eql(u8, self.resolveIdentifierText(span), "let"))
+            try self.addErrorCode(span, "'let' is not allowed as variable name in lexical declaration", .let_in_lexical);
+    }
 }
 
 fn parseVariableDeclarator(self: *Parser) ParseError2!NodeIndex {
@@ -895,6 +904,7 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
     // - 예외: sloppy mode의 var + for-in은 initializer 허용 (Annex B.3.5)
 
     // 일반 표현식 init
+    const starts_with_let = self.current() == .kw_let;
     const init_expr = try self.parseExpression();
     self.restoreContext(for_saved);
     self.for_loop_init = saved_for_loop_init;
@@ -913,11 +923,11 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
             if (std.mem.eql(u8, text, "async") and !is_await) {
                 try self.addErrorCode(init_node.span, "'async' is not allowed as identifier in for-of left-hand side", .async_identifier_for_of);
             }
-            // for (let of []) — 'let' 키워드가 for-of의 LHS로 사용되면 에러
-            // ECMAScript 14.7.5: [lookahead ≠ let] LeftHandSideExpression of
-            if (std.mem.eql(u8, text, "let")) {
-                try self.addErrorCode(init_node.span, "'let' is not allowed as identifier in for-of left-hand side", .let_identifier_for_of);
-            }
+        }
+        // for (let of []), for (let.x of []) — for-of의 LHS는 'let' 토큰으로 시작할 수 없다
+        // ECMAScript 14.7.5: [lookahead ≠ let] LeftHandSideExpression of
+        if (starts_with_let) {
+            try self.addErrorCode(init_node.span, "'let' is not allowed as identifier in for-of left-hand side", .let_identifier_for_of);
         }
         _ = try self.coverExpressionToAssignmentTarget(init_expr, true);
         return parseForOf(self, start, self.writtenTarget(init_expr), is_await);

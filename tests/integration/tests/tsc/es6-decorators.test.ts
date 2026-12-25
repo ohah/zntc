@@ -128,7 +128,7 @@ export default class {
 export default class {
     method(@dec p: number) {}
 }`,
-      [],
+      ['--experimental-decorators'],
     );
   });
   test('decoratorOnClassProperty1.es6', async () => {

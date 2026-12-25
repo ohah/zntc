@@ -243,7 +243,7 @@ fn parseTsModuleBody(self: *Parser, start: u32) ParseError2!NodeIndex {
     // 중첩: namespace A.B.C { }
     if (try self.eat(.dot)) {
         const inner = try parseTsModuleBody(self, start);
-        if (inner.isNone()) return eraseTypeNamespace(self, name);
+        if (self.ast.getNode(inner).tag == .ts_type_alias_declaration) return eraseTypeNamespace(self, name);
         return try self.ast.addNode(.{
             .tag = .ts_module_declaration,
             .span = .{ .start = start, .end = self.currentSpan().start },
@@ -286,10 +286,10 @@ fn isTypeDeclaration(self: *const Parser, statement: NodeIndex) bool {
     };
 }
 
-/// 노드는 만들지 않고, `export { A }` 도 지울 수 있게 이름만 기록한다.
+/// 이름은 타입 별칭으로 남긴다. 같은 이름의 값이 없으면 `export { N }`, `export = N`,
+/// `export import T = N.T` 도 타입이다.
 fn eraseTypeNamespace(self: *Parser, name: NodeIndex) ParseError2!NodeIndex {
-    if (!self.in_namespace) try putAstDeclareName(self, name);
-    return NodeIndex.none;
+    return self.ast.addNode(try self.ast.erasedTypeAlias(name, self.ast.getNode(name).span));
 }
 
 /// namespace body 블록 파싱 — parseBlockStatement와 동일하되 is_top_level을 유지
@@ -707,28 +707,7 @@ pub fn tryParseReturnType(self: *Parser) ParseError2!NodeIndex {
 fn parseTypeOrTypePredicate(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
 
-    // asserts 프레디케이트: asserts x, asserts x is Type, asserts this is Type
-    // subject 는 contextual keyword (target/async/...) 도 받는다.
-    if (self.current() == .identifier and self.isContextual("asserts")) {
-        const next = try self.peekNextKind();
-        if (next.canBeBindingName() or next == .kw_this) {
-            try self.advance(); // skip 'asserts'
-            const param_name = try parsePredicateSubject(self);
-            // 선택적 is Type
-            var type_ann = NodeIndex.none;
-            if (self.current() == .identifier and self.isContextual("is")) {
-                try self.advance(); // skip 'is'
-                type_ann = try parseType(self);
-            }
-            return try self.ast.addNode(.{
-                .tag = .ts_type_predicate,
-                .span = .{ .start = start, .end = self.currentSpan().start },
-                .data = .{ .binary = .{ .left = param_name, .right = type_ann, .flags = 1 } }, // flags=1: asserts
-            });
-        }
-    }
-
-    // x is Type 또는 this is Type 판별
+    // x is Type 또는 this is Type 판별. `asserts is T` 는 `asserts` 라는 매개변수의 판별이므로 먼저 본다.
     // saveState/restoreState로 speculative 파싱 — 'is' 확인 후 commit 또는 rollback.
     // contextual keyword (target/async/let/get/set/of/from/...) 도 binding subject 로
     // 허용 — D14: `(target: any): target is Map<...>` 패턴 (immer common.ts).
@@ -752,6 +731,27 @@ fn parseTypeOrTypePredicate(self: *Parser) ParseError2!NodeIndex {
             // 'is'가 아니면 일반 타입 — 상태 복원 후 parseType에 위임
             self.restoreState(saved);
             self.rollbackErrors(err_count);
+        }
+    }
+
+    // asserts 프레디케이트: asserts x, asserts x is Type, asserts this is Type
+    // subject 는 contextual keyword (target/async/...) 도 받는다.
+    if (self.current() == .identifier and self.isContextual("asserts")) {
+        const next = try self.peekNextKind();
+        if (next.canBeBindingName() or next == .kw_this) {
+            try self.advance(); // skip 'asserts'
+            const param_name = try parsePredicateSubject(self);
+            // 선택적 is Type
+            var type_ann = NodeIndex.none;
+            if (self.current() == .identifier and self.isContextual("is")) {
+                try self.advance(); // skip 'is'
+                type_ann = try parseType(self);
+            }
+            return try self.ast.addNode(.{
+                .tag = .ts_type_predicate,
+                .span = .{ .start = start, .end = self.currentSpan().start },
+                .data = .{ .binary = .{ .left = param_name, .right = type_ann, .flags = 1 } }, // flags=1: asserts
+            });
         }
     }
 

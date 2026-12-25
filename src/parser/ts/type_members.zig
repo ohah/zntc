@@ -382,11 +382,11 @@ fn isIndexSignature(self: *Parser) ParseError2!bool {
     // [public id / [private id / [protected id / [static id (error recovery)
     if (isIndexSignatureModifier(self.current())) {
         try self.advance();
-        return self.current() == .identifier;
+        return self.current().canStartName();
     }
 
-    // identifier/this 가 아니면 computed key 경로로 폴백
-    if (self.current() != .identifier and self.current() != .kw_this) return false;
+    // identifier/this 가 아니면 computed key 경로로 폴백. `from`·`source` 같은 문맥 키워드도 이름이다.
+    if (!self.current().canStartName() and self.current() != .kw_this) return false;
 
     try self.advance(); // skip identifier/this
 

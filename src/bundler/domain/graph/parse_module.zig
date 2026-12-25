@@ -349,6 +349,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             arena_alloc,
             &parser.ast,
             &parser.scan_export_bindings,
+            &parser.scan_import_records,
+            self.transform_options_base.verbatim_module_syntax,
         ) catch {
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Out of memory while preparing TypeScript exports", null);
             module.state = .ready;
@@ -405,6 +407,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         analyzer.check_import_mutation = true;
         analyzer.reject_exported_top_level_await = self.transform_options_base.unsupported.top_level_await and
             self.transform_options_base.unsupported.async_await;
+        analyzer.reject_parameter_decorators = !self.transform_options_base.experimental_decorators;
         const analyze_ok = if (analyzer.analyze()) |_| true else |_| false;
 
         // import-mutation 진단(ZNTC0805)과 early SyntaxError 를 사용자 노출 fatal 로 승격한다.
