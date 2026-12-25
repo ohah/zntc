@@ -420,7 +420,7 @@ pub fn registerNamespaceRewrites(
         };
         if (is_shadow) {
             has_shadow = true;
-            if (exports_object) |object| try mapToExportsMember(self, &inner_map, object, exp.exported, owned_rewrite_values);
+            if (exports_object) |object| try mapToExportsMember(self, &inner_map, exp.exported, object, exp.exported, owned_rewrite_values);
             continue;
         }
         // (#3982) 같은 이름이 2+ distinct star 소스에서 도달하면 ESM spec 상 ambiguous —
@@ -468,7 +468,7 @@ pub fn registerNamespaceRewrites(
                 // The importer uses the outer namespace as a whole, so it has that object to read from.
                 if (self.ns_preamble_chunked and !self.dev_mode) {
                     has_shadow = true;
-                    if (exports_object) |object| try mapToExportsMember(self, &inner_map, object, exp.exported, owned_rewrite_values);
+                    if (exports_object) |object| try mapToExportsMember(self, &inner_map, exp.exported, object, exp.exported, owned_rewrite_values);
                     continue;
                 }
                 const fresh = try holder_reservations.allocate(self.allocator, self.getModule(importer_mod_idx).?.path, self.getModule(target).?.path);
@@ -497,6 +497,15 @@ pub fn registerNamespaceRewrites(
         // 글로벌 패스로 확정)을 써 provider·consumer 양쪽 일치. 배럴 재-export·renamed re-export·
         // synthetic 는 crossChunkNsMemberName 이 canonical 해석으로 커버. 없으면 exp.local (#4564).
         const getter = try selectedNamespaceGetter(self, importer_mod_idx, target_mod_idx, exp);
+        // A chunk has no variable for a value of a wrapped module in another chunk.
+        if (getter == null and self.usesCjsLiveWrapperNamespaces()) if (self.resolveExportChain(@fromBackingInt(@intCast(target_mod_idx)), exp.exported, 0)) |canonical| {
+            const owner_index = canonical.module_index.toU32();
+            if (self.exportsAreNamespace(owner_index) and self.isCrossChunkConsumer(importer_mod_idx, owner_index)) {
+                const object = try ownExportsNamespace(self, owner_index, owned_rewrite_values);
+                try mapToExportsMember(self, &inner_map, exp.exported, object, canonical.export_name, owned_rewrite_values);
+                continue;
+            }
+        };
         const member_name = if (getter) |selected| owned_getter: {
             // Metadata outlives the current consumer ledger's emission window.
             const owned = try self.allocator.dupe(u8, selected);
@@ -707,6 +716,7 @@ pub fn namespaceRead(self: *const Linker, target: u32, owned: *std.ArrayListUnma
 fn mapToExportsMember(
     self: *const Linker,
     map: *std.StringHashMapUnmanaged([]const u8),
+    name: []const u8,
     object: []const u8,
     member: []const u8,
     owned: *std.ArrayListUnmanaged([]const u8),
@@ -716,7 +726,7 @@ fn mapToExportsMember(
     const text = try std.fmt.allocPrint(self.allocator, "{s}[{s}]", .{ object, key });
     errdefer self.allocator.free(text);
     try owned.append(self.allocator, text);
-    try map.put(self.allocator, member, text);
+    try map.put(self.allocator, name, text);
 }
 
 fn ownExportsNamespace(self: *const Linker, target: u32, owned: *std.ArrayListUnmanaged([]const u8)) WrapperNameError![]const u8 {
