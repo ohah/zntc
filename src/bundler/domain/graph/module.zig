@@ -15,6 +15,7 @@ const ModuleType = types.ModuleType;
 const ImportRecord = types.ImportRecord;
 const Ast = @import("../../../parser/ast.zig").Ast;
 const Span = @import("../../../lexer/token.zig").Span;
+const Comment = @import("../../../lexer/scanner.zig").Comment;
 const semantic_symbol = @import("../../../semantic/symbol.zig");
 const Symbol = semantic_symbol.Symbol;
 const Reference = semantic_symbol.Reference;
@@ -756,8 +757,8 @@ pub const Module = struct {
     /// Scanner의 line offset 테이블. parse_arena가 소유. 소스맵 생성에 사용.
     /// line_offsets[i] = i번째 줄의 시작 byte offset.
     line_offsets: []const u32 = &.{},
-    /// legal comment 텍스트 목록 (parse_arena 소유). eof/linked/external 모드에서 사용.
-    legal_comments: []const []const u8 = &.{},
+    /// legal comment 목록 (parse_arena 소유). 위치는 `source` 기준이다.
+    legal_comments: []const Comment = &.{},
     /// import 바인딩 상세. graph allocator 소유 (소스 텍스트 참조).
     import_bindings: []ImportBinding = &.{},
     /// TypeScript: names this module exports only as types (`export interface

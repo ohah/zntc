@@ -25,6 +25,7 @@ pub fn emitCssBundle(
     graph: *const ModuleGraph,
     entry_idx: ModuleIndex,
     css_names: []const u8,
+    legal_mode: types.LegalComments,
 ) ?OutputFile {
     var css_modules: std.ArrayListUnmanaged(*const Module) = .empty;
     defer css_modules.deinit(allocator);
@@ -84,12 +85,26 @@ pub fn emitCssBundle(
 
     if (output.items.len == 0) return null;
 
-    const contents = output.toOwnedSlice(allocator) catch return null;
+    const legal_text = finishLegalComments(allocator, &output, legal_mode) catch return null;
+    const contents = output.toOwnedSlice(allocator) catch {
+        if (legal_text) |text| allocator.free(text);
+        return null;
+    };
     css_path_owned = false; // 아래 OutputFile 로 소유권 이전
     return .{
         .path = css_path,
         .contents = contents,
+        .legal_text = legal_text,
     };
+}
+
+/// Stylesheets are copied with their comments, which stay in place for `inline`.
+fn finishLegalComments(allocator: std.mem.Allocator, css: *std.ArrayListUnmanaged(u8), mode: types.LegalComments) !?[]const u8 {
+    if (mode == .@"inline") return null;
+    var legal = @import("legal_comments.zig").List.init(allocator);
+    defer legal.deinit();
+    try legal.takeFromCss(css);
+    return legal.finish(allocator, css, mode);
 }
 
 /// 정렬된 CSS 모듈들을 @import strip 후 줄바꿈 구분하여 buf 에 이어붙인다.
@@ -112,6 +127,12 @@ fn appendCssModule(
     // 2회 출력. `<=` 로 boundary 포함시 빈 슬라이스 반환 → trimmed.len == 0 으로
     // early return.
     const body_start: u32 = if (strip_end > 0 and strip_end <= mod.source.len) strip_end else 0;
+    // The rules in front of the body are written elsewhere, their comments are not.
+    var comments: css_scanner.LegalComments = .{ .source = mod.source[0..body_start] };
+    while (comments.next()) |comment| {
+        try buf.appendSlice(allocator, comment.text);
+        try buf.append(allocator, '\n');
+    }
     const stripped = mod.source[body_start..];
     const trimmed = std.mem.trim(u8, stripped, " \t\n\r");
     if (trimmed.len == 0) return;
@@ -579,6 +600,13 @@ pub const CssChunkPlanEntry = struct {
     chunk_index: u32,
     path: []const u8,
     contents: []const u8,
+    legal_text: ?[]const u8 = null,
+
+    pub fn deinit(self: CssChunkPlanEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.contents);
+        if (self.legal_text) |text| allocator.free(text);
+    }
 };
 
 /// code splitting 시 JS 청크별로 분리할 CSS 를 계획한다(파일명/내용 확정).
@@ -599,6 +627,7 @@ pub fn planCssChunks(
     graph: *const ModuleGraph,
     chunk_graph: *const ChunkGraph,
     css_names: []const u8,
+    legal_mode: types.LegalComments,
 ) ![]CssChunkPlanEntry {
     const n_chunks = chunk_graph.chunkCount();
     if (n_chunks == 0) return allocator.alloc(CssChunkPlanEntry, 0);
@@ -637,10 +666,7 @@ pub fn planCssChunks(
 
     var out_list: std.ArrayListUnmanaged(CssChunkPlanEntry) = .empty;
     errdefer {
-        for (out_list.items) |o| {
-            allocator.free(o.path);
-            allocator.free(o.contents);
-        }
+        for (out_list.items) |o| o.deinit(allocator);
         out_list.deinit(allocator);
     }
 
@@ -710,6 +736,8 @@ pub fn planCssChunks(
         }
         if (buf.items.len == 0) continue;
 
+        const legal_text = try finishLegalComments(allocator, &buf, legal_mode);
+        errdefer if (legal_text) |text| allocator.free(text);
         const css_path = try cssPathForChunk(allocator, chunk_graph.getChunk(cidx), css_names, buf.items);
         errdefer allocator.free(css_path);
         const contents = try buf.toOwnedSlice(allocator);
@@ -720,6 +748,7 @@ pub fn planCssChunks(
             .chunk_index = @intCast(chunk_idx),
             .path = css_path,
             .contents = contents,
+            .legal_text = legal_text,
         });
     }
 
@@ -863,13 +892,10 @@ pub fn planToOutputFiles(
     plan: []const CssChunkPlanEntry,
 ) ![]OutputFile {
     const files = allocator.alloc(OutputFile, plan.len) catch |err| {
-        for (plan) |e| {
-            allocator.free(e.path);
-            allocator.free(e.contents);
-        }
+        for (plan) |e| e.deinit(allocator);
         return err;
     };
-    for (plan, 0..) |e, i| files[i] = .{ .path = e.path, .contents = e.contents };
+    for (plan, 0..) |e, i| files[i] = .{ .path = e.path, .contents = e.contents, .legal_text = e.legal_text };
     return files;
 }
 
@@ -895,8 +921,9 @@ pub fn emitCssChunks(
     graph: *const ModuleGraph,
     chunk_graph: *const ChunkGraph,
     css_names: []const u8,
+    legal_mode: types.LegalComments,
 ) ![]OutputFile {
-    const plan = try planCssChunks(allocator, graph, chunk_graph, css_names);
+    const plan = try planCssChunks(allocator, graph, chunk_graph, css_names, legal_mode);
     defer allocator.free(plan);
     return planToOutputFiles(allocator, plan);
 }

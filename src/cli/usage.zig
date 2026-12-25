@@ -42,7 +42,6 @@ pub fn printUsage(writer: anytype) !void {
         \\  --ascii-only                     Escape non-ASCII to \uXXXX
         \\  --charset=utf8                   Force UTF-8 output (no \uXXXX escape)
         \\  --quotes=<style>                 String quote style (double|single|preserve)
-        \\  --legal-comments=<mode>          none | inline | eof — license/legal comment placement
         \\  -w, --watch                      Watch for file changes
         \\  --watch-delay=<ms>               Debounce window for file events (default: 16)
         \\  -p, --project <path>             Path to tsconfig.json file or directory
@@ -88,6 +87,8 @@ pub fn printUsage(writer: anytype) !void {
         \\  --banner:js=<text>               Prepend text to the JS output
         \\  --footer:js=<text>               Append text to the JS output
         \\  --inject:KEY=PATH                Auto-import PATH and bind to KEY in every entry
+        \\  --legal-comments=<mode>          License comments of JS and CSS: eof (default) | inline | none |
+        \\                                   linked | external (the last two write <output>.LEGAL.txt)
         \\  --loader:.ext=<type>             Per-extension loader (js|ts|jsx|tsx|json|text|file|dataurl|binary|copy|css|empty)
         \\  --public-path=<url>              URL prefix for assets/chunks
         \\  --entry-names=<pattern>          Entry filename pattern (e.g. `[name]-[hash]`)

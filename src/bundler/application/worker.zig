@@ -24,6 +24,16 @@ fn cloneAsset(self: anytype, path: []const u8, bytes: []const u8) !OutputFile {
     return .{ .path = owned_path, .contents = try self.allocator.dupe(u8, bytes) };
 }
 
+fn addAsset(self: anytype, assets: *?[]OutputFile, path: []const u8, bytes: []const u8) !void {
+    const old_count = if (assets.*) |files| files.len else 0;
+    const joined = try self.allocator.alloc(OutputFile, old_count + 1);
+    errdefer self.allocator.free(joined);
+    if (assets.*) |files| @memcpy(joined[0..old_count], files);
+    joined[old_count] = try cloneAsset(self, path, bytes);
+    if (assets.*) |files| self.allocator.free(files);
+    assets.* = joined;
+}
+
 pub fn collectGraphAssets(self: anytype, graph: *ModuleGraph) !?[]OutputFile {
     var files: std.ArrayList(OutputFile) = .empty;
     errdefer {
@@ -412,6 +422,9 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         emit_opts.sourcemap.mode = .external;
         emit_opts.sourcemap.lazy = false;
     }
+    // The same goes for the name of the file with the licence comments.
+    const legal_mode = emit_opts.legal_comments;
+    if (legal_mode == .linked) emit_opts.legal_comments = .external;
     const worker_result = emitter.emitWithTreeShaking(
         io,
         arena_alloc,
@@ -440,6 +453,8 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     errdefer self.allocator.free(filename);
     var finalized_output: std.ArrayList(u8) = .empty;
     try finalized_output.appendSlice(arena_alloc, worker_output);
+    const legal_comments = @import("../domain/emission/legal_comments.zig");
+    if (worker_result.legal_text != null and legal_mode == .linked) try legal_comments.appendLink(arena_alloc, &finalized_output, filename);
     var map_json: ?[]const u8 = null;
     if (worker_result.sourcemap) |json| {
         var parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, json, .{});
@@ -464,15 +479,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         }
         self.allocator.free(files);
     };
-    if (map_json) |json| {
-        const map_path = try std.fmt.allocPrint(arena_alloc, "{s}.map", .{filename});
-        const old_count = if (assets) |files| files.len else 0;
-        const joined = try self.allocator.alloc(OutputFile, old_count + 1);
-        errdefer self.allocator.free(joined);
-        if (assets) |files| @memcpy(joined[0..old_count], files);
-        joined[old_count] = try cloneAsset(self, map_path, json);
-        if (assets) |files| self.allocator.free(files);
-        assets = joined;
-    }
+    if (map_json) |json| try addAsset(self, &assets, try std.fmt.allocPrint(arena_alloc, "{s}.map", .{filename}), json);
+    if (worker_result.legal_text) |text| try addAsset(self, &assets, try legal_comments.separatePath(arena_alloc, filename), text);
     return .{ .filename = filename, .contents = contents, .assets = assets };
 }

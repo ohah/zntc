@@ -1130,9 +1130,6 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
                 std.process.exit(1);
             };
             opts.legal_comments_explicit = true;
-            if (opts.legal_comments == .linked or opts.legal_comments == .external) {
-                try stderr.print("zntc: --legal-comments={s} is not yet fully implemented, falling back to eof behavior\n", .{val});
-            }
         } else if (std.mem.startsWith(u8, arg, "--loader:")) {
             // --loader:.png=file (esbuild 호환) — 파싱은 cli/app.zig 와 공유.
             const kv = arg["--loader:".len..];

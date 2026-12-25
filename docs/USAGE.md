@@ -184,6 +184,18 @@ zntc --bundle src/index.ts --drop-labels=DEV,TEST
 zntc --bundle src/index.ts --pure:React.createElement --pure:PropTypes.*
 ```
 
+### 라이선스 주석 (`--legal-comments=<mode>`)
+
+`/*!` 나 `//!` 로 시작하거나 `@license`, `@preserve` 가 들어 있는 주석을 JS 와 CSS 번들에서 어떻게 할지 정한다.
+
+| 값         | 동작                                                                        |
+| ---------- | --------------------------------------------------------------------------- |
+| `eof`      | 출력 파일 끝에 한 번씩 모은다. 기본값이다 (개발 서버와 RN 은 `none`).       |
+| `inline`   | 원래 자리에 둔다.                                                           |
+| `none`     | 지운다.                                                                     |
+| `linked`   | `<출력 파일>.LEGAL.txt` 로 옮기고, 출력 파일 끝에 그 이름을 적는다.         |
+| `external` | `<출력 파일>.LEGAL.txt` 로만 옮긴다.                                        |
+
 ### JSX pragma 주석 (per-file override)
 
 파일 주석으로 그 파일만의 JSX 설정을 지정할 수 있다 (esbuild/TS/Babel 동일).

@@ -180,6 +180,7 @@ test {
     _ = @import("domain/linking/shared_namespace.zig");
     _ = @import("tests/emitter_test.zig");
     _ = @import("domain/emission/external_imports_test.zig");
+    _ = @import("domain/emission/legal_comments.zig");
     _ = @import("tests/chunk_test.zig");
     _ = @import("domain/federation/mf_integrity.zig"); // #3422 inline test (computeSri)
     _ = @import("domain/federation/mf_contract.zig"); // #3435 P3-0 inline test (parseContract)

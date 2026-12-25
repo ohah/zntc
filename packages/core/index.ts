@@ -1298,8 +1298,13 @@ interface BuildOptionsCommon {
   outExtension?: string;
   /** Source map sourceRoot field. */
   sourceRoot?: string;
-  /** License comment handling ("none" | "inline" | "eof" | "linked"). */
-  legalComments?: 'none' | 'inline' | 'eof' | 'linked';
+  /**
+   * Where license comments (`/*! *\/`, `//!`, `@license`, `@preserve`) of JS and CSS go.
+   * `eof` (default): once each, at the end of the output file. `inline`: where they are.
+   * `linked`: into `<file>.LEGAL.txt`, named at the end of the output file.
+   * `external`: into that file only.
+   */
+  legalComments?: 'none' | 'inline' | 'eof' | 'linked' | 'external';
   /** Emit a separate file per module (library build). */
   preserveModules?: boolean;
   /** Base path for the preserve-modules output directory structure. */

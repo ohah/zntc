@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Span = @import("../../../lexer/token.zig").Span;
+const isLegalComment = @import("../../../lexer/scanner.zig").Scanner.isLegalComment;
 
 pub const CssImportRecord = struct {
     /// import 경로 (따옴표/url() 제거된 순수 경로)
@@ -484,6 +485,42 @@ const SpecifierResult = struct {
 /// CSS quoted string 의 닫는 quote 위치를 찾는다.
 /// CSS spec §4.3.5: `\` 다음 한 글자는 escape 로 specifier 종료 quote 가 아님.
 /// `\` 가 source 끝이면 자기 자신만 1바이트 소비 (방어).
+/// Licence comments in source order.
+pub const LegalComments = struct {
+    source: []const u8,
+    pos: u32 = 0,
+
+    pub fn next(self: *LegalComments) ?struct { start: u32, text: []const u8 } {
+        const len: u32 = @intCast(self.source.len);
+        while (self.pos < len) {
+            const start = self.pos;
+            switch (self.source[start]) {
+                '\\' => self.pos = @min(start + 2, len),
+                '"', '\'' => |quote| self.pos = @min(findClosingQuote(self.source, start + 1, len, quote) + 1, len),
+                '/' => {
+                    if (start + 1 == len or self.source[start + 1] != '*') {
+                        self.pos += 1;
+                        continue;
+                    }
+                    self.pos = skipBlockComment(self.source, start, len);
+                    const text = self.source[start..self.pos];
+                    if (isLegalComment(text[2..])) return .{ .start = start, .text = text };
+                },
+                'u', 'U' => {
+                    self.pos += 1;
+                    if (!matchesFunctionAt(self.source, start, "url(")) continue;
+                    // An address without quotes has no comments in it.
+                    const argument = skipWhitespace(self.source, start + 4, len);
+                    const quoted = argument < len and (self.source[argument] == '"' or self.source[argument] == '\'');
+                    self.pos = if (quoted) argument else @intCast(std.mem.indexOfScalarPos(u8, self.source, argument, ')') orelse len);
+                },
+                else => self.pos += 1,
+            }
+        }
+        return null;
+    }
+};
+
 fn findClosingQuote(source: []const u8, start: u32, len: u32, quote: u8) u32 {
     var p = start;
     while (p < len) {

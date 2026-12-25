@@ -213,6 +213,7 @@ const external_imports = @import("external_imports.zig");
 const line_wrap = @import("line_wrap.zig");
 const dead_store = @import("dead_store.zig");
 const entry_exports = @import("entry_exports.zig");
+const legal_comments = @import("legal_comments.zig");
 const format_wrapper = @import("format_wrapper.zig");
 const emitter_runtime = @import("runtime_helpers.zig");
 const emitter_tree_shake = @import("tree_shake.zig");
@@ -497,6 +498,8 @@ pub const EmitResult = struct {
     sourcemap_builder: ?*SourceMap.SourceMapBuilder = null,
     /// dev mode per-module codes (HMR용). null이면 미수집. allocator 소유.
     module_codes: ?[]const types.ModuleDevCode = null,
+    /// `OutputFile.legal_text` of the bundle. Owned by the allocator.
+    legal_text: ?[]const u8 = null,
 
     pub fn deinit(self: *const EmitResult, allocator: std.mem.Allocator) void {
         allocator.free(self.output);
@@ -506,6 +509,7 @@ pub const EmitResult = struct {
             allocator.destroy(sm);
         }
         if (self.module_codes) |codes| types.ModuleDevCode.freeAll(codes, allocator);
+        if (self.legal_text) |text| allocator.free(text);
     }
 };
 
@@ -1657,11 +1661,13 @@ pub fn emitWithTreeShaking(
 
     try emitFormatEpilogue(&output, allocator, options.format, ext_global_names_buf.items);
 
-    // legal comments (eof 모드): 모든 모듈의 legal comment를 파일 끝에 모아서 출력
-    const lc_mode = resolveDefaultLegalComments(options.legal_comments, options.minify_whitespace);
-    if (lc_mode == .eof or lc_mode == .linked or lc_mode == .external) {
-        try collectLegalComments(&output, allocator, sorted.items, lc_mode);
-    }
+    const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
+    var legal = legal_comments.List.init(allocator);
+    defer legal.deinit();
+    for (sorted.items) |m| try legal.addModule(m);
+    const legal_text = try legal.finish(allocator, &output, legal_mode);
+    errdefer if (legal_text) |text| allocator.free(text);
+    if (legal_text != null and legal_mode == .linked) try legal_comments.appendLink(allocator, &output, options.output_filename);
 
     // footer 삽입 (포맷별 epilogue 직후)
     if (options.footer_js) |footer| {
@@ -1807,6 +1813,7 @@ pub fn emitWithTreeShaking(
         .sourcemap = sourcemap_json,
         .sourcemap_builder = builder_to_return,
         .module_codes = module_codes_slice,
+        .legal_text = legal_text,
     };
 }
 
@@ -2881,6 +2888,8 @@ pub fn emitModuleWithHolderReservations(
         }
     }
 
+    const inline_legal = options.legal_comments == .@"inline";
+
     // __esm 모듈: AST 수준 var/function 호이스팅 (esbuild/rolldown 방식)
     if (module.wrap_kind == .esm) {
         const esm_result = if (native_module_environment) native: {
@@ -3032,6 +3041,19 @@ pub fn emitModuleWithHolderReservations(
         } else if (esm_result.entry_chain) |c| {
             // out 을 받지 않으면 owned chain 을 누수 — 안전하게 free.
             allocator.free(c);
+        }
+        if (inline_legal and module.legal_comments.len > 0) {
+            // The statements are spread over several functions, so the comments go first.
+            var with_comments: std.ArrayList(u8) = .empty;
+            for (module.legal_comments) |comment| {
+                try with_comments.appendSlice(arena_alloc, module.source[comment.start..comment.end]);
+                try with_comments.append(arena_alloc, '\n');
+            }
+            if (preamble_lines_out) |out| out.* += @intCast(std.mem.count(u8, with_comments.items, "\n"));
+            try with_comments.appendSlice(arena_alloc, wrapped_code);
+            const code = try allocator.dupe(u8, with_comments.items);
+            allocator.free(wrapped_code);
+            return code;
         }
         return wrapped_code;
     }
@@ -3250,6 +3272,7 @@ pub fn emitModuleWithHolderReservations(
         .browser_worker_base = options.browser_worker_base,
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
+    if (inline_legal) cg.comments = module.legal_comments;
     // 소스맵용: line_offsets와 소스 파일 등록
     if (options.sourcemap.enable) {
         cg.line_offsets = module.line_offsets;
@@ -3551,38 +3574,6 @@ pub const appendJsStringLiteral = cjs_wrap.appendJsStringLiteral;
 pub const appendRuntimeHelpers = rt.appendRuntimeHelpers;
 
 pub const emitChunkRuntimeHelpers = emitter_runtime.emitChunkRuntimeHelpers;
-
-/// default → 실제 모드로 해석. default는 minify 시 eof, 아니면 inline.
-fn resolveDefaultLegalComments(mode: types.LegalComments, minify: bool) types.LegalComments {
-    return mode.resolveDefault(minify);
-}
-
-/// eof/linked/external 모드에서 legal comments를 수집하여 출력 끝에 추가.
-/// 중복 제거: 같은 텍스트의 주석은 한 번만 출력.
-fn collectLegalComments(
-    output: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    sorted_modules: []const *const Module,
-    mode: types.LegalComments,
-) !void {
-    _ = mode; // linked/external 분기는 향후 확장
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(allocator);
-    var has_any = false;
-
-    for (sorted_modules) |m| {
-        for (m.legal_comments) |comment_text| {
-            const gop = try seen.getOrPut(allocator, comment_text);
-            if (gop.found_existing) continue;
-            if (!has_any) {
-                try output.appendSlice(allocator, "\n");
-                has_any = true;
-            }
-            try output.appendSlice(allocator, comment_text);
-            try output.append(allocator, '\n');
-        }
-    }
-}
 
 /// 노드 인덱스에 대해 rename이 적용된 최종 이름을 반환한다.
 /// metadata의 symbol_ids → renames 조회. rename이 없으면 fallback 반환.

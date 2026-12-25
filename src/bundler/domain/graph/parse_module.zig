@@ -358,18 +358,18 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         };
     }
 
-    // Legal comments 수집 (eof/linked/external 모드용)
+    // Legal comments 수집
     {
         var legal_count: usize = 0;
         for (parser.scanner.comments.items) |c| {
             if (c.is_legal) legal_count += 1;
         }
         if (legal_count > 0) {
-            if (arena_alloc.alloc([]const u8, legal_count)) |buf| {
+            if (arena_alloc.alloc(@import("../../../lexer/scanner.zig").Comment, legal_count)) |buf| {
                 var li: usize = 0;
                 for (parser.scanner.comments.items) |c| {
                     if (c.is_legal and c.start < module.source.len and c.end <= module.source.len) {
-                        buf[li] = module.source[c.start..c.end];
+                        buf[li] = c;
                         li += 1;
                     }
                 }
@@ -554,7 +554,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 
 /// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
 /// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
-/// false(기존 parse 계속). legal_comments 안전 모드(disk_load_enabled)에서만 시도한다.
+/// false(기존 parse 계속).
 ///
 /// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
 ///  - `load`: AST(pre-transform) + semantic 복원
@@ -563,7 +563,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 ///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
 ///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
 ///
-/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=안전모드만(빈 배열=inline 출력 동일),
+/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=주석이 없는 모듈만 load,
 /// uses_tla=resync 가 재설정, mtime=source read 시 설정. (graph 통합 3 PR②)
 /// #4438 load hit 안전성 게이트 — load 가 cold parse 와 출력이 달라지는 두 패턴이 source 에 있으면
 /// 보수적으로 load OFF(cold parse 로 정확성 유지). 둘 다 load 가 scanner 산출물을 근사하지 못하는
@@ -572,9 +572,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 ///     기록하지 않지만(content) `computeLineOffsets` 는 무조건 기록 → load 시 line_offsets 가
 ///     어긋나 sourcemap line/col 이 cold 와 달라진다. 토큰 사이의 U+2028 은 일치하나 이 문자
 ///     자체가 드물어 통째 게이트한다.
-///  2) **legal comment(`@license`/`@preserve`/`/*!`)** — `module.legal_comments` 가 emitter 의
-///     lazy-barrel elision 게이트(`legal_comments.len != 0`)에 쓰이는데 load 는 그 slice 를
-///     빈 채로 둔다 → banner 를 가진 barrel 이 잘못 elide 되어 누락. `isLegalComment`(scanner.zig)
+///  2) **legal comment(`@license`/`@preserve`/`/*!`/`//!`)** — 출력에 나가는 `module.legal_comments` 를
+///     load 는 빈 채로 둔다 → 라이선스 누락. `isLegalComment`(scanner.zig)
 ///     의 마커를 보수적으로 검출한다(false positive=load OFF 안전, false negative 없음).
 ///  3) **`import.meta`** — cold 은 import.meta 가 has_module_syntax 를 켜 exports_kind=.esm
 ///     로 만들지만, load 의 import_scanner 는 import/export 선언만 보고 meta_property 를 무시해
@@ -586,6 +585,7 @@ fn loadUnsafeSource(source: []const u8) bool {
         std.mem.indexOf(u8, source, "@license") != null or
         std.mem.indexOf(u8, source, "@preserve") != null or
         std.mem.indexOf(u8, source, "/*!") != null or
+        std.mem.indexOf(u8, source, "//!") != null or
         std.mem.indexOf(u8, source, "import.meta") != null; // #4438 exports_kind 발산 방지
 }
 

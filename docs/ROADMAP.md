@@ -225,7 +225,7 @@ esbuild / rolldown / rspack 기준으로 ZNTC에 빠진 기능 목록.
 - ~~**metafile**~~ — ✅ 완료. `--metafile=meta.json` esbuild 호환 JSON.
 - ~~**analyze**~~ — ✅ 완료. `--analyze` metafile JSON stderr 출력 (향후 트리 포맷 개선 예정).
 - ~~**inject**~~ — ✅ 완료. `--inject:./file.js` 모든 엔트리에 자동 import.
-- ~~**legal comments**~~ — ✅ 완료. `--legal-comments=none|inline|eof` (linked/external은 eof 폴백).
+- ~~**legal comments**~~ — ✅ 완료. `--legal-comments=none|inline|eof|linked|external`, JS 와 CSS.
 - ~~**keepNames**~~ — ✅ 완료. `--keep-names` minify 시 .name 보존 (`__name()` 헬퍼).
 
 ### Important (프로덕션 배포에 자주 필요)

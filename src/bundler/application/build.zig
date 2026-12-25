@@ -28,6 +28,7 @@ const Platform = @import("../domain/dependency/resolve_cache.zig").Platform;
 const emitter = @import("../domain/emission/emitter.zig");
 const EmitOptions = emitter.EmitOptions;
 const OutputFile = emitter.OutputFile;
+const legal_comments = @import("../domain/emission/legal_comments.zig");
 const graph_assets = @import("../domain/graph/assets.zig");
 pub const RnAssetMetadata = graph_assets.RnAssetMetadata;
 const chunk_mod = @import("../domain/chunk/chunk.zig");
@@ -1281,6 +1282,43 @@ pub fn Build(comptime Host: type) type {
                 };
             }
 
+            /// Adds the files with the licence comments of `outputs` (or of the single output,
+            /// whose comments are `single`) and of the stylesheets in `files`. Takes over `single`.
+            fn addLegalFiles(self: *const Bundler, files: *std.ArrayList(OutputFile), mode: types.LegalComments, outputs: []OutputFile, single: ?[]const u8) !void {
+                if (single) |text| {
+                    errdefer self.allocator.free(text);
+                    const path = try legal_comments.separatePath(self.allocator, std.fs.path.basename(self.options.output_filename));
+                    errdefer self.allocator.free(path);
+                    try files.append(self.allocator, .{ .path = path, .contents = text, .kind = .asset });
+                }
+                const stylesheets = files.items.len - @intFromBool(single != null);
+                for (outputs) |*file| try self.addLegalFile(files, file);
+                for (0..stylesheets) |i| {
+                    if (files.items[i].legal_text != null and mode == .linked) {
+                        const file = &files.items[i];
+                        // The name of a stylesheet follows from its contents.
+                        var linked: std.ArrayList(u8) = .empty;
+                        errdefer linked.deinit(self.allocator);
+                        try linked.appendSlice(self.allocator, file.contents);
+                        try legal_comments.appendLink(self.allocator, &linked, file.path);
+                        const contents = try linked.toOwnedSlice(self.allocator);
+                        self.allocator.free(file.contents);
+                        file.contents = contents;
+                    }
+                    var file = files.items[i];
+                    try self.addLegalFile(files, &file);
+                    files.items[i].legal_text = null;
+                }
+            }
+
+            fn addLegalFile(self: *const Bundler, files: *std.ArrayList(OutputFile), file: *OutputFile) !void {
+                const text = file.legal_text orelse return;
+                const path = try legal_comments.separatePath(self.allocator, file.path);
+                errdefer self.allocator.free(path);
+                try files.append(self.allocator, .{ .path = path, .contents = text, .kind = .asset });
+                file.legal_text = null;
+            }
+
             /// BundleOptions → EmitOptions 변환. 3개 경로(단일/splitting/dev)에서 공용.
             /// transformer 옵션 mirror 필드는 모두 `transform_options_base` 에서 derived —
             /// `self.options` 와 `base` 양쪽이 single source 두 곳이 되는 drift 위험 제거 (#1961 후속).
@@ -1582,11 +1620,7 @@ pub fn Build(comptime Host: type) type {
                     const eo = self.makeEmitOptions(self.options.format, graph);
                     graph.disk_options_hash = @import("../domain/cache/compiled_cache.zig").computeDiskOptionsHash(&eo);
                     graph.disk_compiler_build_id = @import("../../build_id.zig").current();
-                    // load hit 게이트: effective legal_comments 가 load-안전(inline/none)일 때만 load 활성.
-                    // eof/linked/external 은 module.legal_comments 가 출력에 반영되나 load 는 scanner 없이
-                    // 재구성 못함 → load off(store 는 계속 = 다음 안전 모드 빌드가 hit). #4438 graph 통합 3.
-                    const lc = self.options.legal_comments.resolveDefault(self.options.minify_whitespace);
-                    graph.disk_load_enabled = lc == .@"inline" or lc == .none;
+                    graph.disk_load_enabled = true;
                 }
                 if (self.options.module_store) |store| store.pm_cjs_module_environments = graph.pm_cjs_module_environments;
                 graph.lazy_compilation = self.options.lazy_compilation;
@@ -1956,17 +1990,18 @@ pub fn Build(comptime Host: type) type {
                 // 이 경우 아래에서 entry 당 단일 CSS 로 fallback). 소비 후 null 로 되돌린다.
                 var css_chunk_files: ?[]OutputFile = null;
                 errdefer if (css_chunk_files) |f| {
-                    for (f) |o| {
-                        self.allocator.free(o.path);
-                        self.allocator.free(o.contents);
-                    }
+                    for (f) |o| o.deinit(self.allocator);
                     self.allocator.free(f);
                 };
+                const legal_mode = self.options.legal_comments.resolveDefault(self.options.dev_mode);
 
                 // dev mode용 per-module codes + sourcemap
                 var module_delta = false;
                 var module_dev_codes_from_emit: ?[]const types.ModuleDevCode = null;
                 var dev_sourcemap: ?[]const u8 = null;
+                // Licence comments of the single output, for the file next to it.
+                var legal_text: ?[]const u8 = null;
+                errdefer if (legal_text) |text| self.allocator.free(text);
                 // Lazy sourcemap builder (Issue #1727) — emit 단계에서 JSON 생성을 skip 하고 builder 를
                 // BundleResult 로 이관. NAPI handle 이 캐시하고 `/bundle.js.map` 요청 시 직렬화.
                 var dev_sourcemap_builder: ?*@import("../../codegen/sourcemap.zig").SourceMapBuilder = null;
@@ -2028,6 +2063,7 @@ pub fn Build(comptime Host: type) type {
                     output = emit_result.output;
                     module_delta = emit_result.module_delta;
                     module_dev_codes_from_emit = emit_result.module_codes;
+                    legal_text = emit_result.legal_text;
                     dev_sourcemap = emit_result.sourcemap;
                     dev_sourcemap_builder = emit_result.sourcemap_builder;
                 } else if (self.options.code_splitting or self.options.preserve_modules) {
@@ -2159,16 +2195,13 @@ pub fn Build(comptime Host: type) type {
                     const css_emit = @import("../domain/emission/css_emitter.zig");
                     var css_plan: ?[]css_emit.CssChunkPlanEntry = null;
                     errdefer if (css_plan) |p| {
-                        for (p) |e| {
-                            self.allocator.free(e.path);
-                            self.allocator.free(e.contents);
-                        }
+                        for (p) |e| e.deinit(self.allocator);
                         self.allocator.free(p);
                     };
                     var css_hrefs: ?[]?[]const u8 = null;
                     errdefer if (css_hrefs) |h| self.allocator.free(h);
                     if (!self.options.preserve_modules) {
-                        css_plan = css_emit.planCssChunks(self.allocator, graph, &chunk_graph, self.options.css_names) catch null;
+                        css_plan = css_emit.planCssChunks(self.allocator, graph, &chunk_graph, self.options.css_names, legal_mode) catch null;
                         if (css_plan) |p| {
                             css_hrefs = css_emit.planChunkHrefs(self.allocator, p, chunk_graph.chunkCount()) catch null;
                             emit_opts.chunk_css_hrefs = css_hrefs;
@@ -2303,6 +2336,8 @@ pub fn Build(comptime Host: type) type {
                             .output = emit_result.output,
                             .sourcemap = emit_result.sourcemap,
                         };
+                        // The formats contain the same modules.
+                        if (legal_text == null) legal_text = emit_result.legal_text else if (emit_result.legal_text) |text| self.allocator.free(text);
                         filled = i + 1;
                     }
                     // 첫 entry 의 output/sourcemap 을 result.output / dev_sourcemap 으로 *move* — 동일
@@ -2337,6 +2372,7 @@ pub fn Build(comptime Host: type) type {
                         break :failed emitter.EmitResult{ .output = try self.allocator.dupe(u8, "") };
                     };
                     output = emit_result.output;
+                    legal_text = emit_result.legal_text;
                     dev_sourcemap = emit_result.sourcemap;
                     dev_sourcemap_builder = emit_result.sourcemap_builder;
                 }
@@ -2445,20 +2481,14 @@ pub fn Build(comptime Host: type) type {
                 defer css_output_files.deinit(self.allocator);
                 var css_files_owned = true;
                 errdefer if (css_files_owned) {
-                    for (css_output_files.items) |file| {
-                        self.allocator.free(file.path);
-                        self.allocator.free(file.contents);
-                    }
+                    for (css_output_files.items) |file| file.deinit(self.allocator);
                 };
                 {
                     const css_emit = @import("../domain/emission/css_emitter.zig");
                     if (css_chunk_files) |files| {
                         // code splitting: 청크별 CSS 를 그대로 사용 (소유권 이전).
                         for (files) |f| {
-                            css_output_files.append(self.allocator, f) catch {
-                                self.allocator.free(f.path);
-                                self.allocator.free(f.contents);
-                            };
+                            css_output_files.append(self.allocator, f) catch f.deinit(self.allocator);
                         }
                         self.allocator.free(files);
                         css_chunk_files = null;
@@ -2466,7 +2496,7 @@ pub fn Build(comptime Host: type) type {
                         // 비-splitting / preserve-modules: entry 당 단일 CSS (기존 동작).
                         for (self.options.entry_points) |ep| {
                             const resolved = graph.path_to_module.get(ep) orelse continue;
-                            if (css_emit.emitCssBundle(self.allocator, graph, resolved, self.options.css_names)) |css_out| {
+                            if (css_emit.emitCssBundle(self.allocator, graph, resolved, self.options.css_names, legal_mode)) |css_out| {
                                 css_output_files.append(self.allocator, css_out) catch {};
                             }
                         }
@@ -2479,6 +2509,9 @@ pub fn Build(comptime Host: type) type {
                         // 않게 흡수(기존 css emit 의 관용과 동일).
                         css_emit.disambiguateOutputFilePaths(self.allocator, css_output_files.items) catch {};
                     }
+                    const single = legal_text;
+                    legal_text = null;
+                    try self.addLegalFiles(&css_output_files, legal_mode, outputs orelse &.{}, single);
                 }
 
                 // this.emitFile (PR5): plugin 이 emit 한 asset 을 OutputFile(kind=.asset)로 변환.

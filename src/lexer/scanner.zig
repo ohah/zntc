@@ -31,7 +31,7 @@ pub const Comment = struct {
     end: u32,
     /// true이면 `/* ... */`, false이면 `// ...`
     is_multiline: bool,
-    /// legal comment: @license, @preserve, 또는 /*! 로 시작 (D022)
+    /// legal comment: @license, @preserve, 또는 `/*!`·`//!` 로 시작 (D022)
     /// minify 모드에서도 보존해야 하는 주석
     is_legal: bool = false,
 };
@@ -1033,7 +1033,7 @@ pub const Scanner = struct {
             .start = self.start,
             .end = self.current,
             .is_multiline = false,
-            .is_legal = isLegalComment(comment_text, false),
+            .is_legal = isLegalComment(comment_text),
         });
     }
 
@@ -1089,7 +1089,7 @@ pub const Scanner = struct {
                     .start = self.start,
                     .end = self.current,
                     .is_multiline = true,
-                    .is_legal = isLegalComment(comment_text, true),
+                    .is_legal = isLegalComment(comment_text),
                 });
 
                 return false; // 정상 종료
@@ -1109,9 +1109,10 @@ pub const Scanner = struct {
         return true;
     }
 
-    /// legal comment 감지 (D022): @license, @preserve, /*! (multi-line only)
-    fn isLegalComment(comment_text: []const u8, is_multiline: bool) bool {
-        if (is_multiline and comment_text.len > 0 and comment_text[0] == '!') return true;
+    /// legal comment 감지 (D022): @license, @preserve, `/*!`, `//!`.
+    /// `comment_text` 는 여는 `/*` 나 `//` 를 뺀 내용이다.
+    pub fn isLegalComment(comment_text: []const u8) bool {
+        if (comment_text.len > 0 and comment_text[0] == '!') return true;
         return std.mem.indexOf(u8, comment_text, "@license") != null or
             std.mem.indexOf(u8, comment_text, "@preserve") != null;
     }

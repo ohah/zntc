@@ -22,6 +22,7 @@ const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").R
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const legal_comments = @import("legal_comments.zig");
 const linker_mod = @import("../linking/linker.zig");
 const Linker = @import("../linking/linker.zig").Linker;
 const SymbolID = @import("../symbol/symbol.zig").SymbolID;
@@ -482,6 +483,11 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         const quoted = try std.json.Stringify.valueAlloc(a, key, .{});
         try final_contents.print(a, "0&&(exports[{s}]=0);\n", .{quoted});
     };
+    const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
+    var legal = legal_comments.List.init(a);
+    try legal.addModule(module);
+    const legal_text = try legal.finish(a, &final_contents, legal_mode);
+    if (legal_text != null and legal_mode == .linked) try legal_comments.appendLink(a, &final_contents, path.items);
     var source_map: ?SourceMap.SourceMapBuilder = if (options.sourcemap.enable) SourceMap.SourceMapBuilder.init(allocator) else null;
     var source_map_moved = false;
     defer if (!source_map_moved) if (source_map) |*builder| builder.deinit();
@@ -529,7 +535,8 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     std.mem.sort([]const u8, export_names, {}, types.stringLessThan);
     const builder = if (source_map) |*value| try value.moveToHeap(allocator) else null;
     source_map_moved = builder != null;
-    return .{ .path = final_path, .contents = final_code, .module_ids = module_ids, .exports = export_names, .sourcemap_builder = builder };
+    errdefer if (builder) |value| value.destroy(allocator);
+    return .{ .path = final_path, .contents = final_code, .module_ids = module_ids, .exports = export_names, .sourcemap_builder = builder, .legal_text = if (legal_text) |text| try allocator.dupe(u8, text) else null };
 }
 
 fn initializationHelperChunk(graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, dependency: ChunkIndex) !bool {
@@ -4602,12 +4609,6 @@ fn emitChunksWithoutFacades(
             }
         }
 
-        // footer 삽입 (각 청크 출력 뒤)
-        if (options.footer_js) |footer| {
-            try chunk_output.appendSlice(allocator, footer);
-            try chunk_output.append(allocator, '\n');
-        }
-
         // 출력 파일명 생성
         const filename = if (chunk.explicit_file_name) |efn|
             // plugin emitFile fileName (#1880 PR7-2d): verbatim — 패턴/hash placeholder/ext 우회.
@@ -4632,6 +4633,20 @@ fn emitChunksWithoutFacades(
                 const lines: u32 = @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
                 for (sm.mappings.items) |*mapping| mapping.generated_line += lines;
             }
+        }
+
+        const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
+        var legal = legal_comments.List.init(allocator);
+        defer legal.deinit();
+        for (sorted_mods) |mod_idx| if (graph.getModule(mod_idx)) |m| try legal.addModule(m);
+        const legal_text = try legal.finish(allocator, &chunk_output, legal_mode);
+        errdefer if (legal_text) |text| allocator.free(text);
+        if (legal_text != null and legal_mode == .linked) try legal_comments.appendLink(allocator, &chunk_output, filename);
+
+        // footer 삽입 (각 청크 출력 뒤)
+        if (options.footer_js) |footer| {
+            try chunk_output.appendSlice(allocator, footer);
+            try chunk_output.append(allocator, '\n');
         }
 
         // rolldown `chunk.moduleIds` 호환 — 이 chunk 에 포함된 모듈 경로 목록.
@@ -4739,6 +4754,7 @@ fn emitChunksWithoutFacades(
             .exports = export_names,
             .sourcemap_builder = chunk_sourcemap_builder,
             .module_dev_codes = dev_codes_slice,
+            .legal_text = legal_text,
         });
     }
 
@@ -4817,6 +4833,7 @@ fn containsName(names: []const []const u8, name: []const u8) bool {
 ///
 /// 규칙: 공백·줄바꿈·라인 주석(`//`)·블록 주석(`/* */`)을 건너뛰고, "..." 또는
 /// '...' 형태의 string literal이 expression statement로 등장하는 동안 반복.
+/// 건너뛴 주석은 뒤따르는 디렉티브와 함께 `out`으로 간다.
 /// 첫 비-디렉티브 토큰을 만나면 중단.
 pub fn extractLeadingDirectives(
     code: []const u8,
@@ -4829,6 +4846,7 @@ pub fn extractLeadingDirectives(
     while (i < code.len) {
         // 공백 및 주석 스킵
         const ws_end = skipWhitespaceAndComments(code, i);
+        const comments = std.mem.trim(u8, code[i..ws_end], " \t\r\n");
         i = ws_end;
         if (i >= code.len) break;
 
@@ -4859,6 +4877,10 @@ pub fn extractLeadingDirectives(
         // 다음 토큰이 `;` 또는 줄바꿈이어야 expression statement
         var k = literal_end;
         while (k < code.len and (code[k] == ' ' or code[k] == '\t')) : (k += 1) {}
+        if ((k >= code.len or code[k] == ';' or code[k] == '\n' or code[k] == '\r') and comments.len > 0) {
+            try out.appendSlice(allocator, comments);
+            try out.append(allocator, '\n');
+        }
         if (k >= code.len) {
             // EOF — directive로 인정
             try out.appendSlice(allocator, code[literal_start..literal_end]);
@@ -7244,7 +7266,7 @@ test "extractLeadingDirectives: 디렉티브 없음" {
 test "extractLeadingDirectives: 라인 주석 후 디렉티브" {
     try testExtract(
         "// banner\n\"use client\";\nfoo();\n",
-        "\"use client\";\n",
+        "// banner\n\"use client\";\n",
         "\nfoo();\n",
     );
 }
@@ -7252,7 +7274,7 @@ test "extractLeadingDirectives: 라인 주석 후 디렉티브" {
 test "extractLeadingDirectives: 블록 주석 후 디렉티브" {
     try testExtract(
         "/** copyright */\n\"use client\";\nfoo();\n",
-        "\"use client\";\n",
+        "/** copyright */\n\"use client\";\n",
         "\nfoo();\n",
     );
 }
@@ -7312,7 +7334,7 @@ test "extractLeadingDirectives: 디렉티브 + 같은 줄에 코드 (semicolon�
 test "extractLeadingDirectives: 라인 주석 + 블록 주석 + 디렉티브" {
     try testExtract(
         "// line\n/* block */\n\"use server\";\n",
-        "\"use server\";\n",
+        "// line\n/* block */\n\"use server\";\n",
         "\n",
     );
 }
@@ -7320,7 +7342,7 @@ test "extractLeadingDirectives: 라인 주석 + 블록 주석 + 디렉티브" {
 test "extractLeadingDirectives: 두 디렉티브 사이 주석" {
     try testExtract(
         "\"use strict\";\n// between\n\"use client\";\nfoo();\n",
-        "\"use strict\";\n\"use client\";\n",
+        "\"use strict\";\n// between\n\"use client\";\n",
         "\nfoo();\n",
     );
 }
@@ -7328,7 +7350,7 @@ test "extractLeadingDirectives: 두 디렉티브 사이 주석" {
 test "extractLeadingDirectives: 중첩 블록 주석은 미지원이어도 단순 블록은 OK" {
     try testExtract(
         "/* a */\n/* b */ \"use client\";\nfoo();\n",
-        "\"use client\";\n",
+        "/* a */\n/* b */\n\"use client\";\n",
         "\nfoo();\n",
     );
 }

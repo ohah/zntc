@@ -42,6 +42,9 @@ pub const OutputFile = struct {
     /// allocator 소유 — deinit 에서 freeAll.
     module_dev_codes: ?[]const types.ModuleDevCode = null,
 
+    /// Licence comments for the file next to this one (`<path>.LEGAL.txt`).
+    legal_text: ?[]const u8 = null,
+
     pub const Kind = enum { chunk, asset };
 
     pub fn deinit(self: OutputFile, allocator: std.mem.Allocator) void {
@@ -57,6 +60,7 @@ pub const OutputFile = struct {
         if (self.imports.len > 0) allocator.free(self.imports);
         for (self.exports) |ex| allocator.free(ex);
         if (self.exports.len > 0) allocator.free(self.exports);
+        if (self.legal_text) |text| allocator.free(text);
         if (self.sourcemap) |sm| allocator.free(sm);
         if (self.sourcemap_builder) |sm| sm.destroy(allocator);
         if (self.module_dev_codes) |codes| types.ModuleDevCode.freeAll(codes, allocator);

@@ -574,23 +574,23 @@ pub const ModuleType = enum {
 
 /// 라이센스 주석 (@license, @preserve, /*!) 처리 모드.
 pub const LegalComments = enum {
-    /// 기본: minify 시 eof, 아니면 inline
+    /// 번들은 eof, 개발용 번들은 none
     default,
     /// 모든 legal 주석 제거
     none,
-    /// 원래 위치에 보존 (현재 기본 동작)
+    /// 원래 위치에 보존
     @"inline",
-    /// 파일 끝에 모아서 출력
+    /// 출력 파일 끝에 모아서 출력
     eof,
-    /// eof + 별도 .LEGAL.txt 파일에 링크 주석 추가
+    /// `<출력 파일>.LEGAL.txt` 로 옮기고 출력 파일 끝에 그 이름을 적음
     linked,
-    /// 별도 .LEGAL.txt 파일로만 추출
+    /// `<출력 파일>.LEGAL.txt` 로만 추출
     external,
 
-    /// `.default` 를 minify 여부로 실제 모드(minify→eof / 아니면 inline)로 해석. 그 외는 그대로.
-    pub fn resolveDefault(self: LegalComments, minify: bool) LegalComments {
+    /// `.default` 를 실제 모드로 해석. 그 외는 그대로.
+    pub fn resolveDefault(self: LegalComments, dev_mode: bool) LegalComments {
         if (self != .default) return self;
-        return if (minify) .eof else .@"inline";
+        return if (dev_mode) .none else .eof;
     }
 
     pub fn fromString(s: []const u8) ?LegalComments {
