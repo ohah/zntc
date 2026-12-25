@@ -521,7 +521,6 @@ pub const Linker = struct {
     pub const SharedNsInline = struct {
         output_ref: ?@import("../emission/codegen_output_domain.zig").Ref = null,
         var_name: []const u8,
-        object_literal: []const u8,
     };
 
     const ExportEntry = struct {
@@ -673,11 +672,7 @@ pub const Linker = struct {
         var nic_it = self.ns_inline_cache.valueIterator();
         while (nic_it.next()) |v| self.allocator.free(v.*);
         self.ns_inline_cache.deinit(self.allocator);
-        var ns_shared_it = self.ns_shared_inline_cache.valueIterator();
-        while (ns_shared_it.next()) |v| {
-            // var_name borrows the registered codegen emission-name receipt.
-            self.allocator.free(v.object_literal);
-        }
+        // The names in it borrow the registered codegen emission-name receipt.
         self.ns_shared_inline_cache.deinit(self.allocator);
         self.codegen_output_registry.deinit(self.allocator);
         self.ns_shared_inline_order.deinit(self.allocator);

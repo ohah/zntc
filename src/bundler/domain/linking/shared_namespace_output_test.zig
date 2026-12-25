@@ -410,7 +410,6 @@ test "shared namespace output cache restores actual metadata declaration to the 
         for (decls) |decl| {
             a.free(decl.target_path);
             a.free(decl.var_name);
-            a.free(decl.object_literal);
         }
         a.free(decls);
     }

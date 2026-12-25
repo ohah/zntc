@@ -33,7 +33,6 @@ pub const CompiledModule = struct {
     pub const SharedNsDecl = struct {
         target_path: []const u8,
         var_name: []const u8,
-        object_literal: []const u8,
     };
 
     /// 모듈 소유 자원 해제 (code/mappings/fn_map_json/entry_chain).
@@ -47,7 +46,6 @@ pub const CompiledModule = struct {
         for (self.shared_ns_decls) |d| {
             allocator.free(d.target_path);
             allocator.free(d.var_name);
-            allocator.free(d.object_literal);
         }
         if (self.shared_ns_decls.len > 0) allocator.free(self.shared_ns_decls);
     }
@@ -75,24 +73,20 @@ pub const CompiledModule = struct {
         errdefer allocator.free(shared);
         // (#3983) names 루프와 동일한 부분-채움 누수 가드. 완료된 iteration 의
         // per-iteration errdefer 는 discharge 되므로, 이후 iteration 의 dupe 가 OOM
-        // 으로 실패하면 shared[0..shared_filled] 에 이미 저장된 문자열 3종이 누수된다.
+        // 으로 실패하면 shared[0..shared_filled] 에 이미 저장된 문자열이 누수된다.
         var shared_filled: usize = 0;
         errdefer for (shared[0..shared_filled]) |d| {
             allocator.free(d.target_path);
             allocator.free(d.var_name);
-            allocator.free(d.object_literal);
         };
         for (self.shared_ns_decls, 0..) |decl, i| {
             const target_path = try allocator.dupe(u8, decl.target_path);
             errdefer allocator.free(target_path);
             const var_name = try allocator.dupe(u8, decl.var_name);
             errdefer allocator.free(var_name);
-            const object_literal = try allocator.dupe(u8, decl.object_literal);
-            errdefer allocator.free(object_literal);
             shared[i] = .{
                 .target_path = target_path,
                 .var_name = var_name,
-                .object_literal = object_literal,
             };
             shared_filled = i + 1;
         }
@@ -119,9 +113,9 @@ test "CompiledModule.dupe: 모든 할당 지점 OOM 에서 누수 없음 (#3983)
         .fn_map_json = "fm",
         .entry_chain = "ec",
         .shared_ns_decls = &.{
-            .{ .target_path = "p0", .var_name = "v0", .object_literal = "{a:0}" },
-            .{ .target_path = "p1", .var_name = "v1", .object_literal = "{a:1}" },
-            .{ .target_path = "p2", .var_name = "v2", .object_literal = "{a:2}" },
+            .{ .target_path = "p0", .var_name = "v0" },
+            .{ .target_path = "p1", .var_name = "v1" },
+            .{ .target_path = "p2", .var_name = "v2" },
         },
     };
     const Runner = struct {

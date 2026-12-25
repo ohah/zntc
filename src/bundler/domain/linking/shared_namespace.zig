@@ -561,7 +561,7 @@ pub fn ensureSharedNsVar(
 
 /// shared namespace cache 에 declaration-only entry 추가. `getOrCreateSharedNamespaceVar`
 /// 로 청크-glob 한 var name 발급 + ns_inline_list 에 빈 object_literal 로 등록 (실 literal
-/// 은 ns_shared_inline_cache 가 보유, 청크 emit 단계가 정의자 청크 preamble 로 inline).
+/// 은 정의자 청크의 preamble 을 쓸 때 만든다).
 /// 반환값은 var name — caller 가 inner_map 등에 사용.
 fn appendSharedNsInlineEntry(
     self: *const Linker,
@@ -605,36 +605,56 @@ fn getOrCreateSharedNamespaceVar(
     }
     mutable_self.ns_cache_mutex.unlock();
 
-    // shared 경로 — 리터럴은 **정의자 청크**(=target 이 속한 청크) preamble 로 들어간다.
-    // 이 시점(computeCrossChunkLinks/metadata)엔 청크 컨텍스트가 없을 수도 있어 sentinel 키로
-    // 캐시된다. splitting emit 은 appendSharedNamespacePreambleFiltered 가 청크-확정 이름으로
-    // 재빌드하므로 여기 값은 단일 번들 / 증분 persist 용 스냅샷이다 (#4502).
+    // Only the name is needed here. The object is written with the preamble, when the names of its
+    // members are final, and it can hold other namespaces, which can hold this one again.
     const owner = self.getModule(target_mod_idx) orelse return error.MissingWrapperSymbol;
-    const object_literal = try buildInlineObjectStr(self, target_mod_idx, target_mod_idx, 0);
-    errdefer self.allocator.free(object_literal);
     const base_name = try makeSharedNamespaceBaseName(self, target_mod_idx);
     defer self.allocator.free(base_name);
 
     mutable_self.ns_cache_mutex.lock();
     defer mutable_self.ns_cache_mutex.unlock();
 
-    if (self.ns_shared_inline_cache.get(target_mod_idx)) |raced| {
-        const selected = sharedNamespaceEmittedNameLocked(self, raced.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
-        self.allocator.free(object_literal);
-        return selected;
-    }
+    if (self.ns_shared_inline_cache.get(target_mod_idx)) |raced|
+        return sharedNamespaceEmittedNameLocked(self, raced.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
 
     try ensureNsBaseRank(mutable_self);
     const rank = mutable_self.ns_base_rank.get(target_mod_idx) orelse 0;
     const fresh = try makeUniqueSharedNsVarNameLocked(mutable_self, base_name, rank, seen_exports, holder_reservations, owner.path);
     errdefer self.allocator.free(fresh);
-    try publishSharedNamespace(mutable_self, target_mod_idx, fresh, object_literal);
+    try publishSharedNamespace(mutable_self, target_mod_idx, fresh);
     return fresh;
 }
 
+/// The namespaces that are members of the namespace of `target`, as far as they are objects of the
+/// same file. Their variables have to be declared next to it.
+fn declareNestedNamespaces(self: *const Linker, target: u32) WrapperNameError!void {
+    var exports: std.ArrayList(NsExportPair) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(self.allocator);
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(self.allocator);
+    defer {
+        for (exports.items) |pair| if (pair.owned) self.allocator.free(pair.local);
+        exports.deinit(self.allocator);
+    }
+    try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target)), 0);
+    for (exports.items) |pair| if (nestedNamespace(self, target, pair)) |nested| {
+        _ = try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)));
+    };
+}
+
+/// The module whose shared object the member `pair` is, for an object that is written in the file
+/// of `emitter`.
+fn nestedNamespace(self: *const Linker, emitter: u32, pair: NsExportPair) ?u32 {
+    const target = pair.ns_target_mod orelse return null;
+    const module = self.getModule(target) orelse return null;
+    if (module.wrap_kind == .cjs or !self.useSharedNsInline(target) or self.chunkOfModule(emitter) != self.chunkOfModule(target)) return null;
+    return target;
+}
+
 /// Caller holds ns_cache_mutex and has checked the exact target cache miss.
-/// Ownership moves only on success; the caller retains both strings on error.
-fn publishSharedNamespace(self: *Linker, target: u32, name: []const u8, object: []const u8) WrapperNameError!void {
+/// Ownership moves only on success; the caller retains the name on error.
+fn publishSharedNamespace(self: *Linker, target: u32, name: []const u8) WrapperNameError!void {
     const output = @import("../emission/codegen_output_domain.zig");
     const actual = self.getModule(target) orelse return error.MissingWrapperSymbol;
     if (!try validOutputBindingName(self.allocator, name)) return error.MissingWrapperSymbol;
@@ -666,7 +686,7 @@ fn publishSharedNamespace(self: *Linker, target: u32, name: []const u8, object: 
     // together only after every fallible allocation has completed.
     self.ns_shared_var_names.putAssumeCapacity(name, {});
     self.ns_shared_inline_order.appendAssumeCapacity(target);
-    self.ns_shared_inline_cache.putAssumeCapacity(target, .{ .var_name = name, .object_literal = object, .output_ref = reference });
+    self.ns_shared_inline_cache.putAssumeCapacity(target, .{ .var_name = name, .output_ref = reference });
 }
 
 fn validOutputBindingName(a: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!bool {
@@ -699,6 +719,15 @@ pub fn appendSharedNamespacePreambleFiltered(
     out: *std.ArrayList(u8),
     target_filter: ?*const std.AutoHashMapUnmanaged(u32, void),
 ) WrapperNameError!void {
+    var declared: usize = 0;
+    while (true) : (declared += 1) {
+        @constCast(self).ns_cache_mutex.lock();
+        const target = if (declared < self.ns_shared_inline_order.items.len) self.ns_shared_inline_order.items[declared] else null;
+        @constCast(self).ns_cache_mutex.unlock();
+        const outer = target orelse break;
+        if (target_filter) |filter| if (!filter.contains(outer)) continue;
+        try declareNestedNamespaces(self, outer);
+    }
     const sorted_targets = copy: {
         @constCast(self).ns_cache_mutex.lock();
         defer @constCast(self).ns_cache_mutex.unlock();
@@ -730,24 +759,13 @@ pub fn appendSharedNamespacePreambleFiltered(
         }
         const entry = sharedNamespaceEntrySnapshot(self, target_mod_idx) orelse return error.MissingWrapperSymbol;
         const shared_var_name = self.sharedNamespaceEmittedName(entry.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
-        // (#4101 / #4502) `entry.object_literal` 은 청크·rename 확정 *전*(computeCrossChunkLinks 의
-        // ensureSharedNsVar)에 frozen 됐다 — getter 본문이 미-deconflict 원본 이름이다.
-        // splitting emit(=`module_to_chunk` 세팅)에서는 이 리터럴이 **정의자 청크**(target 의 청크)
-        // preamble 로 들어가고, 호출 시점은 그 청크의 `computeRenamesForModules` *이후* 다(emit
-        // 루프가 그렇게 배치, chunks.zig 의 ns preamble insert 참조). 따라서 여기서 emitter=target
-        // 으로 재빌드하면 getter 가 (같은 청크 선언 → 확정된 chunk-local 이름 / 다른 청크 선언 →
-        // cross-chunk 전역 공개명) 을 정확히 고른다. 결과는 `(청크, target)` 키로 캐시되므로 청크당
-        // 1회. 단일 번들/preserve_modules(청크 컨텍스트 없음)는 frozen 유지 → byte-identical.
-        // OOM 시 frozen fallback (`rebuilt == null`).
-        const rebuilt: ?[]const u8 = if (self.module_to_chunk != null)
-            buildInlineObjectStr(self, target_mod_idx, target_mod_idx, 0) catch |err| switch (err) {
-                error.OutOfMemory => null,
-                else => return err,
-            }
-        else
-            null;
-        defer if (rebuilt) |r| self.allocator.free(r);
-        const obj_literal = rebuilt orelse entry.object_literal;
+        // (#4101 / #4502) splitting 에서 이 리터럴은 **정의자 청크**(target 의 청크) preamble 로 들어가고,
+        // 호출 시점은 그 청크의 `computeRenamesForModules` *이후* 다(emit 루프가 그렇게 배치, chunks.zig 의
+        // ns preamble insert 참조). 따라서 emitter=target 으로 만들면 getter 가 (같은 청크 선언 → 확정된
+        // chunk-local 이름 / 다른 청크 선언 → cross-chunk 전역 공개명) 을 정확히 고른다. 결과는
+        // `(청크, target)` 키로 캐시되므로 청크당 1회.
+        const obj_literal = try buildInlineObjectStr(self, target_mod_idx, target_mod_idx, 0);
+        defer self.allocator.free(obj_literal);
         if (self.minify_whitespace) {
             if (try tryRewriteGetterObjToArrowExport(self.allocator, obj_literal)) |arrow_map| {
                 defer self.allocator.free(arrow_map);
@@ -782,12 +800,11 @@ pub fn appendSharedNamespacePreambleFiltered(
         // (~9 exports 부터 helper 패턴이 더 짧음). 어느 라이브러리에서 격차가 큰지
         // 식별용 — export count 는 `get ` prefix 개수로 근사.
         if (self.graph.runtime.trace.enabled(.ns_inline_audit)) {
-            const literal = obj_literal;
-            const export_count = std.mem.count(u8, literal, "get ");
+            const export_count = std.mem.count(u8, obj_literal, "get ");
             self.graph.runtime.trace.print(.ns_inline_audit, "  - {s}: exports={d} bytes={d}\n", .{
                 shared_var_name,
                 export_count,
-                literal.len,
+                obj_literal.len,
             });
         }
     }
@@ -906,24 +923,20 @@ pub fn restoreSharedNamespaceDecls(self: *const Linker, decls: []const CompiledM
 
         const owned_var = try self.allocator.dupe(u8, decl.var_name);
         errdefer self.allocator.free(owned_var);
-        const owned_obj = try self.allocator.dupe(u8, decl.object_literal);
-        errdefer self.allocator.free(owned_obj);
 
         mutable_self.ns_cache_mutex.lock();
         defer mutable_self.ns_cache_mutex.unlock();
         if (self.ns_shared_inline_cache.get(target_mod_idx) != null) {
             self.allocator.free(owned_var);
-            self.allocator.free(owned_obj);
             continue;
         }
         if (self.ns_shared_var_names.contains(owned_var)) {
             self.allocator.free(owned_var);
-            self.allocator.free(owned_obj);
             continue;
         }
         // The winning cached declaration is an output-template input. Its
         // actual target gets a registered output ref; no source SID is healed.
-        try publishSharedNamespace(mutable_self, target_mod_idx, owned_var, owned_obj);
+        try publishSharedNamespace(mutable_self, target_mod_idx, owned_var);
     }
 }
 
@@ -937,7 +950,6 @@ pub fn collectSharedNamespaceDecls(
         for (decls.items) |d| {
             allocator.free(d.target_path);
             allocator.free(d.var_name);
-            allocator.free(d.object_literal);
         }
         decls.deinit(allocator);
     }
@@ -954,7 +966,6 @@ pub fn collectSharedNamespaceDecls(
         @constCast(self).ns_cache_mutex.lock();
         const shared_copy = if (self.ns_shared_inline_cache.get(target_mod_idx)) |shared| SharedNsInline{
             .var_name = shared.var_name,
-            .object_literal = shared.object_literal,
             .output_ref = shared.output_ref,
         } else null;
         @constCast(self).ns_cache_mutex.unlock();
@@ -965,13 +976,10 @@ pub fn collectSharedNamespaceDecls(
         const emitted_name = self.sharedNamespaceEmittedName(shared.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
         const var_name = try allocator.dupe(u8, emitted_name);
         errdefer allocator.free(var_name);
-        const object_literal = try allocator.dupe(u8, shared.object_literal);
-        errdefer allocator.free(object_literal);
 
         try decls.append(allocator, .{
             .target_path = target_path,
             .var_name = var_name,
-            .object_literal = object_literal,
         });
     }
 
@@ -1298,8 +1306,21 @@ pub fn buildInlineObjectStr(
         if (!first) try buf.appendSlice(self.allocator, list_sep);
         first = false;
         const needs_quote = needsPropertyQuoteForExport(exp.exported);
+        if (nestedNamespace(self, emitter_mod_idx, exp)) |nested| {
+            try buf.appendSlice(self.allocator, "get ");
+            try appendNamespaceKey(self.allocator, &buf, exp.exported, needs_quote, false);
+            try buf.appendSlice(self.allocator, get_open);
+            try buf.appendSlice(self.allocator, try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested))));
+            try buf.appendSlice(self.allocator, get_close);
+            continue;
+        }
+        // `import * as ns; export { ns }` of a CommonJS file has a variable of its own.
+        const imported: ?u32 = if (exp.ns_target_mod) |inner|
+            if (self.getModule(inner)) |module| (if (module.wrap_kind == .cjs) null else inner) else null
+        else
+            null;
         // export * as ns 패턴이면 재귀 인라인 (값으로 참조)
-        if (ns_re_exports.get(exp.exported)) |src_mod| {
+        if (ns_re_exports.get(exp.exported) orelse imported) |src_mod| {
             try appendNamespaceKey(self.allocator, &buf, exp.exported, needs_quote, true);
             try buf.appendSlice(self.allocator, colon_sep);
             // (#3975) `export * as inner from <CJS>`: CJS 멤버는 정적 열거 불가 →
@@ -1715,9 +1736,7 @@ test "namespace holder hygiene shared publication rolls back every allocation fa
             const name = try alloc.dupe(u8, "first_namespace");
             var first_owned = false;
             defer if (!first_owned) alloc.free(name);
-            const object = try alloc.dupe(u8, "{value:1}");
-            defer if (!first_owned) alloc.free(object);
-            publishSharedNamespace(&linker, one, name, object) catch |err| {
+            publishSharedNamespace(&linker, one, name) catch |err| {
                 try std.testing.expectEqual(@as(usize, 0), linker.ns_shared_var_names.count());
                 try std.testing.expectEqual(@as(usize, 0), linker.ns_shared_inline_order.items.len);
                 try std.testing.expectEqual(@as(usize, 0), linker.ns_shared_inline_cache.count());
@@ -1727,15 +1746,12 @@ test "namespace holder hygiene shared publication rolls back every allocation fa
             const next_name = try alloc.dupe(u8, "second_namespace");
             var second_owned = false;
             defer if (!second_owned) alloc.free(next_name);
-            const next_object = try alloc.dupe(u8, "{value:2}");
-            defer if (!second_owned) alloc.free(next_object);
-            publishSharedNamespace(&linker, two, next_name, next_object) catch |err| {
+            publishSharedNamespace(&linker, two, next_name) catch |err| {
                 try std.testing.expectEqual(@as(usize, 1), linker.ns_shared_var_names.count());
                 try std.testing.expectEqual(@as(usize, 1), linker.ns_shared_inline_order.items.len);
                 try std.testing.expectEqual(@as(usize, 1), linker.ns_shared_inline_cache.count());
                 const prior = linker.ns_shared_inline_cache.get(one).?;
                 try std.testing.expect(prior.var_name.ptr == name.ptr);
-                try std.testing.expect(prior.object_literal.ptr == object.ptr);
                 return err;
             };
             second_owned = true;
@@ -1766,9 +1782,7 @@ test "shared namespace output graphless publication keeps both source domains ab
     var published = false;
     const name = try a.dupe(u8, "raw_namespace");
     defer if (!published) a.free(name);
-    const object = try a.dupe(u8, "{value:3}");
-    defer if (!published) a.free(object);
-    try publishSharedNamespace(&linker, index.toU32(), name, object);
+    try publishSharedNamespace(&linker, index.toU32(), name);
     published = true;
     const reference = linker.sharedNamespaceOutputRef(index).?;
     try std.testing.expectEqual(module.codegen_output_owner, reference.owner);
