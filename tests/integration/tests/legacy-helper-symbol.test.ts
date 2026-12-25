@@ -1222,8 +1222,8 @@ try { f(); } catch (error) { console.log(${sourceName}, error instanceof Referen
 
       const code = readFileSync(output, 'utf8');
       const emittedHelper = minify
-        ? code.match(/var (\$td[a-zA-Z0-9_$]*) = \(function\(/)?.[1]
-        : code.match(/var (__tdz\d*) = \(function\(/)?.[1];
+        ? code.match(/var (\$td[a-zA-Z0-9_$]*)=function\(name,value,/)?.[1]
+        : code.match(/var (__tdz\d*) = function\(name, value, /)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
       expect(code).toContain(`${emittedHelper}("b")`);
