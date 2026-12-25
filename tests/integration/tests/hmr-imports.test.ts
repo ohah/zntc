@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import {
@@ -70,13 +70,19 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
     /** As if the page had been loaded while nothing imported the file. */
     forget: (id: string) => runInContext(`delete __zntc_modules['${id}']`, page),
     /**
-     * Saves a file, applies the update and returns what went wrong. The modules in `accept` take
-     * their own updates, as React components do whenever they run. Without it all of them do.
+     * Saves or deletes a file, applies the update and returns what went wrong. The modules in
+     * `accept` take their own updates, as React components do whenever they run. Without it all of
+     * them do.
      */
-    async edit(name: string, text: string, { otherModules = false, accept = [] as string[] } = {}) {
+    async edit(
+      name: string,
+      text: string | null,
+      { otherModules = false, accept = [] as string[] } = {},
+    ) {
       problems.length = 0;
       next = Promise.withResolvers();
-      writeFileSync(join(dir, name), text);
+      if (text === null) unlinkSync(join(dir, name));
+      else writeFileSync(join(dir, name), text);
       const event = await next.promise;
       expect([event.success, event.errors ?? [], event.graphChanged ?? false]).toEqual([
         true,
@@ -277,6 +283,23 @@ describe.each([
     expect(app.show()).toBe(shown('ONE+own+two', 'ONE'));
     expect(await app.edit('barrel.js', barrel('OWN'), saved)).toEqual([]);
     expect(app.show()).toBe(shown('ONE+OWN+two', 'ONE', 'OWN'));
+  }, 30000);
+
+  test('a file behind a barrel gets another ending', async () => {
+    const files = {
+      'main.js': "import './user';",
+      'leaf.js': "export const one = 'js';",
+      'barrel.js': "export * from './leaf';",
+      'user.js': `import * as all from './barrel'; import { one } from './barrel';
+        globalThis.show = () => [one, all.one].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('js js');
+    // The barrel exports the same names, but it reads them from another module.
+    app.write('leaf.ts', "export const one: string = 'ts';");
+    const renamed = { accept: ['user.js'], otherModules: true };
+    expect(await app.edit('leaf.js', null, renamed)).toEqual([]);
+    expect(app.show()).toBe('ts ts');
   }, 30000);
 
   test('new and dropped files do not start the app over', async () => {
