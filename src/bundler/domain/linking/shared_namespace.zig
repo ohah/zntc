@@ -1152,7 +1152,7 @@ fn makeUniqueSharedNsVarNameLocked(
         !(if (reservations) |r| r.contains(candidate) else false)) return candidate;
 
     self.allocator.free(candidate);
-    const owner_name = try @import("../symbol/namespace_holder_reservations.zig").sharedOwnerBase(self.allocator, owner_path);
+    const owner_name = try @import("../symbol/namespace_holder_reservations.zig").sharedOwnerBase(self.allocator, self.graph.entry_dir, owner_path);
     defer self.allocator.free(owner_name);
     var suffix: usize = 1;
     while (true) : (suffix += 1) {
@@ -1677,7 +1677,9 @@ test "#3966: target 자체 export 와 동명 충돌 시 결정적 증가" {
 
     const got = try makeUniqueSharedNsVarNameLocked(&linker, "x", 0, &seen, null, "/x.mjs");
     defer a.free(got);
-    try std.testing.expectEqualStrings("_zntc_shared_p2f782e6d6a73", got);
+    const owner = try @import("../symbol/namespace_holder_reservations.zig").sharedOwnerBase(a, graph.entry_dir, "/x.mjs");
+    defer a.free(owner);
+    try std.testing.expectEqualStrings(owner, got);
 }
 
 test "namespace holder hygiene shared publication rolls back every allocation failure" {

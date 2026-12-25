@@ -152,6 +152,7 @@ test {
 
     // test files
     _ = @import("tests/bundler_test.zig");
+    _ = @import("domain/symbol/build_path.zig");
     _ = @import("domain/linking/statement_owner_projection.zig"); // erased declaration coordinate regressions
     _ = @import("domain/emission/runtime/runtime_interop_ast.zig");
     _ = @import("domain/emission/runtime/interop_callsite.zig");

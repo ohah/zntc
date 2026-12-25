@@ -315,7 +315,7 @@ pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !vo
         if (registry_read) {
             if (!@import("legacy_initialization_registry.zig").usesRegistry(graph, provider) or receipt.registry_helper.isNone() or receipt.flag_local != receipt.helper_local) return error.InvalidLexicalInitializationRead;
             const registry = @import("legacy_initialization_registry.zig");
-            try registry.validateKey(a, tree, receipt.registry_key.?, module, provider, SymbolID.fromRef(receipt.plan.initialized) orelse return error.InvalidLexicalInitializationRead);
+            try registry.validateKey(a, graph.entry_dir, tree, receipt.registry_key.?, module, provider, SymbolID.fromRef(receipt.plan.initialized) orelse return error.InvalidLexicalInitializationRead);
             try registry.validateOperation(tree, receipt.flag, receipt.registry_helper, receipt.registry_key.?.node, null, false);
         } else if (!receipt.registry_helper.isNone()) return error.InvalidLexicalInitializationRead;
         const nodes = [_]NodeIndex{ receipt.value, if (registry_read) receipt.registry_helper else receipt.flag, receipt.helper };

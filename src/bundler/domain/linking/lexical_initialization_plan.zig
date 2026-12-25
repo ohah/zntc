@@ -50,7 +50,7 @@ pub const ReadPlan = struct {
 
 /// The registry key follows an already checked Source flag identity. It never
 /// selects a SymbolId and is not an export of the user's module.
-pub fn registryKey(a: @import("std").mem.Allocator, provider: *const Module, symbol: @import("../symbol/symbol.zig").SymbolID) ![]const u8 {
+pub fn registryKey(a: @import("std").mem.Allocator, root: []const u8, provider: *const Module, symbol: @import("../symbol/symbol.zig").SymbolID) ![]const u8 {
     if (provider.index.isNone() or symbol.module != provider.index or provider.codegen_output_owner == .unassigned or provider.path.len == 0)
         return error.InvalidLexicalInitializationOwner;
     const semantic = provider.semantic orelse return error.InvalidLexicalInitializationOwner;
@@ -61,8 +61,11 @@ pub fn registryKey(a: @import("std").mem.Allocator, provider: *const Module, sym
         !@import("../../../semantic/lexical_initialization.zig").validatePair(semantic.symbols.items, semantic.scopes, @backingInt(source)) or
         semantic.symbols.items[@backingInt(source)].lexical_initialization.flag != symbol.inner) return error.InvalidLexicalInitializationOwner;
     // The helper file can be shared by independent PM builds. Graph-local
-    // module numbers are not a runtime identity domain. The constructor-owned
-    // resolved source path separates those providers; a length prefix keeps
-    // embedded delimiters unambiguous. Canonical module renumbering is irrelevant.
-    return @import("std").fmt.allocPrint(a, "{d}:{s}:{d}", .{ provider.path.len, provider.path, @backingInt(symbol.inner) });
+    // module numbers are not a runtime identity domain. The URL of the output
+    // file separates the builds, and the source path below the entries the
+    // modules of one build; a length prefix keeps embedded delimiters
+    // unambiguous. Canonical module renumbering is irrelevant.
+    const path = try @import("../symbol/build_path.zig").fromRoot(a, root, provider.path);
+    defer a.free(path);
+    return @import("std").fmt.allocPrint(a, "{d}:{s}:{d}", .{ path.len, path, @backingInt(symbol.inner) });
 }

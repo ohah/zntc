@@ -39,7 +39,7 @@ pub fn makeKey(builder: *Builder, provider: *const Module, identity: SymbolID, s
     if (!factory_mode) try @import("legacy_module_identity.zig").ensure(builder, root);
     const a = builder.allocator;
     const tree = builder.ast;
-    const logical = try literal(a, tree, try @import("../linking/lexical_initialization_plan.zig").registryKey(a, provider, identity));
+    const logical = try literal(a, tree, try @import("../linking/lexical_initialization_plan.zig").registryKey(a, builder.graph.entry_dir, provider, identity));
     const path = try literal(a, tree, "");
     var factory: ?Factory = null;
     const url = if (factory_mode) actual_factory: {
@@ -168,7 +168,7 @@ pub fn validateOperation(tree: *const ast.Ast, call_index: NodeIndex, helper: No
     }
 }
 
-pub fn validateKey(a: std.mem.Allocator, tree: *const ast.Ast, key: Key, consumer: *const Module, provider: *const Module, identity: SymbolID) !void {
+pub fn validateKey(a: std.mem.Allocator, root: []const u8, tree: *const ast.Ast, key: Key, consumer: *const Module, provider: *const Module, identity: SymbolID) !void {
     for ([_]NodeIndex{ key.node, key.logical, key.path, key.url, key.mode }) |node| if (node.isNone() or @backingInt(node) >= tree.nodes.items.len) return error.InvalidLexicalInitializationRegistry;
     const array = tree.getNode(key.node);
     if (array.tag != .array_expression or array.data.list.len != 4 or array.data.list.start > tree.extra_data.items.len or tree.extra_data.items.len - array.data.list.start < 4 or
@@ -211,7 +211,7 @@ pub fn validateKey(a: std.mem.Allocator, tree: *const ast.Ast, key: Key, consume
         if (!actual_capture) return error.InvalidLexicalInitializationRegistry;
     }
     if (tree.getNode(key.logical).tag != .string_literal) return error.InvalidLexicalInitializationRegistry;
-    const text = try @import("../linking/lexical_initialization_plan.zig").registryKey(a, provider, identity);
+    const text = try @import("../linking/lexical_initialization_plan.zig").registryKey(a, root, provider, identity);
     var quoted: std.ArrayList(u8) = .empty;
     try @import("../linking/preamble_writer.zig").appendJsStringLiteral(a, &quoted, text);
     if (!std.mem.eql(u8, tree.getText(tree.getNode(key.logical).data.string_ref), quoted.items)) return error.InvalidLexicalInitializationRegistry;
@@ -251,7 +251,7 @@ pub fn validate(graph: anytype, module: *const Module) !void {
             helpers += 1;
         }
         if (helpers != 1) return error.InvalidLexicalInitializationRegistry;
-        try validateKey(module.parse_arena.?.allocator(), tree, receipt.key, module, module, SymbolID.make(module.index, @backingInt(receipt.flag)));
+        try validateKey(module.parse_arena.?.allocator(), graph.entry_dir, tree, receipt.key, module, module, SymbolID.make(module.index, @backingInt(receipt.flag)));
         try validateOperation(tree, receipt.assignment, receipt.helper, receipt.key.node, receipt.original, true);
     }
 }

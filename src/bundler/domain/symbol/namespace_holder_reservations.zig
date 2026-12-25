@@ -9,6 +9,8 @@ pub const NamespaceHolderReservations = struct {
 
     allocator: std.mem.Allocator,
     names: std.StringHashMapUnmanaged(NameRole) = .empty,
+    /// The folder that holds all entries. Holders are named after paths from here.
+    root: []const u8 = "",
     mutex: SpinLock = .{},
 
     pub fn init(allocator: std.mem.Allocator) NamespaceHolderReservations {
@@ -59,6 +61,7 @@ pub const NamespaceHolderReservations = struct {
     }
 
     fn seedInputs(self: *NamespaceHolderReservations, linker: anytype, inputs: enum { every_name, holder_names }) !void {
+        self.root = linker.graph.entry_dir;
         var selected = linker.rename_table.map.valueIterator();
         while (selected.next()) |name| try self.reserveSelected(name.*);
         if (linker.unified_result) |*result| {
@@ -202,7 +205,7 @@ pub const NamespaceHolderReservations = struct {
     pub fn allocate(self: *NamespaceHolderReservations, caller_allocator: std.mem.Allocator, importer: []const u8, target: []const u8) ![]const u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const owner = try ownerBase(caller_allocator, importer, target);
+        const owner = try ownerBase(caller_allocator, self.root, importer, target);
         defer caller_allocator.free(owner);
         var suffix: u32 = 1;
         while (true) : (suffix += 1) {
@@ -223,62 +226,49 @@ pub const NamespaceHolderReservations = struct {
     }
 };
 
-/// Exact canonical graph paths, not module-index numerals or lossy basename IDs.
-/// Distinct owner paths occupy disjoint identifier namespaces without hash collisions.
-pub fn ownerBase(a: std.mem.Allocator, importer: []const u8, target: []const u8) ![]u8 {
-    const text = try a.alloc(u8, "_zntc_ns_m".len + importer.len * 2 + "_t".len + target.len * 2);
-    var at: usize = 0;
-    const hex = "0123456789abcdef";
-    for ("_zntc_ns_m") |c| {
-        text[at] = c;
-        at += 1;
-    }
-    for (importer) |c| {
-        text[at] = hex[c >> 4];
-        text[at + 1] = hex[c & 15];
-        at += 2;
-    }
-    for ("_t") |c| {
-        text[at] = c;
-        at += 1;
-    }
-    for (target) |c| {
-        text[at] = hex[c >> 4];
-        text[at + 1] = hex[c & 15];
-        at += 2;
-    }
-    return text;
+/// The name of the holder for `target` in `importer`: a hash of both paths from `root`. It is
+/// short, stays the same in another folder, and does not depend on the order of the modules.
+/// `allocate` separates owners with the same hash.
+pub fn ownerBase(a: std.mem.Allocator, root: []const u8, importer: []const u8, target: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "_zntc_ns_{x:0>12}", .{try hashPaths(a, root, &.{ importer, target })});
 }
 
 /// Shared collision fallback occupies a family disjoint from every pretty
-/// `{base}_ns[_rank]` name and from every other exact target path.
-pub fn sharedOwnerBase(a: std.mem.Allocator, target: []const u8) ![]u8 {
-    const prefix = "_zntc_shared_p";
-    const text = try a.alloc(u8, prefix.len + target.len * 2);
-    @memcpy(text[0..prefix.len], prefix);
-    const hex = "0123456789abcdef";
-    for (target, 0..) |c, i| {
-        text[prefix.len + i * 2] = hex[c >> 4];
-        text[prefix.len + i * 2 + 1] = hex[c & 15];
+/// `{base}_ns[_rank]` name.
+pub fn sharedOwnerBase(a: std.mem.Allocator, root: []const u8, target: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "_zntc_shared_{x:0>12}", .{try hashPaths(a, root, &.{target})});
+}
+
+fn hashPaths(a: std.mem.Allocator, root: []const u8, paths: []const []const u8) !u48 {
+    var hash = std.hash.Wyhash.init(0);
+    for (paths) |path| {
+        const local = try @import("build_path.zig").fromRoot(a, root, path);
+        defer a.free(local);
+        hash.update(local);
+        hash.update(&.{0});
     }
-    return text;
+    return @truncate(hash.final());
 }
 
 test "namespace holder hygiene reservation owns source and selected names independently" {
     const a = std.testing.allocator;
     var reservations = NamespaceHolderReservations.init(a);
     defer reservations.deinit();
-    const source = try a.dupe(u8, "_zntc_ns_m6d_t74");
+    const base = try ownerBase(a, "", "m", "t");
+    defer a.free(base);
+    const source = try a.dupe(u8, base);
     try reservations.reserve(source);
     @memset(source, 0xaa);
     a.free(source);
-    try reservations.reserve("_zntc_ns_m6d_t74_2"); // independently selected nested output binding
+    const next = try std.fmt.allocPrint(a, "{s}_2", .{base});
+    defer a.free(next);
+    try reservations.reserve(next); // independently selected nested output binding
     const first = try reservations.allocate(a, "m", "t");
     defer a.free(first);
-    try std.testing.expectEqualStrings("_zntc_ns_m6d_t74_3", first);
+    try std.testing.expect(std.mem.startsWith(u8, first, base) and std.mem.endsWith(u8, first, "_3"));
     const second = try reservations.allocate(a, "m", "t");
     defer a.free(second);
-    try std.testing.expectEqualStrings("_zntc_ns_m6d_t74_4", second);
+    try std.testing.expect(std.mem.startsWith(u8, second, base) and std.mem.endsWith(u8, second, "_4"));
     try std.testing.expect(first.ptr != second.ptr);
 }
 
@@ -290,8 +280,12 @@ test "namespace holder hygiene reservation separates allocators and deterministi
     defer first.deinit();
     var reverse = NamespaceHolderReservations.init(arena.allocator());
     defer reverse.deinit();
-    try first.reserve("_zntc_ns_m6d_t74");
-    try reverse.reserve("_zntc_ns_m6d_t74");
+    const base = try ownerBase(caller, "", "m", "t");
+    defer caller.free(base);
+    const other = try ownerBase(caller, "", "n", "t");
+    defer caller.free(other);
+    try first.reserve(base);
+    try reverse.reserve(base);
     const a = try first.allocate(caller, "m", "t");
     defer caller.free(a);
     const b = try first.allocate(caller, "n", "t");
@@ -302,8 +296,8 @@ test "namespace holder hygiene reservation separates allocators and deterministi
     defer caller.free(ra);
     try std.testing.expectEqualStrings(a, ra);
     try std.testing.expectEqualStrings(b, rb);
-    try std.testing.expectEqualStrings("_zntc_ns_m6d_t74_2", a);
-    try std.testing.expectEqualStrings("_zntc_ns_m6e_t74", b);
+    try std.testing.expect(std.mem.startsWith(u8, a, base) and std.mem.endsWith(u8, a, "_2"));
+    try std.testing.expectEqualStrings(other, b);
     try std.testing.expect(a.ptr != ra.ptr);
 }
 
@@ -312,10 +306,12 @@ test "namespace holder hygiene reservation allocation failure retains owned keys
         fn run(a: std.mem.Allocator) !void {
             var reservations = NamespaceHolderReservations.init(a);
             defer reservations.deinit();
-            try reservations.reserve("_zntc_ns_m6d_t74");
+            const base = try ownerBase(a, "", "m", "t");
+            defer a.free(base);
+            try reservations.reserve(base);
             const name = try reservations.allocate(a, "m", "t");
             defer a.free(name);
-            try std.testing.expectEqualStrings("_zntc_ns_m6d_t74_2", name);
+            try std.testing.expect(std.mem.startsWith(u8, name, base) and std.mem.endsWith(u8, name, "_2"));
         }
     }.run, .{});
 }
@@ -355,21 +351,21 @@ test "namespace holder emission fingerprint ignores names no output depends on" 
     try names.reserveSelected("local");
     const selected = names.emissionFingerprint();
     try std.testing.expect(before != selected);
-    for ([_][]const u8{ "dep_ns", "dep_ns_2", "_zntc_ns_m6d_t74", "_zntc_shared_p6d" }) |holder| {
+    for ([_][]const u8{ "dep_ns", "dep_ns_2", "_zntc_ns_0123456789ab", "_zntc_shared_0123456789ab" }) |holder| {
         const previous = names.emissionFingerprint();
         try names.reserve(holder);
         try std.testing.expect(previous != names.emissionFingerprint());
     }
-    const owner = try ownerBase(a, "m", "t");
+    const owner = try ownerBase(a, "", "m", "t");
     defer a.free(owner);
-    const shared = try sharedOwnerBase(a, "t");
+    const shared = try sharedOwnerBase(a, "", "t");
     defer a.free(shared);
     try std.testing.expect(NamespaceHolderReservations.isHolderSpelling(owner) and NamespaceHolderReservations.isHolderSpelling(shared));
 }
 
-test "namespace holder hygiene exact path owner families stay disjoint" {
+test "namespace holder names tell owners apart and do not tell where the project is" {
     const a = std.testing.allocator;
-    const baseline = try ownerBase(a, "/a/entry.mjs", "/x/dep.mjs");
+    const baseline = try ownerBase(a, "/a", "/a/entry.mjs", "/x/dep.mjs");
     defer a.free(baseline);
     const owners = [_][2][]const u8{
         .{ "/b/entry.mjs", "/x/dep.mjs" },
@@ -379,17 +375,19 @@ test "namespace holder hygiene exact path owner families stay disjoint" {
         .{ "/π/entry.mjs", "/😀/dep.mjs" },
     };
     for (owners) |owner| {
-        const other = try ownerBase(a, owner[0], owner[1]);
+        const other = try ownerBase(a, "/a", owner[0], owner[1]);
         defer a.free(other);
         try std.testing.expect(!std.mem.eql(u8, baseline, other));
     }
-    const first = try sharedOwnerBase(a, "/a/dep.mjs");
+    const moved = try ownerBase(a, "/home/me/a", "/home/me/a/entry.mjs", "/home/me/x/dep.mjs");
+    defer a.free(moved);
+    try std.testing.expectEqualStrings(baseline, moved);
+    const first = try sharedOwnerBase(a, "/", "/a/dep.mjs");
     defer a.free(first);
-    const second = try sharedOwnerBase(a, "/b/dep.mjs");
+    const second = try sharedOwnerBase(a, "/", "/b/dep.mjs");
     defer a.free(second);
     try std.testing.expect(!std.mem.eql(u8, first, second));
     try std.testing.expect(std.mem.indexOf(u8, first, "_ns") == null);
-    try std.testing.expect(std.mem.indexOf(u8, first, "_t") == null);
 }
 
 test "namespace holder hygiene input provenance dominates a same-spelled derived name" {

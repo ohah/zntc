@@ -8693,7 +8693,7 @@ test "namespace holder hygiene reserves the actual selected nested binding befor
     }
     const actual_parameter = parameter orelse return error.MissingNamespaceParameter;
     try std.testing.expect(sem.symbols.items[actual_parameter].scope_id.toIndex() > 0);
-    const selected = try @import("../domain/symbol/namespace_holder_reservations.zig").ownerBase(a, module.path, provider.path);
+    const selected = try @import("../domain/symbol/namespace_holder_reservations.zig").ownerBase(a, result.graph.entry_dir, module.path, provider.path);
     defer a.free(selected);
     try result.linker.rename_table.put(a, bundler_symbol.SymbolID.make(importer, actual_parameter), selected);
     try result.linker.nonminify_nested_shadow_modules.put(a, importer.toU32(), {});

@@ -14,7 +14,7 @@ fn run(case: Case, profile: Profile) !void {
     defer std.testing.allocator.free(input_entry);
     const input_dep = try helpers.absPath(&tmp, "dep.mjs");
     defer std.testing.allocator.free(input_dep);
-    const owner = try @import("../../domain/symbol/namespace_holder_reservations.zig").ownerBase(std.testing.allocator, input_entry, input_dep);
+    const owner = try @import("../../domain/symbol/namespace_holder_reservations.zig").ownerBase(std.testing.allocator, std.fs.path.dirname(input_entry).?, input_entry, input_dep);
     defer std.testing.allocator.free(owner);
     const prepared = if (case.owner_placeholder)
         try std.mem.replaceOwned(u8, std.testing.allocator, case.entry, "@HOLDER@", owner)
