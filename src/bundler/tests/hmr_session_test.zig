@@ -205,3 +205,47 @@ test "both versions of the update runtime behave the same" {
     try std.testing.expectEqualStrings(printed[0], printed[1]);
     try std.testing.expect(std.mem.endsWith(u8, printed[0], "ready\nwaited w=w2,late=late\n"));
 }
+
+test "discovering the graph again adds nothing to a CommonJS module that is kept" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "index.js", "import legacy from './legacy';\nimport { steady } from './steady';\nconsole.log(legacy.c, steady());");
+    try writeFile(tmp.dir, "steady.js", "export const steady = () => [0];");
+    try writeFile(tmp.dir, "legacy.js",
+        \\const own = { c: 1 };
+        \\function read(name) { return own[name]; }
+        \\module.exports = { get c() { return read('c'); } };
+    );
+    const entry = try absPath(&tmp, "index.js");
+    defer allocator.free(entry);
+    // A file nobody imports may be one that an import waits for. Without development mode
+    // every save discovers the graph again.
+    for ([_]struct { dev_mode: bool, saved: []const u8 }{
+        .{ .dev_mode = true, .saved = "notes.txt" },
+        .{ .dev_mode = false, .saved = "steady.js" },
+    }) |case| {
+        var session = Session.init(&tmp, &.{entry}, &.{});
+        defer session.ib.deinit();
+        session.ib.options.dev_mode = case.dev_mode;
+        session.ib.options.collect_module_codes = case.dev_mode;
+        try session.start();
+
+        var held: usize = 0;
+        for (0..6) |round| {
+            const source = try std.fmt.allocPrint(allocator, "export const steady = () => [{d}];", .{round + 1});
+            defer allocator.free(source);
+            var result = try session.save(case.saved, source);
+            defer result.deinit(allocator);
+            session.ib.settle(&result, true);
+            const graph = &session.ib.persistent_graph.?;
+            var modules = graph.modulesIterator();
+            const legacy = while (modules.next()) |module| {
+                if (std.mem.endsWith(u8, module.path, "legacy.js")) break module;
+            } else return error.MissingModule;
+            const now = legacy.parse_arena.?.queryCapacity();
+            if (round > 1) try std.testing.expectEqual(held, now);
+            held = now;
+        }
+    }
+}
