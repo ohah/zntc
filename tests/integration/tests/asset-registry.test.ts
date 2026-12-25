@@ -17,7 +17,7 @@ import { readFileSync, writeFileSync, unlinkSync, readdirSync, realpathSync } fr
  * Metro AssetRegistry 호환 출력:
  *   module.exports = require("<registry>").registerAsset({
  *     __packager_asset: true, httpServerLocation, width, height, scales,
- *     hash, name, type, fileSystemLocation
+ *     hash, name, type
  *   })
  */
 
@@ -112,6 +112,9 @@ describe('--asset-registry', () => {
       expect(bundle).toContain('"width": 1');
       expect(bundle).toContain('"height": 1');
       expect(bundle).toContain('"type": "png"');
+      // The folder of the project does not belong in an app, and Metro leaves it out as well.
+      expect(bundle).not.toContain(realpathSync(dir));
+      expect(bundle).not.toContain('fileSystemLocation');
     } finally {
       await cleanup();
     }

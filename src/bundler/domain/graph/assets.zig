@@ -305,7 +305,6 @@ pub fn emitAssetRegistryCall(
     // escapeJsString 은 fast path 에서 input slice 를 borrow 반환 — source 임베드용이라
     // source_alloc lifetime 만 충족하면 됨 (대다수 케이스에 alloc 0).
     const http_loc_esc = try escapeJsString(source_alloc, http_loc_owned);
-    const fs_dir_esc = try escapeJsString(source_alloc, fs_dir_owned);
     const name_esc = try escapeJsString(source_alloc, input.name_without_ext);
     const registry_esc = try escapeJsString(source_alloc, input.registry_path);
 
@@ -330,10 +329,9 @@ pub fn emitAssetRegistryCall(
         \\  "scales": {s},
         \\  "hash": "{s}",
         \\  "name": "{s}",
-        \\  "type": "{s}",
-        \\  "fileSystemLocation": "{s}"
+        \\  "type": "{s}"
         \\}})
-    , .{ registry_esc, http_loc_esc, width, height, scales_str, &hash_hex, name_esc, type_name, fs_dir_esc });
+    , .{ registry_esc, http_loc_esc, width, height, scales_str, &hash_hex, name_esc, type_name });
 
     return .{
         .source = source,
