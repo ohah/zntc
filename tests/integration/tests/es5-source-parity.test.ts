@@ -241,6 +241,20 @@ const cases: Record<string, string> = {
     }
     R([...each()], await later(), kept.map((read) => read()));
   `,
+  'loops with the same variable inside of a loop with functions': `
+    class Other { field = 1; }
+    const kept = [], seen = [], classes = [];
+    let n = 0;
+    while (n++ < 2) {
+      let turn = n; kept.push(() => turn);
+      for (let i = 0; i < 2; i++) { let copy = i; kept.push(() => copy + turn); }
+      for (let i = 5; i < 7; i++) { seen.push(i); }
+      for (const key in { a: 1 }) { let copy = key; classes.push(class { value = copy; }); }
+      for (const key of ['b']) { seen.push(key); }
+      { let key = 'c'; seen.push(key); }
+    }
+    R(kept.map((read) => read()), seen, classes.map((Kept) => new Kept().value));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

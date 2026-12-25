@@ -765,6 +765,8 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         fn bindExtractedBodyVarStorage(self: *Transformer, body: NodeIndex, owner: ScopeId) Transformer.Error!void {
             var stack: std.ArrayList(NodeIndex) = .empty;
             defer stack.deinit(self.allocator);
+            var declared: std.ArrayList(NodeIndex) = .empty;
+            defer declared.deinit(self.allocator);
             try stack.append(self.allocator, body);
             while (stack.pop()) |idx| {
                 if (idx.isNone()) continue;
@@ -773,28 +775,11 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition, .class_declaration, .class_expression => continue,
                     .variable_declaration => {
                         if (self.ast.variableDeclarationKind(node) == .@"var") {
-                            var declared: std.ArrayList(NodeIndex) = .empty;
-                            defer declared.deinit(self.allocator);
                             const start = self.readU32(node.data.extra, 1);
                             const len = self.readU32(node.data.extra, 2);
                             for (0..len) |i| {
                                 const declarator = self.ast.getNode(@fromBackingInt(self.ast.extra_data.items[start + i]));
                                 try collectBindingNodes(self, self.ast.readExtraNode(declarator.data.extra, 0), &declared);
-                            }
-                            for (declared.items) |binding| {
-                                const id = self.getSymbolIdAt(binding) orelse std.debug.panic("extracted body var has no producer SID: node={d} name={s}", .{ @backingInt(binding), self.ast.getText(self.ast.getNode(binding).span) });
-                                const existing = self.semantic_editor.?.symbols.items[id];
-                                if (sharesOutputVar(self, id, owner, binding)) continue;
-                                if (existing.annex_b_alias.state != .lowered or existing.annex_b_alias.variable.isNone() or existing.scope_id != owner)
-                                    try self.relocateOutputSymbolAs(id, owner, binding);
-                                const symbol = &self.semantic_editor.?.symbols.items[id];
-                                symbol.kind = .variable_var;
-                                symbol.decl_flags = symbol.kind.declFlags();
-                                var planned = self.retained_loop_key_cells.valueIterator();
-                                while (planned.next()) |cells| for (cells.*) |*cell| {
-                                    if (cell.capture.symbol_id != null and @backingInt(cell.capture.symbol_id.?) == id)
-                                        cell.capture.owner_scope = owner;
-                                };
                             }
                         }
                     },
@@ -802,6 +787,28 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 }
                 var children = ast_walk.children(self.ast, node);
                 while (children.next()) |child| try stack.append(self.allocator, child);
+            }
+            // The head variable of an inner loop that became a function has no block left to stay
+            // with. It takes the name first, and a block variable of the same name shares it.
+            for ([_]bool{ true, false }) |without_block| {
+                for (declared.items) |binding| {
+                    const id = self.getSymbolIdAt(binding) orelse std.debug.panic("extracted body var has no producer SID: node={d} name={s}", .{ @backingInt(binding), self.ast.getText(self.ast.getNode(binding).span) });
+                    const editor = &self.semantic_editor.?;
+                    const existing = editor.symbols.items[id];
+                    const in_block = !existing.scope_id.isNone() and !editor.scopes.items[existing.scope_id.toIndex()].kind.isVarScope();
+                    if (in_block == without_block) continue;
+                    if (sharesOutputVar(self, id, owner, binding)) continue;
+                    if (existing.annex_b_alias.state != .lowered or existing.annex_b_alias.variable.isNone() or existing.scope_id != owner)
+                        try self.relocateOutputSymbolAs(id, owner, binding);
+                    const symbol = &editor.symbols.items[id];
+                    symbol.kind = .variable_var;
+                    symbol.decl_flags = symbol.kind.declFlags();
+                    var planned = self.retained_loop_key_cells.valueIterator();
+                    while (planned.next()) |cells| for (cells.*) |*cell| {
+                        if (cell.capture.symbol_id != null and @backingInt(cell.capture.symbol_id.?) == id)
+                            cell.capture.owner_scope = owner;
+                    };
+                }
             }
         }
 
