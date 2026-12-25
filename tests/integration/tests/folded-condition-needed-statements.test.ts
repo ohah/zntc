@@ -99,4 +99,39 @@ describe('statements that nobody needs, next to a folded condition', () => {
       });
     }
   }
+
+  // The constant is read in the branch that goes, too. That read was subtracted twice, so the
+  // declaration went while another read still had the name.
+  for (const layout of OUTPUT_LAYOUTS) {
+    test(`a constant in both branches: ${layout.join(' ')}`, async () => {
+      const kinds = Object.entries(CONDITIONS).filter(
+        ([name]) => name !== 'and' && name !== 'none',
+      );
+      const own = Object.fromEntries(
+        kinds.map(([name, condition]) => [
+          `constant_${name}.js`,
+          `const tag_${name} = 'tag';
+const onError = (...args) => \`\${tag_${name}}/error\`;
+export const create = (options = {}) => {
+  const { handler = onError } = options;
+  const check = (value) => { if (value) throw new Error(${condition.replace('2', `\`\${tag_${name}}: 2\``)}); };
+  return () => { check(false); return handler(); };
+};
+function message() { return 'message'; }`,
+        ]),
+      );
+      const created = await createFixture({
+        'package.json': '{"type":"module"}',
+        ...own,
+        'index.js': `${kinds.map(([name]) => `import { create as ${name} } from './constant_${name}.js';`).join('\n')}
+console.log([${kinds.map(([name]) => `${name}()()`).join()}].join());`,
+      });
+      cleanup = created.cleanup;
+      const args = [...DEFINES, '--minify'];
+      const [index] = await buildAndRunEntries(created.dir, ['index.js'], layout, args);
+      const out = readdirSync(created.dir).find((name) => name.startsWith('out-'))!;
+      expect(await undeclaredNames(join(created.dir, out))).toEqual([]);
+      expect(index.trim()).toBe(kinds.map(() => 'tag/error').join());
+    });
+  }
 });

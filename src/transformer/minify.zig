@@ -100,6 +100,8 @@ pub const MinifyCtx = struct {
     /// 비어있으면 `symbols[*].reference_count` 를 그대로 사용 (최초 호출 경로).
     /// `minify()` 진입부에서 scratch 로 할당 → `decrementRefsInExpr` 가 증가.
     ref_deltas: []u32 = &.{},
+    /// The reads that `ref_deltas` counts already, by node.
+    taken_reads: ?*std.DynamicBitSet = null,
     /// Top-level constant inline is a size optimization that can make debug/non-minified
     /// output less readable. Keep it behind minify_syntax.
     allow_top_level_inline: bool = false,
@@ -162,6 +164,17 @@ pub const MinifyCtx = struct {
     }
 
     /// 심볼 id 의 effective reference_count (ref_deltas 적용).
+    /// The read at `node` is gone. Each one counts once, also when an outer fold drops it again.
+    fn takeRead(self: MinifyCtx, node: u32, sid: u32) void {
+        if (sid >= self.ref_deltas.len or self.effectiveRefCount(sid) == 0) return;
+        if (self.taken_reads) |taken| {
+            if (node >= taken.capacity()) taken.resize(node + 1, false) catch return;
+            if (taken.isSet(node)) return;
+            taken.set(node);
+        }
+        self.ref_deltas[sid] += 1;
+    }
+
     inline fn effectiveRefCount(self: MinifyCtx, sid: u32) u32 {
         const base = self.symbols[sid].reference_count;
         if (sid >= self.ref_deltas.len) return base;
@@ -334,32 +347,43 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     // fold pass 들이 var_declaration 을 새로 만들지 않고 paren/empty_statement 만 추가하므로
     // dead-store 탐지 대상은 기존 노드 인덱스로 충분하지만, ast.nodes.items.len 이 커지면
     // 리사이즈가 필요하므로 매 iter 재확인한다.
-    var live_nodes: ?std.DynamicBitSet = null;
-    defer if (live_nodes) |*b| b.deinit();
-    var bfs_queue: std.ArrayList(NodeIndex) = .empty;
-    defer bfs_queue.deinit(scratch);
+    var live_nodes: ?LiveNodes = null;
+    defer if (live_nodes) |*live| live.deinit(scratch);
     if (ctx.hasSemantic() and !root.isNone()) {
-        live_nodes = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null;
+        if (std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null) |set| live_nodes = .{ .set = set };
     }
+    var taken_reads: ?std.DynamicBitSet = if (ctx.hasSemantic()) std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null else null;
+    defer if (taken_reads) |*set| set.deinit();
+    if (taken_reads) |*set| ctx.taken_reads = set;
 
     var i: u32 = 0;
     while (i < max_fixpoint_iterations) : (i += 1) {
         const skip_ptr: ?*const std.DynamicBitSet = if (skip_for_binding) |*b| b else null;
         const protected_ptr: ?*const std.DynamicBitSet = if (protected_sequences) |*b| b else null;
-        const live_ptr: ?*const std.DynamicBitSet = if (live_nodes) |*b| blk: {
-            // 매 iter live set 을 재계산 — fold pass 가 노드 tag 를 바꾸면 도달 가능성이 변한다.
-            // capacity 가 부족하면 resize. DynamicBitSet.resize 가 존재해 재할당 없이 확장 가능.
-            if (b.capacity() < ast.nodes.items.len) {
-                b.resize(ast.nodes.items.len, false) catch break :blk null;
-            } else {
-                clearBitSet(b);
-            }
-            markReachableNodes(ast, root, b, &bfs_queue, scratch);
-            break :blk b;
-        } else null;
+        const live_ptr: ?*LiveNodes = if (live_nodes) |*live| if (live.refresh(ast, root, scratch)) live else null else null;
         if (!runOnce(ast, ctx, skip_ptr, live_ptr, protected_ptr, root, scratch)) break;
     }
 }
+
+/// The nodes that the program still contains. A fold makes some of them unreachable.
+const LiveNodes = struct {
+    set: std.DynamicBitSet,
+    queue: std.ArrayList(NodeIndex) = .empty,
+
+    fn refresh(self: *LiveNodes, ast: *const Ast, root: NodeIndex, scratch: std.mem.Allocator) bool {
+        if (self.set.capacity() < ast.nodes.items.len) {
+            self.set.resize(ast.nodes.items.len, false) catch return false;
+        }
+        clearBitSet(&self.set);
+        markReachableNodes(ast, root, &self.set, &self.queue, scratch);
+        return true;
+    }
+
+    fn deinit(self: *LiveNodes, scratch: std.mem.Allocator) void {
+        self.set.deinit();
+        self.queue.deinit(scratch);
+    }
+};
 
 fn clearBitSet(b: *std.DynamicBitSet) void {
     const len = b.capacity();
@@ -376,12 +400,13 @@ fn runOnce(
     ast: *Ast,
     ctx: MinifyCtx,
     skip_for_binding: ?*const std.DynamicBitSet,
-    live_nodes: ?*const std.DynamicBitSet,
+    live: ?*LiveNodes,
     protected_sequences: ?*const std.DynamicBitSet,
     root: NodeIndex,
     scratch: std.mem.Allocator,
 ) bool {
     var changed = false;
+    const live_nodes: ?*const std.DynamicBitSet = if (live) |known| &known.set else null;
     var hoisted: hoisted_vars.HoistedVars = .{ .scratch = scratch, .root = root };
     defer hoisted.deinit();
     var i: u32 = 0;
@@ -425,6 +450,8 @@ fn runOnce(
         }
     }
     if (ctx.hasSemantic()) {
+        // The reads in a branch that was dropped above must not count for what follows.
+        if (changed) if (live) |known| if (!known.refresh(ast, root, scratch)) return true;
         // 순서 고정 (#1631): inlineSingleUse → inlineTopLevelPrimitiveConstants.
         // 뒤집으면 multi-use inline 이 ref_count 를 0 으로 떨궈 single-use declaration 이
         // 잔존 (e.g. `const kn="["; const out=\`<!--${kn}-->\`;` → `const e="["` 잔존).
@@ -828,9 +855,7 @@ fn decrementRefsVisit(ctx: *DecrementRefsCtx, idx: NodeIndex, node: Node) ast_wa
         const ni = @backingInt(idx);
         if (ni < ctx.mc.symbol_ids.len) {
             if (ctx.mc.symbol_ids[ni]) |sid| {
-                if (sid < ctx.mc.ref_deltas.len and ctx.mc.effectiveRefCount(sid) > 0) {
-                    ctx.mc.ref_deltas[sid] += 1;
-                }
+                ctx.mc.takeRead(ni, sid);
             }
         }
         return .skip_children; // identifier_reference 는 자식 없음
@@ -1338,9 +1363,7 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
                     .span = init_node.span,
                     .data = init_node.data,
                 };
-                if (sym_id < ctx.ref_deltas.len and ctx.effectiveRefCount(sym_id) > 0) {
-                    ctx.ref_deltas[sym_id] += 1;
-                }
+                ctx.takeRead(@intCast(read_i), sym_id);
                 changed.* = true;
             }
         }
