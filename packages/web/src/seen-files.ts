@@ -1,7 +1,7 @@
-import { type Dirent, readdirSync, statSync } from 'node:fs';
+import { type BigIntStats, type Dirent, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-export const stats = (path: string) => {
+export const stats = (path: string): BigIntStats | undefined => {
   try {
     return statSync(path, { bigint: true, throwIfNoEntry: false });
   } catch {
@@ -41,7 +41,7 @@ export class SeenFiles {
    * Where that is not possible, `since` is the time when reading began: the files written
    * after it count as changed.
    */
-  constructor(root: string, ignored: readonly string[], since = Infinity) {
+  constructor(root: string, ignored: readonly string[], since: number = Infinity) {
     this.#root = root;
     this.#ignored = ignored;
     this.#first = new Set(this.allChanged());

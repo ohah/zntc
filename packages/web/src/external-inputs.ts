@@ -85,7 +85,7 @@ export class ExternalInputWatcher {
   }
 
   /** `since` is the time when the application began to read these inputs. */
-  update(inputs: ExternalInputs, since = Infinity): void {
+  update(inputs: ExternalInputs, since: number = Infinity): void {
     if (this.#closed) return;
     this.#inputs = inputs;
     const files = new Set(inputs.files.values());
