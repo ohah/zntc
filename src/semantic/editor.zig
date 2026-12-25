@@ -105,6 +105,26 @@ pub const SemanticEditor = struct {
         helper_scope_map: std.StringHashMapUnmanaged(usize),
         references: []Reference,
         symbol_ids: []?u32,
+
+        /// A copy that is not larger than it has to be, for a graph that was edited elsewhere.
+        /// `allocator` is an arena, which also frees what a failure leaves behind.
+        pub fn clone(self: *const Result, allocator: std.mem.Allocator) error{OutOfMemory}!Result {
+            var copy = self.*;
+            copy.symbols = try .initCapacity(allocator, self.symbols.items.len);
+            copy.symbols.appendSliceAssumeCapacity(self.symbols.items);
+            inline for (@typeInfo(@TypeOf(copy.scope_history)).@"struct".field_names) |name| {
+                const rows = @field(self.scope_history, name);
+                @field(copy.scope_history, name) = try allocator.dupe(std.meta.Elem(@TypeOf(rows)), rows);
+            }
+            copy.scopes = try allocator.dupe(Scope, self.scopes);
+            copy.scope_maps = try allocator.alloc(std.StringHashMapUnmanaged(usize), self.scope_maps.len);
+            for (self.scope_maps, copy.scope_maps) |map, *target| target.* = try map.clone(allocator);
+            copy.references = try allocator.dupe(Reference, self.references);
+            copy.symbol_ids = try allocator.dupe(?u32, self.symbol_ids);
+            inline for (.{ "source_owned_retirements", "scope_owner_map", "node_scope_provenance", "helper_scope_map" }) |name|
+                @field(copy, name) = try @field(self, name).clone(allocator);
+            return copy;
+        }
     };
 
     pub fn init(
@@ -1997,17 +2017,7 @@ pub const SemanticEditor = struct {
     /// All validation/allocation precedes the first edit. Dead scope records
     /// and orphan symbol rows keep their original provenance, never a fake
     /// parent or a replacement scope zero.
-    pub fn captureFunctionRetirementSource(self: *const SemanticEditor, known: KnownUnreachableFunction) Error!*const SourceOwnedFunction {
-        if (known.owner.isNone() or @backingInt(known.owner) >= self.ast.nodes.items.len or
-            known.scope.isNone() or known.scope.toIndex() >= self.scopes.items.len or
-            self.scope_owner_map.get(@backingInt(known.owner)) != @backingInt(known.scope)) return error.InvalidScope;
-        const node = self.ast.getNode(known.owner);
-        if (node.tag != .function_declaration and node.tag != .function_expression and node.tag != .arrow_function_expression) return error.InvalidNode;
-        const slot: u32 = if (node.tag == .arrow_function_expression) 0 else ast_mod.FunctionExtra.params;
-        if (!self.ast.hasExtra(node.data.extra, slot + 1) or
-            self.ast.readExtraNode(node.data.extra, slot) != known.params or
-            self.ast.readExtraNode(node.data.extra, slot + 1) != known.body or
-            self.scope_owner_map.get(@backingInt(known.body)) != (if (known.body_scope.isNone()) @as(?u32, null) else @backingInt(known.body_scope))) return error.InvalidNode;
+    pub fn captureFunctionRetirementSources(self: *const SemanticEditor, functions: []const KnownUnreachableFunction) Error!*const SourceOwnedFunction {
         const source = try self.allocator.create(Ast);
         source.* = try self.ast.cloneForTransformer(self.allocator);
         // Snapshot bytes, rather than assuming equality from a borrowed pointer.
@@ -2017,47 +2027,43 @@ pub const SemanticEditor = struct {
         try graph.importScopeHistory(self.scopeHistoryView());
         try graph.importSourceOwnedRetirements(self.source_owned_retirements);
         graph.node_scope_provenance = try self.node_scope_provenance.clone(self.allocator);
-        const plan = try self.allocator.create(SourceOwnedFunction);
+        return self.borrowFunctionRetirementSources(self.allocator, functions, graph);
+    }
+
+    /// `before` is the graph that this editor was made from, with its tree. The caller leaves
+    /// both as they are until the plan is used.
+    pub fn borrowFunctionRetirementSources(self: *const SemanticEditor, allocator: std.mem.Allocator, functions: []const KnownUnreachableFunction, before: *const SemanticEditor) Error!*const SourceOwnedFunction {
+        if (functions.len == 0) return error.InvalidNode;
+        var subtree: std.ArrayList(u32) = .empty;
+        var visited = try std.DynamicBitSet.initEmpty(allocator, before.ast.nodes.items.len);
+        defer visited.deinit();
+        var owners = try std.DynamicBitSet.initEmpty(allocator, before.ast.nodes.items.len);
+        defer owners.deinit();
+        for (functions) |known| {
+            if (known.owner.isNone() or @backingInt(known.owner) >= before.ast.nodes.items.len or
+                known.scope.isNone() or known.scope.toIndex() >= self.scopes.items.len or
+                self.scope_owner_map.get(@backingInt(known.owner)) != @backingInt(known.scope)) return error.InvalidScope;
+            if (owners.isSet(@backingInt(known.owner))) return error.InvalidNode;
+            owners.set(@backingInt(known.owner));
+            const node = before.ast.getNode(known.owner);
+            if (node.tag != .function_declaration and node.tag != .function_expression and node.tag != .arrow_function_expression) return error.InvalidNode;
+            const slot: u32 = if (node.tag == .arrow_function_expression) 0 else ast_mod.FunctionExtra.params;
+            if (!before.ast.hasExtra(node.data.extra, slot + 1) or
+                before.ast.readExtraNode(node.data.extra, slot) != known.params or before.ast.readExtraNode(node.data.extra, slot + 1) != known.body or
+                self.scope_owner_map.get(@backingInt(known.body)) != (if (known.body_scope.isNone()) @as(?u32, null) else @backingInt(known.body_scope))) return error.InvalidNode;
+            // Functions may be nested. Selection, made from this unchanged
+            // source after transformation, must be disjoint.
+            try @import("../parser/ast_walk.zig").appendReachable(allocator, before.ast, known.owner, &visited, &subtree);
+        }
+        const plan = try allocator.create(SourceOwnedFunction);
         plan.* = .{
             .domain = self.ast,
             .source_backing = self.ast.source,
-            .source = source,
-            .graph = graph,
-            .functions = try self.allocator.dupe(KnownUnreachableFunction, &.{known}),
-            .subtree = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, source, known.owner),
+            .source = before.ast,
+            .graph = before,
+            .functions = try allocator.dupe(KnownUnreachableFunction, functions),
+            .subtree = try subtree.toOwnedSlice(allocator),
         };
-        return plan;
-    }
-
-    pub fn captureFunctionRetirementSources(self: *const SemanticEditor, functions: []const KnownUnreachableFunction) Error!*const SourceOwnedFunction {
-        if (functions.len == 0) return error.InvalidNode;
-        const first = try self.captureFunctionRetirementSource(functions[0]);
-        var union_nodes: std.ArrayList(u32) = .empty;
-        var membership = try std.DynamicBitSet.initEmpty(self.allocator, self.ast.nodes.items.len);
-        for (functions, 0..) |known, index| {
-            for (functions[0..index]) |previous| if (previous.owner == known.owner) return error.InvalidNode;
-            if (known.owner.isNone() or @backingInt(known.owner) >= self.ast.nodes.items.len or
-                known.scope.isNone() or known.scope.toIndex() >= self.scopes.items.len or
-                self.scope_owner_map.get(@backingInt(known.owner)) != @backingInt(known.scope)) return error.InvalidScope;
-            const node = self.ast.getNode(known.owner);
-            if (node.tag != .function_declaration and node.tag != .function_expression and node.tag != .arrow_function_expression) return error.InvalidNode;
-            const slot: u32 = if (node.tag == .arrow_function_expression) 0 else ast_mod.FunctionExtra.params;
-            if (!self.ast.hasExtra(node.data.extra, slot + 1) or
-                self.ast.readExtraNode(node.data.extra, slot) != known.params or self.ast.readExtraNode(node.data.extra, slot + 1) != known.body or
-                self.scope_owner_map.get(@backingInt(known.body)) != (if (known.body_scope.isNone()) @as(?u32, null) else @backingInt(known.body_scope))) return error.InvalidNode;
-            const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, known.owner);
-            for (nodes) |raw| {
-                // Capture may include nested functions. Selection, made from
-                // this immutable source after transformation, must be disjoint.
-                if (membership.isSet(raw)) continue;
-                membership.set(raw);
-                try union_nodes.append(self.allocator, raw);
-            }
-        }
-        const plan = try self.allocator.create(SourceOwnedFunction);
-        plan.* = first.*;
-        plan.functions = try self.allocator.dupe(KnownUnreachableFunction, functions);
-        plan.subtree = try union_nodes.toOwnedSlice(self.allocator);
         return plan;
     }
 

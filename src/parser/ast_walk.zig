@@ -726,6 +726,20 @@ pub fn collectReachableSourceNodeIndicesFrom(allocator: std.mem.Allocator, ast: 
     return collectReachable(allocator, ast, root_idx, .with_decorators);
 }
 
+/// Appends what is reachable from `root_idx` and not in `visited` yet, in the same order as
+/// `collectReachableNodeIndicesFrom`. Several roots cost one walk, also when they are nested.
+pub fn appendReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32)) !void {
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root_idx);
+    while (stack.pop()) |idx| {
+        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len or visited.isSet(@backingInt(idx))) continue;
+        visited.set(@backingInt(idx));
+        try result.append(allocator, @backingInt(idx));
+        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], &stack);
+    }
+}
+
 /// The decorator list of a class, member or parameter; empty for other nodes.
 fn decoratorList(ast: *const Ast, node: Node) []const u32 {
     const start_offset: u32, const len_offset: u32 = switch (node.tag) {
@@ -1010,4 +1024,25 @@ test "a node map answers like a hash map, also when it has to grow" {
         try std.testing.expectEqual(expected.get(entry.key_ptr.*).?, entry.value_ptr.*);
         last = entry.key_ptr.*;
     }
+}
+
+test "appendReachable walks nested roots once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, "function outer(x) { return function inner(y) { return x + y; }; }");
+    var parser = @import("parser.zig").Parser.init(a, &scanner);
+    const root = try parser.parse();
+    const whole = try collectReachableNodeIndicesFrom(a, &parser.ast, root);
+    var inner: NodeIndex = .none;
+    for (whole) |raw| if (parser.ast.nodes.items[raw].tag == .function_expression) {
+        inner = @fromBackingInt(raw);
+    };
+    try std.testing.expect(!inner.isNone());
+    var visited = try std.DynamicBitSet.initEmpty(a, parser.ast.nodes.items.len);
+    var nodes: std.ArrayList(u32) = .empty;
+    try appendReachable(a, &parser.ast, root, &visited, &nodes);
+    try std.testing.expectEqualSlices(u32, whole, nodes.items);
+    try appendReachable(a, &parser.ast, inner, &visited, &nodes);
+    try std.testing.expectEqual(whole.len, nodes.items.len);
 }

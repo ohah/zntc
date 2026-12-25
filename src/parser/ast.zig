@@ -1303,6 +1303,24 @@ pub const Ast = struct {
         return copy;
     }
 
+    /// Takes back every change since `copy` was made with `cloneForOutput`. The lists of a tree
+    /// only grow, so there is room for what they held.
+    pub fn restore(self: *Ast, copy: *const Ast) void {
+        var restored = copy.*;
+        restored.allocator = self.allocator;
+        restored.type_only_binding_names = self.type_only_binding_names;
+        inline for (.{ "nodes", "extra_data", "string_table", "preserve_lexical_declaration_indices" }) |name| {
+            @field(restored, name) = @field(self, name);
+            @field(restored, name).clearRetainingCapacity();
+            @field(restored, name).appendSliceAssumeCapacity(@field(copy, name).items);
+        }
+        restored.string_interns = self.string_interns;
+        restored.string_interns.clearRetainingCapacity();
+        self.* = restored;
+        var spans = copy.string_interns.keyIterator();
+        while (spans.next()) |span| self.string_interns.putAssumeCapacityContext(span.*, {}, .{ .table = &self.string_table });
+    }
+
     /// Those passes add little, so a small reserve keeps the lists from being copied again.
     fn copyWithRoom(comptime T: type, allocator: std.mem.Allocator, items: []const T) !std.ArrayList(T) {
         var list: std.ArrayList(T) = try .initCapacity(allocator, items.len + items.len / 8 + 16);
@@ -2232,3 +2250,36 @@ pub const VariableDeclarationKind = enum(u32) {
         return self == .using or self == .await_using;
     }
 };
+
+test "restore takes back every change since the copy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ast = Ast.init(a, "");
+    const name = try ast.addString("before");
+    const leaf = try ast.addNode(.{ .tag = .identifier_reference, .span = name, .data = .{ .string_ref = name } });
+    const list = try ast.addNodeList(&.{leaf});
+    const root = try ast.addNode(.{ .tag = .program, .span = name, .data = .{ .list = list } });
+    ast.transformed_root = root;
+
+    var other = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const copy = try ast.cloneForOutput(other.allocator());
+    ast.nodes.items[@backingInt(leaf)].tag = .null_literal;
+    ast.extra_data.items[list.start] = @backingInt(root);
+    for (0..200) |i| {
+        const added = try ast.addString(try std.fmt.allocPrint(a, "added{d}", .{i}));
+        _ = try ast.addNodeList(&.{try ast.addNode(.{ .tag = .identifier_reference, .span = added, .data = .{ .string_ref = added } })});
+    }
+    ast.transformed_root = leaf;
+    ast.restore(&copy);
+    other.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), ast.nodes.items.len);
+    try std.testing.expectEqual(Node.Tag.identifier_reference, ast.getNode(leaf).tag);
+    try std.testing.expectEqualSlices(u32, &.{@backingInt(leaf)}, ast.extra_data.items[list.start..][0..list.len]);
+    try std.testing.expectEqualStrings("before", ast.string_table.items);
+    try std.testing.expectEqual(@as(?NodeIndex, root), ast.transformed_root);
+    // The names that are left are still shared, and a name that is gone is not.
+    try std.testing.expectEqual(name, try ast.addString("before"));
+    try std.testing.expectEqualStrings("added7", ast.getText(try ast.addString("added7")));
+}

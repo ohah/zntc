@@ -19215,27 +19215,34 @@ const PreparedGenericPrepass = struct {
     source_alias_rows: ?[]const bundler_symbol.Alias,
     candidate: Module,
 
-    fn init(module: *Module, allocator: std.mem.Allocator) !PreparedGenericPrepass {
+    /// With `copies` the source is copied, so that `isCurrent` finds an edit of the installed
+    /// module. Without, the snapshots keep its headers and share what is behind them.
+    fn init(module: *Module, allocator: std.mem.Allocator, copies: ?std.mem.Allocator) !PreparedGenericPrepass {
         const ast = if (module.ast) |*value| value else return error.MissingAst;
         const semantic = if (module.semantic) |*value| value else return error.MissingSemantic;
         for (module.export_bindings) |binding| _ = try module.ordinaryQuotedExportLiteral(binding);
         const source_header = snapshotTransformModule(module);
-        var source_ast_snapshot = try ast_mod.Ast.cloneForTransformer(ast, allocator);
-        source_ast_snapshot.type_only_binding_names = try ast.type_only_binding_names.clone(allocator);
-        const source_semantic_snapshot = try cloneGenericPrepassSemantic(allocator, semantic, ast);
-        const source_import_records = try allocator.dupe(ImportRecord, module.import_records);
-        const source_import_bindings = try allocator.dupe(ImportBinding, module.import_bindings);
-        const source_export_bindings = try allocator.dupe(ExportBinding, module.export_bindings);
-        const source_exported_names = try allocator.dupe([]const u8, module.exported_names);
-        const source_ts_type_export_names = try module.ts_type_export_names.clone(allocator);
-        const source_export_index_by_name: ?std.StringHashMapUnmanaged(u32) = if (module.export_index_by_name) |index|
-            try index.clone(allocator)
-        else
-            null;
-        const source_alias_rows: ?[]const bundler_symbol.Alias = if (module.alias_table) |table|
-            try allocator.dupe(bundler_symbol.Alias, table.aliases.items)
-        else
-            null;
+        var source_ast_snapshot = ast.*;
+        var source_semantic_snapshot = semantic.*;
+        var source_import_records = module.import_records;
+        var source_import_bindings: []const ImportBinding = module.import_bindings;
+        var source_export_bindings: []const ExportBinding = module.export_bindings;
+        var source_exported_names = module.exported_names;
+        var source_ts_type_export_names = module.ts_type_export_names;
+        var source_export_index_by_name = module.export_index_by_name;
+        var source_alias_rows: ?[]const bundler_symbol.Alias = if (module.alias_table) |table| table.aliases.items else null;
+        if (copies) |detached| {
+            source_ast_snapshot = try ast_mod.Ast.cloneForTransformer(ast, detached);
+            source_ast_snapshot.type_only_binding_names = try ast.type_only_binding_names.clone(detached);
+            source_semantic_snapshot = try cloneGenericPrepassSemantic(detached, semantic, ast);
+            source_import_records = try detached.dupe(ImportRecord, module.import_records);
+            source_import_bindings = try detached.dupe(ImportBinding, module.import_bindings);
+            source_export_bindings = try detached.dupe(ExportBinding, module.export_bindings);
+            source_exported_names = try detached.dupe([]const u8, module.exported_names);
+            source_ts_type_export_names = try module.ts_type_export_names.clone(detached);
+            if (module.export_index_by_name) |index| source_export_index_by_name = try index.clone(detached);
+            if (source_alias_rows) |rows| source_alias_rows = try detached.dupe(bundler_symbol.Alias, rows);
+        }
         var candidate = source_header;
         candidate.export_bindings = try allocator.dupe(ExportBinding, module.export_bindings);
         candidate.semantic = try cloneGenericPrepassSemantic(allocator, semantic, ast);
@@ -19350,7 +19357,7 @@ test "generic prepass staging detaches mutable graph state and aborts without so
 
     _ = try module.ast.?.addString("snapshot-marker");
     try module.ast.?.type_only_binding_names.put(parse_allocator, "ErasedType", {});
-    var prepared = try PreparedGenericPrepass.init(&module, parse_allocator);
+    var prepared = try PreparedGenericPrepass.init(&module, parse_allocator, parse_allocator);
     defer prepared.discard(graph_allocator);
     try std.testing.expect(try prepared.isCurrent(parse_allocator));
     try std.testing.expect(prepared.candidate.semantic.?.symbols.items.ptr != module.semantic.?.symbols.items.ptr);
@@ -20265,7 +20272,7 @@ test "generic prepass rejects unsafe static eval without publishing a partial ca
         defer graph.deinit();
         graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2015);
 
-        var source_snapshot = try PreparedGenericPrepass.init(&module, parse_allocator);
+        var source_snapshot = try PreparedGenericPrepass.init(&module, parse_allocator, parse_allocator);
         defer source_snapshot.discard(std.testing.allocator);
         profile.resetForTest();
         defer profile.resetForTest();
@@ -20705,7 +20712,7 @@ test "three prepared publishers keep real graph roles and edge backing" {
         try expectPreparedModuleGraphRoles(source, static_target, dynamic_target, expected_roles);
     }
 
-    var generic = try PreparedGenericPrepass.init(source, arena_alloc);
+    var generic = try PreparedGenericPrepass.init(source, arena_alloc, arena_alloc);
     defer generic.discard(allocator);
     const generic_ast_backing = generic.candidate.ast.?.nodes.items.ptr;
     try generic.candidate.semantic.?.numeric_const_texts.put(arena_alloc, 77, "generic-candidate");
@@ -20797,7 +20804,7 @@ test "generic publication preserves graph edges added after candidate capture" {
     try graph.modules.append(a, Module.init(importer_index, "consumer.mjs"));
 
     const installed = graph.moduleAtMut(target_index).?;
-    var prepared = try PreparedGenericPrepass.init(installed, arena.allocator());
+    var prepared = try PreparedGenericPrepass.init(installed, arena.allocator(), arena.allocator());
     defer prepared.discard(a);
     try graph.linkDynamicImport(importer_index, target_index);
     try graph.linkDependency(importer_index, target_index);
@@ -20845,7 +20852,7 @@ test "generic prepass transaction publishes a completed isolated candidate" {
     module.export_bindings = try binding_scanner_mod.extractExportBindings(parse_allocator, &module.ast.?, &.{}, &.{});
     const semantic = &module.semantic.?;
     try binding_scanner_mod.populateSyntheticSymbolsWithOwnerScope(&module.alias_table.?, module.index, module.export_bindings, &semantic.symbols, parse_allocator, semantic.scope_maps[0], semantic.symbol_ids, @fromBackingInt(@as(u32, 0)));
-    var prepared = try PreparedGenericPrepass.init(&module, parse_allocator);
+    var prepared = try PreparedGenericPrepass.init(&module, parse_allocator, parse_allocator);
     defer prepared.discard(graph_allocator);
     var candidate_alias_table = AliasTable.init(graph_allocator);
     _ = try candidate_alias_table.declare("published-alias");
@@ -21869,7 +21876,12 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass reached a registered output module", "The early lexical prepass cannot publish into a module with output-owned runtime identities.");
         return;
     }
-    var prepared = PreparedGenericPrepass.init(module, arena_alloc) catch |err| {
+    // What only answers a question. The arena of the module lives as long as the module.
+    var work = std.heap.ArenaAllocator.init(self.allocator);
+    defer work.deinit();
+    // An edit of the installed module is a fault of the compiler. Builds with safety look for it.
+    const verify = std.debug.runtime_safety or self.runtime.flags.debug_symbol_coverage;
+    var prepared = PreparedGenericPrepass.init(module, arena_alloc, if (verify) work.allocator() else null) catch |err| {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass transaction preparation failed", @errorName(err));
         return;
     };
@@ -21879,7 +21891,7 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
     var published_exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
     const source_classes: @import("../../../semantic/class_self_sidecars.zig").Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
     const source_receipt = @import("../../../semantic/class_self_sidecars.zig").Receipt.capture(prepared.source, &prepared.candidate, source_classes);
-    runCandidate(self, &prepared.candidate, source_classes, &source_receipt, arena_alloc, &candidate_completed, &candidate_diagnosed, &published_exact);
+    runCandidate(self, &prepared.candidate, source_classes, &source_receipt, arena_alloc, work.allocator(), &candidate_completed, &candidate_diagnosed, &published_exact);
     if (!candidate_completed) {
         if (!candidate_diagnosed)
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass transaction failed", "The staged transform did not complete; the installed module was left unchanged.");
@@ -21889,7 +21901,7 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass export owner validation failed", @errorName(err));
         return;
     };
-    const source_is_current = prepared.isCurrent(arena_alloc) catch |err| {
+    const source_is_current = if (!verify) true else prepared.isCurrent(work.allocator()) catch |err| {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass source validation failed", @errorName(err));
         return;
     };
@@ -21945,12 +21957,13 @@ fn completeGenericPrepassCandidate(
     pre_transform_scope_count: usize,
     pre_transform_scope_history_event_count: usize,
     arena_alloc: std.mem.Allocator,
+    work: std.mem.Allocator,
     candidate_completed: *bool,
     source_unresolved: *const std.AutoHashMapUnmanaged(u32, void),
     published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport,
 ) void {
     const has_normal_form = genericPreparedOutputHasNormalForm(
-        arena_alloc,
+        work,
         &self.runtime,
         source_classes,
         source_receipt,
@@ -22001,6 +22014,7 @@ fn minifyGenericPrepassGraph(
     transformer: *Transformer,
     root: ast_mod.NodeIndex,
     arena_alloc: std.mem.Allocator,
+    work: std.mem.Allocator,
     tracked_ast_plugin_graph: bool,
     parser_node_count: u32,
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
@@ -22012,24 +22026,11 @@ fn minifyGenericPrepassGraph(
         const SemanticEditor = @import("../../../semantic/editor.zig").SemanticEditor;
         const KnownFunction = @import("../../../semantic/editor.zig").KnownUnreachableFunction;
         // Optional syntax optimization publishes AST and semantic rows together.
-        // Snapshot ownership remains in this call's arena, never in its output.
-        const original_ast = transformer.ast.*;
-        const buffers = try original_ast.cloneForTransformer(arena_alloc);
-        // Preserve every header flag (including TLA/type-only metadata), and
-        // replace only mutable storage before the optimizer touches this AST.
-        var working_ast = original_ast;
-        working_ast.nodes = buffers.nodes;
-        working_ast.extra_data = buffers.extra_data;
-        working_ast.string_table = buffers.string_table;
-        working_ast.string_interns = buffers.string_interns;
-        working_ast.preserve_lexical_declaration_indices = buffers.preserve_lexical_declaration_indices;
-        working_ast.type_only_binding_names = try original_ast.type_only_binding_names.clone(arena_alloc);
-        transformer.ast.* = working_ast;
+        // Everything happens in `work`. The module gets a copy of the result.
+        var original_ast = try transformer.ast.cloneForOutput(work);
         var published = false;
-        defer if (!published) {
-            transformer.ast.* = original_ast;
-        };
-        var editor = SemanticEditor.init(arena_alloc, transformer.ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, transformer.symbol_ids.items, semantic.helper_scope_map) catch |err| switch (err) {
+        defer if (!published) transformer.ast.restore(&original_ast);
+        var editor = SemanticEditor.init(work, transformer.ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, transformer.symbol_ids.items, semantic.helper_scope_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction false,
         };
@@ -22046,7 +22047,7 @@ fn minifyGenericPrepassGraph(
             else => break :minify_transaction false,
         };
         var source_functions: std.ArrayList(KnownFunction) = .empty;
-        const source_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root);
+        const source_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, transformer.ast, root);
         for (source_nodes) |raw| {
             const node = transformer.ast.nodes.items[raw];
             const slot: u32 = switch (node.tag) {
@@ -22056,7 +22057,7 @@ fn minifyGenericPrepassGraph(
             };
             const scope = editor.scope_owner_map.get(raw) orelse continue;
             const body = transformer.ast.readExtraNode(node.data.extra, slot + 1);
-            try source_functions.append(arena_alloc, .{
+            try source_functions.append(work, .{
                 .owner = @fromBackingInt(raw),
                 .scope = @fromBackingInt(scope),
                 .params = transformer.ast.readExtraNode(node.data.extra, slot),
@@ -22064,13 +22065,31 @@ fn minifyGenericPrepassGraph(
                 .body_scope = if (editor.scope_owner_map.get(@backingInt(body))) |value| @fromBackingInt(value) else .none,
             });
         }
-        const retirement = if (source_functions.items.len != 0) editor.captureFunctionRetirementSources(source_functions.items) catch |err| switch (err) {
+        // Until this publishes, the original stays as it is: it is what a refusal goes back to.
+        const before: SemanticEditor = .{
+            .allocator = work,
+            .ast = &original_ast,
+            .symbols = semantic.symbols,
+            .scopes = .fromOwnedSlice(@constCast(semantic.scopes)),
+            .scope_maps = .fromOwnedSlice(@constCast(semantic.scope_maps)),
+            .scope_owner_map = semantic.scope_owner_map,
+            .node_scope_provenance = semantic.node_scope_provenance,
+            .helper_scope_map = semantic.helper_scope_map,
+            .references = .fromOwnedSlice(@constCast(semantic.references)),
+            .symbol_ids = transformer.symbol_ids,
+            .source_owned_retirements = semantic.source_owned_retirements,
+            .scope_history = @import("../../../semantic/scope_frame_history.zig").Recorder.fromHistory(work, semantic.scope_history) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :minify_transaction false,
+            },
+        };
+        const retirement = if (source_functions.items.len != 0) editor.borrowFunctionRetirementSources(work, source_functions.items, &before) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction false,
         } else null;
-        var candidate_origins = try transformer.reference_origin_map.clone(arena_alloc);
-        var candidate_class_self = try transformer.class_self_symbol_map.clone(arena_alloc);
-        var journal = minify_mod.SemanticJournal.init(arena_alloc, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps }) catch |err| switch (err) {
+        var candidate_origins = try transformer.reference_origin_map.clone(work);
+        var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
+        var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidReferenceIdentity,
         };
@@ -22080,7 +22099,7 @@ fn minifyGenericPrepassGraph(
         ctx.symbol_ids_mut = editor.symbol_ids.items;
         ctx.semantic_journal = &journal;
         ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
-        minify_mod.minify(transformer.ast, ctx, arena_alloc, root);
+        minify_mod.minify(transformer.ast, ctx, work, root);
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
         const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
@@ -22089,15 +22108,15 @@ fn minifyGenericPrepassGraph(
         };
         defer journal.freeApplicationReceipt(receipt);
         if (retirement) |plan| {
-            const live_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root);
-            var live = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
+            const live_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, transformer.ast, root);
+            var live = try std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len);
             for (live_nodes) |raw| live.set(raw);
             var selected: std.ArrayList(@import("../../../parser/ast.zig").NodeIndex) = .empty;
-            var selected_nodes = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
+            var selected_nodes = try std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len);
             for (plan.functions) |known| {
                 const raw = @backingInt(known.owner);
                 if (live.isSet(raw) or selected_nodes.isSet(raw)) continue;
-                const closure = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, plan.source, known.owner);
+                const closure = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, plan.source, known.owner);
                 var wholly_dead = true;
                 for (closure) |child| if (live.isSet(child)) {
                     wholly_dead = false;
@@ -22114,7 +22133,7 @@ fn minifyGenericPrepassGraph(
                 // A moved/elided function is consumed by phase 1, never again
                 // as a whole-function retirement from its former source edges.
                 if (transferred) continue;
-                try selected.append(arena_alloc, known.owner);
+                try selected.append(work, known.owner);
                 for (closure) |child| selected_nodes.set(child);
             }
             if (selected.items.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected.items, receipt) catch |err| switch (err) {
@@ -22153,7 +22172,7 @@ fn minifyGenericPrepassGraph(
             var candidate_module = snapshotTransformModule(module);
             candidate_module.ast = transformer.ast.*;
             candidate_module.semantic = candidate_semantic;
-            const helper_ref_nodes = transformer.ownedHelperRefNodes(arena_alloc) catch return error.OutOfMemory;
+            const helper_ref_nodes = transformer.ownedHelperRefNodes(work) catch return error.OutOfMemory;
             candidate_module.transform_cache = blk: {
                 var cache = module.transform_cache orelse @as(@TypeOf(module.transform_cache.?), .{
                     .runtime_helpers = transformer.runtime_helpers,
@@ -22166,7 +22185,7 @@ fn minifyGenericPrepassGraph(
             var candidate_transformer = transformer.*;
             candidate_transformer.reference_origin_map = candidate_origins;
             const exact = exactPrepassReport(
-                arena_alloc,
+                work,
                 &candidate_module,
                 root,
                 parser_node_count,
@@ -22178,11 +22197,14 @@ fn minifyGenericPrepassGraph(
             if (exact == null or !exact.?.isClean()) break :minify_transaction false;
         }
 
-        semantic.applyEdit(edited);
-        transformer.reference_origin_map = candidate_origins;
-        transformer.class_self_symbol_map = candidate_class_self;
+        const kept = try edited.clone(arena_alloc);
+        const origins = try candidate_origins.clone(arena_alloc);
+        const class_self = try candidate_class_self.clone(arena_alloc);
+        semantic.applyEdit(kept);
+        transformer.reference_origin_map = origins;
+        transformer.class_self_symbol_map = class_self;
         published = true;
-        transformer.symbol_ids = .fromOwnedSlice(edited.symbol_ids);
+        transformer.symbol_ids = .fromOwnedSlice(kept.symbol_ids);
         transformer.symbols = semantic.symbols.items;
         transformer.references = semantic.references;
         transformer.scopes = semantic.scopes;
@@ -22230,7 +22252,7 @@ fn keepLiveBindings(comptime Binding: type, allocator: std.mem.Allocator, bindin
     return kept.toOwnedSlice(allocator);
 }
 
-fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
+fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, work: std.mem.Allocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
     if (module.ast == null) return;
     const ast_ptr = &(module.ast.?);
 
@@ -22295,11 +22317,11 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         if (native_resource != null) opts.tla_export_decl_deferrable = true;
     }
     const computed_accessor_super_requires_exact = if (opts.unsupported.object_extensions)
-        hasComputedObjectAccessorSuper(arena_alloc, ast_ptr) catch true
+        hasComputedObjectAccessorSuper(work, ast_ptr) catch true
     else
         false;
     const static_getter_super_requires_exact = if (opts.unsupported.object_extensions)
-        hasStaticObjectGetterSuper(arena_alloc, ast_ptr) catch true
+        hasStaticObjectGetterSuper(work, ast_ptr) catch true
     else
         false;
     opts.react_refresh = self.react_refresh and is_user_code;
@@ -22473,7 +22495,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         if (module.semantic) |*sem| {
             const computed_source_root = ast_ptr.transformed_root orelse @as(ast_mod.NodeIndex, @fromBackingInt(@intCast(ast_ptr.nodes.items.len - 1)));
             if (opts.unsupported.object_extensions and ast_ptr.getNode(computed_source_root).tag == .program and
-                (@import("../../../transformer/computed_object_helper_authority.zig").candidate(arena_alloc, ast_ptr, computed_source_root) catch false))
+                (@import("../../../transformer/computed_object_helper_authority.zig").candidate(work, ast_ptr, computed_source_root) catch false))
                 transformer.computed_object_helper_source = .{ .source_ast = ast_ptr, .output_ast = transformer.ast, .owner = sem.captureOwnerToken() };
         }
     }
@@ -22521,7 +22543,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
 
     var unresolved_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
     if (module.semantic) |*sem| {
-        collectParserUnresolvedNodes(arena_alloc, ast_ptr, parser_node_count, sem.symbol_ids, &sem.unresolved_references, &sem.node_scope_provenance, &unresolved_nodes) catch return;
+        collectParserUnresolvedNodes(work, ast_ptr, parser_node_count, sem.symbol_ids, &sem.unresolved_references, &sem.node_scope_provenance, &unresolved_nodes) catch return;
         transformer.unresolved_reference_nodes = &unresolved_nodes;
     }
     if (debug_symbol_coverage) transformer.synthetic_idents = .empty;
@@ -22529,7 +22551,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         if (module.semantic) |*sem| {
             const coverage = @import("../../../transformer/symbol_coverage.zig");
             const source_scope_owner_audit = coverage.checkExactWithCompleteSourceScopeOwners(
-                arena_alloc,
+                work,
                 ast_ptr,
                 source_root.?,
                 parser_node_count,
@@ -22588,7 +22610,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const has_ast_plugin_hooks = hasAstTransformHooks(self.plugins) or
         hasAstTransformHooks(merged_plugins) or
         hasAstTransformHooks(opts.plugins);
-    if (has_ast_plugin_hooks and hasIntroducedWithStatement(arena_alloc, transformer.ast, root)) {
+    if (has_ast_plugin_hooks and hasIntroducedWithStatement(work, transformer.ast, root)) {
         candidate_diagnosed.* = true;
         failRetainedGraphRefresh(
             self,
@@ -22598,7 +22620,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         return;
     }
     if (can_keep_semantic_graph and tracked_ast_plugin_graph and
-        hasReachableDynamicNameLookup(arena_alloc, transformer.ast, root))
+        hasReachableDynamicNameLookup(work, transformer.ast, root))
     {
         // Plugin-generated direct eval invalidates the source-only admission
         // proof. Leave this shortcut and require the common output validation.
@@ -22606,7 +22628,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     }
     if (can_keep_semantic_graph and hasAttributedInlineTypeRuntimeImport(ast_ptr, opts)) {
         const exact_attribute_identity = attributedInlineTypeImportsHaveExactOutputIdentity(
-            arena_alloc,
+            work,
             ast_ptr,
             transformer.ast,
             root,
@@ -22647,14 +22669,14 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     if (has_ast_plugin_hooks) {
         const eval_scope_facts_present = if (semantic_edit) |candidate| blk: {
             break :blk reachableDirectEvalCallsHaveScopeFacts(
-                arena_alloc,
+                work,
                 transformer.ast,
                 root,
                 candidate.scopes,
                 &candidate.scope_owner_map,
             );
         } else if (module.semantic) |*semantic| reachableDirectEvalCallsHaveScopeFacts(
-            arena_alloc,
+            work,
             transformer.ast,
             root,
             semantic.scopes,
@@ -22672,7 +22694,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
 
         const output_self_tla = if (semantic_edit) |candidate|
             hasTopLevelAwaitInRetainedGraphFromRoot(
-                arena_alloc,
+                work,
                 transformer.ast,
                 root,
                 candidate.scopes,
@@ -22680,7 +22702,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             )
         else if (module.semantic) |*semantic|
             hasTopLevelAwaitInRetainedGraphFromRoot(
-                arena_alloc,
+                work,
                 transformer.ast,
                 root,
                 semantic.scopes,
@@ -22689,7 +22711,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         else blk: {
             const empty_scope_owner_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
             break :blk hasTopLevelAwaitInRetainedGraphFromRoot(
-                arena_alloc,
+                work,
                 transformer.ast,
                 root,
                 &.{},
@@ -22769,7 +22791,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                 // still need the stronger live-edge/minifier validation.
                 if (hasDroppedLabeledStatement(ast_ptr, opts.drop_labels) or retained_simple_console_drops)
                     can_keep_semantic_graph = canRetainMinifiedSemanticGraph(
-                        arena_alloc,
+                        work,
                         transformer.ast,
                         root,
                         semantic.symbols.items,
@@ -22844,6 +22866,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             &transformer,
             root,
             arena_alloc,
+            work,
             tracked_ast_plugin_graph,
             parser_node_count,
             &unresolved_nodes,
@@ -22855,8 +22878,8 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         if (@import("builtin").is_test)
             self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, optimized });
         if (optimized) {
-            var live = std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len) catch return;
-            for (ast_walk.collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root) catch return) |raw| live.set(raw);
+            var live = std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len) catch return;
+            for (ast_walk.collectReachableNodeIndicesFrom(work, transformer.ast, root) catch return) |raw| live.set(raw);
             dropMinifiedNodes(arena_alloc, &transformer, &live) catch return;
             minified_live = live;
         }
@@ -22865,7 +22888,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
 
     if (has_ast_plugin_hooks) {
         const output_self_tla = hasTopLevelAwaitInRetainedGraphFromRoot(
-            arena_alloc,
+            work,
             transformer.ast,
             root,
             transformer.scopes,
@@ -22969,7 +22992,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // plugin-generated identity.
     if (can_keep_semantic_graph and tracked_ast_plugin_graph) {
         const exact = exactPrepassReport(
-            arena_alloc,
+            work,
             module,
             root,
             parser_node_count,
@@ -22997,7 +23020,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // the graph only when the exact output audit proves every identity.
     if (can_keep_semantic_graph and has_complex_define_replacement) {
         const exact = exactPrepassReport(
-            arena_alloc,
+            work,
             module,
             root,
             parser_node_count,
@@ -23015,7 +23038,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/sideeffect_entry_graph.zig").complete(&transformer, sem, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
@@ -23025,7 +23048,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/native_noop_graph.zig").complete(&transformer, sem, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
@@ -23035,7 +23058,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             if (!(authority.publishPositions(&transformer, sem, root) catch false)) break :blk false;
             break :blk authority.complete(&transformer, sem, root) catch false;
         } else false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
@@ -23044,7 +23067,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/native_private_field_certificate.zig").complete(&transformer, sem, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
@@ -23053,7 +23076,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/legacy_assignment_field_certificate.zig").complete(&transformer, sem, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
@@ -23062,12 +23085,12 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/virtual_helper_provider_certificate.zig").complete(&transformer, semantic, module.source, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
     }
 
     if (can_keep_semantic_graph and (computed_accessor_super_requires_exact or static_getter_super_requires_exact or flow_mapped_values_require_exact)) {
-        const exact = exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null;
+        const exact = exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null;
         can_keep_semantic_graph = exact != null and exact.?.isClean();
     }
 
@@ -23077,7 +23100,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             @import("../../../transformer/legacy_static_field_block_certificate.zig").complete(&transformer, sem, root) catch false
         else
             false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         can_keep_semantic_graph = completed and exact != null and exact.?.isClean();
         if (can_keep_semantic_graph) retained_helper_demands.legacy_decorator = false;
     }
@@ -23088,7 +23111,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             if (!(authority.publishPositions(&transformer, sem, root) catch false)) break :blk false;
             break :blk authority.complete(&transformer, sem, root) catch false;
         } else false;
-        const exact = if (completed) exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
+        const exact = if (completed) exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null else null;
         if (completed and exact != null and exact.?.isClean()) retained_helper_demands.public_field = false;
     }
 
@@ -23098,7 +23121,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                 selective_class_demand
             else
                 null;
-            const exact = exactPrepassReport(arena_alloc, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null;
+            const exact = exactPrepassReport(work, module, root, parser_node_count, &transformer, &unresolved_nodes, pre_transform_scope_count, true) catch null;
             if (debug_symbol_coverage and exact != null and !exact.?.isClean())
                 self.runtime.diagnostics.emit(.raw, "zntc: selective-class-certificate-exact-rejected {s}: {any}\n", .{ module.path, exact.? });
             if (demand) |verified| {
@@ -23123,7 +23146,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         // Finalize resets the transitive bit from this module-local bit before
         // propagating TLA through the updated import graph.
         if (!refreshRetainedModuleTopLevelAwaitAfterLowering(
-            arena_alloc,
+            work,
             transformer.ast,
             module,
             lowered_tla,
@@ -23247,7 +23270,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         }
         auditPrepassExactIfEnabled(
             self.runtime.diagnostics,
-            arena_alloc,
+            work,
             module,
             root,
             parser_node_count,
@@ -23270,6 +23293,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             pre_transform_scope_count,
             pre_transform_scope_history_event_count,
             arena_alloc,
+            work,
             candidate_completed,
             &unresolved_nodes,
             published_exact,
@@ -34987,7 +35011,7 @@ test "generic prepass source current binds actual initializer history backing an
     const actual = try a.dupe(Carrier, module.semantic.?.scope_history.source_initializers);
     try std.testing.expect(actual.len > 0);
     module.semantic.?.scope_history.source_initializers = actual;
-    var prepared = try PreparedGenericPrepass.init(&module, a);
+    var prepared = try PreparedGenericPrepass.init(&module, a, a);
     defer prepared.discard(std.testing.allocator);
     try std.testing.expect(try prepared.isCurrent(a));
     module.semantic.?.scope_history.source_initializers = try a.dupe(Carrier, actual);
@@ -35021,7 +35045,7 @@ test "generic prepass quoted export publication preserves actual AST header auth
     const sem = &module.semantic.?;
     try binding_scanner_mod.populateSyntheticSymbolsWithOwnerScope(&module.alias_table.?, module.index, module.export_bindings, &sem.symbols, a, sem.scope_maps[0], sem.symbol_ids, @fromBackingInt(@as(u32, 0)));
     try std.testing.expect((try module.ordinaryQuotedExportLiteral(module.export_bindings[0])) != null);
-    var prepared = try PreparedGenericPrepass.init(&module, a);
+    var prepared = try PreparedGenericPrepass.init(&module, a, a);
     defer prepared.discard(std.testing.allocator);
     try std.testing.expect(prepared.candidate.export_bindings.ptr != module.export_bindings.ptr);
     const original_origin = module.export_bindings[0].public_key_origin.?;
@@ -35058,7 +35082,7 @@ test "generic prepass quoted export preparation OOM preserves source owner and b
         const before_bindings = module.export_bindings;
         const before_origin = before_bindings[0].public_key_origin.?;
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        var prepared = PreparedGenericPrepass.init(&module, failing.allocator()) catch |err| {
+        var prepared = PreparedGenericPrepass.init(&module, failing.allocator(), failing.allocator()) catch |err| {
             if (err != error.OutOfMemory) return err;
             failures += 1;
             try std.testing.expect(module.ast.?.nodes.items.ptr == before_ast.ptr and module.ast.?.nodes.items.len == before_ast.len);
@@ -35114,7 +35138,7 @@ test "generic prepass source current binds actual Worklet creator and lowered cl
     const lowered = try alloc.dupe(Role.Witness, original_lowered);
     history.worklet_class_creators = creators;
     history.lowered_worklet_classes = lowered;
-    var prepared = try PreparedGenericPrepass.init(module, alloc);
+    var prepared = try PreparedGenericPrepass.init(module, alloc, alloc);
     defer prepared.discard(a);
     try std.testing.expect(try prepared.isCurrent(alloc));
     history.worklet_class_creators = try alloc.dupe(Role.Creator, creators);
@@ -35155,7 +35179,7 @@ test "generic prepass source current binds actual class key history backing and 
     const actual = try a.dupe(History.ClassKeySource, module.semantic.?.scope_history.source_class_keys);
     try std.testing.expectEqual(@as(usize, 1), actual.len);
     module.semantic.?.scope_history.source_class_keys = actual;
-    var prepared = try PreparedGenericPrepass.init(&module, a);
+    var prepared = try PreparedGenericPrepass.init(&module, a, a);
     defer prepared.discard(std.testing.allocator);
     try std.testing.expect(try prepared.isCurrent(a));
     module.semantic.?.scope_history.source_class_keys = try a.dupe(History.ClassKeySource, actual);
@@ -35250,7 +35274,7 @@ test "class sidecar registered clone proofs reject fifteen foreign roles and cro
     installed.ast = fixture.ast;
     installed.semantic = fixture.semantic;
     _ = installed.semantic.?.captureOwnerToken();
-    var prepared = try PreparedGenericPrepass.init(&installed, a);
+    var prepared = try PreparedGenericPrepass.init(&installed, a, a);
     defer prepared.discard(std.testing.allocator);
     const module = &prepared.candidate;
     const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
@@ -35266,7 +35290,7 @@ test "class sidecar registered clone proofs reject fifteen foreign roles and cro
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
     if (!completed) for (graph.diagnostics.items) |diag| std.debug.print("class sidecar poison setup {s}\n", .{diag.message});
     try std.testing.expect(completed);
     const tree = &module.ast.?;
@@ -35347,13 +35371,13 @@ test "class sidecar registered clone proofs reject fifteen foreign roles and cro
     second_installed.ast = second_fixture.ast;
     second_installed.semantic = second_fixture.semantic;
     _ = second_installed.semantic.?.captureOwnerToken();
-    var second = try PreparedGenericPrepass.init(&second_installed, a);
+    var second = try PreparedGenericPrepass.init(&second_installed, a, a);
     defer second.discard(std.testing.allocator);
     const second_source: Sidecars.Source = .{ .tree = &second.source_ast_snapshot, .semantic = &second.source_semantic_snapshot };
     const second_receipt = Sidecars.Receipt.capture(&second_installed, &second.candidate, second_source);
     completed = false;
     diagnosed = false;
-    runCandidate(&graph, &second.candidate, second_source, &second_receipt, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, &second.candidate, second_source, &second_receipt, a, a, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     try std.testing.expectEqualStrings(source.tree.source, second_source.tree.source);
     try std.testing.expect(source.tree != second_source.tree and source.semantic != second_source.semantic);
@@ -35375,7 +35399,7 @@ test "class sidecar ordinary storage rejects foreign valid origins without chang
         installed.state = .ready;
         installed.ast = fixture.ast;
         installed.semantic = fixture.semantic;
-        var prepared = try PreparedGenericPrepass.init(&installed, a);
+        var prepared = try PreparedGenericPrepass.init(&installed, a, a);
         defer prepared.discard(a);
         const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
         const receipt = Sidecars.Receipt.capture(&installed, &prepared.candidate, source);
@@ -35390,7 +35414,7 @@ test "class sidecar ordinary storage rejects foreign valid origins without chang
         var completed = false;
         var diagnosed = false;
         var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-        runCandidate(&graph, &prepared.candidate, source, &receipt, a, &completed, &diagnosed, &exact);
+        runCandidate(&graph, &prepared.candidate, source, &receipt, a, a, &completed, &diagnosed, &exact);
         try std.testing.expect(completed);
         const module = &prepared.candidate;
         const tree = &module.ast.?;
@@ -35436,7 +35460,7 @@ test "class sidecar native Creator copies reject ten cross-role substitutions" {
     installed.state = .ready;
     installed.ast = fixture.ast;
     installed.semantic = fixture.semantic;
-    var prepared = try PreparedGenericPrepass.init(&installed, a);
+    var prepared = try PreparedGenericPrepass.init(&installed, a, a);
     defer prepared.discard(a);
     const module = &prepared.candidate;
     const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
@@ -35453,7 +35477,7 @@ test "class sidecar native Creator copies reject ten cross-role substitutions" {
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     const tree = &module.ast.?;
     const semantic = &module.semantic.?;
@@ -35506,7 +35530,7 @@ test "class sidecar staged lazy owner birth preserves unassigned installed sourc
     installed.semantic = fixture.semantic;
     const old_ids = installed.semantic.?.symbol_ids;
     try std.testing.expectEqual(@import("module.zig").SemanticOwnerToken.unassigned, installed.semantic.?.owner_token);
-    var prepared = try PreparedGenericPrepass.init(&installed, a);
+    var prepared = try PreparedGenericPrepass.init(&installed, a, a);
     defer prepared.discard(a);
     const module = &prepared.candidate;
     const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
@@ -35527,7 +35551,7 @@ test "class sidecar staged lazy owner birth preserves unassigned installed sourc
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     try std.testing.expectEqual(born, module.semantic.?.owner_token);
     try std.testing.expectEqual(@import("module.zig").SemanticOwnerToken.unassigned, installed.semantic.?.owner_token);
@@ -35581,7 +35605,7 @@ test "public entry first-analysis publication preserves discovery-owned dynamic 
     try graph.modules.append(a, target);
     try graph.modules.append(a, Module.init(importer_index, "consumer.mjs"));
     const installed = graph.moduleAtMut(target_index).?;
-    var prepared = try PreparedGenericPrepass.init(installed, arena.allocator());
+    var prepared = try PreparedGenericPrepass.init(installed, arena.allocator(), arena.allocator());
     defer prepared.discard(a);
     // This is the real discovery producer, deliberately interleaved between
     // candidate capture and publication, without a timing-dependent race.
@@ -35618,7 +35642,7 @@ test "class sidecar fresh wrapper receipts reject crossed producer edges" {
     installed.state = .ready;
     installed.ast = fixture.ast;
     installed.semantic = fixture.semantic;
-    var prepared = try PreparedGenericPrepass.init(&installed, a);
+    var prepared = try PreparedGenericPrepass.init(&installed, a, a);
     defer prepared.discard(std.testing.allocator);
     const module = &prepared.candidate;
     const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };

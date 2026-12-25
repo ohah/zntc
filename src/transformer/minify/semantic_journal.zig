@@ -499,7 +499,7 @@ pub const SemanticJournal = struct {
         for (live_nodes) |raw| live.set(raw);
         var removal_capacity: usize = 0;
         for (self.discarded_branches.items) |source| removal_capacity += source.owners.len;
-        try editor.scope_history.events.ensureUnusedCapacity(self.allocator, removal_capacity);
+        try editor.scope_history.events.ensureUnusedCapacity(editor.allocator, removal_capacity);
         var history = editor.scopeHistoryView();
         var index = try History.validateAndIndex(self.allocator, editor.ast, editor.scopes.items, &editor.scope_owner_map, &history, null);
         defer index.deinit(self.allocator);
@@ -552,7 +552,7 @@ pub const SemanticJournal = struct {
                     .reason = .generated_branch,
                     .generated_branch = .{ .branch = branch, .catch_owner = owner, .catch_scope = scope },
                 };
-                try editor.source_owned_retirements.ensureUnusedCapacity(self.allocator, 1);
+                try editor.source_owned_retirements.ensureUnusedCapacity(editor.allocator, 1);
                 _ = try editor.removeDeclarationAtNode(binding, caught.declaration.symbol_id);
                 editor.symbol_ids.items[@backingInt(binding)] = null;
                 var keys: std.ArrayList([]const u8) = .empty;
@@ -656,14 +656,14 @@ pub const SemanticJournal = struct {
             if (event.source_expression) |entry| {
                 if (editor.node_scope_provenance.get(target_node)) |existing| {
                     if (!std.meta.eql(existing, entry)) return error.InvalidReferenceIdentity;
-                } else try editor.node_scope_provenance.put(self.allocator, target_node, entry);
+                } else try editor.node_scope_provenance.put(editor.allocator, target_node, entry);
             } else _ = editor.node_scope_provenance.remove(target_node);
             if (!reachable.contains(event.source)) _ = editor.node_scope_provenance.remove(source_node);
             if (class_self) |map| {
                 if (event.source_class_self) |id| {
                     if (map.get(event.target)) |existing| {
                         if (existing != id) return error.InvalidReferenceIdentity;
-                    } else try map.put(self.allocator, event.target, id);
+                    } else try map.put(editor.allocator, event.target, id);
                 } else _ = map.remove(event.target);
                 if (!reachable.contains(event.source)) _ = map.remove(event.source);
             } else if (event.source_class_self != null) return error.InvalidReferenceIdentity;
