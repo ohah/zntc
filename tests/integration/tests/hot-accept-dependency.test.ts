@@ -209,4 +209,20 @@ for (const [format, address] of [
       await page.stop();
     }
   }, 30000);
+
+  // Only an ES module can tell its address, and the bundle did not ask for it.
+  test(`an update brings the first import.meta.url of a bundle (${format})`, async () => {
+    const files = {
+      'main.js': "import './part.js';",
+      'part.js': "log('first'); import.meta.hot.accept();",
+    };
+    const page = await session(files, format);
+    try {
+      expect(page.log).toEqual(['first']);
+      const edited = 'log(import.meta.url); import.meta.hot.accept();';
+      expect(await page.edit('part.js', edited)).toEqual([format === 'esm' ? 'reload' : address]);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
 }

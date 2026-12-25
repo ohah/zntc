@@ -315,13 +315,14 @@ pub fn emitBundleRuntimeHelpers(
             try @import("../../../string_escape.zig").appendJsonString(output, allocator, rid);
             try output.appendSlice(allocator, ";\n");
         }
-        // The runtime falls back on the address of the page. An ES module knows its own.
+        // The runtime falls back on the address of the page. An ES module knows its own. Without a use of
+        // it, `import.meta` stays out, so that the bundle still runs as a script.
         if (options.format == .esm and options.platform == .browser and options.collect_module_codes and !options.code_splitting) {
             var modules = graph.modulesIterator();
             const used = while (modules.next()) |module| {
                 if (std.mem.indexOf(u8, module.source, "import.meta.url") != null) break true;
             } else false;
-            if (used) try output.print(allocator, "{s}.__zntc_url=import.meta.url;\n", .{hmr_names.global});
+            try output.print(allocator, "{s}.__zntc_url={s};\n", .{ hmr_names.global, if (used) "import.meta.url" else "null" });
         }
     } else if (options.react_refresh) {
         // 비-dev 모드에서 react_refresh만 활성화된 경우 스텁 주입
