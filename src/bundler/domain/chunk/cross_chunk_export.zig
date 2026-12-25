@@ -473,7 +473,10 @@ pub const Provider = struct {
                     self.owner.symbolName(@fromBackingInt(sid)) orelse return error.InvalidCrossChunkExport;
             },
             .shared_namespace => |known| l.sharedNamespaceEmittedName(known.reference) orelse return error.InvalidCrossChunkExport,
-            .namespace_projection => |known| l.sharedNamespaceEmittedName(known.storage.reference) orelse return error.InvalidCrossChunkExport,
+            .namespace_projection => |known| (if (l.exportsAreNamespace(known.target.index.toU32()))
+                known.target.getExportsName(&l.rename_table)
+            else
+                l.sharedNamespaceEmittedName(known.storage.reference)) orelse return error.InvalidCrossChunkExport,
             .cjs_member => null,
             .graphless => self.public_name,
         };
