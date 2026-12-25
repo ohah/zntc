@@ -232,8 +232,11 @@ function missing(result, node, mode, strict) {
   if (typeOf(result.value) !== typeOf(node.value))
     return `the value is ${result.value}, not ${typeOf(node.value)}`;
   // Short names are the point of minify, and two functions of one file cannot have the same.
-  const called = String(result.called).replace(/\$\d+$/, '');
-  if (strict && node.called && !mode.minify && called !== node.called)
+  // Nor does "export default function () {}" have one, but Node calls it "default".
+  const [called, wanted] = [result.called, node.called].map((name) =>
+    String(name).replace(/\$\d+$/, ''),
+  );
+  if (strict && node.called && !mode.minify && wanted !== 'default' && called !== wanted)
     return `the function is called "${result.called}", not "${node.called}"`;
   if (result.length !== node.length)
     return `the function has ${result.length} parameters, not ${node.length}`;

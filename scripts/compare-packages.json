@@ -301,6 +301,87 @@
       },
       "message": "sep is",
       "reason": "It takes the empty module that stands for path in a browser for the real one."
+    },
+    {
+      "packages": [
+        "@apollo/client-3",
+        "@vue/reactivity",
+        "date-fns-2",
+        "graphql-16",
+        "immutable",
+        "mobx",
+        "redux-4",
+        "rxjs",
+        "rxjs/operators",
+        "yup"
+      ],
+      "kinds": ["named"],
+      "message": "No matching export \"default\"",
+      "reason": "Its ES module has no default. Node takes the CommonJS file."
+    },
+    {
+      "packages": ["styled-components"],
+      "kinds": ["named"],
+      "message": "the value is function",
+      "reason": "Has a file for ES modules that Node does not take."
+    },
+    {
+      "packages": ["jszip", "picocolors", "styled-components"],
+      "kinds": ["named"],
+      "message": "the function is called",
+      "reason": "Its functions have other names in the file for bundlers."
+    },
+    {
+      "packages": ["handlebars"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "PrintVisitor",
+      "reason": "Its file for browsers has no PrintVisitor."
+    },
+    {
+      "packages": ["react-refresh/runtime"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "should not be included in the production bundle",
+      "reason": "It refuses to run in production, which is what a browser gets without a define."
+    },
+    {
+      "packages": ["react-dom/server"],
+      "kinds": ["named"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "the value is undefined",
+      "reason": "Its file for browsers has no streams of Node."
+    },
+    {
+      "packages": ["bn.js"],
+      "kinds": ["named"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "toBuffer",
+      "reason": "It has no toBuffer without the buffer module of Node."
+    },
+    {
+      "packages": ["debug"],
+      "kinds": ["named"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": " is ",
+      "reason": "Its file for browsers has other colors and no options for inspect."
+    },
+    {
+      "packages": ["nanoid", "nanoid-5"],
+      "kinds": ["named"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "the prototype has no constructor",
+      "reason": "Its file for browsers has arrow functions."
     }
   ],
   "growth": [
