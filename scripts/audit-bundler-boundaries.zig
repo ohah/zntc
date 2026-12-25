@@ -90,8 +90,11 @@ fn layer(file: []const u8) ?Layer {
 
 fn checkImport(source: File, target: []const u8) ?Rule {
     const file = source.name;
-    if (among(file, &.{ "src/app/env/load.zig", "src/app/html.zig" }))
+    if (eq(file, "src/app/env/load.zig"))
         return if (eq(target, "src/app/env/policy.zig")) null else .host;
+    // Escaping a file name for an address is as pure as finding the address.
+    if (eq(file, "src/app/html.zig"))
+        return if (among(target, &.{ "src/app/env/policy.zig", "src/util/url_path.zig" })) null else .host;
     if (eq(file, "src/app/env/policy.zig"))
         return if (eq(target, "src/parser/scan_results.zig")) null else .host;
     // Resolve from a common repository root. A trip through ../bundler must not
@@ -618,6 +621,8 @@ fn verifyRules(a: Allocator) !usize {
         .{ "packages/core/src/napi/new.zig", "const raw = @import(\"../../../../src/bundler/composition.zig\");", .composition },
         .{ "packages/wasm/src/wasm_bundler_entry.zig", "const raw = @import(\"../../../src/bundler/adapters/cache/module_cache.zig\");", .adapter },
         .{ "src/app/html.zig", "const p = @import(\"env/policy.zig\");", null },
+        .{ "src/app/html.zig", "const p = @import(\"../util/url_path.zig\");", null },
+        .{ "src/app/html.zig", "const p = @import(\"../util/mod.zig\");", .host },
         .{ "src/app/html.zig", "const p = @import(\"env/load.zig\");", .host },
         .{ "src/app/html.zig", "const cwd = std.Io.Dir.cwd;", .filesystem },
         .{ "src/app/env/load.zig", "const p = @import(\"../../bundler/mod.zig\");", .host },
