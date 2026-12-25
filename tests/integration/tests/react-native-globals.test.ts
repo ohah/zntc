@@ -104,6 +104,7 @@ describe('globals of React Native', () => {
     ['release', {}],
     ['minified', { minify: true }],
     ['development', { devMode: true }],
+    ['minified development', { devMode: true, minify: true }],
   ] as const)('survive a bundle (%s)', async (_, options) => {
     fixture = await createFixture(files);
     const { outputFiles } = await build({ ...input(), ...options, write: false });

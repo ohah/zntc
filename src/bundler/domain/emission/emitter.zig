@@ -502,6 +502,12 @@ pub const EmitOptions = struct {
         return self.dev_mode and (!self.code_splitting or self.lazy_compilation);
     }
 
+    /// Whether a CommonJS module is `$c((exports,module)=>{…})` instead of
+    /// `__commonJS({"id"(exports, module) {…}})`. A development bundle finds modules by that id.
+    pub fn shortCommonJsWrapper(self: *const EmitOptions) bool {
+        return self.minify_whitespace and !self.dev_mode;
+    }
+
     /// Whether the output is an ES module, the only place where `import.meta` exists. React Native
     /// runs its bundles as scripts, and the update of a module is evaluated on its own.
     pub fn hasImportMeta(self: *const EmitOptions) bool {
@@ -2029,6 +2035,18 @@ pub const UpdateImports = struct {
         const linked = linker orelse return out.toOwnedSlice();
         if (tdzName(linked)) |name| if (module.index != linked.graph.lexical_tdz_builtin.?.module_index and reads(code, name))
             try out.writer.print(",{s}={s}.__tdz", .{ name, hmr_names.global });
+        // Minified code calls the helpers something else.
+        const interop = try linked.currentEsmInteropRuntimeNames();
+        for ([_][2][]const u8{
+            .{ "__commonJS", try linked.cjsFactoryRuntimeName() },
+            .{ "__esm", try linked.esmFactoryRuntimeName() },
+            .{ "__defProp", interop.get(.def_prop) },
+            .{ "__copyProps", interop.get(.copy_props) },
+            .{ "__toESM", interop.get(.to_esm) },
+            .{ "__toCommonJS", interop.get(.to_common_js) },
+            .{ "__export", interop.get(.export_helper) },
+        }) |helper| if (!std.mem.eql(u8, helper[0], helper[1]) and reads(code, helper[1]))
+            try out.writer.print(",{s}={s}.{s}", .{ helper[1], hmr_names.global, helper[0] });
         // Split chunks read the exports objects from the registry itself.
         if (linked.code_splitting) return out.toOwnedSlice();
         try self.fill(allocator, linked);
@@ -2834,7 +2852,7 @@ pub fn emitModuleWithHolderReservations(
         return cjs_wrap.emitDisabledModuleWithFactoryName(
             allocator,
             module,
-            options.minify_whitespace,
+            options.shortCommonJsWrapper(),
             cjs_wrap.WrapperSyntax.from(options),
             factory_name,
             rename_table,
@@ -3782,7 +3800,7 @@ pub fn emitModuleWithHolderReservations(
         var wrapped: std.ArrayList(u8) = .empty;
         defer wrapped.deinit(allocator);
 
-        if (options.minify_whitespace) {
+        if (options.shortCommonJsWrapper()) {
             // emit 의 직접 함수 패턴은 `runtime_helpers.zig` 의 `CJS_RUNTIME_*` 가 cb 를
             // function 으로 받는 것과 한 쌍 — 한쪽만 바꾸면 runtime TypeError.
             // param 이름은 codegen 합성/free-ref 와 동일 소스(cjs_ex_name/cjs_mod_name).

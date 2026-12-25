@@ -169,7 +169,7 @@ pub fn emitAssetModuleWithRuntimeNames(
         binary_source = try std.fmt.allocPrint(allocator, "{s}({s})", .{ to_binary_name, module.source });
         break :blk binary_source.?;
     } else module.source;
-    return emitCjsWrapperWithFactoryName(allocator, module, source, options.minify_whitespace, WrapperSyntax.from(options), factory_name, rename_table);
+    return emitCjsWrapperWithFactoryName(allocator, module, source, options.shortCommonJsWrapper(), WrapperSyntax.from(options), factory_name, rename_table);
 }
 
 /// `var require_X = __commonJS({ "filename"(exports, module) { module.exports = <source>; } });`

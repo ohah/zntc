@@ -146,8 +146,8 @@ pub const helperName = names_mod.helperName;
 
 // non-minify wrapper 는 cb 가 *object* (디버깅 친화 — `{"path"(exports, module){...}}`
 // 의 module path 보존). minify wrapper 는 cb 가 *함수* — emit 도 직접 함수 인자
-// (`$c((exports,module)=>{...})`) 와 한 쌍. HMR 의 `Object.keys(cb)[0]` module id
-// 추적은 dev_mode 전용 (minify 시 HMR runtime 자체가 emit 안 됨) 이므로 호환.
+// (`$c((exports,module)=>{...})`) 와 한 쌍. dev 번들은 `Object.keys(cb)[0]`로 module id 를
+// 읽으므로 minify 여도 object 형태를 쓴다 (`EmitOptions.shortCommonJsWrapper`).
 //
 // minify 의 returned function 은 anonymous arrow — stack trace 의 함수 이름 손실은
 // production 빌드에서 trade-off 수용.
@@ -3026,14 +3026,14 @@ fn appendRuntimeWithIdentifierReplacements(
     try buf.appendSlice(allocator, source[copied_until..]);
 }
 
+/// `source` calls the helpers by their long names, also when it is minified.
 fn appendRuntimeWithEsmInteropNames(
     buf: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
     source: []const u8,
-    minify: bool,
     names: names_mod.EsmInteropRuntimeNames,
 ) !void {
-    try appendRuntimeWithEsmInteropAndInternalNames(buf, allocator, source, minify, names, &.{});
+    try appendRuntimeWithEsmInteropAndInternalNames(buf, allocator, source, false, names, &.{});
 }
 
 fn appendRuntimeWithEsmInteropAndInternalNames(
@@ -3371,7 +3371,7 @@ pub fn appendHmrRuntimeWithInternalNames(
     defer internal_named_template.deinit(allocator);
     const internal_replacements = hmrInternalReplacements(hmr_names);
     try appendRuntimeWithIdentifierReplacements(&internal_named_template, allocator, terminated, &internal_replacements);
-    try appendRuntimeWithEsmInteropNames(buf, allocator, internal_named_template.items, minify, esm_interop_names);
+    try appendRuntimeWithEsmInteropNames(buf, allocator, internal_named_template.items, esm_interop_names);
     try buf.append(allocator, ';');
 }
 

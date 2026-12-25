@@ -240,7 +240,7 @@ pub fn emitBundleRuntimeHelpers(
                 try l.cjsFactoryRuntimeInternalNames()
             else
                 .{};
-            try rt.appendCommonJsFactoryRuntimeWithNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, factory_name, internal_names);
+            try rt.appendCommonJsFactoryRuntimeWithNames(output, allocator, options.shortCommonJsWrapper(), options.unsupported.arrow, options.configurable_exports, factory_name, internal_names);
         }
         // __toCommonJS는 __copyProps/__defProp 에 의존 -> ESM wrap 런타임을 emit 하면
         // 어떤 import site 도 __toESM 을 부르지 않더라도 __toESM 클러스터가 필요.
@@ -733,7 +733,7 @@ pub fn emitChunkRuntimeHelpers(
                 try l.cjsFactoryRuntimeInternalNames()
             else
                 .{};
-            try rt.appendCommonJsFactoryRuntimeWithNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, factory_name, internal_names);
+            try rt.appendCommonJsFactoryRuntimeWithNames(output, allocator, options.shortCommonJsWrapper(), options.unsupported.arrow, options.configurable_exports, factory_name, internal_names);
         }
         if ((needs_to_esm_runtime or needs_esm_wrap_runtime or needs_to_common_js_runtime) and graph.interop_ast_provider == null) {
             const helper_names = if (linker) |l|

@@ -5581,6 +5581,11 @@ pub const Linker = struct {
                             }
                         };
                     }
+                    // Any function of a development module may read that object.
+                    if (self.useDevModuleRegistry()) if (self.getResolvedBinding(@intCast(mi), ib.local_span)) |binding| {
+                        if (self.graph.getModule(binding.canonical.module_index)) |owner| if (self.readsThroughDevExports(owner))
+                            try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef());
+                    };
                     if (self.usesCjsLiveWrapperNamespaces()) if (self.getResolvedBinding(@intCast(mi), ib.local_span)) |binding| {
                         const owner_index = @backingInt(binding.canonical.module_index);
                         if (self.isCrossChunkConsumer(@intCast(mi), owner_index)) if (self.getModule(owner_index)) |owner| {

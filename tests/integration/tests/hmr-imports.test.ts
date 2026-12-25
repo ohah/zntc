@@ -160,6 +160,7 @@ const shown = (version: string, count: number, word = 'word') =>
 describe.each([
   ['a page', web],
   ['a page for old browsers', old],
+  ['a minified page', { ...web, minify: true }],
   ['React Native', native],
 ])('updates in %s', (_name, options) => {
   test('every way to import another module', async () => {
