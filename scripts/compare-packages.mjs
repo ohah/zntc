@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import {
   BUNDLERS,
   entryName,
@@ -210,9 +211,12 @@ function outputOf(entry, outdir, mode, undeclared) {
   const sourceType = mode.format === 'esm' ? 'module' : 'script';
   const names = new Set();
   let size = 0;
+  // Two letters instead of one for a name count for much less there.
+  let gzip = 0;
   for (const path of scripts) {
     const text = fs.readFileSync(join(outdir, path), 'utf8');
     size += Buffer.byteLength(text);
+    if (mode.minify) gzip += gzipSync(text, { level: 9 }).length;
     try {
       for (const name of undeclared(text, sourceType)) names.add(name);
     } catch {
@@ -221,7 +225,7 @@ function outputOf(entry, outdir, mode, undeclared) {
   }
   const type = mode.format === 'esm' ? 'module' : 'commonjs';
   fs.writeFileSync(join(outdir, 'package.json'), JSON.stringify({ type }));
-  return { main: join(outdir, main), size, undeclared: [...names] };
+  return { main: join(outdir, main), size, gzip, undeclared: [...names] };
 }
 
 async function main() {
@@ -445,6 +449,7 @@ function reportBundlers(packages, nodes, { ours, bundlers = {}, ...others }, lis
     return some.length;
   });
   console.log(`| minified, uses names that nothing declares | | ${lost.join(' | ')} |`);
+  reportSizesOfAll(rows, results, versions);
   for (const tool of tools) {
     const groups = new Map();
     for (const row of rows) {
@@ -459,6 +464,47 @@ function reportBundlers(packages, nodes, { ours, bundlers = {}, ...others }, lis
     for (const [text, builds] of options.details ? lines : lines.slice(0, 20))
       console.log(`  ${text} (${builds} builds)`);
     if (!options.details && lines.length > 20) console.log(`  and ${lines.length - 20} more`);
+  }
+}
+
+/** The sizes of what all of them get right, minified, as ES modules for browsers. */
+function reportSizesOfAll(rows, results, versions) {
+  const tools = Object.keys(results);
+  const belongs = ({ mode, state }) =>
+    modeName(mode) === 'browser+esm+minify' && tools.every((tool) => state[tool] === 'right');
+  const sizeOf = (some, tool, key) =>
+    some.reduce((sum, { name, kind, mode }) => {
+      return sum + results[tool][[name, kind, modeName(mode)].join('|')][key];
+    }, 0);
+  const kilobytes = (bytes) => Math.round(bytes / 1000).toLocaleString('en');
+  console.log('\nkB of what all get right, minified ES modules for browsers\n');
+  console.log(
+    `| | builds | ${versions.join(' | ')} |\n| --- | --: |${' --: |'.repeat(tools.length)}`,
+  );
+  const groups = {
+    'whole package': (row) => groupOf(row.kind) !== 'named',
+    'single name': (row) => groupOf(row.kind) === 'named',
+  };
+  for (const [title, isIn] of Object.entries(groups)) {
+    const some = rows.filter((row) => belongs(row) && isIn(row));
+    if (some.length === 0) continue;
+    for (const key of ['size', 'gzip']) {
+      const cells = tools.map((tool) => kilobytes(sizeOf(some, tool, key)));
+      console.log(
+        `| ${title}${key === 'gzip' ? ', gzip' : ''} | ${some.length} | ${cells.join(' | ')} |`,
+      );
+    }
+  }
+  const packages = Map.groupBy(rows.filter(belongs), ({ name }) => name);
+  const larger = [...packages].map(([name, some]) => {
+    const sizes = tools.map((tool) => sizeOf(some, tool, 'gzip'));
+    return { name, sizes, more: sizes[0] - Math.min(...sizes) };
+  });
+  larger.sort((a, b) => b.more - a.more);
+  console.log('\nZNTC is larger than the smallest, gzip, kB:');
+  for (const { name, sizes, more } of larger.slice(0, options.details ? 40 : 12)) {
+    const all = tools.map((tool, index) => `${tool} ${kilobytes(sizes[index])}`);
+    console.log(`  ${name}: +${kilobytes(more)} (${all.join(', ')})`);
   }
 }
 
