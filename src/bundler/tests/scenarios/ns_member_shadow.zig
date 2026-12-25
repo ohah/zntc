@@ -258,6 +258,7 @@ test "ns missing member: export * as ns 만 있는 모듈의 미존재 top-level
         \\import * as ns from './core.js';
         \\globalThis.a = ns.marker;
         \\globalThis.b = typeof ns.absentTop;
+        \\globalThis.c = ns.regexes;
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
