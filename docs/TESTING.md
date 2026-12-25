@@ -164,6 +164,31 @@ bun run smoke.ts -- --keep-output               # 산출물 보존 (디버깅)
 - 빌드 성공 + 실행 성공 + 출력 일치 3단 어서션
 - `smoke-diagnostics.test.ts` — 결과를 통합 테스트에서 다시 회귀 어서션
 
+## 실제 패키지 비교
+
+실제 npm 패키지 118개를 번들하고 실행해서, 번들하지 않고 Node에서 불러온 결과와 이전 버전의 결과와 비교한다. 기본 테스트와 CI에는
+들어 있지 않으니 **릴리스 전에 직접 실행한다.**
+
+```bash
+# release 빌드가 빠르다. zntc.node 와 dist 를 먼저 만든다
+zig build napi -Doptimize=ReleaseFast && cp zig-out/lib/zntc.node packages/core/ && bun run --cwd packages/core build:js
+
+node scripts/compare-packages.mjs                                        # 마지막으로 배포된 버전과 비교
+node scripts/compare-packages.mjs --only react,axios --modes browser+esm # 몇 개만
+node scripts/compare-packages.mjs --only d3 --keep /tmp/out              # 출력 파일을 남겨 들여다보기
+```
+
+- `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
+  번들한다. `splitting`, `minify`, es5도 포함해 버전마다 약 7,000번이다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
+- 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다.
+- 방식마다 한 줄을 쓴다. `FAIL`은 이전 버전에서 되던 것이 지금 안 된다는 뜻이고 종료 코드가 1이다. 두 버전에서 모두 틀린 것까지 보려면
+  `--details`를 붙인다. `--json <파일>`로 결과를 저장하면 `--from <파일>`로 다시 볼 수 있다.
+- 이전 버전은 `node_modules/.bun`에 설치된 `@zntc/core-<platform>` 중 가장 새 것이다. 다른 것은 `--against <@zntc/core 폴더>`와
+  `--against-addon <파일>`로, 지금 버전은 `--core`와 `--addon`으로 고른다.
+- 실패가 당연한 것은 json의 `expected`에 이유와 함께 적는다 (예: IIFE는 Node 모듈을 import할 수 없다). 고쳐져서 더 이상 실패하지 않으면
+  지우라고 알리고 종료 코드가 1이다.
+- 새 패키지는 `packages`에 이름을 넣으면 된다. 저장소 어딘가에 설치돼 있어야 한다.
+
 ## iOS 시뮬레이터 스모크
 
 React Native 앱이 실제 기기 환경에서 도는지 확인한다. 기본 테스트와 CI에는 들어 있지 않고, macOS와 Xcode가 있을 때 직접 실행한다.
