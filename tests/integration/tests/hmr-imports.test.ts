@@ -208,6 +208,39 @@ describe.each([
     expect(app.show()).toBe('v2 header title default row row');
   }, 30000);
 
+  test('a barrel passes on what the files behind it export now', async () => {
+    const leaf = (...names: string[]) =>
+      names.map((name) => `export const ${name} = '${name}';`).join('\n');
+    const files = {
+      'main.js': "import './user';",
+      'leaf.js': leaf('one'),
+      'barrel.js': "export * from './leaf';",
+      'top.js': "export * from './barrel'; export * as inner from './barrel';",
+      // A namespace that is handed on, and one that is required.
+      'holder.js':
+        "import * as all from './barrel'; const box = { all }; export const held = () => box.all;",
+      'user.js': `import * as all from './barrel'; import * as top from './top';
+        import { held } from './holder'; const required = require('./top');
+        const names = (value) => Object.keys(value).sort().join('+');
+        globalThis.show = () => [names(all), names(top), names(top.inner), names(held()),
+          names(required), all.more, required.more].join(' ');`,
+    };
+    const app = await session(files, options);
+    const shown = (names: string, more = '') => {
+      const top = [...names.split('+'), 'inner'].sort().join('+');
+      return [names, top, names, names, top, more, more].join(' ');
+    };
+    expect(app.show()).toBe(shown('one'));
+    const saved = { accept: ['user.js'] };
+    expect(await app.edit('leaf.js', leaf('one', 'more'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('more+one', 'more'));
+    // Renamed, and gone again.
+    expect(await app.edit('leaf.js', leaf('one', 'other'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('one+other'));
+    expect(await app.edit('leaf.js', leaf('one'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('one'));
+  }, 30000);
+
   test('new and dropped files do not start the app over', async () => {
     const runs = (name: string) => `globalThis.ran = (globalThis.ran || '') + ' ${name}';`;
     /** Shows what it imports, the state of a file nobody saves, and which modules ran since. */

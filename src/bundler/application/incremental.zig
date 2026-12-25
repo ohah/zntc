@@ -450,7 +450,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             defer positions.deinit(self.allocator);
             for (codes, 0..) |code, position| {
                 const known = self.module_cache.contains(code.id);
-                if (known and reparsed.count() > 0 and !reparsed.contains(code.id)) continue;
+                if (known and !code.passes_exports and reparsed.count() > 0 and !reparsed.contains(code.id)) continue;
                 if (!self.codeChanged(code)) continue;
                 const id = try self.allocator.dupe(u8, code.id);
                 errdefer self.allocator.free(id);
@@ -719,6 +719,56 @@ test "added modules are sent, also one that comes back, and modules nobody touch
                 try t.expect(update.code.len > 0);
                 break;
             } else return error.MissingUpdate;
+        }
+        session.settle(&result, true);
+    }
+}
+
+test "a barrel is sent when the files behind it export something else, and only then" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "leaf.js", "export const one = 1;");
+    try helpers.writeFile(tmp.dir, "barrel.js", "export * from './leaf';");
+    try helpers.writeFile(tmp.dir, "top.js", "export * from './barrel'; export * from './top';");
+    try helpers.writeFile(tmp.dir, "named.js", "export { one } from './leaf';");
+    try helpers.writeFile(tmp.dir, "entry.js", "import * as top from './top'; import { one } from './named'; console.log(top, one);");
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    const leaf = try helpers.absPath(&tmp, "leaf.js");
+    defer t.allocator.free(leaf);
+    var session = Session.initWatch(t.allocator, .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .collect_module_codes = true,
+    }, .live);
+    defer session.deinit();
+    const Round = struct { leaf: []const u8, sent: []const []const u8 };
+    for ([_]Round{
+        .{ .leaf = "export const one = 1;", .sent = &.{} },
+        .{ .leaf = "export const one = 2;", .sent = &.{"leaf.js"} },
+        .{ .leaf = "export const one = 2; export const more = 3;", .sent = &.{ "leaf.js", "barrel.js", "top.js" } },
+        .{ .leaf = "export const one = 2; export const more = 4;", .sent = &.{"leaf.js"} },
+        .{ .leaf = "export const one = 2; export const other = 4;", .sent = &.{ "leaf.js", "barrel.js", "top.js" } },
+        .{ .leaf = "export const one = 2;", .sent = &.{ "leaf.js", "barrel.js", "top.js" } },
+    }, 0..) |round, i| {
+        try helpers.writeFile(tmp.dir, "leaf.js", round.leaf);
+        const result = try session.build(t.io, .{ .changed_paths = &.{leaf} });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors());
+        const delivery = try session.deliver(&result, .{ .any_input = true });
+        defer delivery.deinit(t.allocator);
+        if (i > 0) {
+            try t.expect(!delivery.full);
+            const updates = delivery.updates orelse &.{};
+            try t.expectEqual(round.sent.len, updates.len);
+            for (round.sent, updates) |name, update| {
+                var found = false;
+                for (updates) |other| found = found or std.mem.endsWith(u8, other.id, name);
+                try t.expect(found and update.code.len > 0);
+            }
         }
         session.settle(&result, true);
     }

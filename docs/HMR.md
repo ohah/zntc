@@ -42,7 +42,9 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
 - 새로 import한 파일의 모듈은 갱신에 함께 담긴다. 한 번도 실행된 적이 없으므로 등록만 하고, import하는 쪽이 처음
   쓸 때 실행한다. 갱신의 모듈을 모두 등록한 뒤에 서로의 exports 객체를 찾는다(`__zntc_make_hot.link`).
   stylesheet, 설정 파일, polyfill처럼 갱신으로 따라잡을 수 없는 입력이 바뀌면 full-reload 한다.
-- 모듈이 다시 등록되면 예전 exports 객체의 getter가 새 객체로 이어진다. 먼저 실행된 코드도 새 값을 본다.
+- 모듈이 다시 등록돼도 exports 객체는 처음 만든 것을 계속 쓰고, 그 getter가 가장 새 코드의 값을 읽는다. 먼저 실행된
+  코드도 새 값과 새 이름을 보고, 없어진 이름은 사라진다.
+- `export *`가 있는 모듈은 다시 내보내는 이름이 바뀌면 글자가 그대로여도 새로 만들어 갱신에 넣는다.
 - emitter에 dev 모드 추가, 프로덕션 빌드(scope hoisting)는 그대로 유지
 - B안(언번들 ESM, Vite 방식) 배제: dev/prod 동작 차이로 인한 버그 위험
 - C안(API 스텁 + full-reload) 배제: 실질적 가치 없음

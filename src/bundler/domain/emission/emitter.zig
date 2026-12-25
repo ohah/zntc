@@ -35,6 +35,7 @@ const Transformer = @import("../../../transformer/transformer.zig").Transformer;
 const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").RuntimeHelpers;
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
+const passed_exports = @import("passed_exports.zig");
 pub const CompiledOutputCache = cache_mod.CompiledOutputCache;
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
@@ -1193,6 +1194,8 @@ pub fn emitWithTreeShaking(
         // 재사용해 eMod O(N) 해시를 제거한다. 가드: options_hash 가 직전과 같을 때만(options 변동 시
         // 전 모듈 full hash). fast-path 비활성/peek-miss/dupe 실패면 종전 computeInputHash 로 fall-through.
         const fast_path = graph.changed_emit_paths != null and options_hash == cache.last_options_hash;
+        var passed_names: passed_exports.PassedExports = .{ .allocator = allocator, .graph = graph };
+        defer passed_names.deinit();
         cache.build += 1;
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
@@ -1200,7 +1203,8 @@ pub fn emitWithTreeShaking(
                 cache.skipped_no_mtime += 1;
                 continue; // mtime unknown → cache 비활성
             }
-            if (fast_path and !graph.changed_emit_paths.?.contains(m.path)) {
+            const passes_exports = options.dev_mode and passed_exports.hasExportStar(m);
+            if (fast_path and !passes_exports and !graph.changed_emit_paths.?.contains(m.path)) {
                 if (cache.peekEntry(m.path)) |ent| {
                     if (ent.compiled.dupe(allocator)) |dup| {
                         results[i] = dup;
@@ -1215,7 +1219,8 @@ pub fn emitWithTreeShaking(
                 }
             }
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            const input_hash = cache_mod.computeInputHash(m, options_hash, used_names, graph, emit_fps);
+            var input_hash = cache_mod.computeInputHash(m, options_hash, used_names, graph, emit_fps);
+            if (passes_exports) input_hash = input_hash *% 31 +% try passed_names.hash(m);
             input_hashes[i] = input_hash;
             const hit = cache.tryHit(m.path, input_hash) orelse continue;
             results[i] = hit.dupe(allocator) catch continue;
@@ -1591,6 +1596,7 @@ pub fn emitWithTreeShaking(
                 .sm_builder = module_sm_builder,
                 .changed = true,
                 .module = m.index,
+                .passes_exports = passed_exports.hasExportStar(m),
             });
         }
     }

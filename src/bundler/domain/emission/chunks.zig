@@ -3955,7 +3955,7 @@ fn emitChunksWithoutFacades(
                     errdefer allocator.free(hmr_code);
                     const id_dup = try allocator.dupe(u8, mod_id);
                     errdefer allocator.free(id_dup);
-                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code, .module = m.index });
+                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code, .module = m.index, .passes_exports = @import("passed_exports.zig").hasExportStar(m) });
                 }
             }
             batch_start = batch_end;
