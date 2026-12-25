@@ -3617,7 +3617,7 @@ fn emitChunksWithoutFacades(
         std.mem.sort(wrapper_edge.Publication, publications.items, {}, wrapper_edge.Publication.before);
 
         // Namespace allocation is an instantiation step, before dependency evaluation.
-        if (wrapper_mode == .cjs and linker != null and linker.?.usesCjsLiveWrapperNamespaces()) {
+        if ((wrapper_mode == .cjs or wrapper_mode == .registry) and linker != null and linker.?.usesCjsLiveWrapperNamespaces()) {
             var prefix: std.ArrayList(u8) = .empty;
             defer prefix.deinit(allocator);
             for (publications.items) |publication| {

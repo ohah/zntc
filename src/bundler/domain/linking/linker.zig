@@ -5881,13 +5881,16 @@ pub const Linker = struct {
     /// 세팅된 splitting emit 경로에서만 의미 있고, 미세팅(단일번들/finalize)이면 false(=same-chunk).
     /// 둘 중 하나라도 청크 미배정(.none)이면 보수적으로 false(기존 same-chunk preamble 유지).
     pub fn usesCjsLiveWrapperNamespaces(self: *const Linker) bool {
-        return self.format == .cjs and !self.graph.preserve_modules and !self.useDevModuleRegistry();
+        if (self.graph.preserve_modules or self.useDevModuleRegistry()) return false;
+        // Split IIFE, UMD and AMD chunks have `exports` like CommonJS files.
+        return self.format == .cjs or (self.code_splitting and self.format.isWrappedFormat());
     }
 
     /// Whether the exports object of the module is its namespace for every reader, because
     /// `import * as` reads that one. Other modules have an object of their own.
     pub fn exportsAreNamespace(self: *const Linker, target: u32) bool {
-        if (self.format != .cjs or self.useDevModuleRegistry()) return false;
+        const preserved = self.graph.preserve_modules and self.format == .cjs and !self.useDevModuleRegistry();
+        if (!preserved and !self.usesCjsLiveWrapperNamespaces()) return false;
         const module = self.getModule(target) orelse return false;
         return module.wrap_kind == .esm;
     }
