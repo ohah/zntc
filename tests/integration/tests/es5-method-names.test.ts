@@ -46,6 +46,27 @@ const cases = [
           o['q-r'].name].join('|'));`,
     },
   },
+  {
+    // The minifier leaves names of one letter alone, so these are longer.
+    name: 'members of every kind',
+    files: {
+      'entry.js': `const key = 'dyn', gd = (obj, p) => Object.getOwnPropertyDescriptor(obj, p);
+        const names = (list) => console.log(list.map((f) => f.name).join('|'));
+        const computed = { [key]: 1, plain() {}, *gen() {}, async wait() {}, async *both() {}, get acc() { return 1; }, set acc(v) {},
+          fun: function () {}, arrow: () => {}, later: async () => {}, 'q-r'() {}, [key + '2']() {}, last() {} };
+        names([computed.plain, computed.gen, computed.wait, computed.both, gd(computed, 'acc').get, gd(computed, 'acc').set,
+          computed.fun, computed.arrow, computed.later, computed['q-r'], computed.dyn2, computed.last]);
+        const plain = { plain() {}, *gen() {}, async wait() {}, async *both() {}, get acc() { return 1; }, fun: function () {},
+          arrow: () => {}, later: async () => {}, last() {} };
+        names([plain.plain, plain.gen, plain.wait, plain.both, gd(plain, 'acc').get, plain.fun, plain.arrow, plain.later, plain.last]);
+        class Named { [key] = 1; plain() {} *gen() {} async wait() {} async *both() {} get acc() { return 1; } static stat() {}
+          static async later() {} field = () => {}; static made = async () => {}; [key + '2']() {} last() {} }
+        const p = Named.prototype;
+        names([p.plain, p.gen, p.wait, p.both, gd(p, 'acc').get, Named.stat, Named.later, new Named().field, Named.made, p.dyn2, p.last, Named]);
+        const make = (k) => ({ [k]: 1, inner() {}, *each() {}, own: () => {} }), made = make('z');
+        names([made.inner, made.each, made.own]);`,
+    },
+  },
 ] as const;
 
 describe('ES5 method names', () => {
@@ -69,6 +90,33 @@ describe('ES5 method names', () => {
     },
     { label: 'es2015', args: ['--target=es2015'] },
   ] as const;
+
+  test('function expressions at the top of a module keep the names they are given', async () => {
+    const code = (name: string) =>
+      `const all = { [name]: 1, own: function own() {}, wait: async function wait() {} };
+      console.log(all.own.name, all.wait.name, (function own() { return own.name; })());`.replace(
+        '[name]',
+        `['${name}']`,
+      );
+    const created = await createFixture({
+      'entry.js': `import './b.js';\n${code('a')}`,
+      'b.js': code('b'),
+    });
+    cleanup = created.cleanup;
+    const out = join(created.dir, 'out.cjs');
+    const args = [
+      '--bundle',
+      join(created.dir, 'entry.js'),
+      '--format=iife',
+      '--target=es5',
+      '-o',
+      out,
+    ];
+    const result = await runZntc(args);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const run = spawnSync('node', [out], { encoding: 'utf8' });
+    expect([run.stderr, run.stdout]).toEqual(['', 'own wait own\nown wait own\n']);
+  });
 
   for (const fixture of cases) {
     for (const variant of variants) {

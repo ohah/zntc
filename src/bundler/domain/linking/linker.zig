@@ -872,8 +872,10 @@ pub const Linker = struct {
     /// Annex B, all into the shared bundle scope. An `__esm` wrapper declares its
     /// nested `var`s outside of its function, too; only block functions stay inside.
     /// Enumerate those bindings with their exact semantic symbol, so that they get
-    /// names like top-level declarations (#5454). Shared by collectModuleNames, the
-    /// rename snapshot fingerprint, the mangler and the metadata of the printer.
+    /// names like top-level declarations (#5454). The name of a function expression has a
+    /// scope of its own, too, but no node owns that one and nothing leaves it. Shared by
+    /// collectModuleNames, the rename snapshot fingerprint, the mangler and the metadata
+    /// of the printer.
     pub fn forEachHoistedBlockOwner(
         self: *const Linker,
         m: Module,
@@ -884,6 +886,8 @@ pub const Linker = struct {
         if (!self.graph.transform_options_base.unsupported.block_scoping) return;
         if (m.wrap_kind == .cjs) return;
         const sem = m.semantic orelse return;
+        var with_owner: std.DynamicBitSetUnmanaged = .{};
+        defer with_owner.deinit(self.allocator);
         for (sem.scopes, 0..) |scope, scope_index| {
             if (scope_index == 0 or scope_index >= sem.scope_maps.len) continue;
             if (sem.scope_maps[scope_index].count() == 0) continue;
@@ -912,7 +916,15 @@ pub const Linker = struct {
                 const symbol = sem.symbols.items[symbol_index];
                 switch (symbol.kind) {
                     .variable_let, .variable_const, .class_decl => {},
-                    .function_decl, .generator_decl, .async_function_decl, .async_generator_decl => if (m.wrap_kind == .esm) continue,
+                    .function_decl, .generator_decl, .async_function_decl, .async_generator_decl => {
+                        if (m.wrap_kind == .esm) continue;
+                        if (with_owner.capacity() == 0) {
+                            try with_owner.resize(self.allocator, sem.scopes.len, false);
+                            var owners = sem.scope_owner_map.valueIterator();
+                            while (owners.next()) |owned| if (owned.* < sem.scopes.len) with_owner.set(owned.*);
+                        }
+                        if (!with_owner.isSet(scope_index)) continue;
+                    },
                     else => continue,
                 }
                 // Annex B may have given the module scope the same binding.
