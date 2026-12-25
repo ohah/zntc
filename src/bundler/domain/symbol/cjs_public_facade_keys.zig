@@ -286,7 +286,7 @@ fn babelStarSource(ast: *const Ast, idx: NodeIndex) ?NodeIndex {
 
 fn captureTopLevelStars(b: *Builder) !void {
     const ast = b.ast;
-    const root: NodeIndex = @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1)));
+    const root = ast.programIndex() orelse return error.InvalidCjsPublicFacadeKeys;
     const statements = list(ast, root, .program) orelse return error.InvalidCjsPublicFacadeKeys;
     // This is a lexical alias table for the frozen Babel grammar, never a
     // binding/SID lookup. Its values are actual original require-call nodes.

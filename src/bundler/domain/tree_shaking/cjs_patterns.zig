@@ -81,7 +81,7 @@ fn exactNonEscapingBufferCopyCall(module: *const Module, ast: *const Ast, call: 
     const callee_id = sem.symbol_ids[@backingInt(callee)].?;
     if (expected_destination) |id| if (id != destination_id) return false;
     if (!exactNodeBufferObjectBinding(module, ast, source_id) and exactNodeBufferConstructorObject(module, ast, source_id) == null) return false;
-    const program_scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return false;
+    const program_scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse return false)) orelse return false;
     const root = ast.program() orelse return false;
     var function: ?NodeIndex = null;
     var destination_function = false;
@@ -775,7 +775,7 @@ fn foldNodeBufferCapabilityIfsWithContext(
                 {
                     const owner = module orelse continue;
                     const sem = semantic orelse continue;
-                    const scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse continue;
+                    const scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse continue)) orelse continue;
                     if (!exactNonEscapingBufferCopyCall(owner, ast, ast.getNode(expression), scope, null)) continue;
                 }
             }
@@ -1024,7 +1024,7 @@ fn exactTopLevelVarInitializer(module: *const Module, ast: *const Ast, id: u32) 
     if (id >= sem.symbols.items.len or sem.scopes.len == 0) return null;
     const symbol = sem.symbols.items[id];
     if (symbol.kind != .variable_var or symbol.synthetic_kind != null or symbol.write_count != 0) return null;
-    const program_scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return null;
+    const program_scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse return null)) orelse return null;
     if (program_scope >= sem.scopes.len) return null;
     if (symbol.scope_id.toIndex() != program_scope) {
         const wrapper = sem.scopes[program_scope].parent;
@@ -1145,7 +1145,7 @@ fn exactNodeBufferConstructorObject(module: *const Module, ast: *const Ast, id: 
     if (property.tag != .identifier_reference or !std.mem.eql(u8, ast.identifierNameText(property), "Buffer")) return null;
     if (@backingInt(parts.object) >= sem.symbol_ids.len or ast.getNode(parts.object).tag != .identifier_reference) return null;
     const object = sem.symbol_ids[@backingInt(parts.object)] orelse return null;
-    const scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return null;
+    const scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse return null)) orelse return null;
     if (!exactBufferValueRead(module, parts.object, object, scope)) return null;
     return if (exactNodeBufferObjectBinding(module, ast, object)) object else null;
 }
@@ -1181,7 +1181,7 @@ fn foldedBufferExportAt(module: *const Module, ast: *const Ast, statement: NodeI
     if (object.isNone() or @backingInt(object) >= ast.nodes.items.len or @backingInt(object) >= sem.symbol_ids.len or
         ast.getNode(object).tag != .identifier_reference) return null;
     const object_symbol = sem.symbol_ids[@backingInt(object)] orelse return null;
-    const program_scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return null;
+    const program_scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse return null)) orelse return null;
     if (program_scope >= sem.scopes.len) return null;
     const use_scope = if (ast.getNode(kept).tag == .block_statement) blk: {
         const scope = sem.scope_owner_map.get(@backingInt(kept)) orelse return null;
@@ -1354,7 +1354,7 @@ fn fallbackFunctionGraphIsStable(
     for (ast.nodes.items) |node| if (node.tag == .with_statement) return false;
     var selected: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer selected.deinit(allocator);
-    const program_scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return false;
+    const program_scope = sem.scope_owner_map.get(@backingInt(ast.programIndex() orelse return false)) orelse return false;
     if (program_scope >= sem.scopes.len or (sem.scopes[program_scope].kind != .global and sem.scopes[program_scope].kind != .module)) return false;
     for (branches) |branch| {
         if (branch.alternate.isNone()) continue;

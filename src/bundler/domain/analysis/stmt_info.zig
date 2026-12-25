@@ -1676,14 +1676,14 @@ pub fn buildFromSemantic(
     gate_member_augment: bool,
 ) !?ModuleStmtInfos {
     // program 노드 (마지막 노드)에서 top-level statement 인덱스 추출
-    const root = ast.program() orelse return null;
+    const root = ast.programIndex() orelse return null;
 
-    const list = root.data.list;
+    const list = ast.getNode(root).data.list;
     if (list.len == 0) return null;
     if (list.start + list.len > ast.extra_data.items.len) return null;
     const stmt_raw_indices = ast.extra_data.items[list.start .. list.start + list.len];
 
-    var heritage = try @import("heritage_authority.zig").prepare(allocator, ast, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))), .{
+    var heritage = try @import("heritage_authority.zig").prepare(allocator, ast, root, .{
         .symbols = symbols,
         .scopes = scopes,
         .symbol_ids = symbol_ids,
