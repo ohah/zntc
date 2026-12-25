@@ -2100,11 +2100,6 @@ pub fn emitConsoleErrorInterceptInto(
     );
 }
 
-/// `__zntc_guarded(function(){return <expr>;})` wrap 매크로 — esm_wrap / linker preamble /
-/// emitter 의 entry chain unroll 모두 같은 형식이라 한 곳에서 정의. 패턴 변경 시 여기만.
-pub const GUARD_LAMBDA_OPEN = "__zntc_guarded(function(){return ";
-pub const GUARD_LAMBDA_OPEN_MIN = "$zg(function(){return ";
-pub const GUARD_LAMBDA_CLOSE = ";});\n";
 pub const GUARD_FN_NAME = "__zntc_guarded";
 pub const GUARD_FN_NAME_MIN = "$zg";
 
@@ -2112,13 +2107,6 @@ pub const GUARD_FN_NAME_MIN = "$zg";
 /// raw preamble strings cannot follow an identifier rename across that boundary.
 pub fn guardFunctionName(minify_whitespace: bool, code_splitting: bool) []const u8 {
     return if (minify_whitespace and !code_splitting) GUARD_FN_NAME_MIN else GUARD_FN_NAME;
-}
-
-pub fn guardLambdaOpen(minify_whitespace: bool, code_splitting: bool) []const u8 {
-    return if (std.mem.eql(u8, guardFunctionName(minify_whitespace, code_splitting), GUARD_FN_NAME_MIN))
-        GUARD_LAMBDA_OPEN_MIN
-    else
-        GUARD_LAMBDA_OPEN;
 }
 
 pub fn guardedRuntime(minify_whitespace: bool, code_splitting: bool) []const u8 {
@@ -3580,7 +3568,6 @@ test "every short name in a runtime text is reserved" {
 test "guard name selection keeps split raw callsites on the public binding" {
     try std.testing.expectEqualStrings("$zg", guardFunctionName(true, false));
     try std.testing.expectEqualStrings(GUARD_FN_NAME, guardFunctionName(true, true));
-    try std.testing.expectEqualStrings(GUARD_LAMBDA_OPEN, guardLambdaOpen(true, true));
     try std.testing.expect(std.mem.indexOf(u8, guardedRuntime(true, true), "function __zntc_guarded") != null);
 }
 

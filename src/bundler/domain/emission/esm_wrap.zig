@@ -1618,7 +1618,7 @@ fn writeChainPiece(
 /// re-export (`export * from`, `export { x } from`) 및 side-effect-only import
 /// (`import './x';`)에서 소스 모듈 초기화 코드를 생성할 때 공용으로 쓴다.
 ///
-/// `entry_error_guard` 활성 시 `__zntc_guarded(function(){return <call>;})` 으로 wrap.
+/// `entry_error_guard` 활성 시 `__zntc_guarded(init_x)` 처럼 함수를 넘겨 wrap.
 /// helper 의 `__zntc_in_guard` state 가 nested 호출을 자동 skip 하므로 outermost
 /// (entry trigger 등) 만 실제 catch. TLA 모듈은 await 가 lambda 안에 못 들어가서 wrap 안 함.
 fn appendWrappedInitCall(
@@ -1632,52 +1632,33 @@ fn appendWrappedInitCall(
     rename_tbl: ?*const RenameTable,
     hmr_names: rt_names.HmrRuntimeInternalNames,
 ) !void {
-    const is_tla = @import("../graph/module.zig").isAwaitableInit(src_mod, importer, &options.transform_options_base);
+    if (src_mod.wrap_kind == .none) return;
     const guard = src_mod.shouldGuard(options.entry_error_guard);
-    switch (src_mod.wrap_kind) {
-        .esm => {
-            if (is_tla) try buf.appendSlice(allocator, "await ");
-            if (guard) {
-                try buf.appendSlice(allocator, options.guardFunctionName());
-                try buf.appendSlice(allocator, "(function(){return ");
-            }
-            // 비-dev_split(RN/단일번들 dev) 분기는 원래 코드 구조를 그대로 유지 → byte-identical
-            // 출력(append 횟수는 결과 바이트와 무관·소스맵에도 영향 없음 — 버퍼는 raw 바이트, 소스맵
-            // 매핑은 codegen body 와 줄 수만 반영). .esm init 은 기존에 단일번들 dev 도 registry 였으므로
-            // useDevModuleRegistry(dev and (!split or lazy)).
-            if (options.useDevModuleRegistry()) {
-                try buf.appendSlice(allocator, hmr_names.modules);
-                try buf.appendSlice(allocator, "[\"");
-                try buf.appendSlice(allocator, src_mod.dev_id);
-                try buf.appendSlice(allocator, "\"].fn()");
-            } else {
-                const iv = try src_mod.allocInitName(allocator, rename_tbl);
-                defer allocator.free(iv);
-                try buf.appendSlice(allocator, iv);
-                try buf.appendSlice(allocator, "()");
-            }
-            try buf.appendSlice(allocator, if (guard) rt.GUARD_LAMBDA_CLOSE else rt.INIT_CALL_END);
-        },
-        .cjs => {
-            if (guard) {
-                try buf.appendSlice(allocator, options.guardFunctionName());
-                try buf.appendSlice(allocator, "(function(){return ");
-            }
-            if (options.useDevModuleRegistry()) {
-                try buf.appendSlice(allocator, hmr_names.modules);
-                try buf.appendSlice(allocator, "[\"");
-                try buf.appendSlice(allocator, src_mod.dev_id);
-                try buf.appendSlice(allocator, "\"].fn()");
-            } else {
-                const rv = try src_mod.allocRequireName(allocator, rename_tbl);
-                defer allocator.free(rv);
-                try buf.appendSlice(allocator, rv);
-                try buf.appendSlice(allocator, "()");
-            }
-            try buf.appendSlice(allocator, if (guard) rt.GUARD_LAMBDA_CLOSE else rt.INIT_CALL_END);
-        },
-        .none => {},
+    if (src_mod.wrap_kind == .esm and
+        @import("../graph/module.zig").isAwaitableInit(src_mod, importer, &options.transform_options_base))
+        try buf.appendSlice(allocator, "await ");
+    if (guard) {
+        try buf.appendSlice(allocator, options.guardFunctionName());
+        try buf.append(allocator, '(');
     }
+    // .cjs 는 require_xxx, .esm 은 init_xxx. 둘 다 인자를 받지 않으므로 guard 에 그대로 넘긴다.
+    if (options.useDevModuleRegistry()) {
+        if (guard) try buf.appendSlice(allocator, "function(){return ");
+        try buf.appendSlice(allocator, hmr_names.modules);
+        try buf.appendSlice(allocator, "[\"");
+        try buf.appendSlice(allocator, src_mod.dev_id);
+        try buf.appendSlice(allocator, "\"].fn()");
+        if (guard) try buf.appendSlice(allocator, "})");
+    } else {
+        const name = if (src_mod.wrap_kind == .esm)
+            try src_mod.allocInitName(allocator, rename_tbl)
+        else
+            try src_mod.allocRequireName(allocator, rename_tbl);
+        defer allocator.free(name);
+        try buf.appendSlice(allocator, name);
+        try buf.appendSlice(allocator, if (guard) ")" else "()");
+    }
+    try buf.appendSlice(allocator, rt.INIT_CALL_END);
 }
 
 fn appendHmrNamedTemplate(

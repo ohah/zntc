@@ -35,7 +35,7 @@ const CJS_NS_EXPORT_NAME = linker_mod.CJS_NS_EXPORT_NAME;
 const preamble_writer = @import("preamble_writer.zig");
 const shared_ns = @import("shared_namespace.zig");
 const allocEsmInitExpr = shared_ns.allocEsmInitExpr;
-const writeEsmInitExprBody = shared_ns.writeEsmInitExprBody;
+const writeEsmInitExpr = shared_ns.writeEsmInitExpr;
 const isMetroNonInlinedRequireSpecifier = linker_mod.isMetroNonInlinedRequireSpecifier;
 
 /// CJS default import 의 interop 모드. **`isNodeEsm`** 을 쓴다 — `isEsm` 이 아니다.
@@ -371,8 +371,8 @@ fn appendEsmInitCall(
     const needs_await = @import("../graph/module.zig").isAwaitableInit(target_mod, importer, &self.graph.transform_options_base);
     const guard = self.writesGuard(target_mod);
     if (needs_await) try preamble.write("await ");
-    try writeEsmInitExprBody(self, preamble, target_mod, guard);
-    try preamble.write(if (guard) rt.GUARD_LAMBDA_CLOSE else rt.INIT_CALL_END);
+    try writeEsmInitExpr(self, preamble, target_mod, guard);
+    try preamble.write(rt.INIT_CALL_END);
 }
 
 pub fn buildSkipNodes(allocator: std.mem.Allocator, ast: *const Ast, skip_imports: bool) !std.DynamicBitSet {
@@ -2088,19 +2088,24 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const is_tla = target_mod.uses_top_level_await;
                     const guard = self.writesGuard(target_mod);
                     if (is_tla) try preamble.write("await ");
-                    if (guard) try preamble.write(rt.guardLambdaOpen(self.minify_whitespace, self.code_splitting));
+                    if (guard) {
+                        try preamble.write(rt.guardFunctionName(self.minify_whitespace, self.code_splitting));
+                        try preamble.write("(");
+                    }
                     if (self.dev_mode and !self.code_splitting) {
+                        if (guard) try preamble.write("function(){return ");
                         try preamble.write(self.currentHmrRuntimeInternalNames().modules);
                         try preamble.write("[\"");
                         try preamble.write(target_mod.dev_id);
                         try preamble.write("\"].fn()");
+                        if (guard) try preamble.write("})");
                     } else {
                         const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);
                         defer self.allocator.free(init_name);
                         try preamble.write(init_name);
-                        try preamble.write("()");
+                        try preamble.write(if (guard) ")" else "()");
                     }
-                    try preamble.write(if (guard) rt.GUARD_LAMBDA_CLOSE else rt.INIT_CALL_END);
+                    try preamble.write(rt.INIT_CALL_END);
                 },
             }
         }

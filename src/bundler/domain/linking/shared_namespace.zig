@@ -1548,36 +1548,36 @@ pub fn allocEsmInitExpr(self: *const Linker, target_mod: *const Module) WrapperN
     var buf = try std.ArrayList(u8).initCapacity(self.allocator, 96);
     errdefer buf.deinit(self.allocator);
     var adapter = ArrayListWriter{ .buf = &buf, .allocator = self.allocator };
-    try writeEsmInitExprBody(self, &adapter, target_mod, guard);
-    if (guard) try buf.appendSlice(self.allocator, "})");
+    try writeEsmInitExpr(self, &adapter, target_mod, guard);
     return try buf.toOwnedSlice(self.allocator);
 }
 
-/// `appendEsmInitCall` (statement) / `allocEsmInitExpr` (expression) 의 공통 init 식 본문.
-/// await prefix 와 close 토큰 (statement `;});\n`/`;\n` vs expression `})`/없음) 만
-/// caller 가 결정한다. `guard` 는 양쪽 caller 가 close 토큰 결정 시에도 필요해 외부에서 1회 계산.
-pub fn writeEsmInitExprBody(
+/// `appendEsmInitCall` (statement) / `allocEsmInitExpr` (expression) 의 공통 init 식.
+/// await prefix 와 문장 끝은 caller 가 붙인다. guard 는 함수를 받으므로 init 함수를 그대로
+/// 넘긴다 — 호출마다 클로저를 만들면 의존성 수만큼 함수가 늘어난다.
+pub fn writeEsmInitExpr(
     self: *const Linker,
     writer: anytype,
     target_mod: *const Module,
     guard: bool,
 ) !void {
     if (guard) {
-        if (self.classicEntryGuardRuntimeName() catch |err| return outputError(err)) |name| {
-            try writer.write(name);
-            try writer.write("(function(){return ");
-        } else try writer.write(rt.guardLambdaOpen(self.minify_whitespace, self.code_splitting));
+        const known = self.classicEntryGuardRuntimeName() catch |err| return outputError(err);
+        try writer.write(known orelse rt.guardFunctionName(self.minify_whitespace, self.code_splitting));
+        try writer.write("(");
     }
     if (self.dev_mode) {
+        if (guard) try writer.write("function(){return ");
         try writer.write(self.currentHmrRuntimeInternalNames().modules);
         try writer.write("[\"");
         try writer.write(target_mod.dev_id);
         try writer.write("\"].fn()");
+        if (guard) try writer.write("})");
     } else {
         const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);
         defer self.allocator.free(init_name);
         try writer.write(init_name);
-        try writer.write("()");
+        try writer.write(if (guard) ")" else "()");
     }
 }
 

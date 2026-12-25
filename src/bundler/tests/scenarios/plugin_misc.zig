@@ -13,7 +13,7 @@ const compat = @import("../../../transformer/transformer.zig").TransformOptions.
 // In dev a read goes through the exports object of its module, which it initializes in place.
 fn expectDevLazyRead(output: []const u8, provider_path: []const u8, public_import: []const u8) !void {
     const allocator = std.testing.allocator;
-    const eager = try std.fmt.allocPrint(allocator, "__zntc_modules[\"{s}\"].fn();}});", .{provider_path});
+    const eager = try std.fmt.allocPrint(allocator, "__zntc_modules[\"{s}\"].fn()}});", .{provider_path});
     defer allocator.free(eager);
     try std.testing.expect(std.mem.indexOf(u8, output, eager) == null);
     const in_place = try std.fmt.allocPrint(allocator, "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), ", .{provider_path});
@@ -3582,8 +3582,8 @@ test "entry_error_guard #5b: runBeforeMain 을 entry 앞에 분리하고 entry i
     try std.testing.expect(std.mem.indexOf(u8, top_level, "init_boom") == null);
     try std.testing.expect(std.mem.indexOf(u8, top_level, "init_after") == null);
 
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_guarded(function(){return init_boom();});") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_guarded(function(){return init_after();});") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_guarded(init_boom);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_guarded(init_after);") != null);
 }
 
 test "entry_error_guard #5c: runBeforeMain 은 dependency closure 정의 뒤 entry 앞에서 실행" {
@@ -3979,10 +3979,8 @@ test "entry_error_guard #15: entry import chain 은 entry init body 안에 남�
     try std.testing.expect(std.mem.indexOf(u8, top_level, "init_dep") == null);
 }
 
-test "entry_error_guard #16: GUARD_LAMBDA 매크로 형식 — esm_wrap / metadata 두 사이트 일관" {
-    // /simplify 후 hoist 한 GUARD_LAMBDA_OPEN/CLOSE const 가 두 사이트에서 동일한 wrap
-    // shape 으로 emit 되는지 검증. 한 사이트 emit 형식이 drift 하면 helper signature
-    // 가 깨짐 (`__zntc_guarded(function(){return X;})` 만 helper 가 받음).
+test "entry_error_guard #16: guard 호출 형식 — esm_wrap / metadata 두 사이트 일관" {
+    // 두 사이트가 같은 모양으로 emit 해야 한다. helper 는 함수를 받아 인자 없이 부른다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "leaf.js", "export const v = getV();\nfunction getV() { return 1; }\n");
@@ -4400,8 +4398,8 @@ test "react_native re-export getters defer ESM source initialization" {
 
     const eager_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "{s}__zntc_modules[\"{s}\"].fn();}});\n",
-        .{ rt.GUARD_LAMBDA_OPEN, feedback_async },
+        "{s}__zntc_modules[\"{s}\"].fn()}});\n",
+        .{ "__zntc_guarded(function(){return ", feedback_async },
     );
     defer std.testing.allocator.free(eager_init);
     try std.testing.expect(std.mem.indexOf(u8, result.output, eager_init) == null);
@@ -4409,7 +4407,7 @@ test "react_native re-export getters defer ESM source initialization" {
     const lazy_getter = try std.fmt.allocPrint(
         std.testing.allocator,
         "({s}__zntc_modules[\"{s}\"].fn()}}), exports_",
-        .{ rt.GUARD_LAMBDA_OPEN, feedback_async },
+        .{ "__zntc_guarded(function(){return ", feedback_async },
     );
     defer std.testing.allocator.free(lazy_getter);
     try std.testing.expect(std.mem.indexOf(u8, result.output, lazy_getter) != null);
@@ -4640,7 +4638,7 @@ test "react_native inlineRequires: package sideEffects pattern keeps static ESM 
 
     const eager_runtime_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn();}});",
+        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
         .{runtime_kind},
     );
     defer std.testing.allocator.free(eager_runtime_init);
@@ -4889,7 +4887,7 @@ test "react_native inlineRequires: export-star source side effects stay eager" {
 
     const eager_namespaced_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn();}});",
+        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
         .{namespaced},
     );
     defer std.testing.allocator.free(eager_namespaced_init);
@@ -4961,7 +4959,7 @@ test "react_native inlineRequires: namespace member rewrite initializes source m
     for ([_][]const u8{ package_entry, selectors }) |path| {
         const entry_init = try std.fmt.allocPrint(
             std.testing.allocator,
-            "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn();}});",
+            "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
             .{path},
         );
         defer std.testing.allocator.free(entry_init);
@@ -5187,7 +5185,7 @@ test "react_native inlineRequires: keeps default ESM imports eager for provider 
 
     const eager_query_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn();}});",
+        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
         .{query},
     );
     defer std.testing.allocator.free(eager_query_init);
