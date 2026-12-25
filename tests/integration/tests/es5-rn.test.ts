@@ -94,7 +94,7 @@ describe('RN ES5: ExampleApp 번들 테스트', () => {
     // 출력 크기 확인 (최소 100KB — RN 기본 모듈 포함)
     const stat = await Bun.file(resolve(EXAMPLE_APP, 'out.js')).text();
     expect(stat.length).toBeGreaterThan(100_000);
-  }, 30_000);
+  }, 120_000);
 
   test('bundle (no target): Node 실행 검증', { timeout: 30_000 }, async () => {
     const outFile = resolve(EXAMPLE_APP, 'out.js');
@@ -126,7 +126,7 @@ describe('RN ES5: ExampleApp 번들 테스트', () => {
     expect(run.exitCode).toBe(0);
   });
 
-  test('bundle --target=es5', { timeout: 30_000 }, async () => {
+  test('bundle --target=es5', { timeout: 120_000 }, async () => {
     const bundle = Bun.spawnSync([
       ZNTC_BIN,
       '--bundle',

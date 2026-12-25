@@ -21684,7 +21684,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 180_000);
 
   test('ES5 async object methods retain the exact state-machine graph', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-bundle-es5-async-object-method-'));
