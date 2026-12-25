@@ -1202,6 +1202,12 @@ async function runAppPreview(opts) {
   return runServe(opts, null);
 }
 
+/** Null when the rest of the address would lead to another server, as `@host` does. */
+function proxyUrl(target, rest) {
+  const url = URL.parse(target + rest);
+  return url && url.host === URL.parse(target)?.host ? url : null;
+}
+
 function normalizeSpaFallback(value) {
   if (value === undefined || value === null || value === false || value === 'false') return null;
   const raw = value === true ? 'index.html' : String(value);
@@ -2755,7 +2761,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
         // 프록시 처리
         for (const [prefix, target] of Object.entries(opts.proxy)) {
           if (url.pathname.startsWith(prefix)) {
-            return fetch(target + url.pathname.slice(prefix.length) + url.search);
+            const forward = proxyUrl(target, url.pathname.slice(prefix.length) + url.search);
+            return forward ? fetch(forward) : new Response('Bad Request', { status: 400 });
           }
         }
 
@@ -2801,8 +2808,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
       const url = requestUrl(req);
       for (const [prefix, target] of Object.entries(opts.proxy)) {
         if (url.pathname.startsWith(prefix)) {
+          const forward = proxyUrl(target, url.pathname.slice(prefix.length) + url.search);
+          if (!forward) {
+            res.writeHead(400);
+            res.end('Bad Request');
+            return;
+          }
           try {
-            const proxyRes = await fetch(target + url.pathname.slice(prefix.length) + url.search, {
+            const proxyRes = await fetch(forward, {
               method: req.method,
               headers: req.headers,
             });

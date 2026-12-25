@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -331,6 +333,37 @@ for (const [name, command] of servers) {
       expect([wellKnown.status, wellKnown.body.includes('[]')]).toEqual([200, true]);
       expect((await send(port, '/.env')).status).toBe(403);
       expect((await send(port, '/', { Host: 'evil.example' })).status).toBe(403);
+    });
+
+    test('a request cannot choose where the proxy sends it', async () => {
+      const reached: string[] = [];
+      const listen = async (label: string) => {
+        const server = createServer((request, response) => {
+          reached.push(label);
+          response.end(label);
+        });
+        await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+        return server;
+      };
+      const [backend, other] = [await listen('backend'), await listen('other')];
+      const portOf = (server: typeof backend) => (server.address() as AddressInfo).port;
+      try {
+        const target = `http://127.0.0.1:${portOf(backend)}`;
+        const port = await start(['--serve', '.', '--proxy', `/api=${target}`]);
+        expect((await send(port, '/api/users')).body).toContain('backend');
+        await send(port, `/api@127.0.0.1:${portOf(other)}/`);
+        const foreign = await send(port, '/api/users', { Host: 'evil.example' });
+        expect(foreign.status).toBe(403);
+        expect(reached).not.toContain('other');
+        expect(reached.length).toBeLessThanOrEqual(2);
+
+        const open = await start(['--serve', '.', '--proxy', '/api=http://127.0.0.1']);
+        await send(open, `/api:${portOf(other)}/`);
+        expect(reached).not.toContain('other');
+      } finally {
+        backend.close();
+        other.close();
+      }
     });
 
     if (name === 'native') {
