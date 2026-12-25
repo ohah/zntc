@@ -345,6 +345,8 @@ pub const Linker = struct {
     /// 스캔은 이 rename 만 반영하므로, 이 집합에 없는 모듈(절대다수)은 그 O(nested 바인딩) 스캔을
     /// 통째로 건너뛴다. scope 0 개명은 module-scope self-rename 루프가 담당하므로 여기 무관.
     nonminify_nested_shadow_modules: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// Modules whose imports end somewhere else than in the build before.
+    redirected: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     /// (#4120) `module_index → ChunkIndex` borrowed 슬라이스. `computeCrossChunkLinks` 직후
     /// bundler 가 `chunk_graph.module_to_chunk` 를 빌려 세팅 — emit 동안만 유효(소유권 X, free 금지).
@@ -670,6 +672,7 @@ pub const Linker = struct {
         self.clearNestedBindingCache();
         self.nested_binding_cache.deinit(self.allocator);
         self.nonminify_nested_shadow_modules.deinit(self.allocator);
+        self.redirected.deinit(self.allocator);
         // cross-chunk 전역 이름(#4101): owned value 해제 + inner/outer 맵 deinit.
         self.clearCrossChunkGlobalNames();
         self.cross_chunk_global_names.deinit(self.allocator);
@@ -6643,6 +6646,43 @@ pub const Linker = struct {
             // In TypeScript such a name is a type (`exportIsTsType`).
             if (!m.module_type.isTypeScript()) try self.checkPassedOnNames(m);
         }
+        try self.findRedirectedImports();
+    }
+
+    /// A barrel can send an import somewhere else while the importing file stays as it is. Such a
+    /// file has to be linked and printed again: its code names the export where the import ends.
+    fn findRedirectedImports(self: *Linker) !void {
+        const count = self.graph.moduleCount();
+        const paths = try self.allocator.alloc(u64, count);
+        defer self.allocator.free(paths);
+        const targets = try self.allocator.alloc(u64, count);
+        defer self.allocator.free(targets);
+        @memset(targets, 0);
+        for (paths, 0..) |*path, i| path.* = if (self.getModule(@intCast(i))) |module| modulePathHash(module.path) else 0;
+
+        var bindings = self.resolved_bindings.iterator();
+        while (bindings.next()) |binding|
+            targets[binding.key_ptr.module_index] +%= importTargetHash(binding.key_ptr.span_key, binding.value_ptr.canonical, paths);
+        for (0..count) |i| {
+            const module = self.moduleAtMut(@intCast(i)) orelse continue;
+            for (module.export_bindings, 0..) |binding, position| {
+                if (binding.kind != .re_export) continue;
+                const target = self.resolveExportChain(module.index, binding.exported_name, 0) orelse continue;
+                targets[i] +%= importTargetHash(position, target, paths);
+            }
+            if (module.import_targets == targets[i]) continue;
+            module.import_targets = targets[i];
+            if (self.graph.changed_emit_paths != null) try self.redirected.put(self.allocator, @intCast(i), {});
+        }
+    }
+
+    fn importTargetHash(position: u64, target: SymbolRef, paths: []const u64) u64 {
+        var hash = std.hash.Wyhash.init(position);
+        hash.update(std.mem.asBytes(&paths[target.module_index.toUsize()]));
+        hash.update(target.export_name);
+        hash.update(&.{0});
+        if (target.synthetic_member) |member| hash.update(member);
+        return hash.final();
     }
 
     /// What an entry or the target of an `import()` re-exports is used outside, where no import of
@@ -7219,6 +7259,8 @@ pub const Linker = struct {
                 for (m.importers.items) |imp| set.put(self.allocator, @backingInt(imp), {}) catch break :blk false;
                 for (m.dynamic_importers.items) |imp| set.put(self.allocator, @backingInt(imp), {}) catch break :blk false;
             }
+            var redirected = self.redirected.keyIterator();
+            while (redirected.next()) |index| set.put(self.allocator, index.*, {}) catch break :blk false;
             break :blk true;
         };
         if (ok) return set;

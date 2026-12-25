@@ -878,6 +878,9 @@ pub const Module = struct {
 
     /// 내가 import하는 모듈들 (순방향)
     dependencies: std.ArrayList(ModuleIndex),
+    /// Stands for the exports where the imports of this module end, behind all barrels. Set by
+    /// `Linker.findRedirectedImports`.
+    import_targets: u64 = 0,
     /// 나를 import하는 모듈들 (역방향, D078 HMR용)
     importers: std.ArrayList(ModuleIndex),
     /// 동적 import (별도 관리, code splitting용)

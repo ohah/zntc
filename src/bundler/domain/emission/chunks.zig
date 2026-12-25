@@ -2463,8 +2463,8 @@ fn emitChunksWithoutFacades(
         // errdefer 가 부분 수집분을 해제. 비-dev 면 빈 채로 남아 append 시 null.
         const collect_dev_codes = options.dev_mode and options.collect_module_codes;
         var chunk_dev_codes: std.ArrayList(types.ModuleDevCode) = .empty;
-        var sent_names: @import("passed_exports.zig").PassedExports = .{ .allocator = allocator, .graph = graph };
-        defer sent_names.deinit();
+        var passed: @import("passed_exports.zig").PassedExports = .{ .allocator = allocator, .graph = graph };
+        defer passed.deinit();
         // 단일 errdefer 블록 — freeItems(항목 메모리) 후 deinit(백킹 slice) 순서.
         // 두 개의 errdefer 로 나누면 LIFO 실행으로 deinit 가 백킹을 먼저 해제한 뒤
         // freeItems 가 해제된 배열을 순회 → use-after-free.
@@ -3983,7 +3983,7 @@ fn emitChunksWithoutFacades(
                     errdefer allocator.free(hmr_code);
                     const id_dup = try allocator.dupe(u8, mod_id);
                     errdefer allocator.free(id_dup);
-                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code, .module = m.index, .passed_names = try sent_names.ofBarrel(m) });
+                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code, .module = m.index, .passed_exports = try passed.seenBy(m) });
                 }
             }
             batch_start = batch_end;

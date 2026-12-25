@@ -778,6 +778,43 @@ describe('NAPI watch output publication', () => {
   });
 
   test.each([
+    ['plain', {}],
+    ['minify', { minify: true }],
+    ['development', { devMode: true }],
+    ['React Native', { platform: 'react-native' }],
+  ] as const)('a barrel sends its importers somewhere else (%s)', async (_, options) => {
+    for (const [file, code] of Object.entries({
+      'main.js': "import './screen'; import './b'; import './c.cjs';",
+      'a.js': "export let first = 'a'; export let other = 'other';",
+      'b.js': "export let second = 'b';",
+      'c.cjs': "exports.third = 'c';",
+      'index.js': "export { first as value, other } from './a';",
+      'screen.js':
+        "import { value, other } from './index'; globalThis.show = () => [value, other];",
+    })) {
+      writeFileSync(join(fixture.dir, file), code);
+    }
+    writeFileSync(entry, "import './main';");
+    await start({ format: 'iife', ...options });
+    const run = () => {
+      const page = createContext({});
+      runInContext(readFileSync(join(outdir, 'bundle.js'), 'utf8'), page);
+      return runInContext('show().join()', page);
+    };
+    expect(run()).toBe('a,other');
+    for (const [code, shown] of [
+      ["{ third as value } from './c.cjs'; export { other } from './a';", 'c'],
+      ["{ second as value } from './b'; export { other } from './a';", 'b'],
+      ["{ first as value, other } from './a';", 'a'],
+      ["{ other as value, other } from './a';", 'other'],
+    ] as const) {
+      const event = await changeFile(join(fixture.dir, 'index.js'), `export ${code}`);
+      expect(event).toMatchObject({ success: true });
+      expect(run()).toBe(`${shown},other`);
+    }
+  });
+
+  test.each([
     ['one file', {}],
     ['splitting', { splitting: true }],
     ['preserveModules', { preserveModules: true }],

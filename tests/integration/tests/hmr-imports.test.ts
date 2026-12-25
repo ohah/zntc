@@ -231,6 +231,60 @@ describe.each([
     expect(app.show()).toBe('v2 header title default row row');
   }, 30000);
 
+  test('a barrel sends its importers somewhere else', async () => {
+    const files = {
+      'main.js': "import './screen'; import './known';",
+      'old.js': "export const Old = 'old'; export const Label = 'label';",
+      'known.js': "export const Known = 'known';",
+      'new.js': "export const New = 'new';",
+      'common.cjs': "exports.Common = 'common';",
+      'index.js': "export { Old as Button, Label } from './old';",
+      // Only passes on what it gets itself.
+      'ui.js': "export { Button as Main } from './index'; export * from './index';",
+      'screen.js': `import { Button, Label } from './index'; import * as all from './index';
+        import { Main, Button as again } from './ui';
+        globalThis.show = () => [Button, Label, all.Button, Main, again].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('old label old old old');
+    const label = "export { Label } from './old';";
+    for (const [text, button, otherModules] of [
+      [`export { Known as Button } from './known'; ${label}`, 'known'],
+      ["export { Label as Button, Label } from './old';", 'label'],
+      [`export const Button = 'own'; ${label}`, 'own'],
+      [`export { New as Button } from './new'; ${label}`, 'new', true],
+      [`import { Known } from './known'; export { Known as Button }; ${label}`, 'known', true],
+      [`export { Common as Button } from './common.cjs'; ${label}`, 'common', true],
+    ] as const) {
+      const saved = { accept: ['screen.js'], otherModules };
+      expect(await app.edit('index.js', text, saved)).toEqual([]);
+      expect(app.show()).toBe(`${button} label ${button} ${button} ${button}`);
+    }
+  }, 30000);
+
+  test('an export moves to another file behind a barrel', async () => {
+    const files = {
+      'main.js': "import './screen';",
+      'one.js': "export const moved = 'one'; export const one = 1;",
+      'two.js': 'export const two = 2;',
+      'index.js': "export * from './one'; export * from './two';",
+      'screen.js': `import { moved, one, two } from './index';
+        globalThis.show = () => [moved, one, two].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('one 1 2');
+    // Without an error in between: for one save both files have it, and the barrel says which.
+    const saved = { accept: ['screen.js'] };
+    const index = "export { moved } from './two'; export * from './one'; export * from './two';";
+    const two = "export const moved = 'two'; export const two = 2;";
+    app.write('two.js', two);
+    expect(await app.edit('index.js', index, saved)).toEqual([]);
+    expect(app.show()).toBe('two 1 2');
+    expect(await app.edit('one.js', 'export const one = 1;', saved)).toEqual([]);
+    expect(await app.edit('index.js', files['index.js'], saved)).toEqual([]);
+    expect(app.show()).toBe('two 1 2');
+  }, 30000);
+
   test('files whose variables only get other numbers are not part of an update', async () => {
     const file = (name: string, ...imports: string[]) =>
       `${imports.map((from) => `import './${from}';`).join('')}

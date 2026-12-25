@@ -33,6 +33,8 @@ pub const CompiledModule = struct {
     shared_ns_decls: []const SharedNsDecl = &.{},
     /// `Linker.ownNameHashes` when the code was written.
     own_names: u64 = 0,
+    /// `PassedExports.seenBy` when the code was written.
+    passed_exports: u64 = 0,
 
     pub const SharedNsDecl = struct {
         target_path: []const u8,
@@ -104,6 +106,7 @@ pub const CompiledModule = struct {
             .exports_object = self.exports_object,
             .shared_ns_decls = shared,
             .own_names = self.own_names,
+            .passed_exports = self.passed_exports,
         };
     }
 };

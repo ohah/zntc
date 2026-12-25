@@ -28,9 +28,8 @@ pub const ModuleDevCode = struct {
     changed: bool = true,
     /// The module in the graph of the same build.
     module: ModuleIndex = .none,
-    /// Stands for the names that `export *` passes on, null without one. The code lists them, so
-    /// it can change without the text of the module.
-    passed_names: ?u64 = null,
+    /// `PassedExports.seenBy`: the code can change without the text of the module.
+    passed_exports: u64 = 0,
 
     /// 각 항목의 소유 메모리만 해제 (백킹 slice 는 호출자 소유 — 예: ArrayList).
     pub fn freeItems(codes: []const ModuleDevCode, allocator: std.mem.Allocator) void {

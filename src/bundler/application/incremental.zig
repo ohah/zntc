@@ -71,7 +71,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         const CachedModule = struct {
             id: []const u8,
             code: []const u8,
-            passed_names: ?u64 = null,
+            passed_exports: u64 = 0,
         };
 
         pub fn init(allocator: std.mem.Allocator, options: BundleOptions) IncrementalBundler {
@@ -485,9 +485,9 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             defer positions.deinit(self.allocator);
             for (codes, 0..) |code, position| {
                 // The code of a file that nobody saved can differ all the same: names of the bundle get
-                // other numbers when a file comes or goes. Only the names it passes on count.
+                // other numbers when a file comes or goes. Only what it takes from other files counts.
                 if (self.module_cache.get(code.id)) |old| if (reparsed.count() > 0 and !reparsed.contains(code.id) and
-                    (code.passed_names == null or code.passed_names == old.passed_names)) continue;
+                    code.passed_exports == old.passed_exports) continue;
                 if (!self.codeChanged(code)) continue;
                 const id = try self.allocator.dupe(u8, code.id);
                 errdefer self.allocator.free(id);
@@ -532,7 +532,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             for (codes) |code| {
                 if (self.module_cache.getPtr(code.id)) |old| {
                     if (!code.changed) continue;
-                    old.passed_names = code.passed_names;
+                    old.passed_exports = code.passed_exports;
                     if (std.mem.eql(u8, old.code, code.code)) continue;
                     const replacement = try self.allocator.dupe(u8, code.code);
                     self.allocator.free(old.code);
@@ -542,7 +542,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                     errdefer self.allocator.free(id);
                     const bytes = try self.allocator.dupe(u8, code.code);
                     errdefer self.allocator.free(bytes);
-                    try self.module_cache.put(self.allocator, id, .{ .id = id, .code = bytes, .passed_names = code.passed_names });
+                    try self.module_cache.put(self.allocator, id, .{ .id = id, .code = bytes, .passed_exports = code.passed_exports });
                 }
             }
         }

@@ -1,11 +1,11 @@
-//! The names that `export *` passes on. A dev build lists them in the code of the module, but the
-//! text of the module stays the same when a file behind it gets another export.
+//! What the code of a module takes from files behind the ones it names: where its imports end, and in
+//! a dev build the names that `export *` passes on. Both can change while its text stays the same.
 const std = @import("std");
 const ModuleIndex = @import("../types.zig").ModuleIndex;
 const Module = @import("../graph/module.zig").Module;
 const ModuleGraph = @import("../graph/graph.zig").ModuleGraph;
 
-pub fn hasExportStar(module: *const Module) bool {
+fn hasExportStar(module: *const Module) bool {
     for (module.export_bindings) |binding| if (binding.kind == .re_export_star) return true;
     return false;
 }
@@ -20,14 +20,13 @@ pub const PassedExports = struct {
         self.known.deinit(self.allocator);
     }
 
-    /// Null for a module without `export *`.
-    pub fn ofBarrel(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!?u64 {
-        return if (hasExportStar(module)) try self.hash(module) else null;
+    pub fn seenBy(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!u64 {
+        return if (hasExportStar(module)) module.import_targets *% 31 +% try self.hash(module) else module.import_targets;
     }
 
     /// Changes when the names change that `module` exports, also through other files. In a cycle
     /// the value depends on where the first question was asked, which can only cost a cache hit.
-    pub fn hash(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!u64 {
+    fn hash(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!u64 {
         const slot = try self.known.getOrPut(self.allocator, module.index);
         if (slot.found_existing) return slot.value_ptr.*;
         slot.value_ptr.* = 0;

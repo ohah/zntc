@@ -1204,6 +1204,8 @@ pub fn emitWithTreeShaking(
 
     const own_names: []const u64 = if (active_compiled_cache != null and linker != null) try linker.?.ownNameHashes(allocator) else &.{};
     defer allocator.free(own_names);
+    var passed: passed_exports.PassedExports = .{ .allocator = allocator, .graph = graph };
+    defer passed.deinit();
     // Written again only because the bundle calls its variables something else.
     const renamed = try allocator.alloc(bool, sorted.items.len);
     defer allocator.free(renamed);
@@ -1216,8 +1218,6 @@ pub fn emitWithTreeShaking(
         // 재사용해 eMod O(N) 해시를 제거한다. 가드: options_hash 가 직전과 같을 때만(options 변동 시
         // 전 모듈 full hash). fast-path 비활성/peek-miss/dupe 실패면 종전 computeInputHash 로 fall-through.
         const fast_path = graph.changed_emit_paths != null and options_hash == cache.last_options_hash;
-        var passed_names: passed_exports.PassedExports = .{ .allocator = allocator, .graph = graph };
-        defer passed_names.deinit();
         cache.build += 1;
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
@@ -1225,15 +1225,10 @@ pub fn emitWithTreeShaking(
                 cache.skipped_no_mtime += 1;
                 continue; // mtime unknown → cache 비활성
             }
+            const seen = try passed.seenBy(m);
             const names = if (own_names.len > 0) own_names[m.index.toUsize()] else 0;
-            const passes_exports = options.dev_mode and passed_exports.hasExportStar(m);
-            if (fast_path and !passes_exports and !graph.changed_emit_paths.?.contains(m.path)) {
-                if (cache.peekEntry(m.path)) |ent| {
-                    if (ent.compiled.own_names != names) {
-                        input_hashes[i] = ent.input_hash;
-                        renamed[i] = true;
-                        continue;
-                    }
+            if (fast_path and !graph.changed_emit_paths.?.contains(m.path)) {
+                if (cache.peekEntry(m.path)) |ent| if (ent.compiled.passed_exports == seen and ent.compiled.own_names == names) {
                     if (ent.compiled.dupe(allocator)) |dup| {
                         results[i] = dup;
                         input_hashes[i] = ent.input_hash; // Phase 2.5 put 정합(어차피 hit_mask=true 라 skip)
@@ -1244,11 +1239,12 @@ pub fn emitWithTreeShaking(
                         hit_mask[i] = true;
                         continue;
                     } else |_| {} // dupe 실패 → 종전 경로 fall-through
-                }
+                };
             }
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            var input_hash = cache_mod.computeInputHash(m, options_hash, used_names, graph, emit_fps);
-            if (passes_exports) input_hash = input_hash *% 31 +% try passed_names.hash(m);
+            // An export that nobody used can be missing in the code of a CommonJS file.
+            const statements = if (shaker) |s| s.statementsHash(m.index.toU32()) else 0;
+            const input_hash = (cache_mod.computeInputHash(m, options_hash, used_names, graph, emit_fps) *% 31 +% seen) *% 31 +% statements;
             input_hashes[i] = input_hash;
             const hit = cache.tryHit(m.path, input_hash) orelse continue;
             if (hit.own_names != names) {
@@ -1321,6 +1317,7 @@ pub fn emitWithTreeShaking(
             if (m.mtime == 0) continue;
             if (results[i].code == null) continue;
             if (own_names.len > 0) results[i].own_names = own_names[m.index.toUsize()];
+            results[i].passed_exports = try passed.seenBy(m);
             cache.put(m.path, input_hashes[i], results[i]) catch continue;
         }
     }
@@ -1359,8 +1356,6 @@ pub fn emitWithTreeShaking(
     var update_imports: UpdateImports = .{};
     defer update_imports.deinit(allocator);
     var dev_module_codes: std.ArrayList(types.ModuleDevCode) = .empty;
-    var sent_names: passed_exports.PassedExports = .{ .allocator = allocator, .graph = graph };
-    defer sent_names.deinit();
     if (options.dev_mode and options.collect_module_codes) {
         try dev_module_codes.ensureTotalCapacity(allocator, sorted.items.len);
     }
@@ -1660,7 +1655,7 @@ pub fn emitWithTreeShaking(
                 .sm_builder = module_sm_builder,
                 .changed = true,
                 .module = m.index,
-                .passed_names = try sent_names.ofBarrel(m),
+                .passed_exports = try passed.seenBy(m),
             });
         }
     }

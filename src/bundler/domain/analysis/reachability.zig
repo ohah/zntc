@@ -35,6 +35,16 @@ pub const Reachability = struct {
         return statement >= reachable.capacity() or reachable.isSet(statement);
     }
 
+    /// Stands for the statements of a module that the bundle needs.
+    pub fn statementsHash(self: *const Reachability, index: u32) u64 {
+        if (index >= self.reachable_stmts.len) return 0;
+        const reachable = &(self.reachable_stmts[index] orelse return 0);
+        var hash = std.hash.Wyhash.init(reachable.capacity());
+        var statements = reachable.iterator(.{});
+        while (statements.next()) |statement| hash.update(std.mem.asBytes(&statement));
+        return hash.final();
+    }
+
     /// A single read of a dynamic record needs no mutable analysis cache.
     pub fn isImportRecordLive(self: *const Reachability, module: *const Module, record: usize) bool {
         const index = module.index.toU32();
