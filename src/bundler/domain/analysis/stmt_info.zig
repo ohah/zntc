@@ -351,6 +351,9 @@ fn cjsExportCandidateForStmt(alloc: std.mem.Allocator, ast: *const Ast, stmt_nod
     if (expr_idx.isNone() or @backingInt(expr_idx) >= ast.nodes.items.len) return null;
     const expr = ast.nodes.items[@backingInt(expr_idx)];
     if (expr.tag != .assignment_expression) return null;
+    // `exports.n += 1` reads the old value.
+    const op: TokenKind = @fromBackingInt(@intCast(expr.data.binary.flags));
+    if (op != .eq) return null;
 
     if (isModuleExportsLhs(ast, expr.data.binary.left)) {
         const rhs_idx = expr.data.binary.right;
@@ -1179,6 +1182,33 @@ fn invalidateFactsForNestedExportsAccess(
     }
 }
 
+/// Keeps the exports that the file reads itself, whoever imports it.
+fn invalidateFactsReadByModule(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    facts: []CjsExportFact,
+    stmts: []StmtInfo,
+    symbols: []const Symbol,
+    unresolved_globals: ?*const purity.GlobalRefSet,
+) !void {
+    if (facts.len == 0) return;
+    var reads = try @import("exports_reads.zig").collect(allocator, ast, stmts, facts, .{
+        .exports = refersToCjsObject(symbols, unresolved_globals, "exports", .cjs_wrapper_exports_parameter),
+        .module = refersToCjsObject(symbols, unresolved_globals, "module", .cjs_wrapper_module_parameter),
+    });
+    defer reads.deinit();
+    if (!reads.any()) return;
+    for (facts) |*fact| {
+        if (!fact.is_safe_to_prune) continue;
+        // `module.exports = api` may bring any name with it.
+        const whole = fact.kind == .assignment and
+            isModuleExportsLhs(ast, ast.nodes.items[fact.export_assignment_node].data.binary.left);
+        if (!whole and !reads.contains(fact.export_name)) continue;
+        fact.is_safe_to_prune = false;
+        if (fact.statement_index < stmts.len) stmts[fact.statement_index].has_side_effects = true;
+    }
+}
+
 /// `name` 참조가 CJS 환경 객체를 가리키는가. 래퍼 파라미터가 생성되기 전에는 미해결
 /// 전역으로 남고, 생성된 뒤에는 finalize 가 그 참조를 래퍼 파라미터 심볼에 바인딩하고
 /// unresolved 집합에서 지운다(#5447). 두 상태를 모두 CJS 객체로 본다.
@@ -1839,6 +1869,7 @@ pub fn buildFromSemantic(
 
     invalidateConflictingCjsExportFacts(cjs_export_facts_buf.items, stmts);
     invalidateFactsForNestedExportsAccess(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
+    try invalidateFactsReadByModule(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
 
     const sym_to_writer_stmts = try finalizeWriterBuckets(allocator, writer_buckets, sym_to_stmt);
 
@@ -2119,6 +2150,7 @@ pub fn build(
 
     invalidateConflictingCjsExportFacts(cjs_export_facts_buf.items, stmts);
     invalidateFactsForNestedExportsAccess(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
+    try invalidateFactsReadByModule(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
 
     const sym_to_writer_stmts = try finalizeWriterBuckets(allocator, writer_bufs, sym_to_stmt);
 

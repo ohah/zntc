@@ -1168,6 +1168,8 @@ pub const TreeShaker = struct {
                     has_specific_cjs_exports;
                 if (is_bfs_seed) {
                     if (m.wrap_kind == .cjs) {
+                        // A file that is used runs, also in a package without side effects.
+                        try self.seedSideEffectStmts(@intCast(i), infos, &queue, reachable_stmts);
                         if (self.entry_set.isSet(i) or !has_specific_cjs_exports) {
                             try self.seedAllCjsExportFacts(@intCast(i), infos, &queue, reachable_stmts);
                         } else {
@@ -1803,6 +1805,7 @@ pub const TreeShaker = struct {
                 try self.markAndSeedAllStmts(canon_mod, queue, module_stmt_infos, reachable_stmts);
                 return;
             };
+            try self.seedSideEffectStmts(canon_mod, target_infos, queue, reachable_stmts);
             const fact = target_infos.cjsExportFactByName(canonical.export_name) orelse {
                 if (try self.seedCjsExportFactsByName(canon_mod, target_infos, canonical.export_name, queue, reachable_stmts)) {
                     return;
@@ -1937,6 +1940,7 @@ pub const TreeShaker = struct {
             try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
             return;
         };
+        try self.seedSideEffectStmts(mod_idx, target_infos, queue, reachable_stmts);
         const fact = target_infos.cjsExportFactByName(export_name) orelse {
             if (try self.seedNodeBufferModuleObjectExport(mod_idx, export_name, target_infos, queue, reachable_stmts)) {
                 return;
