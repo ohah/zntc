@@ -1135,7 +1135,12 @@ async function runRnBundle(opts, config) {
         : -1;
       if (mapIndex !== -1) {
         const [map] = files.splice(mapIndex, 1);
-        bundleCode = `${bundleCode}\n//# sourceMappingURL=${sourceMappingURL}`;
+        // The link of the bundler holds the path of the output file, which may be absolute.
+        bundleCode = bundleCode.replace(
+          /\/\/# sourceMappingURL=[^\n]*\n((?:\/\/# debugId=[^\n]*\n)?)$/,
+          '$1',
+        );
+        bundleCode = `${bundleCode.trimEnd()}\n//# sourceMappingURL=${sourceMappingURL}\n`;
         const mapJson = rn.postProcessSourceMap(map.text, {
           sourceRoot: opts.sourcemapSourcesRoot,
           useAbsolutePath: opts.sourcemapUseAbsolutePath === true,

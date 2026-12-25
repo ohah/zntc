@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   writeFileSync,
   readdirSync,
+  readFileSync,
   rmSync,
   existsSync,
   mkdirSync,
@@ -130,6 +131,23 @@ describe('CLI: files of a React Native bundle', () => {
       'src_logo.imageset/src_logo@2x.png',
     ]);
     expect(list(out)).toEqual(['app/assets/src/beep.mp3', 'main.jsbundle']);
+  });
+
+  test('the source map belongs to the bundle, also with a debug id', () => {
+    const { out, file, exitCode } = bundle(
+      'ios',
+      '--sourcemap-output=OUT/maps/app.map',
+      '--sourcemap-debug-ids',
+      '--max-workers=2',
+    );
+    expect(exitCode).toBe(0);
+    const comments = readFileSync(file, 'utf8')
+      .split('\n')
+      .filter((line) => line.startsWith('//# '));
+    const map = JSON.parse(readFileSync(join(out, 'maps/app.map'), 'utf8'));
+    expect(map.debugId).toMatch(/^[0-9a-f-]{36}$/);
+    // One link, without the directory of the machine that built the app.
+    expect(comments).toEqual([`//# debugId=${map.debugId}`, '//# sourceMappingURL=app.map']);
   });
 
   test('says when the assets are not copied', () => {

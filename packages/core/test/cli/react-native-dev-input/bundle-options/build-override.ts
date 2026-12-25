@@ -35,6 +35,13 @@ describe('buildRnBundleOverride — options object 시그니처', () => {
     expect(out).toEqual({ define: env, _restartInputs: ['/app/.env.development'] });
   });
 
+  test('--max-workers and --sourcemap-debug-ids reach the bundler', async () => {
+    const buildRnBundleOverride = await loadBuildRnBundleOverride();
+    const expected = { jobs: 2, sourcemapDebugIds: true };
+    expect(buildRnBundleOverride({ opts: expected })).toEqual(expected);
+    expect(buildRnBundleOverride({ config: expected })).toEqual(expected);
+  });
+
   test('opts.alias → out.alias (RN CLI --alias 전달)', async () => {
     const buildRnBundleOverride = await loadBuildRnBundleOverride();
     const out = buildRnBundleOverride({
