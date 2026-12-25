@@ -24,6 +24,7 @@ const emitter = @import("../emission/emitter.zig");
 const string_escape = @import("../../../string_escape.zig");
 const mf_contract = @import("mf_contract.zig"); // P3-1 계약 검증 토대(P3-0)
 const semver = @import("../dependency/semver.zig"); // P3-2 shared 버전 호환 단일 소스
+const TextEdits = @import("../../../codegen/text_moves.zig").TextEdits;
 
 /// 부트스트랩 호출(=entry 청크 식별 앵커). cross-chunk/동적 wrapper 의
 /// `__zntc_require("` 와 달리 `globalThis.` 접두가 붙는 건 부트스트랩뿐
@@ -91,7 +92,8 @@ fn isRemoteSpec(spec: []const u8, mf: *const types.MfBundleConfig) bool {
     return false;
 }
 
-/// Apply the same contract and runtime rewrite before the chunk hash is frozen.
+/// The contract check and the runtime rewrite, for a single bundle before its source map is
+/// written and for chunks before their hashes are frozen.
 pub const HostTransform = struct {
     diagnostics: Diagnostics,
     filesystem: fs.FileSystem,
@@ -104,13 +106,13 @@ pub const HostTransform = struct {
         return .{ .context = self, .rewrite = rewrite };
     }
 
-    fn rewrite(context: *const anyopaque, allocator: std.mem.Allocator, src: []const u8, entry: bool) !?[]const u8 {
+    fn rewrite(context: *const anyopaque, allocator: std.mem.Allocator, src: []const u8, output: emitter.HostTransform.Output, edits: *TextEdits) !?[]const u8 {
         const self: *const HostTransform = @ptrCast(@alignCast(context));
-        const specs = if (entry) self.static_remotes.keys() else &.{};
+        const specs = if (output == .chunk) &.{} else self.static_remotes.keys();
         var cursor: usize = 0;
-        if (specs.len == 0 and nextRemoteImport(src, self.mf, &cursor) == null) return null;
+        if (output != .bundle and specs.len == 0 and nextRemoteImport(src, self.mf, &cursor) == null) return null;
         try verifyHostContract(self.filesystem, self.io, allocator, src, self.mf, self.cwd, specs, self.diagnostics);
-        return try emitHostInit(allocator, src, self.mf, specs);
+        return try emitHostInit(allocator, src, self.mf, specs, edits);
     }
 };
 
@@ -134,6 +136,8 @@ pub fn emitHostInit(
     /// body) 를 그 `.then()` 안으로 deferral — seam 글로벌이 채워진
     /// 뒤 body 실행(표준 enhanced AsyncBoundaryPlugin 동형).
     static_specs: []const []const u8,
+    /// `src` 에서 바뀐 자리. 소스맵이 이만큼 따라 옮겨진다.
+    edits: *TextEdits,
 ) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -191,6 +195,7 @@ pub fn emitHostInit(
         }
         try out.appendSlice(allocator, "}).then(function(){");
     }
+    try edits.replace(allocator, src, 0, 0, out.items);
 
     // ── 원격 동적 import 재작성: `import(<q><remote>...)` →
     //    `globalThis.__mfGuardedLoad(<q><remote>...)`(P3-5 가드 경유 —
@@ -202,6 +207,7 @@ pub fn emitHostInit(
     var last: usize = 0;
     var i: usize = 0;
     while (nextRemoteImport(src, mf, &i)) |h| {
+        try edits.replace(allocator, src, h.p, IMPORT_NEEDLE.len, MF_GUARDED ++ "(");
         try out.appendSlice(allocator, src[last..h.p]);
         try out.appendSlice(allocator, MF_GUARDED ++ "(");
         last = h.p + IMPORT_NEEDLE.len; // 따옴표부터는 다음 flush 가 보존
@@ -923,7 +929,9 @@ test "emitHostInit 회귀: 원격 import → __mfGuardedLoad(P3-5), 가드 정�
     const remotes = [_]types.MfBundleConfig.KV{.{ .key = "app", .value = "app@http://x/r.js" }};
     const mf = tMf(&remotes);
     const src = "const x=import(\"app/W\");const y=import(\"lodash\");";
-    const out = try emitHostInit(a, src, &mf, &.{}); // 정적 없음 → 게이트 미emit
+    var edits: TextEdits = .{};
+    defer edits.deinit(a);
+    const out = try emitHostInit(a, src, &mf, &.{}, &edits); // 정적 없음 → 게이트 미emit
     defer a.free(out);
     // P3-5: 원격 동적 import 가 가드 경유(인자=specifier 그대로 forward)
     try std.testing.expect(std.mem.indexOf(u8, out, MF_GUARDED ++ "(\"app/W\")") != null);
@@ -935,6 +943,17 @@ test "emitHostInit 회귀: 원격 import → __mfGuardedLoad(P3-5), 가드 정�
     try std.testing.expect(std.mem.indexOf(u8, out, ".init({\"name\":\"host\"") != null); // prelude
     // 정적 specs 없음 → preload-gate 미emit(동적-only 무회귀)
     try std.testing.expect(std.mem.indexOf(u8, out, "Promise.all([") == null);
+    // 매핑은 앞에 붙은 코드와 바뀐 호출만큼 옮겨진다.
+    for ([_][]const u8{ "const x=", "\"app/W\"", "const y=", "import(\"lodash\")" }) |text| {
+        const moved = edits.move(.{
+            .generated_line = 0,
+            .generated_column = @intCast(std.mem.indexOf(u8, src, text).?),
+            .original_line = 0,
+            .original_column = 0,
+        }).?;
+        try std.testing.expectEqual(@as(u32, 0), moved.generated_line);
+        try std.testing.expect(std.mem.startsWith(u8, out[moved.generated_column..], text));
+    }
 }
 
 test "emitHostInit PR-2: 정적 specs → async preload-gate + body deferral" {
@@ -944,7 +963,9 @@ test "emitHostInit PR-2: 정적 specs → async preload-gate + body deferral" {
     // PR-1 이 emit 한 형태: 정적 import → seam 글로벌 binding(import 구문 없음)
     const src = "var W=__mf_remote_app_Widget.default;W();";
     const specs = [_][]const u8{ "app/Widget", "app/Btn" };
-    const out = try emitHostInit(a, src, &mf, &specs);
+    var edits: TextEdits = .{};
+    defer edits.deinit(a);
+    const out = try emitHostInit(a, src, &mf, &specs, &edits);
     defer a.free(out);
     // prelude(가드 정의) 가 게이트 앞(동기) — __mfGuardedLoad 선정의
     const gate_at = std.mem.indexOf(u8, out, "Promise.all([").?;

@@ -73,7 +73,7 @@ beforeEach(async () => {
 });
 afterEach(() => cleanup());
 
-function wrongPlaces(file: string, marks: Map<string, number>): string[] {
+function wrongPlaces(file: string, marks: Map<string, number>, sources = files): string[] {
   const map = new SourceMap(JSON.parse(readFileSync(`${file}.map`, 'utf8')));
   const wrong: string[] = [];
   readFileSync(file, 'utf8')
@@ -82,7 +82,7 @@ function wrongPlaces(file: string, marks: Map<string, number>): string[] {
       for (const { 0: found, 2: mark, index } of code.matchAll(/(["'`])(mark-[^"'`]+)\1/gu)) {
         marks.set(mark, (marks.get(mark) ?? 0) + 1);
         const { originalSource, originalLine, originalColumn } = map.findEntry(line, index);
-        const source = files[basename(originalSource ?? '')]?.split('\n')[originalLine] ?? '';
+        const source = sources[basename(originalSource ?? '')]?.split('\n')[originalLine] ?? '';
         if (!source.slice(originalColumn).startsWith(`'${mark}'`))
           wrong.push(
             `${basename(file)}:${line + 1}:${index} ${found} -> ${originalSource}:${originalLine + 1}:${originalColumn}`,
@@ -131,5 +131,59 @@ describe('source maps lead to the exact place of a text', () => {
         .match(/'mark-[^']+'/gu)!;
       expect([...marks.keys()].sort()).toEqual(written.map((mark) => mark.slice(1, -1)).sort());
     });
+  }
+});
+
+describe('source maps follow the code that Module Federation puts in front of a host', () => {
+  const host: Record<string, string> = {
+    'host.ts': `import Widget from 'app/Widget';
+console.log('mark-host', Widget);
+import('app/Late').then(
+  (late) => console.log('mark-remote', late),
+  () => console.log('mark-remote-failed'),
+);
+import('./local').then((local) => console.log('mark-after-local', local.value));
+`,
+    'local.ts': `import Widget from 'app/Widget';
+export const value = import('app/Late').then((late) => ['mark-local', Widget, late]);
+`,
+    'mf-manifest.json':
+      '{"name":"app","exposes":[{"name":"./Widget"},{"name":"./Late"}],"shared":[]}',
+    'zntc.config.json': '{"mf":{"name":"host","remotes":{"app":"app@./mf-manifest.json"}}}',
+  };
+  for (const minify of [[], ['--minify']]) {
+    for (const output of [
+      ['-o', 'out/host.js'],
+      ['--splitting', '--outdir', 'out'],
+    ]) {
+      test([...minify, output[0]].join(' '), async () => {
+        const fixture = await createFixture(host);
+        try {
+          const build = await runZntcInDir(fixture.dir, [
+            '--bundle',
+            'host.ts',
+            '--format=iife',
+            '--sourcemap',
+            ...minify,
+            ...output,
+          ]);
+          expect(build.exitCode, build.stderr).toBe(0);
+          const marks = new Map<string, number>();
+          const wrong = readdirSync(join(fixture.dir, 'out'))
+            .filter((file) => file.endsWith('.js'))
+            .flatMap((file) => wrongPlaces(join(fixture.dir, 'out', file), marks, host));
+          expect(wrong).toEqual([]);
+          expect([...marks.keys()].sort()).toEqual([
+            'mark-after-local',
+            'mark-host',
+            'mark-local',
+            'mark-remote',
+            'mark-remote-failed',
+          ]);
+        } finally {
+          await fixture.cleanup();
+        }
+      });
+    }
   }
 });

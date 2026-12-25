@@ -444,6 +444,8 @@ pub const EmitOptions = struct {
     /// 크로스청크 해석이 가능하다([[useDevModuleRegistry]]). bundler 가 dev_split 경로에서 채움.
     /// (구조체 *끝*에 둬 기존 필드 offset 불변 → 일부 emit 경로의 layout 민감성 회피.)
     lazy_compilation: bool = false,
+    /// Changes the finished single bundle. Chunks get theirs through `emitChunksWithHost`.
+    host: ?HostTransform = null,
 
     pub const PolyfillEntry = struct {
         name: []const u8,
@@ -1723,6 +1725,21 @@ pub fn emitWithTreeShaking(
             }
         }
     }
+
+    if (options.host) |host| if (output.items.len > 0) {
+        var edits: text_moves.TextEdits = .{};
+        defer edits.deinit(allocator);
+        if (try host.rewrite(host.context, allocator, output.items, .bundle, &edits)) |rewritten| {
+            defer allocator.free(rewritten);
+            output.clearRetainingCapacity();
+            try output.appendSlice(allocator, rewritten);
+            if (bundle_sm) |*sm| {
+                edits.moveAll(&sm.mappings);
+                // The link to the map gets a line of its own.
+                if (!std.mem.endsWith(u8, output.items, "\n")) try output.append(allocator, '\n');
+            }
+        }
+    };
 
     // Sentry Debug ID (UUID v4) — sourcemap_debug_ids 활성화 시 생성
     var debug_id_buf: [36]u8 = undefined;

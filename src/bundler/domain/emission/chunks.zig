@@ -1486,10 +1486,13 @@ pub fn emitChunksWithIo(
 }
 
 /// A synchronous transformation supplied by the application. The callback
-/// borrows the chunk and returns an owned replacement or null to keep it.
+/// borrows the output, notes what it changes for the source map, and returns an owned
+/// replacement or null to keep it.
 pub const HostTransform = struct {
+    pub const Output = enum { bundle, entry_chunk, chunk };
+
     context: *const anyopaque,
-    rewrite: *const fn (*const anyopaque, std.mem.Allocator, []const u8, bool) anyerror!?[]const u8,
+    rewrite: *const fn (*const anyopaque, std.mem.Allocator, []const u8, Output, *text_moves.TextEdits) anyerror!?[]const u8,
 };
 
 pub fn emitChunksWithHost(
@@ -6019,6 +6022,8 @@ fn resolveContentHashes(
     host: ?HostTransform,
 ) !void {
     if (outputs.len == 0) return;
+    var edits: text_moves.TextEdits = .{};
+    defer edits.deinit(allocator);
 
     // 1단계: 각 청크의 placeholder hash와 content hash를 계산.
     // emitChunks 가 `chunk.modules.items.len == 0` 청크(mergeSmallChunks /
@@ -6048,9 +6053,11 @@ fn resolveContentHashes(
                 .common, .manual => false,
             };
             const file = &outputs[out_idx];
-            if (try transform.rewrite(transform.context, allocator, file.contents, entry)) |rewritten| {
+            edits.clear();
+            if (try transform.rewrite(transform.context, allocator, file.contents, if (entry) .entry_chunk else .chunk, &edits)) |rewritten| {
                 allocator.free(file.contents);
                 file.contents = rewritten;
+                if (file.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
             }
         }
         buildPlaceholder(chunk, &infos[out_idx].placeholder);
@@ -6069,8 +6076,6 @@ fn resolveContentHashes(
     const ph_total = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
     const infos_init = infos[0..out_idx];
     // A hash is shorter than its placeholder, so what follows on the line moves.
-    var edits: text_moves.TextEdits = .{};
-    defer edits.deinit(allocator);
     for (outputs) |*out| {
         // contents: 모든 placeholder를 한 번의 스캔으로 치환
         edits.clear();

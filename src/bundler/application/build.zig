@@ -2016,6 +2016,15 @@ pub fn Build(comptime Host: type) type {
                 // linker/emit 의 code_splitting 게이트가 splitting 시 프로덕션 init 으로 fallback 한다.
                 // kill-switch — lazy_compilation=false(또는 code_splitting=false)면 기존 dev 단일 번들 100% 보존.
                 const dev_split = self.options.dev_mode and self.options.code_splitting and self.options.lazy_compilation;
+                const host_transform: ?@import("../domain/federation/federation_emit.zig").HostTransform = if (self.options.mf) |*mf| if (mf.remotes.len != 0) .{
+                    .io = io,
+                    .filesystem = filesystem,
+                    .diagnostics = graph.runtime.diagnostics,
+                    .mf = mf,
+                    .cwd = if (self.options.project_root.len != 0) self.options.project_root else null,
+                    .static_remotes = &mf_static_remotes,
+                } else null else null;
+                const host: ?emitter.HostTransform = if (host_transform) |*transform| transform.asTransform() else null;
                 if (lowered_tla_publication_blocked or native_disposal_publication_blocked) {
                     output = try self.allocator.dupe(u8, "");
                     outputs = try self.allocator.alloc(OutputFile, 0);
@@ -2038,6 +2047,7 @@ pub fn Build(comptime Host: type) type {
                     dev_emit_opts.polyfills = polyfill_entries.items;
                     dev_emit_opts.run_before_main = self.options.run_before_main;
                     dev_emit_opts.worker_map_per_module = &worker_map_per_module;
+                    dev_emit_opts.host = host;
 
                     // RN Fast Refresh: react-refresh/runtime 모듈의 dev_id 를 찾아 둔다.
                     // __zntc_resolveRefresh 가 전역 require 대신 __zntc_modules[id] 로 이 runtime 을
@@ -2212,14 +2222,6 @@ pub fn Build(comptime Host: type) type {
                         }
                     }
 
-                    const host_transform: ?@import("../domain/federation/federation_emit.zig").HostTransform = if (self.options.mf) |*mf| if (mf.remotes.len != 0) .{
-                        .io = io,
-                        .filesystem = filesystem,
-                        .diagnostics = graph.runtime.diagnostics,
-                        .mf = mf,
-                        .cwd = if (self.options.project_root.len != 0) self.options.project_root else null,
-                        .static_remotes = &mf_static_remotes,
-                    } else null else null;
                     if (try @import("../domain/emission/runtime/native_async_disposal_publication.zig").diagnose(graph, &emit_opts, output_reachability, &chunk_graph)) {
                         output = try self.allocator.dupe(u8, "");
                         outputs = try self.allocator.alloc(OutputFile, 0);
@@ -2230,7 +2232,7 @@ pub fn Build(comptime Host: type) type {
                         &chunk_graph,
                         &emit_opts,
                         if (linker) |*l| l else null,
-                        if (host_transform) |*transform| transform.asTransform() else null,
+                        host,
                     );
                     errdefer if (outputs) |outs| {
                         for (outs) |o| o.deinit(self.allocator);
@@ -2360,6 +2362,7 @@ pub fn Build(comptime Host: type) type {
                     var emit_opts = self.makeEmitOptions(self.options.format, graph);
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
+                    emit_opts.host = host;
                     if (self.options.sourcemap.enable) emit_opts.sourcemap.enable = true;
                     const emit_result = emitter.emitWithTreeShaking(
                         io,
@@ -2705,22 +2708,6 @@ pub fn Build(comptime Host: type) type {
                     graph.diagnostics.items,
                 );
                 lifecycle.finish(first_err);
-
-                // Split chunks run the same host transform before content hashing.
-                if (self.options.mf) |*mf| {
-                    if (mf.remotes.len > 0 and output.len > 0) {
-                        // P3-1/P3-2 (#3436/#3437): emit 전 host 계약 빌드타임
-                        // 검증 — expose 부재·shared singleton 불일치는 fail-fast
-                        // (S6, 런타임 깨짐 아님), shared 버전 비호환은 경고.
-                        // resolve 불가 remote 는 skip(정밀 fail-fast).
-                        const fe = @import("../domain/federation/federation_emit.zig");
-                        const cwd: ?[]const u8 = if (self.options.project_root.len > 0) self.options.project_root else null;
-                        try fe.verifyHostContract(filesystem, io, self.allocator, output, mf, cwd, mf_static_remotes.keys(), graph.runtime.diagnostics);
-                        const host_out = try fe.emitHostInit(self.allocator, output, mf, mf_static_remotes.keys());
-                        self.allocator.free(output);
-                        output = host_out;
-                    }
-                }
 
                 // RN asset metadata 를 graph → BundleResult 로 deep-copy. 항목 strings 는 이제
                 // module.parse_arena 소유(graph list 는 borrow)라 graph.deinit(arena destroy) 후

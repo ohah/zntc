@@ -257,3 +257,29 @@ test "#4598 multi-format: iife 멤버는 위임을 유지한다 (esm 멤버는 �
     try std.testing.expect(std.mem.indexOf(u8, result.output, "const v = await") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "const val = v + 1") != null);
 }
+
+test "MF host: the link to the source map stands behind the code of the host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "index.ts", "import Widget from 'app/Widget'; console.log(Widget);");
+    const entry = try absPath(&tmp, "index.ts");
+    defer std.testing.allocator.free(entry);
+
+    for ([_]bool{ false, true }) |inline_map| {
+        var b = Bundler.init(std.testing.allocator, .{
+            .entry_points = &.{entry},
+            .format = .iife,
+            .minify_whitespace = true,
+            .sourcemap = .{ .enable = true, .mode = if (inline_map) .inline_ else .linked },
+            .mf = .{ .name = "host", .remotes = &.{.{ .key = "app", .value = "app@http://x/r.js" }} },
+        });
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!result.hasErrors());
+        const link = if (inline_map) "\n//# sourceMappingURL=data:" else "\n//# sourceMappingURL=bundle.js.map\n";
+        const end = std.mem.indexOf(u8, result.output, link).?;
+        try std.testing.expect(std.mem.endsWith(u8, result.output[0..end], "});"));
+        try std.testing.expect(std.mem.indexOf(u8, result.output[0..end], "Promise.all([") != null);
+    }
+}
