@@ -3712,6 +3712,12 @@ fn emitChunksWithoutFacades(
             .entry_point => |info| @backingInt(info.module),
             .common, .manual => null,
         };
+        // `import()` reads the names of a wrapped module from its namespace object, not from the chunk.
+        const body_entry_idx: ?u32 = if (entry_mod_idx) |ei|
+            if (chunk.kind.entry_point.is_import_call and !options.preserve_modules and wrapper_mode != .dev_registry and
+                wrapper_edge.runsOnImportCall(graph.getModule(ModuleIndex.fromUsize(ei)) orelse return error.InvalidEntryModule)) null else ei
+        else
+            null;
         const emit_top_level_rbm = chunk_is_user_entry and options.run_before_main.len > 0 and
             (graph.getModule(chunk.kind.entry_point.module) orelse return error.InvalidEntryModule).is_entry_point;
         var run_before_main_closure: ?std.DynamicBitSet = null;
@@ -3919,7 +3925,7 @@ fn emitChunksWithoutFacades(
                         graph,
                         module_emit_options,
                         linker,
-                        entry_mod_idx,
+                        body_entry_idx,
                         used_names_by_modidx,
                         shaker,
                         chunk_sm != null,
@@ -3940,7 +3946,7 @@ fn emitChunksWithoutFacades(
                     graph,
                     module_emit_options,
                     linker,
-                    entry_mod_idx,
+                    body_entry_idx,
                     used_names_by_modidx,
                     shaker,
                     chunk_sm != null,
@@ -4334,7 +4340,7 @@ fn emitChunksWithoutFacades(
             // cross-chunk 소비자는 codegen 이 낸 동일 `export {}` 로 바인딩.
             if (!cjs_x or pm_wrapped_esm_provider) {
                 if (entry_mod_idx) |ei| {
-                    if (graph.getModule(ModuleIndex.fromUsize(@intCast(ei)))) |em| if (!em.wrap_kind.isWrapped() or (options.preserve_modules and em.wrap_kind == .esm)) {
+                    if (graph.getModule(ModuleIndex.fromUsize(@intCast(ei)))) |em| if (!em.wrap_kind.isWrapped() or (em.wrap_kind == .esm and body_entry_idx != null)) {
                         var public_owned: std.ArrayListUnmanaged([]const u8) = .empty;
                         defer {
                             if (linker) |l| {
@@ -5215,10 +5221,14 @@ fn rewriteDynamicImports(
     errdefer allocator.free(result);
 
     const source_chunk_idx = chunk_graph.getModuleChunk(module.index);
+    // `rewriteImportCallAppendSuffix` changes every call with the specifier. A second record for the
+    // same one must not add the suffix again: a preserved file keeps its path.
+    var suffixed: std.StringHashMapUnmanaged(void) = .empty;
+    defer suffixed.deinit(allocator);
 
     for (module.import_records) |rec| {
         if (rec.pm_namespace_projection != null) continue;
-        if (rec.kind != .dynamic_import) continue;
+        if (rec.kind != .dynamic_import or suffixed.contains(rec.specifier)) continue;
         if (rec.resolved == .none) {
             // external: 청크가 없으므로 호출 전체를 바꾸지 않고 **지정자 문자열만** 바꾼다.
             // 안 하면 정적 import 는 새 이름, 동적 import 는 옛 이름이 나가 한 번들에 두
@@ -5361,6 +5371,8 @@ fn rewriteDynamicImports(
         const only_default = member == null and exportsOnlyDefault(allocator, graph, target_chunk, emit_options);
         const open: []const u8 = if (only_default) "({default:" else "";
         const close: []const u8 = if (only_default) "})" else "";
+        const run_wrapped = try runWrappedTarget(allocator, graph, target_chunk, rec.resolved, emit_options);
+        defer if (run_wrapped) |text| allocator.free(text);
 
         // cjs+splitting(P3-B): 네이티브 import() 가 없으므로 호출 전체를
         //   Promise.resolve().then(()=>require("./chunk.js"))
@@ -5376,7 +5388,7 @@ fn rewriteDynamicImports(
         const reg_split = emit_options.format.isWrappedFormat() and !emit_options.preserve_modules;
         if (reg_split) {
             const target_id = reg_ids[@backingInt(target_chunk_idx)]; // borrow
-            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return {s}__zntc_require(\"{s}\"){s}{s}}})", .{ stem_buf.items, open, target_id, unwrap, close });
+            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return {s}__zntc_require(\"{s}\"){s}{s}}}){s}", .{ stem_buf.items, open, target_id, unwrap, close, run_wrapped orelse "" });
             defer allocator.free(wrapper);
             if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
                 allocator.free(result);
@@ -5454,6 +5466,7 @@ fn rewriteDynamicImports(
             owned = true;
             allocator.free(result);
             result = updated;
+            try suffixed.put(allocator, rec.specifier, {});
             continue;
         }
 
@@ -5461,7 +5474,9 @@ fn rewriteDynamicImports(
         if (cjs_split) {
             const inner_req = try std.fmt.allocPrint(allocator, "{s}require(\"{s}\"){s}{s}", .{ open, replacement, unwrap, close });
             defer allocator.free(inner_req);
-            const wrapper = try thenOf(allocator, inner_req, !emit_options.unsupported.arrow);
+            const loaded = try thenOf(allocator, inner_req, !emit_options.unsupported.arrow);
+            defer allocator.free(loaded);
+            const wrapper = try std.mem.concat(allocator, u8, &.{ loaded, run_wrapped orelse "" });
             defer allocator.free(wrapper);
             if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
                 allocator.free(result);
@@ -5499,6 +5514,7 @@ fn rewriteDynamicImports(
             )) |new_result| {
                 allocator.free(result);
                 result = new_result;
+                try suffixed.put(allocator, rec.specifier, {});
                 continue;
             }
             // 폴백: suffix 를 못 붙였으면 최소한 specifier 는 고친다(아래 공통 경로).
@@ -5513,7 +5529,9 @@ fn rewriteDynamicImports(
         // 뒤에 붙는 함수의 인자는 import() 와 함께 계산되므로 스크립트와 시트를 동시에 받는다.
         var after: std.ArrayList(u8) = .empty;
         defer after.deinit(allocator);
-        if (unwrap.len > 0) {
+        if (run_wrapped) |text| {
+            try after.appendSlice(allocator, text);
+        } else if (unwrap.len > 0) {
             try after.appendSlice(allocator, if (emit_options.unsupported.arrow) ".then(function(m){return m" else ".then((m)=>m");
             try after.appendSlice(allocator, unwrap);
             try after.appendSlice(allocator, if (emit_options.unsupported.arrow) "})" else ")");
@@ -5542,6 +5560,7 @@ fn rewriteDynamicImports(
             )) |new_result| {
                 allocator.free(result);
                 result = new_result;
+                try suffixed.put(allocator, rec.specifier, {});
                 continue;
             }
             // 폴백: suffix 를 못 붙였으면 최소한 specifier 는 고친다(아래 공통 경로).
@@ -5587,6 +5606,30 @@ fn appendEntryCall(
     const code = try parent.emitModule(allocator, artifact, options, linker, false, null, null, null, null, null, null, null, null) orelse return error.InvalidGuardInvocation;
     defer allocator.free(code);
     try out.appendSlice(allocator, code);
+}
+
+/// 래퍼로 감싼 ES 모듈의 청크는 불러오기만 해서는 본문이 실행되지 않는다. `require()` 가 나중에 실행할 수도
+/// 있어서다. `import()` 뒤에 붙여 본문을 실행하고 `require()` 와 같은 namespace 를 넘기는 `.then(…)`.
+fn runWrappedTarget(
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    chunk: *const Chunk,
+    index: ModuleIndex,
+    options: *const EmitOptions,
+) !?[]const u8 {
+    const target = graph.getModule(index) orelse return null;
+    if (!wrapper_edge.runsOnImportCall(target)) return null;
+    // 개발 서버의 청크는 불러올 때 모듈을 모두 실행한다.
+    const mode = wrapper_edge.Mode.select(options.format, options.preserve_modules, options.dev_mode and graph.lazy_compilation);
+    if (mode == .dev_registry) return null;
+    // ES 모듈이 아닌 청크에 top-level await 가 있으면 `exports` 는 readiness 규약을 따른다.
+    if (options.format != .esm and firstAsyncChunkModule(chunk, graph) != null) return null;
+    const init = try (try wrapper_edge.Binding.capture(target, .esm_init)).name(null);
+    const namespace = try (try wrapper_edge.Binding.capture(target, .esm_namespace)).name(null);
+    return if (options.unsupported.arrow)
+        try std.fmt.allocPrint(allocator, ".then(function(m){{return m.{s}(),m.{s}}})", .{ init, namespace })
+    else
+        try std.fmt.allocPrint(allocator, ".then((m)=>(m.{s}(),m.{s}))", .{ init, namespace });
 }
 
 /// `import()` 대체식을 만든다: `Promise.resolve().then(<cb>)`.

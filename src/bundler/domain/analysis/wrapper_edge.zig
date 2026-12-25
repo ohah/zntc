@@ -89,12 +89,21 @@ pub const Ledger = struct {
 
     pub fn link(self: *Ledger, allocator: std.mem.Allocator, provider: *Ledger, source: types.ChunkIndex, binding: Binding, startup: bool) !void {
         if (source.isNone() or self == provider or (startup and binding.role == .esm_namespace)) return error.InvalidWrapperEdge;
+        try provider.publish(allocator, binding, startup);
+        const slot = try self.imports.getOrPut(allocator, source);
+        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        try slot.value_ptr.append(allocator, binding.symbol);
+    }
+
+    /// Exports a declaration of this chunk. On its own, without `link`, it is for code that reads
+    /// the name when it runs, after `import()`, and must not import the chunk statically.
+    pub fn publish(self: *Ledger, allocator: std.mem.Allocator, binding: Binding, startup: bool) !void {
         const id = binding.symbol;
         const public_name = try binding.name(null);
-        const entry = try provider.exports.getOrPut(allocator, id);
+        const entry = try self.exports.getOrPut(allocator, id);
         if (!entry.found_existing) {
             // Roll back the uninitialized row if owning the key fails.
-            errdefer _ = provider.exports.remove(id);
+            errdefer _ = self.exports.remove(id);
             entry.value_ptr.* = .{ .binding = binding, .run_before_main = startup, .public_name = try allocator.dupe(u8, public_name) };
         } else {
             const previous = entry.value_ptr.binding;
@@ -102,9 +111,6 @@ pub const Ledger = struct {
                 !previous.symbol.eql(id) or !std.mem.eql(u8, entry.value_ptr.public_name, public_name)) return error.InvalidWrapperEdge;
             entry.value_ptr.run_before_main = entry.value_ptr.run_before_main or startup;
         }
-        const slot = try self.imports.getOrPut(allocator, source);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(allocator, id);
     }
 
     /// Sort once and collapse adjacent repeats. Checking the entire list for
@@ -123,6 +129,13 @@ pub const Ledger = struct {
         }
     }
 };
+
+/// Whether `import()` of this module in another chunk has to call its `init`: loading the chunk only
+/// declares it, because `require()` may run the module later. With a top-level await anywhere below,
+/// the chunk itself is ready only when the module has run.
+pub fn runsOnImportCall(target: *const Module) bool {
+    return target.wrap_kind == .esm and !target.in_async_cone;
+}
 
 pub const Route = enum { none, native, forward, namespace, readiness };
 

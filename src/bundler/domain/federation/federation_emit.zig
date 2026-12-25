@@ -21,6 +21,8 @@ const types = @import("../types.zig");
 const federation = @import("federation.zig");
 const rt = @import("../emission/runtime/runtime_helpers.zig");
 const emitter = @import("../emission/emitter.zig");
+const Module = @import("../graph/module.zig").Module;
+const wrapper_edge = @import("../analysis/wrapper_edge.zig");
 const string_escape = @import("../../../string_escape.zig");
 const mf_contract = @import("mf_contract.zig"); // P3-1 계약 검증 토대(P3-0)
 const semver = @import("../dependency/semver.zig"); // P3-2 shared 버전 호환 단일 소스
@@ -549,6 +551,8 @@ fn bootstrapSpan(text: []const u8) ?struct { start: usize, end: usize } {
 pub const ExposeInfo = struct {
     name: []const u8,
     fed_id: []const u8,
+    /// 래퍼로 감싼 모듈이면 그 모듈. 청크는 선언만 하므로 container 가 실행해야 한다.
+    wrapped: ?*const Module = null,
     chunk_file: []const u8,
     /// #3468: expose 청크가 소유한 CSS 산출 basename(css_emit.planChunk
     /// Hrefs[chunk]). null=CSS 없음. manifest assets.css.async 에 게시 →
@@ -599,6 +603,7 @@ fn collectExposes(
         try list.append(allocator, .{
             .name = kv.key,
             .fed_id = match.fed_id,
+            .wrapped = if (graph.getModule(match.idx)) |module| if (wrapper_edge.runsOnImportCall(module)) module else null else null,
             .chunk_file = file,
             .css_file = css_file,
         });
@@ -645,11 +650,13 @@ pub fn wrapContainer(
         // MF2 계약: get(expose) ⇒ Promise<factory>, factory() ⇒ Module
         // (webpack remoteEntry: `.then(()=>()=>require(id))`). 모듈 자체가
         // 아니라 thunk resolve — factory() 호출 전엔 미평가(추가 lazy).
-        try buf.print(
-            allocator,
-            "\"{s}\":function(){{return __zntc_load_chunk(\"{s}\").then(function(){{return function(){{return __zntc_require(\"{s}\")}}}})}}",
-            .{ ex.name, ex.chunk_file, ex.fed_id },
-        );
+        try buf.print(allocator, "\"{s}\":function(){{return __zntc_load_chunk(\"{s}\").then(function(){{return function(){{", .{ ex.name, ex.chunk_file });
+        if (ex.wrapped) |module| {
+            const init = try (try wrapper_edge.Binding.capture(module, .esm_init)).name(null);
+            const namespace = try (try wrapper_edge.Binding.capture(module, .esm_namespace)).name(null);
+            try buf.print(allocator, "var m=__zntc_require(\"{s}\");return m.{s}(),m.{s}", .{ ex.fed_id, init, namespace });
+        } else try buf.print(allocator, "return __zntc_require(\"{s}\")", .{ex.fed_id});
+        try buf.appendSlice(allocator, "}})}");
     }
     try buf.print(
         allocator,

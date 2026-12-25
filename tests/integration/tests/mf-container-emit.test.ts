@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runConfigBundle, writeOutputs, runNode, createFixture, runZntcInDir } from './helpers';
 
@@ -189,6 +189,35 @@ describe('MF P1-3: webpack-style container emit', () => {
     expect(stderr).toBe('');
     expect(stdout).toContain('RESULT=WIDGET-42');
     expect(stdout).toContain('EVALUATED=true');
+  });
+
+  // `require()` 로도 읽는 모듈은 함수로 감싸서, 청크를 불러오기만 하면 실행되지 않는다.
+  test('exposed 모듈을 container 안에서 require() 로도 읽는 경우', async () => {
+    const r = await runConfigBundle({
+      files: {
+        'Widget.ts': 'let n = 0; export const up = () => ++n; export default () => "WIDGET-" + n;',
+        'index.ts': 'globalThis.peek = () => require("./Widget").up();',
+        'zntc.config.json': JSON.stringify({
+          mf: { name: 'app', exposes: { './Widget': './Widget.ts' } },
+        }),
+      },
+      args: ['--format=iife'],
+      outDir: 'out',
+    });
+    cleanup = r.cleanup;
+    expect(r.exitCode).toBe(0);
+    const dir = 'file://' + r.outDir! + '/';
+    const entry = readdirSync(r.outDir!).find((file) =>
+      readFileSync(join(r.outDir!, file), 'utf8').includes('__zntc_mf_container='),
+    )!;
+    const driver = join(r.dir, 'driver.mjs');
+    writeFileSync(
+      driver,
+      `await import('${dir}${entry}'); globalThis.__zntc_public_path = '${dir}'; await app.init({});
+       const { default: widget, up } = (await app.get('./Widget'))();
+       up(); console.log(widget());`,
+    );
+    expect((await runNode(driver)).stdout).toBe('WIDGET-1');
   });
 
   // 갭 보강(레퍼런스 api.spec 'same name → same instance' 대비): container

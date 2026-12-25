@@ -1541,6 +1541,13 @@ pub fn crossChunkExportIsShaken(m: *const Module, export_name: []const u8) bool 
     return !m.isExportBindingAlive(eb.*);
 }
 
+/// What `import()` of a wrapped module reads from its chunk.
+fn publishForImportCall(allocator: std.mem.Allocator, chunk: *Chunk, target: *const Module) !void {
+    if (!wrapper.runsOnImportCall(target)) return;
+    for ([_]wrapper.Role{ .esm_init, .esm_namespace }) |role|
+        try chunk.wrappers.publish(allocator, try wrapper.Binding.capture(target, role), false);
+}
+
 /// Register the dependency and both endpoints of its wrapper transfer.
 fn addWrapperCrossSymbol(
     allocator: std.mem.Allocator,
@@ -2390,6 +2397,10 @@ pub fn computeCrossChunkLinks(
             };
         }
 
+        // Read by `import()`, or by the container of a federated build.
+        if (chunk.kind == .entry_point and chunk.kind.entry_point.is_dynamic and !chunk_graph.preserve_modules)
+            try publishForImportCall(allocator, chunk, graph.getModule(chunk.kind.entry_point.module) orelse return error.InvalidEntryModule);
+
         if (chunk.kind == .entry_point and chunk.modules.items.len > 0) if (linker) |lnk|
             try linkEntryNamespaces(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, module_count);
 
@@ -2655,6 +2666,8 @@ pub fn computeCrossChunkLinks(
                 if (!gop.found_existing) {
                     try chunk.cross_chunk_dynamic_imports.append(allocator, dyn_chunk);
                 }
+                if (!chunk_graph.preserve_modules) if (graph.getModule(dyn_idx)) |target|
+                    try publishForImportCall(allocator, &chunk_graph.chunks.items[dci], target);
             }
         }
     }
