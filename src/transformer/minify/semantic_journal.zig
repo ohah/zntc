@@ -11,6 +11,7 @@ const NodeProvenance = @import("../../semantic/node_scope_provenance.zig");
 const RetirementReceipt = @import("../../semantic/function_retirement_receipt.zig");
 const InlineBinding = @import("../../semantic/inlined_binding_retirement.zig");
 const statement_coordinates = @import("../../semantic/statement_coordinates.zig");
+const ast_walk = @import("../../parser/ast_walk.zig");
 
 pub const SemanticJournal = struct {
     pub const Error = std.mem.Allocator.Error || error{ InvalidReferenceIdentity, ScopeOwnerConflict };
@@ -92,9 +93,12 @@ pub const SemanticJournal = struct {
         self.source_expressions = try maps.expressions.clone(allocator);
         const runtime_nodes = try reference_walk.collectIdentifierReferences(allocator, maps.domain, maps.root);
         defer allocator.free(runtime_nodes);
-        var runtime: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var runtime: ast_walk.NodeMap(void) = .empty;
         defer runtime.deinit(allocator);
+        try runtime.ensureNodes(allocator, maps.domain.nodes.items.len);
         for (runtime_nodes) |node| try runtime.put(allocator, @backingInt(node), {});
+        try self.references.ensureTotalCapacity(allocator, @intCast(runtime_nodes.len));
+        try self.read_origins.ensureTotalCapacity(allocator, @intCast(runtime_nodes.len));
         for (references) |reference| {
             if (reference.flags.declare or reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);
@@ -604,8 +608,9 @@ pub const SemanticJournal = struct {
         const ast = editor.ast;
         const nodes = try reference_walk.collectIdentifierReferences(self.allocator, ast, root);
         defer self.allocator.free(nodes);
-        var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var live: ast_walk.NodeMap(void) = .empty;
         defer live.deinit(self.allocator);
+        try live.ensureNodes(self.allocator, ast.nodes.items.len);
         for (nodes) |node| try live.put(self.allocator, @backingInt(node), {});
         var index = editor.references.items.len;
         while (index > 0) {
@@ -629,8 +634,9 @@ pub const SemanticJournal = struct {
         };
         const reachable_nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, ast, root);
         defer self.allocator.free(reachable_nodes);
-        var reachable: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var reachable: ast_walk.NodeMap(void) = .empty;
         defer reachable.deinit(self.allocator);
+        try reachable.ensureNodes(self.allocator, ast.nodes.items.len);
         for (reachable_nodes) |raw| try reachable.put(self.allocator, raw, {});
         for (self.events.items) |event| {
             if (event.inline_scope) |plan| {
@@ -685,8 +691,9 @@ pub const SemanticJournal = struct {
             const after = try editor.referenceForNode(before.node_index);
             if (after == null or !std.meta.eql(before, after.?)) try reference_changes.append(self.allocator, .{ .before = before, .after = after });
         }
-        var source_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var source_nodes: ast_walk.NodeMap(void) = .empty;
         defer source_nodes.deinit(self.allocator);
+        try source_nodes.ensureNodes(self.allocator, ast.nodes.items.len);
         for (self.source_references) |row| if (!row.flags.declare and !row.node_index.isNone()) try source_nodes.put(self.allocator, @backingInt(row.node_index), {});
         for (editor.references.items) |after| {
             if (after.flags.declare or after.node_index.isNone() or source_nodes.contains(@backingInt(after.node_index))) continue;
@@ -753,8 +760,9 @@ pub const SemanticJournal = struct {
         if (editor.ast != self.domain) return error.InvalidReferenceIdentity;
         const nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, editor.ast, root);
         defer self.allocator.free(nodes);
-        var reachable: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var reachable: ast_walk.NodeMap(void) = .empty;
         defer reachable.deinit(self.allocator);
+        try reachable.ensureNodes(self.allocator, editor.ast.nodes.items.len);
         for (nodes) |raw| try reachable.put(self.allocator, raw, {});
         var index = editor.references.items.len;
         while (index > 0) {

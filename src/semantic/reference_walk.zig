@@ -50,11 +50,20 @@ pub fn collectHeritageEvaluationReferences(allocator: std.mem.Allocator, ast: *c
 const Boundaries = enum { all, heritage_members, heritage_evaluation };
 
 fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries) error{OutOfMemory}![]NodeIndex {
+    if (!root.isNone() and @backingInt(root) < ast.nodes.items.len and ast.getNode(root).tag == .program) {
+        var visited: ast_walk.NodeMap(void) = .empty;
+        defer visited.deinit(allocator);
+        try visited.ensureNodes(allocator, ast.nodes.items.len);
+        return collectUnvisited(allocator, ast, root, boundaries, &visited);
+    }
     // Only subtree nodes enter this map. Repeating this walk for many loops
     // must not clear arrays proportional to the entire transformed AST.
     var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer visited.deinit(allocator);
+    return collectUnvisited(allocator, ast, root, boundaries, &visited);
+}
 
+fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries, visited: anytype) error{OutOfMemory}![]NodeIndex {
     var result: std.ArrayList(NodeIndex) = .empty;
     errdefer result.deinit(allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;

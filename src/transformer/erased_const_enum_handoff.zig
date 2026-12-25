@@ -88,7 +88,7 @@ pub fn capture(self: anytype) !void {
     }
 }
 
-pub fn apply(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void)) !void {
+pub fn apply(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void)) !void {
     for (self.erased_const_enum_binding_handoffs.items) |plan| {
         const w = plan.witness;
         const sid = @backingInt(w.symbol_id);
@@ -391,7 +391,7 @@ fn captureDeclarationSources(self: anytype) !void {
     }
 }
 
-pub fn retireDeclarations(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void)) !void {
+pub fn retireDeclarations(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void)) !void {
     for (self.erased_const_enum_declaration_sources.items) |source| {
         const w = source.witness;
         const sid = @backingInt(w.symbol_id);
@@ -537,7 +537,7 @@ fn captureEnvironment(self: anytype, outer: Retirement.Witness) std.mem.Allocato
     }
 }
 
-fn retireEnvironment(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void), w: Retirement.Witness) !void {
+fn retireEnvironment(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void), w: Retirement.Witness) !void {
     if (live.contains(@backingInt(w.source_owner))) return;
     if (!editor.source_owned_retirements.contains(@backingInt(w.source_name_symbol))) return error.InvalidSymbol;
     const sid = @backingInt(w.symbol_id);
@@ -780,7 +780,7 @@ fn captureExposedBindings(self: anytype, erased: Retirement.Witness) std.mem.All
 
 /// Consume the actual current known-SID edges after lowering, before the enum
 /// declarations retire. Targets were selected only in the initial source maps.
-pub fn detachErasedUses(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void)) !void {
+pub fn detachErasedUses(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void)) !void {
     var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer parents.deinit(self.allocator);
     var parents_ready = false;

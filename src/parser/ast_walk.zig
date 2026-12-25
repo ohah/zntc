@@ -136,6 +136,144 @@ pub const ChildIterator = struct {
     }
 };
 
+/// A value for nodes of one tree, with the calls of a hash map. A step that asks about most of the
+/// nodes is several times faster with this one. `ensureNodes` first: it grows only when it has to.
+pub fn NodeMap(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const empty: Self = .{};
+        pub const Entry = struct { key_ptr: *const u32, value_ptr: *T };
+        pub const GetOrPut = struct { value_ptr: *T, found_existing: bool };
+        pub const Iterator = struct {
+            map: *const Self,
+            key: u32 = 0,
+            next_key: usize = 0,
+
+            pub fn next(self: *Iterator) ?Entry {
+                while (self.next_key < self.map.values.len) {
+                    self.key = @intCast(self.next_key);
+                    self.next_key += 1;
+                    if (self.map.present.isSet(self.key)) return .{ .key_ptr = &self.key, .value_ptr = &self.map.values[self.key] };
+                }
+                return null;
+            }
+        };
+
+        pub const KeyIterator = struct {
+            entries: Iterator,
+
+            pub fn next(self: *KeyIterator) ?*const u32 {
+                return if (self.entries.next()) |entry| entry.key_ptr else null;
+            }
+        };
+
+        present: std.DynamicBitSetUnmanaged = .{},
+        values: []T = &.{},
+        len: usize = 0,
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.present.deinit(allocator);
+            if (@sizeOf(T) != 0) allocator.free(self.values);
+            self.* = .empty;
+        }
+
+        pub fn ensureNodes(self: *Self, allocator: std.mem.Allocator, nodes: usize) std.mem.Allocator.Error!void {
+            if (nodes <= self.values.len) return;
+            try self.present.resize(allocator, nodes, false);
+            if (@sizeOf(T) == 0) self.values.len = nodes else self.values = try allocator.realloc(self.values, nodes);
+        }
+
+        pub fn count(self: *const Self) usize {
+            return self.len;
+        }
+
+        pub fn contains(self: *const Self, node: u32) bool {
+            return node < self.values.len and self.present.isSet(node);
+        }
+
+        pub fn get(self: *const Self, node: u32) ?T {
+            return if (self.contains(node)) self.values[node] else null;
+        }
+
+        pub fn getPtr(self: *const Self, node: u32) ?*T {
+            return if (self.contains(node)) &self.values[node] else null;
+        }
+
+        pub fn getOrPut(self: *Self, allocator: std.mem.Allocator, node: u32) std.mem.Allocator.Error!GetOrPut {
+            if (node >= self.values.len) try self.ensureNodes(allocator, @max(@as(usize, node) + 1, self.values.len * 2));
+            const found = self.present.isSet(node);
+            if (!found) {
+                self.present.set(node);
+                self.len += 1;
+            }
+            return .{ .value_ptr = &self.values[node], .found_existing = found };
+        }
+
+        pub fn put(self: *Self, allocator: std.mem.Allocator, node: u32, value: T) std.mem.Allocator.Error!void {
+            (try self.getOrPut(allocator, node)).value_ptr.* = value;
+        }
+
+        /// In the order of the node numbers.
+        pub fn iterator(self: *const Self) Iterator {
+            return .{ .map = self };
+        }
+
+        pub fn keyIterator(self: *const Self) KeyIterator {
+            return .{ .entries = self.iterator() };
+        }
+    };
+}
+
+/// Puts the children of `node` on a stack so that the first one comes off first. These are the
+/// children of `children` in its order, without a step per child and without empty slots.
+pub fn pushChildren(allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    const extras = ast.extra_data.items;
+    switch (node.tag.dataKind()) {
+        .leaf => {},
+        .unary => try pushChild(allocator, node.data.unary.operand, stack),
+        .binary => {
+            try pushChild(allocator, node.data.binary.right, stack);
+            try pushChild(allocator, node.data.binary.left, stack);
+        },
+        .ternary => {
+            try pushChild(allocator, node.data.ternary.c, stack);
+            try pushChild(allocator, node.data.ternary.b, stack);
+            try pushChild(allocator, node.data.ternary.a, stack);
+        },
+        .list => {
+            const start = @min(node.data.list.start, extras.len);
+            try pushList(allocator, extras[start..@min(@as(usize, node.data.list.start) + node.data.list.len, extras.len)], stack);
+        },
+        .extra => {
+            const base: usize = node.data.extra;
+            const lists = Node.Tag.extraListOffsets(node.tag);
+            var i = lists.len;
+            while (i > 0) {
+                i -= 1;
+                if (base + lists[i][0] >= extras.len or base + lists[i][1] >= extras.len) continue;
+                const start: usize = extras[base + lists[i][0]];
+                const end = start + extras[base + lists[i][1]];
+                if (end <= extras.len) try pushList(allocator, extras[start..end], stack);
+            }
+            const offsets = Node.Tag.extraChildOffsets(node.tag);
+            i = offsets.len;
+            while (i > 0) {
+                i -= 1;
+                if (base + offsets[i] < extras.len) try pushChild(allocator, @fromBackingInt(extras[base + offsets[i]]), stack);
+            }
+        },
+    }
+}
+
+fn pushChild(allocator: std.mem.Allocator, child: NodeIndex, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    if (!child.isNone()) try stack.append(allocator, child);
+}
+
+fn pushList(allocator: std.mem.Allocator, list: []const u32, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    const slots = try stack.addManyAsSlice(allocator, list.len);
+    for (list, 0..) |raw, i| slots[list.len - 1 - i] = @fromBackingInt(raw);
+}
+
 /// node 의 직계 자식 NodeIndex 를 순회하는 iterator 를 만든다.
 pub fn children(ast: *const Ast, node: Node) ChildIterator {
     return .{
@@ -619,9 +757,6 @@ fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
     defer stack.deinit(allocator);
     try stack.append(allocator, root_idx);
 
-    var child_buf: std.ArrayList(NodeIndex) = .empty;
-    defer child_buf.deinit(allocator);
-
     while (stack.pop()) |idx| {
         if (idx.isNone()) continue;
         const ni: u32 = @backingInt(idx);
@@ -631,22 +766,9 @@ fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
 
         try result.append(allocator, ni);
 
-        child_buf.clearRetainingCapacity();
-        var it = children(ast, ast.nodes.items[ni]);
-        while (it.next()) |child_idx| {
-            if (child_idx.isNone()) continue;
-            if (@backingInt(child_idx) >= ast.nodes.items.len) continue;
-            try child_buf.append(allocator, child_idx);
-        }
-        if (edges == .with_decorators) for (decoratorList(ast, ast.nodes.items[ni])) |decorator| {
-            if (decorator < ast.nodes.items.len) try child_buf.append(allocator, @fromBackingInt(decorator));
-        };
-
-        var i = child_buf.items.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, child_buf.items[i]);
-        }
+        // They come after the other children, so they go on the stack first.
+        if (edges == .with_decorators) try pushList(allocator, decoratorList(ast, ast.nodes.items[ni]), &stack);
+        try pushChildren(allocator, ast, ast.nodes.items[ni], &stack);
     }
 
     return result.toOwnedSlice(allocator);
@@ -712,9 +834,6 @@ pub fn walkPreorderIterative(
     defer stack.deinit(allocator);
     try stack.append(allocator, root);
 
-    var child_buf: std.ArrayList(NodeIndex) = .empty;
-    defer child_buf.deinit(allocator);
-
     while (stack.pop()) |idx| {
         if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
         const node = ast.nodes.items[@backingInt(idx)];
@@ -723,15 +842,7 @@ pub fn walkPreorderIterative(
             .skip_children => continue,
             .descend => {},
         }
-        // 자식을 좌→우 pop 하도록 역순으로 push.
-        child_buf.clearRetainingCapacity();
-        var it = children(ast, node);
-        while (it.next()) |c| try child_buf.append(allocator, c);
-        var i = child_buf.items.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, child_buf.items[i]);
-        }
+        try pushChildren(allocator, ast, node, &stack);
     }
 }
 
@@ -836,4 +947,67 @@ test "top-level statement indices omit nested AST nodes and retain later imports
     try std.testing.expectEqual(.function_declaration, parser.ast.nodes.items[statements[0]].tag);
     try std.testing.expectEqual(.import_declaration, parser.ast.nodes.items[statements[1]].tag);
     try std.testing.expectEqual(.export_named_declaration, parser.ast.nodes.items[statements[2]].tag);
+}
+
+test "pushChildren gives the children of the iterator in its order" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a,
+        \\import def, { a as b, c } from "x"; export * from "y"; export { b as d };
+        \\@dec class K extends def { static #p = 1; get [c]() { return this.#p; } static { b(); } @dec m(x = 1, ...rest) {} }
+        \\label: for (const [i, { j = i, ...k }] of [, 1, ...c]) { switch (i) { case 0: break label; default: continue; } }
+        \\try { if (a?.b(...c)) throw new K(`q${b}w`); else do { a ||= async (z) => await z; } while (0); } catch ({ message }) {} finally { ; }
+        \\enum E { A = 1, B } namespace N { export const v = <T,>(t: T) => t; } function* g() { yield* [function f() {}, /x/g, 1n, null]; }
+    );
+    var parser = @import("parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".ts");
+    _ = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    var kinds: [@typeInfo(Node.Tag.DataKind).@"enum".field_names.len]usize = @splat(0);
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    for (parser.ast.nodes.items) |node| {
+        kinds[@backingInt(node.tag.dataKind())] += 1;
+        const marker: NodeIndex = @fromBackingInt(0);
+        try stack.append(a, marker);
+        try pushChildren(a, &parser.ast, node, &stack);
+        var expected = children(&parser.ast, node);
+        while (expected.next()) |child| if (!child.isNone()) try std.testing.expectEqual(child, stack.pop().?);
+        try std.testing.expectEqual(marker, stack.pop().?);
+        try std.testing.expectEqual(@as(usize, 0), stack.items.len);
+    }
+    for (kinds) |count| try std.testing.expect(count > 0);
+}
+
+test "a node map answers like a hash map, also when it has to grow" {
+    const a = std.testing.allocator;
+    var expected: std.AutoHashMapUnmanaged(u32, u64) = .empty;
+    defer expected.deinit(a);
+    var actual: NodeMap(u64) = .empty;
+    defer actual.deinit(a);
+    var set: NodeMap(void) = .empty;
+    defer set.deinit(a);
+    try actual.ensureNodes(a, 100);
+    var random = std.Random.DefaultPrng.init(1);
+    for (0..500) |i| {
+        const node = random.random().uintLessThan(u32, 1000);
+        const slot = try actual.getOrPut(a, node);
+        try std.testing.expectEqual(expected.contains(node), slot.found_existing);
+        slot.value_ptr.* = i;
+        try expected.put(a, node, i);
+        try set.put(a, node, {});
+    }
+    try std.testing.expectEqual(expected.count(), actual.count());
+    try std.testing.expectEqual(expected.count(), set.count());
+    for (0..1100) |node| {
+        try std.testing.expectEqual(expected.get(@intCast(node)), actual.get(@intCast(node)));
+        try std.testing.expectEqual(expected.contains(@intCast(node)), set.contains(@intCast(node)));
+    }
+    var last: ?u32 = null;
+    var entries = actual.iterator();
+    while (entries.next()) |entry| {
+        if (last) |previous| try std.testing.expect(previous < entry.key_ptr.*);
+        try std.testing.expectEqual(expected.get(entry.key_ptr.*).?, entry.value_ptr.*);
+        last = entry.key_ptr.*;
+    }
 }

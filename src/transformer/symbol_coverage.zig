@@ -30,6 +30,8 @@ const ScopeKind = @import("../semantic/scope.zig").ScopeKind;
 const Span = @import("../lexer/token.zig").Span;
 const Scanner = @import("../lexer/scanner.zig").Scanner;
 const module_parser = @import("../parser/module.zig");
+const NodeSet = ast_walk.NodeMap(void);
+const Parents = ast_walk.NodeMap(u32);
 const reference_walk = @import("../semantic/reference_walk.zig");
 
 pub const Finding = struct { name: []const u8, tag: Node.Tag };
@@ -725,8 +727,8 @@ fn isFunctionExpressionNameScope(
 fn ownerParentMatchesAst(
     allocator: std.mem.Allocator,
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    parent_by_node: *const Parents,
+    reachable_nodes: *const NodeSet,
     symbol_ids: []const ?u32,
     symbols: []const Symbol,
     scopes: []const Scope,
@@ -847,7 +849,7 @@ fn functionParameterNode(ast: *const Ast, function_raw: u32) ?u32 {
 
 fn parameterScopeFunctionOwner(
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     params_raw: u32,
 ) ?u32 {
     const function_raw = parent_by_node.get(params_raw) orelse return null;
@@ -1119,7 +1121,7 @@ fn collectBindingPatternNodes(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     root: NodeIndex,
-    bindings: *std.AutoHashMapUnmanaged(u32, void),
+    bindings: *NodeSet,
 ) std.mem.Allocator.Error!void {
     if (root.isNone() or @backingInt(root) >= ast.nodes.items.len) return;
     var walker = try ast_walk.bindingIdentifiers(allocator, ast, root, .{ .cover_grammar_assignment = true });
@@ -1134,10 +1136,11 @@ fn collectBindingPatternNodes(
 pub fn collectDeclarationNodes(
     allocator: std.mem.Allocator,
     ast: *const Ast,
-    reachable: *const std.AutoHashMapUnmanaged(u32, void),
-) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, void) {
-    var bindings: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    reachable: anytype,
+) std.mem.Allocator.Error!NodeSet {
+    var bindings: NodeSet = .empty;
     errdefer bindings.deinit(allocator);
+    try bindings.ensureNodes(allocator, ast.nodes.items.len);
     var nodes = reachable.iterator();
     while (nodes.next()) |entry| {
         const raw = entry.key_ptr.*;
@@ -1146,7 +1149,7 @@ pub fn collectDeclarationNodes(
             .function_declaration, .function_expression, .function => {
                 if (ast.hasExtra(node.data.extra, 0)) {
                     const name: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
-                    if (!name.isNone()) try bindings.put(allocator, @backingInt(name), {});
+                    if (@backingInt(name) < ast.nodes.items.len) try bindings.put(allocator, @backingInt(name), {});
                 }
                 if (ast.hasExtra(node.data.extra, 1)) {
                     const params: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra + 1]));
@@ -1163,13 +1166,13 @@ pub fn collectDeclarationNodes(
             .class_declaration, .class_expression => {
                 if (ast.hasExtra(node.data.extra, 0)) {
                     const name: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
-                    if (!name.isNone()) try bindings.put(allocator, @backingInt(name), {});
+                    if (@backingInt(name) < ast.nodes.items.len) try bindings.put(allocator, @backingInt(name), {});
                 }
             },
             .ts_enum_declaration, .flow_enum_declaration => {
                 if (ast.hasExtra(node.data.extra, 0)) {
                     const name: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
-                    if (!name.isNone() and ast.getNode(name).tag == .binding_identifier) try bindings.put(allocator, @backingInt(name), {});
+                    if (@backingInt(name) < ast.nodes.items.len and ast.getNode(name).tag == .binding_identifier) try bindings.put(allocator, @backingInt(name), {});
                 }
             },
             .ts_module_declaration => {
@@ -1180,7 +1183,7 @@ pub fn collectDeclarationNodes(
             },
             .ts_import_equals_declaration => {
                 const name = node.data.binary.left;
-                if (!name.isNone()) try bindings.put(allocator, @backingInt(name), {});
+                if (@backingInt(name) < ast.nodes.items.len) try bindings.put(allocator, @backingInt(name), {});
             },
             .catch_clause => try collectBindingPatternNodes(allocator, ast, node.data.binary.left, &bindings),
             .variable_declarator => {
@@ -1658,7 +1661,7 @@ fn functionExpressionNameScopeFromNameBinding(
 fn retainedLoweredParameterScopeOwner(
     allocator: std.mem.Allocator,
     ast: *const Ast,
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    reachable_nodes: *const NodeSet,
     symbol_ids: []const ?u32,
     symbols: []const Symbol,
     scopes: []const Scope,
@@ -1727,7 +1730,7 @@ const ExpectedScopeOwner = struct { node: u32, scope: u32 };
 fn expectedReferenceScopeFromParent(
     ast: *const Ast,
     root: NodeIndex,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     node: u32,
     initial_parent: u32,
@@ -1756,7 +1759,7 @@ fn expectedReferenceScopeFromParent(
 fn expectedReferenceScope(
     ast: *const Ast,
     root: NodeIndex,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     node: u32,
 ) ?ExpectedScopeOwner {
@@ -1779,8 +1782,9 @@ pub fn validateNodeScopeProvenance(
 ) std.mem.Allocator.Error!bool {
     const reachable = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
     defer allocator.free(reachable);
-    var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var parents: Parents = .empty;
     defer parents.deinit(allocator);
+    try parents.ensureNodes(allocator, ast.nodes.items.len);
     for (reachable) |raw| {
         var children = ast_walk.children(ast, ast.nodes.items[raw]);
         while (children.next()) |child| {
@@ -1839,7 +1843,7 @@ pub fn validateNodeScopeProvenance(
 fn topLevelStatementIndex(
     ast: *const Ast,
     root: NodeIndex,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     node: u32,
     initial_parent: ?u32,
 ) ?u32 {
@@ -1872,7 +1876,7 @@ const StatementListPosition = struct {
 fn scopeStatementPosition(
     ast: *const Ast,
     root: NodeIndex,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     node: u32,
     initial_parent: ?u32,
 ) ?StatementListPosition {
@@ -1957,7 +1961,7 @@ fn scopeOwnerNode(scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32), sc
 }
 
 fn isAstAncestorOrSelf(
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     node: u32,
     ancestor: u32,
 ) bool {
@@ -1992,8 +1996,8 @@ fn sourceOwnerSpanContainsGeneratedOwner(ast: *const Ast, source_owner: u32, own
 /// a sibling scope cannot bridge just because its parent chain is valid.
 fn sourceScopeBridgeHasValidOwner(
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    parent_by_node: *const Parents,
+    reachable_nodes: *const NodeSet,
     owner_node: u32,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     scope_id: u32,
@@ -2038,7 +2042,7 @@ fn scopeOwnerKindMatches(tag: Node.Tag, kind: ScopeKind) bool {
 
 fn isNamespaceBodyBlock(
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     block_raw: u32,
 ) bool {
     const parent_raw = parent_by_node.get(block_raw) orelse return false;
@@ -2127,7 +2131,7 @@ fn generatedOwnerlessScopeRequiresOwner(ast: *const Ast, raw: u32, tag: Node.Tag
 
 fn canonicalNamespaceBodyOwner(
     ast: *const Ast,
-    parents: *const std.AutoHashMapUnmanaged(u32, u32),
+    parents: *const Parents,
     owners: *const std.AutoHashMapUnmanaged(u32, u32),
     scopes: []const Scope,
     body: u32,
@@ -2147,7 +2151,7 @@ fn canonicalNamespaceBodyOwner(
 
 fn isCanonicalScopeOwnerAlias(
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     scopes: []const Scope,
     owner_node: u32,
@@ -2178,8 +2182,9 @@ pub fn hasExactReachableScopeOwnership(
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     references: []const Reference,
 ) std.mem.Allocator.Error!bool {
-    var parent_by_node: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var parent_by_node: Parents = .empty;
     defer parent_by_node.deinit(allocator);
+    try parent_by_node.ensureNodes(allocator, ast.nodes.items.len);
     for (reachable) |raw| {
         if (raw >= ast.nodes.items.len) return false;
         var children = ast_walk.children(ast, ast.nodes.items[raw]);
@@ -2236,7 +2241,7 @@ pub fn hasExactReachableScopeOwnership(
 fn expectedGraphBindingScope(
     ast: *const Ast,
     root: NodeIndex,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     scopes: []const Scope,
     node: u32,
@@ -2276,7 +2281,7 @@ fn expectedGraphBindingScope(
 
 fn graphBindingOutputIsVar(
     ast: *const Ast,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     node: u32,
 ) bool {
     var child = node;
@@ -2304,14 +2309,14 @@ fn graphBindingOutputIsVar(
     return false;
 }
 
-fn staticBlockBodyOwner(ast: *const Ast, parents: *const std.AutoHashMapUnmanaged(u32, u32), block: u32) ?u32 {
+fn staticBlockBodyOwner(ast: *const Ast, parents: *const Parents, block: u32) ?u32 {
     const owner = parents.get(block) orelse return null;
     if (owner >= ast.nodes.items.len or ast.nodes.items[block].tag != .block_statement) return null;
     const node = ast.nodes.items[owner];
     return if (node.tag == .static_block and @backingInt(node.data.unary.operand) == block) owner else null;
 }
 
-fn enumPreludeOwner(ast: *const Ast, parents: *const std.AutoHashMapUnmanaged(u32, u32), block: u32) ?u32 {
+fn enumPreludeOwner(ast: *const Ast, parents: *const Parents, block: u32) ?u32 {
     const owner = parents.get(block) orelse return null;
     if (owner >= ast.nodes.items.len or ast.nodes.items[block].tag != .block_statement) return null;
     const node = ast.nodes.items[owner];
@@ -2444,10 +2449,10 @@ const ExactCtx = struct {
     ast: *const Ast,
     root: NodeIndex,
     parser_node_count: u32,
-    parent_by_node: *const std.AutoHashMapUnmanaged(u32, u32),
+    parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     symbol_ids: []const ?u32,
-    declaration_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    declaration_nodes: *const NodeSet,
     symbols: []const Symbol,
     scopes: []const Scope,
     scope_maps: []const std.StringHashMapUnmanaged(usize),
@@ -2458,7 +2463,7 @@ const ExactCtx = struct {
     namespace_member_owners: ?*const std.AutoHashMapUnmanaged(u32, u32) = null,
     namespace_scope_owners: ?*const std.AutoHashMapUnmanaged(u32, u32) = null,
     all_references: []const Reference = &.{},
-    references_by_node: *const std.AutoHashMapUnmanaged(u32, IndexedReference),
+    references_by_node: *const ast_walk.NodeMap(IndexedReference),
     helper_reference_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     helper_scope_map: *const std.StringHashMapUnmanaged(usize),
     dynamic_eval_units: *const std.AutoHashMapUnmanaged(u32, void),
@@ -2474,7 +2479,7 @@ const ExactCtx = struct {
     /// Output-normal-form admission records only StrictReport's delegated
     /// binding candidates whose storage ScopeIds pass this walk.
     binding_scope_proofs: ?*BindingScopeProofMap = null,
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    reachable_nodes: *const NodeSet,
     /// Scopes some reachable node owns, one bit per ScopeId. Without it each question walks
     /// every reachable node.
     owned_scopes: ?*const std.DynamicBitSet = null,
@@ -3161,10 +3166,12 @@ pub fn hasExactReachableReferenceResolution(
                     !isAnnexBBlockFunctionAlias(scopes, &symbol, @intCast(scope_raw)))) return false;
         }
     }
-    var parent_by_node: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var parent_by_node: Parents = .empty;
     defer parent_by_node.deinit(allocator);
-    var reachable_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var reachable_nodes: NodeSet = .empty;
     defer reachable_nodes.deinit(allocator);
+    try parent_by_node.ensureNodes(allocator, ast.nodes.items.len);
+    try reachable_nodes.ensureNodes(allocator, ast.nodes.items.len);
     for (reachable) |raw| {
         if (raw >= ast.nodes.items.len) return false;
         try reachable_nodes.put(allocator, raw, {});
@@ -3231,7 +3238,7 @@ pub fn hasExactReachableReferenceResolution(
 
     const empty_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const empty_origins: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    const empty_references: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty;
+    const empty_references: ast_walk.NodeMap(IndexedReference) = .empty;
     const empty_counts: []const usize = &.{};
     var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
     defer frame_bindings.deinit(allocator);
@@ -3245,7 +3252,7 @@ pub fn hasExactReachableReferenceResolution(
         .parent_by_node = &parent_by_node,
         .scope_owner_map = scope_owner_map,
         .symbol_ids = symbol_ids,
-        .declaration_nodes = &empty_nodes,
+        .declaration_nodes = &NodeSet.empty,
         .symbols = symbols,
         .scopes = scopes,
         .scope_maps = scope_maps,
@@ -3413,7 +3420,7 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
 
     var empty_u32_u32: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     var empty_u32_void: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    var empty_u32_reference: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty;
+    var empty_u32_reference: ast_walk.NodeMap(IndexedReference) = .empty;
     var empty_string_usize: std.StringHashMapUnmanaged(usize) = .empty;
     var report: ExactReport = .{};
     const ctx = ExactCtx{
@@ -3421,10 +3428,10 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
         .ast = &ast,
         .root = .none,
         .parser_node_count = 0,
-        .parent_by_node = &empty_u32_u32,
+        .parent_by_node = &Parents.empty,
         .scope_owner_map = &empty_u32_u32,
         .symbol_ids = &.{},
-        .declaration_nodes = &empty_u32_void,
+        .declaration_nodes = &NodeSet.empty,
         .symbols = &.{},
         .scopes = &.{},
         .scope_maps = &.{},
@@ -3437,7 +3444,7 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
         .unresolved_nodes = &empty_u32_void,
         .explicit_global_nodes = &empty_u32_void,
         .origins = &empty_u32_u32,
-        .reachable_nodes = &empty_u32_void,
+        .reachable_nodes = &NodeSet.empty,
         .frame_bindings = &.{},
         .report = &report,
     };
@@ -4985,19 +4992,19 @@ fn checkExactImpl(
         output_scope_maps_storage = try buildExactOutputScopeMaps(allocator, scope_maps, names, &collisions);
         report.scope_resolution_mismatch += collisions;
     };
-    var reachable_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var reachable_nodes: NodeSet = .empty;
     defer reachable_nodes.deinit(allocator);
-    var parent_by_node: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var parent_by_node: Parents = .empty;
     defer parent_by_node.deinit(allocator);
     var aliased_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedStatementParents) = .empty;
     defer aliased_statement_parents.deinit(allocator);
     var aliased_scope_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedScopeStatementParents) = .empty;
     defer aliased_scope_statement_parents.deinit(allocator);
-    var reference_node_use_edges: std.AutoHashMapUnmanaged(u32, ReferenceNodeUseEdges) = .empty;
+    var reference_node_use_edges: ast_walk.NodeMap(ReferenceNodeUseEdges) = .empty;
     defer reference_node_use_edges.deinit(allocator);
     var aliased_specifier_edges: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer aliased_specifier_edges.deinit(allocator);
-    var visit_states: std.AutoHashMapUnmanaged(u32, VisitState) = .empty;
+    var visit_states: ast_walk.NodeMap(VisitState) = .empty;
     defer visit_states.deinit(allocator);
     var reachable_stack: std.ArrayList(VisitFrame) = .empty;
     defer reachable_stack.deinit(allocator);
@@ -5008,6 +5015,7 @@ fn checkExactImpl(
         report.first_invalid_ast_root = @backingInt(root);
         return report;
     }
+    inline for (.{ &reachable_nodes, &parent_by_node, &reference_node_use_edges, &visit_states }) |map| try map.ensureNodes(allocator, ast.nodes.items.len);
     try reachable_stack.append(allocator, .{ .node_index = root });
     while (reachable_stack.pop()) |frame| {
         const node_idx = frame.node_index;
@@ -5259,7 +5267,7 @@ fn checkExactImpl(
     defer declaration_anchor_counts.deinit(allocator);
     var declaration_anchor_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer declaration_anchor_symbols.deinit(allocator);
-    var references_by_node: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty;
+    var references_by_node: ast_walk.NodeMap(IndexedReference) = .empty;
     defer references_by_node.deinit(allocator);
     var helper_refs: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer helper_refs.deinit(allocator);
@@ -6272,7 +6280,7 @@ fn countCyclicAstEdges(
         exit: bool = false,
     };
 
-    var states: std.AutoHashMapUnmanaged(u32, VisitState) = .empty;
+    var states: ast_walk.NodeMap(VisitState) = .empty;
     defer states.deinit(allocator);
     var stack: std.ArrayList(VisitFrame) = .empty;
     defer stack.deinit(allocator);
@@ -6360,7 +6368,7 @@ fn isRetainedSourceScopeReference(
     return true;
 }
 
-fn collectOwnedScopes(allocator: std.mem.Allocator, scope_count: usize, reachable: *const std.AutoHashMapUnmanaged(u32, void), scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32)) std.mem.Allocator.Error!std.DynamicBitSet {
+fn collectOwnedScopes(allocator: std.mem.Allocator, scope_count: usize, reachable: *const NodeSet, scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32)) std.mem.Allocator.Error!std.DynamicBitSet {
     var owned = try std.DynamicBitSet.initEmpty(allocator, scope_count);
     var owners = scope_owner_map.iterator();
     while (owners.next()) |entry| {
@@ -6658,7 +6666,7 @@ fn checkPostMinifyImpl(
     defer allocator.free(reachable);
     const reference_nodes = try reference_walk.collectIdentifierReferences(allocator, ast, root);
     defer allocator.free(reference_nodes);
-    var reachable_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var reachable_set: NodeSet = .empty;
     defer reachable_set.deinit(allocator);
     for (reachable) |raw| try reachable_set.put(allocator, raw, {});
     var declaration_nodes = try collectDeclarationNodes(allocator, ast, &reachable_set);
@@ -7396,21 +7404,21 @@ const StrictCtx = struct {
     ast: *const Ast,
     parser_node_count: u32,
     include_source_identifiers: bool = false,
-    output_binding_nodes: ?*const std.AutoHashMapUnmanaged(u32, void) = null,
+    output_binding_nodes: ?*const NodeSet = null,
     output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8) = null,
     symbol_ids: []const ?u32,
     symbols: []const Symbol,
     scopes: []const Scope,
-    node_scopes: *const std.AutoHashMapUnmanaged(u32, ScopeTrace),
-    parent_traces: *const std.AutoHashMapUnmanaged(u32, ParentTrace),
+    node_scopes: *const ScopeTraces,
+    parent_traces: *const ParentTraces,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     frame_bindings: *const FrameBindings,
-    references: *const std.AutoHashMapUnmanaged(u32, ReferenceEvidence),
+    references: *const ast_walk.NodeMap(ReferenceEvidence),
     synthetic: ?*const std.AutoHashMapUnmanaged(u32, void),
     external_evidence: ?StrictExternalEvidence,
     reachable_binding_symbols: *std.AutoHashMapUnmanaged(u32, void),
     report: *StrictReport,
-    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    seen: NodeSet = .empty,
     oom: bool = false,
 
     fn add(self: *StrictCtx, idx: NodeIndex, node: Node) void {
@@ -7561,6 +7569,9 @@ pub const ParentTrace = struct {
     ambiguous: bool = false,
 };
 
+pub const ScopeTraces = ast_walk.NodeMap(ScopeTrace);
+pub const ParentTraces = ast_walk.NodeMap(ParentTrace);
+
 const ReferenceEvidence = struct {
     reference: Reference,
     count: u8 = 1,
@@ -7575,11 +7586,13 @@ pub fn collectParentTraces(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     root: NodeIndex,
-) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, ParentTrace) {
-    var traces: std.AutoHashMapUnmanaged(u32, ParentTrace) = .empty;
+) std.mem.Allocator.Error!ParentTraces {
+    var traces: ParentTraces = .empty;
     errdefer traces.deinit(allocator);
-    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    try traces.ensureNodes(allocator, ast.nodes.items.len);
+    var visited: NodeSet = .empty;
     defer visited.deinit(allocator);
+    try visited.ensureNodes(allocator, ast.nodes.items.len);
     var stack: std.ArrayList(ParentVisit) = .empty;
     defer stack.deinit(allocator);
     var children: std.ArrayList(NodeIndex) = .empty;
@@ -7655,7 +7668,7 @@ fn isAnnexBBlockFunctionAlias(scopes: []const Scope, symbol: *const Symbol, bloc
 fn accountNativeAnnexBAssignments(
     allocator: std.mem.Allocator,
     ast: *const Ast,
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    reachable_nodes: *const NodeSet,
     symbol_ids: []const ?u32,
     symbols: []const Symbol,
     scopes: []const Scope,
@@ -7753,11 +7766,13 @@ pub fn collectScopeTraces(
     symbols: []const Symbol,
     scopes: []const Scope,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
-) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, ScopeTrace) {
-    var traces: std.AutoHashMapUnmanaged(u32, ScopeTrace) = .empty;
+) std.mem.Allocator.Error!ScopeTraces {
+    var traces: ScopeTraces = .empty;
     errdefer traces.deinit(allocator);
-    var visited: std.AutoHashMapUnmanaged(ScopeVisitKey, void) = .empty;
-    defer visited.deinit(allocator);
+    try traces.ensureNodes(allocator, ast.nodes.items.len);
+    // The first way to a node is in `traces`. Few nodes have another one.
+    var other_ways: std.AutoHashMapUnmanaged(ScopeVisitKey, void) = .empty;
+    defer other_ways.deinit(allocator);
     var stack: std.ArrayList(ScopeVisit) = .empty;
     defer stack.deinit(allocator);
     var children: std.ArrayList(NodeIndex) = .empty;
@@ -7786,14 +7801,14 @@ pub fn collectScopeTraces(
                 effective = .{ .scope_id = owner_scope, .valid = true };
             }
         }
-        const key: ScopeVisitKey = .{ .node = raw, .scope_id = effective.scope_id, .valid = effective.valid };
-        const visit_result = try visited.getOrPut(allocator, key);
-        if (visit_result.found_existing) continue;
-        if (traces.getPtr(raw)) |trace| {
-            if (trace.scope_id != effective.scope_id or trace.valid != effective.valid) trace.ambiguous = true;
-        } else {
-            try traces.put(allocator, raw, .{ .scope_id = effective.scope_id, .valid = effective.valid });
-        }
+        const known = try traces.getOrPut(allocator, raw);
+        if (known.found_existing) {
+            const trace = known.value_ptr;
+            if (trace.scope_id == effective.scope_id and trace.valid == effective.valid) continue;
+            const key: ScopeVisitKey = .{ .node = raw, .scope_id = effective.scope_id, .valid = effective.valid };
+            if ((try other_ways.getOrPut(allocator, key)).found_existing) continue;
+            trace.ambiguous = true;
+        } else known.value_ptr.* = .{ .scope_id = effective.scope_id, .valid = effective.valid };
         const parent = ast.getNode(scope_visit.node);
         try ast_walk.collectChildrenInto(ast, parent, &children, allocator);
         var index = children.items.len;
@@ -7839,13 +7854,16 @@ pub fn collectScopeTraces(
 
 fn collectReferenceEvidence(
     allocator: std.mem.Allocator,
+    node_count: usize,
     references: []const Reference,
-) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, ReferenceEvidence) {
-    var result: std.AutoHashMapUnmanaged(u32, ReferenceEvidence) = .empty;
+) std.mem.Allocator.Error!ast_walk.NodeMap(ReferenceEvidence) {
+    var result: ast_walk.NodeMap(ReferenceEvidence) = .empty;
     errdefer result.deinit(allocator);
+    try result.ensureNodes(allocator, node_count);
     for (references) |reference| {
         if (reference.node_index.isNone() or reference.flags.declare) continue;
         const raw = @backingInt(reference.node_index);
+        if (raw >= node_count) continue;
         if (result.getPtr(raw)) |evidence| {
             evidence.count = if (evidence.count == std.math.maxInt(u8)) evidence.count else evidence.count + 1;
         } else {
@@ -8007,7 +8025,7 @@ fn collectNativeArgumentsScopes(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
-    reachable: *const std.AutoHashMapUnmanaged(u32, ScopeTrace),
+    reachable: *const ScopeTraces,
     frames: *const FrameBindings,
 ) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, void) {
     var result: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -8133,17 +8151,18 @@ fn checkStrictImpl(
     defer node_scopes.deinit(allocator);
     var parent_traces = try collectParentTraces(allocator, ast, root);
     defer parent_traces.deinit(allocator);
-    var reference_evidence = try collectReferenceEvidence(allocator, references);
+    var reference_evidence = try collectReferenceEvidence(allocator, ast.nodes.items.len, references);
     defer reference_evidence.deinit(allocator);
     var reachable_binding_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer reachable_binding_symbols.deinit(allocator);
-    var output_bindings: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var output_bindings: NodeSet = .empty;
     defer output_bindings.deinit(allocator);
     if (include_source_identifiers and report.cyclic_ast_edges == 0) {
         const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
         defer allocator.free(reachable_nodes);
-        var reachable: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var reachable: NodeSet = .empty;
         defer reachable.deinit(allocator);
+        try reachable.ensureNodes(allocator, ast.nodes.items.len);
         for (reachable_nodes) |raw| try reachable.put(allocator, raw, {});
         output_bindings = try collectDeclarationNodes(allocator, ast, &reachable);
     }
@@ -11541,7 +11560,7 @@ test "exact identity audit admits only canonical namespace body aliases" {
     try std.testing.expect(scope != sibling_scope);
     const body_node = parser.ast.nodes.items[body];
     const nested = parser.ast.extra_data.items[body_node.data.list.start];
-    var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var parents: Parents = .empty;
     try parents.put(a, body, p);
     try parents.put(a, nested, body);
     try sem.scope_owner_map.put(a, body, scope);
@@ -11597,10 +11616,10 @@ const NestedEnumAuditFixture = struct {
     source_local_symbol: ?u32,
     source_second_initializer: NodeIndex,
     source_second_object_base: ?NodeIndex,
-    parents: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    reachable: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    parents: Parents = .empty,
+    reachable: NodeSet = .empty,
     empty_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    empty_refs: std.AutoHashMapUnmanaged(u32, IndexedReference) = .empty,
+    empty_refs: ast_walk.NodeMap(IndexedReference) = .empty,
     frame_bindings: FrameBindings = .{},
     report: ExactReport = .{},
     ctx: ExactCtx = undefined,
@@ -11669,7 +11688,7 @@ fn nestedEnumAuditFixture(a: std.mem.Allocator, source: []const u8) !*NestedEnum
     for (nodes) |raw| {
         try f.reachable.put(a, raw, {});
         var children = ast_walk.children(transformer.ast, transformer.ast.nodes.items[raw]);
-        while (children.next()) |child| try f.parents.put(a, @backingInt(child), raw);
+        while (children.next()) |child| if (!child.isNone()) try f.parents.put(a, @backingInt(child), raw);
     }
     f.frame_bindings = try FrameBindings.collect(a, transformer.ast, f.edited.symbols.items);
     f.ctx = .{
@@ -11680,7 +11699,7 @@ fn nestedEnumAuditFixture(a: std.mem.Allocator, source: []const u8) !*NestedEnum
         .parent_by_node = &f.parents,
         .scope_owner_map = &f.edited.scope_owner_map,
         .symbol_ids = f.edited.symbol_ids,
-        .declaration_nodes = &f.empty_nodes,
+        .declaration_nodes = &NodeSet.empty,
         .symbols = f.edited.symbols.items,
         .scopes = f.edited.scopes,
         .scope_maps = f.edited.scope_maps,

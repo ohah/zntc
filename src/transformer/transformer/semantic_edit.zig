@@ -5595,7 +5595,7 @@ pub fn ensureSymbolDeclarationAtNode(self: *Transformer, raw_id: u32, scope: Sco
 fn elideUnreachableEmptyGeneratedScopes(
     self: *Transformer,
     editor: *SemanticEditor,
-    reachable_nodes: *const std.AutoHashMapUnmanaged(u32, void),
+    reachable_nodes: *const ast_walk.NodeMap(void),
 ) Transformer.Error!void {
     var candidates: std.ArrayList(NodeIndex) = .empty;
     defer candidates.deinit(self.allocator);
@@ -5619,7 +5619,7 @@ fn elideUnreachableEmptyGeneratedScopes(
 fn reanchorDetachedDeclarations(
     self: *Transformer,
     editor: *SemanticEditor,
-    reachable: *const std.AutoHashMapUnmanaged(u32, void),
+    reachable: *const ast_walk.NodeMap(void),
 ) Transformer.Error!void {
     const EmittedDeclaration = struct { node: u32, count: u32 = 1 };
     var emitted_bindings: std.AutoHashMapUnmanaged(u32, EmittedDeclaration) = .empty;
@@ -5700,7 +5700,7 @@ fn reanchorDetachedDeclarations(
 pub fn validateDeferredGeneratedTempHandoffs(
     self: *Transformer,
     editor: *SemanticEditor,
-    live: *const std.AutoHashMapUnmanaged(u32, void),
+    live: anytype,
 ) bool {
     const valid_temp_reference = struct {
         fn check(
@@ -5811,7 +5811,7 @@ const ErasedConstEnumExternalBinding = struct {
 
 fn hasReachableOutputBindingNamed(
     self: *const Transformer,
-    live: *const std.AutoHashMapUnmanaged(u32, void),
+    live: *const ast_walk.NodeMap(void),
     name: []const u8,
 ) bool {
     var nodes = live.keyIterator();
@@ -5859,7 +5859,7 @@ fn unresolvedOutputReferenceOrigin(self: *const Transformer, node: NodeIndex, ex
 fn detachErasedConstEnumExternalReads(
     self: *Transformer,
     editor: *SemanticEditor,
-    live: *const std.AutoHashMapUnmanaged(u32, void),
+    live: *const ast_walk.NodeMap(void),
     root: NodeIndex,
 ) Transformer.Error!void {
     if (!self.detach_erased_const_enum_external_reads or self.parser_node_count == 0 or
@@ -6071,7 +6071,7 @@ fn detachErasedConstEnumExternalReads(
 /// An erased import is an ordinary source lookup after the binding vanishes,
 /// not an initially unresolved name or a compiler intrinsic. Keep that exact
 /// transition in the graph before discarding the old bound reference row.
-fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live: *const std.AutoHashMapUnmanaged(u32, void)) Transformer.Error!void {
+fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live: *const ast_walk.NodeMap(void)) Transformer.Error!void {
     if (self.pending_erased_import_bindings.count() == 0) return;
     var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer parents.deinit(self.allocator);
@@ -6254,8 +6254,9 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
         if (!root.isNone()) {
             const reachable = @import("../../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast) catch return error.OutOfMemory;
             defer self.allocator.free(reachable);
-            var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var live: ast_walk.NodeMap(void) = .empty;
             defer live.deinit(self.allocator);
+            try live.ensureNodes(self.allocator, self.ast.nodes.items.len);
             for (reachable) |raw| try live.put(self.allocator, raw, {});
             if (!validateDeferredGeneratedTempHandoffs(self, editor, &live))
                 std.debug.panic("semantic edit finished with unresolved deferred generated temp handoffs", .{});

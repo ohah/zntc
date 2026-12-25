@@ -240,7 +240,7 @@ fn captureExposed(self: anytype, storage: Scope.ScopeId, erased: Symbol.SymbolId
     return result.toOwnedSlice(self.allocator);
 }
 
-pub fn consume(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void)) !void {
+pub fn consume(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void)) !void {
     const Retirement = @import("../semantic/source_owned_retirement.zig");
     const Choice = struct { source: usize, declaration: usize };
     var bindings: std.AutoHashMapUnmanaged(u32, Choice) = .empty;
@@ -347,7 +347,7 @@ pub fn consume(self: anytype, editor: anytype, live: *const std.AutoHashMapUnman
     }
 }
 
-fn detachLiveUses(self: anytype, editor: anytype, live: *const std.AutoHashMapUnmanaged(u32, void), sid: Symbol.SymbolId, target: ?Symbol.SymbolId) !void {
+fn detachLiveUses(self: anytype, editor: anytype, live: *const @import("../parser/ast_walk.zig").NodeMap(void), sid: Symbol.SymbolId, target: ?Symbol.SymbolId) !void {
     var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer parents.deinit(self.allocator);
     var parents_ready = false;

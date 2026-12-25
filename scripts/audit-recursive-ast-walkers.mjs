@@ -442,10 +442,6 @@ const ALLOWLIST = {
     note: 'explicit Work stack carrying lexical scope; nested function/class boundaries are excluded',
   },
   // --- sanctioned 헬퍼 / 명시 스택·큐·collector (깊이 무관 안전) ---
-  'src/parser/ast_walk.zig::walkPreorderIterative': {
-    class: 'iterative_safe',
-    note: 'the sanctioned iterative helper',
-  },
   'src/parser/ast_walk.zig::collectChildrenInto': {
     class: 'iterative_safe',
     note: 'sanctioned child-collection entry point for iterative worklists (#4123 PR-2c)',
@@ -469,10 +465,6 @@ const ALLOWLIST = {
   'src/bundler/domain/linking/linker.zig::resolveExplicitGlobalShadowsInModule': {
     class: 'iterative_safe',
     note: 'NodeIndex work stack expands each AST node once; children() is only used to enqueue direct children.',
-  },
-  'src/parser/ast_walk.zig::collectReachable': {
-    class: 'iterative_safe',
-    note: 'NodeIndex stack + visited bitmap; every collectReachable…From variant delegates here, and child-buffer entries are pushed in reverse preorder',
   },
   'src/bundler/domain/graph/transform_prepass.zig::hasTopLevelAwaitInRetainedGraphFromRoot': {
     class: 'iterative_safe',
@@ -515,7 +507,7 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'numeric_dfs_stack',
   },
-  'src/semantic/reference_walk.zig::collectReferences': {
+  'src/semantic/reference_walk.zig::collectUnvisited': {
     class: 'iterative_safe',
     note: 'explicit Edge stack and states map; heritage modes stop at nested execution boundaries',
   },
