@@ -138,22 +138,22 @@ describe('module.exports — Metro 호환', () => {
 describe('setup()', () => {
   test('WebSocket URL 형성 (`wss://` for https scheme)', () => {
     HMRClient.setup('ios', '/abs/index.js', 'localhost', 8081, true, 'https');
-    expect(MockWebSocket.lastUrl).toBe('wss://localhost:8081/hot');
+    expect(MockWebSocket.lastUrl).toBe('wss://localhost:8081/hot?bundler=zntc');
   });
 
   test('WebSocket URL 형성 (`ws://` for non-https)', () => {
     HMRClient.setup('ios', '/abs/index.js', '127.0.0.1', 8081, true, 'http');
-    expect(MockWebSocket.lastUrl).toBe('ws://127.0.0.1:8081/hot');
+    expect(MockWebSocket.lastUrl).toBe('ws://127.0.0.1:8081/hot?bundler=zntc');
   });
 
   test('port 미지정 시 portPart 생략', () => {
     HMRClient.setup('android', '/abs/index.js', 'localhost', null, true, 'http');
-    expect(MockWebSocket.lastUrl).toBe('ws://localhost/hot');
+    expect(MockWebSocket.lastUrl).toBe('ws://localhost/hot?bundler=zntc');
   });
 
   test('port 빈 string 시 portPart 생략', () => {
     HMRClient.setup('android', '/abs/index.js', 'localhost', '', true, 'http');
-    expect(MockWebSocket.lastUrl).toBe('ws://localhost/hot');
+    expect(MockWebSocket.lastUrl).toBe('ws://localhost/hot?bundler=zntc');
   });
 
   test('두 번째 setup 호출은 no-op (idempotent)', () => {

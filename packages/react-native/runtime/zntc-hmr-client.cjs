@@ -207,7 +207,8 @@ var HMRClient = {
     }
     var protocol = scheme === 'https' ? 'wss' : 'ws';
     var portPart = port != null && port !== '' ? ':' + port : '';
-    var wsUrl = protocol + '://' + host + portPart + '/hot';
+    // The query tells a server that also runs Metro whose client this is.
+    var wsUrl = protocol + '://' + host + portPart + '/hot?bundler=zntc';
     var socket = new (typeof WebSocket !== 'undefined' ? WebSocket : global.WebSocket)(wsUrl);
     this._socket = socket;
     this._enabled = isEnabled !== false;

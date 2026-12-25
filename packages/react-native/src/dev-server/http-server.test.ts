@@ -442,7 +442,7 @@ describe('attachWebSocketEndpoints — chain ordering (Finding #4)', () => {
       const fakeSocket = socketWithClose(recorded);
       const head = Buffer.alloc(0);
 
-      upgradeListener({ url: '/hot', headers: { host: 'x:8081' } }, fakeSocket, head);
+      upgradeListener({ url: '/hot?bundler=zntc', headers: { host: 'x:8081' } }, fakeSocket, head);
       upgradeListener({ url: '/message', headers: { host: 'x:8081' } }, fakeSocket, head);
       upgradeListener({ url: '/inspector', headers: { host: 'x:8081' } }, fakeSocket, head);
       upgradeListener({ url: '/__nope__', headers: { host: 'x:8081' } }, fakeSocket, head);
