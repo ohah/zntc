@@ -197,6 +197,26 @@ bun run tests/benchmark/bundle-perf.ts --output ./bundle-perf.json
 - ZNTC `--profile=all` total 은 내부 phase 진단용으로만 별도 기록한다
 - CI: `benchmark.yml`은 `performance` 라벨 PR, 매일 17:35 UTC, 수동 실행에서 Ubuntu로 측정한다. 입력은 벤치마크가 직접 생성하므로 `vendor/mimalloc`·`vendor/boringssl`만 checkout하고 Test262 corpus는 받지 않는다. 회귀 보고서와 표는 실행 요약, JSON은 artifact로 남긴다.
 
+## React Native 번들러 비교
+
+같은 앱에서 ZNTC, Metro, Re.Pack(Rspack)을 번갈아 잰다. 기본 테스트에는 들어 있지 않다.
+
+```bash
+node scripts/bench-rn.mjs --out <결과 폴더> \
+  --app bare=examples/react-native-bare --app large=examples/react-native-large --app <다른 앱 폴더>
+```
+
+- 재는 것: 개발 서버를 켜서 첫 번들을 받기까지(빈 캐시, 남아 있는 캐시), 저장에서 갱신 메시지까지, 서버와 작업 프로세스의 메모리,
+  릴리스 번들의 시간과 JavaScript, Hermes 바이트코드, 소스맵 크기.
+- 앱에 설치된 번들러만 잰다. 아무것도 내려받지 않는다. Re.Pack 개발 서버는 앱에서 `@react-native/community-cli-plugin`이 보여야 켜진다.
+- 한 바퀴마다 순서를 뒤집고, 첫 바퀴는 버린다. 중앙값과 가장 낮은 값, 가장 높은 값을 적는다(`--runs`, 기본 5번).
+- 캐시는 임시 폴더에 두므로 평소에 쓰는 Metro 캐시는 건드리지 않는다.
+- 부하가 코어 수의 4분의 1을 넘으면 시작하지 않는다(`--max-load`). 잴 때마다 다른 작업이 코어를 15% 넘게 쓰면 기다리고(`--max-busy`),
+  5분이 지나도 그대로면 그때까지의 결과만 남기고 멈춘다.
+- 재는 동안 앱의 `react-native.config.js`와 `App.tsx`(`--edit`)를 바꾸고 끝나면 되돌린다.
+
+결과 폴더에 `results.json`(모든 값, 버전, 기기, 부하)과 `results.md`(표)가 남는다.
+
 ## 기타 벤치 / 분석
 - `bench.ts` / `pipeline.ts` — 합성 벤치 (200 모듈, 단계별 시간)
 - `napi-bench.ts` — NAPI 콜백 hot-path (`zig build bench-callback` 와 한 쌍)
