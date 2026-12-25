@@ -376,6 +376,33 @@ fn appendEsmInitCall(
     try preamble.write(rt.INIT_CALL_END);
 }
 
+/// A function that is called at once has neither `require` nor `import`. One error for each module name.
+fn reportUnreachableExternal(
+    self: *const Linker,
+    m: *const Module,
+    rec: types.ImportRecord,
+    seen: *?std.StringHashMapUnmanaged(void),
+    diagnostics: *std.ArrayListUnmanaged(types.BundlerDiagnostic),
+) !void {
+    if (seen.* == null) seen.* = .empty;
+    if ((try seen.*.?.getOrPut(self.allocator, rec.specifier)).found_existing) return;
+    const message = try std.fmt.allocPrint(
+        self.allocator,
+        "unresolved import \"{s}\" cannot be emitted in IIFE format (no require/import available in factory scope)",
+        .{rec.specifier},
+    );
+    errdefer self.allocator.free(message);
+    try diagnostics.append(self.allocator, .{
+        .code = .unresolved_import,
+        .severity = .@"error",
+        .message = message,
+        .file_path = m.path,
+        .span = rec.span,
+        .step = .resolve,
+        .suggestion = null,
+    });
+}
+
 pub fn buildSkipNodes(allocator: std.mem.Allocator, ast: *const Ast, skip_imports: bool) !std.DynamicBitSet {
     const node_count = ast.nodes.items.len;
     var skip_nodes = try std.DynamicBitSet.initEmpty(allocator, node_count);
@@ -855,6 +882,19 @@ pub fn buildMetadataForAstWithHolderReservations(
     // 빌드 (실측 99%+ 모듈) 에서 해시맵 backing alloc 비용을 피한다.
     var iife_diag_seen: ?std.StringHashMapUnmanaged(void) = null;
     defer if (iife_diag_seen) |*seen_map| seen_map.deinit(self.allocator);
+    if (format == .iife) {
+        next: for (m.export_bindings) |binding| {
+            const index = binding.import_record_index orelse continue;
+            if (index >= m.import_records.len or !m.import_records[index].is_external) continue;
+            const rec = m.import_records[index];
+            if (try mappedExternalParam(self, format, rec, self.allocator)) |name| {
+                self.allocator.free(name);
+                continue;
+            }
+            for (self.mf_remotes) |kv| if (federation.matchesRemoteSpec(rec.specifier, kv.key)) continue :next;
+            try reportUnreachableExternal(self, &m, rec, &iife_diag_seen, &pending_diags);
+        }
+    }
 
     // namespace import / inline object 캐시는 linker 전역 필드(`self.ns_export_cache`,
     // `self.ns_inline_cache`) 로 이동 — 같은 target 을 여러 모듈이 namespace import 해도
@@ -1132,25 +1172,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         // #1824: --globals 로 매핑된 external 은 위 `is_iife_mapped` 브랜치에서 처리됨.
                         // build-time 에러로 pending_diagnostics 에 쌓고 emitter 가 flush.
                         // specifier 단위로 dedupe — 같은 spec 의 binding 여러 개에 대해 한 번만.
-                        if (iife_diag_seen == null) iife_diag_seen = .empty;
-                        const seen_gop = try iife_diag_seen.?.getOrPut(self.allocator, rec.specifier);
-                        if (!seen_gop.found_existing) {
-                            const msg = try std.fmt.allocPrint(
-                                self.allocator,
-                                "unresolved import \"{s}\" cannot be emitted in IIFE format (no require/import available in factory scope)",
-                                .{rec.specifier},
-                            );
-                            errdefer self.allocator.free(msg);
-                            try pending_diags.append(self.allocator, .{
-                                .code = .unresolved_import,
-                                .severity = .@"error",
-                                .message = msg,
-                                .file_path = m.path,
-                                .span = rec.span,
-                                .step = .resolve,
-                                .suggestion = null,
-                            });
-                        }
+                        try reportUnreachableExternal(self, &m, rec, &iife_diag_seen, &pending_diags);
                     } else if (format == .esm and rec.is_external) {
                         // #1962 ESM external: chunk top 의 ESM `import` 구문이 binding 을
                         // 제공하므로 모듈 preamble 에 require() 를 두지 않는다.

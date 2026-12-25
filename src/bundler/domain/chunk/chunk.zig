@@ -1401,7 +1401,7 @@ pub fn generatePreserveModulesChunks(
 
         const m = graph.getModule(ModuleIndex.fromUsize(mi)) orelse continue;
         // JS 로 방출되는 모듈만 청크에 할당
-        if (!m.module_type.emitsJavaScript()) continue;
+        if (m.is_external or !m.module_type.emitsJavaScript()) continue;
 
         // 모듈 1개 = 청크 1개
         // BitSet은 비어있는 상태로 생성 (preserve-modules에서는 reachability 불필요)
