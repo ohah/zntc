@@ -161,6 +161,41 @@ const cases: Record<string, string> = {
     await later([1, 2]);
     R([...each([1, 3])], kept.map((read) => read()));
   `,
+  'var in loops inside of loops with functions in their body': `
+    const pairs = [{ u: 3 }, { u: 4 }];
+    function names() {
+      const kept = [];
+      for (const x of [1, 2]) {
+        kept.push(() => x);
+        for (const y of [3, 4]) { var u = y + x, last; kept.push(() => y); last = u; }
+      }
+      return [u, last, kept.map((read) => read())];
+    }
+    function patterns() {
+      const kept = [];
+      for (const y of pairs) { var { u, w = 7 } = y, [z] = [9]; kept.push(() => y); }
+      for (const x of [1, 2]) {
+        kept.push(() => x);
+        for (const y of pairs) { var { u: deep } = y; kept.push(() => y); }
+      }
+      return [u, w, z, deep, kept.length];
+    }
+    function control() {
+      const kept = [];
+      outer: for (let i = 0; i < 3; i++) {
+        kept.push(() => i);
+        switch (i) {
+          case 0: for (const y of [3, 4]) { var first = y; kept.push(() => y); }
+          case 1: break;
+          default: for (const y of [5, 6]) { var u = y; kept.push(() => y); if (y > 5) break outer; }
+        }
+      }
+      return [first, u, kept.map((read) => read())];
+    }
+    const later = (() => b); for (const x of [1, 2]) { let c = later; for (const y of [1, 2]) { var u = y; kept(() => c); } }
+    let b = 1; function kept(f) { f(); }
+    R(names(), patterns(), control(), u);
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

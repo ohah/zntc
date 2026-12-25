@@ -481,7 +481,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
 
         /// 추출할 본문에서 `names` 의 `var` 선언을 대입으로 바꾼다 (#4743). 선언은 호출자가
         /// `var names…, _loop = function…` 로 바깥에 둔다. 함수 경계 안은 건드리지 않는다.
-        /// 구조분해 패턴 선언은 그대로 둔다(일반 경로는 방문 때 이미 식별자로 풀렸다).
+        /// 같은 선언에 있는 다른 이름(안쪽 루프의 `_loop`)은 본문에 남는다.
         fn hoistVarsOutOfBody(self: *Transformer, idx: NodeIndex, names: []const []const u8, inherited_scope: ScopeId) Transformer.Error!NodeIndex {
             const next = try hoistVarsOutOfBodyInner(self, idx, names, inherited_scope);
             try self.remapCopiedScopeOwner(idx, next);
@@ -508,7 +508,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     while (i < node.data.list.len) : (i += 1) {
                         const child: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[node.data.list.start + i]));
                         const cn = self.ast.getNode(child);
-                        if (cn.tag == .variable_declaration and isHoistableVar(self, cn, names)) {
+                        if (cn.tag == .variable_declaration and try declaresHoisted(self, cn, names, false)) {
                             try appendVarAsAssignments(self, cn, names, scope, &items);
                             changed = true;
                             continue;
@@ -521,7 +521,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     return self.ast.addNode(.{ .tag = .block_statement, .span = node.span, .data = .{ .list = try self.ast.addNodeList(items.items) } });
                 },
                 .variable_declaration => {
-                    if (!isHoistableVar(self, node, names)) return idx;
+                    if (!try declaresHoisted(self, node, names, false)) return idx;
                     var items: std.ArrayList(NodeIndex) = .empty;
                     defer items.deinit(self.allocator);
                     try appendVarAsAssignments(self, node, names, scope, &items);
@@ -544,7 +544,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     var init = self.readNodeIdx(e, 0);
                     if (!init.isNone()) {
                         const init_node = self.ast.getNode(init);
-                        if (init_node.tag == .variable_declaration and isHoistableVar(self, init_node, names)) init = try varAsExpression(self, init_node, names, scope);
+                        if (init_node.tag == .variable_declaration and try declaresHoisted(self, init_node, names, true)) init = try varAsExpression(self, init_node, names, scope);
                     }
                     const body = try hoistVarsOutOfBody(self, self.readNodeIdx(e, 3), names, scope);
                     if (init == self.readNodeIdx(e, 0) and body == self.readNodeIdx(e, 3)) return idx;
@@ -557,14 +557,9 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     var left = t.a;
                     if (!left.isNone()) {
                         const ln = self.ast.getNode(left);
-                        if (ln.tag == .variable_declaration and isHoistableVar(self, ln, names)) {
-                            const d = self.ast.getNode(@fromBackingInt(@intCast(self.ast.extra_data.items[self.readU32(ln.data.extra, 1)])));
-                            const b_idx = self.readNodeIdx(d.data.extra, 0);
-                            const b = self.ast.getNode(b_idx);
-                            if (b.tag == .binding_identifier) {
-                                left = try self.makeIdentifierRefWithSymbol(b.data.string_ref, b_idx);
-                                try self.trackUserWriteFromBinding(left, b_idx, scope);
-                            }
+                        if (ln.tag == .variable_declaration and try declaresHoisted(self, ln, names, true)) {
+                            const d = self.ast.getNode(self.ast.readExtraNode(self.readU32(ln.data.extra, 1), 0));
+                            left = try hoistedTarget(self, self.readNodeIdx(d.data.extra, 0), scope);
                         }
                     }
                     const c = try hoistVarsOutOfBody(self, t.c, names, scope);
@@ -618,21 +613,33 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             }
         }
 
-        /// 모든 declarator 가 `names` 에 든 **식별자**인 var 선언인지.
-        fn isHoistableVar(self: *Transformer, node: Node, names: []const []const u8) bool {
+        /// `names` 의 이름을 하나라도(`all` 이면 모두) 선언하는 var 인지.
+        fn declaresHoisted(self: *Transformer, node: Node, names: []const []const u8, all: bool) Transformer.Error!bool {
             if (!self.ast.hasExtra(node.data.extra, 3) or self.ast.variableDeclarationKind(node) != .@"var") return false;
-            const ds = self.readU32(node.data.extra, 1);
-            const dl = self.readU32(node.data.extra, 2);
-            if (dl == 0) return false;
-            var j: u32 = 0;
-            while (j < dl) : (j += 1) {
-                const d = self.ast.getNode(@fromBackingInt(@intCast(self.ast.extra_data.items[ds + j])));
-                if (d.tag != .variable_declarator) return false;
-                const b = self.ast.getNode(self.readNodeIdx(d.data.extra, 0));
-                if (b.tag != .binding_identifier) return false;
-                if (!nameIn(self.ast.getText(b.data.string_ref), names)) return false;
+            const start = self.readU32(node.data.extra, 1);
+            const len = self.readU32(node.data.extra, 2);
+            for (0..len) |i| {
+                if (try isHoisted(self, self.ast.readExtraNode(start, @intCast(i)), names) != all) return !all;
             }
-            return true;
+            return all and len > 0;
+        }
+
+        /// 패턴은 이름이 모두 밖으로 나갈 때만 옮긴다. 방문한 본문에는 타겟이 지원하는 패턴만 남아 있다.
+        fn isHoisted(self: *Transformer, declarator: NodeIndex, names: []const []const u8) Transformer.Error!bool {
+            const node = self.ast.getNode(declarator);
+            if (node.tag != .variable_declarator) return false;
+            var bindings: std.ArrayList(NodeIndex) = .empty;
+            defer bindings.deinit(self.allocator);
+            try collectBindingNodes(self, self.readNodeIdx(node.data.extra, 0), &bindings);
+            for (bindings.items) |binding| {
+                if (!nameIn(self.ast.getText(self.ast.getNode(binding).data.string_ref), names)) return false;
+            }
+            return bindings.items.len > 0;
+        }
+
+        /// 선언의 이름이나 패턴을 대입 좌변으로 바꾼다.
+        fn hoistedTarget(self: *Transformer, binding: NodeIndex, scope: ScopeId) Transformer.Error!NodeIndex {
+            return @import("es2015_generator.zig").ES2015Generator(Transformer).nativeAssignmentPattern(self, binding, scope, true);
         }
 
         fn nameIn(name: []const u8, names: []const []const u8) bool {
@@ -642,22 +649,21 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             return false;
         }
 
-        /// `var a = 1, b;` → `a = 1;` (초기값 없는 declarator 는 버린다)
+        /// `var a = 1, b, _loop = f;` → `a = 1; var _loop = f;` (초기값 없는 이름은 버린다)
         fn appendVarAsAssignments(self: *Transformer, node: Node, names: []const []const u8, scope: ScopeId, out: *std.ArrayList(NodeIndex)) Transformer.Error!void {
-            _ = names;
             const ds = self.readU32(node.data.extra, 1);
             const dl = self.readU32(node.data.extra, 2);
-            var j: u32 = 0;
-            while (j < dl) : (j += 1) {
-                const d = self.ast.getNode(@fromBackingInt(@intCast(self.ast.extra_data.items[ds + j])));
+            for (0..dl) |j| {
+                const declarator = self.ast.readExtraNode(ds, @intCast(j));
+                const d = self.ast.getNode(declarator);
+                if (!try isHoisted(self, declarator, names)) {
+                    try out.append(self.allocator, try es_helpers.makeVarDeclaration(self, &.{declarator}, .@"var", node.span));
+                    continue;
+                }
                 const init = self.readNodeIdx(d.data.extra, 2);
                 if (init.isNone()) continue;
-                const b_idx = self.readNodeIdx(d.data.extra, 0);
-                const b = self.ast.getNode(b_idx);
-                const target = try self.makeIdentifierRefWithSymbol(b.data.string_ref, b_idx);
-                try self.trackUserWriteFromBinding(target, b_idx, scope);
                 const assign = try self.ast.addNode(.{ .tag = .assignment_expression, .span = d.span, .data = .{ .binary = .{
-                    .left = target,
+                    .left = try hoistedTarget(self, self.readNodeIdx(d.data.extra, 0), scope),
                     .right = init,
                     .flags = 0,
                 } } });

@@ -1129,7 +1129,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             return inherited;
         }
 
-        fn nativeAssignmentPattern(self: *Transformer, binding: NodeIndex, scope: ScopeId, assignment_form: bool) Transformer.Error!NodeIndex {
+        pub fn nativeAssignmentPattern(self: *Transformer, binding: NodeIndex, scope: ScopeId, assignment_form: bool) Transformer.Error!NodeIndex {
             if (binding.isNone()) return binding;
             var node = self.ast.getNode(binding);
             switch (node.tag) {
