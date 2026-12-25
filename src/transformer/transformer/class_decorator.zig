@@ -1297,6 +1297,13 @@ fn selectLiteralClassKeyBranch(self: *Transformer, original: NodeIndex) NodeInde
     }
 }
 
+/// A class cannot be read by its name while its keys are evaluated. In a key that leaves the class,
+/// the name would mean something else or nothing, so reading it becomes a call that throws.
+fn guardClassName(self: *Transformer, class: Node, key: NodeIndex) Error!void {
+    const name = self.readNodeIdx(class.data.extra, ast_mod.ClassExtra.name);
+    if (!name.isNone()) try es_helpers.rewriteTDZReferences(self, key, &.{self.ast.getNode(name).data.string_ref});
+}
+
 fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag, body_idx: NodeIndex, key_assigns: *std.ArrayListUnmanaged(NodeIndex)) Error!NodeIndex {
     const body = self.ast.getNode(body_idx);
     var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
@@ -1321,6 +1328,7 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
         }
         const key_node = self.ast.getNode(key_idx);
         const evaluated_key = selectLiteralClassKeyBranch(self, key_node.data.unary.operand);
+        try guardClassName(self, self.ast.getNode(source_idx), evaluated_key);
         const visited_key = try self.visitNode(evaluated_key);
         // Field keys move into the constructor or after the class (#5553).
         const value = if (member.tag == .property_definition)
@@ -1368,8 +1376,18 @@ pub fn lowerClassWithPrehoistedKeys(
     comptime lower: fn (*Transformer, NodeIndex, Node) Error!NodeIndex,
 ) Error!NodeIndex {
     const body_idx = self.readNodeIdx(node.data.extra, ast_mod.ClassExtra.body);
-    if (!classBodyHasFieldAndComputedKey(self, body_idx) and !classKeysUseOuterContext(self, body_idx))
+    if (!classBodyHasFieldAndComputedKey(self, body_idx) and !classKeysUseOuterContext(self, body_idx)) {
+        if (!body_idx.isNone()) {
+            var members = self.ast.iterateExtraList(self.ast.getNode(body_idx).data.list);
+            while (members.next()) |member_idx| {
+                const member = self.ast.getNode(member_idx);
+                if (member.tag != .method_definition) continue;
+                const key = self.readNodeIdx(member.data.extra, 0);
+                if (!key.isNone() and self.ast.getNode(key).tag == .computed_property_key) try guardClassName(self, node, key);
+            }
+        }
         return lower(self, source_idx, node);
+    }
 
     var key_assigns: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer key_assigns.deinit(self.allocator);

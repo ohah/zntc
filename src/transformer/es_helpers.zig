@@ -2425,6 +2425,35 @@ fn rewriteTDZReferencesInner(self: anytype, idx: NodeIndex, tdz_names: []const S
             }
             return;
         },
+        .assignment_expression => {
+            const target = node.data.binary.left;
+            const target_node = self.ast.getNode(target);
+            if (target_node.tag == .assignment_target_identifier or target_node.tag == .identifier_reference) {
+                if (tdzNameMatch(self, target_node.data.string_ref, tdz_names)) |name_span| {
+                    // `x = f()` calls `f` before it fails, `x += f()` reads `x` first.
+                    const right = node.data.binary.right;
+                    try rewriteTDZReferencesInner(self, right, tdz_names);
+                    const call = try makeTDZCall(self, name_span, target_node.span);
+                    try self.removeSemanticReference(target);
+                    const plain = node.data.binary.flags == @backingInt(token_mod.Kind.eq);
+                    const steps = try self.ast.addNodeList(if (plain) &.{ right, call } else &.{ call, right });
+                    self.ast.nodes.items[raw_i] = .{ .tag = .sequence_expression, .span = node.span, .data = .{ .list = steps } };
+                    return;
+                }
+            }
+        },
+        .update_expression => {
+            const target = self.ast.readExtraNode(node.data.extra, 0);
+            const target_node = self.ast.getNode(target);
+            if (target_node.tag == .assignment_target_identifier or target_node.tag == .identifier_reference) {
+                if (tdzNameMatch(self, target_node.data.string_ref, tdz_names)) |name_span| {
+                    const call = try makeTDZCall(self, name_span, node.span);
+                    try self.removeSemanticReference(target);
+                    self.ast.nodes.items[raw_i] = self.ast.getNode(call);
+                    return;
+                }
+            }
+        },
         // default initializer 평가 중에는 nested function/class body가 실행되지 않는다.
         .function_expression,
         .function_declaration,
