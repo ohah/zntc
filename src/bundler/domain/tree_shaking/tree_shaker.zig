@@ -1195,6 +1195,9 @@ pub const TreeShaker = struct {
                             break;
                         };
                         try self.enqueueSymbolLiveStatements(@intCast(i), infos, sym_idx, reachable_stmts, &queue);
+                        // `import * as ns; export { ns }`: 밖에서 ns 의 어떤 이름을 읽을지 알 수 없다.
+                        if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import)
+                            try self.seedExport(@intCast(i), eb.exported_name, &queue, module_stmt_infos, reachable_stmts);
                     }
                     if (has_invalid_export_identity) {
                         // An all-exports root cannot discard a declaration based
