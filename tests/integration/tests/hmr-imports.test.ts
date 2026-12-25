@@ -241,6 +241,44 @@ describe.each([
     expect(app.show()).toBe(shown('one'));
   }, 30000);
 
+  // Its names are only known once it has run.
+  test('a barrel passes on what a CommonJS file behind it exports now', async () => {
+    const common = (...names: string[]) =>
+      names.map((name) => `exports.${name} = '${name}';`).join('\n');
+    const barrel = (own: string) => `export * from './common.cjs'; export const own = '${own}';`;
+    const files = {
+      'main.js': "import './user';",
+      'common.cjs': common('one', 'two'),
+      'barrel.js': barrel('own'),
+      'top.js': "export * from './barrel';",
+      'holder.js':
+        "import * as all from './barrel'; const box = { all }; export const held = () => box.all;",
+      'user.js': `import * as all from './barrel'; import { one, own } from './barrel';
+        import { one as passed } from './top';
+        import { held } from './holder'; const required = require('./barrel');
+        const show = (value) => Object.keys(value).sort().map((name) => value[name]).join('+');
+        globalThis.show = () => [show(all), show(held()), show(required), one, own, passed,
+          held().one].join(' ');`,
+    };
+    const app = await session(files, options);
+    const shown = (all: string, one = 'one', own = 'own') =>
+      [all, all, all, one, own, one, one].join(' ');
+    expect(app.show()).toBe(shown('one+own+two'));
+    const saved = { accept: ['user.js'] };
+    // The barrel, twice, and then the file behind it.
+    expect(await app.edit('barrel.js', barrel('OWN'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('one+OWN+two', 'one', 'OWN'));
+    expect(await app.edit('barrel.js', barrel('own'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('one+own+two'));
+    expect(await app.edit('common.cjs', common('one', 'three'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('one+own+three'));
+    const changed = "exports.one = 'ONE'; exports.two = 'two';";
+    expect(await app.edit('common.cjs', changed, saved)).toEqual([]);
+    expect(app.show()).toBe(shown('ONE+own+two', 'ONE'));
+    expect(await app.edit('barrel.js', barrel('OWN'), saved)).toEqual([]);
+    expect(app.show()).toBe(shown('ONE+OWN+two', 'ONE', 'OWN'));
+  }, 30000);
+
   test('new and dropped files do not start the app over', async () => {
     const runs = (name: string) => `globalThis.ran = (globalThis.ran || '') + ' ${name}';`;
     /** Shows what it imports, the state of a file nobody saves, and which modules ran since. */
