@@ -2584,7 +2584,10 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     const cases_len = extras[e + 2];
                     var i: u32 = 0;
                     while (i < cases_len) : (i += 1) {
-                        try collectHoistedVarFromNode(self, @fromBackingInt(@intCast(extras[cases_start + i])), hoisted);
+                        const child: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[cases_start + i]));
+                        // The cases are one block, with declarations of their own.
+                        if (stateMachineRenamesBlockScope(self) and isLexicalDeclaration(self, child)) continue;
+                        try collectHoistedVarFromNode(self, child, hoisted);
                     }
                 }
             } else if (node.tag == .for_await_of_statement) {

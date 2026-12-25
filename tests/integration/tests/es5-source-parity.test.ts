@@ -139,6 +139,28 @@ const cases: Record<string, string> = {
     run([1, 2, 3]);
     await (async () => { e: for await (const r of [7, 8, 9]) { seen.push(() => r); for (;;) { if (r === 8) break e; continue e; } } })();
     R(seen.map((read) => read()));`,
+  'declarations in a switch without await in an async or generator loop': `
+    const kept = [];
+    async function later(list) {
+      for (const x of list) {
+        kept.push(() => x);
+        switch (x) {
+          case 1: const { b } = { b: 2 }; kept.push(() => b + x); break;
+          default: let c = 3, [d] = [4]; c++; class E { v = x * 10; } kept.push(() => c + d + new E().v);
+        }
+      }
+      await 0;
+    }
+    function* each(list) {
+      for (const x of list) {
+        kept.push(() => x);
+        switch (x) { case 1: const [b] = [x + 5]; kept.push(() => b); }
+      }
+      yield list.length;
+    }
+    await later([1, 2]);
+    R([...each([1, 3])], kept.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
