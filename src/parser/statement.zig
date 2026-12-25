@@ -544,6 +544,7 @@ fn isAwaitUsingDeclarationStart(self: *Parser) ParseError2!bool {
 
 /// `await using x = expr;` 선언을 파싱한다.
 fn parseAwaitUsingDeclaration(self: *Parser) ParseError2!NodeIndex {
+    self.noteAwait();
     try self.advance(); // skip 'await'
     self.is_await_using = true; // parseVariableDeclaration에서 kind_flags=4로 설정
     defer self.is_await_using = false;
@@ -879,6 +880,7 @@ fn parseForStatement(self: *Parser) ParseError2!NodeIndex {
     // for-await-of: `for await (x of iterable)` — async iteration
     // await 플래그는 for-of에서 `async` 식별자 사용 허용 여부에 영향
     const is_await = try self.eat(.kw_await);
+    if (is_await) self.noteAwait();
 
     try self.expect(.l_paren);
 

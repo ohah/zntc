@@ -864,6 +864,7 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             // module 안 일반 함수 body에서는 await을 식별자로 취급 → strict mode 에러.
             // ECMAScript: FunctionBody[~Yield, ~Await] → await은 keyword가 아님.
             if (self.ctx.in_async or (self.is_module and !self.in_namespace and !self.ctx.in_function)) {
+                self.noteAwait();
                 const start = self.currentSpan().start;
                 try self.advance();
                 const operand = try parseUnaryExpression(self);

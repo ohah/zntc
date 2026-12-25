@@ -2058,6 +2058,32 @@ test "Parser: await is reserved in module mode" {
     try std.testing.expect(parser.errors.items.len > 0);
 }
 
+test "Parser: top-level await makes a bundled file a module, await as a name does not" {
+    const cases = [_]struct { source: []const u8, module: bool }{
+        .{ .source = "await x;", .module = true },
+        .{ .source = "for await (const x of y) z(x);", .module = true },
+        .{ .source = "await using x = y;", .module = true },
+        .{ .source = "{ if (a) b = await c; }", .module = true },
+        .{ .source = "async function f() { await x; for await (const y of z) y(); }", .module = false },
+        .{ .source = "var await = 1; await(2);", .module = false },
+        .{ .source = "function f(await) { return await; }", .module = false },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |bundling| {
+        var scanner = try Scanner.init(std.testing.allocator, case.source);
+        defer scanner.deinit();
+        var parser = Parser.init(std.testing.allocator, &scanner);
+        defer parser.deinit();
+        parser.is_module = true;
+        scanner.is_module = true;
+        parser.is_unambiguous = true;
+        parser.await_makes_module = bundling;
+        _ = try parser.parse();
+        try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+        try std.testing.expectEqual(case.module and bundling, parser.is_module);
+        try std.testing.expectEqual(case.module and bundling, parser.has_module_syntax);
+    };
+}
+
 test "Parser: super outside method is error" {
     var scanner = try Scanner.init(std.testing.allocator, "super.x;");
     defer scanner.deinit();

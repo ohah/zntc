@@ -81,6 +81,7 @@ pub fn init(
         },
     }
     parser.writes_module_this = true;
+    parser.await_makes_module = true;
     parser.is_known_module = module.def_format.isNodeEsm();
     // 번들은 CommonJS 파일을 strict 코드 안에 넣기도 한다. 거기서는 `var arguments` 가 오류다.
     parser.moves_function_code = true;

@@ -27766,7 +27766,9 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
 
     // A compiler-owned import added after parsing does not change the source
     // CJS realm, even after all original writes/calls have been lowered away.
-    const has_refreshed_esm = module.exports_kind != .commonjs and scan_result.has_esm_syntax;
+    // Top-level await proves the ESM realm too, and lowering moves it out of sight.
+    const has_refreshed_esm = module.exports_kind != .commonjs and
+        (scan_result.has_esm_syntax or module.self_uses_top_level_await or module.tla_iife_stmt != null);
 
     const refreshed_scan_result = import_scanner.ScanResult{
         .records = module.import_records,

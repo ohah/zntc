@@ -310,6 +310,10 @@ esbuild 스타일: `onResolve`, `onLoad`, `onTransform`, `onRenderChunk`, `onGen
 초기화 중 발생한 오류도 이 Promise의 거부로 전달된다. 비동기 초기화가 없는
 라이브러리는 기존 동기 반환값을 유지한다.
 
+번들할 때는 `import`나 `export`가 없어도 함수 밖에서 `await`를 쓰는 파일은 ES 모듈이다. 모듈로
+읽으면 오류가 나고 스크립트로 읽으면 맞는 파일(`var await = ...` 등)만 스크립트로 남는다. 파일
+하나만 변환할 때는 모듈로 보지 않고, `await`가 없는 타겟이면 전체를 async 함수로 감싼다.
+
 ```js
 async function main() {
   const library = await require('./library.cjs');

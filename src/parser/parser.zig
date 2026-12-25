@@ -173,8 +173,16 @@ pub const Parser = struct {
     /// CommonJS 파일인지. Node 는 본문을 함수로 감싸 실행하므로 최상위 `return` 이 유효하다.
     is_commonjs: bool = false,
 
-    /// import/export/import.meta가 발견되었는지. Unambiguous 모드에서 모듈 확정 기준.
+    /// import/export/import.meta/top-level await 가 발견되었는지. Unambiguous 모드에서 모듈 확정 기준.
     has_module_syntax: bool = false,
+
+    /// 함수 밖에서 `await` 를 키워드로 읽었는지. 스크립트로 다시 읽으면 이름일 수도 있으므로,
+    /// 오류 없이 끝났을 때만 모듈이라는 근거가 된다 (`resolveModuleKind`).
+    has_top_level_await: bool = false,
+
+    /// 함수 밖의 `await` 만 있어도 모듈로 볼지. 번들러만 켠다. 파일 하나를 변환할 때는 스크립트로
+    /// 남겨 두고, 낮은 타겟에서 전체를 async 함수로 감싼다.
+    await_makes_module: bool = false,
 
     /// namespace body 안인지. export/import를 허용하되 await를 키워드로 취급하지 않음.
     /// is_module과 분리: namespace는 export/import를 허용하지만 module code가 아님.
@@ -717,9 +725,15 @@ pub const Parser = struct {
         });
     }
 
-    /// Unambiguous 모드 해결: 파싱 완료 후 import/export 유무로 module/script 확정.
+    /// 함수 밖에서 읽은 `await` 는 top-level await 다. 그 자리는 모듈에만 있다.
+    pub fn noteAwait(self: *Parser) void {
+        if (!self.ctx.in_async and self.is_module and !self.in_namespace and !self.ctx.in_function) self.has_top_level_await = true;
+    }
+
+    /// Unambiguous 모드 해결: 파싱 완료 후 import/export/top-level await 유무로 module/script 확정.
     /// module syntax가 없으면 → Script (is_module=false)
     pub fn resolveModuleKind(self: *Parser) void {
+        if (self.await_makes_module and self.has_top_level_await and self.errors.items.len == 0) self.has_module_syntax = true;
         if (!self.is_unambiguous) return;
 
         if (!self.has_module_syntax) {
