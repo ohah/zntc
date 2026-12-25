@@ -6041,7 +6041,6 @@ fn transpileConfigured(
         .keep_names = options.keep_names,
         .keep_names_helper_name = keep_names_helper_name,
         .sourcemap = options.sourcemap,
-        .ascii_only = if (options.charset_utf8) false else options.ascii_only,
         .lower_unicode_brace = options.unsupported.unicode_brace_escape,
         .lower_arrow = options.unsupported.arrow,
         .quote_style = options.quote_style,
@@ -6088,6 +6087,20 @@ fn transpileConfigured(
         output = cg.generate(root) catch return error.CodegenError;
         transformer.runtime_helpers.keep_names = true;
         has_helpers = true;
+    }
+    if (options.ascii_only and !options.charset_utf8) {
+        const rewritten = @import("codegen/output_text.zig").rewrite(arena_alloc, output, 0, .{
+            .ascii_only = true,
+            .brace_escapes = !options.unsupported.unicode_brace_escape,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Output of a source with errors, which are reported.
+            error.UnreadableOutput => null,
+        };
+        if (rewritten) |result| {
+            if (cg.sm_builder) |*sm| result.edits.moveAll(&sm.mappings);
+            output = result.text;
+        }
     }
     mem_profile.snap(&arena, "generate");
 

@@ -137,53 +137,7 @@ pub fn writeConstValue(self: anytype, cv: ConstValue) !void {
 }
 
 pub fn writeSpan(self: anytype, span: Span) !void {
-    const text = self.ast.getText(span);
-    if (self.options.ascii_only) {
-        try self.writeAsciiOnly(text);
-    } else {
-        try self.write(text);
-    }
-}
-
-pub fn writeAsciiOnly(self: anytype, text: []const u8) !void {
-    var i: usize = 0;
-    while (i < text.len) {
-        const b = text[i];
-        if (b < 0x80) {
-            try self.writeByte(b);
-            i += 1;
-        } else {
-            const cp_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
-            if (i + cp_len <= text.len) {
-                const cp = std.unicode.utf8Decode(text[i..][0..cp_len]) catch {
-                    try self.writeByte(b);
-                    i += 1;
-                    continue;
-                };
-                if (cp <= 0xFFFF) {
-                    var hex_buf: [6]u8 = undefined;
-                    _ = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{cp}) catch unreachable;
-                    try self.buf.appendSlice(self.allocator, &hex_buf);
-                } else {
-                    const adjusted = cp - 0x10000;
-                    const high: u16 = @intCast((adjusted >> 10) + 0xD800);
-                    const low: u16 = @intCast((adjusted & 0x3FF) + 0xDC00);
-                    var hex_buf: [12]u8 = undefined;
-                    _ = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}\\u{x:0>4}", .{ high, low }) catch unreachable;
-                    try self.buf.appendSlice(self.allocator, &hex_buf);
-                }
-                if (cp <= 0xFFFF) {
-                    self.gen_col += 6;
-                } else {
-                    self.gen_col += 12;
-                }
-                i += cp_len;
-            } else {
-                try self.writeByte(b);
-                i += 1;
-            }
-        }
-    }
+    try self.write(self.ast.getText(span));
 }
 
 pub fn writeNodeSpan(self: anytype, node: ast_mod.Node) !void {
@@ -192,7 +146,7 @@ pub fn writeNodeSpan(self: anytype, node: ast_mod.Node) !void {
 
 /// identifier/property/key 이름 emit 전용 (#4243). lower_unicode_brace 시
 /// `\u{...}` brace escape(ES2015)를 es5 호환 `\uXXXX`(surrogate pair 포함)로
-/// 다운레벨. 그 외엔 writeSpan 과 동일(ascii_only 등 동작 보존). identifier
+/// 다운레벨. 그 외엔 writeSpan 과 동일. identifier
 /// 위치는 모두 이 함수로 funnel → 소스/합성/디스트럭처링/클래스필드 일괄 처리.
 pub fn writeIdentifierSpan(self: anytype, span: Span) !void {
     return writeIdentifierText(self, self.ast.getText(span));
@@ -233,24 +187,11 @@ pub fn writeIdentifierText(self: anytype, text: []const u8) !void {
                 try out.append(self.allocator, text[i]);
                 i += 1;
             }
-            // 한계(극단 edge): ascii_only + astral(>U+FFFF) identifier 는
-            // writeAsciiOnly 가 surrogate-pair escape(`𠀀`)로 재escape →
-            // identifier 로는 어떤 엔진도 invalid. 단 es5 에서 astral identifier 의
-            // 유효한 ASCII 표현 자체가 없으므로(brace=ES2015, surrogate escape 불가)
-            // 표현 불가 케이스. BMP+ascii_only 는 정상(`é`).
-            if (self.options.ascii_only) {
-                try self.writeAsciiOnly(out.items);
-            } else {
-                try self.write(out.items);
-            }
+            try self.write(out.items);
             return;
         }
     }
-    if (self.options.ascii_only) {
-        try self.writeAsciiOnly(text);
-    } else {
-        try self.write(text);
-    }
+    try self.write(text);
 }
 
 pub fn writeStringLiteral(self: anytype, span: Span) !void {
@@ -294,13 +235,6 @@ pub fn writeStringLiteral(self: anytype, span: Span) !void {
             try self.writeByte('\\');
             try self.writeByte(c);
             i += 1;
-            flush_start = i;
-        } else if (c >= 0x80 and self.options.ascii_only) {
-            try self.write(content[flush_start..i]);
-            const cp_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
-            const end = @min(i + cp_len, content.len);
-            try self.writeAsciiOnly(content[i..end]);
-            i = end;
             flush_start = i;
         } else {
             i += 1;

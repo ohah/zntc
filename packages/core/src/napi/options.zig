@@ -789,6 +789,11 @@ pub fn parseOptions(
     const root_dir = ownStr(env, opts_obj, "rootDir", owned_strings);
     const preserve_modules_root = ownStr(env, opts_obj, "preserveModulesRoot", owned_strings);
 
+    // quotes: "double" | "single" | "preserve"
+    const quotes_str = getObjectString(env, opts_obj, "quotes", native_alloc);
+    if (quotes_str) |s| if (!trackStr(owned_strings, s)) return null;
+    const quotes = std.meta.stringToEnum(@FieldType(bundler_mod.BundleOptions, "quotes"), quotes_str orelse "double") orelse .double;
+
     // legalComments: "none" | "inline" | "eof" | "linked" | "external"
     // RN preset: 사용자가 명시 안 했으면 .none default (Metro 패턴 정합).
     const legal_str = getObjectString(env, opts_obj, "legalComments", native_alloc);
@@ -965,6 +970,8 @@ pub fn parseOptions(
         .flow = getObjectBool(env, opts_obj, "flow", false) or (platform == .react_native and bundler_mod.RN_BOOL_PRESET.flow),
         .jsx_in_js = getObjectBool(env, opts_obj, "jsxInJs", false) or (platform == .react_native and bundler_mod.RN_BOOL_PRESET.jsx_in_js),
         .charset_utf8 = getObjectBool(env, opts_obj, "charsetUtf8", false),
+        .ascii_only = getObjectBool(env, opts_obj, "asciiOnly", false),
+        .quotes = quotes,
         .use_define_for_class_fields = use_define_for_class_fields_eff,
         .experimental_decorators = experimental_decorators_eff,
         .emit_decorator_metadata = emit_decorator_metadata_eff,

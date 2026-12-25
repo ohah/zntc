@@ -1039,6 +1039,10 @@ interface BuildOptionsCommon {
   flow?: boolean;
   jsxInJs?: boolean;
   charsetUtf8?: boolean;
+  /** Escape every character that is not ASCII. `charsetUtf8` takes precedence. */
+  asciiOnly?: boolean;
+  /** Quotes of string literals. Default: `double`. */
+  quotes?: 'double' | 'single' | 'preserve';
   useDefineForClassFields?: boolean;
   experimentalDecorators?: boolean;
   emitDecoratorMetadata?: boolean;

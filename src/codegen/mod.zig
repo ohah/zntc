@@ -25,6 +25,7 @@ pub const mangler = @import("mangler.zig");
 pub const unified_mangler = @import("unified_mangler.zig");
 pub const precedence = @import("precedence.zig");
 pub const text_moves = @import("text_moves.zig");
+pub const output_text = @import("output_text.zig");
 
 test {
     _ = codegen;
@@ -45,4 +46,5 @@ test {
     _ = @import("native_name_affinity_test.zig");
     _ = @import("private_mangler_test.zig");
     _ = @import("precedence_test.zig");
+    _ = @import("output_text_test.zig");
 }

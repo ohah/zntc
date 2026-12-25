@@ -512,6 +512,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     var banner: ?[]const u8 = null;
     try parent.appendHashbang(&final_contents, a, hashbang_owner, &banner);
     const contents_start = (TextPosition{}).after(final_contents.items);
+    const hashbang_len = final_contents.items.len;
     try final_contents.appendSlice(a, contents);
     // Node's CJS lexer cannot infer named exports through the descriptor
     // callback. Emit hints after final lowering so its DCE cannot erase them.
@@ -519,6 +520,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         const quoted = try std.json.Stringify.valueAlloc(a, key, .{});
         try final_contents.print(a, "0&&(exports[{s}]=0);\n", .{quoted});
     };
+    const rewritten = try parent.applyTextOptions(a, a, graph, options, &final_contents, hashbang_len);
     const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
     var legal = legal_comments.List.init(a);
     try legal.addModule(module);
@@ -543,6 +545,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
             .post_lines = 0,
             .plugin_source_maps = module.plugin_source_maps,
         });
+        if (rewritten) |result| result.edits.moveAll(&builder.mappings);
         if (options.sourcemap.mode == .linked) try SourceMap.appendSourceMappingURLComment(&final_contents, a, .{
             .mode = .linked,
             .output_filename = std.fs.path.basename(path.items),
@@ -2010,6 +2013,18 @@ test "PM shared generator output reservations keep Unicode ASCII aliases and dir
     try std.testing.expect(!try physicalPathReserved(a, &reserved, "runtime-generator-1.kjs"));
 }
 
+/// For a file without a source map or anything that has to stay as it is.
+fn applyTextOptionsToFile(allocator: std.mem.Allocator, graph: *const ModuleGraph, options: *const EmitOptions, file: *OutputFile) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena.allocator(), file.contents);
+    if (try parent.applyTextOptions(arena.allocator(), arena.allocator(), graph, options, &text, 0) == null) return;
+    const contents = try allocator.dupe(u8, text.items);
+    allocator.free(file.contents);
+    file.contents = contents;
+}
+
 fn emitChunksImpl(
     io: ?std.Io,
     allocator: std.mem.Allocator,
@@ -2173,8 +2188,9 @@ fn emitChunksImpl(
             }
             if (guard_path == null) return error.InvalidPublicEntryFacadeOwner;
         }
-        const facade_output = try makePublicEntryFacadeOutput(allocator, facade, owner, implementation.path, guard_path);
+        var facade_output = try makePublicEntryFacadeOutput(allocator, facade, owner, implementation.path, guard_path);
         errdefer facade_output.deinit(allocator);
+        try applyTextOptionsToFile(allocator, graph, options, &facade_output);
         try outputs.append(allocator, facade_output);
     }
     return outputs.toOwnedSlice(allocator);
@@ -2273,6 +2289,7 @@ fn emitChunksWithoutFacades(
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(allocator);
         try parent.appendPolyfills(&bytes, allocator, options, null);
+        _ = try parent.applyTextOptions(worker_alloc, allocator, graph, options, &bytes, 0);
         var hash: [HASH_PLACEHOLDER_LEN]u8 = undefined;
         contentHash(bytes.items, &hash);
         const path = try std.fmt.allocPrint(allocator, "polyfills-{s}{s}", .{ hash, options.out_extension_js orelse ".js" });
@@ -2475,7 +2492,7 @@ fn emitChunksWithoutFacades(
             if (graph.getModule(chunk.modules.items[0])) |module| {
                 if (module.semantic) |sem| {
                     if (sem.scopes.len > 0 and sem.scopes[0].is_strict) {
-                        try chunk_output.appendSlice(allocator, "\"use strict\";\n");
+                        try chunk_output.appendSlice(allocator, if (options.quotes == .single) "'use strict';\n" else "\"use strict\";\n");
                     }
                 }
             }
@@ -2497,6 +2514,7 @@ fn emitChunksWithoutFacades(
             try chunk_output.appendSlice(allocator, banner);
             try chunk_output.append(allocator, '\n');
         }
+        var body_start = chunk_output.items.len;
         // intro: reg_split(IIFE/UMD/AMD self-register factory)면 factory IIFE 안 첫 줄로 옮겨
         // 모듈 본문이 closure scope 로 접근 + chunk 별 module-scope 중복 redeclare 회피. 그 외
         // (preserve_modules / cjs / esm) 는 기존 위치(banner 다음, wrapper 밖) 유지.
@@ -4655,12 +4673,19 @@ fn emitChunksWithoutFacades(
         };
         errdefer allocator.free(filename);
 
+        var text_arena = std.heap.ArenaAllocator.init(allocator);
+        defer text_arena.deinit();
         if (hoisted_directives.items.len > 0) {
+            _ = try parent.applyTextOptions(text_arena.allocator(), allocator, graph, options, &hoisted_directives, 0);
             try chunk_output.insertSlice(allocator, directive_start, hoisted_directives.items);
+            body_start += hoisted_directives.items.len;
             if (chunk_sm) |*sm| {
                 const lines: u32 = @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
                 for (sm.mappings.items) |*mapping| mapping.generated_line += lines;
             }
+        }
+        if (try parent.applyTextOptions(text_arena.allocator(), allocator, graph, options, &chunk_output, body_start)) |rewritten| {
+            if (chunk_sm) |*sm| rewritten.edits.moveAll(&sm.mappings);
         }
 
         const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);

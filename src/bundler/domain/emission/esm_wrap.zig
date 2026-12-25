@@ -684,6 +684,7 @@ pub fn emitEsmWrappedModule(
             .worker_map = worker_map,
             .browser_worker_base = options.browser_worker_base,
             .compiler_literal_overrides = options.compiler_literal_overrides,
+            .quote_style = options.codegenQuotes(),
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,
             .keep_names = options.keep_names,
@@ -1036,6 +1037,7 @@ pub fn emitEsmWrappedModule(
         .worker_map = worker_map,
         .browser_worker_base = options.browser_worker_base,
         .compiler_literal_overrides = options.compiler_literal_overrides,
+        .quote_style = options.codegenQuotes(),
         .minify_whitespace = options.minify_whitespace,
         .minify_syntax = options.minify_syntax,
         .module_format = .cjs,
@@ -1078,6 +1080,7 @@ pub fn emitEsmWrappedModule(
             .worker_map = worker_map,
             .browser_worker_base = options.browser_worker_base,
             .compiler_literal_overrides = options.compiler_literal_overrides,
+            .quote_style = options.codegenQuotes(),
             .minify_whitespace = options.minify_whitespace,
             .minify_syntax = options.minify_syntax,
             .module_format = .cjs,
@@ -1299,7 +1302,7 @@ pub fn emitEsmWrappedModule(
         }
     }
 
-    var directive_codegen = Codegen.initWithOptions(arena_alloc, esm_ast, .{ .compiler_literal_overrides = options.compiler_literal_overrides, .minify_whitespace = options.minify_whitespace });
+    var directive_codegen = Codegen.initWithOptions(arena_alloc, esm_ast, .{ .compiler_literal_overrides = options.compiler_literal_overrides, .quote_style = options.codegenQuotes(), .minify_whitespace = options.minify_whitespace });
     const directive_code = try directive_codegen.generateStatements(root, directive_stmts.items);
 
     // 6. __esm 래핑 — preamble(의존 모듈 init 호출)을 body 맨 앞에 삽입하여

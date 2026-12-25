@@ -423,7 +423,6 @@ pub const Codegen = struct {
     pub const recordOperatorToken = writer_emit.recordOperatorToken;
     pub const writeConstValue = writer_emit.writeConstValue;
     pub const writeSpan = writer_emit.writeSpan;
-    pub const writeAsciiOnly = writer_emit.writeAsciiOnly;
     pub const writeNodeSpan = writer_emit.writeNodeSpan;
     pub const writeIdentifierSpan = writer_emit.writeIdentifierSpan;
     pub const writeIdentifierText = writer_emit.writeIdentifierText;

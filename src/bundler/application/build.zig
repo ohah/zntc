@@ -871,6 +871,10 @@ pub fn Build(comptime Host: type) type {
             outdir: []const u8 = "",
             /// UTF-8 문자를 이스케이프하지 않고 그대로 출력 (--charset=utf8)
             charset_utf8: bool = false,
+            /// 출력에 ASCII 가 아닌 글자를 두지 않는다 (--ascii-only). charset_utf8 이 우선한다.
+            ascii_only: bool = false,
+            /// 문자열 따옴표 (--quotes)
+            quotes: @import("../../codegen/options.zig").QuoteStyle = .double,
             /// 엔트리 청크 파일명 패턴 (--entry-names, 기본: "[dir]/[name]")
             /// PR B-4b sub-2 (breaking): default 가 `[name]` 에서 `[dir]/[name]` 로
             /// 변경 (esbuild parity). 두 entry 가 같은 stem (예: pages/a/index.tsx +
@@ -1369,6 +1373,10 @@ pub fn Build(comptime Host: type) type {
                     .sourcemap = self.options.sourcemap,
                     .output_filename = self.options.output_filename,
                     .charset_utf8 = self.options.charset_utf8,
+                    .ascii_only = self.options.ascii_only,
+                    // The container of Module Federation is written around finished
+                    // chunks, which it recognizes by their double quotes.
+                    .quotes = if (self.options.mf != null and self.options.quotes == .single) .double else self.options.quotes,
                     .entry_names = self.options.entry_names,
                     .chunk_names = self.options.chunk_names,
                     .asset_names = self.options.asset_names,

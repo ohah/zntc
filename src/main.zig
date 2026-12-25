@@ -783,6 +783,8 @@ fn runCliSession(
             .globals = opts.globals_list.items,
             .out_extension_js = opts.out_extension_js,
             .charset_utf8 = opts.charset_utf8,
+            .ascii_only = opts.ascii_only,
+            .quotes = opts.quote_style,
             .entry_names = opts.entry_names,
             .chunk_names = opts.chunk_names,
             .asset_names = opts.asset_names,

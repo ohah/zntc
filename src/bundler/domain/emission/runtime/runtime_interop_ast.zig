@@ -185,7 +185,6 @@ pub fn emit(output: *std.ArrayList(u8), allocator: std.mem.Allocator, graph: any
         .semantic_scope_maps = semantic.scope_maps,
         .generated_iife_scope_owner_map = &semantic.scope_owner_map,
         .require_generated_iife_symbols = true,
-        .ascii_only = false,
     });
     defer cg.deinit();
     const root: NodeIndex = @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1)));

@@ -541,14 +541,14 @@ fn e2eWithSemanticSymbolNameOverrideMode(
 
     var cg = Codegen.initWithOptions(allocator, transformer.ast, .{
         .minify_whitespace = true,
-        .ascii_only = ascii_only,
         .module_format = module_format,
         .semantic_symbol_ids = transformer.symbol_ids.items,
         .semantic_symbols = analyzer.symbols.items,
         .semantic_symbol_name_overrides = &names,
     });
     const output = try cg.generate(root);
-    return .{ .output = output, .arena = arena };
+    const ascii = try @import("../output_text.zig").rewrite(allocator, output, 0, .{ .ascii_only = ascii_only });
+    return .{ .output = if (ascii) |result| result.text else output, .arena = arena };
 }
 
 test "Codegen: SymbolId output name override reaches bindings and references" {

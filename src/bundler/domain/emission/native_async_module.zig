@@ -131,6 +131,7 @@ pub fn emit(
     var codegen = Codegen.initWithOptions(arena, tree, .{
         .worker_map = options.workerMapFor(module.path),
         .compiler_literal_overrides = options.compiler_literal_overrides,
+        .quote_style = options.codegenQuotes(),
         .module_format = .cjs,
         .skip_cjs_exports = true,
         .module_await_as_yield = true,

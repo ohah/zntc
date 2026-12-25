@@ -49,7 +49,7 @@ test "selected statement keepNames prologues honor ten source order and DCE cont
             }
             try selected.append(allocator, raw);
         }
-        var generator = Codegen.initWithOptions(allocator, &parser.ast, .{ .keep_names = true, .minify_whitespace = minify, .lower_unicode_brace = case.lower_brace, .ascii_only = case.lower_brace, .linking_metadata = &metadata, .semantic_symbols = analyzer.symbols.items });
+        var generator = Codegen.initWithOptions(allocator, &parser.ast, .{ .keep_names = true, .minify_whitespace = minify, .lower_unicode_brace = case.lower_brace, .linking_metadata = &metadata, .semantic_symbols = analyzer.symbols.items });
         const output = try generator.generateStatements(root, selected.items);
         if (case.lower_brace) try std.testing.expect(std.mem.indexOf(u8, output, "\\u{") == null);
         const quoted_source = try std.json.Stringify.valueAlloc(allocator, case.source, .{});

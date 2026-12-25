@@ -215,6 +215,7 @@ const line_wrap = @import("line_wrap.zig");
 const dead_store = @import("dead_store.zig");
 const entry_exports = @import("entry_exports.zig");
 const legal_comments = @import("legal_comments.zig");
+const output_text = @import("../../../codegen/output_text.zig");
 const format_wrapper = @import("format_wrapper.zig");
 const emitter_runtime = @import("runtime_helpers.zig");
 const emitter_tree_shake = @import("tree_shake.zig");
@@ -349,6 +350,10 @@ pub const EmitOptions = struct {
     output_filename: []const u8 = "bundle.js",
     /// UTF-8 문자를 이스케이프하지 않고 그대로 출력
     charset_utf8: bool = false,
+    /// --ascii-only, --quotes. Applied to the text of a finished file, except its
+    /// banner, footer and licence comments (`applyTextOptions`).
+    ascii_only: bool = false,
+    quotes: @import("../../../codegen/options.zig").QuoteStyle = .double,
     /// 엔트리 청크 파일명 패턴 (예: "[dir]/[name]", "[name]-[hash]").
     /// PR B-4b sub-2: default 가 `[name]` 에서 `[dir]/[name]` 로 변경 (bundler.zig
     /// 와 동기). 청크 path collision 자동 회피 (esbuild parity).
@@ -461,6 +466,16 @@ pub const EmitOptions = struct {
     pub fn workerMapFor(self: *const EmitOptions, path: []const u8) ?*const std.StringHashMapUnmanaged([]const u8) {
         const maps = self.worker_map_per_module orelse return null;
         return maps.getPtr(path);
+    }
+
+    pub fn asciiOnly(self: *const EmitOptions) bool {
+        return self.ascii_only and !self.charset_utf8 and !self.dev_mode;
+    }
+
+    /// Only the source tells which quotes to preserve. Single ones come at the end,
+    /// after all steps that look for a quoted text in the output.
+    pub fn codegenQuotes(self: *const EmitOptions) @import("../../../codegen/options.zig").QuoteStyle {
+        return if (self.quotes == .preserve) .preserve else .double;
     }
 
     /// dev 모듈 레지스트리(`__zntc_modules[dev_id].fn()`)로 모듈 *init* 참조를 lowering 할지.
@@ -627,6 +642,33 @@ fn reportEvalReadingRenamedBinding(linker: *const Linker, modules: []const *cons
             break;
         }
     }
+}
+
+/// Applies `--ascii-only` and `--quotes=single` to `output` from `start` on. The result
+/// lives in `arena` and moves the mappings of the whole file.
+pub fn applyTextOptions(
+    arena: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    options: *const EmitOptions,
+    output: *std.ArrayList(u8),
+    start: usize,
+) !?output_text.Result {
+    if (options.dev_mode) return null;
+    const result = output_text.rewrite(arena, output.items, start, .{
+        .ascii_only = options.asciiOnly(),
+        .single_quotes = options.quotes == .single,
+        .brace_escapes = !options.unsupported.unicode_brace_escape,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UnreadableOutput => {
+            graph.runtime.diagnostics.emit(.raw, "[zntc] warning: --ascii-only and --quotes were not applied, because the output is not valid JavaScript.\n", .{});
+            return null;
+        },
+    } orelse return null;
+    output.shrinkRetainingCapacity(start);
+    try output.appendSlice(allocator, result.text);
+    return result;
 }
 
 /// The `#!` line of `text` without its line break, and what follows it.
@@ -820,6 +862,9 @@ pub fn emitWithTreeShaking(
         try output.appendSlice(allocator, banner);
         try output.append(allocator, '\n');
     }
+    var body_start = output.items.len;
+    var text_arena = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena.deinit();
 
     // IIFE 래퍼는 내부에 `this`/`arguments`/`new.target`을 노출하지 않으므로
     // arrow 전환이 시맨틱을 바꾸지 않는다. ES5 타겟처럼 arrow 미지원 환경에서만
@@ -1554,7 +1599,9 @@ pub fn emitWithTreeShaking(
     // 경로라 위 `emitBundleRuntimeHelpers` 가 처리 (별개).
 
     if (hoisted_directives.items.len > 0) {
+        _ = try applyTextOptions(text_arena.allocator(), allocator, graph, options, &hoisted_directives, 0);
         try output.insertSlice(allocator, directive_start, hoisted_directives.items);
+        body_start += hoisted_directives.items.len;
         for (polyfill_ranges.items) |*range| range.content_start_line += @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
     }
     // prologue(banner/polyfill/runtime helper) 가 끝나는 위치 → 소스맵 오프셋에 반영
@@ -1656,6 +1703,8 @@ pub fn emitWithTreeShaking(
 
     try emitFormatEpilogue(&output, allocator, options.format, ext_global_names_buf.items);
 
+    const rewritten = try applyTextOptions(text_arena.allocator(), allocator, graph, options, &output, body_start);
+
     const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
     var legal = legal_comments.List.init(allocator);
     defer legal.deinit();
@@ -1713,6 +1762,7 @@ pub fn emitWithTreeShaking(
                 try addIdentityMappings(sm, src_idx, r.content_start_line, r.content_line_count, 0);
             }
         }
+        if (rewritten) |result| result.edits.moveAll(&sm.mappings);
     }
 
     if (options.line_limit > 0) {
@@ -1729,10 +1779,10 @@ pub fn emitWithTreeShaking(
     if (options.host) |host| if (output.items.len > 0) {
         var edits: text_moves.TextEdits = .{};
         defer edits.deinit(allocator);
-        if (try host.rewrite(host.context, allocator, output.items, .bundle, &edits)) |rewritten| {
-            defer allocator.free(rewritten);
+        if (try host.rewrite(host.context, allocator, output.items, .bundle, &edits)) |host_text| {
+            defer allocator.free(host_text);
             output.clearRetainingCapacity();
-            try output.appendSlice(allocator, rewritten);
+            try output.appendSlice(allocator, host_text);
             if (bundle_sm) |*sm| {
                 edits.moveAll(&sm.mappings);
                 // The link to the map gets a line of its own.
@@ -3423,8 +3473,7 @@ pub fn emitModuleWithHolderReservations(
         .replace_import_meta = options.format != .esm,
         .lower_strict_block_functions = lowersStrictBlockFunctions(options, module),
         .platform = options.platform,
-        // --charset=utf8 → ascii_only=false (명시적 보장)
-        .ascii_only = false,
+        .quote_style = options.codegenQuotes(),
         // #4243: es5 타겟에서 identifier 의 `\u{...}` brace escape 다운레벨.
         .lower_unicode_brace = options.unsupported.unicode_brace_escape,
         .lower_arrow = options.unsupported.arrow,

@@ -158,7 +158,7 @@ pub fn emitNameStatement(self: anytype, target: NodeIndex, original: []const u8)
     try self.writeByte(',');
     try self.writeSpace();
     // Source IdentifierName escapes must also honor the target inside the
-    // reflected string (in particular ES5 brace escapes and ascii_only).
+    // reflected string (in particular ES5 brace escapes).
     try self.writeByte('"');
     try self.writeIdentifierText(original);
     try self.writeByte('"');

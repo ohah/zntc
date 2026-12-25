@@ -106,8 +106,6 @@ pub const CodegenOptions = struct {
     minify_syntax: bool = false,
     /// 소스맵 생성 활성화
     sourcemap: bool = false,
-    /// non-ASCII 문자를 \uXXXX로 이스케이프 (D031)
-    ascii_only: bool = false,
     /// #4243: identifier 위치의 `\u{...}` brace escape(ES2015)를 es5 호환 `\uXXXX`
     /// 로 다운레벨. unicode_brace_escape 미지원 타겟(es5)일 때 transform 이 set.
     /// codegen 이 모든 identifier/property/key emit funnel 에서 일괄 적용(소스/

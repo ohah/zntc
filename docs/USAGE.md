@@ -216,6 +216,17 @@ export * as React from 'react'; // `--jsx=classic` 이 만드는 React.createEle
 | `linked`   | `<출력 파일>.LEGAL.txt` 로 옮기고, 출력 파일 끝에 그 이름을 적는다.         |
 | `external` | `<출력 파일>.LEGAL.txt` 로만 옮긴다.                                        |
 
+### 출력에 쓰는 글자 (`--ascii-only`, `--quotes=<style>`)
+
+두 옵션은 모듈의 코드뿐 아니라 번들러가 덧붙이는 코드까지 출력 파일 전체에 적용한다.
+
+- `--ascii-only`: 이름, 문자열, 템플릿, 정규식의 ASCII 아닌 글자를 `\uXXXX` 로 쓴다. JSX 를 그대로 내보낼 때는
+  `&#xXXXX;` 를 쓴다. `--charset=utf8` 을 함께 주면 그쪽이 우선한다.
+- `--quotes=double|single|preserve`: 문자열 따옴표. 기본값은 `double` 이다. Module Federation 빌드에서는
+  `single` 을 적용하지 않는다.
+- `--banner` 와 `--footer` 로 넣은 글, 라이선스 주석은 적힌 그대로 둔다. 태그 함수가 읽을 수 있는
+  템플릿 원문(`String.raw` 등)도 뜻이 달라지므로 바꾸지 않는다.
+
 ### JSX pragma 주석 (per-file override)
 
 파일 주석으로 그 파일만의 JSX 설정을 지정할 수 있다 (esbuild/TS/Babel 동일).
