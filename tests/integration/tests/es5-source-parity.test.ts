@@ -86,6 +86,16 @@ const cases: Record<string, string> = {
       *each() { switch (this.#g) { case 4: yield this.#k; } }
     }
     R(new C().run(), await new C().later(), [...new C().each()]);`,
+  'arguments in a block of a function with parameter defaults': `
+    const f = function (a = 1, b) { if (b) { return arguments.length; } for (const i of [0]) { return [a, i, arguments.length, arguments[0] === undefined]; } };
+    function g(a = 1) { try { switch (a) { case 1: { let n = arguments.length; return () => n + arguments.length; } } } finally { a = 0; } }
+    class M {
+      constructor(a = 4) { { this.v = [a, arguments.length]; } }
+      m(a = 2) { { { return [a, arguments.length]; } } }
+      static s({ a } = { a: 3 }) { while (a) { return [a, arguments.length]; } }
+    }
+    const o = { m(a = 5, ...r) { if (r) { return [a, r, arguments.length]; } } };
+    R(f(), f(1, 2), f(undefined), g()(), new M().m(), new M(1).m(undefined, 0), M.s(), new M().v, o.m(undefined, 6), f.length, g.length);`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

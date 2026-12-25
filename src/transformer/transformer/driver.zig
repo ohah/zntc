@@ -555,7 +555,8 @@ fn retainNativeParameterCarrier(self: anytype, function_owner: NodeIndex, old_pa
                     continue;
                 }
             }
-            if (row.scope_id != source_scope and row.scope_id != body_scope) return false;
+            // The body is a child of the parameter scope and may hold blocks.
+            if (row.scope_id != source_scope and !scopeInside(scopes, row.scope_id, body_scope)) return false;
             reads += 1;
         }
         if (declarations != 1 or reads == 0 or reads + discarded_reads != engine.reference_count) return false;
