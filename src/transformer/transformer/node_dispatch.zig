@@ -593,9 +593,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             // 그 루프로 옮긴다 — for-of 가 위에서 하는 것과 같은 처리 (#4722).
             if (!child_idx.isNone()) {
                 const child_tag = self.ast.getNode(child_idx).tag;
-                if (child_tag == .for_statement or child_tag == .for_in_statement or
-                    child_tag == .while_statement or child_tag == .do_while_statement)
-                {
+                if (isPlainLoop(child_tag)) {
                     const new_label = try self.visitNode(node.data.binary.left);
                     const new_child = try self.visitNode(child_idx);
                     if (!new_child.isNone()) {
@@ -1376,6 +1374,14 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
     };
 }
 
+/// A loop that is still one in the output. React Native and Hermes keep `for…of`, but not `let`.
+fn isPlainLoop(tag: ast_mod.Node.Tag) bool {
+    return switch (tag) {
+        .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .while_statement, .do_while_statement => true,
+        else => false,
+    };
+}
+
 /// `block` 이 `{ …; <loop> }` 꼴(루프 추출 결과)이면 마지막 루프에 라벨을 붙인 새 블록을 돌려준다.
 fn moveLabelOntoLoopInBlock(self: *Transformer, label: NodeIndex, block_idx: NodeIndex, span: @import("../../lexer/token.zig").Span) Error!?NodeIndex {
     const block = self.ast.getNode(block_idx);
@@ -1383,8 +1389,7 @@ fn moveLabelOntoLoopInBlock(self: *Transformer, label: NodeIndex, block_idx: Nod
     const last_pos = block.data.list.start + block.data.list.len - 1;
     const last_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[last_pos]));
     const last_tag = self.ast.getNode(last_idx).tag;
-    if (last_tag != .for_statement and last_tag != .for_in_statement and
-        last_tag != .while_statement and last_tag != .do_while_statement) return null;
+    if (!isPlainLoop(last_tag)) return null;
 
     const labeled_loop = try self.ast.addNode(.{ .tag = .labeled_statement, .span = span, .data = .{ .binary = .{
         .left = label,

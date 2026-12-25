@@ -128,6 +128,17 @@ const cases: Record<string, string> = {
     }
     function* each() { const seen = []; const o = { m() { for (let i = 5, end = 7; i < end; i++) seen.push(() => i + end); } }; o.m(); yield seen.map((read) => read()); }
     R(await run(), [...each()]);`,
+  'labels of loops with functions in their body': `
+    const seen = [];
+    const run = (list) => {
+      a: for (const r of list) switch (r) { case 1: seen.push(() => 'skip' + r); continue a; default: seen.push(() => 'last' + r); }
+      b: for (let r of list) { for (const s of list) { seen.push(() => r + ':' + s); if (s === 2) continue b; if (r === 3) break b; } }
+      c: for (const r in { x: 1, y: 2 }) { seen.push(() => r); for (;;) { continue c; } }
+      d: for (let i = 0; i < 3; i++) { seen.push(() => i); do { if (i) break d; } while (false); }
+    };
+    run([1, 2, 3]);
+    await (async () => { e: for await (const r of [7, 8, 9]) { seen.push(() => r); for (;;) { if (r === 8) break e; continue e; } } })();
+    R(seen.map((read) => read()));`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
