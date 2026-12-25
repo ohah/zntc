@@ -9,16 +9,17 @@ beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
 afterAll(() => close());
 
 /** Runs the bundle in a page of its own and applies every edit to it as a dev server does. */
-async function session(files: Record<string, string>) {
+async function session(files: Record<string, string>, format: 'esm' | 'iife' = 'esm') {
   const fixture = await createFixture({ 'package.json': '{"type":"module"}', ...files });
   const at = (name: string) => join(fixture.dir, name);
   const ready = Promise.withResolvers<unknown>();
   let next = Promise.withResolvers<WatchRebuildEvent>();
   const handle = watch({
     entryPoints: [at('main.js')],
-    outfile: at('out.js'),
-    format: 'esm',
+    outfile: at('out/out.js'),
+    format,
     platform: 'browser',
+    assetNames: '[name]',
     devMode: true,
     collectModuleCodes: true,
     onReady: ready.resolve,
@@ -29,11 +30,16 @@ async function session(files: Record<string, string>) {
   const page = createContext({
     log: (...text: unknown[]) => log.push(text.join(' ')),
     location: { reload: () => log.push('reload') },
+    document: { baseURI: 'http://host/page/' },
     setTimeout: (run: () => void) => run(),
     console,
+    URL,
   });
   // As in a module script, an update cannot see the variables of the bundle.
-  runInContext(`(function () {${readFileSync(at('out.js'), 'utf8')}\n})()`, page);
+  const code = readFileSync(at('out/out.js'), 'utf8')
+    .split('import.meta.url')
+    .join('"http://host/files/out.js"');
+  runInContext(`(function () {${code}\n})()`, page);
   return {
     log,
     async edit(name: string, text: string) {
@@ -166,3 +172,28 @@ describe('import.meta.hot.accept with dependencies', () => {
     }
   }, 30000);
 });
+
+for (const [format, address] of [
+  ['esm', 'http://host/files/out.js'],
+  ['iife', 'http://host/page/'],
+] as const) {
+  test(`import.meta.url in a bundle and its updates (${format})`, async () => {
+    const source = (version: number) => `import { value } from './dep.js';
+      log(${version}, value, import.meta.url, new URL('./icon.svg', import.meta.url), typeof import.meta);
+      import.meta.hot.accept();`;
+    const files = {
+      'dep.js': 'export const value = 1;',
+      'icon.svg': '<svg/>',
+      'part.js': source(1),
+      'main.js': "import './part.js'; log('main', import.meta.url);",
+    };
+    const page = await session(files, format);
+    try {
+      const icon = new URL('icon.svg', address);
+      expect(page.log).toEqual([`1 1 ${address} ${icon} object`, `main ${address}`]);
+      expect(await page.edit('part.js', source(2))).toEqual([`2 1 ${address} ${icon} object`]);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+}

@@ -163,7 +163,7 @@ pub const CodegenOptions = struct {
     cjs_module_name: []const u8 = default_cjs_module_name,
     /// 번들 모드에서 ESM이 아닐 때 import.meta -> {} 치환 (esbuild 호환)
     replace_import_meta: bool = false,
-    /// Native module bodies use CJS declaration stripping inside an ESM output.
+    /// Wrapped module bodies use CJS declaration stripping inside an ESM output.
     /// Keep metadata lexical to that output Module Record, including source functions.
     native_module_import_meta: bool = false,
     /// 타겟 플랫폼. import.meta polyfill 방식을 결정한다.
@@ -209,6 +209,8 @@ pub const CodegenOptions = struct {
     force_var_for_cycle: bool = false,
     /// dev mode 에서 ESM 래퍼 없이 출력하는 모듈의 ID.
     dev_module_id: ?[]const u8 = null,
+    /// What `import.meta.url` becomes in a dev bundle for the browser. Null otherwise.
+    dev_url: ?[]const u8 = null,
     /// What `import.meta.hot` becomes, such as `__zntc_make_hot("main.js")`. Null outside dev mode.
     import_meta_hot: ?[]const u8 = null,
     /// Graph-selected lexical name for the HMR module registry.

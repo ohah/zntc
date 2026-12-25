@@ -304,6 +304,14 @@ pub fn emitBundleRuntimeHelpers(
             try @import("../../../string_escape.zig").appendJsonString(output, allocator, rid);
             try output.appendSlice(allocator, ";\n");
         }
+        // The runtime falls back on the address of the page. An ES module knows its own.
+        if (options.format == .esm and options.platform == .browser and options.collect_module_codes and !options.code_splitting) {
+            var modules = graph.modulesIterator();
+            const used = while (modules.next()) |module| {
+                if (std.mem.indexOf(u8, module.source, "import.meta.url") != null) break true;
+            } else false;
+            if (used) try output.print(allocator, "{s}.__zntc_url=import.meta.url;\n", .{hmr_names.global});
+        }
     } else if (options.react_refresh) {
         // 비-dev 모드에서 react_refresh만 활성화된 경우 스텁 주입
         try output.appendSlice(allocator, rt.REFRESH_STUB);

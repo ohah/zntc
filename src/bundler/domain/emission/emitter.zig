@@ -490,6 +490,12 @@ pub const EmitOptions = struct {
         return self.dev_mode and (!self.code_splitting or self.lazy_compilation);
     }
 
+    /// Whether the output is an ES module, the only place where `import.meta` exists. React Native
+    /// runs its bundles as scripts, and the update of a module is evaluated on its own.
+    pub fn hasImportMeta(self: *const EmitOptions) bool {
+        return self.format == .esm and self.platform != .react_native and !self.collect_module_codes;
+    }
+
     /// dev_split(dev+splitting+lazy) 전용 — 크로스청크 substrate 가 있는 경로. 단일번들 dev 가
     /// 이름(`exports_X`)으로 읽는 네임스페이스 객체를 여기서는 registry 로 크로스청크 해석한다.
     pub fn isDevSplit(self: *const EmitOptions) bool {
@@ -2007,6 +2013,13 @@ pub fn hotCall(allocator: std.mem.Allocator, options: *const EmitOptions, linker
     return out.written();
 }
 
+/// What `import.meta.url` becomes where updates are evaluated on their own: the runtime keeps the
+/// address. A split chunk refers to its files from its own folder, so it needs its own address.
+pub fn devUrl(allocator: std.mem.Allocator, options: *const EmitOptions, hmr_names: rt_names.HmrRuntimeInternalNames) !?[]const u8 {
+    if (!options.dev_mode or !options.collect_module_codes or options.code_splitting or options.platform != .browser) return null;
+    return try std.fmt.allocPrint(allocator, "{s}.__zntc_url", .{hmr_names.global});
+}
+
 /// dev HMR per-module code wrap: IIFE + 런타임 헬퍼 로컬 alias.
 /// `__zntc_apply_update` 가 eval 하는 단위. 단일 번들(emitWithTreeShaking)과
 /// split(chunks.emitChunks)이 *동일* 형식을 쓰도록 공유한다 (HMR client 호환).
@@ -3448,7 +3461,8 @@ pub fn emitModuleWithHolderReservations(
         .destructuring_temp_bindings = if (module.transform_cache) |*cache| &cache.destructuring_temp_bindings else &transformer.destructuring_temp_bindings,
         // 번들 모드에서 ESM이 아니면 import.meta → {} 치환 (esbuild 호환)
         // Node.js는 import.meta를 보면 ESM으로 재파싱하려 해서 에러 발생
-        .replace_import_meta = options.format != .esm,
+        .replace_import_meta = options.format != .esm or options.platform == .react_native,
+        .native_module_import_meta = options.hasImportMeta(),
         .lower_strict_block_functions = lowersStrictBlockFunctions(options, module),
         .platform = options.platform,
         .quote_style = options.codegenQuotes(),
@@ -3467,6 +3481,7 @@ pub fn emitModuleWithHolderReservations(
         // codegen은 jsx_element/jsx_fragment를 만나지 않으므로 JSX 옵션 불필요.
         .dev_module_id = if (options.dev_mode and module.dev_id.len > 0) module.dev_id else null,
         .import_meta_hot = try hotCall(arena_alloc, options, linker, module, hmr_names.make_hot),
+        .dev_url = try devUrl(arena_alloc, options, hmr_names),
         .dev_hmr_modules_name = hmr_names.modules,
         .require_context_module_id_root = options.root_dir,
         .require_context_init_refs = rc_init_refs,

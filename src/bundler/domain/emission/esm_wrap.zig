@@ -275,6 +275,7 @@ pub fn emitEsmWrappedModule(
     const hmr_names = if (linker) |l| l.currentHmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
     const rc_init_refs = try parent.requireContextInitRefs(arena_alloc, module, linker, options);
     const import_meta_hot = try parent.hotCall(arena_alloc, options, linker, module, hmr_names.make_hot);
+    const dev_url = try parent.devUrl(arena_alloc, options, hmr_names);
 
     const init_name = try module.allocInitName(allocator, rename_tbl);
     defer allocator.free(init_name);
@@ -664,8 +665,6 @@ pub fn emitEsmWrappedModule(
 
     // codegen 공통 옵션
     const cg_linking = if (metadata) |m| @as(?*const LinkingMetadata, m) else null;
-    // The code of an update is no module, and React Native cannot parse `import.meta`.
-    const native_import_meta = options.format == .esm and options.platform != .react_native and !options.dev_mode;
 
     var wrapped: std.ArrayList(u8) = .empty;
     defer wrapped.deinit(allocator);
@@ -736,8 +735,9 @@ pub fn emitEsmWrappedModule(
             .require_generated_iife_symbols = true,
             .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
             .replace_import_meta = options.format != .esm,
-            .native_module_import_meta = native_import_meta,
+            .native_module_import_meta = options.hasImportMeta(),
             .import_meta_hot = import_meta_hot,
+            .dev_url = dev_url,
             .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
             .lower_unicode_brace = options.unsupported.unicode_brace_escape,
             .lower_arrow = options.unsupported.arrow,
@@ -1116,8 +1116,9 @@ pub fn emitEsmWrappedModule(
         .require_generated_iife_symbols = true,
         .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
         .replace_import_meta = options.format != .esm,
-        .native_module_import_meta = native_import_meta,
+        .native_module_import_meta = options.hasImportMeta(),
         .import_meta_hot = import_meta_hot,
+        .dev_url = dev_url,
         .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
         .lower_unicode_brace = options.unsupported.unicode_brace_escape,
         .lower_arrow = options.unsupported.arrow,
@@ -1159,8 +1160,9 @@ pub fn emitEsmWrappedModule(
             .require_generated_iife_symbols = true,
             .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
             .replace_import_meta = options.format != .esm,
-            .native_module_import_meta = native_import_meta,
+            .native_module_import_meta = options.hasImportMeta(),
             .import_meta_hot = import_meta_hot,
+            .dev_url = dev_url,
             .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
             .lower_unicode_brace = options.unsupported.unicode_brace_escape,
             .lower_arrow = options.unsupported.arrow,

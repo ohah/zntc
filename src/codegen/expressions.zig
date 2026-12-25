@@ -814,8 +814,9 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
         }
     }
 
-    if (self.options.import_meta_hot != null or calls.shouldReplaceImportMeta(self)) {
+    if (self.options.import_meta_hot != null or self.options.dev_url != null or calls.shouldReplaceImportMeta(self)) {
         if (self.resolveImportMetaProp(object, property)) |prop_text| {
+            if (self.options.dev_url != null and std.mem.eql(u8, prop_text, "url")) return self.writeImportMetaUrl();
             if (self.options.import_meta_hot) |hot| {
                 if (std.mem.eql(u8, prop_text, "hot")) {
                     try self.write(hot);

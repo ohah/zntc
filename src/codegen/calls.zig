@@ -459,6 +459,7 @@ pub fn writeImportMetaUrl(self: anytype) !void {
 }
 
 fn writeImportMetaUrlWithMode(self: anytype, replace: bool) !void {
+    if (self.options.dev_url) |url| return self.write(url);
     if (replace) {
         if (self.options.platform == .node) {
             try self.write(IMPORT_META_URL_NODE);
@@ -520,7 +521,7 @@ fn tryEmitWorkerURL(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, a
     // Worker filenames are relative to the emitted artifact. A wrapper can
     // use CJS declaration lowering inside an ESM file without changing its URL.
     const replace = self.options.replace_import_meta and !self.options.native_module_import_meta;
-    if (replace and self.options.platform == .browser) {
+    if (replace and self.options.platform == .browser and self.options.dev_url == null) {
         try self.write(self.options.browser_worker_base orelse return error.InvalidModuleRuntimeIdentity);
     } else try writeImportMetaUrlWithMode(self, replace);
     try self.writeByte(')');

@@ -392,6 +392,8 @@ asset Module (loader = .file, inline-limit 무시)
   실행할 때 `document.currentScript.src`를 저장해 두고, 이벤트 처리 중에 Worker를
   만들어도 같은 주소를 기준으로 경로를 계산한다. 현재 스크립트 주소가 없으면
   `document.baseURI`를 쓰고, 문서가 없는 중첩 Worker에서는 `location.href`를 쓴다.
+  브라우저용 dev 번들과 HMR 갱신 코드는 `import.meta.url`도 이 주소로 읽는다. ES 모듈 번들이면 번들 자신의
+  주소다. React Native에는 스크립트 주소가 없어 dev와 release 모두 빈 문자열이다.
 
 - **`with { type }`** 은 해석이 끝난 경로에 `?with=<type>` 을 붙여 같은 방식으로 처리한다. 그 파일을
   원래 같은 로더로 읽는다면 붙이지 않는다. 플러그인에는 query 를 뗀 경로와 `with` 를 넘긴다.
