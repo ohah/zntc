@@ -164,6 +164,25 @@ bun run smoke.ts -- --keep-output               # 산출물 보존 (디버깅)
 - 빌드 성공 + 실행 성공 + 출력 일치 3단 어서션
 - `smoke-diagnostics.test.ts` — 결과를 통합 테스트에서 다시 회귀 어서션
 
+## iOS 시뮬레이터 스모크
+
+React Native 앱이 실제 기기 환경에서 도는지 확인한다. 기본 테스트와 CI에는 들어 있지 않고, macOS와 Xcode가 있을 때 직접 실행한다.
+
+1. `examples/react-native-bare` 같은 앱을 Debug로, 출시용도 보려면 Release로 빌드한다. 앱 폴더에 필요한 패키지와 pod가 설치돼 있어야 한다.
+2. 시뮬레이터를 하나 만들고 udid를 확인한다. `xcrun simctl create zntc-smoke "iPhone 17 Pro"`
+3. 스크립트를 실행한다.
+
+```bash
+node scripts/rn-ios-smoke/run.mts --project <앱 폴더> --device <udid> \
+  --debug <Debug .app> --release <Release .app> --metro --shots <결과 폴더>
+```
+
+스크립트는 앱 폴더에 `smoke/`를 만들어 화면을 바꿔 넣고, 끝나면 지운다. 개발 서버에서 첫 화면, Fast Refresh, 문법 오류 화면,
+새 파일과 import, `import()`, 이미지와 JSON, 콘솔 전달, 오류 위치, 다시 읽기, 서버 재연결을 차례로 확인한다. `--release`가 있으면 서버 없이
+시작하는지 보고 첫 화면까지의 시간을 재며, `--metro`가 있으면 Metro로 만든 번들과 번갈아 비교한다(`--runs`, 기본 5번).
+
+결과 폴더의 `report.md`에 항목별 통과 여부가, 그 옆에 화면 사진이 남는다. 시뮬레이터가 150초 안에 부팅되지 않으면 그 사실만 적고 멈춘다.
+
 ## 번들 perf 도구 비교
 ```bash
 # ZNTC / Rolldown / Rspack 을 같은 fixture 로 실측 비교
