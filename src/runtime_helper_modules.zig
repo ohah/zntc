@@ -79,6 +79,8 @@ const BodyVariants = struct {
     es5_min: ?[]const u8 = null,
     configurable: ?[]const u8 = null,
     configurable_min: ?[]const u8 = null,
+    several_files: ?[]const u8 = null,
+    several_files_min: ?[]const u8 = null,
 };
 
 /// Helper 정의 묶음. 한 묶음 = 한 virtual module.
@@ -237,7 +239,12 @@ const MODULES = [_]HelperModule{
     .{
         .short = "tdz",
         .helpers = &.{"__tdz"},
-        .body = .{ .plain = rt.TDZ_RUNTIME, .min = rt.TDZ_RUNTIME_MIN },
+        .body = .{
+            .plain = rt.TDZ_RUNTIME,
+            .min = rt.TDZ_RUNTIME_MIN,
+            .several_files = rt.TDZ_REGISTRY_RUNTIME,
+            .several_files_min = rt.TDZ_REGISTRY_RUNTIME_MIN,
+        },
     },
     .{
         .short = "read",
@@ -582,6 +589,13 @@ fn findModule(short: []const u8) ?*const HelperModule {
 /// fallback — 호출자가 module 의 helper 종류와 무관하게 같은 옵션 set 을 사용 가능.
 const SelectedBody = struct { bytes: []const u8, variant: source_origin.Variant };
 fn selectedBody(body: BodyVariants, opts: SourceOptions) SelectedBody {
+    if (opts.several_files) {
+        if (opts.minify) {
+            if (body.several_files_min) |b| return .{ .bytes = b, .variant = .several_files_min };
+        } else {
+            if (body.several_files) |b| return .{ .bytes = b, .variant = .several_files };
+        }
+    }
     if (opts.configurable_exports) {
         if (opts.minify) {
             if (body.configurable_min) |b| return .{ .bytes = b, .variant = .configurable_min };

@@ -15,7 +15,7 @@ const writeFile = @import("test_helpers.zig").writeFile;
 const profile = @import("../../profile.zig");
 
 // Test-only inspection of the emitted binding and its actual factory AST.
-fn tdzFactoryBindingStart(source: []const u8, selected: []const u8) !usize {
+fn tdzBindingStart(source: []const u8, selected: []const u8) !usize {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -37,22 +37,8 @@ fn tdzFactoryBindingStart(source: []const u8, selected: []const u8) !usize {
             try std.testing.expectEqual(@import("../../parser/ast.zig").Node.Tag.variable_declarator, declarator.tag);
             const binding = ast.getNode(ast.readExtraNode(declarator.data.extra, 0));
             if (binding.tag != .binding_identifier or !std.mem.eql(u8, ast.getText(binding.data.string_ref), selected)) continue;
-            const call = ast.getNode(ast.readExtraNode(declarator.data.extra, 2));
-            try std.testing.expectEqual(@import("../../parser/ast.zig").Node.Tag.call_expression, call.tag);
-            var callee = ast.readExtraNode(call.data.extra, 0);
-            while (ast.getNode(callee).tag == .parenthesized_expression) callee = ast.getNode(callee).data.unary.operand;
-            const factory = ast.getNode(callee);
-            try std.testing.expectEqual(@import("../../parser/ast.zig").Node.Tag.function_expression, factory.tag);
-            const body = ast.getNode(ast.readExtraNode(factory.data.extra, @import("../../parser/ast.zig").FunctionExtra.body));
-            var body_statements = ast.iterateExtraList(body.data.list);
-            var returned: usize = 0;
-            while (body_statements.next()) |child| {
-                const node = ast.getNode(child);
-                if (node.tag != .return_statement) continue;
-                try std.testing.expectEqual(@import("../../parser/ast.zig").Node.Tag.function_expression, ast.getNode(node.data.unary.operand).tag);
-                returned += 1;
-            }
-            try std.testing.expectEqual(@as(usize, 1), returned);
+            const value = ast.getNode(ast.readExtraNode(declarator.data.extra, 2));
+            try std.testing.expectEqual(@import("../../parser/ast.zig").Node.Tag.function_expression, value.tag);
             matches += 1;
             result = declaration.span.start;
         }
@@ -1819,7 +1805,7 @@ test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected generator 
     const call_super_index = std.mem.indexOf(u8, combined.items, "var __callSuper2 = function(Parent, args, NewTarget)").?;
     const super_get_index = std.mem.indexOf(u8, combined.items, "var __superGet2 = (function(O)").?;
     const super_set_index = std.mem.indexOf(u8, combined.items, "var __superSet2 = (function(O)").?;
-    const tdz_index = try tdzFactoryBindingStart(combined.items, "__tdz2");
+    const tdz_index = try tdzBindingStart(combined.items, "__tdz2");
     const read_index = std.mem.indexOf(u8, combined.items, "var __read2 = (").?;
     const tagged_index = std.mem.indexOf(u8, combined.items, "var __taggedTemplateLiteral2 = function").?;
     const using_index = std.mem.indexOf(u8, combined.items, "var __using2 = ((disposeSymbol, apply, TypeErrorCtor) => (stack, value, async, guard) =>").?;
@@ -2506,7 +2492,7 @@ test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected class call
     try std.testing.expect(!std.mem.startsWith(u8, minified.items, "var $cC=function(instance,Constructor)"));
 }
 
-test "appendRuntimeHelpersWithStandaloneLocalNames lexical TDZ selected owner retains factory and runtime marker" {
+test "appendRuntimeHelpersWithStandaloneLocalNames lexical TDZ helper compares with its own selected name" {
     var plain: std.ArrayList(u8) = .empty;
     defer plain.deinit(std.testing.allocator);
     try @import("../domain/emission/runtime/runtime_helpers.zig").appendRuntimeHelpersWithStandaloneLocalNames(
@@ -2517,7 +2503,7 @@ test "appendRuntimeHelpersWithStandaloneLocalNames lexical TDZ selected owner re
         false,
         .{ .tdz = "__tdz2" },
     );
-    _ = try tdzFactoryBindingStart(plain.items, "__tdz2");
+    _ = try tdzBindingStart(plain.items, "__tdz2");
 
     var minified: std.ArrayList(u8) = .empty;
     defer minified.deinit(std.testing.allocator);
@@ -2529,7 +2515,7 @@ test "appendRuntimeHelpersWithStandaloneLocalNames lexical TDZ selected owner re
         false,
         .{ .tdz = "$td2" },
     );
-    _ = try tdzFactoryBindingStart(minified.items, "$td2");
+    _ = try tdzBindingStart(minified.items, "$td2");
     for ([_]struct { text: []const u8, selected: []const u8 }{ .{ .text = plain.items, .selected = "__tdz2" }, .{ .text = minified.items, .selected = "$td2" } }) |entry| {
         const source = try std.fmt.allocPrint(std.testing.allocator, "var __tdz=function(){{}},$td=function(){{}};{s};var selected={s},caught;try{{selected('value',selected,false)}}catch(e){{caught=e.name}}console.log(JSON.stringify([selected('value',42,false),caught]));", .{ entry.text, entry.selected });
         defer std.testing.allocator.free(source);

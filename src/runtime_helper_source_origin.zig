@@ -4,9 +4,11 @@ pub const SourceOptions = struct {
     minify: bool = false,
     es5: bool = false,
     configurable_exports: bool = false,
+    /// The output may have more than one file.
+    several_files: bool = false,
 };
 pub const Catalog = enum { public_field, to_property_key, keep_names, super_get, super_set, wrap_regex, readiness_all, suspension_invoke, native_async_module, tdz, pm_default, pm_module, generator };
-pub const Variant = enum { plain, min, es5, es5_min, configurable, configurable_min };
+pub const Variant = enum { plain, min, es5, es5_min, configurable, configurable_min, several_files, several_files_min };
 pub const Origin = struct {
     catalog: Catalog,
     catalog_descriptor: *const anyopaque,

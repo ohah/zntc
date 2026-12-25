@@ -62,6 +62,7 @@ pub fn ensureBuiltinPlugins(self: anytype) void {
         .es5 = u.async_await or u.arrow,
         // React Native-like configurable exports are not graph-level yet.
         .configurable_exports = false,
+        .several_files = self.code_splitting or self.preserve_modules,
     };
     const helper = self.resolve_cache.builtins.helpers(&self.helper_plugin_opts);
 
