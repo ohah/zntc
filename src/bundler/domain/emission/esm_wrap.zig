@@ -18,6 +18,8 @@ const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").R
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const text_moves = @import("../../../codegen/text_moves.zig");
+const TextPosition = text_moves.TextPosition;
 const Linker = @import("../linking/linker.zig").Linker;
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
@@ -217,7 +219,7 @@ fn reExportAliasCanonicalName(ref: SymbolRef, mod: *const Module) ?[]const u8 {
 
 pub const EsmEmitResult = struct {
     code: []const u8,
-    mappings: ?[]const SourceMap.Mapping = null,
+    mappings: ?[]SourceMap.Mapping = null,
     /// codegen builder 의 names 배열 (mangler rename 발생 시 원본 식별자 이름).
     /// `mappings[i].name_index` 가 가리키는 module-local 인덱스.
     names: []const []const u8 = &.{},
@@ -667,7 +669,7 @@ pub fn emitEsmWrappedModule(
     // 3. 호이스팅된 function 선언 (rolldown 방식: canonical 변수 직접 참조)
     var hoist_mappings: ?[]const SourceMap.Mapping = null;
     var hoist_names: []const []const u8 = &.{};
-    var hoist_preamble_lines: u32 = 0;
+    var hoist_start: TextPosition = .{};
     if (hoisted_stmts.items.len > 0) {
         var hoist_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
             .worker_map = worker_map,
@@ -702,7 +704,7 @@ pub fn emitEsmWrappedModule(
             hoist_cg.line_offsets = module.line_offsets;
             try hoist_cg.addSourceFile(parent.sourcemapSourcePath(module.path, options));
         }
-        hoist_preamble_lines = @intCast(std.mem.count(u8, wrapped.items, "\n"));
+        hoist_start = hoist_start.after(wrapped.items);
         const hoisted_code = try hoist_cg.generateStatements(root, hoisted_stmts.items);
         try wrapped.appendSlice(allocator, hoisted_code);
         // 호이스팅 매핑 수집
@@ -1003,7 +1005,7 @@ pub fn emitEsmWrappedModule(
     // func_code의 sourcemap 매핑을 병합 단계까지 보존 (호이스팅된 함수 정의 매핑, #1315)
     var func_mappings: ?[]const SourceMap.Mapping = null;
     var func_names: []const []const u8 = &.{};
-    var func_preamble_lines: u32 = 0;
+    var func_start: TextPosition = .{};
     var body_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
         .worker_map = worker_map,
         .browser_worker_base = options.browser_worker_base,
@@ -1297,8 +1299,7 @@ pub fn emitEsmWrappedModule(
     const has_refresh = options.dev_mode and options.react_refresh and module.dev_id.len > 0 and
         std.mem.indexOf(u8, body_code, "$RefreshReg$(_") != null;
 
-    // minified는 한 줄이므로 body_preamble_lines = 0, non-minified에서 갱신
-    var body_preamble_lines: u32 = 0;
+    var body_start: TextPosition = .{};
 
     if (options.minify_whitespace) {
         try wrapped.appendSlice(allocator, "var ");
@@ -1319,13 +1320,14 @@ pub fn emitEsmWrappedModule(
             try appendHmrNamedTemplate(&wrapped, allocator, "__zntc_g.$RefreshSig$=function(){var rt=__zntc_g.__ReactRefresh||__zntc_resolveRefresh();if(rt)return rt.createSignatureFunctionForTransform();return function(t){return t}};", hmr_names);
         }
         if (func_code.len > 0) {
-            func_preamble_lines = @intCast(std.mem.count(u8, wrapped.items, "\n"));
+            func_start = func_start.after(wrapped.items);
             try wrapped.appendSlice(allocator, func_code);
         }
         if (preamble_code) |p| {
             try writeChainPiece(&entry_chain_buf, &wrapped, allocator, p, false, false);
         }
         try writeChainPiece(&entry_chain_buf, &wrapped, allocator, star_init_buf.items, false, false);
+        body_start = body_start.after(wrapped.items);
         try wrapped.appendSlice(allocator, body_code);
         if (reexport_buf.items.len > 0) try wrapped.appendSlice(allocator, reexport_buf.items);
         if (has_refresh) {
@@ -1369,17 +1371,17 @@ pub fn emitEsmWrappedModule(
         // func_code를 preamble 앞에 배치: 순환 참조에서 preamble이 의존 모듈을 init할 때
         // 이 모듈의 함수가 이미 할당된 상태여야 한다. (#1092)
         if (func_code.len > 0) {
-            func_preamble_lines = @intCast(std.mem.count(u8, wrapped.items, "\n"));
             try wrapped.append(allocator, '\t');
+            func_start = func_start.after(wrapped.items);
             try appendIndented(&wrapped, allocator, func_code);
         }
         if (preamble_code) |p| {
             try writeChainPiece(&entry_chain_buf, &wrapped, allocator, p, false, true);
         }
         try writeChainPiece(&entry_chain_buf, &wrapped, allocator, star_init_buf.items, false, true);
-        body_preamble_lines = @intCast(std.mem.count(u8, wrapped.items, "\n"));
         if (body_code.len > 0) {
             try wrapped.append(allocator, '\t');
+            body_start = body_start.after(wrapped.items);
             try appendIndented(&wrapped, allocator, body_code);
         }
         if (reexport_buf.items.len > 0) {
@@ -1410,7 +1412,8 @@ pub fn emitEsmWrappedModule(
     // 소스맵 매핑 수집: hoisted + body 매핑을 병합하여 단일 슬라이스로 할당.
     // hoist/func/body 각 codegen builder 의 names 도 concat — 각 partition 의 mapping
     // name_index 에 partition offset 을 더해 통합 names 인덱스로 재매핑.
-    var mappings: ?[]const SourceMap.Mapping = null;
+    var mappings: ?[]SourceMap.Mapping = null;
+    errdefer if (mappings) |maps| allocator.free(maps);
     var names_merged: []const []const u8 = &.{};
     {
         const hm = hoist_mappings orelse &[_]SourceMap.Mapping{};
@@ -1419,43 +1422,34 @@ pub fn emitEsmWrappedModule(
         const hn = hoist_names;
         const fn_names = func_names;
         const bn = if (body_cg.sm_builder) |*sm| sm.names.items else &[_][]const u8{};
-        const all_maps = [_][]const SourceMap.Mapping{ hm, fm, bm };
-        const line_offsets = [_]u32{ hoist_preamble_lines, func_preamble_lines, body_preamble_lines };
-        const name_offsets = [_]u32{ 0, @intCast(hn.len), @intCast(hn.len + fn_names.len) };
+        const indented = !options.minify_whitespace;
+        const parts = [_]struct { maps: []const SourceMap.Mapping, start: TextPosition, name_offset: u32, indented: bool }{
+            .{ .maps = hm, .start = hoist_start, .name_offset = 0, .indented = false },
+            .{ .maps = fm, .start = func_start, .name_offset = @intCast(hn.len), .indented = indented },
+            .{ .maps = bm, .start = body_start, .name_offset = @intCast(hn.len + fn_names.len), .indented = indented },
+        };
         const total = hm.len + fm.len + bm.len;
         if (total > 0) {
+            var merged: std.ArrayList(SourceMap.Mapping) = .empty;
+            errdefer merged.deinit(allocator);
+            try merged.ensureTotalCapacity(allocator, total);
             // 각 줄의 첫 매핑이 column 0이 아니면, column 0 매핑을 추가.
             // DevTools가 col 0으로 소스맵을 역참조할 때 올바른 줄을 반환하도록.
-            var col0_count: usize = 0;
-            for (all_maps, line_offsets) |maps, offset| {
-                var prev_gl: u32 = std.math.maxInt(u32);
-                for (maps) |m| {
-                    const gl = m.generated_line + offset;
-                    if (gl != prev_gl) {
-                        if (m.generated_column > 0) col0_count += 1;
-                        prev_gl = gl;
-                    }
+            var line: ?u32 = null;
+            for (parts) |part| for (part.maps) |mapping| {
+                var placed = text_moves.placeMapping(mapping, part.start, part.indented);
+                if (placed.name_index) |*name| name.* += part.name_offset;
+                if (line != placed.generated_line and placed.generated_column > 0) {
+                    // col0 line anchor — name 없음 (line 단위 fallback 용도).
+                    var anchor = placed;
+                    anchor.generated_column = 0;
+                    anchor.name_index = null;
+                    try merged.append(allocator, anchor);
                 }
-            }
-
-            const buf = try allocator.alloc(SourceMap.Mapping, total + col0_count);
-            var wi: usize = 0;
-            for (all_maps, line_offsets, name_offsets) |maps, offset, name_off| {
-                var prev_gl: u32 = std.math.maxInt(u32);
-                for (maps) |m| {
-                    const gl = m.generated_line + offset;
-                    if (gl != prev_gl and m.generated_column > 0) {
-                        // col0 line anchor — name 없음 (line 단위 fallback 용도).
-                        buf[wi] = .{ .generated_line = gl, .generated_column = 0, .source_index = m.source_index, .original_line = m.original_line, .original_column = m.original_column };
-                        wi += 1;
-                    }
-                    prev_gl = gl;
-                    const shifted_name: ?u32 = if (m.name_index) |ni| ni + name_off else null;
-                    buf[wi] = .{ .generated_line = gl, .generated_column = m.generated_column, .source_index = m.source_index, .original_line = m.original_line, .original_column = m.original_column, .name_index = shifted_name };
-                    wi += 1;
-                }
-            }
-            mappings = buf[0..wi];
+                line = placed.generated_line;
+                try merged.append(allocator, placed);
+            };
+            mappings = try merged.toOwnedSlice(allocator);
         }
 
         // names concat — hoist + func + body. mapping.name_index 의 partition offset 과 정합.

@@ -40,6 +40,7 @@ const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const cg_options = @import("../../../codegen/options.zig");
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const text_moves = @import("../../../codegen/text_moves.zig");
 
 const rt_names = @import("../../../runtime_helper_names.zig");
 
@@ -1213,7 +1214,7 @@ pub fn emitWithTreeShaking(
             if (hit_mask[i]) continue;
             const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].preamble_lines, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
+            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
                 emit_errors[i] = err;
                 break :blk null;
             };
@@ -1251,8 +1252,8 @@ pub fn emitWithTreeShaking(
     var hoisted_directives: std.ArrayList(u8) = .empty;
     defer hoisted_directives.deinit(allocator);
 
-    var moved_mappings: std.ArrayList(SourceMap.Mapping) = .empty;
-    defer moved_mappings.deinit(allocator);
+    var moved_mappings: text_moves.MovedMappings = .{ .allocator = allocator };
+    defer moved_mappings.deinit();
 
     // dev mode per-module code 수집 (HMR용)
     var dev_module_codes: std.ArrayList(types.ModuleDevCode) = .empty;
@@ -1292,11 +1293,8 @@ pub fn emitWithTreeShaking(
     var per_source_fn_maps: std.ArrayList(?[]const u8) = .empty;
     defer per_source_fn_maps.deinit(allocator);
 
-    // output에 이미 추가된 prologue/banner/polyfill/runtime helper 줄 수 추적
-    // (module_output과 별도로 output에 먼저 들어감 — 아래에서 합류 시 사용)
-    // 이 시점에서는 아직 runtime helper가 추가되지 않았으므로 0으로 시작하고
-    // merge 시 output.items의 줄 수를 기준 오프셋으로 사용
-    var module_line: u32 = 0;
+    // module_output 안의 위치. output 에 먼저 들어간 prologue 만큼은 합류할 때 옮긴다.
+    var module_end: text_moves.EndPosition = .{};
 
     // module_output pre-size: 합계 capacity 를 한 번 확보해 concat 루프의 모듈별 appendSlice
     // 가 매번 grow (~log2(N) realloc) 하는 비용을 제거 (Issue #1727 §1).
@@ -1314,9 +1312,7 @@ pub fn emitWithTreeShaking(
     }
 
     if (linker) |l| if (l.use_shared_ns_preamble) {
-        const before_len = module_output.items.len;
         try l.appendSharedNamespacePreamble(&module_output);
-        module_line += @intCast(std.mem.count(u8, module_output.items[before_len..], "\n"));
     };
 
     const emit_top_level_rbm = options.run_before_main.len > 0;
@@ -1359,27 +1355,23 @@ pub fn emitWithTreeShaking(
         // InitializeCore 가 RendererProxy 같은 뒤쪽 RN facade 를 당겨도 registry 가 준비되고,
         // 동시에 user entry body 는 setup 이후 실행된다.
         if (emit_top_level_rbm and !rbm_calls_emitted and shouldInsertRunBeforeMainBefore(i, rbm_insert_after_pos)) {
-            const before_len = module_output.items.len;
             try appendRunBeforeMainCalls(&module_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
-            module_line += @intCast(std.mem.count(u8, module_output.items[before_len..], "\n"));
             rbm_calls_emitted = true;
         }
 
         if (early_cjs_inits.items.len > 0) {
             const before_len = module_output.items.len;
             try appendEarlyCjsInitsBefore(&module_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
-            if (module_output.items.len != before_len) {
-                module_line += @intCast(std.mem.count(u8, module_output.items[before_len..], "\n"));
-                prev_was_cjs_var_minify = false;
-            }
+            if (module_output.items.len != before_len) prev_was_cjs_var_minify = false;
         }
 
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
+        const module_mappings = if (bundle_sm != null) results[i].mappings else null;
+        const module_start: text_moves.TextPosition = if (module_mappings != null) module_end.of(module_output.items) else .{};
         if (!options.minify_whitespace and !skip_bundle_concat) {
             try module_output.appendSlice(allocator, "//#region ");
             try module_output.appendSlice(allocator, std.fs.path.basename(m.path));
             try module_output.append(allocator, '\n');
-            module_line += 1;
         }
 
         // #2211: single-file output 의 dynamic import 호출 재작성. emit 함수는
@@ -1387,7 +1379,11 @@ pub fn emitWithTreeShaking(
         // 우회하는 single-file 전용 헬퍼 사용. wrap_kind=.esm 인 dynamic target 의
         // `import("./x")` 를 `Promise.resolve().then(() => (init_x(), exports_x))`
         // 로 변환 → bundle self-contained (외부 sibling 파일 fallback 제거).
-        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, options.minify_whitespace, !options.unsupported.arrow) catch null;
+        if (module_mappings) |maps| moved_mappings.reset(maps);
+        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, options.minify_whitespace, !options.unsupported.arrow, if (module_mappings != null) &moved_mappings else null) catch failed: {
+            if (module_mappings) |maps| moved_mappings.reset(maps);
+            break :failed null;
+        };
         defer if (rewritten) |r| allocator.free(r);
         const code_after_rewrite = rewritten orelse code;
 
@@ -1397,27 +1393,32 @@ pub fn emitWithTreeShaking(
         else
             code_after_rewrite;
 
+        // sequential CJS var wrap 모듈을 single declaration 으로 합침
+        // (`var X=...;var Y=...;` → `var X=...,Y=...;`).
+        const is_cjs_var_minify = options.minify_whitespace and m.wrap_kind == .cjs and
+            std.mem.startsWith(u8, code_to_append, "var ") and
+            std.mem.endsWith(u8, code_to_append, ";");
+        const joins_declaration = is_cjs_var_minify and prev_was_cjs_var_minify and joinsVarDeclaration(module_output.items, code_to_append);
+
         // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
         // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
         if (bundle_sm) |*sm| {
-            if (results[i].mappings) |maps| {
+            if (module_mappings != null) {
                 // The code after the hoisted directives keeps its own positions.
-                const moved = try chunks.mappingsAfterPrefix(&moved_mappings, allocator, maps, results[i].preamble_lines, code_after_rewrite[0 .. code_after_rewrite.len - code_to_append.len]);
-                const region_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                const endregion_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                try moved_mappings.replaceStart(code_after_rewrite, code_after_rewrite.len - code_to_append.len, "");
+                if (joins_declaration) try moved_mappings.replaceStart(code_to_append, "var ".len, "");
+                const marker_lines: u32 = if (options.minify_whitespace) 0 else 1;
                 try addModuleMappings(.{
                     .sm = sm,
                     .module_id = sourcemapSourcePath(m.path, options),
                     .source = m.ownSource(),
-                    .maps = moved.maps,
+                    .maps = moved_mappings.items,
                     .module_names = results[i].names,
-                    .base_line = module_line - region_lines,
-                    .preamble_lines = moved.preamble_lines,
+                    .start = module_start,
                     .sources_content = options.sourcemap.sources_content,
-                    .indent_offset = false,
-                    .pre_lines = region_lines,
+                    .pre_lines = marker_lines,
                     .total_code_lines = @intCast(std.mem.count(u8, code_to_append, "\n")),
-                    .post_lines = endregion_lines,
+                    .post_lines = marker_lines,
                     .plugin_source_maps = m.plugin_source_maps,
                 });
                 // function map: source 추가 순서와 동기화
@@ -1428,17 +1429,10 @@ pub fn emitWithTreeShaking(
         }
 
         if (!skip_bundle_concat) {
-            // sequential CJS var wrap 모듈을 single declaration 으로 합침
-            // (`var X=...;var Y=...;` → `var X=...,Y=...;`).
-            const is_cjs_var_minify = options.minify_whitespace and m.wrap_kind == .cjs and
-                std.mem.startsWith(u8, code_to_append, "var ") and
-                std.mem.endsWith(u8, code_to_append, ";");
-            if (is_cjs_var_minify and prev_was_cjs_var_minify) {
-                const merged = try tryMergeVarDeclaration(&module_output, allocator, code_to_append);
-                if (!merged) try module_output.appendSlice(allocator, code_to_append);
-            } else {
+            if (joins_declaration)
+                try joinVarDeclaration(&module_output, allocator, code_to_append)
+            else
                 try module_output.appendSlice(allocator, code_to_append);
-            }
             prev_was_cjs_var_minify = is_cjs_var_minify;
             // #4598: 래핑되지 않은(scope-hoist) TLA 모듈은 `lowerProgram` 이 만든
             // `var <temp> = (async () => {…})();` 를 **아무도 기다리지 않는다** → export 값이
@@ -1450,22 +1444,15 @@ pub fn emitWithTreeShaking(
                 try module_output.appendSlice(allocator, "await ");
                 try module_output.appendSlice(allocator, tmp_name);
                 try module_output.appendSlice(allocator, ";\n");
-                module_line += 1;
             }
-            module_line += @intCast(std.mem.count(u8, code_to_append, "\n"));
-            if (!options.minify_whitespace) {
-                try module_output.appendSlice(allocator, "//#endregion\n");
-                module_line += 1;
-            }
+            if (!options.minify_whitespace) try module_output.appendSlice(allocator, "//#endregion\n");
         }
 
         if (default_names_pending and !default_names_emitted and !skip_bundle_concat) {
             const linked = linker orelse return error.MissingDefaultNameHelperInitialization;
             const builtin = graph.legacy_name_builtin orelse return error.MissingDefaultNameHelperInitialization;
             if (m.index == builtin.module_index) {
-                const before = module_output.items.len;
                 try @import("../graph/legacy_default_names.zig").appendPreamble(allocator, graph, linked, sorted.items, &module_output, options.format, options.minify_whitespace);
-                module_line += @intCast(std.mem.count(u8, module_output.items[before..], "\n"));
                 default_names_emitted = true;
             }
         }
@@ -1511,10 +1498,8 @@ pub fn emitWithTreeShaking(
                         .source = m.ownSource(),
                         .maps = maps,
                         .module_names = results[i].names,
-                        .base_line = HMR_PREAMBLE_LINES,
-                        .preamble_lines = results[i].preamble_lines,
+                        .start = .{ .line = HMR_PREAMBLE_LINES },
                         .sources_content = options.sourcemap.sources_content,
-                        .indent_offset = false,
                         .pre_lines = 0, // HMR preamble path 는 region marker 없음
                         .total_code_lines = @intCast(std.mem.count(u8, code, "\n")),
                         .post_lines = 0, // endregion 도 없음
@@ -1539,9 +1524,7 @@ pub fn emitWithTreeShaking(
         }
     }
     if (emit_top_level_rbm and !rbm_calls_emitted) {
-        const before_len = module_output.items.len;
         try appendRunBeforeMainCalls(&module_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
-        module_line += @intCast(std.mem.count(u8, module_output.items[before_len..], "\n"));
         rbm_calls_emitted = true;
     }
 
@@ -1560,25 +1543,23 @@ pub fn emitWithTreeShaking(
         try output.insertSlice(allocator, directive_start, hoisted_directives.items);
         for (polyfill_ranges.items) |*range| range.content_start_line += @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
     }
-    // prologue(banner/polyfill/runtime helper) 줄 수 → 소스맵 오프셋에 반영
-    // module_output 합류 전에 계산해야 함 — 합류 후에 세면 전체 줄 수가 됨
-    const prologue_lines: u32 = @intCast(std.mem.count(u8, output.items, "\n"));
+    // prologue(banner/polyfill/runtime helper) 가 끝나는 위치 → 소스맵 오프셋에 반영
+    // module_output 합류 전에 계산해야 함 — 합류 후에 세면 전체 길이가 됨
+    const prologue = (text_moves.TextPosition{}).after(output.items);
+    const prologue_lines = prologue.line;
 
     // helper 정의 (`var $c=...;`) 와 첫 cjs module (`var X=$c(...)`) 가 인접하면
     // single var declaration 으로 합침. 마지막 helper (cjs runtime) 가 `arrow);` 로
     // 끝나는 패턴 검사 + cjs runtime 이 emit 됐는지 (`var $c=` substring) 확인.
     const cjs_var_prefix = "var " ++ rt.NAMES.CJS_FACTORY_MIN ++ "=";
-    const can_merge = options.minify_whitespace and
-        output.items.len >= 2 and
-        output.items[output.items.len - 1] == ';' and
-        output.items[output.items.len - 2] == ')' and
-        std.mem.indexOf(u8, output.items, cjs_var_prefix) != null;
-    if (can_merge) {
-        const merged = try tryMergeVarDeclaration(&output, allocator, module_output.items);
-        if (!merged) try output.appendSlice(allocator, module_output.items);
-    } else {
+    const joins_helpers = options.minify_whitespace and
+        std.mem.endsWith(u8, output.items, ");") and
+        std.mem.indexOf(u8, output.items, cjs_var_prefix) != null and
+        joinsVarDeclaration(output.items, module_output.items);
+    if (joins_helpers)
+        try joinVarDeclaration(&output, allocator, module_output.items)
+    else
         try output.appendSlice(allocator, module_output.items);
-    }
 
     // Plugin: renderChunk 훅 — 단일 파일 모드에서도 적용
     if (options.plugins.len > 0) {
@@ -1687,11 +1668,10 @@ pub fn emitWithTreeShaking(
 
     var sourcemap_json: ?[]const u8 = null;
     if (bundle_sm) |*sm| {
-        // prologue 줄 수를 모든 매핑에 추가
-        if (prologue_lines > 0) {
-            for (sm.mappings.items) |*mapping| {
-                mapping.generated_line += prologue_lines;
-            }
+        // 모듈 코드는 prologue 가 끝난 자리에서 시작한다.
+        for (sm.mappings.items) |*mapping| {
+            if (joins_helpers and mapping.generated_line == 0) mapping.generated_column -|= "var ".len;
+            mapping.* = prologue.place(mapping.*);
         }
 
         // prologue를 가상 소스 "<runtime>"으로 매핑하고 polyfill은 별도 source로 매핑.
@@ -2182,15 +2162,16 @@ fn markRunBeforeMainClosure(graph: *const ModuleGraph, index: ModuleIndex, closu
 }
 
 /// `out` 의 마지막 statement 가 `var ... ;` 로 끝나고 `next` 가 `var ` 로 시작하면
-/// `;var ` 를 `,` 로 합쳐 single declaration 으로 만든다 — `;` 를 in-place mutate +
-/// `next` 의 `"var "` (4 chars) prefix skip. caller 의 minify path 에서 두 곳 (M5
-/// module-to-module, M8 helper-to-module) 공유.
-fn tryMergeVarDeclaration(out: *std.ArrayList(u8), allocator: std.mem.Allocator, next: []const u8) !bool {
-    if (out.items.len == 0 or out.items[out.items.len - 1] != ';') return false;
-    if (!std.mem.startsWith(u8, next, "var ")) return false;
+/// `joinVarDeclaration` 이 둘을 한 선언으로 합칠 수 있다. caller 의 minify path 에서 두 곳
+/// (M5 module-to-module, M8 helper-to-module) 공유.
+fn joinsVarDeclaration(out: []const u8, next: []const u8) bool {
+    return std.mem.endsWith(u8, out, ";") and std.mem.startsWith(u8, next, "var ");
+}
+
+/// `;var ` 를 `,` 로 합친다 — `;` 를 in-place mutate + `next` 의 `"var "` prefix skip.
+fn joinVarDeclaration(out: *std.ArrayList(u8), allocator: std.mem.Allocator, next: []const u8) !void {
     out.items[out.items.len - 1] = ',';
     try out.appendSlice(allocator, next["var ".len..]);
-    return true;
 }
 
 pub fn isRunBeforeMainPath(path: []const u8, run_before_main: []const []const u8) bool {
@@ -2317,7 +2298,7 @@ fn emitRangeThread(
         const m = sorted_items[i];
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
         const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].preamble_lines, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
+        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
             emit_errors[i] = err;
             break :blk null;
         };
@@ -2338,12 +2319,11 @@ pub fn emitModule(
     helpers_out: ?*RuntimeHelpers,
     mappings_out: ?*?[]const SourceMap.Mapping,
     names_out: ?*[]const []const u8,
-    preamble_lines_out: ?*u32,
     fn_map_json_out: ?*?[]const u8,
     entry_chain_out: ?*?[]const u8,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
 ) !?[]const u8 {
-    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, preamble_lines_out, fn_map_json_out, entry_chain_out, shared_ns_decls_out, null);
+    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, shared_ns_decls_out, null);
 }
 
 pub fn emitModuleWithHolderReservations(
@@ -2357,7 +2337,6 @@ pub fn emitModuleWithHolderReservations(
     helpers_out: ?*RuntimeHelpers,
     mappings_out: ?*?[]const SourceMap.Mapping,
     names_out: ?*[]const []const u8,
-    preamble_lines_out: ?*u32,
     fn_map_json_out: ?*?[]const u8,
     entry_chain_out: ?*?[]const u8,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
@@ -3042,7 +3021,7 @@ pub fn emitModuleWithHolderReservations(
                 try with_comments.appendSlice(arena_alloc, module.source[comment.start..comment.end]);
                 try with_comments.append(arena_alloc, '\n');
             }
-            if (preamble_lines_out) |out| out.* += @intCast(std.mem.count(u8, with_comments.items, "\n"));
+            if (esm_result.mappings) |maps| text_moves.placeMappings(maps, (text_moves.TextPosition{}).after(with_comments.items), false);
             try with_comments.appendSlice(arena_alloc, wrapped_code);
             const code = try allocator.dupe(u8, with_comments.items);
             allocator.free(wrapped_code);
@@ -3294,10 +3273,12 @@ pub fn emitModuleWithHolderReservations(
     }
 
     // 소스맵 매핑 복사 (arena 해제 전에)
+    var mappings: []SourceMap.Mapping = &.{};
     if (mappings_out) |mout| {
         if (cg.sm_builder) |*sm| {
             if (sm.mappings.items.len > 0) {
-                mout.* = try allocator.dupe(SourceMap.Mapping, sm.mappings.items);
+                mappings = try allocator.dupe(SourceMap.Mapping, sm.mappings.items);
+                mout.* = mappings;
             }
         }
     }
@@ -3384,10 +3365,10 @@ pub fn emitModuleWithHolderReservations(
             if (node_function) |f| try wrapped.appendSlice(allocator, f.open);
             // body 의 trailing `;` 제거 — 다음 `})` 가 block close 라 ASI 안전.
             const body_trimmed = if (code.len > 0 and code[code.len - 1] == ';') code[0 .. code.len - 1] else code;
+            text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), false);
             try wrapped.appendSlice(allocator, body_trimmed);
             if (node_function) |f| try wrapped.appendSlice(allocator, f.close);
             try wrapped.appendSlice(allocator, "});");
-            if (preamble_lines_out) |out| out.* = if (node_function != null) 1 else 0;
         } else {
             const basename = module.wrapperId();
             // Identifier-only minification also renames the exact CJS wrapper
@@ -3403,15 +3384,9 @@ pub fn emitModuleWithHolderReservations(
             try wrapped.appendSlice(allocator, "({\n\t");
             try rt.appendWrapperMemberHeader(&wrapped, allocator, basename, wrapper_params, false, !options.unsupported.object_extensions, false);
             try wrapped.appendSlice(allocator, "\n");
-            // preamble_lines: 래퍼 헤더 2줄 + preamble 내 줄바꿈 수
-            if (preamble_lines_out) |out| {
-                var pl: u32 = 2; // "var ... = __commonJS({\n" + '"..."(exports, module) {\n'
-                if (preamble_code) |p| pl += @intCast(std.mem.count(u8, p, "\n"));
-                if (node_function != null) pl += 1;
-                out.* = pl;
-            }
             if (preamble_code) |p| try appendIndented(&wrapped, allocator, p);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.open);
+            text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), true);
             try appendIndented(&wrapped, allocator, code);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
             try wrapped.appendSlice(allocator, "\n\t}\n});\n");
@@ -3522,21 +3497,16 @@ pub fn emitModuleWithHolderReservations(
         var dir_buf: std.ArrayList(u8) = .empty;
         defer dir_buf.deinit(allocator);
         const code_no_dir = chunks.extractLeadingDirectives(code, &dir_buf, allocator) catch code;
-        if (mappings_out) |out| if (out.*) |maps| {
-            var buffer: std.ArrayList(SourceMap.Mapping) = .empty;
-            const moved = try chunks.mappingsAfterPrefix(&buffer, arena_alloc, maps, 0, code[0 .. code.len - code_no_dir.len]);
-            if (moved.maps.ptr != maps.ptr) {
-                const kept = try allocator.dupe(SourceMap.Mapping, moved.maps);
-                allocator.free(maps);
-                out.* = kept;
+        if (mappings.len > 0) {
+            var moved: text_moves.MovedMappings = .{ .allocator = arena_alloc };
+            moved.reset(mappings);
+            const start = try std.mem.concat(arena_alloc, u8, &.{ dir_buf.items, preamble orelse "" });
+            try moved.replaceStart(code, code.len - code_no_dir.len, start);
+            if (moved.copied) {
+                const kept = try allocator.dupe(SourceMap.Mapping, moved.items);
+                allocator.free(mappings);
+                mappings_out.?.* = kept;
             }
-        };
-
-        // preamble_lines: 디렉티브 + preamble 내 줄바꿈 수 (코드 매핑 오프셋용)
-        if (preamble_lines_out) |out| {
-            var pl: u32 = @intCast(std.mem.count(u8, dir_buf.items, "\n"));
-            if (preamble) |p| pl += @intCast(std.mem.count(u8, p, "\n"));
-            out.* = pl;
         }
         return try std.mem.concat(allocator, u8, &.{
             dir_buf.items,

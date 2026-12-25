@@ -23,6 +23,8 @@ const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").R
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const text_moves = @import("../../../codegen/text_moves.zig");
+const TextPosition = text_moves.TextPosition;
 const legal_comments = @import("legal_comments.zig");
 const linker_mod = @import("../linking/linker.zig");
 const Linker = @import("../linking/linker.zig").Linker;
@@ -392,26 +394,21 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     module_options.synchronous_module_environment = .{ .environment_name = environment.final_name, .dependencies = dependencies, .prefix = prefix.items };
     var body_mappings: ?[]const SourceMap.Mapping = null;
     var body_names: []const []const u8 = &.{};
-    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
+    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
     var emission: ?@import("../../../codegen/compiler_statement_insertions.zig").Emission = null;
     const frame = try wrapper.emitValueTracked(a, body, options.minify_whitespace, &emission);
     const own_key = try helperRelativeArtifactKey(a, chunk_graph, helper.module, chunk, options);
     const quoted_own_key = try std.json.Stringify.valueAlloc(a, own_key, .{});
     try output.print(a, "{s}({s},", .{ runtime_name, quoted_own_key });
-    const frame_line: u32 = @intCast(std.mem.count(u8, output.items, "\n"));
-    const frame_column = @import("../../../codegen/writer.zig").trailingColumn(output.items);
+    const frame_start = (TextPosition{}).after(output.items);
     try output.appendSlice(a, frame);
     try output.appendSlice(a, ",[");
     const hole = emission orelse return error.InvalidSynchronousModuleChunk;
     var artifact_mappings: std.ArrayList(SourceMap.Mapping) = .empty;
     if (body_mappings) |mappings| {
         const translated = try a.dupe(SourceMap.Mapping, mappings);
-        for (translated) |*point| {
-            if (point.generated_line == 0) point.generated_column += hole.column;
-            point.generated_line += hole.line;
-            if (point.generated_line == 0) point.generated_column += frame_column;
-            point.generated_line += frame_line;
-        }
+        text_moves.placeMappings(translated, .{ .line = hole.line, .column = hole.column }, false);
+        text_moves.placeMappings(translated, frame_start, false);
         try artifact_mappings.appendSlice(a, translated);
     }
     for (dependencies, 0..) |dependency, i| {
@@ -477,7 +474,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     var final_contents: std.ArrayList(u8) = .empty;
     var banner: ?[]const u8 = null;
     try parent.appendHashbang(&final_contents, a, hashbang_owner, &banner);
-    const first_line: u32 = @intCast(std.mem.count(u8, final_contents.items, "\n"));
+    const contents_start = (TextPosition{}).after(final_contents.items);
     try final_contents.appendSlice(a, contents);
     // Node's CJS lexer cannot infer named exports through the descriptor
     // callback. Emit hints after final lowering so its DCE cannot erase them.
@@ -502,10 +499,8 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
             .source = module.ownSource(),
             .maps = final_mappings,
             .module_names = body_names,
-            .base_line = first_line,
-            .preamble_lines = 0,
+            .start = contents_start,
             .sources_content = options.sourcemap.sources_content,
-            .indent_offset = false,
             .pre_lines = 0,
             .total_code_lines = 0,
             .post_lines = 0,
@@ -655,7 +650,6 @@ const ChunkModuleEmitResult = struct {
     code: ?[]const u8 = null,
     mappings: ?[]const SourceMap.Mapping = null,
     names: []const []const u8 = &.{},
-    preamble_lines: u32 = 0,
     native_self_import: bool = false,
     err: ?anyerror = null,
 
@@ -720,7 +714,6 @@ fn emitChunkModuleRange(
             null,
             if (with_sourcemap) &results[i].mappings else null,
             if (with_sourcemap) &results[i].names else null,
-            if (with_sourcemap) &results[i].preamble_lines else null,
             null,
             null,
             null,
@@ -2426,8 +2419,8 @@ fn emitChunksWithoutFacades(
         // RSC: 디렉티브가 파일 첫 문장이어야 React/Next가 인식.
         var hoisted_directives: std.ArrayList(u8) = .empty;
         defer hoisted_directives.deinit(allocator);
-        var moved_mappings: std.ArrayList(SourceMap.Mapping) = .empty;
-        defer moved_mappings.deinit(allocator);
+        var moved_mappings: text_moves.MovedMappings = .{ .allocator = allocator };
+        defer moved_mappings.deinit();
         var banner_js = options.banner_js;
         var intro_js = options.intro_js;
         const prefix_js = if (banner_js == null and !reg_split) &intro_js else &banner_js;
@@ -2495,8 +2488,8 @@ fn emitChunksWithoutFacades(
         // 순서: [banner/intro] → [entry: public_path + 해석 계층] →
         //   [factory prefix] → [CSS/runtime-helpers/모듈본문/cross-chunk
         //   exports — 모두 factory 안] → [factory suffix] → [entry: bootstrap].
-        // prefix 를 여기서(모듈 루프 전) eager emit → sourcemap module_line
-        // base offset 이 자연히 정확(insertSlice 회피, RFC §6 IIFE 스파이크
+        // prefix 를 여기서(모듈 루프 전) eager emit → sourcemap 모듈
+        // 시작 위치가 자연히 정확(insertSlice 회피, RFC §6 IIFE 스파이크
         // 검증 모델: 자기설치형 register + entry 전용 해석 계층).
         if (reg_split) {
             const id = reg_ids[ci]; // borrow (빌드-1회 캐시)
@@ -2506,7 +2499,7 @@ fn emitChunksWithoutFacades(
                 // UMD/AMD(PR4): entry 청크를 보편 wrapper 로 감싼다. factory()
                 // 반환값(= bootstrap 의 `return __zntc_require(entryId)`)을
                 // CJS module.exports / AMD define / global root.X 로 노출.
-                // prologue 를 여기서(module_line newline-count 초기화 전, eager)
+                // prologue 를 여기서(모듈 루프 전, eager)
                 // emit → 소스맵 base offset 자연 정확(PR3 eager-prefix 모델).
                 // 비-entry 청크·iife 는 wrapper 없음(기존). externals 는 split
                 // 에서 wrapper 시그니처에 미연결(빈 리스트, 문서화 한계).
@@ -2596,7 +2589,7 @@ fn emitChunksWithoutFacades(
         // 여기(rename 전)선 아직 미확정이다 — 이전엔 그 대리물로 cross-chunk 전역 공개명을
         // 썼고, 그 이름은 정작 이 청크 안엔 선언이 없어 ReferenceError 였다. 텍스트가 들어갈
         // **위치만** 기억해 두고 나중에 `insertSlice` 로 꽂는다 (출력 순서는 종전과 동일 —
-        // sourcemap base 인 `module_line` 은 이 insert 이후에 계산되므로 영향 없음).
+        // sourcemap 의 모듈 시작 위치는 이 insert 이후에 계산되므로 영향 없음).
         var ns_preamble_pos: ?usize = if (linker) |l|
             (if (l.use_shared_ns_preamble) chunk_output.items.len else null)
         else
@@ -3567,13 +3560,9 @@ fn emitChunksWithoutFacades(
             null;
         var rbm_calls_emitted = false;
 
-        // module emit 영역의 base line. null = sourcemap 비활성 → 추적 비용 0.
-        // non-null = chunk prologue (banner/intro/runtime helpers/imports) 가 이미
-        // 들어간 시점의 줄 수로 초기화 후 module 추가마다 increment.
-        var module_line: ?u32 = if (chunk_sm != null)
-            @intCast(std.mem.count(u8, chunk_output.items, "\n"))
-        else
-            null;
+        // chunk_output 의 끝 위치. 매핑이 있는 module 앞에서만 읽는다 → sourcemap 비활성이면
+        // 추적 비용 0. 여기서부터 chunk_output 은 뒤로만 늘어난다.
+        var module_end: text_moves.EndPosition = .{};
 
         // CommonJS modules this chunk's hoisted modules import run at their
         // import position (#5666).
@@ -3815,10 +3804,10 @@ fn emitChunksWithoutFacades(
                 }
                 const module_mappings = module_result.mappings;
                 const module_names = module_result.names;
-                const module_preamble_lines = module_result.preamble_lines;
 
                 // 동적 import 경로 리라이트: import('./page') → import('./page.js')
-                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets);
+                if (module_mappings) |maps| moved_mappings.reset(maps);
+                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets, if (module_mappings != null) &moved_mappings else null);
                 defer if (rewritten_code) |code| allocator.free(code);
                 const code = rewritten_code orelse raw_code;
 
@@ -3831,52 +3820,41 @@ fn emitChunksWithoutFacades(
                     code;
 
                 if (emit_top_level_rbm and !rbm_calls_emitted and shouldInsertRunBeforeMainBefore(sorted_pos, rbm_insert_after_pos)) {
-                    const before_len = chunk_output.items.len;
                     try appendRunBeforeMainCalls(&chunk_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
-                    if (module_line) |*ml| ml.* += @intCast(std.mem.count(u8, chunk_output.items[before_len..], "\n"));
                     rbm_calls_emitted = true;
                 }
 
-                if (early_cjs_inits.items.len > 0) {
-                    const before_len = chunk_output.items.len;
+                if (early_cjs_inits.items.len > 0)
                     try parent.appendEarlyCjsInitsBefore(&chunk_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
-                    if (module_line) |*ml| ml.* += @intCast(std.mem.count(u8, chunk_output.items[before_len..], "\n"));
-                }
 
-                const pm_mapping_base: ?u32 = if (pm_instantiation_owner != null and chunk_sm != null)
-                    @intCast(std.mem.count(u8, chunk_output.items[0..pm_definition_pos], "\n") + std.mem.count(u8, pm_definition_code.items, "\n"))
+                const module_start: TextPosition = if (module_mappings == null)
+                    .{}
+                else if (pm_instantiation_owner != null)
+                    (TextPosition{}).after(chunk_output.items[0..pm_definition_pos]).after(pm_definition_code.items)
                 else
-                    null;
+                    module_end.of(chunk_output.items);
                 const definition_output = if (pm_instantiation_owner != null) &pm_definition_code else &chunk_output;
                 if (!options.minify_whitespace) {
                     try definition_output.appendSlice(allocator, "//#region ");
                     try definition_output.appendSlice(allocator, std.fs.path.basename(m.path));
                     try definition_output.append(allocator, '\n');
-                    if (module_line) |*ml| ml.* += 1;
                 }
 
                 // 모듈 매핑: codegen mapping + region/endregion fill 까지 dev.zig 가 처리.
-                // base_line = module_line - region_lines (region marker 시작 지점 기준).
-                // stripped 의 줄 수는 module_line 누적용 + addModuleMappings 인자에 모두
-                // 쓰이므로 한 번만 카운트.
-                const stripped_lines: u32 = if (chunk_sm != null) @intCast(std.mem.count(u8, stripped, "\n")) else 0;
-                if (chunk_sm) |*sm| if (module_mappings) |maps| {
-                    const region_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                    const endregion_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                    const moved = try mappingsAfterPrefix(&moved_mappings, allocator, maps, module_preamble_lines, code[0 .. code.len - stripped.len]);
+                if (chunk_sm) |*sm| if (module_mappings != null) {
+                    const marker_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                    try moved_mappings.replaceStart(code, code.len - stripped.len, "");
                     try parent.addModuleMappings(.{
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
                         .source = m.ownSource(),
-                        .maps = moved.maps,
+                        .maps = moved_mappings.items,
                         .module_names = module_names,
-                        .base_line = pm_mapping_base orelse (module_line.? - region_lines),
-                        .preamble_lines = moved.preamble_lines,
+                        .start = module_start,
                         .sources_content = options.sourcemap.sources_content,
-                        .indent_offset = false,
-                        .pre_lines = region_lines,
-                        .total_code_lines = stripped_lines,
-                        .post_lines = endregion_lines,
+                        .pre_lines = marker_lines,
+                        .total_code_lines = @intCast(std.mem.count(u8, stripped, "\n")),
+                        .post_lines = marker_lines,
                         .plugin_source_maps = m.plugin_source_maps,
                     });
                 };
@@ -3887,11 +3865,7 @@ fn emitChunksWithoutFacades(
                     // evaluation stays behind the registered initializer.
                     try pm_definition_code.appendSlice(allocator, stripped);
                 } else try chunk_output.appendSlice(allocator, stripped);
-                if (module_line) |*ml| ml.* += stripped_lines;
-                if (!options.minify_whitespace) {
-                    try definition_output.appendSlice(allocator, "//#endregion\n");
-                    if (module_line) |*ml| ml.* += 1;
-                }
+                if (!options.minify_whitespace) try definition_output.appendSlice(allocator, "//#endregion\n");
 
                 // dev+split per-module HMR code 수집 (RFC_LAZY_DEV_MODULE_HMR PR-1).
                 // 단일 번들(emitter.zig)과 *동일* 형식(wrapDevModuleCode)으로 모은다 — HMR
@@ -3910,9 +3884,7 @@ fn emitChunksWithoutFacades(
             batch_start = batch_end;
         }
         if (emit_top_level_rbm and !rbm_calls_emitted) {
-            const before_len = chunk_output.items.len;
             try appendRunBeforeMainCalls(&chunk_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
-            if (module_line) |*ml| ml.* += @intCast(std.mem.count(u8, chunk_output.items[before_len..], "\n"));
             rbm_calls_emitted = true;
         }
 
@@ -4526,7 +4498,7 @@ fn emitChunksWithoutFacades(
                         try @import("runtime/runtime_entry_guard_calls.zig").validatePlacement(graph, chunk_graph, invocation);
                         try @import("runtime/runtime_entry_guard_calls.zig").validate(graph, invocation);
                         const artifact = graph.getModule(invocation.module_index) orelse return error.InvalidGuardInvocation;
-                        const code = try parent.emitModule(allocator, artifact, options, linker, false, null, null, null, null, null, null, null, null, null) orelse return error.InvalidGuardInvocation;
+                        const code = try parent.emitModule(allocator, artifact, options, linker, false, null, null, null, null, null, null, null, null) orelse return error.InvalidGuardInvocation;
                         defer allocator.free(code);
                         try chunk_output.appendSlice(allocator, code);
                     } else try parent.appendGuardedModuleCall(&chunk_output, allocator, em, options, if (linker) |l| &l.rename_table else null);
@@ -4915,31 +4887,6 @@ pub fn extractLeadingDirectives(
     return code[last_directive_end..];
 }
 
-/// Where a module's mappings point once `prefix` is gone from the start of its
-/// code. A changed copy goes to `buffer`: the originals may belong to a cache.
-pub fn mappingsAfterPrefix(
-    buffer: *std.ArrayList(SourceMap.Mapping),
-    allocator: std.mem.Allocator,
-    maps: []const SourceMap.Mapping,
-    preamble_lines: u32,
-    prefix: []const u8,
-) !struct { maps: []const SourceMap.Mapping, preamble_lines: u32 } {
-    if (prefix.len == 0) return .{ .maps = maps, .preamble_lines = preamble_lines };
-    const lines: u32 = @intCast(std.mem.count(u8, prefix, "\n"));
-    if (preamble_lines > lines) return .{ .maps = maps, .preamble_lines = preamble_lines - lines };
-    const column = @import("../../../codegen/writer.zig").trailingColumn(prefix);
-    buffer.clearRetainingCapacity();
-    for (maps) |mapping| {
-        var moved = mapping;
-        const line = mapping.generated_line + preamble_lines;
-        if (line < lines or (line == lines and mapping.generated_column < column)) continue;
-        moved.generated_line = line - lines;
-        if (line == lines) moved.generated_column -= column;
-        try buffer.append(allocator, moved);
-    }
-    return .{ .maps = buffer.items, .preamble_lines = 0 };
-}
-
 /// The entry module whose `#!` line starts the file of `chunk`. With a public
 /// facade that file is the facade, and the chunk only holds the implementation.
 fn hashbangOwner(graph: *const ModuleGraph, chunk: *const Chunk, facades: []const PublicEntryFacade) ?*const Module {
@@ -5038,6 +4985,8 @@ fn rewriteDynamicImports(
     reg_ids: []const []const u8,
     linker: ?*const Linker,
     compiler_snippets: *std.ArrayListUnmanaged(*@import("compiler_output_program.zig").Program),
+    /// The mappings of `code`. They follow each rewrite.
+    moved: ?*text_moves.MovedMappings,
 ) !?[]const u8 {
     // 경로 정보나 출력 버퍼를 준비하기 전에 리라이트 대상부터 확인한다. 동적 import 가
     // 없거나 모두 이 청크에 없는 대상이면 호출자는 원본 코드를 그대로 쓸 수 있다.
@@ -5098,7 +5047,7 @@ fn rewriteDynamicImports(
             // 안 하면 정적 import 는 새 이름, 동적 import 는 옛 이름이 나가 한 번들에 두
             // 철자가 섞인다 (#4616).
             if (rec.external_specifier) |ext_name| {
-                if (try rewriteImportCallSpecifier(allocator, result, rec.specifier, ext_name)) |nr| {
+                if (try rewriteImportCallSpecifier(allocator, result, rec.specifier, ext_name, moved)) |nr| {
                     allocator.free(result);
                     result = nr;
                 }
@@ -5170,7 +5119,7 @@ fn rewriteDynamicImports(
             };
             defer allocator.free(replacement_expr);
 
-            const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr);
+            const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr, moved);
             if (new_result_opt) |new_result| {
                 allocator.free(result);
                 result = new_result;
@@ -5199,7 +5148,7 @@ fn rewriteDynamicImports(
         if (from_data) {
             const bare = try std.fmt.allocPrint(allocator, "import(\"{s}\")", .{rec.specifier});
             defer allocator.free(bare);
-            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, bare)) |new_result| {
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, bare, moved)) |new_result| {
                 allocator.free(result);
                 result = new_result;
             }
@@ -5238,7 +5187,7 @@ fn rewriteDynamicImports(
             const target_id = reg_ids[@backingInt(target_chunk_idx)]; // borrow
             const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return __zntc_require(\"{s}\"){s}}})", .{ stem_buf.items, target_id, unwrap });
             defer allocator.free(wrapper);
-            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper)) |new_result| {
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
                 allocator.free(result);
                 result = new_result;
             }
@@ -5306,7 +5255,7 @@ fn rewriteDynamicImports(
             defer allocator.free(callback);
             const suffix = try std.fmt.allocPrint(allocator, ".then({s})", .{callback});
             defer allocator.free(suffix);
-            const updated = (try rewriteImportCallAppendSuffix(allocator, result, rec.specifier, replacement, suffix)) orelse return error.InvalidDynamicNamespaceCallsite;
+            const updated = (try rewriteImportCallAppendSuffix(allocator, result, rec.specifier, replacement, suffix, moved)) orelse return error.InvalidDynamicNamespaceCallsite;
             compiler_snippets.append(allocator, program) catch |err| {
                 allocator.free(updated);
                 return err;
@@ -5323,7 +5272,7 @@ fn rewriteDynamicImports(
             defer allocator.free(inner_req);
             const wrapper = try thenOf(allocator, inner_req, !emit_options.unsupported.arrow);
             defer allocator.free(wrapper);
-            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper)) |new_result| {
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
                 allocator.free(result);
                 result = new_result;
             }
@@ -5355,6 +5304,7 @@ fn rewriteDynamicImports(
                 rec.specifier,
                 replacement,
                 suffix,
+                moved,
             )) |new_result| {
                 allocator.free(result);
                 result = new_result;
@@ -5376,6 +5326,7 @@ fn rewriteDynamicImports(
                 rec.specifier,
                 replacement,
                 ".then((m)=>m.default)",
+                moved,
             )) |new_result| {
                 allocator.free(result);
                 result = new_result;
@@ -5388,7 +5339,7 @@ fn rewriteDynamicImports(
         if (from_data) {
             const call = try std.fmt.allocPrint(allocator, "import(\"{s}\")", .{replacement});
             defer allocator.free(call);
-            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, call)) |new_result| {
+            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, call, moved)) |new_result| {
                 allocator.free(result);
                 result = new_result;
             }
@@ -5396,7 +5347,7 @@ fn rewriteDynamicImports(
         }
 
         // 실제 `import("specifier")` 호출 안의 specifier 만 교체 (prefix 충돌/문자열 리터럴 회피).
-        if (try rewriteImportSpecifier(allocator, result, rec.specifier, replacement)) |new_result| {
+        if (try rewriteImportSpecifier(allocator, result, rec.specifier, replacement, moved)) |new_result| {
             allocator.free(result);
             result = new_result;
         }
@@ -5484,6 +5435,8 @@ pub fn rewriteDynamicImportsSingleFile(
     linker: ?*const Linker,
     minify: bool,
     arrow: bool,
+    /// The mappings of `code`. They follow each rewrite.
+    moved: ?*text_moves.MovedMappings,
 ) ![]const u8 {
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
     if (module.import_records.len == 0) return try allocator.dupe(u8, code);
@@ -5508,7 +5461,7 @@ pub fn rewriteDynamicImportsSingleFile(
         if (rec.resolved == .none) {
             // #4616: external alias — 호출 전체가 아니라 지정자 문자열만 바꾼다.
             if (rec.external_specifier) |ext_name| {
-                if (try rewriteImportCallSpecifier(allocator, result, rec.specifier, ext_name)) |nr| {
+                if (try rewriteImportCallSpecifier(allocator, result, rec.specifier, ext_name, moved)) |nr| {
                     allocator.free(result);
                     result = nr;
                 }
@@ -5520,7 +5473,7 @@ pub fn rewriteDynamicImportsSingleFile(
             // 않는 fallback callback 안의 `import()` 도 문법 에러가 되므로, Metro처럼
             // 런타임 실패 표현으로 낮춰 파서 통과를 보장한다.
             const replacement_expr = "Promise.reject(new Error(\"Dynamic import is not available in this React Native bundle\"))";
-            const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr);
+            const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr, moved);
             if (new_result_opt) |new_result| {
                 allocator.free(result);
                 result = new_result;
@@ -5537,7 +5490,7 @@ pub fn rewriteDynamicImportsSingleFile(
         };
         defer allocator.free(replacement_expr);
 
-        const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr);
+        const new_result_opt = try rewriteImportCallToWrapper(allocator, result, rec.specifier, replacement_expr, moved);
         if (new_result_opt) |new_result| {
             allocator.free(result);
             result = new_result;
@@ -5698,6 +5651,7 @@ fn rewriteImportCallAppendSuffix(
     specifier: []const u8,
     replacement: []const u8,
     suffix: []const u8,
+    moved: ?*text_moves.MovedMappings,
 ) !?[]u8 {
     if (specifier.len == 0) return null;
     var out: std.ArrayList(u8) = .empty;
@@ -5713,9 +5667,14 @@ fn rewriteImportCallAppendSuffix(
         };
         if (close) |c| {
             const call_end = importCallEndFrom(code, c) orelse {
+                if (moved) |maps| maps.edits.clear();
                 out.deinit(allocator);
                 return null; // 균형 파괴 — 폴백
             };
+            if (moved) |maps| {
+                try maps.replace(code, pos, specifier.len, replacement);
+                try maps.replace(code, call_end + 1, 0, suffix);
+            }
             try out.appendSlice(allocator, code[i..pos]);
             try out.appendSlice(allocator, replacement);
             try out.appendSlice(allocator, code[pos + specifier.len .. call_end + 1]);
@@ -5732,6 +5691,7 @@ fn rewriteImportCallAppendSuffix(
         out.deinit(allocator);
         return null;
     }
+    if (moved) |maps| try maps.apply();
     try out.appendSlice(allocator, code[i..]);
     return try out.toOwnedSlice(allocator);
 }
@@ -5770,6 +5730,7 @@ fn rewriteImportCallToWrapper(
     code: []const u8,
     specifier: []const u8,
     replacement: []const u8,
+    moved: ?*text_moves.MovedMappings,
 ) !?[]u8 {
     if (specifier.len == 0) return null;
     var output: std.ArrayListUnmanaged(u8) = .empty;
@@ -5781,6 +5742,7 @@ fn rewriteImportCallToWrapper(
         scan = position + specifier.len;
         const span = importCallSpanAt(code, position, specifier.len) orelse continue;
         if (span.call_start < copied) continue;
+        if (moved) |maps| try maps.replace(code, span.call_start, span.call_end - span.call_start, replacement);
         try output.appendSlice(allocator, code[copied..span.call_start]);
         try output.appendSlice(allocator, replacement);
         copied = span.call_end;
@@ -5788,6 +5750,7 @@ fn rewriteImportCallToWrapper(
         changed = true;
     }
     if (!changed) return null;
+    if (moved) |maps| try maps.apply();
     try output.appendSlice(allocator, code[copied..]);
     return try output.toOwnedSlice(allocator);
 }
@@ -5804,6 +5767,7 @@ fn rewriteImportCallSpecifier(
     code: []const u8,
     specifier: []const u8,
     new_spec: []const u8,
+    moved: ?*text_moves.MovedMappings,
 ) !?[]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -5813,6 +5777,7 @@ fn rewriteImportCallSpecifier(
         const rel = std.mem.indexOf(u8, code[scan..], specifier) orelse break;
         const pos = scan + rel;
         if (importSpecifierCloseAt(code, pos, specifier.len) != null) {
+            if (moved) |maps| try maps.replace(code, pos, specifier.len, new_spec);
             try out.appendSlice(allocator, code[scan..pos]);
             try out.appendSlice(allocator, new_spec);
             scan = pos + specifier.len;
@@ -5826,6 +5791,7 @@ fn rewriteImportCallSpecifier(
         out.deinit(allocator);
         return null;
     }
+    if (moved) |maps| try maps.apply();
     try out.appendSlice(allocator, code[scan..]);
     return try out.toOwnedSlice(allocator);
 }
@@ -5895,6 +5861,7 @@ fn rewriteImportSpecifier(
     code: []const u8,
     specifier: []const u8,
     replacement: []const u8,
+    moved: ?*text_moves.MovedMappings,
 ) !?[]u8 {
     if (specifier.len == 0) return null;
     var out: std.ArrayList(u8) = .empty;
@@ -5909,6 +5876,7 @@ fn rewriteImportSpecifier(
         else
             false;
         if (is_call) {
+            if (moved) |maps| try maps.replace(code, pos, specifier.len, replacement);
             try out.appendSlice(allocator, code[i..pos]);
             try out.appendSlice(allocator, replacement);
             i = pos + specifier.len;
@@ -5923,6 +5891,7 @@ fn rewriteImportSpecifier(
         out.deinit(allocator);
         return null;
     }
+    if (moved) |maps| try maps.apply();
     try out.appendSlice(allocator, code[i..]);
     return try out.toOwnedSlice(allocator);
 }
@@ -6051,14 +6020,19 @@ fn resolveContentHashes(
     // 동형.
     const ph_total = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
     const infos_init = infos[0..out_idx];
+    // A hash is shorter than its placeholder, so what follows on the line moves.
+    var edits: text_moves.TextEdits = .{};
+    defer edits.deinit(allocator);
     for (outputs) |*out| {
         // contents: 모든 placeholder를 한 번의 스캔으로 치환
-        const new_contents = try replaceAllPlaceholders(allocator, out.contents, infos_init, ph_total);
+        edits.clear();
+        const new_contents = try replaceAllPlaceholders(allocator, out.contents, infos_init, ph_total, if (out.sourcemap_builder != null) &edits else null);
         allocator.free(out.contents);
         out.contents = new_contents;
+        if (out.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
 
         // path도 동일하게 치환
-        const new_path = try replaceAllPlaceholders(allocator, out.path, infos_init, ph_total);
+        const new_path = try replaceAllPlaceholders(allocator, out.path, infos_init, ph_total, null);
         allocator.free(out.path);
         out.path = new_path;
 
@@ -6459,7 +6433,7 @@ pub fn contentHash(content: []const u8, buf: *[HASH_PLACEHOLDER_LEN]u8) void {
 
 /// 모든 placeholder를 단일패스로 치환한다.
 /// input을 1회 스캔하면서 "\x00ZH" prefix를 만나면 infos에서 매칭하여 real_hash로 치환.
-fn replaceAllPlaceholders(allocator: std.mem.Allocator, input: []const u8, infos: []const PlaceholderInfo, ph_total: usize) ![]const u8 {
+fn replaceAllPlaceholders(allocator: std.mem.Allocator, input: []const u8, infos: []const PlaceholderInfo, ph_total: usize, edits: ?*text_moves.TextEdits) ![]const u8 {
     // placeholder가 있는지 빠르게 확인 (없으면 복사만)
     if (std.mem.indexOf(u8, input, HASH_PLACEHOLDER_PREFIX) == null) {
         return try allocator.dupe(u8, input);
@@ -6478,6 +6452,7 @@ fn replaceAllPlaceholders(allocator: std.mem.Allocator, input: []const u8, infos
             var found = false;
             for (infos) |info| {
                 if (std.mem.eql(u8, ph_bytes, &info.placeholder)) {
+                    if (edits) |list| try list.replace(allocator, input, i, ph_total, &info.real_hash);
                     try result.appendSlice(allocator, &info.real_hash);
                     found = true;
                     break;
@@ -7453,31 +7428,31 @@ test "rewriteImportSpecifier: prefix 충돌·문자열 리터럴·다중 occurre
 
     // prefix 충돌: "./x" 가 "./xyz" 의 prefix — import("./xyz") 는 보존돼야 한다.
     {
-        const r = (try rewriteImportSpecifier(a, "import(\"./x\");import(\"./xyz\");", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import(\"./x\");import(\"./xyz\");", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import(\"./X\");import(\"./xyz\");", r);
     }
     // 문자열 리터럴 내 specifier 는 건드리지 않고 실제 import 만 교체.
     {
-        const r = (try rewriteImportSpecifier(a, "const s=\"./x here\";import(\"./x\");", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "const s=\"./x here\";import(\"./x\");", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("const s=\"./x here\";import(\"./X\");", r);
     }
     // 다중 occurrence 모두 교체.
     {
-        const r = (try rewriteImportSpecifier(a, "import(\"./x\");import(\"./x\");", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import(\"./x\");import(\"./x\");", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import(\"./X\");import(\"./X\");", r);
     }
     // single-quote opener.
     {
-        const r = (try rewriteImportSpecifier(a, "import('./x')", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import('./x')", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import('./X')", r);
     }
     // 실제 import 호출이 없으면 null.
     {
-        try std.testing.expect((try rewriteImportSpecifier(a, "const s=\"./x\";", "./x", "./X")) == null);
+        try std.testing.expect((try rewriteImportSpecifier(a, "const s=\"./x\";", "./x", "./X", null)) == null);
     }
 }
 
@@ -7486,25 +7461,25 @@ test "rewriteImportSpecifier: import attributes specifier 교체 + 인자 보존
 
     // codegen 비-minify: 닫는 quote 뒤가 `,` — specifier 만 바꾸고 attributes 인자 보존.
     {
-        const r = (try rewriteImportSpecifier(a, "import(\"./x\", { with: { type: \"json\" } })", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import(\"./x\", { with: { type: \"json\" } })", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import(\"./X\", { with: { type: \"json\" } })", r);
     }
     // codegen minify(공백 없음) + single quote.
     {
-        const r = (try rewriteImportSpecifier(a, "import('./x',{with:{type:'json'}})", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import('./x',{with:{type:'json'}})", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import('./X',{with:{type:'json'}})", r);
     }
     // attributes object 안에 specifier 텍스트가 또 있어도(문자열 리터럴) 진짜 호출만 교체.
     {
-        const r = (try rewriteImportSpecifier(a, "import(\"./x\", { with: { src: \"./x\" } })", "./x", "./X")).?;
+        const r = (try rewriteImportSpecifier(a, "import(\"./x\", { with: { src: \"./x\" } })", "./x", "./X", null)).?;
         defer a.free(r);
         try std.testing.expectEqualStrings("import(\"./X\", { with: { src: \"./x\" } })", r);
     }
     // attributes 가 있어도 prefix 충돌은 닫는 quote 불일치로 skip(null).
     {
-        try std.testing.expect((try rewriteImportSpecifier(a, "import(\"./xyz\", { with: {} })", "./x", "./X")) == null);
+        try std.testing.expect((try rewriteImportSpecifier(a, "import(\"./xyz\", { with: {} })", "./x", "./X", null)) == null);
     }
 }
 
@@ -7519,7 +7494,7 @@ test "import() 전체를 바꿀 때 문자열만 적은 옵션은 버리고 계�
     for (literal) |call| {
         const code = try std.fmt.allocPrint(a, "f({s}).y", .{call});
         defer a.free(code);
-        const actual = (try rewriteImportCallToWrapper(a, code, "./x", "X")).?;
+        const actual = (try rewriteImportCallToWrapper(a, code, "./x", "X", null)).?;
         defer a.free(actual);
         try std.testing.expectEqualStrings("f(X).y", actual);
     }
@@ -7531,7 +7506,7 @@ test "import() 전체를 바꿀 때 문자열만 적은 옵션은 버리고 계�
         "import(\"./x\", { ...options })",
         "import(\"./x\", { get with() { return {} } })",
     };
-    for (computed) |code| try std.testing.expect(try rewriteImportCallToWrapper(a, code, "./x", "X") == null);
+    for (computed) |code| try std.testing.expect(try rewriteImportCallToWrapper(a, code, "./x", "X", null) == null);
 }
 
 test "preserved output paths agree for virtual providers and nested source modules" {

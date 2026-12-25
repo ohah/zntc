@@ -1,0 +1,135 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { SourceMap } from 'node:module';
+import { basename, join } from 'node:path';
+import { createFixture, runZntcInDir } from './helpers';
+
+// Every `mark-…` string is written once. In each output its place must lead back to it, also
+// where many modules share a line.
+const files: Record<string, string> = {
+  'entry.ts': `"use client";
+import { first } from './first';
+import { second } from './second';
+import cjs from './one.cjs';
+import * as other from './two.cjs';
+import './asset';
+
+console.log('mark-entry', first('mark-first-argument'), second(), cjs.one(), other.two);
+import('./lazy').then((lazy) => console.log('mark-after-lazy', lazy.value));
+import('./late.cjs').then(
+  (late) => console.log('mark-after-late', late.default),
+  () => console.log('mark-late-failed'),
+);
+export const exported = 'mark-exported';
+`,
+  'first.ts': `// 한글 주석 😀
+import { shared } from './shared';
+export function first(name: string): string {
+  return shared('mark-first-😀', name) + 'mark-first-end';
+}
+console.log('mark-first-effect');
+`,
+  'second.ts': `import { shared } from './shared';
+export const second = () => shared('mark-second', \`\${'mark-second-template'}
+  \${'mark-second-line'}\`);
+console.log('mark-second-effect');
+`,
+  'shared.ts': `let count = 0;
+export const shared = (text: string, name: string) => {
+  count++;
+  return text + 'mark-shared' + name + count;
+};
+`,
+  'one.cjs': `const two = require('./two.cjs');
+exports.one = function () {
+  return 'mark-one' + two.two;
+};
+`,
+  'two.cjs': `exports.two = 'mark-two';
+function unused() {
+  return arguments.length;
+}
+exports.count = unused('mark-two-argument');
+`,
+  'asset.ts': `import { shared } from './shared';
+console.log(shared('mark-asset', 'x'));
+export {};
+`,
+  'lazy.ts': `import { shared } from './shared';
+import cjs from './one.cjs';
+export function inner() {
+  return 'mark-lazy-inner';
+}
+export const value = shared('mark-lazy', inner() + cjs.one());
+`,
+  'late.cjs': `module.exports = 'mark-late';
+`,
+};
+
+let dir: string;
+let cleanup: () => Promise<void>;
+beforeEach(async () => {
+  ({ dir, cleanup } = await createFixture(files));
+});
+afterEach(() => cleanup());
+
+function wrongPlaces(file: string, marks: Map<string, number>): string[] {
+  const map = new SourceMap(JSON.parse(readFileSync(`${file}.map`, 'utf8')));
+  const wrong: string[] = [];
+  readFileSync(file, 'utf8')
+    .split('\n')
+    .forEach((code, line) => {
+      for (const { 0: found, 2: mark, index } of code.matchAll(/(["'`])(mark-[^"'`]+)\1/gu)) {
+        marks.set(mark, (marks.get(mark) ?? 0) + 1);
+        const { originalSource, originalLine, originalColumn } = map.findEntry(line, index);
+        const source = files[basename(originalSource ?? '')]?.split('\n')[originalLine] ?? '';
+        if (!source.slice(originalColumn).startsWith(`'${mark}'`))
+          wrong.push(
+            `${basename(file)}:${line + 1}:${index} ${found} -> ${originalSource}:${originalLine + 1}:${originalColumn}`,
+          );
+      }
+    });
+  return wrong;
+}
+
+describe('source maps lead to the exact place of a text', () => {
+  const single = ['-o', 'out/entry.js'];
+  const split = ['--splitting', '--outdir', 'out'];
+  for (const [name, args] of Object.entries({
+    'one line per statement': single,
+    minified: ['--minify', ...single],
+    'minified CommonJS': ['--minify', '--format=cjs', '--platform=node', ...single],
+    'minified ES module': ['--minify', '--format=esm', ...single],
+    'minified for ES5': ['--minify', '--target=es5', ...single],
+    'minified after a banner': ['--minify', '--banner:js=/* 가 */ var banner;', ...single],
+    'minified with a line limit': ['--minify', '--line-limit=80', ...single],
+    chunks: ['--format=esm', ...split],
+    'minified chunks': ['--minify', '--format=esm', ...split],
+    'minified CommonJS chunks': ['--minify', '--format=cjs', '--platform=node', ...split],
+    'minified script chunks': ['--minify', '--format=iife', ...split],
+    'one file per module': ['--minify', '--format=esm', '--preserve-modules', '--outdir', 'out'],
+    'one CommonJS file per module': [
+      '--minify',
+      '--format=cjs',
+      '--platform=node',
+      '--preserve-modules',
+      '--outdir',
+      'out',
+    ],
+  })) {
+    test(name, async () => {
+      const build = await runZntcInDir(dir, ['--bundle', 'entry.ts', '--sourcemap', ...args]);
+      expect(build.exitCode, build.stderr).toBe(0);
+      const marks = new Map<string, number>();
+      const outputs = readdirSync(join(dir, 'out'), { recursive: true, encoding: 'utf8' });
+      const wrong = outputs
+        .filter((file) => file.endsWith('.js'))
+        .flatMap((file) => wrongPlaces(join(dir, 'out', file), marks));
+      expect(wrong).toEqual([]);
+      const written = Object.values(files)
+        .join('')
+        .match(/'mark-[^']+'/gu)!;
+      expect([...marks.keys()].sort()).toEqual(written.map((mark) => mark.slice(1, -1)).sort());
+    });
+  }
+});

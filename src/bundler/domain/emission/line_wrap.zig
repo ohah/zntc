@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const utf16Units = @import("../../../codegen/writer.zig").utf16Units;
 
 pub const WrapBreak = struct {
     line: u32,
@@ -69,7 +70,7 @@ pub fn wrapLineLimit(
 
         const line_before = original_line;
         const col_before = original_col;
-        original_col += 1;
+        original_col += utf16Units(c);
         wrapped_col += 1;
 
         try pending.append(allocator, c);

@@ -151,8 +151,12 @@ describe('CLI: files of a React Native bundle', () => {
     );
     put('src/boom.js', "\n\nexports.boom = () => {\n  throw new Error('from the source');\n};\n");
     put(
+      'src/caller.js',
+      "import { boom } from './boom';\nexport function call() {\n  return [boom()];\n}\n",
+    );
+    put(
       'boom.js',
-      "print('hello'); try { require('./src/boom').boom(); } catch (e) { print(e.stack); }",
+      "print('hello');\ntry { require('./src/caller').call(); } catch (e) { print(e.stack); }",
     );
     const out = join(dir, 'hbc');
     const { exitCode, stderr } = runCli(
@@ -161,6 +165,7 @@ describe('CLI: files of a React Native bundle', () => {
         'boom.js',
         '--platform=react-native',
         '--rn-platform=ios',
+        '--minify',
         '--hermes-bytecode',
       ].concat([
         '--sourcemap-debug-ids',
@@ -174,17 +179,19 @@ describe('CLI: files of a React Native bundle', () => {
     expect(exitCode).toBe(0);
 
     const result = spawnSync(join(hermes, 'hermes'), ['-b', join(out, 'main.jsbundle')]);
-    const [hello, message, frame] = result.stdout.toString().split('\n');
+    const [hello, message, ...frames] = result.stdout.toString().split('\n');
     expect([hello, message]).toEqual(['hello', 'Error: from the source']);
-    const address = Number(/address at .*:1:(\d+)\)/.exec(frame!)?.[1]);
+    const addresses = frames.slice(0, 3).map((frame) => /address at .*:1:(\d+)\)/.exec(frame)?.[1]);
     const mapFile = join(out, 'app.map');
     const { stdout } = runNodeEval(
       `const { SourceMap } = require('node:module');
       const map = new SourceMap(JSON.parse(require('node:fs').readFileSync(${JSON.stringify(mapFile)}, 'utf8')));
-      const { originalSource, originalLine } = map.findEntry(0, ${address - 1});
-      console.log(originalSource.split('/').slice(-2).join('/') + ':' + (originalLine + 1));`,
+      for (const address of ${JSON.stringify(addresses)}) {
+        const { originalSource, originalLine } = map.findEntry(0, address - 1);
+        console.log(originalSource.split('/').at(-1) + ':' + (originalLine + 1));
+      }`,
     );
-    expect(stdout.trim()).toBe('src/boom.js:4');
+    expect(stdout.trim().split('\n')).toEqual(['boom.js:4', 'caller.js:3', 'boom.js:2']);
     expect(JSON.parse(readFileSync(mapFile, 'utf8')).debugId).toMatch(/^[0-9a-f-]{36}$/);
   });
 

@@ -14,14 +14,12 @@ pub const CompiledModule = struct {
     code: ?[]const u8 = null,
     /// 이 모듈이 요구하는 런타임 헬퍼 집합.
     helpers: RuntimeHelpers = .{},
-    /// codegen 이 생성한 매핑 (bundle SourceMap 빌더에 병합).
+    /// `code` 의 매핑 (bundle SourceMap 빌더에 병합).
     mappings: ?[]const SourceMap.Mapping = null,
     /// codegen builder 의 names 배열 (mangler rename 발생 시 원본 식별자 이름).
     /// `mappings[i].name_index` 가 가리키는 module-local 인덱스. bundle 머지 시
     /// chunk builder 로 옮길 때 chunk-global 인덱스로 재매핑.
     names: []const []const u8 = &.{},
-    /// preamble/래퍼 헤더로 codegen 매핑과 어긋나는 줄 수.
-    preamble_lines: u32 = 0,
     /// per-source function map JSON. null = 비활성/함수 없음.
     fn_map_json: ?[]const u8 = null,
     /// entry 모듈의 추가 top-level chain. runBeforeMain은 Metro와 같은 순서를 위해
@@ -103,7 +101,6 @@ pub const CompiledModule = struct {
             .helpers = self.helpers,
             .mappings = mappings,
             .names = names,
-            .preamble_lines = self.preamble_lines,
             .fn_map_json = fn_map,
             .entry_chain = ec,
             .shared_ns_decls = shared,

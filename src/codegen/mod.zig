@@ -24,6 +24,7 @@ pub const FunctionMapBuilder = function_map.FunctionMapBuilder;
 pub const mangler = @import("mangler.zig");
 pub const unified_mangler = @import("unified_mangler.zig");
 pub const precedence = @import("precedence.zig");
+pub const text_moves = @import("text_moves.zig");
 
 test {
     _ = codegen;
@@ -35,6 +36,7 @@ test {
     _ = mangler;
     _ = unified_mangler;
     _ = precedence;
+    _ = text_moves;
 
     // test files
     _ = @import("codegen_test.zig");

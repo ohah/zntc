@@ -6,6 +6,7 @@ const std = @import("std");
 const Module = @import("../graph/module.zig").Module;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
 const source_map_trace = @import("../../../codegen/source_map_trace.zig");
+const TextPosition = @import("../../../codegen/text_moves.zig").TextPosition;
 
 /// `addModuleMappings` 입력. caller 가 named field 로 채워 호출 site 가 self-documenting.
 /// `plugin_source_maps` 가 비어 있으면 identity 매핑, 아니면 plugin source map chain 을 trace.
@@ -13,16 +14,15 @@ pub const ModuleMappingArgs = struct {
     sm: *SourceMap.SourceMapBuilder,
     module_id: []const u8,
     source: []const u8,
+    /// Mappings of the module's code, from its start to its end.
     maps: []const SourceMap.Mapping,
     /// codegen builder 의 names 슬라이스. mapping.name_index 가 가리키는 식별자
     /// 원본 이름들 — chunk builder 로 옮길 때 module-local 인덱스를 chunk-global
     /// 인덱스로 재매핑.
     module_names: []const []const u8 = &.{},
-    base_line: u32,
-    preamble_lines: u32,
+    /// Where the module's text starts, its marker lines included.
+    start: TextPosition,
     sources_content: bool,
-    /// dev 모드에서 tab 들여쓰기 보정이 필요하면 true
-    indent_offset: bool,
     /// module wrapper 전 boilerplate line 수 (e.g. //#region, default 0)
     pre_lines: u32,
     /// wrap 적용 후 code 의 전체 \n 갯수
@@ -31,20 +31,23 @@ pub const ModuleMappingArgs = struct {
     post_lines: u32,
     /// plugin load/transform 이 반환한 Source Map V3 JSON chain. 비어 있으면 identity.
     plugin_source_maps: []const []const u8 = &.{},
+
+    fn codeStart(self: ModuleMappingArgs) TextPosition {
+        return if (self.pre_lines == 0) self.start else .{ .line = self.start.line + self.pre_lines };
+    }
 };
 
 /// 모듈의 소스맵 매핑을 번들 레벨 SourceMapBuilder에 추가한다.
-/// sourcesContent 등록 + preamble/wrapper 오프셋 반영 + module 영역 안의
+/// sourcesContent 등록 + 모듈 시작 위치 반영 + module 영역 안의
 /// 매핑 누락 line (region/endregion marker, wrapper closing brace, 그리고
 /// codegen body 내부의 mapping 없는 줄 = blank line / 다행 statement 의 중간
 /// 줄 / esm_wrap merge 후 빈 줄 등) 을 직전 source line 으로 채움 (#2648, #2651).
 ///
 /// **bundle 의 module 영역 layout**:
 /// ```
-/// [base_line]
+/// [start]
 ///   pre_lines (예: //#region <basename>\n) — 미매핑 시 first source line 으로
-///   preamble_lines (wrap 의 prefix — module wrapper 의 var X = __commonJS({...)
-///   code_lines (codegen mapping + 내부 gap fill — body + closing brace)
+///   code_lines (wrapper 머리 + codegen mapping + 내부 gap fill — body + closing brace)
 ///   post_lines (예: //#endregion\n) — 미매핑 시 last source line 으로
 /// ```
 ///
@@ -77,13 +80,25 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     var i: u32 = 0;
     while (i < args.pre_lines) : (i += 1) {
         try args.sm.addMapping(.{
-            .generated_line = args.base_line + i,
-            .generated_column = 0,
+            .generated_line = args.start.line + i,
+            .generated_column = if (i == 0) args.start.column else 0,
             .source_index = first.source_idx,
             .original_line = first.line,
             .original_column = 0,
         });
     }
+
+    // The text before the first mapping, such as a wrapper, is the module's too. Without
+    // a mapping of its own it would count to the module before it on the same line.
+    const code_start = args.codeStart();
+    const starts_late = args.maps[0].generated_line != 0 or args.maps[0].generated_column != 0;
+    if (starts_late) try args.sm.addMapping(.{
+        .generated_line = code_start.line,
+        .generated_column = code_start.column,
+        .source_index = first.source_idx,
+        .original_line = first.line,
+        .original_column = 0,
+    });
 
     // body 영역 single-pass: maps 의 mapping 을 정렬 순서로 emit + 매핑 없는
     // 줄은 직전 줄의 orig 로 채움. generated_line 단조 증가 보장 → builder 의
@@ -92,14 +107,14 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     var maps_idx: usize = 0;
     var line: u32 = 0;
     while (line < args.total_code_lines) : (line += 1) {
-        var line_had_mapping = false;
+        var line_had_mapping = line == 0 and starts_late;
         while (maps_idx < args.maps.len and args.maps[maps_idx].generated_line == line) : (maps_idx += 1) {
             last = try emitResolvedMapping(args, &resolver, args.maps[maps_idx]);
             line_had_mapping = true;
         }
         if (!line_had_mapping) {
             try args.sm.addMapping(.{
-                .generated_line = args.base_line + args.pre_lines + args.preamble_lines + line,
+                .generated_line = code_start.line + line,
                 .generated_column = 0,
                 .source_index = last.source_idx,
                 .original_line = last.line,
@@ -118,7 +133,7 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     i = 0;
     while (i < args.post_lines) : (i += 1) {
         try args.sm.addMapping(.{
-            .generated_line = args.base_line + args.pre_lines + args.preamble_lines + args.total_code_lines + i,
+            .generated_line = code_start.line + args.total_code_lines + i,
             .generated_column = 0,
             .source_index = last.source_idx,
             .original_line = last.line,
@@ -151,12 +166,10 @@ inline fn emitResolvedMapping(
         if (local >= args.module_names.len) break :blk null;
         break :blk try args.sm.addName(args.module_names[local]);
     };
+    const placed = args.codeStart().place(m);
     try args.sm.addMapping(.{
-        .generated_line = args.base_line + args.pre_lines + args.preamble_lines + m.generated_line,
-        .generated_column = if (args.indent_offset and m.generated_line != 0)
-            m.generated_column + 1
-        else
-            m.generated_column,
+        .generated_line = placed.generated_line,
+        .generated_column = placed.generated_column,
         .source_index = r.source_idx,
         .original_line = r.line,
         .original_column = r.column,
@@ -316,10 +329,8 @@ test "addModuleMappings: codegen body 의 내부 빈 줄 (gap) 도 직전 orig �
         .module_id = "src/foo.ts",
         .source = "// dummy source",
         .maps = &maps,
-        .base_line = 100,
-        .preamble_lines = 0,
+        .start = .{ .line = 100 },
         .sources_content = false,
-        .indent_offset = false,
         .pre_lines = 0,
         .total_code_lines = 6,
         .post_lines = 0,
@@ -354,10 +365,8 @@ test "addModuleMappings: 첫 매핑 이전의 wrap header 줄들도 first_orig �
         .module_id = "src/foo.ts",
         .source = "",
         .maps = &maps,
-        .base_line = 0,
-        .preamble_lines = 0,
+        .start = .{ .line = 0 },
         .sources_content = false,
-        .indent_offset = false,
         .pre_lines = 0,
         .total_code_lines = 4, // wrap header 2 + body 2
         .post_lines = 0,
@@ -388,10 +397,8 @@ test "addModuleMappings: tail (마지막 mapping 이후 wrap closing brace) 영�
         .module_id = "src/foo.ts",
         .source = "",
         .maps = &maps,
-        .base_line = 0,
-        .preamble_lines = 0,
+        .start = .{ .line = 0 },
         .sources_content = false,
-        .indent_offset = false,
         .pre_lines = 0,
         .total_code_lines = 4,
         .post_lines = 0,
@@ -426,10 +433,8 @@ test "addModuleMappings: pre/post (region/endregion marker) + 내부 gap 동시 
         .module_id = "src/foo.ts",
         .source = "",
         .maps = &maps,
-        .base_line = 0,
-        .preamble_lines = 0,
+        .start = .{ .line = 0 },
         .sources_content = false,
-        .indent_offset = false,
         .pre_lines = 1, // region marker
         .total_code_lines = 3, // body
         .post_lines = 1, // endregion marker
@@ -461,10 +466,8 @@ test "addModuleMappings: maps 가 비어있으면 아무 mapping 도 추가 안 
         .module_id = "src/foo.ts",
         .source = "",
         .maps = &.{}, // empty maps
-        .base_line = 0,
-        .preamble_lines = 0,
+        .start = .{ .line = 0 },
         .sources_content = false,
-        .indent_offset = false,
         .pre_lines = 1,
         .total_code_lines = 5,
         .post_lines = 1,

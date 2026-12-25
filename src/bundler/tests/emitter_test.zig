@@ -4085,15 +4085,15 @@ test "emitter: static initializer omission requires matching typed module error"
     const Span = @import("../../lexer/token.zig").Span;
     // Same code at another path does not describe this module's failure.
     result.graph.addDiag(.static_initializer_dynamic_scope, .@"error", "different.js", Span.EMPTY, .parse, "different module", null);
-    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     // Same path and code at warning level is also insufficient.
     result.graph.addDiag(.static_initializer_dynamic_scope, .warning, module.path, Span.EMPTY, .parse, "warning only", null);
-    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     // An unrelated typed error at this path must not swallow the actual error.
     result.graph.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "other error", null);
-    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.StaticInitializerDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     result.graph.addDiag(.static_initializer_dynamic_scope, .@"error", module.path, Span.EMPTY, .parse, "already diagnosed", null);
-    const output = try emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null);
+    const output = try emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null);
     try std.testing.expect(output == null);
     try std.testing.expectEqual(@as(usize, 4), result.graph.diagnostics.items.len);
     try std.testing.expectEqual(types.BundlerDiagnostic.ErrorCode.static_initializer_dynamic_scope, result.graph.diagnostics.items[3].code);
@@ -4116,15 +4116,15 @@ test "emitter: retained private capture omission requires matching typed module 
     const Span = @import("../../lexer/token.zig").Span;
     // Same code at another path does not describe this module's failure.
     result.graph.addDiag(.arrow_private_dynamic_scope, .@"error", "different.js", Span.EMPTY, .parse, "different module", null);
-    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     // Same path and code at warning level is also insufficient.
     result.graph.addDiag(.arrow_private_dynamic_scope, .warning, module.path, Span.EMPTY, .parse, "warning only", null);
-    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     // An unrelated typed error at this path must not swallow the actual error.
     result.graph.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "other error", null);
-    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null));
+    try std.testing.expectError(error.ArrowPrivateDynamicScope, emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null));
     result.graph.addDiag(.arrow_private_dynamic_scope, .@"error", module.path, Span.EMPTY, .parse, "already diagnosed", null);
-    const output = try emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null, null);
+    const output = try emitter.emitModule(std.testing.allocator, module, &options, &linker, true, null, null, null, null, null, null, null, null);
     try std.testing.expect(output == null);
     try std.testing.expectEqual(@as(usize, 4), result.graph.diagnostics.items.len);
     try std.testing.expectEqual(types.BundlerDiagnostic.ErrorCode.arrow_private_dynamic_scope, result.graph.diagnostics.items[3].code);
