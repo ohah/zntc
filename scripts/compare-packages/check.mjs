@@ -1,0 +1,193 @@
+// What scripts/compare-packages.mjs builds, how it runs an output and when an output is right. No
+// part of it knows a bundler, so that others can be measured in the same way.
+
+import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+
+/** How an entry loads the package. */
+export const KINDS = ['static', 'dynamic', 'require'];
+
+export function allModes() {
+  const all = [];
+  for (const platform of ['browser', 'node']) {
+    for (const minify of [false, true]) {
+      all.push(
+        { platform, format: 'esm', minify },
+        { platform, format: 'esm', splitting: true, minify },
+      );
+      all.push({ platform, format: 'cjs', minify }, { platform, format: 'iife', minify });
+    }
+    all.push(
+      { platform, format: 'esm', target: 'es5' },
+      { platform, format: 'iife', target: 'es5' },
+    );
+  }
+  return all;
+}
+export const modeName = (mode) =>
+  [mode.platform, mode.format, mode.splitting && 'splitting', mode.minify && 'minify', mode.target]
+    .filter(Boolean)
+    .join('+');
+
+/** Top-level await only exists in ES modules. */
+export const entryFile = (index, kind, format) =>
+  `${index}.${kind === 'dynamic' && format !== 'esm' ? 'then' : kind}.${kind === 'require' ? 'cjs' : 'mjs'}`;
+
+/** An output must not find the packages. What it does not contain is missing for its users, too. */
+export const inputs = (work) => join(work, 'in');
+
+/** Writes a file for each kind and package. `installed` is the folder with their node_modules. */
+export function writeEntries(work, packages, installed) {
+  for (let dir = resolve(work); ; dir = dirname(dir)) {
+    if (fs.existsSync(join(dir, 'node_modules')))
+      throw new Error(`the outputs would find the packages in ${join(dir, 'node_modules')}`);
+    if (dir === dirname(dir)) break;
+  }
+  fs.mkdirSync(inputs(work));
+  fs.symlinkSync(resolve(installed, 'node_modules'), join(inputs(work), 'node_modules'));
+  for (const [index, { name }] of packages.entries()) {
+    // With a slash it is the package, not the module of Node with the same name.
+    const from = JSON.stringify(/^(buffer|events|process|util)$/.test(name) ? `${name}/` : name);
+    const write = (kind, code) =>
+      fs.writeFileSync(join(inputs(work), `${index}.${kind}`), `${code}\n`);
+    write('static.mjs', `import * as m from ${from}; __report(m);`);
+    write('dynamic.mjs', `const m = await import(${from}); __report(m);`);
+    write('then.mjs', `import(${from}).then(__report);`);
+    write('require.cjs', `__report(require(${from}));`);
+  }
+  fs.writeFileSync(join(work, 'report.cjs'), REPORT);
+}
+
+/** Loaded before each output. Prints the names of the package and what kind of value each has. */
+const REPORT = `
+const kindOf = (value) => value === null ? 'null'
+  : typeof value === 'object' || typeof value === 'function' || typeof value === 'symbol' ? typeof value
+  : typeof value + ':' + String(value).slice(0, 30);
+const namesOf = (value) => {
+  const names = {};
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return names;
+  for (const name of Object.keys(value).sort()) {
+    if (name === '__esModule' || name === 'module.exports') continue;
+    try { names[name] = kindOf(value[name]); } catch (error) { names[name] = 'throws ' + error.name; }
+  }
+  return names;
+};
+const print = (result) => { require('fs').writeSync(1, '\\n@@' + JSON.stringify(result) + '\\n'); process.exit(0); };
+globalThis.__report = (exported) => {
+  let value;
+  try { value = exported?.default; } catch (error) { value = 'throws ' + error.name; }
+  print({ names: namesOf(exported), default: kindOf(value), defaultNames: namesOf(value) });
+};
+process.on('uncaughtException', (error) => print({ error: (error?.name + ': ' + error?.message).split('\\n')[0].slice(0, 140) }));
+`;
+
+export const packageOf = (name) => name.match(/^(@[^/]+\/)?[^/]+/)[0];
+
+/** The version of each package. Another one, or none, would compare something else than the last run. */
+export function checkVersions(names, installed) {
+  const read = (...path) => JSON.parse(fs.readFileSync(join(installed, ...path), 'utf8'));
+  const { dependencies } = read('package.json');
+  const versions = {};
+  const wrong = [...new Set(names.map(packageOf))].flatMap((name) => {
+    if (!dependencies[name]) return [`${name} is not in ${join(installed, 'package.json')}`];
+    if (!fs.existsSync(join(installed, 'node_modules', name))) return [`${name} is not installed`];
+    // An older version next to the newest one has an alias: "npm:lru-cache@5.1.1".
+    const pinned = dependencies[name].split('@').at(-1);
+    versions[name] = read('node_modules', name, 'package.json').version;
+    return versions[name] === pinned ? [] : [`${name} is ${versions[name]}, not ${pinned}`];
+  });
+  if (wrong.length === 0) return versions;
+  const install = 'bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages';
+  throw new Error(`the packages are not ready, run "${install}":\n  ${wrong.join('\n  ')}`);
+}
+
+/** What Node shows for a package. A mode of Node in which the package fails says nothing. */
+export const references = (nodes, name, kind) =>
+  nodes.map((node) => node[`${name}|${kind}`]).filter((result) => result && !result.error);
+
+// ---------------------------------------------------------------------------------------------
+// The check
+
+export function run(file, cwd, folder) {
+  return new Promise((done) => {
+    const child = spawn(
+      process.execPath,
+      ['--no-warnings', '-r', join(folder, 'report.cjs'), file],
+      { cwd },
+    );
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+    child.stdout.on('data', (data) => (stdout += data));
+    child.stderr.on('data', (data) => (stderr += data));
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const report = stdout.match(/\n@@(.*)\n/);
+      const error = stderr.split('\n').find((line) => /Error/.test(line)) ?? `exit code ${code}`;
+      done(report ? JSON.parse(report[1]) : { error: firstLine(error) });
+    });
+  });
+}
+
+export const firstLine = (text) => String(text).split('\n')[0].slice(0, 160);
+
+const typeOf = (value) => value?.split(':')[0];
+
+/** What a bundled package lacks compared to Node, or null. More names are fine: Node only finds the
+ *  names of a CommonJS package that it can see without running it. */
+function missing(result, node) {
+  if (!result) return 'no result';
+  if (result.build) return `does not build: ${result.build}`;
+  if (result.error) return `does not run: ${result.error}`;
+  for (const [name, kind] of Object.entries(node.names)) {
+    if (name === 'default' || kind === 'undefined:undefined') continue;
+    if (typeOf(result.names[name]) !== typeOf(kind))
+      return `${name} is ${result.names[name] ?? 'missing'}, not ${typeOf(kind)}`;
+  }
+  if (typeOf(result.default) !== typeOf(node.default))
+    return `default is ${result.default}, not ${typeOf(node.default)}`;
+  for (const name of Object.keys(node.defaultNames))
+    if (!(name in result.defaultNames)) return `default has no ${name}`;
+  return null;
+}
+
+/** All ways to load a package show the same, whatever Node does: some packages have other files for
+ *  bundlers than for Node. */
+function differs(results, name, kind, mode) {
+  const result = results[[name, kind, modeName(mode)].join('|')];
+  const usual =
+    results[[name, 'static', modeName({ platform: mode.platform, format: 'esm' })].join('|')];
+  if (!result?.names || !usual?.names || kind === 'require') return null;
+  for (const [export_, value] of Object.entries(usual.names)) {
+    if (value === 'undefined:undefined') continue;
+    if (typeOf(result.names[export_]) !== typeOf(value))
+      return `${export_} is ${result.names[export_] ?? 'missing'}, but ${typeOf(value)} in "${kind === 'static' ? '' : 'static '}esm"`;
+  }
+  return null;
+}
+
+export function problem(results, nodes, name, kind, mode) {
+  const result = results[[name, kind, modeName(mode)].join('|')];
+  const problems = references(nodes, name, kind).map((node) => missing(result, node));
+  if (problems.every(Boolean)) {
+    // Without a default of its own, the package has another file for ES modules.
+    const own = results[[name, 'static', modeName(mode)].join('|')];
+    const otherFile =
+      kind !== 'require' &&
+      result?.default === 'undefined:undefined' &&
+      own?.default === result.default;
+    if (!otherFile || !problems[0].startsWith('default')) return problems[0];
+  }
+  return differs(results, name, kind, mode);
+}
+
+export function findRule(rules, text, name, kind, mode) {
+  return rules.find(
+    (rule) =>
+      (!rule.packages || rule.packages.includes(name)) &&
+      (!rule.kinds || rule.kinds.includes(kind)) &&
+      (!rule.message || text.includes(rule.message)) &&
+      Object.entries(rule.mode ?? {}).every(([key, value]) => mode[key] === value),
+  );
+}

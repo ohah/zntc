@@ -166,13 +166,13 @@ bun run smoke.ts -- --keep-output               # 산출물 보존 (디버깅)
 
 ## 실제 패키지 비교
 
-실제 npm 패키지 118개를 번들하고 실행해서, 번들하지 않고 Node에서 불러온 결과와 이전 버전의 결과와 비교한다. 기본 테스트와 CI에는
+실제 npm 패키지 158개를 번들하고 실행해서, 번들하지 않고 Node에서 불러온 결과와 이전 버전의 결과와 비교한다. 기본 테스트와 CI에는
 들어 있지 않으니 **릴리스 전에 직접 실행한다.**
 
 ```bash
 # release 빌드가 빠르다. zntc.node 와 dist 를 먼저 만든다
 zig build napi -Doptimize=ReleaseFast && cp zig-out/lib/zntc.node packages/core/ && bun run --cwd packages/core build:js
-bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 비교할 패키지 (약 310MB)
+bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 비교할 패키지 (약 430MB)
 
 node scripts/compare-packages.mjs                                        # 마지막으로 배포된 버전과 비교
 node scripts/compare-packages.mjs --only react,axios --modes browser+esm # 몇 개만
@@ -181,7 +181,7 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
 ```
 
 - `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
-  번들한다. `splitting`, `minify`, es5도 포함해 버전마다 약 7,000번이다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
+  번들한다. `splitting`, `minify`, es5도 포함해 버전마다 약 9,000번이다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
 - 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다. 출력은 `node_modules`가 보이지 않는
   폴더에서 실행하므로, 번들에 들어가지 않은 패키지가 있으면 실패한다.
 - Node가 불러오지 못하는 것은 비교하지 않고 이유와 함께 따로 적는다. 이유가 json의 `skipped`에 없으면 `FAIL`이다. 마지막에 실제로
@@ -195,7 +195,9 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
 - 실패가 당연한 것은 json의 `expected`에 이유와 함께 적는다 (예: IIFE는 Node 모듈을 import할 수 없다). 고쳐져서 더 이상 실패하지 않으면
   지우라고 알리고 종료 코드가 1이다.
 - 패키지 버전은 `scripts/compare-packages/package.json`과 `bun.lock`에 고정돼 있다. 설치된 버전이 다르면 시작하지 않는다. 새 패키지는
-  그 폴더에서 `bun add --exact <이름>`으로 넣고 json의 `packages`에 이름을 적는다.
+  그 폴더에서 `bun add --exact <이름>`으로 넣고 json의 `packages`에 이름을 적는다. 아직 많이 쓰거나 고장을 찾아 준 옛 버전은
+  `"lru-cache-5": "npm:lru-cache@5.1.1"`처럼 다른 이름으로 함께 둔다.
+- 무엇을 만들고 어떻게 실행하고 무엇을 맞다고 보는지는 `scripts/compare-packages/check.mjs`에 있다. 다른 번들러를 잴 때도 이 파일을 쓴다.
 
 ## iOS 시뮬레이터 스모크
 
