@@ -3,6 +3,7 @@
 
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 
 /** How an entry loads the package. `named` imports a single export, so that the rest can be dropped. */
@@ -119,6 +120,8 @@ const namesOf = (value) => {
   }
   return names;
 };
+// A proxy may answer with anything.
+const textOf = (value) => (typeof value === 'string' ? value : undefined);
 const print = (result) => { require('fs').writeSync(1, '\\n@@' + JSON.stringify(result) + '\\n'); process.exit(0); };
 globalThis.__report = (exported) => {
   let value;
@@ -127,7 +130,7 @@ globalThis.__report = (exported) => {
 };
 globalThis.__reportValue = (value) => {
   const shape = typeof value === 'function' && {
-    called: value.name, length: value.length, members: Object.getOwnPropertyNames(value.prototype ?? {}).sort(),
+    called: textOf(value.name), length: Number(value.length), members: Object.getOwnPropertyNames(value.prototype ?? {}).sort(),
   };
   print({ value: kindOf(value), names: namesOf(value), ...shape });
 };
@@ -161,13 +164,10 @@ export const references = (nodes, name, kind) =>
 // ---------------------------------------------------------------------------------------------
 // The check
 
-export function run(file, cwd, folder) {
+export function run(file, cwd, folder, node = process.execPath) {
   return new Promise((done) => {
-    const child = spawn(
-      process.execPath,
-      ['--no-warnings', '-r', join(folder, 'report.cjs'), file],
-      { cwd },
-    );
+    const args = ['--no-warnings', '-r', join(folder, 'report.cjs'), file];
+    const child = spawn(node, args, { cwd });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
@@ -182,20 +182,58 @@ export function run(file, cwd, folder) {
   });
 }
 
+/** Returns a function that lists the names which a script uses, but which nothing declares. Their
+ *  declaration or import was dropped. It finds them in functions that nobody calls here, too. */
+export function openUndeclared(installed) {
+  const load = createRequire(join(resolve(installed), 'package.json'));
+  const { parse } = load('acorn');
+  const { analyze } = load('eslint-scope');
+  const { builtin, browser, node, worker, serviceworker } = load('globals');
+  const known = new Set([
+    ...[builtin, browser, node, worker, serviceworker].flatMap(Object.keys),
+    ...Object.getOwnPropertyNames(Object.prototype),
+    '__report',
+    '__reportValue',
+    'arguments',
+    // Some packages ask for these without "typeof".
+    'ActiveXObject',
+    'Bun',
+    'Deno',
+    'WebKitCSSMatrix',
+  ]);
+  const options = { ecmaVersion: 'latest', ranges: true, allowReturnOutsideFunction: true };
+  return (text, sourceType) => {
+    const program = parse(text, { ...options, sourceType });
+    const { globalScope } = analyze(program, { ecmaVersion: 2026, sourceType });
+    // "typeof name" is how a script asks whether there is one.
+    const asked = new Set();
+    const visit = (value) => {
+      if (value?.type === 'UnaryExpression' && value.operator === 'typeof')
+        asked.add(value.argument.name);
+      for (const child of Object.values(value))
+        if (child && typeof child === 'object') visit(child);
+    };
+    visit(program);
+    const names = globalScope.through.map(({ identifier }) => identifier.name);
+    return [...new Set(names)].filter((name) => !known.has(name) && !asked.has(name)).sort();
+  };
+}
+
 export const firstLine = (text) => String(text).split('\n')[0].slice(0, 160);
 
 const typeOf = (value) => value?.split(':')[0];
 
 /** What a bundled package lacks compared to Node, or null. More names are fine: Node only finds the
  *  names of a CommonJS package that it can see without running it. */
-function missing(result, node, mode) {
+function missing(result, node, mode, strict) {
   if (!result) return 'no result';
   if (result.build) return `does not build: ${result.build}`;
   if (result.error) return `does not run: ${result.error}`;
   if (typeOf(result.value) !== typeOf(node.value))
     return `the value is ${result.value}, not ${typeOf(node.value)}`;
   // Short names are the point of minify, and two functions of one file cannot have the same.
-  if (node.called && !mode.minify && result.called?.replace(/\$\d+$/, '') !== node.called)
+  const called = String(result.called).replace(/\$\d+$/, '');
+  if (strict && node.called && !mode.minify && called !== node.called)
     return `the function is called "${result.called}", not "${node.called}"`;
   if (result.length !== node.length)
     return `the function has ${result.length} parameters, not ${node.length}`;
@@ -229,9 +267,11 @@ function differs(results, name, kind, mode) {
   return null;
 }
 
-export function problem(results, nodes, name, kind, mode) {
+/** Without `strict` only what a user of the output can notice counts: not that a function is called
+ *  "add2", and not that a function uses a name that is gone, as long as nobody calls it. */
+export function problem(results, nodes, name, kind, mode, strict = true) {
   const result = results[[name, kind, modeName(mode)].join('|')];
-  const problems = references(nodes, name, kind).map((node) => missing(result, node, mode));
+  const problems = references(nodes, name, kind).map((node) => missing(result, node, mode, strict));
   if (problems.every(Boolean)) {
     // Without a default of its own, the package has another file for ES modules.
     const own = results[[name, 'static', modeName(mode)].join('|')];
@@ -242,7 +282,9 @@ export function problem(results, nodes, name, kind, mode) {
       own?.default === result.default;
     if (!otherFile || !problems[0].startsWith('default')) return problems[0];
   }
-  return differs(results, name, kind, mode);
+  const different = differs(results, name, kind, mode);
+  if (different || !strict || !result.undeclared?.length) return different;
+  return `uses ${result.undeclared.slice(0, 5).join(', ')}, which nothing declares`;
 }
 
 export function findRule(rules, text, name, kind, mode) {

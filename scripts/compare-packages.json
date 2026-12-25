@@ -222,6 +222,11 @@
   ],
   "expected": [
     {
+      "packages": ["handlebars"],
+      "message": "uses __magic__,",
+      "reason": "It writes to a name that it does not declare, in a check for old browsers."
+    },
+    {
       "message": "cannot be emitted in IIFE format",
       "mode": {
         "platform": "node",

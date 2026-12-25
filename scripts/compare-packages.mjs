@@ -6,6 +6,8 @@
 //     [--kinds static,dynamic,require,named]
 //     [--core packages/core] [--addon <file>] [--max-growth 2%] [--details] [--keep <dir>]
 //     [--packages <folder with package.json and node_modules>]
+//     [--bundlers <folder with node_modules>]     also builds with those of esbuild, Rolldown, Rspack
+//                                                and Bun that are in it, and prints a table
 //     [--against <folder of another @zntc/core>] [--against-addon <file>]
 //     [--json <file>]     saves all results
 //     [--from <file>]     evaluates saved results and builds nothing
@@ -25,6 +27,14 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
+  BUNDLERS,
+  entryName,
+  installedBundlers,
+  isRefusal,
+  openBundler,
+  programOf,
+} from './compare-packages/bundlers.mjs';
+import {
   allModes,
   checkVersions,
   chooseNames,
@@ -37,6 +47,7 @@ import {
   KINDS,
   kindsOf,
   modeName,
+  openUndeclared,
   packageOf,
   problem,
   references,
@@ -61,6 +72,7 @@ const { values: options } = parseArgs({
     keep: { type: 'string' },
     json: { type: 'string' },
     from: { type: 'string' },
+    bundlers: { type: 'string' },
     packages: { type: 'string', default: join(import.meta.dirname, 'compare-packages') },
     // One share of the packages for one version, in a process of its own.
     worker: { type: 'string' },
@@ -77,12 +89,13 @@ const MODES = allModes().filter(
 function runEngine(engine, jobs, work) {
   const shards = Array.from({ length: jobs }, async (_, shard) => {
     const log = join(work, `${engine.name}.${shard}.jsonl`);
-    const job = JSON.stringify({ ...engine, work, shard, jobs, log });
-    const args = [import.meta.filename, '--worker', job];
+    const job = JSON.stringify({ ...engine, work, shard, jobs, log, node: process.execPath });
+    const args = [import.meta.filename, '--worker', job, '--packages', options.packages];
+    const program = engine.bundlers ? programOf(engine.name, engine.bundlers) : process.execPath;
     if (options.modes) args.push('--modes', options.modes);
     if (options.keep) args.push('--keep', options.keep);
     for (let done = false, last; !done; ) {
-      const child = spawn(process.execPath, args, {
+      const child = spawn(program, args, {
         env: { ...process.env, ...engine.env },
         stdio: ['ignore', 'ignore', 'pipe'],
       });
@@ -110,14 +123,17 @@ function runEngine(engine, jobs, work) {
   return Promise.all(shards).then((lists) => Object.fromEntries(lists.flat()));
 }
 
-async function work({ name: engine, core: from, addon, work: folder, shard, jobs, log }) {
+async function work(job) {
+  const { name: engine, core: from, addon, bundlers, node, work: folder, shard, jobs, log } = job;
   const packages = JSON.parse(fs.readFileSync(join(folder, 'packages.json'), 'utf8'));
   if (!fs.existsSync(log)) fs.writeFileSync(log, '');
   const lines = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
   const known = new Set(lines.map((line) => JSON.parse(line)[0]));
   const put = (id, result) => fs.appendFileSync(log, `${JSON.stringify([id, result])}\n`);
-  const core = from && (await import(pathToFileURL(join(from, 'dist/index.js')).href));
-  if (core) {
+  let build = bundlers && (await openBundler(engine, bundlers));
+  if (from) {
+    const core = await import(pathToFileURL(join(from, 'dist/index.js')).href);
+    build = (...args) => buildOurs(core, ...args);
     core.init(addon);
     const loaded = process.report
       .getReport()
@@ -125,29 +141,36 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
     fs.writeFileSync(join(folder, `${engine}.loaded`), loaded.join());
   }
 
+  const undeclared = build && openUndeclared(options.packages);
+
   const running = new Set();
-  const later = async (id, { main, size }, cwd, then) => {
+  const later = async (id, { main, ...more }, cwd, then) => {
     while (running.size >= 3) await Promise.race(running);
-    const task = run(main, cwd, folder).then((result) => (put(id, { ...result, size }), then?.()));
+    const task = run(main, cwd, folder, node).then((result) => {
+      put(id, { ...result, ...more });
+      then?.();
+    });
     running.add(task);
     task.finally(() => running.delete(task));
   };
   for (let index = shard; index < packages.length; index += jobs) {
     const { name, kinds } = packages[index];
-    for (const mode of core ? MODES : [{ format: 'esm' }]) {
+    for (const mode of build ? MODES : [{ format: 'esm' }]) {
       for (const kind of kinds) {
-        const id = core ? [name, kind, modeName(mode)].join('|') : [name, kind].join('|');
+        const id = build ? [name, kind, modeName(mode)].join('|') : [name, kind].join('|');
         const file = entryFile(index, packages[index], kind, mode.format);
         const entry = join(inputs(folder), file);
-        if (known.has(id) || (core && !isBuilt(kind, mode))) continue;
-        if (!core) {
+        if (known.has(id) || (build && !isBuilt(kind, mode))) continue;
+        if (!build) {
           await later(id, { main: entry }, folder);
           continue;
         }
         fs.writeFileSync(`${log}.now`, id);
         const parts = [engine, name.replaceAll('/', '_'), file, modeName(mode)];
         const out = join(folder, 'out', parts.join('-'));
-        const output = build(core, entry, out, mode);
+        fs.mkdirSync(out, { recursive: true });
+        const failure = await build(entry, out, mode, inputs(folder));
+        const output = failure.build ? failure : outputOf(entry, out, mode, undeclared);
         if (output.build) put(id, output);
         else {
           await later(id, output, folder, () => {
@@ -160,7 +183,7 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
   await Promise.all(running);
 }
 
-function build(core, entry, outdir, mode) {
+function buildOurs(core, entry, outdir, mode) {
   let result;
   try {
     result = core.buildSync({ entryPoints: [entry], outdir, write: false, ...mode });
@@ -169,21 +192,36 @@ function build(core, entry, outdir, mode) {
   }
   if (result.errors?.length)
     return { build: firstLine(result.errors[0].text ?? result.errors[0].message) };
-  const name = entry.match(/(\d+\.\w+)\.\w+$/)[1];
-  let main;
-  let size = 0;
   for (const file of result.outputFiles) {
     const path = resolve(outdir, file.path);
-    size += file.contents.length;
     fs.mkdirSync(dirname(path), { recursive: true });
     fs.writeFileSync(path, file.contents);
-    if (path.endsWith(`/${name}.js`) || path.endsWith('/bundle.js')) main = path;
   }
-  fs.writeFileSync(
-    join(outdir, 'package.json'),
-    JSON.stringify({ type: mode.format === 'esm' ? 'module' : 'commonjs' }),
-  );
-  return main ? { main, size } : { build: 'no output for the entry' };
+  return {};
+}
+
+/** The script to run, the size of all scripts, and the names in them that nothing declares. */
+function outputOf(entry, outdir, mode, undeclared) {
+  const scripts = fs
+    .readdirSync(outdir, { recursive: true })
+    .filter((path) => /\.[cm]?js$/.test(path));
+  const main = scripts.find((path) => [`${entryName(entry)}.js`, 'bundle.js'].includes(path));
+  if (!main) return { build: 'no output for the entry' };
+  const sourceType = mode.format === 'esm' ? 'module' : 'script';
+  const names = new Set();
+  let size = 0;
+  for (const path of scripts) {
+    const text = fs.readFileSync(join(outdir, path), 'utf8');
+    size += Buffer.byteLength(text);
+    try {
+      for (const name of undeclared(text, sourceType)) names.add(name);
+    } catch {
+      // It does not run either, and Node says why.
+    }
+  }
+  const type = mode.format === 'esm' ? 'module' : 'commonjs';
+  fs.writeFileSync(join(outdir, 'package.json'), JSON.stringify({ type }));
+  return { main: join(outdir, main), size, undeclared: [...names] };
 }
 
 async function main() {
@@ -205,7 +243,9 @@ async function main() {
   if (missingName) throw new Error(`${missingName} is not in compare-packages.json`);
   if (options.from) {
     const { packages, nodes, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
-    process.exit(report(packages.filter(wanted), nodes, results, list) ? 0 : 1);
+    const good = report(packages.filter(wanted), nodes, results, list);
+    reportBundlers(packages.filter(wanted), nodes, results, list);
+    process.exit(good ? 0 : 1);
   }
   const core = resolve(options.core);
   const ours = { core, addon: options.addon && resolve(options.addon) };
@@ -227,6 +267,7 @@ async function main() {
     other.addon = join(store, newest, 'node_modules', published.replace('+', '/'), 'zntc.node');
   }
 
+  const bundlers = options.bundlers ? installedBundlers(options.bundlers) : {};
   const names = list.packages.filter((name) => wanted({ name }));
   const versions = checkVersions(names, options.packages);
   let packages = names.map((name) => ({ name, version: versions[packageOf(name)] }));
@@ -263,10 +304,14 @@ async function main() {
     const results = { other: await engine('other', other), ours: await engine('ours', ours) };
     const loaded = (name) => fs.readFileSync(join(folder, `${name}.loaded`), 'utf8');
     if (loaded('ours') === loaded('other')) throw new Error(`both versions use ${loaded('ours')}`);
+    for (const name of Object.keys(bundlers))
+      results[name] = await engine(name, { bundlers: options.bundlers });
+    results.bundlers = bundlers;
     if (options.json) {
       fs.writeFileSync(options.json, JSON.stringify({ packages, nodes, ...results }));
     }
     process.exitCode = report(packages, nodes, results, list) ? 0 : 1;
+    reportBundlers(packages, nodes, results, list);
     console.log(`compared ${loaded('ours')}\nwith     ${loaded('other')}`);
   } finally {
     if (options.keep) console.log(`The outputs are in ${folder}`);
@@ -338,6 +383,83 @@ function report(packages, nodes, { ours, other }, list) {
     console.log(`FAIL "${reason}" (${names}) is right now: remove it from compare-packages.json`);
   }
   return worse === 0 && grown === 0 && unknown === 0 && done.length === 0;
+}
+
+/** How often this version and the other bundlers are right. It decides nothing about the exit code. */
+function reportBundlers(packages, nodes, { ours, bundlers = {}, ...others }, list) {
+  const results = { ZNTC: ours };
+  for (const name of Object.keys(BUNDLERS)) if (bundlers[name]) results[name] = others[name];
+  const tools = Object.keys(results);
+  if (tools.length === 1) return;
+  const rows = [];
+  for (const { name, kinds } of packages) {
+    for (const kind of kinds) {
+      for (const mode of MODES.filter((one) => isBuilt(kind, one))) {
+        const row = { name, kind, mode, state: {}, text: {} };
+        for (const tool of tools) {
+          const result = results[tool][[name, kind, modeName(mode)].join('|')];
+          const text = problem(results[tool], nodes, name, kind, mode, false);
+          row.text[tool] = text;
+          if (!text) row.state[tool] = 'right';
+          else if (isRefusal(result?.build ?? '')) row.state[tool] = 'refused';
+          else if (findRule(list.expected, text, name, kind, mode)) row.state[tool] = 'impossible';
+          else row.state[tool] = 'wrong';
+        }
+        // What nobody gets right says something about the package.
+        const fails = (tool) => ['wrong', 'impossible'].includes(row.state[tool]);
+        if (tools.every(fails)) for (const tool of tools) row.state[tool] = 'impossible';
+        rows.push(row);
+      }
+    }
+  }
+  const count = (some, tool, state) => some.filter((row) => row.state[tool] === state).length;
+  const parts = [
+    ['all but ES5', ({ mode }) => !mode.target],
+    ['whole package', ({ mode, kind }) => !mode.target && groupOf(kind) !== 'named'],
+    ['single name', ({ mode, kind }) => !mode.target && groupOf(kind) === 'named'],
+    ['minified', ({ mode }) => mode.minify],
+    ['ES5', ({ mode }) => mode.target],
+  ];
+  const versions = tools.map((tool) => (bundlers[tool] ? `${tool} ${bundlers[tool]}` : tool));
+  console.log('\nright / refused with a clear message / impossible or right in nobody / wrong\n');
+  console.log(
+    `| | builds | ${versions.join(' | ')} |\n| --- | --: |${' --: |'.repeat(tools.length)}`,
+  );
+  for (const [title, belongs] of parts) {
+    const some = rows.filter(belongs);
+    if (some.length === 0) continue;
+    const cells = tools.map((tool) => {
+      const [right, ...rest] = ['right', 'refused', 'impossible', 'wrong'].map((state) =>
+        count(some, tool, state),
+      );
+      return `${right} (${((100 * right) / some.length).toFixed(1)}%) / ${rest.join(' / ')}`;
+    });
+    console.log(`| ${title} | ${some.length} | ${cells.join(' | ')} |`);
+  }
+  // Unused functions stay in what is not minified. What they use may be missing.
+  const lost = tools.map((tool) => {
+    const some = rows.filter(({ name, kind, mode }) => {
+      const result = results[tool][[name, kind, modeName(mode)].join('|')];
+      return mode.minify && result?.undeclared?.length > 0;
+    });
+    return some.length;
+  });
+  console.log(`| minified, uses names that nothing declares | | ${lost.join(' | ')} |`);
+  for (const tool of tools) {
+    const groups = new Map();
+    for (const row of rows) {
+      if (row.state[tool] !== 'wrong') continue;
+      const right = tools.filter((one) => row.state[one] === 'right');
+      if (right.length < 2) continue;
+      const key = `${row.name}, ${row.kind}: ${row.text[tool]}`;
+      groups.set(key, (groups.get(key) ?? 0) + 1);
+    }
+    console.log(`\nWrong in ${tool}, right in at least two others: ${groups.size || 'nothing'}`);
+    const lines = [...groups].sort((a, b) => b[1] - a[1]);
+    for (const [text, builds] of options.details ? lines : lines.slice(0, 20))
+      console.log(`  ${text} (${builds} builds)`);
+    if (!options.details && lines.length > 20) console.log(`  and ${lines.length - 20} more`);
+  }
 }
 
 /** What Node cannot load has nothing to compare with. Returns how much of it has no known reason. */
