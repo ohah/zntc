@@ -51,37 +51,44 @@ pub const Inputs = struct {
         return false;
     }
 
+    /// The runtime is found like the package would be by an import: in the folders above
+    /// `dir` as it is named, above the place it really is, and above the working directory.
+    ///
     /// Keep the lookup path as well as the physical path. A higher-priority
     /// missing candidate can appear while the fallback is still in use.
-    pub fn readRefresh(self: *Inputs, filesystem: FileSystem, io: std.Io, entry_dir: []const u8) !?[]const u8 {
-        const a = self.reload.allocator;
-        const name = "node_modules/react-refresh/cjs/react-refresh-runtime.development.js";
-        const local = try std.fs.path.join(a, &.{ entry_dir, name });
-        defer a.free(local);
-        for ([_][]const u8{ local, name }) |path| {
-            const real = filesystem.realpath(io, a, path) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                if (err == error.NotFound) {
-                    if (std.fs.path.isAbsolute(path)) {
-                        try self.add(path);
-                    } else if (filesystem.realpath(io, a, ".")) |root| {
-                        defer a.free(root);
-                        const absolute = try std.fs.path.resolve(a, &.{ root, path });
-                        defer a.free(absolute);
-                        try self.add(absolute);
-                    } else |e| if (e == error.OutOfMemory) return e;
-                }
-                continue;
-            };
-            defer a.free(real);
-            if (std.fs.path.isAbsolute(path)) try self.add(path);
-            try self.add(real);
-            return filesystem.readBytes(io, a, real, 1024 * 1024) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                continue;
-            };
+    pub fn readRefresh(self: *Inputs, filesystem: FileSystem, io: std.Io, dir: []const u8) !?[]const u8 {
+        const allocator = self.reload.allocator;
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cwd = try realFolder(filesystem, io, a, ".");
+        const named = try std.fs.path.resolve(a, &.{ cwd, dir });
+        for ([_][]const u8{ named, try realFolder(filesystem, io, a, named), cwd }) |start| {
+            var above: ?[]const u8 = start;
+            while (above) |folder| : (above = std.fs.path.dirname(folder)) {
+                if (std.mem.eql(u8, std.fs.path.basename(folder), "node_modules")) continue;
+                const path = try std.fs.path.join(a, &.{ folder, "node_modules/react-refresh/cjs/react-refresh-runtime.development.js" });
+                const real = filesystem.realpath(io, a, path) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    if (err == error.NotFound) try self.missing.add(path);
+                    continue;
+                };
+                try self.add(path);
+                try self.add(real);
+                return filesystem.readBytes(io, allocator, real, 1024 * 1024) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    continue;
+                };
+            }
         }
         return null;
+    }
+
+    fn realFolder(filesystem: FileSystem, io: std.Io, allocator: Allocator, path: []const u8) ![]const u8 {
+        return filesystem.realpath(io, allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => path,
+        };
     }
 
     /// A disk file may be both an imported module and an auxiliary input.

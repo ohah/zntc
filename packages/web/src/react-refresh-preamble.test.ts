@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -102,6 +103,37 @@ describe('buildReactRefreshPreamble', () => {
     expect(
       typeof (sandbox.__ReactRefresh as { injectIntoGlobalHook?: unknown })?.injectIntoGlobalHook,
     ).toBe('function');
+  });
+});
+
+describe('where the runtime is looked for', () => {
+  const install = (at: string) => {
+    const pkg = join(dir, at, 'node_modules/react-refresh');
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), '{"name":"react-refresh","main":"runtime.js"}');
+    writeFileSync(join(pkg, 'runtime.js'), `exports.tag = ${JSON.stringify(at)};`);
+  };
+  const tag = (root: string) => {
+    const page: Record<string, unknown> = {};
+    page.globalThis = page;
+    vm.runInNewContext(buildReactRefreshPreamble(root) ?? '', page);
+    return (page.__ReactRefresh as { tag: string } | undefined)?.tag;
+  };
+
+  test('in the folders above the app, the nearest first', () => {
+    mkdirSync(join(dir, 'workspace/apps/web'), { recursive: true });
+    install('workspace');
+    install('workspace/apps/own');
+    expect(tag(join(dir, 'workspace/apps/web'))).toBe('workspace');
+    expect(tag(join(dir, 'workspace/apps/own'))).toBe('workspace/apps/own');
+  });
+
+  test('above the place an app really is when it is reached through a link', () => {
+    mkdirSync(join(dir, 'workspace/apps/web'), { recursive: true });
+    install('workspace');
+    const link = join(dir, 'link');
+    symlinkSync(join(dir, 'workspace/apps/web'), link, 'junction');
+    expect(tag(link)).toBe('workspace');
   });
 });
 

@@ -8,8 +8,8 @@
 // react-refresh 미설치 시 noop 폴백 + 경고(Fast Refresh 비활성, 빌드는 정상).
 
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve, sep } from 'node:path';
+import { readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve, sep } from 'node:path';
 
 const NOOP_PREAMBLE =
   'console.warn("[zntc] react-refresh not found — React Fast Refresh disabled. ' +
@@ -17,6 +17,16 @@ const NOOP_PREAMBLE =
   '(function(){var g=typeof globalThis!=="undefined"?globalThis:window;' +
   'g.$RefreshReg$=g.$RefreshReg$||function(){};' +
   'g.$RefreshSig$=g.$RefreshSig$||function(){return function(t){return t}};})();';
+
+/** An application reached through a link may only find its packages above the place it really is. */
+function resolveFromApp(rootDir: string, specifier: string): string {
+  const root = resolve(rootDir);
+  try {
+    return createRequire(join(root, '__zntc_resolve__.js')).resolve(specifier);
+  } catch {
+    return createRequire(join(realpathSync(root), '__zntc_resolve__.js')).resolve(specifier);
+  }
+}
 
 /**
  * react-refresh 런타임 소스를 글로벌 바인딩 + injectIntoGlobalHook 으로 감싼 preamble 문자열.
@@ -26,13 +36,11 @@ const NOOP_PREAMBLE =
  * @param rootDir 앱 루트(여기 node_modules 기준으로 resolve).
  */
 export function buildReactRefreshPreamble(rootDir: string): string | null {
-  // createRequire 는 절대 경로 필요 — caller 가 상대 경로(예: `zntc dev ./app`)를 줘도 안전하게.
-  const req = createRequire(resolve(rootDir, '__zntc_resolve__.js'));
   let runtimeSource: string;
   try {
     // runtime.js 는 보통 `require('./cjs/...development.js')` 디스패처. 그 dev cjs 본문을
     // 직접 읽어 서빙한다(디스패처 자체는 process.env + require 라 브라우저에서 안 돈다).
-    const runtimeJsPath = req.resolve('react-refresh/runtime');
+    const runtimeJsPath = resolveFromApp(rootDir, 'react-refresh/runtime');
     const pkgDir = dirname(runtimeJsPath);
     const dispatcher = readFileSync(runtimeJsPath, 'utf8');
     const m = dispatcher.match(/require\((['"])(\.[^'"]*development[^'"]*)\1\)/);
@@ -51,7 +59,7 @@ export function buildReactRefreshPreamble(rootDir: string): string | null {
     }
   } catch {
     try {
-      req.resolve('react');
+      resolveFromApp(rootDir, 'react');
     } catch {
       return null; // react 도 없음 = 비-React 앱. 조용히 스킵.
     }

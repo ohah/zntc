@@ -108,6 +108,10 @@ HTML에 `type="module"`인 스크립트가 여러 개면 `dev`는 모두 한 번
 HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와
 `build` 모두 그대로 복사하고 주소를 맞춘다. 파일이 없으면 주소를 그대로 둔다.
 
+React 앱에 `react-refresh`가 설치되어 있으면 컴포넌트를 저장해도 상태가 남는다. import와 같은 방법으로 찾으므로
+앱 폴더뿐 아니라 그 위 폴더(워크스페이스 루트)에 설치해도 되고, 링크로 연결한 앱과 pnpm·bun의 격리 설치도 된다.
+없으면 `react-refresh not found` 경고가 나오고, 저장할 때 페이지를 다시 불러온다.
+
 `zntc dev`는 빌드 에러와 런타임 에러를 브라우저 오버레이로 표시한다. 빌드 에러는 터미널에도
 `파일:줄:열: 이유` 형태로 나온다. 런타임 stack trace는
 source map을 적용해 가능한 경우 원본 `main.ts:line:column` 위치로 보여준다.

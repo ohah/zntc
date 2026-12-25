@@ -1692,30 +1692,27 @@ pub const DevServer = struct {
         // (옛 self-contained 버전) fallback, 그것도 없으면 noop.
         // 0.16: readFileAlloc(io, sub_path, gpa, limit) 인자 순서/형태 변경.
         const lim = std.Io.Limit.limited(max_file_size);
-        const runtime_code = self.root_dir.readFileAlloc(
+        // The bundle has to bring the same one.
+        var inputs = lib.bundler.BuildInputs.init(self.allocator);
+        defer inputs.deinit();
+        const folder = std.fs.path.dirname(self.entry_point orelse "") orelse ".";
+        const found = try inputs.readRefresh(lib.bundler.default_inputs.filesystem, self.io, folder);
+        const runtime_code = found orelse self.root_dir.readFileAlloc(
             self.io,
-            "node_modules/react-refresh/cjs/react-refresh-runtime.development.js",
+            "node_modules/react-refresh/runtime.js",
             self.allocator,
             lim,
         ) catch |err| switch (err) {
-            error.FileNotFound => self.root_dir.readFileAlloc(
-                self.io,
-                "node_modules/react-refresh/runtime.js",
-                self.allocator,
-                lim,
-            ) catch |e2| switch (e2) {
-                error.FileNotFound => {
-                    // react-refresh 미설치 → noop 폴백. __ReactRefresh=undefined 로 두면
-                    // 번들러의 __zntc_resolveRefresh 가 short-circuit(null) → Fast Refresh 비활성.
-                    const noop =
-                        \\// react-refresh not installed — run: npm install react-refresh
-                        \\window.__ReactRefresh = undefined;
-                    ;
-                    try self.respond(request, noop, .{ .content_type = js_type });
-                    self.routineLog("  200 /@react-refresh (noop — not installed)\n", .{});
-                    return;
-                },
-                else => return e2,
+            error.FileNotFound => {
+                // react-refresh 미설치 → noop 폴백. __ReactRefresh=undefined 로 두면
+                // 번들러의 __zntc_resolveRefresh 가 short-circuit(null) → Fast Refresh 비활성.
+                const noop =
+                    \\// react-refresh not installed — run: npm install react-refresh
+                    \\window.__ReactRefresh = undefined;
+                ;
+                try self.respond(request, noop, .{ .content_type = js_type });
+                self.routineLog("  200 /@react-refresh (noop — not installed)\n", .{});
+                return;
             },
             else => return err,
         };

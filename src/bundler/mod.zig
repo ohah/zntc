@@ -53,6 +53,7 @@ pub const symbol = @import("domain/symbol/symbol.zig");
 pub const asset_meta = @import("domain/graph/asset_meta.zig");
 pub const block_list = @import("domain/dependency/block_list.zig");
 pub const default_inputs = bundler_core.default_inputs;
+pub const BuildInputs = @import("application/inputs.zig").Inputs;
 pub const FileSystem = @import("ports/filesystem.zig").FileSystem;
 pub const runtime = @import("ports/runtime.zig");
 pub const fs = @import("adapters/filesystem/filesystem.zig");
