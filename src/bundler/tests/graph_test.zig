@@ -921,6 +921,19 @@ test "matchSideEffectsPatterns: exact path match" {
     ));
 }
 
+test "matchSideEffectsPatterns: a path names one file, a name every file with it" {
+    const dir = "/app/node_modules/pkg";
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "./index.js", "/app/node_modules/pkg/index.js", true },
+        .{ "./index.js", "/app/node_modules/pkg/lib/index.js", false },
+        .{ "./*.css", "/app/node_modules/pkg/lib/a.css", false },
+        .{ "index.js", "/app/node_modules/pkg/lib/index.js", true },
+        .{ "index.js", "/app/node_modules/pkg/index.js", true },
+    }) |case| {
+        try std.testing.expectEqual(case[2], ModuleGraph.matchSideEffectsPatterns(case[1], dir, &.{case[0]}));
+    }
+}
+
 test "matchSideEffectsPatterns: react-native-worklets style brace pattern" {
     const patterns = &[_][]const u8{"./**/runtimeKind.{js,ts}"};
     try std.testing.expect(ModuleGraph.matchSideEffectsPatterns(

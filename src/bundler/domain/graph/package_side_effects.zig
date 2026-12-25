@@ -46,10 +46,8 @@ pub fn matchPatterns(module_path: []const u8, pkg_dir_path: []const u8, patterns
             pattern;
 
         if (matchGlob(normalized, rel_normalized)) return true;
-        // basename 폴백: "*.css"는 "src/style.css"도 매칭해야 함
-        if (base.len != rel_normalized.len) {
-            if (matchGlob(normalized, base)) return true;
-        }
+        // 폴더를 적지 않은 "*.css" 는 "src/style.css" 도 가리킨다. "./index.js" 는 패키지 바로 아래의 파일뿐이다.
+        if (std.mem.indexOfScalar(u8, pattern, '/') == null and matchGlob(normalized, base)) return true;
     }
     return false;
 }
