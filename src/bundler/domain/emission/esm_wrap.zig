@@ -1265,13 +1265,18 @@ pub fn emitEsmWrappedModule(
         for (module.import_records) |rec| {
             if (rec.kind != .side_effect or rec.callsite_lowered) continue;
             if (rec.resolved.isNone()) continue;
-            const src_i = @backingInt(rec.resolved);
-            const src_mod = l.graph.getModule(rec.resolved) orelse continue;
-            if (re_export_inited.contains(src_i)) continue;
-            if (src_mod.wrap_kind != .esm) continue;
-            re_export_inited.put(allocator, src_i, {}) catch {};
+            var targets: std.AutoArrayHashMapUnmanaged(ModuleIndex, bool) = .empty;
+            defer targets.deinit(allocator);
+            try l.addBareImportTargets(allocator, rec.resolved, &targets);
+            for (targets.keys(), targets.values()) |target, runs| {
+                const src_i = @backingInt(target);
+                const src_mod = l.graph.getModule(target) orelse continue;
+                if (!runs or re_export_inited.contains(src_i)) continue;
+                if (src_mod.wrap_kind != .esm and target == rec.resolved) continue;
+                re_export_inited.put(allocator, src_i, {}) catch {};
 
-            try appendWrappedInitCall(&star_init_buf, allocator, src_mod, module, options, rename_tbl, hmr_names);
+                try appendWrappedInitCall(&star_init_buf, allocator, src_mod, module, options, rename_tbl, hmr_names);
+            }
         }
     }
 

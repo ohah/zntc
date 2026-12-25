@@ -58,6 +58,29 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       },
     ],
   },
+  'a package that lists the files with side effects': {
+    modes: [
+      ['--format=cjs'],
+      ['--format=iife', '--target=es5'],
+      ['--format=cjs', '--platform=react-native'],
+      ['--format=cjs', '--platform=react-native', '--minify'],
+    ],
+    files: ['e.mjs', 'e.cjs'].flatMap((entry) =>
+      ["globalThis.log=['fx'];export {};\n", "globalThis.log=['fx'];\n"].map((setup) => ({
+        [entry]:
+          entry === 'e.mjs'
+            ? "import {x} from './user.mjs';console.log(x,log.join());\n"
+            : "const {x}=require('./user.mjs');console.log(x,log.join());\n",
+        'user.mjs': "import 'pkg';import 'pkg';export const x=1;log.push('user');\n",
+        'node_modules/pkg/package.json':
+          '{"name":"pkg","type":"module","main":"index.js","sideEffects":["*.fx.js"]}',
+        'node_modules/pkg/index.js': "import './again.js';export * from './b.js';\n",
+        'node_modules/pkg/again.js': "import './a.fx.js';import './index.js';\n",
+        'node_modules/pkg/a.fx.js': setup,
+        'node_modules/pkg/b.js': 'export const b=1;\n',
+      })),
+    ),
+  },
   'modules that only import() reaches': {
     modes: [
       ['--format=esm'],

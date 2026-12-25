@@ -6780,6 +6780,26 @@ pub const Linker = struct {
         return ts.isExportUsed(module_index, local_name);
     }
 
+    /// Adds the modules that `import 'target'` has to run, in order; the others it saw are
+    /// false. A module without side effects of its own can be dropped while one that it
+    /// imports, such as `index.js` with `import './setup.fx'`, is kept.
+    pub fn addBareImportTargets(
+        self: *const Linker,
+        allocator: std.mem.Allocator,
+        target: ModuleIndex,
+        targets: *std.AutoArrayHashMapUnmanaged(ModuleIndex, bool),
+    ) std.mem.Allocator.Error!void {
+        const module = self.graph.getModule(target) orelse return;
+        const entry = try targets.getOrPut(allocator, target);
+        if (entry.found_existing) return;
+        entry.value_ptr.* = !self.tree_shaker_active or module.is_included;
+        if (entry.value_ptr.*) return;
+        for (module.import_records) |rec| {
+            if (rec.kind.isEagerEvalDependency() and !rec.resolved.isNone())
+                try self.addBareImportTargets(allocator, rec.resolved, targets);
+        }
+    }
+
     pub const NamespaceAccess = namespace_access.NamespaceAccess;
 
     /// namespace 심볼의 모든 참조를 스캔해 member-only 접근 여부와 접근된 프로퍼티 집합을 수집.

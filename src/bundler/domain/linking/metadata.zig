@@ -1972,24 +1972,29 @@ pub fn buildMetadataForAstWithHolderReservations(
     // skip raw import declarations still need an explicit evaluation preamble for
     // wrapped targets.
     if (!m.wrap_kind.isWrapped()) {
+        var bare_targets: std.AutoArrayHashMapUnmanaged(ModuleIndex, bool) = .empty;
+        defer bare_targets.deinit(self.allocator);
         for (m.import_records) |rec| {
             if (rec.kind != .side_effect) continue;
             if (rec.resolved.isNone()) continue;
-            const target_mod = self.graph.getModule(rec.resolved) orelse continue;
-            if (self.tree_shaker_active and !target_mod.is_included) continue;
+            try self.addBareImportTargets(self.allocator, rec.resolved, &bare_targets);
+        }
+        for (bare_targets.keys(), bare_targets.values()) |target_index, runs| {
+            if (!runs) continue;
+            const target_mod = self.graph.getModule(target_index) orelse continue;
 
             switch (target_mod.wrap_kind) {
                 .none => {},
                 .cjs => {
-                    const target = @backingInt(rec.resolved);
+                    const target = @backingInt(target_index);
                     if (cjs_static_init_set.contains(@intCast(target))) continue;
                     try cjs_static_init_set.put(self.allocator, @intCast(target), {});
-                    const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(@backingInt(rec.resolved)));
+                    const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(target));
                     try preamble.write(req_var);
                     try preamble.write("();\n");
                 },
                 .esm => {
-                    const target = @backingInt(rec.resolved);
+                    const target = @backingInt(target_index);
                     if (esm_init_set.contains(@intCast(target))) continue;
                     try esm_init_set.put(self.allocator, @intCast(target), {});
                     const is_tla = target_mod.uses_top_level_await;
