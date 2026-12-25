@@ -61,3 +61,11 @@ CSS Modules + Sass 도입 (PR #2225) 후 식별된 후속 작업.
 | ~~72~~ | ~~E2E `setTimeout(2000-2500)` → readiness poll~~ | ✅ 해결 (PR #3532): `tests/e2e/tests/wait-for-server.ts` 폴링 helper 도입, `zntc-app-builder-e2e.test.ts` 의 서버 기동 `setTimeout` 12곳 일괄 대체 + 로컬 중복 helper 제거. 200 한정이 아니라 **임의 HTTP 응답 = bind 완료** (error-overlay fixture 가 500/에러 HTML 을 주므로). |
 | ~~74~~ | ~~크로스-스위트 `waitForServer` 통합~~ | ✅ 해결: `tests/test-helpers/wait-for-server.ts` 정본을 `@zntc/test-helpers` 워크스페이스로 추출, `packages/core/test/cli/helpers.ts`(호환 wrapper)·`tests/integration/tests/devserver-sse.test.ts`(직접 사용)가 공유 모듈 import. 실질 중복 제거 완료. |
 | ~~73~~ | ~~Dev mode 에서 bundler 가 CSS chunk 를 emit 하지 않음~~ | ✅ 해결: bundler 측은 그대로 두고, JS 파이프라인이 sass / css-modules 컴파일 산출물을 tempRoot → outdir 로 mirror 하고 HTML 에 `<link>` 를 주입. inline `<style>` 우회 (`buildDevStyleInjector`) 제거. |
+
+---
+
+## 번들러 — 알려진 한계
+
+| 항목 | 이유 |
+|------|------|
+| ES5·React Native 출력에서 최상위 블록에 직접 `eval()` 이 있으면, 그 블록의 `let`/`const`/`class` 가 다른 모듈의 같은 이름 변수와 합쳐질 수 있다 | 블록 변수는 `var` 로 바뀌어 번들 전체의 변수가 되므로 링커가 새 이름을 준다. `eval('x')` 는 이름을 문자열로 찾기 때문에 이름을 바꾸면 변수를 못 찾는다. 이름을 지키면서 떼어 놓으려면 블록을 함수로 감싸야 하고, 그러면 블록 안의 `break`·`return`·`await` 를 따로 옮겨야 한다 |
