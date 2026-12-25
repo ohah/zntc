@@ -2301,21 +2301,26 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
     // Owned/interop/namespace expressions follow their original ownership
     // transfer and materialization paths, never this borrowed binding path.
     if (pair.owned or pair.cjs_interop != null or pair.ns_target_mod != null) return null;
-    const handle = pair.canonical_import orelse return null;
-    if (handle.canonical.synthetic_member != null) return null;
+    if (pair.canonical_import) |handle| if (handle.canonical.synthetic_member != null) return null;
     const canonical = self.resolveExportChain(@fromBackingInt(@intCast(module_index)), pair.exported, 0) orelse return null;
-    if (canonical.module_index != handle.canonical.module_index or
-        !std.mem.eql(u8, canonical.export_name, handle.canonical.export_name) or
-        canonical.synthetic_member != null or
+    if (canonical.synthetic_member != null or
         !self.isCrossChunkConsumer(module_index, canonical.module_index.toU32())) return null;
-    const provider = handle.provider;
-    if (provider.owner.index != canonical.module_index or !std.mem.eql(u8, provider.public_name, canonical.export_name)) return null;
-    provider.validate(self) catch return null;
-    const actual_ref = switch (provider.role) {
-        .semantic, .entry_guard => |known| known.original.symbol,
-        else => return null,
-    };
-    if (!@import("../symbol/symbol.zig").SymbolRef.eql(actual_ref, handle.provider_symbol)) return null;
+    if (pair.canonical_import) |handle| {
+        if (canonical.module_index != handle.canonical.module_index or
+            !std.mem.eql(u8, canonical.export_name, handle.canonical.export_name)) return null;
+        const provider = handle.provider;
+        if (provider.owner.index != canonical.module_index or !std.mem.eql(u8, provider.public_name, canonical.export_name)) return null;
+        provider.validate(self) catch return null;
+        const actual_ref = switch (provider.role) {
+            .semantic, .entry_guard => |known| known.original.symbol,
+            else => return null,
+        };
+        if (!@import("../symbol/symbol.zig").SymbolRef.eql(actual_ref, handle.provider_symbol)) return null;
+    } else {
+        // `export *` 로 받은 이름은 이 파일에 import 가 없다. 보존된 파일은 원본에서 가져온 자리를 읽는다.
+        const module = self.graph.getModule(@fromBackingInt(module_index)) orelse return null;
+        if (!self.graph.preserve_modules or module.findExportBinding(pair.exported) != null) return null;
+    }
     if (self.splitLexicalRead(module_index, canonical.module_index.toU32(), canonical.export_name)) |live| return live;
     const target = self.getConsumerImportTarget(canonical.module_index.toU32(), canonical.export_name) orelse return null;
     if (target.role == .namespace_member_expression) {
