@@ -109,7 +109,20 @@ const dropped = [
   '/* @__PURE__ */ effect("a")!',
   ...withHelper,
   '/* @__PURE__ */ new known.Box("a")',
+  '/* @__PURE__ */ known.chain("a").chain("b")',
+  '/* @__PURE__ */ known.make("a")("b")',
+  '/* @__PURE__ */ new known.Box("a").chain("b")',
   '/* @__PURE__ */ (0, known.make)("a")',
+  // A call that stands alone in parentheses, as in a class for ES5.
+  '/* @__PURE__ */ (effect("a"))',
+  '/* @__PURE__ */ ((effect("a")))',
+  '/* @__PURE__ */ (effect("a") as any)',
+  '/* @__PURE__ */ (new known.Box("a"))',
+  '/* @__PURE__ */ (known.chain("a").chain("b"))',
+  '/* @__PURE__ */ (function () { effect("a"); }())',
+  '/* @__PURE__ */ (function () { effect("a"); })()',
+  '/* @__PURE__ */ (() => { effect("a"); })()',
+  '[/* @__PURE__ */ (effect("a"))]',
 ];
 
 const effects = `

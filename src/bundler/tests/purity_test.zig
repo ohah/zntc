@@ -950,6 +950,41 @@ test "pure annotation: /*#__PURE__*/ myFunc() 은 whitelist 무관하게 pure" {
     try expectPure(&ctx, 0, true);
 }
 
+test "pure annotation: marks the last call of a chain, also alone in parentheses" {
+    const Case = struct { code: []const u8, pure: bool };
+    const cases = [_]Case{
+        .{ .code = "/* @__PURE__ */ o.f(1).g(2)", .pure = true },
+        .{ .code = "/* @__PURE__ */ f(1)(2)", .pure = true },
+        .{ .code = "/* @__PURE__ */ f(1)?.(2)", .pure = true },
+        .{ .code = "/* @__PURE__ */ new F(1).g(2)", .pure = true },
+        .{ .code = "/* @__PURE__ */ o.f(f()).g(2)", .pure = false },
+        .{ .code = "/* @__PURE__ */ (f(1))", .pure = true },
+        .{ .code = "/* @__PURE__ */ ((f(1)))", .pure = true },
+        .{ .code = "/* @__PURE__ */ (new F(1))", .pure = true },
+        .{ .code = "/* @__PURE__ */ (f(1) as any)", .pure = true },
+        .{ .code = "/* @__PURE__ */ (f(1))!", .pure = true },
+        .{ .code = "/* @__PURE__ */ (function () { f(); }())", .pure = true },
+        .{ .code = "/* @__PURE__ */ (function () { f(); })()", .pure = true },
+        .{ .code = "/* @__PURE__ */ (f(1)).x", .pure = false },
+        .{ .code = "/* @__PURE__ */ (f(1).x)", .pure = false },
+        .{ .code = "/* @__PURE__ */ (1, f(1))", .pure = false },
+        .{ .code = "/* @__PURE__ */ (o ? f(1) : 1)", .pure = false },
+        .{ .code = "/* @__PURE__ */ !function () { f(); }()", .pure = false },
+        .{ .code = "/* @__PURE__ */ o.tag`a`", .pure = false },
+        .{ .code = "[/* @__PURE__ */ (f(1)), f(2)]", .pure = false },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "const unused = {s};", .{case.code});
+        defer std.testing.allocator.free(source);
+        var ctx = try setup(std.testing.allocator, source);
+        defer ctx.deinit();
+        expectPure(&ctx, 0, case.pure) catch |err| {
+            std.debug.print("{s}\n", .{case.code});
+            return err;
+        };
+    }
+}
+
 test "user pure hints: exact member and namespace wildcard mark calls pure" {
     const alloc = std.testing.allocator;
     const src =

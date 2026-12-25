@@ -556,7 +556,7 @@ pub const ModuleStmtInfos = struct {
   - `Error` 계열: msg 인자가 Symbol 아님 정적 증명 필요
   - `Object.freeze`/`Object.assign`: fresh literal 제약 special case
 - **Statement 순수**: function/class declaration, pure variable initialization, side-effect-free export
-- **`@__PURE__` 주석**: 렉서가 다음 call/new 노드의 `is_pure` 플래그 설정 → tree_shaker / statement_shaker 가 무시
+- **`@__PURE__` 주석**: 바로 뒤에 오는 체인의 **마지막** call/new 에 `is_pure` 플래그를 단다(`/* @__PURE__ */ styled.div.withConfig({})(css)`). 호출이 괄호 안에 홀로 있어도 된다. ES5 클래스가 그렇다: `/* @__PURE__ */ (function () { … }())`. `(1, f())` 나 `(f()).x` 에는 붙지 않는다
 
 모든 규칙은 `tests/integration/tests/unused-expressions.test.ts` 가 Node 로 실행해서 확인한다.
 이미 실행되기로 정해진 코드를 지우는 패스(문 자리 DCE, dead store)는 더 엄격한 `isRemovableAtStmtPos` 를 쓴다.

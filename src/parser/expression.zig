@@ -955,22 +955,8 @@ fn parsePostfixExpression(self: *Parser) ParseError2!NodeIndex {
 }
 
 pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
-    // @__PURE__ / #__PURE__ 주석이 바로 앞에 있으면 캡처 (esbuild/Bun 패턴).
-    // 첫 번째 call/new expression에만 적용하고 소비함.
-    var had_pure_comment = self.scanner.token.has_pure_comment_before;
+    const has_pure_comment = self.scanner.token.has_pure_comment_before;
     var expr = try parsePrimaryExpression(self);
-
-    // parsePrimaryExpression이 new_expression을 반환했으면 pure 플래그 사후 설정
-    if (had_pure_comment and !expr.isNone()) {
-        const result_tag = self.ast.getNode(expr).tag;
-        if (result_tag == .new_expression or result_tag == .call_expression) {
-            const e = self.ast.getNode(expr).data.extra;
-            if (self.ast.hasExtra(e, 3)) {
-                self.ast.extra_data.items[e + 3] |= ast_mod.CallFlags.is_pure;
-            }
-            had_pure_comment = false;
-        }
-    }
 
     // optional chain 영역 플래그. `?.` 가 한 번 나오면 그 뒤로 `.x`/`()`/`[i]`/`!` 로 체인이
     // 이어지는 동안 계속 true 로 유지한다 — ECMAScript(13.3.1.1): `?.` 이후 체인 전체가
@@ -996,14 +982,8 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                 // 함수 호출
                 try self.advance();
                 const arg_list = try parseArgumentList(self);
-                const Flags = ast_mod.CallFlags;
-                var call_flags: u32 = 0;
-                if (had_pure_comment) {
-                    call_flags |= Flags.is_pure;
-                    had_pure_comment = false; // 소비: 첫 call에만 적용
-                }
                 const call_extra = try self.ast.addExtras(&.{
-                    @backingInt(expr), arg_list.start, arg_list.len, call_flags,
+                    @backingInt(expr), arg_list.start, arg_list.len, 0,
                 });
 
                 // Inline scan: require("specifier") → CJS import record
@@ -1124,13 +1104,8 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                     // Now at '(' — parse call
                     try self.advance();
                     const arg_list = try parseArgumentList(self);
-                    var oc_flags: u32 = ast_mod.CallFlags.optional_chain;
-                    if (had_pure_comment) {
-                        oc_flags |= ast_mod.CallFlags.is_pure;
-                        had_pure_comment = false;
-                    }
                     const oc_extra = try self.ast.addExtras(&.{
-                        @backingInt(expr), arg_list.start, arg_list.len, oc_flags,
+                        @backingInt(expr), arg_list.start, arg_list.len, ast_mod.CallFlags.optional_chain,
                     });
                     expr = try self.ast.addNode(.{
                         .tag = .call_expression,
@@ -1208,7 +1183,40 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
         }
     }
 
+    if (has_pure_comment) markPureCall(self, expr);
     return expr;
+}
+
+/// A `/* @__PURE__ */` in front of a chain says that nobody misses all of it: the mark goes to its
+/// last call (`styled.div.withConfig({})(css)`). The call may stand alone in parentheses, which is
+/// how a class for ES5 is written: `(function () { ... }())`. In `(make()).x` it does not.
+fn markPureCall(self: *Parser, chain: NodeIndex) void {
+    var target = chain;
+    var in_parentheses = false;
+    var reads_member = false;
+    while (!target.isNone()) {
+        const node = self.ast.getNode(target);
+        switch (node.tag) {
+            .call_expression, .new_expression => {
+                if (self.ast.hasExtra(node.data.extra, 3)) self.ast.extra_data.items[node.data.extra + 3] |= ast_mod.CallFlags.is_pure;
+                return;
+            },
+            .static_member_expression, .computed_member_expression, .private_field_expression => {
+                if (in_parentheses) return;
+                reads_member = true;
+                target = self.ast.readExtraNode(node.data.extra, 0);
+            },
+            .parenthesized_expression => {
+                if (reads_member) return;
+                in_parentheses = true;
+                target = node.data.unary.operand;
+            },
+            else => {
+                if (!ast_mod.Node.Tag.isTransparentTypeWrapper(node.tag)) return;
+                target = node.data.unary.operand;
+            },
+        }
+    }
 }
 
 /// type argument를 speculatively 파싱하고 AST를 롤백한다.
