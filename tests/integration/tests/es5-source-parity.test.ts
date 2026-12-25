@@ -334,6 +334,12 @@ const cases: Record<string, string> = {
     await later({ x: 1, z: 3 });
     R(seen, [...each(3)]);
   `,
+  'a private generator that reads the name of its class': `
+    class A { #own = 3; *#each(from = A) { yield from.name; for (const x of [1, 2]) yield () => [A.name, x, this.#own]; } static all() { return [...new A().#each()].map((v) => typeof v === 'function' ? v() : v); } }
+    class B { static #count = 4; static *#each() { yield B.#count; yield B; } static all() { return [...B.#each()].map((v) => v === B || v); } }
+    const C = class Inner { *#each() { yield Inner; yield typeof Inner; } all() { return [...this.#each()].map((v) => v === C || v); } };
+    R(A.all(), B.all(), new C().all());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

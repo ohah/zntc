@@ -461,6 +461,7 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer seen.deinit(self.allocator);
     var has_direct_eval = false;
+    var own_read: NodeIndex = .none;
     try stack.append(self.allocator, function_node);
     while (stack.pop()) |current| {
         if (current.isNone() or @backingInt(current) >= self.ast.nodes.items.len) continue;
@@ -473,6 +474,8 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         {
             try references.append(self.allocator, current);
         }
+        if (node.tag == .identifier_reference and pm.func_symbol_id != null and self.getSymbolIdAt(current) == pm.func_symbol_id and
+            self.semantic_editor != null and (self.semantic_editor.?.referenceForNode(current) catch null) == null) own_read = current;
         if (@import("static_class_capture.zig").isDirectEvalCall(self, node)) {
             has_direct_eval = true;
         }
@@ -507,6 +510,7 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         std.debug.panic("captured private instance method has no outer closure identity", .{});
 
     try self.reparentGeneratedScope(if (parameter_scope.isNone()) function_scope else parameter_scope, factory_scope);
+    if (!own_read.isNone()) try self.trackUserReadFromBinding(own_read, pm.func_binding_node, function_scope);
 
     // The reserved function still needs its factory owner after class-self
     // writes become setter calls. Only remaining reads or direct eval need

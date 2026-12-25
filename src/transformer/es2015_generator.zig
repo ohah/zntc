@@ -208,7 +208,11 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             // codegen 이 `meta.renames.get(sid)` 로 mangled name 을 찾아 emit 함.
             const genFn_ref: NodeIndex = if (!new_name.isNone()) blk: {
                 const ref = try self.makeIdentifierRefWithSymbol(self.ast.getNode(new_name).data.string_ref, new_name);
-                try self.trackUserReadFromBinding(ref, new_name, self.current_scope);
+                // A private method enters the function that holds its name later on, and
+                // capturePrivateClassSelf records this read then.
+                const own_id = if (self.semantic_editor != null) self.getSymbolIdAt(new_name) else null;
+                if (own_id == null or self.semantic_editor.?.visibleFrom(@fromBackingInt(own_id.?), self.current_scope))
+                    try self.trackUserReadFromBinding(ref, new_name, self.current_scope);
                 break :blk ref;
             } else .none;
             const gen = try buildGeneratorHelperCallWithProto(self, sm_body, genFn_ref, span);
