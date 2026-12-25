@@ -1435,6 +1435,14 @@ pub const Ast = struct {
         }
     }
 
+    /// The node with the statements of the file. It is the last node only until a pass adds others,
+    /// as folding a condition does.
+    pub fn program(self: *const Ast) ?Node {
+        if (self.nodes.items.len == 0) return null;
+        const root = if (self.transformed_root) |known| self.getNode(known) else self.nodes.items[self.nodes.items.len - 1];
+        return if (root.tag == .program) root else null;
+    }
+
     /// 인덱스로 노드를 가져온다.
     pub fn getNode(self: *const Ast, index: NodeIndex) Node {
         return self.nodes.items[@backingInt(index)];

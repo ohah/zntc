@@ -609,9 +609,7 @@ pub fn markDeadOverwrittenAssignments(
     skip_nodes: *std.DynamicBitSet,
     module: *const Module,
 ) !void {
-    if (ast.nodes.items.len == 0) return;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return;
+    const root = ast.program() orelse return;
     const list = root.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return;
     const stmts = ast.extra_data.items[list.start .. list.start + list.len];
@@ -644,9 +642,7 @@ pub fn markDeadOverwrittenFunctionBodiesOnly(
     skip_nodes: *std.DynamicBitSet,
     module: *const Module,
 ) !void {
-    if (ast.nodes.items.len == 0) return;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return;
+    _ = ast.program() orelse return;
 
     var ref_index = try DeadStoreRefIndex.init(allocator, references, scopes, symbols.len);
     defer ref_index.deinit(allocator);

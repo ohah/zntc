@@ -1487,48 +1487,16 @@ fn removeModuleFromList(list: *std.ArrayListUnmanaged(ModuleIndex), target: Modu
 /// 모듈은 선언이 그대로 남으므로 export 를 지우면 안 된다:
 ///   - tree-shaker 비활성(dev / `--no-tree-shaking`) → `tree_shaker_active == false`
 ///   - 래핑 모듈(`__esm`/`__commonJS`) → emitter 의 statement-shake 게이트가 제외
-///   - 청크 entry 모듈 + `minify_syntax=false` → 같은 게이트가 statement-shake 를 끈다
 /// canonical 이 `.local` 선언이 아닐 때(re-export/star/합성 ns 변수/CJS 런타임 멤버)도
 /// 로컬 선언 유무로 판정할 수 없으므로 유지한다.
 ///
-/// 순수 판정부 — Linker/ChunkGraph 조회와 분리해 유닛 테스트 대상으로 노출한다.
-/// `is_chunk_entry` / `minify_syntax` 는 emitter 의 statement-shake 게이트를 그대로 옮긴 입력이다.
-pub fn crossChunkExportShakenDecision(
-    m: *const Module,
-    export_name: []const u8,
-    is_chunk_entry: bool,
-    minify_syntax: bool,
-) bool {
+/// 어떤 문장을 출력할지는 tree-shaker 만 정하고, emitter 와 이 목록이 그 결과를 함께 읽는다.
+pub fn crossChunkExportIsShaken(m: *const Module, export_name: []const u8) bool {
     if (!m.tree_shaker_active) return false;
     if (m.wrap_kind != .none) return false;
-    if (is_chunk_entry and !minify_syntax) return false;
     const eb = m.findExportBinding(export_name) orelse return false;
     if (eb.kind != .local) return false;
     return !m.isExportBindingAlive(eb.*);
-}
-
-fn crossChunkExportIsShaken(
-    chunk_graph: *const ChunkGraph,
-    lnk: *const Linker,
-    src_chunk_idx: ChunkIndex,
-    canonical_module: u32,
-    export_name: []const u8,
-) bool {
-    const m = lnk.getModule(canonical_module) orelse return false;
-    const src_ci = @backingInt(src_chunk_idx);
-    const is_chunk_entry = blk: {
-        if (src_ci >= chunk_graph.chunks.items.len) break :blk true; // 알 수 없으면 보수적(=유지 쪽)
-        break :blk switch (chunk_graph.chunks.items[src_ci].kind) {
-            .entry_point => |info| @backingInt(info.module) == canonical_module,
-            .common, .manual => false,
-        };
-    };
-    return crossChunkExportShakenDecision(
-        m,
-        export_name,
-        is_chunk_entry,
-        lnk.graph.transform_options_base.minify_syntax,
-    );
 }
 
 /// Register the dependency and both endpoints of its wrapper transfer.
@@ -1573,7 +1541,7 @@ fn addCrossChunkSymbol(
 
     // (#4495) 선언이 DCE 된 심볼은 어떤 목록에도 올리지 않는다 — provider 의
     // `export {}` 도, 소비자의 `import {}` 도 여기 한 곳에서만 나온다.
-    if (crossChunkExportIsShaken(chunk_graph, lnk, src_chunk_idx, canonical_module, export_name)) return;
+    if (lnk.getModule(canonical_module)) |m| if (crossChunkExportIsShaken(m, export_name)) return;
 
     // 심볼의 canonical 청크가 *직접 의존*이 아닐 수 있다(re-export 체인
     // importer→page→inner: importer 는 inner 를 직접 의존 안 함). emitter 는
@@ -2416,7 +2384,7 @@ pub fn computeCrossChunkLinks(
                     if (src_chunk_idx.isNone()) continue;
                     if (src_chunk_idx == chunk.index) continue; // 같은 청크 → 스킵
 
-                    if (crossChunkExportIsShaken(chunk_graph, lnk, src_chunk_idx, canonical_mi, canonical.export_name)) continue;
+                    if (lnk.getModule(canonical_mi)) |provider| if (crossChunkExportIsShaken(provider, canonical.export_name)) continue;
                     try addCrossChunkSymbol(allocator, chunk_graph, chunk, lnk, &seen_static, src_chunk_idx, canonical.export_name, canonical_mi, .ordinary_export);
 
                     // canonical 이 namespace re-export 면 그 이름만 가져와선

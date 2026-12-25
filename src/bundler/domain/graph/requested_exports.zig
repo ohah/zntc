@@ -111,9 +111,7 @@ pub fn computeBarrelFlags(m: *Module) void {
 }
 
 fn runsOwnCode(ast: *const Ast) bool {
-    if (ast.nodes.items.len == 0) return false;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return false;
+    const root = ast.program() orelse return false;
     for (0..root.data.list.len) |offset| {
         const statement = ast.readExtraNode(root.data.list.start, @intCast(offset));
         if (@import("../tree_shaking/module_effects.zig").readsOnLoad(ast, ast.getNode(statement))) return true;

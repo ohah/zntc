@@ -82,7 +82,7 @@ fn exactNonEscapingBufferCopyCall(module: *const Module, ast: *const Ast, call: 
     if (expected_destination) |id| if (id != destination_id) return false;
     if (!exactNodeBufferObjectBinding(module, ast, source_id) and exactNodeBufferConstructorObject(module, ast, source_id) == null) return false;
     const program_scope = sem.scope_owner_map.get(@intCast(ast.nodes.items.len - 1)) orelse return false;
-    const root = programNode(ast) orelse return false;
+    const root = ast.program() orelse return false;
     var function: ?NodeIndex = null;
     var destination_function = false;
     for (ast.extra_data.items[root.data.list.start..][0..root.data.list.len]) |raw| {
@@ -675,7 +675,7 @@ fn foldNodeBufferCapabilityIfsWithContext(
     var reachable: ?std.DynamicBitSet = null;
     defer if (reachable) |*mask| mask.deinit();
     if (module != null or semantic != null) {
-        _ = programNode(ast) orelse return false;
+        _ = ast.program() orelse return false;
         const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
         const nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
         defer allocator.free(nodes);
@@ -758,7 +758,7 @@ fn foldNodeBufferCapabilityIfsWithContext(
     var setup_statements: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer setup_statements.deinit(allocator);
     if (dead_fallback_names.count() > 0) {
-        const root = programNode(ast) orelse return false;
+        const root = ast.program() orelse return false;
         const list = root.data.list;
         if (list.start + list.len > ast.extra_data.items.len) return false;
         for (ast.extra_data.items[list.start .. list.start + list.len]) |raw_stmt| {
@@ -885,7 +885,7 @@ fn hasTopLevelDeadFallbackFunction(
     dead_names: *const std.StringHashMapUnmanaged(void),
 ) bool {
     if (dead_names.count() == 0) return false;
-    const root = programNode(ast) orelse return true;
+    const root = ast.program() orelse return true;
     const list = root.data.list;
     const extra_len = ast.extra_data.items.len;
     if (list.start > extra_len or list.len > extra_len - list.start) return true;
@@ -1031,7 +1031,7 @@ fn exactTopLevelVarInitializer(module: *const Module, ast: *const Ast, id: u32) 
         if (wrapper.isNone() or symbol.scope_id != wrapper or wrapper.toIndex() >= sem.scopes.len or
             sem.scopes[wrapper.toIndex()].kind != .function or !sem.scopes[wrapper.toIndex()].parent.isNone()) return null;
     }
-    const program = programNode(ast) orelse return null;
+    const program = ast.program() orelse return null;
     const list = program.data.list;
     if (list.start > ast.extra_data.items.len or list.len > ast.extra_data.items.len - list.start) return null;
     var found: ?NodeIndex = null;
@@ -1365,7 +1365,7 @@ fn fallbackFunctionGraphIsStable(
     defer declarations.deinit(allocator);
     var function_declaration_counts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer function_declaration_counts.deinit(allocator);
-    const root = programNode(ast) orelse return false;
+    const root = ast.program() orelse return false;
     const list = root.data.list;
     if (list.start > ast.extra_data.items.len or list.len > ast.extra_data.items.len - list.start) return false;
     for (ast.extra_data.items[list.start..][0..list.len]) |raw| {
@@ -1884,7 +1884,7 @@ fn removeDeadFallbackSetupStatements(
     dead_names: *const std.StringHashMapUnmanaged(void),
     buffer_ctor_names: *const std.StringHashMapUnmanaged(void),
 ) void {
-    const root = programNode(ast) orelse return;
+    const root = ast.program() orelse return;
     const list = root.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return;
     for (ast.extra_data.items[list.start .. list.start + list.len]) |raw_stmt| {
@@ -1956,7 +1956,7 @@ pub fn collectNodeBufferModuleObjectNames(
     ast: *const Ast,
     out: *std.StringHashMapUnmanaged(void),
 ) std.mem.Allocator.Error!void {
-    const root = programNode(ast) orelse return;
+    const root = ast.program() orelse return;
     const list = root.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return;
     for (ast.extra_data.items[list.start .. list.start + list.len]) |raw_stmt| {
@@ -1971,7 +1971,7 @@ pub fn collectNodeBufferCtorNames(
     buffer_names: *const std.StringHashMapUnmanaged(void),
     out: *std.StringHashMapUnmanaged(void),
 ) std.mem.Allocator.Error!void {
-    const root = programNode(ast) orelse return;
+    const root = ast.program() orelse return;
     const list = root.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return;
     for (ast.extra_data.items[list.start .. list.start + list.len]) |raw_stmt| {
@@ -2034,13 +2034,6 @@ fn collectVarNamesMatchingInit(
             try out.put(allocator, ast.getText(name.span), {});
         }
     }
-}
-
-fn programNode(ast: *const Ast) ?Node {
-    if (ast.nodes.items.len == 0) return null;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return null;
-    return root;
 }
 
 fn isRequireBufferCall(ast: *const Ast, idx: NodeIndex) bool {
@@ -2222,7 +2215,7 @@ test "Node Buffer module.exports detection follows only a folded capability bran
         try collectNodeBufferCtorNames(allocator, &case_parser.ast, &case_buffer_names, &case_ctor_names);
 
         var case_if_index: ?NodeIndex = null;
-        const case_program = programNode(&case_parser.ast) orelse return error.MissingRejectedProgram;
+        const case_program = case_parser.ast.program() orelse return error.MissingRejectedProgram;
         const case_statements = case_program.data.list;
         if (case_statements.start > case_parser.ast.extra_data.items.len or
             case_statements.len > case_parser.ast.extra_data.items.len - case_statements.start)

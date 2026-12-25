@@ -26317,9 +26317,8 @@ fn prepareConstMaterializationGraph(
     var stmt_info_scope = profile.begin(.graph_resync_stmt_info);
     defer stmt_info_scope.end();
     module.prebuilt_stmt_info = null;
-    if (ast.nodes.items.len == 0) return;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program or root.data.list.len == 0) return;
+    const root = ast.program() orelse return;
+    if (root.data.list.len == 0) return;
     module.prebuilt_stmt_info = try stmt_info_mod.buildFromSemantic(
         arena_alloc,
         ast,

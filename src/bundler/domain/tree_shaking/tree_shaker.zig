@@ -872,9 +872,7 @@ pub const TreeShaker = struct {
             const ts_infos = self.module_stmt_infos[i] orelse continue;
             const m = self.getModule(@intCast(i)) orelse continue;
             const ast = m.ast orelse continue;
-            if (ast.nodes.items.len == 0) continue;
-            const root = ast.nodes.items[ast.nodes.items.len - 1];
-            if (root.tag != .program) continue;
+            const root = ast.program() orelse continue;
             const list = root.data.list;
             if (list.start + list.len > ast.extra_data.items.len) continue;
             const stmt_indices = ast.extra_data.items[list.start .. list.start + list.len];

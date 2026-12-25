@@ -222,9 +222,7 @@ fn objectLiteralHasGetter(ast: *const Ast, node: Node) bool {
 }
 
 fn topLevelBindingHasGetter(ast: *const Ast, name: []const u8) bool {
-    if (ast.nodes.items.len == 0) return false;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return false;
+    const root = ast.program() orelse return false;
     var it = ast.iterateExtraList(root.data.list);
     while (it.next()) |stmt_idx| {
         var stmt = ast.getNode(stmt_idx);

@@ -2999,8 +2999,12 @@ pub fn emitModuleWithHolderReservations(
                     ) catch {};
                 }
             }
-            if (used_export_names) |names| {
-                if (module.wrap_kind != .esm and (!is_entry or (shaker != null and options.minify_syntax))) {
+            // Which statements are needed is decided once, by the shaker: it drops the imports that only
+            // the others use. A helper is written as a whole, its readers are not all known there.
+            const decided = if (shaker) |s| module.wrap_kind == .none and s.getModuleStmtInfos(module.index.toU32()) != null and
+                !@import("../../../runtime_helper_modules.zig").isVirtualId(module.path) else false;
+            if (used_export_names orelse if (decided) @as([]const []const u8, &.{}) else null) |names| {
+                if (module.wrap_kind != .esm and (!is_entry or shaker != null)) {
                     stmt_shake: {
                         const sem = module.semantic orelse {
                             statement_shaker.markUnusedStatements(
@@ -3023,7 +3027,7 @@ pub fn emitModuleWithHolderReservations(
                         if (shaker) |s| {
                             if (s.getModuleStmtInfos(mod_idx)) |ts_infos| {
                                 // 변환 후 AST의 program statement list에서 span 매칭
-                                const new_root = transformer.ast.nodes.items[transformer.ast.nodes.items.len - 1];
+                                const new_root = transformer.ast.getNode(root);
                                 if (new_root.tag == .program and new_root.data.list.len > 0) {
                                     const new_list = new_root.data.list;
                                     if (new_list.start + new_list.len <= transformer.ast.extra_data.items.len) {

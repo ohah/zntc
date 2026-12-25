@@ -1498,9 +1498,7 @@ fn memberAugmentBaseIsFresh(ast: *const Ast, sym: *const Symbol) bool {
 
 /// 이름 span 이 `name` 인 top-level 변수 선언자의 초기값 노드 (`export` 로 싼 선언 포함).
 fn topLevelDeclaratorInit(ast: *const Ast, name: Span) ?NodeIndex {
-    if (ast.nodes.items.len == 0) return null;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return null;
+    const root = ast.program() orelse return null;
     const list = root.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return null;
     for (ast.extra_data.items[list.start .. list.start + list.len]) |raw| {
@@ -1678,9 +1676,7 @@ pub fn buildFromSemantic(
     gate_member_augment: bool,
 ) !?ModuleStmtInfos {
     // program 노드 (마지막 노드)에서 top-level statement 인덱스 추출
-    if (ast.nodes.items.len == 0) return null;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return null;
+    const root = ast.program() orelse return null;
 
     const list = root.data.list;
     if (list.len == 0) return null;
@@ -1938,9 +1934,7 @@ pub fn build(
     gate_member_augment: bool,
 ) !?ModuleStmtInfos {
     // program 노드 (마지막 노드)
-    if (ast.nodes.items.len == 0) return null;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return null;
+    const root = ast.program() orelse return null;
 
     const list = root.data.list;
     if (list.len == 0) return null;

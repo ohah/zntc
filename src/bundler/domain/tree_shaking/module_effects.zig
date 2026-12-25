@@ -25,9 +25,7 @@ pub inline fn hasEvaluationEffect(mod: *const Module) bool {
 /// 순수: import/export 선언, 함수/클래스 선언, 변수 선언(초기값이 순수), @__PURE__ call.
 /// 불순: 일반 call expression, assignment to global, etc.
 pub fn isModulePure(ast: *const Ast, unresolved_globals: ?*const purity.GlobalRefSet) bool {
-    if (ast.nodes.items.len == 0) return false;
-    const root = ast.nodes.items[ast.nodes.items.len - 1];
-    if (root.tag != .program) return false;
+    const root = ast.program() orelse return false;
     const stmts = root.data.list;
     if (stmts.len == 0) return false;
     if (stmts.start + stmts.len > ast.extra_data.items.len) return false;

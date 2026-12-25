@@ -644,6 +644,35 @@ ev(${JSON.stringify(entryFile)});
   return driver;
 }
 
+/** `dir` 의 JS 파일이 읽지만 아무도 선언하지 않는 이름. 실행이 닿지 않는 곳도 찾는다. */
+export async function undeclaredNames(dir: string): Promise<string[]> {
+  const { default: ts } = await import('typescript');
+  const files = (await readdir(dir, { recursive: true }))
+    .filter((name) => /\.[cm]?js$/.test(name) && !name.includes('node_modules'))
+    .map((name) => join(dir, name));
+  const program = ts.createProgram(files, {
+    allowJs: true,
+    checkJs: true,
+    noEmit: true,
+    types: [],
+    lib: ['lib.esnext.d.ts', 'lib.dom.d.ts'],
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    moduleDetection: ts.ModuleDetectionKind.Force,
+  });
+  const names = new Set<string>();
+  for (const file of program.getSourceFiles()) {
+    if (file.isDeclarationFile) continue;
+    for (const { code, start, length } of program.getSemanticDiagnostics(file)) {
+      // "Cannot find name", with and without a suggestion, and the same for `{ name }`.
+      if (![2304, 2552, 18004].includes(code)) continue;
+      const name = file.text.slice(start, start! + length!);
+      if (!name.startsWith('__zntc_') && name !== 'define') names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
 // ─── 출력 배치 × 형식 실행 헬퍼 ───
 
 export type OutputLayout = 'single' | 'splitting' | 'preserve-modules';
