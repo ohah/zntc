@@ -432,8 +432,8 @@ Options:
   막는다. CORS 없이도 번들을 실행해 등록된 모듈을 읽을 수 있기 때문이다.
 - 터널, 리버스 프록시, 배포된 Module Federation host처럼 다른 이름을 쓰려면 `--allowed-hosts=a.example,.b.example`이나
   `server.allowedHosts`(JS CLI), `startDevServer({ allowedHosts })`로 허용한다. `.`으로 시작하면 하위 도메인을 포함한다.
-- `.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`, `zntc.workspace.*`와 서빙 폴더 밖을
-  가리키는 심볼릭 링크는 제공하지 않는다. `node_modules` 안의 링크는 예외다.
+- `.env`, `.env.*`, `.envrc`, `.npmrc`, `.yarnrc.yml`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`,
+  `zntc.workspace.*`와 서빙 폴더 밖을 가리키는 심볼릭 링크는 제공하지 않는다. `node_modules` 안의 링크는 예외다.
 
 ### ES 다운레벨링
 

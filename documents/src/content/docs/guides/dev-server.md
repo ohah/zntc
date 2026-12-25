@@ -292,7 +292,7 @@ Module Federation 처럼 다른 주소의 페이지가 dev server 의 파일을 
 
 ### 제공하지 않는 파일
 
-`.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`, `zntc.workspace.*` 는 서빙 폴더에 있어도 `403` 입니다. 서빙 폴더 밖을 가리키는 심볼릭 링크도 따라가지 않습니다. 패키지 매니저가 `node_modules` 에 만든 링크는 예외입니다.
+`.env`, `.env.*`, `.envrc`, `.npmrc`, `.yarnrc.yml`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`, `zntc.workspace.*` 는 서빙 폴더에 있어도 `403` 입니다. 서빙 폴더 밖을 가리키는 심볼릭 링크도 따라가지 않습니다. 패키지 매니저가 `node_modules` 에 만든 링크는 예외입니다.
 
 ## HTTPS — `--certfile` / `--keyfile`
 

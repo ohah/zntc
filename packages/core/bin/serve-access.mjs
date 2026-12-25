@@ -113,13 +113,15 @@ export function corsHeaders(header, names) {
 }
 
 export const PRIVATE_FILE = forbidden(
-  'Environment files, keys, certificates, .git and the configuration of zntc are never\n' +
-    'served, nor are links that lead out of the served directory.',
+  'Environment files, keys, certificates, package manager settings, .git and the\n' +
+    'configuration of zntc are never served, nor are links that lead out of the served\n' +
+    'directory.',
 );
 
 /**
  * Whether a path leads to something that must stay on this machine: environment files,
- * keys and certificates, the repository and the configuration of zntc.
+ * keys and certificates, the settings of package managers, which can hold access tokens,
+ * the repository and the configuration of zntc.
  */
 export function isPrivatePath(path) {
   // Windows also opens a file as `name:stream`, and ignores dots and spaces at its end.
@@ -127,7 +129,9 @@ export function isPrivatePath(path) {
     .split(/[/\\:]/)
     .map((segment) => segment.replace(/[. ]+$/, ''))
     .some((name) =>
-      /^\.env$|^\.git$|^(?:\.env|zntc\.config|zntc\.workspace)\.|\.(?:pem|key|crt)$/i.test(name),
+      /^\.(?:env|envrc|git|npmrc|yarnrc\.yml)$|^(?:\.env|zntc\.config|zntc\.workspace)\.|\.(?:pem|key|crt)$/i.test(
+        name,
+      ),
     );
 }
 

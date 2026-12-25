@@ -135,14 +135,15 @@ fn isAddress(name: []const u8) bool {
 }
 
 /// Whether a path leads to something that must stay on this machine: environment files,
-/// keys and certificates, the repository and the configuration of zntc.
+/// keys and certificates, the settings of package managers, which can hold access tokens,
+/// the repository and the configuration of zntc.
 pub fn isPrivate(path: []const u8) bool {
     // Windows also opens a file as `name:stream`.
     var segments = std.mem.tokenizeAny(u8, path, "/\\:");
     while (segments.next()) |segment| {
         // Windows ignores dots and spaces at the end of a name.
         const name = std.mem.trimEnd(u8, segment, ". ");
-        for ([_][]const u8{ ".env", ".git" }) |private| if (std.ascii.eqlIgnoreCase(name, private)) return true;
+        for ([_][]const u8{ ".env", ".envrc", ".git", ".npmrc", ".yarnrc.yml" }) |private| if (std.ascii.eqlIgnoreCase(name, private)) return true;
         for ([_][]const u8{ ".env.", "zntc.config.", "zntc.workspace." }) |start| if (std.ascii.startsWithIgnoreCase(name, start)) return true;
         for ([_][]const u8{ ".pem", ".key", ".crt" }) |end| if (std.ascii.endsWithIgnoreCase(name, end)) return true;
     }
@@ -198,10 +199,10 @@ test "Source: read by header name, refused by what the request is for" {
 
 test "isPrivate and isShared: every part of the path counts, and what a link leads to" {
     const t = std.testing;
-    for ([_][]const u8{ ".env", "a/.ENV.local", ".env/", ".env. .", ".env::$DATA", "a\\.env", ".git", ".git/config", "x/Server.Key", "ca.crt", "a.pem.", "zntc.config.ts", "ZNTC.workspace.json" }) |path| {
+    for ([_][]const u8{ ".env", "a/.ENV.local", ".env/", ".env. .", ".env::$DATA", "a\\.env", ".envrc", "x/.NPMRC", ".yarnrc.yml", ".git", ".git/config", "x/Server.Key", "ca.crt", "a.pem.", "zntc.config.ts", "ZNTC.workspace.json" }) |path| {
         try t.expect(isPrivate(path));
     }
-    for ([_][]const u8{ "", "env", ".environment", ".gitignore", ".github/x", ".well-known/x", "keys", "a.pemx", "zntc.configuration.js" }) |path| {
+    for ([_][]const u8{ "", "env", ".environment", "npmrc", ".yarnrc.yml.md", ".gitignore", ".github/x", ".well-known/x", "keys", "a.pemx", "zntc.configuration.js" }) |path| {
         try t.expect(!isPrivate(path));
     }
     const root = try std.fs.path.join(t.allocator, &.{ "x.key", "app" });

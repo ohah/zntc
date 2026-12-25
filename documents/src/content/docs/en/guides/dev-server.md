@@ -292,7 +292,7 @@ The same applies when a page at another address loads files from the dev server,
 
 ### Files that are not served
 
-`.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, files below `.git`, `zntc.config.*` and `zntc.workspace.*` answer with `403` even inside the served directory. Symbolic links that lead out of it are not followed either, except those a package manager made in `node_modules`.
+`.env`, `.env.*`, `.envrc`, `.npmrc`, `.yarnrc.yml`, `*.pem`, `*.key`, `*.crt`, files below `.git`, `zntc.config.*` and `zntc.workspace.*` answer with `403` even inside the served directory. Symbolic links that lead out of it are not followed either, except those a package manager made in `node_modules`.
 
 ## HTTPS — `--certfile` / `--keyfile`
 

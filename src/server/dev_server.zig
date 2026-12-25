@@ -1794,8 +1794,9 @@ pub const DevServer = struct {
         const content = self.readStaticFile(rel_path) catch |err| switch (err) {
             error.NotShared => return self.respond(request,
                 \\403 Forbidden
-                \\Environment files, keys, certificates, .git and the configuration of zntc are never
-                \\served, nor are links that lead out of the served directory.
+                \\Environment files, keys, certificates, package manager settings, .git and the
+                \\configuration of zntc are never served, nor are links that lead out of the served
+                \\directory.
                 \\
             , .{ .status = .forbidden, .content_type = "text/plain; charset=utf-8" }),
             error.StreamTooLong => {
