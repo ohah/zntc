@@ -1,6 +1,7 @@
 import { describe, test, expect, afterEach } from 'bun:test';
 import { createFixture, ZNTC_BIN } from './helpers';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 
 // dev server 테스트는 서버를 백그라운드로 시작하고 HTTP 요청으로 검증
 async function startDevServer(
@@ -78,6 +79,40 @@ describe('Dev Server', () => {
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text).toContain('custom-port');
+  });
+
+  test('the bundle follows the options of a build', async () => {
+    const fixture = await createFixture({
+      'src/main.js':
+        "import a from 'ali';\nimport text from './note.foo';\nconsole.log(MODE, a, text, INJECTED);\nDEV: console.log('dropped');\nconsole.log(typeof OUTSIDE);",
+      'ali.js': "export default 'aliased';",
+      'src/note.foo': 'a note',
+      'inject.js': "export const INJECTED = 'injected';",
+      'first.js': "console.log('first');",
+    });
+    cleanup = fixture.cleanup;
+    const path = (name: string) => join(fixture.dir, name);
+    const server = await startDevServer([
+      '--serve',
+      '--bundle',
+      path('src/main.js'),
+      '--port',
+      '12391',
+      '--define:MODE="mode"',
+      `--alias:ali=${path('ali.js')}`,
+      '--loader:.foo=text',
+      `--inject:${path('inject.js')}`,
+      `--run-before-main=${path('first.js')}`,
+      '--drop-labels=DEV',
+    ]);
+    killServer = server.kill;
+    const code = await (await fetch(`http://localhost:${server.port}/bundle.js`)).text();
+    const lines: string[] = [];
+    const page = {
+      console: { ...console, log: (...text: unknown[]) => lines.push(text.join(' ')) },
+    };
+    runInNewContext(code, page);
+    expect(lines).toEqual(['first', 'mode aliased a note injected', 'undefined']);
   });
 
   test('serves static files', async () => {

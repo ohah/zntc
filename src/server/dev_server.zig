@@ -150,7 +150,8 @@ pub const DevServer = struct {
     /// `--asset-names` / `--asset-inline-limit` 을 존중해야 한다 (#4466). 안 그러면
     /// dev 와 build 가 서로 다른 자산을 만들어 "dev 에선 되는데 build 하면 깨진다".
     loader_overrides: []const lib.bundler.types.LoaderOverride = &.{},
-    polyfills: []const []const u8 = &.{},
+    /// Options of the build that this server does not decide itself.
+    bundle: BundleOptions,
     asset_names: []const u8 = "[name]-[hash]",
     asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
     config_source: ?watch_config.Source = null,
@@ -337,7 +338,8 @@ pub const DevServer = struct {
         base_path: []const u8 = "/",
         define: []const @import("../transformer/transformer.zig").DefineEntry = &.{},
         loader_overrides: []const lib.bundler.types.LoaderOverride = &.{},
-        polyfills: []const []const u8 = &.{},
+        /// The rest of the build, such as aliases. What this server needs itself wins.
+        bundle: BundleOptions = .{ .entry_points = &.{} },
         asset_names: []const u8 = "[name]-[hash]",
         asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
         config_source: ?watch_config.Source = null,
@@ -456,7 +458,7 @@ pub const DevServer = struct {
             .base_path = options.base_path,
             .define = options.define,
             .loader_overrides = options.loader_overrides,
-            .polyfills = options.polyfills,
+            .bundle = options.bundle,
             .asset_names = options.asset_names,
             .asset_inline_limit = options.asset_inline_limit,
             .config_source = options.config_source,
@@ -1251,24 +1253,23 @@ pub const DevServer = struct {
     }
 
     pub fn bundleOptions(self: *const DevServer, entries: []const []const u8) BundleOptions {
-        return .{
-            .entry_points = entries,
-            .public_path = if (self.config_source != null and self.config_source.?.app != null) self.base_path else "",
-            .platform = .browser,
-            .dev_mode = true,
-            .root_dir = self.root_path,
-            .react_refresh = true,
-            .plugins = self.plugins,
-            .define = self.define,
-            .loader_overrides = self.loader_overrides,
-            .polyfills = self.polyfills,
-            .asset_names = self.asset_names,
-            .asset_inline_limit = self.asset_inline_limit,
-            .jsx_runtime = self.jsx_runtime,
-            .jsx_import_source = self.jsx_import_source,
-            .jsx_factory = self.jsx_factory,
-            .jsx_fragment = self.jsx_fragment,
-        };
+        var options = self.bundle;
+        options.entry_points = entries;
+        options.public_path = if (self.config_source != null and self.config_source.?.app != null) self.base_path else "";
+        options.platform = .browser;
+        options.dev_mode = true;
+        options.root_dir = self.root_path;
+        options.react_refresh = true;
+        options.plugins = self.plugins;
+        options.define = self.define;
+        options.loader_overrides = self.loader_overrides;
+        options.asset_names = self.asset_names;
+        options.asset_inline_limit = self.asset_inline_limit;
+        options.jsx_runtime = self.jsx_runtime;
+        options.jsx_import_source = self.jsx_import_source;
+        options.jsx_factory = self.jsx_factory;
+        options.jsx_fragment = self.jsx_fragment;
+        return options;
     }
 
     fn serveBundle(self: *DevServer, request: *http.Server.Request) !void {

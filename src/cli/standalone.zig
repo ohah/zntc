@@ -73,8 +73,9 @@ pub fn runTokenize(allocator: std.mem.Allocator, io: std.Io, input_file: ?[]cons
 
 pub const ServeOptions = struct {
     config_source: ?lib.server.watch_config.Source = null,
-    polyfills: []const []const u8 = &.{},
     is_bundle: bool,
+    /// What the program consists of and how it is read, as for a build.
+    bundle: lib.bundler.BundleOptions,
     input_file: ?[]const u8,
     port: u16,
     host: []const u8,
@@ -111,7 +112,11 @@ pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !v
         .allowed_hosts = opts.allowed_hosts,
         .open = opts.open,
         .entry_points = if (entry) |*path| path[0..1] else &.{},
-        .polyfills = opts.polyfills,
+        .bundle = opts.bundle,
+        .define = opts.bundle.define,
+        .loader_overrides = opts.bundle.loader_overrides,
+        .asset_names = opts.bundle.asset_names,
+        .asset_inline_limit = opts.bundle.asset_inline_limit,
         .proxy = opts.proxy,
         .cert_path = opts.cert_path,
         .key_path = opts.key_path,
