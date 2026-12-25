@@ -164,10 +164,11 @@ fn markTypeOnlyExports(module: *module_mod.Module, ast: *const @import("../../..
         if (module_scope.get(name.*) != null) continue;
         module.ts_type_export_names.put(arena_alloc, name.*, {}) catch return;
     }
-    // `export { T as U }` of a local type exports it under another name.
+    // `export { T as U }` of a local type exports it under another name. A name that the file does
+    // not declare comes from an `import type`, which the parser drops.
     for (module.export_bindings) |eb| {
-        if (eb.kind != .local or std.mem.eql(u8, eb.local_name, eb.exported_name)) continue;
-        if (module.ts_type_export_names.contains(eb.local_name))
+        if (eb.kind != .local or eb.source_specifier_node == null) continue;
+        if (module.ts_type_export_names.contains(eb.local_name) or module_scope.get(eb.local_name) == null)
             module.ts_type_export_names.put(arena_alloc, eb.exported_name, {}) catch return;
     }
 }

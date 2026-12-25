@@ -6582,20 +6582,7 @@ pub const Linker = struct {
                     const genuine = value_used and !ib.is_helper and !tgt_cjs and !type_only and
                         !self.shim_missing_exports and
                         !self.moduleHasExportName(source_record.resolved, ib.imported_name, 0);
-                    if (genuine) {
-                        const msg = std.fmt.allocPrint(self.allocator, "No matching export \"{s}\" in module", .{ib.imported_name}) catch {
-                            continue;
-                        };
-                        self.fatal_diagnostics.append(self.allocator, .{
-                            .code = .missing_export,
-                            .severity = .@"error",
-                            .message = msg,
-                            .file_path = m.path,
-                            .span = ib.local_span,
-                            .step = .link,
-                            .suggestion = ib.imported_name,
-                        }) catch self.allocator.free(msg);
-                    }
+                    if (genuine) try self.reportMissingExport(m, ib.imported_name, ib.local_span);
                     continue;
                 };
 
@@ -6609,7 +6596,44 @@ pub const Linker = struct {
                     .canonical = canonical,
                 });
             }
+            // In TypeScript such a name is a type (`exportIsTsType`).
+            if (!m.module_type.isTypeScript()) try self.checkPassedOnNames(m);
         }
+    }
+
+    /// What an entry or the target of an `import()` re-exports is used outside, where no import of
+    /// the bundle asks for it. Others are checked at the file that reads the name.
+    fn checkPassedOnNames(self: *Linker, m: *const Module) !void {
+        if (!m.is_entry_point and m.dynamic_importers.items.len == 0 and !self.graph.preserve_modules) return;
+        next: for (m.export_bindings) |binding| {
+            if (binding.kind != .re_export or std.mem.eql(u8, binding.local_name, "*")) continue;
+            // An imported name was checked as an import already.
+            for (m.import_bindings) |import| {
+                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, binding, import)) continue :next;
+            }
+            const source: ModuleIndex = @fromBackingInt(@intCast(resolvedRecordModule(m.import_records, binding.import_record_index) orelse continue));
+            if (self.lacksExport(source, binding.local_name)) try self.reportMissingExport(m, binding.local_name, binding.local_span);
+        }
+    }
+
+    /// No file and no plugin provides the name for certain.
+    fn lacksExport(self: *const Linker, source: ModuleIndex, name: []const u8) bool {
+        return !self.shim_missing_exports and self.resolveExportChain(source, name, 0) == null and
+            !self.moduleHasExportName(source, name, 0);
+    }
+
+    fn reportMissingExport(self: *Linker, m: *const Module, name: []const u8, span: Span) !void {
+        const message = try std.fmt.allocPrint(self.allocator, "No matching export \"{s}\" in module", .{name});
+        errdefer self.allocator.free(message);
+        try self.fatal_diagnostics.append(self.allocator, .{
+            .code = .missing_export,
+            .severity = .@"error",
+            .message = message,
+            .file_path = m.path,
+            .span = span,
+            .step = .link,
+            .suggestion = name,
+        });
     }
 
     /// re-export 체인을 따라가서 canonical export를 찾는다.
@@ -6643,7 +6667,11 @@ pub const Linker = struct {
             switch (eb.kind) {
                 .re_export => {
                     const target = resolvedRecordModule(m.import_records, eb.import_record_index) orelse return false;
-                    return self.exportIsTsType(@fromBackingInt(@intCast(target)), eb.local_name, depth + 1);
+                    const source: ModuleIndex = @fromBackingInt(@intCast(target));
+                    // A type of a JavaScript package may be passed on without `type`: only its
+                    // declaration file knows the name.
+                    if (m.module_type.isTypeScript() and self.lacksExport(source, eb.local_name)) return true;
+                    return self.exportIsTsType(source, eb.local_name, depth + 1);
                 },
                 .local => {
                     for (m.import_bindings) |ib| {
@@ -6674,7 +6702,13 @@ pub const Linker = struct {
         if (m.ts_type_export_names.contains(name)) return true;
         const sem = if (m.semantic) |*s| s else return true; // semantic 부재 → 보수적
         // exported_names: analyzer 가 기록한 named/default/re-export 이름 집합.
-        if (sem.exported_names.contains(name)) return true;
+        if (sem.exported_names.contains(name)) {
+            // `export { x } from "./y"` 는 y 에 x 가 있을 때만 있는 이름이다.
+            const binding = m.findExportBinding(name) orelse return true;
+            if (binding.kind != .re_export or std.mem.eql(u8, binding.local_name, "*")) return true;
+            const source = resolvedRecordModule(m.import_records, binding.import_record_index) orelse return true;
+            return self.moduleHasExportName(@fromBackingInt(@intCast(source)), binding.local_name, depth + 1);
+        }
         // namespace / const-enum 등 exported_names 에 안 잡히는 export 는 module-scope
         // 심볼의 is_exported 플래그로 추가 확인.
         if (sem.scope_maps.len > 0) {
@@ -6689,14 +6723,13 @@ pub const Linker = struct {
         }
         // export * from <src>: 구체 이름은 exported_names 에 없으므로 소스로 재귀
         // (ESM spec: export * 는 default 제외).
-        if (!std.mem.eql(u8, name, "default")) {
-            for (m.export_bindings) |eb| {
-                if (eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*")) {
-                    const rec_idx = eb.import_record_index orelse continue;
-                    if (rec_idx >= m.import_records.len) continue;
-                    const src = m.import_records[rec_idx].resolved;
-                    if (!src.isNone() and self.moduleHasExportName(src, name, depth + 1)) return true;
-                }
+        for (m.export_bindings) |eb| {
+            if (eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*")) {
+                if (std.mem.eql(u8, name, "default")) return false;
+                const rec_idx = eb.import_record_index orelse continue;
+                if (rec_idx >= m.import_records.len) continue;
+                const src = m.import_records[rec_idx].resolved;
+                if (!src.isNone() and self.moduleHasExportName(src, name, depth + 1)) return true;
             }
         }
         // 여기 도달 = 이름 미발견. exported_names 가 *비어있으면* 이 모듈의 export 가
@@ -6996,6 +7029,8 @@ pub const Linker = struct {
     /// export 가 사라진다(zod `z.string`===undefined 회귀). isReExportAll() 단독은
     /// 두 종류를 모두 포함하므로 exported_name=="*" 게이트를 함께 적용한다.
     fn resolveStarExport(self: *const Linker, module_idx: ModuleIndex, name: []const u8, depth: u32) StarResolve {
+        // `export *` 는 `default` 를 넘기지 않는다 (D092).
+        if (std.mem.eql(u8, name, "default")) return .none;
         const m = self.graph.getModule(module_idx) orelse return .none;
         var found: ?SymbolRef = null;
         var found_is_cjs = false;
