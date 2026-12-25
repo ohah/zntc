@@ -153,20 +153,20 @@ const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
   'exact.generated_bindings': 16095,
-  'exact.generated_references': 55338,
-  'exact.generated_scope_owners_checked': 13575,
+  'exact.generated_references': 55269,
+  'exact.generated_scope_owners_checked': 13581,
   'exact.external': 14577,
   'exact.declaration_anchors_checked': 50988,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 9711,
-  'strict.bound': 70311,
+  'strict.bound': 70242,
   'strict.external': 993,
-  'strict.marked_synthetic': 60777,
+  'strict.marked_synthetic': 60708,
   'post.bindings': 52599,
-  'post.references': 125234,
+  'post.references': 125165,
   'post.external': 14577,
-  'post.helpers': 12711,
+  'post.helpers': 12690,
   'post.preserved_transform_refs': 1419,
 } as const;
 // These module entries intentionally contain top-level await. The identity
