@@ -16,6 +16,10 @@ const files = {
     "import { z } from './index.js'; export const inner = () => z.iso; export const whole = () => Object(z);",
   'two.js':
     "import * as iso from './iso.js'; import * as all from './all.js'; export const inner = () => Object(iso); export const whole = () => Object(all);",
+  // `require()` 로 읽는 파일은 함수로 감싸고, 그 안에서 이름공간 변수를 한 번 더 선언했다.
+  'wrapped.js':
+    "import * as iso from './iso.js'; import { z } from './index.js'; export const inner = () => Object(iso); export const whole = () => Object(z);",
+  'read.cjs': "module.exports = require('./wrapped.js');",
   'left.js': "export * as right from './right.js'; export const side = 'l';",
   'right.js': "export * as left from './left.js'; export const side = 'r';",
 };
@@ -33,6 +37,10 @@ const mains: Record<string, string> = {
   // iso.js 의 청크는 `import()` 로도 열려서 객체를 내보낼 수 없다. 읽는 청크마다 객체가 있지만 이름과 값은 같다.
   'the same names and values where every chunk has its own object':
     "const text = (v) => Object.keys(v).filter((k) => !/^(default|module.exports|__esModule)$/.test(k)).sort().map((k) => k + '=' + v[k]()).join(); Promise.all([import('./one.js'), import('./two.js'), import('./iso.js')]).then(([a, b, iso]) => console.log([a.inner(), b.inner(), a.whole().iso, b.whole().iso, iso].map(text).join('|')));",
+  'a file that require() reads':
+    "Promise.all([import('./read.cjs'), import('./two.js')]).then(([{ default: a }, b]) => console.log(a.inner().date(), Object.keys(a.whole()).sort().join(), a.inner() === b.inner(), a.whole() === b.whole()));",
+  'a file that require() reads next to import *':
+    "import a from './read.cjs'; import * as iso from './iso.js'; import('./two.js').then((b) => console.log(a.inner() === iso, b.inner() === iso, a.whole().iso === iso, iso.time()));",
   'two files that export each other':
     "import * as left from './left.js'; const all = Object(left); console.log(all.right.left === all, all.right.left.right.side, all.side);",
 };

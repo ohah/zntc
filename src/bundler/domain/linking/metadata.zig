@@ -808,6 +808,10 @@ pub fn buildMetadataForAstWithHolderReservations(
     var ns_target_to_var: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     defer ns_target_to_var.deinit(self.allocator);
 
+    // Modules whose namespace this one reads from the object that the chunks share.
+    var shared_namespaces: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer shared_namespaces.deinit(self.allocator);
+
     // PR #3742 (C7 F3 follow-up): nested bindings set 도 caller-owned cache.
     // 같은 importer 안 N 개 ns import → per-importer 1회 build (lazy init).
     var nested_bindings_cache: ?std.StringHashMapUnmanaged(void) = null;
@@ -1487,6 +1491,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                 );
                 if (inline_name) |name| {
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, name);
+                    if (self.ns_preamble_chunked and self.readsNamespaceObject(module_index, @intCast(canonical_mod)))
+                        try shared_namespaces.put(self.allocator, @intCast(canonical_mod), {});
                 }
                 continue;
             }
@@ -1836,8 +1842,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                         if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered) has_namespace = true;
                     }
                     // The name of a namespace read from the exports object is the variable of its
-                    // own module. An assignment here would replace it.
-                    if (!has_namespace or self.readsThroughDevExports(tmod) or (self.tree_shaker_active and !tmod.is_included)) {
+                    // own module. An assignment here would replace it. The object that chunks share is
+                    // imported or declared already, and a second declaration is a SyntaxError.
+                    if (!has_namespace or self.readsThroughDevExports(tmod) or shared_namespaces.contains(tidx) or (self.tree_shaker_active and !tmod.is_included)) {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
                 }
