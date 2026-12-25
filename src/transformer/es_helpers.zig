@@ -139,7 +139,7 @@ pub fn buildStaticPrivateFieldDescriptor(self: anytype, var_name: []const u8, in
 
     const obj = try makeObjectLiteral(self, self.scratch.items[scratch_top..], span);
 
-    const binding = if (binding_node.isNone()) try makeSyntheticBinding(self, try self.ast.addString(var_name)) else binding_node;
+    const binding = if (binding_node.isNone()) try makeExactSyntheticBinding(self, var_name) else binding_node;
     const declarator = try makeDeclarator(self, binding, obj, span);
     return makeVarDeclaration(self, &.{declarator}, .@"var", span);
 }
@@ -198,7 +198,7 @@ pub fn buildStaticPrivateMethodDescriptor(self: anytype, var_name: []const u8, m
 
     const obj = try makeObjectLiteral(self, self.scratch.items[scratch_top..], span);
     const binding = if (binding_node.isNone())
-        try makeSyntheticBinding(self, try self.ast.addString(var_name))
+        try makeExactSyntheticBinding(self, var_name)
     else
         binding_node;
     const declarator = try makeDeclarator(self, binding, obj, span);
@@ -383,7 +383,7 @@ pub fn makePrivateMethodFunctionRef(self: anytype, mapping: anytype) !NodeIndex 
         return makePrivateExactSyntheticRef(self, mapping.func_name, symbol_id);
     if (self.semantic_edit_enabled)
         std.debug.panic("private method function reference has no producer-selected SymbolId", .{});
-    return makeSyntheticRef(self, mapping.func_name);
+    return makeExactSyntheticRef(self, mapping.func_name);
 }
 
 /// Extracted static private functions execute outside the class body. Capture
@@ -651,6 +651,8 @@ pub fn makeTempVarSpan(self: anytype) !Span {
         _ = self.callback_temp_bindings_by_counter.remove(idx);
         const name = tempVarName(idx, &buf);
         if (collidesWithPrivateField(self, name)) continue;
+        // Parameters are lowered after the classes, when no private name is in scope any more.
+        if (self.synthetic_taken.contains(name)) continue;
         // #4220: 사용자 식별자(_a 등)와 충돌하면 skip — 충돌 시 temp 대입이
         // 사용자 const 를 덮거나(TypeError) mangler/tree-shake 가 선언·사용을
         // 잘못 결합해 silent miscompile 이었다.
@@ -1596,7 +1598,7 @@ pub fn makeExactSyntheticRef(self: anytype, name: []const u8) !NodeIndex {
 /// same time as its reference node. Later class assembly may claim the scope's
 /// AST owner, but must not create the reference or guess its owner by spelling.
 pub fn makePrivateExactSyntheticRefAtScope(self: anytype, name: []const u8, raw_symbol_id: ?u32, scope: ScopeId) !NodeIndex {
-    if (!self.semantic_edit_enabled) return makeSyntheticRef(self, name);
+    if (!self.semantic_edit_enabled) return makeExactSyntheticRef(self, name);
     const symbol_id = raw_symbol_id orelse std.debug.panic("generated private helper reference has no SymbolId", .{});
     try self.private_helper_symbol_ids.put(self.allocator, symbol_id, {});
     if (scope.isNone()) std.debug.panic("generated private helper reference has no planned ScopeId", .{});
@@ -3700,6 +3702,17 @@ pub const PrivateNameAllocator = struct {
     /// Identifier StringValues, so escaped and unescaped spellings reserve the same name.
     reserved: std.StringHashMapUnmanaged(void) = .empty,
     method_weaksets: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The names that the transformer gave to other generated bindings, see `initFor`.
+    shared: ?struct { taken: *std.StringHashMapUnmanaged(void), map: std.mem.Allocator, text: std.mem.Allocator } = null,
+
+    /// The names also stay clear of generated bindings that follow: `#loop` is stored in
+    /// `_loop`, which is the name of an extracted loop body as well.
+    pub fn initFor(transformer: anytype) !PrivateNameAllocator {
+        var self = try init(transformer.allocator, transformer.ast);
+        if (transformer.name_arena == null) transformer.name_arena = std.heap.ArenaAllocator.init(transformer.allocator);
+        self.shared = .{ .taken = &transformer.synthetic_taken, .map = transformer.allocator, .text = transformer.name_arena.?.allocator() };
+        return self;
+    }
 
     pub fn init(allocator: std.mem.Allocator, ast: *const ast_mod.Ast) !PrivateNameAllocator {
         var self = PrivateNameAllocator{
@@ -3751,6 +3764,8 @@ pub const PrivateNameAllocator = struct {
 
     fn reserveGenerated(self: *PrivateNameAllocator, name: []const u8) !void {
         try self.reserveExisting(name);
+        if (self.shared) |shared| if (!shared.taken.contains(name))
+            try shared.taken.put(shared.map, try shared.text.dupe(u8, name), {});
     }
 
     fn ownedIdentifierStringValue(self: *PrivateNameAllocator, name: []const u8) ![]const u8 {
@@ -4295,7 +4310,7 @@ pub fn buildStandaloneFunc(
         (is_generator and self.options.unsupported.generator);
     if (needs_lowering) {
         const name_span = try self.ast.addString(name);
-        const name_node = if (binding_node.isNone()) try makeSyntheticBinding(self, name_span) else binding_node;
+        const name_node = if (binding_node.isNone()) try makeExactSyntheticBindingFromSpan(self, name_span) else binding_node;
         const params_node = self.readNodeIdx(method_node.data.extra, ast_mod.MethodExtra.params);
         const none = @backingInt(NodeIndex.none);
         const synth_extra = try self.ast.addExtras(&.{
@@ -4348,7 +4363,7 @@ pub fn buildStandaloneFunc(
     self.temp_var_counter = saved_temp_counter;
 
     const name_span = try self.ast.addString(name);
-    const name_node = if (binding_node.isNone()) try makeSyntheticBinding(self, name_span) else binding_node;
+    const name_node = if (binding_node.isNone()) try makeExactSyntheticBindingFromSpan(self, name_span) else binding_node;
 
     const none = @backingInt(NodeIndex.none);
     const new_params_node = try self.ast.addFormalParameters(new_params, span);

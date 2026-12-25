@@ -442,7 +442,7 @@ pub fn ES2022(comptime Transformer: type) type {
             defer field_static_order.deinit(self.allocator);
             var static_seen: StaticDescriptorOrder = .{};
 
-            var private_names = try es_helpers.PrivateNameAllocator.init(self.allocator, self.ast);
+            var private_names = try es_helpers.PrivateNameAllocator.initFor(self);
             defer private_names.deinit();
 
             {

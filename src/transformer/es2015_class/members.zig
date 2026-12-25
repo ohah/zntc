@@ -406,7 +406,7 @@ pub fn Members(comptime Transformer: type) type {
                 .static_private_fields = .empty,
                 .private_methods = .empty,
             };
-            var private_names = try es_helpers.PrivateNameAllocator.init(self.allocator, self.ast);
+            var private_names = try es_helpers.PrivateNameAllocator.initFor(self);
             defer private_names.deinit();
 
             // 분류 phase — visitNode 호출 없이 metadata 만 모은다. instance field init / accessor backing 의

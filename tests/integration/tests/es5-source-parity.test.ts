@@ -106,6 +106,19 @@ const cases: Record<string, string> = {
     run([1, 2]);
     await (async () => { for (const r of [7, 8]) switch (await r) { default: seen.push(() => r); } })();
     R(seen.map((read) => read()));`,
+  'private names that look like generated variables': `
+    const none = null; none?.x?.y;
+    class P {
+      #loop = 1; #step = 2; #ret = 3; #h = 4; #a = 5; #state = 6; #b() { return 7; }
+      run(list) {
+        const seen = [];
+        for (const n of list) { const i = n; if (i === 9) return 'nine'; seen.push(() => i + this.#loop + this.#step + this.#ret); }
+        return seen.map((read) => read());
+      }
+      *all({ k = 1 } = {}) { for (; k < 3 || (k < 5 && (yield k + this.#state)); ) k++; }
+      *rest({ k } = { k: 2 }) { for (; k && this.#h; k--) yield this.#h + this.#a + this.#b(); }
+    }
+    R(new P().run([1, 2]), new P().run([9]), [...new P().all()], [...new P().rest()]);`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
