@@ -1896,6 +1896,24 @@ pub fn buildMetadataForAstWithHolderReservations(
             }
         }
 
+        const HoistedCtx = struct {
+            linker: *const Linker,
+            module: ModuleIndex,
+            renames: *std.AutoHashMapUnmanaged(u32, []const u8),
+            owned: *std.ArrayListUnmanaged([]const u8),
+            fn add(c: @This(), _: []const u8, sym_idx: u32) anyerror!void {
+                if (c.renames.contains(sym_idx)) return;
+                const renamed = c.linker.rename_table.get(bundler_symbol.SymbolID.make(c.module, sym_idx)) orelse return;
+                try putOwnedRename(c.linker, c.renames, c.owned, sym_idx, renamed);
+            }
+        };
+        try self.forEachHoistedBlockOwner(m, HoistedCtx, .{
+            .linker = self,
+            .module = m.index,
+            .renames = &renames,
+            .owned = &owned_nested_renames,
+        }, HoistedCtx.add);
+
         // (#4533) nested(scope 1+) 바인딩의 shadow-rename 반영. `resolveWrapperConsumerShadows`
         // 가 소비자의 가리는 바인딩을 `rename_table` 로 개명했는데, 위 self-rename 루프는
         // scope_maps[0] 만 본다. minify 빌드에선 mangler(아래 mergeUnifiedPhaseB)가 nested 를

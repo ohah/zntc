@@ -867,24 +867,26 @@ pub const Linker = struct {
     ///
     /// 등록 대상마다 이름을 전달하고, analyzer facade identity가 있는 경우에는 그
     /// exact SymbolID도 함께 넘긴다. collision pass와 rename snapshot이 같은 입력을 쓴다.
-    /// ES5 output cannot keep block scoping: in a scope-hoisted module, block-level
-    /// `let`/`const`/`class` lower to `var`, and strict block functions are hoisted
-    /// by Annex B, all into the shared bundle scope. Enumerate those bindings with
-    /// their exact semantic symbol so cross-module names deconflict like top-level
-    /// declarations (#5454). Shared by collectModuleNames and the rename snapshot
-    /// fingerprint, like forEachTopLevelOwnerName.
-    fn forEachHoistedBlockOwner(
-        self: *Linker,
+    /// ES5 output cannot keep block scoping: block-level `let`/`const`/`class` at the
+    /// top of a module lower to `var`, and strict block functions are hoisted by
+    /// Annex B, all into the shared bundle scope. An `__esm` wrapper declares its
+    /// nested `var`s outside of its function, too; only block functions stay inside.
+    /// Enumerate those bindings with their exact semantic symbol, so that they get
+    /// names like top-level declarations (#5454). Shared by collectModuleNames, the
+    /// rename snapshot fingerprint, the mangler and the metadata of the printer.
+    pub fn forEachHoistedBlockOwner(
+        self: *const Linker,
         m: Module,
         comptime Ctx: type,
         ctx: Ctx,
         comptime cb: fn (Ctx, []const u8, u32) anyerror!void,
     ) !void {
         if (!self.graph.transform_options_base.unsupported.block_scoping) return;
-        if (m.wrap_kind != .none) return;
+        if (m.wrap_kind == .cjs) return;
         const sem = m.semantic orelse return;
         for (sem.scopes, 0..) |scope, scope_index| {
             if (scope_index == 0 or scope_index >= sem.scope_maps.len) continue;
+            if (sem.scope_maps[scope_index].count() == 0) continue;
             if (scope.kind != .block and scope.kind != .switch_block) continue;
             if (scope.blocksMangling()) continue;
             var parent = scope.parent;
@@ -909,13 +911,12 @@ pub const Linker = struct {
                 try self.validateScopeMapOwnerIdentity(m, &sem, entry.key_ptr.*, scope_index, symbol_index);
                 const symbol = sem.symbols.items[symbol_index];
                 switch (symbol.kind) {
-                    .variable_let, .variable_const, .class_decl, .function_decl => {},
+                    .variable_let, .variable_const, .class_decl => {},
+                    .function_decl, .generator_decl, .async_function_decl, .async_generator_decl => if (m.wrap_kind == .esm) continue,
                     else => continue,
                 }
-                // A same-module top-level binding of this name is resolved by the
-                // transformer's ES5 block rename (block_rename_table renames the
-                // block side). Only cross-module conflicts are left to the linker.
-                if (sem.scope_maps[0].contains(entry.key_ptr.*)) continue;
+                // Annex B may have given the module scope the same binding.
+                if (sem.scope_maps[0].get(entry.key_ptr.*) == symbol_index) continue;
                 try cb(ctx, entry.key_ptr.*, @intCast(symbol_index));
             }
         }
@@ -5317,6 +5318,38 @@ pub const Linker = struct {
                                 (sym.requires_uppercase_first_char or is_jsx_component),
                         });
                     }
+                }
+
+                const HoistedCtx = struct {
+                    list: *std.ArrayListUnmanaged(u32),
+                    allocator: std.mem.Allocator,
+                    fn add(c: @This(), _: []const u8, symbol_index: u32) anyerror!void {
+                        try c.list.append(c.allocator, symbol_index);
+                    }
+                };
+                var hoisted: std.ArrayListUnmanaged(u32) = .empty;
+                defer hoisted.deinit(self.allocator);
+                try self.forEachHoistedBlockOwner(m.*, HoistedCtx, .{ .list = &hoisted, .allocator = self.allocator }, HoistedCtx.add);
+                for (hoisted.items) |sym_idx| {
+                    // Phase B would name them like locals of the module.
+                    bitsets[mi].set(sym_idx);
+                    if (blocks or (self.tree_shaker_active and !m.isStatementAliveBySym(sym_idx))) continue;
+                    const sym = &sem.symbols.items[sym_idx];
+                    const key = self.rename_table.get(bundler_symbol.SymbolID.make(m.index, sym_idx)) orelse sym.nameText(m.source);
+                    if (key.len <= 1) {
+                        try reserved.put(self.allocator, key, {});
+                        continue;
+                    }
+                    if (exported.contains(key) or candidate_symbols.isSet(sym_idx)) continue;
+                    candidate_symbols.set(sym_idx);
+                    try candidates.append(self.allocator, .{
+                        .module_index = @intCast(mi),
+                        .symbol_id = sym_idx,
+                        .name = key,
+                        .ref_count = self.manglingReferenceCount(m.index, sym_idx, sym.reference_count),
+                        .module_path = m.path,
+                        .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and sym.requires_uppercase_first_char,
+                    });
                 }
 
                 if (!blocks) {
