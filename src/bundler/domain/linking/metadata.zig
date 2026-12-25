@@ -2300,25 +2300,18 @@ pub fn buildRequireRewrites(self: *const Linker, m: *const Module, format: types
         const target = @backingInt(rec.resolved);
         const target_mod = self.graph.getModule(rec.resolved) orelse continue;
 
-        // 자기 자신을 require하는 경우: init 재귀 호출 없이 자신의 exports만 참조.
+        // 자기 자신을 require하는 ES 모듈: init 재귀 호출 없이 자신의 exports만 참조.
         // RN 패턴: ProgressBarAndroid.js가 require('./ProgressBarAndroid')로 자신을 참조.
-        if (target == self_idx) {
-            if (m.wrap_kind == .esm) {
-                if (require_rewrites.get(rec.specifier)) |old| {
-                    self.allocator.free(old);
-                }
-                const exports_name = try m.allocExportsName(self.allocator, &self.rename_table);
-                defer self.allocator.free(exports_name);
-                const to_cjs_name = try self.esmInteropRuntimeHelperName(.to_common_js);
-                const call_expr = try std.fmt.allocPrint(self.allocator, "{s}({s})", .{ to_cjs_name, exports_name });
-                try require_rewrites.put(self.allocator, rec.specifier, call_expr);
-            } else if (m.wrap_kind == .cjs) {
-                if (require_rewrites.get(rec.specifier)) |old| {
-                    self.allocator.free(old);
-                }
-                const call_expr = try self.allocator.dupe(u8, "module.exports");
-                try require_rewrites.put(self.allocator, rec.specifier, call_expr);
+        // CommonJS 는 아래와 같다. 실행 중인 `require_x()` 는 지금까지의 exports 를 돌려준다.
+        if (target == self_idx and m.wrap_kind == .esm) {
+            if (require_rewrites.get(rec.specifier)) |old| {
+                self.allocator.free(old);
             }
+            const exports_name = try m.allocExportsName(self.allocator, &self.rename_table);
+            defer self.allocator.free(exports_name);
+            const to_cjs_name = try self.esmInteropRuntimeHelperName(.to_common_js);
+            const call_expr = try std.fmt.allocPrint(self.allocator, "({s}({s}))", .{ to_cjs_name, exports_name });
+            try require_rewrites.put(self.allocator, rec.specifier, call_expr);
             continue;
         }
 
