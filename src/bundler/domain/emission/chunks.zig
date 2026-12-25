@@ -1481,6 +1481,32 @@ fn emitHoistedFnExports(
     }
 }
 
+/// Whether loading the preserved file of this CommonJS module may run it. Only ES modules that run
+/// when they are loaded import it, so in Node it runs at the place of the import, too. The files
+/// that import it can call the wrapper only behind all their imports. Where `require()` or a
+/// wrapped module names the file, that decides when it runs. CommonJS output loads packages behind
+/// all files, so a file that follows a package waits for the call.
+fn onlyPlainModulesImport(graph: *const ModuleGraph, module: *const Module, shaken: bool, packages_last: bool) bool {
+    var imported = false;
+    for (module.importers.items) |index| {
+        const importer = graph.getModule(index) orelse return false;
+        if (shaken and !importer.is_included) continue;
+        if (importer.wrap_kind != .none) return false;
+        var follows_package = false;
+        for (importer.import_records) |record| switch (record.kind) {
+            .static_import, .side_effect, .re_export => if (record.is_external) {
+                follows_package = true;
+            } else if (record.resolved == module.index) {
+                if (packages_last and follows_package) return false;
+                imported = true;
+            },
+            .dynamic_import => {},
+            else => if (record.resolved == module.index) return false,
+        };
+    }
+    return imported;
+}
+
 /// (#4580) preserve-modules 단일-모듈 dep 청크의 export shape 가 **default-only** — 즉 provider 가
 /// `module.exports = <default>`(default = exports 전체) 를 방출하는지. 이 경우 소비자는 `require()`
 /// 결과 **전체**를 default 로 바인딩해야 한다: `const x = require(...)`. `{ default: x }` 구조분해는
@@ -4179,6 +4205,8 @@ fn emitChunksWithoutFacades(
             // TypeError 다 — node 는 require 가 dynamic 이라 되지만 ESM 출력으로는 흉내낼 수
             // 없다. 그건 별도 이슈로 남긴다(예전엔 본문이 아예 안 돌아 **조용히** 틀렸다).
             const pm_entry_call = em.is_entry_point and em.wrap_kind.isWrapped() and pm_protocol_owner == null and pm_sync_facade_owner == null;
+            const pm_import_call = !em.is_entry_point and em.wrap_kind == .cjs and pm_protocol_owner == null and pm_sync_facade_owner == null and
+                onlyPlainModulesImport(graph, em, shaker != null, options.format == .cjs);
 
             if (options.format == .cjs) {
                 // Instantiate the exact source init/namespace transport before
@@ -4211,7 +4239,7 @@ fn emitChunksWithoutFacades(
                         try chunk_output.appendSlice(allocator, names.a);
                         try chunk_output.appendSlice(allocator, if (min) "();" else "();\n");
                     }
-                }
+                } else if (pm_import_call) try chunk_output.print(allocator, "{s}();{s}", .{ names.a, if (min) "" else "\n" });
             } else {
                 try chunk_output.appendSlice(allocator, if (min) "export{" else "export { ");
                 try chunk_output.appendSlice(allocator, names.a);
@@ -4231,7 +4259,7 @@ fn emitChunksWithoutFacades(
                         try chunk_output.appendSlice(allocator, names.a);
                         try chunk_output.appendSlice(allocator, if (min) "();" else "();\n");
                     }
-                }
+                } else if (pm_import_call) try chunk_output.print(allocator, "{s}();{s}", .{ names.a, if (min) "" else "\n" });
             }
         }
 
