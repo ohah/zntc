@@ -22,6 +22,7 @@ const SemanticReference = @import("semantic/symbol.zig").Reference;
 const Transformer = @import("transformer/transformer.zig").Transformer;
 const es_helpers = @import("transformer/es_helpers.zig");
 const runtime_helper_names = @import("runtime_helper_names.zig");
+const url_path = @import("util/url_path.zig");
 const TransformOptions = @import("transformer/transformer.zig").TransformOptions;
 const BindingLite = @import("transformer/transformer.zig").BindingLite;
 const Codegen = @import("codegen/codegen.zig").Codegen;
@@ -6133,7 +6134,7 @@ fn transpileConfigured(
         }
         if (need_sm_footer) {
             buf.appendSlice(arena_alloc, "//# sourceMappingURL=") catch break :blk output;
-            buf.appendSlice(arena_alloc, options.sourcemap_output_filename) catch break :blk output;
+            url_path.append(&buf, arena_alloc, options.sourcemap_output_filename, .markup) catch break :blk output;
             buf.appendSlice(arena_alloc, ".map\n") catch break :blk output;
         }
         if (debug_id) |did| {

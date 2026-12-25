@@ -8,6 +8,7 @@ const FileWatcher = @import("file_watcher.zig").FileWatcher;
 const EventType = @import("events.zig").EventType;
 const watch_config = @import("watch_config.zig");
 const writeEscaped = lib.string_escape.writeEscaped;
+const url_path = @import("../util/url_path.zig");
 const BundleResult = lib.bundler.BundleResult;
 const Session = lib.bundler.IncrementalBundler;
 const Paths = std.StringHashMapUnmanaged(void);
@@ -224,8 +225,10 @@ pub const DevWatch = struct {
                 if (std.mem.startsWith(u8, path, root)) std.mem.trimStart(u8, path[root.len..], "/") else std.fs.path.basename(path)
             else
                 std.fs.path.basename(path);
+            const address = url_path.encode(self.server.allocator, name, .markup) catch continue;
+            defer self.server.allocator.free(address);
             var buf: [512]u8 = undefined;
-            const message = std.fmt.bufPrint(&buf, "{{\"type\":\"css-update\",\"file\":\"/{s}\"}}", .{name}) catch continue;
+            const message = std.fmt.bufPrint(&buf, "{{\"type\":\"css-update\",\"file\":\"/{s}\"}}", .{address}) catch continue;
             self.server.ws_clients.broadcast(self.server.io, message);
             self.server.routineLog("  [hmr] css update: {s}\n", .{std.fs.path.basename(path)});
         }

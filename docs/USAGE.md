@@ -94,6 +94,10 @@ Sass → PostCSS → CSS Modules 순서로 처리하며, 설정은 앱의 것을
 스타일이 있으면 어떤 파일이 쓰이는지 알아내려고 한 번 더 번들하므로, 그때는 플러그인도 다시 실행된다.
 `--outdir`을 지정하지 않으면 시작할 때 `.zntc-dev`를 비운다.
 
+공백이나 한글, `%`가 들어간 파일 이름도 쓸 수 있다. HTML과 CSS `url()`의 주소는 `/%ED%95%9C%EA%B8%80.png`처럼 인코딩해서 적어도,
+`/한글.png`처럼 그대로 적어도 같은 파일을 찾는다. `dev`와 `build`가 만드는 HTML·CSS·번들에는 브라우저가 그 파일을 요청하도록
+인코딩한 주소를 넣는다. 이름에 `#`이나 `?`가 있는 파일은 HTML과 HTML이 연결한 CSS에서만 쓸 수 있다.
+
 JS가 import한 CSS는 패키지의 CSS(`import 'lib/style.css'`)까지 모두 `zntc build`와 같은 순서로
 `__zntc_bundle.css` 하나에 묶어 페이지에 연결한다. 개발자 도구에도 이 파일로 표시된다. HTML에서
 `<link>`로 직접 연결한 CSS는 원래 주소를 그대로 쓴다.
@@ -446,6 +450,9 @@ Options:
   `server.allowedHosts`(JS CLI), `startDevServer({ allowedHosts })`로 허용한다. `.`으로 시작하면 하위 도메인을 포함한다.
 - `.env`, `.env.*`, `.envrc`, `.npmrc`, `.yarnrc.yml`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`,
   `zntc.workspace.*`와 서빙 폴더 밖을 가리키는 심볼릭 링크는 제공하지 않는다. `node_modules` 안의 링크는 예외다.
+- 요청 경로의 퍼센트 인코딩은 한 번만 풀고, 정적 파일·`--base`·`--proxy`를 모두 풀린 이름으로 비교한다. `%2F`, `%5C`,
+  `%00`은 풀지 않으므로 경로 구분자가 되지 않는다. 잘못된 인코딩에는 400으로 응답하고, 프록시 규칙에 맞으면 받은
+  그대로 백엔드에 넘긴다.
 
 ### ES 다운레벨링
 

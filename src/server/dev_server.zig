@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const http = std.http;
 const access = @import("access.zig");
 const mime = @import("mime.zig");
+const url_path = @import("../util/url_path.zig");
 const DevWatch = @import("dev_watch.zig").DevWatch;
 const tls = @import("tls.zig");
 const lib = @import("../root.zig");
@@ -914,7 +915,14 @@ pub const DevServer = struct {
                 },
             };
 
-            const refused = self.refuse(&request) catch return;
+            // Everything after this compares the name that the address stands for.
+            const target = request.head.target;
+            const address = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+            const name = url_path.decode(self.allocator, address) catch return;
+            defer if (name) |owned| self.allocator.free(owned);
+            const path = name orelse address;
+
+            const refused = self.refuse(&request, path) catch return;
             if (refused) continue;
 
             switch (request.upgradeRequested()) {
@@ -925,10 +933,7 @@ pub const DevServer = struct {
                     };
 
                     // 허용 path: /__hmr (HMR broadcast)
-                    const target = request.head.target;
-                    const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-                    const ws_path = target[0..path_end];
-                    if (!std.mem.eql(u8, ws_path, hmr_path)) {
+                    if (!std.mem.eql(u8, path, hmr_path)) {
                         self.respond(&request, "400 Bad Request", .{ .status = .bad_request }) catch {};
                         return;
                     }
@@ -947,7 +952,7 @@ pub const DevServer = struct {
                 .none => {},
             }
 
-            self.handleRequest(&request) catch |err| {
+            self.handleRequest(&request, path, name == null) catch |err| {
                 self.routineLog("zntc: request '{s}' failed: {}\n", .{ request.head.target, err });
                 return;
             };
@@ -1125,7 +1130,8 @@ pub const DevServer = struct {
         self.sse_clients.broadcast(self.io, event_type, data_json);
     }
 
-    fn handleRequest(self: *DevServer, request: *http.Server.Request) !void {
+    /// A malformed path names no file, but a backend may still understand it.
+    fn handleRequest(self: *DevServer, request: *http.Server.Request, path: []const u8, is_malformed: bool) !void {
         if (request.head.method == .OPTIONS) {
             try self.respond(request, "", .{ .status = .no_content });
             return;
@@ -1133,7 +1139,9 @@ pub const DevServer = struct {
 
         // 프록시 매칭: 경로 prefix가 일치하면 백엔드로 전달
         for (self.proxy) |rule| {
-            if (std.mem.startsWith(u8, request.head.target, rule.path)) {
+            const prefix = try url_path.fileName(self.allocator, rule.path);
+            defer self.allocator.free(prefix);
+            if (std.mem.startsWith(u8, path, prefix)) {
                 // Reading the body of the request overwrites its headers.
                 var headers: ResponseHeaders = .{};
                 headers.fill(self, request);
@@ -1149,18 +1157,14 @@ pub const DevServer = struct {
 
         // 방법 제한 전에 검사하는 라우트 (POST 허용 Control API)
         {
-            const target_early = request.head.target;
-            const path_end_early = std.mem.indexOfScalar(u8, target_early, '?') orelse target_early.len;
-            const raw_path_early = target_early[0..path_end_early];
-
             // /sse/events — GET (event-stream)
-            if (std.mem.eql(u8, raw_path_early, sse_path)) {
+            if (std.mem.eql(u8, path, sse_path)) {
                 self.handleSse(request) catch {};
                 return;
             }
 
             // Control API: /reset-cache — 모든 HTTP method 허용
-            if (std.mem.eql(u8, raw_path_early, reset_cache_path)) {
+            if (std.mem.eql(u8, path, reset_cache_path)) {
                 self.cache_reset_requested.store(true, .release);
                 self.respond(request, "{\"ok\":true,\"action\":\"reset_cache\"}", .{ .content_type = json_type }) catch {};
                 return;
@@ -1172,10 +1176,11 @@ pub const DevServer = struct {
             return;
         }
 
-        const target = request.head.target;
-        const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
-        const raw_path_with_base = target[0..path_end];
-        const raw_path = self.stripBasePath(raw_path_with_base);
+        if (is_malformed) {
+            try self.respond(request, "400 Bad Request", .{ .status = .bad_request });
+            return;
+        }
+        const raw_path = self.stripBasePath(path);
 
         const rel_path = sanitizePath(raw_path) orelse {
             try self.respond(request, "403 Forbidden", .{ .status = .forbidden });
@@ -1845,7 +1850,9 @@ pub const DevServer = struct {
     fn stripBasePath(self: *const DevServer, raw_path: []const u8) []const u8 {
         if (self.base_path.len == 0 or std.mem.eql(u8, self.base_path, "/")) return raw_path;
         // Keep the separator for virtual endpoints such as /bundle.js.
-        const mount = std.mem.trimEnd(u8, self.base_path, "/");
+        const base = url_path.fileName(self.allocator, self.base_path) catch return raw_path;
+        defer self.allocator.free(base);
+        const mount = std.mem.trimEnd(u8, base, "/");
         if (!std.mem.startsWith(u8, raw_path, mount)) return raw_path;
         const rest = raw_path[mount.len..];
         if (rest.len == 0) return "/";
@@ -1900,15 +1907,13 @@ pub const DevServer = struct {
     }
 
     /// Answers a request that this server must not serve. False when it may.
-    fn refuse(self: *const DevServer, request: *http.Server.Request) !bool {
-        const target = request.head.target;
-        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    fn refuse(self: *const DevServer, request: *http.Server.Request, path: []const u8) !bool {
         const is_control = for ([_][]const u8{ hmr_path, sse_path, reset_cache_path }) |control| {
             if (std.mem.eql(u8, path, control)) break true;
         } else false;
         const refusal = access.Source.read(request.iterateHeaders()).refusal(self.names(), is_control) orelse return false;
 
-        self.routineLog("  403 {s}\n", .{target});
+        self.routineLog("  403 {s}\n", .{request.head.target});
         const reason = try switch (refusal) {
             .host => |name| std.fmt.allocPrint(self.allocator,
                 \\403 Forbidden

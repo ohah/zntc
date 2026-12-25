@@ -119,6 +119,27 @@ export const PRIVATE_FILE = forbidden(
 );
 
 /**
+ * The name that a path stands for, or null when it is malformed. An escaped separator or
+ * zero byte stays as it is: no name has one, and it must not turn into a part of the path.
+ */
+export function decodePath(path) {
+  try {
+    // The separator of split() is captured, so every second part is such an escape.
+    const parts = path.split(/(%(?:00|2f|5c))/i);
+    return parts.map((part, i) => (i % 2 === 0 ? decodeURIComponent(part) : part)).join('');
+  } catch {
+    return null;
+  }
+}
+
+/** What follows the start of a path that stands for `prefix`, as it was sent. */
+export function restAfter(path, prefix) {
+  let end = prefix.length;
+  while (end < path.length && decodePath(path.slice(0, end)) !== prefix) end++;
+  return path.slice(end);
+}
+
+/**
  * Whether a path leads to something that must stay on this machine: environment files,
  * keys and certificates, the settings of package managers, which can hold access tokens,
  * the repository and the configuration of zntc.

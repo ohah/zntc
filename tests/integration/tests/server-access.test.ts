@@ -162,9 +162,13 @@ for (const [name, command] of servers) {
         '/.envrc',
         '/.NPMRC',
         '/.yarnrc.yml',
+        '/%2eenv',
+        '/%2Egit/config',
+        '/server%2epem',
         '/server.pem',
         '/server.KEY',
         '/server.crt',
+        '/.env%20',
         '/.git/config',
         '/.Git/config',
         '/.git',
@@ -182,9 +186,6 @@ for (const [name, command] of servers) {
         expect(body).toContain('never');
       }
       for (const path of [
-        '/%2eenv',
-        '/%2Eenv',
-        '/.env%20',
         '/.env%00',
         '/.env%3Fx',
         '/.git%2fconfig',

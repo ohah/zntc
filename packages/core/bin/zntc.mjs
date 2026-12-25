@@ -29,10 +29,12 @@ import {
 import { applyColorPreference, printZntcBanner } from './banner.mjs';
 import {
   corsHeaders,
+  decodePath,
   isPrivatePath,
   isSharedFile,
   PRIVATE_FILE,
   refuseRequest,
+  restAfter,
 } from './serve-access.mjs';
 
 function isMissingBuiltCore(error) {
@@ -1410,7 +1412,8 @@ function finishTranspileSourcemap(result, outPath, mode) {
     return { code: appendSourceMappingURL(result.code, url), map: null };
   }
   if (mode === 'external') return { code: result.code, map: text };
-  return { code: appendSourceMappingURL(result.code, basename(outPath) + '.map'), map: text };
+  const mapUrl = encodeURI(basename(outPath)).replace(/[#?]/g, encodeURIComponent) + '.map';
+  return { code: appendSourceMappingURL(result.code, mapUrl), map: text };
 }
 
 function appendSourceMappingURL(code, url) {
@@ -2331,7 +2334,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   let fullRebuild = false;
 
   const serveDir = resolve(opts.outdir || opts.serveDir);
-  const base = appDev?.base ?? normalizeAppBase(opts.base ?? '/');
+  const baseUrl = appDev?.base ?? normalizeAppBase(opts.base ?? '/');
+  const base = decodePath(baseUrl) ?? baseUrl;
   function stripBase(pathname) {
     if (!base || base === '/') return pathname;
     if (pathname === base.slice(0, -1)) return '/';
@@ -2343,7 +2347,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   // 가 fetch 함. RN bridge 의 `/__zntc_hmr_map/<id>` 와 동일 path.
   const HMR_MAP_PATH = '/__zntc_hmr_map/';
 
-  function handleRequest(pathname, accept) {
+  // `sentPath` is the same path as it was sent. An id in it keeps its separators.
+  function handleRequest(pathname, sentPath, accept) {
     if (appDev && pathname === APP_DEV_HMR_CLIENT_PATH) {
       return {
         status: 200,
@@ -2360,9 +2365,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // moduleId 로 조회. handle 가 stop 됐거나 module 미수집 시 null → 404. 사용자
     // app 의 routing 우선순위 (base prefix 처리) 보다 앞에 위치 — `__zntc_hmr_map/`
     // 는 internal prefix 라 base 영향 무관.
-    if (appDev && pathname.startsWith(HMR_MAP_PATH) && nativeWatchHandle) {
+    if (appDev && sentPath.startsWith(HMR_MAP_PATH) && nativeWatchHandle) {
       try {
-        const moduleId = decodeURIComponent(pathname.slice(HMR_MAP_PATH.length));
+        const moduleId = decodeURIComponent(sentPath.slice(HMR_MAP_PATH.length));
         const sm = nativeWatchHandle.getHmrSourceMap(moduleId);
         if (sm) {
           return { status: 200, body: sm, type: 'application/json' };
@@ -2571,10 +2576,25 @@ async function runServe(opts, config, { appDev = null } = {}) {
   const useTls = opts.certfile && opts.keyfile;
   const names = { own: opts.host, extra: opts.allowedHosts };
 
+  const proxies = Object.entries(opts.proxy).map(([prefix, target]) => {
+    return { prefix: decodePath(prefix) ?? prefix, target };
+  });
+  // Where to forward a request. Undefined without a rule for it, null when it would go to
+  // another server. A backend may understand a path that is malformed here.
+  function forwardAddress(url) {
+    const pathname = decodePath(url.pathname) ?? url.pathname;
+    const rule = proxies.find(({ prefix }) => pathname.startsWith(prefix));
+    return rule && proxyUrl(rule.target, restAfter(url.pathname, rule.prefix) + url.search);
+  }
+
   // Same answers on Node and Bun. Proxied requests and sockets do not come here.
-  async function answer(pathname, header) {
-    const lazy = await tryServeLazy(pathname);
-    const { status, body, type } = lazy ?? handleRequest(pathname, header('accept') ?? '');
+  async function answer(url, header) {
+    const pathname = decodePath(url.pathname);
+    const { status, body, type } =
+      pathname === null
+        ? { status: 400, body: 'Bad Request', type: 'text/plain' }
+        : ((await tryServeLazy(pathname)) ??
+          handleRequest(pathname, url.pathname, header('accept') ?? ''));
     return { status, body, headers: { 'Content-Type': type, ...corsHeaders(header, names) } };
   }
 
@@ -2807,25 +2827,22 @@ async function runServe(opts, config, { appDev = null } = {}) {
         const header = (name) => req.headers.get(name);
         // Not an address when the host is not valid.
         const url = URL.parse(req.url);
-        const isSocket = hmr !== null && url?.pathname === APP_DEV_HMR_WS_PATH;
+        const isSocket = hmr !== null && decodePath(url?.pathname ?? '') === APP_DEV_HMR_WS_PATH;
         const refusal = refuseRequest(header, names, isSocket);
         if (refusal) return new Response(refusal, { status: 403 });
         if (!url) return new Response('Bad Request', { status: 400 });
         // /__hmr WebSocket upgrade — Bun-native API 사용 (Node 분기는 server.on('upgrade')).
         // upgrade 는 첫 await 전에 동기 실행돼 async fetch 여도 안전.
-        if (hmr && url.pathname === APP_DEV_HMR_WS_PATH) {
+        if (isSocket) {
           if (server.upgrade(req)) return undefined;
           return new Response('Upgrade required', { status: 426 });
         }
         // 프록시 처리
-        for (const [prefix, target] of Object.entries(opts.proxy)) {
-          if (url.pathname.startsWith(prefix)) {
-            const forward = proxyUrl(target, url.pathname.slice(prefix.length) + url.search);
-            return forward ? fetch(forward) : new Response('Bad Request', { status: 400 });
-          }
-        }
+        const forward = forwardAddress(url);
+        if (forward) return fetch(forward);
+        if (forward === null) return new Response('Bad Request', { status: 400 });
 
-        const { status, body, headers } = await answer(url.pathname, header);
+        const { status, body, headers } = await answer(url, header);
         return new Response(body, { status, headers });
       },
     };
@@ -2865,31 +2882,29 @@ async function runServe(opts, config, { appDev = null } = {}) {
       }
       // 프록시 처리
       const url = requestUrl(req);
-      for (const [prefix, target] of Object.entries(opts.proxy)) {
-        if (url.pathname.startsWith(prefix)) {
-          const forward = proxyUrl(target, url.pathname.slice(prefix.length) + url.search);
-          if (!forward) {
-            res.writeHead(400);
-            res.end('Bad Request');
-            return;
-          }
-          try {
-            const proxyRes = await fetch(forward, {
-              method: req.method,
-              headers: req.headers,
-            });
-            res.writeHead(proxyRes.status, Object.fromEntries(proxyRes.headers));
-            const body = await proxyRes.arrayBuffer();
-            res.end(Buffer.from(body));
-          } catch {
-            res.writeHead(502);
-            res.end('Bad Gateway');
-          }
-          return;
+      const forward = forwardAddress(url);
+      if (forward === null) {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
+      if (forward) {
+        try {
+          const proxyRes = await fetch(forward, {
+            method: req.method,
+            headers: req.headers,
+          });
+          res.writeHead(proxyRes.status, Object.fromEntries(proxyRes.headers));
+          const body = await proxyRes.arrayBuffer();
+          res.end(Buffer.from(body));
+        } catch {
+          res.writeHead(502);
+          res.end('Bad Gateway');
         }
+        return;
       }
 
-      const { status, body, headers } = await answer(url.pathname, header);
+      const { status, body, headers } = await answer(url, header);
       res.writeHead(status, headers);
       res.end(body);
     };

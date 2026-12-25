@@ -1,6 +1,7 @@
 //! HTML reference discovery and edits. All spans borrow the original bytes.
 const std = @import("std");
 const app_env = @import("env/policy.zig");
+const url_path = @import("../util/url_path.zig");
 const eql = std.ascii.eqlIgnoreCase;
 
 pub const Entry = struct {
@@ -121,8 +122,11 @@ fn skipSpace(text: []const u8, i: *usize) void {
     while (i.* < text.len and std.ascii.isWhitespace(text[i.*])) i.* += 1;
 }
 
-pub fn url(allocator: std.mem.Allocator, base: []const u8, rel: []const u8, suffix: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ base, rel, suffix });
+/// The address of a published file.
+pub fn url(allocator: std.mem.Allocator, base: []const u8, name: []const u8, suffix: []const u8) ![]const u8 {
+    const path = try url_path.encode(allocator, name, .markup);
+    defer allocator.free(path);
+    return std.mem.concat(allocator, u8, &.{ base, path, suffix });
 }
 
 // Only edit attribute ranges borrowed from the original HTML. Resolving one
@@ -147,8 +151,13 @@ pub const Edits = struct {
         self.edits.deinit(self.allocator);
     }
 
-    pub fn replaceUrl(self: *Edits, ref: []const u8, prefix: []const u8, path: []const u8, suffix: []const u8) !void {
-        try self.append(ref, try url(self.allocator, prefix, path, suffix));
+    pub fn replaceUrl(self: *Edits, ref: []const u8, prefix: []const u8, name: []const u8, suffix: []const u8) !void {
+        try self.append(ref, try url(self.allocator, prefix, name, suffix));
+    }
+
+    /// Keeps an address from the site root as it is written, except for the base.
+    pub fn moveUrl(self: *Edits, ref: []const u8, prefix: []const u8) !void {
+        try self.append(ref, try std.mem.concat(self.allocator, u8, &.{ prefix, ref[1..] }));
     }
 
     /// A page can name one file several times, such as a preload next to its

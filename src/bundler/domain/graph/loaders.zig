@@ -8,6 +8,7 @@ const module_mod = @import("module.zig");
 const fs = @import("../../ports/filesystem.zig");
 const css_scanner_mod = @import("../dependency/css_scanner.zig");
 const profile = @import("../../../profile.zig");
+const url_path = @import("../../../util/url_path.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const graph_assets = @import("assets.zig");
 const contentHash = graph_assets.contentHash;
@@ -106,7 +107,7 @@ pub fn parseCssModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
         }
         for (url_records, 0..) |u, i| {
             records[import_count + i] = .{
-                .specifier = u.specifier,
+                .specifier = cssFileName(arena_alloc, u.specifier),
                 .kind = .css_url,
                 // span = 재작성 대상 구간 (url() 인자). emit 시 이 구간을 통째로
                 // 새 URL 문자열로 치환한다.
@@ -126,6 +127,12 @@ pub fn parseCssModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
     module.exports_kind = .esm; // CSS는 ESM side-effect import로 처리
     module.side_effects = true; // CSS는 항상 side-effect
     module.state = .parsed;
+}
+
+/// The file that a `url()` names. Module paths cannot hold `#` and `?`, which start a suffix there.
+fn cssFileName(arena: std.mem.Allocator, address: []const u8) []const u8 {
+    const name = url_path.fileName(arena, address) catch return address;
+    return if (std.mem.indexOfAny(u8, name, "#?") == null) name else address;
 }
 
 /// 프리셋 기본값이면 설치된 React Native 에 있는 쪽을 고른다. 사용자가 정한 경로는 그대로 쓴다.
@@ -252,13 +259,16 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                 .original_loader = module.loader,
             };
 
+            // On Node the value is also used as a path, and React Native looks the name up.
+            const is_url = self.resolve_cache.platform != .node and self.asset_registry == null;
+            const address = if (is_url) url_path.encode(arena_alloc, output_name, .script) catch output_name else output_name;
             const url = if (self.public_path.len > 0)
-                std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ self.public_path, output_name }) catch {
+                std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ self.public_path, address }) catch {
                     module.state = .ready;
                     return;
                 }
             else
-                std.fmt.allocPrint(arena_alloc, "./{s}", .{output_name}) catch {
+                std.fmt.allocPrint(arena_alloc, "./{s}", .{address}) catch {
                     module.state = .ready;
                     return;
                 };

@@ -194,6 +194,7 @@ src/
   util/                     # 공용 유틸
     mod.zig                 #   엔트리
     wyhash.zig              #   wyhash 해시 (콘텐츠 해시 / mangler)
+    url_path.zig            #   파일 이름과 URL 경로 사이의 퍼센트 인코딩
 
 packages/
   core/                     # @zntc/core — C NAPI .node addon + Node CLI + lightningcss

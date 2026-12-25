@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const string_escape = @import("../string_escape.zig");
+const url_path = @import("../util/url_path.zig");
 
 // ============================================================
 // VLQ Base64 인코딩 (D046)
@@ -154,7 +155,7 @@ pub fn appendSourceMappingURLComment(
         .linked => {
             try output.appendSlice(allocator, "//# sourceMappingURL=");
             if (options.prefix_slash) try output.append(allocator, '/');
-            try output.appendSlice(allocator, options.output_filename);
+            try url_path.append(output, allocator, options.output_filename, .markup);
             try output.appendSlice(allocator, ".map\n");
         },
         .external => {},

@@ -12,6 +12,7 @@ const bundler_types = bundler_mod.types;
 const css_scanner = bundler_mod.css_scanner;
 const css_emitter = bundler_mod.css_emitter;
 const string_list = @import("../util/string_list.zig");
+const url_path = @import("../util/url_path.zig");
 const isUnderNodeModules = @import("../util/package_path.zig").isUnderNodeModules;
 const wyhash = @import("../util/wyhash.zig");
 const Plugin = bundler_mod.plugin.Plugin;
@@ -529,9 +530,9 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     }
 
     for (emitted_css.items) |css_path| {
-        if (htmlReferencesPath(html, css_path)) continue;
         const css_url = try markup.url(allocator, base, css_path, "");
         defer allocator.free(css_url);
+        if (htmlReferencesPath(html, css_path) or htmlReferencesPath(html, css_url[base.len..])) continue;
         const tag = try std.fmt.allocPrint(allocator, "<link rel=\"stylesheet\" href=\"{s}\">", .{css_url});
         defer allocator.free(tag);
         const next = try injectIntoHtml(allocator, html, tag);
@@ -834,28 +835,21 @@ const PageAssets = struct {
             if (ref.len == 0 or isExternalUrl(ref) or ref[0] == '#') continue;
             const parts = splitUrl(ref);
             if (parts.path.len == 0 or parts.path[parts.path.len - 1] == '/') continue;
-            var rel_owned = false;
-            const rel_for_url = if (parts.path[0] == '/') blk: {
-                const root_asset_path = try std.fs.path.resolve(allocator, &.{ self.root, parts.path[1..] });
-                defer allocator.free(root_asset_path);
-                if (self.sources) |list| try list.add(root_asset_path);
-                std.Io.Dir.cwd().access(self.io, root_asset_path, .{}) catch break :blk parts.path[1..];
-                rel_owned = true;
-                break :blk try self.copyAssetFile(root_asset_path, edits != null);
-            } else blk: {
-                const asset_path = (try resolveHtmlRef(allocator, self.root, self.html_dir, ref)) orelse continue;
-                defer allocator.free(asset_path);
-                if (self.sources) |list| try list.add(asset_path);
-                rel_owned = true;
-                break :blk self.copyAssetFile(asset_path, edits != null) catch |err| {
-                    if (err == error.FileNotFound and self.dev) continue;
-                    return err;
+            const asset_path = (try resolveHtmlRef(allocator, self.root, self.html_dir, ref)) orelse continue;
+            defer allocator.free(asset_path);
+            if (self.sources) |list| try list.add(asset_path);
+            if (parts.path[0] == '/') {
+                std.Io.Dir.cwd().access(self.io, asset_path, .{}) catch {
+                    if (edits) |list| try list.moveUrl(ref, self.base);
+                    continue;
                 };
-            };
-            defer if (rel_owned) allocator.free(rel_for_url);
-            if (edits) |list| {
-                try list.replaceUrl(ref, self.base, rel_for_url, parts.suffix);
             }
+            const name = self.copyAssetFile(asset_path, edits != null) catch |err| {
+                if (err == error.FileNotFound and self.dev and parts.path[0] != '/') continue;
+                return err;
+            };
+            defer allocator.free(name);
+            if (edits) |list| try list.replaceUrl(ref, self.base, name, parts.suffix);
         }
     }
 
@@ -870,7 +864,9 @@ const PageAssets = struct {
             const path = (try resolveHtmlRef(allocator, self.root, self.html_dir, ref)) orelse continue;
             defer allocator.free(path);
             // The page is published at the root of the output directory.
-            const address = try std.fs.path.resolvePosix(allocator, &.{ "/", parts.path });
+            const file_name = try url_path.fileName(allocator, parts.path);
+            defer allocator.free(file_name);
+            const address = try std.fs.path.resolvePosix(allocator, &.{ "/", file_name });
             defer allocator.free(address);
             if (try self.publicFileExists(address[1..])) {
                 if (parts.path[0] != '/') continue;
@@ -997,7 +993,9 @@ const PageAssets = struct {
                 // `--base` prefix 만 붙인다 (기존 동작 유지).
                 .root_absolute => null,
                 .relative => blk: {
-                    const asset_path = try std.fs.path.resolve(allocator, &.{ style_dir, u.specifier });
+                    const file_name = try url_path.fileName(allocator, u.specifier);
+                    defer allocator.free(file_name);
+                    const asset_path = try std.fs.path.resolve(allocator, &.{ style_dir, file_name });
                     defer allocator.free(asset_path);
                     if (self.sources) |list| try list.add(asset_path);
                     break :blk self.copyAssetFile(asset_path, true) catch |err| switch (err) {
@@ -1010,14 +1008,16 @@ const PageAssets = struct {
             };
             defer if (rel_for_url) |r| allocator.free(r);
 
-            const url_body = rel_for_url orelse u.specifier[1..]; // root_absolute 는 선행 `/` 제거
+            const name = if (rel_for_url) |name| try url_path.encode(allocator, name, .markup) else null;
+            defer if (name) |owned| allocator.free(owned);
+            const url_body = name orelse u.specifier[1..]; // root_absolute 는 선행 `/` 제거
             const css_dir = std.fs.path.dirname(output_path) orelse "";
             const relative = if (base.len == 0 and css_dir.len != 0)
                 try bundler_mod.css_emitter.relativeUrlFrom(allocator, css_dir, url_body)
             else
                 null;
             defer if (relative) |path| allocator.free(path);
-            const rewritten = try markup.url(allocator, base, relative orelse url_body, u.suffix);
+            const rewritten = try std.mem.concat(allocator, u8, &.{ base, relative orelse url_body, u.suffix });
             defer allocator.free(rewritten);
 
             try out.appendSlice(allocator, css[cursor..u.span.start]);
@@ -1052,8 +1052,8 @@ pub const normalizeBase = app_env.normalizeBase;
 fn resolveHtmlRef(allocator: std.mem.Allocator, root: []const u8, html_dir: []const u8, value: []const u8) !?[]const u8 {
     if (value.len == 0 or value[0] == '#') return null;
     if (isExternalUrl(value)) return null;
-    const end = std.mem.indexOfAny(u8, value, "?#") orelse value.len;
-    const path = value[0..end];
+    const path = try url_path.fileName(allocator, splitUrl(value).path);
+    defer allocator.free(path);
     if (path.len > 0 and path[0] == '/') return try std.fs.path.resolve(allocator, &.{ root, path[1..] });
     return try std.fs.path.resolve(allocator, &.{ html_dir, path });
 }

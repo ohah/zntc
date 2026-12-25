@@ -5,6 +5,7 @@ pub const codec_io = @import("codec_io.zig");
 pub const mime = @import("mime.zig");
 pub const string_list = @import("string_list.zig");
 pub const package_path = @import("package_path.zig");
+pub const url_path = @import("url_path.zig");
 pub const spin_lock = @import("spin_lock.zig");
 pub const SpinLock = spin_lock.SpinLock;
 pub const SpinRwLock = spin_lock.SpinRwLock;
@@ -22,6 +23,7 @@ pub fn chunkSize(total: usize, parallelism: usize) usize {
 
 test {
     _ = package_path;
+    _ = url_path;
 }
 
 test chunkSize {

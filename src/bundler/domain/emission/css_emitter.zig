@@ -17,6 +17,7 @@ const emitter = @import("emitter.zig");
 const OutputFile = emitter.OutputFile;
 const css_scanner = @import("../dependency/css_scanner.zig");
 const wyhash = @import("../../../util/wyhash.zig");
+const url_path = @import("../../../util/url_path.zig");
 
 /// 엔트리 모듈에서 도달 가능한 CSS 모듈을 수집하여 연결된 CSS 번들을 생성한다.
 /// CSS 모듈이 없으면 null을 반환한다.
@@ -291,12 +292,11 @@ fn cssAssetHref(
     const asset = graph.getModule(rec.resolved) orelse return null;
 
     if (asset.asset_data) |ad| {
-        if (graph.public_path.len > 0) {
-            return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ graph.public_path, ad.output_name, rec.css_url_suffix });
-        }
-        const rel = try relativeUrlFrom(allocator, css_dir, ad.output_name);
-        defer allocator.free(rel);
-        return try std.fmt.allocPrint(allocator, "{s}{s}", .{ rel, rec.css_url_suffix });
+        const rel = if (graph.public_path.len > 0) ad.output_name else try relativeUrlFrom(allocator, css_dir, ad.output_name);
+        defer if (graph.public_path.len == 0) allocator.free(rel);
+        const path = try url_path.encode(allocator, rel, .markup);
+        defer allocator.free(path);
+        return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ graph.public_path, path, rec.css_url_suffix });
     }
 
     if (asset.asset_dataurl.len > 0) {

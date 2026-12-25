@@ -35,6 +35,7 @@ const ALL_EXPORTS_SENTINEL = @import("../analysis/reachability.zig").ALL_EXPORTS
 const statement_shaker = @import("../tree_shaking/statement_shaker.zig");
 const ExportBinding = @import("../symbol/binding_scanner.zig").ExportBinding;
 const parent = @import("emitter.zig");
+const url_path = @import("../../../util/url_path.zig");
 const worker_base = @import("runtime/browser_worker_base.zig");
 const format_wrapper = @import("format_wrapper.zig");
 const plugin_mod = @import("../../ports/plugin.zig");
@@ -746,11 +747,13 @@ fn appendCssLinkPrologue(
     format: types.Format,
 ) !void {
     try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=");
+    const address = try url_path.encode(allocator, path, .script);
+    defer allocator.free(address);
     if (format == .esm) {
-        try buf.print(allocator, "new URL(\"./{s}\",import.meta.url).href", .{std.fs.path.basenamePosix(path)});
+        try buf.print(allocator, "new URL(\"./{s}\",import.meta.url).href", .{std.fs.path.basenamePosix(address)});
     } else {
         try buf.appendSlice(allocator, "(globalThis.__zntc_public_path||\"\")+");
-        try parent.appendJsStringLiteral(allocator, buf, path);
+        try parent.appendJsStringLiteral(allocator, buf, address);
     }
     try buf.appendSlice(allocator, ";document.head.appendChild(__zntc_css);}\n");
 }
@@ -6371,13 +6374,17 @@ fn chunkPlaceholderStem(
         var path_hash: [HASH_PLACEHOLDER_LEN]u8 = undefined;
         _ = std.fmt.bufPrint(&path_hash, "{x:0>8}", .{@as(u32, @truncate(chunk.lazy_path_hash))}) catch unreachable;
         try applyNamingPatternWithDir(out, allocator, pattern, base_name, &path_hash, dir);
-        return;
+    } else {
+        var hash_buf: [HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN]u8 = undefined;
+        buildPlaceholder(chunk, &hash_buf);
+        try applyNamingPatternWithDir(out, allocator, pattern, base_name, &hash_buf, dir);
     }
-
-    var hash_buf: [HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN]u8 = undefined;
-    buildPlaceholder(chunk, &hash_buf);
-
-    try applyNamingPatternWithDir(out, allocator, pattern, base_name, &hash_buf, dir);
+    if (is_static_entry) return;
+    // Other files refer to this one by its name, and in an address these mean something else.
+    for (out.items) |*c| switch (c.*) {
+        '#', '%', '?' => c.* = '_',
+        else => {},
+    };
 }
 
 /// 모듈 인덱스 기반 해시 (placeholder 식별자용, content hash 아님).

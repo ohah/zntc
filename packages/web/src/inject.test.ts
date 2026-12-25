@@ -44,6 +44,13 @@ describe('joinUrl', () => {
     expect(joinUrl('/app', '/foo.css')).toBe('/app/foo.css');
     expect(joinUrl('/', 'foo.css')).toBe('/foo.css');
   });
+
+  test('escapes the name, not the base', () => {
+    expect(joinUrl('/한글/', "하 100%/a#b?'c&d.css")).toBe(
+      '/한글/%ED%95%98%20100%25/a%23b%3F%27c%26d.css',
+    );
+    expect(joinUrl('/', '[id]/x@2x+(1),;=!$*~.css')).toBe('/[id]/x@2x+(1),;=!$*~.css');
+  });
 });
 
 describe('injectIntoDevHtml — head 주입', () => {
@@ -220,10 +227,9 @@ describe('injectAppDevPipelineCssLinks', () => {
     writeHtml('<html><head></head></html>');
     // path.sep 이 / 인 환경에서도 input 에 \\ 을 명시하면 변환 동작 보장.
     injectAppDevPipelineCssLinks(outdir, '/', ['styles\\a.css']);
-    // 유닉스 환경에서 path.sep 은 / 이라 replaceAll(sep, "/") 가 no-op.
-    // input 에 backslash 가 그대로 남음 — 환경 별 동작 검증은 통합 테스트로.
+    // 유닉스 환경에서 path.sep 은 / 이라 backslash 는 구분자가 아니라 이름의 일부다.
     const html = readHtml();
-    expect(html).toMatch(/href="\/styles[\\/]a\.css"/);
+    expect(html).toMatch(/href="\/styles(?:\/|%5C)a\.css"/);
   });
 });
 
