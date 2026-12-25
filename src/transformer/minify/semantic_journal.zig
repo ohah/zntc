@@ -13,6 +13,22 @@ const InlineBinding = @import("../../semantic/inlined_binding_retirement.zig");
 const statement_coordinates = @import("../../semantic/statement_coordinates.zig");
 const ast_walk = @import("../../parser/ast_walk.zig");
 
+/// The nodes of the program that can use a name. `collectIdentifierReferences` leaves out the tags
+/// of JSX, which are still there when JSX stays as it is.
+fn collectUses(allocator: std.mem.Allocator, ast: *const ast_mod.Ast, root: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_walk.NodeMap(void) {
+    var uses: ast_walk.NodeMap(void) = .empty;
+    errdefer uses.deinit(allocator);
+    try uses.ensureNodes(allocator, ast.nodes.items.len);
+    const nodes = try reference_walk.collectIdentifierReferences(allocator, ast, root);
+    defer allocator.free(nodes);
+    for (nodes) |node| try uses.put(allocator, @backingInt(node), {});
+    if (!ast.has_jsx) return uses;
+    const reachable = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
+    defer allocator.free(reachable);
+    for (reachable) |raw| if (ast.nodes.items[raw].tag == .jsx_identifier) try uses.put(allocator, raw, {});
+    return uses;
+}
+
 pub const SemanticJournal = struct {
     pub const Error = std.mem.Allocator.Error || error{ InvalidReferenceIdentity, ScopeOwnerConflict };
     pub const BaselineEdge = struct {
@@ -91,14 +107,10 @@ pub const SemanticJournal = struct {
             entry.value_ptr.* = row;
         };
         self.source_expressions = try maps.expressions.clone(allocator);
-        const runtime_nodes = try reference_walk.collectIdentifierReferences(allocator, maps.domain, maps.root);
-        defer allocator.free(runtime_nodes);
-        var runtime: ast_walk.NodeMap(void) = .empty;
+        var runtime = try collectUses(allocator, maps.domain, maps.root);
         defer runtime.deinit(allocator);
-        try runtime.ensureNodes(allocator, maps.domain.nodes.items.len);
-        for (runtime_nodes) |node| try runtime.put(allocator, @backingInt(node), {});
-        try self.references.ensureTotalCapacity(allocator, @intCast(runtime_nodes.len));
-        try self.read_origins.ensureTotalCapacity(allocator, @intCast(runtime_nodes.len));
+        try self.references.ensureTotalCapacity(allocator, @intCast(runtime.count()));
+        try self.read_origins.ensureTotalCapacity(allocator, @intCast(runtime.count()));
         for (references) |reference| {
             if (reference.flags.declare or reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);
@@ -606,12 +618,8 @@ pub const SemanticJournal = struct {
             if (!std.meta.eql(current, source)) return error.InvalidReferenceIdentity;
         }
         const ast = editor.ast;
-        const nodes = try reference_walk.collectIdentifierReferences(self.allocator, ast, root);
-        defer self.allocator.free(nodes);
-        var live: ast_walk.NodeMap(void) = .empty;
+        var live = try collectUses(self.allocator, ast, root);
         defer live.deinit(self.allocator);
-        try live.ensureNodes(self.allocator, ast.nodes.items.len);
-        for (nodes) |node| try live.put(self.allocator, @backingInt(node), {});
         var index = editor.references.items.len;
         while (index > 0) {
             index -= 1;

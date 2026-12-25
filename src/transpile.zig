@@ -5693,6 +5693,7 @@ fn transpileConfigured(
                 ) catch return error.OutOfMemory;
             }
             mangle_result = Mangler.mangle(arena_alloc, .{
+                .preserve_jsx_components = options.jsx_runtime == .preserve,
                 .scopes = post.scopes.items,
                 .symbols = post.symbols.items,
                 .scope_maps = post.scope_maps.items,
