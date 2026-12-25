@@ -102,8 +102,19 @@ describe('bundle', () => {
     const { args, env, warnings } = await call(
       'bundle',
       ...REQUIRED,
-      ...['--platform', 'android', '--dev', 'false', '--reset-cache', '--assets-dest', 'res'],
-      ...['--sourcemap-output', 'out/packager.map', '--minify', 'false', '--max-workers', '2'],
+      '--platform',
+      'android',
+      '--dev',
+      'false',
+      '--reset-cache',
+      '--assets-dest',
+      'res',
+      '--sourcemap-output',
+      'out/packager.map',
+      '--minify',
+      'false',
+      '--max-workers',
+      '2',
     );
     expect(args.slice(3, 4)).toEqual(['--rn-platform=android']);
     expect(args.slice(6)).toEqual([
@@ -120,8 +131,14 @@ describe('bundle', () => {
     const { args, warnings } = await call(
       'bundle',
       ...REQUIRED,
-      ...['--dev', 'false', '--config-cmd', "'node' 'cli.js' config", '--load-config', '{}'],
-      ...['--asset-catalog-dest', 'catalog'],
+      '--dev',
+      'false',
+      '--config-cmd',
+      "'node' 'cli.js' config",
+      '--load-config',
+      '{}',
+      '--asset-catalog-dest',
+      'catalog',
     );
     expect(args.slice(6)).toEqual(['--minify', `--asset-catalog-dest=${resolve('catalog')}`]);
     expect(warnings).toEqual([]);
@@ -131,9 +148,16 @@ describe('bundle', () => {
     const { args } = await call(
       'bundle',
       ...REQUIRED,
-      ...['--minify', 'true', '--bundle-encoding', 'utf16le', '--hermes-bytecode'],
-      ...['--sourcemap-sources-root', '/src', '--sourcemap-use-absolute-path'],
-      ...['--config', 'zntc.release.ts'],
+      '--minify',
+      'true',
+      '--bundle-encoding',
+      'utf16le',
+      '--hermes-bytecode',
+      '--sourcemap-sources-root',
+      '/src',
+      '--sourcemap-use-absolute-path',
+      '--config',
+      'zntc.release.ts',
     );
     expect(args.slice(6)).toEqual([
       '--config',
@@ -152,9 +176,17 @@ describe('bundle', () => {
     const { args, warnings } = await call(
       'bundle',
       ...REQUIRED,
-      ...['--transformer', 't.js', '--unstable-transform-profile', 'hermes-stable'],
-      ...['--read-global-cache', '--resolver-option', 'a=b', '--resolver-option', 'c=d'],
-      ...['--config', 'metro.config.js'],
+      '--transformer',
+      't.js',
+      '--unstable-transform-profile',
+      'hermes-stable',
+      '--read-global-cache',
+      '--resolver-option',
+      'a=b',
+      '--resolver-option',
+      'c=d',
+      '--config',
+      'metro.config.js',
     );
     expect(args.slice(6)).toEqual(['--dev', '--mode=development']);
     const flags = warnings.map((message) => /--[\w-]+/.exec(message)?.[0]);
@@ -195,17 +227,25 @@ describe('start', () => {
   test('passes the options on', async () => {
     const { args, cwd } = await call(
       'start',
-      ...['--projectRoot', join(dir, 'node_modules'), '--host', '10.0.0.2', '--port', '9000'],
-      ...['--watchFolders', `${dir}/a,${dir}/b`, '--sourceExts', 'ts,js', '--max-workers', '3'],
-      ...[
-        '--resetCache',
-        '--no-interactive',
-        '--https',
-        '--key',
-        '/key.pem',
-        '--cert',
-        '/cert.pem',
-      ],
+      '--projectRoot',
+      join(dir, 'node_modules'),
+      '--host',
+      '10.0.0.2',
+      '--port',
+      '9000',
+      '--watchFolders',
+      `${dir}/a,${dir}/b`,
+      '--sourceExts',
+      'ts,js',
+      '--max-workers',
+      '3',
+      '--resetCache',
+      '--no-interactive',
+      '--https',
+      '--key',
+      '/key.pem',
+      '--cert',
+      '/cert.pem',
     );
     expect(args.slice(2)).toEqual([
       `--rn-project-root=${join(dir, 'node_modules')}`,
@@ -227,7 +267,11 @@ describe('start', () => {
   test('warns about options that only Metro has, and needs a certificate for https', async () => {
     const { warnings } = await call(
       'start',
-      ...['--assetPlugins', 'a,b', '--customLogReporterPath', 'r.js', '--client-logs'],
+      '--assetPlugins',
+      'a,b',
+      '--customLogReporterPath',
+      'r.js',
+      '--client-logs',
     );
     expect(warnings).toHaveLength(2);
     await expect(call('start', '--https')).rejects.toThrow('"--https" needs "--key <path>"');

@@ -66,9 +66,22 @@ describe.skipIf(!communityCli)('React Native CLI with @zntc/react-native/command
   test('bundle writes what Gradle asks for', () => {
     const { exitCode, stderr } = cli(
       'bundle',
-      ...['--platform', 'android', '--dev', 'false', '--reset-cache', '--entry-file', 'index.js'],
-      ...['--bundle-output', 'gradle/index.android.bundle', '--assets-dest', 'gradle/res'],
-      ...['--sourcemap-output', 'gradle/packager.map', '--minify', 'false', '--verbose'],
+      '--platform',
+      'android',
+      '--dev',
+      'false',
+      '--reset-cache',
+      '--entry-file',
+      'index.js',
+      '--bundle-output',
+      'gradle/index.android.bundle',
+      '--assets-dest',
+      'gradle/res',
+      '--sourcemap-output',
+      'gradle/packager.map',
+      '--minify',
+      'false',
+      '--verbose',
     );
     expect(stderr).not.toContain('error');
     expect(exitCode).toBe(0);
