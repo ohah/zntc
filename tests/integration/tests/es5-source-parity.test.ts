@@ -96,6 +96,16 @@ const cases: Record<string, string> = {
     }
     const o = { m(a = 5, ...r) { if (r) { return [a, r, arguments.length]; } } };
     R(f(), f(1, 2), f(undefined), g()(), new M().m(), new M(1).m(undefined, 0), M.s(), new M().v, o.m(undefined, 6), f.length, g.length);`,
+  'a switch is the whole body of a loop over values': `
+    const seen = [];
+    const run = (list) => {
+      for (const r of list) switch (r) { case 1: { let i = r * 10; seen.push(() => i); break; } default: seen.push(() => r); }
+      for (const [k] of [[3], [4]]) switch (typeof (() => k)()) { case 'number': seen.push(() => k); }
+      for (const o of [{ p: 5 }]) switch (0) { case o.p - 5: let { p } = o; seen.push(() => p + o.p); }
+    };
+    run([1, 2]);
+    await (async () => { for (const r of [7, 8]) switch (await r) { default: seen.push(() => r); } })();
+    R(seen.map((read) => read()));`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

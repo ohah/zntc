@@ -563,8 +563,8 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
                 try self.reparentGeneratedBodyScopes(loop_scope, body_scope, body);
                 try self.reparentGeneratedBodyScopes(loop_scope, body_scope, head_stmt);
                 try moveLoopHead(self, head_stmt, loop_scope, body_scope);
-                if (!body.isNone() and self.outputOwnedScope(body) == null)
-                    try moveLoopHead(self, body, loop_scope, body_scope);
+                // Also when the body owns a scope: the head of a switch is outside of it.
+                try moveLoopHead(self, body, loop_scope, body_scope);
             }
             return result;
         }
