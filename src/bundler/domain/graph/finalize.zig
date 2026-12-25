@@ -334,7 +334,9 @@ pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
             try ensureSyntheticModuleSemantic(self, m);
         }
         if (m.wrap_kind == .cjs) {
-            if (!self.keeps_appended_modules or !module_mod.CjsWrapperRegistration.isCurrent(m)) {
+            // Each registration copies the tables of the module into its arena, which lives
+            // as long as the module: also from one graph to the next, through the store.
+            if (!module_mod.CjsWrapperRegistration.isCurrent(m)) {
                 try registerCjsWrapperParameters(m);
                 module_mod.CjsWrapperRegistration.record(m);
             }
@@ -982,7 +984,10 @@ fn registerCjsWrapperParametersInStaging(m: *Module) !void {
     // Allocate the entire reference publication before wrapper registration
     // changes any graph state. An unproved structural context keeps the old
     // binding path; optional same-graph optimizations then reject that graph.
-    var reference_plan = try PreparedCjsReferences.init(arena, ast_ptr, sem_ptr);
+    // What it only works with is released right away. The arena of the module gives nothing back.
+    var scratch = std.heap.ArenaAllocator.init(m.parse_arena.?.child_allocator);
+    defer scratch.deinit();
+    var reference_plan = try PreparedCjsReferences.init(arena, scratch.allocator(), ast_ptr, sem_ptr);
     const wrapper_scope = try ensureCjsWrapperParameterScope(sem_ptr, arena);
     const wrapper_scope_raw: usize = @backingInt(wrapper_scope);
     const root_scope_ptr = @constCast(&sem_ptr.scopes[0]);
@@ -1399,7 +1404,8 @@ const PreparedCjsReferences = struct {
     counts: []Counts,
     const Counts = struct { uses: u32, writes: u32 };
 
-    fn init(a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
+    /// The module keeps `references`. Everything else is only read until `publish` returns.
+    fn init(kept: std.mem.Allocator, a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
         if (ast.nodes.items.len == 0) return null;
         const root = ast.transformed_root orelse @as(@import("../../../parser/ast.zig").NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
         const contexts = (try @import("../../../semantic/output_runtime_witness.zig").captureReferenceContexts(a, ast, root, sem.symbol_ids, sem.symbols.items, sem.scopes, &sem.scope_owner_map)) orelse return null;
@@ -1409,7 +1415,7 @@ const PreparedCjsReferences = struct {
             .contexts = contexts,
             .changed = changed,
             .ids = try a.dupe(?u32, sem.symbol_ids),
-            .references = try a.alloc(semantic_symbol.Reference, sem.references.len + contexts.len),
+            .references = try kept.alloc(semantic_symbol.Reference, sem.references.len + contexts.len),
             .references_len = sem.references.len,
             .counts = try a.alloc(Counts, sem.symbols.items.len + 2),
         };

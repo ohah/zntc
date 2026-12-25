@@ -402,6 +402,42 @@ export function spawnWatchJson(
   }
 }
 
+/**
+ * 프로세스 메모리(KB) 샘플링.
+ *
+ * macOS: `footprint` 의 phys_footprint (Activity Monitor 의 "메모리" 값). RSS 는 시스템
+ * 메모리 압박 시 압축·회수된 페이지가 빠졌다가 다시 접근하면 돌아와 궤적이 출렁인다 —
+ * 다른 무거운 프로세스와 함께 돌면 14→18→10→17MB 처럼 오르내려 누수 없이도 steady slope 가
+ * 임계를 넘었다. phys_footprint 는 압축 메모리까지 포함해 그 영향을 받지 않는다.
+ * 그 외: `ps -o rss=`.
+ */
+export async function sampleMemoryKB(pid: number): Promise<number> {
+  const darwin = process.platform === 'darwin';
+  const proc = Bun.spawn({
+    cmd: darwin ? ['footprint', String(pid)] : ['ps', '-o', 'rss=', '-p', String(pid)],
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  const stdout = await new Response(proc.stdout).text();
+  await proc.exited;
+  if (darwin) {
+    const m = /Footprint:\s*([\d.]+)\s*(B|KB|MB|GB)/.exec(stdout);
+    if (!m)
+      throw new Error(
+        `failed to parse footprint for pid ${pid}: ${JSON.stringify(stdout.slice(0, 200))}`,
+      );
+    const scale = { B: 1 / 1024, KB: 1, MB: 1024, GB: 1024 * 1024 }[
+      m[2] as 'B' | 'KB' | 'MB' | 'GB'
+    ];
+    return Math.round(Number.parseFloat(m[1]) * scale);
+  }
+  const rss = Number.parseInt(stdout.trim(), 10);
+  if (Number.isNaN(rss)) {
+    throw new Error(`failed to parse RSS for pid ${pid}: ${JSON.stringify(stdout)}`);
+  }
+  return rss;
+}
+
 /// watch 프로세스를 kill하고 종료를 기다림. 2초 후 SIGKILL fallback — 좀비 방지.
 /// Bun 의 child_process 호환층에서 `proc.kill()` 이 자식 PID 에 시그널을 정확히
 /// 전달하지 않는 경우가 관찰되어, `process.kill(proc.pid, signal)` 로 명시적
