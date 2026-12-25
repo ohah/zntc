@@ -943,6 +943,8 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     var scope = profile.begin(.graph_finalize);
     defer scope.end();
 
+    try @import("diagnostics.zig").reportBrokenManifests(self);
+
     // discovery 워커 race 로 비결정인 module_index 를 BFS 순으로 재부여.
     // linker init 전에 수행해 외부 idx 키 자료구조 영향 0.
     try renumber.renumberModulesDeterministically(self, entry_points);

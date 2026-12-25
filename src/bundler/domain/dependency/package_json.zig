@@ -217,30 +217,53 @@ pub fn parsePackageJson(filesystem: fs.FileSystem, allocator: std.mem.Allocator,
 /// An absent manifest is a dependency too. Creating a nearer one changes
 /// package type, side effects and subpath imports even if source bytes match.
 pub fn parseTracked(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) !ParsedPackageJson {
+    // The name of a virtual module, a runtime helper for example, starts with NUL. No file is behind it.
+    if (std.mem.indexOfScalar(u8, pkg_dir_path, 0) != null) return error.FileNotFound;
     const json_path = try std.fs.path.join(allocator, &.{ pkg_dir_path, "package.json" });
     defer allocator.free(json_path);
 
     if (inputs) |set| try set.add(json_path);
     // Icon packages list every file in `exports`; that takes several megabytes.
     const bytes = filesystem.readBytes(io, allocator, json_path, 100 * 1024 * 1024) catch |err| switch (err) {
-        fs.FsError.NotFound => return error.FileNotFound,
+        fs.FsError.NotFound => {
+            if (inputs) |set| try set.setBroken(json_path, null);
+            return error.FileNotFound;
+        },
         fs.FsError.OutOfMemory => return error.OutOfMemory,
-        // PermissionDenied / IoError / NotDirectory / IsDirectory 모두 IoError 로 통합 —
-        // caller (resolver/graph) 는 이미 catch 후 null 반환 패턴이라 silent fallback. 단
-        // OutOfMemory 만은 분리해 silent swallow 방지.
-        else => return error.IoError,
+        // caller (resolver/graph) 는 catch 후 package.json 이 없는 것처럼 계속한다. 읽지 못한
+        // 이유는 `inputs` 에 남겨 빌드가 끝날 때 알린다.
+        fs.FsError.NotDirectory, fs.FsError.IsDirectory => return error.IoError,
+        fs.FsError.PermissionDenied, fs.FsError.IoError => {
+            if (inputs) |set| try set.setBroken(json_path, .{ .reason = if (err == error.PermissionDenied) "No permission to read this file" else "Cannot read this file" });
+            return error.IoError;
+        },
     };
     defer allocator.free(bytes);
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch
+    var position: std.json.Diagnostics = .{};
+    var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
+    defer scanner.deinit();
+    scanner.enableDiagnostics(&position);
+    const parsed = std.json.parseFromTokenSource(std.json.Value, allocator, &scanner, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (inputs) |set| try set.setBroken(json_path, .{
+            .reason = if (err == error.UnexpectedEndOfInput) "Unexpected end of JSON" else "Not valid JSON",
+            .line = @intCast(position.getLine()),
+            .column = @intCast(position.getColumn() -| 1),
+            .offset = @intCast(position.getByteOffset()),
+            .length = @intCast(bytes.len),
+        });
         return error.JsonParseError;
+    };
 
     const root = parsed.value;
     if (root != .object) {
         var p = parsed;
         p.deinit();
+        if (inputs) |set| try set.setBroken(json_path, .{ .reason = "Expected a JSON object", .line = 1, .length = @intCast(bytes.len) });
         return error.JsonParseError;
     }
+    if (inputs) |set| try set.setBroken(json_path, null);
 
     const obj = root.object;
 

@@ -1,5 +1,6 @@
 //! Diagnostic helpers for ModuleGraph.
 
+const std = @import("std");
 const BundlerDiagnostic = @import("../types.zig").BundlerDiagnostic;
 const Span = @import("../../../lexer/token.zig").Span;
 const plugin_mod = @import("../../ports/plugin.zig");
@@ -84,6 +85,48 @@ pub fn addOwnedDiagnostic(self: *ModuleGraph, source: BundlerDiagnostic) !void {
     if (source.severity == .@"error") self.preserved_graph_invalidated = true;
 }
 
+/// While imports are resolved, a package.json that cannot be used counts as missing. Names such files
+/// afterwards: as an error when an import of that package failed, otherwise as a warning, because a
+/// stray broken file must not stop the build.
+pub fn reportBrokenManifests(self: *ModuleGraph) !void {
+    const broken = &self.resolve_cache.inputs.broken;
+    if (broken.count() == 0) return;
+    // Workers find the files in any order.
+    broken.sort(struct {
+        keys: []const []const u8,
+        pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
+            return std.mem.lessThan(u8, ctx.keys[i], ctx.keys[j]);
+        }
+    }{ .keys = broken.keys() });
+    const resolved = self.diagnostics.items.len;
+    for (broken.keys(), broken.values()) |path, problem| {
+        const severity: BundlerDiagnostic.Severity = for (self.diagnostics.items[0..resolved]) |*known| {
+            if (isFailedImportOf(path, known)) break .@"error";
+        } else .warning;
+        const span: Span = .{ .start = @min(problem.offset, problem.length -| 1), .end = @min(problem.offset + 1, problem.length) };
+        try addOwnedDiagnostic(self, .{
+            .code = if (problem.line == 0) .read_error else .json_parse_error,
+            .severity = severity,
+            .message = problem.reason,
+            .file_path = path,
+            .span = span,
+            .step = .resolve,
+            .captured_location = .{ .span = span, .source_length = problem.length, .line = problem.line, .column = problem.column },
+        });
+    }
+}
+
+fn isFailedImportOf(manifest: []const u8, known: *const BundlerDiagnostic) bool {
+    if (known.code != .unresolved_import or known.severity != .@"error") return false;
+    const root = @import("../dependency/resolve_cache.zig").findPackageDirPath(manifest) orelse return false;
+    if (root.len + "/package.json".len != manifest.len) return false;
+    const name = @import("../dependency/resolver.zig").splitBareSpecifier(known.suggestion orelse return false).pkg_name;
+    if (root.len <= name.len or !std.mem.endsWith(u8, root[0 .. root.len - name.len], "node_modules" ++ std.fs.path.sep_str)) return false;
+    return for (root[root.len - name.len ..], name) |a, b| {
+        if (a != b and !(std.fs.path.isSep(a) and b == '/')) break false;
+    } else true;
+}
+
 pub fn addPluginFailureDiag(
     self: *ModuleGraph,
     failure: ?plugin_mod.PluginFailure,
@@ -161,7 +204,6 @@ fn tryAddPluginFailureDiag(
 }
 
 fn checkAtomicWorkerDiagnostic(allocator: @import("std").mem.Allocator) !void {
-    const std = @import("std");
     var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(allocator, .{
         .inputs = @import("../../tests/test_helpers.zig").inputs,
     });
@@ -203,6 +245,5 @@ fn checkAtomicWorkerDiagnostic(allocator: @import("std").mem.Allocator) !void {
 }
 
 test "worker parser diagnostic ownership is atomic under allocation failure" {
-    const std = @import("std");
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAtomicWorkerDiagnostic, .{});
 }

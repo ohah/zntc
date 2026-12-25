@@ -7,12 +7,28 @@ const Allocator = std.mem.Allocator;
 pub const InputSet = struct {
     allocator: Allocator,
     paths: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Every package.json that is there but cannot be used.
+    broken: std.StringArrayHashMapUnmanaged(Broken) = .empty,
     lock: SpinLock = .{},
     incomplete: bool = false,
+
+    /// `reason` is static text. Without a `line` the file could not be read.
+    pub const Broken = struct { reason: []const u8, line: u32 = 0, column: u32 = 0, offset: u32 = 0, length: u32 = 0 };
 
     pub fn deinit(self: *InputSet) void {
         for (self.paths.keys()) |path| self.allocator.free(path);
         self.paths.deinit(self.allocator);
+        self.broken.deinit(self.allocator);
+    }
+
+    /// Null when the file is fine (again). `add` owns the path.
+    pub fn setBroken(self: *InputSet, path: []const u8, broken: ?Broken) !void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (broken) |problem| {
+            const owned = self.paths.getKey(path) orelse return;
+            try self.broken.put(self.allocator, owned, problem);
+        } else _ = self.broken.orderedRemove(path);
     }
 
     pub fn add(self: *InputSet, path: []const u8) !void {
@@ -43,6 +59,7 @@ pub const InputSet = struct {
     pub fn merge(self: *InputSet, other: *InputSet) !void {
         if (other.incomplete) return error.OutOfMemory;
         for (other.paths.keys()) |path| try self.add(path);
+        for (other.broken.keys(), other.broken.values()) |path, problem| try self.setBroken(path, problem);
     }
 };
 

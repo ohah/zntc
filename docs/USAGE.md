@@ -690,6 +690,9 @@ benchmark({ file: "./App.tsx", phases: ["parse"], iterations: 100 });
 zntc --bundle src/index.ts --conditions=development,react-native
 ```
 
+JSON 문법이 틀렸거나 읽을 수 없는 `package.json`은 없는 파일로 보고 계속하되, 파일 이름과 줄·칸을
+알린다. 그 패키지를 가져오지 못했으면 오류, 나머지는 경고다.
+
 ### Tokenizer Debug Output
 
 네이티브 scanner의 토큰 스트림을 출력한다. 기본은 사람이 읽는 text, `json`은 snapshot이나
