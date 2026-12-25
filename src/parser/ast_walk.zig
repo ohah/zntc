@@ -811,7 +811,7 @@ pub fn topLevelStatementIndices(ast: *const Ast) ?[]const u32 {
 pub fn topLevelStatementMask(ast: *const Ast) !std.DynamicBitSet {
     // The scanners receive a module arena. This transient mask has its own
     // allocator so callers can release it before the module arena is retired.
-    var mask = try std.DynamicBitSet.initEmpty(std.heap.page_allocator, ast.nodes.items.len);
+    var mask = try std.DynamicBitSet.initEmpty(@import("../util/mod.zig").scratch_allocator, ast.nodes.items.len);
     const statements = topLevelStatementIndices(ast) orelse return mask;
     for (statements) |raw| {
         if (raw < ast.nodes.items.len) mask.set(raw);

@@ -323,7 +323,7 @@ pub fn validates(tree: *const Ast.Ast, index: *const History.Index, parser_count
 }
 
 fn headerMakesRead(tree: *const Ast.Ast, header: HeaderRead) !bool {
-    var memory = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var memory = std.heap.ArenaAllocator.init(@import("../util/mod.zig").scratch_allocator);
     defer memory.deinit();
     const a = memory.allocator();
     var roots: std.ArrayList(Ast.NodeIndex) = .empty;

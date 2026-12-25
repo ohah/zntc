@@ -32,6 +32,7 @@ const Ast = @import("../../../parser/ast.zig").Ast;
 const Node = @import("../../../parser/ast.zig").Node;
 const NodeIndex = @import("../../../parser/ast.zig").NodeIndex;
 const ast_walk = @import("../../../parser/ast_walk.zig");
+const scratch_allocator = @import("../../../util/mod.zig").scratch_allocator;
 const CallFlags = @import("../../../parser/ast.zig").CallFlags;
 const MemberFlags = @import("../../../parser/ast.zig").MemberFlags;
 const TokenKind = @import("../../../lexer/token.zig").Kind;
@@ -152,8 +153,18 @@ pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExpor
     result.has_esmodule_marker = false;
     // Transforms retain orphan source nodes. Only the emitted program can
     // establish an export signal; old nodes may no longer carry live IDs.
-    const reachable = try ast_walk.collectReachableNodeIndices(std.heap.page_allocator, ast);
-    defer std.heap.page_allocator.free(reachable);
+    // Most files have no node that could, and then the walk is not needed.
+    const could_signal = for (ast.nodes.items) |node| {
+        if (switch (node.tag) {
+            .identifier_reference => scope.commonjs_environment and cjsParameterRole(ast.identifierNameText(node)) != .none,
+            .ts_export_assignment => true,
+            .assignment_expression => isModuleExportsAssign(ast, node) or isEsModuleMarkerAssign(ast, node) or isExportsDotAssign(ast, node),
+            .call_expression => classifyObjectDefinePropertyExports(ast, node) != null,
+            else => false,
+        }) break true;
+    } else false;
+    const reachable: []const u32 = if (could_signal) try ast_walk.collectReachableNodeIndices(scratch_allocator, ast) else &.{};
+    defer if (could_signal) scratch_allocator.free(reachable);
     for (reachable) |raw| {
         const node = ast.nodes.items[raw];
         switch (node.tag) {
@@ -196,7 +207,7 @@ pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExpor
     // function's `this` and `arguments` or return from it.
     if (scope.host_function and !result.has_esm_syntax and !result.has_cjs_host_parameters and
         !result.has_module_exports and !result.has_exports_dot and !result.has_cjs_require)
-        result.has_cjs_host_parameters = (try ast_walk.hostFunctionUses(std.heap.page_allocator, ast)).any();
+        result.has_cjs_host_parameters = (try ast_walk.hostFunctionUses(scratch_allocator, ast)).any();
     return result;
 }
 
