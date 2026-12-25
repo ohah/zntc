@@ -157,7 +157,7 @@ describe('extractCodeFrame', () => {
     ).toBeNull();
   });
 
-  test('정상 — ±2 줄 발췌', async () => {
+  test('정상 — 주변 줄과 위치 표시', async () => {
     const path = join(dir, 'x.ts');
     writeFileSync(path, 'L1\nL2\nL3\nL4\nL5\nL6\n');
     const result = await extractCodeFrame([
@@ -165,7 +165,15 @@ describe('extractCodeFrame', () => {
     ]);
     expect(result?.fileName).toBe(path);
     expect(result?.location.row).toBe(4);
-    expect(result?.content.split('\n')).toEqual(['L2', 'L3', 'L4', 'L5', 'L6']);
+    expect(result?.content.split('\n')).toEqual([
+      '  2 | L2',
+      '  3 | L3',
+      '> 4 | L4',
+      '    | ^',
+      '  5 | L5',
+      '  6 | L6',
+      '  7 |',
+    ]);
   });
 
   test('readFile fail → 다음 frame 시도', async () => {

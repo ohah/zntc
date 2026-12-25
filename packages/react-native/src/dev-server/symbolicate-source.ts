@@ -5,6 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve as pathResolve } from 'node:path';
 
+import { renderCodeFrame } from './code-frame.ts';
 import type { CustomizeFrame } from './options.ts';
 import type { FrameInfo } from './types.ts';
 
@@ -23,7 +24,7 @@ export interface SymbolicateResponse {
   codeFrame: SymbolicateCodeFrame | null;
 }
 
-interface SourceMapConsumerLike {
+export interface SourceMapConsumerLike {
   readonly sources: readonly string[];
   originalPositionFor(input: { line: number; column: number }): {
     source: string | null;
@@ -97,7 +98,7 @@ export function symbolicateFrame(
 }
 
 /**
- * frame 의 lineNumber 주변 ±2 줄 발췌 — RN runtime / DevTools 의 LogBox 가 보여줌.
+ * frame 주변의 코드. 줄 번호와 위치 표시가 있다 — RN runtime / DevTools 의 LogBox 가 보여줌.
  * `.bundle` 경로는 skip — bundled module 은 readable 한 source 가 아님.
  */
 export async function extractCodeFrame(
@@ -108,14 +109,12 @@ export async function extractCodeFrame(
     if (frame.file.includes('.bundle')) continue;
     try {
       const source = await readFile(frame.file, 'utf-8');
-      const lines = source.split('\n');
-      const targetLine = frame.lineNumber - 1;
-      if (targetLine < 0 || targetLine >= lines.length) continue;
-      const startLine = Math.max(0, targetLine - 2);
-      const endLine = Math.min(lines.length - 1, targetLine + 2);
+      const column = frame.column ?? 0;
+      const content = renderCodeFrame(source, frame.lineNumber, column);
+      if (content === null) continue;
       return {
-        content: lines.slice(startLine, endLine + 1).join('\n'),
-        location: { row: frame.lineNumber, column: frame.column ?? 0 },
+        content,
+        location: { row: frame.lineNumber, column },
         fileName: frame.file,
       };
     } catch {

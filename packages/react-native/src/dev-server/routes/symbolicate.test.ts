@@ -34,7 +34,10 @@ function streamReq(json: string) {
   return r;
 }
 
-function makeState(bundleMap: string | null = null): PlatformState {
+function makeState(
+  bundleMap: string | null = null,
+  updateMaps: Record<string, string> = {},
+): PlatformState {
   return {
     platform: 'ios',
     outputDir: '/tmp',
@@ -42,7 +45,7 @@ function makeState(bundleMap: string | null = null): PlatformState {
     handle: {
       stop() {},
       getBundleSourceMap: () => bundleMap,
-      getHmrSourceMap: () => null,
+      getHmrSourceMap: (id: string) => updateMaps[id] ?? null,
     } as unknown as WatchHandle,
     bundle: null,
     bundleStale: false,
@@ -178,7 +181,49 @@ describe('handleSymbolicateRequest', () => {
       writeFileSync(join(dir, '.env'), Array(9).fill('SECRET=1').join('\n'));
       expect(await ask(secret)).toBeNull();
       const mapped = await ask(secret, { file: 'index.bundle', lineNumber: 1, column: 0 });
-      expect(mapped).toMatchObject({ fileName: join(dir, 'app.ts'), content: 'boom();\n' });
+      expect(mapped).toMatchObject({
+        fileName: join(dir, 'app.ts'),
+        content: '> 1 | boom();\n    | ^\n  2 |',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a frame of an updated module is looked up in the map of its update', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'zntc-rn-symbolicate-')));
+    try {
+      writeFileSync(join(dir, 'app.ts'), 'one();\ntwo();\n');
+      const map = (source: string, mappings: string) =>
+        JSON.stringify({ version: 3, sources: [source], names: [], mappings });
+      const id = join(dir, 'app.ts');
+      // Line 3 of the update is line 2 of the file. The bundle has other code there.
+      const state = makeState(map('other.ts', 'AAAA;AACA;AACA'), { [id]: map(id, ';;AACA') });
+      const ask = async (file: string) => {
+        const res = makeRes();
+        await handleSymbolicateRequest(
+          streamReq(JSON.stringify({ stack: [{ file, lineNumber: 3, column: 0 }] })) as never,
+          res as unknown as ServerResponse,
+          new URL('http://x/symbolicate'),
+          fixedRegistry(state),
+          'ios',
+          dir,
+          undefined,
+        );
+        return res.payload as { stack: object[]; codeFrame: { content: string } | null };
+      };
+      for (const file of [`hmr-update:${id}`, id]) {
+        const { stack, codeFrame } = await ask(file);
+        expect(stack[0]).toMatchObject({ file: id, lineNumber: 2, column: 0 });
+        expect(codeFrame?.content).toBe('  1 | one();\n> 2 | two();\n    | ^\n  3 |');
+      }
+      expect((await ask('http://x/index.bundle?platform=ios')).stack[0]).toMatchObject({
+        file: join(dir, 'other.ts'),
+        lineNumber: 3,
+      });
+      // The module is gone. Any answer from the map of the bundle would be wrong.
+      const gone = `hmr-update:${join(dir, 'gone.ts')}`;
+      expect((await ask(gone)).stack[0]).toMatchObject({ file: gone, lineNumber: 3 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
