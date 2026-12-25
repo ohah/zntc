@@ -3,6 +3,7 @@ const Module = @import("module.zig").Module;
 const types = @import("../types.zig");
 const ImportRecord = types.ImportRecord;
 const ModuleIndex = types.ModuleIndex;
+const Ast = @import("../../../parser/ast.zig").Ast;
 const RequestedExports = @import("state.zig").RequestedExports;
 const profile = @import("../../../profile.zig");
 
@@ -105,7 +106,19 @@ pub fn computeBarrelFlags(m: *Module) void {
     }
     m.is_wrapper_barrel = is_wrapper;
     m.has_local_export = has_local;
+    m.runs_own_code = if (m.ast) |*ast| runsOwnCode(ast) else false;
     m.default_export_named_local = default_named_local;
+}
+
+fn runsOwnCode(ast: *const Ast) bool {
+    if (ast.nodes.items.len == 0) return false;
+    const root = ast.nodes.items[ast.nodes.items.len - 1];
+    if (root.tag != .program) return false;
+    for (0..root.data.list.len) |offset| {
+        const statement = ast.readExtraNode(root.data.list.start, @intCast(offset));
+        if (@import("../tree_shaking/module_effects.zig").readsOnLoad(ast, ast.getNode(statement))) return true;
+    }
+    return false;
 }
 
 /// `exported_name → export_bindings idx` HashMap 을 build. PR-Y1.
@@ -158,7 +171,7 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
 
     if (!isLazyBarrelCandidate(self, m)) return true;
     // Wrapper-barrel pattern 은 body mutation 이 imports 에 의존하므로 lazy 비활성화.
-    if (isWrapperBarrel(self, m)) return true;
+    if (isWrapperBarrel(self, m) or m.runs_own_code) return true;
 
     const key: u32 = @intCast(mod_idx);
     self.requested_exports_mutex.lock();

@@ -1146,6 +1146,15 @@ pub const TreeShaker = struct {
                     }
                 }
 
+                // 래핑된 ES 모듈은 본문을 문장 단위로 줄이지 않고 모두 출력한다. 로드할 때 실행되는
+                // 문장이 읽는 import 가 빠지면 `ReferenceError` 가 된다.
+                if (m.wrap_kind == .esm) if (m.ast) |*tree| {
+                    for (infos.stmts, 0..) |stmt, si| {
+                        if (module_effects.readsOnLoad(tree, tree.nodes.items[stmt.node_idx]))
+                            try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
+                    }
+                };
+
                 // used export 선언 statement 시드. 시드 대상:
                 //   (1) entry: 번들 외부 사용자가 접근 가능 — 모든 export live.
                 //   (2) ALL_EXPORTS_SENTINEL 마킹된 모듈: dynamic import target(#1260) 또는 export * 전파 대상.

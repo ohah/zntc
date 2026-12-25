@@ -937,6 +937,9 @@ pub const Module = struct {
     /// 순수 re-export barrel 이 아니므로 `isLazyBarrelCandidate` 에서 제외 (body 가 import 참조).
     /// `is_wrapper_barrel` 과 같은 패스에서 채워지는 hot-path 캐시.
     has_local_export: bool = false,
+    /// import·export 와 함수 선언 말고 로드할 때 실행되는 최상위 문장이 있는지. 다른 모듈이 이
+    /// 모듈을 거쳐 이름을 가져오기만 해도 그 문장이 실행되므로, import 를 미룰 수 없다.
+    runs_own_code: bool = false,
     /// `export default <named-local>` (예: `var lib={}; ...; export default lib`,
     /// lodash-es lodash.default.js) — default export 가 합성 `_default` 표현식이
     /// 아니라 이름 있는 로컬 바인딩. wrapper-barrel mutation 정밀 lazy 의
@@ -1160,6 +1163,7 @@ pub const Module = struct {
         self.can_skip_cjs_default_interop = staged.can_skip_cjs_default_interop;
         self.is_wrapper_barrel = staged.is_wrapper_barrel;
         self.has_local_export = staged.has_local_export;
+        self.runs_own_code = staged.runs_own_code;
         self.default_export_named_local = staged.default_export_named_local;
 
         self.self_uses_top_level_await = staged.self_uses_top_level_await;
@@ -1191,6 +1195,7 @@ pub const Module = struct {
         self.can_skip_cjs_default_interop = staged.can_skip_cjs_default_interop;
         self.is_wrapper_barrel = staged.is_wrapper_barrel;
         self.has_local_export = staged.has_local_export;
+        self.runs_own_code = staged.runs_own_code;
         self.default_export_named_local = staged.default_export_named_local;
         self.self_namespace_source_receipt = staged.self_namespace_source_receipt;
 

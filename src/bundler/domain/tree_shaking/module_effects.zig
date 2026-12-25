@@ -42,6 +42,38 @@ pub fn isModulePure(ast: *const Ast, unresolved_globals: ?*const purity.GlobalRe
     return true;
 }
 
+/// Whether loading the module reads something in this top-level statement: everything but
+/// `import`, `export {}` and the bodies of functions.
+pub fn readsOnLoad(ast: *const Ast, stmt: Node) bool {
+    return switch (stmt.tag) {
+        .import_declaration,
+        .export_all_declaration,
+        .function_declaration,
+        .arrow_function_expression,
+        .function_expression,
+        .ts_interface_declaration,
+        .ts_type_alias_declaration,
+        .empty_statement,
+        .directive,
+        => false,
+        .export_named_declaration => {
+            const declaration = ast.readExtraNode(stmt.data.extra, 0);
+            return !declaration.isNone() and readsOnLoad(ast, ast.getNode(declaration));
+        },
+        .export_default_declaration => readsOnLoad(ast, ast.getNode(stmt.data.unary.operand)),
+        .variable_declaration => {
+            const start = ast.readExtra(stmt.data.extra, 1);
+            for (0..ast.readExtra(stmt.data.extra, 2)) |offset| {
+                const declarator = ast.getNode(ast.readExtraNode(start, @intCast(offset)));
+                const value = ast.readExtraNode(declarator.data.extra, 2);
+                if (!value.isNone() and readsOnLoad(ast, ast.getNode(value))) return true;
+            }
+            return false;
+        },
+        else => true,
+    };
+}
+
 fn isStatementPure(ast: *const Ast, stmt: Node, unresolved_globals: ?*const purity.GlobalRefSet) bool {
     return switch (stmt.tag) {
         .import_declaration,
