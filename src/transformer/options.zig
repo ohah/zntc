@@ -120,6 +120,9 @@ pub const TransformOptions = struct {
     drop_labels: []const []const u8 = &.{},
     /// define 글로벌 치환 (D020). 예: process.env.NODE_ENV → "production"
     define: []const DefineEntry = &.{},
+    /// `define` plus `import.meta.hot` as undefined. Empty in a dev build. Only files that contain
+    /// it get this list, since some passes do not run with defines.
+    define_with_hot: []const DefineEntry = &.{},
     /// React Fast Refresh 활성화. 컴포넌트에 $RefreshReg$ 주입.
     react_refresh: bool = false,
     /// `react_refresh` 위에 hook signature ($RefreshSig$) emit 까지 활성화.
@@ -318,9 +321,15 @@ pub const TransformOptions = struct {
         return self.use_define_for_class_fields and !self.experimental_decorators;
     }
 
+    /// The defines of a file that contains `import.meta.hot`, null for others.
+    pub fn hotDefine(self: TransformOptions, source: []const u8) ?[]const DefineEntry {
+        if (self.define_with_hot.len == 0 or std.mem.indexOf(u8, source, "import.meta") == null) return null;
+        return if (std.mem.indexOf(u8, source, ".hot") != null) self.define_with_hot else null;
+    }
+
     pub fn requiresGraphPrePass(self: *const TransformOptions, ast: *const Ast) bool {
         if (drop_scan.hasDroppedTransformStatement(ast, self.drop_console, self.drop_debugger, self.drop_labels)) return true;
-        if (define_mod.astUsesDefine(ast, self.define)) return true;
+        if (define_mod.astUsesDefine(ast, self.hotDefine(ast.source) orelse self.define)) return true;
         if (astHasMappedImportToSplit(ast, self.module_specifier_map)) return true;
         // Whitespace-only minification changes emission, not the AST or graph.
         // Any syntax that creates helper identities has its own pre-pass gate.

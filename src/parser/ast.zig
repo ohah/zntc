@@ -1673,6 +1673,14 @@ pub const Ast = struct {
         return @fromBackingInt(@intCast(self.extra_data.items[base + offset]));
     }
 
+    /// `void 0`: always undefined, and nothing is lost without it.
+    pub fn isVoidLiteral(self: *const Ast, node: Node) bool {
+        if (node.tag != .unary_expression or !self.hasExtra(node.data.extra, 1)) return false;
+        const operator: @import("../lexer/token.zig").Kind = @fromBackingInt(@intCast(@as(u8, @truncate(self.readExtra(node.data.extra, 1)))));
+        const operand = self.readExtraNode(node.data.extra, 0);
+        return operator == .kw_void and !operand.isNone() and self.getNode(operand).tag == .numeric_literal;
+    }
+
     /// extra_data가 base+max_offset까지 유효한지 확인.
     pub fn hasExtra(self: *const Ast, base: u32, max_offset: u32) bool {
         return base + max_offset < self.extra_data.items.len;

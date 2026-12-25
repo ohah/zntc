@@ -64,7 +64,7 @@ test "const transaction failed preparation preserves original graph publication"
             .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{},
             .wrapper_symbols_registered = false,
             .wrap_kinds_finalized = true,
-            .transform_options_base = .{ .minify_syntax = false },
+            .transform_options_base = @import("../../../transformer/options.zig").TransformOptions{ .minify_syntax = false },
         };
         prepass.resyncAfterConstMaterializationRetainingGraph(&context, &module, failing.allocator(), &.{materialized}) catch {
             failures += 1;

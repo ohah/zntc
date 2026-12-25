@@ -1221,7 +1221,7 @@ fn evalBooleanConditionDepth(self: anytype, cond_idx: NodeIndex, depth: u8) ?boo
             if (op == .bang) {
                 if (evalBooleanConditionDepth(self, operand_idx, depth + 1)) |v| return !v;
             }
-            return null;
+            return if (self.ast.isVoidLiteral(cond)) false else null;
         },
         .binary_expression => {
             // string-literal 양쪽 비교만 처리 (#2967): define 으로

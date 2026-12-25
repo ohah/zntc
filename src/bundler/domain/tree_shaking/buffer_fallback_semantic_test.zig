@@ -188,7 +188,7 @@ test "Buffer direct var alternate keeps the hoisted binding and removes one exac
         .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = @import("../../../transformer/options.zig").TransformOptions{ .minify_syntax = false },
     };
     try std.testing.expect(try prepass.resyncLegacyBufferGraphForTest(
         &context,
@@ -227,7 +227,7 @@ test "Buffer fallback functions retain exact declaration identity at ten actual 
         };
         const folded = (try plan.cloneLegacyFoldForTest(&f.module, a)).?;
         try removed.appendSlice(a, folded.removed_nodes);
-        const context = .{ .allocator = a, .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{}, .wrapper_symbols_registered = false, .wrap_kinds_finalized = true, .transform_options_base = .{ .minify_syntax = false } };
+        const context = .{ .allocator = a, .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{}, .wrapper_symbols_registered = false, .wrap_kinds_finalized = true, .transform_options_base = @import("../../../transformer/options.zig").TransformOptions{ .minify_syntax = false } };
         var prepared = (try prepass.prepareLegacyBufferFoldForTest(&context, &f.module, a, &plan)) orelse return error.MissingBufferPreparation;
         defer prepared.discard();
         try std.testing.expect(prepared.publish(&f.module));
@@ -264,7 +264,7 @@ test "async Buffer fallback declaration also stays on the retained graph" {
         .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = @import("../../../transformer/options.zig").TransformOptions{ .minify_syntax = false },
     };
     try std.testing.expect(try prepass.resyncLegacyBufferGraphForTest(
         &context,
@@ -993,7 +993,7 @@ test "Buffer transaction failed preparation preserves original semantic publicat
         try std.testing.expect(try f.fold(a, &removed));
         const before = f.module.semantic.?;
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
-        const context = .{ .allocator = a, .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{}, .wrapper_symbols_registered = false, .wrap_kinds_finalized = true, .transform_options_base = .{ .minify_syntax = false } };
+        const context = .{ .allocator = a, .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{}, .wrapper_symbols_registered = false, .wrap_kinds_finalized = true, .transform_options_base = @import("../../../transformer/options.zig").TransformOptions{ .minify_syntax = false } };
         _ = prepass.resyncLegacyBufferGraphForTest(&context, &f.module, failing.allocator(), removed.items) catch {
             failures += 1;
             try std.testing.expectEqual(@intFromPtr(before.symbol_ids.ptr), @intFromPtr(f.module.semantic.?.symbol_ids.ptr));

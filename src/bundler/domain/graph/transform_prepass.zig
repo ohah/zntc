@@ -22258,6 +22258,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         null;
 
     var opts = self.transform_options_base;
+    if (opts.hotDefine(module.source)) |define| opts.define = define;
     opts.unsupported = moduleUnsupported(opts.unsupported, module);
     // PM files and split modules have their own actual namespace/init
     // protocol, including common modules and late-discovered dynamic targets.
@@ -24368,7 +24369,7 @@ test "toBinary runtime helper reanalysis preserves its rename through the produc
         .pure = &[_][]const u8{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = TransformOptions{ .minify_syntax = false },
     };
     try resyncAfterAstMutationForTest(&test_context, &module, allocator, &initial_renames);
 
@@ -24652,7 +24653,7 @@ test "ESM interop helper IDs survive production resync and rename handoff" {
         .pure = &[_][]const u8{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = TransformOptions{ .minify_syntax = false },
     };
     try resyncAfterAstMutationForTest(&test_context, &module, arena_allocator, &initial_renames);
 
@@ -24786,7 +24787,7 @@ test "ESM runtime helper reanalysis preserves factory and internal renames throu
         .pure = &[_][]const u8{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = TransformOptions{ .minify_syntax = false },
     };
     try resyncAfterAstMutationForTest(&test_context, &module, allocator, &initial_renames);
 
@@ -27630,7 +27631,7 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
         var import_scan_scope = profile.begin(.graph_resync_import_scan);
         defer import_scan_scope.end();
 
-        scan_result = try import_scanner.extractImportsWithCjsDetectionAndDefines(arena_alloc, ast, self.defines);
+        scan_result = try import_scanner.extractImportsWithCjsDetectionAndDefines(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines);
         module.import_records = try mergeImportRecords(arena_alloc, previous_import_records, scan_result.records);
         // specifier dupe — arena 로 owned 화 (#raw-require UAF 회피).
         for (module.import_records) |*r| {
@@ -28093,7 +28094,7 @@ test "const materialization keeps surviving SymbolIds and removes exact referenc
     };
     const test_context = .{
         .allocator = allocator,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = TransformOptions{ .minify_syntax = false },
     };
     try resyncAfterConstMaterializationRetainingGraph(
         &test_context,
@@ -28322,7 +28323,7 @@ test "direct Node Buffer capability fold retains SymbolIds and removes exact ref
         .defines = &[_]@import("../../../parser/scan_results.zig").DefineEntry{},
         .wrapper_symbols_registered = false,
         .wrap_kinds_finalized = true,
-        .transform_options_base = .{ .minify_syntax = false },
+        .transform_options_base = TransformOptions{ .minify_syntax = false },
     };
     const if_raw = @backingInt(if_node.?);
     const kept_raw = @backingInt(kept_block.?);

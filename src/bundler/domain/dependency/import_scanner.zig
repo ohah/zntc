@@ -472,13 +472,14 @@ fn evalToBooleanDepth(ast: *const Ast, idx: NodeIndex, defines: []const DefineEn
     const node = ast.getNode(idx);
     return switch (node.tag) {
         .boolean_literal => boolLiteralFromText(ast.getText(node.span)),
+        .null_literal => false,
         .identifier_reference, .static_member_expression => boolLiteralFromText(ast.getText(node.span)) orelse evalDefinedBoolean(ast.getText(node.span), defines),
         .unary_expression => blk: {
             const e = node.data.extra;
             if (e + 1 >= ast.extra_data.items.len) break :blk null;
             const operand_idx: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[e]));
             const op: TokenKind = @fromBackingInt(@intCast(@as(u8, @truncate(ast.extra_data.items[e + 1]))));
-            if (op != .bang) break :blk null;
+            if (op != .bang) break :blk if (ast.isVoidLiteral(node)) false else null;
             const value = evalToBooleanDepth(ast, operand_idx, defines, depth + 1) orelse break :blk null;
             break :blk !value;
         },
@@ -515,7 +516,7 @@ fn evalDefinedBoolean(text: []const u8, defines: []const DefineEntry) ?bool {
     for (defines) |def| {
         if (!std.mem.eql(u8, def.key, text)) continue;
         if (std.mem.eql(u8, def.value, "true")) return true;
-        if (std.mem.eql(u8, def.value, "false")) return false;
+        for ([_][]const u8{ "false", "undefined", "null" }) |falsy| if (std.mem.eql(u8, def.value, falsy)) return false;
         return null;
     }
     return null;

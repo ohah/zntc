@@ -157,7 +157,8 @@ comptime {
     // SelectiveOptions 미편입. ⚠️ post-transform 캐시로 확장하면 편입 필수.
     // native_async_module_boundaries is likewise transform/link/emit-only.
     // Initial parser/semantic results do not consume this output-layout role.
-    if (tf_fields != 53)
+    // `define_with_hot` follows from `define` and the dev mode, which the options hash contains.
+    if (tf_fields != 54)
         @compileError("TransformOptions 필드 수 변경 — 새 필드의 parse-영향 여부 판정 후 SelectiveOptions 갱신 + 이 수 갱신 필요.");
 }
 

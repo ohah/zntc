@@ -88,6 +88,6 @@ pub fn init(
     // Inline scanning: 파서가 AST를 구축하면서 import/export 레코드를 동시 수집
     parser.enable_scan = true;
     // require.context 등 build-time 정적 평가용 define entries 전달 (#1579 Phase 2.6)
-    parser.scan_defines = self.defines;
+    parser.scan_defines = self.transform_options_base.hotDefine(module.source) orelse self.defines;
     return true;
 }

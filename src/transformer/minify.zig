@@ -2563,6 +2563,7 @@ fn evalTruthiness(ast: *const Ast, ctx: MinifyCtx, idx: NodeIndex) ?bool {
             if (inner_ni >= ast.nodes.items.len) break :blk null;
             break :blk evalTruthiness(ast, ctx, node.data.unary.operand);
         },
+        .unary_expression => if (ast.isVoidLiteral(node)) false else null,
         else => null,
     };
 }

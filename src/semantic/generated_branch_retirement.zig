@@ -57,6 +57,7 @@ pub fn literalTruthiness(a: std.mem.Allocator, tree: *const Ast.Ast, condition: 
             defer a.free(text);
             break :string text.len != 0;
         },
+        .unary_expression => if (tree.isVoidLiteral(value)) false else null,
         else => null,
     };
 }

@@ -41,6 +41,7 @@ const module_store = @import("../domain/graph/module_store.zig");
 const runtime_polyfills = @import("../domain/graph/polyfill_plan.zig");
 const transpile_mod = @import("../../transpile.zig");
 const compat = @import("../../transformer/transformer.zig").TransformOptions.compat;
+const DefineEntry = @import("../../transformer/transformer.zig").DefineEntry;
 
 /// `--platform=react-native` 프리셋 부울 플래그.
 /// CLI(main.zig)와 NAPI(napi_entry.zig) 양쪽에서 단일 소스로 참조되어
@@ -1083,6 +1084,7 @@ pub fn Build(comptime Host: type) type {
             /// 포인터를 parking 하지 않음(mf→non-mf 전환·조기 resolve 안전).
             mf_eff_external: ?[]const []const u8 = null,
             mf_eff_globals: ?[]const types.GlobalEntry = null,
+            define_with_hot: []const DefineEntry = &.{},
             cache_binding: Host.cache.Binding = .{},
 
             /// platform=react-native → Hermes unsupported matrix로 덮어쓰기.
@@ -1151,11 +1153,21 @@ pub fn Build(comptime Host: type) type {
                 });
             }
 
+            /// Only a dev build answers `import.meta.hot`. Defined as undefined, the code behind it
+            /// goes away, and so does what only that code imports.
+            fn defineWithHot(allocator: std.mem.Allocator, opts: *const BundleOptions) []const DefineEntry {
+                const hot: DefineEntry = .{ .key = "import.meta.hot", .value = "undefined" };
+                if (opts.dev_mode) return &.{};
+                for (opts.define) |entry| if (std.mem.eql(u8, entry.key, hot.key)) return &.{};
+                return std.mem.concat(allocator, DefineEntry, &.{ opts.define, &.{hot} }) catch &.{};
+            }
+
             pub fn init(allocator: std.mem.Allocator, options: BundleOptions) Bundler {
                 var opts = options;
                 applyPlatformPreset(&opts);
                 return .{
                     .allocator = allocator,
+                    .define_with_hot = defineWithHot(allocator, &opts),
                     .options = opts,
                     .resolve_cache = initResolveCacheFromOptions(allocator, opts),
                 };
@@ -1168,6 +1180,7 @@ pub fn Build(comptime Host: type) type {
                 applyPlatformPreset(&opts);
                 return .{
                     .allocator = allocator,
+                    .define_with_hot = defineWithHot(allocator, &opts),
                     .options = opts,
                     .resolve_cache = rc.*, // resolve_cache_ref가 우선이므로 이 값은 사용 안 됨
                     .resolve_cache_ref = rc,
@@ -1201,6 +1214,7 @@ pub fn Build(comptime Host: type) type {
                 // #3318 ④ combined seam 버퍼(컨테이너만; 원소 borrow).
                 if (self.mf_eff_external) |x| self.allocator.free(x);
                 if (self.mf_eff_globals) |x| self.allocator.free(x);
+                self.allocator.free(self.define_with_hot);
                 self.cache_binding.deinit();
             }
 
@@ -1272,6 +1286,7 @@ pub fn Build(comptime Host: type) type {
                         !self.options.unsupported.using and !self.options.unsupported.top_level_await and
                         !self.options.unsupported.async_await and !self.options.unsupported.generator,
                     .define = self.options.define,
+                    .define_with_hot = self.define_with_hot,
                     .experimental_decorators = self.options.experimental_decorators,
                     .emit_decorator_metadata = self.options.emit_decorator_metadata,
                     .module_specifier_map = self.options.module_specifier_map,
