@@ -5470,19 +5470,28 @@ fn rewriteDynamicImports(
             continue;
         }
 
-        const cjs_split = emit_options.format == .cjs and !emit_options.preserve_modules;
-        if (cjs_split) {
+        // Node puts all of `exports` into `default` when `import()` opens a CommonJS file. `require()` gives
+        // the object with the names of the module. A file with nothing but a default exports the value itself.
+        const pm_require = emit_options.format == .cjs and emit_options.preserve_modules and pm_plain: {
+            const target = graph.getModule(rec.resolved) orelse break :pm_plain false;
+            if (target.wrap_kind != .none or firstAsyncChunkModule(target_chunk, graph) != null) break :pm_plain false;
+            const value_only = emit_options.output_exports == .auto or emit_options.output_exports == .default_;
+            break :pm_plain !value_only or !cjsDepDefaultOnly(allocator, graph, target_chunk);
+        };
+        if (emit_options.format == .cjs and (pm_require or !emit_options.preserve_modules)) {
             const inner_req = try std.fmt.allocPrint(allocator, "{s}require(\"{s}\"){s}{s}", .{ open, replacement, unwrap, close });
             defer allocator.free(inner_req);
             const loaded = try thenOf(allocator, inner_req, !emit_options.unsupported.arrow);
             defer allocator.free(loaded);
             const wrapper = try std.mem.concat(allocator, u8, &.{ loaded, run_wrapped orelse "" });
             defer allocator.free(wrapper);
-            if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
+            const rewritten = try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved);
+            if (rewritten) |new_result| {
                 allocator.free(result);
                 result = new_result;
             }
-            continue;
+            // A call with options that are computed keeps `import()`, and needs the path at least.
+            if (rewritten != null or !emit_options.preserve_modules) continue;
         }
 
         // (#4524) preserve-modules: 대상 파일은 `export default require_X()` 로 **raw
