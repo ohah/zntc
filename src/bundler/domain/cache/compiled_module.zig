@@ -31,6 +31,8 @@ pub const CompiledModule = struct {
     /// 이 module code 가 참조하는 shared namespace object 선언 목록.
     /// compiled output cache hit 시 linker 의 bundle preamble registry 를 복원하는 데 사용.
     shared_ns_decls: []const SharedNsDecl = &.{},
+    /// `Linker.ownNameHashes` when the code was written.
+    own_names: u64 = 0,
 
     pub const SharedNsDecl = struct {
         target_path: []const u8,
@@ -101,6 +103,7 @@ pub const CompiledModule = struct {
             .entry_chain = ec,
             .exports_object = self.exports_object,
             .shared_ns_decls = shared,
+            .own_names = self.own_names,
         };
     }
 };

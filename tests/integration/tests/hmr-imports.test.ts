@@ -231,6 +231,35 @@ describe.each([
     expect(app.show()).toBe('v2 header title default row row');
   }, 30000);
 
+  test('files whose variables only get other numbers are not part of an update', async () => {
+    const file = (name: string, ...imports: string[]) =>
+      `${imports.map((from) => `import './${from}';`).join('')}
+        const same = '${name}'; reads.${name} = () => same;`;
+    const files = {
+      'main.js': "import './start'; import './a'; import './b';",
+      'start.js':
+        "globalThis.reads = {}; globalThis.show = () => 'abcd'.replace(/./g, (x) => reads[x]());",
+      'a.js': file('a', 'c'),
+      'b.js': file('b', 'd', 'c'),
+      'c.js': file('c'),
+      'd.js': file('d'),
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('abcd');
+    // A file nobody accepts would load the page again.
+    const saved = { accept: ['a.js'] };
+    for (const text of [
+      file('a'),
+      file('a').replaceAll('same', 'other'),
+      file('a'),
+      file('a', 'c'),
+      `const more = 1; ${file('a', 'd')}`,
+    ]) {
+      expect(await app.edit('a.js', text, saved)).toEqual([]);
+      expect(app.show()).toBe('abcd');
+    }
+  }, 30000);
+
   test('a barrel passes on what the files behind it export now', async () => {
     const leaf = (...names: string[]) =>
       names.map((name) => `export const ${name} = '${name}';`).join('\n');

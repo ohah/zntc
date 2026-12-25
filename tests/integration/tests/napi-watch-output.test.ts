@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createContext, runInContext } from 'node:vm';
 import {
   build,
   buildSync,
@@ -749,6 +750,32 @@ describe('NAPI watch output publication', () => {
       }
     });
   }
+
+  // Variables with the same name are numbered in the order of the files.
+  test.each([
+    ['plain', {}],
+    ['minify', { minify: true }],
+    ['development', { devMode: true }],
+    ['React Native', { platform: 'react-native' }],
+  ] as const)('files trade the numbers of their variables (%s)', async (_, options) => {
+    const file = (name: string, ...imports: string[]) =>
+      `${imports.map((from) => `import './${from}';`).join('')}
+        function same() { return '${name}'; } globalThis.reads.push(() => '${name}=' + same());`;
+    const files = { a: file('a', 'c'), b: file('b', 'd', 'c'), c: file('c'), d: file('d') };
+    for (const [name, code] of Object.entries(files)) {
+      writeFileSync(join(fixture.dir, `${name}.js`), code);
+    }
+    writeFileSync(entry, "import './a'; import './b';");
+    await start({ format: 'iife', ...options });
+    const run = () => {
+      const page = createContext({ reads: [] });
+      runInContext(readFileSync(join(outdir, 'bundle.js'), 'utf8'), page);
+      return runInContext('reads.map((read) => read()).sort().join()', page);
+    };
+    expect(run()).toBe('a=a,b=b,c=c,d=d');
+    expect(await changeFile(join(fixture.dir, 'a.js'), file('a'))).toMatchObject({ success: true });
+    expect(run()).toBe('a=a,b=b,c=c,d=d');
+  });
 
   test.each([
     ['one file', {}],

@@ -1202,6 +1202,13 @@ pub fn emitWithTreeShaking(
         }
     }
 
+    const own_names: []const u64 = if (active_compiled_cache != null and linker != null) try linker.?.ownNameHashes(allocator) else &.{};
+    defer allocator.free(own_names);
+    // Written again only because the bundle calls its variables something else.
+    const renamed = try allocator.alloc(bool, sorted.items.len);
+    defer allocator.free(renamed);
+    @memset(renamed, false);
+
     if (active_compiled_cache) |cache| {
         // PR-B: HMR 위상 보존-hit 의 unchanged 모듈은 input(source/import/mtime)이 물리 불변이라
         // 직전 Entry 의 input_hash 가 자기 자신과 일치한다. graph.changed_emit_paths(보존-hit 에서만
@@ -1218,9 +1225,15 @@ pub fn emitWithTreeShaking(
                 cache.skipped_no_mtime += 1;
                 continue; // mtime unknown → cache 비활성
             }
+            const names = if (own_names.len > 0) own_names[m.index.toUsize()] else 0;
             const passes_exports = options.dev_mode and passed_exports.hasExportStar(m);
             if (fast_path and !passes_exports and !graph.changed_emit_paths.?.contains(m.path)) {
                 if (cache.peekEntry(m.path)) |ent| {
+                    if (ent.compiled.own_names != names) {
+                        input_hashes[i] = ent.input_hash;
+                        renamed[i] = true;
+                        continue;
+                    }
                     if (ent.compiled.dupe(allocator)) |dup| {
                         results[i] = dup;
                         input_hashes[i] = ent.input_hash; // Phase 2.5 put 정합(어차피 hit_mask=true 라 skip)
@@ -1238,6 +1251,10 @@ pub fn emitWithTreeShaking(
             if (passes_exports) input_hash = input_hash *% 31 +% try passed_names.hash(m);
             input_hashes[i] = input_hash;
             const hit = cache.tryHit(m.path, input_hash) orelse continue;
+            if (hit.own_names != names) {
+                renamed[i] = true;
+                continue;
+            }
             results[i] = hit.dupe(allocator) catch continue;
             if (linker) |l| {
                 l.restoreSharedNamespaceDecls(results[i].shared_ns_decls) catch {};
@@ -1303,6 +1320,7 @@ pub fn emitWithTreeShaking(
             if (hit_mask[i]) continue;
             if (m.mtime == 0) continue;
             if (results[i].code == null) continue;
+            if (own_names.len > 0) results[i].own_names = own_names[m.index.toUsize()];
             cache.put(m.path, input_hashes[i], results[i]) catch continue;
         }
     }
@@ -1455,7 +1473,9 @@ pub fn emitWithTreeShaking(
         }
 
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
-        const sends_update = options.dev_mode and options.collect_module_codes and !hit_mask[i];
+        // A page keeps the names it has, each update runs in a scope of its own.
+        const unchanged = hit_mask[i] or renamed[i];
+        const sends_update = options.dev_mode and options.collect_module_codes and !unchanged;
         const module_mappings = if (bundle_sm != null or sends_update) results[i].mappings else null;
         const module_start: text_moves.TextPosition = if (module_mappings != null) module_end.of(module_output.items) else .{};
         if (!options.minify_whitespace and !skip_bundle_concat) {
@@ -1584,7 +1604,7 @@ pub fn emitWithTreeShaking(
             // watch 는 id 로 graph_changed 감지·캐시 키 정합만 하고(changed=false), HMR update 에는
             // 변경분(아래 miss 경로, changed=true)만 올린다. 변경 1개인데 8067 모듈 전부 wrap 하던
             // eCat(~70ms→~6ms) 병목 제거. id-only 항목이라 code 는 빈 placeholder.
-            if (hit_mask[i]) {
+            if (unchanged) {
                 try dev_module_codes.append(allocator, .{
                     .id = try allocator.dupe(u8, mod_id),
                     .code = try allocator.dupe(u8, ""),

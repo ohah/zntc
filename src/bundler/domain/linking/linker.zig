@@ -6313,6 +6313,26 @@ pub const Linker = struct {
         return @import("emit_fingerprints.zig").compute(self, allocator);
     }
 
+    /// For every module a digest of the names that the bundle gives to its own variables. The set
+    /// of all names does not show it when two files trade theirs. Caller-owned.
+    pub fn ownNameHashes(self: *const Linker, allocator: std.mem.Allocator) ![]u64 {
+        const hashes = try allocator.alloc(u64, self.graph.moduleCount());
+        @memset(hashes, 0);
+        var renames = self.rename_table.map.iterator();
+        while (renames.next()) |entry| {
+            const id = entry.key_ptr.*;
+            hashes[id.module.toUsize()] +%= std.hash.Wyhash.hash(@backingInt(id.inner), entry.value_ptr.*);
+        }
+        if (self.unified_result) |*result| {
+            var mangled = result.renames.iterator();
+            while (mangled.next()) |entry| {
+                const key = entry.key_ptr.*;
+                hashes[key.module_index] +%= std.hash.Wyhash.hash(key.symbol_id, entry.value_ptr.*);
+            }
+        }
+        return hashes;
+    }
+
     /// Consume the export-map producer's actual source binding or alias receipt.
     /// The public key selects an ExportBinding, never a lexical SymbolId.
     /// Late canonical names remain owned by the known SID or original AliasId.

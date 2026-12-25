@@ -221,6 +221,10 @@ class Project {
       if (module.default !== undefined) lines.push(`export default ${module.default};`);
     }
     if (module.effect) lines.push(`globalThis.out('${module.id} runs');`);
+    // Every file has a variable of this name, and reads it again when all of them have run.
+    lines.push(
+      `const own = '${module.id}'; globalThis.late.push(() => ['${module.id} own', own]);`,
+    );
     if (shown.length) lines.push(`globalThis.out('${module.id}', ${shown.join(', ')});`);
     return `${lines.join('\n')}\n`;
   }
@@ -311,10 +315,13 @@ function print(value) {
 }
 const HARNESS = `${print}
   const lines = [];
+  globalThis.late = [];
   globalThis.out = (...values) => {
     try { lines.push(values.map(print).join(' ')); }
     catch (error) { lines.push('cannot print: ' + error.message); }
   };`;
+
+const LINES = '[...lines, ...late.map((read) => print(read()))]';
 
 async function run(dir, files, isModule) {
   if (!files['main.js']) return 'no main.js';
@@ -334,12 +341,12 @@ async function run(dir, files, isModule) {
     }
     await wait(5);
     process.off('unhandledRejection', refused);
-    return [...runInContext('lines', page), ...reported].sort().join('\n');
+    return [...runInContext(LINES, page), ...reported].sort().join('\n');
   }
   writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
   const start = `${HARNESS}
     await import('./main.js').catch((error) => lines.push('throws: ' + error.message));
-    setTimeout(() => { console.log(lines.sort().join('\\n')); process.exit(0); }, 15);`;
+    setTimeout(() => { console.log(${LINES}.sort().join('\\n')); process.exit(0); }, 15);`;
   writeFileSync(join(dir, 'start.mjs'), start);
   return new Promise((done) =>
     execFile(process.execPath, [join(dir, 'start.mjs')], { timeout: 10_000 }, (error, out, text) =>
