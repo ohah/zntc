@@ -1324,6 +1324,8 @@ pub fn emitWithTreeShaking(
     var update_imports: UpdateImports = .{};
     defer update_imports.deinit(allocator);
     var dev_module_codes: std.ArrayList(types.ModuleDevCode) = .empty;
+    var sent_names: passed_exports.PassedExports = .{ .allocator = allocator, .graph = graph };
+    defer sent_names.deinit();
     if (options.dev_mode and options.collect_module_codes) {
         try dev_module_codes.ensureTotalCapacity(allocator, sorted.items.len);
     }
@@ -1609,7 +1611,7 @@ pub fn emitWithTreeShaking(
                 .sm_builder = module_sm_builder,
                 .changed = true,
                 .module = m.index,
-                .passes_exports = passed_exports.hasExportStar(m),
+                .passed_names = try sent_names.ofBarrel(m),
             });
         }
     }

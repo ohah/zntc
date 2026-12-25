@@ -71,6 +71,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         const CachedModule = struct {
             id: []const u8,
             code: []const u8,
+            passed_names: ?u64 = null,
         };
 
         pub fn init(allocator: std.mem.Allocator, options: BundleOptions) IncrementalBundler {
@@ -449,8 +450,10 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             var positions: std.ArrayList(u32) = .empty;
             defer positions.deinit(self.allocator);
             for (codes, 0..) |code, position| {
-                const known = self.module_cache.contains(code.id);
-                if (known and !code.passes_exports and reparsed.count() > 0 and !reparsed.contains(code.id)) continue;
+                // The code of a file that nobody saved can differ all the same: names of the bundle get
+                // other numbers when a file comes or goes. Only the names it passes on count.
+                if (self.module_cache.get(code.id)) |old| if (reparsed.count() > 0 and !reparsed.contains(code.id) and
+                    (code.passed_names == null or code.passed_names == old.passed_names)) continue;
                 if (!self.codeChanged(code)) continue;
                 const id = try self.allocator.dupe(u8, code.id);
                 errdefer self.allocator.free(id);
@@ -494,7 +497,9 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             }
             for (codes) |code| {
                 if (self.module_cache.getPtr(code.id)) |old| {
-                    if (!code.changed or std.mem.eql(u8, old.code, code.code)) continue;
+                    if (!code.changed) continue;
+                    old.passed_names = code.passed_names;
+                    if (std.mem.eql(u8, old.code, code.code)) continue;
                     const replacement = try self.allocator.dupe(u8, code.code);
                     self.allocator.free(old.code);
                     old.code = replacement;
@@ -503,7 +508,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                     errdefer self.allocator.free(id);
                     const bytes = try self.allocator.dupe(u8, code.code);
                     errdefer self.allocator.free(bytes);
-                    try self.module_cache.put(self.allocator, id, .{ .id = id, .code = bytes });
+                    try self.module_cache.put(self.allocator, id, .{ .id = id, .code = bytes, .passed_names = code.passed_names });
                 }
             }
         }
@@ -719,6 +724,41 @@ test "added modules are sent, also one that comes back, and modules nobody touch
                 try t.expect(update.code.len > 0);
                 break;
             } else return error.MissingUpdate;
+        }
+        session.settle(&result, true);
+    }
+}
+
+test "a new file sends no barrel whose names stay the same" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Every file has a default export, so the bundle numbers them, and a new file moves the numbers.
+    try helpers.writeFile(tmp.dir, "leaf.js", "export const one = 1; export default () => 1;");
+    try helpers.writeFile(tmp.dir, "barrel.js", "export * from './leaf'; import inner from './leaf'; export default () => inner();");
+    try helpers.writeFile(tmp.dir, "added.js", "export const one = 7; export default () => 7;");
+    try helpers.writeFile(tmp.dir, "entry.js", "import outer, { one } from './barrel'; console.log(outer(), one);");
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    var session = Session.initWatch(t.allocator, .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .collect_module_codes = true,
+    }, .live);
+    defer session.deinit();
+    for ([_]?[]const u8{ null, "import added from './added'; import outer, { one } from './barrel'; console.log(added(), outer(), one);" }) |text| {
+        if (text) |code| try helpers.writeFile(tmp.dir, "entry.js", code);
+        const result = try session.build(t.io, .{ .changed_paths = &.{entry} });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors());
+        const delivery = try session.deliver(&result, .{ .any_input = true });
+        defer delivery.deinit(t.allocator);
+        if (text != null) {
+            const updates = delivery.updates orelse &.{};
+            for (updates) |update| try t.expect(!std.mem.endsWith(u8, update.id, "barrel.js"));
+            try t.expectEqual(@as(usize, 2), updates.len);
         }
         session.settle(&result, true);
     }

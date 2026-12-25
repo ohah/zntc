@@ -20,6 +20,11 @@ pub const PassedExports = struct {
         self.known.deinit(self.allocator);
     }
 
+    /// Null for a module without `export *`.
+    pub fn ofBarrel(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!?u64 {
+        return if (hasExportStar(module)) try self.hash(module) else null;
+    }
+
     /// Changes when the names change that `module` exports, also through other files. In a cycle
     /// the value depends on where the first question was asked, which can only cost a cache hit.
     pub fn hash(self: *PassedExports, module: *const Module) std.mem.Allocator.Error!u64 {
