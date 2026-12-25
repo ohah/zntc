@@ -134,6 +134,33 @@ describe('createHmrBridge — onRebuild', () => {
     });
   });
 
+  test('undoing a mistake changes no code but tells the client that all is well', () => {
+    const { adapter, callbacks } = createHmrBridge({ path: '/hot', silent: true });
+    const recorded = recordMessages(adapter);
+    const state = fakeState();
+    const other = fakeState('android');
+    const types = (event: WatchRebuildEvent, of = state) => {
+      recorded.length = 0;
+      callbacks.onRebuild?.(of, event);
+      return recorded.map((message) => message.type);
+    };
+    const empty = ['hmr:update-start', 'hmr:update', 'hmr:update-done'];
+    expect(types(rebuild({ success: false, error: 'bad' }))).toEqual(['hmr:error']);
+    expect(types(rebuild(), other)).toEqual([]);
+    expect(types(rebuild())).toEqual(empty);
+    expect(recorded[1]).toMatchObject({ modules: [] });
+    expect(types(rebuild())).toEqual([]);
+    // A published build can have errors as well.
+    const unresolved = rebuild({ errors: [{ text: 'Cannot resolve' }] } as never);
+    expect(types(unresolved)).toEqual(['hmr:error']);
+    expect(types(unresolved)).toEqual(['hmr:error']);
+    expect(types(rebuild())).toEqual(empty);
+    // A reload shows the repaired app by itself.
+    types(rebuild({ success: false, error: 'bad' }));
+    expect(types(rebuild({ graphChanged: true }))).toEqual(['hmr:reload']);
+    expect(types(rebuild())).toEqual([]);
+  });
+
   test('success=false + state.buildError null → event.error 사용', () => {
     const bridge = createHmrBridge({ path: '/hot' });
     const recorded = recordMessages(bridge.adapter);

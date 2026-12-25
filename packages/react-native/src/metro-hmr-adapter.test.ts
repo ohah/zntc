@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { type BunHmrClient, HMR_RN_MSG } from '@zntc/server';
 
@@ -153,6 +156,34 @@ describe('formatBuildError — Metro 호환 BuildError body 변환 (#2605 audit)
     const result = formatBuildError('Generic error without location');
     expect(result.errors).toEqual([{ description: 'Generic error without location' }]);
     expect(result.message).toBe('Generic error without location');
+  });
+
+  test('a file that can be read gives the message LogBox shows as a syntax error', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-build-error-'));
+    try {
+      const file = join(dir, 'App.tsx');
+      writeFileSync(file, "const a = 1;\nconst 이름 = '값' <<;\n");
+      // The core counts columns in bytes and from one.
+      const at = Buffer.byteLength("const 이름 = '값' <<") + 1;
+      const text = `${file}:2:${at}: Expected: an expression\n/other.ts:1:1: more`;
+      const { message, errors } = formatBuildError(text);
+      expect(errors[0]).toMatchObject({ filename: file, lineNumber: 2, column: at });
+      // The pattern of React Native's parseLogBoxException.
+      const parsed = message.match(
+        /^(?:SyntaxError: |ReferenceError: )(.*): (.*) \((\d+):(\d+)\)\n\n([\s\S]+)/,
+      );
+      expect(parsed?.slice(1, 5)).toEqual([file, 'Expected:\u00a0an expression', '2', '17']);
+      expect(parsed?.[5]).toBe(
+        [
+          '  1 | const a = 1;',
+          "> 2 | const 이름 = '값' <<;",
+          '    |                  ^',
+          '  3 |',
+        ].join('\n'),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('빈 message — fallback (description 만)', () => {

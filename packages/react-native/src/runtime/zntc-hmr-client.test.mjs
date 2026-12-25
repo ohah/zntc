@@ -68,6 +68,13 @@ class MockWebSocket {
 }
 MockWebSocket.instances = [];
 
+// React Native 의 모듈들. 없는 이름은 실제처럼 require 가 실패한다.
+let modules;
+function requireModule(specifier) {
+  if (specifier in modules) return modules[specifier];
+  throw new Error(`Unexpected require: ${specifier}`);
+}
+
 let HMRClient;
 let mockGlobal;
 let mockConsole;
@@ -99,6 +106,14 @@ beforeEach(() => {
     plugins: { ReactElement: {} },
   };
   originalConsole = { ...mockConsole };
+  modules = {
+    'pretty-format': mockPrettyFormat,
+    './DevLoadingView': { default: mockDevLoadingView },
+    './Platform': { default: { OS: 'ios' } },
+    '../LogBox/LogBox': { default: { clearAllLogs: mock(() => {}) } },
+    '../NativeModules/specs/NativeRedBox': { default: { dismiss: mock(() => {}) } },
+    '../Core/NativeExceptionsManager': { default: { dismissRedbox: mock(() => {}) } },
+  };
   HMRClient = loadHmrClient({
     global: mockGlobal,
     WebSocket: MockWebSocket,
@@ -108,11 +123,7 @@ beforeEach(() => {
     location: { reload: mock(() => {}) },
     window: undefined,
     forwardClientLogs: true,
-    require: (specifier) => {
-      if (specifier === 'pretty-format') return mockPrettyFormat;
-      if (specifier === './DevLoadingView') return { default: mockDevLoadingView };
-      throw new Error(`Unexpected require: ${specifier}`);
-    },
+    require: requireModule,
   });
 });
 
@@ -440,75 +451,100 @@ describe('onmessage — Metro 메시지 분기', () => {
     expect(reload).toHaveBeenCalled();
   });
 
-  test('hmr:error — console.error (backward-compat: body 없음)', () => {
-    const ws = setupConnected();
-    ws.onmessage({ data: JSON.stringify({ type: 'hmr:error', message: 'boom' }) });
-    // setupConnected 의 onopen 이 console wrap — original 검증.
-    expect(originalConsole.error).toHaveBeenCalledWith('[ZNTC HMR]', 'boom');
-  });
+  // LogBox 는 던져진 오류의 문구로 문법 오류 화면을 고른다.
+  function thrownBy(run) {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    return null;
+  }
 
-  test('hmr:error — body.errors[0].filename 있으면 file:line:col 포함 (#2605 audit)', () => {
+  test('hmr:error — 문법 오류 화면이 뜨도록 오류를 던진다', () => {
     const ws = setupConnected();
-    ws.onmessage({
-      data: JSON.stringify({
-        type: 'hmr:error',
-        message: 'fallback',
-        body: {
-          type: 'BuildError',
-          message: 'fallback',
-          errors: [
-            {
-              description: 'Unexpected token',
-              filename: '/proj/src/App.tsx',
-              lineNumber: 42,
-              column: 7,
-            },
-          ],
-        },
+    const text = 'SyntaxError: /proj/src/App.tsx: Expression expected (42:7)\n\n> 42 | <<';
+    const error = thrownBy(() =>
+      ws.onmessage({
+        data: JSON.stringify({ type: 'hmr:error', message: 'plain', body: { message: text } }),
       }),
-    });
-    expect(originalConsole.error).toHaveBeenCalledWith(
-      '[ZNTC HMR] /proj/src/App.tsx:42:7',
-      'Unexpected token',
     );
+    expect(error.message).toBe(`TransformError ${text}`);
+    expect(error.preventSymbolication).toBe(true);
+    expect(modules['../NativeModules/specs/NativeRedBox'].default.dismiss).toHaveBeenCalled();
+    expect(originalConsole.error).not.toHaveBeenCalled();
+    expect(originalConsole.warn).not.toHaveBeenCalled();
   });
 
-  test('hmr:error — body.errors[0] 위치 정보 없음 → 단순 description', () => {
+  test('hmr:error — body 가 없으면 message 를 쓴다', () => {
     const ws = setupConnected();
-    ws.onmessage({
-      data: JSON.stringify({
-        type: 'hmr:error',
-        message: 'no-loc',
-        body: { type: 'BuildError', message: 'no-loc', errors: [{ description: 'no-loc' }] },
-      }),
-    });
-    expect(originalConsole.error).toHaveBeenCalledWith('[ZNTC HMR]', 'no-loc');
+    const error = thrownBy(() =>
+      ws.onmessage({ data: JSON.stringify({ type: 'hmr:error', message: 'boom' }) }),
+    );
+    expect(error.message).toBe('TransformError boom');
   });
 
-  test('hmr:error — filename 만 있고 lineNumber/column 누락 → location 부착 안 함 (#2605 audit)', () => {
+  test('hmr:update — 코드가 바뀌지 않아도 떠 있는 오류를 먼저 닫는다', () => {
     const ws = setupConnected();
-    ws.onmessage({
-      data: JSON.stringify({
-        type: 'hmr:error',
-        message: 'partial',
-        body: {
-          type: 'BuildError',
-          message: 'partial',
-          errors: [{ description: 'partial', filename: '/proj/foo.ts' }],
-        },
-      }),
+    const { clearAllLogs } = modules['../LogBox/LogBox'].default;
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update', modules: [] }) });
+    expect(clearAllLogs).toHaveBeenCalledTimes(1);
+    expect(modules['../NativeModules/specs/NativeRedBox'].default.dismiss).toHaveBeenCalled();
+    expect(mockGlobal.__zntc_apply_update).not.toHaveBeenCalled();
+    mockGlobal.__zntc_apply_update.mockImplementation(() => {
+      expect(clearAllLogs).toHaveBeenCalledTimes(2);
     });
-    // 'foo.ts:undefined:undefined' 같은 false-positive 가 아닌 description 만.
-    expect(originalConsole.error).toHaveBeenCalledWith('[ZNTC HMR]', 'partial');
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update', modules: [{ id: 'a' }] }) });
+    expect(mockGlobal.__zntc_apply_update).toHaveBeenCalled();
+    expect(originalConsole.error).not.toHaveBeenCalled();
   });
 
-  test('disable() 후 hmr:error 만 통과, 그 외 메시지 무시', () => {
+  test('Android 는 NativeExceptionsManager 로 오류 화면을 닫는다', () => {
+    modules['./Platform'].default.OS = 'android';
+    const ws = setupConnected();
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update', modules: [] }) });
+    expect(modules['../Core/NativeExceptionsManager'].default.dismissRedbox).toHaveBeenCalled();
+  });
+
+  test('Fast Refresh 를 끈 동안 온 update 는 켤 때 한 번에 적용한다', () => {
     const ws = setupConnected();
     HMRClient.disable();
+    const send = (...sent) =>
+      ws.onmessage({ data: JSON.stringify({ type: 'hmr:update', modules: sent }) });
     ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
+    send({ id: 'a', code: 'a1' }, { id: 'b', code: 'b1' });
+    send({ id: 'a', code: 'a2' });
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
     expect(mockDevLoadingView.showMessage).not.toHaveBeenCalled();
-    ws.onmessage({ data: JSON.stringify({ type: 'hmr:error', message: 'x' }) });
-    expect(originalConsole.error).toHaveBeenCalledWith('[ZNTC HMR]', 'x');
+    expect(mockGlobal.__zntc_apply_update).not.toHaveBeenCalled();
+    HMRClient.enable();
+    expect(mockGlobal.__zntc_apply_update).toHaveBeenCalledTimes(1);
+    expect(mockGlobal.__zntc_apply_update).toHaveBeenCalledWith([
+      { id: 'b', code: 'b1' },
+      { id: 'a', code: 'a2' },
+    ]);
+    HMRClient.disable();
+    HMRClient.enable();
+    expect(mockGlobal.__zntc_apply_update).toHaveBeenCalledTimes(1);
+  });
+
+  test('Fast Refresh 를 끈 동안의 오류와 reload 는 켤 때 나타난다', () => {
+    const ws = setupConnected();
+    const failed = { data: JSON.stringify({ type: 'hmr:error', message: 'boom' }) };
+    HMRClient.disable();
+    ws.onmessage(failed);
+    expect(thrownBy(() => HMRClient.enable()).message).toBe('TransformError boom');
+    expect(thrownBy(() => HMRClient.enable())).toBeNull();
+    // 그 사이에 고쳤으면 보일 것이 없다.
+    HMRClient.disable();
+    ws.onmessage(failed);
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
+    expect(thrownBy(() => HMRClient.enable())).toBeNull();
+    HMRClient.disable();
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:reload' }) });
+    expect(mockGlobal.__zntc_reload).not.toHaveBeenCalled();
+    HMRClient.enable();
+    expect(mockGlobal.__zntc_reload).toHaveBeenCalledTimes(1);
   });
 
   test('invalid JSON — console.warn', () => {
@@ -519,14 +555,81 @@ describe('onmessage — Metro 메시지 분기', () => {
 });
 
 describe('onerror / onclose / log()', () => {
-  test('onerror — console.warn', () => {
+  test('서버가 없던 앱에는 연결 실패를 알리지 않는다', () => {
     HMRClient.setup('ios', '/abs/idx.js', 'localhost', 8081, true, 'http');
     const ws = MockWebSocket.instances[0];
-    ws.onerror();
-    // onerror 는 setup 후 onopen 호출 전에도 발생 가능 — wrap 안 됐으면
-    // mockConsole.warn 직접, wrap 후라면 originalConsole.warn 검증.
-    // 본 케이스는 onopen 호출 안 함 — wrap 안 된 상태이므로 mockConsole.warn 검증.
-    expect(mockConsole.warn).toHaveBeenCalledWith('[ZNTC HMR] WebSocket error');
+    ws.onerror({ message: 'refused' });
+    ws.onclose({ code: 1006 });
+    expect(mockConsole.warn).not.toHaveBeenCalled();
+    expect(mockDevLoadingView.showMessage).not.toHaveBeenCalled();
+    // 직접 켜려는 사람은 이유를 본다.
+    expect(() => HMRClient.enable()).toThrow('Cannot connect to the ZNTC dev server.');
+    expect(() => HMRClient.enable()).toThrow('refused');
+  });
+
+  test('연결된 서버가 사라지면 한 번 알린다', () => {
+    HMRClient.setup('ios', '/abs/idx.js', 'localhost', 8081, true, 'http');
+    const ws = MockWebSocket.instances[0];
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start', isInitialUpdate: true }) });
+    ws.onerror({ message: 'reset' });
+    ws.onclose({ code: 1006, reason: 'reset' });
+    expect(mockDevLoadingView.showMessage).toHaveBeenCalledTimes(1);
+    expect(mockDevLoadingView.showMessage).toHaveBeenCalledWith(
+      'Fast Refresh disconnected. Reload app to reconnect.',
+      'error',
+      { dismissButton: true },
+    );
+    expect(mockConsole.warn).toHaveBeenCalledTimes(1);
+    expect(mockConsole.warn.mock.calls[0][0]).toContain('Disconnected from the ZNTC dev server');
+  });
+
+  test('조금 전 update 의 배너 정리가 끊김 안내를 닫지 않는다', () => {
+    HMRClient.setup('ios', '/abs/idx.js', 'localhost', 8081, true, 'http');
+    const ws = MockWebSocket.instances[0];
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-done' }) });
+    ws.onclose({ code: 1006 });
+    expect(mockDevLoadingView.showMessage).toHaveBeenLastCalledWith(
+      'Fast Refresh disconnected. Reload app to reconnect.',
+      'error',
+      { dismissButton: true },
+    );
+    mockDevLoadingView.hide.mockClear();
+    jest.advanceTimersByTime(MIN_SHOW_MS);
+    expect(mockDevLoadingView.hide).not.toHaveBeenCalled();
+  });
+
+  test('앱에 들어 있는 번들은 서버에 연결하지 않는다', () => {
+    modules['../Core/Devtools/getDevServer'] = {
+      default: () => ({ bundleLoadedFromServer: false }),
+    };
+    HMRClient.setup('ios', '/abs/idx.js', 'localhost', 8081, true, 'http');
+    expect(MockWebSocket.instances).toHaveLength(0);
+    expect(mockConsole.warn).not.toHaveBeenCalled();
+  });
+
+  test('배너는 React Native 의 것을 먼저 쓰고, 직접 부를 때는 인자 개수를 맞춘다', () => {
+    const calls = [];
+    // 새 React Native 의 native 메서드는 인자 네 개를 선언한다.
+    const native = {
+      showMessage: (message, color, background, dismissButton) =>
+        calls.push([message, color, background, dismissButton]),
+      hide: () => {},
+    };
+    mockGlobal.nativeModuleProxy = { DevLoadingView: native };
+    modules['./NativeDevLoadingView'] = { default: native };
+    HMRClient.setup('ios', '/abs/idx.js', 'localhost', 8081, true, 'http');
+    const ws = MockWebSocket.instances[0];
+    ws.onmessage({ data: JSON.stringify({ type: 'hmr:update-start' }) });
+    expect(mockDevLoadingView.showMessage).toHaveBeenCalledWith('Refreshing...', 'refresh');
+    expect(calls).toEqual([]);
+    modules['./NativeDevLoadingView'] = { default: null };
+    HMRClient._devLoadingView = null;
+    ws.onclose({ code: 1006 });
+    expect(calls).toEqual([
+      ['Fast Refresh disconnected. Reload app to reconnect.', 0xffffffff, 0xff2584e8, true],
+    ]);
   });
 
   test('onclose — _socket null 로 reset', () => {

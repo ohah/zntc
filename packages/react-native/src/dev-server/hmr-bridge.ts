@@ -62,8 +62,15 @@ function annotateUpdates(
 
 function buildOnRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean } = {}) {
   const publish = publishRebuild(adapter, opts);
+  const broken = new WeakSet<PlatformState>();
   return (state: PlatformState, event: WatchRebuildEvent): void => {
     publish(state, event);
+    const clean = event.success && !event.errors?.length;
+    // Undoing the mistake changes no code, but the error screen is still up.
+    if (clean && broken.delete(state) && !event.graphChanged && !event.updates?.length) {
+      adapter.sendUpdate([]);
+    }
+    if (!clean) broken.add(state);
     // A bundle with an unresolved import is still published. The import only fails
     // where it runs, so say what is wrong after the app has taken the new code.
     if (event.success && event.errors?.length) {

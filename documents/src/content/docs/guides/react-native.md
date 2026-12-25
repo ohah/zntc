@@ -451,6 +451,8 @@ zntc dev --platform=react-native --rn-platform=ios index.js \
 - `POST /symbolicate` — RN runtime LogBox stack trace 역매핑.
 - `POST /reload` / `POST /devmenu` / `POST /open-url` — Metro 메시지 송출.
 
+앱이 떠 있는 동안 저장한 파일을 빌드할 수 없으면 앱에 파일, 줄, 코드가 있는 문법 오류 화면이 뜹니다. 고쳐서 저장하면 화면이 닫히고 앱의 상태는 그대로 남습니다. 개발 메뉴에서 Fast Refresh 를 끈 동안 저장한 내용은 다시 켤 때 적용됩니다. 서버가 꺼지면 앱이 끊겼다고 알리며, 서버를 다시 띄운 뒤 앱을 새로고침하면 연결됩니다.
+
 다른 웹사이트의 페이지가 보낸 요청(`Origin` 이 이 컴퓨터나 `--host` 의 이름이 아닌 것)은 403 으로 거절합니다. 앱, 에뮬레이터, 터널, React Native DevTools 의 요청은 그대로 받습니다.
 
 ### peer optional 패키지

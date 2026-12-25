@@ -4,6 +4,8 @@
 // 하게 송출. revisionId 기반 delta 자체는 caller 가 관리 — adapter 는 메시지
 // union 만 통과.
 
+import { readFileSync } from 'node:fs';
+
 import {
   type BunHmrClient,
   createHmrChannel,
@@ -14,6 +16,8 @@ import {
   type HmrRnUpdateModule,
 } from '@zntc/server';
 
+import { renderCodeFrame } from './dev-server/code-frame.ts';
+
 // ZNTC error string 의 위치 추출 — `<file>.tsx?:<line>:<col>` 형태. Metro 의
 // BuildError 의 file:line:col 과 같은 형식으로 정규화 — RN LogBox 의 source link.
 const ZNTC_LOCATION_RE = /([^\s]+\.[cm]?[jt]sx?):(\d+):(\d+)/;
@@ -21,23 +25,44 @@ const ZNTC_LOCATION_RE = /([^\s]+\.[cm]?[jt]sx?):(\d+):(\d+)/;
 const LINE_LOCATION_RE = /^((?:\/|[A-Za-z]:[\\/])[^\n:]*\.(?:[cm]?[jt]sx?|json)):(\d+):(\d+)/m;
 
 /**
- * ZNTC build error → Metro 호환 `BuildError` body 로 변환. file:line:col 추출
- * 실패해도 단일 entry 의 description 만으로 fallback. bungae 의 formatHmrError
- * (zntc-bundler/server/index.ts L824) 와 동일 로직 (#2605 audit).
+ * ZNTC build error → Metro 호환 `BuildError` body 로 변환. 위치가 있으면 message 는
+ * LogBox 가 문법 오류로 알아보는 모양이다: `SyntaxError: <file>: <text> (<line>:<column>)`,
+ * 빈 줄, 코드. 이 모양의 column 은 0 부터 센다. 위치가 없으면 message 를 그대로 쓴다.
  */
 export function formatBuildError(message: string): HmrRnErrorBody {
   const match = message.match(LINE_LOCATION_RE) ?? message.match(ZNTC_LOCATION_RE);
-  const errors: HmrRnErrorEntry[] = match
-    ? [
-        {
-          description: message,
-          filename: match[1]!,
-          lineNumber: Number.parseInt(match[2]!, 10),
-          column: Number.parseInt(match[3]!, 10),
-        },
-      ]
-    : [{ description: message }];
-  return { type: 'BuildError', message, errors };
+  if (!match) return { type: 'BuildError', message, errors: [{ description: message }] };
+  const filename = match[1]!;
+  const lineNumber = Number.parseInt(match[2]!, 10);
+  const column = Number.parseInt(match[3]!, 10);
+  const entry: HmrRnErrorEntry = { description: message, filename, lineNumber, column };
+  const code = readCode(filename, lineNumber, column - 1);
+  if (code === null) return { type: 'BuildError', message, errors: [entry] };
+  const rest = message.slice(match.index! + match[0].length).split('\n', 1)[0]!;
+  // LogBox takes the last ": " as the end of the file name.
+  const text = rest.replace(/^:?\s*/, '').replaceAll(': ', ':\u00a0');
+  return {
+    type: 'BuildError',
+    message: `SyntaxError: ${filename}: ${text} (${lineNumber}:${code.column})\n\n${code.frame}`,
+    errors: [entry],
+  };
+}
+
+/** `byteColumn` counts UTF-8 bytes, the result counts characters as editors do. */
+function readCode(
+  filename: string,
+  line: number,
+  byteColumn: number,
+): { frame: string; column: number } | null {
+  try {
+    const source = readFileSync(filename, 'utf-8');
+    const text = Buffer.from(source.split('\n')[line - 1] ?? '');
+    const column = text.subarray(0, byteColumn).toString().length;
+    const frame = renderCodeFrame(source, line, column);
+    return frame === null ? null : { frame, column };
+  } catch {
+    return null;
+  }
 }
 
 export interface MetroHmrAdapter {
@@ -57,7 +82,7 @@ export interface MetroHmrAdapter {
   sendUpdate(modules: readonly HmrRnUpdateModule[]): void;
   /** RN runtime 의 `__zntc_reload()` 또는 `location.reload()` 호출. */
   sendReload(): void;
-  /** RN runtime 의 `console.error('[ZNTC HMR]', message)` 호출. */
+  /** RN runtime 이 문법 오류 화면을 띄운다. 다음 update 가 화면을 닫는다. */
   sendError(message: string): void;
 }
 

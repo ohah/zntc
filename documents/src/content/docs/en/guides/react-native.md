@@ -451,6 +451,8 @@ Endpoints (Metro-compatible):
 - `POST /symbolicate` — reverse-map RN LogBox stack traces.
 - `POST /reload` / `POST /devmenu` / `POST /open-url` — emits Metro-compatible messages.
 
+If a file you save while the app runs cannot be built, the app shows the syntax error screen with the file, the line and the code. Saving the repaired file closes it, and the app keeps its state. What you save while Fast Refresh is off in the dev menu is applied when you turn it on again. When the server stops, the app says so. Start the server and reload the app to connect again.
+
 Requests that a page of another website sends (an `Origin` that is neither this machine nor the `--host`) are refused with 403. Apps, emulators, tunnels and the React Native DevTools are not affected.
 
 ### Optional peer packages
