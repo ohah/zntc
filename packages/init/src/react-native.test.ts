@@ -156,6 +156,93 @@ describe('@zntc/init React Native overlay', () => {
     }
   });
 
+  test('commands: keeps the scripts and registers ZNTC for the CLI and Xcode', () => {
+    const root = fixture();
+    try {
+      mkdirSync(join(root, 'ios'));
+      const env = 'export NODE_BINARY=$(command -v node)\n';
+      writeFileSync(join(root, 'ios/.xcode.env'), env);
+      const result = initReactNativeProject({ root, commands: true, zntcVersion: '^0.1.0' });
+      expect(result.changes).toEqual([
+        { path: join(root, 'package.json'), action: 'update' },
+        { path: join(root, 'react-native.config.js'), action: 'create' },
+        { path: join(root, 'ios/.xcode.env'), action: 'update' },
+      ]);
+      const pkg = readJson(join(root, 'package.json'));
+      expect(pkg.scripts).toEqual({ start: 'react-native start', ios: 'react-native run-ios' });
+      expect(pkg.devDependencies['@zntc/react-native']).toBe('^0.1.0');
+
+      // The config as Node loads it, and the variable as the shell of Xcode sees it.
+      const commands = join(root, 'node_modules/@zntc/react-native/commands');
+      mkdirSync(commands, { recursive: true });
+      writeFileSync(join(commands, 'index.js'), 'module.exports = ["the commands"];');
+      const load = "console.log(JSON.stringify(require('./react-native.config.js')))";
+      const node = spawnSync('node', ['-e', load], { cwd: root, encoding: 'utf8' });
+      expect(JSON.parse(node.stdout)).toEqual({ commands: ['the commands'] });
+      const shell = spawnSync('sh', ['-c', '. ./.xcode.env; echo "$CLI_PATH|$NODE_BINARY"'], {
+        cwd: join(root, 'ios'),
+        encoding: 'utf8',
+        env: { ...process.env, PROJECT_DIR: '/app/ios' },
+      });
+      expect(shell.stdout).toMatch(
+        /^\/app\/ios\/\.\.\/node_modules\/react-native\/cli\.js\|\/.+node/,
+      );
+
+      const second = initReactNativeProject({ root, commands: true });
+      expect(second.changes.map((c) => c.action)).toEqual(['unchanged', 'unchanged', 'unchanged']);
+    } finally {
+      cleanup(root);
+    }
+  });
+
+  test('commands: finds a hoisted react-native and an ES module project', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'zntc-init-'));
+    const root = join(workspace, 'apps/mobile');
+    try {
+      mkdirSync(join(root, 'ios'), { recursive: true });
+      mkdirSync(join(workspace, 'node_modules/react-native'), { recursive: true });
+      writeFileSync(join(workspace, 'node_modules/react-native/package.json'), '{}');
+      writeFileSync(
+        join(root, 'package.json'),
+        '{"type":"module","dependencies":{"react-native":"0.85.1"}}',
+      );
+      const files = planReactNativeInit({ root, commands: true });
+      expect(files[1]!.after).toBe(
+        "import commands from '@zntc/react-native/commands';\n\nexport default { commands };\n",
+      );
+      expect(files[2]!.after).toContain(
+        'CLI_PATH="$PROJECT_DIR/../../../node_modules/react-native/cli.js"',
+      );
+      expect(files[2]!.after).toContain('NODE_BINARY=');
+    } finally {
+      cleanup(workspace);
+    }
+  });
+
+  test('commands: leaves files of the user alone and says what to do', () => {
+    const root = fixture();
+    try {
+      mkdirSync(join(root, 'ios'));
+      mkdirSync(join(root, 'android/app'), { recursive: true });
+      const own = {
+        'react-native.config.js': "module.exports = { assets: ['./fonts'] };\n",
+        'ios/.xcode.env': 'export CLI_PATH=my-cli.js\n',
+        'android/app/build.gradle': 'react {\n  bundleCommand = "webpack-bundle"\n}\n',
+      };
+      for (const [name, text] of Object.entries(own)) writeFileSync(join(root, name), text);
+      const { changes } = initReactNativeProject({ root, commands: true, force: true });
+      expect(changes.map((c) => c.action)).toEqual(['update', 'manual', 'manual', 'manual']);
+      expect(changes[1]!.manualInstructions).toContain("require('@zntc/react-native/commands')");
+      expect(changes[2]!.manualInstructions).toContain('export CLI_PATH="$PROJECT_DIR/');
+      expect(changes[3]!.manualInstructions).toContain('bundleCommand');
+      for (const [name, text] of Object.entries(own)) {
+        expect(readFileSync(join(root, name), 'utf8')).toBe(text);
+      }
+    } finally {
+      cleanup(root);
+    }
+  });
+
   test('rejects non React Native projects', () => {
     const root = mkdtempSync(join(tmpdir(), 'zntc-init-'));
     try {

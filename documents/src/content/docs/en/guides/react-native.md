@@ -59,6 +59,8 @@ Common options:
 react-native options:
   --platform <ios|android>    Default platform for the start script (default: ios)
   --no-metro-fallback         Do not add Metro fallback scripts
+  --commands                  Keep the scripts. Register ZNTC for react-native start and
+                              bundle, for Xcode and for Gradle instead
 
 rspack options:
   --bundler <rspack|webpack>  Force bundler choice (default: auto-detect)
@@ -187,6 +189,8 @@ This keeps Metro config as the source of truth while attaching ZNTC's dev server
 ## Keep the `react-native` commands
 
 `npx react-native start`, `run-ios`, `run-android` and the release builds of Xcode and Gradle can use ZNTC instead of Metro. The scripts in `package.json` stay as they are.
+
+`npx @zntc/init react-native --commands` does steps 1 to 3 for you. It doesn't change an existing `react-native.config.js`, but prints what to add.
 
 1. Install `@zntc/core` and `@zntc/react-native` as dev dependencies.
 2. Register the commands in `react-native.config.js` in the app root. They replace `start` and `bundle`.

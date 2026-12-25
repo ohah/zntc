@@ -59,6 +59,8 @@ Common options:
 react-native options:
   --platform <ios|android>    Default platform for the start script (default: ios)
   --no-metro-fallback         Do not add Metro fallback scripts
+  --commands                  Keep the scripts. Register ZNTC for react-native start and
+                              bundle, for Xcode and for Gradle instead
 
 rspack options:
   --bundler <rspack|webpack>  Force bundler choice (default: auto-detect)
@@ -85,6 +87,7 @@ web options:
 | ----------------------------- | ----------------------------------------------------------------- |
 | `--platform <ios\|android>`   | `start` script 의 기본 RN platform. 기본값은 `ios`                |
 | `--no-metro-fallback`         | `start:metro` / `bundle:metro:*` fallback script 를 추가하지 않음 |
+| `--commands`                  | script 를 바꾸지 않고 [`react-native` 명령](#react-native-명령을-그대로-쓰기)을 ZNTC 로 돌리도록 설정 |
 
 ## 수동 적용
 
@@ -187,6 +190,8 @@ export default {
 ## `react-native` 명령을 그대로 쓰기
 
 `npx react-native start`, `run-ios`, `run-android` 와 Xcode·Gradle 의 release 빌드가 Metro 대신 ZNTC 를 쓰게 할 수 있습니다. `package.json` 의 스크립트는 바꾸지 않아도 됩니다.
+
+`npx @zntc/init react-native --commands` 가 아래 1~3번을 대신 해 줍니다. 이미 있는 `react-native.config.js` 는 고치지 않고 넣을 내용을 알려 줍니다.
 
 1. `@zntc/core` 와 `@zntc/react-native` 를 개발 의존성으로 설치합니다.
 2. 앱 루트의 `react-native.config.js` 에 명령을 등록합니다. 기존 `start` 와 `bundle` 명령을 대신합니다.

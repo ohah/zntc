@@ -10,6 +10,7 @@ export {
 export {
   DEFAULT_RN_ENTRY,
   DEFAULT_RN_PLATFORM,
+  createCommandsConfig,
   createReactNativeConfig,
   initReactNativeProject,
   planReactNativeInit,

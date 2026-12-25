@@ -63,6 +63,8 @@ Common options:
 react-native options:
   --platform <ios|android>    Default platform for the start script (default: ios)
   --no-metro-fallback         Do not add Metro fallback scripts
+  --commands                  Keep the scripts. Register ZNTC for react-native start and
+                              bundle, for Xcode and for Gradle instead
 
 rspack options:
   --bundler <rspack|webpack>  Force bundler choice (default: auto-detect)

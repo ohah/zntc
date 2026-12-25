@@ -63,6 +63,8 @@ npx @zntc/init web --framework react   # 새 react 프로젝트 스캐폴딩
 react-native 옵션:
   --platform <ios|android>    start 스크립트 기본 플랫폼 (기본값: ios)
   --no-metro-fallback         Metro fallback scripts 추가 안 함
+  --commands                  스크립트는 그대로 두고 react-native start/bundle, Xcode, Gradle 이
+                              ZNTC 를 쓰도록 react-native.config.js 와 ios/.xcode.env 를 설정
 
 rspack 옵션:
   --bundler <rspack|webpack>  번들러 강제 지정 (기본값: 자동 감지)

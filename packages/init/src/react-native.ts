@@ -1,4 +1,5 @@
-import { join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 import {
   DEFAULT_ZNTC_VERSION,
@@ -10,6 +11,7 @@ import {
   formatJson,
   hasAnyDependency,
   parsePackageJson,
+  planOverlayConfig,
   readText,
   type FileChange,
   type PackageManager,
@@ -24,6 +26,8 @@ export interface InitReactNativeOptions {
   dryRun?: boolean;
   force?: boolean;
   metroFallback?: boolean;
+  /** Keep the scripts, and let the `react-native` commands, Xcode and Gradle use ZNTC. */
+  commands?: boolean;
   packageManager?: PackageManager;
   zntcVersion?: string;
 }
@@ -54,14 +58,14 @@ function metroBundleScript(platform: ReactNativePlatform): string {
   return `react-native bundle --platform ${platform} --dev false --entry-file ${DEFAULT_RN_ENTRY} ${bundleOut(platform)}`;
 }
 
-function patchPackageJson(
-  pkg: Record<string, any>,
-  options: Required<
-    Pick<InitReactNativeOptions, 'defaultPlatform' | 'metroFallback' | 'zntcVersion'>
-  >,
-): Record<string, any> {
+type PackageOptions = Required<
+  Pick<InitReactNativeOptions, 'defaultPlatform' | 'metroFallback' | 'commands' | 'zntcVersion'>
+>;
+
+function patchPackageJson(pkg: Record<string, any>, options: PackageOptions): Record<string, any> {
   let next = addDevDependency(pkg, '@zntc/core', options.zntcVersion);
   next = addDevDependency(next, '@zntc/react-native', options.zntcVersion);
+  if (options.commands) return next;
 
   const scripts = { ...ensureObject(next.scripts) };
   const zntcStart = `zntc dev --platform=react-native --rn-platform=${options.defaultPlatform} ${DEFAULT_RN_ENTRY}`;
@@ -116,12 +120,78 @@ export default {
 `;
 }
 
-function planPackageJson(
-  root: string,
-  options: Required<
-    Pick<InitReactNativeOptions, 'defaultPlatform' | 'metroFallback' | 'zntcVersion'>
-  >,
-): PlannedFile {
+const COMMANDS_MODULE = '@zntc/react-native/commands';
+
+/** Every name that the React Native CLI looks for. */
+const RN_CONFIG_CANDIDATES = ['js', 'cjs', 'ts', 'mjs'].map((ext) => `react-native.config.${ext}`);
+
+export function createCommandsConfig(isModule = false): string {
+  return isModule
+    ? `import commands from '${COMMANDS_MODULE}';\n\nexport default { commands };\n`
+    : `module.exports = {\n  commands: require('${COMMANDS_MODULE}'),\n};\n`;
+}
+
+function planCommandsConfig(root: string, isModule: boolean): PlannedFile {
+  const planned = planOverlayConfig({
+    root,
+    candidates: RN_CONFIG_CANDIDATES,
+    defaultName: 'react-native.config.js',
+    generate: () => createCommandsConfig(isModule),
+    manualInstructions: [
+      'Add the commands of ZNTC to your existing config:',
+      '',
+      `  commands: require('${COMMANDS_MODULE}'),`,
+    ].join('\n'),
+    force: false, // It also holds the fonts and the linking of the app.
+  });
+  if (planned.before?.includes(COMMANDS_MODULE)) delete planned.manualInstructions;
+  return planned;
+}
+
+/** Where Xcode finds react-native, which a workspace may install above the app. */
+function reactNativeFromXcode(root: string): string {
+  let dir = root;
+  while (!existsSync(join(dir, 'node_modules/react-native/package.json'))) {
+    const parent = dirname(dir);
+    if (parent === dir) {
+      dir = root;
+      break;
+    }
+    dir = parent;
+  }
+  const path = relative(join(root, 'ios'), join(dir, 'node_modules/react-native'));
+  return `$PROJECT_DIR/${path.split(sep).join('/')}`;
+}
+
+/** Xcode does not read react-native.config.js. This variable makes it call the CLI that does. */
+function planXcodeEnv(root: string): PlannedFile {
+  const path = join(root, 'ios/.xcode.env');
+  const before = readText(path);
+  const line = `export CLI_PATH="${reactNativeFromXcode(root)}/cli.js"`;
+  const current = /^\s*(?:export\s+)?CLI_PATH=.*$/m.exec(before ?? '')?.[0];
+  if (before !== null && current) {
+    const manualInstructions = `Set CLI_PATH to the CLI of React Native:\n\n  ${line}`;
+    const isSet = current.includes('react-native/cli.js');
+    return { path, before, after: before, changed: false, ...(!isSet && { manualInstructions }) };
+  }
+  const start = before ?? 'export NODE_BINARY=$(command -v node)\n';
+  const comment =
+    '# Bundle with the commands in react-native.config.js. Without it Xcode uses Metro.';
+  const after = `${start.trimEnd()}\n\n${comment}\n${line}\n`;
+  return { path, before, after, changed: true };
+}
+
+/** Settings that make Gradle call something else than the registered commands. */
+function planGradle(root: string): PlannedFile[] {
+  const path = join(root, 'android/app/build.gradle');
+  const before = readText(path);
+  if (before === null || !/^\s*(?:cliFile|bundleCommand)\b/m.test(before)) return [];
+  const manualInstructions =
+    'Remove cliFile and bundleCommand from the react block, so that Gradle uses the commands of ZNTC.';
+  return [{ path, before, after: before, changed: false, manualInstructions }];
+}
+
+function planPackageJson(root: string, options: PackageOptions): PlannedFile {
   const path = join(root, PACKAGE_JSON);
   const before = readText(path);
   if (before === null) {
@@ -150,6 +220,7 @@ export function planReactNativeInit(options: InitReactNativeOptions = {}): Plann
   const normalized = {
     defaultPlatform: options.defaultPlatform ?? DEFAULT_RN_PLATFORM,
     metroFallback: options.metroFallback ?? true,
+    commands: options.commands ?? false,
     zntcVersion: options.zntcVersion ?? DEFAULT_ZNTC_VERSION,
   };
 
@@ -157,7 +228,17 @@ export function planReactNativeInit(options: InitReactNativeOptions = {}): Plann
     throw new Error(`unsupported default platform: ${normalized.defaultPlatform}`);
   }
 
-  return [planPackageJson(root, normalized), planConfig(root, force)];
+  const packageJson = planPackageJson(root, normalized);
+  if (normalized.commands) {
+    const isModule = parsePackageJson(packageJson.after).type === 'module';
+    return [
+      packageJson,
+      planCommandsConfig(root, isModule),
+      ...(existsSync(join(root, 'ios')) ? [planXcodeEnv(root)] : []),
+      ...planGradle(root),
+    ];
+  }
+  return [packageJson, planConfig(root, force)];
 }
 
 export function initReactNativeProject(

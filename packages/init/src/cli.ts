@@ -38,6 +38,8 @@ Common options:
 react-native options:
   --platform <ios|android>    Default platform for the start script (default: ios)
   --no-metro-fallback         Do not add Metro fallback scripts
+  --commands                  Keep the scripts. Register ZNTC for react-native start and
+                              bundle, for Xcode and for Gradle instead
 
 rspack options:
   --bundler <rspack|webpack>  Force bundler choice (default: auto-detect)
@@ -132,6 +134,12 @@ function parseArgs(argv: string[]): ParsedArgs {
         }
         opts.metroFallback = false;
         break;
+      case '--commands':
+        if (mode !== 'react-native') {
+          throw new Error(`--commands is only valid for react-native mode`);
+        }
+        opts.commands = true;
+        break;
       case '--bundler': {
         if (mode !== 'rspack') throw new Error(`--bundler is only valid for rspack mode`);
         const value = readValue(rest, i, arg);
@@ -163,6 +171,11 @@ function parseArgs(argv: string[]): ParsedArgs {
   }
 
   if (help) return { help: true };
+  if (opts.commands && (opts.defaultPlatform || opts.metroFallback === false)) {
+    throw new Error(
+      '--commands adds no scripts, so --platform and --no-metro-fallback do not apply',
+    );
+  }
   // mode 별로 옵션 shape 이 다르지만 parser 가 mode-guard 로 키를 분기했으므로 안전한 cast.
   switch (mode) {
     case 'react-native':
