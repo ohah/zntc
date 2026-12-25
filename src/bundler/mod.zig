@@ -174,6 +174,7 @@ test {
     _ = @import("domain/tree_shaking/constant_facts.zig"); // atomic tracked materialization OOM regressions
     _ = @import("domain/tree_shaking/const_materialize.zig"); // numeric post-pass retains prepass deltas on the same graph
     _ = @import("tests/linker_test.zig");
+    _ = @import("tests/parallel_emit_test.zig");
     _ = @import("domain/linking/preamble_writer_test.zig"); // #4510 CJS interop 회귀 가드
     _ = @import("domain/linking/namespace_access_test.zig"); // #4596 JSX 태그 namespace 접근 색인 가드
     _ = @import("domain/linking/shared_namespace_output_test.zig");

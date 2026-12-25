@@ -2340,7 +2340,7 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
 fn exportProviderDropped(self: *const Linker, module_index: u32, exported: []const u8) bool {
     if (!self.graph.preserve_modules or self.format != .esm) return false;
     const reachable = if (self.reachability) |*view| view else return false;
-    const canonical = self.resolveExportChainUncached(@fromBackingInt(module_index), exported) orelse return false;
+    const canonical = self.resolveExportChain(@fromBackingInt(module_index), exported, 0) orelse return false;
     const provider = self.graph.getModule(canonical.module_index) orelse return false;
     return !provider.is_external and !provider.is_disabled and !reachable.isIncluded(canonical.module_index.toU32());
 }
@@ -2566,7 +2566,7 @@ pub fn buildCrossModuleConstValuesProfiled(
         const canon = blk: {
             var scope = profile.beginMaybe(profile_cats.resolve);
             defer scope.end();
-            break :blk self.resolveExportChainUncached(rec.resolved, ib.imported_name) orelse continue;
+            break :blk self.resolveExportChain(rec.resolved, ib.imported_name, 0) orelse continue;
         };
         // #3664 P2: synthetic 바인딩(`{target}.{member}`)은 cross-module const 인라인 대상이 아니다.
         // canon 은 target export(예 scalar default 42)를 가리키지만 실제 값은 그 member 라, 인라인하면

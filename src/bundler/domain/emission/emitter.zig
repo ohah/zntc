@@ -1197,6 +1197,8 @@ pub fn emitWithTreeShaking(
         // 모듈을 ~parallelism*4 청크의 range-task 로 묶어 dispatch 횟수를 N→~chunks 로 amortize.
         // hit_mask 는 read-only, results[i] 는 인덱스별 독립 슬롯 → worker race 없음, 출력 순서는
         // exec_index 합류로 worker 수·dispatch 단위와 무관(determinism #3564 불변).
+        if (linker) |l| @constCast(l).freeze();
+        defer if (linker) |l| @constCast(l).thaw();
         var group: std.Io.Group = .init;
         const total = sorted.items.len;
         // graph 와 동일하게 --jobs(graph.max_threads) 우선 — chunk granularity 만 정하고

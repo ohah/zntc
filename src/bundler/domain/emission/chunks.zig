@@ -239,7 +239,7 @@ fn synchronousExportRead(a: std.mem.Allocator, l: *const Linker, module: *const 
     }
     // FinalExports resolves ambiguity. Match the exact resolved binding through
     // a real direct star edge; do not fabricate an edge to a transitive owner.
-    const wanted = l.resolveExportChainUncached(module.index, exported) orelse return error.InvalidSynchronousModuleExport;
+    const wanted = l.resolveExportChain(module.index, exported, 0) orelse return error.InvalidSynchronousModuleExport;
     const target = try nearestStarSource(a, l.graph, module, exported, wanted) orelse return error.InvalidSynchronousModuleExport;
     return synchronousMember(a, environment, dependencies, target, exported);
 }
@@ -3774,6 +3774,8 @@ fn emitChunksWithoutFacades(
 
             if (parallel_emit) {
                 const emit_io = io.?;
+                if (linker) |l| @constCast(l).freeze();
+                defer if (linker) |l| @constCast(l).thaw();
                 var group: std.Io.Group = .init;
                 const range_size = util.chunkSize(batch_mods.len, parallelism);
                 var start: usize = 0;

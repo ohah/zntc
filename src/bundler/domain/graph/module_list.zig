@@ -27,7 +27,7 @@
 //! ## Race-safety 증명
 //!
 //! Worker A 가 `at(i)` 호출:
-//! 1. `self.len` 읽음 (i < len 이 caller invariant)
+//! 1. `self.len` 읽음 (i < len 이 caller invariant). main 이 쓰는 동안에도 읽으므로 atomic 이다.
 //! 2. `shelfIndex(i)` 계산 (const func)
 //! 3. `self.shelves[shelf_idx]` pointer 읽음 — 이 slot 이 이미 non-null 임은
 //!    `i < len` 에서 보장 (len 증가 전 shelf 할당이 완료).
@@ -35,7 +35,7 @@
 //!
 //! Main 이 append 해도:
 //! - 새 shelf alloc 은 **다른 slot** 에 write → A 가 읽는 slot 영향 없음.
-//! - `self.len += 1` 는 A 가 이미 len 을 읽은 후라 무관 (happens-after).
+//! - 늘어난 `len` 을 A 가 보면 그 앞의 write 도 모두 보인다 (release/acquire).
 //!
 //! 핵심 invariant: **append 는 i < len 인 모든 i 에 대해 shelf slot 이
 //! 이미 write 되었음을 보장한 후에야 len 을 증가시킨다**.
@@ -87,19 +87,19 @@ pub fn StableSegmentedList(comptime T: type) type {
 
             const inner = boxInShelf(idx, shelf_idx);
             self.shelves[shelf_idx].?[inner] = item;
-            self.len += 1;
+            @atomicStore(usize, &self.len, idx + 1, .release);
         }
 
         /// Index 기반 access. caller 는 `idx < count()` 확인 책임.
         pub fn at(self: anytype, idx: usize) AtType(@TypeOf(self)) {
-            std.debug.assert(idx < self.len);
+            std.debug.assert(idx < @atomicLoad(usize, &self.len, .acquire));
             const shelf_idx = shelfIndex(idx);
             const inner = boxInShelf(idx, shelf_idx);
             return &self.shelves[shelf_idx].?[inner];
         }
 
-        pub fn count(self: Self) usize {
-            return self.len;
+        pub fn count(self: *const Self) usize {
+            return @atomicLoad(usize, &self.len, .acquire);
         }
 
         pub const ConstIterator = struct {
@@ -107,7 +107,7 @@ pub fn StableSegmentedList(comptime T: type) type {
             index: usize,
 
             pub fn next(it: *ConstIterator) ?*const T {
-                if (it.index >= it.list.len) return null;
+                if (it.index >= it.list.count()) return null;
                 const p = it.list.at(it.index);
                 it.index += 1;
                 return p;
@@ -123,7 +123,7 @@ pub fn StableSegmentedList(comptime T: type) type {
             index: usize,
 
             pub fn next(it: *Iterator) ?*T {
-                if (it.index >= it.list.len) return null;
+                if (it.index >= it.list.count()) return null;
                 const p = it.list.at(it.index);
                 it.index += 1;
                 return p;

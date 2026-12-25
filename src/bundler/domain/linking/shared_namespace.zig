@@ -177,7 +177,7 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) s
 fn selectedNamespaceGetter(self: *const Linker, importer: u32, source: u32, exp: NsExportPair) std.mem.Allocator.Error!?[]const u8 {
     if (exp.owned or exp.cjs_interop != null or exp.ns_target_mod != null) return null;
     if (!self.graph.preserve_modules and (self.format == .esm or self.graph.lexical_tdz_builtin == null)) return null;
-    const canonical = self.resolveExportChainUncached(@fromBackingInt(source), exp.exported) orelse return null;
+    const canonical = self.resolveExportChain(@fromBackingInt(source), exp.exported, 0) orelse return null;
     if (!self.graph.preserve_modules) {
         if (canonical.synthetic_member != null) return null;
         return self.splitLexicalRead(importer, canonical.module_index.toU32(), canonical.export_name);
@@ -224,9 +224,7 @@ fn crossChunkNsMemberName(
         if (self.getCrossChunkGlobalName(source_mod, exported)) |g| return g;
     }
     // 2. canonical(정의 모듈) 해석 후 그 키로 — 배럴 재-export / renamed re-export(`as`) 커버.
-    // **Uncached**: 병렬 emit 스레드서 cold key 로 캐싱 resolveExportChain 을 부르면 chain_cache
-    // 데이터 레이스(위 wrapper 락 없음). resolveExportChainUncached 로 우회.
-    const canon = self.resolveExportChainUncached(@fromBackingInt(@intCast(source_mod)), exported) orelse return null;
+    const canon = self.resolveExportChain(@fromBackingInt(@intCast(source_mod)), exported, 0) orelse return null;
     const canon_mod = @backingInt(canon.module_index);
     if (!self.isCrossChunkConsumer(consumer_mod, canon_mod)) return null;
     const g = self.getCrossChunkGlobalName(canon_mod, canon.export_name) orelse return null;

@@ -433,6 +433,8 @@ pub const Linker = struct {
     /// re-export chain이 있을 때만 활성화 (단순 그래프에서는 오버헤드).
     chain_cache: std.StringHashMapUnmanaged(ChainCacheEntry) = .empty,
     chain_cache_enabled: bool = false,
+    /// Set by `freeze` to the sizes of all maps and lists that no lock protects.
+    frozen_sizes: ?u64 = null,
 
     /// namespace import export 수집 캐시 (metadata.register_ns_rewrites hot path).
     /// 키: target_mod_idx. 같은 타겟을 여러 모듈이 namespace import 할 때
@@ -6520,6 +6522,41 @@ pub const Linker = struct {
         return false;
     }
 
+    /// Call this before several threads read the linker. From then on lookups store nothing.
+    pub fn freeze(self: *Linker) void {
+        std.debug.assert(self.frozen_sizes == null);
+        self.frozen_sizes = if (std.debug.runtime_safety) self.unlockedSizes() else 0;
+    }
+
+    pub fn thaw(self: *Linker) void {
+        if (std.debug.runtime_safety) std.debug.assert(self.frozen_sizes.? == self.unlockedSizes());
+        self.frozen_sizes = null;
+    }
+
+    fn unlockedSizes(self: *const Linker) u64 {
+        @setEvalBranchQuota(10000);
+        var hash = std.hash.Wyhash.init(0);
+        const info = @typeInfo(Linker).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            // The first two have `ns_cache_mutex` and `diagnostics_mutex`.
+            if (comptime std.mem.startsWith(u8, name, "ns_") or std.mem.eql(u8, name, "fatal_diagnostics") or
+                std.mem.eql(u8, name, "frozen_sizes")) continue;
+            const value = &@field(self, name);
+            const size: usize = switch (@typeInfo(Field)) {
+                .@"struct" => if (@hasDecl(Field, "count"))
+                    value.count()
+                else if (@hasField(Field, "items"))
+                    value.items.len
+                else
+                    continue,
+                .optional => @intFromBool(value.* != null),
+                else => continue,
+            };
+            hash.update(std.mem.asBytes(&size));
+        }
+        return hash.final();
+    }
+
     pub fn resolveExportChain(
         self: *const Linker,
         module_idx: ModuleIndex,
@@ -6545,6 +6582,7 @@ pub const Linker = struct {
             }
 
             const result = self.resolveExportChainInner(module_idx, name, depth, true);
+            if (self.frozen_sizes != null) return result;
 
             const owned_key = self.allocator.dupe(u8, cache_key) catch return result;
             const mutable_self: *Linker = @constCast(self);
@@ -6555,16 +6593,6 @@ pub const Linker = struct {
         }
 
         return self.resolveExportChainInner(module_idx, name, depth, true);
-    }
-
-    /// resolveExportChain 의 **캐시 우회** 변형 (#4564). 캐싱 wrapper 는 depth==0 에서 chain_cache
-    /// 를 락 없이 `@constCast` put/get 한다 — 병렬 emit 스레드(buildMetadataForAst)에서 **cold key**
-    /// 로 호출하면 concurrent put/get 데이터 레이스(rehash-during-read → segfault, fast-only,
-    /// 비결정적)가 난다. `resolveExportChainInner` 는 chain_cache 를 안 건드리므로(재귀도
-    /// resolveOrCjsFallback→Inner 로 cache-free) 직접 호출해 레이스를 원천 차단. namespace 멤버
-    /// canonical 해석은 상위 ns_export_cache 가 이미 메모이즈해 캐시 손실 영향도 없다.
-    pub fn resolveExportChainUncached(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?SymbolRef {
-        return self.resolveExportChainInner(module_idx, name, 0, true);
     }
 
     /// resolveExportChain 내부 구현 (캐시 없이).
