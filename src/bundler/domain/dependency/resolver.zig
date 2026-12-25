@@ -1486,6 +1486,8 @@ pub const Resolver = struct {
         const pkg_name = split.pkg_name;
         const subpath = split.subpath;
 
+        if (try self.resolveSelf(source_dir, pkg_name, subpath)) |result| return result;
+
         // 상위 디렉토리로 올라가며 node_modules 탐색
         var current_dir = source_dir;
         while (true) {
@@ -1509,6 +1511,26 @@ pub const Resolver = struct {
         }
 
         return error.ModuleNotFound;
+    }
+
+    /// `exports` 가 있는 패키지는 자기 이름으로 자기 파일을 import 할 수 있고, 설치된 같은 이름의
+    /// 패키지보다 앞선다. 이름은 가장 가까운 package.json 에서만 읽는다.
+    fn resolveSelf(self: *Resolver, source_dir: []const u8, pkg_name: []const u8, subpath: []const u8) ResolveError!?ResolveResult {
+        var dir = source_dir;
+        while (!std.mem.eql(u8, std.fs.path.basename(dir), "node_modules")) {
+            var owned: ?pkg_json.ParsedPackageJson = null;
+            defer if (owned) |*o| o.deinit();
+            if (self.getPackageJson(dir, &owned)) |parsed| {
+                if (parsed.pkg.exports == null or !std.mem.eql(u8, parsed.pkg.name orelse return null, pkg_name)) return null;
+                return self.resolvePackage(dir, subpath);
+            } else |err| switch (err) {
+                error.FileNotFound => {},
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            }
+            dir = std.fs.path.dirname(dir) orelse return null;
+        }
+        return null;
     }
 
     fn resolveNodeModulesFromNodePaths(self: *Resolver, specifier: []const u8) ResolveError!ResolveResult {
