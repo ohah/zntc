@@ -48,6 +48,23 @@ describe('worklets keep the names they read from outside', () => {
     ).toEqual([42, { __DEV__: true, outside: 41 }]);
   });
 
+  test('a function with parameter defaults keeps the scopes of its body', async () => {
+    expect(
+      await run(
+        `function clamp(v: number, { low, high } = { low: 0, high: 10 }) {
+          'worklet';
+          for (const [limit, below] of [[low, true], [high, false]] as const) {
+            if (below ? v < limit : v > limit) { const result = limit; return () => result + outside; }
+          }
+          { const v = outside; low += v; }
+          return () => v + low;
+        }`,
+        'globalThis.outside = 100;',
+        '[clamp(-5)(), clamp(50)(), clamp(7)(), clamp(3, { low: 2, high: 3 })(), Object.keys((clamp as any).__closure)]',
+      ),
+    ).toEqual([100, 110, 107, 105, ['outside']]);
+  });
+
   test('a constructed global brings its class factory', async () => {
     expect(
       await run(

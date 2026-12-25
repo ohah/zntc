@@ -232,16 +232,6 @@ fn onFunction(ctx: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) Plugi
         const method_flags = api.transformer.ast.extra_data.items[method_node.data.extra + 3];
         break :blk (method_flags & (METHOD_FLAG_GETTER | METHOD_FLAG_SETTER)) != 0;
     } else false;
-    const enclosing_scope = blk: {
-        const scopes = if (api.transformer.semantic_editor) |*editor|
-            editor.scopes.items
-        else
-            api.transformer.scopes;
-        const current_scope = api.transformer.current_scope;
-        if (current_scope.isNone() or current_scope.toIndex() >= scopes.len) break :blk current_scope;
-        break :blk scopes[current_scope.toIndex()].parent;
-    };
-
     if (info.node_tag == .function_declaration) {
         const stmts = try worklet_mod.buildWorkletPropertyAssignments(
             api.transformer,
@@ -250,7 +240,7 @@ fn onFunction(ctx: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) Plugi
             init_code,
             hash,
             info.source_path,
-            enclosing_scope,
+            api.insertion_scope,
             function_binding,
         );
         // statement 위치: trailing_nodes로 함수 뒤에 삽입
