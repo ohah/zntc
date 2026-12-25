@@ -65,6 +65,7 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
 
   return {
     show: () => runInContext('show()', page) as string,
+    run: (code: string) => runInContext(code, page),
     write: (name: string, text: string) => writeFileSync(join(dir, name), text),
     /** As if the page had been loaded while nothing imported the file. */
     forget: (id: string) => runInContext(`delete __zntc_modules['${id}']`, page),
@@ -254,5 +255,70 @@ describe.each([
     app.forget('extra.js');
     expect(await app.edit('screen.js', screen('v5', 'extra', withExtra), added)).toEqual([]);
     expect(app.show()).toBe('v5,state,6,again extra screen');
+  }, 30000);
+
+  test('import() in a new version, and of one', async () => {
+    const value = (text: string) =>
+      `export const value = '${text}'; (globalThis.ran ||= []).push(value);`;
+    const screen = (version: string, more = '') => `const files = {
+        later: () => import('./later'),
+        never: () => import('./never'),
+        broken: () => import('./broken'),
+        outside: () => import('outside'),
+        ${more}
+      };
+      globalThis.load = (name) => files[name]().then(
+        (m) => ['${version}', m.value, ...(m.default ? [m.default.value] : [])].join(' '),
+        (error) => '${version} failed: ' + error.message,
+      );`;
+    const files = {
+      'main.js': "import './screen';",
+      'screen.js': screen('v1'),
+      'later.js': value('one'),
+      'never.js': value('never'),
+      'broken.js': "throw new Error('broken');",
+    };
+    const app = await session(files, { ...options, external: ['outside'] });
+    const load = (name: string) => app.run(`load('${name}')`) as Promise<string>;
+    const ran = () => app.run('(globalThis.ran || []).splice(0).join()') as string;
+    const accept = ['screen.js'];
+
+    expect(ran()).toBe('');
+    expect(await load('later')).toBe('v1 one');
+    expect(ran()).toBe('one');
+    expect(await load('outside')).toStartWith('v1 failed');
+
+    expect(await app.edit('screen.js', screen('v2'), { accept })).toEqual([]);
+    expect(await load('later')).toBe('v2 one');
+    expect(ran()).toBe('');
+    expect(await load('outside')).toStartWith('v2 failed');
+
+    // A file that was loaded, one that nobody loaded yet, and one that cannot be loaded.
+    expect(await app.edit('later.js', value('two'), { accept })).toEqual([]);
+    expect(await app.edit('never.js', value('changed'), { accept })).toEqual([]);
+    expect(ran()).toBe('');
+    expect(await load('later')).toBe('v2 two');
+    expect(await load('never')).toBe('v2 changed');
+    expect(ran()).toBe('two,changed');
+    for (let i = 0; i < 2; i++) expect(await load('broken')).toBe('v2 failed: broken');
+    expect(await app.edit('broken.js', value('fixed'), { accept })).toEqual([]);
+    expect(await load('broken')).toBe('v2 fixed');
+
+    // New files, one of them the first CommonJS file of the app.
+    app.write('added.js', value('added'));
+    app.write('common.cjs', "exports.value = 'common';");
+    const more = "added: () => import('./added'), common: () => import('./common.cjs'),";
+    const added = { accept, otherModules: true };
+    expect(await app.edit('screen.js', screen('v3', more), added)).toEqual([]);
+    expect(await load('added')).toBe('v3 added');
+    expect(await load('common')).toBe('v3 common common');
+    const other = "exports.value = 'other';";
+    expect(await app.edit('common.cjs', other, { accept })).toEqual([]);
+    expect(await load('common')).toBe('v3 other other');
+    if (options === web) {
+      const waits = `await new Promise((done) => setTimeout(done)); ${value('waited')}`;
+      expect(await app.edit('later.js', waits, { accept })).toEqual([]);
+      expect(await load('later')).toBe('v3 waited');
+    }
   }, 30000);
 });

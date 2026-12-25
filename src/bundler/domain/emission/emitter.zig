@@ -1419,7 +1419,8 @@ pub fn emitWithTreeShaking(
         }
 
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
-        const module_mappings = if (bundle_sm != null) results[i].mappings else null;
+        const sends_update = options.dev_mode and options.collect_module_codes and !hit_mask[i];
+        const module_mappings = if (bundle_sm != null or sends_update) results[i].mappings else null;
         const module_start: text_moves.TextPosition = if (module_mappings != null) module_end.of(module_output.items) else .{};
         if (!options.minify_whitespace and !skip_bundle_concat) {
             try module_output.appendSlice(allocator, "//#region ");
@@ -1452,6 +1453,13 @@ pub fn emitWithTreeShaking(
             std.mem.startsWith(u8, code_to_append, "var ") and
             std.mem.endsWith(u8, code_to_append, ";");
         const joins_declaration = is_cjs_var_minify and prev_was_cjs_var_minify and joinsVarDeclaration(module_output.items, code_to_append);
+
+        // The code of an update keeps the start that the bundle changes below.
+        const copied_mappings = if (sends_update and module_mappings != null and (joins_declaration or code_to_append.len != code_after_rewrite.len))
+            try allocator.dupe(SourceMap.Mapping, moved_mappings.items)
+        else
+            null;
+        defer if (copied_mappings) |maps| allocator.free(maps);
 
         // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
         // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
@@ -1531,9 +1539,9 @@ pub fn emitWithTreeShaking(
 
             // wrap 형식(IIFE + 런타임 alias + sourceURL)은 split 경로와 공유 — 한 곳에서 정의.
             const hmr_names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
-            const imports = try update_imports.declare(allocator, linker, m, code, hmr_names);
+            const imports = try update_imports.declare(allocator, linker, m, code_after_rewrite, hmr_names);
             defer allocator.free(imports);
-            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_names);
+            const hmr_code = try wrapDevModuleCode(allocator, code_after_rewrite, mod_id, imports, options.sourcemap.enable, hmr_names);
 
             // 모듈별 standalone sourcemap (Issue #1248): HMR 클라이언트가 전체 번들
             // sourcemap을 재처리하지 않고 변경 모듈만 매핑할 수 있게 한다.
@@ -1543,7 +1551,7 @@ pub fn emitWithTreeShaking(
             var module_map: ?[]const u8 = null;
             var module_sm_builder: ?*SourceMap.SourceMapBuilder = null;
             if (options.sourcemap.enable) {
-                if (results[i].mappings) |maps| {
+                if (module_mappings != null) {
                     var mod_sm = SourceMap.SourceMapBuilder.init(allocator);
                     var mod_sm_moved = false;
                     defer if (!mod_sm_moved) mod_sm.deinit();
@@ -1552,12 +1560,12 @@ pub fn emitWithTreeShaking(
                         .sm = &mod_sm,
                         .module_id = sourcemapSourcePath(m.path, options),
                         .source = m.ownSource(),
-                        .maps = maps,
+                        .maps = copied_mappings orelse moved_mappings.items,
                         .module_names = results[i].names,
                         .start = .{ .line = HMR_PREAMBLE_LINES },
                         .sources_content = options.sourcemap.sources_content,
                         .pre_lines = 0, // HMR preamble path 는 region marker 없음
-                        .total_code_lines = @intCast(std.mem.count(u8, code, "\n")),
+                        .total_code_lines = @intCast(std.mem.count(u8, code_after_rewrite, "\n")),
                         .post_lines = 0, // endregion 도 없음
                         .plugin_source_maps = m.plugin_source_maps,
                     });

@@ -1179,8 +1179,8 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
     // 들어와도 동일하게 강제되도록 여기서 중복 승격하지 않는다(예전엔 CLI 만 승격해 NAPI 가
     // 누락됐던 #4595 의 원인). 여기서는 명시 `--no-inline-dynamic-imports` 만 조기 차단한다:
     // single-file + 명시 false 는 논리 모순(어떤 번들러도 처리 못 함)이라 친절한 에러로 분리
-    // 정책(--splitting / --preserve-modules) 선택을 요구한다. dev/serve/watch(dev_mode)는
-    // Bundler 가 승격 대상에서 제외하므로 여기 조건도 그와 어긋나지 않게 둔다.
+    // 정책(--splitting / --preserve-modules) 선택을 요구한다. dev 빌드는 production 과 같은 설정
+    // 파일을 쓰므로 막지 않고 인라인한다.
     if (opts.is_bundle and !opts.splitting and !opts.preserve_modules and !opts.dev) {
         if (opts.inline_dynamic_imports_explicit and !opts.inline_dynamic_imports) {
             try stderr.print(

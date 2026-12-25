@@ -1256,8 +1256,6 @@ pub const DevServer = struct {
             .public_path = if (self.config_source != null and self.config_source.?.app != null) self.base_path else "",
             .platform = .browser,
             .dev_mode = true,
-            // There is no file to load one from. Lazy builds split them off instead.
-            .inline_dynamic_imports = !self.lazy_compilation,
             .root_dir = self.root_path,
             .react_refresh = true,
             .plugins = self.plugins,

@@ -173,10 +173,10 @@ pub fn emitBundleRuntimeHelpers(
     options: *const EmitOptions,
 ) !void {
     // 런타임 헬퍼 주입: 래핑 모듈 유형에 따라 필요한 헬퍼 결정.
-    // An update can bring the first CommonJS module.
+    // An update can bring the first CommonJS module and the first import of one.
     var needs_cjs_runtime = options.useDevModuleRegistry();
     var needs_esm_wrap_runtime = false;
-    var needs_to_esm_runtime = false;
+    var needs_to_esm_runtime = needs_cjs_runtime;
     var needs_cjs_descriptor_runtime = false;
     var needs_to_binary = false;
     for (sorted_modules) |m| {

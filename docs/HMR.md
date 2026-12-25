@@ -37,6 +37,8 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
   - ES 모듈: 그 모듈의 exports 객체 (`(0,exports_x.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
     `--splitting --lazy`에서는 `__zntc_modules["id"].exports`를 바로 읽는다.
   - CommonJS 모듈: `__zntc_modules["id"].fn()`
+  - `import()`: 호출할 때 레지스트리에서 대상을 찾아 실행하고 그 exports 객체를 준다. 한 파일로 만드는 dev 번들에는
+    따로 불러올 파일이 없다. `--splitting --lazy`에서는 청크를 불러온다.
 - 새로 import한 파일의 모듈은 갱신에 함께 담긴다. 한 번도 실행된 적이 없으므로 등록만 하고, import하는 쪽이 처음
   쓸 때 실행한다. 갱신의 모듈을 모두 등록한 뒤에 서로의 exports 객체를 찾는다(`__zntc_make_hot.link`).
   stylesheet, 설정 파일, polyfill처럼 갱신으로 따라잡을 수 없는 입력이 바뀌면 full-reload 한다.

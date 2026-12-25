@@ -5499,6 +5499,35 @@ fn dynamicCjsNamespaceExpr(
     return thenOf(allocator, call, arrow);
 }
 
+/// The same for a dev bundle: the target is looked up when the call runs. The code of an update
+/// sees no variable of the bundle, and an update may replace the target or bring it along.
+/// Null for a module without a wrapper.
+fn registryNamespaceExpr(allocator: std.mem.Allocator, linker: *const Linker, target: *const Module, arrow: bool) !?[]const u8 {
+    const modules = (try linker.hmrRuntimeInternalNames()).modules;
+    const entry = try std.fmt.allocPrint(allocator, "{s}[\"{s}\"]", .{ modules, target.dev_id });
+    defer allocator.free(entry);
+    switch (target.wrap_kind) {
+        .none => return null,
+        .cjs => {
+            const suffix = if (linker.cjsInteropIsNodeForCallsite(target)) ", 1" else "";
+            const namespace = try std.fmt.allocPrint(allocator, "{s}({s}.fn(){s})", .{ try linker.esmInteropRuntimeHelperName(.to_esm), entry, suffix });
+            defer allocator.free(namespace);
+            return try thenOf(allocator, namespace, arrow);
+        },
+        .esm => {
+            // An edit can add a top-level await, so the result of `fn` always counts.
+            const evaluated = try std.fmt.allocPrint(allocator, "{s}.fn()", .{entry});
+            defer allocator.free(evaluated);
+            const done = try thenOf(allocator, evaluated, arrow);
+            defer allocator.free(done);
+            return if (arrow)
+                try std.fmt.allocPrint(allocator, "{s}.then(()=>{s}.exports)", .{ done, entry })
+            else
+                try std.fmt.allocPrint(allocator, "{s}.then(function(){{return {s}.exports}})", .{ done, entry });
+        },
+    }
+}
+
 /// `import("specifier")` 호출 전체를 미리 만들어진 expression 으로 교체.
 /// 매칭 실패 시 null. codegen 출력 형태 (`import("./x")`) 만 처리한다. 문자열만 적은 import
 /// attributes 는 호출과 함께 사라지고, 실행 중에 계산하는 옵션이 붙은 호출은 바꾸지 않는다.
@@ -5566,7 +5595,8 @@ pub fn rewriteDynamicImportsSingleFile(
         }
 
         const target_mod = graph.getModule(rec.resolved) orelse continue;
-        const replacement_expr = switch (target_mod.wrap_kind) {
+        const registry = if (linker) |l| if (l.useDevModuleRegistry()) l else null else null;
+        const replacement_expr = if (registry) |l| try registryNamespaceExpr(allocator, l, target_mod, arrow) orelse continue else switch (target_mod.wrap_kind) {
             .esm => try dynamicEsmNamespaceExpr(allocator, graph, target_mod, rename_tbl, arrow),
             // (#4510) CJS 동적 import 의 namespace 는 `__toESM(require_x())` — 위 chunk 경로와 동일.
             .cjs => try dynamicCjsNamespaceExpr(allocator, linker, target_mod, minify, arrow),
