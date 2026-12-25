@@ -119,6 +119,13 @@ await build({
 전체를 보존해야 하며, `outfile` 하나나 `inlineDynamicImports`로 보장하는 단일파일
 출력을 대신하는 자동 fallback이 아닙니다.
 
+출력 이름은 원본의 폴더 구조를 따릅니다. `preserveModulesRoot` 아래의 파일은 그 폴더에서, 나머지는
+출력에 들어간 모든 파일이 함께 속한 가장 안쪽 폴더에서 이름을 시작합니다. root가 `src`이면
+`src/button/index.js`는 `button/index.js`, `node_modules/dep/index.js`는 그대로
+`node_modules/dep/index.js`입니다. 이름에 `..`가 들어가지 않으므로 출력 폴더 밖에는 쓰지 않습니다.
+플러그인의 가상 모듈과 helper 파일은 출력 폴더 바로 아래에 놓입니다. `--entry-names`와
+`--chunk-names`는 이 모드의 모듈 파일에는 적용되지 않습니다.
+
 각 파일은 원본 모듈이 자기 안에서 선언한 이름을 모두 내보냅니다. 번들 안에서 쓰지 않는 이름도
 남으며 `--minify`도 지우지 않습니다. 다시 내보내기만 하는 이름은 원본 모듈이 출력에 없으면
 함께 빠집니다. JSON 모듈은 같은 이름의 스크립트와 겹치지 않도록 확장자를 남겨 `data.json.js`가

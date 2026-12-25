@@ -32,6 +32,14 @@ zntc --bundle src/index.ts --preserve-modules --outdir dist/
 zntc --bundle src/index.ts --preserve-modules --preserve-modules-root=src --outdir dist/
 ```
 
+| Source | `--preserve-modules` | with `--preserve-modules-root=src` |
+|---|---|---|
+| `src/index.ts` | `dist/src/index.js` | `dist/index.js` |
+| `src/button/index.ts` | `dist/src/button/index.js` | `dist/button/index.js` |
+| `node_modules/dep/index.js` | `dist/node_modules/dep/index.js` | `dist/node_modules/dep/index.js` |
+
+Without a root, names start at the innermost folder that contains all files of the output. If `dep` were not part of the output above, that folder would be `src`, and both columns would be the same. Set the root if the place of the entry must not change when a dependency is added.
+
 ## Platforms
 
 ```bash

@@ -170,8 +170,9 @@ describe('a file without side effects of which nothing is used', () => {
       const args = ['--bundle', join(dir, 'entry.js'), '--outdir', out, '--format=esm'];
       const built = await runZntc([...args, '--preserve-modules']);
       expect(built.exitCode, built.stderr).toBe(0);
-      const files = readdirSync(out, { recursive: true }).map((name) => basename(String(name)));
-      expect(files.sort()).toEqual(['barrel.js', 'effect.js', 'entry.js', 'pure.js']);
+      const files = readdirSync(out, { recursive: true, encoding: 'utf8' });
+      const scripts = files.filter((name) => name.endsWith('.js')).map((name) => basename(name));
+      expect(scripts.sort()).toEqual(['barrel.js', 'effect.js', 'entry.js', 'pure.js']);
     } finally {
       await cleanup();
     }

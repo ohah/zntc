@@ -56,8 +56,8 @@ describe('RSC 디렉티브 보존', () => {
         ]);
         expect(result.exitCode).toBe(0);
 
-        const files = readdirSync(outdir);
-        for (const f of files) {
+        const files = readdirSync(outdir, { recursive: true, encoding: 'utf8' });
+        for (const f of files.filter((name) => name.endsWith('.js'))) {
           const content = readFileSync(join(outdir, f), 'utf8');
           const importIdx = content.indexOf('import');
           const useClientIdx = content.indexOf('"use client"');
@@ -657,7 +657,9 @@ describe('TanStack Start RSC 호환성 (실제 코드)', () => {
         'client-slot.tsx',
       ]);
       expect(r.exitCode).toBe(0);
-      const slotFile = readdirSync(outdir).find((f) => f.includes('client-slot'));
+      const slotFile = readdirSync(outdir, { recursive: true, encoding: 'utf8' }).find((f) =>
+        f.endsWith('client-slot.js'),
+      );
       expect(slotFile).toBeDefined();
       const content = readFileSync(join(outdir, slotFile!), 'utf8');
       expect(content.trimStart().startsWith('"use client"')).toBe(true);

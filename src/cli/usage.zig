@@ -74,7 +74,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  --bundle                         Enable bundle mode
         \\  --splitting                      Enable code splitting (requires --outdir)
         \\  --preserve-modules               One file per module (library builds, requires --outdir)
-        \\  --preserve-modules-root=<dir>    Root directory for output structure
+        \\  --preserve-modules-root=<dir>    Folder that names start at (default: the one all output files share)
         \\  --inline-dynamic-imports         Force dynamic import() into the main chunk
         \\  --external <pkg>                 Exclude package (repeatable, also: --external=pkg, --external:pkg)
         \\  --packages=external              Treat every bare import as external

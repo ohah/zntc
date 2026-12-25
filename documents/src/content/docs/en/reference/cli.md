@@ -250,7 +250,7 @@ use preact by adding just `/** @jsxImportSource preact */` — that file alone u
 | `--splitting`                      | Code splitting (requires `--outdir`)                                                                                                           |
 | `--no-splitting`                   | Disable splitting from config at the CLI layer                                                                                                 |
 | `--preserve-modules`               | Per-module output (library build)                                                                                                              |
-| `--preserve-modules-root=<dir>`    | Root for output structure                                                                                                                      |
+| `--preserve-modules-root=<dir>`    | Root for output structure. Default: the folder that all output files share                                                                                                                      |
 | `--inline-dynamic-imports`         | Absorb dynamic-import targets into the entry chunk (Rollup `inlineDynamicImports`, #2185)                                                      |
 | `--output-exports=<mode>`          | CJS/UMD entry export shape — `auto\|named\|default\|none` (Rollup `output.exports`, #2159)                                                     |
 | `--entry-names=<pattern>`          | Entry name pattern (`[name]`, `[hash]`)                                                                                                        |

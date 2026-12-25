@@ -816,7 +816,12 @@ pub fn parseOptions(
     const out_extension_js = ownStr(env, opts_obj, "outExtension", owned_strings);
     const source_root = ownStr(env, opts_obj, "sourceRoot", owned_strings);
     const root_dir = ownStr(env, opts_obj, "rootDir", owned_strings);
-    const preserve_modules_root = ownStr(env, opts_obj, "preserveModulesRoot", owned_strings);
+    // 작업 폴더에서 시작하고 링크를 따라간다. 모듈의 경로도, CLI 가 넘기는 값도 그렇다.
+    const preserve_modules_root: ?[]const u8 = if (ownStr(env, opts_obj, "preserveModulesRoot", owned_strings)) |given| root: {
+        const resolved = resolveEntryPoint(native_alloc, given) orelse return null;
+        if (!trackStr(owned_strings, resolved)) return null;
+        break :root resolved;
+    } else null;
 
     // quotes: "double" | "single" | "preserve"
     const quotes_str = getObjectString(env, opts_obj, "quotes", native_alloc);

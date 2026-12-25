@@ -236,7 +236,7 @@ factory 미사용). 예: 프로젝트는 React(`jsx: react-jsx`)지만 한 파�
 | `--splitting`                      | 코드 스플리팅 (`--outdir` 필요)                                                                                                     |
 | `--no-splitting`                   | config에서 켠 splitting을 CLI에서 비활성화                                                                                          |
 | `--preserve-modules`               | 모듈별 출력 (라이브러리 빌드)                                                                                                       |
-| `--preserve-modules-root=<dir>`    | 출력 구조 기준 디렉토리                                                                                                             |
+| `--preserve-modules-root=<dir>`    | 출력 구조 기준 디렉토리. 기본값은 모든 출력 파일의 공통 폴더                                                                                                             |
 | `--inline-dynamic-imports`         | dynamic import target 을 entry chunk 에 흡수 (Rollup `inlineDynamicImports`, #2185)                                                 |
 | `--output-exports=<mode>`          | CJS/UMD entry export 형식 — `auto\|named\|default\|none` (Rollup `output.exports`, #2159)                                           |
 | `--entry-names=<pattern>`          | 엔트리 파일명 패턴 (`[name]`, `[hash]`)                                                                                             |

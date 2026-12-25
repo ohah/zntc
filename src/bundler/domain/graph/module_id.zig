@@ -42,9 +42,6 @@ pub fn moduleId(
 }
 
 /// `abs_path` 가 `root` 하위면 root 상대경로(선행 '/' 제거), 아니면 null.
-/// `computeRelativeImportPath` 의 `stripRoot` 와 동일 의미 — 경계 식별 전용으로
-/// 별도 노출(레이어 분리: module_id 는 emit 비의존).
-///
 /// **컴포넌트 경계 정렬 필수**: 단순 byte-prefix 면 `/projsrc/a.ts` 가 root
 /// `/proj` 하위로 오인돼 `/proj/src/a.ts` 와 ID 충돌(레지스트리 키 충돌 →
 /// 잘못된 모듈 로드). norm 직후가 경로 끝 또는 '/' 일 때만 매칭.

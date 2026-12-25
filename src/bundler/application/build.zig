@@ -2158,6 +2158,7 @@ pub fn Build(comptime Host: type) type {
                             graph,
                             self.options.entry_points,
                             output_reachability,
+                            self.options.preserve_modules_root,
                         )
                     else
                         try chunk_mod.generateChunks(self.allocator, graph, self.options.entry_points, .{

@@ -115,7 +115,7 @@ fn readinessHelperExpression(
     } else if (helper_chunk.explicit_file_name) |file|
         try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", file, "")
     else if (options.preserve_modules and helper_chunk.rel_dir != null) blk: {
-        const target = try computePreserveModulesPath(allocator, helper_chunk.rel_dir.?, ext, options.preserve_modules_root);
+        const target = try computePreserveModulesPath(allocator, helper_chunk.rel_dir.?, ext);
         defer allocator.free(target);
         break :blk try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", target, "");
     } else try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", helper.items, ext);
@@ -149,7 +149,7 @@ fn pmDefaultHelperExpression(allocator: std.mem.Allocator, graph: *const ModuleG
     const path = if (helper_chunk.explicit_file_name) |file|
         try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", file, "")
     else if (options.preserve_modules and helper_chunk.rel_dir != null) path: {
-        const target = try computePreserveModulesPath(allocator, helper_chunk.rel_dir.?, ext, options.preserve_modules_root);
+        const target = try computePreserveModulesPath(allocator, helper_chunk.rel_dir.?, ext);
         defer allocator.free(target);
         break :path try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", target, "");
     } else try computeRelativePath(allocator, std.fs.path.dirname(importer.items) orelse "", helper.items, ext);
@@ -2170,7 +2170,7 @@ fn emitChunksImpl(
             const public_path = if (chunk.explicit_file_name) |path|
                 try allocator.dupe(u8, path)
             else
-                try computePreserveModulesPath(allocator, chunk.rel_dir orelse return error.InvalidPublicEntryFacadeOwner, options.out_extension_js orelse ".js", options.preserve_modules_root);
+                try computePreserveModulesPath(allocator, chunk.rel_dir orelse return error.InvalidPublicEntryFacadeOwner, options.out_extension_js orelse ".js");
             errdefer allocator.free(public_path);
             // Use the existing generated-chunk naming/hash allocator without
             // creating a second entry role or changing source chunk ownership.
@@ -2879,7 +2879,7 @@ fn emitChunksWithoutFacades(
                 // 위치를 무시하면 runtime resolve 가 importer dir 기준으로 잘못 해석.
                 try computeRelativePath(allocator, importer_dir, efn, "")
             else if (options.preserve_modules) blk: {
-                const dep_path = try computePreserveModulesPath(allocator, dep_chunk.rel_dir orelse "./", ext, options.preserve_modules_root);
+                const dep_path = try computePreserveModulesPath(allocator, dep_chunk.rel_dir orelse "./", ext);
                 defer allocator.free(dep_path);
                 break :blk try computeRelativePath(allocator, importer_dir, dep_path, "");
             } else blk: {
@@ -4731,7 +4731,7 @@ fn emitChunksWithoutFacades(
                 }
                 if (options.preserve_modules and chunk.rel_dir != null) {
                     // preserve-modules: computePreserveModulesPath 결과의 stem.
-                    const pm_path = try computePreserveModulesPath(allocator, chunk.rel_dir.?, ext, options.preserve_modules_root);
+                    const pm_path = try computePreserveModulesPath(allocator, chunk.rel_dir.?, ext);
                     defer allocator.free(pm_path);
                     const pm_ext = std.fs.path.extension(pm_path);
                     const stem_part = pm_path[0 .. pm_path.len - pm_ext.len];
@@ -4770,7 +4770,7 @@ fn emitChunksWithoutFacades(
             try allocator.dupe(u8, efn)
         else if (options.preserve_modules and chunk.rel_dir != null)
             // preserve-modules: 원본 경로에서 root를 제거한 상대 경로 사용
-            try computePreserveModulesPath(allocator, chunk.rel_dir.?, ext, options.preserve_modules_root)
+            try computePreserveModulesPath(allocator, chunk.rel_dir.?, ext)
         else blk: {
             // 일반 code splitting: "{stem}{ext}" (placeholder hash 포함, 나중에 치환)
             var stem_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -6682,7 +6682,7 @@ fn appendChunkOutputPath(chunk: *const Chunk, out: *std.ArrayListUnmanaged(u8), 
     out.clearRetainingCapacity();
     if (chunk.explicit_file_name) |path| return out.appendSlice(allocator, path);
     if (options.preserve_modules and chunk.rel_dir != null) {
-        const path = try computePreserveModulesPath(allocator, chunk.rel_dir.?, options.out_extension_js orelse ".js", options.preserve_modules_root);
+        const path = try computePreserveModulesPath(allocator, chunk.rel_dir.?, options.out_extension_js orelse ".js");
         defer allocator.free(path);
         return out.appendSlice(allocator, path);
     }
@@ -7531,60 +7531,16 @@ test "hoistable function export rejects a same-module decoy SID" {
 // preserve-modules 경로 유틸리티
 // ============================================================
 
-/// preserve-modules: 모듈의 절대 경로에서 root를 제거하고 출력 상대 경로를 생성한다.
-/// 예: abs_path="/Users/me/project/src/utils.ts", root="/Users/me/project/src"
-///     → "utils.js"
-/// root가 null이면 파일명만 사용 (stem + ext).
+/// 보존된 파일의 이름. `source_path` 는 출력 폴더 안의 경로이고 원본의 확장자를 가진다 (`Chunk.rel_dir`).
 fn computePreserveModulesPath(
     allocator: std.mem.Allocator,
-    abs_path: []const u8,
+    source_path: []const u8,
     out_ext: []const u8,
-    root: ?[]const u8,
 ) ![]const u8 {
     // `x.json` 과 `x.js` 가 같은 파일을 쓰지 않도록 JSON 은 원래 확장자를 남긴다 (`x.json.js`).
-    const source_ext = std.fs.path.extension(abs_path);
+    const source_ext = std.fs.path.extension(source_path);
     const dropped = if (std.mem.eql(u8, source_ext, ".json")) 0 else source_ext.len;
-    const stem = std.fs.path.basename(abs_path[0 .. abs_path.len - dropped]);
-
-    if (root) |r| {
-        // root 경로를 기준으로 상대 경로 계산
-        // abs_path가 root로 시작하면 그 뒷부분을 사용
-        const normalized_root = if (r.len > 0 and r[r.len - 1] == '/') r[0 .. r.len - 1] else r;
-        if (std.mem.startsWith(u8, abs_path, normalized_root)) {
-            var rel = abs_path[normalized_root.len..];
-            // 선행 '/' 제거
-            if (rel.len > 0 and rel[0] == '/') rel = rel[1..];
-            // 확장자를 교체
-            const rel_stem = rel[0 .. rel.len - dropped];
-            return std.fmt.allocPrint(allocator, "{s}{s}", .{ rel_stem, out_ext });
-        }
-    }
-
-    // root가 없거나 매칭 실패 → 공통 부모를 자동 감지하지 않고 파일명만 사용
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, out_ext });
-}
-
-/// preserve-modules: 두 모듈 간의 상대 import 경로를 계산한다.
-/// src_abs: import하는 모듈의 절대 경로
-/// dep_abs: import 대상 모듈의 절대 경로
-/// ext: 출력 확장자
-/// root: preserve-modules-root (null 가능)
-///
-/// 반환값: "./utils.js" 또는 "../lib/helper.js" 형태의 상대 경로 (allocator 소유)
-fn computeRelativeImportPath(
-    allocator: std.mem.Allocator,
-    src_abs: []const u8,
-    dep_abs: []const u8,
-    ext: []const u8,
-    root: ?[]const u8,
-) ![]const u8 {
-    // Resolve the same output paths used by the file writer. Virtual modules
-    // live at outdir's root even when their importer has an absolute source path.
-    const src_output = try computePreserveModulesPath(allocator, src_abs, ext, root);
-    defer allocator.free(src_output);
-    const dep_output = try computePreserveModulesPath(allocator, dep_abs, ext, root);
-    defer allocator.free(dep_output);
-    return computeRelativePath(allocator, std.fs.path.dirname(src_output) orelse "", dep_output, "");
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ source_path[0 .. source_path.len - dropped], out_ext });
 }
 
 /// src_dir에서 dep_path로의 상대 경로를 계산한다.
@@ -7923,19 +7879,21 @@ test "import() 전체를 바꿀 때 문자열만 적은 옵션은 버리고 계�
 }
 
 test "preserved output paths agree for virtual providers and nested source modules" {
-    const cases = [_]struct { source: []const u8, dependency: []const u8, root: ?[]const u8, expected: []const u8 }{
-        .{ .source = "/project/src/entry.mjs", .dependency = "runtime-split-entry-guard", .root = null, .expected = "./runtime-split-entry-guard.js" },
-        .{ .source = "/project/src/entry.mjs", .dependency = "runtime-split-entry-guard", .root = "/project", .expected = "../runtime-split-entry-guard.js" },
-        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.mjs", .root = null, .expected = "./value.js" },
-        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.mjs", .root = "/project", .expected = "../lib/value.js" },
-        .{ .source = "runtime-helper", .dependency = "/project/lib/value.mjs", .root = "/project", .expected = "./lib/value.js" },
-        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.json", .root = null, .expected = "./value.json.js" },
-        .{ .source = "/project/src/entry.mjs", .dependency = "/project/lib/value.json", .root = "/project", .expected = "../lib/value.json.js" },
+    const cases = [_][3][]const u8{
+        .{ "src/entry.mjs", "runtime-split-entry-guard", "../runtime-split-entry-guard.js" },
+        .{ "entry.mjs", "value.mjs", "./value.js" },
+        .{ "src/entry.mjs", "lib/value.mjs", "../lib/value.js" },
+        .{ "runtime-helper", "lib/value.mjs", "./lib/value.js" },
+        .{ "src/entry.mjs", "lib/value.json", "../lib/value.json.js" },
     };
     for (cases) |case| {
-        const actual = try computeRelativeImportPath(std.testing.allocator, case.source, case.dependency, ".js", case.root);
+        const source = try computePreserveModulesPath(std.testing.allocator, case[0], ".js");
+        defer std.testing.allocator.free(source);
+        const dependency = try computePreserveModulesPath(std.testing.allocator, case[1], ".js");
+        defer std.testing.allocator.free(dependency);
+        const actual = try computeRelativePath(std.testing.allocator, std.fs.path.dirname(source) orelse "", dependency, "");
         defer std.testing.allocator.free(actual);
-        try std.testing.expectEqualStrings(case.expected, actual);
+        try std.testing.expectEqualStrings(case[2], actual);
     }
 }
 
@@ -8004,7 +7962,7 @@ test "PM plain import alias actual source SID selector metadata and body tuple" 
     defer linker.deinit();
     try linker.link();
     try linker.finalize(.{ .compute_renames = true, .compute_mangling = false });
-    var cg = try chunk_mod.generatePreserveModulesChunks(std.testing.allocator, &graph, &.{entry_path}, null);
+    var cg = try chunk_mod.generatePreserveModulesChunks(std.testing.allocator, &graph, &.{entry_path}, null, null);
     defer cg.deinit();
     linker.module_to_chunk = cg.module_to_chunk;
     defer linker.module_to_chunk = null;
@@ -8203,7 +8161,7 @@ test "PM barrel import target actual source canonical selected export tuple" {
     defer linker.deinit();
     try linker.link();
     try linker.finalize(.{ .compute_renames = true, .compute_mangling = true });
-    var cg = try chunk_mod.generatePreserveModulesChunks(std.testing.allocator, &graph, &.{path}, null);
+    var cg = try chunk_mod.generatePreserveModulesChunks(std.testing.allocator, &graph, &.{path}, null, null);
     defer cg.deinit();
     linker.module_to_chunk = cg.module_to_chunk;
     defer linker.module_to_chunk = null;
@@ -9170,7 +9128,7 @@ test "public entry facade owner rejects foreign roles and frees every artifact a
     var linker = Linker.init(a, &graph, .cjs);
     defer linker.deinit();
     try linker.link();
-    var chunks = try chunk_mod.generatePreserveModulesChunks(a, &graph, &entries, null);
+    var chunks = try chunk_mod.generatePreserveModulesChunks(a, &graph, &entries, null, null);
     defer chunks.deinit();
     const owner = graph.findModuleByPath(entry) orelse return error.TestUnexpectedResult;
     const foreign = graph.findModuleByPath(foreign_path) orelse return error.TestUnexpectedResult;
@@ -9601,7 +9559,7 @@ test "public entry raw CJS facade validates its actual wrapper owner and project
     var linker = Linker.init(a, &graph, .cjs);
     defer linker.deinit();
     try linker.link();
-    var chunks = try chunk_mod.generatePreserveModulesChunks(a, &graph, &entries, null);
+    var chunks = try chunk_mod.generatePreserveModulesChunks(a, &graph, &entries, null, null);
     defer chunks.deinit();
     const owner = graph.findModuleByPath(entry) orelse return error.TestUnexpectedResult;
     const foreign = graph.findModuleByPath(foreign_path) orelse return error.TestUnexpectedResult;

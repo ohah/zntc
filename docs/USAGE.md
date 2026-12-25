@@ -709,6 +709,23 @@ benchmark({ file: "./App.tsx", phases: ["parse"], iterations: 100 });
 
 상세: [docs/DEBUG.md](./DEBUG.md) § Profile & Benchmark.
 
+### 모듈마다 파일 하나
+
+`--preserve-modules`는 원본의 폴더 구조 그대로 모듈마다 파일을 하나씩 낸다.
+
+```bash
+# src/index.js, src/button/index.js → dist/index.js, dist/button/index.js
+zntc --bundle src/index.js --preserve-modules --outdir dist
+
+# 의존성이 함께 나오면 모두가 속한 폴더가 기준이다 → dist/src/index.js, dist/node_modules/dep/index.js
+# 엔트리를 dist/index.js 에 두려면 기준 폴더를 정한다 → dist/index.js, dist/node_modules/dep/index.js
+zntc --bundle src/index.js --preserve-modules --preserve-modules-root=src --outdir dist
+```
+
+기준은 `--preserve-modules-root`이고, 없거나 그 밖의 파일이면 출력에 들어간 모든 파일이 함께 속한 가장 안쪽 폴더다.
+패키지의 `exports`가 출력 파일을 가리킨다면 `--preserve-modules-root`를 적어 두는 편이 좋다. 의존성이 하나 늘어도 엔트리의
+자리가 바뀌지 않는다.
+
 ### Resolver Conditions
 
 `package.json` `exports` 조건에 사용자 조건을 추가한다. 플랫폼 기본 조건은 유지되고,

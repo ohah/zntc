@@ -971,5 +971,12 @@
   - *공용 시트를 페이지마다 복사*: webpack·Rspack 이 기본 설정에서 작은 공용 시트를 이렇게 다루고, 그때는 순서가 언제나 맞는다. 대신 같은 규칙을 페이지마다 다시 받는다. 지금 방식에서 남는 차이는 두 페이지가 충돌하는 공용 시트 둘을 서로 반대 순서로 import 할 때뿐이다.
 - **범위**: ESM 출력만. IIFE/UMD/AMD 는 청크가 자기 시트를 넣는 예전 방식 그대로다. CSP nonce 는 스크립트와 같은 `globalThis.__zntc_nonce` 를 쓴다.
 
+### D111: `--preserve-modules` 는 원본의 폴더 구조를 지킨다 (2026-12-26, 프로젝트 소유자 결정)
+- **결정**: `--preserve-modules-root` 가 없으면 출력에 들어간 모든 파일이 함께 속한 가장 안쪽 폴더에서 이름을 시작한다. root 가 있으면 그 아래 파일은 root 에서, 밖의 파일은 역시 공통 폴더에서 시작한다 (`node_modules/dep/index.js`).
+- **이전**: root 가 없거나 root 밖이면 파일 이름만 썼다. `button/index.js` 와 `input/index.js` 가 둘 다 `index.js` 가 되어 빌드가 `OutputPathCollision` 으로 멈췄다. 문서는 처음부터 `src/` 의 구조를 지킨다고 약속했다.
+- **비교**: Rollup 과 Rolldown 도 같은 이름을 쓴다. 다른 점 하나: root 가 `src` 일 때 `src2/a.js` 는 두 도구에서 `2/a.js` 가 되지만, 여기서는 폴더 이름을 자르지 않고 `src2/a.js` 다.
+- **대가**: 여러 폴더의 파일을 root 없이 빌드하던 사람은 출력 위치가 바뀐다 (`dist/x.js` → `dist/lib/x.js`). 모든 파일이 한 폴더에 있거나, root 아래에만 있는 빌드는 그대로다.
+- **남은 충돌**: `a.js` 와 `a.ts` 처럼 확장자만 다르거나, root 아래의 파일과 밖의 파일이 같은 이름이 될 때다. 빌드가 `OutputPathCollision` 오류로 멈춘다.
+
 ### Phase 6 (Advanced) 미결정 사항
 - 개발 서버 고급 기능 (증분 재빌드, 프레임워크 통합)

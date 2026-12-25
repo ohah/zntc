@@ -1324,7 +1324,10 @@ interface BuildOptionsCommon {
   legalComments?: 'none' | 'inline' | 'eof' | 'linked' | 'external';
   /** Emit a separate file per module (library build). */
   preserveModules?: boolean;
-  /** Base path for the preserve-modules output directory structure. */
+  /**
+   * The folder that the names of preserved files start at, relative to the working directory.
+   * Files outside of it, and all files without it, start at the folder that all output files share.
+   */
   preserveModulesRoot?: string;
   /**
    * List of profile categories to enable (union with the ZNTC_PROFILE env).

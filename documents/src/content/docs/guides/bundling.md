@@ -32,6 +32,14 @@ zntc --bundle src/index.ts --preserve-modules --outdir dist/
 zntc --bundle src/index.ts --preserve-modules --preserve-modules-root=src --outdir dist/
 ```
 
+| 원본 | `--preserve-modules` | `--preserve-modules-root=src` 추가 |
+|---|---|---|
+| `src/index.ts` | `dist/src/index.js` | `dist/index.js` |
+| `src/button/index.ts` | `dist/src/button/index.js` | `dist/button/index.js` |
+| `node_modules/dep/index.js` | `dist/node_modules/dep/index.js` | `dist/node_modules/dep/index.js` |
+
+root 가 없으면 출력에 들어간 모든 파일이 함께 속한 가장 안쪽 폴더가 기준입니다. 위 표에서 `dep` 이 출력에 없다면 기준은 `src` 이고, 두 경우의 결과가 같습니다. 의존성이 늘어도 엔트리의 자리가 바뀌지 않게 하려면 root 를 적어 두세요.
+
 ## 플랫폼
 
 ```bash

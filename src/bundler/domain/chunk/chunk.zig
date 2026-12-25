@@ -252,14 +252,13 @@ pub const Chunk = struct {
     lazy_path_hash: u64 = 0,
     /// 실행 순서 (exec_index 기준 정렬에 사용)
     exec_order: u32,
-    /// preserve-modules: 원본 모듈의 절대 경로 (출력 디렉토리 구조 결정용).
+    /// preserve-modules: 출력 폴더 안의 경로. 확장자는 원본 그대로다 (`button/index.ts`).
     /// null이면 일반 청크 (preserve-modules 아님).
     rel_dir: ?[]const u8 = null,
-    /// Virtual output paths are allocated; ordinary source paths are borrowed.
     rel_dir_owned: bool = false,
     /// 출력 경로 패턴 `[dir]` 토큰 치환용 — entry 의 `entry_dir` 기준 상대
-    /// 디렉토리. `rel_dir`(= 절대경로 + 파일명 + ext, preserve-modules 한정)
-    /// 의 misnomer 와 분리된 안전한 필드. sanitize 거친 결과:
+    /// 디렉토리. 파일명까지 담는 `rel_dir` (preserve-modules 한정) 와
+    /// 분리된 안전한 필드. sanitize 거친 결과:
     ///   - Windows 백슬래시 → `/` 정규화
     ///   - leading/trailing `/` 제거
     ///   - `..` 세그먼트 / NUL 발견 시 빈 문자열(불안전 거부)
@@ -1396,6 +1395,8 @@ pub fn generatePreserveModulesChunks(
     graph: *const ModuleGraph,
     entry_points: []const []const u8,
     shaker: ?*const Reachability,
+    /// Files below this folder are named from there, all others from the folder that all files share.
+    root: ?[]const u8,
 ) !ChunkGraph {
     if (shaker) |view| try view.validateOwner(graph);
     const module_count = graph.moduleCount();
@@ -1435,6 +1436,13 @@ pub fn generatePreserveModulesChunks(
     };
     std.mem.sort(usize, sorted_indices, SortCtx{ .graph = graph }, SortCtx.lessThan);
 
+    var shared_dir: ?[]const u8 = null;
+    for (sorted_indices) |mi| {
+        if (shaker) |s| if (!s.isIncluded(@intCast(mi))) continue;
+        const m = graph.getModule(ModuleIndex.fromUsize(mi)) orelse continue;
+        if (m.module_type.emitsJavaScript() and std.fs.path.isAbsolute(m.path)) shared_dir = sharedFolder(shared_dir, m.path);
+    }
+
     for (sorted_indices) |mi| {
         // tree-shaking: 미포함 모듈 스킵
         if (shaker) |s| {
@@ -1472,12 +1480,14 @@ pub fn generatePreserveModulesChunks(
         if (helper_modules.isVirtualId(m.path)) {
             chunk.rel_dir = try helper_modules.sanitizeId(allocator, m.path);
             chunk.rel_dir_owned = true;
-        } else chunk.rel_dir = m.path;
+        } else {
+            chunk.rel_dir = try preservedPath(allocator, m.path, root, shared_dir orelse "");
+            chunk.rel_dir_owned = true;
+        }
         errdefer if (chunk.rel_dir_owned) allocator.free(chunk.rel_dir.?);
 
         // PR B-1: [dir] 토큰 치환용 raw dir. preserve-modules 의 `rel_dir` 은
-        // 모듈 절대경로+파일명+ext 의 misnomer 라 [dir] 토큰에 직접 노출하면
-        // 출력이 깨진다. 안전한 신규 필드 `name_dir` 에는 *dirname* 만 sanitize
+        // 파일명+ext 까지 담고 있어 [dir] 토큰에 직접 노출하면 출력이 깨진다. 안전한 신규 필드 `name_dir` 에는 *dirname* 만 sanitize
         // 거쳐 저장. PR B-4b sub-1b: entry_dir 기준 relative + boundary 가드 +
         // 백슬래시 정규화 (entry 분기와 동일 helper).
         const abs_dir_pm = std.fs.path.dirname(m.path) orelse "";
@@ -1495,6 +1505,65 @@ pub fn generatePreserveModulesChunks(
     }
 
     return chunk_graph;
+}
+
+/// The deepest folder that contains both `dir` and the file `path`.
+fn sharedFolder(dir: ?[]const u8, path: []const u8) []const u8 {
+    const folder = std.fs.path.dirname(path) orelse "";
+    const other = dir orelse return folder;
+    var end: usize = 0;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const a_ends = i == other.len or isPathSeparator(other[i]);
+        const b_ends = i == folder.len or isPathSeparator(folder[i]);
+        if (a_ends and b_ends) end = i;
+        if (i == other.len or i == folder.len) break;
+        if (other[i] != folder[i] and !(a_ends and b_ends)) break;
+    }
+    return other[0..end];
+}
+
+fn isPathSeparator(byte: u8) bool {
+    return byte == '/' or byte == '\\';
+}
+
+/// Where a preserved module goes, still with the extension of its source.
+fn preservedPath(allocator: std.mem.Allocator, path: []const u8, root: ?[]const u8, shared_dir: []const u8) ![]const u8 {
+    // The names of plugins are no paths. Neither has a file on another drive a folder in common.
+    var relative = std.fs.path.basename(path);
+    if (std.fs.path.isAbsolute(path)) for ([_][]const u8{ root orelse "", shared_dir }) |folder| {
+        const end = if (folder.len > 0 and isPathSeparator(folder[folder.len - 1])) folder.len - 1 else folder.len;
+        if (folder.len == 0 or path.len <= end or !std.mem.startsWith(u8, path, folder[0..end]) or !isPathSeparator(path[end])) continue;
+        relative = path[end + 1 ..];
+        break;
+    };
+    const owned = try allocator.dupe(u8, relative);
+    std.mem.replaceScalar(u8, owned, '\\', '/');
+    return owned;
+}
+
+test "preserved files keep their folders below the root or the shared folder" {
+    const a = std.testing.allocator;
+    var shared: ?[]const u8 = null;
+    for ([_][]const u8{ "/home/me/app/src/a/index.js", "/home/me/app/src/b/index.js", "/home/me/app/node_modules/dep/index.js" }) |path|
+        shared = sharedFolder(shared, path);
+    try std.testing.expectEqualStrings("/home/me/app", shared.?);
+    try std.testing.expectEqualStrings("/home/me", sharedFolder("/home/me/app", "/home/me/app2/x.js"));
+    try std.testing.expectEqualStrings("/home/me/app", sharedFolder("/home/me/app/src", "/home/me/app/x.js"));
+    for ([_][3][]const u8{
+        .{ "/home/me/app/src/a/index.js", "", "src/a/index.js" },
+        .{ "/home/me/app/src/a/index.js", "/home/me/app/src", "a/index.js" },
+        .{ "/home/me/app/src/a/index.js", "/home/me/app/src/", "a/index.js" },
+        .{ "/home/me/app/src2/a.js", "/home/me/app/src", "src2/a.js" },
+        .{ "/home/me/app/node_modules/dep/index.js", "/home/me/app/src", "node_modules/dep/index.js" },
+        .{ "virtual:x", "/home/me/app/src", "virtual:x" },
+        .{ "D:\\other\\x.js", "", "D:\\other\\x.js" },
+    }) |case| {
+        if (case[0][0] == 'D' and !std.fs.path.isAbsolute(case[0])) continue;
+        const actual = try preservedPath(a, case[0], if (case[1].len == 0) null else case[1], shared.?);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(if (case[0][0] == 'D') "x.js" else case[2], actual);
+    }
 }
 
 /// ArrayListUnmanaged에서 특정 ModuleIndex를 제거한다 (순서 유지).

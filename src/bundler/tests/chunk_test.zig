@@ -633,7 +633,7 @@ test "chunks hold JSON modules like scripts, but no stylesheets" {
     defer tg.deinit(alloc);
     var split = try chunk_mod.generateChunks(alloc, &tg.graph, entries, .{});
     defer split.deinit();
-    var preserved = try chunk_mod.generatePreserveModulesChunks(alloc, &tg.graph, entries, null);
+    var preserved = try chunk_mod.generatePreserveModulesChunks(alloc, &tg.graph, entries, null, null);
     defer preserved.deinit();
     for ([_]*const ChunkGraph{ &split, &preserved }) |chunks| {
         try std.testing.expectEqual(@as(usize, 3), chunks.chunkCount());
@@ -1886,7 +1886,7 @@ test "analysis and chunk selection reject a different graph with equal numeric c
     defer shaker.deinit();
     const view = try shaker.reachability(&graph);
     try std.testing.expectError(error.ForeignReachabilityGraph, chunk_mod.generateChunks(alloc, &other, &.{}, .{ .reachability = &view }));
-    try std.testing.expectError(error.ForeignReachabilityGraph, chunk_mod.generatePreserveModulesChunks(alloc, &other, &.{}, &view));
+    try std.testing.expectError(error.ForeignReachabilityGraph, chunk_mod.generatePreserveModulesChunks(alloc, &other, &.{}, &view, null));
     var wrong = try Shaker.init(alloc, &other, linker.analysisLinks());
     defer wrong.deinit();
     try std.testing.expectError(error.ForeignReachabilityGraph, wrong.analyze(&.{}));
