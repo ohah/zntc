@@ -333,6 +333,24 @@ ESM의 청크 분할 또는 모듈 보존 출력에서 타깃이 top-level await
   - JS API: `@zntc/react-native` 의 `compileHermesBytecode({ projectRoot, code, map?, dev? })`, `findHermesCompiler(projectRoot)`
 - `--packages=external` → 모든 bare package import를 external 처리. relative/absolute import는 기존처럼 번들
 
+### React Native CLI 명령 (`react-native start` / `bundle`)
+
+앱의 `react-native.config.js` 에 등록하면 `@react-native-community/cli` 의 `start` 와 `bundle` 이
+ZNTC 로 돈다. `run-ios` · `run-android` 가 띄우는 서버와 Gradle release 빌드도 이 명령을 쓴다.
+
+```js
+module.exports = {
+  commands: require('@zntc/react-native/commands'),
+};
+```
+
+- Xcode 는 등록한 명령을 보지 않고 React Native 의 `scripts/bundle.js` 를 부른다. `ios/.xcode.env` 에
+  `export CLI_PATH="$PROJECT_DIR/../node_modules/react-native/cli.js"` 를 더해야 ZNTC 를 쓴다.
+- 명령은 받은 옵션을 `zntc` CLI 의 옵션으로 바꿔 실행할 뿐이다. 설정 파일과 `.env` 는 `zntc` 와 똑같이 읽는다.
+- Metro 에만 있는 옵션은 경고하고 무시한다. `--config metro.config.js` 도 그렇다.
+- `start` 는 `--host` 가 없으면 설정의 `server.host`, 그것도 없으면 모든 주소로 연다. `zntc dev` 의 기본값은 `localhost` 다.
+- 사용법과 옵션 목록: `documents/src/content/docs/guides/react-native.md`
+
 ### React Native CLI 초기화
 
 기존 React Native CLI 프로젝트에 ZNTC를 얹을 때는 `@zntc/init`을 사용한다.

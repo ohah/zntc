@@ -4,44 +4,23 @@ import {
   expect,
   beforeAll,
   afterAll,
-  mkdtempSync,
-  writeFileSync,
   readdirSync,
   readFileSync,
-  rmSync,
   existsSync,
   mkdirSync,
-  tmpdir,
   join,
   runCli,
   runNodeEval,
   spawnSync,
   PROJECT_ROOT,
 } from './helpers';
+import { createReactNativeProject } from './react-native-project';
 
-// A project with just enough of React Native to run its bundle in Node.
 describe('CLI: files of a React Native bundle', () => {
-  let dir: string;
+  const { dir, put, remove } = createReactNativeProject();
   let run = 0;
 
-  const put = (path: string, text: string) => {
-    mkdirSync(join(dir, path, '..'), { recursive: true });
-    writeFileSync(join(dir, path), text);
-  };
-
   beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), 'zntc-cli-rn-output-'));
-    const rn = 'node_modules/react-native';
-    put('package.json', '{"name":"app"}');
-    put(`${rn}/package.json`, '{"name":"react-native","version":"0.85.0","main":"index.js"}');
-    put(`${rn}/index.js`, "exports.cycle = require('./cycle');");
-    put(`${rn}/cycle.js`, "exports.back = () => require('./index');");
-    put(`${rn}/rn-get-polyfills.js`, 'module.exports = () => [];');
-    put(`${rn}/Libraries/Core/InitializeCore.js`, '');
-    put(
-      `${rn}/Libraries/Image/AssetRegistry.js`,
-      'exports.registerAsset = (asset) => console.log(JSON.stringify(asset));',
-    );
     for (const name of ['logo.png', 'logo@2x.png', 'logo@4x.png', 'big@4x.png', 'beep.mp3']) {
       put(`src/${name}`, name);
     }
@@ -51,7 +30,7 @@ describe('CLI: files of a React Native bundle', () => {
     );
   });
 
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  afterAll(remove);
 
   function bundle(platform: string, ...flags: string[]) {
     const out = join(dir, `out${run++}`);

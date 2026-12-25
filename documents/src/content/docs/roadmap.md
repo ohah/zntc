@@ -82,10 +82,6 @@ esbuild → ZNTC, Vite → ZNTC 설정 대응표를 확장합니다. 일부 가�
 
 React Native 에서 Tailwind 클래스(`className`)를 스타일로 변환하는 NativeWind 는 현재 `nativewind/babel` 을 사용자 Babel 플러그인으로 그대로 통과시켜 동작합니다 (`--platform=react-native` 빌드 경로). 1급 지원으로는 ① 레퍼런스 예제 + RN 빌드 E2E 회귀 가드, ② Tailwind CSS 컴파일을 플러그인 API 뒤로 통합 (`global.css` 의 `@tailwind` 디렉티브 → RN 엔트리), ③ `package.json` 에 `nativewind` 가 있으면 RN 프리셋이 자동 배선하는 zero-config 를 예정하고 있습니다. `className` → style 변환을 Babel 없이 ZNTC 트랜스포머에서 직접 수행하는 경로는 이득 실측 후 결정합니다.
 
-#### React Native CLI
-
-React Native 빌드·실행·디버깅은 이미 ZNTC 코어 네이티브 엔진이 수행합니다 (`--platform=react-native`). 추가될 것은 별도 번들러가 아니라 `react-native.config.js` 의 command plugin 진입점 하나입니다 — 이 플러그인만 추가하면 기존 `react-native start` / `react-native bundle` / `react-native run-ios|android` 가 Metro 대신 ZNTC 를 경유합니다 (인자 매핑 + 기존 RN dev server 기동 + 디바이스 실행/디버그 채널 연결). 범용 `zntc` CLI 는 RN 의존성에 오염되지 않도록 이 진입점을 `@zntc/react-native` 에 둡니다.
-
 #### React Native Hermes 타겟 다운레벨
 
 현재 React Native 번들은 항상 ES5 로 다운레벨됩니다. 하지만 최신 Hermes 엔진(현행 RN 동봉 버전)은 class·let/const·arrow·destructuring 등 다수의 ES2015+ 문법을 네이티브로 지원하므로, ES5 일괄 변환은 불필요한 헬퍼·클로저로 번들만 키웁니다. ZNTC 의 엔진 타겟 기능(Hermes 포함, feature 단위 다운레벨)은 이미 구현돼 있으므로, RN preset 이 ES5 고정 대신 RN 이 동봉한 Hermes 버전에 맞춰 필요한 문법만 다운레벨하도록 전환할 예정입니다. Hermes 가 아직 미지원하는 항목(일부 정규식 등)은 그대로 다운레벨을 유지하고, Hermes 비활성(JSC) 앱은 ES5 폴백을 둡니다.

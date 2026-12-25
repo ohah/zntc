@@ -27,6 +27,8 @@
   "files": [
     "dist/",
     "runtime/",
+    "commands.cjs",
+    "commands.d.cts",
     "README.md"
   ],
   "type": "module",
@@ -36,6 +38,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./commands": {
+      "types": "./commands.d.cts",
+      "default": "./commands.cjs"
     },
     "./runtime/zntc-hmr-client.cjs": "./runtime/zntc-hmr-client.cjs"
   },
@@ -53,6 +59,7 @@
     "source-map": "^0.7.4"
   },
   "devDependencies": {
+    "@react-native-community/cli": "20.1.3",
     "@types/node": "^25.5.2",
     "@zntc/server": "workspace:*"
   },

@@ -184,6 +184,37 @@ export default {
 
 이 패턴은 Metro config 를 source of truth 로 두면서 ZNTC dev server 를 붙일 때 유용합니다. ZNTC 는 Metro shape 중 `resolver`, `transformer`, `serializer`, `server`, `watchFolders`, `sourcemapSourcesRoot` 를 읽어 RN bundle input 으로 평탄화합니다. 아직 지원하지 않는 Metro 전용 필드는 경고 후 무시될 수 있습니다.
 
+## `react-native` 명령을 그대로 쓰기
+
+`npx react-native start`, `run-ios`, `run-android` 와 Xcode·Gradle 의 release 빌드가 Metro 대신 ZNTC 를 쓰게 할 수 있습니다. `package.json` 의 스크립트는 바꾸지 않아도 됩니다.
+
+1. `@zntc/core` 와 `@zntc/react-native` 를 개발 의존성으로 설치합니다.
+2. 앱 루트의 `react-native.config.js` 에 명령을 등록합니다. 기존 `start` 와 `bundle` 명령을 대신합니다.
+
+   ```js
+   module.exports = {
+     commands: require("@zntc/react-native/commands"),
+   };
+   ```
+
+3. `ios/.xcode.env` 에 한 줄을 더합니다. 이 줄이 없으면 Xcode 는 등록한 명령을 보지 않고 React Native 의 스크립트로 Metro 를 직접 돌립니다. 모노레포라면 `react-native` 가 실제로 설치된 `node_modules` 를 적으세요.
+
+   ```sh
+   export CLI_PATH="$PROJECT_DIR/../node_modules/react-native/cli.js"
+   ```
+
+4. Gradle 은 고칠 것이 없습니다. `android/app/build.gradle` 에 `cliFile` 이나 `bundleCommand` 를 직접 적어 두었다면 지우세요.
+
+원래 명령의 옵션을 그대로 받습니다. `--entry-file`, `--platform`, `--dev`, `--minify`, `--bundle-output`, `--sourcemap-output`, `--assets-dest`, `--asset-catalog-dest`, `--max-workers`, `--reset-cache`, `--port`, `--host`, `--https` / `--key` / `--cert`, `--watchFolders`, `--sourceExts` 등입니다.
+
+- `--config` 에는 `zntc.config` 파일을 적습니다. `metro.config.js` 를 적으면 경고하고 건너뜁니다. 적지 않으면 앱 루트의 `zntc.config.*` 를 읽습니다.
+- `--transformer`, `--resolver-option` 처럼 Metro 에만 뜻이 있는 옵션은 경고하고 무시합니다.
+- `start` 는 Metro 처럼 같은 네트워크의 기기도 접속할 수 있게 모든 주소로 엽니다. 이 컴퓨터에서만 쓰려면 `--host localhost` 를 주거나 설정에 `server.host` 를 적으세요.
+- 바이트코드 변환과 소스맵 합치기는 Xcode 와 Gradle 이 지금처럼 스스로 합니다. 직접 만든 번들을 바이트코드로 받으려면 `bundle` 에 `--hermes-bytecode` 를 붙이세요.
+- iOS 와 Android 만 만들 수 있습니다.
+
+Metro 로 돌아가려면 `react-native.config.js` 의 `commands` 와 `ios/.xcode.env` 의 `CLI_PATH` 줄을 지우면 됩니다.
+
 ## 기본 빌드 명령
 
 ```bash

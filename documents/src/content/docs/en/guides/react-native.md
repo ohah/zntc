@@ -184,6 +184,37 @@ export default {
 
 This keeps Metro config as the source of truth while attaching ZNTC's dev server. ZNTC reads Metro-shaped `resolver`, `transformer`, `serializer`, `server`, `watchFolders`, and `sourcemapSourcesRoot` fields and flattens them into the RN bundle input. Metro-only fields that are not implemented yet may emit a warning and be ignored.
 
+## Keep the `react-native` commands
+
+`npx react-native start`, `run-ios`, `run-android` and the release builds of Xcode and Gradle can use ZNTC instead of Metro. The scripts in `package.json` stay as they are.
+
+1. Install `@zntc/core` and `@zntc/react-native` as dev dependencies.
+2. Register the commands in `react-native.config.js` in the app root. They replace `start` and `bundle`.
+
+   ```js
+   module.exports = {
+     commands: require("@zntc/react-native/commands"),
+   };
+   ```
+
+3. Add one line to `ios/.xcode.env`. Without it Xcode ignores the registered commands and runs Metro through a script of React Native. In a monorepo, name the `node_modules` that `react-native` is really installed in.
+
+   ```sh
+   export CLI_PATH="$PROJECT_DIR/../node_modules/react-native/cli.js"
+   ```
+
+4. Gradle needs no change. If `android/app/build.gradle` sets `cliFile` or `bundleCommand`, remove them.
+
+The commands take the options of the original ones: `--entry-file`, `--platform`, `--dev`, `--minify`, `--bundle-output`, `--sourcemap-output`, `--assets-dest`, `--asset-catalog-dest`, `--max-workers`, `--reset-cache`, `--port`, `--host`, `--https` / `--key` / `--cert`, `--watchFolders`, `--sourceExts` and so on.
+
+- `--config` names a `zntc.config` file. A `metro.config.js` is skipped with a warning. Without the option, `zntc.config.*` in the app root is read.
+- Options that only mean something to Metro, like `--transformer` or `--resolver-option`, are ignored with a warning.
+- Like Metro, `start` listens on every address, so that devices in the same network can connect. Pass `--host localhost` or set `server.host` in the config to keep it to this machine.
+- Xcode and Gradle still compile the bundle to bytecode and compose the source maps themselves. To get bytecode from a `bundle` you run on your own, add `--hermes-bytecode`.
+- Only iOS and Android bundles are supported.
+
+To go back to Metro, remove `commands` from `react-native.config.js` and the `CLI_PATH` line from `ios/.xcode.env`.
+
 ## Basic build commands
 
 ```bash

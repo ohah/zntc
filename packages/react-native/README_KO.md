@@ -40,7 +40,15 @@ dev server 의 reload / dev-menu broadcast 에는 `@react-native-community/cli-s
 
 ### 기존 React Native CLI 프로젝트에 부착
 
-가장 간단한 경로는 scaffolder 입니다. 기존 RN CLI 앱의 `start` / `bundle:*` 스크립트를 ZNTC 로 교체합니다(Metro fallback 보존):
+`npx react-native start` / `bundle` 과 Gradle 빌드를 ZNTC 로 돌리려면 `react-native.config.js` 에 명령을 등록합니다. Xcode 는 `ios/.xcode.env` 에 `CLI_PATH` 한 줄이 더 필요합니다([가이드](https://ohah.github.io/zntc/guides/react-native/)).
+
+```js
+module.exports = {
+  commands: require('@zntc/react-native/commands'),
+};
+```
+
+스크립트를 바꾸는 가장 간단한 경로는 scaffolder 입니다. 기존 RN CLI 앱의 `start` / `bundle:*` 스크립트를 ZNTC 로 교체합니다(Metro fallback 보존):
 
 ```bash
 npx @zntc/init

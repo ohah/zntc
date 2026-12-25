@@ -476,7 +476,7 @@ ZNTC의 일반 번들러로 이 경계 분리 불가. Remix compiler 클론 필�
 | **프레임워크 통합**      | XL     | 없음      | Next.js/Remix/SvelteKit 어댑터. 각 프레임워크가 번들러를 내장하고 있어 사실상 어댑터 = compiler 클론 (Next는 RSC/라우터/transform, Remix는 loader 경계 분리). 1단계 통합 테스트에서 분리된 배경은 위 "1단계 범위 결정" 참조 |
 | **Vite 호환 모드**       | XL     | 없음      | `vite.config.js` 읽어서 마이그레이션 비용 제로 (장기 목표)                                                                                                                                                                  |
 | **NativeWind 지원**      | L      | 부분 (Babel pass-through) | RN 에서 Tailwind (`className` → style). 현재 `nativewind/babel` 이 custom plugin pass-through 로 동작 (ZNTC native list 제외 — `babel.ts`). 1급 지원·CSS 컴파일 통합·예제·E2E 미공급. 아래 "NativeWind 지원 계획" 참조 |
-| **React Native CLI** | S~M  | 부분 (preset+dev-server 존재, CLI 진입점만 부재) | `react-native.config.js` command plugin 으로 `start`/`bundle` 노출 (빌드는 코어 `.node` 유지, 신규 빌드 경로 아님). 아래 "RN CLI / Chrome CDP 계획" 참조 |
+| ~~**React Native CLI**~~ | ✅ | 완료 | `react-native.config.js` 의 `commands: require('@zntc/react-native/commands')` 로 `start`/`bundle` 이 ZNTC 를 쓴다. 사용법은 `docs/USAGE.md` 의 "React Native CLI 명령" |
 | **Chrome CDP 검증 CLI** | L | 부분 (E2E 내부 전용 + `zntc verify` CLI) | CDP(Playwright, `tests/e2e/`)가 현재 내부 테스트 전용 + `zntc verify --browser` 사용자 CLI 로 일부 승격됨. 추가 디버그 도구로 확장 가능. 아래 계획 참조 |
 | **RN Hermes 타겟 다운레벨** | M | 부분 (엔진 타겟 인프라 ✅, RN preset 미연결) | RN preset 이 `target:'es5'` 하드코딩 (`preset.ts:469`). 엔진 타겟(`compat.zig` `hermes` enum, Phase 16) 은 이미 완성 — Hermes 버전 feature-level 다운레벨로 매핑해 ES5 일괄 변환 bloat 제거 예정. 아래 "RN Hermes 타겟 다운레벨 계획" 참조 |
 
@@ -499,7 +499,7 @@ NativeWind v4 = ① `nativewind/babel` preset (JSX `className` → CSS interop �
 
 | 단계 | 항목 | 난이도 | 선행 | 설명 |
 |---|---|---|---|---|
-| RC-1 | **RN CLI command plugin (argv 어댑터)** | S~M | preset+dev-server ✅ | `@zntc/react-native` 에 `react-native.config.js` 의 `commands` 플러그인 진입점 추가 — `bundle`/`start` argv → 기존 `buildRnBundleOptions` (config 변환) → 코어 `.node` `build()`/`watch()`, `start` 는 기존 `src/dev-server/serve.ts` 기동. **빌드 코드 재구현 없음** (코어 `.node` 가 이미 RN 빌드 수행). 사용자는 플러그인만 추가 → 기존 `npx react-native start/bundle` 이 그대로 ZNTC 경유. 코어 `zntc` CLI 는 RN deps 미오염(경계 유지) |
+| ~~RC-1~~ | **RN CLI command plugin** ✅ | S~M | preset+dev-server ✅ | `packages/react-native/commands.cjs` 가 `react-native start`/`bundle` 의 옵션을 `zntc` CLI 옵션으로 바꿔 실행한다. 설정 파일·`.env`·재시작을 CLI 와 똑같이 처리하려고 빌드 함수를 직접 부르지 않는다. Gradle 은 그대로, Xcode 는 `ios/.xcode.env` 의 `CLI_PATH` 한 줄로 이 명령을 쓴다 |
 | CD-1 | **CDP 번들 검증 CLI 확장** | M | `zntc verify --browser` ✅ | 현재 verify 는 console error/uncaught/sourcemap 해석을 종료코드+JSON 으로 리포트. 추가 디버그 도구 (네트워크 캡처, 스냅샷 등) 로 점진 확장 가능. Playwright 의존은 항상 선택적(optionalDependency) |
 
 **범위 결정**: 두 항목 모두 **신규 스택 도입이 아니라 이미 있는 것(RN preset / dev-server / Playwright-CDP)의 사용자 노출**이라 측정 리스크가 낮다. RC-1 은 당초 "L / RN CLI 호환 구현" 으로 무겁게 잡혔으나, 실측 결과 빌드는 코어 `.node` 가 100% 수행하고 `buildRnBundleOptions`(config 변환)·`dev-server/serve.ts` 가 이미 존재 → **argv 어댑터 + command plugin 진입점 한 개(S~M)** 로 재평가. RN deps(`cli-server-api` 등) 가 코어로 새지 않도록 진입점은 `@zntc/react-native` 에 두는 게 핵심(코어 `zntc` 는 범용 유지). CD-1(CDP CLI)은 RN 과 독립이라 병렬 가능. 우선순위는 1~2단계(안정성/CSS) 뒤, 3단계 생태계 — RN 트랙(NativeWind·RC)과 에이전트/툴링 트랙(CD)으로 갈래. Playwright 는 항상 optionalDependency 로만 (코어 의존 금지).

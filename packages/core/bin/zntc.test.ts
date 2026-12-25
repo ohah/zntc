@@ -19,6 +19,7 @@ import '../test/cli/config-typo';
 import '../test/cli/workspace';
 import '../test/cli/react-native-bundle';
 import '../test/cli/react-native-output';
+import '../test/cli/react-native-commands';
 import '../test/cli/react-native-dev-input';
 import '../test/cli/react-native-dev';
 import '../test/cli/react-native-flag-matrix';

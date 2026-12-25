@@ -40,7 +40,15 @@ bun add -D @babel/core @react-native/babel-preset metro-resolver react-native
 
 ### Attaching to an existing React Native CLI project
 
-The simplest path is the scaffolder, which rewrites the `start` / `bundle:*` scripts of an existing RN CLI app to use ZNTC (Metro fallback is preserved):
+To run `npx react-native start` / `bundle` and Gradle builds with ZNTC, register its commands in `react-native.config.js`. Xcode needs one more line, `CLI_PATH` in `ios/.xcode.env` ([guide](https://ohah.github.io/zntc/en/guides/react-native/)).
+
+```js
+module.exports = {
+  commands: require('@zntc/react-native/commands'),
+};
+```
+
+To change the scripts instead, the simplest path is the scaffolder, which rewrites the `start` / `bundle:*` scripts of an existing RN CLI app to use ZNTC (Metro fallback is preserved):
 
 ```bash
 npx @zntc/init
