@@ -1885,6 +1885,8 @@ test "#4819: CJS lexical conflicts keep distinct wrapper parameter SymbolIds" {
     const current_semantic = module.semantic orelse return error.TestUnexpectedResult;
     const mutable_scope_maps = @constCast(current_semantic.scope_maps);
     mutable_scope_maps[@backingInt(wrapper_scope)].putAssumeCapacity("exports", @backingInt(module_id));
+    // A module that is registered already is left alone. The next registration has to notice.
+    module.cjs_wrapper_registration = null;
     try std.testing.expectError(error.CjsWrapperParameterScopeMismatch, graph_finalize.registerWrapperSymbols(r.graph));
 }
 
