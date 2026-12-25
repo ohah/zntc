@@ -207,6 +207,22 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
   `"lru-cache-5": "npm:lru-cache@5.1.1"`처럼 다른 이름으로 함께 둔다.
 - 무엇을 만들고 어떻게 실행하고 무엇을 맞다고 보는지는 `scripts/compare-packages/check.mjs`에 있다. 다른 번들러를 잴 때도 이 파일을 쓴다.
 
+## 저장을 되풀이하는 비교
+
+`watch()`로 다시 만든 결과가 처음부터 새로 만든 결과와 같은지 본다. 작은 프로젝트를 무작위로 만들고, 값과 export와 import와 파일을 바꾸고 지우고,
+`package.json`과 `tsconfig.json`도 고치면서 저장할 때마다 두 결과를 비교한다. 글자가 다르면 둘을 실행해서 출력까지 비교한다. 기본 테스트에는
+들어 있지 않으니 릴리스 전에 직접 실행한다.
+
+```bash
+node scripts/compare-rebuilds.mjs                       # 아홉 가지 방식, 방식마다 프로젝트 6개를 14번씩 저장
+node scripts/compare-rebuilds.mjs --modes dev --seed 7 --projects 1 --keep /tmp/out   # 하나만 다시 만들어 들여다보기
+node scripts/compare-rebuilds.mjs --against <이전 버전의 @zntc/core 폴더>             # 이전 버전은 맞고 지금은 틀린 것만 세기
+```
+
+`--seed`가 같으면 프로젝트와 고치는 순서가 늘 같다. 방식마다 한 줄을 쓰고, 새로 틀린 것이 있으면 종료 코드가 1이다.
+이미 알고 있는 실패는 이유와 함께 `scripts/compare-rebuilds.json`에 적어 둔다. 적어 둔 것이 이제 맞아도 종료 코드가 1이니 그때 지운다. 새로 만드는 것부터 실패하는
+프로젝트는 비교할 것이 없어서 세지 않는다. 먼저 `packages/core`를 빌드해야 하고, 다른 애드온은 `--addon`과 `--against-addon`으로 고른다.
+
 ## iOS 시뮬레이터 스모크
 
 React Native 앱이 실제 기기 환경에서 도는지 확인한다. 기본 테스트와 CI에는 들어 있지 않고, macOS와 Xcode가 있을 때 직접 실행한다.
@@ -267,6 +283,7 @@ node scripts/bench-rn.mjs --out <결과 폴더> \
 - 재는 것: 개발 서버를 켜서 첫 번들을 받기까지(빈 캐시, 남아 있는 캐시), 저장에서 갱신 메시지까지, 서버와 작업 프로세스의 메모리,
   릴리스 번들의 시간과 JavaScript, Hermes 바이트코드, 소스맵 크기.
 - 앱에 설치된 번들러만 잰다. 아무것도 내려받지 않는다. Re.Pack 개발 서버는 앱에서 `@react-native/community-cli-plugin`이 보여야 켜진다.
+  이 저장소의 예제에서는 보이지 않으므로, 예제를 복사해서 그 패키지를 `node_modules/@react-native`에 연결하고 잰다.
 - 한 바퀴마다 순서를 뒤집고, 첫 바퀴는 버린다. 중앙값과 가장 낮은 값, 가장 높은 값을 적는다(`--runs`, 기본 5번).
 - 캐시는 임시 폴더에 두므로 평소에 쓰는 Metro 캐시는 건드리지 않는다.
 - 부하가 코어 수의 4분의 1을 넘으면 시작하지 않는다(`--max-load`). 잴 때마다 다른 작업이 코어를 15% 넘게 쓰면 기다리고(`--max-busy`),

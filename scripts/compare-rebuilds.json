@@ -1,0 +1,22 @@
+{
+  "known": [
+    {
+      "mode": "splitting",
+      "project": 5,
+      "save": 2,
+      "reason": "A file whose require() is gone stays wrapped after the save, a new build does not wrap it."
+    },
+    {
+      "mode": "splitting+minify",
+      "project": 5,
+      "save": 2,
+      "reason": "A file whose require() is gone stays wrapped after the save, a new build does not wrap it."
+    },
+    {
+      "mode": "preserveModules",
+      "project": 5,
+      "save": 2,
+      "reason": "A file whose require() is gone stays wrapped after the save, a new build does not wrap it."
+    }
+  ]
+}
