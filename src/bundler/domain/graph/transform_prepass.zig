@@ -19183,7 +19183,7 @@ fn cloneGenericPrepassSemantic(
 ) !ModuleSemanticData {
     var editor = try source.beginEdit(allocator, @constCast(ast));
     var result = source.*;
-    result.applyEdit(try editor.finish());
+    result.applyEdit(try editor.finishTrusted());
     result.class_self_symbol_map = try source.class_self_symbol_map.clone(allocator);
     result.exported_names = try source.exported_names.clone(allocator);
     result.unresolved_references = try source.unresolved_references.clone(allocator);

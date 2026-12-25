@@ -6281,7 +6281,7 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
             try reanchorDetachedDeclarations(self, editor, &live);
         }
     }
-    const result = editor.finish() catch |err| return editError(err);
+    const result = editor.finishTrusted() catch |err| return editError(err);
     editor.deinit();
     self.semantic_editor = null;
     self.tracked_runtime_helper_refs.clearRetainingCapacity();

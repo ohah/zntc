@@ -123,23 +123,10 @@ pub const SemanticEditor = struct {
         errdefer self.deinit();
         try self.symbols.appendSlice(allocator, symbols);
         try self.scopes.appendSlice(allocator, scopes);
-        for (scope_maps) |source_map| {
-            var map: std.StringHashMapUnmanaged(usize) = .empty;
-            errdefer map.deinit(allocator);
-            var iter = source_map.iterator();
-            while (iter.next()) |entry| {
-                try map.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
-            }
-            try self.scope_maps.append(allocator, map);
-        }
-        var owner_iter = scope_owner_map.iterator();
-        while (owner_iter.next()) |entry| {
-            try self.scope_owner_map.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
-        }
-        var helper_iter = helper_scope_map.iterator();
-        while (helper_iter.next()) |entry| {
-            try self.helper_scope_map.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
-        }
+        try self.scope_maps.ensureTotalCapacity(allocator, scope_maps.len);
+        for (scope_maps) |source_map| self.scope_maps.appendAssumeCapacity(try source_map.clone(allocator));
+        self.scope_owner_map = try scope_owner_map.clone(allocator);
+        self.helper_scope_map = try helper_scope_map.clone(allocator);
         try self.references.appendSlice(allocator, references);
         try self.symbol_ids.appendSlice(allocator, symbol_ids);
         return self;
@@ -160,7 +147,20 @@ pub const SemanticEditor = struct {
         self.scope_history.deinit(self.allocator);
     }
 
+    /// An edit that may be refused needs the checks in every build.
     pub fn finish(self: *SemanticEditor) Error!Result {
+        try self.validate();
+        return self.take();
+    }
+
+    /// An edit that has to succeed. What the checks find in it is a fault of the compiler, and
+    /// builds with safety look for those.
+    pub fn finishTrusted(self: *SemanticEditor) Error!Result {
+        if (std.debug.runtime_safety) try self.validate();
+        return self.take();
+    }
+
+    fn validate(self: *SemanticEditor) Error!void {
         // Every reachable source import expression must retain its actual use
         // scope. Expression provenance is never inferred from scope ownership.
         const reachable = try @import("../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast);
@@ -183,6 +183,9 @@ pub const SemanticEditor = struct {
                 if (!self.visibleFrom(ref.symbol_id, ref.scope_id)) return error.InvalidScope;
             }
         }
+    }
+
+    fn take(self: *SemanticEditor) Error!Result {
         // Generated owner child carriers can follow the last identifier in
         // the AST. Publish their actual domain as null slots too, so cached
         // History edges share the same bound as this graph's dense ID table.
