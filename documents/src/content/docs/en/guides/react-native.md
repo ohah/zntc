@@ -230,7 +230,8 @@ react-native → browser → module → main
 | `--source-map-url <url>` | Value for the trailing `//# sourceMappingURL` (default: the source map file name) |
 | `--sourcemap-sources-root <dir>` | Source map `sourceRoot` (same meaning as `--source-root`) |
 | `--sourcemap-use-absolute-path` | Use absolute paths for sources in the source map |
-| `--assets-dest <dir>` | Destination for copied assets (images/fonts) — in production (not `--dev`) builds the asset loader copies there (iOS 1x/2x/3x, Android `res/`) |
+| `--assets-dest <dir>` | Where assets (images, fonts and so on) are copied, under the names and folders Metro uses. iOS gets the 1x/2x/3x files, or the next larger one if there is none of them. Android gets `drawable-*` / `raw` folders. `--dev` builds copy them too |
+| `--asset-catalog-dest <dir>` | Puts the iOS images into `<dir>/RNAssets.xcassets` as imagesets. The folder has to exist, and the imagesets of an earlier build are removed. Other assets still go to `--assets-dest` |
 | `--bundle-encoding <utf8\|utf16le\|ascii>` | Bundle file encoding (default `utf-8`) |
 | `--reset-cache` | Invalidate the cache on startup |
 | `--max-workers <n>` | Parallel worker count — alias of `--jobs` |
@@ -241,11 +242,10 @@ react-native → browser → module → main
 
 ### Compatibility flags accepted but ignored
 
-The parser accepts these so a `react-native bundle` invocation drops in as-is. They map to Metro stages (asset catalog post-processing, Hermes transform profile selection, Babel transformer arguments) that don't apply to ZNTC's graph bundler model. A stderr warning is emitted on use.
+The parser accepts these so a `react-native bundle` invocation drops in as-is. They map to Metro stages (Hermes transform profile selection, Babel transformer arguments) that don't apply to ZNTC's graph bundler model. A stderr warning is emitted on use.
 
 | Metro flag | Why it's ignored |
 |---|---|
-| `--asset-catalog-dest <dir>` | iOS asset catalog post-processing is a separate step that ZNTC's bundler doesn't perform |
 | `--unstable-transform-profile <name>` | Hermes transform profile — ZNTC auto-applies the Hermes matrix when `--platform=react-native` is set |
 | `--transform-option key=value` | Metro's Babel transformer arguments — Babel itself is no longer a dependency. Customize transforms via `compiler` or plugins in `zntc.config.ts` |
 | `--resolver-option key=value` | Metro graph-bundler-only resolver arguments — express your intent via ZNTC's resolver options (`resolveExtensions` / `mainFields` / `conditions` / `alias` / `fallback`) |

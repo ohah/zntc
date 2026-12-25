@@ -142,7 +142,8 @@ Options:
 | `--bundle-output=<path>` | Bundle output path (same as `-o`; fallback when `-o` not given) |
 | `--sourcemap-output=<path>` | Source map output path (implies sourcemap when set) |
 | `--source-map-url=<url>` | Value for `//# sourceMappingURL` |
-| `--assets-dest=<dir>` | Asset copy destination in production builds (iOS 1x/2x/3x, Android `res/`) |
+| `--assets-dest=<dir>` | Asset copy destination (iOS 1x/2x/3x, Android `res/`) |
+| `--asset-catalog-dest=<dir>` | Folder with the `RNAssets.xcassets` to put iOS images in |
 | `--bundle-encoding=<utf8\|utf16le\|ascii>` | Bundle file encoding (default `utf-8`) |
 | `--reset-cache` | Invalidate the cache on startup |
 | `--max-workers=<n>` | Parallel worker count — alias of `--jobs` |
@@ -150,7 +151,7 @@ Options:
 | `--watchFolders=<a,b>` / `--sourceExts=<a,b>` | Metro camelCase forms — forwarded to the RN preset (distinct from `--watch-folder`) |
 | `--sourcemap-sources-root=<dir>` / `--sourcemap-use-absolute-path` / `--no-interactive` | Metro compat options |
 
-These four are accepted for compatibility but ignored at runtime (stderr warning): `--asset-catalog-dest=<dir>` / `--unstable-transform-profile=<name>` / `--transform-option=<k=v>` / `--resolver-option=<k=v>`. Rationale and the recommended replacements live in the [React Native guide — compatibility flags accepted but ignored](/zntc/en/guides/react-native/#compatibility-flags-accepted-but-ignored).
+These three are accepted for compatibility but ignored at runtime (stderr warning): `--unstable-transform-profile=<name>` / `--transform-option=<k=v>` / `--resolver-option=<k=v>`. Rationale and the recommended replacements live in the [React Native guide — compatibility flags accepted but ignored](/zntc/en/guides/react-native/#compatibility-flags-accepted-but-ignored).
 
 Full table + behavior: [React Native guide](/zntc/en/guides/react-native/#metro--react-native-bundle-compatibility-flags)
 

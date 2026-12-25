@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +17,8 @@ import {
   getAndroidDrawableFolder,
   getAndroidResourceIdentifier,
   IOS_SCALES,
+  planRnAssets,
+  withoutRegisteredAssets,
 } from './rn-asset-copy.mjs';
 
 let dir: string;
@@ -111,6 +121,68 @@ describe('copyRnAssets — iOS', () => {
     expect(existsSync(join(dest, 'assets/src/assets/logo@4x.png'))).toBe(false);
   });
 
+  test.each([
+    [[4], 4],
+    [[4, 5], 4],
+    [[1, 4], 1],
+  ])('scales %p ship %p without a native one', (scales, expected) => {
+    const assets = [
+      {
+        name: 'logo',
+        type: 'png',
+        scales,
+        httpServerLocation: '/assets/src',
+        fileSystemLocation: dir,
+      },
+    ];
+    const suffix = expected === 1 ? '' : `@${expected}x`;
+    expect(planRnAssets({ assetsDest: dest, rnPlatform: 'ios', assets })).toEqual([
+      {
+        source: join(dir, `logo${suffix}.png`),
+        root: dest,
+        dest: join(dest, `assets/src/logo${suffix}.png`),
+      },
+    ]);
+  });
+
+  test('images go to the asset catalog, other files next to the bundle', async () => {
+    for (const name of ['logo.png', 'logo@2x.png', 'only4@4x.jpg', 'sound.mp3']) {
+      writeFileSync(join(dir, name), name);
+    }
+    const catalog = join(dest, 'RNAssets.xcassets');
+    mkdirSync(catalog);
+    const at = { httpServerLocation: '/assets/src', fileSystemLocation: dir };
+    const options = {
+      assetsDest: join(dest, 'app'),
+      assetCatalogDest: dest,
+      rnPlatform: 'ios',
+      assets: [
+        { ...at, name: 'logo', type: 'png', scales: [1, 2] },
+        { ...at, name: 'only4', type: 'jpg', scales: [4] },
+        { ...at, name: 'sound', type: 'mp3', scales: [1] },
+      ],
+    };
+    await copyRnAssets(options);
+
+    expect(readdirSync(catalog).sort()).toEqual(['src_logo.imageset', 'src_only4.imageset']);
+    const set = join(catalog, 'src_logo.imageset');
+    const { images } = JSON.parse(readFileSync(join(set, 'Contents.json'), 'utf8'));
+    expect(images).toEqual([
+      { filename: 'src_logo.png', idiom: 'universal', scale: '1x' },
+      { filename: 'src_logo@2x.png', idiom: 'universal', scale: '2x' },
+    ]);
+    expect(readFileSync(join(set, 'src_logo@2x.png'), 'utf8')).toBe('logo@2x.png');
+    // A catalog has no 4x, so the file becomes the 3x one.
+    expect(readdirSync(join(catalog, 'src_only4.imageset')).sort()).toEqual([
+      'Contents.json',
+      'src_only4@3x.jpg',
+    ]);
+    expect(readdirSync(join(dest, 'app/assets/src'))).toEqual(['sound.mp3']);
+
+    rmSync(catalog, { recursive: true });
+    await expect(copyRnAssets(options)).rejects.toThrow('asset catalog not found');
+  });
+
   test('등록된 asset 없음 — 0 반환', async () => {
     expect(
       await copyRnAssets({
@@ -178,6 +250,36 @@ describe('copyRnAssets — Android', () => {
     const xml = readFileSync(join(dest, 'raw/keep.xml'), 'utf-8');
     expect(xml).toContain('@raw/fonts_icomoon');
   });
+});
+
+test('withoutRegisteredAssets drops the hashed copies of registered assets only', () => {
+  const assets = [
+    {
+      name: 'my-logo',
+      type: 'png',
+      scales: [1, 2],
+      httpServerLocation: '',
+      fileSystemLocation: '',
+    },
+  ];
+  const paths = [
+    'out/main.jsbundle',
+    'out/main.jsbundle.map',
+    'out/my-logo-0123abcd.png',
+    'out/my-logo@2x-0123abcd.png',
+    'out/other-0123abcd.png',
+    'out/my-logo.png',
+  ];
+  const kept = withoutRegisteredAssets(
+    paths.map((path) => ({ path })),
+    assets,
+  );
+  expect(kept.map(({ path }: { path: string }) => path)).toEqual([
+    'out/main.jsbundle',
+    'out/main.jsbundle.map',
+    'out/other-0123abcd.png',
+    'out/my-logo.png',
+  ]);
 });
 
 describe('copyRnAssets — guards', () => {

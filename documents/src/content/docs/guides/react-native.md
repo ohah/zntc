@@ -230,7 +230,8 @@ react-native → browser → module → main
 | `--source-map-url <url>` | 번들 끝의 `//# sourceMappingURL` 값 (기본: 소스맵 파일명) |
 | `--sourcemap-sources-root <dir>` | 소스맵의 `sourceRoot` (`--source-root` 와 동일 의미) |
 | `--sourcemap-use-absolute-path` | 소스맵 내 source 경로를 절대 경로로 |
-| `--assets-dest <dir>` | 이미지/폰트 등 asset 복사 대상 — production (`--dev` 아님) 빌드에서 asset 로더가 해당 디렉토리로 복사 (iOS 는 1x/2x/3x, Android 는 `res/`) |
+| `--assets-dest <dir>` | 이미지/폰트 등 asset 을 Metro 와 같은 이름과 폴더로 복사할 곳. iOS 는 1x/2x/3x 파일을 (하나도 없으면 가장 가까운 큰 파일을), Android 는 `drawable-*` / `raw` 폴더에 넣습니다. `--dev` 빌드에서도 복사합니다 |
+| `--asset-catalog-dest <dir>` | iOS 이미지를 `<dir>/RNAssets.xcassets` 에 imageset 으로 넣습니다. 이 폴더는 미리 있어야 하고, 이전 빌드의 imageset 은 지웁니다. 이미지가 아닌 asset 은 `--assets-dest` 로 갑니다 |
 | `--bundle-encoding <utf8\|utf16le\|ascii>` | 번들 파일 인코딩 (기본 `utf-8`) |
 | `--reset-cache` | 시작 시 캐시 무효화 |
 | `--max-workers <n>` | 병렬 워커 수 — `--jobs` 의 alias |
@@ -241,11 +242,10 @@ react-native → browser → module → main
 
 ### 받기만 하고 무시되는 호환 flag
 
-`react-native bundle` 호출을 dropin 으로 받기 위해 parser 가 받기만 하고 무시합니다. ZNTC 의 graph bundler 모델과 의미가 맞지 않거나 Metro 의 별도 단계 (asset catalog 후처리, Hermes transform profile 선택, Babel transformer 인자 주입) 가 필요한 옵션입니다. 호출 시 stderr 에 경고가 출력됩니다.
+`react-native bundle` 호출을 dropin 으로 받기 위해 parser 가 받기만 하고 무시합니다. ZNTC 의 graph bundler 모델과 의미가 맞지 않거나 Metro 의 별도 단계 (Hermes transform profile 선택, Babel transformer 인자 주입) 가 필요한 옵션입니다. 호출 시 stderr 에 경고가 출력됩니다.
 
 | Metro flag | 무시되는 이유 |
 |---|---|
-| `--asset-catalog-dest <dir>` | iOS asset catalog 후처리는 별도 단계로 ZNTC bundler 에서 수행하지 않음 |
 | `--unstable-transform-profile <name>` | Hermes transform profile — ZNTC 는 `--platform=react-native` 시 Hermes 매트릭스 자동 적용 |
 | `--transform-option key=value` | Metro 의 Babel transformer 인자 — Babel 자체 의존 제거됨. 트랜스폼 커스터마이징은 `zntc.config.ts` 의 `compiler` / plugin |
 | `--resolver-option key=value` | Metro graph-bundler 전용 resolver 인자 — ZNTC resolver 옵션 (`resolveExtensions` / `mainFields` / `conditions` / `alias` / `fallback`) 로 표현 |

@@ -20,7 +20,7 @@ import {
   matchFlagFromRegistry,
   normalizeFallback,
 } from './cli-flags.mjs';
-import { planRnAssets } from './rn-asset-copy.mjs';
+import { cleanAssetCatalog, planRnAssets, withoutRegisteredAssets } from './rn-asset-copy.mjs';
 import {
   buildRnBundleExtra,
   buildRnBundleOverride,
@@ -1037,18 +1037,11 @@ async function loadRnModule() {
 }
 
 /**
- * RN CLI 호환 미지원 영역 — 사용자가 `--asset-catalog-dest` 등을 지정해도 zntc 가
- * 처리 못 함을 한 줄 stderr 로 알림. silent drop 방지 (#2605 audit P0).
- *
- * graph-bundler 전용 + production asset 영역은 후속 PR (P0#2 — asset 복사) 에서
- * 흡수 예정. 현재는 경고만.
+ * RN CLI 호환 미지원 영역 — graph-bundler 전용 옵션을 지정해도 zntc 가 처리 못 함을
+ * 한 줄 stderr 로 알림. silent drop 방지 (#2605 audit P0).
  */
 function warnRnBundleUnsupported(opts) {
-  // `--asset-catalog-dest` 는 iOS Images.xcassets — Xcode catalog 별도 작업이라
-  // 본 스코프 외. graph-bundler 전용 (`transform-option` / `resolver-option`) 도
-  // 미지원.
   const map = {
-    assetCatalogDest: '--asset-catalog-dest',
     unstableTransformProfile: '--unstable-transform-profile',
     transformOptions: '--transform-option',
     resolverOptions: '--resolver-option',
@@ -1119,11 +1112,17 @@ async function runRnBundle(opts, config) {
     }),
   });
 
-  printResultDiagnostics(result, opts.logLevel);
+  // React Native has cycles of its own that no app can break, and Xcode lists every warning.
+  const warnings = result.warnings.filter(
+    ({ code, location }) =>
+      code !== 'circular_dependency' || !/[\\/]node_modules[\\/]/.test(location?.file ?? ''),
+  );
+  printResultDiagnostics({ errors: result.errors, warnings }, opts.logLevel);
 
   // Publish the RN bundle, map and registered assets as one checked layout.
   if (!result.hasErrors && result.errors.length === 0) {
-    const files = outfile ? [...result.outputFiles] : [];
+    const registered = result.rnAssetMetadata ?? [];
+    const files = outfile ? withoutRegisteredAssets(result.outputFiles, registered) : [];
     let mapFile;
     if (callerWrite && files.length) {
       const mapPath = opts.sourcemapOutput
@@ -1149,8 +1148,15 @@ async function runRnBundle(opts, config) {
         contents: Buffer.from(bundleCode, opts.bundleEncoding ?? 'utf-8'),
       };
     }
-    const assetsDest = !opts.devMode && opts.assetsDest ? resolve(opts.assetsDest) : undefined;
-    const assets = planRnAssets({ assetsDest, rnPlatform, assets: result.rnAssetMetadata ?? [] });
+    const assetsDest = opts.assetsDest ? resolve(opts.assetsDest) : undefined;
+    const { assetCatalogDest } = opts;
+    const assets = planRnAssets({ assetsDest, assetCatalogDest, rnPlatform, assets: registered });
+    if (outfile && !assetsDest && registered.length > 0 && opts.logLevel !== 'silent') {
+      console.error(
+        `warning: the bundle uses ${registered.length} asset(s). Pass --assets-dest to copy them`,
+      );
+    }
+    if (assetsDest && assetCatalogDest && rnPlatform === 'ios') cleanAssetCatalog(assetCatalogDest);
     writeOutputArtifacts(
       files,
       { ...opts, outfile },

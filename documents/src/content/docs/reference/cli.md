@@ -129,7 +129,8 @@ Options:
 | `--bundle-output=<path>` | 번들 출력 경로 (`-o` 와 동일, `-o` 미지정 시 fallback) |
 | `--sourcemap-output=<path>` | 소스맵 출력 경로 (지정 시 sourcemap 자동 활성) |
 | `--source-map-url=<url>` | `//# sourceMappingURL` 값 |
-| `--assets-dest=<dir>` | production 빌드의 asset 복사 대상 (iOS 1x/2x/3x, Android `res/`) |
+| `--assets-dest=<dir>` | asset 복사 대상 (iOS 1x/2x/3x, Android `res/`) |
+| `--asset-catalog-dest=<dir>` | iOS 이미지를 넣을 `RNAssets.xcassets` 가 있는 폴더 |
 | `--bundle-encoding=<utf8\|utf16le\|ascii>` | 번들 파일 인코딩 (기본 `utf-8`) |
 | `--reset-cache` | 시작 시 캐시 무효화 |
 | `--max-workers=<n>` | 병렬 워커 수 — `--jobs` alias |
@@ -137,7 +138,7 @@ Options:
 | `--watchFolders=<a,b>` / `--sourceExts=<a,b>` | Metro camelCase 형 — RN preset 으로 전달 (`--watch-folder` 와 별개) |
 | `--sourcemap-sources-root=<dir>` / `--sourcemap-use-absolute-path` / `--no-interactive` | Metro 호환 옵션 |
 
-다음 4개는 호환을 위해 받기만 하고 실제로는 무시됩니다 (stderr 경고 출력): `--asset-catalog-dest=<dir>` / `--unstable-transform-profile=<name>` / `--transform-option=<k=v>` / `--resolver-option=<k=v>`. 이유와 권장 대체는 [React Native 가이드 — 받기만 하고 무시되는 호환 flag](/zntc/guides/react-native/#받기만-하고-무시되는-호환-flag) 참조.
+다음 3개는 호환을 위해 받기만 하고 실제로는 무시됩니다 (stderr 경고 출력): `--unstable-transform-profile=<name>` / `--transform-option=<k=v>` / `--resolver-option=<k=v>`. 이유와 권장 대체는 [React Native 가이드 — 받기만 하고 무시되는 호환 flag](/zntc/guides/react-native/#받기만-하고-무시되는-호환-flag) 참조.
 
 전체 표 + 동작 설명: [React Native 가이드](/zntc/guides/react-native/#metro--react-native-bundle-호환-옵션)
 
