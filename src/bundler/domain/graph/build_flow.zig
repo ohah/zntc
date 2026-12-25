@@ -183,7 +183,9 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
     try linkExecutionRoots(self, entry_points, inject_indices.items, runtime_indices.items, run_before_main_indices.items);
     discover_scope.end();
 
-    try finalizeGraph(self, entry_points);
+    // Every module was parsed for this build.
+    const outdated = try finalizeGraph(self, entry_points);
+    std.debug.assert(outdated.len == 0);
 }
 
 /// 현재 pending(=spawned_up_to..modules.count()) 비-ready 모듈을 ~parallelism*4 청크의
@@ -917,7 +919,7 @@ fn collectRnAssetMetadata(self: *ModuleGraph) !void {
     }
 }
 
-fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
+fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) ![]const usize {
     self.keeps_appended_modules = true;
     defer self.keeps_appended_modules = false;
     // Modules appended by the last link were never finalized: they are not wrapped as
@@ -930,15 +932,46 @@ fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) 
         const module = self.modules.at(index);
         kind.* = .{ .wrap = module.wrap_kind, .exports = module.exports_kind };
     }
-    try finalizeGraph(self, entry_points);
+    const outdated = try finalizeGraph(self, entry_points);
     for (kinds, first..) |kind, index| {
         const module = self.modules.at(index);
         module.wrap_kind = kind.wrap;
         module.exports_kind = kind.exports;
     }
+    return outdated;
 }
 
-fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
+/// Finalizes a graph with modules of earlier builds. Returns the paths of those that had to be
+/// parsed again, because they do not have the wrapper of the earlier build any more.
+fn finalizeReused(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8, comptime finalize: anytype) !std.ArrayListUnmanaged([]const u8) {
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer paths.deinit(self.allocator);
+    while (true) {
+        const outdated: []const usize = try finalize(self, entry_points);
+        defer self.allocator.free(outdated);
+        if (outdated.len == 0) return paths;
+        var linked = try collectLinkedConsumers(self, outdated);
+        defer linked.deinit(self.allocator);
+        for ([_][]const usize{ outdated, linked.items }) |indices| for (indices) |index| {
+            reparseChangedModulePreserveEdges(self, io, index);
+            try paths.append(self.allocator, self.modules.at(index).path);
+        };
+        self.suppress_edge_link = true;
+        defer self.suppress_edge_link = false;
+        for ([_][]const usize{ outdated, linked.items }) |indices| for (indices) |index| {
+            const module = self.modules.at(index);
+            if (module.is_disabled or module.is_external) continue;
+            try graph_resolve_imports.resolveModuleImports(self, io, ModuleIndex.fromUsize(index));
+        };
+        self.exec_counter = 0;
+        self.cycle_counter = 0;
+        self.wrap_kinds_finalized = false;
+    }
+}
+
+/// Returns the modules that were used with another wrapper before. The caller owns the list. When
+/// it is not empty, the graph is not finalized: parse them again and start over.
+fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) ![]const usize {
     var scope = profile.begin(.graph_finalize);
     defer scope.end();
 
@@ -953,7 +986,7 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     try collectRnAssetMetadata(self);
 
     const count = self.modules.count();
-    if (count == 0) return;
+    if (count == 0) return &.{};
 
     var visited = try std.DynamicBitSet.initEmpty(self.allocator, count);
     defer visited.deinit();
@@ -1050,6 +1083,12 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     // static cycle 멤버 marking 은 별도 pass (#2211).
     try graph_cycles.markViaDynamic(self, entry_indices.items);
 
+    const earlier = try self.allocator.alloc(types.WrapKind, count);
+    defer self.allocator.free(earlier);
+    for (earlier, 0..) |*wrap, index| {
+        const module = self.modules.at(index);
+        wrap.* = if (module.parsed_kinds != null) module.wrap_kind else .none;
+    }
     @import("../emission/runtime/native_async_module_plan.zig").restore(self);
     // Every completed DFS popped its entire stack. Reuse those bits for
     // per-importer dependency order during promotion.
@@ -1069,6 +1108,14 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     try keepNativeAsyncModuleFactorySynchronous(self);
     try keepLexicalTdzSynchronous(self);
     try keepLegacyNameSynchronous(self);
+    // The names of the wrapper and the calls it needs are part of the module by now.
+    var outdated: std.ArrayListUnmanaged(usize) = .empty;
+    errdefer outdated.deinit(self.allocator);
+    const finalized = if (self.keeps_appended_modules) @min(self.numbered_modules, count) else count;
+    for (earlier[0..finalized], 0..) |wrap, index| {
+        if (wrap != .none and wrap != self.modules.at(index).wrap_kind) try outdated.append(self.allocator, index);
+    }
+    if (outdated.items.len > 0) return outdated.toOwnedSlice(self.allocator);
     try graph_finalize.registerWrapperSymbols(self);
     try captureTlaReadinessAll(self);
     self.pm_default_builtin = try @import("../emission/runtime/pm_default_builtin.zig").capture(self);
@@ -1080,6 +1127,7 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     self.lexical_tdz_builtin = try @import("../linking/lexical_initialization_builtin.zig").capture(self);
     self.legacy_name_builtin = try @import("../linking/lexical_initialization_builtin.zig").captureNames(self);
     checkSelfReExport(self);
+    return &.{};
 }
 
 /// Self-cycle named re-export 진단. alias/onResolve가 source를 자기 자신으로
@@ -1537,13 +1585,14 @@ pub fn buildIncremental(
 
     discover_scope.end();
 
-    try finalizeGraph(self, entry_points);
+    var rewrapped = try finalizeReused(self, io, entry_points, finalizeGraph);
+    defer rewrapped.deinit(self.allocator);
 
     // renumber(finalizeGraph 내부) 가 path_to_module 을 post-renumber 인덱스로 갱신하므로
     // 다시 읽은 모듈과 신규 emit chunk 모듈을 *여기서* path→인덱스로 조회한다.
     var reparsed: std.ArrayListUnmanaged(types.ModuleIndex) = .empty;
     errdefer reparsed.deinit(self.allocator);
-    for ([_][]const []const u8{ reparsed_paths.items, emit_new_paths.items }) |paths| for (paths) |p| {
+    for ([_][]const []const u8{ reparsed_paths.items, emit_new_paths.items, rewrapped.items }) |paths| for (paths) |p| {
         if (self.path_to_module.get(p)) |idx| try reparsed.append(self.allocator, idx);
     };
 
@@ -1696,8 +1745,15 @@ pub fn buildIncrementalPreserved(
         self.topology_preserved_hits += 1;
         // PR-B: 변경 0 — carrier 빈 set(non-null) → emit 이 전 모듈을 peek 재사용(출력 불변).
         self.changed_emit_paths = .empty;
-        try finalizePreservedGraph(self, entry_points);
-        return .{ .graph_changed = false, .reparsed_indices = try self.allocator.alloc(types.ModuleIndex, 0) };
+        var rewrapped = try finalizeReused(self, io, entry_points, finalizePreservedGraph);
+        defer rewrapped.deinit(self.allocator);
+        const again = try self.allocator.alloc(types.ModuleIndex, rewrapped.items.len);
+        errdefer self.allocator.free(again);
+        for (again, rewrapped.items) |*index, path| {
+            index.* = self.path_to_module.get(path).?;
+            try self.changed_emit_paths.?.put(self.allocator, path, {});
+        }
+        return .{ .graph_changed = false, .reparsed_indices = again };
     }
 
     var discover_scope = profile.begin(.graph_discover);
@@ -1824,7 +1880,8 @@ pub fn buildIncrementalPreserved(
 
     // 6) 위상 보존 확정 — renumber(identity) + DFS exec_index 재부여.
     self.topology_preserved_hits += 1;
-    try finalizePreservedGraph(self, entry_points);
+    var rewrapped = try finalizeReused(self, io, entry_points, finalizePreservedGraph);
+    defer rewrapped.deinit(self.allocator);
 
     // 변경 모듈만 reparsed(HMR diff source-of-truth). renumber 가 module index 를 재배치하므로
     // pre-renumber 인덱스는 stale — changed_files 의 path 로 post-renumber index 를 재조회한다
@@ -1843,6 +1900,11 @@ pub fn buildIncrementalPreserved(
                 try self.changed_emit_paths.?.put(self.allocator, self.modules.at(@backingInt(idx)).path, {});
             }
         }
+    }
+    for (rewrapped.items) |path| {
+        const index = self.path_to_module.get(path).?;
+        try reparsed.append(self.allocator, index);
+        try self.changed_emit_paths.?.put(self.allocator, path, {});
     }
     // They are linked and emitted afresh, but their own code did not change: no hot update.
     for (linked_consumers.items) |ui| try self.changed_emit_paths.?.put(self.allocator, self.modules.at(ui).path, {});

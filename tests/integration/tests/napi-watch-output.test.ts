@@ -757,7 +757,11 @@ describe('NAPI watch output publication', () => {
   ] as const)('a file can leave and come back (%s)', async (_, options) => {
     // require() of an ES module needs a helper that belongs to the first such file. While that
     // file is away, the next one owns the helper.
-    const files = { a: 'export const a = 1;', b: 'export const b = 2;' };
+    const files = {
+      a: "import { c } from './c'; export const a = 1 + c;",
+      b: 'export const b = 2;',
+      c: 'export const c = 3;',
+    };
     for (const [name, code] of Object.entries(files)) {
       writeFileSync(join(fixture.dir, `${name}.js`), code);
     }
@@ -780,8 +784,18 @@ describe('NAPI watch output publication', () => {
       onRebuild: (event) => rebuilt.resolve(event),
     });
     await waitFor(ready.promise, 'ready');
-    for (const names of [['b'], ['a', 'b'], ['a'], ['a', 'b']]) {
-      const event = await changeFile(entry, use(...names));
+    // A file that is only imported needs no wrapper, and neither does what it imports.
+    const imports = "import { a } from './a';";
+    for (const code of [
+      use('b'),
+      use('a', 'b'),
+      use('a'),
+      use('a', 'b'),
+      `${imports} console.log(a, require('./b'));`,
+      `${imports} import { b } from './b'; console.log(a, b);`,
+      use('a', 'b'),
+    ]) {
+      const event = await changeFile(entry, code);
       expect(event).toMatchObject({ success: true });
       const fresh = join(fixture.dir, 'fresh');
       rmSync(fresh, { recursive: true, force: true });

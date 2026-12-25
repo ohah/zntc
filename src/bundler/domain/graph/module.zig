@@ -905,6 +905,9 @@ pub const Module = struct {
     exports_kind: types.ExportsKind = .none,
     /// 모듈 래핑 방식 (CJS → __commonJS 팩토리 함수)
     wrap_kind: types.WrapKind = .none,
+    /// Both kinds as parsing left them. Finalizing raises them for the consumers a module has in
+    /// that build, so a build that uses the module again starts from these.
+    parsed_kinds: ?struct { exports: types.ExportsKind, wrap: types.WrapKind } = null,
     /// scanner가 `module.exports`/`exports.*` 런타임 export 신호를 본 경우.
     /// export-star fallback은 빈 type barrel이 임의 이름을 claim하지 않도록 이 값으로 제한한다.
     has_cjs_export_signal: bool = false,

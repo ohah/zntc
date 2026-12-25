@@ -24,6 +24,15 @@ const ModuleGraph = graph_mod.ModuleGraph;
 /// - CJS/none 모듈 + require 소비 → WrapKind.cjs (__commonJS 래퍼)
 /// - .none 모듈 + import 소비 → .esm 승격 (래핑된 모듈은 변경하지 않음)
 pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) void {
+    {
+        var it = self.modules.iterator(0);
+        while (it.next()) |m| {
+            if (m.parsed_kinds) |kinds| {
+                m.exports_kind = kinds.exports;
+                m.wrap_kind = kinds.wrap;
+            } else m.parsed_kinds = .{ .exports = m.exports_kind, .wrap = m.wrap_kind };
+        }
+    }
     // Pass 1: require() 소비 처리 (래핑 결정)
     // 모든 모듈의 require를 먼저 처리해야 함 — 다른 모듈의 import가
     // 같은 타겟을 ESM으로 승격시키기 전에 wrap_kind가 결정되어야 한다.
