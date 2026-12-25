@@ -41,7 +41,8 @@ describe('CLI: Vite-style app builder > hashed names', () => {
     const html = readFileSync(join(outdir, 'index.html'), 'utf8');
     const loaded: Record<string, string> = {};
     const add = (text: string) => {
-      const names = /["(]\.?\/?((?:css\/)?[\w-]+\.(?:js|css))(?:\?\w+)?["#)]/g;
+      // Not `"page.js"() {`, the name of a module in a script.
+      const names = /["(]\.?\/?((?:css\/)?[\w-]+\.(?:js|css))(?:\?\w+)?["#)](?!\()/g;
       for (const [, name] of text.matchAll(names)) {
         if (loaded[name] !== undefined) continue;
         loaded[name] = readFileSync(join(outdir, name), 'utf8');
@@ -105,6 +106,19 @@ describe('CLI: Vite-style app builder > hashed names', () => {
       }
     });
   }
+
+  test('one script, without splitting: by option and by config', () => {
+    const dir = create();
+    try {
+      const byOption = build(dir, ['--no-splitting']);
+      writeFileSync(join(dir, 'zntc.config.json'), '{"splitting":false}');
+      expect(build(dir, [])).toEqual(byOption);
+      const names = Object.keys(byOption.loaded).map((name) => name.replace(/-[0-9a-f]{8}/, ''));
+      expect(names.sort()).toEqual(['css/linked.css', 'main.css', 'main.js']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test('the source map has the name of the single script', () => {
     const dir = create();

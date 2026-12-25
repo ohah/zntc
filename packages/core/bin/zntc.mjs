@@ -328,7 +328,7 @@ function parseArgs(argv) {
     outputExports: undefined,
     sourcemapDebugIds: false,
     sourcesContent: true,
-    splitting: false,
+    splitting: undefined,
     metafile: undefined,
     analyze: false,
     treeShaking: true,
@@ -870,7 +870,7 @@ async function runAppBuild(opts, config, configEnv) {
       alias: opts.alias && Object.keys(opts.alias).length > 0 ? opts.alias : undefined,
       minify: opts.minify || opts.minifyWhitespace || opts.minifyIdentifiers || opts.minifySyntax,
       sourcemap: opts.sourcemap,
-      splitting: opts.splitting || undefined,
+      splitting: opts.splitting,
       jsx: opts.jsx,
       jsxImportSource: opts.jsxImportSource,
       jsxFactory: opts.jsxFactory,
@@ -1588,7 +1588,6 @@ function mergeConfigIntoOpts(opts, config) {
     'minifySyntax',
     'sourcemap',
     'sourcemapDebugIds',
-    'splitting',
     'flow',
     'keepNames',
     'shimMissingExports',
@@ -1629,8 +1628,10 @@ function mergeConfigIntoOpts(opts, config) {
   // reactRefresh(#4223): `zntc dev` 는 default on(parseArgs 가 opts.reactRefresh=true) →
   //   그 경우 머지 skip(opts defined). build/transpile 은 opts undefined 라 config(true/
   //   false) 채택 — 이전 머지 리스트 누락으로 silent 무시되던 schema-drift 해소.
+  // splitting: `zntc build` 는 기본이 true 라 false 도 전달해야 한다.
   // 데코레이터/클래스 필드/verbatimModuleSyntax: 미지정이면 tsconfig 값을 쓰므로 false 도 전달해야 한다.
   for (const key of [
+    'splitting',
     'inlineDynamicImports',
     'reactRefresh',
     'experimentalDecorators',
