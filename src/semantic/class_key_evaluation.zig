@@ -271,7 +271,27 @@ pub fn apply(self: anytype, class: Ast.NodeIndex, fragment: Ast.NodeIndex, targe
     const source_scope = self.outputOwnedScope(class) orelse @panic("class-key hoist lost its exact source authority");
     const reads = try @import("reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, fragment);
     defer self.allocator.free(reads);
-    for (reads) |read| try moveRead(self, source_scope, read, target);
+    for (reads) |read| {
+        try moveRead(self, source_scope, read, target);
+        try movePrivateStorageRead(self, source_scope, read, target);
+    }
+}
+
+/// A key can read a private name of a class around this one. The class that declares the name
+/// checks the scope of these reads before the final walk sets all scopes.
+fn movePrivateStorageRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
+    const id = self.getSymbolIdAt(read) orelse return;
+    if (!self.private_helper_symbol_ids.contains(id)) return;
+    const editor = &self.semantic_editor.?;
+    const row = (editor.referenceForNode(read) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => @panic("class-key hoist cannot read its private storage reference"),
+    }) orelse return;
+    if (row.scope_id != source_scope) return;
+    editor.moveReference(read, target, row.stmt_idx, row.scope_stmt_idx) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => @panic("class-key hoist moved private storage out of its scope"),
+    };
 }
 
 /// Move one read of a computed key or a member decorator out of `source_scope`,

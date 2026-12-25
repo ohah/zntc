@@ -208,6 +208,19 @@ const cases: Record<string, string> = {
     const object = new Private();
     R(run(() => new Never(3).value), run(() => new Never().value), object.m(), object.read, Private.n, new Own(), new Later().s, new Uses(), seen);
   `,
+  'private names in the keys of a class inside of a class': `
+    class Outer {
+      #key = 1;
+      static #name = 'z';
+      field() { return class { static [this.#key] = 2; }[1]; }
+      method() { class Inner { static [this.#key]() { return this.name; } } return Inner[1](); }
+      getter() { return class { static get [this.#key]() { return 4; } }[1]; }
+      instance() { return new (class { [this.#key] = 5; [this.#key + 1]() { return 6; } })(); }
+      static make() { return class extends (Outer.#name, Object) { [Outer.#name]() { return 7; } }; }
+    }
+    const outer = new Outer(), made = outer.instance();
+    R(outer.field(), outer.method(), outer.getter(), made[1], made[2](), new (Outer.make())().z());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
