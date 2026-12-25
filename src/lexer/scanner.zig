@@ -2160,9 +2160,16 @@ pub const Scanner = struct {
     /// allocator participates in this predicate.
     pub fn identifierValueEquals(raw_identifier: []const u8, decoded_value: []const u8) bool {
         if (raw_identifier.len == 0 or decoded_value.len == 0) return false;
-        var raw_offset: usize = 0;
-        var value_offset: usize = 0;
-        var first = true;
+        // Nearly all names are ASCII without an escape. Compare that part byte by
+        // byte and decode from the first other character on.
+        const plain = for (raw_identifier, 0..) |byte, i| {
+            if (byte >= 0x80 or byte == '\\' or i == decoded_value.len) break i;
+            if (byte != decoded_value[i]) return false;
+            if (!(if (i == 0) unicode.isIdentifierStart(byte) else unicode.isIdentifierContinue(byte))) return false;
+        } else raw_identifier.len;
+        var raw_offset = plain;
+        var value_offset = plain;
+        var first = plain == 0;
         while (raw_offset < raw_identifier.len and value_offset < decoded_value.len) {
             const raw_cp = identifierValueCodepoint(raw_identifier, &raw_offset, true) orelse return false;
             const value_cp = identifierValueCodepoint(decoded_value, &value_offset, false) orelse return false;

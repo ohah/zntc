@@ -1260,7 +1260,7 @@ pub fn makeModuleKey(allocator: std.mem.Allocator, module_index: u32, name: []co
 /// 모듈 인덱스 + 이름 → 복합 키 (조회/저장용 임시 키). 키 형식은 `makeModuleKey`와 동일:
 /// [4 bytes module_index][0x00][name bytes].
 ///
-/// 이름이 내부 스택 버퍼(4091바이트)에 맞으면 **할당 없이** 버퍼를 쓰고, 초과하면 heap으로
+/// 이름이 내부 스택 버퍼(251바이트)에 맞으면 **할당 없이** 버퍼를 쓰고, 초과하면 heap으로
 /// spill 한다. export/import 이름은 문자열 리터럴(`export { x as "..." }`)로 길이 제한이
 /// 없으므로, 고정 버퍼 + `std.debug.assert`(fast에서 소거됨) 만으로는 stack-smashing
 /// 위험이 있었다. spill 된 메모리는 `deinit`으로 해제해야 한다.
@@ -1272,7 +1272,9 @@ pub fn makeModuleKey(allocator: std.mem.Allocator, module_index: u32, name: []co
 /// const key = try mk.make(allocator, module_index, name);
 /// ```
 pub const ModuleKey = struct {
-    buf: [4096]u8 = undefined,
+    /// Starting from `.{}` clears the whole buffer, and every lookup makes a key: with
+    /// 4 KiB this took more than a quarter of the time of tree shaking.
+    buf: [256]u8 = undefined,
     /// 이름이 버퍼를 초과할 때만 set 되는 heap 할당분. `deinit`에서 해제.
     spill: ?[]u8 = null,
 
