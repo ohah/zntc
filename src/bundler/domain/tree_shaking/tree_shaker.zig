@@ -229,7 +229,6 @@ pub const TreeShaker = struct {
             .allocator = self.allocator,
             .included = &self.included,
             .used_exports = &self.used_exports,
-            .re_export_star_targets = self.re_export_star_targets,
             .reachable_stmts = self.reachable_stmts,
             .module_stmt_infos = self.module_stmt_infos,
         };
@@ -911,15 +910,6 @@ pub const TreeShaker = struct {
 
     pub fn isExportUsed(self: *const TreeShaker, module_index: u32, export_name: []const u8) bool {
         return self.view().isExportUsed(module_index, export_name);
-    }
-
-    /// 이 모듈이 어떤 모듈의 `export * from "./this"` source 인가.
-    /// 그렇다면 splitting/preserve-modules 의 cross-chunk export 목록이 이 모듈의
-    /// *모든* export 이름을 (star 재노출 chain 으로 over-approx) 포함하므로,
-    /// emit 단계 statement-level export DCE 로 export 선언을 제거하면 codegen 이
-    /// 낸 `export { ... }` 절과 불일치 → Node `SyntaxError: Export X is not defined`.
-    pub fn isReExportStarTarget(self: *const TreeShaker, module_index: u32) bool {
-        return self.view().isReExportStarTarget(module_index);
     }
 
     /// lazy require 의 source span 이 module 의 cjs_export_fact (lazy getter property) 의

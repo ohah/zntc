@@ -1,21 +1,22 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { buildAndRunEntries, createFixture, OUTPUT_LAYOUTS } from './helpers';
 
-// All files of a chunk share one scope, so a short name may stand for one thing only.
-// A file behind `export * from` is written as a whole when the output is split. The names
-// that nothing needs there stayed as they were, and the mangler gave them away again:
-// "Identifier 'ka' has already been declared".
+// All files of a chunk share one scope, so a short name may stand for one thing only. Some
+// files are written with declarations that nothing needs, for example an entry without
+// `--minify-syntax`. The names of these stayed as they were, and the mangler gave them away
+// again: "Identifier 'ka' has already been declared".
 const LETTERS = [...'abcdefghijklmnopqrstuvwxyz'];
 const TWO_LETTERS = LETTERS.flatMap((a) => LETTERS.map((b) => a + b)).filter(
   (name) => !['as', 'do', 'if', 'in', 'is', 'of'].includes(name),
 );
+const UNNEEDED = TWO_LETTERS.map((name) => `class ${name} { wrong() {} }`).join('\n');
 const PACKAGE = '{"type":"module","sideEffects":false,"main":"index.js"}';
 
 function files(modules: number, names: number): Record<string, string> {
   const result: Record<string, string> = {
     'package.json': '{"type":"module"}',
     'node_modules/whole/package.json': PACKAGE,
-    'node_modules/whole/index.js': `${TWO_LETTERS.map((name) => `class ${name} { wrong() {} }`).join('\n')}
+    'node_modules/whole/index.js': `${UNNEEDED}
 const all = [${TWO_LETTERS.join()}];
 function needed() { return 'needed'; }
 export { all, needed };`,
@@ -64,5 +65,17 @@ describe('names of one chunk', () => {
         expect(index.trim()).toBe(`needed ${sum}\nlater`);
       });
     }
+  }
+
+  for (const layout of OUTPUT_LAYOUTS) {
+    test(`an entry with unneeded names, ${layout.join(' ')}`, async () => {
+      const own = files(4, 30);
+      own['index.js'] += `\n${UNNEEDED}`;
+      const created = await createFixture(own);
+      cleanup = created.cleanup;
+      const args = ['--minify-identifiers'];
+      const [index] = await buildAndRunEntries(created.dir, ['index.js'], layout, args);
+      expect(index.trim()).toBe('needed 1746\nlater');
+    });
   }
 });

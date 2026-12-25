@@ -2337,17 +2337,12 @@ fn emitChunksWithoutFacades(
                 allocator.free(computed[i].names);
                 continue;
             }
-            // `export * from "./this"` source 는 cross-chunk export 목록이 모든 export
-            // 이름을 over-approx 로 포함한다. emit DCE 로 그 export 선언을 지우면 codegen
-            // 의 `export { ... }` 절과 어긋나 Node `Export X is not defined` SyntaxError.
-            // 보수적으로 all_used (DCE 미적용) — over-include 는 correctness-safe.
-            //
             // (#4120) CJS-wrapped 모듈인데 used export 이름이 *하나도* 수집 안 된 경우(re-export
             // 로만 도달한 동적 import 청크의 CJS — BFS seed 안 됨)도 all_used. 그대로 두면 statement
             // shaker 가 `__commonJS` 콜백 본문을 통째 비워 `__commonJS({…(empty)})` → require_X()=
             // undefined (Bug B). names 가 *있는* CJS(직접 import 등)는 computed 그대로 써 statement/
             // property DCE 를 유지하므로 일반 CJS shaking 회귀 없음(빈 names 만 좁게 보존).
-            if (s.isReExportStarTarget(mi) or (m.wrap_kind == .cjs and computed[i].names.len == 0)) {
+            if (m.wrap_kind == .cjs and computed[i].names.len == 0) {
                 allocator.free(computed[i].names);
                 used_names_by_modidx[mi] = .{ .names = &.{}, .all_used = true };
             } else {

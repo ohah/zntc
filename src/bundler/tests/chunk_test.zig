@@ -440,7 +440,7 @@ fn makeTestModule(alloc: std.mem.Allocator, index: u32, path: []const u8) Module
 ///
 /// `tree_shaker_active=true` + `is_included=false` = 모듈 자체가 emit 안 됨 →
 /// `isExportBindingAlive` 가 dead 판정하는 가장 단순한 경로. 나머지 축(래핑 /
-/// star 소스 / 청크 entry+non-minify / export kind)은 전부 **유지(false)** 쪽으로
+/// 청크 entry+non-minify / export kind)은 전부 **유지(false)** 쪽으로
 /// 보수 폴백해야 한다 — 잘못 빼면 소비자가 미바인딩(ReferenceError) 된다.
 fn shakenDecisionModule(dead: bool) Module {
     var m = Module.init(@fromBackingInt(@intCast(0)), "barrel.ts");
@@ -458,11 +458,11 @@ test "crossChunkExportShakenDecision: 선언이 DCE 된 .local export 는 목록
     };
     m.export_bindings = &ebs;
 
-    try std.testing.expect(chunk_mod.crossChunkExportShakenDecision(&m, "extra", false, true, false));
+    try std.testing.expect(chunk_mod.crossChunkExportShakenDecision(&m, "extra", false, true));
     // 살아있는 선언(모듈이 emit 됨) → 유지.
     var alive = shakenDecisionModule(false);
     alive.export_bindings = &ebs;
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&alive, "extra", false, true, false));
+    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&alive, "extra", false, true));
 }
 
 test "crossChunkExportShakenDecision: emitter 가 statement DCE 를 건너뛰는 모듈은 보수적 유지 (#4495)" {
@@ -474,27 +474,22 @@ test "crossChunkExportShakenDecision: emitter 가 statement DCE 를 건너뛰는
     var no_shaker = shakenDecisionModule(true);
     no_shaker.export_bindings = &ebs;
     no_shaker.tree_shaker_active = false;
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&no_shaker, "extra", false, true, false));
+    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&no_shaker, "extra", false, true));
 
     // 래핑 모듈(__esm / __commonJS) → emitter statement-shake 게이트 제외 → 유지.
     for ([_]types.WrapKind{ .esm, .cjs }) |wk| {
         var wrapped = shakenDecisionModule(true);
         wrapped.export_bindings = &ebs;
         wrapped.wrap_kind = wk;
-        try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&wrapped, "extra", false, true, false));
+        try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&wrapped, "extra", false, true));
     }
-
-    // `export * from "./this"` 소스 → emitter 가 all_used 로 DCE 자체를 끔 → 유지.
-    var star = shakenDecisionModule(true);
-    star.export_bindings = &ebs;
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&star, "extra", false, true, true));
 
     // 청크 entry 모듈 + minify_syntax=false → statement-shake 안 돎(선언 그대로 emit) → 유지.
     var entry = shakenDecisionModule(true);
     entry.export_bindings = &ebs;
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&entry, "extra", true, false, false));
+    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&entry, "extra", true, false));
     // 같은 entry 라도 minify_syntax=true 면 shake 가 돌아 선언이 사라진다 → 제외.
-    try std.testing.expect(chunk_mod.crossChunkExportShakenDecision(&entry, "extra", true, true, false));
+    try std.testing.expect(chunk_mod.crossChunkExportShakenDecision(&entry, "extra", true, true));
 }
 
 test "crossChunkExportShakenDecision: .local 이 아닌 export / 미등록 이름은 유지 (#4495)" {
@@ -504,11 +499,11 @@ test "crossChunkExportShakenDecision: .local 이 아닌 export / 미등록 이�
         .{ .exported_name = "extra", .local_name = "extra", .local_span = .{ .start = 0, .end = 0 }, .kind = .re_export },
     };
     re.export_bindings = &re_ebs;
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&re, "extra", false, true, false));
+    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&re, "extra", false, true));
 
     // 합성 namespace 변수(`X_ns`) 처럼 export_bindings 에 없는 이름 → 유지.
     var ns = shakenDecisionModule(true);
-    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&ns, "barrel_ns", false, true, false));
+    try std.testing.expect(!chunk_mod.crossChunkExportShakenDecision(&ns, "barrel_ns", false, true));
 }
 
 test "generateChunks: single entry, no dynamic imports" {

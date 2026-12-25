@@ -1487,24 +1487,20 @@ fn removeModuleFromList(list: *std.ArrayListUnmanaged(ModuleIndex), target: Modu
 /// 모듈은 선언이 그대로 남으므로 export 를 지우면 안 된다:
 ///   - tree-shaker 비활성(dev / `--no-tree-shaking`) → `tree_shaker_active == false`
 ///   - 래핑 모듈(`__esm`/`__commonJS`) → emitter 의 statement-shake 게이트가 제외
-///   - `export * from` 소스 → emitter 가 `all_used` 로 DCE 자체를 끈다
 ///   - 청크 entry 모듈 + `minify_syntax=false` → 같은 게이트가 statement-shake 를 끈다
 /// canonical 이 `.local` 선언이 아닐 때(re-export/star/합성 ns 변수/CJS 런타임 멤버)도
 /// 로컬 선언 유무로 판정할 수 없으므로 유지한다.
 ///
 /// 순수 판정부 — Linker/ChunkGraph 조회와 분리해 유닛 테스트 대상으로 노출한다.
-/// `is_chunk_entry` / `minify_syntax` / `is_star_target` 은 emitter 의
-/// statement-shake 게이트를 그대로 옮긴 입력이다.
+/// `is_chunk_entry` / `minify_syntax` 는 emitter 의 statement-shake 게이트를 그대로 옮긴 입력이다.
 pub fn crossChunkExportShakenDecision(
     m: *const Module,
     export_name: []const u8,
     is_chunk_entry: bool,
     minify_syntax: bool,
-    is_star_target: bool,
 ) bool {
     if (!m.tree_shaker_active) return false;
     if (m.wrap_kind != .none) return false;
-    if (is_star_target) return false;
     if (is_chunk_entry and !minify_syntax) return false;
     const eb = m.findExportBinding(export_name) orelse return false;
     if (eb.kind != .local) return false;
@@ -1519,7 +1515,6 @@ fn crossChunkExportIsShaken(
     export_name: []const u8,
 ) bool {
     const m = lnk.getModule(canonical_module) orelse return false;
-    const is_star_target = if (lnk.reachability) |s| s.isReExportStarTarget(canonical_module) else false;
     const src_ci = @backingInt(src_chunk_idx);
     const is_chunk_entry = blk: {
         if (src_ci >= chunk_graph.chunks.items.len) break :blk true; // 알 수 없으면 보수적(=유지 쪽)
@@ -1533,7 +1528,6 @@ fn crossChunkExportIsShaken(
         export_name,
         is_chunk_entry,
         lnk.graph.transform_options_base.minify_syntax,
-        is_star_target,
     );
 }
 
