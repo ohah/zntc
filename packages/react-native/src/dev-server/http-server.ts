@@ -8,6 +8,7 @@ import type { Socket } from 'node:net';
 
 import * as jscSafeUrl from 'jsc-safe-url';
 
+import { isForeignOrigin } from './access.ts';
 import { runMiddlewareForBun } from './bun-http-adapter.ts';
 import type { HmrBridge } from './hmr-bridge.ts';
 import { parseRequestUrl, sendText } from './http-utils.ts';
@@ -77,6 +78,11 @@ export function createBaseMiddleware(
   deps: DevHttpServerDeps,
 ): Middleware {
   return (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (isForeignOrigin(req.headers.origin, options.host)) {
+      sendText(res, 403, `Pages of ${req.headers.origin} may not use this server\n`);
+      return;
+    }
     // Metro `Server.js#_rewriteAndNormalizeUrl` 동일 패턴 — iOS/Hermes 의
     // jsc-safe URL 재요청을 normal URL routing 으로 매칭하기 위한 in-place 변경.
     if (req.url) {
@@ -114,6 +120,7 @@ export function createBaseMiddleware(
       handleAssetRequest(req, res, url, {
         projectRoot: options.bundle.projectRoot,
         nodeModulesPaths: options.nodeModulesPaths,
+        assetExts: options.bundle.extra?.assetExts,
       }).catch(next);
       return;
     }

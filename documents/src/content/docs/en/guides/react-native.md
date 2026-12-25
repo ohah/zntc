@@ -441,10 +441,12 @@ Endpoints (Metro-compatible):
 - `GET /index.bundle?platform=ios&dev=true` — main bundle. With `multipart/mixed` Accept, returns progress + bundle chunks.
 - `GET /index.map?platform=ios` — source map (lazy, per-build cache).
 - `GET /__zntc_hmr_map/<id>?platform=ios` — per-module HMR source map.
-- `GET /assets/*`, `/node_modules/*` — asset registry (iOS @2x/@3x scale variants + 7-strategy package resolve).
+- `GET /assets/*`, `/node_modules/*` — asset registry (iOS @2x/@3x scale variants + 7-strategy package resolve). Only extensions in `resolver.assetExts` are served, and `.env` and key files not even then.
 - `WS /hot` — HMR (`hmr:update-start` → `hmr:update` → `hmr:update-done` / `hmr:reload` / `hmr:error`).
 - `POST /symbolicate` — reverse-map RN LogBox stack traces.
 - `POST /reload` / `POST /devmenu` / `POST /open-url` — emits Metro-compatible messages.
+
+Requests that a page of another website sends (an `Origin` that is neither this machine nor the `--host`) are refused with 403. Apps, emulators, tunnels and the React Native DevTools are not affected.
 
 ### Optional peer packages
 

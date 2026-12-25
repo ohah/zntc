@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,7 +9,7 @@ let dir: string;
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), 'zntc-rn-assets-'));
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'zntc-rn-assets-')));
   // 기본 asset 파일들
   writeFileSync(join(dir, 'icon.png'), PNG_BYTES);
   mkdirSync(join(dir, 'img/sub'), { recursive: true });
@@ -220,6 +220,46 @@ describe('handleAssetRequest', () => {
     expect((res.body as Buffer).equals(PNG_BYTES)).toBe(true);
   });
 
+  test('only registered extensions, and never a private file', async () => {
+    const status = async (file: string, assetExts?: string[]) => {
+      const res = makeRes();
+      const opts = { projectRoot: dir, nodeModulesPaths: [], assetExts };
+      await handleAssetRequest({} as never, res as never, mkUrl(file), opts);
+      return res.statusCode;
+    };
+    mkdirSync(join(dir, 'secrets'));
+    for (const name of [
+      '.env',
+      '.env.png',
+      'app.tsx',
+      'photo.PNG',
+      'server.key',
+      'zntc.config.json',
+    ]) {
+      writeFileSync(join(dir, name), 'text');
+    }
+    writeFileSync(join(dir, 'node_modules/foo/package.json'), '{}');
+    symlinkSync(join(dir, '.env'), join(dir, 'link.png'));
+    expect(await status('/assets/photo.PNG')).toBe(200);
+    expect(await status('/assets/data.json', ['.json'])).toBe(200);
+    expect(await status('/assets/data.json', ['json'])).toBe(200);
+    for (const path of [
+      '/assets/.env',
+      '/assets/.env.png',
+      '/assets/link.png',
+      '/assets/app.tsx',
+      '/assets/data.json',
+      '/assets/secrets',
+      '/node_modules/foo/package.json',
+      '/node_modules/../.env',
+    ]) {
+      expect([path, await status(path)]).toEqual([path, 404]);
+    }
+    expect(await status('/assets/icon.png', ['json'])).toBe(404);
+    expect(await status('/assets/server.key', ['key'])).toBe(404);
+    expect(await status('/assets/zntc.config.json', ['json'])).toBe(404);
+  });
+
   test('MIME — jpg/jpeg/gif/webp/bmp/svg/ico/json/octet-stream', async () => {
     const cases: Array<[string, string]> = [
       ['icon.jpg', 'image/jpeg'],
@@ -239,6 +279,7 @@ describe('handleAssetRequest', () => {
       await handleAssetRequest({} as never, res as never, mkUrl(`/assets/${file}`), {
         projectRoot: dir,
         nodeModulesPaths: [],
+        assetExts: cases.map(([name]) => name.split('.')[1]!),
       });
       expect(res.headers!['Content-Type']).toBe(expected);
     }

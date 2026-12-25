@@ -7,8 +7,11 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { dirname, extname, resolve, sep } from 'node:path';
+import { dirname, extname, relative, resolve, sep } from 'node:path';
 
+import { normalizeExt } from '../../plugins/internal.ts';
+import { DEFAULT_ASSET_EXTS } from '../../preset.ts';
+import { isPrivatePath } from '../access.ts';
 import { sendText } from '../http-utils.ts';
 
 export function isAssetRoute(pathname: string): boolean {
@@ -18,6 +21,8 @@ export function isAssetRoute(pathname: string): boolean {
 export interface AssetResolverOptions {
   projectRoot: string;
   nodeModulesPaths: readonly string[];
+  /** Extensions to serve. Everything else in the project stays private. */
+  assetExts?: readonly string[];
 }
 
 const CONTENT_TYPE_MAP: Record<string, string> = {
@@ -241,6 +246,17 @@ function isAllowedPath(path: string, opts: AssetResolverOptions): boolean {
   return opts.nodeModulesPaths.some((p) => isWithinRoot(normalized, resolve(opts.projectRoot, p)));
 }
 
+/** The file has to be an asset itself, whatever the name of a link to it says. */
+function isAsset(path: string, opts: AssetResolverOptions): boolean {
+  const real = realpathSync(path);
+  const ext = extname(real).toLowerCase();
+  const registered = opts.assetExts ?? DEFAULT_ASSET_EXTS;
+  return (
+    registered.some((entry) => normalizeExt(entry).toLowerCase() === ext) &&
+    !isPrivatePath(relative(realpathSync(opts.projectRoot), real))
+  );
+}
+
 export async function handleAssetRequest(
   _req: IncomingMessage,
   res: ServerResponse,
@@ -257,7 +273,7 @@ export async function handleAssetRequest(
       sendText(res, 403, 'Forbidden');
       return;
     }
-    if (!existsSync(resolved)) {
+    if (!existsSync(resolved) || !isAsset(resolved, opts)) {
       sendText(res, 404, 'Not Found');
       return;
     }

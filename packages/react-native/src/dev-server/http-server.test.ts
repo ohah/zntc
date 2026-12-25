@@ -44,6 +44,30 @@ function url(path: string): string {
   return `http://localhost:${addr.port}${path}`;
 }
 
+describe('createDevHttpServer — websites', () => {
+  test('a page of another site is refused, before anything happens', async () => {
+    recorded.length = 0;
+    const from = (origin: string) =>
+      fetch(url('/reload'), { method: 'POST', headers: { Origin: origin } });
+    const refused = await from('https://evil.example');
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).toContain('https://evil.example');
+    expect(recorded).toEqual([]);
+    expect((await from('http://localhost:8081')).status).toBe(200);
+    expect(recorded).toHaveLength(1);
+    recorded.length = 0;
+  });
+
+  // An emulator (10.0.2.2), a device and a tunnel name the server differently.
+  test('an app may reach the server under any name', async () => {
+    for (const Host of ['10.0.2.2:8081', '192.168.0.7:8081', 'my-app.tunnel.example']) {
+      const response = await fetch(url('/status'), { headers: { Host } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    }
+  });
+});
+
 describe('createDevHttpServer — index page (`/` `/index.html`)', () => {
   test('GET / → 200 HTML + bundle/map/HMR link 포함', async () => {
     const res = await fetch(url('/'));

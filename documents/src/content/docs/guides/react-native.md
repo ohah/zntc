@@ -441,10 +441,12 @@ zntc dev --platform=react-native --rn-platform=ios index.js \
 - `GET /index.bundle?platform=ios&dev=true` — main bundle. `multipart/mixed` accept 시 progress + bundle chunk.
 - `GET /index.map?platform=ios` — bundle source map (lazy, build 단위 cache).
 - `GET /__zntc_hmr_map/<id>?platform=ios` — per-module HMR source map.
-- `GET /assets/*`, `/node_modules/*` — asset registry (iOS @2x/@3x scale variant + 7-strategy package resolve).
+- `GET /assets/*`, `/node_modules/*` — asset registry (iOS @2x/@3x scale variant + 7-strategy package resolve). `resolver.assetExts` 에 있는 확장자만 내주고, `.env` 와 키 파일은 확장자를 등록해도 내주지 않습니다.
 - `WS /hot` — HMR (`hmr:update-start` → `hmr:update` → `hmr:update-done` / `hmr:reload` / `hmr:error`).
 - `POST /symbolicate` — RN runtime LogBox stack trace 역매핑.
 - `POST /reload` / `POST /devmenu` / `POST /open-url` — Metro 메시지 송출.
+
+다른 웹사이트의 페이지가 보낸 요청(`Origin` 이 이 컴퓨터나 `--host` 의 이름이 아닌 것)은 403 으로 거절합니다. 앱, 에뮬레이터, 터널, React Native DevTools 의 요청은 그대로 받습니다.
 
 ### peer optional 패키지
 
