@@ -20,6 +20,7 @@ const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
 const text_moves = @import("../../../codegen/text_moves.zig");
 const TextPosition = text_moves.TextPosition;
+const cg_options = @import("../../../codegen/options.zig");
 const Linker = @import("../linking/linker.zig").Linker;
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
@@ -1006,7 +1007,9 @@ pub fn emitEsmWrappedModule(
     var func_mappings: ?[]const SourceMap.Mapping = null;
     var func_names: []const []const u8 = &.{};
     var func_start: TextPosition = .{};
+    const newline: []const u8 = if (options.minify_whitespace) "\n" else cg_options.indented_newline;
     var body_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
+        .newline = newline,
         .worker_map = worker_map,
         .browser_worker_base = options.browser_worker_base,
         .compiler_literal_overrides = options.compiler_literal_overrides,
@@ -1046,6 +1049,7 @@ pub fn emitEsmWrappedModule(
     var func_code: []const u8 = "";
     if (body_func_stmts.items.len > 0) {
         var func_cg = Codegen.initWithOptions(arena_alloc, esm_ast, .{
+            .newline = newline,
             .worker_map = worker_map,
             .browser_worker_base = options.browser_worker_base,
             .compiler_literal_overrides = options.compiler_literal_overrides,
@@ -1093,7 +1097,7 @@ pub fn emitEsmWrappedModule(
     var body_code = try body_cg.generateStatements(root, body_stmts.items);
     if (module.tla_iife_stmt != null and tla_var_name == null) return error.MissingTlaPromiseIdentity;
     if (tla_var_name) |tla_var| {
-        body_code = try std.fmt.allocPrint(arena_alloc, "{s}\treturn {s};\n", .{ body_code, tla_var });
+        body_code = try std.fmt.allocPrint(arena_alloc, "{s}\treturn {s};{s}", .{ body_code, tla_var, newline });
     }
 
     // 5.1. re-export default 할당문 생성.
@@ -1373,7 +1377,7 @@ pub fn emitEsmWrappedModule(
         if (func_code.len > 0) {
             try wrapped.append(allocator, '\t');
             func_start = func_start.after(wrapped.items);
-            try appendIndented(&wrapped, allocator, func_code);
+            try wrapped.appendSlice(allocator, func_code);
         }
         if (preamble_code) |p| {
             try writeChainPiece(&entry_chain_buf, &wrapped, allocator, p, false, true);
@@ -1382,7 +1386,7 @@ pub fn emitEsmWrappedModule(
         if (body_code.len > 0) {
             try wrapped.append(allocator, '\t');
             body_start = body_start.after(wrapped.items);
-            try appendIndented(&wrapped, allocator, body_code);
+            try wrapped.appendSlice(allocator, body_code);
         }
         if (reexport_buf.items.len > 0) {
             try wrapped.append(allocator, '\t');

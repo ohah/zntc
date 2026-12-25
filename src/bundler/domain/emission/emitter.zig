@@ -2066,6 +2066,7 @@ pub fn asyncEntryOwnsBootstrap(module: *const Module, options: *const EmitOption
         !(options.format == .cjs and options.output_exports == .none);
 }
 
+/// 번들러가 만든 줄만 들여쓴다. 사용자 코드에는 쓸 수 없다: 템플릿 리터럴의 값이 바뀐다.
 pub fn appendIndented(wrapped: *std.ArrayList(u8), allocator: std.mem.Allocator, text: []const u8) !void {
     for (text) |c| {
         try wrapped.append(allocator, c);
@@ -3168,7 +3169,13 @@ pub fn emitModuleWithHolderReservations(
             }
         }
     }
+    // The CommonJS wrapper below indents its body.
+    const newline: []const u8 = if (module.wrap_kind == .cjs and !options.minify_whitespace and options.synchronous_module_environment == null)
+        cg_options.indented_newline
+    else
+        "\n";
     var cg = Codegen.initWithOptions(arena_alloc, transformer.ast, .{
+        .newline = newline,
         .program_preamble = native_default_self_preamble,
         .compiler_literal_overrides = options.compiler_literal_overrides,
         .minify_whitespace = options.minify_whitespace,
@@ -3263,11 +3270,12 @@ pub fn emitModuleWithHolderReservations(
         if (std.mem.indexOf(u8, code, "$RefreshReg$") != null) {
             code = try std.mem.concat(arena_alloc, u8, &.{
                 code,
-                "\n",
+                newline,
                 hmr_names.make_hot,
                 "(\"",
                 module.dev_id,
-                "\").accept();\n",
+                "\").accept();",
+                newline,
             });
         }
     }
@@ -3387,7 +3395,7 @@ pub fn emitModuleWithHolderReservations(
             if (preamble_code) |p| try appendIndented(&wrapped, allocator, p);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.open);
             text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), true);
-            try appendIndented(&wrapped, allocator, code);
+            try wrapped.appendSlice(allocator, code);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
             try wrapped.appendSlice(allocator, "\n\t}\n});\n");
         }

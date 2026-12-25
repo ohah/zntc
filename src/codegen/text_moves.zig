@@ -31,15 +31,15 @@ pub const TextPosition = struct {
     }
 };
 
-/// Places the mappings of a text that starts at `start`. An `indented` text has one
-/// more tab on each line after its first; a mapping of a whole line stays at its start.
+/// Places the mappings of a text that starts at `start`. The tab in front of each line
+/// of an `indented` text counts to the first mapping of the line.
 pub fn placeMappings(mappings: []Mapping, start: TextPosition, indented: bool) void {
     for (mappings) |*mapping| mapping.* = placeMapping(mapping.*, start, indented);
 }
 
 pub fn placeMapping(mapping: Mapping, start: TextPosition, indented: bool) Mapping {
     var placed = start.place(mapping);
-    if (indented and mapping.generated_line > 0 and mapping.generated_column > 0) placed.generated_column += 1;
+    if (indented and placed.generated_column == 1) placed.generated_column = 0;
     return placed;
 }
 
@@ -195,11 +195,13 @@ test "TextPosition: columns count UTF-16 units of the last line" {
     try expectPlace(3, 3, start.place(at(1, 3)));
 }
 
-test "placeMapping: an indented text moves right after its first line" {
-    const start: TextPosition = .{ .line = 1, .column = 4 };
-    try expectPlace(1, 6, placeMapping(at(0, 2), start, true));
-    try expectPlace(2, 3, placeMapping(at(1, 2), start, true));
-    try expectPlace(2, 0, placeMapping(at(1, 0), start, true));
+test "placeMapping: the first mapping of an indented line includes the tab" {
+    const start: TextPosition = .{ .line = 1, .column = 1 };
+    try expectPlace(1, 0, placeMapping(at(0, 0), start, true));
+    try expectPlace(1, 3, placeMapping(at(0, 2), start, true));
+    try expectPlace(2, 0, placeMapping(at(1, 1), start, true));
+    try expectPlace(2, 5, placeMapping(at(1, 5), start, true));
+    try expectPlace(1, 1, placeMapping(at(0, 0), start, false));
 }
 
 test "EndPosition: follows a text that grows" {

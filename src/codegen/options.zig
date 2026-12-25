@@ -72,6 +72,9 @@ pub const JsxRuntime = enum {
 pub const default_cjs_exports_name = "exports";
 pub const default_cjs_module_name = "module";
 
+/// `newline` 값: 래퍼 안에 놓일 코드의 줄바꿈.
+pub const indented_newline = "\n\t";
+
 pub const CodegenOptions = struct {
     compiler_statement_insertions: ?*const @import("compiler_statement_insertions.zig").Set = null,
     compiler_literal_overrides: ?*const std.AutoHashMapUnmanaged(u32, []const u8) = null,
@@ -93,7 +96,8 @@ pub const CodegenOptions = struct {
     indent_char: IndentChar = .tab,
     /// Space일 때 들여쓰기 너비 (기본 2)
     indent_width: u8 = 2,
-    /// 줄바꿈 문자 (D045: \n 기본, Windows는 \r\n)
+    /// 줄바꿈 문자 (D045: \n 기본, Windows는 \r\n). 래퍼 안에 놓일 코드는 `indented_newline` 을 쓴다:
+    /// 만들어진 코드를 나중에 들여쓰면 템플릿 리터럴 안의 줄까지 밀려 값이 바뀐다.
     newline: []const u8 = "\n",
     /// 공백/줄바꿈/들여쓰기 최소화
     minify_whitespace: bool = false,
