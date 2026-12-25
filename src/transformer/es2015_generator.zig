@@ -1121,7 +1121,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             self.generator_native_region_state_depth = self.state_machine_depth;
             defer self.generator_native_region_state_depth = saved_native_depth;
             const inherited = if (self.generator_operation_scope.isNone()) self.generator_state_machine_scope else self.generator_operation_scope;
-            return self.visitNode(try rewriteNativeStateVars(self, statement, inherited));
+            const region = try rewriteNativeStateVars(self, statement, inherited);
+            // The state machine takes a block apart, but its statements still stand in its scope.
+            // A loop without a head has no scope of its own to tell where its body belongs.
+            const saved_scope = self.current_scope;
+            defer self.current_scope = saved_scope;
+            if (!self.generator_operation_scope.isNone()) self.current_scope = self.generator_operation_scope;
+            return self.visitNode(region);
         }
 
         fn nativeWriteScope(self: *Transformer, inherited: ScopeId) ScopeId {

@@ -221,6 +221,26 @@ const cases: Record<string, string> = {
     const outer = new Outer(), made = outer.instance();
     R(outer.field(), outer.method(), outer.getter(), made[1], made[2](), new (Outer.make())().z());
   `,
+  'a loop without a head next to a class in generators and async functions': `
+    const kept = [];
+    function* each() {
+      {
+        let i = 0;
+        while (i < 2) { const seen = i++; kept.push(() => seen); }
+        class Local { static self = Local; me() { return Local === Local.self; } }
+        yield new Local().me();
+      }
+    }
+    async function later() {
+      {
+        do { let last = 'last'; kept.push(() => last); } while (false);
+        class Local { static n = 3; twice() { return Local.n * 2; } }
+        await 0;
+        return new Local().twice();
+      }
+    }
+    R([...each()], await later(), kept.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
