@@ -5070,15 +5070,7 @@ fn rewriteDynamicImports(
             const target_mod = graph.getModule(rec.resolved) orelse continue;
             const tmi: u32 = rec.resolved.toU32();
             const replacement_expr = switch (target_mod.wrap_kind) {
-                .esm => blk: {
-                    const init_name = try target_mod.allocInitName(allocator, if (linker) |l| &l.rename_table else null);
-                    defer allocator.free(init_name);
-                    const exports_name = try target_mod.allocExportsName(allocator, if (linker) |l| &l.rename_table else null);
-                    defer allocator.free(exports_name);
-                    const inner = try std.fmt.allocPrint(allocator, "({s}(),{s})", .{ init_name, exports_name });
-                    defer allocator.free(inner);
-                    break :blk try thenOf(allocator, inner, !emit_options.unsupported.arrow);
-                },
+                .esm => try dynamicEsmNamespaceExpr(allocator, graph, target_mod, if (linker) |l| &l.rename_table else null, !emit_options.unsupported.arrow),
                 .cjs => blk: {
                     // (#4510) `import('./x.cjs')` 의 결과는 **module namespace** 라 `default` 가
                     // 있어야 한다(Node 의 CJS↔ESM 계약: default = module.exports). raw `require_x()`
@@ -5351,6 +5343,29 @@ fn thenOf(allocator: std.mem.Allocator, expr: []const u8, arrow: bool) ![]const 
         std.fmt.allocPrint(allocator, "Promise.resolve().then(function(){{return {s}}})", .{expr});
 }
 
+/// 같은 번들/청크 안에 인라인된 **ESM 모듈의 동적 import** 를 대체할 표현식. 대상의 초기화가
+/// promise 를 돌려주면(top-level await) 끝난 뒤에 namespace 를 넘긴다.
+fn dynamicEsmNamespaceExpr(
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    target_mod: *const Module,
+    rename_tbl: ?*const RenameTable,
+    arrow: bool,
+) ![]const u8 {
+    const init_name = try target_mod.allocInitName(allocator, rename_tbl);
+    defer allocator.free(init_name);
+    const exports_name = try target_mod.allocExportsName(allocator, rename_tbl);
+    defer allocator.free(exports_name);
+    const evaluated = if (!target_mod.initReturnsPromise(&graph.transform_options_base))
+        try std.fmt.allocPrint(allocator, "({s}(),{s})", .{ init_name, exports_name })
+    else if (arrow)
+        try std.fmt.allocPrint(allocator, "{s}().then(()=>{s})", .{ init_name, exports_name })
+    else
+        try std.fmt.allocPrint(allocator, "{s}().then(function(){{return {s}}})", .{ init_name, exports_name });
+    defer allocator.free(evaluated);
+    return thenOf(allocator, evaluated, arrow);
+}
+
 /// (#4510) 같은 번들/청크 안에 인라인된 **CJS 모듈의 동적 import** 를 대체할 표현식.
 /// `Promise.resolve().then(()=>__toESM(require_x()))` — `import()` 는 module namespace 를
 /// resolve 하므로 `default`(= module.exports, Node 의 CJS↔ESM 계약)가 있어야 한다. raw
@@ -5445,16 +5460,7 @@ pub fn rewriteDynamicImportsSingleFile(
 
         const target_mod = graph.getModule(rec.resolved) orelse continue;
         const replacement_expr = switch (target_mod.wrap_kind) {
-            .esm => blk: {
-                // RFC #3940 L.5b: caller(emitWithTreeShaking)가 linker 보유 → rt 전달.
-                const init_name = try target_mod.allocInitName(allocator, rename_tbl);
-                defer allocator.free(init_name);
-                const exports_name = try target_mod.allocExportsName(allocator, rename_tbl);
-                defer allocator.free(exports_name);
-                const inner2 = try std.fmt.allocPrint(allocator, "({s}(),{s})", .{ init_name, exports_name });
-                defer allocator.free(inner2);
-                break :blk try thenOf(allocator, inner2, arrow);
-            },
+            .esm => try dynamicEsmNamespaceExpr(allocator, graph, target_mod, rename_tbl, arrow),
             // (#4510) CJS 동적 import 의 namespace 는 `__toESM(require_x())` — 위 chunk 경로와 동일.
             .cjs => try dynamicCjsNamespaceExpr(allocator, linker, target_mod, minify, arrow),
             .none => continue,

@@ -138,31 +138,7 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
     // m이 scope-hoist되면 barrel의 init body가 비고 `_default = ...` 할당이
     // 누락된다. re_export만 cascade — static_import는 binding rewrite로 해결됨.
     // wrap_kind 변경이 또 다른 모듈을 promote할 수 있어 iterative 수행.
-    {
-        var changed = true;
-        while (changed) {
-            changed = false;
-            var it = self.modules.iterator(0);
-            while (it.next()) |m| {
-                if (m.wrap_kind == .none) continue;
-                // A factory must evaluate its eager ESM dependencies before
-                // its source body. Leaving one dependency scope-hoisted can
-                // run the factory before that later top-level body, especially
-                // when a require edge enters an ESM cycle.
-                for (m.import_records, 0..) |record, record_index| {
-                    if (!record.kind.isEagerEvalDependency() or record.callsite_lowered) continue;
-                    const target = resolveImportTarget(self, m, record_index) orelse continue;
-                    if (promoteToEsmWrap(target)) changed = true;
-                }
-                for (m.export_bindings) |eb| {
-                    if (!eb.kind.isAnyReExport()) continue;
-                    const rec_idx = eb.import_record_index orelse continue;
-                    const target = resolveImportTarget(self, m, rec_idx) orelse continue;
-                    if (promoteToEsmWrap(target)) changed = true;
-                }
-            }
-        }
-    }
+    wrapDependenciesOfWrapped(self, null);
 
     // Pass 3: 모든 ESM 모듈을 __esm 래핑 (RN + dev mode).
     // - RN: circular dep 체인에서 초기화 순서 보장 (Rolldown 호환 lazy loading)
@@ -210,9 +186,12 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
         }
     }
 
-    // Pass 4: inlineDynamicImports — dynamic-import target 만 __esm 래핑.
-    // 일반 모듈은 scope-hoisting 그대로, dynamic target 만 lazy factory 로
+    // Pass 4: inlineDynamicImports — dynamic-import target 을 __esm 래핑.
+    // 정적으로 닿는 모듈은 scope-hoisting 그대로, dynamic target 은 lazy factory 로
     // 묶어서 emitter 가 `import("./x")` 호출을 init/exports 호출로 재작성.
+    //
+    // target 이 정적으로 import 하는 모듈도 `import()` 로만 닿는다면 함께 감싼다. 그대로
+    // 두면 entry 뒤에 펼쳐져서, 불러오지 않아도 실행되고 `await import()` 에는 아직 없다.
     //
     // exports_kind 검사: `.commonjs` 는 Pass 1 의 require 처리에서 이미 wrap_kind
     // =.cjs 로 set 됐어야 (require 안 받은 CJS 도 exports_kind 만 있고 .none 인
@@ -222,12 +201,16 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
     if (self.inline_dynamic_imports) {
         var it = self.modules.iterator(0);
         while (it.next()) |m| {
-            if (m.dynamic_importers.items.len == 0) continue;
+            if (m.dynamic_importers.items.len == 0 and !m.only_dynamically_reached) continue;
             if (m.wrap_kind != .none) continue;
             if (m.exports_kind == .commonjs) continue; // Pass 1 책임
             if (m.exports_kind == .none) m.exports_kind = .esm;
             m.wrap_kind = .esm;
         }
+        // 정적으로 닿는 모듈은 대개 `import()` 보다 먼저 끝난다. 다만 top-level await 가
+        // 멈춘 사이에 `import()` 가 끝날 수 있으므로, 그 뒤에 놓이는 모듈은 먼저 부를 수
+        // 있게 감싼다.
+        if (firstTopLevelAwait(self)) |first| wrapDependenciesOfWrapped(self, first);
     }
 
     // #4520: 여기까지가 wrap_kind 의 그래프 전역 결정. 이후 AST 변형 resync 가
@@ -1719,6 +1702,48 @@ fn moduleHasReExport(m: *const Module) bool {
     return false;
 }
 
+/// Wraps the ESM modules that a wrapped module evaluates eagerly, until none is
+/// left. With `after`, only those placed later than that position are wrapped.
+fn wrapDependenciesOfWrapped(self: *ModuleGraph, after: ?u32) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var it = self.modules.iterator(0);
+        while (it.next()) |m| {
+            if (m.wrap_kind == .none) continue;
+            // A factory must evaluate its eager ESM dependencies before
+            // its source body. Leaving one dependency scope-hoisted can
+            // run the factory before that later top-level body, especially
+            // when a require edge enters an ESM cycle.
+            for (m.import_records, 0..) |record, record_index| {
+                if (!record.kind.isEagerEvalDependency() or record.callsite_lowered) continue;
+                const target = resolveImportTarget(self, m, record_index) orelse continue;
+                if (after) |position| if (target.exec_index <= position) continue;
+                if (promoteToEsmWrap(target)) changed = true;
+            }
+            for (m.export_bindings) |eb| {
+                if (!eb.kind.isAnyReExport()) continue;
+                const rec_idx = eb.import_record_index orelse continue;
+                const target = resolveImportTarget(self, m, rec_idx) orelse continue;
+                if (after) |position| if (target.exec_index <= position) continue;
+                if (promoteToEsmWrap(target)) changed = true;
+            }
+        }
+    }
+}
+
+/// The position of the first module whose own body awaits at the top level.
+fn firstTopLevelAwait(self: *ModuleGraph) ?u32 {
+    var first: ?u32 = null;
+    var it = self.modules.iterator(0);
+    while (it.next()) |m| {
+        if (m.only_dynamically_reached) continue;
+        if (!m.self_uses_top_level_await and m.tla_iife_stmt == null) continue;
+        if (first == null or m.exec_index < first.?) first = m.exec_index;
+    }
+    return first;
+}
+
 /// `.none` 상태의 ESM 모듈을 `.esm`으로 promote. 이미 래핑됐거나 ESM이 아니면
 /// no-op. 변경 발생 시 true (Pass 2.5 fixpoint loop의 changed 플래그용).
 fn promoteToEsmWrap(target: *Module) bool {
@@ -1923,7 +1948,7 @@ pub fn promoteAsyncConeToEsmWrap(self: *ModuleGraph) void {
     const protocol_readiness = (self.preserve_modules or self.code_splitting) and base.tla_entry_exports_awaited;
     // The protocol's synchronous outer factory returns its registered inner IIFE
     // promise; the owned protocol waits for it without native async syntax.
-    if (!base.asyncInitWrappersAllowed() and !protocol_readiness) return;
+    if (!base.asyncInitWrappersAllowed() and !protocol_readiness) return warnUnawaitedDynamicImport(self);
     if (self.code_splitting and !protocol_readiness) return;
     // PM/split readiness instantiates each ESM module's namespace and hoisted
     // functions before requiring dependencies, then awaits its exact init.
@@ -1968,6 +1993,26 @@ pub fn promoteAsyncConeToEsmWrap(self: *ModuleGraph) void {
         }
     }
     promoteModulesAfterFirstAsync(self);
+}
+
+/// `import()` 로 불러온 모듈의 top-level await 를 기다리려면 async 초기화 함수가 필요하다.
+/// 타겟에 async 가 없으면 기다릴 수 없으므로, 조용히 덜 끝난 값을 넘기는 대신 알린다.
+fn warnUnawaitedDynamicImport(self: *ModuleGraph) void {
+    if (!self.inline_dynamic_imports) return;
+    var it = self.modules.iterator(0);
+    while (it.next()) |m| {
+        if (!m.in_async_cone or m.dynamic_importers.items.len == 0 or m.wrap_kind != .esm) continue;
+        self.addDiag(
+            .top_level_await_target,
+            .warning,
+            m.path,
+            Span.EMPTY,
+            .link,
+            "import() of this module does not wait for its top-level await, because the configured target does not support async/await",
+            "Set --target=es2017 or later, or enable --splitting.",
+        );
+        return;
+    }
 }
 
 /// #5580: 실행 순서상 첫 TLA 모듈 **뒤**에 오는 scope-hoist 모듈도 (동기) `__esm` 으로 감싼다.

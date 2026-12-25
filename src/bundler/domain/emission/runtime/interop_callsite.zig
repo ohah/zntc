@@ -106,9 +106,10 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
             const body = try ast.addNode(.{ .tag = .block_statement, .span = original.span, .data = .{ .list = try ast.addNodeList(&.{}) } });
             const params = try ast.addFormalParameters(try ast.addNodeList(&.{}), original.span);
             const none = @backingInt(NodeIndex.none);
-            const awaits_native_evaluation = target.wrap_kind == .esm and target.in_async_cone and
-                @import("native_async_module_plan.zig").contains(graph, target);
-            const callback_flags: u32 = if (awaits_native_evaluation) ast_mod.FunctionFlags.is_async else 0;
+            // `import()` settles only after the target's own top-level await does.
+            const awaits_evaluation = target.initReturnsPromise(&graph.transform_options_base) or
+                (target.wrap_kind == .esm and target.in_async_cone and @import("native_async_module_plan.zig").contains(graph, target));
+            const callback_flags: u32 = if (awaits_evaluation) ast_mod.FunctionFlags.is_async else 0;
             const function_extra = try ast.addExtras(&.{ none, @backingInt(params), @backingInt(body), callback_flags, none });
             const callback = try ast.addNode(.{ .tag = .function_expression, .span = original.span, .data = .{ .extra = function_extra } });
             const callback_scope = try editor.addScope(provenance.scope, callback, .function, false);
@@ -127,7 +128,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                 break :cjs try builder.call(to_esm, &.{require_call});
             } else esm: {
                 const init = try builder.call(try builder.use(try target.esmInitSymbol(), callback_scope, .esm_init), &.{});
-                const ready = if (awaits_native_evaluation) ready: {
+                const ready = if (awaits_evaluation) ready: {
                     const awaited = try ast.addNode(.{ .tag = .await_expression, .span = original.span, .data = .{ .unary = .{ .operand = init, .flags = 0 } } });
                     awaited_init = awaited;
                     init_call = init;

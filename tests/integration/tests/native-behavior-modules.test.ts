@@ -17,6 +17,53 @@ function run(command: string, args: string[], cwd: string): Promise<string> {
 
 /** The first file of each graph is its entry. */
 const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
+  'modules that only import() reaches': {
+    modes: [
+      ['--format=esm'],
+      ['--format=esm', '--minify'],
+      ['--format=iife'],
+      ['--format=iife', '--target=es2017', '--minify'],
+      ['--format=cjs'],
+      ['--format=cjs', '--minify'],
+    ],
+    files: [
+      {
+        'e.mjs':
+          "console.log('entry');const m=await import('./mid.mjs');console.log(m.w,new m.L().k);for await(const x of m.default())console.log(x);\n",
+        'mid.mjs':
+          "import {v,K} from './dep.mjs';console.log('mid');export const w=v;export class L extends K{};export default async function*g(){yield*[1,v]}\n",
+        'dep.mjs': "console.log('dep');export const v=42;export class K{get k(){return 'K'}}\n",
+      },
+      {
+        'e.mjs': "console.log('entry');if(globalThis.never)import('./mid.mjs');\n",
+        'mid.mjs': "import './dep.mjs';console.log('mid');\n",
+        'dep.mjs': "console.log('dep');\n",
+      },
+      {
+        'e.mjs': "import('./mid.mjs').then(m=>console.log(m.w,m.default));console.log('sync');\n",
+        'mid.mjs': "import {v} from './dep.mjs';export const w=v;export default v;\n",
+        'dep.mjs': 'export const v=await new Promise(r=>setTimeout(()=>r(42),3));\n',
+      },
+      {
+        'e.mjs': "const m=await import('./barrel.mjs');m.inc();console.log(m.v,m.n,m.ns.v);\n",
+        'barrel.mjs':
+          "export {v} from './dep.mjs';export * from './n.mjs';export * as ns from './dep.mjs';\n",
+        'dep.mjs': 'export const v=await Promise.resolve(42);\n',
+        'n.mjs': 'export let n=1;export const inc=()=>++n;\n',
+      },
+      {
+        'e.mjs': "import('./rejected.mjs').catch(e=>console.log('caught',e.message));\n",
+        'rejected.mjs': "await Promise.reject(new Error('boom'));\n",
+      },
+      {
+        'e.mjs':
+          "import {lang} from './i18n.mjs';import {shared} from './shared.mjs';console.log(lang,shared);\n",
+        'i18n.mjs': "export const lang=(await import('./en.mjs')).default;\n",
+        'en.mjs': "import {shared} from './shared.mjs';export default 'en-'+shared;\n",
+        'shared.mjs': "export const shared='S';console.log('shared');\n",
+      },
+    ],
+  },
   'names that strict code reserves': {
     modes: [
       ['--format=esm'],

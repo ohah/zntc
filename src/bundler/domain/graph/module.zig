@@ -630,12 +630,11 @@ pub fn destroyParseArena(allocator: std.mem.Allocator, arena: *std.heap.ArenaAll
 pub fn isAwaitableInit(
     target: *const Module,
     importer: *const Module,
-    unsupported: @import("../../../transformer/transformer.zig").TransformOptions.compat.UnsupportedFeatures,
+    options: *const @import("../../../transformer/options.zig").TransformOptions,
 ) bool {
     // ① target 이 기다릴 대상(초기화 완료 promise)을 주는가.
     //    `__commonJS` 는 factory 반환값을 버려 promise 를 못 흘린다.
-    if (target.wrap_kind != .esm) return false;
-    if (!(target.uses_top_level_await or target.in_async_cone)) return false;
+    if (!target.initReturnsPromise(options)) return false;
 
     // ② importer 가 그 await 를 담을 수 있는가.
     //
@@ -643,13 +642,10 @@ pub fn isAwaitableInit(
     //    모듈 최상위 await 가 합법이라 scope-hoist importer 도 그냥 쓸 수 있다. importer
     //    조건을 걸었더니 es2022 에서 `await init_X()` 가 사라져 값이 `undefined` 가 됐다
     //    (리뷰 실측: main `41` → `undefined`). 다운레벨 타겟에서만 문맥을 따진다.
-    if (!unsupported.top_level_await) return true;
+    if (!options.unsupported.top_level_await) return true;
 
     // 다운레벨: async 문법이 없으면 factory 를 async 로 못 만든다.
-    if (unsupported.async_await) return false;
-    if (importer.wrap_kind != .esm) return false;
-    if (!(importer.uses_top_level_await or importer.in_async_cone)) return false;
-    return true;
+    return options.asyncInitWrappersAllowed() and importer.initReturnsPromise(options);
 }
 
 pub const Module = struct {
@@ -1311,6 +1307,13 @@ pub const Module = struct {
     /// augmentation 으로 귀속한다 (dev/non-minify 회귀 방지).
     pub inline fn memberAugmentGate(self: *const Module, minify_syntax: bool) bool {
         return self.isUserDeclaredPure() and minify_syntax;
+    }
+
+    /// `init_X()` 가 초기화를 마치면 풀리는 promise 를 돌려주는가. top-level await 가 자기
+    /// 본문이나 정적 의존성에 있으면 `__esm` factory 가 async 다.
+    pub fn initReturnsPromise(self: *const Module, options: *const @import("../../../transformer/options.zig").TransformOptions) bool {
+        if (self.wrap_kind != .esm) return false;
+        return self.uses_top_level_await or (self.in_async_cone and options.asyncInitWrappersAllowed());
     }
 
     /// `entry_error_guard` 활성 시 이 모듈의 init 호출을 `__zntc_guarded(...)` 로 wrap 할지 결정.

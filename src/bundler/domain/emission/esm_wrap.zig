@@ -1282,8 +1282,7 @@ pub fn emitEsmWrappedModule(
     // PM publish() already awaits its owned dependency states. On an engine
     // without async syntax this factory only returns the lowered inner promise;
     // it does not need a second, native-async environment.
-    const is_async = !pm_sync_outer and (module.uses_top_level_await or
-        (module.in_async_cone and options.transform_options_base.asyncInitWrappersAllowed()));
+    const is_async = !pm_sync_outer and module.initReturnsPromise(&options.transform_options_base);
 
     // entry dependency chain은 entry factory 안의 nested require로 남긴다.
     // dependency를 top-level 개별 guard로 풀면 ErrorUtils 설치 후 throw가 swallow되어
@@ -1539,7 +1538,7 @@ fn appendWrappedInitCall(
     rename_tbl: ?*const RenameTable,
     hmr_names: rt_names.HmrRuntimeInternalNames,
 ) !void {
-    const is_tla = @import("../graph/module.zig").isAwaitableInit(src_mod, importer, options.transform_options_base.tlaWaitUnsupported());
+    const is_tla = @import("../graph/module.zig").isAwaitableInit(src_mod, importer, &options.transform_options_base);
     const guard = src_mod.shouldGuard(options.entry_error_guard);
     switch (src_mod.wrap_kind) {
         .esm => {
