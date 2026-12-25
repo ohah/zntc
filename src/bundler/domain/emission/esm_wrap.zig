@@ -22,6 +22,8 @@ const text_moves = @import("../../../codegen/text_moves.zig");
 const TextPosition = text_moves.TextPosition;
 const cg_options = @import("../../../codegen/options.zig");
 const Linker = @import("../linking/linker.zig").Linker;
+const wrapped_external = @import("../linking/wrapped_external.zig");
+const import_usage = @import("../analysis/import_usage.zig");
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
 
@@ -181,6 +183,18 @@ inline fn shouldEmitSyntheticDefaultReExport(l: ?*const Linker, m: *const Module
 
 fn sameImportedSourceLocal(module: *const Module, exported: ExportBinding, imported: @import("../symbol/binding_scanner.zig").ImportBinding) bool {
     return @import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, exported, imported);
+}
+
+/// `import { x } from "pkg"; export { x };` of an external module: the import has the variable.
+fn importedFromExternal(module: *const Module, exported: ExportBinding) ?@import("../symbol/binding_scanner.zig").ImportBinding {
+    for (module.import_bindings) |ib| {
+        if (ib.import_record_index >= module.import_records.len) continue;
+        const rec = module.import_records[ib.import_record_index];
+        if (!rec.is_external or !rec.resolved.isNone() or rec.kind != .static_import) continue;
+        if (exported.import_record_index) |index| if (index != ib.import_record_index) continue;
+        if (sameImportedSourceLocal(module, exported, ib)) return ib;
+    }
+    return null;
 }
 
 /// Output names may use a scanner-owned source anchor when the cached local
@@ -605,6 +619,19 @@ pub fn emitEsmWrappedModule(
     // 형태면 호이스팅된 함수에서 접근 불가 (#1209). `var _jsxDEV;` 를 top-level 에
     // 선언하고 init 안에서 `_jsxDEV = ...` (할당만) 으로 처리.
     for (module.import_bindings) |ib| {
+        if (ib.import_record_index < module.import_records.len) {
+            const rec = module.import_records[ib.import_record_index];
+            // The import statements of the file declare it.
+            if (rec.is_external and options.format == .esm) continue;
+        }
+        if (!ib.is_helper and wrapped_external.isAssigned(module, ib, options.format)) {
+            if (module.semantic) |*sem| if (linker) |l| {
+                if (!l.verbatim_module_syntax and import_usage.isImportElided(module, sem, ib)) continue;
+            };
+            const name = try checkedImportBindingOutputName(module, ib, linker);
+            try hoisted_var_names.append(allocator, try arena_alloc.dupe(u8, name));
+            continue;
+        }
         if (ib.is_helper) {
             // The preamble assigns the variable of a helper from a CommonJS or an external module only.
             // Any other one stays empty, and would hide the helper in the code of an update.
@@ -616,6 +643,13 @@ pub fn emitEsmWrappedModule(
             try hoisted_var_names.append(allocator, try arena_alloc.dupe(u8, hoist_name));
         }
     }
+
+    if (options.format == .cjs) if (linker) |l| {
+        for (0..module.import_records.len) |index| {
+            const rec = wrapped_external.reExported(module, @intCast(index)) orelse continue;
+            try hoisted_var_names.append(allocator, l.externalNamespace(rec.externalName()) orelse continue);
+        }
+    };
 
     // dev 모드 namespace 변수 호이스팅: named import를 namespace 접근 패턴으로
     // 전환할 때 __ns_N 변수를 __esm 바깥에 선언해야 호이스팅된 함수에서 접근 가능.
@@ -772,6 +806,20 @@ pub fn emitEsmWrappedModule(
             defer sorted_names.deinit(allocator);
 
             for (module.export_bindings) |eb| {
+                if (wrapped_external.reExported(module, eb.import_record_index)) |rec| {
+                    // The factory copies the names of `export *`; they are only known there.
+                    if (eb.kind == .re_export_star) continue;
+                    const namespace = l.externalNamespace(rec.externalName()) orelse continue;
+                    const access = if (eb.kind == .re_export)
+                        try @import("../linking/preamble_writer.zig").allocMemberAccess(allocator, eb.local_name)
+                    else
+                        "";
+                    defer if (access.len != 0) allocator.free(access);
+                    const value = try std.fmt.allocPrint(arena_alloc, "{s}{s}", .{ namespace, access });
+                    try star_entries.append(allocator, .{ .name = eb.exported_name, .getter_value = value });
+                    try direct_exports.put(allocator, eb.exported_name, {});
+                    continue;
+                }
                 if (!eb.kind.isReExportAll()) continue;
                 const rec_idx = eb.import_record_index orelse continue;
                 if (rec_idx >= module.import_records.len) continue;
@@ -840,6 +888,11 @@ pub fn emitEsmWrappedModule(
 
             for (module.export_bindings) |eb| {
                 if (eb.kind == .local or eb.kind == .re_export) {
+                    if (wrapped_external.reExported(module, eb.import_record_index) != null) continue;
+                    if (importedFromExternal(module, eb)) |ib| {
+                        try local_entries.append(allocator, .{ .name = eb.exported_name, .getter_value = try checkedImportBindingOutputName(module, ib, linker) });
+                        continue;
+                    }
                     if (linker) |l| if (rejectedSelfReExport(l, module, eb)) continue;
                     // tree-shake 로 제거된 re-export source 의 getter 는 dangling reference (#2398).
                     // Tree-shaker가 사용되지 않는 re-export source를 그래프에서 제외하면
@@ -1283,6 +1336,8 @@ pub fn emitEsmWrappedModule(
             try appendWrappedInitCall(&star_init_buf, allocator, src_mod_ptr, module, options, rename_tbl, hmr_names);
         }
 
+        try appendExternalReExports(&star_init_buf, allocator, l, module, options, exports_name, esm_interop_names.get(.to_esm));
+
         // Side-effect-only import (`import './x';`) → target이 ESM 래핑일 때만
         // barrel의 preamble에 init 호출을 추가한다. export_bindings에는 포함되지
         // 않아 기존 re-export loop가 건너뛰기 때문.
@@ -1642,6 +1697,29 @@ fn appendHmrNamedTemplateParts(
     defer source.deinit(allocator);
     for (parts) |part| try source.appendSlice(allocator, part);
     try appendHmrNamedTemplate(out, allocator, source.items, hmr_names);
+}
+
+/// `export … from` of external modules: loads them, and copies the names of `export *`.
+fn appendExternalReExports(
+    buf: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    linker: *const Linker,
+    module: *const Module,
+    options: *const EmitOptions,
+    exports_name: []const u8,
+    to_esm: []const u8,
+) !void {
+    for (module.import_records, 0..) |_, index| {
+        const rec = wrapped_external.reExported(module, @intCast(index)) orelse continue;
+        const namespace = linker.externalNamespace(rec.externalName()) orelse continue;
+        if (options.format == .cjs) try buf.print(allocator, "{s} = {s}(require(\"{s}\"));\n", .{ namespace, to_esm, rec.externalName() });
+        const star = for (module.export_bindings) |eb| {
+            if (eb.kind == .re_export_star and eb.import_record_index == @as(?u32, @intCast(index))) break true;
+        } else false;
+        if (star) try buf.print(allocator, "Object.keys({0s}).forEach(function(key) {{ " ++
+            "if (key !== \"default\" && !Object.prototype.hasOwnProperty.call({1s}, key)) " ++
+            "Object.defineProperty({1s}, key, {{ enumerable: true, get: function() {{ return {0s}[key]; }} }}); }});\n", .{ namespace, exports_name });
+    }
 }
 
 /// __export() 내부의 "name: () => value,\n" 한 줄을 출력한다.

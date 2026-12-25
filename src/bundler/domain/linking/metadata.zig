@@ -1003,10 +1003,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                         const fallback = m.checkedImportBindingLocalName(anchored_binding) catch ib.local_name;
                         break :blk importBindingName(self, module_index, anchored_binding, fallback);
                     } else importBindingNameFromMetadataIdentity(self, module_index, ib, &m, &sem, &module_scope) catch continue;
-                    // helper binding (JSX runtime 등) + ESM-wrapped 모듈 조합에서는 top-level
-                    // 에 이미 `var _jsxDEV, _Fragment;` 선언이 호이스팅됨 (esm_wrap). init 함수
-                    // 본문에서 `var` 로 재선언하면 outer scope 를 shadow → #1209.
-                    const is_helper_esm = ib.is_helper and m.wrap_kind == .esm;
+                    // A wrapped module declares the variable outside of its factory (esm_wrap).
+                    const assigned = @import("wrapped_external.zig").isAssigned(&m, ib, format);
+                    const declare: []const u8 = if (assigned) "" else "var ";
                     const Mapped = struct { name: []const u8, remote: bool };
                     const mapped: ?Mapped = blk: {
                         if (try mappedExternalParam(self, format, rec, self.allocator)) |mp|
@@ -1043,7 +1042,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                             // import * as NS → 네임스페이스 객체 전체(UMD 글로벌 ≅
                             // remote loadRemote ns). 동일 이름이면 재선언 생략.
                             if (!std.mem.eql(u8, preamble_name, param_name)) {
-                                try preamble.write("var ");
+                                try preamble.write(declare);
                                 try preamble.write(preamble_name);
                                 try preamble.write(" = ");
                                 try preamble.write(param_name);
@@ -1055,7 +1054,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                 // → default = `.default`(동적경로 `m.default`
                                 // 와 일관). 이름이 seam 글로벌과 항상 달라
                                 // self-assign 가드 불필요.
-                                try preamble.write("var ");
+                                try preamble.write(declare);
                                 try preamble.write(preamble_name);
                                 try preamble.write(" = ");
                                 try preamble.write(param_name);
@@ -1063,7 +1062,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                             } else if (!std.mem.eql(u8, preamble_name, param_name)) {
                                 // import X → UMD: 글로벌 자체가 default. 동일
                                 // 이름이면 self-assign 생략(기존 동작 보존).
-                                try preamble.write("var ");
+                                try preamble.write(declare);
                                 try preamble.write(preamble_name);
                                 try preamble.write(" = ");
                                 try preamble.write(param_name);
@@ -1071,7 +1070,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                             }
                         } else {
                             // import { useState } → var useState = React.useState
-                            try preamble.write("var ");
+                            try preamble.write(declare);
                             try preamble.write(preamble_name);
                             try preamble.write(" = ");
                             try preamble.write(param_name);
@@ -1104,17 +1103,17 @@ pub fn buildMetadataForAstWithHolderReservations(
                                 .suggestion = null,
                             });
                         }
-                    } else if (format == .esm and rec.is_external and !is_helper_esm) {
+                    } else if (format == .esm and rec.is_external) {
                         // #1962 ESM external: chunk top 의 ESM `import` 구문이 binding 을
                         // 제공하므로 모듈 preamble 에 require() 를 두지 않는다.
                         // - emitter 의 `external_imports.emitChunkExternalImports` 가 dedup 후 emit.
                         // - codegen 은 import_declaration 노드를 skip (skip_imports=true).
                         // - canonical rename 은 emitter 측에서 동일 ImportBinding 을 보고 적용.
-                        // helper binding + ESM-wrapped 모듈은 init 함수 본문에서 var 할당이
-                        // 필요해 require() 경로를 유지한다 (#1209).
                     } else {
-                        // CJS / ESM-wrapped + helper / 그 외: require() preamble 생성.
-                        if (is_helper_esm) {
+                        // CJS / 그 외: require() preamble 생성.
+                        if (assigned and ib.kind == .namespace) {
+                            try preamble.writeUnresolvedNamespace(preamble_name, rec.externalName());
+                        } else if (assigned) {
                             try preamble.writeUnresolvedRequireAssignOnly(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace);
                         } else {
                             try preamble.writeUnresolvedRequire(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace);
@@ -1784,7 +1783,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // Native does not provide a global require there, so skip the
                     // original import node when graph linking also decided not to
                     // resolve this record.
-                    if (!self.graph.shouldLinkResolvedRecordForModule(module_index, rec_i, rec)) {
+                    // The preamble or the import statements of the file provide an external module.
+                    const provided = m.wrap_kind == .esm and rec.is_external and (format == .esm or rec.kind == .static_import);
+                    if (provided or !self.graph.shouldLinkResolvedRecordForModule(module_index, rec_i, rec)) {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
                     continue;

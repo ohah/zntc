@@ -5339,6 +5339,8 @@ test "unresolved helper import metadata uses exact anchor when cached SID is mis
     record.is_external = true;
     r.linker.resolved_bindings.clearRetainingCapacity();
     r.linker.rename_table.clear();
+    // ES module output imports the helper in a statement of the file and has no preamble for it.
+    r.linker.format = .cjs;
 
     selected.local_symbol = decoy_ref;
     {

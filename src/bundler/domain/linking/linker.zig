@@ -260,6 +260,8 @@ pub const Linker = struct {
     /// so source bindings cannot shadow the parameter.
     external_param_names: std.StringHashMapUnmanaged(ExternalParamNames) = .empty,
     external_param_strings: std.ArrayList([]u8) = .empty,
+    /// The variable that holds an external module re-exported by a wrapped module.
+    external_namespaces: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     /// CJS factory is currently emitted from raw runtime text. The single-bundle
     /// identity name comes from the normal rename pass; this cached spelling is
@@ -629,6 +631,7 @@ pub const Linker = struct {
         self.rename_table.deinit(self.allocator);
         self.reserved_globals.deinit(self.allocator);
         self.external_param_names.deinit(self.allocator);
+        self.external_namespaces.deinit(self.allocator);
         for (self.external_param_strings.items) |s| self.allocator.free(s);
         self.external_param_strings.deinit(self.allocator);
         if (self.cjs_factory_runtime_name) |name| self.allocator.free(name);
@@ -2017,6 +2020,7 @@ pub const Linker = struct {
         // generated bindings. Plan them after runtime and module wrapper names
         // are known, before source renames and metadata generation.
         try self.collectExternalParamNames();
+        try self.collectExternalNamespaces();
     }
 
     /// 한 모듈의 래퍼 심볼 이름(`require_X`/`init_X`/`exports_X`)을 `reserved_globals` 에 예약한다 —
@@ -2323,6 +2327,7 @@ pub const Linker = struct {
 
     fn clearExternalParamNames(self: *Linker) void {
         self.external_param_names.clearRetainingCapacity();
+        self.external_namespaces.clearRetainingCapacity();
         for (self.external_param_strings.items) |s| self.allocator.free(s);
         self.external_param_strings.clearRetainingCapacity();
     }
@@ -2391,6 +2396,38 @@ pub const Linker = struct {
         }
     }
 
+    fn collectExternalNamespaces(self: *Linker) !void {
+        if (self.format != .esm and self.format != .cjs) return;
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |m| {
+            if (self.tree_shaker_active and !m.is_included) continue;
+            for (0..m.import_records.len) |index| {
+                const rec = @import("wrapped_external.zig").reExported(m, @intCast(index)) orelse continue;
+                if (self.external_namespaces.contains(rec.externalName())) continue;
+                const base = try types.specifierToParamName(self.allocator, rec.externalName());
+                defer self.allocator.free(base);
+                var suffix: u32 = 0;
+                const name = while (true) : (suffix += 1) {
+                    const candidate = if (suffix == 0)
+                        try std.fmt.allocPrint(self.allocator, "import_{s}", .{base})
+                    else
+                        try std.fmt.allocPrint(self.allocator, "import_{s}${d}", .{ base, suffix });
+                    if (!self.reserved_globals.contains(candidate) and !self.generatedLocalNameIsUsed(candidate)) break candidate;
+                    self.allocator.free(candidate);
+                };
+                defer self.allocator.free(name);
+                const owned = try self.ownExternalParamString(name);
+                try self.external_namespaces.put(self.allocator, rec.externalName(), owned);
+                try self.reserved_globals.put(self.allocator, owned, {});
+            }
+        }
+    }
+
+    /// The variable that holds all exports of an external module, if there is one.
+    pub fn externalNamespace(self: *const Linker, external_name: []const u8) ?[]const u8 {
+        if (self.external_namespaces.get(external_name)) |name| return name;
+        return if (self.externalParamNamesFor(external_name)) |names| names.parameter_name else null;
+    }
     fn externalParamNameIsUsed(self: *const Linker, name: []const u8) bool {
         var it = self.external_param_names.valueIterator();
         while (it.next()) |entry| {
@@ -4116,8 +4153,8 @@ pub const Linker = struct {
     /// as it did then, while a reparsed one does. Untouched modules keep the fingerprint
     /// taken at that point.
     pub fn buildRenameSnapshotAfter(self: *Linker, gpa: std.mem.Allocator, previous: ?*const PreservedRenames) !?PreservedRenames {
-        // Factory parameters live outside the rename table; there is nothing to restore them from.
-        if (self.external_param_names.count() != 0) return null;
+        // These names live outside the rename table; there is nothing to restore them from.
+        if (self.external_param_names.count() != 0 or self.external_namespaces.count() != 0) return null;
         var snap: PreservedRenames = .{
             .arena = std.heap.ArenaAllocator.init(gpa),
             .entries = &.{},

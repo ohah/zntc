@@ -191,6 +191,16 @@ pub const PreambleWriter = struct {
         return self.writeUnresolvedRequireInner(local_name, specifier, imported_name, is_namespace, true);
     }
 
+    /// `import * as ns` of an external module, for a variable that is declared elsewhere.
+    pub fn writeUnresolvedNamespace(self: *PreambleWriter, local_name: []const u8, specifier: []const u8) !void {
+        try self.write(local_name);
+        try self.write(" = ");
+        try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
+        try self.write("(require(\"");
+        try self.write(specifier);
+        try self.write("\"));\n");
+    }
+
     fn writeUnresolvedRequireInner(
         self: *PreambleWriter,
         local_name: []const u8,

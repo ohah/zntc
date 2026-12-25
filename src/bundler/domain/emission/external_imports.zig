@@ -17,6 +17,7 @@ const types = @import("../types.zig");
 const Module = @import("../graph/module.zig").Module;
 const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
 const Linker = @import("../linking/linker.zig").Linker;
+const wrapped_external = @import("../linking/wrapped_external.zig");
 const isImportBindingTypeOnly = @import("../analysis/import_usage.zig").isImportBindingTypeOnly;
 
 const NamedBinding = struct {
@@ -72,9 +73,8 @@ pub fn emitChunkExternalImports(
     }
 
     for (modules) |m| {
-        // ESM-wrapped (init 함수로 둘러싼) 모듈은 require()/init 패턴이 필요.
-        // 일반 scope-hoisted 모듈만 chunk-level ESM import 로 끌어올린다.
-        if (m.wrap_kind.isWrapped()) continue;
+        // The body of a CommonJS module has no import of its own.
+        if (m.wrap_kind == .cjs) continue;
 
         // (1) named/default/namespace bindings — import_bindings 에서 추출.
         // type-only binding 은 elide (linker 의 metadata 경로와 대칭, #1791 Phase D).
@@ -129,6 +129,15 @@ pub fn emitChunkExternalImports(
 
             const gop = try per_spec.getOrPut(allocator, rec.externalName());
             if (!gop.found_existing) gop.value_ptr.* = .{};
+
+            if (wrapped_external.reExported(m, eb.import_record_index) != null) {
+                // The exports object of the module reads all of them from one namespace.
+                if (linker) |l| if (l.externalNamespace(rec.externalName())) |name| {
+                    try addBinding(gop.value_ptr, allocator, .namespace, "*", name);
+                };
+                if (eb.kind == .re_export_star and m.is_entry_point) gop.value_ptr.star_reexport = true;
+                continue;
+            }
 
             if (eb.kind == .re_export_star) {
                 // `export * from '…'` — 이름 목록을 정적으로 알 수 없으므로 그대로 내보낸다.
