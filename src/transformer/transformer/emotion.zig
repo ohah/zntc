@@ -31,6 +31,7 @@
 //! - `keyframes` / `Global` / `injectGlobal`
 
 const std = @import("std");
+const define_mod = @import("define.zig");
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -831,25 +832,8 @@ fn labelEnabledNow(self: *Transformer) bool {
     return switch (self.options.emotion_auto_label) {
         .never => false,
         .always => true,
-        .dev_only => !defineMatchesProduction(self),
+        .dev_only => !define_mod.isProductionBuild(self.options.define),
     };
-}
-
-/// `process.env.NODE_ENV` define entry 가 `"production"` 으로 설정됐는지.
-/// value 는 JS 표현식 string (e.g. `"\"production\""` JSON-encoded). quote 제거 후 비교.
-fn defineMatchesProduction(self: *Transformer) bool {
-    for (self.options.define) |entry| {
-        if (!std.mem.eql(u8, entry.key, "process.env.NODE_ENV")) continue;
-        const v = entry.value;
-        if (v.len < 2) return false;
-        const first = v[0];
-        const last = v[v.len - 1];
-        if ((first == '"' and last == '"') or (first == '\'' and last == '\'')) {
-            return std.mem.eql(u8, v[1 .. v.len - 1], "production");
-        }
-        return false;
-    }
-    return false;
 }
 
 fn writeLabelPrefix(self: *Transformer, buf: *std.ArrayList(u8), var_name: []const u8) Error!void {

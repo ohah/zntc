@@ -244,7 +244,7 @@ fn onFunction(ctx: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) Plugi
             function_binding,
         );
         // statement 위치: trailing_nodes로 함수 뒤에 삽입
-        for (stmts) |stmt| {
+        for (stmts.slice()) |stmt| {
             try api.addTrailingStatement(stmt);
         }
         // 함수 body에서 "worklet" directive 제거 (dispatcher가 result 노드 body slot 패치)
@@ -366,7 +366,7 @@ fn buildFactoryBody(
     api: *AstTransformCtx,
     func_node: NodeIndex,
     local_name: FactoryLocalName,
-    prop_stmts: [5]NodeIndex,
+    prop_stmts: worklet_mod.PropertyAssignments,
     scope: @import("../../semantic/scope.zig").ScopeId,
 ) PluginError!NodeIndex {
     const zero_span = Span{ .start = 0, .end = 0 };
@@ -402,7 +402,7 @@ fn buildFactoryBody(
 
     // Each generated property assignment reads the factory-local binding.
     // Bind the reads after this IIFE's output scope and local SymbolId exist.
-    for (prop_stmts) |stmt| {
+    for (prop_stmts.slice()) |stmt| {
         const statement = t.ast.getNode(stmt);
         const assignment = t.ast.getNode(statement.data.unary.operand);
         const member = t.ast.getNode(assignment.data.binary.left);
@@ -420,14 +420,12 @@ fn buildFactoryBody(
         .data = .{ .unary = .{ .operand = return_ref, .flags = 0 } },
     });
 
-    // factory body: [var_decl, ...prop_stmts(5), return_stmt]
-    // prop_stmts 크기 변경 시 이 리스트도 함께 업데이트 — 의도적 결합(유지보수 단순성 우선).
-    const body_list = try t.ast.addNodeList(&.{
-        var_decl,      prop_stmts[0],
-        prop_stmts[1], prop_stmts[2],
-        prop_stmts[3], prop_stmts[4],
-        return_stmt,
-    });
+    // factory body: [var_decl, ...prop_stmts, return_stmt]
+    var body: [prop_stmts.nodes.len + 2]NodeIndex = undefined;
+    body[0] = var_decl;
+    @memcpy(body[1..][0..prop_stmts.len], prop_stmts.slice());
+    body[prop_stmts.len + 1] = return_stmt;
+    const body_list = try t.ast.addNodeList(body[0 .. prop_stmts.len + 2]);
     return t.ast.addNode(.{
         .tag = .block_statement,
         .span = zero_span,

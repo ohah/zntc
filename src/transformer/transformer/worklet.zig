@@ -694,9 +694,19 @@ fn buildPropAssignment(self: *Transformer, func_name_span: Span, prop_name: []co
     });
 }
 
+/// worklet 함수 뒤에 붙는 프로퍼티 할당문들.
+pub const PropertyAssignments = struct {
+    nodes: [5]NodeIndex,
+    len: usize,
+
+    pub fn slice(self: *const PropertyAssignments) []const NodeIndex {
+        return self.nodes[0..self.len];
+    }
+};
+
 /// worklet 함수에 대한 __workletHash, __closure, __initData 프로퍼티 할당문들을 생성한다.
-///
-/// 반환: 4개의 expression_statement NodeIndex 배열 (caller가 trailing_nodes에 추가)
+/// 개발 빌드에서는 오류 위치와 버전 확인에 쓰는 __stackDetails, __pluginVersion 이 더 붙는다.
+/// 릴리스 번들에 넣으면 worklet 을 만들 때마다 Error 를 만들고, 개발자 PC 의 경로가 남는다.
 pub fn buildWorkletPropertyAssignments(
     self: *Transformer,
     func_name: []const u8,
@@ -708,7 +718,7 @@ pub fn buildWorkletPropertyAssignments(
     /// 원본 함수 노드 인덱스. 이 노드의 name span을 사용하면
     /// codegen의 scope hoisting rename이 자동 적용된다.
     func_node_idx: NodeIndex,
-) Error![5]NodeIndex {
+) Error!PropertyAssignments {
     // Every emitted metadata expression belongs to this explicitly supplied
     // output scope, including closure values and the function-binding reads.
     // The visitor may still be inside the function whose declaration owns
@@ -750,8 +760,10 @@ pub fn buildWorkletPropertyAssignments(
     const closure_stmt = try buildPropAssignment(self, func_name_span, "__closure", closure_obj, func_node_idx);
 
     // 3. funcName.__initData = { code: "...", location: "..." };
-    const init_data_obj = try buildInitDataObject(self, init_code, source_location, zero_span);
+    const is_release = @import("define.zig").isProductionBuild(self.options.define);
+    const init_data_obj = try buildInitDataObject(self, init_code, if (is_release) null else source_location, zero_span);
     const init_data_stmt = try buildPropAssignment(self, func_name_span, "__initData", init_data_obj, func_node_idx);
+    if (is_release) return .{ .nodes = .{ hash_stmt, closure_stmt, init_data_stmt, .none, .none }, .len = 3 };
 
     // 4. funcName.__stackDetails = [new global.Error(), lineOffset, -27];
     // Babel react-native-worklets plugin 포맷 (workletFactory.ts:298-327).
@@ -775,7 +787,7 @@ pub fn buildWorkletPropertyAssignments(
     });
     const version_stmt = try buildPropAssignment(self, func_name_span, "__pluginVersion", version_node, func_node_idx);
 
-    return .{ hash_stmt, closure_stmt, init_data_stmt, stack_stmt, version_stmt };
+    return .{ .nodes = .{ hash_stmt, closure_stmt, init_data_stmt, stack_stmt, version_stmt }, .len = 5 };
 }
 
 /// Babel react-native-worklets/plugin 호환을 위한 worklet 플러그인 버전.
@@ -920,7 +932,7 @@ fn buildClosureObject(self: *Transformer, closure_vars: []const ClosureVar) Erro
 }
 
 /// { code: "...", location: "..." } 객체 리터럴 노드를 생성한다.
-fn buildInitDataObject(self: *Transformer, init_code: []const u8, source_location: []const u8, zero_span: Span) Error!NodeIndex {
+fn buildInitDataObject(self: *Transformer, init_code: []const u8, source_location: ?[]const u8, zero_span: Span) Error!NodeIndex {
     const scratch_top = self.scratch.items.len;
     defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
@@ -952,11 +964,11 @@ fn buildInitDataObject(self: *Transformer, init_code: []const u8, source_locatio
     }
 
     // location property
-    {
+    if (source_location) |location| {
         const key = try es_helpers.makePropertyName(self, "location");
 
         var loc_buf: [1024]u8 = undefined;
-        const loc_str = std.fmt.bufPrint(&loc_buf, "\"{s}\"", .{source_location}) catch return error.OutOfMemory;
+        const loc_str = std.fmt.bufPrint(&loc_buf, "\"{s}\"", .{location}) catch return error.OutOfMemory;
         const value_span = try self.ast.addString(loc_str);
         const value = try self.ast.addNode(.{
             .tag = .string_literal,

@@ -9,6 +9,7 @@ async function run(
   globals: string,
   probe: string,
   extra: Record<string, string> = {},
+  defines: string[] = ['--define:__DEV__=true'],
 ) {
   const fixture = await createFixture({
     'entry.ts': `${source}\n;(globalThis as any).DONE = (async () => (${probe}))();`,
@@ -20,7 +21,7 @@ async function run(
       'entry.ts',
       '--platform=react-native',
       '--format=iife',
-      '--define:__DEV__=true',
+      ...defines,
       '-o',
       'out.js',
     ]);
@@ -146,6 +147,27 @@ describe('worklets keep the names they read from outside', () => {
         { 'dep.ts': 'export const helper = (v: number) => v * 2;' },
       ),
     ).toEqual([1, 2, [2, 4], 2]);
+  });
+
+  // The factory runs whenever the worklet is created, and its data reaches the app's users.
+  test('a production build leaves out what only helps developers', async () => {
+    const source = "function f() { 'worklet'; return outside; }";
+    const probe =
+      '[f(), Object.keys(f).sort(), Object.keys((f as any).__initData).sort(), typeof (f as any).__workletHash]';
+    const production = ['--define:__DEV__=false', '--define:process.env.NODE_ENV="production"'];
+    expect(await run(source, 'globalThis.outside = 1;', probe, {}, production)).toEqual([
+      1,
+      ['__closure', '__initData', '__workletHash'],
+      ['code'],
+      'number',
+    ]);
+    const development = ['--define:__DEV__=true', '--define:process.env.NODE_ENV="development"'];
+    expect(await run(source, 'globalThis.outside = 1;', probe, {}, development)).toEqual([
+      1,
+      ['__closure', '__initData', '__pluginVersion', '__stackDetails', '__workletHash'],
+      ['code', 'location'],
+      'number',
+    ]);
   });
 
   test('a worklet class rebuilds itself from its factory', async () => {

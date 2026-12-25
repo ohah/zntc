@@ -74,6 +74,16 @@ pub fn matchedDefineValue(ast: *const Ast, node: Node, defines: []const DefineEn
     return null;
 }
 
+/// `process.env.NODE_ENV` define 이 `"production"` 인지. define 이 없으면 개발 빌드로 본다.
+pub fn isProductionBuild(defines: []const DefineEntry) bool {
+    for (defines) |entry| {
+        if (!std.mem.eql(u8, entry.key, "process.env.NODE_ENV")) continue;
+        return isStringLiteralDefineValue(entry.value) and
+            std.mem.eql(u8, entry.value[1 .. entry.value.len - 1], "production");
+    }
+    return false;
+}
+
 pub fn isStringLiteralDefineValue(value: []const u8) bool {
     return value.len >= 2 and (value[0] == '"' or value[0] == '\'');
 }
