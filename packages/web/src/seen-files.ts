@@ -1,33 +1,60 @@
-import { type Dirent, readdirSync } from 'node:fs';
+import { type Dirent, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { isGeneratedDirName, version } from './external-inputs.ts';
+export const stats = (path: string) => {
+  try {
+    return statSync(path, { bigint: true, throwIfNoEntry: false });
+  } catch {
+    return undefined;
+  }
+};
+
+// What lies below a directory is looked at by name, so only its identity matters.
+export const version = (path: string): string | null => {
+  const stat = stats(path);
+  if (!stat) return null;
+  return stat.isDirectory() ? `${stat.ino}` : [stat.ino, stat.size, stat.mtimeNs].join('/');
+};
+
+/** Whether `path` is a file written at `time` or later: who read it since then may have the old text. */
+export const writtenSince = (path: string, time: number): boolean => {
+  const stat = stats(path);
+  return stat !== undefined && !stat.isDirectory() && Number(stat.ctimeMs) >= time;
+};
+
+export const isGeneratedDirName = (name: string): boolean =>
+  name === 'node_modules' || name === '.git' || name.startsWith('.zntc-');
 
 /**
- * The files of the application as the server saw them last. An event of the system only says
+ * The files of a directory as the server saw them last. An event of the system only says
  * that something happened to a file. That can be before the watcher began, because macOS
  * reports late, and the file can be gone again, like one an editor writes in order to save.
  */
 export class SeenFiles {
   readonly #root: string;
-  readonly #outdir: string;
+  readonly #ignored: readonly string[];
   readonly #versions = new Map<string, string>();
   readonly #first: ReadonlySet<string>;
 
-  /** Has to run before anything else reads the files, or a change in between would be lost. */
-  constructor(root: string, outdir: string) {
+  /**
+   * Has to run before anything else reads the files, or a change in between would be lost.
+   * Where that is not possible, `since` is the time when reading began: the files written
+   * after it count as changed.
+   */
+  constructor(root: string, ignored: readonly string[], since = Infinity) {
     this.#root = root;
-    this.#outdir = outdir;
+    this.#ignored = ignored;
     this.#first = new Set(this.allChanged());
+    for (const path of this.#first) if (writtenSince(path, since)) this.#versions.delete(path);
   }
 
-  /** Looks at every file. Finds what nobody reported because no watcher ran yet. */
+  /** Looks at every file. Finds what nobody reported, because no watcher ran or it was busy. */
   allChanged(): string[] {
     const found = Array.from(this.#versions.keys()).filter((path) => this.changed(path));
     const visit = (dir: string): void => {
       for (const entry of list(dir)) {
         const path = join(dir, entry.name);
-        if (isGeneratedDirName(entry.name) || path === this.#outdir) continue;
+        if (isGeneratedDirName(entry.name) || this.#ignored.includes(path)) continue;
         if (this.changed(path)) found.push(path);
         if (entry.isDirectory()) visit(path);
       }

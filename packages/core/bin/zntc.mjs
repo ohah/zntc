@@ -888,7 +888,7 @@ async function runAppBuild(opts, config, configEnv) {
     // Only the bundler knows which stylesheets the app uses from outside its directory. It
     // writes nothing until all of them are prepared. One that cannot be is an error.
     let result;
-    for (let repeat = true; repeat; ) {
+    for (let repeat = true; repeat;) {
       const found = [];
       result = bundle(pipeline, found);
       if (found.length === 0) break;
@@ -3091,6 +3091,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     async function drain() {
       if (rebuilding) return;
       rebuilding = true;
+      const since = Date.now();
       try {
         while (dirty.size > 0 || stylesFound) {
           const paths = Array.from(dirty);
@@ -3158,7 +3159,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         hmr?.reportThrownError(err);
       } finally {
         rebuilding = false;
-        externalWatcher?.update(appDev.externalInputs());
+        externalWatcher?.update(appDev.externalInputs(), since);
         if (dirty.size > 0 || stylesFound) drain();
       }
     }
@@ -3209,7 +3210,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         onChange: onInput,
         onError: (failed, err) => reportWatcherError(failed, err, opts.logLevel),
       });
-      externalWatcher.update(appDev.externalInputs());
+      externalWatcher.update(appDev.externalInputs(), appDev.startedAt);
     }
   }
 

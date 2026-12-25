@@ -17,7 +17,7 @@ describe('SeenFiles', () => {
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
   test('an event for a file that is as it was is no change', () => {
-    const seen = new SeenFiles(root, at('out'));
+    const seen = new SeenFiles(root, [at('out')]);
     expect(seen.changed(at('src'))).toBe(false);
     expect(seen.changed(at('src/a.css'))).toBe(false);
     writeFileSync(at('src/a.css'), 'three');
@@ -26,7 +26,7 @@ describe('SeenFiles', () => {
   });
 
   test('a file can appear, be replaced and disappear', () => {
-    const seen = new SeenFiles(root, at('out'));
+    const seen = new SeenFiles(root, [at('out')]);
     writeFileSync(at('src/b.css'), 'two');
     expect(seen.changed(at('src/b.css'))).toBe(true);
     renameSync(at('src/b.css'), at('src/a.css'));
@@ -40,7 +40,7 @@ describe('SeenFiles', () => {
   });
 
   test('a file that came and went between two events is no change', () => {
-    const seen = new SeenFiles(root, at('out'));
+    const seen = new SeenFiles(root, [at('out')]);
     writeFileSync(at('src/4913'), '');
     rmSync(at('src/4913'));
     expect(seen.changed(at('src/4913'))).toBe(false);
@@ -48,7 +48,7 @@ describe('SeenFiles', () => {
 
   test('finds every change that nobody reported', () => {
     writeFileSync(at('src/b.css'), 'two');
-    const seen = new SeenFiles(root, at('out'));
+    const seen = new SeenFiles(root, [at('out')]);
     expect(seen.allChanged()).toEqual([]);
     writeFileSync(at('src/a.css'), 'three');
     writeFileSync(at('src/c.css'), 'new');
@@ -62,7 +62,7 @@ describe('SeenFiles', () => {
       mkdirSync(at(dir));
       writeFileSync(at(`${dir}/x.js`), '');
     }
-    const seen = new SeenFiles(root, at('out'));
+    const seen = new SeenFiles(root, [at('out')]);
     for (const dir of ['node_modules', '.zntc-dev', 'out', 'src/node_modules'])
       expect(seen.wasThereAtFirst(at(`${dir}/x.js`))).toBe(false);
   });

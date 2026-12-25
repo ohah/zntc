@@ -1,21 +1,17 @@
-import { type FSWatcher, realpathSync, statSync, watch } from 'node:fs';
+import { type FSWatcher, realpathSync, watch } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 
+import { isGeneratedDirName, SeenFiles, stats, version, writtenSince } from './seen-files.ts';
 import { isInside } from './style/dependencies.ts';
+
+// The time between two looks at all inputs.
+const LOOK_EVERY = 1000;
 
 /** Inputs outside the application, by the path the application uses → real path. */
 export interface ExternalInputs {
   files: ReadonlyMap<string, string>;
   dirs: ReadonlyMap<string, string>;
 }
-
-const stats = (path: string) => {
-  try {
-    return statSync(path, { bigint: true, throwIfNoEntry: false });
-  } catch {
-    return undefined;
-  }
-};
 
 /** Real path of `path`, whose last parts may not exist yet. */
 function resolveLinks(path: string): string {
@@ -50,13 +46,6 @@ export function createExternalInputFilter(
   };
 }
 
-// What lies below a directory is reported by name, so only its identity matters.
-export const version = (path: string): string | null => {
-  const stat = stats(path);
-  if (!stat) return null;
-  return stat.isDirectory() ? `${stat.ino}` : [stat.ino, stat.size, stat.mtimeNs].join('/');
-};
-
 function nearestDirectory(path: string): string {
   let dir = path;
   while (!stats(dir)?.isDirectory() && dirname(dir) !== dir) dir = dirname(dir);
@@ -75,27 +64,46 @@ export interface ExternalInputWatcherOptions {
  * Watches directories rather than files: editors replace a file when saving, and
  * a missing input can still appear. A missing directory is awaited in the nearest
  * one that exists.
+ *
+ * The system drops events when it is busy, and reports none until its watcher has really
+ * started. So this looks at all inputs from time to time, too. What both find counts once.
  */
 export class ExternalInputWatcher {
   readonly #options: ExternalInputWatcherOptions;
   readonly #ignored: string[];
   readonly #watchers = new Map<string, FSWatcher | null>();
-  readonly #versions = new Map<string, string | null>();
+  // Undefined for a file that was written while the application read its inputs.
+  readonly #versions = new Map<string, string | null | undefined>();
+  readonly #trees = new Map<string, SeenFiles>();
   #inputs: ExternalInputs = { files: new Map(), dirs: new Map() };
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  #closed = false;
 
   constructor(options: ExternalInputWatcherOptions) {
     this.#options = options;
     this.#ignored = options.ignored.map(resolveLinks);
   }
 
-  update(inputs: ExternalInputs): void {
+  /** `since` is the time when the application began to read these inputs. */
+  update(inputs: ExternalInputs, since = Infinity): void {
+    if (this.#closed) return;
     this.#inputs = inputs;
     const files = new Set(inputs.files.values());
-    const all = new Set([...files, ...inputs.dirs.values()]);
+    const dirs = new Set(inputs.dirs.values());
+    const all = new Set([...files, ...dirs]);
     for (const path of this.#versions.keys()) if (!all.has(path)) this.#versions.delete(path);
+    for (const dir of this.#trees.keys()) if (!dirs.has(dir)) this.#trees.delete(dir);
+    let added = false;
     for (const path of all) {
-      if (!this.#versions.has(path)) this.#versions.set(path, version(path));
+      if (this.#versions.has(path)) continue;
+      this.#versions.set(path, writtenSince(path, since) ? undefined : version(path));
+      added = true;
     }
+    for (const dir of dirs) {
+      if (!this.#trees.has(dir)) this.#trees.set(dir, new SeenFiles(dir, this.#ignored, since));
+    }
+    if (all.size === 0) clearTimeout(this.#timer);
+    else if (added) this.#lookIn(0);
 
     const trees = new Set(
       Array.from(inputs.dirs.values()).filter((dir) => stats(dir)?.isDirectory()),
@@ -129,8 +137,29 @@ export class ExternalInputWatcher {
   }
 
   close(): void {
+    this.#closed = true;
+    clearTimeout(this.#timer);
     for (const watcher of this.#watchers.values()) watcher?.close();
     this.#watchers.clear();
+  }
+
+  #lookIn(delay: number): void {
+    clearTimeout(this.#timer);
+    if (this.#closed) return;
+    this.#timer = setTimeout(() => this.#look(), delay);
+    this.#timer.unref();
+  }
+
+  #look(): void {
+    const start = performance.now();
+    const edited = this.#edited((real) => !this.#isIgnored(real));
+    for (const [dir, seen] of this.#trees) {
+      for (const path of seen.allChanged()) this.#reportBelow(dir, path);
+    }
+    // A directory that came or was replaced needs other watchers.
+    if (edited) this.update(this.#inputs);
+    // At most a twentieth of the time, however many files there are.
+    this.#lookIn(Math.max(LOOK_EVERY, (performance.now() - start) * 20));
   }
 
   // A directory that cannot be watched keeps its entry, so it is reported once.
@@ -155,32 +184,44 @@ export class ExternalInputWatcher {
   }
 
   #handle(changed: string): void {
-    if (this.#ignored.some((dir) => isInside(dir, changed))) return;
+    if (this.#isIgnored(changed)) return;
     const { files, dirs } = this.#inputs;
-    const inputs = [...files, ...dirs];
     // Watch a directory that has just appeared before looking at its files.
-    if (inputs.some(([, real]) => real !== changed && isInside(changed, real))) {
+    if ([...files, ...dirs].some(([, real]) => real !== changed && isInside(changed, real))) {
       this.update(this.#inputs);
     }
+    this.#edited((real) => isInside(changed, real));
 
-    // The system also reports neighbours and edits made before the watch began.
+    for (const [dir, seen] of this.#trees) {
+      if (changed === dir || !isInside(dir, changed)) continue;
+      if (relative(dir, changed).split(sep).some(isGeneratedDirName)) continue;
+      if (seen.changed(changed)) this.#reportBelow(dir, changed);
+    }
+  }
+
+  #isIgnored(path: string): boolean {
+    return this.#ignored.some((dir) => isInside(dir, path));
+  }
+
+  /** Report the inputs in question that differ from what was seen last. */
+  #edited(inQuestion: (real: string) => boolean): boolean {
     const edited = new Set<string>();
-    for (const real of new Set(inputs.map(([, path]) => path))) {
-      if (!isInside(changed, real)) continue;
+    for (const [real, seen] of this.#versions) {
+      if (!inQuestion(real)) continue;
       const current = version(real);
-      if (current === this.#versions.get(real)) continue;
+      if (current === seen) continue;
       this.#versions.set(real, current);
       edited.add(real);
     }
-    for (const [path, real] of inputs) if (edited.has(real)) this.#options.onChange(path);
+    const { files, dirs } = this.#inputs;
+    for (const [path, real] of [...files, ...dirs])
+      if (edited.has(real)) this.#options.onChange(path);
+    return edited.size > 0;
+  }
 
-    for (const [path, real] of dirs) {
-      if (changed === real || !isInside(real, changed)) continue;
-      const rel = relative(real, changed);
-      if (!rel.split(sep).some(isGeneratedDirName)) this.#options.onChange(join(path, rel));
+  #reportBelow(dir: string, changed: string): void {
+    for (const [path, real] of this.#inputs.dirs) {
+      if (real === dir) this.#options.onChange(join(path, relative(dir, changed)));
     }
   }
 }
-
-export const isGeneratedDirName = (name: string): boolean =>
-  name === 'node_modules' || name === '.git' || name.startsWith('.zntc-');

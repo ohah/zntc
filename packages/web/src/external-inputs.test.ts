@@ -1,4 +1,15 @@
-import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setDefaultTimeout,
+  test,
+} from 'bun:test';
+import * as fs from 'node:fs';
 import {
   mkdirSync,
   mkdtempSync,
@@ -130,5 +141,86 @@ describe('ExternalInputWatcher', () => {
     put('ui/node_modules/lib/index.js', 'x');
     await Bun.sleep(300);
     expect(changes.filter((path) => /main\.js|node_modules|\/app/.test(path))).toEqual([]);
+  });
+});
+
+describe('ExternalInputWatcher without events', () => {
+  const original = { ...fs };
+  let changes: string[];
+  let watcher: ExternalInputWatcher;
+  const select = (paths: string[]) => createExternalInputFilter(root)(paths);
+  /** What is reported from now until the watcher has looked at all inputs. */
+  const reported = async (count: number): Promise<string[]> => {
+    changes.length = 0;
+    const deadline = Date.now() + 15_000;
+    while (changes.length < count && Date.now() < deadline) await Bun.sleep(20);
+    if (count === 0) await Bun.sleep(1500);
+    return Array.from(new Set(changes)).sort();
+  };
+
+  // A busy system drops events, and none come before its watcher has started.
+  beforeAll(() => {
+    const silent = { close() {}, once() {} };
+    void mock.module('node:fs', () => ({ ...original, watch: () => silent }));
+  });
+  afterAll(() => void mock.module('node:fs', () => original));
+
+  beforeEach(() => {
+    changes = [];
+    watcher = new ExternalInputWatcher({
+      ignored: [root],
+      onChange: (path) => changes.push(path),
+      onError: (dir, error) => {
+        throw new Error(`${dir}: ${error}`);
+      },
+    });
+  });
+  afterEach(() => watcher.close());
+
+  test('finds files that were saved, replaced, removed or created', async () => {
+    const file = put('shared/a.css', 'one');
+    const later = join(base, 'shared/deep/later.css');
+    watcher.update({ files: select([file, later]), dirs: new Map() });
+    expect(await reported(0)).toEqual([]);
+    put('shared/a.css', 'saved');
+    expect(await reported(1)).toEqual([file]);
+    renameSync(put('shared/a.css.tmp', 'again'), file);
+    expect(await reported(1)).toEqual([file]);
+    put('shared/deep/later.css', 'now');
+    expect(await reported(1)).toEqual([later]);
+    rmSync(file);
+    expect(await reported(1)).toEqual([file]);
+  });
+
+  test('finds what changed below a directory, but not in the application or in packages', async () => {
+    const button = put('ui/button.tsx', 'one');
+    const main = put('app/src/main.js', 'one');
+    const packaged = put('ui/node_modules/lib/index.js', 'one');
+    watcher.update({ files: new Map(), dirs: select([base]) });
+    expect(await reported(0)).toEqual([]);
+    for (const path of [main, packaged, button]) writeFileSync(path, 'saved');
+    expect(await reported(1)).toEqual([button]);
+  });
+
+  test('a file that was written after reading began counts as changed', async () => {
+    const before = put('shared/before.css', 'one');
+    const button = put('ui/button.tsx', 'one');
+    await Bun.sleep(20);
+    const since = Date.now();
+    const during = put('shared/during.css', 'one');
+    const input = put('ui/input.tsx', 'one');
+    watcher.update({ files: select([before, during]), dirs: select([join(base, 'ui')]) }, since);
+    expect(button).not.toBe(input);
+    expect(await reported(2)).toEqual([during, input]);
+    expect(await reported(0)).toEqual([]);
+  });
+
+  test('looks at nothing after it was closed', async () => {
+    const file = put('shared/a.css', 'one');
+    watcher.update({ files: select([file]), dirs: new Map() });
+    watcher.close();
+    watcher.update({ files: select([file]), dirs: new Map() });
+    put('shared/a.css', 'saved');
+    expect(await reported(0)).toEqual([]);
   });
 });

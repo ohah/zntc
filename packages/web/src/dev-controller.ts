@@ -672,6 +672,8 @@ export interface AppDevController {
   isNewFile(absPath: string): boolean;
   /** Whether `absPath` is a Sass file, or a plain file one of them reads. */
   isSassInput(absPath: string): boolean;
+  /** When this server began to read files. */
+  readonly startedAt: number;
   /** Inputs in use that a recursive watcher on `root` does not report. */
   externalInputs(): ExternalInputs;
   isPostcssConfig(absPath: string): boolean;
@@ -747,7 +749,7 @@ export function createAppDevController(
   let firstPrepare = true;
   const publicDir = resolvePublicDir(root, opts.publicDir);
   const startedAt = Date.now();
-  const seenFiles = new SeenFiles(root, outdir);
+  const seenFiles = new SeenFiles(root, [outdir]);
   // Public files changed since they were last copied to the output directory.
   let publicStale = true;
   let publicFiles = new Set<string>();
@@ -1225,6 +1227,7 @@ export function createAppDevController(
       if (sassReverseDep.has(toPrivate(absPath))) return true;
       return isCssPreprocessorFile(absPath) && !isExternal(absPath);
     },
+    startedAt,
     externalInputs() {
       const graph = Array.from(stylesheetGraph.values());
       const config = findPostcssConfig(opts.cssAutoDiscoverRoot ?? root);
