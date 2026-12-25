@@ -312,6 +312,7 @@ pub const SemanticAnalyzer = struct {
     /// 그런 AST에서는 Span 시작점으로 첫 선언과 재선언을 구분할 수 없으므로,
     /// 방문한 첫 binding NodeIndex를 SymbolId별로 보관한다.
     var_redeclaration_first_nodes: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    declaration_rows: @import("declaration_rows.zig").DeclarationRows = .{},
     /// import 바인딩/namespace 멤버 변형(`marker = v`/`ns.x = v`/`delete ns.x`) 검출 활성화.
     /// 번들 단계(parse_module)에서만 true — esbuild/rolldown 처럼 *bundle* 시에만 에러
     /// (single-file transpile/transform 은 통과). false 면 checkImportMutation no-op.
@@ -518,6 +519,7 @@ pub const SemanticAnalyzer = struct {
         self.symbol_ids.deinit(self.allocator);
         self.helper_scope_map.deinit(self.allocator);
         self.var_redeclaration_first_nodes.deinit(self.allocator);
+        self.declaration_rows.deinit(self.allocator);
         self.references.deinit(self.allocator);
         self.numeric_const_texts.deinit(self.allocator);
         for (self.class_private_declared.items) |*map| map.deinit(self.allocator);
@@ -1633,6 +1635,13 @@ pub const SemanticAnalyzer = struct {
     /// symbol_ids에 매핑이 없으므로, 2nd pass에서 skip 시 여기서 보충한다.
     const PredeclaredAnchorRole = enum { declaration, variable_redeclaration };
 
+    fn declarationRows(self: *SemanticAnalyzer, symbol: usize) ?@import("declaration_rows.zig").DeclarationRows.Iterator {
+        return self.declaration_rows.of(self.allocator, self.references.items, symbol) catch {
+            self.alloc_failed = true;
+            return null;
+        };
+    }
+
     fn setSymbolIdForPredeclared(self: *SemanticAnalyzer, name_span: Span, node_idx: u32, role: PredeclaredAnchorRole) void {
         const name = self.ast.getText(name_span);
         const sym_idx = self.findSymbolIndexInScope(self.current_scope, name) orelse
@@ -1643,12 +1652,11 @@ pub const SemanticAnalyzer = struct {
         // A var occurrence owns its own row. It cannot consume the pending
         // function declaration's source anchor just because the SID is shared.
         if (role == .variable_redeclaration and self.symbols.items[sym_idx].kind.isFunctionLike()) return;
-        for (self.references.items) |*reference| {
-            if (reference.flags.declare and @backingInt(reference.symbol_id) == sym_idx and
-                reference.declaration_node_index == @as(NodeIndex, @fromBackingInt(@intCast(node_idx)))) return;
-            if (reference.flags.declare and @backingInt(reference.symbol_id) == sym_idx and
-                reference.declaration_node_index.isNone())
-            {
+        var rows = self.declarationRows(sym_idx) orelse return;
+        while (rows.next()) |row| {
+            const reference = &self.references.items[row];
+            if (reference.declaration_node_index == @as(NodeIndex, @fromBackingInt(@intCast(node_idx)))) return;
+            if (reference.declaration_node_index.isNone()) {
                 reference.declaration_node_index = @fromBackingInt(@intCast(node_idx));
                 return;
             }
@@ -1738,8 +1746,9 @@ pub const SemanticAnalyzer = struct {
                     // A var that took over the anchor of a hoisted block
                     // function already has it.
                     var pending: ?*symbol_mod.Reference = null;
-                    for (self.references.items) |*reference| {
-                        if (@backingInt(reference.symbol_id) != sid or !reference.flags.declare) continue;
+                    var rows = self.declarationRows(sid) orelse return;
+                    while (rows.next()) |row| {
+                        const reference = &self.references.items[row];
                         if (reference.declaration_node_index == idx) return;
                         if (pending == null and symbol.kind == .variable_var and reference.declaration_node_index.isNone()) pending = reference;
                     }
@@ -4698,7 +4707,7 @@ pub const SemanticAnalyzer = struct {
     }
 
     fn isFunctionDeclarationPredeclaredInCurrentScope(
-        self: *const SemanticAnalyzer,
+        self: *SemanticAnalyzer,
         name_idx: NodeIndex,
         declaration_span: Span,
     ) bool {
@@ -4722,8 +4731,10 @@ pub const SemanticAnalyzer = struct {
             const role = @import("annex_b_function.zig").forSymbol(self.symbols.items, @fromBackingInt(symbol_id)) catch return false;
             if (role == null or role.?.state == .native) {
                 var anchors: usize = 0;
-                for (self.references.items) |reference| {
-                    if (@backingInt(reference.symbol_id) == symbol_id and reference.scope_id == self.current_scope and
+                var rows = self.declarationRows(symbol_id) orelse return false;
+                while (rows.next()) |row| {
+                    const reference = self.references.items[row];
+                    if (reference.scope_id == self.current_scope and
                         reference.declaration_node_index == name_idx and reference.node_index.isNone() and
                         std.meta.eql(reference.flags, @as(symbol_mod.ReferenceFlags, .{ .declare = true }))) anchors += 1;
                 }
