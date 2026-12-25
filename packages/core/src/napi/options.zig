@@ -292,6 +292,7 @@ pub fn freeOptionsTypedSlices(opts: *const BundleOptions) void {
         }
         native_alloc.free(opts.ts_paths);
     }
+    if (opts.config_warnings.len > 0) native_alloc.free(opts.config_warnings);
     if (opts.fallback.len > 0) native_alloc.free(opts.fallback);
     if (opts.globals.len > 0) native_alloc.free(opts.globals);
     if (opts.loader_overrides.len > 0) native_alloc.free(opts.loader_overrides);
@@ -726,6 +727,12 @@ pub fn parseOptions(
         if (!trackStr(owned_strings, name)) return null;
     }
 
+    const config_warnings = native_alloc.alloc(TsConfig.Warning, tsconfig_holder.warnings.items.len) catch return null;
+    for (tsconfig_holder.warnings.items, config_warnings) |w, *copy| copy.* = .{
+        .file = copyConfigString(owned_strings, w.file, "") orelse return null,
+        .message = copyConfigString(owned_strings, w.message, "") orelse return null,
+    };
+
     const explicit: tsconfig_merge.ExplicitFlags = .{
         .experimental_decorators = getObjectBoolOptional(env, opts_obj, "experimentalDecorators"),
         .emit_decorator_metadata = getObjectBoolOptional(env, opts_obj, "emitDecoratorMetadata"),
@@ -907,6 +914,7 @@ pub fn parseOptions(
     return .{
         .entry_points = entries,
         .config_inputs = config_inputs,
+        .config_warnings = config_warnings,
         .format = format,
         .platform = platform,
         .rn_version_matrix = rn_version_matrix,

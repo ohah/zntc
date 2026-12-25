@@ -582,7 +582,7 @@ function safeRealpath(p) {
 /**
  * BuildResult / NAPI diag 의 errors / warnings 를 stderr 로 출력.
  * `logLevel === 'silent'` 면 출력 안 함, `'error'` 면 errors 만.
- * `err.specifier` 는 NAPI 가 diag suggestion 으로 노출하는 import specifier.
+ * `specifier` 는 NAPI 가 diag suggestion 으로 노출하는 import specifier.
  */
 function printResultDiagnostics(result, logLevel, logLimit) {
   const visible = (diagnostics) => (logLimit > 0 ? diagnostics.slice(0, logLimit) : diagnostics);
@@ -593,8 +593,7 @@ function printResultDiagnostics(result, logLevel, logLimit) {
   }
   if (result.warnings.length > 0 && logLevel !== 'silent' && logLevel !== 'error') {
     for (const warn of visible(result.warnings)) {
-      const detail = warn.specifier ? ` (${warn.specifier})` : '';
-      console.error(`warning: ${warn.text}${detail}`);
+      console.error(`warning: ${formatError(warn)}`);
     }
   }
 }

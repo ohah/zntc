@@ -331,6 +331,7 @@ const Project = struct {
             try config.TsConfig.loadForBuild(arena, io, p)
         else
             config.TsConfig{};
+        ts.printWarnings();
         return .{
             .flags = tsconfig_merge.merge(&ts, explicit),
             // Inline JSON has no folder its paths could be relative to.

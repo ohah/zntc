@@ -182,6 +182,7 @@ pub const State = struct {
         self.inputs = inputs.items[0..count];
         self.app_inputs = inputs.items[app_start..count];
         opts.config_inputs = inputs.items;
+        opts.config_warnings = ts.warnings.items;
     }
 
     /// Keep absent candidates and the lexical name of a symlink. Creation,

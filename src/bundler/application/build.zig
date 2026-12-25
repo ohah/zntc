@@ -860,6 +860,8 @@ pub fn Build(comptime Host: type) type {
             output_filename: []const u8 = "bundle.js",
             /// Host configuration files read before graph construction.
             config_inputs: []const []const u8 = &.{},
+            /// What the host could not apply of its configuration, for the build result.
+            config_warnings: []const @import("../../config.zig").TsConfig.Warning = &.{},
             /// 출력 디렉터리 (#3795). `watch()` worker 가 outputs[].path 를 outdir-relative 로
             /// 받아도 outdir 정보가 없으면 cwd 기준 fallback — JS 측 caller 가 명시한 outdir 와
             /// 어긋날 위험. 기본 빈 문자열 = "디렉터리 명시 없음". bundler 자체는 path 생성 시
@@ -1597,6 +1599,15 @@ pub fn Build(comptime Host: type) type {
                 const reparsed_count = discovery.count;
                 const reparsed_paths_out = discovery.paths;
                 errdefer discovery.deinit(self.allocator);
+                // Discovery starts from an empty list of diagnostics.
+                for (self.options.config_warnings) |w| try graph.addOwnedDiagnostic(.{
+                    .code = .read_error,
+                    .severity = .warning,
+                    .message = w.message,
+                    .file_path = w.file,
+                    .span = @import("../../lexer/token.zig").Span.EMPTY,
+                    .step = .resolve,
+                });
 
                 if (graph.runtime_polyfill_roots.items.len > 0) {
                     const current_rbm = self.options.run_before_main;

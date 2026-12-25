@@ -490,6 +490,7 @@ pub fn optionsFromJson(
     // arena 가 ts._allocated_strings 도 reap — 개별 deinit 금지 (CLAUDE.md memory 가이드).
 
     opts.config_inputs = ts.input_paths.items;
+    if (can_load_tsconfig_file) ts.printWarnings();
     const merged = tsconfig_merge.merge(&ts, .{
         .experimental_decorators = parsed.experimentalDecorators,
         .emit_decorator_metadata = parsed.emitDecoratorMetadata,

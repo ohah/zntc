@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const module_specifier = @import("module_specifier.zig");
+const package_json = @import("bundler/domain/dependency/package_json.zig");
 
 /// tsconfig.json에서 파싱한 컴파일러 옵션을 담는 구조체.
 ///
@@ -51,10 +52,10 @@ pub const TsConfig = struct {
     /// esbuild/vite/swc(isolatedModules) 의 표준 동작과 동일.
     verbatim_module_syntax: bool = false,
 
-    /// "baseUrl": paths 해석의 기준 경로 (tsconfig.json 위치 기준 상대).
+    /// "baseUrl": paths 해석의 기준 경로 (tsconfig.json 위치 기준 상대, 물려받은 값은 절대 경로).
     /// null 이면 tsconfig 디렉토리 자체가 기본.
     base_url: ?[]const u8 = null,
-    /// Folder of the base config that declared `paths`, relative to this one.
+    /// Folder of the base config that declared `paths`, null for the config itself.
     /// Inherited entries stay relative to their own file unless baseUrl is set.
     paths_base: ?[]const u8 = null,
 
@@ -68,10 +69,14 @@ pub const TsConfig = struct {
     /// allocator로 할당된 문자열들을 해제하기 위한 참조.
     /// load()에서 내부적으로 사용하며, deinit() 시 해제된다.
     _allocator: ?std.mem.Allocator = null,
-    /// Files consulted by loadFile, including missing extends targets.
+    /// Files consulted by the loader, including missing extends targets.
     input_paths: std.ArrayList([]const u8) = .empty,
+    /// Settings that could not be applied. Strings belong to `_allocated_strings`.
+    warnings: std.ArrayList(Warning) = .empty,
     /// 할당된 문자열 목록. deinit() 시 모두 free된다.
     _allocated_strings: ?std.ArrayList([]const u8) = null,
+
+    pub const Warning = struct { file: []const u8, message: []const u8 };
 
     /// `paths` 1 항목. key 는 `*` 기준으로 prefix/suffix 로 분리, targets 는 후보 목록.
     /// `has_wildcard = false` 이면 exact-match (key_prefix = 전체 key, key_suffix 빈 문자열).
@@ -89,8 +94,8 @@ pub const TsConfig = struct {
     };
 
     /// paths 슬라이스 + 각 entry.targets 컨테이너를 해제한다. 내부 문자열(key/target)은
-    /// `_allocated_strings` 가 소유하므로 여기서 만지지 않는다. deinit 과 paths overwrite(mergeFrom
-    /// 으로 승계한 base paths 를 child paths 로 덮어쓸 때) 양쪽이 공유 — 컨테이너 leak 방지.
+    /// `_allocated_strings` 가 소유하므로 여기서 만지지 않는다. deinit 과 paths overwrite(base 의
+    /// paths 를 child paths 로 덮어쓸 때) 양쪽이 공유 — 컨테이너 leak 방지.
     fn freePathsContainers(allocator: std.mem.Allocator, paths: []const PathEntry) void {
         for (paths) |p| if (p.targets.len > 0) allocator.free(p.targets);
         if (paths.len > 0) allocator.free(paths);
@@ -109,6 +114,8 @@ pub const TsConfig = struct {
             for (self.input_paths.items) |name| allocator.free(name);
             self.input_paths.deinit(allocator);
             self.input_paths = .empty;
+            self.warnings.deinit(allocator);
+            self.warnings = .empty;
             freePathsContainers(allocator, self.paths);
         }
         self.paths = &.{};
@@ -121,7 +128,7 @@ pub const TsConfig = struct {
     /// 동작:
     /// 1. dir_path/tsconfig.json 파일을 읽는다.
     /// 2. JSONC 주석을 제거한다.
-    /// 3. "extends" 필드가 있으면 base config를 먼저 로드하고 merge한다.
+    /// 3. "extends" 필드가 있으면 base config를 먼저 적용하고 그 위에 덮어쓴다.
     /// 4. compilerOptions에서 ZNTC가 사용하는 필드를 추출한다.
     ///
     /// tsconfig.json이 없으면 기본값 TsConfig를 반환한다 (에러 아님).
@@ -137,8 +144,8 @@ pub const TsConfig = struct {
         return loadPath(allocator, io, path, false);
     }
 
-    /// An ambient config error falls back to defaults, but every file opened
-    /// before the error remains an input for output collision checks.
+    /// An ambient config error falls back to defaults with a warning, but every
+    /// file opened before the error remains an input for output collision checks.
     pub fn loadForBuild(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !TsConfig {
         return loadPath(allocator, io, path, true);
     }
@@ -153,18 +160,39 @@ pub const TsConfig = struct {
     }
 
     fn loadRoot(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, file: []const u8, tolerant: bool) !TsConfig {
-        var paths: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (paths.items) |name| allocator.free(name);
-            paths.deinit(allocator);
-        }
-        var config = loadFile(allocator, io, dir, file, 0, &paths) catch |err| blk: {
-            if (!tolerant or err == error.OutOfMemory) return err;
-            break :blk TsConfig{};
+        var config = TsConfig{ ._allocator = allocator, ._allocated_strings = .empty };
+        errdefer config.deinit();
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const root = if (std.fs.path.isAbsolute(dir))
+            try std.fs.path.resolve(a, &.{dir})
+        else
+            try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), dir });
+        var loader = Loader{ .allocator = allocator, .scratch = a, .io = io, .config = &config, .root = root };
+        const path = try std.fs.path.join(a, &.{ root, file });
+        try loader.track(path);
+        loader.apply(path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                if (!tolerant or err == error.OutOfMemory) return err;
+                try loader.warn(path, "Cannot read this config, so none of its settings apply ({s})", .{Loader.reason(err)});
+            },
         };
-        config._allocator = allocator;
-        config.input_paths = paths;
         return config;
+    }
+
+    /// Prints the warnings where no build result carries them. Each reads once
+    /// per process: a single-file transform loads the same config per file.
+    pub fn printWarnings(self: *const TsConfig) void {
+        const State = struct {
+            var printed: [64]std.atomic.Value(u64) = @splat(.init(0));
+        };
+        for (self.warnings.items) |w| {
+            const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, w.file), w.message);
+            if (State.printed[hash % State.printed.len].swap(hash, .monotonic) == hash) continue;
+            warnToStderr("zntc: warning: {s}: {s}\n", .{ w.file, w.message });
+        }
     }
 
     /// `start_dir` 에서 시작해 상위 디렉토리로 올라가며 첫 `tsconfig.json` 을 찾는다.
@@ -207,101 +235,145 @@ pub const TsConfig = struct {
         return findTsconfigUpward(allocator, io, dir) catch null;
     }
 
-    /// 특정 파일명으로 tsconfig를 로드한다 (extends 체인에서 사용).
-    /// depth: extends 재귀 깊이 (무한 루프 방지, 최대 10단계)
-    fn loadFile(
+    /// Reads a config and everything it extends into one `TsConfig`, the way
+    /// TypeScript orders them: bases first, a later one over an earlier one,
+    /// the file's own options last.
+    const Loader = struct {
         allocator: std.mem.Allocator,
+        /// Everything that is only needed while loading.
+        scratch: std.mem.Allocator,
         io: std.Io,
-        dir_path: []const u8,
-        file_name: []const u8,
-        depth: u32,
-        paths: *std.ArrayList([]const u8),
-    ) !TsConfig {
-        // 무한 extends 체인 방지
-        if (depth > 10) {
-            return error.TsConfigExtendsDepthExceeded;
-        }
+        config: *TsConfig,
+        /// Folder of the config that was asked for, the value of ${configDir}.
+        root: []const u8,
+        /// Files whose bases are being read, outermost first.
+        open: std.ArrayList([]const u8) = .empty,
 
-        // 파일 경로 구성
-        const file_path = try std.fs.path.join(allocator, &.{ dir_path, file_name });
-        defer allocator.free(file_path);
+        const LoadError = std.mem.Allocator.Error || std.Io.Dir.ReadFileAllocError || error{TsConfigParseError};
 
-        // Keep the attempted path even when a referenced base is temporarily
-        // missing. Both watch recovery and preflight need that dependency.
-        try paths.ensureUnusedCapacity(allocator, 1);
-        paths.appendAssumeCapacity(try allocator.dupe(u8, file_path));
+        fn apply(self: *Loader, path: []const u8) LoadError!void {
+            const source = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.scratch, .limited(10 * 1024 * 1024));
+            const text = try stripJsonComments(self.scratch, source);
+            const root = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, text, .{}) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.TsConfigParseError;
+            if (root != .object) return error.TsConfigParseError;
 
-        // 파일 읽기 (없으면 기본값 반환)
-        const raw_source = std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024)) catch |err| {
-            if (err == error.FileNotFound) {
-                return TsConfig{};
+            if (root.object.get("extends")) |extends| {
+                try self.open.append(self.scratch, path);
+                defer _ = self.open.pop();
+                switch (extends) {
+                    .string => |name| try self.extend(path, name),
+                    .array => |names| for (names.items) |name| {
+                        if (name == .string) try self.extend(path, name.string);
+                    },
+                    else => {},
+                }
             }
-            return err;
-        };
-        defer allocator.free(raw_source);
-
-        // JSONC → JSON: 주석 제거
-        const source = try stripJsonComments(allocator, raw_source);
-        defer allocator.free(source);
-
-        // JSON 파싱.
-        // std.json.parseFromSlice는 Zig 0.14의 표준 JSON 파서이다.
-        // .allocate = .alloc_always: 문자열을 allocator로 복사
-        //   (원본 source가 defer로 해제되므로 복사가 필요함)
-        const parsed = std.json.parseFromSlice(
-            std.json.Value,
-            allocator,
-            source,
-            .{ .allocate = .alloc_always },
-        ) catch {
-            return error.TsConfigParseError;
-        };
-        defer parsed.deinit();
-
-        const root = parsed.value;
-        if (root != .object) {
-            return error.TsConfigParseError;
+            try extractCompilerOptions(self.config, root.object, self.allocator, .{
+                .root = self.root,
+                .base = if (self.open.items.len == 0) null else std.fs.path.dirname(path),
+            });
         }
 
-        // 결과 TsConfig 초기화
-        var config = TsConfig{
-            ._allocator = allocator,
-            ._allocated_strings = .empty,
-        };
-        errdefer config.deinit();
-
-        // "extends" 처리: base config를 먼저 로드하고 merge
-        if (root.object.get("extends")) |extends_val| {
-            if (extends_val == .string) {
-                const extends_path = extends_val.string;
-
-                // extends 경로에서 디렉토리와 파일명 분리.
-                // 예: "./base.json" → dir_path + "base.json"
-                // 예: "../shared/tsconfig.base.json" → resolve relative to dir_path
-                const resolved = try std.fs.path.join(allocator, &.{ dir_path, extends_path });
-                defer allocator.free(resolved);
-
-                // resolved가 디렉토리인지 파일인지 확인
-                // 파일이면 그대로 사용, 디렉토리면 tsconfig.json 추가
-                const base_dir = std.fs.path.dirname(resolved) orelse dir_path;
-                const base_file = std.fs.path.basename(resolved);
-
-                var base_config = try loadFile(allocator, io, base_dir, base_file, depth + 1, paths);
-                defer base_config.deinit();
-
-                // base의 값을 config에 복사 (현재 config는 아직 기본값)
-                const base_rel = std.fs.path.dirname(extends_path) orelse ".";
-                try mergeFrom(&config, &base_config, base_rel, allocator);
+        fn extend(self: *Loader, from: []const u8, name: []const u8) LoadError!void {
+            const path = try self.locate(std.fs.path.dirname(from).?, name) orelse
+                return self.warn(from, "Cannot find the config \"{s}\" to extend, so its settings do not apply", .{name});
+            for (self.open.items) |parent| {
+                if (std.mem.eql(u8, parent, path))
+                    return self.warn(from, "Extending \"{s}\" forms a cycle, so its settings do not apply here", .{name});
             }
+            self.apply(path) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try self.warn(from, "Cannot read the config \"{s}\" to extend, so its settings do not apply ({s})", .{ name, reason(err) });
+            };
         }
 
-        try extractCompilerOptions(&config, root.object, allocator);
+        /// The file that `name` stands for in the config of folder `dir`.
+        fn locate(self: *Loader, dir: []const u8, name: []const u8) !?[]const u8 {
+            if (name.len == 0) return null;
+            if (std.fs.path.isAbsolute(name) or module_specifier.isRelative(name)) {
+                const path = try std.fs.path.resolve(self.scratch, &.{ dir, name });
+                const is_folder = std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..");
+                return self.find(if (is_folder) try std.fs.path.join(self.scratch, &.{ path, "tsconfig" }) else path);
+            }
+            var parent: ?[]const u8 = dir;
+            while (parent) |folder| : (parent = std.fs.path.dirname(folder)) {
+                if (std.mem.eql(u8, std.fs.path.basename(folder), "node_modules")) continue;
+                const path = try self.locateInstalled(try std.fs.path.join(self.scratch, &.{ folder, "node_modules" }), name) orelse continue;
+                // What a linked package extends in turn is installed next to its real folder.
+                return std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.scratch) catch |err|
+                    if (err == error.OutOfMemory) error.OutOfMemory else path;
+            }
+            return null;
+        }
 
-        return config;
-    }
+        fn locateInstalled(self: *Loader, modules: []const u8, name: []const u8) !?[]const u8 {
+            const scope = if (name[0] == '@') (std.mem.indexOfScalar(u8, name, '/') orelse return null) + 1 else 0;
+            const name_end = std.mem.indexOfScalarPos(u8, name, scope, '/') orelse name.len;
+            const rest = std.mem.trimStart(u8, name[name_end..], "/");
+            const package = try std.fs.path.resolve(self.scratch, &.{ modules, name[0..name_end] });
+            const target = try std.fs.path.resolve(self.scratch, &.{ package, rest });
+
+            const own_manifest = try self.manifest(package);
+            if (own_manifest) |m| if (m.get("exports")) |exports| if (exports != .null) {
+                const subpath = if (rest.len == 0) "." else try std.fmt.allocPrint(self.scratch, "./{s}", .{rest});
+                const hit = package_json.resolveExports(self.scratch, exports, subpath, &.{ "require", "types", "node" }) orelse return null;
+                if (hit.blocked) return null;
+                return self.find(try std.fs.path.resolve(self.scratch, &.{ package, hit.path }));
+            };
+            if (try self.find(target)) |path| return path;
+            if (if (rest.len == 0) own_manifest else try self.manifest(target)) |m| if (package_json.getStr(m, "tsconfig")) |own| {
+                if (try self.find(try std.fs.path.resolve(self.scratch, &.{ target, own }))) |path| return path;
+            };
+            return self.find(try std.fs.path.join(self.scratch, &.{ target, "tsconfig" }));
+        }
+
+        /// `path` itself or with the extension it may leave out.
+        fn find(self: *Loader, path: []const u8) !?[]const u8 {
+            if (try self.isFile(path)) return path;
+            if (std.mem.endsWith(u8, path, TSCONFIG_FILE_EXT)) return null;
+            const full = try std.mem.concat(self.scratch, u8, &.{ path, TSCONFIG_FILE_EXT });
+            return if (try self.isFile(full)) full else null;
+        }
+
+        fn manifest(self: *Loader, folder: []const u8) !?std.json.ObjectMap {
+            const path = try std.fs.path.join(self.scratch, &.{ folder, "package.json" });
+            if (!try self.isFile(path)) return null;
+            const source = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.scratch, .limited(10 * 1024 * 1024)) catch return null;
+            const root = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, source, .{}) catch return null;
+            return if (root == .object) root.object else null;
+        }
+
+        fn isFile(self: *Loader, path: []const u8) !bool {
+            try self.track(path);
+            const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch return false;
+            return stat.kind == .file;
+        }
+
+        /// A path that does not exist is an input too: creating it changes the settings.
+        fn track(self: *Loader, path: []const u8) !void {
+            const inputs = &self.config.input_paths;
+            for (inputs.items) |known| if (std.mem.eql(u8, known, path)) return;
+            try inputs.ensureUnusedCapacity(self.allocator, 1);
+            inputs.appendAssumeCapacity(try self.allocator.dupe(u8, path));
+        }
+
+        fn reason(err: LoadError) []const u8 {
+            return if (err == error.TsConfigParseError) "invalid JSON" else @errorName(err);
+        }
+
+        fn warn(self: *Loader, from: []const u8, comptime fmt: []const u8, args: anytype) !void {
+            const strings = &self.config._allocated_strings.?;
+            const message = try std.fmt.allocPrint(self.scratch, fmt, args);
+            try self.config.warnings.append(self.allocator, .{
+                .file = try dupeAndTrack(self.allocator, from, strings),
+                .message = try dupeAndTrack(self.allocator, message, strings),
+            });
+        }
+    };
 
     /// inline JSON 문자열에서 `TsConfig` 를 파싱한다.
-    /// `loadFile` 과 달리 `extends` chain 은 무시 — raw 문자열은 inline 이라 의미가 없다 (esbuild 동등).
+    /// 파일에서 읽을 때와 달리 `extends` chain 은 무시 — raw 문자열은 inline 이라 의미가 없다 (esbuild 동등).
     /// 파싱 실패 / 비-object root → `error.TsConfigParseError`.
     pub fn parseFromString(allocator: std.mem.Allocator, source: []const u8) !TsConfig {
         const stripped = try stripJsonComments(allocator, source);
@@ -323,16 +395,32 @@ pub const TsConfig = struct {
         };
         errdefer config.deinit();
 
-        try extractCompilerOptions(&config, parsed.value.object, allocator);
+        try extractCompilerOptions(&config, parsed.value.object, allocator, .{});
         return config;
     }
 
-    /// `loadFile` 과 `parseFromString` 가 공유하는 compilerOptions 추출 로직.
-    /// 키가 JSON 에 있을 때만 덮어씀 — extends 로 merge 된 값을 보존.
+    /// What the paths of a config are relative to. Those of the config that was
+    /// asked for stay as written: its folder is known to whoever reads them.
+    const Folders = struct {
+        root: ?[]const u8 = null,
+        base: ?[]const u8 = null,
+
+        fn path(self: Folders, allocator: std.mem.Allocator, value: []const u8, strings: *std.ArrayList([]const u8)) ![]const u8 {
+            if (self.root) |root| if (std.ascii.startsWithIgnoreCase(value, "${configDir}"))
+                return joinAndTrack(allocator, &.{ root, value["${configDir}".len..] }, strings);
+            if (self.base) |base| if (!std.fs.path.isAbsolute(value))
+                return joinAndTrack(allocator, &.{ base, value }, strings);
+            return dupeAndTrack(allocator, value, strings);
+        }
+    };
+
+    /// `Loader` 와 `parseFromString` 가 공유하는 compilerOptions 추출 로직.
+    /// 키가 JSON 에 있을 때만 덮어씀 — extends 로 물려받은 값을 보존.
     fn extractCompilerOptions(
         config: *TsConfig,
         root_obj: std.json.ObjectMap,
         allocator: std.mem.Allocator,
+        folders: Folders,
     ) !void {
         const co_val = root_obj.get("compilerOptions") orelse return;
         if (co_val != .object) return;
@@ -345,19 +433,20 @@ pub const TsConfig = struct {
         if (try dupeJsonString(co, "jsxFactory", allocator, &config._allocated_strings.?)) |v| config.jsx_factory = v;
         if (try dupeJsonString(co, "jsxFragmentFactory", allocator, &config._allocated_strings.?)) |v| config.jsx_fragment_factory = v;
         if (try dupeJsonString(co, "jsxImportSource", allocator, &config._allocated_strings.?)) |v| config.jsx_import_source = v;
-        if (try dupeJsonString(co, "outDir", allocator, &config._allocated_strings.?)) |v| config.out_dir = v;
-        if (try dupeJsonString(co, "rootDir", allocator, &config._allocated_strings.?)) |v| config.root_dir = v;
-        if (try dupeJsonString(co, "baseUrl", allocator, &config._allocated_strings.?)) |v| config.base_url = v;
+        if (package_json.getStr(co, "outDir")) |v| config.out_dir = try folders.path(allocator, v, &config._allocated_strings.?);
+        if (package_json.getStr(co, "rootDir")) |v| config.root_dir = try folders.path(allocator, v, &config._allocated_strings.?);
+        if (package_json.getStr(co, "baseUrl")) |v| config.base_url = try folders.path(allocator, v, &config._allocated_strings.?);
 
         // paths: {"@/*": ["./src/*"], ...} → []PathEntry
         if (co.get("paths")) |v| {
             if (v == .object) {
-                const entries = try parsePathsObject(v.object, allocator, &config._allocated_strings.?);
-                // mergeFrom 이 base tsconfig 의 paths 를 먼저 승계했을 수 있다 — child paths 로
-                // 덮어쓰기 전 이전 컨테이너 해제(내부 문자열은 _allocated_strings 소유라 안전). #4359
+                const base = if (folders.base) |b| try dupeAndTrack(allocator, b, &config._allocated_strings.?) else null;
+                const entries = try parsePathsObject(v.object, allocator, &config._allocated_strings.?, folders);
+                // base tsconfig 의 paths 를 먼저 승계했을 수 있다 — child paths 로 덮어쓰기 전
+                // 이전 컨테이너 해제(내부 문자열은 _allocated_strings 소유라 안전). #4359
                 freePathsContainers(allocator, config.paths);
                 config.paths = entries;
-                config.paths_base = null;
+                config.paths_base = base;
             }
         }
 
@@ -369,83 +458,6 @@ pub const TsConfig = struct {
         applyJsonBool(co, "emitDecoratorMetadata", &config.emit_decorator_metadata);
         applyJsonBool(co, "useDefineForClassFields", &config.use_define_for_class_fields);
         applyJsonBool(co, "verbatimModuleSyntax", &config.verbatim_module_syntax);
-    }
-
-    /// base config의 값을 target config에 merge한다.
-    /// 이미 target에 설정된 값은 덮어쓰지 않는다 (자식이 우선).
-    /// 단, 이 함수는 target이 아직 기본값일 때 호출되므로,
-    /// base의 non-default 값을 모두 복사한다.
-    fn mergeFrom(
-        target: *TsConfig,
-        base: *const TsConfig,
-        /// The base config's folder, relative to the one that extends it.
-        base_rel: []const u8,
-        allocator: std.mem.Allocator,
-    ) !void {
-        // 문자열 옵션: base에 값이 있고 target이 null이면 복사
-        target.target = try mergeOptionalString(target.target, base.target, allocator, &target._allocated_strings.?);
-        target.module = try mergeOptionalString(target.module, base.module, allocator, &target._allocated_strings.?);
-        target.jsx = try mergeOptionalString(target.jsx, base.jsx, allocator, &target._allocated_strings.?);
-        target.out_dir = try mergeOptionalString(target.out_dir, base.out_dir, allocator, &target._allocated_strings.?);
-        target.root_dir = try mergeOptionalString(target.root_dir, base.root_dir, allocator, &target._allocated_strings.?);
-
-        // 문자열 (non-optional) 필드: base가 기본값이 아니면 복사
-        if (!std.mem.eql(u8, base.jsx_factory, "React.createElement")) {
-            if (std.mem.eql(u8, target.jsx_factory, "React.createElement")) {
-                const duped = try allocator.dupe(u8, base.jsx_factory);
-                try target._allocated_strings.?.append(allocator, duped);
-                target.jsx_factory = duped;
-            }
-        }
-        if (!std.mem.eql(u8, base.jsx_fragment_factory, "React.Fragment")) {
-            if (std.mem.eql(u8, target.jsx_fragment_factory, "React.Fragment")) {
-                const duped = try allocator.dupe(u8, base.jsx_fragment_factory);
-                try target._allocated_strings.?.append(allocator, duped);
-                target.jsx_fragment_factory = duped;
-            }
-        }
-        if (!std.mem.eql(u8, base.jsx_import_source, "react")) {
-            if (std.mem.eql(u8, target.jsx_import_source, "react")) {
-                const duped = try allocator.dupe(u8, base.jsx_import_source);
-                try target._allocated_strings.?.append(allocator, duped);
-                target.jsx_import_source = duped;
-            }
-        }
-
-        // bool 옵션: base에서 true인 것만 복사 (false는 기본값이므로 구분 불가)
-        // tsconfig extends에서는 보통 base의 설정이 그대로 상속됨
-        if (base.source_map) target.source_map = true;
-        if (base.declaration) target.declaration = true;
-        if (base.strict) target.strict = true;
-        if (base.experimental_decorators) target.experimental_decorators = true;
-        if (base.emit_decorator_metadata) target.emit_decorator_metadata = true;
-        if (base.verbatim_module_syntax) target.verbatim_module_syntax = true;
-        // optional bool: target이 null이면 base에서 상속
-        if (target.use_define_for_class_fields == null) {
-            target.use_define_for_class_fields = base.use_define_for_class_fields;
-        }
-
-        // baseUrl / paths: target 에 없을 때만 base 값 승계. 동시 설정 시 target 전체가 이김.
-        // Both are relative to the file declaring them, not to the one inheriting.
-        if (target.base_url == null) {
-            if (base.base_url) |url| target.base_url = try joinAndTrack(allocator, &.{ base_rel, url }, &target._allocated_strings.?);
-        }
-        if (target.paths.len == 0 and base.paths.len > 0) {
-            const duped = try allocator.alloc(TsConfig.PathEntry, base.paths.len);
-            for (base.paths, 0..) |e, i| {
-                const kp = try dupeAndTrack(allocator, e.key_prefix, &target._allocated_strings.?);
-                const ks = try dupeAndTrack(allocator, e.key_suffix, &target._allocated_strings.?);
-                const targets = try allocator.alloc(TsConfig.PathEntry.Target, e.targets.len);
-                for (e.targets, 0..) |t, j| {
-                    const tp = try dupeAndTrack(allocator, t.prefix, &target._allocated_strings.?);
-                    const ts = try dupeAndTrack(allocator, t.suffix, &target._allocated_strings.?);
-                    targets[j] = .{ .prefix = tp, .suffix = ts };
-                }
-                duped[i] = .{ .key_prefix = kp, .key_suffix = ks, .has_wildcard = e.has_wildcard, .targets = targets };
-            }
-            target.paths = duped;
-            target.paths_base = try joinAndTrack(allocator, &.{ base_rel, base.paths_base orelse "" }, &target._allocated_strings.?);
-        }
     }
 };
 
@@ -515,10 +527,11 @@ pub fn resolveTsPaths(
             // `path.resolve` 를 여기서 쓰면 target.prefix 끝의 `/` 가 날아가 capture 와
             // 붙을 때 경로 세그먼트 경계가 사라진다 (`"/foo/src/" + "greet"` → `"/foo/srcgreet"`).
             // → `path.join` 으로 절대화만 하고, 최종 candidate 는 resolver 가 합치며 normalize.
-            const abs_prefix = if (tsconfig.base_url orelse tsconfig.paths_base) |b|
-                try std.fs.path.join(allocator, &.{ tsconfig_dir, b, t.prefix })
-            else
-                try std.fs.path.join(allocator, &.{ tsconfig_dir, t.prefix });
+            var parts = [_][]const u8{ tsconfig_dir, tsconfig.base_url orelse tsconfig.paths_base orelse "", t.prefix };
+            // An absolute part does not depend on the ones before it.
+            var first: usize = parts.len - 1;
+            while (first > 0 and !std.fs.path.isAbsolute(parts[first])) first -= 1;
+            const abs_prefix = try std.fs.path.join(allocator, parts[first..]);
             try owned.append(allocator, abs_prefix);
             // t.suffix 도 dupe — TsConfig 원본 subspan 을 참조하면 TsConfig.deinit 후 dangle.
             const suffix_owned = try allocator.dupe(u8, t.suffix);
@@ -564,6 +577,7 @@ fn parsePathsObject(
     obj: std.json.ObjectMap,
     allocator: std.mem.Allocator,
     allocated_strings: *std.ArrayList([]const u8),
+    folders: TsConfig.Folders,
 ) ![]const TsConfig.PathEntry {
     var list: std.ArrayList(TsConfig.PathEntry) = .empty;
     errdefer list.deinit(allocator);
@@ -598,7 +612,8 @@ fn parsePathsObject(
                 );
                 continue;
             }
-            const tp = try dupeAndTrack(allocator, parsed_t.prefix, allocated_strings);
+            // Only ${configDir} is replaced here: baseUrl may still come from another config.
+            const tp = try (TsConfig.Folders{ .root = folders.root }).path(allocator, parsed_t.prefix, allocated_strings);
             const ts = try dupeAndTrack(allocator, parsed_t.suffix, allocated_strings);
             try targets.append(allocator, .{ .prefix = tp, .suffix = ts });
         }
@@ -642,6 +657,7 @@ fn dupeAndTrack(
     allocated_strings: *std.ArrayList([]const u8),
 ) ![]const u8 {
     const duped = try allocator.dupe(u8, s);
+    errdefer allocator.free(duped);
     try allocated_strings.append(allocator, duped);
     return duped;
 }
@@ -677,21 +693,6 @@ fn dupeJsonString(
 fn applyJsonBool(co: std.json.ObjectMap, key: []const u8, target: anytype) void {
     const v = co.get(key) orelse return;
     if (v == .bool) target.* = v.bool;
-}
-
-/// optional 문자열 merge: target이 null이고 base에 값이 있으면 복사.
-/// extends 상속에서 사용.
-fn mergeOptionalString(
-    target_val: ?[]const u8,
-    base_val: ?[]const u8,
-    allocator: std.mem.Allocator,
-    allocated_strings: *std.ArrayList([]const u8),
-) !?[]const u8 {
-    if (target_val != null) return target_val;
-    const v = base_val orelse return null;
-    const duped = try allocator.dupe(u8, v);
-    try allocated_strings.append(allocator, duped);
-    return duped;
 }
 
 /// JSONC (JSON with Comments)에서 주석을 제거한다.

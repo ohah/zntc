@@ -230,7 +230,7 @@ test "#4359 TsConfig.load - extends + 양쪽 paths overwrite leak 없음" {
     std.Io.Dir.cwd().createDirPath(std.testing.io, tmp_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, tmp_dir) catch {};
 
-    // base 와 child 둘 다 paths 정의 → mergeFrom 이 base paths 를 승계한 뒤 child paths 가 덮어쓴다.
+    // base 와 child 둘 다 paths 정의 → base paths 를 먼저 적용한 뒤 child paths 가 덮어쓴다.
     // overwrite 전 컨테이너 해제 안 하면 base PathEntry 배열/targets leak (testing.allocator 검출).
     const base_content =
         \\{ "compilerOptions": { "paths": { "@base/*": ["./base-src/*"] } } }
@@ -291,6 +291,54 @@ test "TsConfig.load - inherited paths stay relative to the file declaring them" 
         defer allocator.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
     }
+}
+
+test "TsConfig.load - a list of bases applies in order, false included" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "a.json", "{\"extends\":\"./shared.json\",\"compilerOptions\":{\"strict\":true,\"jsx\":\"react\",\"outDir\":\"a\"}}" },
+        .{ "b.json", "{\"extends\":\"./shared.json\",\"compilerOptions\":{\"strict\":false,\"baseUrl\":\"${configDir}/src\"}}" },
+        .{ "shared.json", "{\"compilerOptions\":{\"jsx\":\"preserve\",\"sourceMap\":true}}" },
+        .{ "app/tsconfig.json", "{\"extends\":[\"../a.json\",\"../b\"],\"compilerOptions\":{\"sourceMap\":false}}" },
+    }) |file| {
+        if (std.fs.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const app = try std.fs.path.join(t.allocator, &.{ root, "app" });
+    defer t.allocator.free(app);
+
+    var config = try TsConfig.load(t.allocator, t.io, app);
+    defer config.deinit();
+    try t.expect(!config.strict);
+    try t.expect(!config.source_map);
+    try t.expectEqualStrings("preserve", config.jsx.?);
+    try t.expect(std.mem.startsWith(u8, config.out_dir.?, root));
+    try t.expect(std.mem.startsWith(u8, config.base_url.?, app));
+    try t.expectEqual(0, config.warnings.items.len);
+    // The config, a.json, shared.json, "../b" and b.json. A file read twice counts once.
+    try t.expectEqual(5, config.input_paths.items.len);
+}
+
+test "TsConfig.load - a failed allocation frees everything" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "node_modules/base");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "node_modules/base/tsconfig.json", .data = "{\"compilerOptions\":{\"outDir\":\"dist\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tsconfig.json", .data = "{\"extends\":[\"base\",\"./gone\"],\"compilerOptions\":{\"rootDir\":\"${configDir}\"}}" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(allocator: std.mem.Allocator, dir: []const u8) !void {
+            var config = try TsConfig.loadForBuild(allocator, std.testing.io, dir);
+            defer config.deinit();
+            try std.testing.expectEqual(1, config.warnings.items.len);
+        }
+    }.run, .{root});
 }
 
 test "TsConfig.load - partial compilerOptions" {

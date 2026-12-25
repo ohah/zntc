@@ -741,6 +741,7 @@ fn runCliSession(
         const bundle_opts: BundleOptions = .{
             .entry_points = entries_list.items,
             .config_inputs = config_inputs.items,
+            .config_warnings = tsconfig.warnings.items,
             .format = opts.bundle_format,
             .platform = opts.platform,
             .external = opts.external_list.items,
@@ -914,6 +915,7 @@ fn runCliSession(
     // (TS 5.0+에서는 experimentalDecorators 여부와 무관하게 true가 기본)
     // 여기서는 사용자가 명시하지 않은 경우 TS 5.0+ 기본값(true)을 따른다.
 
+    tsconfig.printWarnings();
     // 트랜스파일 옵션 구성
     const options = TranspileOptions{
         .core = .{

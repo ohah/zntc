@@ -324,6 +324,14 @@ CLI와 앱 빌드는 파일에 선언되고 접두사 필터를 통과한 키에
   (tsc·esbuild 는 그 tsconfig 의 program 밖 파일에 적용하지 않는다). 범위 제한은 #4607 참고.
   키가 여럿 매칭되면 **가장 구체적인 것 하나**만 쓴다: exact 키 > 최장 `*` 앞 prefix > 최장 suffix.
   선언 순서는 영향을 주지 않는다.
+- `extends` — 문자열이나 배열. TypeScript 와 같은 규칙으로 찾고 합친다.
+  배열은 뒤에 적은 설정이 앞의 설정을 덮어쓰고, 파일 자신의 값이 마지막에 적용된다.
+  `./base` 처럼 `.json` 을 생략할 수 있다. 패키지 이름이면 가까운 `node_modules` 부터 위로 올라가며
+  찾고, `exports`, 적힌 파일, `package.json` 의 `tsconfig` 필드, 패키지의 `tsconfig.json` 순서로 본다.
+  물려받은 `paths` · `baseUrl` · `outDir` 은 그 값을 선언한 파일의 폴더가 기준이고, 값이 `${configDir}` 로
+  시작하면 실제로 고른 tsconfig 의 폴더로 바뀐다.
+  찾을 수 없거나 JSON 이 잘못됐거나 서로를 참조하는 설정은 건너뛰고, 그 이름을 경고로 알린다.
+  `--tsconfig-raw` 의 `extends` 는 기준 폴더가 없어 읽지 않는다.
 - `--tsconfig-raw=<json>` 이 있으면 파일 기반 `-p path` / `--project=path` 및 자동 탐색보다 우선한다.
 - `-p path` / `--project=path` 로 명시 지정. 미지정 시 entry 부모 디렉토리부터 cwd 까지 탐색.
 
