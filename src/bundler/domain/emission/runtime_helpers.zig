@@ -106,12 +106,20 @@ fn hasNamedOutput(graph: *const ModuleGraph, module: *const Module, mode: @impor
     return false;
 }
 
+/// How a split file shows its exports. Only import() opens an internal file, and other files read
+/// its names, so a single default must not replace `module.exports` there.
+pub fn splitExportsMode(module: *const Module, mode: @import("../types.zig").OutputExports) @import("../types.zig").OutputExports {
+    const is_internal = module.dynamic_importers.items.len != 0 and !module.is_entry_point and
+        !module.is_federation_expose and !module.is_emitted_chunk_entry;
+    return if (is_internal) .named else mode;
+}
+
 /// IIFE, UMD and AMD registries expose the same CJS properties as a CJS file.
 /// Dynamic entries need not be user entry points in the source graph.
 pub fn splitDescriptorCandidate(graph: *const ModuleGraph, module: *const Module, format: @import("../types.zig").Format, mode: @import("../types.zig").OutputExports) !bool {
     if (try cjsEntryDescriptorCandidate(graph, module, format, mode)) return true;
     if (module.wrap_kind != .none or !graph.mayPublishSplitEntry(module, format)) return false;
-    return hasNamedOutput(graph, module, mode);
+    return hasNamedOutput(graph, module, splitExportsMode(module, mode));
 }
 
 /// Describe the required provider roots. Only the application phase may
@@ -148,7 +156,10 @@ pub fn planBundleInterop(graph: *ModuleGraph, linker: *Linker, format: @import("
         }
         const module_needs = module_wrapped or try moduleNeedsToEsmInterop(graph.allocator, module, graph, linker) or
             try moduleReExportsCjsDefaultNeedsToEsm(graph.allocator, module, graph, linker) or live_dynamic or
-            try asyncReadyMarkerCandidate(graph, module);
+            try asyncReadyMarkerCandidate(graph, module) or
+            // The file of a CommonJS module that import() opens makes a namespace of it.
+            (graph.code_splitting and module.wrap_kind == .cjs and
+                (module.dynamic_importers.items.len != 0 or module.is_federation_expose or module.is_emitted_chunk_entry));
         const descriptor = try splitDescriptorCandidate(graph, module, format, mode);
         if (!module_needs and !descriptor) continue;
         needs = true;
@@ -635,7 +646,7 @@ pub fn emitChunkRuntimeHelpers(
         if (try cjsEntryDescriptorCandidate(graph, m, options.format, options.output_exports) or
             (!options.preserve_modules and options.format != .esm and chunk.kind == .entry_point and
                 chunk.kind.entry_point.module == m.index and m.wrap_kind == .none and
-                try hasNamedOutput(graph, m, options.output_exports))) needs_to_esm_runtime = true;
+                try hasNamedOutput(graph, m, splitExportsMode(m, options.output_exports)))) needs_to_esm_runtime = true;
         if (try moduleNeedsToEsmInterop(allocator, m, graph, linker)) needs_to_esm_runtime = true;
         for (m.import_records) |record| {
             if (Module.esmRecordWrapperUse(record.kind) != .init_and_namespace or record.resolved.isNone()) continue;

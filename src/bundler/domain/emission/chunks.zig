@@ -1334,13 +1334,14 @@ fn moduleHasAnyNamedExport(
 /// 그래서 전역명이 공개명과 달라도(`v$1`) 전역명으로는 노출되지 않는다. 소비자는 공개명을
 /// key 로 import 하고 전역명을 로컬로 받는다(`import { v as v$1 }`, esbuild 와 같은 형태).
 /// 조건은 provider 쪽 필터(xchunk_exports 의 entry_exported 제거)와 정확히 같아야 한다.
+/// CJS 와 IIFE 의 entry 청크도 공개명만 `exports` 에 싣는다.
 fn entryChunkExportsPublicName(
     graph: *const ModuleGraph,
     dep_chunk: *const Chunk,
     name: []const u8,
     options: anytype,
 ) bool {
-    if (options.format != .esm or options.preserve_modules) return false;
+    if (options.preserve_modules) return false;
     const entry_module = switch (dep_chunk.kind) {
         .entry_point => |info| info.module,
         else => return false,
@@ -1413,6 +1414,18 @@ fn emitHoistedFnExports(
 /// 결과 **전체**를 default 로 바인딩해야 한다: `const x = require(...)`. `{ default: x }` 구조분해는
 /// `.default`=undefined → TypeError(#4580). `.named` OutputExports 는 `exports.default` 를 내므로
 /// 호출부에서 auto/default_ 로 게이트한다.
+/// The file of a user's entry with nothing but a default: `module.exports` is that value.
+fn exportsOnlyDefault(allocator: std.mem.Allocator, graph: *const ModuleGraph, target: *const Chunk, options: anytype) bool {
+    if (options.format == .esm or options.preserve_modules or graph.lazy_compilation or
+        (options.output_exports != .auto and options.output_exports != .default_)) return false;
+    const module = graph.getModule(switch (target.kind) {
+        .entry_point => |info| info.module,
+        else => return false,
+    }) orelse return false;
+    if (module.wrap_kind.isWrapped() or @import("runtime_helpers.zig").splitExportsMode(module, options.output_exports) == .named) return false;
+    return cjsDepDefaultOnly(allocator, graph, target);
+}
+
 fn cjsDepDefaultOnly(allocator: std.mem.Allocator, graph: *const ModuleGraph, dep_chunk: *const Chunk) bool {
     // (#4587 [6]) entry_point(비-import-call) 판정은 depChunkModuleIndex 로 단일화.
     const mod_idx = depChunkModuleIndex(dep_chunk) orelse return false;
@@ -3305,6 +3318,14 @@ fn emitChunksWithoutFacades(
                     continue;
                 }
 
+                if (import_symbols.len == 1 and std.mem.eql(u8, import_symbols[0].name, "default") and exportsOnlyDefault(allocator, graph, dep_chunk, options)) {
+                    const sym = import_symbols[0];
+                    const has_global = if (linker) |l| l.getCrossChunkGlobalName(sym.canonical_module, sym.name) != null else false;
+                    const local = try deconflictedConsumerLocal(linker, sym, try crossChunkBindingName(linker, sym), lazy_local_keys or has_global, null, allocator, &used_locals, &natural_bindings, &alias_strs);
+                    try chunk_output.print(allocator, "var {s}={s}(\"{s}\");\n", .{ local, if (reg_split) "__zntc_require" else "require", bind_arg });
+                    continue;
+                }
+
                 if (cjs_require and (options.transform_options_base.unsupported.block_scoping or options.transform_options_base.unsupported.destructuring)) {
                     for (import_symbols) |sym| {
                         const binding = try crossChunkBindingName(linker, sym);
@@ -3695,12 +3716,15 @@ fn emitChunksWithoutFacades(
             if (!chunk_is_user_entry) split_emit_options.output_exports = .named;
             if (entry_mod_idx != null) split_emit_options.defer_async_entry_exports = &split_deferred_exports;
         }
+        const is_internal_file = !options.preserve_modules and options.format != .esm and entry_mod_idx != null and
+            @import("runtime_helpers.zig").splitExportsMode(graph.getModule(@fromBackingInt(entry_mod_idx.?)) orelse return error.InvalidEntryModule, options.output_exports) != options.output_exports;
+        if (is_internal_file) split_emit_options.output_exports = .named;
         const internal_readiness_helper = if (graph.tla_readiness_all) |known|
             chunk.modules.items.len == 1 and chunk.modules.items[0] == known.module_index
         else
             false;
         if (internal_readiness_helper) pm_emit_options.output_exports = .named;
-        const base_module_emit_options = if (pm_async_import_depth > 0 or pm_protocol_owner != null or internal_readiness_helper) &pm_emit_options else if (split_needs_readiness) &split_emit_options else if (reg_split) &iife_emit_opts else options;
+        const base_module_emit_options = if (pm_async_import_depth > 0 or pm_protocol_owner != null or internal_readiness_helper) &pm_emit_options else if (split_needs_readiness or is_internal_file) &split_emit_options else if (reg_split) &iife_emit_opts else options;
         var literals_by_module: ModuleLiterals = .empty;
         defer {
             var maps = literals_by_module.valueIterator();
@@ -5256,6 +5280,9 @@ fn rewriteDynamicImports(
             break :blk mi == rec.resolved;
         };
         const unwrap: []const u8 = if (cjs_dyn_unwrap) ".default" else "";
+        const only_default = exportsOnlyDefault(allocator, graph, target_chunk, emit_options);
+        const open: []const u8 = if (only_default) "({default:" else "";
+        const close: []const u8 = if (only_default) "})" else "";
 
         // cjs+splitting(P3-B): 네이티브 import() 가 없으므로 호출 전체를
         //   Promise.resolve().then(()=>require("./chunk.js"))
@@ -5271,7 +5298,7 @@ fn rewriteDynamicImports(
         const reg_split = emit_options.format.isWrappedFormat() and !emit_options.preserve_modules;
         if (reg_split) {
             const target_id = reg_ids[@backingInt(target_chunk_idx)]; // borrow
-            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return __zntc_require(\"{s}\"){s}}})", .{ stem_buf.items, target_id, unwrap });
+            const wrapper = try std.fmt.allocPrint(allocator, "__zntc_load_chunk(\"{s}\").then(function(){{return {s}__zntc_require(\"{s}\"){s}{s}}})", .{ stem_buf.items, open, target_id, unwrap, close });
             defer allocator.free(wrapper);
             if (try rewriteImportCallToWrapper(allocator, result, rec.specifier, wrapper, moved)) |new_result| {
                 allocator.free(result);
@@ -5354,7 +5381,7 @@ fn rewriteDynamicImports(
 
         const cjs_split = emit_options.format == .cjs and !emit_options.preserve_modules;
         if (cjs_split) {
-            const inner_req = try std.fmt.allocPrint(allocator, "require(\"{s}\"){s}", .{ replacement, unwrap });
+            const inner_req = try std.fmt.allocPrint(allocator, "{s}require(\"{s}\"){s}{s}", .{ open, replacement, unwrap, close });
             defer allocator.free(inner_req);
             const wrapper = try thenOf(allocator, inner_req, !emit_options.unsupported.arrow);
             defer allocator.free(wrapper);
