@@ -199,7 +199,7 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
             _ = c.napi_create_array_with_length(env, m.scales.len, &js_scales);
             for (m.scales, 0..) |s, k| {
                 var js_s: c.napi_value = undefined;
-                _ = c.napi_create_uint32(env, s, &js_s);
+                _ = c.napi_create_double(env, s, &js_s);
                 _ = c.napi_set_element(env, js_scales, @intCast(k), js_s);
             }
             _ = c.napi_set_named_property(env, js_m, "scales", js_scales);

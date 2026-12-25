@@ -885,11 +885,9 @@ pub const Resolver = struct {
         const name_without_ext = basename[0 .. basename.len - ext.len];
         if (hasScaleSuffix(name_without_ext)) return null;
 
-        // Metro assetResolutions 중 현재 RN asset metadata 모델이 표현하는 정수 scale 후보.
-        // base 파일은 위 fileExists에서 이미 확인했으므로 @1x, @2x, @3x, @4x만 순서대로 본다.
-        var scale: u32 = 1;
-        while (scale <= 4) : (scale += 1) {
-            const variant_name = try std.fmt.allocPrint(self.allocator, "{s}@{d}x{s}", .{ name_without_ext, scale, ext });
+        // Metro 기본 assetResolutions. base 파일은 위 fileExists에서 이미 확인했다.
+        for ([_][]const u8{ "1", "1.5", "2", "3", "4" }) |scale| {
+            const variant_name = try std.fmt.allocPrint(self.allocator, "{s}@{s}x{s}", .{ name_without_ext, scale, ext });
             defer self.allocator.free(variant_name);
             if (!self.fileExistsIn(dir, variant_name)) continue;
 

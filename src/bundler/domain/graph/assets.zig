@@ -165,6 +165,9 @@ pub fn applyAssetNamingPattern(
     return buf.toOwnedSlice(allocator);
 }
 
+/// 이미지 파일의 배율. `@1.5x` 처럼 정수가 아닌 것도 있다.
+pub const Scale = f64;
+
 /// RN bundle 결과로 expose 되는 asset metadata. strings + scales 는 emit 시
 /// caller 가 전달한 `metadata_alloc` 소유 — loader 는 이를 그 asset 모듈의 `parse_arena`
 /// 로 주어, metadata 가 module 라이프사이클(deinit/store/reparse)에 자동 정합되게 한다.
@@ -180,7 +183,7 @@ pub const RnAssetMetadata = struct {
     file_system_location: []const u8,
     name: []const u8,
     type_name: []const u8,
-    scales: []const u32,
+    scales: []const Scale,
 };
 
 /// `emitAssetRegistryCall` 의 결과. `source` 는 `source_alloc` 소유 (보통 module
@@ -212,7 +215,7 @@ pub fn dupeRnAssetMetadata(allocator: std.mem.Allocator, meta: RnAssetMetadata) 
     errdefer allocator.free(name);
     const type_name = try allocator.dupe(u8, meta.type_name);
     errdefer allocator.free(type_name);
-    const scales = try allocator.dupe(u32, meta.scales);
+    const scales = try allocator.dupe(Scale, meta.scales);
     return .{
         .http_server_location = http,
         .file_system_location = fs_loc,
@@ -236,8 +239,8 @@ pub const AssetEmitInput = struct {
     ext: []const u8,
     name_without_ext: []const u8,
     url: []const u8,
-    scales: []const u32,
-    primary_scale: u32 = 1,
+    scales: []const Scale,
+    primary_scale: Scale = 1,
     project_root: []const u8,
 };
 
@@ -252,9 +255,8 @@ pub fn emitAssetRegistryCall(
     input: AssetEmitInput,
 ) !EmittedAsset {
     const dims = asset_meta.extractDimensions(input.bytes);
-    const primary_scale = if (input.primary_scale == 0) 1 else input.primary_scale;
-    const width = if (dims) |d| @divTrunc(d.width, primary_scale) else 0;
-    const height = if (dims) |d| @divTrunc(d.height, primary_scale) else 0;
+    const width = if (dims) |d| @as(f64, @floatFromInt(d.width)) / input.primary_scale else 0;
+    const height = if (dims) |d| @as(f64, @floatFromInt(d.height)) / input.primary_scale else 0;
     const asset_type = asset_meta.AssetType.fromExtension(input.ext);
     const type_name = asset_type.typeName(input.ext);
 
@@ -296,7 +298,7 @@ pub fn emitAssetRegistryCall(
         hash_hex[i * 2 + 1] = hex_chars[b & 0x0F];
     }
 
-    const scales_owned = try metadata_alloc.dupe(u32, input.scales);
+    const scales_owned = try metadata_alloc.dupe(Scale, input.scales);
     errdefer metadata_alloc.free(scales_owned);
 
     // 사용자 경로/식별자에 따옴표·역슬래시·개행이 포함되면 JSON 파싱이 깨지므로 escape 필수.
@@ -346,35 +348,28 @@ pub fn emitAssetRegistryCall(
 }
 
 pub const ScaleCollection = struct {
-    scales: []const u32,
+    scales: []const Scale,
     variants: []const Module.ScaleVariant,
     candidates: []const []const u8 = &.{},
 };
 
 pub const ScaleInfo = struct {
     logical_name: []const u8,
-    scale: u32,
+    scale: Scale,
 };
 
-/// `name@3x` 같은 Metro scale suffix 를 분리한다. 현재 RN asset copy 경로는 정수
-/// scale 만 보관하므로 `@1.5x` 는 기존 base-name 취급을 유지한다.
+/// `name@3x`, `name@1.5x` 같은 Metro scale suffix 를 분리한다.
 pub fn parseScaleSuffix(name_without_ext: []const u8) ?ScaleInfo {
-    if (name_without_ext.len < 4 or name_without_ext[name_without_ext.len - 1] != 'x') return null;
-    var digit_start = name_without_ext.len - 1;
-    while (digit_start > 0 and std.ascii.isDigit(name_without_ext[digit_start - 1])) {
-        digit_start -= 1;
-    }
-    if (digit_start == name_without_ext.len - 1) return null;
-    if (digit_start == 0 or name_without_ext[digit_start - 1] != '@') return null;
-    const scale = std.fmt.parseUnsigned(u32, name_without_ext[digit_start .. name_without_ext.len - 1], 10) catch return null;
+    if (!std.mem.endsWith(u8, name_without_ext, "x")) return null;
+    const at = std.mem.lastIndexOfScalar(u8, name_without_ext, '@') orelse return null;
+    const number = name_without_ext[at + 1 .. name_without_ext.len - 1];
+    if (at == 0 or std.mem.indexOfNone(u8, number, "0123456789.") != null) return null;
+    const scale = std.fmt.parseFloat(Scale, number) catch return null;
     if (scale == 0) return null;
-    return .{
-        .logical_name = name_without_ext[0 .. digit_start - 1],
-        .scale = scale,
-    };
+    return .{ .logical_name = name_without_ext[0..at], .scale = scale };
 }
 
-fn scaleVariantBaseName(alloc: std.mem.Allocator, logical_name: []const u8, scale: u32) ![]const u8 {
+fn scaleVariantBaseName(alloc: std.mem.Allocator, logical_name: []const u8, scale: Scale) ![]const u8 {
     if (scale == 1) return try alloc.dupe(u8, logical_name);
     return try std.fmt.allocPrint(alloc, "{s}@{d}x", .{ logical_name, scale });
 }
@@ -390,11 +385,11 @@ pub fn collectScaleVariants(
     ext: []const u8,
     asset_names: []const u8,
     dir_pattern: []const u8,
-    primary_scale: u32,
+    primary_scale: Scale,
 ) !ScaleCollection {
     const fs_dir = std.fs.path.dirname(abs_path) orelse return ScaleCollection{ .scales = &.{1}, .variants = &.{} };
 
-    var scale_list: std.ArrayList(u32) = .empty;
+    var scale_list: std.ArrayList(Scale) = .empty;
     defer scale_list.deinit(alloc);
 
     // The parse arena retains even absent siblings. Creating a new scale
@@ -404,10 +399,8 @@ pub fn collectScaleVariants(
     var variants: std.ArrayList(Module.ScaleVariant) = .empty;
     defer variants.deinit(alloc);
 
-    // Metro 기본 assetResolutions 의 정수 scale subset. @1.5x 는 현재 u32 metadata
-    // 모델에서 표현하지 못하므로 기존처럼 일반 파일명으로만 처리한다.
-    var scale: u32 = 1;
-    while (scale <= 4) : (scale += 1) {
+    // Metro 는 어떤 배율이든 모은다. 여기 있는 것은 Android 에 폴더가 있는 배율 전부다.
+    for ([_]Scale{ 0.75, 1, 1.5, 2, 3, 4 }) |scale| {
         const variant_basename = try scaleVariantBaseName(alloc, name_without_ext, scale);
         defer alloc.free(variant_basename);
         const variant_name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ variant_basename, ext });
@@ -431,7 +424,7 @@ pub fn collectScaleVariants(
     }
 
     if (scale_list.items.len == 0) {
-        try scale_list.append(alloc, if (primary_scale == 0) 1 else primary_scale);
+        try scale_list.append(alloc, primary_scale);
     }
 
     return ScaleCollection{

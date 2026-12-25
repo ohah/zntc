@@ -2357,6 +2357,35 @@ test "RN asset registry: scale-only asset keeps Metro base name and scale" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"name\": \"poster@3x\"") == null);
 }
 
+test "RN asset registry: fractional scales are found and registered" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "AssetRegistry.js", "exports.registerAsset = (asset) => asset;");
+    try writeFile(tmp.dir, "entry.ts",
+        \\console.log(require('./half.webp'), require('./many.webp'));
+    );
+    for ([_][]const u8{ "half@1.5x.webp", "many@0.75x.webp", "many.webp", "many@1.5x.webp", "many@2x.webp" }) |name|
+        try writeFile(tmp.dir, name, "webp");
+
+    const entry = try absPath(&tmp, "entry.ts");
+    defer std.testing.allocator.free(entry);
+
+    var b = Bundler.init(std.testing.allocator, .{
+        .entry_points = &.{entry},
+        .platform = .react_native,
+        .asset_registry = "./AssetRegistry.js",
+        .loader_overrides = &.{.{ .ext = ".webp", .loader = .file }},
+    });
+    defer b.deinit();
+    const result = try b.bundle(std.testing.io);
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(!result.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"scales\": [1.5]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"scales\": [0.75, 1, 1.5, 2]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"name\": \"half\"") != null);
+}
+
 test "RN asset registry: the preset follows the installed React Native" {
     const allocator = std.testing.allocator;
     const layouts = [_]struct { package: []const u8, file: []const u8 }{

@@ -2628,7 +2628,7 @@ fn expectRnMetaEqual(a: ?[]const RnAssetMetadata_t, b: ?[]const RnAssetMetadata_
         try std.testing.expectEqualStrings(ma.file_system_location, mb.file_system_location);
         try std.testing.expectEqualStrings(ma.name, mb.name);
         try std.testing.expectEqualStrings(ma.type_name, mb.type_name);
-        try std.testing.expectEqualSlices(u32, ma.scales, mb.scales);
+        try std.testing.expectEqualSlices(f64, ma.scales, mb.scales);
     }
 }
 

@@ -563,7 +563,7 @@ CLI는 에러 시 exit 1, `@zntc/core`는 `TranspileResult.errors`에 문자열�
     지정한 로더는 인라인하지 않는다 (명시 의도가 암묵 기본값을 이긴다).
   - `copy` 로더와 RN asset_registry 모드도 인라인 제외 — AssetRegistry 는 파일 경로 +
     `@2x`/`@3x` scale variant 를 전제로 동작한다.
-- `@2x` / `@3x` scale variant 자동 감지 + emit
+- `@2x` / `@3x` scale variant 자동 감지 + emit (`@0.75x`, `@1.5x` 도 포함)
 - Metro AssetRegistry 호환 출력 (`--platform=react-native`)
 
 ### Vite 식 query-suffix import (#4467)

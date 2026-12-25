@@ -23,6 +23,7 @@ const SemanticSymbolId = semantic_symbol.SymbolId;
 const Scope = @import("../../../semantic/scope.zig").Scope;
 const SemanticScopeId = @import("../../../semantic/scope.zig").ScopeId;
 const RnAssetMetadata = @import("assets.zig").RnAssetMetadata;
+const Scale = @import("assets.zig").Scale;
 const binding_scanner = @import("../symbol/binding_scanner.zig");
 pub const ImportBinding = binding_scanner.ImportBinding;
 pub const ExportBinding = binding_scanner.ExportBinding;
@@ -1085,10 +1086,10 @@ pub const Module = struct {
         output_name: []const u8,
         /// 원본 확장자 (dot 포함, 예: ".png")
         ext: []const u8,
-        /// RN scale variants — 항상 오름차순. @2x/@3x 파일 발견 시 [1,2,3].
+        /// RN scale variants — 항상 오름차순. @1.5x/@2x 파일 발견 시 [1,1.5,2].
         /// Metro AssetRegistry의 `scales` 필드에 직렬화.
-        scales: []const u32 = &.{1},
-        /// scale > 1 variant 파일들. 각 항목이 별개 OutputFile로 emit되어
+        scales: []const Scale = &.{1},
+        /// `scales` 중 이 모듈의 파일이 아닌 variant 파일들. 각 항목이 별개 OutputFile로 emit되어
         /// RN 네이티브가 `logo@2x.png` 등의 이름으로 로드 가능하다.
         scale_variants: []const ScaleVariant = &.{},
         /// Siblings probed by the loader, retained with the cached module.
@@ -1100,8 +1101,8 @@ pub const Module = struct {
     };
 
     pub const ScaleVariant = struct {
-        /// 변형 배율 (2, 3, ...). 1은 base asset이므로 여기 포함되지 않는다.
-        scale: u32,
+        /// 변형 배율 (0.75, 1.5, 2, ...).
+        scale: Scale,
         /// 출력 파일명 (예: "logo@2x-a1b2c3d4.png"). parse_arena 할당.
         output_name: []const u8,
         /// 원본 파일 내용.

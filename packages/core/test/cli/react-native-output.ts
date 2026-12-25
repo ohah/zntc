@@ -21,12 +21,11 @@ describe('CLI: files of a React Native bundle', () => {
   let run = 0;
 
   beforeAll(() => {
-    for (const name of ['logo.png', 'logo@2x.png', 'logo@4x.png', 'big@4x.png', 'beep.mp3']) {
-      put(`src/${name}`, name);
-    }
+    const names = ['logo.png', 'logo@2x.png', 'logo@4x.png', 'big@4x.png', 'half@1.5x.png'];
+    for (const name of [...names, 'beep.mp3']) put(`src/${name}`, name);
     put(
       'index.js',
-      "require('react-native'); require('./src/logo.png'); require('./src/big.png'); require('./src/beep.mp3');",
+      "require('react-native'); require('./src/logo.png'); require('./src/big.png'); require('./src/half.png'); require('./src/beep.mp3');",
     );
   });
 
@@ -72,12 +71,14 @@ describe('CLI: files of a React Native bundle', () => {
       expect(registered(ios.file).map(({ name, type }) => `${name}.${type}`)).toEqual([
         'logo.png',
         'big.png',
+        'half.png',
         'beep.mp3',
       ]);
       // Nothing else: a hashed copy next to the bundle would end up in the app as well.
       expect(list(ios.out)).toEqual([
         'app/assets/src/beep.mp3',
         'app/assets/src/big@4x.png',
+        'app/assets/src/half@1.5x.png',
         'app/assets/src/logo.png',
         'app/assets/src/logo@2x.png',
         'main.jsbundle',
@@ -87,6 +88,7 @@ describe('CLI: files of a React Native bundle', () => {
       expect(android.exitCode).toBe(0);
       expect(list(android.out)).toEqual([
         'main.jsbundle',
+        'res/drawable-hdpi/src_half.png',
         'res/drawable-mdpi/src_logo.png',
         'res/drawable-xhdpi/src_logo.png',
         'res/drawable-xxxhdpi/src_big.png',
@@ -107,6 +109,8 @@ describe('CLI: files of a React Native bundle', () => {
     expect(list(join(dir, 'catalog/RNAssets.xcassets'))).toEqual([
       'src_big.imageset/Contents.json',
       'src_big.imageset/src_big@3x.png',
+      'src_half.imageset/Contents.json',
+      'src_half.imageset/src_half@2x.png',
       'src_logo.imageset/Contents.json',
       'src_logo.imageset/src_logo.png',
       'src_logo.imageset/src_logo@2x.png',
@@ -212,7 +216,7 @@ describe('CLI: files of a React Native bundle', () => {
 
   test('says when the assets are not copied', () => {
     const { out, stderr } = bundle('ios');
-    expect(stderr).toContain('uses 3 asset(s). Pass --assets-dest');
+    expect(stderr).toContain('uses 4 asset(s). Pass --assets-dest');
     expect(list(out)).toEqual(['main.jsbundle']);
   });
 });
