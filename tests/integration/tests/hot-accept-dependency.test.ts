@@ -123,7 +123,44 @@ describe('import.meta.hot.accept with dependencies', () => {
     });
     try {
       expect(page.log).toEqual(['count 1 1', 'main 1']);
+      // The callback of the version that ran before takes the new one.
       expect(await page.edit('part.js', source(10))).toEqual(['count 11 1', 'self 10']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+
+  test('a change goes up to the modules that accept it', async () => {
+    const main = `import './panel.js'; import { title } from './title.js'; log(title);
+        import.meta.hot.accept('./title.js', (next) => log('accepted', next.title));
+        globalThis.later = () => import('./unused.js');`;
+    const page = await session({
+      'words.js': "export const word = 'one'; import.meta.hot.dispose(() => log('dispose', word));",
+      'text.js': `import { word } from './words.js'; export const text = \`<\${word}>\`; log('text', text);
+        import.meta.hot.dispose(() => log('dispose text', word));`,
+      'panel.js': `import { text } from './text.js'; log('panel', text); export const panel = text;
+        import.meta.hot.accept();`,
+      'title.js': "import { text } from './text.js'; export const title = 'title ' + text;",
+      'unused.js': "import { word } from './words.js'; log('unused', word);",
+      'main.js': main,
+    });
+    try {
+      expect(page.log).toEqual(['text <one>', 'panel <one>', 'title <one>']);
+      for (const [before, after] of [
+        ['one', 'two'],
+        ['two', 'three'],
+      ]) {
+        const source = `export const word = '${after}'; import.meta.hot.dispose(() => log('dispose', word));`;
+        // Each module runs once, and one that never ran does not start to.
+        expect(await page.edit('words.js', source)).toEqual([
+          `dispose ${before}`,
+          `dispose text ${before}`,
+          `text <${after}>`,
+          `panel <${after}>`,
+          `accepted title <${after}>`,
+        ]);
+      }
+      expect(await page.edit('main.js', main + 'log(1);')).toEqual(['reload']);
     } finally {
       await page.stop();
     }

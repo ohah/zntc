@@ -65,7 +65,7 @@ import.meta.hot.accept(['./a', './b'], ([newA, newB]) => { ... });
 - Name a dependency exactly as in the `import`.
 - Only the dependency runs again, not the module with the callback. What that module has already made with the old version stays, so replace it in the callback.
 - With several dependencies, only the changed one has a value. The others are `undefined`.
-- The page reloads if another module that does not accept the change uses the dependency as well, and if a module that the dependency imports has changed.
+- If nobody accepts a changed module, ZNTC looks among the modules that import it, and so on upwards. The modules on the way run again. The page reloads if any of these ways ends without a module that accepts the change.
 
 ### Cleanup — `dispose`
 

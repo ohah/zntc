@@ -25,11 +25,13 @@ const PORT = PORTS.REACT_FAST_REFRESH;
 const APP_V1 =
   "import { useState } from 'react';\n" +
   "import { Title } from './Title';\n" +
+  "import { Label } from './Label';\n" +
   'export function App() {\n' +
   '  const [n, setN] = useState(0);\n' +
   '  return (\n' +
   '    <div>\n' +
   '      <Title />\n' +
+  '      <Label />\n' +
   '      <span data-testid="ver">COUNTER_V1</span>\n' +
   '      <span data-testid="count">{n}</span>\n' +
   '      <button data-testid="inc" onClick={() => setN((x) => x + 1)}>inc</button>\n' +
@@ -50,6 +52,11 @@ const FILES: Record<string, string> = {
     "createRoot(document.getElementById('root')).render(<App />);\n",
   'src/App.tsx': APP_V1,
   'src/Title.tsx': TITLE_V1,
+  'src/Label.tsx':
+    "import { label } from './label';\n" +
+    'export const Label = () => <span data-testid="label">{label}</span>;\n',
+  'src/label.ts': "import { word } from './word';\nexport const label = `<${word}>`;\n",
+  'src/word.ts': "export const word = 'one';\n",
 };
 
 test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
@@ -136,5 +143,24 @@ test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
       'KEEP_ME',
     );
     await expect(page.getByTestId('count')).toHaveText('2');
+  });
+
+  test('a helper of a component updates it without losing its state', async ({ page }) => {
+    await page.goto(`http://localhost:${PORT}/`);
+    await expect(page.getByTestId('label')).toHaveText('<one>', { timeout: 15000 });
+    await page.getByTestId('inc').click();
+    await page.evaluate(() => ((window as { __rfMarker?: string }).__rfMarker = 'KEEP_ME'));
+    // Neither file accepts updates. The change goes up to the component.
+    for (const word of ['two', 'three']) {
+      writeFileSync(join(dir, 'src/word.ts'), `export const word = '${word}';\n`);
+      await expect(page.getByTestId('label')).toHaveText(`<${word}>`, { timeout: 15000 });
+      await expect(page.getByTestId('count')).toHaveText('1');
+      expect(await page.evaluate(() => (window as { __rfMarker?: string }).__rfMarker)).toBe(
+        'KEEP_ME',
+      );
+    }
+    // Nothing above the entry takes a change of it.
+    writeFileSync(join(dir, 'src/main.tsx'), `${FILES['src/main.tsx']}console.log('saved');\n`);
+    await expect(page.getByTestId('count')).toHaveText('0', { timeout: 15000 });
   });
 });

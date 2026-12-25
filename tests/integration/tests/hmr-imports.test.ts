@@ -62,8 +62,6 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
   });
   const code = readFileSync(join(dir, 'out.js'), 'utf8');
   runInContext(options.platform === 'react-native' ? code : `(function () {${code}\n})()`, page);
-  // Every module takes its own updates, as React components do.
-  runInContext('for (var id in __zntc_modules) __zntc_make_hot(id).accept()', page);
 
   return {
     show: () => runInContext('show()', page) as string,
@@ -79,6 +77,8 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
         false,
       ]);
       page.updates = event.updates;
+      // Every module takes its own updates, as React components do whenever they run.
+      runInContext('for (var id in __zntc_modules) __zntc_make_hot(id).accept()', page);
       runInContext('__zntc_apply_update(updates)', page);
       return [...problems];
     },

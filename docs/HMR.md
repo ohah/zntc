@@ -29,6 +29,9 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
 ### D060. import.meta.hot: 모듈 래핑 dev 번들 방식 (A안 채택)
 - dev 모드에서 각 모듈을 함수로 감싸고 레지스트리에 등록
 - 변경 시 해당 모듈 함수만 재실행 (full-reload 대신)
+- 바뀐 모듈이 변경을 받지 않으면(`accept`) import 하는 모듈로 올라가며 받는 모듈을 찾고, 지나온 모듈도 다시
+  실행한다. 받는 모듈이 없는 길이 있으면 full-reload 한다. 갱신 코드가 import 관계를 함께 알려 주며, 간선이
+  2000개를 넘으면 거기서 끊어 full-reload 한다.
 - 갱신 코드는 번들과 따로 평가되므로 번들의 변수를 볼 수 없다. 웹 번들은 module script이고,
   React Native에서는 편집 뒤에 변수 번호가 달라진다. 그래서 dev 코드는 다른 모듈의 값을 레지스트리로만 읽는다.
   - ES 모듈: 그 모듈의 exports 객체 (`(0,exports_x.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
