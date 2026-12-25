@@ -784,6 +784,7 @@ pub fn buildMetadataForAstWithHolderReservations(
     // __esm 모듈의 init_xxx() 호출 중복 방지 (같은 모듈을 여러 binding이 참조할 때)
     var esm_init_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer esm_init_set.deinit(self.allocator);
+    var starts_in_order = false;
     defer preamble.deinit();
 
     // namespace member rewrite 엔트리 수집 (esbuild 방식)
@@ -875,7 +876,10 @@ pub fn buildMetadataForAstWithHolderReservations(
         // runs its imports in source order too: otherwise named-import inits
         // came before side-effect and re-export inits, and a module imported
         // after the awaited one ran first (#5662).
-        if (m.wrap_kind == .esm and (self.strict_execution_order or m.in_async_cone)) {
+        // React Native starts most imports where they are used. Without that, all of them run
+        // in source order, before the module.
+        starts_in_order = m.wrap_kind == .esm and (self.strict_execution_order or m.in_async_cone or !self.inline_requires);
+        if (starts_in_order) {
             // 정적 import/export-from의 평가 효과는 모든 importer 본문보다 먼저, 그리고
             // 소스에 나타난 순서대로 발생해야 한다. 단, RN inlineRequires 가 값 사용
             // 지점으로 내리는 named import 는 Metro 와 같이 여기서 선행 실행하지 않는다.
@@ -2222,6 +2226,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         .require_rewrites = require_rewrites,
         .default_export_name = default_export_name,
         .default_export_is_synthetic = default_export_is_synthetic,
+        .starts_in_order = starts_in_order,
         .native_default_function = native_default_function,
         .compiler_module_meta_nodes = compiler_module_meta_nodes,
         .compiler_module_meta_cjs = format == .cjs,

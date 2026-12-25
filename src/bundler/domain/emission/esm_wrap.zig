@@ -1286,6 +1286,7 @@ pub fn emitEsmWrappedModule(
         // 중복 init 방지 (같은 소스 모듈에 대해 여러 re-export가 있을 수 있음)
         var re_export_inited: std.AutoHashMapUnmanaged(u32, void) = .empty;
         defer re_export_inited.deinit(allocator);
+        const started = if (metadata) |md| md.starts_in_order else false;
 
         for (module.export_bindings) |eb| {
             if (!eb.kind.isReExportAll() and eb.kind != .re_export) continue;
@@ -1302,6 +1303,7 @@ pub fn emitEsmWrappedModule(
             // tree_shaker_active 게이트 (metadata.zig:408,438 동일 정책).
             if (l.tree_shaker_active and !src_mod_ptr.is_included) continue;
             re_export_inited.put(allocator, src_i, {}) catch {};
+            if (started and src_mod_ptr.wrap_kind == .esm) continue;
             if (shouldLazyReExportInit(options, src_mod_ptr)) continue;
 
             try appendWrappedInitCall(&star_init_buf, allocator, src_mod_ptr, module, options, rename_tbl, hmr_names);
@@ -1340,6 +1342,7 @@ pub fn emitEsmWrappedModule(
                 const src_mod = l.graph.getModule(target) orelse continue;
                 if (!runs or re_export_inited.contains(src_i)) continue;
                 if (src_mod.wrap_kind != .esm and target == rec.resolved) continue;
+                if (started and src_mod.wrap_kind == .esm and target == rec.resolved) continue;
                 re_export_inited.put(allocator, src_i, {}) catch {};
 
                 try appendWrappedInitCall(&star_init_buf, allocator, src_mod, module, options, rename_tbl, hmr_names);

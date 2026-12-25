@@ -28,6 +28,8 @@ pub const LinkingMetadata = struct {
     symbol_ids: []const ?u32,
     /// CJS 모듈을 import하는 경우: require_xxx() 호출 preamble (e.g. "var lib = require_lib();\n")
     cjs_import_preamble: ?[]const u8 = null,
+    /// 그 preamble 이 import·re-export 하는 모듈을 소스 순서대로 모두 시작한다.
+    starts_in_order: bool = false,
     /// export default의 합성 변수명. 이름 충돌 시 "_default$1" 등으로 변경됨.
     /// codegen이 `export default X` → `var <이름> = X;` 출력할 때 사용.
     default_export_name: []const u8 = "_default",
