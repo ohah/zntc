@@ -102,8 +102,8 @@ describe('isBundleRoute / isMapRoute / isHmrMapRoute', () => {
 });
 
 describe('handleBundleRequest', () => {
-  test('buildError → 200 + throw new Error JS', async () => {
-    const state = makeState({ buildError: 'syntax error' });
+  test('buildError → 500 + native loader 가 읽는 JSON', async () => {
+    const state = makeState({ buildError: '/proj/App.tsx:3:5: Expression expected' });
     const registry = fixedRegistry(state);
     const res = makeRes();
     await handleBundleRequest(
@@ -115,9 +115,14 @@ describe('handleBundleRequest', () => {
       '/proj',
       8081,
     );
-    expect(res.statusCode).toBe(200);
-    expect(res.chunks.join('')).toContain('throw new Error');
-    expect(res.chunks.join('')).toContain('syntax error');
+    expect(res.statusCode).toBe(500);
+    expect(res.headers!['Content-Type']).toBe('application/json');
+    const place = { filename: '/proj/App.tsx', lineNumber: 3, column: 5 };
+    expect(JSON.parse(res.chunks.join(''))).toMatchObject({
+      message: '/proj/App.tsx:3:5: Expression expected',
+      errors: [place],
+      ...place,
+    });
   });
 
   test('bundle === null + buildError === null + already-set bundle 없음 → 503', async () => {
@@ -215,6 +220,7 @@ describe('handleBundleRequest', () => {
     expect(all).toContain('{"done":3,"total":3}');
     expect(all).toContain('X-Metro-Files-Changed-Count: 3');
     expect(all).toContain('X-Metro-Delta-ID:');
+    expect(all).toContain('Content-Location: http://x:8081/index.bundle//&platform=ios\r\n');
     expect(all).toContain('code;');
   });
 

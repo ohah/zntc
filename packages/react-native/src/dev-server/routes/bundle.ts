@@ -6,7 +6,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import * as jscSafeUrl from 'jsc-safe-url';
 
-import { sendText } from '../http-utils.ts';
+import { formatBuildError } from '../../metro-hmr-adapter.ts';
+import { sendJson, sendText } from '../http-utils.ts';
 import { getCachedSourceMap, type PlatformStateRegistry, waitForBuild } from '../platform-state.ts';
 import { postProcessSourceMap } from '../sourcemap.ts';
 import { resolvePlatform } from './_shared.ts';
@@ -51,12 +52,10 @@ export async function handleBundleRequest(
   }
 
   if (state.buildError) {
-    sendText(
-      res,
-      200,
-      `throw new Error(${JSON.stringify(state.buildError)});`,
-      'application/javascript',
-    );
+    // The native loader shows the text and the file of such an answer. A script that throws would
+    // run before React Native can say where the error is. Android reads the fields beside `errors`.
+    const { message, errors } = formatBuildError(state.buildError);
+    sendJson(res, 500, { type: 'TransformError', message, errors, ...errors[0] });
     return;
   }
   if (!state.bundle) {
@@ -91,6 +90,7 @@ export async function handleBundleRequest(
         `X-Metro-Files-Changed-Count: ${state.fileCount}${CRLF}` +
         `X-Metro-Delta-ID: ${revisionId}${CRLF}` +
         `Content-Type: application/javascript; charset=UTF-8${CRLF}` +
+        `Content-Location: ${bundleUrl}${CRLF}` +
         `Content-Length: ${bundleBytes}${CRLF}` +
         `Last-Modified: ${new Date().toUTCString()}${CRLF}${CRLF}` +
         bundle +
