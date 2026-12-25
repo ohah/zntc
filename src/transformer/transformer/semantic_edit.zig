@@ -6210,6 +6210,7 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
         editor.references.shrinkRetainingCapacity(write);
         editor.reference_index.clearRetainingCapacity();
         editor.reference_index_built = false;
+        editor.declaration_rows.clear();
         for (editor.scope_maps.items) |*map| {
             var keys: std.ArrayList([]const u8) = .empty;
             defer keys.deinit(self.allocator);

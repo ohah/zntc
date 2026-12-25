@@ -157,6 +157,7 @@ pub fn apply(self: anytype, editor: anytype, live: *const @import("../parser/ast
         editor.references.shrinkRetainingCapacity(write);
         editor.reference_index.clearRetainingCapacity();
         editor.reference_index_built = false;
+        editor.declaration_rows.clear();
         for (editor.scope_maps.items) |*map| {
             var keys: std.ArrayList([]const u8) = .empty;
             defer keys.deinit(self.allocator);
@@ -432,6 +433,7 @@ pub fn retireDeclarations(self: anytype, editor: anytype, live: *const @import("
             editor.references.shrinkRetainingCapacity(write);
             editor.reference_index.clearRetainingCapacity();
             editor.reference_index_built = false;
+            editor.declaration_rows.clear();
             editor.symbol_ids.items[@backingInt(binding)] = null;
             self.symbol_ids.items[@backingInt(binding)] = null;
         }
@@ -564,6 +566,7 @@ fn retireEnvironment(self: anytype, editor: anytype, live: *const @import("../pa
     editor.references.shrinkRetainingCapacity(write);
     editor.reference_index.clearRetainingCapacity();
     editor.reference_index_built = false;
+    editor.declaration_rows.clear();
     for (editor.scope_maps.items) |*map| {
         var keys: std.ArrayList([]const u8) = .empty;
         defer keys.deinit(self.allocator);

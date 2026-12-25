@@ -270,6 +270,7 @@ pub fn consume(self: anytype, editor: anytype, live: *const @import("../parser/a
             editor.references.shrinkRetainingCapacity(write);
             editor.reference_index.clearRetainingCapacity();
             editor.reference_index_built = false;
+            editor.declaration_rows.clear();
             if (!anchor.isNone()) {
                 if (declaration.attached_symbol != sid or @backingInt(anchor) >= editor.symbol_ids.items.len or editor.symbol_ids.items[@backingInt(anchor)] != sid) return error.InvalidSymbol;
                 editor.symbol_ids.items[@backingInt(anchor)] = null;

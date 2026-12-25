@@ -87,6 +87,7 @@ pub const SemanticEditor = struct {
     references: std.ArrayList(Reference) = .empty,
     reference_index: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     reference_index_built: bool = false,
+    declaration_rows: @import("declaration_rows.zig").DeclarationRows = .{},
     symbol_ids: std.ArrayList(?u32) = .empty,
     scope_reparented: bool = false,
     source_owned_retirements: @import("source_owned_retirement.zig").Map = .empty,
@@ -162,6 +163,7 @@ pub const SemanticEditor = struct {
         self.scopes.deinit(self.allocator);
         self.references.deinit(self.allocator);
         self.reference_index.deinit(self.allocator);
+        self.declaration_rows.deinit(self.allocator);
         self.symbol_ids.deinit(self.allocator);
         self.source_owned_retirements.deinit(self.allocator);
         self.scope_history.deinit(self.allocator);
@@ -621,14 +623,22 @@ pub const SemanticEditor = struct {
         } else {
             self.symbol_ids.items[slot] = @backingInt(id);
         }
+        if (source.isNone()) return self.reanchorDeclaration(id, node);
+        // Nearly every declaration is found in the index. It may miss rows only if code outside
+        // of this file has removed some, and then the search below has the last word.
+        var rows = try self.declaration_rows.of(self.allocator, self.references.items, @backingInt(id));
         var moved = false;
-        if (!source.isNone()) for (self.references.items) |*reference| {
-            if (reference.symbol_id != id or !reference.flags.declare or
-                (reference.declaration_node_index != source and reference.declaration_node_index != node)) continue;
-            reference.declaration_node_index = node;
-            moved = true;
-        };
+        while (rows.next()) |row| moved = moveDeclaration(&self.references.items[row], source, node, id) or moved;
+        if (moved) return;
+        for (self.references.items) |*reference| moved = moveDeclaration(reference, source, node, id) or moved;
         if (!moved) self.reanchorDeclaration(id, node);
+    }
+
+    fn moveDeclaration(reference: *Reference, source: NodeIndex, node: NodeIndex, id: SymbolId) bool {
+        if (reference.symbol_id != id or !reference.flags.declare or
+            (reference.declaration_node_index != source and reference.declaration_node_index != node)) return false;
+        reference.declaration_node_index = node;
+        return true;
     }
 
     /// Attach a generated `var` redeclaration to its existing var-scope
@@ -1784,6 +1794,7 @@ pub const SemanticEditor = struct {
         if (!self.validSymbol(ref.symbol_id)) return error.InvalidSymbol;
         self.removeCounts(ref.symbol_id, ref.flags);
         _ = self.references.orderedRemove(i);
+        self.declaration_rows.clear();
         _ = self.reference_index.remove(key);
         for (self.references.items[i..], i..) |moved, new_i| {
             if (!moved.node_index.isNone()) {
@@ -1834,6 +1845,7 @@ pub const SemanticEditor = struct {
             write += 1;
         }
         self.references.shrinkRetainingCapacity(write);
+        self.declaration_rows.clear();
     }
 
     /// Discard declaration rows anchored at one exact, removed binding node.
@@ -2005,6 +2017,7 @@ pub const SemanticEditor = struct {
         self.references.shrinkRetainingCapacity(write);
         self.reference_index.clearRetainingCapacity();
         self.reference_index_built = false;
+        self.declaration_rows.clear();
         // This operation removes only the declaration row. The producer owns
         // detaching its discarded AST binding, and any runtime mapping survives.
         return removed;
@@ -2585,6 +2598,7 @@ pub const SemanticEditor = struct {
         self.references.shrinkRetainingCapacity(write);
         self.reference_index.clearRetainingCapacity();
         self.reference_index_built = false;
+        self.declaration_rows.clear();
         for (aliases.items) |alias| _ = self.scope_maps.items[alias.scope].remove(alias.key);
         for (retired_per_scope, 0..) |count, raw| self.scopes.items[raw].symbol_count -= @intCast(count);
         for (subtree) |raw| {
@@ -3079,6 +3093,7 @@ pub const SemanticEditor = struct {
                 write += 1;
             }
             self.references.shrinkRetainingCapacity(write);
+            self.declaration_rows.clear();
             self.symbol_ids.items[@backingInt(source.declaration.declaration_node_index)] = null;
             _ = self.node_scope_provenance.remove(source.declaration.declaration_node_index);
             self.scopes.items[source.before.scope_id.toIndex()].symbol_count -= 1;
@@ -3086,6 +3101,7 @@ pub const SemanticEditor = struct {
         for (aliases.items) |alias| _ = self.scope_maps.items[alias.scope].remove(alias.key);
         self.reference_index.clearRetainingCapacity();
         self.reference_index_built = false;
+        self.declaration_rows.clear();
         self.source_owned_retirements.deinit(self.allocator);
         self.source_owned_retirements = next;
         return selected.items.len;
@@ -3216,6 +3232,7 @@ pub const SemanticEditor = struct {
         self.scopes.items[scope_raw].symbol_count -= 1;
         try self.restoreHelperBinding(scope_id, name);
         _ = self.references.orderedRemove(declaration);
+        self.declaration_rows.clear();
         if (self.reference_index_built) {
             for (self.references.items[declaration..], declaration..) |reference, index| {
                 if (reference.node_index.isNone()) continue;
@@ -3283,6 +3300,7 @@ pub const SemanticEditor = struct {
         self.scopes.items[scope_raw].symbol_count -= 1;
         try self.restoreHelperBinding(symbol.scope_id, name);
         _ = self.references.orderedRemove(declaration);
+        self.declaration_rows.clear();
         if (self.reference_index_built) {
             for (self.references.items[declaration..], declaration..) |reference, index| {
                 if (reference.node_index.isNone()) continue;
