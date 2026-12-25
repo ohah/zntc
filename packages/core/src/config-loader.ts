@@ -10,11 +10,11 @@
 
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join, resolve as pathResolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve as pathResolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { BuildOptions } from '../index';
-import { init, isPlainObject, transpile } from '../index';
+import { buildSync, init, isPlainObject, transpile } from '../index';
 
 /**
  * config 객체 형태 — 모든 BuildOptions 의 부분 집합.
@@ -249,6 +249,34 @@ export async function loadModuleDefault<T>(
   throw new Error(
     `@zntc/core: unsupported ${kind} extension "${ext}" for ${absPath}. Supported: .ts/.mts/.cts/.mjs/.js/.cjs/.json`,
   );
+}
+
+// 대부분의 설정은 패키지만 import 한다. 그때는 묶어 볼 필요가 없다.
+const LOCAL_IMPORT = /\b(?:from|import|require)\b[^'"`;]*['"`](?:\.|\/|#|file:)/;
+
+/**
+ * 설정 모듈이 import 하는 로컬 파일. 설정 파일과 똑같이 덮어쓰면 안 되고, 바뀌면 다시 읽어야 한다.
+ *
+ * 패키지는 따라가지 않는다. 읽을 수 없는 import 는 여기서 알리지 않고 실제 로드에 맡긴다.
+ */
+export function moduleInputs(absPath: string): string[] {
+  const ext = extname(absPath).toLowerCase();
+  if (!TS_EXTS.has(ext) && !JS_EXTS.has(ext)) return [];
+  try {
+    if (!LOCAL_IMPORT.test(readFileSync(absPath, 'utf8'))) return [];
+    init();
+    const { modulePaths = [], protectedInputs = [] } = buildSync({
+      entryPoints: [absPath],
+      platform: 'node',
+      format: 'esm',
+      packagesExternal: true,
+      logLevel: 'silent',
+    });
+    const metadata = new Set(protectedInputs);
+    return modulePaths.filter((p) => isAbsolute(p) && p !== absPath && !metadata.has(p));
+  } catch {
+    return [];
+  }
 }
 
 async function loadTsModule(

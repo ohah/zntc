@@ -218,7 +218,11 @@ interface NativeModule extends EnvironmentBinding {
   targetToUnsupported(spec: string): number;
   buildSync(options: Record<string, unknown>): NativeBuildResult;
   buildAppSync(options: Record<string, unknown>): NativeBuildResult & { outputCount?: number };
-  prepareAppDevSync(options: Record<string, unknown>): { entryPath: string; outputCount?: number };
+  prepareAppDevSync(options: Record<string, unknown>): {
+    entryPath: string;
+    entryPaths: string[];
+    outputCount?: number;
+  };
   build(options: Record<string, unknown>): Promise<NativeBuildResult>;
   watch(options: Record<string, unknown>): NativeWatchHandle;
   benchmark(options: Record<string, unknown>): {
@@ -390,6 +394,7 @@ export {
   loadConfig,
   loadModuleDefault,
   mergeUserConfigs,
+  moduleInputs,
 } from './src/config-loader.ts';
 export type {
   ConfigEnv,
@@ -1972,6 +1977,8 @@ export interface AppDevPrepareOptions {
 export interface AppDevPrepareResult {
   /** Prepared JavaScript entry path that the dev server should bundle and serve. */
   entryPath: string;
+  /** Every module script of the page, `entryPath` first. One bundle should run them all. */
+  entryPaths: string[];
   /** Number of files emitted while preparing the dev app, when available. */
   outputCount?: number;
 }

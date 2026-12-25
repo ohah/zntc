@@ -90,6 +90,68 @@ for (const workspace of ['none', 'path', 'inline']) {
   });
 }
 
+for (const [name, args] of [
+  ['zntc.config.ts', []],
+  ['zntc.config.mjs', []],
+  ['plugin.mjs', ['--plugin', 'plugin.mjs']],
+] as const) {
+  // `label.mjs` is reached through another module, `rules.json` by the config itself.
+  const modules = (dir: string) => {
+    writeFileSync(
+      join(dir, name),
+      `import { label } from './shared/names.mjs';
+       import rules from './rules.json' with { type: 'json' };
+       const banner = '/*' + label + rules.suffix + '*/';
+       export default ${
+         args.length
+           ? "{ name: 'p', setup(b) { b.onLoad({ filter: /entry[.]js$/ }, () => ({ contents: 'console.log(\"' + banner + '\")', loader: 'js' })) } }"
+           : '{ banner }'
+       };`,
+    );
+    writeFileSync(join(dir, 'shared/names.mjs'), "export { label } from './label.mjs';");
+    writeFileSync(join(dir, 'shared/label.mjs'), "export const label = 'before';");
+    writeFileSync(join(dir, 'rules.json'), '{"suffix":"-1"}');
+  };
+
+  test('modules imported by ' + name + ' are never written over', () => {
+    const dir = fixture();
+    try {
+      modules(dir);
+      const build = (...more: string[]) =>
+        runCli(['--bundle', join(dir, entry), ...args, ...more], { cwd: dir });
+      expect(build('--outfile', 'control.js').exitCode).toBe(0);
+      expect(readFileSync(join(dir, 'control.js'), 'utf8')).toContain('before-1');
+      for (const input of ['shared/names.mjs', 'shared/label.mjs', 'rules.json']) {
+        const contents = readFileSync(join(dir, input), 'utf8');
+        expect(build('--outfile', input).exitCode).not.toBe(0);
+        expect(build('--outdir', join(dir, input, '..'), '--clean').exitCode).not.toBe(0);
+        expect(readFileSync(join(dir, input), 'utf8')).toBe(contents);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test(
+    'watch follows modules imported by ' + name,
+    async () => {
+      const dir = fixture();
+      modules(dir);
+      const output = () => readFileSync(join(dir, 'bundle.js'), 'utf8');
+      await watching(dir, [...args, '--outfile', 'bundle.js'], async (ready) => {
+        expect(output()).toContain('before-1');
+        writeFileSync(join(dir, 'shared/label.mjs'), "export const label = 'after';");
+        await ready(2);
+        expect(output()).toContain('after-1');
+        writeFileSync(join(dir, 'rules.json'), '{"suffix":"-2"}');
+        await ready(3);
+        expect(output()).toContain('after-2');
+      });
+    },
+    20000,
+  );
+}
+
 for (const name of ['.env', 'zntc.config.json', 'zntc.config.development.json']) {
   test(
     'watch refuses to create its own discovery input ' + name,

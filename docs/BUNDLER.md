@@ -56,7 +56,7 @@ Phase B1: 기반 (✅ 완료)          Phase B2: 핵심 (✅ 대부분 완료) P
                                                                  ├ polyfill 주입
                                                                  └ Hermes 타겟 최적화
                                                                 CSS 번들링 ✅
-                                                                 ├ @import 인라이닝 (css_scanner.zig)
+                                                                 ├ @import 인라이닝, 조건 유지 (css_scanner.zig)
                                                                  ├ 별도 .css 파일 emit (css_emitter.zig)
                                                                  ├ url() 자산 방출 + 재작성
                                                                  ├ Lightning CSS minify (optional)

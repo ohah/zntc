@@ -42,7 +42,7 @@ test "app dev prepare emits html and returns script entry" {
 
     var result = try build.prepareDev(std.testing.allocator, std.testing.io, .{ .root = root, .base = "/app/" });
     defer result.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.endsWith(u8, result.entry_path, "src/main.ts"));
+    try std.testing.expect(std.mem.endsWith(u8, result.entry_paths[0], "src/main.ts"));
 
     const html_path = try std.fs.path.join(std.testing.allocator, &.{ root, ".zntc-dev", "index.html" });
     defer std.testing.allocator.free(html_path);
@@ -82,6 +82,23 @@ test "app build rewrites stylesheet url assets and relative html assets" {
 
     try tmp.dir.access(std.testing.io, "dist/bg.png", .{});
     try tmp.dir.access(std.testing.io, "dist/logo.png", .{});
+}
+
+test "app build leaves module scripts of other sites to the browser" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = std.testing;
+    const external = "<script type=\"module\" src=\"https://cdn.example/x.js\"></script>";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "index.html", .data = external ++ "<script type=\"module\" src=\"/m.js\"></script><script type=\"module\" src=\"./m.js\"></script>" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "m.js", .data = "console.log(1);" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    _ = try build.buildApp(t.allocator, t.io, .{ .root = root });
+    const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", t.allocator, .limited(4096));
+    defer t.allocator.free(html);
+    try t.expect(std.mem.indexOf(u8, html, external) != null);
+    // One file has one output, however the page spells its address.
+    try t.expectEqual(@as(usize, 2), std.mem.count(u8, html, "src=\"/m-"));
 }
 
 test "app build does not collide when bundler emits CSS that HTML also references" {

@@ -56,6 +56,44 @@ describe('CSS Bundling', () => {
     expect(css).not.toContain('@import');
   });
 
+  it('@import conditions stay with the inlined rules', async () => {
+    const fixture = await createFixture({
+      'index.ts': `import './main.css';`,
+      'main.css': `@import url("./screen.css") screen and (min-width: 1px);
+@import "./grid.css" layer(base) supports(display: grid);
+@import "./anon.css" layer;
+@import "./twice.css" print;
+@import "./always.css" print;
+@import "./always.css";
+@import "./quoted.css" supports(background: url("a)b.png")) print;
+body { color: red; }`,
+      'screen.css': `@import "./nested.css" print;\n.screen {}`,
+      'nested.css': `.nested {}`,
+      'grid.css': `.grid {}`,
+      'anon.css': `.anon {}`,
+      // Files that import each other add no conditions of their own.
+      'quoted.css': `@import "./cycle.css" screen;\n.quoted {}`,
+      'cycle.css': `@import "./quoted.css" print;\n.cycle {}`,
+      'twice.css': `.twice {}`,
+      'always.css': `@import "./twice.css" screen;\n.always {}`,
+    });
+    cleanup = fixture.cleanup;
+    await runZntc(['--bundle', join(fixture.dir, 'index.ts'), '-o', join(fixture.dir, 'out.js')]);
+    const css = (await readFile(join(fixture.dir, 'index.css'), 'utf-8')).replace(/\s+/g, ' ');
+    expect(css).toContain('@media screen and (min-width: 1px){@media print{ .nested {} }}');
+    expect(css).toContain('@media screen and (min-width: 1px){ .screen {} }');
+    expect(css).toContain('@layer base{@supports (display: grid){ .grid {} }}');
+    expect(css).toContain('@layer{ .anon {} }');
+    expect(css).toContain('@media print{ .twice {} }');
+    expect(css).toContain('@media screen{ .twice {} }');
+    // One unconditional import is enough to apply it everywhere.
+    expect(css).toContain('} .always {}');
+    const quoted = '@supports (background: url("a)b.png")){@media print{';
+    expect(css).toContain(quoted + '@media screen{ .cycle {} }}}');
+    expect(css).toContain(quoted + ' .quoted {} }}');
+    expect(css.match(/\.quoted/g)).toHaveLength(1);
+  });
+
   it('deep @import chain (3 levels)', async () => {
     const fixture = await createFixture({
       'index.ts': `import './a.css';`,

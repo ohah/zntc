@@ -77,6 +77,7 @@ const {
   loadIdentifiedConfig,
   loadWorkspace,
   mergeUserConfigs,
+  moduleInputs,
   normalizeAppBase,
   suggestKey,
   tokenize,
@@ -906,7 +907,7 @@ async function runAppDev(opts, config, configEnv) {
   opts._sourceCopy = prepared.sourceCopy;
   opts.clean = false; // Only the initial prepare owns directory cleanup.
 
-  opts.entryPoints = [prepared.entryPath];
+  opts.entryPoints = prepared.entryPaths;
   opts.publicPath = appDev.base;
   // Lazy chunks can bring stylesheets of their own, which need separate names.
   const lazy = opts.lazy === true || process.env.ZNTC_LAZY === '1';
@@ -1920,11 +1921,16 @@ function collectConfigInputs(opts) {
   const watching = opts.watch || (opts.serve && opts.bundle);
   opts._configInputs = [];
   opts._restartInputs = inputs;
-  function onInput(name) {
-    const path = resolve(name);
-    if (inputs.has(path) || (!watching && !existsSync(path))) return;
+  function add(path) {
+    if (inputs.has(path) || (!watching && !existsSync(path))) return false;
     inputs.set(path, watching ? inputVersion(path) : null);
     opts._configInputs.push(path);
+    return true;
+  }
+  function onInput(name) {
+    const path = resolve(name);
+    // A module the config imports is as much an input as the config itself.
+    if (add(path) && existsSync(path)) moduleInputs(path).forEach(add);
   }
   for (const name of opts.pluginPaths) onInput(name);
   return onInput;
@@ -2160,7 +2166,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   // lazy entry 청크의 디스크 경로(`<entrystem>.js`). served index.html 은 prepareDev 가 non-split
   // 으로 `/bundle.js` 를 참조하게 rewrite 했지만, watch lazy 빌드의 entry 청크는 stem 이름이라
   // mismatch → `/bundle.js` 를 이 파일로 alias.
-  let lazyEntryFile = null;
+  // 페이지의 모듈 스크립트마다 하나씩이며 차례로 이어 보낸다.
+  let lazyEntryFiles = [];
   // on-demand 단발 build() 옵션 템플릿(watchBuildOpts 와 동일 lazy 설정, callback/outdir 제거).
   let lazyOnDemandOpts = null;
   const mimeTypes = {
@@ -2314,7 +2321,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // 모듈이 cache-hit)은 native 가 graph.lazy_seeds 를 다시 안 쌓아 lazySeeds 가 undefined 로
     // 온다 — 무조건 clear 하면 직전 유효 맵을 날려(PR-B-2 보다 나쁨) on-demand 라우트가 죽는다.
     // 새 seed 집합(동적 import 추가/제거 = importer 재파싱)일 때만 clear+repopulate.
-    // (lazyEntryFile 의 `if (entry)` 보존과 같은 원리.)
+    // (lazyEntryFiles 가 직전 값을 지키는 것과 같은 원리.)
     if (Array.isArray(event.lazySeeds)) {
       lazySeedMap.clear();
       for (const s of event.lazySeeds) {
@@ -2323,19 +2330,29 @@ async function runServe(opts, config, { appDev = null } = {}) {
         }
       }
     }
-    const entryStem = basename(opts.entryPoints[0] ?? '', extname(opts.entryPoints[0] ?? ''));
     // event.outputs 는 outdir 기준 bare 파일명("main.js") — serveDir 로 절대화한다(이미 절대면 그대로).
     const outputs = (Array.isArray(event.outputs) ? event.outputs : [])
       .filter((p) => typeof p === 'string')
       .map((p) => resolve(serveDir, p));
-    let entry = outputs.find((p) => basename(p, '.js') === entryStem) ?? null;
+    const stem = (p) => p.slice(0, p.length - extname(p).length).replaceAll('\\', '/');
+    const files = opts.entryPoints.map((entry) => {
+      const source = stem(resolve(entry));
+      // `a/main.js` 와 `b/main.js` 처럼 이름이 같으면 폴더까지 맞는 쪽이다.
+      const shared = (p) => {
+        const name = '/' + stem(relative(serveDir, p));
+        return source.endsWith(name) ? name.length : 0;
+      };
+      return outputs
+        .filter((p) => p.endsWith('.js') && basename(p, '.js') === basename(source))
+        .sort((a, b) => shared(b) - shared(a))[0];
+    });
     // fallback: entry stem 매칭 실패 시 `__zntc_load_chunk` 를 포함한 .js 출력(동적 import 보유 청크).
-    if (!entry) {
+    if (!files[0]) {
       for (const p of outputs) {
         if (!p.endsWith('.js')) continue;
         try {
           if (readFileSync(p, 'utf8').includes('__zntc_load_chunk(')) {
-            entry = p;
+            files[0] = p;
             break;
           }
         } catch {
@@ -2346,7 +2363,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // dev rebuild 는 skip_bundle_output 라 event.outputs 가 비어있을 수 있다(#3796). entry 를
     // 못 찾았으면 직전 값을 유지(entry 청크 파일명은 stem 고정이라 안정 — 매 요청 readFileSync 라
     // 내용은 자동 fresh). 찾았을 때만 갱신.
-    if (entry) lazyEntryFile = entry;
+    lazyEntryFiles = files.map((path, i) => path ?? lazyEntryFiles[i]);
   }
 
   // #4062 PR-B-2 — lazy on-demand 라우트. 반환 null = lazy 라우트가 처리 안 함(기존 handleRequest 로).
@@ -2357,11 +2374,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
     let pathname = new URL(reqUrl, 'http://localhost').pathname;
     pathname = stripBase(pathname);
     // ① entry alias — served index.html 의 `/bundle.js` 를 lazy entry 청크로.
-    if ((pathname === '/bundle.js' || pathname === '/index.js') && lazyEntryFile) {
+    if ((pathname === '/bundle.js' || pathname === '/index.js') && lazyEntryFiles[0]) {
       try {
         return {
           status: 200,
-          body: readFileSync(lazyEntryFile),
+          body: [...new Set(lazyEntryFiles.filter(Boolean))]
+            .map((path) => readFileSync(path, 'utf8'))
+            .join('\n'),
           type: 'application/javascript',
         };
       } catch {
@@ -2616,13 +2635,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
     startAppWatch();
     // Follow the entry named by the HTML without dropping connected browsers.
     // stop() waits for the worker, so it cannot write over the new bundle.
-    watchAppEntry = async (entryPath) => {
+    watchAppEntry = async (entryPaths) => {
       nativeWatchHandle?.stop();
       nativeWatchHandle = null;
-      opts.entryPoints = [entryPath];
+      opts.entryPoints = entryPaths;
       for (const options of [watchBuildOpts, lazyOnDemandOpts]) {
         if (!options) continue;
-        options.entryPoints = [resolve(entryPath)];
+        options.entryPoints = entryPaths.map((path) => resolve(path));
         options._protectedInputs = opts._protectedInputs;
         options._sourceCopy = opts._sourceCopy;
       }
@@ -2842,9 +2861,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
     async function followAppEntry(prepared) {
       opts._protectedInputs = prepared.protectedInputs;
       opts._sourceCopy = prepared.sourceCopy;
-      if (prepared.entryPath === opts.entryPoints[0]) return false;
+      if (prepared.entryPaths.join('\0') === opts.entryPoints.join('\0')) return false;
       hmr?.clearError();
-      await watchAppEntry(prepared.entryPath);
+      await watchAppEntry(prepared.entryPaths);
       hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
       if (opts.logLevel !== 'silent') console.error('[serve] entry changed, rebuilt');
       return true;

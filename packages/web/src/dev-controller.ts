@@ -600,7 +600,8 @@ export async function prepareAppCssPipelineRoot(
 }
 
 export interface AppDevPrepareResult {
-  entryPath: string;
+  /** Every module script of the page in document order. */
+  entryPaths: string[];
   protectedInputs: string[];
   /** Set while the application is built from a private copy. */
   sourceCopy?: SourceCopy;
@@ -860,7 +861,8 @@ export function createAppDevController(
     // Reuse the updated private PostCSS tree without replacing live HTML.
     if (
       preparedOptions &&
-      result.updated.some((path) => linkedStylesheets.has(relative(root, path)))
+      // A linked stylesheet contains the files it imports.
+      result.updated.some((path) => isLinked(path) || pageInputs.has(path))
     ) {
       publishPage({ ...preparedOptions, clean: false, _stylesOnly: true });
     }
@@ -1115,6 +1117,9 @@ export function createAppDevController(
           hrefs: [],
           recovered,
         };
+      }
+      if (edited.some((path) => !isLinked(path) && pageInputs.has(path))) {
+        return { pipeline, hrefs: [null], recovered };
       }
       const dependents = updated.filter((path) => !edited.includes(path));
       // Refresh everything when a rebuilt stylesheet reaches the page in a way we

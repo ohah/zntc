@@ -402,8 +402,14 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         }
     }
     var js_entry: c.napi_value = undefined;
-    _ = c.napi_create_string_utf8(env, result.entry_path.ptr, result.entry_path.len, &js_entry);
+    _ = c.napi_create_string_utf8(env, result.entry_paths[0].ptr, result.entry_paths[0].len, &js_entry);
     _ = c.napi_set_named_property(env, js_result, "entryPath", js_entry);
+    var js_entries: c.napi_value = undefined;
+    if (c.napi_create_array_with_length(env, result.entry_paths.len, &js_entries) != c.napi_ok) return throwError(env, "failed to create entries");
+    for (result.entry_paths, 0..) |path, i| {
+        if (!record(env, js_entries, i, path)) return throwError(env, "failed to record entry");
+    }
+    _ = c.napi_set_named_property(env, js_result, "entryPaths", js_entries);
     var js_count: c.napi_value = undefined;
     _ = c.napi_create_uint32(env, @intCast(result.output_count), &js_count);
     _ = c.napi_set_named_property(env, js_result, "outputCount", js_count);

@@ -34,7 +34,6 @@ pub const DevWatch = struct {
     session: *Session,
     watcher: FileWatcher,
     root: ?[]const u8,
-    entry: []const u8,
     /// Everything the watcher has a subscription for, except the root folder.
     watched: Paths = .empty,
     /// Stylesheets below the root, whether or not a module imports them.
@@ -45,13 +44,12 @@ pub const DevWatch = struct {
     build_start_ns: i96 = 0,
     snapshot: ?profile.ProfileSnapshot = null,
 
-    pub fn run(server: *DevServer, entry: []const u8) void {
+    pub fn run(server: *DevServer) void {
         const allocator = server.allocator;
         const io = server.io;
         var config = watch_config.State.init(allocator, server.config_source);
         defer config.deinit();
-        const entries = [_][]const u8{entry};
-        var options = server.bundleOptions(&entries);
+        var options = server.bundleOptions(server.abs_entries);
         options.collect_module_codes = true;
         var session = Session.init(allocator, options);
         defer session.deinit();
@@ -66,7 +64,6 @@ pub const DevWatch = struct {
             .session = &session,
             .watcher = FileWatcher.init(allocator, io) catch return,
             .root = root,
-            .entry = entry,
         };
         defer self.deinit();
         self.watchStyles();
@@ -267,7 +264,7 @@ pub const DevWatch = struct {
     }
 
     pub fn track(self: *DevWatch, result: *BundleResult) !void {
-        try lib.bundler.watch.reconcile(self.server.allocator, self.inputs(), &.{self.entry}, result);
+        try lib.bundler.watch.reconcile(self.server.allocator, self.inputs(), self.server.abs_entries, result);
         // Whatever broke the build may be repaired by a file that returns unchanged.
         if (result.hasErrors()) {
             for (result.module_paths orelse &.{}) |path| self.watcher.notifyOnRecovery(path);

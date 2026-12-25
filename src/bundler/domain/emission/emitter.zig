@@ -1593,6 +1593,13 @@ pub fn emitWithTreeShaking(
                 break;
             }
         }
+        // 한 파일에 진입점이 여럿이면 나머지도 실행한다. 앞 진입점이 이미 불러왔다면 다시 돌지 않는다.
+        for (sorted.items, 0..) |em, position| {
+            if (!em.is_entry_point or em.is_emitted_chunk_entry or em.index.toU32() == ei or !em.wrap_kind.isWrapped()) continue;
+            if (asyncEntryOwnsBootstrap(em, options)) continue;
+            if (results[position].entry_chain) |chain| try output.appendSlice(allocator, chain);
+            try appendGuardedModuleCall(&output, allocator, em, options, if (linker) |l| &l.rename_table else null);
+        }
     }
 
     if (native_publication) |plan| {

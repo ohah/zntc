@@ -94,6 +94,9 @@ JS가 import한 CSS는 패키지의 CSS(`import 'lib/style.css'`)까지 모두 `
 `__zntc_bundle.css` 하나에 묶어 페이지에 연결한다. 개발자 도구에도 이 파일로 표시된다. HTML에서
 `<link>`로 직접 연결한 CSS는 원래 주소를 그대로 쓴다.
 
+HTML에 `type="module"`인 스크립트가 여러 개면 `dev`는 모두 한 번들에 담아 적힌 순서대로 실행한다. `<link>`로 연결한 CSS의
+`@import`는 `dev`와 `build` 모두 그 자리에 펼치고, `screen`이나 `layer()` 같은 조건은 그대로 적용한다.
+
 HTML의 `<script src>` 중 `type="module"`이 없는 것은 번들하지 않는다. 앱 안의 파일이면 `dev`와
 `build` 모두 그대로 복사하고 주소를 맞춘다. 파일이 없으면 주소를 그대로 둔다.
 

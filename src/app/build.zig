@@ -10,6 +10,8 @@ const Bundler = bundler_mod.Bundler;
 const BundleOptions = bundler_mod.BundleOptions;
 const bundler_types = bundler_mod.types;
 const css_scanner = bundler_mod.css_scanner;
+const css_emitter = bundler_mod.css_emitter;
+const string_list = @import("../util/string_list.zig");
 const wyhash = @import("../util/wyhash.zig");
 const Plugin = bundler_mod.plugin.Plugin;
 const DefineEntry = transformer_mod.DefineEntry;
@@ -98,7 +100,7 @@ pub const AppBuildOptions = struct {
 pub const AppDevPrepareOptions = struct {
     /// An active server keeps its entry path for the lifetime of its watcher.
     /// Do not publish a different HTML entry during an environment refresh.
-    expected_entry: ?[]const u8 = null,
+    expected_entries: ?[]const []const u8 = null,
     /// Hosts with their own bundle invocation already own its define table.
     emit_defines: bool = true,
     /// Refresh linked CSS after a JS-side preprocessing edit. The active
@@ -125,7 +127,8 @@ pub const AppDevPrepareOptions = struct {
 };
 
 pub const AppDevPrepareResult = struct {
-    entry_path: []const u8,
+    /// Every module script of the page in document order. One bundle runs them all.
+    entry_paths: []const []const u8,
     output_count: usize,
     /// Owned separately from the input map so a server may retain the
     /// same values used for HTML after the caller releases its snapshot.
@@ -145,7 +148,7 @@ pub const AppDevPrepareResult = struct {
     };
 
     pub fn deinit(self: *AppDevPrepareResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.entry_path);
+        freeNames(allocator, self.entry_paths);
         app_env.freeDefines(allocator, self.defines);
         for (self.stylesheets) |sheet| {
             allocator.free(sheet.source);
@@ -178,6 +181,20 @@ const Names = struct {
         self.items.deinit(self.allocator);
     }
 };
+
+/// The files of a page's module scripts, each once. `scripts` receives the `src` values they
+/// come from; the browser loads the scripts of other sites itself.
+fn moduleEntries(allocator: std.mem.Allocator, root: []const u8, html_dir: []const u8, srcs: []const []const u8, scripts: *std.ArrayList([]const u8)) !Names {
+    var entries = Names{ .allocator = allocator };
+    errdefer entries.deinit();
+    for (srcs) |src| {
+        const path = (try resolveHtmlRef(allocator, root, html_dir, src)) orelse continue;
+        defer allocator.free(path);
+        try scripts.append(allocator, src);
+        if (!string_list.contains(entries.items.items, path)) try entries.add(path);
+    }
+    return if (scripts.items.len == 0) error.UnsupportedEntryUrl else entries;
+}
 
 // Resolve both sides of stylesheet path calculations from the actual cwd.
 // Resolving "." in isolation leaves it relative, which breaks nested paths.
@@ -253,16 +270,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     try disk.protectAll(opts.config_inputs);
     try protectAppConfig(&disk, root, opts.env_dir orelse root, opts.mode);
 
-    const entry_points = try allocator.alloc([]const u8, html_entry.module_scripts.items.len);
-    var valid_entries: usize = 0;
-    defer {
-        for (entry_points[0..valid_entries]) |p| allocator.free(p);
-        allocator.free(entry_points);
-    }
-    for (html_entry.module_scripts.items, 0..) |src, i| {
-        entry_points[i] = (try resolveHtmlRef(allocator, root, html_dir, src)) orelse return error.UnsupportedEntryUrl;
-        valid_entries += 1;
-    }
+    var scripts: std.ArrayList([]const u8) = .empty;
+    defer scripts.deinit(allocator);
+    var entries = try moduleEntries(allocator, root, html_dir, html_entry.module_scripts.items, &scripts);
+    defer entries.deinit();
+    const entry_points = entries.items.items;
 
     var owned_env: app_env.EnvMap = .empty;
     defer app_env.deinitMap(&owned_env, allocator);
@@ -373,9 +385,11 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     // its chunk via `module_ids` (chunk → entry path) so the script `src` is
     // rewritten to the correct hashed output even when one entry imports another.
     const default_script_output = if (result.outputs) |outs| outs[0].path else "bundle.js";
-    for (html_entry.module_scripts.items, 0..) |src, i| {
+    for (scripts.items) |src| {
+        const path = (try resolveHtmlRef(allocator, root, html_dir, src)).?;
+        defer allocator.free(path);
         const script_output = if (result.outputs) |outs|
-            findEntryOutputPath(outs, entry_points[i]) orelse default_script_output
+            findEntryOutputPath(outs, path) orelse default_script_output
         else
             default_script_output;
         const parts = splitUrl(src);
@@ -405,7 +419,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     defer allocator.free(html);
     if (opts.splitting) {
         if (result.outputs) |outs| {
-            const next = try injectModulePreloads(allocator, html, outs, html_entry.module_scripts.items.len, base);
+            const next = try injectModulePreloads(allocator, html, outs, entry_points.len, base);
             allocator.free(html);
             html = next;
         }
@@ -448,10 +462,13 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     defer html_entry.deinit(allocator);
     if (html_entry.module_scripts.items.len == 0) return error.MissingModuleScript;
 
-    const entry_path = (try resolveHtmlRef(allocator, root, html_dir, html_entry.module_scripts.items[0])) orelse return error.UnsupportedEntryUrl;
-    errdefer allocator.free(entry_path);
-    if (opts.expected_entry) |expected| {
-        if (!std.mem.eql(u8, entry_path, expected)) return error.DevEntryChanged;
+    var bundled_scripts: std.ArrayList([]const u8) = .empty;
+    defer bundled_scripts.deinit(allocator);
+    var entries = try moduleEntries(allocator, root, html_dir, html_entry.module_scripts.items, &bundled_scripts);
+    defer entries.deinit();
+    if (opts.expected_entries) |expected| {
+        if (expected.len != entries.items.items.len) return error.DevEntryChanged;
+        for (expected, entries.items.items) |old, new| if (!std.mem.eql(u8, old, new)) return error.DevEntryChanged;
     }
 
     var owned_env: app_env.EnvMap = .empty;
@@ -487,7 +504,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     }
     try addReserved(allocator, &reserved, &reserved_keys, "index.html");
     try addReserved(allocator, &reserved, &reserved_keys, "bundle.js");
-    try disk.protect(entry_path);
+    for (entries.items.items) |path| try disk.protect(path);
 
     var edits = HtmlEdits{ .allocator = allocator, .source = raw_html };
     defer edits.deinit();
@@ -529,8 +546,9 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     try page.scripts(published, html_entry.classic_scripts.items);
     try page.styles(&edits, html_entry.stylesheets.items, &sheets);
     if (!opts.styles_only) {
-        const src = html_entry.module_scripts.items[0];
-        try edits.replaceUrl(src, base, "bundle.js", splitUrl(src).suffix);
+        // A browser runs one module URL once, so every script names the same one.
+        const suffix = splitUrl(bundled_scripts.items[0]).suffix;
+        for (bundled_scripts.items) |src| try edits.replaceUrl(src, base, "bundle.js", suffix);
         try edits.repeat(html_entry.values.items);
         const html = try edits.render(env_map, opts.mode, base);
         defer allocator.free(html);
@@ -552,9 +570,11 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     errdefer freeNames(allocator, asset_names);
     const public_names = try public_files.items.toOwnedSlice(allocator);
     errdefer freeNames(allocator, public_names);
+    const entry_paths = try entries.items.toOwnedSlice(allocator);
+    errdefer freeNames(allocator, entry_paths);
     try disk.flush();
     return .{
-        .entry_path = entry_path,
+        .entry_paths = entry_paths,
         .output_count = output_count,
         .defines = defines,
         .stylesheets = linked,
@@ -592,9 +612,7 @@ const PageAssets = struct {
                 const href_parts = splitUrl(href);
                 const already_emitted = self.reserved.contains(rel);
                 if (!already_emitted) {
-                    const contents = try std.Io.Dir.cwd().readFileAlloc(self.io, style_path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
-                    defer allocator.free(contents);
-                    const rewritten_css = try self.rewriteCssUrls(contents, style_path, rel);
+                    const rewritten_css = try self.stylesheet(style_path, rel);
                     defer allocator.free(rewritten_css);
                     try self.disk.writeFile(rel, rewritten_css);
                     try addReserved(allocator, self.reserved, self.reserved_keys, rel);
@@ -610,6 +628,91 @@ const PageAssets = struct {
                 try edits.replaceUrl(href, self.base, rel, href_parts.suffix);
             }
         }
+    }
+
+    /// The contents to publish for a linked stylesheet. Only the sheet itself has an address,
+    /// so the files it imports take the place of their `@import`.
+    fn stylesheet(self: PageAssets, path: []const u8, output_path: []const u8) ![]const u8 {
+        const allocator = self.allocator;
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(allocator);
+        // Imports that stay have to come before every rule.
+        var imports: std.ArrayList(u8) = .empty;
+        defer imports.deinit(allocator);
+        var open: std.ArrayList([]const u8) = .empty;
+        defer open.deinit(allocator);
+        try self.inlineStylesheet(path, output_path, "", &body, &imports, &open);
+        return std.mem.concat(allocator, u8, &.{ imports.items, body.items });
+    }
+
+    fn inlineStylesheet(
+        self: PageAssets,
+        path: []const u8,
+        output_path: []const u8,
+        conditions: []const u8,
+        body: *std.ArrayList(u8),
+        kept_imports: *std.ArrayList(u8),
+        open: *std.ArrayList([]const u8),
+    ) !void {
+        const allocator = self.allocator;
+        const css = try std.Io.Dir.cwd().readFileAlloc(self.io, path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
+        defer allocator.free(css);
+        const found = css_scanner.extractCssImportsWithPrefixes(allocator, css);
+        defer allocator.free(found.imports);
+        defer allocator.free(found.prefix_decls);
+        try open.append(allocator, path);
+        defer _ = open.pop();
+
+        var cursor: usize = 0;
+        // Only the first bytes of a file can name its encoding.
+        if (found.prefix_decls.len > 0 and found.prefix_decls[0].kind == .charset and found.imports.len + open.items.len > 1) {
+            const end = @intFromPtr(found.prefix_decls[0].text.ptr) - @intFromPtr(css.ptr) + found.prefix_decls[0].text.len;
+            cursor = @min(css.len, end + 1);
+            if (open.items.len == 1) try kept_imports.appendSlice(allocator, css[0..cursor]);
+        }
+        for (found.imports) |import| {
+            try body.appendSlice(allocator, css[cursor..import.span.start]);
+            cursor = import.span.end;
+            const target = if (import.is_external) null else try self.importedStylesheet(path, import.specifier);
+            defer if (target) |name| allocator.free(name);
+            const own = import.condition_tail;
+            const effective = if (std.mem.trim(u8, own, " \t\r\n").len > 0) own else conditions;
+            if (target) |name| {
+                if (string_list.contains(open.items, name)) continue;
+                try self.disk.protect(name);
+                const closing = try css_emitter.openImportConditions(allocator, body, own);
+                try self.inlineStylesheet(name, output_path, effective, body, kept_imports, open);
+                try body.appendNTimes(allocator, '}', closing);
+                continue;
+            }
+            // A name from the site root is a public file, which moves with the base.
+            const is_public = std.mem.startsWith(u8, import.specifier, "/") and !import.is_external;
+            try css_emitter.appendImportRule(
+                allocator,
+                kept_imports,
+                if (is_public) self.base else "",
+                if (is_public) import.specifier[1..] else import.specifier,
+                effective,
+            );
+        }
+        const rules = try self.rewriteCssUrls(css[cursor..], path, output_path);
+        defer allocator.free(rules);
+        try body.appendSlice(allocator, rules);
+    }
+
+    /// The file an `@import` names, or null when this application does not have it.
+    fn importedStylesheet(self: PageAssets, importer: []const u8, specifier: []const u8) !?[]const u8 {
+        const allocator = self.allocator;
+        const dir = std.fs.path.dirname(importer) orelse ".";
+        const path = (try resolveHtmlRef(allocator, self.root, dir, specifier)) orelse return null;
+        errdefer allocator.free(path);
+        // Creating a missing file matters too.
+        if (self.sources) |list| try list.add(path);
+        std.Io.Dir.cwd().access(self.io, path, .{}) catch {
+            allocator.free(path);
+            return null;
+        };
+        return path;
     }
 
     fn images(self: PageAssets, edits: ?*HtmlEdits, refs: []const []const u8) !void {
@@ -806,7 +909,7 @@ const PageAssets = struct {
 
             try out.appendSlice(allocator, css[cursor..u.span.start]);
             try out.append(allocator, '"');
-            try bundler_mod.css_emitter.appendCssStringEscaped(allocator, &out, rewritten);
+            try css_emitter.appendCssStringEscaped(allocator, &out, rewritten);
             try out.append(allocator, '"');
             cursor = u.span.end;
         }

@@ -108,7 +108,7 @@ pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !v
         .port = opts.port,
         .host = opts.host,
         .open = opts.open,
-        .entry_point = entry,
+        .entry_points = if (entry) |*path| path[0..1] else &.{},
         .polyfills = opts.polyfills,
         .proxy = opts.proxy,
         .cert_path = opts.cert_path,

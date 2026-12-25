@@ -105,7 +105,8 @@ pub const DevServer = struct {
     quiet: bool,
     tcp_server: ?std.Io.net.Server,
     entry_point: ?[]const u8,
-    abs_entry: ?[]const u8,
+    /// The entry point first, then every other module script of the page.
+    abs_entries: []const []const u8,
     ws_clients: WsClients = .{},
     sse_clients: SseClients = .{},
     /// 모노토닉 이벤트 시퀀스 (SSE payload의 id 필드).
@@ -323,7 +324,8 @@ pub const DevServer = struct {
         port: u16 = 12300,
         host: []const u8 = "localhost",
         open: bool = false,
-        entry_point: ?[]const u8 = null,
+        /// Modules that run in one bundle, in this order. None serves files only.
+        entry_points: []const []const u8 = &.{},
         plugins: []const plugin_mod.Plugin = &.{},
         proxy: []const ProxyRule = &.{},
         base_path: []const u8 = "/",
@@ -389,18 +391,24 @@ pub const DevServer = struct {
             dir_copy.close(io);
         }
 
-        var abs_entry: ?[]const u8 = null;
-        if (options.entry_point) |ep| {
-            // 0.16: realPathFileAlloc 는 [:0]u8. ?[]const u8 필드로 free 시 sentinel 누락
-            // size-mismatch → 정확 길이 dupe 후 원본 free (fs.realpath 패턴).
-            const ep_z = std.Io.Dir.cwd().realPathFileAlloc(io, ep, allocator) catch |err| {
+        var abs_entries: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (abs_entries.items) |path| allocator.free(path);
+            abs_entries.deinit(allocator);
+        }
+        for (options.entry_points) |ep| {
+            const path = lib.bundler.fs.realpath(io, allocator, ep) catch |err| {
                 getLog().print("zntc: cannot resolve entry '{s}': {}\n", .{ ep, err }) catch {};
                 return err;
             };
-            defer allocator.free(ep_z);
-            abs_entry = allocator.dupe(u8, ep_z) catch return error.OutOfMemory;
+            errdefer allocator.free(path);
+            try abs_entries.append(allocator, path);
         }
-        errdefer if (abs_entry) |ae| allocator.free(ae);
+        const owned_entries = try abs_entries.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_entries) |path| allocator.free(path);
+            allocator.free(owned_entries);
+        }
 
         const overlay_client = substituteOverlayPlaceholders(allocator) catch |err| {
             getLog().print("zntc: failed to prepare dev overlay client: {}\n", .{err}) catch {};
@@ -437,8 +445,8 @@ pub const DevServer = struct {
             .open = options.open,
             .quiet = options.quiet,
             .tcp_server = null,
-            .entry_point = options.entry_point,
-            .abs_entry = abs_entry,
+            .entry_point = if (options.entry_points.len == 0) null else options.entry_points[0],
+            .abs_entries = owned_entries,
             .plugins = options.plugins,
             .proxy = options.proxy,
             .base_path = options.base_path,
@@ -466,7 +474,7 @@ pub const DevServer = struct {
         // #4063: watch 스레드를 *자원 해제 전* 에 join. shutdown_requested 를 본 그 스레드가
         // 늦어도 한 폴링 주기(500ms) 안에 종료한다. join 후 세션/watcher
         // (self.allocator·self.io 사용) defer 정리도 끝나 있어, 아래 frees 와 충돌(UAF) 없음.
-        // join 시점엔 abs_entry/lazy_state/root_dir 모두 아직 유효(아래에서 해제). 스레드가
+        // join 시점엔 abs_entries/lazy_state/root_dir 모두 아직 유효(아래에서 해제). 스레드가
         // 종료 직전 ws_clients.broadcast/lazy_state.mutex 를 잡아도 짧은 임계영역이라 join 지연은
         // 유한하고, deinit 스레드는 어떤 락도 안 쥐고 join 하므로 deadlock 불가.
         if (self.watch_thread) |t| {
@@ -505,7 +513,8 @@ pub const DevServer = struct {
             self.io.sleep(std.Io.Duration.fromMilliseconds(10), .awake) catch {};
         }
 
-        if (self.abs_entry) |ae| self.allocator.free(ae);
+        for (self.abs_entries) |path| self.allocator.free(path);
+        self.allocator.free(self.abs_entries);
         self.lazy_state.deinit(self.allocator);
         {
             var it = self.asset_cache.map.iterator();
@@ -630,8 +639,8 @@ pub const DevServer = struct {
 
         // entry가 있으면 watch 스레드 시작. #4063: detach 대신 핸들을 self 에 보관 →
         // deinit 이 shutdown 신호 후 join 해 자원 해제 전에 종료 보장(UAF 차단).
-        if (self.abs_entry != null) {
-            self.watch_thread = std.Thread.spawn(.{}, DevWatch.run, .{ self, self.abs_entry.? }) catch |err| {
+        if (self.abs_entries.len != 0) {
+            self.watch_thread = std.Thread.spawn(.{}, DevWatch.run, .{self}) catch |err| {
                 // **critical**: watch thread spawn fail — HMR / file watch 자체 안 됨.
                 // 사용자가 진단 봐야 함. quiet 와 무관 stderr.
                 getLog().print("zntc: failed to start watch thread: {}\n", .{err}) catch {};
@@ -1273,15 +1282,14 @@ pub const DevServer = struct {
     }
 
     fn serveBundle(self: *DevServer, request: *http.Server.Request) !void {
-        const abs_entry = self.abs_entry orelse unreachable;
+        const abs_entry = self.abs_entries[0];
 
         // PR-3b-iii: lazy 모드는 dev_split(code_splitting+lazy)로 빌드해 entry 청크만 서빙.
         if (self.lazy_compilation) return self.serveBundleLazy(request);
 
-        const entries = [_][]const u8{abs_entry};
         var config = watch_config.State.init(self.allocator, self.config_source);
         defer config.deinit();
-        var options = self.bundleOptions(&entries);
+        var options = self.bundleOptions(self.abs_entries);
         try config.apply(self.io, &options);
         var bundler = Bundler.init(self.allocator, options);
         defer bundler.deinit();
@@ -1451,7 +1459,7 @@ pub const DevServer = struct {
     /// 요청 시 `tryServeLazyChunk` 가 on-demand 컴파일. 빌드가 수집한 seed 경로를 lazy_state
     /// 에 저장(역참조용)하고, entry rebuild 라 stale 가능한 청크 캐시를 비운다.
     fn serveBundleLazy(self: *DevServer, request: *http.Server.Request) !void {
-        const abs_entry = self.abs_entry orelse unreachable;
+        const abs_entry = self.abs_entries[0];
         const entries = [_][]const u8{abs_entry};
 
         var config = watch_config.State.init(self.allocator, self.config_source);
@@ -1604,8 +1612,8 @@ pub const DevServer = struct {
     /// + export-all, PR-3b-ii)이라 동적 청크는 `__zntc_require("entry.js")` 단방향 조회로 안전.
     /// HTTP 무관 — serveLazyChunkBuild 와 단위 테스트 공용.
     fn buildLazyChunkBytes(self: *DevServer, seed_path: []const u8) !LazyChunkBuild {
-        const abs_entry = self.abs_entry orelse return error.NoEntryPoint;
-        const entries = [_][]const u8{abs_entry};
+        if (self.abs_entries.len == 0) return error.NoEntryPoint;
+        const entries = [_][]const u8{self.abs_entries[0]};
         const force_parse = [_][]const u8{seed_path};
 
         var config = watch_config.State.init(self.allocator, self.config_source);
@@ -2114,7 +2122,7 @@ test "buildLazyChunkBytes: seed force-parse → 동적 청크 (entry 단방향 r
 
     var server = try DevServer.init(testing.allocator, testing.io, .{
         .root_dir = tmp_path,
-        .entry_point = entry_abs,
+        .entry_points = &.{entry_abs},
         .port = 0,
         .lazy_compilation = true,
     });
@@ -2208,7 +2216,7 @@ test "buildLazyChunkBytes: 중첩 import() 가 nested_seeds 로 노출(재귀 la
 
     var server = try DevServer.init(testing.allocator, testing.io, .{
         .root_dir = tmp_path,
-        .entry_point = entry_abs,
+        .entry_points = &.{entry_abs},
         .port = 0,
         .lazy_compilation = true,
     });
@@ -2278,7 +2286,7 @@ test "LazyCompilation PR-4-iii: 그래프 변경 시 entry 재빌드가 seed 집
 
     var server = try DevServer.init(testing.allocator, testing.io, .{
         .root_dir = tmp_path,
-        .entry_point = entry_abs,
+        .entry_points = &.{entry_abs},
         .port = 0,
         .lazy_compilation = true,
     });

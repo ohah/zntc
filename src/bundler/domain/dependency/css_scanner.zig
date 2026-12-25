@@ -498,6 +498,29 @@ fn findClosingQuote(source: []const u8, start: u32, len: u32, quote: u8) u32 {
     return p;
 }
 
+/// `(` 로 시작하는 글의 짝이 맞는 괄호 안쪽. 따옴표와 주석 안의 괄호는 세지 않는다.
+pub fn parenthesized(text: []const u8) ?[]const u8 {
+    if (text.len == 0 or text[0] != '(') return null;
+    const len: u32 = @intCast(text.len);
+    var depth: usize = 0;
+    var pos: u32 = 0;
+    while (pos < len) switch (text[pos]) {
+        '"', '\'' => |quote| pos = findClosingQuote(text, pos + 1, len, quote) + 1,
+        '/' => pos = if (pos + 1 < len and text[pos + 1] == '*') skipBlockComment(text, pos, len) else pos + 1,
+        '(' => {
+            depth += 1;
+            pos += 1;
+        },
+        ')' => {
+            depth -= 1;
+            if (depth == 0) return text[1..pos];
+            pos += 1;
+        },
+        else => pos += 1,
+    };
+    return null;
+}
+
 fn extractSpecifier(source: []const u8, pos: u32, len: u32) ?SpecifierResult {
     var p = pos;
     if (p >= len) return null;

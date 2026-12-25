@@ -15,6 +15,7 @@ const ChunkGraph = chunk_mod.ChunkGraph;
 const Chunk = chunk_mod.Chunk;
 const emitter = @import("emitter.zig");
 const OutputFile = emitter.OutputFile;
+const css_scanner = @import("../dependency/css_scanner.zig");
 const wyhash = @import("../../../util/wyhash.zig");
 
 /// 엔트리 모듈에서 도달 가능한 CSS 모듈을 수집하여 연결된 CSS 번들을 생성한다.
@@ -115,11 +116,99 @@ fn appendCssModule(
     const trimmed = std.mem.trim(u8, stripped, " \t\n\r");
     if (trimmed.len == 0) return;
 
-    try appendCssBodyRewritingUrls(allocator, buf, graph, mod, body_start, css_dir);
-
-    if (stripped.len > 0 and stripped[stripped.len - 1] != '\n') {
-        try buf.append(allocator, '\n');
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const routes = try importConditions(arena.allocator(), graph, mod, null);
+    for (if (routes.len == 0) unconditional else routes) |conditions| {
+        var open: usize = 0;
+        for (conditions) |tail| open += try openImportConditions(allocator, buf, tail);
+        if (open > 0) try buf.append(allocator, '\n');
+        try appendCssBodyRewritingUrls(allocator, buf, graph, mod, body_start, css_dir);
+        if (stripped[stripped.len - 1] != '\n') try buf.append(allocator, '\n');
+        if (open > 0) {
+            try buf.appendNTimes(allocator, '}', open);
+            try buf.append(allocator, '\n');
+        }
     }
+}
+
+/// 바깥 `@import` 부터 차례로 적은 조건. 비어 있으면 언제나 적용된다.
+const Conditions = []const []const u8;
+const unconditional: []const Conditions = &.{&.{}};
+
+/// 지금 거슬러 올라가는 길에 이미 있는 CSS.
+const Route = struct { mod: *const Module, imported: ?*const Route };
+
+/// 이 CSS 에 닿는 `@import` 길마다의 조건. 조건 없이 닿는 길이 있으면 다른 길은 더하는 것이 없다.
+/// 서로 import 하는 CSS 로 되돌아가는 길도 더하는 것이 없으며, 그런 길뿐이면 결과가 비어 있다.
+fn importConditions(arena: std.mem.Allocator, graph: *const ModuleGraph, mod: *const Module, imported: ?*const Route) error{OutOfMemory}![]const Conditions {
+    if (mod.is_entry_point or mod.dynamic_importers.items.len > 0) return unconditional;
+    const route: Route = .{ .mod = mod, .imported = imported };
+    var found: std.ArrayListUnmanaged(Conditions) = .empty;
+    next_importer: for (mod.importers.items) |importer_index| {
+        const importer = graph.getModule(importer_index) orelse continue;
+        if (importer.module_type != .css) return unconditional;
+        var known: ?*const Route = &route;
+        while (known) |step| : (known = step.imported) if (step.mod == importer) continue :next_importer;
+        var outer: ?[]const Conditions = null;
+        for (importer.import_records) |record| {
+            if (record.kind != .css_import or record.is_external or record.resolved != mod.index) continue;
+            const tail = std.mem.trim(u8, record.css_condition_tail, " \t\r\n\x0c");
+            if (outer == null) outer = try importConditions(arena, graph, importer, &route);
+            next: for (outer.?) |conditions| {
+                if (tail.len == 0 and conditions.len == 0) return unconditional;
+                const chain = if (tail.len == 0) conditions else try std.mem.concat(arena, []const u8, &.{ conditions, &.{tail} });
+                for (found.items) |other| {
+                    if (other.len != chain.len) continue;
+                    for (other, chain) |a, b| {
+                        if (!std.mem.eql(u8, a, b)) break;
+                    } else continue :next;
+                }
+                try found.append(arena, chain);
+            }
+        }
+    }
+    return found.items;
+}
+
+/// `@import "a.css" layer(x) supports(…) screen` 의 조건을 규칙으로 연다. 내용을 그 자리에 넣어도
+/// 같은 때에만 적용된다. 닫아야 할 `}` 의 수를 돌려준다.
+pub fn openImportConditions(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), tail: []const u8) !usize {
+    var rest = std.mem.trim(u8, tail, " \t\r\n\x0c");
+    var open: usize = 0;
+    if (std.ascii.startsWithIgnoreCase(rest, "layer") and
+        (rest.len == 5 or rest[5] == '(' or std.ascii.isWhitespace(rest[5])))
+    {
+        rest = rest[5..];
+        try buf.appendSlice(allocator, "@layer");
+        if (css_scanner.parenthesized(rest)) |name| {
+            try buf.append(allocator, ' ');
+            try buf.appendSlice(allocator, std.mem.trim(u8, name, " \t\r\n\x0c"));
+            rest = rest[name.len + 2 ..];
+        }
+        try buf.append(allocator, '{');
+        open += 1;
+        rest = std.mem.trimStart(u8, rest, " \t\r\n\x0c");
+    }
+    if (std.ascii.startsWithIgnoreCase(rest, "supports(")) {
+        const condition = css_scanner.parenthesized(rest[8..]) orelse rest[9..];
+        // 선언 하나(`display: grid`)는 괄호로 싸야 조건이 된다.
+        const text = std.mem.trimStart(u8, condition, " \t\r\n\x0c");
+        const is_condition = text.len > 0 and (text[0] == '(' or std.ascii.startsWithIgnoreCase(text, "not") or
+            std.ascii.startsWithIgnoreCase(text, "selector(") or std.ascii.startsWithIgnoreCase(text, "font-"));
+        try buf.appendSlice(allocator, if (is_condition) "@supports " else "@supports (");
+        try buf.appendSlice(allocator, condition);
+        try buf.appendSlice(allocator, if (is_condition) "{" else "){");
+        open += 1;
+        rest = std.mem.trimStart(u8, rest[@min(rest.len, 8 + condition.len + 2)..], " \t\r\n\x0c");
+    }
+    if (rest.len > 0) {
+        try buf.appendSlice(allocator, "@media ");
+        try buf.appendSlice(allocator, rest);
+        try buf.append(allocator, '{');
+        open += 1;
+    }
+    return open;
 }
 
 /// CSS 본문을 복사하면서 `.css_url` record 의 span 을 재작성된 자산 URL 로 치환한다.
@@ -316,17 +405,19 @@ const ExternalImportCollector = struct {
     /// 출력 — `data:text/css,body{content:"x"}` 같은 quote-포함 URL 도 invalid
     /// CSS / injection 표면 없이 보존.
     fn appendTo(self: *const ExternalImportCollector, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !void {
-        for (self.list.items) |entry| {
-            try buf.appendSlice(allocator, "@import \"");
-            try appendCssStringEscaped(allocator, buf, entry.specifier);
-            try buf.append(allocator, '"');
-            if (entry.condition_tail.len > 0) {
-                try buf.appendSlice(allocator, entry.condition_tail);
-            }
-            try buf.appendSlice(allocator, ";\n");
-        }
+        for (self.list.items) |entry| try appendImportRule(allocator, buf, "", entry.specifier, entry.condition_tail);
     }
 };
+
+/// `@import "<base><specifier>"<condition_tail>;`
+pub fn appendImportRule(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), base: []const u8, specifier: []const u8, condition_tail: []const u8) !void {
+    try buf.appendSlice(allocator, "@import \"");
+    try appendCssStringEscaped(allocator, buf, base);
+    try appendCssStringEscaped(allocator, buf, specifier);
+    try buf.append(allocator, '"');
+    try buf.appendSlice(allocator, condition_tail);
+    try buf.appendSlice(allocator, ";\n");
+}
 
 /// 파일 상단 `@charset` / bare `@layer` 선언 보존 collector (#3747).
 ///

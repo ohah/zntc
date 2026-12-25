@@ -79,7 +79,7 @@ pub const App = struct {
     fn reload(self: *App, io: std.Io, config_inputs: []const []const u8) !void {
         var options = self.options;
         options.clean = false;
-        options.expected_entry = self.prepared.entry_path;
+        options.expected_entries = self.prepared.entry_paths;
         options.config_inputs = config_inputs;
         // Readers starting during HTML publication must wait for its matching
         // JS definitions. Existing requests already own their copies.
@@ -88,8 +88,8 @@ pub const App = struct {
         for (self.paths, &self.versions) |path, *version| version.* = Version.read(io, path);
         var next = try lib.app.build.prepareDev(self.allocator, io, options);
         defer next.deinit(self.allocator);
-        // entry_path remains borrowed by the server until shutdown.
-        std.mem.swap([]const u8, &self.prepared.entry_path, &next.entry_path);
+        // entry_paths remain borrowed by the server until shutdown.
+        std.mem.swap([]const []const u8, &self.prepared.entry_paths, &next.entry_paths);
         std.mem.swap(lib.app.build.AppDevPrepareResult, &self.prepared, &next);
     }
 
@@ -279,8 +279,8 @@ test "native app env creation, replacement, deletion and recovery refresh HTML a
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".zntc-dev/keep", .data = "kept over reloads" });
 
     const source: Source = .{ .app = &app, .project = root };
-    const entries = [_][]const u8{app.prepared.entry_path};
-    var options: BundleOptions = .{ .entry_points = &entries, .dev_mode = true, .platform = .browser };
+    const entries = app.prepared.entry_paths;
+    var options: BundleOptions = .{ .entry_points = entries, .dev_mode = true, .platform = .browser };
     // Keep a simulated in-flight HTTP request alive across all replacements.
     var pending = State.init(a, source);
     defer pending.deinit();
@@ -316,7 +316,7 @@ test "native app env creation, replacement, deletion and recovery refresh HTML a
         try tmp.dir.access(t.io, ".zntc-dev/keep", .{});
         var http = State.init(a, source);
         defer http.deinit();
-        var http_options: BundleOptions = .{ .entry_points = &entries };
+        var http_options: BundleOptions = .{ .entry_points = entries };
         try http.apply(t.io, &http_options);
         for (http_options.define) |entry| {
             if (!std.mem.eql(u8, entry.key, "import.meta.env.VITE_TITLE")) continue;

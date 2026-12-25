@@ -272,7 +272,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .port = opts.port,
                 .host = opts.host,
                 .open = opts.open,
-                .entry_point = app.prepared.entry_path,
+                .entry_points = app.prepared.entry_paths,
                 .proxy = opts.proxy_list.items,
                 .base_path = base,
                 // dev 도 build 와 같은 자산 처리를 해야 한다 — 안 그러면 dev 에서만
@@ -301,7 +301,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .port = opts.port,
                 .host = opts.host,
                 .open = opts.open,
-                .entry_point = null,
                 .proxy = opts.proxy_list.items,
                 .base_path = base,
             }) catch |err| {
