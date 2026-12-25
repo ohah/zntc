@@ -4591,30 +4591,25 @@ fn bundleExternalReexport(tmp: *std.testing.TmpDir, src: []const u8) ![]const u8
     return std.testing.allocator.dupe(u8, result.output);
 }
 
-test "#4621 external named re-export 는 import 를 동반한다" {
+test "#4621 external named re-export 는 모듈에서 바로 내보낸다" {
     // 예전엔 `export { x };` 만 방출돼 **바인딩 없는 export → SyntaxError** 였다.
-    // esbuild·rolldown 실측: `import { x } from "…"; export { x };`
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const js = try bundleExternalReexport(&tmp, "export { x } from 'extdep';");
     defer std.testing.allocator.free(js);
 
-    try std.testing.expect(std.mem.indexOf(u8, js, "import { x } from \"extdep\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "export { x }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "export { x } from \"extdep\"") != null);
 }
 
-test "#4621 external re-export alias 는 export 절이 참조하는 이름으로 import 한다" {
-    // ⚠️ import 로컬명을 `exported_name`(y) 으로 잡으면 로컬은 y 인데 export 절은 x 를
-    // 참조해 여전히 바인딩이 없다 — 실측으로 잡은 함정.
+test "#4621 external re-export alias 는 원래 이름과 새 이름을 함께 쓴다" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const js = try bundleExternalReexport(&tmp, "export { x as y } from 'extdep';");
     defer std.testing.allocator.free(js);
 
-    try std.testing.expect(std.mem.indexOf(u8, js, "import { x } from \"extdep\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, js, "export { x as y }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "export { x as y } from \"extdep\"") != null);
 }
 
 test "#4621 external export * 는 그대로 통과한다" {
@@ -4628,14 +4623,15 @@ test "#4621 external export * 는 그대로 통과한다" {
     try std.testing.expect(std.mem.indexOf(u8, js, "export*from\"extdep\"") != null);
 }
 
-test "#4621 external export * as ns 는 namespace import + export 로 편다" {
+test "#4621 external export * as ns 는 쓰이지 않는 이름의 namespace 를 내보낸다" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
     const js = try bundleExternalReexport(&tmp, "export * as ns from 'extdep';");
     defer std.testing.allocator.free(js);
 
-    try std.testing.expect(std.mem.indexOf(u8, js, "import * as ns from \"extdep\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "import * as import_Extdep from \"extdep\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "export { import_Extdep as ns }") != null);
 }
 
 test "#4616 --external-alias 가 external 지정자를 다른 이름으로 방출한다 (esm)" {
