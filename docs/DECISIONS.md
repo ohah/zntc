@@ -919,7 +919,7 @@
 - **후속**: PR-B(JS dev 서버 lazy 라우트+캐시), PR-C(watch/HMR 연동 + `--lazy`).
 
 ### D106: React Native 번들은 함수로 감싼다 (2026-12-26, 2026-04-06 결정 변경)
-- **결정**: `--format` 이 없으면 React Native 번들 전체를 함수 하나로 감싼다(`iife`). 파일이 여러 개인 출력(`splitting`, `preserveModules`)은 그대로 `esm` 이다. 기본값은 `wrapsByDefault`(`src/bundler/application/build.zig`) 한 곳에서 정하고 CLI · Node.js API · WASM 이 같이 쓴다.
+- **결정**: `--format` 이 없으면 React Native 번들 전체를 함수 하나로 감싼다(`iife`). 파일이 여러 개인 출력(`splitting`, `preserveModules`)은 그대로 `esm` 이다. 기본값은 `defaultFormat`(`src/bundler/application/build.zig`) 한 곳에서 정하고 CLI · Node.js API · WASM 이 같이 쓴다. 출력 파일의 확장자가 `.mjs` · `.cjs` 이면 그것이 먼저다.
 - **이전 결정 (265ff68ba)**: "Metro 도 전역에서 실행하고, 우리 모듈은 `__esm` 이 격리한다"고 보고 감싸는 함수를 뺐다. 그때 고친 고장은 없었다. 전제 두 가지가 모두 틀렸다.
   1. Metro 의 번들은 전역에서 실행되지만, 모듈 하나하나가 함수(`__d(function …)`)다. 모듈의 변수는 전역이 되지 않는다.
   2. `__esm` 은 모듈의 **실행**만 미룬다. 변수는 다른 모듈이 읽을 수 있도록 함수 밖 최상위에 `var` 로 선언한다.

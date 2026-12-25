@@ -208,6 +208,8 @@ interface NativeModule extends EnvironmentBinding {
     level?: 'summary' | 'detailed' | 'per-module' | 'per-pass',
   ): void;
   profileReport(format?: 'table' | 'tree' | 'json' | 'csv'): string;
+  /** The format of a build with these options. The rules for a missing one are in Zig. */
+  outputFormat(options: BuildOptions): NonNullable<BuildOptions['format']>;
   createTsconfigCache(): NativeTsconfigCacheHandle;
   /**
    * target 문자열(`'es2020'` 또는 `'chrome80,safari14'`) → `unsupported` 비트마스크.
@@ -944,7 +946,11 @@ export interface ModuleFederationConfig {
 
 interface BuildOptionsCommon {
   entryPoints: string[];
-  /** Default: `esm`. A React Native bundle in one file defaults to `iife`, because its variables would be globals otherwise. */
+  /**
+   * Default: by the extension of `outfile` or `outExtension`, `esm` for `.mjs` and `cjs` for `.cjs`.
+   * For other extensions `esm`, but `iife` for a React Native bundle in one file, because its variables
+   * would be globals otherwise.
+   */
   format?: 'esm' | 'cjs' | 'iife' | 'umd' | 'amd';
   external?: string[];
   /**
@@ -3574,7 +3580,7 @@ async function buildMultiFormat(options: BuildOptions): Promise<BuildResult> {
     aggregated.errors.push(...r.errors);
     aggregated.warnings.push(...r.warnings);
     aggregated.outputsByFormat!.push({
-      format: cfg.format ?? 'esm',
+      format: ensureNative().outputFormat(merged),
       outputFiles: r.outputFiles,
     });
   }

@@ -1337,6 +1337,7 @@ async function runTranspile(opts) {
     charsetUtf8: opts.charsetUtf8,
     quotes: opts.quotes,
     format: opts.format,
+    outfile: opts.outfile,
     platform: opts.platform,
     dropConsole: opts.drop.includes('console'),
     dropDebugger: opts.drop.includes('debugger'),
@@ -1346,6 +1347,16 @@ async function runTranspile(opts) {
     tsconfigRaw: opts.tsconfigRaw,
     stopAfter: opts.stopAfter,
   });
+
+  // The addon warns about this for bundles.
+  const [expected, kind] =
+    { '.mjs': ['esm', 'an ES module'], '.cjs': ['cjs', 'CommonJS'] }[extname(opts.outfile ?? '')] ??
+    [];
+  if (expected && opts.format && opts.format !== expected && opts.logLevel !== 'silent') {
+    console.error(
+      `warning: ${opts.outfile}: the format is ${opts.format}, but Node reads this file as ${kind}`,
+    );
+  }
 
   if (opts.outfile || opts.outdir) {
     const name = basename(opts.entryPoints[0]).replace(/\.[^.]+$/, '.js');

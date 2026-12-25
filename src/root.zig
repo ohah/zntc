@@ -32,6 +32,7 @@ pub const crash_handler = @import("crash_handler.zig");
 pub const debug_log = @import("debug_log.zig");
 pub const profile = @import("profile.zig");
 pub const env_flag = @import("env_flag.zig");
+pub const output_format = @import("output_format.zig");
 pub const bench = @import("bench.zig");
 
 /// Initialize host diagnostics after capturing the environment, before workers run.
@@ -59,6 +60,7 @@ test {
     _ = @import("transformer/qualified_type_name.zig");
     _ = @import("test_arena.zig");
     _ = @import("env_flag.zig");
+    _ = @import("output_format.zig");
     _ = @import("build_id.zig");
     _ = util.wyhash;
     _ = util.codec_io;

@@ -358,6 +358,12 @@ ESM의 청크 분할 또는 모듈 보존 출력에서 타깃이 top-level await
 이 반환 계약은 타깃의 기존 지원·진단 정책을 바꾸지 않는다. 예를 들어 async를
 지원하지 않는 타깃의 일부 `export const x = await ...` 입력은 계속 오류다.
 
+### 출력 포맷의 기본값
+
+`--format` 을 쓰지 않으면 출력 파일의 확장자가 먼저 정한다. `-o out.mjs` 는 `esm`, `-o out.cjs` 는 `cjs` 다. 파일이 여러 개면
+`--out-extension:.js=.mjs` 의 확장자를 본다. Node 는 두 확장자를 한 가지로만 읽으므로, `--format` 을 직접 써서 확장자와 어긋나면 경고한다.
+한 파일 변환(`zntc a.ts -o a.cjs`), `build()` 의 `outfile`, `transpile()` 의 `outfile` 도 같다.
+
 ### 플랫폼 프리셋
 
 - `--platform=browser` + `--bundle` → IIFE 출력 + `NODE_ENV=production` 자동 define + Node 빌트인 빈 모듈 대체

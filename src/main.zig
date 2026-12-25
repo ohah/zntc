@@ -536,7 +536,7 @@ fn runCliSession(
     opts.jsx_import_source = merged.jsx_import_source;
 
     // main.zig 만의 inline 분기 — `tsconfig_merge` 가 처리하지 않는 필드 (module_format, output_dir).
-    if (opts.module_format == .esm) {
+    if (!opts.format_decided) {
         if (tsconfig.module) |mod| {
             if (std.ascii.eqlIgnoreCase(mod, "commonjs")) {
                 opts.module_format = .cjs;
@@ -956,6 +956,10 @@ fn runCliSession(
     // 여기서는 사용자가 명시하지 않은 경우 TS 5.0+ 기본값(true)을 따른다.
 
     tsconfig.printWarnings();
+    if (opts.output_file) |name| {
+        if (lib.output_format.conflict(@TypeOf(opts.module_format), name, opts.module_format)) |message|
+            try stderr.print("zntc: warning: {s}: {s}\n", .{ name, message });
+    }
     // 트랜스파일 옵션 구성
     const options = TranspileOptions{
         .core = .{

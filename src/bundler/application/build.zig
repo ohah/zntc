@@ -28,6 +28,7 @@ const ResolveCache = @import("../domain/dependency/resolve_cache.zig").ResolveCa
 const Platform = @import("../domain/dependency/resolve_cache.zig").Platform;
 const emitter = @import("../domain/emission/emitter.zig");
 const EmitOptions = emitter.EmitOptions;
+const output_format = @import("../../output_format.zig");
 const OutputFile = emitter.OutputFile;
 const legal_comments = @import("../domain/emission/legal_comments.zig");
 const graph_assets = @import("../domain/graph/assets.zig");
@@ -57,11 +58,13 @@ pub const ReactNativeBoolPreset = struct {
 };
 pub const RN_BOOL_PRESET: ReactNativeBoolPreset = .{};
 
-/// Whether a bundle without an explicit format is wrapped in a function. React Native runs it as
-/// a classic script, where every top-level variable is a property of the global object. One that
-/// has the name of a global replaces it: `import ErrorUtils` took React Native its error handler.
-pub fn wrapsByDefault(platform: Platform, code_splitting: bool, preserve_modules: bool) bool {
-    return platform == .react_native and !code_splitting and !preserve_modules;
+/// The format of a bundle without an explicit one. The name of the output, if there is one, decides
+/// first. React Native runs its bundle as a classic script, where every top-level variable is a
+/// property of the global object. One that has the name of a global replaces it: `import ErrorUtils`
+/// took React Native its error handler.
+pub fn defaultFormat(platform: Platform, code_splitting: bool, preserve_modules: bool, output: ?[]const u8) EmitOptions.Format {
+    if (output) |name| if (output_format.ofFile(EmitOptions.Format, name)) |format| return format;
+    return if (platform == .react_native and !code_splitting and !preserve_modules) .iife else .esm;
 }
 
 /// RN 프리셋에서 asset_registry 미지정 시 사용할 기본 AssetRegistry 모듈 경로.
@@ -1689,6 +1692,16 @@ pub fn Build(comptime Host: type) type {
                     .span = @import("../../lexer/token.zig").Span.EMPTY,
                     .step = .resolve,
                 });
+                for ([_][]const u8{ self.options.output_filename, self.options.out_extension_js orelse "" }) |name| {
+                    if (output_format.conflict(EmitOptions.Format, name, self.options.format)) |message| try graph.addOwnedDiagnostic(.{
+                        .code = .output_extension_conflict,
+                        .severity = .warning,
+                        .message = message,
+                        .file_path = name,
+                        .span = @import("../../lexer/token.zig").Span.EMPTY,
+                        .step = .emit,
+                    });
+                }
 
                 const current_rbm = self.options.run_before_main;
                 const startup = try application.startupOrder(self.allocator, graph, current_rbm);

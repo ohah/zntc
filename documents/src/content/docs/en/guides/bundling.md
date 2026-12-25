@@ -408,6 +408,8 @@ zntc --bundle entry.ts --format=cjs    # CommonJS
 zntc --bundle entry.ts --format=iife --global-name=MyLib  # IIFE
 zntc --bundle entry.ts --format=umd --global-name=MyLib   # UMD
 zntc --bundle entry.ts --format=amd                       # AMD
+zntc --bundle entry.ts -o out.cjs                         # CommonJS (by the extension)
+zntc --bundle entry.ts -o out.mjs                         # ESM (by the extension)
 ```
 
 ### IIFE/UMD external → global mapping (`globals`)

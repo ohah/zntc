@@ -112,8 +112,10 @@ export interface TranspileOptions {
    * compilerOptions such as jsx/target/decorators directly.
    */
   tsconfigRaw?: string;
-  /** Module format. */
+  /** Module format. Default: by the extension of `outfile`, otherwise `esm`. */
   format?: 'esm' | 'cjs';
+  /** Name of the file that the code is for. Nothing is written. `.mjs` and `.cjs` decide the format. */
+  outfile?: string;
   /** String quote style. */
   quotes?: 'double' | 'single' | 'preserve';
   /** Target platform. */
@@ -303,6 +305,7 @@ export function buildOptionsJson(
   if (opts.tsconfigPath) payload.tsconfigPath = opts.tsconfigPath;
   if (opts.tsconfigRaw) payload.tsconfigRaw = opts.tsconfigRaw;
   if (opts.format) payload.format = opts.format;
+  if (opts.outfile) payload.outfile = opts.outfile;
   if (opts.quotes) payload.quotes = opts.quotes;
   if (opts.platform === 'react-native') payload.platform = 'react_native';
   else if (opts.platform) payload.platform = opts.platform;

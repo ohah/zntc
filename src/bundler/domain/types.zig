@@ -1055,6 +1055,8 @@ pub const BundlerDiagnostic = struct {
         output_exports_conflict,
         /// `import defer` of a module that the bundle evaluates right away. warning severity.
         import_defer_ignored,
+        /// The explicit format is not the one that Node expects behind the extension. warning severity.
+        output_extension_conflict,
         /// `with { type: "css" }` of a stylesheet that cannot be constructed.
         css_import_unsupported,
         /// CJS 모듈이 top-level await 를 쓰는 모듈을 **동기 require** 로 소비 (#4598).

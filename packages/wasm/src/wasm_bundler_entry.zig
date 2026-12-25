@@ -215,9 +215,8 @@ fn applyOptionsJson(
     if (o.minifySyntax) |b| base.minify_syntax = b;
     if (o.codeSplitting) |b| base.code_splitting = b;
     if (o.preserveModules) |b| base.preserve_modules = b;
-    if (o.format == null and zntc_lib.bundler.wrapsByDefault(base.platform, base.code_splitting, base.preserve_modules)) {
-        base.format = .iife;
-    }
+    // The result has no file name here.
+    if (o.format == null) base.format = zntc_lib.bundler.defaultFormat(base.platform, base.code_splitting, base.preserve_modules, null);
 
     // transpile 계열 옵션 — 각 모듈 transform 단계 적용.
     if (o.unsupported) |bits| base.unsupported =

@@ -319,6 +319,45 @@ fn copyConfigString(owned: *std.ArrayList([]const u8), value: []const u8, defaul
     return copy;
 }
 
+/// `rnVersion` stands for React Native, too.
+fn parsePlatform(env: c.napi_env, obj: c.napi_value) Platform {
+    if (getObjectString(env, obj, "rnVersion", native_alloc)) |version| {
+        native_alloc.free(version);
+        return .react_native;
+    }
+    const name = getObjectString(env, obj, "platform", native_alloc) orelse return .browser;
+    defer native_alloc.free(name);
+    if (std.mem.eql(u8, name, "react-native")) return .react_native;
+    return if (std.mem.eql(u8, name, "node")) .node else if (std.mem.eql(u8, name, "neutral")) .neutral else .browser;
+}
+
+fn parseFormat(env: c.napi_env, obj: c.napi_value, platform: Platform) EmitFormat {
+    if (getObjectString(env, obj, "format", native_alloc)) |name| {
+        defer native_alloc.free(name);
+        return std.meta.stringToEnum(EmitFormat, name) orelse .esm;
+    }
+    const output = getObjectString(env, obj, "outfile", native_alloc) orelse getObjectString(env, obj, "outExtension", native_alloc);
+    defer if (output) |name| native_alloc.free(name);
+    return bundler_mod.defaultFormat(
+        platform,
+        getObjectBool(env, obj, "splitting", false),
+        getObjectBool(env, obj, "preserveModules", false),
+        output,
+    );
+}
+
+/// outputFormat(buildOptions) → the format that a build with these options writes.
+pub fn napiOutputFormat(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argc: usize = 1;
+    var argv: [1]c.napi_value = undefined;
+    if (c.napi_get_cb_info(env, info, &argc, &argv, null, null) != c.napi_ok or argc < 1)
+        return throwError(env, "outputFormat requires options");
+    const name = @tagName(parseFormat(env, argv[0], parsePlatform(env, argv[0])));
+    var value: c.napi_value = undefined;
+    if (c.napi_create_string_utf8(env, name.ptr, name.len, &value) != c.napi_ok) return throwError(env, "failed to create format");
+    return value;
+}
+
 /// 옵션 파싱 함수. owned_strings/owned_string_arrays에 할당된 메모리를 추적.
 /// 반환된 BundleOptions의 문자열은 owned 리스트가 소유.
 pub fn parseBuildOptions(
@@ -363,30 +402,13 @@ pub fn parseOptions(
         if (!trackStr(owned_strings, entries[i])) return null;
     }
 
-    // format
-    const format_str = getObjectString(env, opts_obj, "format", native_alloc);
-    if (format_str) |s| if (!trackStr(owned_strings, s)) return null;
-
-    // platform
-    const platform_str = getObjectString(env, opts_obj, "platform", native_alloc);
-    if (platform_str) |s| if (!trackStr(owned_strings, s)) return null;
     // rnVersion: 지정 시 react-native 플랫폼 함의 + 버전별 정밀 다운레벨 매트릭스(진실 소스 = RN 문서).
     // 형식 검증은 JS 측(index.ts)에서 수행 — 여기서 null 이면 blunt fromHermesPreset 으로 안전 fallback.
     const rn_version_str = getObjectString(env, opts_obj, "rnVersion", native_alloc);
     if (rn_version_str) |s| if (!trackStr(owned_strings, s)) return null;
     const rn_version_matrix: ?compat.UnsupportedFeatures = if (rn_version_str) |s| compat.fromReactNativeVersionSpec(s) else null;
-    const platform: Platform = if (rn_version_str != null) .react_native else if (platform_str) |s|
-        if (std.mem.eql(u8, s, "node")) .node else if (std.mem.eql(u8, s, "neutral")) .neutral else if (std.mem.eql(u8, s, "react-native")) .react_native else .browser
-    else
-        .browser;
-    const splits = getObjectBool(env, opts_obj, "splitting", false);
-    const preserves = getObjectBool(env, opts_obj, "preserveModules", false);
-    const format: EmitFormat = if (format_str) |s|
-        std.meta.stringToEnum(EmitFormat, s) orelse .esm
-    else if (bundler_mod.wrapsByDefault(platform, splits, preserves))
-        .iife
-    else
-        .esm;
+    const platform = parsePlatform(env, opts_obj);
+    const format = parseFormat(env, opts_obj, platform);
 
     // #4438 디스크 캐시 (opt-in): cacheDir(경로) 우선, diskCache(bool)면 기본 node_modules/.cache/zntc.
     // bundler 가 이 경로로 내부 DiskModuleStore 를 생성/소유(disk_cache.init 이 root dupe — borrowed 안전).
@@ -951,7 +973,7 @@ pub fn parseOptions(
         .minify_syntax = if (minify) true else getObjectBool(env, opts_obj, "minifySyntax", false),
         // mf.exposes(remote) → expose=lazy 청크라 splitting 강제(CLI
         // options.zig 의 `if (mfb.exposes.len>0) opts.splitting=true` 미러).
-        .code_splitting = splits or
+        .code_splitting = getObjectBool(env, opts_obj, "splitting", false) or
             (if (mf_cfg) |m| m.exposes.len > 0 else false),
         // D105 PR-A: lazy on-demand 프리미티브 (dev_mode + splitting 조합 시 동작).
         .lazy_compilation = getObjectBool(env, opts_obj, "lazyCompilation", false),
@@ -1039,7 +1061,7 @@ pub fn parseOptions(
         .line_limit = getObjectUint32(env, opts_obj, "lineLimit", 0),
         .out_extension_js = out_extension_js,
         .legal_comments = legal_comments,
-        .preserve_modules = preserves,
+        .preserve_modules = getObjectBool(env, opts_obj, "preserveModules", false),
         .preserve_modules_root = preserve_modules_root,
         .dev_mode = getObjectBool(env, opts_obj, "devMode", false),
         .root_dir = root_dir,

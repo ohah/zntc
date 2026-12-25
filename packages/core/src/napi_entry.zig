@@ -132,6 +132,10 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) c.napi
     _ = c.napi_create_function(env, "targetToUnsupported", "targetToUnsupported".len, target_compat_mod.napiTargetToUnsupported, null, &target_to_unsupported_fn);
     _ = c.napi_set_named_property(env, exports, "targetToUnsupported", target_to_unsupported_fn);
 
+    var output_format_fn: c.napi_value = undefined;
+    _ = c.napi_create_function(env, "outputFormat", "outputFormat".len, @import("napi/options.zig").napiOutputFormat, null, &output_format_fn);
+    _ = c.napi_set_named_property(env, exports, "outputFormat", output_format_fn);
+
     var start_dev_server_fn: c.napi_value = undefined;
     _ = c.napi_create_function(env, "startDevServer", "startDevServer".len, serve_entry.napiStartDevServer, null, &start_dev_server_fn);
     _ = c.napi_set_named_property(env, exports, "startDevServer", start_dev_server_fn);

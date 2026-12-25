@@ -5054,6 +5054,7 @@ fn transpileConfigured(
         analyzer.is_flow = parser.is_flow;
         analyzer.es_target = options.es_target;
         analyzer.unsupported = options.unsupported;
+        analyzer.writes_commonjs = options.module_format == .cjs;
         analyzer.collect_unresolved_reference_nodes = true;
         analyzer.enable_source_external_origins = true;
         // Every full graph carries its source declaration witnesses before any edit.

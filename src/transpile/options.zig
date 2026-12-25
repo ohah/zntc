@@ -140,7 +140,10 @@ pub const ConfigOptionsDto = struct {
     /// inline tsconfig JSON 문자열 (esbuild 의 `tsconfigRaw` 와 동일 의미).
     /// 설정 시 파일 기반 `tsconfigPath` 와 자동 탐색을 모두 무시 — raw 가 단일 진실 원천.
     tsconfigRaw: ?[]const u8 = null,
-    format: ?codegen.ModuleFormat = null,
+    /// 트랜스파일은 esm 과 cjs 만 쓴다.
+    format: ?bundler_types.Format = null,
+    /// 출력 파일의 이름. 형식을 적지 않았을 때 확장자가 형식을 정한다.
+    outfile: ?[]const u8 = null,
     quotes: ?codegen.QuoteStyle = null,
     platform: ?codegen.Platform = null,
     /// `--minify` 통합 플래그 (esbuild 호환) — true 면 whitespace/identifiers/syntax 모두 ON.
@@ -415,7 +418,18 @@ pub fn applyTranspileSharedFields(
             target.project_path = dup;
         }
     };
-    if (dto.format) |v| target.module_format = v;
+    if (dto.format) |v| {
+        const bundles = @hasField(@TypeOf(target.*), "bundle_format");
+        if (bundles) {
+            target.bundle_format = v;
+            target.bundle_format_explicit = true;
+        }
+        target.module_format = switch (v) {
+            .esm => .esm,
+            .cjs => .cjs,
+            .iife, .umd, .amd => if (bundles) target.module_format else return error.InvalidOptions,
+        };
+    }
     if (dto.quotes) |v| target.quote_style = v;
     if (dto.platform) |v| target.platform = v;
     if (dto.minifyWhitespace) |v| target.minify_whitespace = v;
@@ -460,6 +474,9 @@ pub fn optionsFromJson(
     var opts: TranspileOptions = .{};
 
     try applyTranspileSharedFields(&opts, &parsed, allocator, false);
+    if (parsed.format == null) if (parsed.outfile) |name| {
+        opts.module_format = @import("../output_format.zig").ofFile(codegen.ModuleFormat, name) orelse opts.module_format;
+    };
     if (parsed.define) |d| opts.define = d;
     if (parsed.dropLabels) |labels| opts.drop_labels = labels;
     if (parsed.stopAfter) |v| opts.stop_after = v;

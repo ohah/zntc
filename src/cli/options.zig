@@ -78,6 +78,8 @@ pub const CliOptions = struct {
     platform: lib.bundler.Platform = .browser,
     bundle_format: lib.bundler.emitter.EmitOptions.Format = .esm,
     bundle_format_explicit: bool = false,
+    /// `--format` 이나 출력 파일의 확장자가 형식을 정했다. tsconfig 의 `module` 은 그다음이다.
+    format_decided: bool = false,
     test262_dir: ?[]const u8 = null,
     project_path: ?[]const u8 = null,
     use_define_for_class_fields: ?bool = null,
@@ -1169,11 +1171,15 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
     // 번들 전체를 IIFE로 래핑한다. ESM 출력이 필요하면 --format=esm을 명시해야 한다.
     // --rn-version 은 react-native 를 뜻한다.
     const bundle_platform = if (opts.rn_version != null) .react_native else opts.platform;
-    if (opts.is_bundle and !opts.bundle_format_explicit and
-        (bundle_platform == .browser and !opts.preserve_modules or
-            lib.bundler.wrapsByDefault(bundle_platform, opts.splitting, opts.preserve_modules)))
-    {
-        opts.bundle_format = .iife;
+    const output_name = opts.output_file orelse opts.out_extension_js orelse "";
+    const named_format = lib.output_format.ofFile(lib.codegen.codegen.ModuleFormat, output_name);
+    opts.format_decided = opts.bundle_format_explicit or named_format != null;
+    if (!opts.bundle_format_explicit) {
+        opts.module_format = named_format orelse opts.module_format;
+        opts.bundle_format = if (bundle_platform == .browser and !opts.preserve_modules and named_format == null and opts.is_bundle)
+            .iife
+        else
+            lib.bundler.defaultFormat(bundle_platform, opts.splitting, opts.preserve_modules, output_name);
     }
 
     // #2209/#4595: single-file output 모드에서 dynamic import 는 인라인만이 유일한 처리다

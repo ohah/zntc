@@ -298,6 +298,8 @@ zntc --bundle entry.ts --format=cjs    # CommonJS
 zntc --bundle entry.ts --format=iife --global-name=MyLib  # IIFE
 zntc --bundle entry.ts --format=umd --global-name=MyLib   # UMD
 zntc --bundle entry.ts --format=amd                       # AMD
+zntc --bundle entry.ts -o out.cjs                         # CommonJS (확장자로 정함)
+zntc --bundle entry.ts -o out.mjs                         # ESM (확장자로 정함)
 ```
 
 ### IIFE/UMD external → 전역 매핑 (`globals`)

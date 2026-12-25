@@ -124,6 +124,8 @@ pub const SemanticAnalyzer = struct {
     /// CLI/WASM/NAPI 모두 동일한 비트마스크로 타겟 정보를 전달하므로,
     /// 이 필드를 기준으로 진단하면 모든 진입점에서 일관된 동작 보장.
     unsupported: @import("../transformer/compat.zig").UnsupportedFeatures = .{},
+    /// A CommonJS file cannot wait at its top level.
+    writes_commonjs: bool = false,
 
     /// 메모리 할당자
     allocator: std.mem.Allocator,
@@ -658,13 +660,25 @@ pub const SemanticAnalyzer = struct {
         return null;
     }
 
+    fn noteTopLevelAwait(self: *SemanticAnalyzer, span: Span) !void {
+        if (self.has_top_level_await or self.isInsideFunctionScope()) return;
+        // A file with no other sign of a module counts as a script here. Lowering puts it into an
+        // async function, which CommonJS can have.
+        const lost = self.writes_commonjs and !self.unsupported.top_level_await;
+        if (!self.is_module and !lost) return;
+        self.has_top_level_await = true;
+        try self.emitTopLevelAwaitDiag(span);
+    }
+
     /// top-level await가 타겟에서 미지원일 때 진단을 발생시킨다.
     /// `unsupported.top_level_await` 비트 기반 — CLI/WASM/NAPI 모두 동일 경로로 트리거.
     /// es_target이 명시됐으면 메시지에 이름 포함, 없으면 일반 문구.
     fn emitTopLevelAwaitDiag(self: *SemanticAnalyzer, span: Span) !void {
-        if (!self.unsupported.top_level_await) return;
+        if (!self.unsupported.top_level_await and !self.writes_commonjs) return;
 
-        const msg = if (self.es_target) |t|
+        const msg = if (!self.unsupported.top_level_await)
+            try self.allocator.dupe(u8, "Top-level await needs an ES module, but the output is CommonJS: the format is cjs, or the output file ends with .cjs")
+        else if (self.es_target) |t|
             try std.fmt.allocPrint(self.allocator, "Top-level await is not available in the configured target environment ({s})", .{@tagName(t)})
         else
             try self.allocator.dupe(u8, "Top-level await is not available in the configured target environment");
@@ -673,7 +687,7 @@ pub const SemanticAnalyzer = struct {
             .span = span,
             .message = msg,
             .kind = .semantic,
-            .code = .top_level_await_target,
+            .code = if (self.unsupported.top_level_await) .top_level_await_target else .tla_requires_esm_format,
         });
     }
 
@@ -2128,10 +2142,7 @@ pub const SemanticAnalyzer = struct {
             .for_of_statement => try self.visitForInOf(node),
             .for_await_of_statement => {
                 // for await (... of ...) — top-level이면 TLA
-                if (self.is_module and !self.has_top_level_await and !self.isInsideFunctionScope()) {
-                    self.has_top_level_await = true;
-                    try self.emitTopLevelAwaitDiag(node.span);
-                }
+                try self.noteTopLevelAwait(node.span);
                 try self.visitForInOf(node);
             },
             .switch_statement => try self.visitSwitchStatement(node),
@@ -2442,10 +2453,7 @@ pub const SemanticAnalyzer = struct {
             .await_expression => {
                 // TLA 감지: module top-level에서 await가 사용되면 플래그 세팅.
                 // 현재 스코프 체인에 function 스코프가 없으면 top-level.
-                if (self.is_module and !self.has_top_level_await and !self.isInsideFunctionScope()) {
-                    self.has_top_level_await = true;
-                    try self.emitTopLevelAwaitDiag(node.span);
-                }
+                try self.noteTopLevelAwait(node.span);
                 if (self.reject_exported_top_level_await and self.export_declaration_depth > 0 and
                     self.is_module and !self.isInsideFunctionScope())
                 {
@@ -4862,9 +4870,8 @@ pub const SemanticAnalyzer = struct {
         // Await-using performs an implicit Await during disposal, including a
         // null resource. Its module evaluation is asynchronous even when the
         // initializer/body contains no explicit await expression.
-        if (kind == .await_using and self.is_module and !self.has_top_level_await and !self.isInsideFunctionScope()) {
-            self.has_top_level_await = true;
-            try self.emitTopLevelAwaitDiag(node.span);
+        if (kind == .await_using) {
+            try self.noteTopLevelAwait(node.span);
         }
         const decl_start = extras[extra_start + 1];
         const decl_len = extras[extra_start + 2];
