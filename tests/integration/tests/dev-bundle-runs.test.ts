@@ -64,4 +64,14 @@ for (const [name, cli] of clis) {
     expect(printed[1]).toStartWith('data:image/svg+xml');
     expect(printed[2]).toBe('json');
   });
+
+  test(`${name} dev: import() loads a module when it is reached`, async () => {
+    const files = {
+      'main.js':
+        'console.log("main"); import("./later.js").then((m) => console.log(m.value), (e) => console.log(String(e)));',
+      'later.js': 'console.log("later"); export const value = "loaded";',
+    };
+    const { printed } = await run(cli, files, 3);
+    expect(printed).toEqual(['main', 'later', 'loaded']);
+  });
 }
