@@ -70,6 +70,27 @@ fn isModuleDeclaration(tag: Tag) bool {
 }
 
 /// 서브트리(statement)에 top-level await (함수 경계를 넘지 않는 await) 가 있는지 검사.
+/// A statement without a binding of the module. A `var` inside of it stays in the wrapper.
+fn declaresNothing(tag: Tag) bool {
+    return switch (tag) {
+        .expression_statement,
+        .block_statement,
+        .if_statement,
+        .switch_statement,
+        .for_statement,
+        .for_in_statement,
+        .for_of_statement,
+        .for_await_of_statement,
+        .while_statement,
+        .do_while_statement,
+        .try_statement,
+        .throw_statement,
+        .labeled_statement,
+        => true,
+        else => false,
+    };
+}
+
 const TopLevelAwaitCtx = struct { ast: *const ast_mod.Ast, found: bool };
 
 fn topLevelAwaitVisit(ctx: *TopLevelAwaitCtx, idx: NodeIndex, node: Node) ast_walk.WalkAction {
@@ -758,6 +779,13 @@ pub fn lowerProgram(comptime Transformer: type, self: *Transformer, source_progr
                 try self.scratch.append(self.allocator, child);
                 continue;
             }
+        }
+        // The wrapper is visited as a whole below. A loop or a block must not be lowered twice,
+        // and nothing outside of the wrapper can see what it declares.
+        if ((wrapper_started or starts_wrapper) and declaresNothing(child_node.tag)) {
+            wrapper_started = true;
+            try self.scratch.append(self.allocator, child);
+            continue;
         }
         const pt = self.pending_nodes.items.len;
         const tt = self.trailing_nodes.items.len;

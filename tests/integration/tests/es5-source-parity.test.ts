@@ -437,4 +437,43 @@ describe('ES5 output behaves like its source', () => {
       }
     });
   }
+
+  test('loops, blocks and patterns behind an await of the module', async () => {
+    const source = `
+      export let n = 0;
+      const log = [], reads = [];
+      { const [first] = [1]; log.push(first); }
+      await 0;
+      n = 5;
+      { const [second] = [2]; log.push(second); }
+      for (let i = 0; i < 3; i++) { if (i === 1) continue; let read = () => i; reads.push(read); }
+      outer: for (const x of [1, 2, 3]) {
+        for (const y of [1, 2]) { if (y > 1) continue outer; if (x > 2) break outer; reads.push(() => x * 10 + y); }
+      }
+      try {
+        do { function inner() { return m; } const { a, ...rest } = { a: 1, b: 2 }; reads.push(() => [a, rest.b, inner()]); } while (0);
+        throw new Error('caught');
+      } catch (error) { log.push(error.message); }
+      switch (n) { case 5: const { c } = { c: 3 }; reads.push(() => c); }
+      for await (const z of [Promise.resolve(7)]) reads.push(() => z);
+      const m = 4;
+      export function total() { return n + m; }
+      let late; try { late = reads.map((read) => String(read())); } catch (error) { late = error.name; }
+      console.log(JSON.stringify([log, late, total()]));`;
+    const fixture = await createFixture({ 'entry.mjs': source });
+    cleanup = fixture.cleanup;
+    const node = (file: string) => {
+      const run = spawnSync('node', [file], { cwd: fixture.dir, encoding: 'utf8' });
+      return [run.stderr, run.stdout];
+    };
+    const expected = node('entry.mjs');
+    expect(expected).toEqual(['', expect.stringContaining('caught')]);
+    for (const target of ['es5', 'es2015', 'es2021']) {
+      const args = ['--bundle', 'entry.mjs', '--platform=node', '--format=esm'];
+      args.push(`--target=${target}`, '-o', 'out.mjs');
+      const result = await runZntcInDir(fixture.dir, args);
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect([target, ...node('out.mjs')]).toEqual([target, ...expected]);
+    }
+  });
 });
