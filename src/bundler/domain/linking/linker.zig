@@ -832,6 +832,11 @@ pub const Linker = struct {
         const target_module = self.getModule(target_idx).?;
         const helper_modules = @import("../../../runtime_helper_modules.zig");
         if (helper_modules.isVirtualId(target_module.path)) return false;
+        // A barrel can pass on the name of a CommonJS file, which becomes `var x = require_y().x` here.
+        if (self.getResolvedBinding(m.index.toU32(), ib.local_span)) |binding| {
+            const owner = binding.canonical.module_index;
+            if (owner != rec.resolved) if (self.graph.getModule(owner)) |provider| if (provider.wrap_kind == .cjs) return true;
+        }
         const target_wrap = target_module.wrap_kind;
         if (m.wrap_kind == .esm) {
             // CJS named import 는 `require_xxx().prop` 직접 참조로 치환하므로 별도 top-level

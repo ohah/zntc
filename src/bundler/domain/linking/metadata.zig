@@ -1553,10 +1553,20 @@ pub fn buildMetadataForAstWithHolderReservations(
                         ib.imported_name,
                     )) .node else .babel;
                     const effective_name = rb.canonical.export_name;
+                    // Functions of a wrapped module stand outside of its factory, so the variable does, too.
+                    const assign_only = m.wrap_kind == .esm;
+                    if (assign_only and !is_helper_binding) {
+                        const hoisted_name = try self.allocator.dupe(u8, preamble_name);
+                        errdefer self.allocator.free(hoisted_name);
+                        try ns_var_list.append(self.allocator, hoisted_name);
+                        if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                            try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, preamble_name);
+                        }
+                    }
                     if (std.mem.eql(u8, effective_name, "default") and m.canUseDirectCjsDefaultImport(cjs_mod_opt.?)) {
-                        try preamble.writeCjsDirectDefault(preamble_name, req_var, false);
+                        try preamble.writeCjsDirectDefault(preamble_name, req_var, assign_only);
                     } else {
-                        try preamble.writeCjsImport(preamble_name, effective_name, req_var, false, interop_mode2);
+                        try preamble.writeCjsImportInner(preamble_name, effective_name, req_var, false, interop_mode2, assign_only);
                     }
                     continue;
                 }
