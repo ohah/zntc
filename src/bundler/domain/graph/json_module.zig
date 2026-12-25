@@ -21,7 +21,7 @@ const ModuleGraph = graph_mod.ModuleGraph;
 /// semantic → import_scanner → binding_scanner를 공유한다.
 pub fn parse(self: *ModuleGraph, io: std.Io, module: *Module) void {
     const arena_alloc = graph_loaders.sourceArena(self, module) orelse return;
-    module.source = graph_loaders.readModuleSourceWithMtime(self, io, module, arena_alloc, 10 * 1024 * 1024, .parse) orelse return;
+    module.source = graph_loaders.readModuleSourceWithMtime(self, io, module, arena_alloc, 100 * 1024 * 1024, .parse) orelse return;
 
     var failed_at: u32 = 0;
     module.ast = json_to_esm.convert(arena_alloc, module.source, &failed_at) catch |err| {

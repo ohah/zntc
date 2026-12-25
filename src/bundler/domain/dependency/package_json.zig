@@ -221,7 +221,8 @@ pub fn parseTracked(filesystem: fs.FileSystem, allocator: std.mem.Allocator, io:
     defer allocator.free(json_path);
 
     if (inputs) |set| try set.add(json_path);
-    const bytes = filesystem.readBytes(io, allocator, json_path, 1024 * 1024) catch |err| switch (err) {
+    // Icon packages list every file in `exports`; that takes several megabytes.
+    const bytes = filesystem.readBytes(io, allocator, json_path, 100 * 1024 * 1024) catch |err| switch (err) {
         fs.FsError.NotFound => return error.FileNotFound,
         fs.FsError.OutOfMemory => return error.OutOfMemory,
         // PermissionDenied / IoError / NotDirectory / IsDirectory 모두 IoError 로 통합 —
