@@ -490,6 +490,7 @@ fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statemen
     defer editor.deinit();
     const module_directive = try addStrictDirective(ast, root, allocator);
     const restored_imports = try restoreSourceImportDeclarations(module, &editor, root, allocator);
+    var newly_live: std.ArrayList(NodeIndex) = .empty;
     var roles: std.ArrayList(Role) = .empty;
     try roles.appendSlice(allocator, semantic.strict_output_context.functions);
     const none = @backingInt(NodeIndex.none);
@@ -557,6 +558,8 @@ fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statemen
         if (plan.source_export) |source_export| {
             try rewriteDefaultAlias(module, &editor, source_export, binding, sid, allocator);
             try default_hoists.put(allocator, source_export, declaration);
+            // The declaration is a statement of its own now, and the export reads it.
+            try newly_live.append(allocator, declaration);
         }
     }
     if (default_hoists.count() != 0) {
@@ -588,7 +591,6 @@ fn lowerModuleWithShaker(module: *Module, shaker: ?@import("../analysis/statemen
     semantic.applyEdit(edited);
     semantic.strict_output_context = .{ .program = root, .directive = module_directive, .functions = try roles.toOwnedSlice(allocator) };
     try validateContext(ast, semantic.*, allocator);
-    var newly_live: std.ArrayList(NodeIndex) = .empty;
     try newly_live.append(allocator, module_directive);
     try newly_live.appendSlice(allocator, restored_imports);
     try @import("statement_owner_projection.zig").refresh(module, shaker, newly_live.items);

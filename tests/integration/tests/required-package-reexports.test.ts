@@ -12,7 +12,8 @@ const FILES = {
   'node_modules/anim/index.js':
     "export { default as active } from './active.js'; export { default as interrupt } from './interrupt.js';",
   'node_modules/anim/active.js': "export default function () { return 'active'; }",
-  'node_modules/anim/interrupt.js': "export default function () { return 'interrupt'; }",
+  'node_modules/anim/interrupt.js':
+    "export default function interrupt(value = 'interrupt') { return value; }",
   'node_modules/zoom/package.json': pkg('zoom'),
   'node_modules/zoom/index.js':
     "import { interrupt } from 'anim'; export function zoom() { return 'zoom ' + interrupt(); }",
