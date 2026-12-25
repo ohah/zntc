@@ -634,8 +634,9 @@ pub fn emitEsmWrappedModule(
         }
         if (ib.is_helper) {
             // The preamble assigns the variable of a helper from a CommonJS or an external module only.
-            // Any other one stays empty, and would hide the helper in the code of an update.
-            if (options.useDevModuleRegistry() and ib.import_record_index < module.import_records.len) if (linker) |l| {
+            // Any other one stays empty. It would hide the helper in the code of an update, and clash
+            // with a function that has the name of the helper, as in tslib.
+            if (ib.import_record_index < module.import_records.len) if (linker) |l| {
                 const provider = l.graph.getModule(module.import_records[ib.import_record_index].resolved);
                 if (provider) |owner| if (!owner.is_external and owner.wrap_kind != .cjs) continue;
             };
