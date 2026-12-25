@@ -282,6 +282,7 @@ node scripts/check-first-build.mjs --against 0.1.10 --app examples/react-native-
 ```
 
 - 재는 것: React 웹 앱 하나와 React Native 앱(`--app`, 기본은 의존성이 설치된 `examples/react-native-bare`)의 개발 빌드와 릴리스 빌드.
+- `transpile()`도 작은·중간·큰 파일 하나씩(17KB, 268KB, 1MB)으로 잰다. 파일이 클수록 배율이 커지면 파일 크기의 제곱에 비례하는 단계가 생긴 것이다.
 - 빌드마다 새 프로세스를 쓰고 두 버전을 번갈아 돌린다. 첫 바퀴는 버리고 중앙값을 적는다(`--runs`, 기본 5번).
 - 시간이나 메모리 중 하나라도 배포된 버전의 1.1배를 넘으면 `OVER`를 붙이고 종료 코드가 1이다(`--limit`).
 - 배포된 버전은 임시 폴더에 npm으로 설치한다. 이미 설치한 폴더가 있으면 `--against <폴더>`, 다른 애드온은 `--addon`으로 고른다.

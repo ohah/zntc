@@ -1,5 +1,6 @@
-// Compares the first build with the one of the published version: time and highest memory. Fails
-// when one of them is worse than the limit. See "첫 빌드 비교" in docs/TESTING.md.
+// Compares the first build with the one of the published version: time and highest memory, and
+// the time of transpile(). Fails when one of them is worse than the limit. See "첫 빌드 비교" in
+// docs/TESTING.md.
 //
 //   node scripts/check-first-build.mjs [--app <React Native app> ...] [--runs 5] [--limit 1.1]
 //     [--against latest | <version> | <folder with node_modules/@zntc>] [--addon <zntc.node>]
@@ -7,7 +8,16 @@
 // Each build has a process of its own, and the versions take turns.
 
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -22,12 +32,22 @@ if (process.argv[2] === '--measure') {
   process.exit(0);
 }
 
-/** One first build in this process. */
-async function measure({ packages, addon, reactNative, dev, app, entry }) {
+/** One first build in this process, or transpile() of one file. */
+async function measure({ packages, addon, reactNative, dev, app, entry, transpile }) {
   process.chdir(app);
   const load = (name) => import(pathToFileURL(join(packages, name, 'dist/index.js')));
   const core = await load('core');
   core.init(addon);
+  if (transpile) {
+    const code = readFileSync(transpile, 'utf8');
+    // The first calls are slower and say more about the process than about the file.
+    const times = Array.from({ length: 9 }, () => {
+      const start = performance.now();
+      core.transpile(code, { filename: basename(transpile) });
+      return performance.now() - start;
+    });
+    return { ms: median(times.slice(2)) };
+  }
   const preset = reactNative ? await load('react-native') : null;
   const start = performance.now();
   const result = preset
@@ -56,6 +76,10 @@ async function measure({ packages, addon, reactNative, dev, app, entry }) {
   return { ms, mb: process.resourceUsage().maxRSS / 1024 };
 }
 
+function median(list) {
+  return list.toSorted((a, b) => a - b)[Math.floor(list.length / 2)];
+}
+
 const { values: options } = parseArgs({
   options: {
     app: { type: 'string', multiple: true },
@@ -81,14 +105,16 @@ function published() {
   return dir;
 }
 
+const from = createRequire(join(repo, 'examples/react-19-zntc/package.json'));
+const reactDir = dirname(from.resolve('react/package.json'));
+const domDir = dirname(from.resolve('react-dom/package.json'));
+
 /** React with its DOM, as the smallest app that is not a toy: one big file of CommonJS. */
 function webApp() {
   const dir = join(work, 'web');
   mkdirSync(join(dir, 'node_modules'), { recursive: true });
-  const from = createRequire(join(repo, 'examples/react-19-zntc/package.json'));
-  const domDir = dirname(from.resolve('react-dom/package.json'));
   const link = (name, target) => symlinkSync(target, join(dir, 'node_modules', name), 'junction');
-  link('react', dirname(from.resolve('react/package.json')));
+  link('react', reactDir);
   link('react-dom', domDir);
   writeFileSync(
     join(dir, 'main.jsx'),
@@ -116,6 +142,16 @@ const inputs = [
     entry: 'index.js',
     reactNative: true,
   })),
+  // Of three sizes, so that a step that is quadratic in the size of a file stands out.
+  ...[
+    join(reactDir, 'cjs/react.production.js'),
+    join(domDir, 'cjs/react-dom-server.browser.production.js'),
+    join(domDir, 'cjs/react-dom-client.development.js'),
+  ].map((file) => ({
+    name: `transpile ${Math.round(statSync(file).size / 1000)} KB`,
+    app: work,
+    transpile: file,
+  })),
 ];
 
 const old = join(published(), 'node_modules/@zntc');
@@ -132,12 +168,11 @@ async function build(version, input) {
   ]);
   return JSON.parse(stdout.trim().split('\n').at(-1));
 }
-const median = (list) => list.sort((a, b) => a - b)[Math.floor(list.length / 2)];
 
 let failed = false;
 console.log(`published: ${old}\n`);
 for (const input of inputs) {
-  for (const dev of [false, true]) {
+  for (const dev of input.transpile ? [undefined] : [false, true]) {
     const results = versions.map(() => []);
     // The first round fills the caches of the system and does not count.
     for (let i = 0; i <= runs; i++) {
@@ -146,15 +181,18 @@ for (const input of inputs) {
         if (i) results[v].push(one);
       }
     }
-    for (const [key, unit] of [
-      ['ms', 'ms'],
-      ['mb', 'MB'],
-    ]) {
+    for (const [key, unit] of input.transpile
+      ? [['ms', 'ms']]
+      : [
+          ['ms', 'ms'],
+          ['mb', 'MB'],
+        ]) {
       const [before, now] = results.map((list) => median(list.map((one) => one[key])));
       const over = now > before * limit;
       failed ||= over;
-      const name = `${input.name} ${dev ? 'dev' : 'prod'}`;
-      const change = `${before.toFixed(0)} -> ${now.toFixed(0)} ${unit}`;
+      const name = input.transpile ? input.name : `${input.name} ${dev ? 'dev' : 'prod'}`;
+      const digits = input.transpile ? 1 : 0;
+      const change = `${before.toFixed(digits)} -> ${now.toFixed(digits)} ${unit}`;
       console.log(
         `${name.padEnd(28)} ${change.padEnd(20)} x${(now / before).toFixed(2)}${over ? '  OVER' : ''}`,
       );
