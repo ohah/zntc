@@ -1152,7 +1152,7 @@ fn napiWatchGetBundleSourceMap(env: c.napi_env, info: c.napi_callback_info) call
         return js_null;
     };
 
-    const json = builder.generateJSON(async_data.options.output_filename) catch |err| {
+    const json = builder.generateJSON(std.fs.path.basename(async_data.options.output_filename)) catch |err| {
         return throwError(env, @errorName(err));
     };
 

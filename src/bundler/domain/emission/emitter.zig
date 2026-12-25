@@ -1666,6 +1666,8 @@ pub fn emitWithTreeShaking(
     var sm_finalize_scope = profile.begin(.emit_sourcemap_finalize);
     defer sm_finalize_scope.end();
 
+    // The map lies next to the bundle, wherever both of them go.
+    const output_name = std.fs.path.basename(options.output_filename);
     var sourcemap_json: ?[]const u8 = null;
     if (bundle_sm) |*sm| {
         // 모듈 코드는 prologue 가 끝난 자리에서 시작한다.
@@ -1735,12 +1737,12 @@ pub fn emitWithTreeShaking(
                 }
                 const json = try sm.generateJSONWithPerSourceFunctionMaps(
                     allocator,
-                    options.output_filename,
+                    output_name,
                     per_source_fn_maps.items,
                 );
                 sourcemap_json = try allocator.dupe(u8, json);
             } else {
-                const json = try sm.generateJSON(options.output_filename);
+                const json = try sm.generateJSON(output_name);
                 sourcemap_json = try allocator.dupe(u8, json);
             }
         }
@@ -1757,7 +1759,7 @@ pub fn emitWithTreeShaking(
         const effective_mode = if (options.dev_mode) SourceMap.SourceMapMode.linked else options.sourcemap.mode;
         try SourceMap.appendSourceMappingURLComment(&output, allocator, .{
             .mode = effective_mode,
-            .output_filename = options.output_filename,
+            .output_filename = output_name,
             .prefix_slash = options.dev_mode,
             .inline_json = sourcemap_json,
         }, &sourcemap_json);

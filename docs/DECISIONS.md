@@ -46,7 +46,7 @@
 - **결정**: 3가지 모드 전부 지원. **현행화 (2026-06-15)**: 코드의 `SourceMapMode` enum 은 `linked` / `external` / `inline` 이다 (원안 명칭 `external`/`hidden` 에서 이름이 정리되며 의미가 재배치됨 — `fromString` 은 `"linked"`/`"external"`/`"inline"` 만 받음).
 - **이유**: 소스맵 코어를 한 번 만들면 출력 방식은 플래그 차이일 뿐. 프로덕션 도구라면 전부 필요
   - `inline`: JS 파일 끝에 base64 data URL 로 삽입 (개발용)
-  - `linked` (기본): 별도 .map 파일 생성 + JS 에 `//# sourceMappingURL` 주석 (프로덕션 표준)
+  - `linked` (기본): 별도 .map 파일 생성 + JS 에 `//# sourceMappingURL` 주석 (프로덕션 표준). 두 파일이 나란히 놓이므로 주석과 맵의 `file` 에는 디렉터리 없이 파일명만 적는다
   - `external`: .map 생성하지만 JS에 URL 주석 안 넣음 (Sentry/CI 등 별도 업로드용 — 원안의 `hidden` 에 해당)
 
 ### D010: tsconfig.json 지원 범위

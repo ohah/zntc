@@ -1145,7 +1145,7 @@ async function runRnBundle(opts, config) {
         : -1;
       if (mapIndex !== -1) {
         const [map] = files.splice(mapIndex, 1);
-        // The link of the bundler holds the path of the output file, which may be absolute.
+        // The link of the bundler expects the map next to the bundle.
         bundleCode = bundleCode.replace(
           /\/\/# sourceMappingURL=[^\n]*\n((?:\/\/# debugId=[^\n]*\n)?)$/,
           '$1',

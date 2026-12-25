@@ -72,6 +72,9 @@ describe('BuildOptions: 누락 옵션 노출 (#1005) > output files', () => {
     });
     const mapContent = readFileSync(outfile + '.map', 'utf-8');
     expect(mapContent).toContain('mappings');
+    // The two lie next to each other, wherever they are moved to.
+    expect(JSON.parse(mapContent).file).toBe('bundle.js');
+    expect(readFileSync(outfile, 'utf-8')).toEndWith('\n//# sourceMappingURL=bundle.js.map\n');
     rmSync(join(dir, 'sm-out'), { recursive: true, force: true });
   });
 });
