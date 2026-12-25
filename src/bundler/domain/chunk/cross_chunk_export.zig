@@ -525,6 +525,15 @@ pub fn checkedSymbol(a: std.mem.Allocator, owner: *const Module, binding: *const
         if (!attached(sem.symbol_ids, anchor, sid)) return error.InvalidCrossChunkExport;
         return binding.symbol;
     }
+    if (statement.tag == .empty_statement) {
+        // `export const a = 1; export const b = 2;` can be joined into the first statement
+        // (transformer/minify.zig). The declaration of the emptied one still has its names.
+        const known = binding.source_declaration_node orelse return error.InvalidCrossChunkExport;
+        const anchor = binding.local_symbol_node orelse return error.InvalidCrossChunkExport;
+        if (binding.kind != .local or !attached(sem.symbol_ids, anchor, sid) or !try declarationContains(a, ast, known, anchor) or
+            !try keyMatches(a, ast, anchor, binding.exported_name)) return error.InvalidCrossChunkExport;
+        return binding.symbol;
+    }
     if (statement.tag != .export_named_declaration or !ast.hasExtra(statement.data.extra, 4)) return error.InvalidCrossChunkExport;
     const extra = statement.data.extra;
     const declaration = ast.readExtraNode(extra, 0);
