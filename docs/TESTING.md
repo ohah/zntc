@@ -176,6 +176,7 @@ zig build napi -Doptimize=ReleaseFast && cp zig-out/lib/zntc.node packages/core/
 node scripts/compare-packages.mjs                                        # 마지막으로 배포된 버전과 비교
 node scripts/compare-packages.mjs --only react,axios --modes browser+esm # 몇 개만
 node scripts/compare-packages.mjs --only d3 --keep /tmp/out              # 출력 파일을 남겨 들여다보기
+node scripts/compare-packages.mjs --max-growth 5%                        # 크기가 5%까지 커지는 것은 넘어가기
 ```
 
 - `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
@@ -183,6 +184,8 @@ node scripts/compare-packages.mjs --only d3 --keep /tmp/out              # 출�
 - 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다.
 - 방식마다 한 줄을 쓴다. `FAIL`은 이전 버전에서 되던 것이 지금 안 된다는 뜻이고 종료 코드가 1이다. 두 버전에서 모두 틀린 것까지 보려면
   `--details`를 붙인다. `--json <파일>`로 결과를 저장하면 `--from <파일>`로 다시 볼 수 있다.
+- 두 버전에서 모두 맞는 것은 크기도 비교한다. 불러오는 방법과 출력 방식마다 합계를 내고, `--max-growth`(기본 2%)보다 커지면 `FAIL`이다.
+  가장 많이 커진 패키지 10개를 함께 보여 준다. 커지는 것이 맞는 경우는 json의 `growth`에 이유와 함께 적는다.
 - 이전 버전은 `node_modules/.bun`에 설치된 `@zntc/core-<platform>` 중 가장 새 것이다. 다른 것은 `--against <@zntc/core 폴더>`와
   `--against-addon <파일>`로, 지금 버전은 `--core`와 `--addon`으로 고른다.
 - 실패가 당연한 것은 json의 `expected`에 이유와 함께 적는다 (예: IIFE는 Node 모듈을 import할 수 없다). 고쳐져서 더 이상 실패하지 않으면

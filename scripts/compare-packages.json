@@ -172,5 +172,14 @@
       "message": "default is function",
       "reason": "Has a file for ES modules that Node does not take."
     }
+  ],
+  "growth": [
+    {
+      "packages": ["iconv-lite"],
+      "mode": {
+        "splitting": true
+      },
+      "reason": "0.1.10 loses its tables."
+    }
   ]
 }

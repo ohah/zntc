@@ -3,13 +3,14 @@
 // Node itself and with a published version. See "실제 패키지 비교" in docs/TESTING.md.
 //
 //   node scripts/compare-packages.mjs [--only react,axios] [--modes browser+esm,node+cjs] [--jobs 3]
-//     [--core packages/core] [--addon <file>] [--details] [--keep <dir>]
+//     [--core packages/core] [--addon <file>] [--max-growth 2%] [--details] [--keep <dir>]
 //     [--against <folder of another @zntc/core>] [--against-addon <file>]
 //     [--json <file>]     saves all results
 //     [--from <file>]     evaluates saved results and builds nothing
 //
-// Exits with 1 when something is wrong that the other version gets right, and when an entry of
-// "expected" in compare-packages.json is not needed any more.
+// Exits with 1 when something is wrong that the other version gets right, when the output grew
+// more than --max-growth, and when an entry of "expected" or "growth" in compare-packages.json is
+// not needed any more.
 
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -28,6 +29,7 @@ const { values: options } = parseArgs({
     addon: { type: 'string' },
     against: { type: 'string' },
     'against-addon': { type: 'string' },
+    'max-growth': { type: 'string', default: '2%' },
     details: { type: 'boolean', default: false },
     keep: { type: 'string' },
     json: { type: 'string' },
@@ -178,9 +180,9 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
   }
 
   const running = new Set();
-  const later = async (id, file, cwd, then) => {
+  const later = async (id, { main, size }, cwd, then) => {
     while (running.size >= 3) await Promise.race(running);
-    const task = run(file, cwd, folder).then((result) => (put(id, result), then?.()));
+    const task = run(main, cwd, folder).then((result) => (put(id, { ...result, size }), then?.()));
     running.add(task);
     task.finally(() => running.delete(task));
   };
@@ -192,7 +194,7 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
         const entry = join(folder, entryFile(index, kind, mode.format));
         if (known.has(id)) continue;
         if (!core) {
-          await later(id, entry, folder);
+          await later(id, { main: entry }, folder);
           continue;
         }
         fs.writeFileSync(`${log}.now`, id);
@@ -201,7 +203,7 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
         const output = build(core, entry, out, mode);
         if (output.build) put(id, output);
         else {
-          await later(id, output.main, folder, () => {
+          await later(id, output, folder, () => {
             if (!options.keep) fs.rmSync(out, { recursive: true, force: true });
           });
         }
@@ -222,17 +224,19 @@ function build(core, entry, outdir, mode) {
     return { build: firstLine(result.errors[0].text ?? result.errors[0].message) };
   const name = entry.match(/(\d+\.\w+)\.\w+$/)[1];
   let main;
+  let size = 0;
   for (const file of result.outputFiles) {
     const path = resolve(outdir, file.path);
+    size += file.contents.length;
     fs.mkdirSync(dirname(path), { recursive: true });
-    fs.writeFileSync(path, file.contents ?? file.text);
+    fs.writeFileSync(path, file.contents);
     if (path.endsWith(`/${name}.js`) || path.endsWith('/bundle.js')) main = path;
   }
   fs.writeFileSync(
     join(outdir, 'package.json'),
     JSON.stringify({ type: mode.format === 'esm' ? 'module' : 'commonjs' }),
   );
-  return main ? { main } : { build: 'no output for the entry' };
+  return main ? { main, size } : { build: 'no output for the entry' };
 }
 
 function run(file, cwd, folder) {
@@ -312,8 +316,8 @@ function problem(results, nodes, name, kind, mode) {
   return differs(results, name, kind, mode);
 }
 
-function expectedRule(expected, text, name, kind, mode) {
-  return expected.find(
+function findRule(rules, text, name, kind, mode) {
+  return rules.find(
     (rule) =>
       (!rule.packages || rule.packages.includes(name)) &&
       (!rule.kinds || rule.kinds.includes(kind)) &&
@@ -336,7 +340,7 @@ async function main() {
   const wanted = ({ name }) => !only || only.includes(name);
   if (options.from) {
     const { packages, nodes, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
-    process.exit(report(packages.filter(wanted), nodes, results, list.expected) ? 0 : 1);
+    process.exit(report(packages.filter(wanted), nodes, results, list) ? 0 : 1);
   }
   const published = `@zntc+core-${process.platform}-${process.arch}`;
   const store = join(root, 'node_modules/.bun');
@@ -381,7 +385,7 @@ async function main() {
     if (options.json) {
       fs.writeFileSync(options.json, JSON.stringify({ packages, nodes, ...results }));
     }
-    process.exitCode = report(packages, nodes, results, list.expected) ? 0 : 1;
+    process.exitCode = report(packages, nodes, results, list) ? 0 : 1;
     console.log(`compared ${loaded('ours')}\nwith     ${loaded('other')}`);
   } finally {
     if (options.keep) console.log(`The outputs are in ${folder}`);
@@ -390,8 +394,9 @@ async function main() {
 }
 
 /** Prints the result. Returns whether there is nothing new. */
-function report(packages, nodes, { ours, other }, expected) {
+function report(packages, nodes, { ours, other }, list) {
   const used = new Set();
+  const sizes = [];
   const groups = { worse: new Map(), 'wrong in both': new Map() };
   let worse = 0;
   for (const mode of MODES) {
@@ -400,7 +405,7 @@ function report(packages, nodes, { ours, other }, expected) {
     for (const { name } of packages) {
       for (const kind of KINDS) {
         const now = problem(ours, nodes, name, kind, mode);
-        const rule = now && expectedRule(expected, now, name, kind, mode);
+        const rule = now && findRule(list.expected, now, name, kind, mode);
         if (rule) {
           used.add(rule);
           count.expected++;
@@ -411,6 +416,10 @@ function report(packages, nodes, { ours, other }, expected) {
         if (!wrongInOther) count.other++;
         if (!now) {
           count.right++;
+          const [before, after] = [other, ours].map(
+            (all) => all[[name, kind, modeName(mode)].join('|')]?.size,
+          );
+          if (!wrongInOther && before && after) sizes.push({ name, kind, mode, before, after });
           continue;
         }
         if (!wrongInOther) problems.push(`${name}, ${kind}: ${now}`);
@@ -434,15 +443,62 @@ function report(packages, nodes, { ours, other }, expected) {
       for (const [key, where] of group) console.log(`  ${key}\n      ${[...where].join(', ')}`);
     }
   }
+  const grown = reportSizes(sizes, list.growth, used);
   const ran = new Set(packages.map(({ name }) => name));
   const complete = !options.modes;
-  const done = expected.filter(
+  const done = [...list.expected, ...list.growth].filter(
     (rule) => complete && !used.has(rule) && rule.packages?.some((name) => ran.has(name)),
   );
   for (const { packages: names, reason } of done) {
     console.log(`FAIL "${reason}" (${names}) is right now: remove it from compare-packages.json`);
   }
-  return worse === 0 && done.length === 0;
+  return worse === 0 && grown === 0 && done.length === 0;
+}
+
+/** Compares the sizes of what is right in both versions. Returns how many forms grew too much. */
+function reportSizes(sizes, accepted, used) {
+  const limit = parseFloat(options['max-growth']) / 100;
+  const add = (map, key, { before, after }) => {
+    const sum = map.get(key) ?? map.set(key, { before: 0, after: 0, builds: 0 }).get(key);
+    sum.before += before;
+    sum.after += after;
+    sum.builds++;
+  };
+  const growth = ({ before, after }) => after / before - 1;
+  const percent = (sum) => `${growth(sum) < 0 ? '' : '+'}${(growth(sum) * 100).toFixed(1)}%`;
+  const [forms, packages, worst] = [new Map(), new Map(), new Map()];
+  for (const size of sizes) {
+    const { name, kind, mode } = size;
+    const rule = growth(size) > limit && findRule(accepted, '', name, kind, mode);
+    if (rule) {
+      used.add(rule);
+      continue;
+    }
+    // The platform decides which files of a package are read, not how they are written.
+    add(forms, `${kind} ${modeName({ ...mode, platform: undefined })}`, size);
+    add(packages, name, size);
+    const most = worst.get(name);
+    if (!most || size.after - size.before > most.after - most.before) worst.set(name, size);
+  }
+  const kilobytes = (bytes) => `${(bytes / 1000).toFixed(bytes < 1e5 ? 1 : 0)} kB`;
+  const change = (sum) => `${kilobytes(sum.before)} -> ${kilobytes(sum.after)}, ${percent(sum)}`;
+  let grown = 0;
+  console.log(`\nSize of what is right in both versions, at most +${limit * 100}%`);
+  for (const [form, sum] of [...forms].sort(([a], [b]) => a.localeCompare(b))) {
+    if (growth(sum) > limit) grown++;
+    const state = growth(sum) > limit ? 'FAIL' : 'ok  ';
+    console.log(`${state} ${form.padEnd(28)} ${change(sum)} (${sum.builds} builds)`);
+  }
+  const most = [...packages]
+    .filter(([, sum]) => sum.after > sum.before)
+    .sort(([, a], [, b]) => b.after - b.before - (a.after - a.before))
+    .slice(0, 10);
+  if (most.length) console.log('Grew the most:');
+  for (const [name, sum] of most) {
+    const { kind, mode, ...size } = worst.get(name);
+    console.log(`     ${name}: ${change(sum)}; ${kind} ${modeName(mode)} ${change(size)}`);
+  }
+  return grown;
 }
 
 if (options.worker) {
