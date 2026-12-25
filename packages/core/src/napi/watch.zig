@@ -82,7 +82,8 @@ const WatchAsyncData = struct {
     ready_tsfn: c.napi_threadsafe_function,
     rebuild_tsfn: c.napi_threadsafe_function,
     stop_flag: std.atomic.Value(bool),
-    /// worker 종료 신호. worker 가 종료 직전 `set`, `napiWatchStop` 가 ≤5s wait.
+    /// worker 가 더는 출력을 쓰지 않는다는 신호. worker 가 종료 직전(또는 stop() 때문에 결과를
+    /// 버리기로 했을 때) `set`, `napiWatchStop` 가 ≤5s wait.
     stop_complete: std.Io.Event = .unset,
     /// async_data 수명 refcount. 보유자: (1) `napiWatch`→`napiWatchStop`(stop 측), (2) worker.
     /// 마지막 `unref` 가 실제 free(`deinit`)한다.
@@ -172,6 +173,13 @@ const WatchAsyncData = struct {
             } else feed.tracked.removePath(path);
         }
         return !self.cli_retry;
+    }
+
+    /// stop() 때문에 플러그인의 답 없이 끝난 빌드가 있다. 그 결과는 쓰지도 알리지도 않는다.
+    fn interrupted(self: *const WatchAsyncData) bool {
+        for (self.napi_plugins.items) |plugin| if (plugin.interrupt.happened.load(.acquire)) return true;
+        const chunks = self.napi_manual_chunks orelse return false;
+        return chunks.interrupt.happened.load(.acquire);
     }
 
     fn ref(self: *WatchAsyncData) void {
@@ -902,13 +910,14 @@ const NodeHost = struct {
     }
 
     pub fn failed(self: *NodeHost, err: anyerror) error{}!void {
+        if (self.data.interrupted()) return;
         const event = native_alloc.create(WatchRebuildEvent) catch return;
         event.* = .{ .success = false, .error_msg = native_alloc.dupe(u8, error_report.failure(err)) catch null };
         _ = self.sendRebuild(event);
     }
 
     pub fn publish(self: *NodeHost, result: *bundler_mod.BundleResult, full: bool) error{}!WatchOutput.Report {
-        if (self.data.cli_result) return .{};
+        if (self.data.cli_result or self.data.interrupted()) return .{};
         const phase: WatchOutput.Phase = if (!self.ready) .ready else if (full) .recover else .rebuild;
         return WatchOutput.send(self.data, result, &self.session.options, phase, &self.feed.outputs);
     }
@@ -926,6 +935,7 @@ const NodeHost = struct {
     }
 
     pub fn notify(self: *NodeHost, round: anytype) error{}!bool {
+        if (self.data.interrupted()) return false;
         const changes = round.changes orelse return self.sendReady(round);
         const event = native_alloc.create(WatchRebuildEvent) catch return false;
         if (self.data.cli_result) {
@@ -1254,8 +1264,8 @@ fn napiWatchStop(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
         // #3794 — caller (closeServerForRestart) 가 child process spawn 전에 부모 worker 의
         // outdir 쓰기가 멈췄음을 보장하려면 worker 종료까지 대기해야 한다. worker 는 polling
         // cycle(≤200ms)마다 stop_flag 를 확인 후 종료하며 종료 직전 stop_complete 를 set 한다.
-        // 5초 timeout: worker 가 진행 못할 때(예: 진행 중 plugin TSFN hook 이 이 메인 스레드의
-        // libuv drain 을 기다리는 경우) 메인을 풀어 free-on-timeout(=UAF) 없이 best-effort 복귀.
+        // plugin hook 의 답을 기다리던 worker 는 결과를 버리기로 하고 먼저 신호를 보낸다(`Handoff`).
+        // 5초 timeout 은 worker 가 그 밖의 이유로 진행 못할 때의 best-effort 복귀.
         // (refcount 라 timeout 으로 stop 이 먼저 unref 해도 worker 의 ref 가 남아 free 안전.)
         const stop_io = common.io();
         const stop_deadline: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake } }).toDeadline(stop_io);
@@ -1354,6 +1364,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
             },
             .tsfn = undefined,
             .has_ast_function_hooks = getObjectBool(env, dispatcher_fn, "hasAstFunctionHooks", false),
+            .interrupt = .{ .stop = &async_data.stop_flag, .stopped = &async_data.stop_complete },
         };
 
         var resource_name_str: c.napi_value = undefined;
@@ -1385,6 +1396,7 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     // _manualChunks JS 함수가 있으면 TSFN 으로 감싸 Zig resolver 로 연결 (#1027 Phase 2).
     if (getNamedProperty(env, argv[0], "_manualChunks")) |fn_val| {
         if (installManualChunksResolver(env, fn_val, &opts)) |resolver| {
+            resolver.interrupt = .{ .stop = &async_data.stop_flag, .stopped = &async_data.stop_complete };
             async_data.napi_manual_chunks = resolver;
         } else {
             async_data.unref();

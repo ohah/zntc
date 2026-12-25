@@ -6,6 +6,7 @@ export {
   mkdtempSync,
   writeFileSync,
   rmSync,
+  existsSync,
   join,
   tmpdir,
 } from '../helpers';

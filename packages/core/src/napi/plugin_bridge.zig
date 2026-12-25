@@ -30,10 +30,74 @@ const graph_plugins_mod = bundler_mod.graph_plugins;
 const Plugin = plugin_mod.Plugin;
 const PluginError = plugin_mod.PluginError;
 
+/// 워커가 JS 스레드에 맡긴 호출 하나의 진행 상태.
+///
+/// `stop()` 은 JS 스레드에서 워커가 끝나기를 기다린다. 그동안 JS 스레드는 아직 시작하지 않은
+/// 호출을 시작할 수 없으므로, 워커가 계속 기다리면 둘 다 멈춘다. 그런 호출은 워커가 포기한다.
+/// 줄에 남은 호출은 나중에 JS 스레드가 꺼내므로 이 상태를 담은 메모리는 그때 JS 스레드가 해제한다.
+const Handoff = struct {
+    state: std.atomic.Value(State) = .init(.queued),
+    /// set(release)/wait(acquire) 가 결과를 쓴 뒤에만 읽게 해 준다.
+    done: std.Io.Event = .unset,
+
+    const State = enum(u8) { queued, running, abandoned };
+    const Outcome = enum {
+        /// 결과가 있다. 워커가 해제한다.
+        answered,
+        /// 시작하지 않았고 이제 시작하지도 않는다. JS 스레드가 해제한다.
+        abandoned,
+        /// 시작했지만 끝나지 않는다. 답이 뒤늦게 올 수 있어 아무도 해제하지 않는다.
+        unanswered,
+    };
+
+    /// JS 스레드가 호출을 꺼냈다. false 면 워커가 포기한 것이라 워커가 빌려준 값을 읽으면 안 된다.
+    fn begin(self: *Handoff) bool {
+        return self.state.cmpxchgStrong(.queued, .running, .acq_rel, .acquire) == null;
+    }
+
+    fn leave(self: *Handoff) Outcome {
+        return if (self.state.cmpxchgStrong(.queued, .abandoned, .acq_rel, .acquire) == null) .abandoned else .unanswered;
+    }
+
+    fn wait(self: *Handoff, interrupt: *Interrupt, limit: ?std.Io.Duration) Outcome {
+        const io = common.io();
+        const started = std.Io.Timestamp.now(io, .awake);
+        while (true) {
+            self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {
+                if (interrupt.refuses()) {
+                    if (self.leave() == .abandoned) return .abandoned;
+                    // 이미 시작한 비동기 호출은 stop() 이 돌아가야 끝난다.
+                    if (interrupt.stopped) |event| event.set(io);
+                }
+                if (limit) |max| if (started.untilNow(io, .awake).nanoseconds >= max.nanoseconds) return self.leave();
+                continue;
+            };
+            return .answered;
+        }
+    }
+};
+
+/// 감시를 멈추라는 신호와, 그 때문에 답 없이 끝낸 호출이 있는지. 그런 빌드의 결과는 쓰면 안 된다.
+pub const Interrupt = struct {
+    stop: ?*const std.atomic.Value(bool) = null,
+    /// `stop()` 이 기다리는 신호.
+    stopped: ?*std.Io.Event = null,
+    happened: std.atomic.Value(bool) = .init(false),
+
+    /// 지금 호출을 맡기면 시작되지 못한다.
+    fn refuses(self: *Interrupt) bool {
+        const flag = self.stop orelse return false;
+        if (!flag.load(.acquire)) return false;
+        self.happened.store(true, .release);
+        return true;
+    }
+};
+
 pub const NapiPlugin = struct {
     name: []const u8,
     tsfn: c.napi_threadsafe_function,
     has_ast_function_hooks: bool = false,
+    interrupt: Interrupt = .{},
 
     const HookType = enum { resolveId, load, transform, renderChunk, generateBundle, astFunction, resolveContext, buildStart, buildEnd, closeBundle };
 
@@ -91,10 +155,7 @@ pub const NapiPlugin = struct {
         /// 6번째 인자로 전달. callJsCallback 은 메인 스레드 직렬이라 store write 동기화 불필요.
         emit_store: ?*anyopaque = null,
         response: ?PluginResponse = null,
-        /// 0.16: std.Thread.Mutex/Condition 제거 → one-shot 핸드오프는 std.Io.Event.
-        /// set(release)/wait(acquire) 가 response write 의 happens-before 를 보장하므로
-        /// 별도 mutex 불필요. 워커가 set 이전엔 response 를 읽지 않는다.
-        done: std.Io.Event = .unset,
+        handoff: Handoff = .{},
     };
 
     /// JS 결과 객체에서 PluginResponse 필드를 추출한다.
@@ -235,7 +296,7 @@ pub const NapiPlugin = struct {
     /// CallContext에 응답을 기록하고 워커 스레드에 시그널을 보낸다.
     fn signalResponse(ctx: *CallContext, resp: PluginResponse) void {
         ctx.response = resp;
-        ctx.done.set(common.io());
+        ctx.handoff.done.set(common.io());
     }
 
     /// Promise의 .then() 콜백 — resolve 시 결과를 파싱하여 워커 스레드에 전달
@@ -469,9 +530,10 @@ pub const NapiPlugin = struct {
     }
 
     /// threadsafe function의 call_js 콜백 (메인 스레드에서 실행)
-    /// data = CallContext 포인터 (per-call, 워커 스레드가 스택에 소유하며 condvar 대기 중)
+    /// data = CallContext 포인터 (per-call, 해제는 `Handoff` 참고)
     pub fn callJsCallback(env: c.napi_env, js_callback: c.napi_value, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
         const ctx: *CallContext = @ptrCast(@alignCast(data.?));
+        if (!ctx.handoff.begin()) return native_alloc.destroy(ctx);
 
         // JS dispatcher 호출: dispatcher(hookName, arg1, arg2)
         // HookType tag 이름이 dispatcher 가 기대하는 string 과 동일.
@@ -568,9 +630,11 @@ pub const NapiPlugin = struct {
     }
 
     /// 워커 스레드에서 호출 — JS 콜백 실행 후 결과 대기.
-    /// per-call CallContext를 스택에 생성하여 멀티스레드 안전.
+    /// 호출마다 CallContext 를 따로 만들어 멀티스레드 안전.
     fn callHookFull(self: *NapiPlugin, hook: HookType, arg1: []const u8, arg2: ?[]const u8, files: ?[]const bundler_mod.emitter.OutputFile, current_module: ?*const anyopaque, resolve_cache: ?*anyopaque, emit_store: ?*anyopaque) ?PluginResponse {
-        var ctx = CallContext{
+        if (self.interrupt.refuses()) return .{ .is_failure = true };
+        const ctx = native_alloc.create(CallContext) catch return .{ .is_failure = true };
+        ctx.* = .{
             .hook = hook,
             .arg1 = arg1,
             .arg2 = arg2,
@@ -580,27 +644,20 @@ pub const NapiPlugin = struct {
             .emit_store = emit_store,
         };
 
-        if (c.napi_call_threadsafe_function(self.tsfn, @ptrCast(&ctx), c.napi_tsfn_blocking) != c.napi_ok) {
+        if (c.napi_call_threadsafe_function(self.tsfn, @ptrCast(ctx), c.napi_tsfn_blocking) != c.napi_ok) {
+            native_alloc.destroy(ctx);
             return null;
         }
 
         // 30초 타임아웃: Promise가 resolve/reject되지 않는 경우 hang 방지.
-        // 0.16: Io.Condition 에 timedWait 가 없으므로 Io.Event.waitTimeout + 절대
-        // deadline. waitTimeout 은 spurious wakeup 도 error.Timeout 으로 반환하므로,
-        // deadline 이 아직 미래면 재대기(실제 timeout 만 null 반환).
-        const io = common.io();
-        const deadline: std.Io.Timeout = (std.Io.Timeout{ .duration = .{ .raw = std.Io.Duration.fromSeconds(30), .clock = .awake } }).toDeadline(io);
-        while (true) {
-            ctx.done.waitTimeout(io, deadline) catch {
-                if (deadline.toDurationFromNow(io)) |d| {
-                    if (d.raw.toNanoseconds() > 0) continue; // 아직 시간 남음 → spurious, 재대기
-                }
-                return null; // deadline 경과 → 실제 timeout
-            };
-            break; // is_set
-        }
-
-        return ctx.response;
+        return switch (ctx.handoff.wait(&self.interrupt, .fromSeconds(30))) {
+            .answered => {
+                defer native_alloc.destroy(ctx);
+                return ctx.response;
+            },
+            .abandoned => if (self.interrupt.refuses()) .{ .is_failure = true } else null,
+            .unanswered => null,
+        };
     }
 
     fn callHook(self: *NapiPlugin, hook: HookType, arg1: []const u8, arg2: ?[]const u8) ?PluginResponse {
@@ -1103,13 +1160,13 @@ pub const NapiManualChunksResolver = struct {
     /// 모두 끝나고 completion_tsfn 받은 후에 실행, WatchAsyncData.deinit 도
     /// stop_flag 로 worker 종료 후. 향후 caller flow 변경 시 이 invariant 보전.
     name_cache: std.StringHashMap(void),
+    interrupt: Interrupt = .{},
 
     const CallContext = struct {
         id: []const u8,
         graph: ?*const anyopaque,
         result: ?[]const u8 = null,
-        /// 0.16: std.Thread.Mutex/Condition 제거 → one-shot 핸드오프는 std.Io.Event.
-        done: std.Io.Event = .unset,
+        handoff: Handoff = .{},
     };
 
     /// ModuleIndex 배열 → JS string[]. invalid index 는 skip 해서 compact 한 배열 반환.
@@ -1254,6 +1311,7 @@ pub const NapiManualChunksResolver = struct {
     /// threadsafe function 의 call_js 콜백 (main thread).
     fn callJsCallback(env: c.napi_env, js_callback: c.napi_value, ctx_ptr: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
         const ctx: *CallContext = @ptrCast(@alignCast(data.?));
+        if (!ctx.handoff.begin()) return native_alloc.destroy(ctx);
         const self: *NapiManualChunksResolver = @ptrCast(@alignCast(ctx_ptr.?));
 
         var js_id: c.napi_value = undefined;
@@ -1346,23 +1404,25 @@ pub const NapiManualChunksResolver = struct {
 
     fn signalResult(ctx: *CallContext, result: ?[]const u8) void {
         ctx.result = result;
-        ctx.done.set(common.io());
+        ctx.handoff.done.set(common.io());
     }
 
     /// Zig resolver 인터페이스 — `ManualChunksResolveFn` 과 동일 시그니처.
     /// worker thread 에서 호출됨. JS 호출 후 동기 대기.
     fn resolve(ctx_ptr: ?*anyopaque, id: []const u8, graph: ?*const anyopaque) ?[]const u8 {
         const self: *NapiManualChunksResolver = @ptrCast(@alignCast(ctx_ptr.?));
-        var call_ctx = CallContext{ .id = id, .graph = graph };
+        if (self.interrupt.refuses()) return null;
+        const ctx = native_alloc.create(CallContext) catch return null;
+        ctx.* = .{ .id = id, .graph = graph };
 
-        if (c.napi_call_threadsafe_function(self.tsfn, &call_ctx, c.napi_tsfn_blocking) != c.napi_ok) {
+        if (c.napi_call_threadsafe_function(self.tsfn, ctx, c.napi_tsfn_blocking) != c.napi_ok) {
+            native_alloc.destroy(ctx);
             return null;
         }
 
-        // 0.16: Io.Event 로 one-shot 대기 (signalResult 가 set).
-        call_ctx.done.waitUncancelable(common.io());
-
-        return call_ctx.result;
+        if (ctx.handoff.wait(&self.interrupt, null) != .answered) return null;
+        defer native_alloc.destroy(ctx);
+        return ctx.result;
     }
 
     pub fn deinit(self: *NapiManualChunksResolver) void {

@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   writeFileSync,
   rmSync,
+  existsSync,
   join,
   tmpdir,
 } from './helpers';
@@ -75,4 +76,49 @@ describe('watch() > rebuild updates > plugins and errors', () => {
     handle.stop();
     rmSync(dir, { recursive: true });
   }, 10000);
+
+  // stop() blocks the JS thread, where the plugin would have to answer.
+  for (const [name, delay, wait] of [
+    ['has not started', 0, 0],
+    ['is still running', 1000, 300],
+  ] as const) {
+    test(
+      'stop() returns at once while a plugin call ' + name,
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'zntc-watch-stop-plugin-'));
+        writeFileSync(join(dir, 'entry.ts'), 'export const x = 1;');
+        let events = 0;
+        let loads = 0;
+        const handle = watch({
+          entryPoints: [join(dir, 'entry.ts')],
+          outfile: join(dir, 'bundle.js'),
+          plugins: [
+            {
+              name: 'slow',
+              setup(build) {
+                build.onLoad({ filter: /entry/ }, async () => {
+                  loads++;
+                  await new Promise((r) => setTimeout(r, delay));
+                  return null;
+                });
+              },
+            },
+          ],
+          onReady: () => events++,
+          onRebuild: () => events++,
+        });
+        if (wait) await new Promise((r) => setTimeout(r, wait));
+        const start = performance.now();
+        handle.stop();
+        expect(performance.now() - start).toBeLessThan(2500);
+        await new Promise((r) => setTimeout(r, delay + 500));
+        expect(loads).toBe(delay ? 1 : 0);
+        // The build ended without its plugin, so nobody may see the result.
+        expect(events).toBe(0);
+        expect(existsSync(join(dir, 'bundle.js'))).toBe(false);
+        rmSync(dir, { recursive: true });
+      },
+      10000,
+    );
+  }
 });
