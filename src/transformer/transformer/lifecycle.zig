@@ -72,8 +72,8 @@ pub fn init(allocator: std.mem.Allocator, source_ast: *const Ast, options: Trans
 /// emit 단계 transformer 가 그대로 사용. transform() 은 `ast.transformed_root`
 /// cache hit 분기로 즉시 cached root 반환 → 수백 KB AST 의 전량 memcpy 회피.
 /// `ast` 는 caller 가 owner — transformer.deinit 은 ast 를 건드리지 않는다.
-/// `*const Ast` 받음 — transform() cache hit 분기는 ast mutation 없음. 단, ast 필드는
-/// `*Ast` 라 내부적으로 `@constCast` (caller 가 mut 의도면 별도 borrow 함수 미래에).
+/// `*const Ast` 받음 — transform() cache hit 분기는 ast mutation 없음. 그 뒤에 ast 를 바꾸는
+/// pass 를 돌리려면 `Ast.cloneForOutput` 의 사본을 넘긴다.
 pub fn initBorrow(allocator: std.mem.Allocator, ast: *const Ast, options: TransformOptions) Error!Transformer {
     return finishInit(allocator, @constCast(ast), normalizeOptions(options, ast), .borrowed);
 }

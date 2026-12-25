@@ -2692,11 +2692,18 @@ pub fn emitModuleWithHolderReservations(
     // emit 단계 transformer 는 helper import emit 안 함 — graph pre-pass 가 이미 처리.
     transform_opts.emit_runtime_helper_imports = false;
 
-    // graph pre-pass 가 이미 transform 한 ast 면 borrow — clone 회피 (#1961 PR 1d).
+    // graph pre-pass 가 이미 transform 한 ast 는 다시 transform 하지 않는다 (#1961 PR 1d).
     // transform_cache 가 set 이면 ast.transformed_root 도 set 인 invariant.
     var transformer = if (module.transform_cache != null) blk: {
         std.debug.assert(ast.transformed_root != null);
-        break :blk try Transformer.initBorrow(arena_alloc, ast, transform_opts);
+        // Folding, joined declarations, short private names and annotations of calls are written
+        // into the tree. A dev build does none of that, so it prints the shared tree itself.
+        const changes_tree = !options.dev_mode or options.minify_syntax or options.minify_identifiers or
+            options.transform_options_base.ignore_annotations or options.pure.len > 0;
+        if (!changes_tree) break :blk try Transformer.initBorrow(arena_alloc, ast, transform_opts);
+        const own_ast = try arena_alloc.create(@TypeOf(ast.*));
+        own_ast.* = try ast.cloneForOutput(arena_alloc);
+        break :blk try Transformer.initBorrow(arena_alloc, own_ast, transform_opts);
     } else try Transformer.init(arena_alloc, ast, transform_opts);
     // Borrowed cache entries can outlive this build. Attach only to a private clone.
     if (module.transform_cache == null) {

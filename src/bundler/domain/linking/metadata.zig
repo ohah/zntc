@@ -698,10 +698,12 @@ pub fn buildMetadataForAstWithHolderReservations(
         const actual_module = m_opt.?;
         try @import("../emission/runtime/self_namespace_ast.zig").validate(self.graph, actual_module);
         const actual_ast = if (actual_module.ast) |*value| value else return error.InvalidSelfNamespaceHolder;
-        if (ast.nodes.items.ptr != actual_ast.nodes.items.ptr or ast.nodes.items.len != actual_ast.nodes.items.len or
-            ast.extra_data.items.ptr != actual_ast.extra_data.items.ptr or ast.extra_data.items.len != actual_ast.extra_data.items.len or
-            ast.source.ptr != actual_ast.source.ptr or ast.source.len != actual_ast.source.len or
-            ast.string_table.items.ptr != actual_ast.string_table.items.ptr or ast.string_table.items.len != actual_ast.string_table.items.len or
+        // The emitter prints a copy of the tree (`Ast.cloneForOutput`). It shares the source, and
+        // its lists can only have grown.
+        if (ast.source.ptr != actual_ast.source.ptr or ast.source.len != actual_ast.source.len or
+            ast.nodes.items.len < actual_ast.nodes.items.len or
+            ast.extra_data.items.len < actual_ast.extra_data.items.len or
+            ast.string_table.items.len < actual_ast.string_table.items.len or
             ast.transformed_root != actual_ast.transformed_root or ast.transform_boundary != actual_ast.transform_boundary or
             ast.has_object_getter != actual_ast.has_object_getter) return error.InvalidSelfNamespaceHolder;
         if (override_symbol_ids) |ids| {

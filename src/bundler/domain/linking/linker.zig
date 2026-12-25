@@ -437,6 +437,8 @@ pub const Linker = struct {
     chain_cache_enabled: bool = false,
     /// Set by `freeze` to the sizes of all maps and lists that no lock protects.
     frozen_sizes: ?u64 = null,
+    /// Set by `freeze` in debug builds to a hash of the syntax trees of all modules.
+    frozen_trees: u64 = 0,
 
     /// namespace import export 수집 캐시 (metadata.register_ns_rewrites hot path).
     /// 키: target_mod_idx. 같은 타겟을 여러 모듈이 namespace import 할 때
@@ -6563,11 +6565,25 @@ pub const Linker = struct {
     pub fn freeze(self: *Linker) void {
         std.debug.assert(self.frozen_sizes == null);
         self.frozen_sizes = if (std.debug.runtime_safety) self.unlockedSizes() else 0;
+        if (std.debug.runtime_safety) self.frozen_trees = self.sharedTrees();
     }
 
     pub fn thaw(self: *Linker) void {
         if (std.debug.runtime_safety) std.debug.assert(self.frozen_sizes.? == self.unlockedSizes());
+        if (std.debug.runtime_safety) std.debug.assert(self.frozen_trees == self.sharedTrees());
         self.frozen_sizes = null;
+    }
+
+    fn sharedTrees(self: *const Linker) u64 {
+        var hash = std.hash.Wyhash.init(0);
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const ast = if (module.ast) |*value| value else continue;
+            hash.update(std.mem.sliceAsBytes(ast.nodes.items));
+            hash.update(std.mem.sliceAsBytes(ast.extra_data.items));
+            hash.update(ast.string_table.items);
+        }
+        return hash.final();
     }
 
     fn unlockedSizes(self: *const Linker) u64 {

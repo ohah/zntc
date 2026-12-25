@@ -1289,6 +1289,27 @@ pub const Ast = struct {
         return cloned;
     }
 
+    /// A copy for the passes that change a transformed tree right before it is printed. The tree
+    /// itself belongs to the module: other modules read it at the same time, and a later build
+    /// starts from it. `allocator` is an arena, which also frees what a failure leaves behind.
+    pub fn cloneForOutput(source_ast: *const Ast, allocator: std.mem.Allocator) !Ast {
+        var copy = source_ast.*;
+        copy.allocator = allocator;
+        copy.nodes = try copyWithRoom(Node, allocator, source_ast.nodes.items);
+        copy.extra_data = try copyWithRoom(u32, allocator, source_ast.extra_data.items);
+        copy.string_table = try copyWithRoom(u8, allocator, source_ast.string_table.items);
+        copy.preserve_lexical_declaration_indices = try source_ast.preserve_lexical_declaration_indices.clone(allocator);
+        copy.string_interns = try source_ast.string_interns.cloneContext(allocator, SpanCtx{ .table = &copy.string_table });
+        return copy;
+    }
+
+    /// Those passes add little, so a small reserve keeps the lists from being copied again.
+    fn copyWithRoom(comptime T: type, allocator: std.mem.Allocator, items: []const T) !std.ArrayList(T) {
+        var list: std.ArrayList(T) = try .initCapacity(allocator, items.len + items.len / 8 + 16);
+        list.appendSliceAssumeCapacity(items);
+        return list;
+    }
+
     /// 노드를 추가하고 인덱스를 반환한다.
     ///
     /// 가능하면 `addBinaryNode` / `addUnaryNode` / `addTernaryNode` / `addExtraNode` /

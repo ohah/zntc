@@ -668,6 +668,79 @@ describe('NAPI watch output publication', () => {
     }
   });
 
+  for (const [name, options] of [
+    ['plain', {}],
+    ['minify', { minify: true }],
+    ['minifySyntax', { minifySyntax: true }],
+    ['minify and splitting', { minify: true, splitting: true }],
+    ['React Native', { platform: 'react-native', format: 'iife' }],
+  ] as const) {
+    test(`every rebuild writes what a new build writes (${name})`, async () => {
+      // Adjacent declarations are joined in the output, and a namespace that is used as an
+      // object looks up every export of the file it comes from.
+      const leaf = (value: string) =>
+        `export const a = 1; export const b = '${value}'; let c = 0; let d = 1;
+         export const count = () => [c++, d++];`;
+      const user = (value: string) =>
+        `import { leaf } from './barrel'; import * as all from './leaf';
+         console.log(leaf.a, Object.keys(leaf), Object.keys(all), '${value}');
+         ${'splitting' in options ? "import('./later').then((m) => console.log(m.later));" : ''}`;
+      const files = {
+        'app.ts': user('USER_0'),
+        'leaf.ts': leaf('LEAF_0'),
+        'barrel.ts': "export * as leaf from './leaf';",
+        'later.ts': "export { b as later } from './leaf';",
+      };
+      const save = (changed: Partial<typeof files>) => {
+        for (const [file, code] of Object.entries(changed)) {
+          writeFileSync(join(fixture.dir, file), code);
+        }
+      };
+      save(files);
+      const shared = { entryPoints: [entry], entryNames: '[name]', ...options };
+      const read = (dir: string) =>
+        Object.fromEntries(
+          readdirSync(dir)
+            .sort()
+            .map((file) => [file, readFileSync(join(dir, file), 'utf8')]),
+        );
+      const ready = Promise.withResolvers<WatchReadyEvent>();
+      const events: WatchRebuildEvent[] = [];
+      handle = watch({
+        ...shared,
+        outdir,
+        onReady: ready.resolve,
+        onRebuild: (event) => events.push(event),
+      });
+      await waitFor(ready.promise, 'ready');
+      let round = 0;
+      for (const changed of [
+        { 'app.ts': user('USER_1') },
+        { 'app.ts': user('USER_2') },
+        { 'leaf.ts': leaf('LEAF_3') },
+        { 'leaf.ts': leaf('LEAF_4') },
+        { 'app.ts': user('USER_5'), 'leaf.ts': leaf('LEAF_5') },
+        { 'app.ts': user('USER_6') },
+      ]) {
+        save(changed);
+        const fresh = join(fixture.dir, `fresh-${round++}`);
+        await build({ ...shared, outdir: fresh, write: true });
+        const expected = read(fresh);
+        // Files with the hash of an earlier save stay in the folder.
+        const written = () =>
+          Object.fromEntries(Object.entries(read(outdir)).filter(([file]) => file in expected));
+        // Files that are saved one after the other can arrive as two rebuilds.
+        for (let i = 0; i < 250; i++) {
+          if (events.some((event) => !event.success)) break;
+          if (Bun.deepEquals(written(), expected)) break;
+          await Bun.sleep(20);
+        }
+        expect(events.filter((event) => !event.success)).toEqual([]);
+        expect(written()).toEqual(expected);
+      }
+    });
+  }
+
   test('a module-only HMR update does not replace the full bundle with the runtime alone', async () => {
     await start({ devMode: true, collectModuleCodes: true });
     const file = join(outdir, 'bundle.js');
