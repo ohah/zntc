@@ -757,6 +757,8 @@ pub const Module = struct {
     /// Scanner의 line offset 테이블. parse_arena가 소유. 소스맵 생성에 사용.
     /// line_offsets[i] = i번째 줄의 시작 byte offset.
     line_offsets: []const u32 = &.{},
+    /// Length of the imports that `--inject` put behind the file in `source`.
+    appended_source_len: usize = 0,
     /// legal comment 목록 (parse_arena 소유). 위치는 `source` 기준이다.
     legal_comments: []const Comment = &.{},
     /// import 바인딩 상세. graph allocator 소유 (소스 텍스트 참조).
@@ -1853,6 +1855,11 @@ pub const Module = struct {
         if (a_wrapped != b_wrapped) return a_wrapped;
         if (a.exec_index != b.exec_index) return a.exec_index < b.exec_index;
         return types.stringLessThan({}, a.path, b.path);
+    }
+
+    /// `source` as the file has it.
+    pub fn ownSource(self: *const Module) []const u8 {
+        return self.source[0 .. self.source.len - self.appended_source_len];
     }
 
     /// 파일시스템/파일명 계산에 쓸 경로 — Vite query-suffix 를 뗀 것 (#4467).

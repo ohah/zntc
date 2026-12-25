@@ -277,6 +277,8 @@ pub const ModuleGraph = struct {
     project_root_auto: bool = false,
     /// --inject 파일 목록. build()에서 모든 엔트리의 의존성으로 추가.
     inject_files: []const []const u8 = &.{},
+    /// What they export. Known before any other module is parsed.
+    injected_names: ?@import("injected_imports.zig").Names = null,
     /// --run-before-main 파일 목록. inject 뒤, 사용자 엔트리 앞에 실행된다.
     run_before_main_files: []const []const u8 = &.{},
     /// JS wrapper가 core-js-compat로 계산한 runtime-polyfill 후보 계획.

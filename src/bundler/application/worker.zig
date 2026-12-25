@@ -366,7 +366,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         return null;
     }
 
-    const worker_run_before_main = try application.startupOrder(arena_alloc, worker_graph.runtime_polyfill_roots.items, explicit_run_before_main);
+    const worker_run_before_main = try application.startupOrder(arena_alloc, &worker_graph, explicit_run_before_main);
     worker_graph.run_before_main_files = worker_run_before_main;
 
     // 링킹

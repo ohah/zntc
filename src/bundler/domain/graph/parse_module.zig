@@ -172,6 +172,26 @@ fn markTypeOnlyExports(module: *module_mod.Module, ast: *const @import("../../..
     }
 }
 
+fn initAnalyzer(self: *const ModuleGraph, parser: *Parser, arena_alloc: std.mem.Allocator) SemanticAnalyzer {
+    var analyzer = SemanticAnalyzer.init(arena_alloc, &parser.ast);
+    analyzer.is_strict_mode = parser.is_strict_mode;
+    analyzer.is_module = parser.is_module;
+    analyzer.is_ts = parser.source_mode == .ts;
+    analyzer.is_flow = parser.is_flow;
+    analyzer.enable_stmt_info = true; // tree_shaker가 AST 재순회 없이 StmtInfo 사용
+    // The initial analysis owns these witnesses. Later transforms retain
+    // them instead of reconstructing external lookups or declarations.
+    analyzer.enable_exact_declaration_anchors = true;
+    analyzer.enable_source_external_origins = true;
+    // import 바인딩/namespace 멤버 변형(`ns.x = v`/`delete ns.x`) 검출 — 번들 단계만
+    // (esbuild/rolldown 처럼 bundle 시 에러, single-file transform/transpile 은 통과).
+    analyzer.check_import_mutation = true;
+    analyzer.reject_exported_top_level_await = self.transform_options_base.unsupported.top_level_await and
+        self.transform_options_base.unsupported.async_await;
+    analyzer.reject_parameter_decorators = !self.transform_options_base.experimental_decorators;
+    return analyzer;
+}
+
 pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     const mod_idx = @backingInt(idx);
     if (mod_idx >= self.modules.count()) return;
@@ -392,23 +412,19 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             purity.markUserPureCalls(&parser.ast, self.pure);
         }
 
-        var analyzer = SemanticAnalyzer.init(arena_alloc, &parser.ast);
-        analyzer.is_strict_mode = parser.is_strict_mode;
-        analyzer.is_module = parser.is_module;
-        analyzer.is_ts = parser.source_mode == .ts;
-        analyzer.is_flow = parser.is_flow;
-        analyzer.enable_stmt_info = true; // tree_shaker가 AST 재순회 없이 StmtInfo 사용
-        // The initial analysis owns these witnesses. Later transforms retain
-        // them instead of reconstructing external lookups or declarations.
-        analyzer.enable_exact_declaration_anchors = true;
-        analyzer.enable_source_external_origins = true;
-        // import 바인딩/namespace 멤버 변형(`ns.x = v`/`delete ns.x`) 검출 — 번들 단계만
-        // (esbuild/rolldown 처럼 bundle 시 에러, single-file transform/transpile 은 통과).
-        analyzer.check_import_mutation = true;
-        analyzer.reject_exported_top_level_await = self.transform_options_base.unsupported.top_level_await and
-            self.transform_options_base.unsupported.async_await;
-        analyzer.reject_parameter_decorators = !self.transform_options_base.experimental_decorators;
-        const analyze_ok = if (analyzer.analyze()) |_| true else |_| false;
+        var analyzer = initAnalyzer(self, &parser, arena_alloc);
+        var analyze_ok = if (analyzer.analyze()) |_| true else |_| false;
+        if (analyze_ok and analyzer.errors.items.len == 0) {
+            const appended = @import("injected_imports.zig").append(self, module, &parser, &analyzer, arena_alloc) catch {
+                self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Out of memory while importing injected files", null);
+                module.state = .ready;
+                return;
+            };
+            if (appended) {
+                analyzer = initAnalyzer(self, &parser, arena_alloc);
+                analyze_ok = if (analyzer.analyze()) |_| true else |_| false;
+            }
+        }
 
         // import-mutation 진단(ZNTC0805)과 early SyntaxError 를 사용자 노출 fatal 로 승격한다.
         // 재선언·중복 export·미선언 private 등은 코드가 아예 실행되지 않는 SyntaxError 라,

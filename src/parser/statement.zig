@@ -64,6 +64,39 @@ fn parseAsScript(self: *Parser, settings: Parser, scans_flow_comments: bool) !?N
     return if (accepted) program else null;
 }
 
+/// Adds import declarations to the program that was just parsed. They are what
+/// `source` has more than before, and do not make a script a module.
+pub fn appendImports(self: *Parser, source: []const u8) !void {
+    const is_module = self.is_module;
+    const has_esm_syntax = self.scan_result.has_esm_syntax;
+    defer {
+        self.is_module = is_module;
+        self.scan_result.has_esm_syntax = has_esm_syntax;
+    }
+    self.is_module = true;
+
+    const program = &self.ast.nodes.items[self.ast.nodes.items.len - 1];
+    std.debug.assert(program.tag == .program);
+    var stmts: std.ArrayList(NodeIndex) = .empty;
+    defer stmts.deinit(self.allocator);
+    var statements = self.ast.iterateExtraList(program.data.list);
+    while (statements.next()) |stmt| try stmts.append(self.allocator, stmt);
+    // The program is the last node, and there is one.
+    program.tag = .invalid;
+
+    self.scanner.source = source;
+    self.ast.source = source;
+    try self.advance();
+    while (self.current() != .eof) try stmts.append(self.allocator, try parseStatement(self));
+
+    const list = try self.ast.addNodeList(stmts.items);
+    _ = try self.ast.addNode(.{
+        .tag = .program,
+        .span = .{ .start = 0, .end = @intCast(source.len) },
+        .data = .{ .list = list },
+    });
+}
+
 fn firstErrorOffset(self: *const Parser) u32 {
     var offset: u32 = std.math.maxInt(u32);
     for (self.errors.items) |err| offset = @min(offset, err.span.start);

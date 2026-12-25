@@ -1467,6 +1467,8 @@ pub const Parser = struct {
         return root;
     }
 
+    pub const appendImports = statement.appendImports;
+
     /// 중첩 한계를 초과한 소스의 진단을 정리한다 (타입 #4146/#4518, 식 #4519).
     ///
     /// 초과 지점부터 파서는 복구 모드로 흘러가며 "Expected ')'" 류 후속 에러를 중첩 깊이만큼

@@ -50,8 +50,12 @@ pub const PersistentModuleStore = struct {
     /// Current semantic prepass contract; null preserves standalone store callers.
     pm_cjs_module_environments: ?bool = null,
 
+    /// `injected_imports.Names.hash`. A module depends on it like on its own source.
+    injected_names: u64 = 0,
+
     pub const CachedModule = struct {
         pm_cjs_module_environments: ?bool = null,
+        injected_names: u64 = 0,
         /// 캐싱 시점의 파일 mtime (i128 나노초)
         mtime: i128,
         /// Module 구조체. parse_arena 포함.
@@ -120,7 +124,9 @@ pub const PersistentModuleStore = struct {
     /// Never replay its borrowed AST or semantic pointers, even at the same mtime.
     pub fn getIfFresh(self: *PersistentModuleStore, path: []const u8, current_mtime: i128) ?*CachedModule {
         const cached = self.modules.getPtr(path) orelse return null;
-        if (cached.module.parse_arena == null or cached.pm_cjs_module_environments != self.pm_cjs_module_environments) {
+        if (cached.module.parse_arena == null or cached.pm_cjs_module_environments != self.pm_cjs_module_environments or
+            cached.injected_names != self.injected_names)
+        {
             self.evict(path);
             return null;
         }
@@ -352,6 +358,7 @@ pub const PersistentModuleStore = struct {
             cached_module.path = self.modules.getKey(path).?;
             self.modules.put(self.allocator, path, .{
                 .pm_cjs_module_environments = self.pm_cjs_module_environments,
+                .injected_names = self.injected_names,
                 .mtime = mtime,
                 .module = cached_module,
                 .import_specifiers = specs,
@@ -370,6 +377,7 @@ pub const PersistentModuleStore = struct {
 
             self.modules.put(self.allocator, key, .{
                 .pm_cjs_module_environments = self.pm_cjs_module_environments,
+                .injected_names = self.injected_names,
                 .mtime = mtime,
                 .module = cached_module,
                 .import_specifiers = specs,

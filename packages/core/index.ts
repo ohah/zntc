@@ -1160,6 +1160,10 @@ interface BuildOptionsCommon {
    * iOS/Android build folders, etc.) are auto-prepended. User patterns are
    * appended after them. */
   blockList?: (RegExp | string)[];
+  /**
+   * Files that run before everything an entry imports. A name that one of them
+   * exports is imported where a module uses it without declaring it. Absolute paths.
+   */
   inject?: string[];
   jobs?: number;
   plugins?: ZntcPlugin[];

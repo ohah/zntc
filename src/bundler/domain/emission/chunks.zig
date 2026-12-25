@@ -499,7 +499,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         try @import("dev.zig").addModuleMappingPoints(.{
             .sm = builder,
             .module_id = parent.sourcemapSourcePath(module.path, options),
-            .source = module.source,
+            .source = module.ownSource(),
             .maps = final_mappings,
             .module_names = body_names,
             .base_line = first_line,
@@ -3867,7 +3867,7 @@ fn emitChunksWithoutFacades(
                     try parent.addModuleMappings(.{
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
-                        .source = m.source,
+                        .source = m.ownSource(),
                         .maps = moved.maps,
                         .module_names = module_names,
                         .base_line = pm_mapping_base orelse (module_line.? - region_lines),

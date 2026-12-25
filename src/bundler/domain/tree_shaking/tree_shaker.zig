@@ -380,7 +380,7 @@ pub const TreeShaker = struct {
             self.module_has_require_records = require_flags;
 
             // entry_set 먼저 계산 (자동 순수 판별에서 진입점 제외용).
-            // `inject` and `runBeforeMain` are not output entries, but they are
+            // `runBeforeMain` modules are not output entries, but they are
             // execution roots and may be import-only prelude modules.
             for (0..mod_count) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
@@ -391,12 +391,10 @@ pub const TreeShaker = struct {
                     }
                 }
                 if (self.entry_set.isSet(i)) continue;
-                for (self.graph.inject_files) |inject_path| {
-                    if (std.mem.eql(u8, m.path, inject_path)) {
-                        self.entry_set.set(i);
-                        break;
-                    }
-                }
+                // A preserved module keeps all its exports.
+                if (self.graph.preserve_modules) for (self.graph.inject_files) |path| if (std.mem.eql(u8, m.path, path)) {
+                    self.entry_set.set(i);
+                };
                 if (self.entry_set.isSet(i)) continue;
                 for (self.graph.run_before_main_files) |rbm_path| {
                     if (std.mem.eql(u8, m.path, rbm_path)) {
@@ -463,6 +461,12 @@ pub const TreeShaker = struct {
             defer auto_pure.deinit();
             for (0..mod_count) |i| {
                 const m = self.moduleAtMut(@intCast(i)) orelse continue;
+                // An injected file was asked for by name. What it does on
+                // evaluation happens, no matter what its package.json says.
+                for (self.graph.inject_files) |path| if (std.mem.eql(u8, m.path, path)) {
+                    m.side_effects = true;
+                    m.side_effects_user_defined = false;
+                };
                 if (!m.side_effects) continue;
                 if (m.side_effects_user_defined) continue;
                 if (self.entry_set.isSet(i)) continue;

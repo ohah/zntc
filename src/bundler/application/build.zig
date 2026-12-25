@@ -571,7 +571,7 @@ fn generateMetafileJson(
         try buf.appendSlice(allocator, "\n    ");
         try appendJsonString(&buf, allocator, m.path);
         try buf.appendSlice(allocator, ": { \"bytes\": ");
-        try appendInt(&buf, allocator, m.source.len);
+        try appendInt(&buf, allocator, m.ownSource().len);
         // imports
         try buf.appendSlice(allocator, ", \"imports\": [");
         var first_imp = true;
@@ -1603,7 +1603,8 @@ pub fn Build(comptime Host: type) type {
                     self.options.compiled_cache != null;
                 const runtime = self.options.runtime.snapshotForBuild(self.options.max_threads, self.options.debug);
                 application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format), runtime);
-                const selected_cache = self.cache_binding.select(self.allocator, io, &self.options);
+                // A cached AST does not know what `--inject` binds in it.
+                const selected_cache = if (self.options.inject.len == 0) self.cache_binding.select(self.allocator, io, &self.options) else null;
                 const previous_cache = graph.disk_cache;
                 const previous_hash = graph.disk_options_hash;
                 const previous_id = graph.disk_compiler_build_id;
@@ -1643,19 +1644,19 @@ pub fn Build(comptime Host: type) type {
                     .step = .resolve,
                 });
 
-                if (graph.runtime_polyfill_roots.items.len > 0) {
-                    const current_rbm = self.options.run_before_main;
-                    const merged = try application.startupOrder(self.allocator, graph.runtime_polyfill_roots.items, current_rbm);
+                const current_rbm = self.options.run_before_main;
+                const startup = try application.startupOrder(self.allocator, graph, current_rbm);
+                if (startup.ptr != current_rbm.ptr) {
                     if (current_rbm.len > 0 and current_rbm.ptr != original_rbm.ptr) {
                         self.allocator.free(current_rbm);
                     }
-                    self.options.run_before_main = merged;
-                    // (#4586) graph.run_before_main_files 미러도 merged 로 갱신 — 위 1323 스냅샷은
+                    self.options.run_before_main = startup;
+                    // (#4586) graph.run_before_main_files 미러도 startup 으로 갱신 — 위 1323 스냅샷은
                     // 폴리필 merge *전* 값이라 stale. emitter/linker(appendRunBeforeMainCalls·
                     // collectUnifiedInput 의 mangle 제외)는 이 미러를 authoritative 로 읽으므로,
                     // 갱신하지 않으면 폴리필 RBM 의 래퍼 require/init 이 common 청크서 mangle 되고
                     // entry 는 canonical 을 참조 → `require_core_js_... is not a function`.
-                    graph.run_before_main_files = merged;
+                    graph.run_before_main_files = startup;
                 }
 
                 // Worker 별도 빌드: new Worker(new URL(...)) 패턴에서 수집된 worker 경로를 독립 IIFE로 빌드

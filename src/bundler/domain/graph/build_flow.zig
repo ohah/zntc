@@ -13,6 +13,7 @@ const ModuleGraph = graph_mod.ModuleGraph;
 const graph_plugins = @import("plugins.zig");
 const graph_project_root = @import("project_root.zig");
 const graph_requested_exports = @import("requested_exports.zig");
+const injected_imports = @import("injected_imports.zig");
 const graph_runtime_polyfills = @import("runtime_polyfills.zig");
 const graph_discovery_scan = @import("discovery_scan.zig");
 const renumber = @import("renumber.zig");
@@ -60,6 +61,11 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         const idx = try self.addModule(io, inject_path);
         _ = try graph_requested_exports.requestAll(self, idx);
         try inject_indices.append(self.allocator, idx);
+    }
+    // Every other module is parsed with the names they export at hand.
+    if (inject_indices.items.len > 0) {
+        _ = try graph_discovery_scan.scanModuleRangeSequential(self, io, 0, self.modules.count());
+        try injected_imports.collect(self, inject_indices.items);
     }
 
     // --run-before-main 파일도 graph root 로 먼저 등록하되, 엔트리 연결은
@@ -872,6 +878,16 @@ fn linkExecutionRoots(
         for (inject_indices) |inject_idx| try linkDependencyUnique(self, entry_idx, inject_idx);
         for (runtime_indices) |runtime_idx| try linkDependencyUnique(self, entry_idx, runtime_idx);
         for (run_before_main_indices) |rbm_idx| try linkDependencyUnique(self, entry_idx, rbm_idx);
+
+        // Injected files run before anything the entry imports.
+        const dependencies = self.modules.at(ei).dependencies.items;
+        var first: usize = 0;
+        for (inject_indices) |inject_idx| {
+            const at = std.mem.indexOfScalarPos(ModuleIndex, dependencies, first, inject_idx) orelse continue;
+            std.mem.copyBackwards(ModuleIndex, dependencies[first + 1 .. at + 1], dependencies[first..at]);
+            dependencies[first] = inject_idx;
+            first += 1;
+        }
     }
 }
 
@@ -1290,6 +1306,7 @@ pub fn buildIncremental(
         _ = try graph_requested_exports.requestAll(self, idx);
         try inject_indices.append(self.allocator, idx);
     }
+    const injected_count = self.modules.count();
 
     var run_before_main_indices: std.ArrayList(types.ModuleIndex) = .empty;
     defer run_before_main_indices.deinit(self.allocator);
@@ -1329,7 +1346,9 @@ pub fn buildIncremental(
     defer missed.deinit(self.allocator);
     var parse_start: usize = 0;
     while (parse_start < self.modules.count()) {
-        const parse_end = self.modules.count();
+        const known_count = self.modules.count();
+        // Every other module is parsed with the names the injected files export at hand.
+        const parse_end = if (parse_start < injected_count) injected_count else known_count;
         missed.clearRetainingCapacity();
         for (parse_start..parse_end) |i| {
             var mod = self.modules.at(i);
@@ -1458,8 +1477,12 @@ pub fn buildIncremental(
         }
 
         // 새 모듈이 추가되었으면 그래프 변경
-        if (self.modules.count() > parse_end) {
+        if (self.modules.count() > known_count) {
             graph_changed = true;
+        }
+        if (parse_start < injected_count) {
+            try injected_imports.collect(self, inject_indices.items);
+            store.injected_names = self.injected_names.?.hash();
         }
         parse_start = parse_end;
     }

@@ -86,7 +86,7 @@ pub fn printUsage(writer: anytype) !void {
         \\                                   V resolves against the *importing file*, so prefer absolute.
         \\  --banner:js=<text>               Prepend text to the JS output
         \\  --footer:js=<text>               Append text to the JS output
-        \\  --inject:KEY=PATH                Auto-import PATH and bind to KEY in every entry
+        \\  --inject:<file>                  Run the file first and bind free names to its exports
         \\  --legal-comments=<mode>          License comments of JS and CSS: eof (default) | inline | none |
         \\                                   linked | external (the last two write <output>.LEGAL.txt)
         \\  --loader:.ext=<type>             Per-extension loader (js|ts|jsx|tsx|json|text|file|dataurl|binary|copy|css|empty)

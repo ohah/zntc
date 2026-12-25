@@ -1408,7 +1408,7 @@ pub fn emitWithTreeShaking(
                 try addModuleMappings(.{
                     .sm = sm,
                     .module_id = sourcemapSourcePath(m.path, options),
-                    .source = m.source,
+                    .source = m.ownSource(),
                     .maps = moved.maps,
                     .module_names = results[i].names,
                     .base_line = module_line - region_lines,
@@ -1508,7 +1508,7 @@ pub fn emitWithTreeShaking(
                     try addModuleMappings(.{
                         .sm = &mod_sm,
                         .module_id = sourcemapSourcePath(m.path, options),
-                        .source = m.source,
+                        .source = m.ownSource(),
                         .maps = maps,
                         .module_names = results[i].names,
                         .base_line = HMR_PREAMBLE_LINES,

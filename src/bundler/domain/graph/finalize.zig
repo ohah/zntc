@@ -1719,6 +1719,7 @@ fn wrapDependenciesOfWrapped(self: *ModuleGraph, after: ?u32) void {
                 if (!record.kind.isEagerEvalDependency() or record.callsite_lowered) continue;
                 const target = resolveImportTarget(self, m, record_index) orelse continue;
                 if (after) |position| if (target.exec_index <= position) continue;
+                if (isInjectedRoot(self, target)) continue;
                 if (promoteToEsmWrap(target)) changed = true;
             }
             for (m.export_bindings) |eb| {
@@ -1730,6 +1731,13 @@ fn wrapDependenciesOfWrapped(self: *ModuleGraph, after: ?u32) void {
             }
         }
     }
+}
+
+/// An injected file runs before all others. A factory that uses it finds it evaluated.
+fn isInjectedRoot(self: *const ModuleGraph, target: *const Module) bool {
+    if (target.cycle_group != 0 or target.uses_top_level_await) return false;
+    for (self.inject_files) |path| if (std.mem.eql(u8, path, target.path)) return true;
+    return false;
 }
 
 /// The position of the first module whose own body awaits at the top level.

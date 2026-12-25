@@ -131,12 +131,20 @@ pub fn discover(allocator: std.mem.Allocator, io: std.Io, graph: *ModuleGraph, o
 }
 
 /// Borrow explicit startup files when no injected modules precede them.
-pub fn startupOrder(allocator: std.mem.Allocator, roots: []const []const u8, explicit: []const []const u8) ![]const []const u8 {
-    if (roots.len == 0) return explicit;
-    const merged = try allocator.alloc([]const u8, roots.len + explicit.len);
-    @memcpy(merged[0..roots.len], roots);
-    @memcpy(merged[roots.len..], explicit);
-    return merged;
+/// The files whose modules are called before the entry. An injected file needs a
+/// call only if it is wrapped. Returns `explicit` itself if there are no others.
+pub fn startupOrder(allocator: std.mem.Allocator, graph: *const ModuleGraph, explicit: []const []const u8) ![]const []const u8 {
+    const polyfills = graph.runtime_polyfill_roots.items;
+    var merged: std.ArrayList([]const u8) = .empty;
+    errdefer merged.deinit(allocator);
+    try merged.appendSlice(allocator, polyfills);
+    for (graph.inject_files) |path| {
+        const module = graph.findModuleByPath(path) orelse continue;
+        if (module.wrap_kind.isWrapped()) try merged.append(allocator, path);
+    }
+    if (merged.items.len == 0) return explicit;
+    try merged.appendSlice(allocator, explicit);
+    return merged.toOwnedSlice(allocator);
 }
 
 pub fn initLinker(allocator: std.mem.Allocator, graph: *ModuleGraph, options: anytype, role: enum { entry, worker }, static_remotes: ?*@import("../domain/federation/federation.zig").MfStaticRemotes) Linker {

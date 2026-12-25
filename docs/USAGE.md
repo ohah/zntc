@@ -188,6 +188,22 @@ zntc --bundle src/index.ts --drop-labels=DEV,TEST
 zntc --bundle src/index.ts --pure:React.createElement --pure:PropTypes.*
 ```
 
+### 주입 파일 (`--inject:<파일>`)
+
+파일을 진입점이 불러오는 어떤 모듈보다 먼저 실행한다. 그 파일이 내보낸 이름은, 선언하지 않고 쓰는 모듈에
+자동으로 import 된다. 설정 파일에서는 `inject: ['./shim.js']` 로 적고, JS API 에는 절대 경로를 준다.
+
+```js
+// shim.js
+export { Buffer } from 'buffer';
+export * as React from 'react'; // `--jsx=classic` 이 만드는 React.createElement 에도 연결된다
+```
+
+- 같은 이름을 스스로 선언한 모듈은 건드리지 않는다. 주입 파일 자신에게도 적용하지 않는다.
+- 아무도 쓰지 않는 이름은 번들에 남지 않는다. 다만 `--preserve-modules` 는 파일마다 내보내는 이름을 그대로 둔다.
+- 여러 파일이 같은 이름을 내보내면 먼저 지정한 파일의 것을 쓴다. `--define` 이 같은 이름을 바꾸면 그쪽이 우선한다.
+- `export default` 와 `export * from` 으로 나가는 이름은 연결하지 않는다. 이름을 직접 적어서 내보낸다.
+
 ### 라이선스 주석 (`--legal-comments=<mode>`)
 
 `/*!` 나 `//!` 로 시작하거나 `@license`, `@preserve` 가 들어 있는 주석을 JS 와 CSS 번들에서 어떻게 할지 정한다.
