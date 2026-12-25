@@ -234,7 +234,10 @@ fn synchronousExportRead(a: std.mem.Allocator, l: *const Linker, module: *const 
         if (binding.kind == .re_export or binding.kind == .re_export_namespace) {
             const record_index = binding.import_record_index orelse return error.InvalidSynchronousModuleExport;
             if (record_index >= module.import_records.len) return error.InvalidSynchronousModuleExport;
-            return synchronousMember(a, environment, dependencies, module.import_records[record_index].resolved, if (binding.kind == .re_export_namespace) null else binding.local_name);
+            const target = module.import_records[record_index].resolved;
+            // Nothing in the output reads this name when its file is not there.
+            if (l.reachability) |view| if (!target.isNone() and !view.isIncluded(target.toU32())) return a.dupe(u8, "void 0");
+            return synchronousMember(a, environment, dependencies, target, if (binding.kind == .re_export_namespace) null else binding.local_name);
         }
     }
     // FinalExports resolves ambiguity. Match the exact resolved binding through
