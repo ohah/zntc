@@ -1782,7 +1782,7 @@ fn isImplicitCjs(module: *const Module) bool {
 ///
 /// 역방향 BFS O(n + edges): 역의존성 맵을 빌드한 뒤,
 /// TLA 모듈에서 시작하여 importers를 따라 전파한다.
-pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
+pub fn propagateTopLevelAwait(self: *ModuleGraph) !void {
     const count = self.modules.count();
     if (count == 0) return;
 
@@ -1814,7 +1814,7 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
     if (!has_tla) return;
 
     // 역의존성 맵 빌드: reverse_deps[target] = [importers...]
-    var reverse_deps = self.allocator.alloc(std.ArrayListUnmanaged(u32), count) catch return;
+    var reverse_deps = try self.allocator.alloc(std.ArrayListUnmanaged(u32), count);
     defer {
         for (reverse_deps) |*list| list.deinit(self.allocator);
         self.allocator.free(reverse_deps);
@@ -1830,13 +1830,13 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
                 if (!rec.kind.isEagerEvalDependency()) continue;
                 const target_idx = @backingInt(rec.resolved);
                 if (target_idx >= count) continue;
-                reverse_deps[target_idx].append(self.allocator, @intCast(src_idx)) catch return;
+                try reverse_deps[target_idx].append(self.allocator, @intCast(src_idx));
             }
         }
     }
 
     // BFS: TLA 모듈 → importers 전파
-    var visited = std.DynamicBitSet.initEmpty(self.allocator, count) catch return;
+    var visited = try std.DynamicBitSet.initEmpty(self.allocator, count);
     defer visited.deinit();
     var queue: std.ArrayListUnmanaged(u32) = .empty;
     defer queue.deinit(self.allocator);
@@ -1847,7 +1847,7 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
         while (it.next()) |m| : (idx += 1) {
             if (m.uses_top_level_await) {
                 visited.set(idx);
-                queue.append(self.allocator, @intCast(idx)) catch return;
+                try queue.append(self.allocator, @intCast(idx));
             }
         }
     }
@@ -1860,7 +1860,7 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
             if (visited.isSet(importer_idx)) continue;
             visited.set(importer_idx);
             self.modules.at(importer_idx).uses_top_level_await = true;
-            queue.append(self.allocator, importer_idx) catch return;
+            try queue.append(self.allocator, importer_idx);
         }
     }
 }
@@ -1874,7 +1874,7 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) void {
 ///    `appendModuleCall`(`await init_X()`) 등이 함께 바뀐다(#4598 4차 회귀 원인).
 ///
 /// dynamic import 는 이미 promise 경계라 전파하지 않는다.
-pub fn computeAsyncCone(self: *ModuleGraph) void {
+pub fn computeAsyncCone(self: *ModuleGraph) !void {
     const count = self.modules.count();
     if (count == 0) return;
 
@@ -1893,7 +1893,7 @@ pub fn computeAsyncCone(self: *ModuleGraph) void {
     if (!seed) return;
 
     // 역의존성 맵: static import 계열 + require.
-    var rdeps = self.allocator.alloc(std.ArrayListUnmanaged(u32), count) catch return;
+    var rdeps = try self.allocator.alloc(std.ArrayListUnmanaged(u32), count);
     defer {
         for (rdeps) |*l| l.deinit(self.allocator);
         self.allocator.free(rdeps);
@@ -1909,7 +1909,7 @@ pub fn computeAsyncCone(self: *ModuleGraph) void {
                 if (!eager) continue;
                 const t = @backingInt(rec.resolved);
                 if (t >= count) continue;
-                rdeps[t].append(self.allocator, @intCast(src)) catch return;
+                try rdeps[t].append(self.allocator, @intCast(src));
             }
         }
     }
@@ -1920,7 +1920,7 @@ pub fn computeAsyncCone(self: *ModuleGraph) void {
         var it = self.modules.iterator(0);
         var i: usize = 0;
         while (it.next()) |m| : (i += 1) {
-            if (m.in_async_cone) queue.append(self.allocator, @intCast(i)) catch return;
+            if (m.in_async_cone) try queue.append(self.allocator, @intCast(i));
         }
     }
     var head: usize = 0;
@@ -1930,7 +1930,7 @@ pub fn computeAsyncCone(self: *ModuleGraph) void {
             const m = self.modules.at(imp);
             if (m.in_async_cone) continue;
             m.in_async_cone = true;
-            queue.append(self.allocator, imp) catch return;
+            try queue.append(self.allocator, imp);
         }
     }
 }

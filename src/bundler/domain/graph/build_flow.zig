@@ -1057,8 +1057,8 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) !void {
     // #4598: cone 계산 → 승격 → 심볼 등록 순서여야 한다. `registerWrapperSymbols` 가
     // `wrap_kind != .none` 인 모듈에만 `init_X`/`exports_X` 를 등록하므로, 승격이 그보다
     // 뒤면 승격된 모듈이 심볼 없이 남는다.
-    graph_finalize.propagateTopLevelAwait(self);
-    graph_finalize.computeAsyncCone(self);
+    try graph_finalize.propagateTopLevelAwait(self);
+    try graph_finalize.computeAsyncCone(self);
     graph_finalize.promoteAsyncConeToEsmWrap(self);
     try @import("../emission/runtime/native_async_module_plan.zig").promote(self);
     try keepTlaReadinessAllSynchronous(self);

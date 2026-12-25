@@ -1004,7 +1004,22 @@ pub fn buildMetadataForAstWithHolderReservations(
                         anchored_binding.local_symbol = source_ref;
                         const fallback = m.checkedImportBindingLocalName(anchored_binding) catch ib.local_name;
                         break :blk importBindingName(self, module_index, anchored_binding, fallback);
-                    } else importBindingNameFromMetadataIdentity(self, module_index, ib, &m, &sem, &module_scope) catch continue;
+                    } else importBindingNameFromMetadataIdentity(self, module_index, ib, &m, &sem, &module_scope) catch {
+                        // The other imports stay as they are, but the output would read a variable
+                        // that nothing declares.
+                        const msg = try std.fmt.allocPrint(self.allocator, "internal error: the import \"{s}\" from \"{s}\" was lost", .{ ib.local_name, rec.specifier });
+                        errdefer self.allocator.free(msg);
+                        try pending_diags.append(self.allocator, .{
+                            .code = .unresolved_import,
+                            .severity = .@"error",
+                            .message = msg,
+                            .file_path = m.path,
+                            .span = rec.span,
+                            .step = .link,
+                            .suggestion = null,
+                        });
+                        continue;
+                    };
                     // A wrapped module declares the variable outside of its factory (esm_wrap).
                     const assigned = @import("wrapped_external.zig").isAssigned(&m, ib, format);
                     const declare: []const u8 = if (assigned) "" else "var ";
@@ -1903,7 +1918,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         {
             var mb_scope = profile.begin(.metadata_merge_phase_b);
             defer mb_scope.end();
-            mergeUnifiedPhaseB(self, module_index, &renames, &owned_nested_renames) catch {};
+            try mergeUnifiedPhaseB(self, module_index, &renames, &owned_nested_renames);
         }
 
         // PM CJS publishes local-binding getters before dependency execution.
