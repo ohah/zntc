@@ -160,6 +160,13 @@ pub fn scanRoot(
     }
 }
 
+/// Whether `path` was written at `since` or later. In a folder that means that an entry came or went.
+pub fn writtenSince(io: std.Io, path: []const u8, since: i96) bool {
+    if (since == std.math.maxInt(i96)) return false;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.ctime.toNanoseconds() >= since;
+}
+
 test "hasSkippedSegment: '/' 경계 매칭" {
     const t = std.testing;
     try t.expect(hasSkippedSegment("a/node_modules/b.js"));

@@ -45,7 +45,7 @@ pub const ChangeFeed = struct {
     options: Options,
     tracked: TrackedFileSet,
     outputs: watch_scan.Outputs,
-    /// Inputs that came into being while a build ran. No further event will name them.
+    /// Inputs that came into being or were written while a build ran. No further event will name them.
     arrived: Paths = .empty,
     unreadable: ?Unreadable = null,
     touched: Paths = .empty,
@@ -348,8 +348,11 @@ pub const ChangeFeed = struct {
             return self.feed.tracked.keyIterator();
         }
 
-        pub fn add(self: Inputs, path: []const u8) void {
-            _ = self.feed.tracked.addPath(path, false);
+        pub fn add(self: Inputs, path: []const u8, since: i96) void {
+            const feed = self.feed;
+            if (!feed.tracked.addPath(path, false) or !watch_scan.writtenSince(feed.io, path, since)) return;
+            feed.tracked.forgetContents(path);
+            ChangeFeed.add(feed.allocator, &feed.arrived, path);
         }
 
         pub fn remove(self: Inputs, path: []const u8) void {

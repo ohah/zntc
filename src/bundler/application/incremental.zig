@@ -269,6 +269,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// The caller owns the returned result, including diagnostics. Reuse
         /// state is advanced here, independently of host delivery and callbacks.
         pub fn build(self: *IncrementalBundler, io: std.Io, request: Request) !BundleResult {
+            const started = std.Io.Timestamp.now(io, .real).toNanoseconds();
             // A new backend may have identical paths and mtimes. Require an
             // explicit reset before reusing any incremental state with it.
             if (self.resolve_cache) |*rc| {
@@ -314,6 +315,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             defer bundler.deinit();
             var result = try bundler.bundle(io);
             errdefer result.deinit(self.allocator);
+            result.started = started;
             // Disk-cache bootstrap is for the first CLI build only.
             if (self.output == .disk) self.options.disk_cache_dir = null;
             try self.rememberAuxiliary(io, result.full_reload_inputs);

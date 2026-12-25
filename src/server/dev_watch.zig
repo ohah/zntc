@@ -7,6 +7,7 @@ const DevServer = @import("dev_server.zig").DevServer;
 const FileWatcher = @import("file_watcher.zig").FileWatcher;
 const EventType = @import("events.zig").EventType;
 const watch_config = @import("watch_config.zig");
+const watch_scan = @import("watch_scan.zig");
 const writeEscaped = lib.string_escape.writeEscaped;
 const url_path = @import("../util/url_path.zig");
 const BundleResult = lib.bundler.BundleResult;
@@ -41,6 +42,10 @@ pub const DevWatch = struct {
     styles: Paths = .empty,
     changed: std.ArrayList([]const u8) = .empty,
     changed_set: Paths = .empty,
+    /// Inputs that were written while a build ran. No event will name them.
+    written: Paths = .empty,
+    /// Until the first inputs are watched, what the server read for a page can be out of date, too.
+    since: i96,
     build_id: u64 = 0,
     build_start_ns: i96 = 0,
     snapshot: ?profile.ProfileSnapshot = null,
@@ -65,6 +70,7 @@ pub const DevWatch = struct {
             .session = &session,
             .watcher = FileWatcher.init(allocator, io) catch return,
             .root = root,
+            .since = server.started,
         };
         defer self.deinit();
         self.watchStyles();
@@ -76,12 +82,17 @@ pub const DevWatch = struct {
     fn deinit(self: *DevWatch) void {
         self.clearChanges();
         self.changed.deinit(self.server.allocator);
-        for ([_]*Paths{ &self.changed_set, &self.watched, &self.styles }) |paths| {
-            var it = paths.keyIterator();
-            while (it.next()) |path| self.server.allocator.free(path.*);
+        for ([_]*Paths{ &self.changed_set, &self.watched, &self.styles, &self.written }) |paths| {
+            self.clear(paths);
             paths.deinit(self.server.allocator);
         }
         self.watcher.deinit();
+    }
+
+    fn clear(self: *DevWatch, paths: *Paths) void {
+        var it = paths.keyIterator();
+        while (it.next()) |path| self.server.allocator.free(path.*);
+        paths.clearRetainingCapacity();
     }
 
     pub fn policy(_: *DevWatch) ?Session.Policy {
@@ -93,7 +104,7 @@ pub const DevWatch = struct {
     pub fn next(self: *DevWatch) !?Changes {
         const server = self.server;
         while (!server.shutdown_requested.load(.acquire)) {
-            const events = self.watcher.waitForChanges(interval_ms) catch continue;
+            const events = self.watcher.waitForChanges(if (self.written.count() == 0) interval_ms else 0) catch continue;
             if (server.shutdown_requested.load(.acquire)) return null;
 
             // Control API 경유 캐시 리셋 요청 처리 — 파일 변경 없어도 다음 rebuild를 전체 빌드로.
@@ -110,22 +121,28 @@ pub const DevWatch = struct {
                 if (app.changedInput(server.io)) |path| _ = try self.addChange(path);
             };
             var root_changed = false;
-            for (events) |event| {
-                if (self.session.followsFolder(event.path)) {
-                    try self.findArrivals(event.path);
-                    if (!self.isRoot(event.path)) continue;
-                }
-                server.routineLog("  [watch] changed: {s}\n", .{std.fs.path.basename(event.path)});
-                if (self.isRoot(event.path)) {
-                    root_changed = true;
-                } else if (try self.addChange(event.path)) self.announce(event.path);
-            }
+            var written = self.written.keyIterator();
+            while (written.next()) |path| root_changed = try self.touch(path.*) or root_changed;
+            self.clear(&self.written);
+            for (events) |event| root_changed = try self.touch(event.path) or root_changed;
             // issue #3858 — an event of the folder only says that something came or went.
             if (root_changed) try self.rescanStyles();
             if (self.changed.items.len == 0 or self.swapStyles()) continue;
             return .{ .paths = self.changed.items, .set = &self.changed_set };
         }
         return null;
+    }
+
+    /// Returns whether it was the root folder.
+    fn touch(self: *DevWatch, path: []const u8) !bool {
+        const is_root = self.isRoot(path);
+        if (self.session.followsFolder(path)) {
+            try self.findArrivals(path);
+            if (!is_root) return false;
+        }
+        self.server.routineLog("  [watch] changed: {s}\n", .{std.fs.path.basename(path)});
+        if (!is_root and try self.addChange(path)) self.announce(path);
+        return is_root;
     }
 
     /// New files that an import would find now.
@@ -191,7 +208,7 @@ pub const DevWatch = struct {
     /// Takes `path` over, unless it fails.
     fn addStyle(self: *DevWatch, path: []const u8) !void {
         try self.styles.putNoClobber(self.server.allocator, path, {});
-        self.inputs().add(path);
+        self.inputs().add(path, std.math.maxInt(i96));
     }
 
     fn rescanStyles(self: *DevWatch) !void {
@@ -284,6 +301,7 @@ pub const DevWatch = struct {
 
     pub fn track(self: *DevWatch, result: *BundleResult) !void {
         try lib.bundler.watch.reconcile(self.server.allocator, self.inputs(), self.server.abs_entries, result);
+        self.since = std.math.maxInt(i96);
         // Whatever broke the build may be repaired by a file that returns unchanged.
         if (result.hasErrors()) {
             for (result.module_paths orelse &.{}) |path| self.watcher.notifyOnRecovery(path);
@@ -372,16 +390,24 @@ pub const DevWatch = struct {
             return self.watch.watched.keyIterator();
         }
 
-        pub fn add(self: Inputs, path: []const u8) void {
+        pub fn add(self: Inputs, path: []const u8, since: i96) void {
+            const watch = self.watch;
             if (self.contains(path)) return;
-            const allocator = self.watch.server.allocator;
-            self.watch.watcher.addPath(path) catch return;
-            const copy = allocator.dupe(u8, path) catch return;
-            self.watch.watched.put(allocator, copy, {}) catch allocator.free(copy);
+            watch.watcher.addPath(path) catch return;
+            put(watch.server.allocator, &watch.watched, path);
+            if (watch_scan.writtenSince(watch.server.io, path, @min(since, watch.since)))
+                put(watch.server.allocator, &watch.written, path);
         }
 
+        fn put(allocator: std.mem.Allocator, paths: *Paths, path: []const u8) void {
+            if (paths.contains(path)) return;
+            const copy = allocator.dupe(u8, path) catch return;
+            paths.put(allocator, copy, {}) catch allocator.free(copy);
+        }
+
+        /// One that came while the build ran is there now.
         pub fn addMissing(self: Inputs, path: []const u8) void {
-            self.add(path);
+            self.add(path, 0);
         }
 
         pub fn remove(self: Inputs, path: []const u8) void {

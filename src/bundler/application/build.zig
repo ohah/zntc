@@ -198,6 +198,9 @@ pub const BundleResult = struct {
     /// The end of full_reload_inputs: files that do not exist, any of which
     /// would have satisfied an import that failed.
     missing_inputs: []const []const u8 = &.{},
+    /// When a session began this build, by the clock that stamps files. What is written later may
+    /// differ from what the build read.
+    started: i96 = std.math.maxInt(i96),
     /// Folders in which a new file could be found instead of another one. Set by a session, see
     /// `IncrementalBundler.arrivals`.
     followed_folders: []const []const u8 = &.{},

@@ -371,12 +371,17 @@ pub const Watch = struct {
             return self.watch.mtimes.keyIterator();
         }
 
-        pub fn add(self: Inputs, path: []const u8) void {
-            watch_cli.upsertMtimePath(self.watch.allocator, self.watch.io, &self.watch.mtimes, path);
+        pub fn add(self: Inputs, path: []const u8, since: i96) void {
+            const watch = self.watch;
+            watch_cli.upsertMtimePath(watch.allocator, watch.io, &watch.mtimes, path);
+            // Any other time than that of the file makes it a change.
+            if (watch_scan.writtenSince(watch.io, path, since)) if (watch.mtimes.getPtr(path)) |mtime| {
+                mtime.* -= 1;
+            };
         }
 
         pub fn addMissing(self: Inputs, path: []const u8) void {
-            self.add(path);
+            self.add(path, std.math.maxInt(i96));
             if (self.watch.mtimes.getPtr(path)) |mtime| mtime.* = std.math.minInt(i128);
         }
 

@@ -193,6 +193,11 @@ pub const TrackedFileSet = struct {
         return self.hashes.keyIterator();
     }
 
+    /// Whatever `path` contains now, it is not what the last build read.
+    pub fn forgetContents(self: *Self, path: []const u8) void {
+        if (self.hashes.getPtr(path)) |hash| hash.* = 0;
+    }
+
     /// 파일의 현재 내용 해시를 캐시와 비교. 내용이 바뀌었으면 캐시 갱신 후 true.
     /// 읽기 실패/크기 초과 시 false.
     /// A missing file must invalidate its previous hash so restoring the

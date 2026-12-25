@@ -152,6 +152,8 @@ pub const DevServer = struct {
     loader_overrides: []const lib.bundler.types.LoaderOverride = &.{},
     /// Options of the build that this server does not decide itself.
     bundle: BundleOptions,
+    /// Nothing that a page gets was read before this time, by the clock that stamps files.
+    started: i96,
     asset_names: []const u8 = "[name]-[hash]",
     asset_inline_limit: u32 = lib.bundler.types.default_asset_inline_limit,
     config_source: ?watch_config.Source = null,
@@ -459,6 +461,7 @@ pub const DevServer = struct {
             .define = options.define,
             .loader_overrides = options.loader_overrides,
             .bundle = options.bundle,
+            .started = std.Io.Timestamp.now(io, .real).toNanoseconds(),
             .asset_names = options.asset_names,
             .asset_inline_limit = options.asset_inline_limit,
             .config_source = options.config_source,

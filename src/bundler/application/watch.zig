@@ -80,7 +80,9 @@ fn conclude(session: anytype, host: anytype, io: std.Io, result: *BundleResult, 
 
 /// Points a set of watched paths at the inputs of the last build.
 ///
-/// A set has contains, add, remove and keyIterator, and
+/// A set has contains, remove and keyIterator, and
+///   add(path, since)         an input. Written at `since` or later it is a change already: the
+///                            build may have read it before, and no event will tell
 ///   addMissing(path)         a name an import did not find, its appearance is a change
 ///   notifyOnRecovery(path)   an input whose return matters although its bytes are the same
 ///   ownedByFolder(path)      it stays although the graph dropped it
@@ -105,7 +107,7 @@ pub fn reconcile(allocator: std.mem.Allocator, set: anytype, entries: []const []
     }
     var inputs = desired.keyIterator();
     while (inputs.next()) |path| {
-        if (!set.contains(path.*)) set.add(path.*);
+        if (!set.contains(path.*)) set.add(path.*, result.started);
     }
     for (result.full_reload_inputs) |path| set.notifyOnRecovery(path);
 }
@@ -220,6 +222,7 @@ test "a watched build publishes, tracks, then notifies, and repeats complete out
 test "watched inputs follow the graph, folders keep their files, and edits are not forgotten" {
     const Set = struct {
         paths: std.StringArrayHashMapUnmanaged(enum { kept, added, missing }) = .empty,
+        since: ?i96 = null,
         recovery: usize = 0,
 
         const Self = @This();
@@ -238,7 +241,8 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
         fn contains(self: *Self, path: []const u8) bool {
             return self.paths.contains(path);
         }
-        fn add(self: *Self, path: []const u8) void {
+        fn add(self: *Self, path: []const u8, since: i96) void {
+            self.since = since;
             self.paths.putNoClobber(t.allocator, path, .added) catch unreachable;
         }
         fn addMissing(self: *Self, path: []const u8) void {
@@ -264,6 +268,7 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
         .module_paths = &modules,
         .missing_inputs = modules[2..],
         .full_reload_inputs = &.{"/package.json"},
+        .started = 7,
     };
     for (0..2) |_| {
         try reconcile(t.allocator, &set, &.{ "/entry.js", "/config.json" }, &result);
@@ -275,4 +280,5 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
         try t.expectEqual(.missing, set.paths.get("/ghost.js").?);
     }
     try t.expectEqual(2, set.recovery);
+    try t.expectEqual(7, set.since);
 }
