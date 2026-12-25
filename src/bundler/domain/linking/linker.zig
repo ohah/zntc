@@ -255,6 +255,10 @@ pub const Linker = struct {
     /// scope hoisting 시 모듈 top-level 변수가 이 이름을 shadowing하면 리네임.
     reserved_globals: std.StringHashMapUnmanaged(void) = .empty,
 
+    /// Variables an ES module file declares to export members of CommonJS modules. No symbol
+    /// stands for them, so their names are chosen here and kept from everything that has one.
+    cjs_member_locals: std.ArrayList(CjsMemberLocal) = .empty,
+
     /// External factory parameters are generated wrapper bindings, not AST
     /// symbols. Keep one planned local name per emitted external and reserve it
     /// so source bindings cannot shadow the parameter.
@@ -631,6 +635,8 @@ pub const Linker = struct {
         self.canonical_names_used.deinit(self.allocator);
         self.rename_table.deinit(self.allocator);
         self.reserved_globals.deinit(self.allocator);
+        self.clearCjsMemberLocals();
+        self.cjs_member_locals.deinit(self.allocator);
         self.external_param_names.deinit(self.allocator);
         self.external_namespaces.deinit(self.allocator);
         for (self.external_param_strings.items) |s| self.allocator.free(s);
@@ -2012,6 +2018,9 @@ pub const Linker = struct {
         // size/warm-rebuild 안정성도 낫다(`computeRenames` 는 매 빌드 실행 → watch 도 커버).
         var wit = self.graph.modulesIterator();
         while (wit.next()) |m| try self.reserveWrapperNames(m);
+        self.clearCjsMemberLocals();
+        var entry_it = self.graph.modulesIterator();
+        while (entry_it.next()) |m| if (m.is_entry_point) try self.reserveCjsMemberLocals(m, &.{});
 
         // UMD/AMD/IIFE wrapper parameters share the factory scope with these
         // generated bindings. Plan them after runtime and module wrapper names
@@ -2028,6 +2037,68 @@ pub const Linker = struct {
         if (m.getInitName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
         if (m.getExportsName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
         if (m.getRequireName(null)) |n| try self.reserved_globals.put(self.allocator, n, {});
+    }
+
+    const CjsMemberLocal = struct { exporter: u32, member: SymbolRef, name: []const u8 };
+
+    fn clearCjsMemberLocals(self: *Linker) void {
+        for (self.cjs_member_locals.items) |local| self.allocator.free(local.name);
+        self.cjs_member_locals.clearRetainingCapacity();
+    }
+
+    /// The variable from which `exporter` publishes a member of a CommonJS module.
+    pub fn cjsMemberLocal(self: *const Linker, exporter: u32, member: SymbolRef) ?[]const u8 {
+        for (self.cjs_member_locals.items) |local| {
+            if (local.exporter == exporter and sameCanonical(local.member, member)) return local.name;
+        }
+        return null;
+    }
+
+    /// Names the variables for the members of CommonJS modules that `exporter` re-exports.
+    /// `occupied` are the names its file imports.
+    fn reserveCjsMemberLocals(self: *Linker, exporter: *const Module, occupied: []const []const u8) !void {
+        if (self.format != .esm) return;
+        var visited: std.AutoArrayHashMapUnmanaged(ModuleIndex, void) = .empty;
+        defer visited.deinit(self.allocator);
+        try visited.put(self.allocator, exporter.index, {});
+        var next: usize = 0;
+        while (next < visited.count()) : (next += 1) {
+            const m = self.graph.getModule(visited.keys()[next]) orelse continue;
+            for (m.export_bindings) |binding| {
+                if (binding.kind == .re_export_star) {
+                    if (resolvedRecordModule(m.import_records, binding.import_record_index)) |source|
+                        try visited.put(self.allocator, @fromBackingInt(source), {});
+                    continue;
+                }
+                if (binding.kind != .re_export) continue;
+                const member = self.resolveExportChain(m.index, binding.exported_name, 0) orelse continue;
+                const owner = self.graph.getModule(member.module_index) orelse continue;
+                if (owner.wrap_kind != .cjs or self.cjsMemberLocal(exporter.index.toU32(), member) != null) continue;
+                // Another chunk already gave it a name that all chunks share.
+                if (self.isCrossChunkConsumer(exporter.index.toU32(), member.module_index.toU32()) and
+                    self.getCrossChunkGlobalName(member.module_index.toU32(), member.export_name) != null) continue;
+                const name = try self.freeMemberName(member.export_name, occupied);
+                {
+                    errdefer self.allocator.free(name);
+                    try self.cjs_member_locals.append(self.allocator, .{ .exporter = exporter.index.toU32(), .member = member, .name = name });
+                }
+                try self.reserved_globals.put(self.allocator, name, {});
+            }
+        }
+    }
+
+    fn freeMemberName(self: *const Linker, member: []const u8, occupied: []const []const u8) ![]const u8 {
+        const public_name = materializedPublicName(member);
+        const base = if (try @import("identifier_name.zig").isBindingName(self.allocator, public_name, isReservedName)) public_name else "_export";
+        var suffix: u32 = 0;
+        while (true) : (suffix += 1) {
+            const name = if (suffix == 0) try self.allocator.dupe(u8, base) else try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base, suffix });
+            const taken = self.reserved_globals.contains(name) or for (occupied) |other| {
+                if (std.mem.eql(u8, other, name)) break true;
+            } else false;
+            if (!taken) return name;
+            self.allocator.free(name);
+        }
     }
 
     /// Discover the graph-level runtime identity before emitted chunks are
@@ -4151,7 +4222,7 @@ pub const Linker = struct {
     /// taken at that point.
     pub fn buildRenameSnapshotAfter(self: *Linker, gpa: std.mem.Allocator, previous: ?*const PreservedRenames) !?PreservedRenames {
         // These names live outside the rename table; there is nothing to restore them from.
-        if (self.external_param_names.count() != 0 or self.external_namespaces.count() != 0) return null;
+        if (self.external_param_names.count() != 0 or self.external_namespaces.count() != 0 or self.cjs_member_locals.items.len != 0) return null;
         var snap: PreservedRenames = .{
             .arena = std.heap.ArenaAllocator.init(gpa),
             .entries = &.{},
@@ -6105,6 +6176,9 @@ pub const Linker = struct {
         if (m.getRequireName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x11, n);
         if (m.getInitName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x12, n);
         if (m.getExportsName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x13, n);
+        for (self.cjs_member_locals.items) |local| {
+            if (local.exporter == m.index.toU32()) h = h *% 31 +% std.hash.Wyhash.hash(0x14, local.name);
+        }
         // 3. export 별: exported_name + 자기 canonical local + 자기 인라인 const 값.
         //    ⚠️ **order-dependent 누산**(`h*31 +% eh`) — export 순서가 소비자의 inline namespace
         //    object 속성 순서(`{a,b}` vs `{b,a}`)를 바꾸므로 재정렬도 감지해야 한다. export_bindings
@@ -6781,7 +6855,9 @@ pub const Linker = struct {
     fn resolveOrCjsFallback(self: *const Linker, source_mod: ModuleIndex, name: []const u8, depth: u32, allow_synthetic: bool) ?SymbolRef {
         if (self.resolveExportChainInner(source_mod, name, depth, allow_synthetic)) |result| return result;
         if (self.graph.getModule(source_mod)) |sm| {
-            if (sm.wrap_kind == .cjs and sm.has_cjs_export_signal) return .{ .module_index = source_mod, .export_name = name };
+            // The default is `module.exports`, which every such module has, an asset as well.
+            if (sm.wrap_kind == .cjs and (sm.has_cjs_export_signal or std.mem.eql(u8, name, "default")))
+                return .{ .module_index = source_mod, .export_name = name };
         }
         return null;
     }
@@ -8286,6 +8362,12 @@ pub const Linker = struct {
         if (needs_esm_runtime) try self.reserveEsmRuntimeName();
         if (needs_to_binary_runtime) try self.reserveToBinaryRuntimeName();
         if ((self.graph.interop_ast_provider != null and self.esm_interop_runtime_names != null) or self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames();
+        self.clearCjsMemberLocals();
+        for (module_indices) |mod_idx| {
+            const m = self.graph.getModule(mod_idx) orelse continue;
+            if (m.is_entry_point or m.dynamic_importers.items.len > 0 or self.graph.preserve_modules)
+                try self.reserveCjsMemberLocals(m, occupied_names);
+        }
 
         // 1. 지정된 모듈의 top-level 심볼 이름 수집
         var name_to_owners: NameToOwnersMap = .empty;

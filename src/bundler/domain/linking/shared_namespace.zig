@@ -237,6 +237,26 @@ fn crossChunkNsMemberName(
     return g;
 }
 
+/// The default export of a CommonJS module is no variable. A namespace reads it from the module.
+fn cjsDefaultMember(self: *const Linker, exp: NsExportPair, owned_values: *std.ArrayListUnmanaged([]const u8)) WrapperNameError!?[]const u8 {
+    const ref = exp.cjs_interop orelse return null;
+    if (!std.mem.eql(u8, ref.export_name, "default")) return null;
+    const module = self.getModule(ref.module_index.toU32()) orelse return null;
+    const require_name = try module.allocRequireName(self.allocator, &self.rename_table);
+    defer self.allocator.free(require_name);
+    const expr = if (module.can_skip_cjs_default_interop)
+        try std.fmt.allocPrint(self.allocator, "{s}()", .{require_name})
+    else
+        try std.fmt.allocPrint(self.allocator, "{s}({s}(){s}).default", .{
+            (try self.currentEsmInteropRuntimeNames()).get(.to_esm),
+            require_name,
+            if (self.cjsInteropIsNodeForCallsite(module)) ", 1" else "",
+        });
+    errdefer self.allocator.free(expr);
+    try owned_values.append(self.allocator, expr);
+    return expr;
+}
+
 pub fn registerNamespaceRewrites(
     self: *const Linker,
     ns_rewrite_list: *std.ArrayList(LinkingMetadata.NsMemberRewrites.Entry),
@@ -462,7 +482,8 @@ pub fn registerNamespaceRewrites(
                 return err;
             };
             break :owned_getter owned;
-        } else (try crossChunkNsMemberName(self, importer_mod_idx, target_mod_idx, exp.exported, owned_rewrite_values)) orelse exp.local;
+        } else (try crossChunkNsMemberName(self, importer_mod_idx, target_mod_idx, exp.exported, owned_rewrite_values)) orelse
+            (try cjsDefaultMember(self, exp, owned_rewrite_values)) orelse exp.local;
         // init 식이 필요한 경로(dev/force_target_init/ESM source)는 그 식에 member_name 을 embed.
         if (try allocNamespaceMemberRewriteValue(self, target_init, target_mod_idx, exp, member_name, &source_init_cache)) |rewrite_value| {
             var owned_by_list = false;
@@ -1360,7 +1381,8 @@ pub fn buildInlineObjectStr(
             // 모듈)로 뿌리내리면 renamed re-export(`max as maximum`)에서 canonical 이 outer 명(`maximum`)
             // 을 못 따라간다(code-review). main 평탄화 경로와 동일하게 target 에서 chain 해석.
             const gmember = (try selectedNamespaceGetter(self, emitter_mod_idx, target_mod_idx, exp)) orelse
-                (try crossChunkNsMemberName(self, emitter_mod_idx, target_mod_idx, exp.exported, &owned_member_exprs)) orelse exp.local;
+                (try crossChunkNsMemberName(self, emitter_mod_idx, target_mod_idx, exp.exported, &owned_member_exprs)) orelse
+                (try cjsDefaultMember(self, exp, &owned_member_exprs)) orelse exp.local;
             if (try allocNamespaceGetterValue(self, exp, gmember)) |value| {
                 defer self.allocator.free(value);
                 try buf.appendSlice(self.allocator, value);

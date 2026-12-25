@@ -146,8 +146,8 @@ pub fn planBundleInterop(graph: *ModuleGraph, linker: *Linker, format: @import("
                 break;
             }
         }
-        const module_needs = module_wrapped or moduleNeedsToEsmInterop(module, graph, linker) or
-            moduleReExportsCjsDefaultNeedsToEsm(module, graph, linker) or live_dynamic or
+        const module_needs = module_wrapped or try moduleNeedsToEsmInterop(graph.allocator, module, graph, linker) or
+            try moduleReExportsCjsDefaultNeedsToEsm(graph.allocator, module, graph, linker) or live_dynamic or
             try asyncReadyMarkerCandidate(graph, module);
         const descriptor = try splitDescriptorCandidate(graph, module, format, mode);
         if (!module_needs and !descriptor) continue;
@@ -186,12 +186,12 @@ pub fn emitBundleRuntimeHelpers(
             needs_to_esm_runtime = true;
             needs_cjs_descriptor_runtime = true;
         }
-        if (moduleNeedsToEsmInterop(m, graph, linker)) needs_to_esm_runtime = true;
+        if (try moduleNeedsToEsmInterop(allocator, m, graph, linker)) needs_to_esm_runtime = true;
         // (#4120) entry 가 `export { default } from './cjs'`(non can_skip)면 buildFinalExports 가
         // `var _default = __toESM(require_X()).default` 를 materialize 한다 — default 를 import 하는
         // consumer 가 없어 moduleNeedsToEsmInterop(import_bindings 만 스캔)이 못 잡는다(단일번들에서
         // `__toESM is not defined` ReferenceError). emitChunkRuntimeHelpers 와 동일 검사 추가.
-        if (moduleReExportsCjsDefaultNeedsToEsm(m, graph, linker)) needs_to_esm_runtime = true;
+        if (try moduleReExportsCjsDefaultNeedsToEsm(allocator, m, graph, linker)) needs_to_esm_runtime = true;
         // (#4510) 인라인된 CJS 동적 import → `__toESM(require_x())` 로 재작성(rewriteDynamicImports*).
         // 단일 번들은 모든 모듈이 같은 파일이라 항상 인라인 대상.
         if (graph.inline_dynamic_imports and moduleInlinesDynamicCjsImport(m, graph, alwaysSameUnit, undefined)) {
@@ -370,7 +370,7 @@ fn namespaceTargetHasCjsStar(target: *const Module, graph: *const ModuleGraph) b
     return false;
 }
 
-fn moduleNeedsToEsmInterop(module: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) bool {
+fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) !bool {
     for (module.import_bindings) |ib| {
         if (ib.import_record_index >= module.import_records.len) continue;
         if (graph.interop_ast_provider != null) {
@@ -392,6 +392,8 @@ fn moduleNeedsToEsmInterop(module: *const Module, graph: *const ModuleGraph, lin
             // (#3975) 혼합/다중/inner: per-module preamble 이 `__copyProps(ns, require())`
             // (+ inner 는 __toESM) 를 emit → 헬퍼 필요.
             if (namespaceTargetHasCjsStar(target, graph)) return true;
+            // The getters of the namespace object read the defaults that the target re-exports.
+            if (graph.preserve_modules and try moduleReExportsCjsDefaultNeedsToEsm(allocator, target, graph, linker)) return true;
             continue;
         }
 
@@ -439,19 +441,33 @@ fn cjsCrossChunkDefaultNeedsToEsm(m: *const Module, linker: ?*const Linker) bool
 /// default 가 __toESM interop 을 거쳐야 하면 true. entry/dynamic 청크의 buildFinalExports 가
 /// `var _default = __toESM(require_X()).default` 를 materialize 하므로 __toESM 헬퍼가 필요하다.
 /// named re-export 는 `require_X().m`(헬퍼 불요), `module.exports = X` shape(can_skip)는 direct 라 제외.
-fn moduleReExportsCjsDefaultNeedsToEsm(m: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) bool {
+fn moduleReExportsCjsDefaultNeedsToEsm(allocator: std.mem.Allocator, m: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) !bool {
     const l = linker orelse return false;
-    for (m.export_bindings) |eb| {
-        if (eb.kind != .re_export) continue;
-        if (graph.interop_ast_provider != null) {
-            if (l.reachability) |shaker| if (!shaker.isExportUsed(m.index.toU32(), eb.exported_name)) continue;
+    var sources: std.AutoArrayHashMapUnmanaged(ModuleIndex, void) = .empty;
+    defer sources.deinit(allocator);
+    try sources.put(allocator, m.index, {});
+    var next: usize = 0;
+    while (next < sources.count()) : (next += 1) {
+        const source = graph.getModule(sources.keys()[next]) orelse continue;
+        for (source.export_bindings) |eb| {
+            // A preserved file prints the names of `export *` itself, and their owner is another file.
+            if (eb.kind == .re_export_star and graph.preserve_modules) {
+                const record = eb.import_record_index orelse continue;
+                if (record < source.import_records.len and !source.import_records[record].resolved.isNone())
+                    try sources.put(allocator, source.import_records[record].resolved, {});
+                continue;
+            }
+            if (eb.kind != .re_export) continue;
+            if (graph.interop_ast_provider != null) {
+                if (l.reachability) |shaker| if (!shaker.isExportUsed(source.index.toU32(), eb.exported_name)) continue;
+            }
+            const canon = l.resolveExportChain(source.index, eb.exported_name, 0) orelse continue;
+            if (!std.mem.eql(u8, canon.export_name, "default")) continue;
+            const cm = graph.getModule(canon.module_index) orelse continue;
+            if (cm.wrap_kind != .cjs) continue;
+            if (cm.can_skip_cjs_default_interop) continue;
+            return true;
         }
-        const canon = l.resolveExportChain(m.index, eb.exported_name, 0) orelse continue;
-        if (!std.mem.eql(u8, canon.export_name, "default")) continue;
-        const cm = graph.getModule(canon.module_index) orelse continue;
-        if (cm.wrap_kind != .cjs) continue;
-        if (cm.can_skip_cjs_default_interop) continue;
-        return true;
     }
     return false;
 }
@@ -564,7 +580,7 @@ pub fn emitChunkRuntimeHelpers(
             (!options.preserve_modules and options.format != .esm and chunk.kind == .entry_point and
                 chunk.kind.entry_point.module == m.index and m.wrap_kind == .none and
                 try hasNamedOutput(graph, m, options.output_exports))) needs_to_esm_runtime = true;
-        if (moduleNeedsToEsmInterop(m, graph, linker)) needs_to_esm_runtime = true;
+        if (try moduleNeedsToEsmInterop(allocator, m, graph, linker)) needs_to_esm_runtime = true;
         for (m.import_records) |record| {
             if (Module.esmRecordWrapperUse(record.kind) != .init_and_namespace or record.resolved.isNone()) continue;
             const target = graph.getModule(record.resolved) orelse continue;
@@ -578,7 +594,7 @@ pub fn emitChunkRuntimeHelpers(
         // (#4120) entry/dynamic 청크: CJS default 를 ESM re-export(`export { default } from cjs`)하는
         // 모듈은 buildFinalExports 가 `var _default = __toESM(require_X()).default` 를 materialize →
         // 이 청크에 __toESM 필요. named 는 require_X().m(헬퍼 불요), can_skip shape 는 direct 라 제외.
-        if (moduleReExportsCjsDefaultNeedsToEsm(m, graph, linker)) needs_to_esm_runtime = true;
+        if (try moduleReExportsCjsDefaultNeedsToEsm(allocator, m, graph, linker)) needs_to_esm_runtime = true;
         // (#4510) 같은 청크 안 CJS 를 동적 import → `__toESM(require_x())` 로 재작성(same_chunk 분기).
         if (moduleInlinesDynamicCjsImport(m, graph, chunkContainsModule, chunk)) needs_to_esm_runtime = true;
         // (#4524) preserve-modules: **다른 파일**의 CJS 를 동적 import 하면 소비자가

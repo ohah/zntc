@@ -2431,9 +2431,17 @@ pub fn buildFinalExports(
                 const expr = try self.cjsInteropAccessExpr(self.allocator, cjs_mod, canon.export_name, self.minify_whitespace);
                 if (self.format == .esm) {
                     defer self.allocator.free(expr);
-                    // syn = 안전 식별자(default→`_default`, named→멤버명). 같은 청크라 cross-chunk
-                    // import 와 충돌 없음(그 경로는 위 분기). materialize 를 export 문 앞에 깐다.
-                    const syn = self.resolveToLocalName(canon) orelse continue;
+                    // materialize 를 export 문 앞에 깐다. 같은 멤버를 두 이름으로 내보내면 변수는 하나다.
+                    if (self.cjsMemberLocal(module_index, canon)) |name| {
+                        const declared = for (entries.items) |entry| {
+                            if (entry.materialize != null and std.mem.eql(u8, entry.local, name)) break true;
+                        } else false;
+                        if (declared) {
+                            entries.appendAssumeCapacity(.{ .local = name, .exported = p.exported, .materialize = "" });
+                            continue;
+                        }
+                    }
+                    const syn = self.cjsMemberLocal(module_index, canon) orelse self.resolveToLocalName(canon) orelse continue;
                     const stmt = try std.fmt.allocPrint(self.allocator, "var {s} = {s};\n", .{ syn, expr });
                     try owned_strings.append(self.allocator, stmt);
                     entries.appendAssumeCapacity(.{ .local = syn, .exported = p.exported, .materialize = stmt });
