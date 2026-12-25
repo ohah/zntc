@@ -249,6 +249,77 @@ test "resolve: bare specifier with main field" {
     try std.testing.expect(pathEndsWith(result.path, "my-lib/lib/index.js"));
 }
 
+test "resolve: a field of package.json may name a folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { package: []const u8, json: []const u8, files: []const []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .package = "plain", .json = "{\"main\":\"lib\"}", .files = &.{"lib/index.js"}, .expected = "plain/lib/index.js" },
+        .{ .package = "dot", .json = "{\"main\":\"./lib\"}", .files = &.{"lib/index.json"}, .expected = "dot/lib/index.json" },
+        .{ .package = "slash", .json = "{\"main\":\"lib/\"}", .files = &.{"lib/index.js"}, .expected = "slash/lib/index.js" },
+        .{ .package = "own", .json = "{\"main\":\".\"}", .files = &.{"index.js"}, .expected = "own/index.js" },
+        // A file with that name comes first, also with an extension.
+        .{ .package = "file", .json = "{\"main\":\"lib\"}", .files = &.{ "lib.js", "lib/index.js" }, .expected = "file/lib.js" },
+        // Without an index in the folder it is the one of the package.
+        .{ .package = "empty", .json = "{\"main\":\"lib\"}", .files = &.{ "lib/other.js", "index.js" }, .expected = "empty/index.js" },
+        .{ .package = "module", .json = "{\"module\":\"es\",\"main\":\"lib\"}", .files = &.{ "es/index.js", "lib/index.js" }, .expected = "module/es/index.js" },
+    };
+    for (cases) |case| {
+        const dir = try std.fs.path.join(std.testing.allocator, &.{ "node_modules", case.package });
+        defer std.testing.allocator.free(dir);
+        const json = try std.fs.path.join(std.testing.allocator, &.{ dir, "package.json" });
+        defer std.testing.allocator.free(json);
+        try writeFile(tmp.dir, json, case.json);
+        for (case.files) |name| {
+            const path = try std.fs.path.join(std.testing.allocator, &.{ dir, name });
+            defer std.testing.allocator.free(path);
+            try createFile(tmp.dir, path);
+        }
+    }
+    // The folder is no package of its own.
+    try writeFile(tmp.dir, "node_modules/plain/lib/package.json", "{\"main\":\"other.js\"}");
+    try createFile(tmp.dir, "node_modules/plain/lib/other.js");
+
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
+    cache.io = std.testing.io;
+    defer cache.deinit();
+    for ([_]?*DirEntryCache{ null, &cache }) |dir_cache| {
+        for ([_][]const []const u8{ &.{}, &.{ "browser", "module", "main" } }) |fields| {
+            var resolver = Resolver.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
+            resolver.dir_cache = dir_cache;
+            resolver.main_fields = fields;
+            for (cases) |case| {
+                const result = try resolver.resolve(std.testing.io, root, case.package);
+                defer std.testing.allocator.free(result.path);
+                try std.testing.expect(pathEndsWith(result.path, case.expected));
+                try std.testing.expectEqual(std.mem.eql(u8, case.package, "module"), result.is_module_field);
+            }
+        }
+    }
+}
+
+test "resolve: a linked package may name its own folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "store/pkg/package.json", "{\"main\":\".\"}");
+    try createFile(tmp.dir, "store/pkg/index.js");
+    try tmp.dir.createDirPath(std.testing.io, "node_modules");
+    try tmp.dir.symLink(std.testing.io, "../store/pkg", "node_modules/pkg", .{ .is_directory = true });
+
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
+    cache.io = std.testing.io;
+    defer cache.deinit();
+    var resolver = Resolver.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
+    resolver.dir_cache = &cache;
+    const result = try resolver.resolve(std.testing.io, root, "pkg");
+    defer std.testing.allocator.free(result.path);
+    try std.testing.expect(pathEndsWith(result.path, "pkg/index.js"));
+}
+
 test "resolve: bare specifier with module field" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

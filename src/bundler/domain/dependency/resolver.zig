@@ -1220,7 +1220,10 @@ pub const Resolver = struct {
         // 디렉토리 내 package.json의 main/module 필드 확인 (서브패스 package.json 패턴)
         // 예: fp-ts/function/package.json → { "main": "../lib/function.js", "module": "../es6/function.js" }
         if (try self.tryDirectoryPackageJson(path)) |result| return result;
+        return self.tryIndexFiles(path);
+    }
 
+    fn tryIndexFiles(self: *Resolver, path: []const u8) ResolveError!?ResolveResult {
         const extensions = if (self.custom_extensions.len > 0) self.custom_extensions else default_extensions;
         // `index<ext>` 후보는 짧으니 stack 버퍼에서 조립 → dir_cache 멤버십만 확인,
         // hit 일 때만 full path 를 1회 alloc (cf. tryExtensions).
@@ -1290,42 +1293,47 @@ pub const Resolver = struct {
         if (self.main_fields.len > 0) {
             const obj = parsed.parsed.value.object;
             for (self.main_fields) |field| {
-                if (pkg_json.getStr(obj, field)) |value| {
-                    const abs_path = std.fs.path.resolve(self.allocator, &.{ base_dir, value }) catch
-                        return error.OutOfMemory;
-                    defer self.allocator.free(abs_path);
-                    if (self.fileExists(abs_path)) {
-                        var result = (try self.makeResult(abs_path)) orelse return null;
-                        result.is_module_field = std.mem.eql(u8, field, "module");
-                        return result;
-                    }
-                    if (try self.tryExtensions(abs_path)) |result| return result;
-                    try self.noteMissing(abs_path);
+                const value = pkg_json.getStr(obj, field) orelse continue;
+                if (try self.tryEntryPath(base_dir, value)) |found| {
+                    var result = found;
+                    result.is_module_field = std.mem.eql(u8, field, "module");
+                    return result;
                 }
             }
         } else {
             const pkg = &parsed.pkg;
             if (pkg.module) |mod| {
-                const abs_path = std.fs.path.resolve(self.allocator, &.{ base_dir, mod }) catch
-                    return error.OutOfMemory;
-                defer self.allocator.free(abs_path);
-                if (self.fileExists(abs_path)) {
-                    var result = (try self.makeResult(abs_path)) orelse return null;
+                if (try self.tryEntryPath(base_dir, mod)) |found| {
+                    var result = found;
                     result.is_module_field = true;
                     return result;
                 }
-                try self.noteMissing(abs_path);
             }
             if (pkg.main) |main| {
-                const abs_path = std.fs.path.resolve(self.allocator, &.{ base_dir, main }) catch
-                    return error.OutOfMemory;
-                defer self.allocator.free(abs_path);
-                if (self.fileExists(abs_path)) return self.makeResult(abs_path);
-                if (try self.tryExtensions(abs_path)) |result| return result;
-                try self.noteMissing(abs_path);
+                if (try self.tryEntryPath(base_dir, main)) |result| return result;
             }
         }
 
+        return null;
+    }
+
+    /// What a field of package.json names: a file, with or without its extension, or a folder with an
+    /// index file. As in Node, a package.json in that folder counts for nothing.
+    fn tryEntryPath(self: *Resolver, base_dir: []const u8, value: []const u8) ResolveError!?ResolveResult {
+        const path = std.fs.path.resolve(self.allocator, &.{ base_dir, value }) catch return error.OutOfMemory;
+        defer self.allocator.free(path);
+        const is_file = self.fileExists(path);
+        const is_dir = self.dirExists(path) and (!is_file or blk: {
+            // The listing of a folder has a link as both, because it does not say where that leads.
+            const stat = self.filesystem.statFile(self.io, path) catch break :blk false;
+            break :blk stat.is_dir;
+        });
+        if (is_file and !is_dir) return self.makeResult(path);
+        if (try self.tryExtensions(path)) |result| return result;
+        if (is_dir) {
+            if (try self.tryIndexFiles(path)) |result| return result;
+        }
+        try self.noteMissing(path);
         return null;
     }
 
