@@ -1570,7 +1570,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                                 &nested_bindings_cache,
                                                 holder_reservations,
                                                 nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name),
-                                                false,
+                                                true,
                                                 module_index,
                                                 @intCast(import_sym_id),
                                                 @backingInt(src),
