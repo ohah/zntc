@@ -1718,6 +1718,27 @@ test "tagged template: no-substitution after expression statement" {
     try std.testing.expectEqualStrings("1;foo`hello`;", r.output);
 }
 
+test "ES2015: tagged template with any number of values" {
+    const gpa = std.testing.allocator;
+    for (0..30) |count| {
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(gpa);
+        var call: std.ArrayList(u8) = .empty;
+        defer call.deinit(gpa);
+        try source.appendSlice(gpa, "foo`");
+        try call.appendSlice(gpa, "foo(_templateObject()");
+        for (0..count) |i| {
+            try source.print(gpa, "${{a{d}}}", .{i});
+            try call.print(gpa, ",a{d}", .{i});
+        }
+        try source.appendSlice(gpa, "`;");
+        try call.appendSlice(gpa, ");");
+        var r = try e2eTarget(gpa, source.items, .es5);
+        defer r.deinit();
+        try std.testing.expect(std.mem.endsWith(u8, r.output, call.items));
+    }
+}
+
 // --- ES2015: shorthand property ---
 
 test "ES2015: shorthand property expansion" {

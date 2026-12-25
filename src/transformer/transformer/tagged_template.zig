@@ -139,10 +139,6 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
     }
     const expr_count = self.scratch.items.len - expr_start;
 
-    const cooked_slice = self.scratch.items[scratch_base .. scratch_base + cooked_count];
-    const raw_slice = self.scratch.items[raw_start .. raw_start + raw_count];
-    const expr_slice = self.scratch.items[expr_start .. expr_start + expr_count];
-
     // --- _templateObject 함수명 생성 ---
     const program_scope = if (self.semantic_edit_enabled) self.programScope() else .none;
     const dynamic_scope = if (program_scope.isNone()) self.current_scope else program_scope;
@@ -156,7 +152,7 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
         try es_helpers.uniqueSyntheticNameAvoidingDynamicEval(self, fn_prefix, &self.tagged_template_counter, dynamic_scope);
 
     // --- cooked 배열 노드 ---
-    const cooked_list = try self.ast.addNodeList(cooked_slice);
+    const cooked_list = try self.ast.addNodeList(self.scratch.items[scratch_base..][0..cooked_count]);
     const cooked_arr = try self.ast.addNode(.{
         .tag = .array_expression,
         .span = span,
@@ -170,7 +166,7 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
     call_args[0] = cooked_arr;
 
     if (has_escape) {
-        const raw_list = try self.ast.addNodeList(raw_slice);
+        const raw_list = try self.ast.addNodeList(self.scratch.items[raw_start..][0..raw_count]);
         const raw_arr = try self.ast.addNode(.{
             .tag = .array_expression,
             .span = span,
@@ -302,10 +298,9 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
     // tag(_templateObject(), expr1, expr2, ...)
     // scratch에서 최종 인자 목록 구성 (기존 cooked/raw/expr 뒤에 append)
     const final_start = self.scratch.items.len;
-    try self.scratch.append(self.allocator, tmpl_call);
-    for (expr_slice) |expr| {
-        try self.scratch.append(self.allocator, expr);
-    }
+    try self.scratch.ensureUnusedCapacity(self.allocator, expr_count + 1);
+    self.scratch.appendAssumeCapacity(tmpl_call);
+    self.scratch.appendSliceAssumeCapacity(self.scratch.items[expr_start..][0..expr_count]);
     const final_args = try self.ast.addNodeList(self.scratch.items[final_start..]);
     const final_call_extra = try self.ast.addExtras(&.{
         @backingInt(new_tag), final_args.start, final_args.len, 0,
