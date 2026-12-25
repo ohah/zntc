@@ -75,40 +75,44 @@ export interface MetroHmrAdapter {
   /**
    * Initial connection 직후 송출 — `update-start{isInitialUpdate:true}` →
    * `update-done` sequence. RN runtime 의 'Refreshing...' 배너 회피용. caller
-   * 가 새 client connection 후 한 번 호출.
+   * 가 새 client connection 후 한 번 호출. update-start 는 오류 화면을 지우므로 이미
+   * 연결된 앱에는 보내지 않는다.
+   *
+   * 여기와 아래 함수들은 `accepts` 를 주면 그것이 true 를 돌려준 client 에게만 보낸다.
    */
-  sendInitialGreeting(): void;
+  sendInitialGreeting(accepts?: AcceptsClient): void;
   /** Module delta 송출. caller 가 revisionId 따라 modules 배열 구성. */
-  sendUpdate(modules: readonly HmrRnUpdateModule[]): void;
+  sendUpdate(modules: readonly HmrRnUpdateModule[], accepts?: AcceptsClient): void;
   /** RN runtime 의 `__zntc_reload()` 또는 `location.reload()` 호출. */
-  sendReload(): void;
+  sendReload(accepts?: AcceptsClient): void;
   /** RN runtime 이 문법 오류 화면을 띄운다. 다음 update 가 화면을 닫는다. */
-  sendError(message: string): void;
+  sendError(message: string, accepts?: AcceptsClient): void;
 }
+
+export type AcceptsClient = (client: object) => boolean;
 
 export function createMetroHmrAdapter(): MetroHmrAdapter {
   const channel = createHmrChannel();
 
   return {
     channel,
-    sendInitialGreeting() {
-      channel.broadcast({ type: HMR_RN_MSG.UpdateStart, isInitialUpdate: true });
-      channel.broadcast({ type: HMR_RN_MSG.UpdateDone });
+    sendInitialGreeting(accepts) {
+      channel.broadcast({ type: HMR_RN_MSG.UpdateStart, isInitialUpdate: true }, accepts);
+      channel.broadcast({ type: HMR_RN_MSG.UpdateDone }, accepts);
     },
-    sendUpdate(modules) {
-      channel.broadcast({ type: HMR_RN_MSG.UpdateStart });
-      channel.broadcast({ type: HMR_RN_MSG.Update, modules: [...modules] });
-      channel.broadcast({ type: HMR_RN_MSG.UpdateDone });
+    sendUpdate(modules, accepts) {
+      channel.broadcast({ type: HMR_RN_MSG.UpdateStart }, accepts);
+      channel.broadcast({ type: HMR_RN_MSG.Update, modules: [...modules] }, accepts);
+      channel.broadcast({ type: HMR_RN_MSG.UpdateDone }, accepts);
     },
-    sendReload() {
-      channel.broadcast({ type: HMR_RN_MSG.Reload });
+    sendReload(accepts) {
+      channel.broadcast({ type: HMR_RN_MSG.Reload }, accepts);
     },
-    sendError(message) {
-      channel.broadcast({
-        type: HMR_RN_MSG.Error,
-        message,
-        body: formatBuildError(message),
-      });
+    sendError(message, accepts) {
+      channel.broadcast(
+        { type: HMR_RN_MSG.Error, message, body: formatBuildError(message) },
+        accepts,
+      );
     },
   };
 }

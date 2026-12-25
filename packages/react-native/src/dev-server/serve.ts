@@ -111,6 +111,7 @@ export async function serveRn(
   // A platform is also started by its first request, long after the server came up.
   const platforms = createPlatformStateRegistry(options, {
     onReady(state, event) {
+      hmrBridge?.callbacks.onReady?.(state, event);
       if (extras.silent) return;
       if (state.buildError) {
         logBundle('failed', state.platform, options.bundle.entry, state.buildError);

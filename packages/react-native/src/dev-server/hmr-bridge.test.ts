@@ -216,6 +216,118 @@ describe('createHmrBridge — onRebuild', () => {
   });
 });
 
+describe('createHmrBridge — clients of two platforms', () => {
+  const connected = (platform: string) => JSON.stringify({ type: 'hmr:connected', platform });
+
+  /** The types of the messages in the text frames that the server wrote. */
+  function received(socket: MockSocket): string[] {
+    const bytes = Buffer.concat(socket.written.splice(0));
+    const types: string[] = [];
+    for (let at = 0; at < bytes.length; ) {
+      const short = bytes[at + 1]!;
+      const [start, length] = short < 126 ? [at + 2, short] : [at + 4, bytes.readUInt16BE(at + 2)];
+      types.push(JSON.parse(bytes.toString('utf8', start, start + length)).type);
+      at = start + length;
+    }
+    return types;
+  }
+
+  function setup() {
+    const bridge = createHmrBridge({ path: '/hot', silent: true });
+    const sockets = { ios: new MockSocket(), android: new MockSocket(), unnamed: new MockSocket() };
+    const texts = { ios: [] as string[], android: [] as string[] };
+    for (const [name, socket] of Object.entries(sockets)) {
+      bridge.acceptUpgrade(fakeUpgradeRequest(), socket as unknown as Socket);
+      if (name !== 'unnamed') socket.emit('data', clientTextFrame(connected(name)));
+    }
+    for (const name of ['ios', 'android'] as const) {
+      const client = { send: (text: string) => texts[name].push(JSON.parse(text).type) };
+      bridge.acceptBun(client);
+      bridge.handleBunMessage(client, connected(name));
+    }
+    const read = () => ({
+      ios: [received(sockets.ios), texts.ios.splice(0)],
+      android: [received(sockets.android), texts.android.splice(0)],
+      unnamed: received(sockets.unnamed),
+    });
+    for (const socket of Object.values(sockets)) socket.written.length = 0;
+    texts.ios.length = texts.android.length = 0;
+    return { bridge, read };
+  }
+
+  test.each([
+    [
+      'an update',
+      { updates: [{ id: 'a.js', code: 'x'.repeat(200) }] },
+      ['hmr:update-start', 'hmr:update', 'hmr:update-done'],
+    ],
+    ['a reload', { graphChanged: true }, ['hmr:reload']],
+    ['a failed build', { success: false, error: 'bad' }, ['hmr:error']],
+    [
+      'an unresolved import',
+      { graphChanged: true, errors: [{ message: 'missing' }] },
+      ['hmr:reload', 'hmr:error'],
+    ],
+  ])('%s only goes to the platform it was built for', (_name, change, sent) => {
+    const { bridge, read } = setup();
+    bridge.callbacks.onRebuild!(fakeState('android'), rebuild(change as never));
+    expect(read()).toEqual({ ios: [[], []], android: [sent, sent], unnamed: sent });
+    bridge.callbacks.onRebuild!(fakeState('ios'), rebuild(change as never));
+    expect(read()).toEqual({ ios: [sent, sent], android: [[], []], unnamed: sent });
+  });
+
+  test('undoing a mistake closes the error screen of its platform only', () => {
+    const { bridge, read } = setup();
+    const empty = ['hmr:update-start', 'hmr:update', 'hmr:update-done'];
+    const failed = rebuild({ success: false, error: 'bad' } as never);
+    bridge.callbacks.onRebuild!(fakeState('android'), failed);
+    read();
+    bridge.callbacks.onRebuild!(fakeState('ios'), rebuild());
+    expect(read()).toEqual({ ios: [[], []], android: [[], []], unnamed: [] });
+    bridge.callbacks.onRebuild!(fakeState('android'), rebuild());
+    expect(read()).toEqual({ ios: [[], []], android: [empty, empty], unnamed: empty });
+  });
+
+  test('an app that connects later gets the current error of its platform', () => {
+    const { bridge, read } = setup();
+    /** The messages after the greeting. */
+    const join = (platform: string) => {
+      const messages: Array<{ type: string; message?: string }> = [];
+      const client = { send: (text: string) => void messages.push(JSON.parse(text)) };
+      bridge.acceptBun(client);
+      messages.length = 0;
+      bridge.handleBunMessage(client, connected(platform));
+      return messages.map((message) => [message.type, message.message]);
+    };
+    expect(join('android')).toEqual([]);
+
+    // The first build of a platform can fail too, or miss an import.
+    const android = { ...fakeState('android'), buildError: 'first' };
+    bridge.callbacks.onReady!(android, { files: 1, bytes: 0 });
+    bridge.callbacks.onReady!(fakeState('ios'), { files: 1, bytes: 1 });
+    expect(join('android')).toEqual([['hmr:error', 'first']]);
+    expect(join('ios')).toEqual([]);
+
+    const missing = { files: 1, bytes: 1, errors: [{ message: 'missing' }] };
+    bridge.callbacks.onReady!(fakeState('ios'), missing as never);
+    expect(join('ios')).toEqual([['hmr:error', 'missing']]);
+
+    const failed = rebuild({ success: false, error: 'second' } as never);
+    bridge.callbacks.onRebuild!(fakeState('android'), failed);
+    expect(join('android')).toEqual([['hmr:error', 'second']]);
+
+    // Neither the message to one app nor its greeting reaches the others: the start of an
+    // update takes their error screen away.
+    read();
+    join('android');
+    expect(read()).toEqual({ ios: [[], []], android: [[], []], unnamed: [] });
+
+    bridge.callbacks.onRebuild!(fakeState('android'), rebuild());
+    expect(join('android')).toEqual([]);
+    expect(join('ios')).toEqual([['hmr:error', 'missing']]);
+  });
+});
+
 describe('createHmrBridge — acceptUpgrade', () => {
   test('acceptUpgrade 호출 → channel.accept + initial greeting', () => {
     const bridge = createHmrBridge({ path: '/hot' });

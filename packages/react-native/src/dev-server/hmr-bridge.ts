@@ -9,11 +9,20 @@
 import type { IncomingMessage } from 'node:http';
 import type { Socket } from 'node:net';
 
-import { eventErrors, formatErrors, type WatchRebuildEvent } from '@zntc/core';
+import {
+  eventErrors,
+  formatErrors,
+  type WatchReadyEvent,
+  type WatchRebuildEvent,
+} from '@zntc/core';
 
 import type { BunHmrClient } from '@zntc/server';
 
-import { createMetroHmrAdapter, type MetroHmrAdapter } from '../metro-hmr-adapter.ts';
+import {
+  type AcceptsClient,
+  createMetroHmrAdapter,
+  type MetroHmrAdapter,
+} from '../metro-hmr-adapter.ts';
 import { colors, formatLogBadge, logError, logInfo } from './logger.ts';
 import type { PlatformState, PlatformStateCallbacks } from './platform-state.ts';
 
@@ -60,32 +69,80 @@ function annotateUpdates(
   });
 }
 
-function buildOnRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean } = {}) {
-  const publish = publishRebuild(adapter, opts);
-  const broken = new WeakSet<PlatformState>();
+/** 연결된 앱들의 platform 과, 지금 각 platform 의 빌드에 있는 오류. */
+class PlatformClients {
+  private readonly platforms = new WeakMap<object, string>();
+  private readonly errors = new Map<string, string>();
+
+  constructor(private readonly adapter: MetroHmrAdapter) {}
+
+  /**
+   * 앱이 자기 platform 을 알렸으면 그 platform 의 메시지만 받는다. 다른 platform 의
+   * 번들에는 같은 id 의 모듈이라도 다른 파일(`x.android.js`)이 들어 있다.
+   */
+  of(platform: string): AcceptsClient {
+    return (client) => (this.platforms.get(client) ?? platform) === platform;
+  }
+
+  /** 오류가 난 뒤에 연결한 앱도 지금 있는 오류를 받는다. */
+  join(client: object, platform: string): void {
+    this.platforms.set(client, platform);
+    const error = this.errors.get(platform);
+    if (error !== undefined) this.adapter.sendError(error, (other) => other === client);
+  }
+
+  fail(platform: string, error: string): void {
+    this.errors.set(platform, error);
+    this.adapter.sendError(error, this.of(platform));
+  }
+
+  /** 고친 오류가 있었으면 true. */
+  repair(platform: string): boolean {
+    return this.errors.delete(platform);
+  }
+}
+
+function buildOnRebuild(
+  adapter: MetroHmrAdapter,
+  clients: PlatformClients,
+  opts: { silent?: boolean } = {},
+) {
+  const publish = publishRebuild(adapter, clients, opts);
   return (state: PlatformState, event: WatchRebuildEvent): void => {
     publish(state, event);
     const clean = event.success && !event.errors?.length;
     // Undoing the mistake changes no code, but the error screen is still up.
-    if (clean && broken.delete(state) && !event.graphChanged && !event.updates?.length) {
-      adapter.sendUpdate([]);
+    if (clean && clients.repair(state.platform) && !event.graphChanged && !event.updates?.length) {
+      adapter.sendUpdate([], clients.of(state.platform));
     }
-    if (!clean) broken.add(state);
     // A bundle with an unresolved import is still published. The import only fails
     // where it runs, so say what is wrong after the app has taken the new code.
     if (event.success && event.errors?.length) {
       const errMsg = formatErrors(event.errors);
-      adapter.sendError(errMsg);
+      clients.fail(state.platform, errMsg);
       if (!opts.silent) logError(`Build error [${state.platform}]: ${errMsg}`);
     }
   };
 }
 
-function publishRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean }) {
+/** The first build of a platform. The server prints its result. */
+function buildOnReady(clients: PlatformClients) {
+  return (state: PlatformState, event: WatchReadyEvent): void => {
+    const error = state.buildError ?? (event.errors?.length ? formatErrors(event.errors) : null);
+    if (error !== null) clients.fail(state.platform, error);
+  };
+}
+
+function publishRebuild(
+  adapter: MetroHmrAdapter,
+  clients: PlatformClients,
+  opts: { silent?: boolean },
+) {
   return (state: PlatformState, event: WatchRebuildEvent): void => {
+    const accepts = clients.of(state.platform);
     if (!event.success) {
       const errMsg = state.buildError ?? formatErrors(eventErrors(event));
-      adapter.sendError(errMsg);
+      clients.fail(state.platform, errMsg);
       if (!opts.silent) logError(`Build failed [${state.platform}]: ${errMsg}`);
       return;
     }
@@ -94,7 +151,7 @@ function publishRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean }) {
       (event as unknown as { phaseDurations?: { total?: number } }).phaseDurations?.total ??
       Date.now() - state.lastRebuildTime;
     if (event.graphChanged) {
-      adapter.sendReload();
+      adapter.sendReload(accepts);
       if (!opts.silent) {
         logInfo(
           `Graph changed ${colors.dim}[${state.platform}] (${changedCount} files, ${ms}ms)${colors.reset}, full reload`,
@@ -107,7 +164,7 @@ function publishRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean }) {
         event.updates as ReadonlyArray<{ id: string; code: string }>,
         state.platform,
       );
-      adapter.sendUpdate(annotated);
+      adapter.sendUpdate(annotated, accepts);
       if (!opts.silent) {
         // ZNTC_PROFILE 활성 시에만 phase breakdown(det/grph/lnk/...) 노출. 일반 dev 출력은
         // 간결하게 유지하고, 성능 진단 시 ZNTC_PROFILE=all 로 띄우면 단계별 ms 를 함께 본다.
@@ -134,20 +191,29 @@ function publishRebuild(adapter: MetroHmrAdapter, opts: { silent?: boolean }) {
 }
 
 /**
- * RN client 메시지 처리 — `register-entrypoints` ACK + `log` forwarding (RN runtime
- * 의 console.log → dev server 터미널). `getLogsEnabled` false 시 출력 skip.
+ * RN client 메시지 처리 — `hmr:connected` 의 platform 기록 + `register-entrypoints` ACK +
+ * `log` forwarding (RN runtime 의 console.log → dev server 터미널). `getLogsEnabled`
+ * false 시 출력 skip.
  */
-function buildIncomingHandler(adapter: MetroHmrAdapter, getLogsEnabled: () => boolean) {
+function buildIncomingHandler(
+  adapter: MetroHmrAdapter,
+  clients: PlatformClients,
+  getLogsEnabled: () => boolean,
+) {
   // reply 는 channel 이 주입 — Node 는 raw socket 의 text frame, Bun 은 ws.send.
   // 둘 다 plain text 만 받으므로 핸들러는 runtime 무관(ACK_TEXT 그대로 전달).
-  return (text: string, reply: (text: string) => void): void => {
-    let msg: { type?: string; level?: string; data?: unknown } | null = null;
+  return (text: string, reply: (text: string) => void, client: object): void => {
+    let msg: { type?: string; platform?: unknown; level?: string; data?: unknown } | null = null;
     try {
       msg = JSON.parse(text);
     } catch {
       return;
     }
     if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'hmr:connected') {
+      if (typeof msg.platform === 'string') clients.join(client, msg.platform);
+      return;
+    }
     if (msg.type === 'register-entrypoints') {
       // single-client ACK — broadcast 가 아니라 요청한 client 에게만 응답.
       reply(ACK_TEXT);
@@ -182,21 +248,22 @@ const ACK_TEXT = JSON.stringify({ type: 'bundle-registered' });
 
 export function createHmrBridge(options: HmrBridgeOptions): HmrBridge {
   const adapter = createMetroHmrAdapter();
-  const onRebuild = buildOnRebuild(adapter, { silent: options.silent });
+  const clients = new PlatformClients(adapter);
+  const onRebuild = buildOnRebuild(adapter, clients, { silent: options.silent });
   let logsEnabled = options.forwardClientLogs !== false;
-  adapter.channel.onIncoming(buildIncomingHandler(adapter, () => logsEnabled));
+  adapter.channel.onIncoming(buildIncomingHandler(adapter, clients, () => logsEnabled));
 
   return {
     adapter,
-    callbacks: { onRebuild },
+    callbacks: { onReady: buildOnReady(clients), onRebuild },
     path: options.path,
     acceptUpgrade(req, socket) {
       adapter.channel.accept(req, socket);
-      adapter.sendInitialGreeting();
+      adapter.sendInitialGreeting((client) => client === socket);
     },
     acceptBun(ws) {
       adapter.channel.addBunClient(ws);
-      adapter.sendInitialGreeting();
+      adapter.sendInitialGreeting((client) => client === ws);
     },
     removeBun(ws) {
       adapter.channel.removeBunClient(ws);

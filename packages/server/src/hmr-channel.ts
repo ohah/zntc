@@ -23,9 +23,14 @@ export interface BunHmrClient {
  * Client → server 메시지 callback. 두 번째 인자 `reply` 로 *그 client 에게만*
  * 단일 응답을 보낼 수 있다 (예: `register-entrypoints` ACK). Node 든 Bun 이든
  * 동일 시그니처 — runtime 차이(raw socket frame vs Bun ws.send)는 channel 이
- * reply 구현으로 흡수한다. caller 는 plain text 만 넘기면 됨.
+ * reply 구현으로 흡수한다. caller 는 plain text 만 넘기면 됨. `client` 는 보낸
+ * client 를 가리키는 값으로, `broadcast` 의 `accepts` 가 같은 값을 받는다.
  */
-export type HmrIncomingHandler = (text: string, reply: (text: string) => void) => void;
+export type HmrIncomingHandler = (
+  text: string,
+  reply: (text: string) => void,
+  client: object,
+) => void;
 
 export interface HmrChannel {
   /** Node `http.Server` 의 `'upgrade'` 이벤트 핸들러로 사용. */
@@ -49,9 +54,10 @@ export interface HmrChannel {
   /**
    * 모든 client (Node + Bun) 에 메시지 송출. web overlay 의 `HmrMessage` 또는
    * RN Metro 호환 `HmrRnMessage` (#2540) 모두 허용. send impl 은 JSON.stringify
-   * 만 — 메시지 schema 검증은 caller 책임 (type-safe 호출).
+   * 만 — 메시지 schema 검증은 caller 책임 (type-safe 호출). `accepts` 를 주면
+   * 그것이 true 를 돌려준 client 에게만 보낸다.
    */
-  broadcast(message: HmrMessage | HmrRnMessage): void;
+  broadcast(message: HmrMessage | HmrRnMessage, accepts?: (client: object) => boolean): void;
   /** Build error 를 전체 broadcast + 새 connection 에도 자동 송출. */
   reportError(errors: readonly unknown[] | unknown): void;
   /** 런타임 throw 를 stack 추출해 reportError 로 전달. */
@@ -86,9 +92,9 @@ export function createHmrChannel(): HmrChannel {
   // Latched error text 캐시 — N client 마다 N+1 stringify 회피 (`connected` 와 동일 패턴).
   let currentErrorText: string | null = null;
 
-  function broadcastText(text: string): void {
-    for (const socket of nodeSockets) writeTextFrame(socket, text);
-    for (const ws of bunClients) ws.send(text);
+  function broadcastText(text: string, accepts?: (client: object) => boolean): void {
+    for (const socket of nodeSockets) if (!accepts || accepts(socket)) writeTextFrame(socket, text);
+    for (const ws of bunClients) if (!accepts || accepts(ws)) ws.send(text);
   }
 
   function greetNode(socket: Socket): void {
@@ -128,7 +134,7 @@ export function createHmrChannel(): HmrChannel {
           recvBuffer = recvBuffer.subarray(parsed.consumed);
           for (const handler of incomingHandlers) {
             try {
-              handler(parsed.text, reply);
+              handler(parsed.text, reply, socket);
             } catch {
               /* swallow user errors */
             }
@@ -152,7 +158,7 @@ export function createHmrChannel(): HmrChannel {
       const reply = (out: string): void => ws.send(out);
       for (const handler of incomingHandlers) {
         try {
-          handler(text, reply);
+          handler(text, reply, ws);
         } catch {
           /* swallow user errors */
         }
@@ -161,8 +167,8 @@ export function createHmrChannel(): HmrChannel {
     onIncoming(handler) {
       incomingHandlers.push(handler);
     },
-    broadcast(message) {
-      broadcastText(JSON.stringify(message));
+    broadcast(message, accepts) {
+      broadcastText(JSON.stringify(message), accepts);
     },
     reportError(errors) {
       currentError = {
