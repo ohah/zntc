@@ -37,7 +37,9 @@ describe('a package whose main is a folder', () => {
       try {
         const out = join(dir, 'out');
         const target =
-          form === 'preserved modules' ? ['--outdir', out] : ['-o', join(out, 'entry.js')];
+          form === 'preserved modules'
+            ? ['--outdir', out, `--preserve-modules-root=${dir}`]
+            : ['-o', join(out, 'entry.js')];
         const built = await runZntc(['--bundle', join(dir, 'entry.js'), ...target, ...flags]);
         expect(built.stderr).not.toContain('Cannot resolve');
         expect(built.exitCode).toBe(0);
