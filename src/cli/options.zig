@@ -186,6 +186,9 @@ pub const CliOptions = struct {
     /// RN view config codegen — `*NativeComponent.{js,ts}` 의 `codegenNativeComponent`
     /// 호출을 inline view config 로 교체. `@react-native/codegen` 등가 (#2348).
     codegen_transform: bool = false,
+    /// 엔트리에서 난 오류를 `ErrorUtils.reportFatalError` 로 보낸다. 설정 파일에 없으면 RN 프리셋이 켠다.
+    entry_error_guard: bool = false,
+    configured_entry_error_guard: ?bool = null,
     /// JSX 런타임 모드 (--jsx=classic|automatic|automatic-dev, --jsx-dev)
     /// null이면 사용자 미지정 — 플랫폼 프리셋 또는 tsconfig에서 결정.
     jsx_runtime: ?lib.codegen.codegen.JsxRuntime = null,
@@ -441,6 +444,7 @@ fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocat
         opts.inline_dynamic_imports_explicit = true;
     }
     if (dto.minChunkSize) |v| opts.min_chunk_size = @as(usize, v);
+    opts.configured_entry_error_guard = dto.entryErrorGuard;
     if (dto.assetInlineLimit) |v| opts.asset_inline_limit = v;
     // manualChunks: record form 매핑 — `[{name, patterns}]`. function form 은 JS-only.
     if (dto.manualChunks) |list| for (list) |e| {

@@ -700,13 +700,8 @@ fn runCliSession(
                 }
             }
             // RN main_fields 기본값은 ResolveCache.defaultMainFieldsFor에서 플랫폼별로 적용.
-            const rn_preset = lib.bundler.RN_BOOL_PRESET;
-            opts.flow = rn_preset.flow;
-            opts.jsx_in_js = rn_preset.jsx_in_js;
-            opts.configurable_exports = rn_preset.configurable_exports;
-            opts.strict_execution_order = rn_preset.strict_execution_order;
-            opts.worklet_transform = rn_preset.worklet_transform;
-            opts.codegen_transform = rn_preset.codegen_transform;
+            lib.bundler.RN_BOOL_PRESET.applyTo(&opts);
+            opts.entry_error_guard = opts.configured_entry_error_guard orelse opts.entry_error_guard;
             // RN: 사용자가 --asset-registry/--no-asset-registry를 명시하지 않았으면 Metro 표준 경로 자동 적용.
             if (opts.asset_registry == null and !opts.asset_registry_explicit_off) {
                 opts.asset_registry = lib.bundler.RN_DEFAULT_ASSET_REGISTRY;
@@ -844,6 +839,7 @@ fn runCliSession(
             .jsx_in_js = opts.jsx_in_js,
             .configurable_exports = opts.configurable_exports or opts.dev, // HMR: export 재정의 필요
             .strict_execution_order = opts.strict_execution_order,
+            .entry_error_guard = opts.entry_error_guard,
             .worklet_transform = opts.worklet_transform,
             .codegen_transform = opts.codegen_transform,
             .jsx_runtime = opts.jsx_runtime.?,

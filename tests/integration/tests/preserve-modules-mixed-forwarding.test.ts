@@ -112,8 +112,8 @@ const cases = [
   },
 ] as const;
 
-async function execute(command: string, args: string[]) {
-  const child = spawn({ cmd: [command, ...args], stdout: 'pipe', stderr: 'pipe' });
+async function execute(command: string, args: string[], cwd?: string) {
+  const child = spawn({ cmd: [command, ...args], cwd, stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, status] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -131,6 +131,7 @@ describe('mixed forwarded imports keep exact value identities and own eager eval
             const guarded = policy === 'api-guarded';
             const { dir, cleanup } = await createFixture({
               'package.json': JSON.stringify({ type: format === 'esm' ? 'module' : 'commonjs' }),
+              'zntc.config.json': '{ "entryErrorGuard": false }',
               ...entry.files,
             });
             try {
@@ -166,19 +167,23 @@ describe('mixed forwarded imports keep exact value identities and own eager eval
                 }
               } else {
                 // Exercise native CLI false separately from both explicit API policies.
-                const result = await execute(ZNTC_BIN, [
-                  '--bundle',
-                  join(dir, 'entry.mjs'),
-                  '--platform=react-native',
-                  '--format=' + format,
-                  '--output-exports=named',
-                  '--splitting',
-                  '--preserve-modules',
-                  '--preserve-modules-root=' + dir,
-                  '--outdir',
-                  outdir,
-                  ...(minify ? ['--minify'] : []),
-                ]);
+                const result = await execute(
+                  ZNTC_BIN,
+                  [
+                    '--bundle',
+                    join(dir, 'entry.mjs'),
+                    '--platform=react-native',
+                    '--format=' + format,
+                    '--output-exports=named',
+                    '--splitting',
+                    '--preserve-modules',
+                    '--preserve-modules-root=' + dir,
+                    '--outdir',
+                    outdir,
+                    ...(minify ? ['--minify'] : []),
+                  ],
+                  dir,
+                );
                 expect(result.status).toBe(0);
               }
               const file = join(outdir, 'entry.js');

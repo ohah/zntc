@@ -1542,7 +1542,7 @@ fn allocEsmInitExprForModuleIndex(self: *const Linker, mod_idx: u32) WrapperName
 }
 
 pub fn allocEsmInitExpr(self: *const Linker, target_mod: *const Module) WrapperNameError![]const u8 {
-    const guard = target_mod.shouldGuard(self.entry_error_guard);
+    const guard = self.writesGuard(target_mod);
     // 일반 init 식 길이가 30~90B (`__zntc_modules["..."].fn()` + guard wrap).
     // 96B 로 1회 alloc 하면 grow realloc 없이 toOwnedSlice 시 trim 만 발생.
     var buf = try std.ArrayList(u8).initCapacity(self.allocator, 96);

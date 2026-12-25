@@ -3,8 +3,8 @@ import { spawn } from 'bun';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createFixture, ZNTC_BIN } from './helpers';
-async function execute(command: string, args: string[]) {
-  const child = spawn({ cmd: [command, ...args], stdout: 'pipe', stderr: 'pipe' });
+async function execute(command: string, args: string[], cwd?: string) {
+  const child = spawn({ cmd: [command, ...args], cwd, stdout: 'pipe', stderr: 'pipe' });
   const [stdout, stderr, status] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -247,6 +247,7 @@ describe('native CLI plain preserved import initializers retain source values wi
         test(`${entry.name} ${format} minify=${minify}`, async () => {
           const { dir, cleanup } = await createFixture({
             'package.json': JSON.stringify({ type: format === 'esm' ? 'module' : 'commonjs' }),
+            'zntc.config.json': '{ "entryErrorGuard": false }',
             ...entry.files,
           });
           try {
@@ -259,19 +260,23 @@ describe('native CLI plain preserved import initializers retain source values wi
             expect(native.status).toBe(0);
             expect(native.stderr).toBe('');
             expect(native.stdout).toBe(expected);
-            const built = await execute(ZNTC_BIN, [
-              '--bundle',
-              join(dir, 'entry.mjs'),
-              '--platform=react-native',
-              '--format=' + format,
-              '--output-exports=named',
-              '--splitting',
-              '--preserve-modules',
-              '--preserve-modules-root=' + dir,
-              '--outdir',
-              join(dir, 'out'),
-              ...(minify ? ['--minify'] : []),
-            ]);
+            const built = await execute(
+              ZNTC_BIN,
+              [
+                '--bundle',
+                join(dir, 'entry.mjs'),
+                '--platform=react-native',
+                '--format=' + format,
+                '--output-exports=named',
+                '--splitting',
+                '--preserve-modules',
+                '--preserve-modules-root=' + dir,
+                '--outdir',
+                join(dir, 'out'),
+                ...(minify ? ['--minify'] : []),
+              ],
+              dir,
+            );
             expect(built.status).toBe(0);
             const file = join(dir, 'out/entry.js');
             const load =

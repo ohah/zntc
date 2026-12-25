@@ -369,7 +369,7 @@ fn appendEsmInitCall(
     importer: *const Module,
 ) !void {
     const needs_await = @import("../graph/module.zig").isAwaitableInit(target_mod, importer, &self.graph.transform_options_base);
-    const guard = target_mod.shouldGuard(self.entry_error_guard);
+    const guard = self.writesGuard(target_mod);
     if (needs_await) try preamble.write("await ");
     try writeEsmInitExprBody(self, preamble, target_mod, guard);
     try preamble.write(if (guard) rt.GUARD_LAMBDA_CLOSE else rt.INIT_CALL_END);
@@ -2086,7 +2086,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (esm_init_set.contains(@intCast(target))) continue;
                     try esm_init_set.put(self.allocator, @intCast(target), {});
                     const is_tla = target_mod.uses_top_level_await;
-                    const guard = target_mod.shouldGuard(self.entry_error_guard);
+                    const guard = self.writesGuard(target_mod);
                     if (is_tla) try preamble.write("await ");
                     if (guard) try preamble.write(rt.guardLambdaOpen(self.minify_whitespace, self.code_splitting));
                     if (self.dev_mode and !self.code_splitting) {

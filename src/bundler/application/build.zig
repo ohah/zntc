@@ -55,6 +55,11 @@ pub const ReactNativeBoolPreset = struct {
     worklet_transform: bool = true, // Reanimated worklet 네이티브 변환
     entry_error_guard: bool = true, // Metro guardedLoadModule 호환: entry trigger throw → ErrorUtils
     codegen_transform: bool = true, // RN view config inline (#2348) — Fabric early-register race 회피
+
+    /// Sets every flag, so that a new one cannot be forgotten by a caller.
+    pub fn applyTo(self: ReactNativeBoolPreset, options: anytype) void {
+        inline for (@typeInfo(ReactNativeBoolPreset).@"struct".field_names) |name| @field(options, name) = @field(self, name);
+    }
 };
 pub const RN_BOOL_PRESET: ReactNativeBoolPreset = .{};
 

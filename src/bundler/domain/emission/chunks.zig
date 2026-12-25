@@ -4519,9 +4519,8 @@ fn emitChunksWithoutFacades(
                     // await = SyntaxError. TLA+reg_split entry 는 이 PR 이전에도 미실행이었으므로
                     // 여기서 제외(회귀 없음 — 무효 JS 생성 방지). 비-TLA wrapped entry 만 호출.
                     const tla_entry = isTlaEsmModule(em);
-                    if (em.wrap_kind.isWrapped() and !tla_entry) {
-                        try parent.appendModuleCall(&chunk_output, allocator, em, if (linker) |l| &l.rename_table else null);
-                    }
+                    if (em.wrap_kind.isWrapped() and !tla_entry)
+                        try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
             }
         }
@@ -4597,14 +4596,7 @@ fn emitChunksWithoutFacades(
                 if (em.wrap_kind.isWrapped() and !tla_cjs) {
                     // 단일번들과 동일하게 `appendGuardedModuleCall` — entry_error_guard(RN/Metro)
                     // 활성 시 `__zntc_guarded(require_X)` 로 wrap, 아니면 appendModuleCall 과 동등.
-                    if (@import("runtime/runtime_entry_guard_calls.zig").find(graph, em.index)) |invocation| {
-                        try @import("runtime/runtime_entry_guard_calls.zig").validatePlacement(graph, chunk_graph, invocation);
-                        try @import("runtime/runtime_entry_guard_calls.zig").validate(graph, invocation);
-                        const artifact = graph.getModule(invocation.module_index) orelse return error.InvalidGuardInvocation;
-                        const code = try parent.emitModule(allocator, artifact, options, linker, false, null, null, null, null, null, null, null, null) orelse return error.InvalidGuardInvocation;
-                        defer allocator.free(code);
-                        try chunk_output.appendSlice(allocator, code);
-                    } else try parent.appendGuardedModuleCall(&chunk_output, allocator, em, options, if (linker) |l| &l.rename_table else null);
+                    try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
             }
         }
@@ -5467,6 +5459,27 @@ fn rewriteDynamicImports(
     }
 
     return result;
+}
+
+/// Runs a wrapped entry in its own chunk, in the guard if there is one.
+fn appendEntryCall(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    chunk_graph: *const ChunkGraph,
+    entry: *const Module,
+    options: *const EmitOptions,
+    linker: ?*const Linker,
+) !void {
+    const guard_calls = @import("runtime/runtime_entry_guard_calls.zig");
+    const invocation = guard_calls.find(graph, entry.index) orelse
+        return parent.appendGuardedModuleCall(out, allocator, entry, options, if (linker) |l| &l.rename_table else null);
+    try guard_calls.validatePlacement(graph, chunk_graph, invocation);
+    try guard_calls.validate(graph, invocation);
+    const artifact = graph.getModule(invocation.module_index) orelse return error.InvalidGuardInvocation;
+    const code = try parent.emitModule(allocator, artifact, options, linker, false, null, null, null, null, null, null, null, null) orelse return error.InvalidGuardInvocation;
+    defer allocator.free(code);
+    try out.appendSlice(allocator, code);
 }
 
 /// `import()` 대체식을 만든다: `Promise.resolve().then(<cb>)`.

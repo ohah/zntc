@@ -6756,6 +6756,14 @@ pub const Linker = struct {
         return hash.final();
     }
 
+    /// Whether the linker puts the guard around a call that loads `target`. In split output only the files
+    /// have the guard function that import it for a call in their source, and the call of the entry is
+    /// guarded, which covers all that runs below it.
+    pub fn writesGuard(self: *const Linker, target: *const Module) bool {
+        if (self.graph.preserve_modules or (self.code_splitting and !self.dev_mode)) return false;
+        return target.shouldGuard(self.entry_error_guard);
+    }
+
     pub fn resolveExportChain(
         self: *const Linker,
         module_idx: ModuleIndex,

@@ -194,6 +194,8 @@ pub const ConfigOptionsDto = struct {
     inlineDynamicImports: ?bool = null,
     minChunkSize: ?u32 = null,
     manualChunks: ?[]const ManualChunkDto = null,
+    /// React Native: 엔트리에서 난 오류를 `ErrorUtils` 로 보낼지. 적지 않으면 프리셋이 정한다.
+    entryErrorGuard: ?bool = null,
     /// Module Federation (#3318 P1-0). **파싱·검증만 — emit 미연결**(P1-1+
     /// 가 소비). MF2 생태계·public TS 타입과 동일하게 **record 형태** 직접
     /// 파싱(define/alias 의 array-of-entry 관례와 다름 — MF config 는

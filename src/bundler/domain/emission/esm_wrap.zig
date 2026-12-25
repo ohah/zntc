@@ -256,8 +256,12 @@ pub fn emitEsmWrappedModule(
     semantic_symbol_ids: []const ?u32,
     metadata: ?*const LinkingMetadata,
     linker: ?*const Linker,
-    options: anytype,
+    emit_options: anytype,
 ) !EsmEmitResult {
+    var chunk_options = emit_options.*;
+    if (chunk_options.preserve_modules or (chunk_options.code_splitting and !chunk_options.dev_mode))
+        chunk_options.entry_error_guard = false; // `Linker.writesGuard`
+    const options = &chunk_options;
     const basename = module.wrapperId();
     const worker_map = options.workerMapFor(module.path);
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
