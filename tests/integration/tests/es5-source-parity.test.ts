@@ -196,6 +196,18 @@ const cases: Record<string, string> = {
     let b = 1; function kept(f) { f(); }
     R(names(), patterns(), control(), u);
   `,
+  'a constructor without super() in a class with fields': `
+    class Base { constructor() { this.base = 1; } }
+    const seen = [];
+    const run = (make) => { try { return make(); } catch (error) { return error.name; } };
+    class Never extends Base { field = seen.push('never'); constructor(value) { if (value) return { value }; } }
+    class Private extends Base { #a = 1; read = () => this.#a; static n = 2; constructor() { return Object.create(Private.prototype); } m() { return 'm'; } }
+    class Own extends Object { s = 1; constructor() { return { z: 1 }; } }
+    class Later extends Base { s = 5; constructor() { const call = () => super(); call(); } }
+    class Uses extends Base { s = 1; constructor() { try { this.q = 1; } catch (error) { return { z: error.name }; } } }
+    const object = new Private();
+    R(run(() => new Never(3).value), run(() => new Never().value), object.m(), object.read, Private.n, new Own(), new Later().s, new Uses(), seen);
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

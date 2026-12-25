@@ -881,13 +881,22 @@ fn insertNativeSuperInitializers(self: *Transformer, body: NodeIndex, statements
             try stack.append(self.allocator, .{ .node = child, .scope = incoming });
         }
     }
-    if (sites.items.len == 0) return body;
     return try assembleSuperSites(self, body, statements, sites.items);
 }
 
 fn assembleSuperSites(self: *Transformer, body: NodeIndex, statements: []const NodeIndex, sites: []const SuperSite) Error!NodeIndex {
-    if (sites.len == 0) return body;
     try @import("../initializer_clone.zig").bindPendingCaptures(self, statements);
+    if (sites.len == 0) {
+        // Without super() the fields never exist: using `this` or reaching the end of the
+        // constructor is an error. There they stay part of the output and do not run.
+        const block = self.ast.getNode(body);
+        const old = block.data.list;
+        var all: std.ArrayList(NodeIndex) = .empty;
+        defer all.deinit(self.allocator);
+        for (0..old.len) |offset| try all.append(self.allocator, self.ast.readExtraNode(old.start, @intCast(offset)));
+        try all.appendSlice(self.allocator, statements);
+        return self.ast.addNode(.{ .tag = block.tag, .span = block.span, .data = .{ .list = try self.ast.addNodeList(all.items) } });
+    }
     var clones: std.ArrayList(@import("../../semantic/runtime_subtree_clone.zig").Result) = .empty;
     defer {
         for (clones.items) |*copy| copy.deinit(self.allocator);
