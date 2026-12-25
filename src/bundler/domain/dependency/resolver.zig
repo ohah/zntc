@@ -212,11 +212,16 @@ pub const DirEntryCache = struct {
         return set.absent.count() > 0;
     }
 
-    /// Whether an import looked for `path` in vain.
-    pub fn missed(self: *const DirEntryCache, path: []const u8) bool {
+    /// Whether an import looked for `path` in vain that is there now. A lookup asks for a folder of
+    /// the name of a file, too, so what it is counts.
+    pub fn missed(self: *const DirEntryCache, io: std.Io, path: []const u8) bool {
         const set = (self.cache.get(std.fs.path.dirname(path) orelse ".") orelse return false) orelse return false;
         const name = std.fs.path.basename(path);
-        return set.absent.contains(EntrySet.hash(.file, name)) or set.absent.contains(EntrySet.hash(.dir, name));
+        const as_file = set.absent.contains(EntrySet.hash(.file, name));
+        const as_dir = set.absent.contains(EntrySet.hash(.dir, name));
+        if (!as_file and !as_dir) return false;
+        const stat = self.filesystem.statFile(io, path) catch return false;
+        return if (stat.is_dir) as_dir else as_file;
     }
 
     /// Reads a folder again and adds what is new in it and was missed to `list`. The caller owns

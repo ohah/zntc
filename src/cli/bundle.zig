@@ -198,7 +198,17 @@ pub const Watch = struct {
                     entry.value_ptr.* = mtime;
                     const known = self.changed.items.len;
                     try self.session.arrivals(self.io, path, self.allocator, &self.changed);
-                    if (!self.opts.watch_json) for (self.changed.items[known..]) |file| try self.stderr.print("[watch] Found: {s}\n", .{file});
+                    var i = known;
+                    while (i < self.changed.items.len) {
+                        const file = self.changed.items[i];
+                        // An input that was missing is watched itself.
+                        if (self.mtimes.contains(file)) {
+                            self.allocator.free(self.changed.orderedRemove(i));
+                            continue;
+                        }
+                        if (!self.opts.watch_json) try self.stderr.print("[watch] Found: {s}\n", .{file});
+                        i += 1;
+                    }
                     continue;
                 }
                 if (!self.opts.watch_json) try self.stderr.print("[watch] Changed: {s}\n", .{path});

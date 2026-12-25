@@ -223,15 +223,12 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// The imports that missed a file have to be resolved again once it is there.
         fn inputArrived(self: *IncrementalBundler, io: std.Io, request: Request) !bool {
             const cache = if (self.resolve_cache) |*rc| &rc.dir_cache else return false;
-            if (request.changed_paths) |paths| {
-                for (paths) |path| if (cache.missed(path)) return true;
-                return false;
-            }
+            if (request.changed_paths) |paths| for (paths) |path| if (cache.missed(io, path)) return true;
             if (request.changed_files) |files| {
                 var it = files.keyIterator();
-                while (it.next()) |path| if (cache.missed(path.*)) return true;
-                return false;
+                while (it.next()) |path| if (cache.missed(io, path.*)) return true;
             }
+            if (request.changed_paths != null or request.changed_files != null) return false;
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             var found: std.ArrayList([]const u8) = .empty;

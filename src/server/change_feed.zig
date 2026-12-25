@@ -190,7 +190,8 @@ pub const ChangeFeed = struct {
             if (self.tracked.isDirPath(folder)) continue;
             if (self.touched.fetchRemove(folder)) |entry| self.allocator.free(entry.key);
         }
-        for (paths.items) |path| add(self.allocator, &self.found, path);
+        // One that is watched already is compared like any other.
+        for (paths.items) |path| add(self.allocator, if (self.tracked.contains(path)) &self.touched else &self.found, path);
     }
 
     /// issue #3858 — an event of a folder only says that something below it came or went.
@@ -300,15 +301,28 @@ pub const ChangeFeed = struct {
     fn filter(self: *ChangeFeed, session: anytype) void {
         var it = self.touched.keyIterator();
         while (it.next()) |path| {
-            if (self.deleted.contains(path.*) or self.found.contains(path.*)) continue;
+            if (self.deleted.contains(path.*)) continue;
             if (self.tracked.markIfChanged(path.*) or self.changedOtherwise(path.*, session))
                 self.changed.append(self.allocator, path.*) catch {};
         }
         // The host tells an added from a deleted file by looking for it.
-        for ([_]*const Paths{ &self.deleted, &self.found }) |paths| {
-            it = paths.keyIterator();
-            while (it.next()) |path| self.changed.append(self.allocator, path.*) catch {};
+        it = self.deleted.keyIterator();
+        while (it.next()) |path| self.changed.append(self.allocator, path.*) catch {};
+        it = self.found.keyIterator();
+        while (it.next()) |path| {
+            if (!self.changedBelow(path.*)) self.changed.append(self.allocator, path.*) catch {};
+            // The session has to know a new folder, too, when its files are listed.
+            add(self.allocator, &self.touched, path.*);
         }
+    }
+
+    /// Whether the batch has the path itself or a file in the folder of that name.
+    fn changedBelow(self: *const ChangeFeed, path: []const u8) bool {
+        for (self.changed.items) |other| {
+            if (!std.mem.startsWith(u8, other, path)) continue;
+            if (other.len == path.len or std.fs.path.isSep(other[path.len])) return true;
+        }
+        return false;
     }
 
     /// The content hash cannot describe a deletion, or a file
