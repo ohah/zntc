@@ -505,6 +505,9 @@ pub const TreeShaker = struct {
         const has_due = try self.allocator.alloc(bool, mod_count);
         @memset(has_due, false);
         self.has_direct_used_export = has_due;
+        const has_specific = try self.allocator.alloc(bool, mod_count);
+        @memset(has_specific, false);
+        self.has_specific_used_export = has_specific;
 
         // dynamic import()의 target 모듈 집합. 정적 import_binding이 없어 심볼 도달성
         // 분석에서 누락되므로 별도 추적해 prune 단계에서 보호한다 (#1260).
@@ -528,11 +531,6 @@ pub const TreeShaker = struct {
                     }
                 }
             }
-
-            // CJS 모듈은 여기부터의 표시만 센다. `import()` 로 여는 CJS 모듈은 이름을 가리지 않고 모두 남긴다.
-            const has_specific = try self.allocator.alloc(bool, mod_count);
-            @memset(has_specific, false);
-            self.has_specific_used_export = has_specific;
 
             // entry / context_dep 모듈의 모든 export를 사용으로 마킹 — runtime require 로
             // 접근하는 모듈은 어떤 export 가 쓰일지 정적으로 알 수 없음 (dynamic import 와 유사).
@@ -1170,7 +1168,8 @@ pub const TreeShaker = struct {
                     if (m.wrap_kind == .cjs) {
                         // A file that is used runs, also in a package without side effects.
                         try self.seedSideEffectStmts(@intCast(i), infos, &queue, reachable_stmts);
-                        if (self.entry_set.isSet(i) or !has_specific_cjs_exports) {
+                        // `import()` can read every name, whatever a static import reads.
+                        if (self.entry_set.isSet(i) or m.dynamic_importers.items.len != 0 or !has_specific_cjs_exports) {
                             try self.seedAllCjsExportFacts(@intCast(i), infos, &queue, reachable_stmts);
                         } else {
                             var names = try self.collectDirectUsedExportNames(@intCast(i));
