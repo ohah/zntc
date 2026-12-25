@@ -325,7 +325,7 @@ pub fn parseFunctionExpressionWithFlags(self: *Parser, extra_flags: u32) ParseEr
     const return_type = try self.tryParseReturnType();
     self.has_simple_params = self.checkSimpleParams(scratch_top);
     try self.checkDuplicateParams(scratch_top);
-    const body = try self.parseFunctionBodyExpr();
+    const body = try self.parseFunctionBody();
 
     // retroactive strict mode checks
     if (self.is_strict_mode and !saved_ctx.is_strict_mode) {
@@ -835,7 +835,7 @@ fn parseClassMember(self: *Parser) ParseError2!NodeIndex {
             }
             self.has_simple_params = self.checkSimpleParams(param_top);
             try self.checkUniqueFormalParams(param_top);
-            body = try self.parseFunctionBodyExpr();
+            body = try self.parseFunctionBody();
             self.restoreFunctionContext(saved_ctx);
         } else {
             _ = try self.eat(.semicolon);

@@ -277,7 +277,7 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
         if (self.current() == .dot3) {
             try self.advance();
             const expr = try self.parseAssignmentExpression();
-            // r_curly 뒤 scanner.next()는 `/>`의 `/`를 정규식으로 오스캔
+            // 다음 속성 이름에는 하이픈이 올 수 있으므로 JSX 모드로 스캔해야 함
             if (self.current() != .r_curly) {
                 try self.errors.append(self.allocator, .{
                     .span = self.currentSpan(),
@@ -325,8 +325,7 @@ fn parseJSXAttribute(self: *Parser, saw_spread: *bool) ParseError2!NodeIndex {
         } else if (self.current() == .l_curly) {
             try self.advance();
             value = try self.parseAssignmentExpression();
-            // r_curly 뒤 scanner.next()는 `/>`의 `/`를 정규식으로 오스캔
-            // (r_curly.slashIsRegex() == true) — JSX 모드로 스캔해야 함
+            // 다음 속성 이름에는 하이픈이 올 수 있으므로 JSX 모드로 스캔해야 함
             if (self.current() != .r_curly) {
                 try self.errors.append(self.allocator, .{
                     .span = self.currentSpan(),

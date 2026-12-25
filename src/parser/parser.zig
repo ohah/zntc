@@ -1406,18 +1406,7 @@ pub const Parser = struct {
         try self.checkDuplicateParams(scratch_top);
     }
 
-    /// 함수 선언의 본문을 파싱한다 (닫는 `}` 뒤의 `/`는 regexp로 토큰화).
     pub fn parseFunctionBody(self: *Parser) ParseError2!NodeIndex {
-        return self.parseFunctionBodyInner(false);
-    }
-
-    /// 표현식 컨텍스트에서 함수 본문을 파싱한다.
-    /// 닫는 `}` 뒤의 `/`가 division으로 올바르게 토큰화된다.
-    pub fn parseFunctionBodyExpr(self: *Parser) ParseError2!NodeIndex {
-        return self.parseFunctionBodyInner(true);
-    }
-
-    pub fn parseFunctionBodyInner(self: *Parser, in_expression: bool) ParseError2!NodeIndex {
         const start = self.currentSpan().start;
         try self.expect(.l_curly);
 
@@ -1450,14 +1439,6 @@ pub const Parser = struct {
         }
 
         const end = self.currentSpan().end;
-
-        // 표현식 컨텍스트(함수 표현식, 클래스 메서드 등)에서는 닫는 `}` 뒤의 `/`가
-        // division이어야 한다. scanner.prev_token_kind를 `.r_paren`으로 설정하면
-        // scanSlash()가 slashIsRegex()=false로 판단하여 division으로 토큰화한다.
-        // 이 설정은 expect 내부의 advance() → scanner.next()에서 사용된다.
-        if (in_expression) {
-            self.scanner.prev_token_kind = .r_paren;
-        }
         try self.expect(.r_curly);
 
         const list = try self.ast.addNodeList(stmts.items);

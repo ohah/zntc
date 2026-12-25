@@ -37,10 +37,6 @@ pub fn parseObjectExpression(self: *Parser) ParseError2!NodeIndex {
 
     const end = self.currentSpan().end;
 
-    // 객체 리터럴은 표현식이므로, 닫는 `}` 뒤의 `/`는 division이어야 한다.
-    // prev_token_kind를 `.r_paren`으로 설정하면 scanSlash()가 division으로 판별한다.
-    // 예: `{valueOf: fn} / 1` — object literal 뒤 division
-    self.scanner.prev_token_kind = .r_paren;
     try self.expect(.r_curly);
 
     const list = try self.ast.addNodeList(props.items);
@@ -245,7 +241,7 @@ pub fn parseObjectMethodBody(self: *Parser, start: u32, key: NodeIndex, flags: u
     _ = try self.tryParseReturnType();
     self.has_simple_params = self.checkSimpleParams(scratch_top);
     try self.checkUniqueFormalParams(scratch_top);
-    const body = try self.parseFunctionBodyExpr();
+    const body = try self.parseFunctionBody();
 
     // retroactive strict mode checks for object methods
     if (self.is_strict_mode and !saved_ctx.is_strict_mode) {

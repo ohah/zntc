@@ -432,11 +432,9 @@ pub const Kind = enum(u8) {
     /// 이 토큰 뒤에 `/`가 나오면 regex로 해석해야 하는지.
     /// false면 division으로 해석.
     ///
-    /// 주의: `r_curly`는 여기서 판정할 수 없다. 블록 `}` 뒤는 regex,
-    /// 표현식(함수 표현식, 객체 리터럴) `}` 뒤는 division이다.
-    /// 이 모호성은 파서가 brace context를 추적하여 해결해야 한다.
-    /// 현재 `r_curly`는 else → true (regex)로 처리되어 있으며,
-    /// 파서가 표현식 `}`일 때 직접 division으로 오버라이드한다.
+    /// 토큰 하나로는 알 수 없는 자리가 있다. `}` 뒤의 `/`는 객체·함수 식 뒤라면 나눗셈,
+    /// 블록 뒤라면 다음 문장의 정규식이다. 그런 토큰은 false로 두고,
+    /// 식이 시작될 자리라면 파서가 정규식으로 다시 읽는다 (Scanner.rescanAsRegexp).
     pub fn slashIsRegex(self: Kind) bool {
         // 숫자 리터럴 뒤 → division
         if (self.isNumericLiteral()) return false;
@@ -454,6 +452,7 @@ pub const Kind = enum(u8) {
             .kw_super,
             .r_paren,
             .r_bracket,
+            .r_curly,
             .plus2,
             .minus2,
             .string_literal,
@@ -473,7 +472,7 @@ pub const Kind = enum(u8) {
             .kw_defer,
             .kw_using,
             .kw_let,
-            // 스크립트에서는 식별자 → division. await 식의 정규식은 파서가 다시 읽는다.
+            // 스크립트에서는 식별자 → division
             .kw_await,
             // strict mode reserved도 non-strict에서 식별자 → division
             .kw_implements,
@@ -488,7 +487,6 @@ pub const Kind = enum(u8) {
 
             // 그 외 → regex
             // 연산자, reserved keyword(return, throw 등), 여는 괄호, 세미콜론 등
-            // r_curly도 여기에 포함 — 파서가 오버라이드 필요 (위 doc comment 참고)
             else => true,
         };
     }

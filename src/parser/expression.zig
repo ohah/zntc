@@ -207,7 +207,7 @@ pub fn parseArrowBody(self: *Parser, is_async: bool, param_idx: NodeIndex) Parse
     // cover grammar에서 파라미터가 simple인지 확인하여 parseFunctionBody에서 검증.
     self.has_simple_params = self.isSimpleArrowParams(param_idx);
     const body = if (self.current() == .l_curly)
-        try self.parseFunctionBodyExpr()
+        try self.parseFunctionBody()
     else blk: {
         // expression body에서는 외부 ternary context를 유지해야 함.
         // enterFunctionContext가 ends_before_colon를 false로 리셋하지만,
@@ -437,11 +437,6 @@ pub fn parseAssignmentExpression(self: *Parser) ParseError2!NodeIndex {
             self.current() != .template_middle and self.current() != .template_tail and
             self.current() != .eof)
         {
-            // yield 뒤의 /는 regexp로 재스캔 (division이 아님)
-            // yield의 RHS에서 /abc/i 같은 regexp가 올 수 있다
-            if (self.current() == .slash or self.current() == .slash_eq) {
-                self.scanner.rescanAsRegexp();
-            }
             operand = try parseAssignmentExpression(self);
         }
         return try self.ast.addNode(.{
@@ -871,8 +866,6 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             if (self.ctx.in_async or (self.is_module and !self.in_namespace and !self.ctx.in_function)) {
                 const start = self.currentSpan().start;
                 try self.advance();
-                // await 뒤의 /는 나눗셈이 아니라 정규식의 시작이다.
-                if (self.current() == .slash or self.current() == .slash_eq) self.scanner.rescanAsRegexp();
                 const operand = try parseUnaryExpression(self);
                 return try self.ast.addNode(.{
                     .tag = .await_expression,
@@ -1896,6 +1889,12 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
                 try self.addErrorCode(span, "Invalid escape sequence in template literal", .template_invalid_escape);
             }
             return parseTemplateLiteral(self, false);
+        },
+        // 렉서는 바로 앞 토큰만 보고 `/` 를 나눗셈으로 읽는다. 식이 시작될 자리에는
+        // 나눌 값이 없으므로 언제나 정규식이다.
+        .slash, .slash_eq => {
+            self.scanner.rescanAsRegexp();
+            return parsePrimaryExpression(self);
         },
         .regexp_literal => {
             try self.advance();

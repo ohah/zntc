@@ -5346,17 +5346,61 @@ test "TS: parenthesized decorator allows computed member access inside parens" {
     try std.testing.expectEqual(@as(usize, 0), r.parser.errors.items.len);
 }
 
-// `if/while/for/with (cond) /regex/.method()` 처럼 control-flow `)` 뒤 statement
-// 가 `/` 로 시작하면 scanner 가 division 으로 잘못 토크나이즈 (TSC conformance
-// `parserRegularExpression5.ts`). statement 시작 `/` 는 항상 regex literal —
-// parser 가 expect(.r_paren) 뒤 rescanAsRegexp 호출.
-test "TS: regex literal at start of if/while/for body is reparsed" {
-    // with (...) /regex/ 도 같은 path 지만 strict 거부로 test 어려움 — if/while/for 만 검증.
-    var r = try parseTs(std.testing.allocator,
-        \\if (a) /b/.test(c);
-        \\while (a) /b/.test(c);
-        \\for (;;) /b/.test(c);
-    );
+fn countRegexpLiterals(source: []const u8) !usize {
+    var scanner = try Scanner.init(std.testing.allocator, source);
+    defer scanner.deinit();
+    var parser = Parser.init(std.testing.allocator, &scanner);
+    defer parser.deinit();
+    _ = try parser.parse();
+    if (parser.hasErrors()) {
+        std.debug.print("\n{s}\n  진단: {s}\n", .{ source, parser.errors.items[0].message });
+        return error.TestUnexpectedError;
+    }
+    var count: usize = 0;
+    for (parser.ast.nodes.items) |node| count += @intFromBool(node.tag == .regexp_literal);
+    return count;
+}
+
+// 렉서는 바로 앞 토큰만 보고 `/` 를 나눗셈으로 읽는다. 식이 시작될 자리라면 파서가 정규식으로 다시 읽는다.
+test "slash where an expression starts is a regex literal" {
+    for ([_][]const u8{
+        // 줄바꿈으로 앞 문장이 끝난 자리
+        "var x = () => {}\n/a/g;",
+        "var x = async () => {}\n/=a/g;",
+        "var x = y ? 1 : () => {}\n/a/.test(y);",
+        "class A { f = () => {}\n}\n/a/g;",
+        "l: for (;;) break l\n/a/g;",
+        "do {} while (0) /a/g;",
+        // 조건 `)` 뒤에서 본문이 시작되는 자리
+        "if (0) /a/g;",
+        "while (0) /a/g;",
+        "for (;;) /a/g;",
+        "for (x in y) /a/g;",
+        "for (x of y) /a/g;",
+        "with ({}) /=a/g;",
+        // 블록이 끝난 뒤의 새 문장
+        "{ }\n/a/g;",
+        "if (0) {} /a/g;",
+        "function f() {} /=a/g;",
+        "class A {} /a/g;",
+        "function f() { if (0) {} /a/g; }",
+        // 식별자로도 쓰이는 키워드의 피연산자 자리
+        "function* f() { yield /a/g; }",
+        "async function f() { await /=a/g; }",
+    }) |source| try std.testing.expectEqual(1, try countRegexpLiterals(source));
+}
+
+test "slash after the closing brace of an expression is a division" {
+    for ([_][]const u8{
+        "x = class {} / 2;",
+        "x = class A extends B { m() {} }\n/ 2 / g;",
+        "x = function () {}\n/ 2 / g;",
+        "x = {}\n/ 2 / g;",
+        "x = { m() {} } / 2 / g;",
+    }) |source| try std.testing.expectEqual(0, try countRegexpLiterals(source));
+
+    // 타입 뒤에서도 같다
+    var r = try parseTs(std.testing.allocator, "y = x as {} / 2; y = x satisfies { a: 1 } / 2;");
     defer r.deinit();
     try std.testing.expectEqual(@as(usize, 0), r.parser.errors.items.len);
 }

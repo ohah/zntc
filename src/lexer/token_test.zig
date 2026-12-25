@@ -134,6 +134,7 @@ test "Kind.slashIsRegex" {
     try std.testing.expect(!Kind.string_literal.slashIsRegex());
     try std.testing.expect(!Kind.r_paren.slashIsRegex());
     try std.testing.expect(!Kind.r_bracket.slashIsRegex());
+    try std.testing.expect(!Kind.r_curly.slashIsRegex());
     try std.testing.expect(!Kind.kw_this.slashIsRegex());
     try std.testing.expect(!Kind.kw_true.slashIsRegex());
     try std.testing.expect(!Kind.kw_false.slashIsRegex());
@@ -153,8 +154,6 @@ test "Kind.slashIsRegex" {
     try std.testing.expect(Kind.kw_delete.slashIsRegex());
     try std.testing.expect(Kind.comma.slashIsRegex());
     try std.testing.expect(Kind.eof.slashIsRegex());
-    // r_curly → regex (파서가 오버라이드 필요)
-    try std.testing.expect(Kind.r_curly.slashIsRegex());
 }
 
 test "Kind.symbol returns readable name for punctuators" {

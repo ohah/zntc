@@ -646,7 +646,7 @@ pub const Scanner = struct {
     // ====================================================================
     // JSX 모드 스캔 (파서가 JSX 컨텍스트에서 호출)
     /// 현재 `/` 또는 `/=` 토큰을 regexp literal로 재스캔한다.
-    /// 파서가 `yield` 뒤 등 regexp context에서 호출한다.
+    /// 식이 시작될 자리에서 `/`를 만난 파서가 호출한다.
     pub fn rescanAsRegexp(self: *Scanner) void {
         // 현재 토큰의 시작 위치로 되돌린다 (/ 또는 /= 의 시작)
         self.current = self.start + 1; // opening / 직후
