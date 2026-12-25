@@ -2827,7 +2827,7 @@ test "#4819 optional call captures bind their writes and reads across scopes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var scanner = try Scanner.init(allocator, "const _a = 7; const obj = { method: function() { return 3; } }; function get() { return obj; } function f() { return get()?.method?.(); } console.log(get()?.method?.(), f(), _a);");
+    var scanner = try Scanner.init(allocator, "register(get); const _a = 7; const obj = { method: function() { return 3; } }; function get() { return obj; } function f() { return get()?.method?.(); } console.log(get()?.method?.(), f(), _a);");
     var parser = Parser.init(allocator, &scanner);
     parser.configureFromExtension(".mjs");
     _ = try parser.parse();
@@ -2872,7 +2872,7 @@ test "#4819 spread-new callee captures keep distinct function and module symbols
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var scanner = try Scanner.init(allocator, "const _a = 7; const holder = { Box: function(x) { this.x = x; } }; function local(v) { return new holder.Box(...[v]); } console.log(new holder.Box(...[8]).x, local(9).x, _a);");
+    var scanner = try Scanner.init(allocator, "register(local); const _a = 7; const holder = { Box: function(x) { this.x = x; } }; function local(v) { return new holder.Box(...[v]); } console.log(new holder.Box(...[8]).x, local(9).x, _a);");
     var parser = Parser.init(allocator, &scanner);
     parser.configureFromExtension(".mjs");
     _ = try parser.parse();
@@ -2916,7 +2916,7 @@ test "#4819 nullish assignment value captures keep distinct symbols" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    var scanner = try Scanner.init(allocator, "const _a = 1; const box = { x: null }; function obj() { return box; } function key() { return 'x'; } function f() { return obj()[key()] ??= 7; } obj()[key()] ??= 8; console.log(f(), box.x, _a);");
+    var scanner = try Scanner.init(allocator, "register(obj); const _a = 1; const box = { x: null }; function obj() { return box; } function key() { return 'x'; } function f() { return obj()[key()] ??= 7; } obj()[key()] ??= 8; console.log(f(), box.x, _a);");
     var parser = Parser.init(allocator, &scanner);
     parser.configureFromExtension(".mjs");
     _ = try parser.parse();
@@ -3023,9 +3023,9 @@ test "#4819 assignment target temps exclude unused candidate references" {
     try std.testing.expectEqual(@as(usize, 8), transformer.synthetic_temp_symbol_ids.count());
     try std.testing.expectEqual(@as(usize, 0), transformer.pending_temp_ref_chains.count());
     const edited = (try transformer.finishSemanticEdit()).?;
-    const tdz_id = try expectExactTdzPreamble(&transformer, edited, original_symbols);
-    try std.testing.expectEqual(@as(u32, @intCast(original_symbols)), tdz_id);
-    const temp_start = original_symbols + 1;
+    // `obj` only runs after `box` has its value.
+    try std.testing.expectEqual(null, transformer.runtime_helper_symbol_ids.get("__tdz"));
+    const temp_start = original_symbols;
     try std.testing.expectEqual(temp_start + 8, edited.symbols.items.len);
     var observed_scopes = [_]u32{ std.math.maxInt(u32), std.math.maxInt(u32) };
     var symbols_per_scope = [_]usize{ 0, 0 };
@@ -4657,7 +4657,8 @@ test "#4819 generated loop binding and call share one appended SymbolId" {
     transformer.semantic_edit_enabled = true;
     _ = try transformer.transform();
     const edited = (try transformer.finishSemanticEdit()).?;
-    const tdz_id = try expectExactTdzPreamble(&transformer, edited, original_symbols);
+    // The getters only exist once `_loop` has its value.
+    try std.testing.expectEqual(null, transformer.runtime_helper_symbol_ids.get("__tdz"));
     var generated_loop_id: ?u32 = null;
     for (transformer.ast.nodes.items) |node| {
         if (node.tag != .variable_declarator) continue;
@@ -4671,9 +4672,9 @@ test "#4819 generated loop binding and call share one appended SymbolId" {
     }
     const generated_id = generated_loop_id orelse return error.MissingExactLoopDeclaration;
     try std.testing.expectEqualStrings("_loop2", transformer.ast.getText(edited.symbols.items[generated_id].name));
-    try std.testing.expectEqual(@as(usize, 2), transformer.synthetic_temp_symbol_ids.count());
-    // Every extra row is the exact helper, tracked checked-update temp, loop
-    // declaration, or the actual call argument's split header storage below.
+    try std.testing.expectEqual(@as(usize, 0), transformer.synthetic_temp_symbol_ids.count());
+    // Every extra row is the loop declaration or the actual call argument's split
+    // header storage below.
     var bindings: usize = 0;
     var calls: usize = 0;
     for (edited.symbol_ids, 0..) |maybe_id, i| {
@@ -4712,11 +4713,11 @@ test "#4819 generated loop binding and call share one appended SymbolId" {
     try std.testing.expectEqual(edited.symbols.items[generated_id].scope_id, storage.scope_id);
     var extras: usize = 0;
     for (edited.symbols.items[original_symbols..], original_symbols..) |_, id| {
-        if (id != tdz_id and id != generated_id and id != emitted_header_id)
+        if (id != generated_id and id != emitted_header_id)
             try expectTrackedTempIdentity(&transformer, @intCast(id));
         extras += 1;
     }
-    try std.testing.expectEqual(@as(usize, transformer.synthetic_temp_symbol_ids.count() + 3), extras);
+    try std.testing.expectEqual(@as(usize, transformer.synthetic_temp_symbol_ids.count() + 2), extras);
     var storage_reads: u32 = 0;
     var storage_writes: u32 = 0;
     for (edited.references) |reference| {

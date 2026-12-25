@@ -354,6 +354,7 @@ pub const Plan = struct {
                 else => {},
             }
         }
+        var call_order = try @import("call_order.zig").CallOrder.init(allocator, self);
         for (self.references) |reference| {
             if (reference.symbol_id.isNone() or reference.flags.declare or reference.flags.type_context or reference.flags.value_as_type) continue;
             const sid = @backingInt(reference.symbol_id);
@@ -369,10 +370,15 @@ pub const Plan = struct {
                     if (cell.readonly) cell.demand = true;
                 } else cell.written = true;
             }
-            const execution = scope_mod.enclosingExecUnit(self.scopes, reference.scope_id);
-            const cell_execution = scope_mod.enclosingExecUnit(self.scopes, cell.scope);
-            if (execution == null or cell_execution == null or execution.? != cell_execution.? or
-                self.ast.getNode(reference.node_index).span.start <= cell.initialization_end) cell.demand = true;
+            if (!cell.demand) cell.demand = early: {
+                const execution = scope_mod.enclosingExecUnit(self.scopes, reference.scope_id) orelse break :early true;
+                const cell_execution = scope_mod.enclosingExecUnit(self.scopes, cell.scope) orelse break :early true;
+                const position = if (execution == cell_execution)
+                    self.ast.getNode(reference.node_index).span.start
+                else
+                    try call_order.firstRun(reference.scope_id, cell_execution);
+                break :early position <= cell.initialization_end;
+            };
             if (reference.flags.read and !reference.flags.write) try plan.reads.put(allocator, raw, sid);
         }
         // `delete local` does not perform GetValue. In sloppy source it is

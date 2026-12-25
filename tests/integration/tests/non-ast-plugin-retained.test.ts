@@ -1385,7 +1385,10 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
         '    _ => _fallback,',
         '  };',
         '}',
-        'console.log(classify({ kind: 1, payload: 4 }), classify(0), classify(9), _m, _m2);',
+        // Its check is the generated binding.
+        'const _early = () => _late;',
+        "const _late = 'late';",
+        'console.log(classify({ kind: 1, payload: 4 }), classify(0), classify(9), _m, _m2, _early());',
       ].join('\n');
       writeFileSync(entry, '// buildSync onTransform supplies Flow source');
       const reportedEntry = realpathSync(entry);
@@ -1416,7 +1419,7 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
         writeFileSync(output, result.outputs[0]);
         const execution = Bun.spawnSync(['node', output]);
         expect(execution.exitCode, execution.stderr.toString()).toBe(0);
-        expect(execution.stdout.toString()).toBe('4 zero outer user-m user-m2\n');
+        expect(execution.stdout.toString()).toBe('4 zero outer user-m user-m2 late\n');
 
         const lines = stderr.split(/\r?\n/);
         const identity = lines.filter(
