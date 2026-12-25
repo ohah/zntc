@@ -4724,6 +4724,36 @@ test "auxiliary-only edits trigger reload and a missing input stays observable u
     }
 }
 
+test "an edit of an imported stylesheet does not start over" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.js", "import './outer.css';");
+    try writeFile(tmp.dir, "outer.css", "@import './inner.css';\n.outer { color: red }");
+    try writeFile(tmp.dir, "inner.css", ".inner { color: red }");
+    const entry = try absPath(&tmp, "entry.js");
+    defer allocator.free(entry);
+    const inner = try absPath(&tmp, "inner.css");
+    defer allocator.free(inner);
+    var ib = IncrementalBundler.init(allocator, .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true });
+    defer ib.deinit();
+    switch (try rebuildPage(&ib, std.testing.io, null)) {
+        .success => |result| freeChanged(result.changed_modules),
+        else => return error.UnexpectedFailure,
+    }
+    var changed: std.StringHashMapUnmanaged(void) = .empty;
+    defer changed.deinit(allocator);
+    try changed.put(allocator, inner, {});
+    try writeFile(tmp.dir, "inner.css", ".inner { color: green; margin: 0 }");
+    switch (try rebuildPage(&ib, std.testing.io, &changed)) {
+        .success => |result| {
+            defer freeChanged(result.changed_modules);
+            try std.testing.expect(!result.graph_changed);
+        },
+        else => return error.UnexpectedFailure,
+    }
+}
+
 // React Native dev builds lower let/const, so reads across an import cycle are checked and
 // wrapped while linking. Those edits live in modules the next rebuild keeps.
 fn nativeDevOptions(entry: []const []const u8) @import("../composition.zig").BundleOptions {

@@ -498,6 +498,8 @@ pub const Resolver = struct {
     url_kind: bool = false,
     /// CSS URLs and imports are not delivered through the JS HMR registry.
     track_stylesheet_url: bool = false,
+    /// An `@import` wants a stylesheet, where a script wants a module.
+    stylesheet_import: bool = false,
     /// 0.16: fs 연산이 io 를 요구한다. Resolver 는 fs 프로빙이 25+ 메서드에 깊게
     /// 퍼진 stateful 서브시스템이라, public 진입점 `resolve()` 에서 1회 저장한
     /// per-instance io 를 내부 메서드가 self.io 로 읽는다 (전역 아님 — resolve_cache
@@ -1070,6 +1072,8 @@ pub const Resolver = struct {
 
     fn trackUrl(self: *Resolver, joined: []const u8) ResolveError!void {
         const inputs = self.inputs orelse return;
+        // An imported stylesheet that exists is a module, which is followed as such.
+        if (self.stylesheet_import and self.fileExists(joined)) return;
         if (!self.dirExists(joined)) try inputs.add(joined);
     }
 

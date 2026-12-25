@@ -642,6 +642,7 @@ pub const ResolveCache = struct {
         // 디렉토리가 대상이 될 수 없다. `url_relative`(탐색 순서) 와 축이 다르다.
         local_resolver.url_kind = isUrlRelativeKind(kind);
         local_resolver.track_stylesheet_url = kind == .css_url or kind == .css_import;
+        local_resolver.stylesheet_import = kind == .css_import;
         local_resolver.url_relative = std.mem.eql(u8, effective_spec, specifier) and
             urlRelativeFor(kind, specifier) and
             !self.hasFallbackDisable(specifier);
