@@ -6,6 +6,7 @@ import {
   readdirSync,
   renameSync,
   rmdirSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -740,6 +741,48 @@ describe('NAPI watch output publication', () => {
       }
     });
   }
+
+  test.each([
+    ['one file', {}],
+    ['splitting', { splitting: true }],
+    ['preserveModules', { preserveModules: true }],
+  ] as const)('a file can leave and come back (%s)', async (_, options) => {
+    // require() of an ES module needs a helper that belongs to the first such file. While that
+    // file is away, the next one owns the helper.
+    const files = { a: 'export const a = 1;', b: 'export const b = 2;' };
+    for (const [name, code] of Object.entries(files)) {
+      writeFileSync(join(fixture.dir, `${name}.js`), code);
+    }
+    const use = (...names: string[]) =>
+      names.map((name) => `console.log(require('./${name}'), '${names.length}');`).join('\n');
+    writeFileSync(entry, use('a', 'b'));
+    const shared = {
+      entryPoints: [entry],
+      entryNames: '[name]',
+      format: 'esm',
+      ...options,
+    } as const;
+    const to = (dir: string) =>
+      Object.keys(options).length ? { outdir: dir } : { outfile: join(dir, 'app.js') };
+    const ready = Promise.withResolvers<WatchReadyEvent>();
+    handle = watch({
+      ...shared,
+      ...to(outdir),
+      onReady: ready.resolve,
+      onRebuild: (event) => rebuilt.resolve(event),
+    });
+    await waitFor(ready.promise, 'ready');
+    for (const names of [['b'], ['a', 'b'], ['a'], ['a', 'b']]) {
+      const event = await changeFile(entry, use(...names));
+      expect(event).toMatchObject({ success: true });
+      const fresh = join(fixture.dir, 'fresh');
+      rmSync(fresh, { recursive: true, force: true });
+      await build({ ...shared, ...to(fresh), write: true });
+      expect(readFileSync(join(outdir, 'app.js'), 'utf8')).toBe(
+        readFileSync(join(fresh, 'app.js'), 'utf8'),
+      );
+    }
+  });
 
   test('a module-only HMR update does not replace the full bundle with the runtime alone', async () => {
     await start({ devMode: true, collectModuleCodes: true });

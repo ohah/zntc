@@ -310,19 +310,24 @@ pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
         // being wrapped after an incremental rebuild. Its cached semantic row
         // still represents the same graph identity, so recover it before
         // considering a new CJS owner.
-        if (findCjsRuntimeFactorySymbol(m) != null) {
+        if (!cjs_runtime_identity_registered and findCjsRuntimeFactorySymbol(m) != null) {
             try registerCjsRuntimeFactorySymbol(m);
             cjs_runtime_identity_registered = true;
         }
-        if (!to_binary_runtime_identity_registered and findBundlerRuntimeHelperSymbol(m, &m.to_binary_runtime_symbol, "__toBinary") != null) {
+        // An owner can also leave the graph and come back when another module owns the
+        // identity by now. Then the first one keeps it, and the others give up their claim.
+        if (to_binary_runtime_identity_registered) {
+            m.to_binary_runtime_symbol = null;
+        } else if (findBundlerRuntimeHelperSymbol(m, &m.to_binary_runtime_symbol, "__toBinary") != null) {
             try registerBundlerRuntimeHelperSymbol(m, &m.to_binary_runtime_symbol, "__toBinary");
             to_binary_runtime_identity_registered = true;
         }
-        if (!esm_runtime_identity_registered and findBundlerRuntimeHelperSymbol(m, &m.esm_runtime_factory_symbol, "__esm") != null) {
+        if (esm_runtime_identity_registered) {
+            m.esm_runtime_factory_symbol = null;
+        } else if (findBundlerRuntimeHelperSymbol(m, &m.esm_runtime_factory_symbol, "__esm") != null) {
             try registerBundlerRuntimeHelperSymbol(m, &m.esm_runtime_factory_symbol, "__esm");
             esm_runtime_identity_registered = true;
         }
-        if (cjs_runtime_identity_registered and to_binary_runtime_identity_registered and esm_runtime_identity_registered) break;
     }
     var it = self.modules.iterator(0);
     while (it.next()) |m| {
