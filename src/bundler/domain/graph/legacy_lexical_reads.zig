@@ -35,6 +35,12 @@ pub const Receipt = struct {
     guarded_projection: ?GuardedProjection = null,
 };
 
+/// React Native libraries read exports of modules that are still loading, and expect
+/// `undefined`: its own `fetch` module does so through the lazy global `fetch`.
+pub fn earlyReadIsUndefined(graph: *const @import("graph.zig").ModuleGraph) bool {
+    return graph.resolve_cache.platform == .react_native;
+}
+
 pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../linking/linker.zig").Linker) !bool {
     if (graph.lexical_tdz_builtin == null) return false;
     const helper = try @import("../linking/lexical_initialization_builtin.zig").exact(graph);
@@ -104,7 +110,10 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
             const export_index = selected.export_index;
             const reads = by_symbol.get(sid) orelse continue;
             const flag_target = SymbolID.fromRef(plan.initialized) orelse return error.InvalidLexicalInitializationRead;
-            const helper_id = helper_local orelse created: {
+            const registry = @import("legacy_initialization_registry.zig");
+            const private_registry = registry.usesRegistry(graph, plan.module);
+            const throws = !earlyReadIsUndefined(graph);
+            const helper_id: SymbolId = helper_local orelse if (!throws and !private_registry) .none else created: {
                 const known = graph.lexical_tdz_builtin orelse return error.InvalidLexicalInitializationBuiltin;
                 const owner = graph.getModule(known.module_index) orelse return error.InvalidLexicalInitializationBuiltin;
                 if (known.export_index >= owner.export_bindings.len or
@@ -114,8 +123,6 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
                 helper_local = next;
                 break :created next;
             };
-            const registry = @import("legacy_initialization_registry.zig");
-            const private_registry = registry.usesRegistry(graph, plan.module);
             const flag_local = if (private_registry) helper_id else if (flag_locals.get(flag_target)) |existing| existing else created: {
                 const next = try builder.imported(flag_target, .lexical_initialization_flag);
                 try flag_locals.put(a, flag_target, next);
@@ -138,9 +145,11 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
                     const zero = try tree.addNode(.{ .tag = .numeric_literal, .span = span, .data = .{ .none = 0 } });
                     break :registry_read try registry.operation(&builder, flag_read, registry_key.?.node, zero, false);
                 } else flag_read;
-                const helper_read = try builder.reference(helper_id, reference.scope_id);
-                const literal = try stringLiteral(a, tree, name);
-                const failure = try builder.call(helper_read, &.{literal});
+                const helper_read = if (throws) try builder.reference(helper_id, reference.scope_id) else .none;
+                const failure = if (throws)
+                    try builder.call(helper_read, &.{try stringLiteral(a, tree, name)})
+                else
+                    try voidZero(tree);
                 const true_span = try tree.addString("true");
                 const ready = try tree.addNode(.{ .tag = .boolean_literal, .span = true_span, .data = .{ .none = 1 } });
                 const check = try tree.addNode(.{ .tag = .binary_expression, .span = original.span, .data = .{ .binary = .{ .left = flag, .right = ready, .flags = @backingInt(@import("../../../lexer/token.zig").Kind.eq3) } } });
@@ -174,6 +183,12 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
         changed_any = true;
     }
     return changed_any;
+}
+
+fn voidZero(tree: *Ast.Ast) !NodeIndex {
+    const zero = try tree.addNode(.{ .tag = .numeric_literal, .span = try tree.addString("0"), .data = .{ .none = 0 } });
+    const extra = try tree.addExtras(&.{ @backingInt(zero), @backingInt(@import("../../../lexer/token.zig").Kind.kw_void) });
+    return tree.addNode(.{ .tag = .unary_expression, .span = .EMPTY, .data = .{ .extra = extra } });
 }
 
 fn stringLiteral(a: std.mem.Allocator, tree: *Ast.Ast, value: []const u8) !NodeIndex {
@@ -290,8 +305,10 @@ pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !vo
             check.data.binary.flags != @backingInt(@import("../../../lexer/token.zig").Kind.eq3)) return error.InvalidLexicalInitializationRead;
         const ready = tree.getNode(check.data.binary.right);
         if (ready.tag != .boolean_literal or ready.data.none != 1) return error.InvalidLexicalInitializationRead;
-        const call = tree.getNode(receipt.failure);
-        if (call.tag != .call_expression or tree.readExtraNode(call.data.extra, 0) != receipt.helper) return error.InvalidLexicalInitializationRead;
+        const failure = tree.getNode(receipt.failure);
+        if (receipt.helper.isNone()) {
+            if (!earlyReadIsUndefined(graph) or failure.tag != .unary_expression) return error.InvalidLexicalInitializationRead;
+        } else if (failure.tag != .call_expression or tree.readExtraNode(failure.data.extra, 0) != receipt.helper) return error.InvalidLexicalInitializationRead;
         const registry_read = receipt.registry_key != null;
         if (registry_read) {
             if (!@import("legacy_initialization_registry.zig").usesRegistry(graph, provider) or receipt.registry_helper.isNone() or receipt.flag_local != receipt.helper_local) return error.InvalidLexicalInitializationRead;
@@ -301,7 +318,8 @@ pub fn validate(graph: anytype, module: *const @import("module.zig").Module) !vo
         } else if (!receipt.registry_helper.isNone()) return error.InvalidLexicalInitializationRead;
         const nodes = [_]NodeIndex{ receipt.value, if (registry_read) receipt.registry_helper else receipt.flag, receipt.helper };
         const symbols = [_]SymbolId{ receipt.source_local, receipt.flag_local, receipt.helper_local };
-        for (nodes, symbols) |node, symbol| {
+        const checked: usize = if (receipt.helper.isNone()) 2 else 3;
+        for (nodes[0..checked], symbols[0..checked]) |node, symbol| {
             if (node.isNone() or @backingInt(node) >= tree.nodes.items.len or @backingInt(node) >= semantic.symbol_ids.len or
                 tree.getNode(node).tag != .identifier_reference or semantic.symbol_ids[@backingInt(node)] != @backingInt(symbol))
                 return error.InvalidLexicalInitializationRead;

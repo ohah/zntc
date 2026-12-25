@@ -961,6 +961,47 @@ describe('module graphs behave as they do in Node', () => {
     ).not.toContain('ZNTC0108');
   });
 
+  test(
+    'React Native reads undefined from a module that is still loading',
+    async () => {
+      const graphs: [Files, string][] = [
+        [
+          {
+            'e.js':
+              "const m=require('./fetch.js');console.log(early,m.fetch,m.Late(),m.default);\n",
+            'fetch.js':
+              "require('./lazy.js');\nexport const fetch=globalThis.lazy;\nexport const other=2;\nexport class K{}\nexport const Late=()=>other;\nexport default 3;\n",
+            'lazy.js':
+              "Object.defineProperty(globalThis,'lazy',{get(){const m=require('./fetch.js');globalThis.early=[m.fetch,m.other,m.K,m.default].map(String).join();return 'native'}});\n",
+          },
+          'undefined,undefined,undefined,undefined native 2 3\n',
+        ],
+        [
+          {
+            'e.js': "require('./a.js');\n",
+            'a.js':
+              "import {later} from './b.js';const use=later;export const a='a';console.log(use());\n",
+            'b.js':
+              "import {a} from './a.js';const early=[a,typeof a,{a}.a].join();export const later=()=>a+early;\n",
+          },
+          'a,undefined,\n',
+        ],
+      ];
+      for (const [files, expected] of graphs) {
+        for (const mode of [[], ['--minify'], ['--dev']]) {
+          const dir = await fixture(files);
+          const build = await run(
+            ZNTC_BIN,
+            ['--bundle', 'e.js', '--platform=react-native', ...mode, '-o', 'out.cjs'],
+            dir,
+          );
+          expect(await run('node', ['out.cjs'], dir), `${mode.join(' ')}\n${build}`).toBe(expected);
+        }
+      }
+    },
+    { timeout: 120_000 },
+  );
+
   test('a file imported through a symbolic link is bundled', async () => {
     const dir = await fixture({
       'entry.mjs': "import { value } from './linked.mjs';\nconsole.log(value);\n",
