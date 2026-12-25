@@ -91,6 +91,7 @@ pub fn materialize(
         } else |_| {}
 
         capturePublicCjsFacadeKeys(module, arena_alloc) catch {
+            self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Could not read the exports of a CommonJS file", null);
             module.state = .ready;
             return false;
         };

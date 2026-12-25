@@ -636,6 +636,7 @@ fn tryDiskLoadHit(
     };
 
     self.materializeFromCachedAst(module, arena_alloc) catch {
+        self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Could not read a file from the disk cache", null);
         module.state = .ready;
         return true;
     };

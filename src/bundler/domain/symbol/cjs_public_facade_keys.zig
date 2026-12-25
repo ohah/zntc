@@ -8,6 +8,7 @@ const NodeIndex = ast_mod.NodeIndex;
 const Node = ast_mod.Node;
 const Span = @import("../../../lexer/token.zig").Span;
 const Module = @import("../graph/module.zig").Module;
+const ImportRecord = @import("../types.zig").ImportRecord;
 const Kind = @import("../../../lexer/token.zig").Kind;
 
 pub const Role = enum { assignment, descriptor, object_literal };
@@ -186,6 +187,7 @@ fn descriptorSupported(ast: *const Ast, descriptor: NodeIndex) bool {
 const Builder = struct {
     a: std.mem.Allocator,
     ast: *const Ast,
+    records: []const ImportRecord,
     keys: std.ArrayList(Key) = .empty,
     reexports: std.ArrayList(Reexport) = .empty,
 
@@ -193,12 +195,18 @@ const Builder = struct {
         const value = try keyValue(self.a, self.ast, key) orelse return;
         try self.keys.append(self.a, .{ .value = value, .role = role, .value_hash = std.hash.Wyhash.hash(0, value), .owner = try datum(self.a, self.ast, owner), .key = try datum(self.a, self.ast, key) });
     }
+    /// A `require()` that never runs, as in `if (process.env.NODE_ENV === "production") {} else {}`,
+    /// is not part of the bundle.
+    fn isBundled(self: *const Builder, specifier: NodeIndex) bool {
+        for (self.records) |record| if (record.kind == .require and record.source_node == specifier) return true;
+        return false;
+    }
     fn requireEdge(self: *Builder, idx: NodeIndex, role: @FieldType(Reexport, "role")) !bool {
         const c = call(self.ast, idx) orelse return false;
         if (!ident(self.ast, c.callee, "require") or c.args.len != 1) return false;
         const literal: NodeIndex = @fromBackingInt(c.args[0]);
         const n = get(self.ast, literal) orelse return false;
-        if (n.tag != .string_literal) return false;
+        if (n.tag != .string_literal or !self.isBundled(literal)) return false;
         const specifier = try keyValue(self.a, self.ast, literal) orelse return false;
         try self.reexports.append(self.a, .{ .source_node = literal, .call = try datum(self.a, self.ast, idx), .literal = try datum(self.a, self.ast, literal), .specifier = specifier, .specifier_hash = std.hash.Wyhash.hash(0, specifier), .role = role });
         return true;
@@ -321,7 +329,7 @@ fn captureTopLevelStars(b: *Builder) !void {
 /// inspection only. The arena owns all keys/proofs. No AST clone or reanalysis.
 pub fn capture(a: std.mem.Allocator, module: *const Module, ast: *const Ast) !*const Registry {
     if (!std.mem.eql(u8, ast.source, module.source)) return error.InvalidCjsPublicFacadeKeys;
-    var b: Builder = .{ .a = a, .ast = ast };
+    var b: Builder = .{ .a = a, .ast = ast, .records = module.import_records };
     var last_assignment: ?struct { start: u32, rhs: NodeIndex } = null;
     for (ast.nodes.items, 0..) |n, raw| {
         const idx: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw)));
@@ -337,7 +345,8 @@ pub fn capture(a: std.mem.Allocator, module: *const Module, ast: *const Ast) !*c
                 const rn = get(ast, rhs) orelse continue;
                 const direct_require = if (call(ast, rhs)) |c|
                     ident(ast, c.callee, "require") and c.args.len == 1 and
-                        (if (get(ast, @fromBackingInt(c.args[0]))) |arg| arg.tag == .string_literal else false)
+                        (if (get(ast, @fromBackingInt(c.args[0]))) |arg| arg.tag == .string_literal else false) and
+                        b.isBundled(@fromBackingInt(c.args[0]))
                 else
                     false;
                 if (direct_require or rn.tag == .object_expression) {
@@ -367,7 +376,8 @@ pub fn capture(a: std.mem.Allocator, module: *const Module, ast: *const Ast) !*c
         }
     }
     // Only the last lexical module.exports require/object assignment contributes
-    // direct reexport edges (Node's frozen default detection contract).
+    // direct reexport edges (Node's frozen default detection contract). In a
+    // bundle that is the last one whose module is there.
     if (last_assignment) |last| {
         if (!try b.requireEdge(last.rhs, .direct)) {
             if (list(ast, last.rhs, .object_expression)) |props| for (props) |p_raw| {
@@ -514,6 +524,22 @@ test "CJS public facade original parser registry cache and owner guards remain e
         try std.testing.expectEqual(before.source_node, after.source_node);
         try std.testing.expectEqualStrings(before.specifier, after.specifier);
     }
+}
+
+test "CJS public facade follows the last require that is bundled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const snapshot = try testSnapshot(a, "if (live) module.exports = require('./live.cjs'); else module.exports = require('./dead.cjs');");
+    try std.testing.expectEqualStrings("./dead.cjs", snapshot.registry.reexports[0].specifier);
+    var module = snapshot.module;
+    for (module.import_records) |record| if (std.mem.eql(u8, record.specifier, "./live.cjs")) {
+        module.import_records = try a.dupe(ImportRecord, &.{record});
+    };
+    const registry = try capture(a, &module, &module.ast.?);
+    try registry.validate(&module);
+    try std.testing.expectEqual(@as(usize, 1), registry.reexports.len);
+    try std.testing.expectEqualStrings("./live.cjs", registry.reexports[0].specifier);
 }
 
 fn allocationProbe(allocator: std.mem.Allocator, module: *const Module) !void {
