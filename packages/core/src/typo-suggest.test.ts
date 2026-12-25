@@ -174,7 +174,7 @@ describe('KNOWN_CONFIG_KEYS', () => {
       ...NAPI_INTERNAL_ONLY_KEYS,
       // typo-suggest 만의 추가 — KNOWN_CONFIG_KEYS 에서 의도적으로 빠진 외부 노출 키.
       'analyze', // CLI flag 만 (`--analyze`), config 에 적을 일 없음
-      'outExtension', // CLI 의 `--out-extension:.js=` 가 outExtensionJs 로 분해됨
+      'outExtension', // CLI 에서는 `--out-extension:.js=`
       'watch', // BuildOptions 의 watch 는 NAPI 내부 (CLI --watch 와 다름)
     ]);
 

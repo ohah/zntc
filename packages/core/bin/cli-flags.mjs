@@ -265,7 +265,7 @@ export const FLAG_REGISTRY = [
   // 향후 CSS bundling 도입 시 namespace 의미 회복.
   { kind: 'ns-string', flag: '--banner:js', target: 'banner' },
   { kind: 'ns-string', flag: '--footer:js', target: 'footer' },
-  { kind: 'ns-string', flag: '--out-extension:.js', target: 'outExtensionJs' },
+  { kind: 'ns-string', flag: '--out-extension:.js', target: 'outExtension' },
 
   // ─── kind=enum-bool — `--key=enumValue` → opts[target] = spec.enum[enumValue] ───
   {

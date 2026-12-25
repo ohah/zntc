@@ -401,7 +401,7 @@ function parseArgs(argv) {
     diskCache: false, // #4438 디스크 캐시 활성 (--disk-cache)
     cacheDir: undefined, // #4438 디스크 캐시 경로 (--cache-dir)
     jsxInJs: false,
-    outExtensionJs: undefined,
+    outExtension: undefined,
     sourceRoot: undefined,
     target: undefined,
     verbatimModuleSyntax: undefined,
@@ -1541,7 +1541,7 @@ function mergeConfigIntoOpts(opts, config) {
     'lineLimit',
     'minChunkSize',
     'outputExports',
-    'outExtensionJs',
+    'outExtension',
     'metafile',
     'spaFallback',
     'outfile',
@@ -1814,6 +1814,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     lineLimit: opts.lineLimit,
     allowOverwrite: opts.allowOverwrite,
     outputExports: opts.outputExports,
+    outExtension: opts.outExtension,
     resolveExtensions: opts.resolveExtensions.length > 0 ? opts.resolveExtensions : undefined,
     mainFields: opts.mainFields.length > 0 ? opts.mainFields : undefined,
     conditions: opts.conditions.length > 0 ? opts.conditions : undefined,
