@@ -3731,14 +3731,29 @@ pub const PrivateNameAllocator = struct {
     reserved: std.StringHashMapUnmanaged(void) = .empty,
     method_weaksets: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// The names that the transformer gave to other generated bindings, see `initFor`.
-    shared: ?struct { taken: *std.StringHashMapUnmanaged(void), map: std.mem.Allocator, text: std.mem.Allocator } = null,
+    shared: ?struct {
+        taken: *std.StringHashMapUnmanaged(void),
+        map: std.mem.Allocator,
+        text: std.mem.Allocator,
+        ast: *const ast_mod.Ast,
+        /// Variables for the keys of a class are made between its private names.
+        temps: *const std.ArrayList(Span),
+        first_temp: usize,
+    } = null,
 
     /// The names also stay clear of generated bindings that follow: `#loop` is stored in
     /// `_loop`, which is the name of an extracted loop body as well.
     pub fn initFor(transformer: anytype) !PrivateNameAllocator {
         var self = try init(transformer.allocator, transformer.ast);
         if (transformer.name_arena == null) transformer.name_arena = std.heap.ArenaAllocator.init(transformer.allocator);
-        self.shared = .{ .taken = &transformer.synthetic_taken, .map = transformer.allocator, .text = transformer.name_arena.?.allocator() };
+        self.shared = .{
+            .taken = &transformer.synthetic_taken,
+            .map = transformer.allocator,
+            .text = transformer.name_arena.?.allocator(),
+            .ast = transformer.ast,
+            .temps = &transformer.generated_temp_spans,
+            .first_temp = transformer.generated_temp_spans.items.len,
+        };
         return self;
     }
 
@@ -3804,6 +3819,9 @@ pub const PrivateNameAllocator = struct {
     }
 
     fn isIdentifierStringValueReserved(self: *PrivateNameAllocator, name: []const u8) !bool {
+        if (self.shared) |shared| for (shared.temps.items[@min(shared.first_temp, shared.temps.items.len)..]) |span| {
+            if (std.mem.eql(u8, shared.ast.getText(span), name)) return true;
+        };
         if (std.mem.indexOfScalar(u8, name, '\\') == null) return self.reserved.contains(name);
         const decoded = try Scanner.decodeIdentifierEscapesAlloc(self.allocator, name);
         defer if (decoded.ptr != name.ptr) self.allocator.free(decoded);

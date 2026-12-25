@@ -313,6 +313,13 @@ const cases: Record<string, string> = {
     await later(3);
     R([...each(4)], seen.map((read) => read()));
   `,
+  'computed keys between private names with short names': `
+    const list = [];
+    const First = class { [list.push('k')]() { return 1; } #b() { return 2; } get() { return [this[1](), this.#b()]; } };
+    const Second = class { #a = 3; [list.push('l')]() { return 4; } async #c() { return 5; } [list.push('m')] = 6; #d = 7; async get() { return [this.#a, this[2](), await this.#c(), this[3], this.#d]; } };
+    class Third { static [list.push('n')] = 8; static #b = 9; static #c() { return 10; } static get() { return [this[4], this.#b, this.#c()]; } }
+    R(new First().get(), await new Second().get(), Third.get());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
