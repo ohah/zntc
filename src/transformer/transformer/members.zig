@@ -686,10 +686,12 @@ pub fn visitObjectProperty(self: *Transformer, node: Node) Error!NodeIndex {
     });
 }
 
-/// Lower an exported namespace variable used as a destructuring assignment
-/// target shorthand while keeping its source property key (`({ x: _N.x } = v)`).
+/// The variable of `({ x } = v)` can get another name or become a member of a namespace. The
+/// property keeps its name: `({ x: x$1 } = v)`, `({ x: _N.x } = v)`.
 pub fn visitAssignmentTargetPropertyIdentifier(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
-    if (try self.namespaceExportAccess(node.data.binary.left)) |member_target| {
+    const name = node.data.binary.left;
+    const renamed = !name.isNone() and self.renamedNameOf(name) != null;
+    if (if (renamed) try self.visitNode(name) else try self.namespaceExportAccess(name)) |member_target| {
         const target = if (node.data.binary.right.isNone()) member_target else blk: {
             const default_value = try self.visitNode(node.data.binary.right);
             break :blk try self.ast.addNode(.{
@@ -706,7 +708,7 @@ pub fn visitAssignmentTargetPropertyIdentifier(self: *Transformer, idx: NodeInde
             .tag = .assignment_target_property_property,
             .span = node.span,
             .data = .{ .binary = .{
-                .left = node.data.binary.left,
+                .left = if (renamed) try es_helpers.makePropertyNameAt(self, self.ast.getNode(name).data.string_ref, self.ast.getNode(name).span) else name,
                 .right = target,
                 .flags = 0,
             } },

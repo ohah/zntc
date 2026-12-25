@@ -6,6 +6,7 @@ import { createFixture, runZntcInDir } from './helpers';
 
 const targets = {
   'react-native': ['--platform=react-native', '--target=es5', '--format=iife'],
+  hermes: ['--platform=react-native', '--format=iife'],
   browser: ['--platform=browser', '--target=es5', '--format=iife'],
   'browser minified': ['--platform=browser', '--target=es5', '--format=iife', '--minify'],
 };
@@ -319,6 +320,19 @@ const cases: Record<string, string> = {
     const Second = class { #a = 3; [list.push('l')]() { return 4; } async #c() { return 5; } [list.push('m')] = 6; #d = 7; async get() { return [this.#a, this[2](), await this.#c(), this[3], this.#d]; } };
     class Third { static [list.push('n')] = 8; static #b = 9; static #c() { return 10; } static get() { return [this[4], this.#b, this.#c()]; } }
     R(new First().get(), await new Second().get(), Third.get());
+  `,
+  'short keys of assigned patterns in blocks with a pause': `
+    const seen = [];
+    async function later(o) {
+      if (o) { let x, y; ({ x, y = 2 } = o); await 0; seen.push(x, y); }
+      if (o) { let x, y; ({ x: y, ...x } = o); await 0; seen.push(x, y); }
+      for (const key in o) { let x; for ({ x } of [{ x: key }]); await 0; seen.push(x); }
+      { let x; const read = () => { ({ x } = o); return { x }; }; await 0; seen.push(read(), x); }
+      { let x; [{ x }] = [o]; await 0; seen.push(x); }
+    }
+    function* each(b) { for (const i of [1, 2]) { let a, c; const read = () => a; ({ a, ...c } = { a: i, x: b }); yield [read(), c]; } }
+    await later({ x: 1, z: 3 });
+    R(seen, [...each(3)]);
   `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
