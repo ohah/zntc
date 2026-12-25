@@ -178,8 +178,13 @@ pub fn initLinker(allocator: std.mem.Allocator, graph: *ModuleGraph, options: an
 // and the resulting helper bindings before final naming. The caller owns the
 // linker so a worker can forward diagnostics even when lowering fails.
 pub fn linkAndLowerLegacy(linker: *Linker) !void {
+    const early_reads = @import("../domain/graph/early_reads.zig");
+    var early = try early_reads.EarlyFiles.init(linker.graph);
+    defer early.deinit();
+    // Before the linker copies the symbols of the exports.
+    try early_reads.simplify(linker.graph, early);
     try linker.link();
-    _ = try @import("../domain/graph/legacy_lexical_reads.zig").lower(linker.graph, linker);
+    _ = try @import("../domain/graph/legacy_lexical_reads.zig").lower(linker.graph, linker, early);
     _ = try @import("../domain/graph/legacy_default_names.zig").lower(linker.graph);
 }
 

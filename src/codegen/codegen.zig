@@ -278,7 +278,7 @@ pub const Codegen = struct {
         var names_emitted = !self.options.keep_names or self.options.native_module_instantiation_prologue_emitted;
         for (stmt_indices) |raw_idx| {
             const node_idx: NodeIndex = @fromBackingInt(@intCast(raw_idx));
-            if (node_idx.isNone()) continue;
+            if (node_idx.isNone() or @import("statements.zig").isEmptied(self, node_idx)) continue;
             const tag = self.ast.getNode(node_idx).tag;
             if (!names_emitted and tag != .directive and tag != .hashbang) {
                 const restored = try @import("statements.zig").emitHoistedFunctionNames(self, stmt_indices, emitted);

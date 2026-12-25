@@ -518,6 +518,8 @@ pub const TreeShaker = struct {
                     m.side_effects = true;
                     m.side_effects_user_defined = false;
                 };
+                // What such a helper does while loading, it does for the code that calls it.
+                if (isReadHelper(m)) m.side_effects = false;
                 if (!m.side_effects) continue;
                 if (m.side_effects_user_defined) continue;
                 if (self.entry_set.isSet(i)) continue;
@@ -2217,7 +2219,7 @@ pub const TreeShaker = struct {
             // 없으면(wrapped 등) 보수적으로 모두 시드 — 모듈 전체 포함되는 경로.
             if (mod_idx < self.reachable_stmts.len and self.reachable_stmts[mod_idx] != null) {
                 if (!self.isImportBindingLive(mod_idx, ib)) continue;
-            }
+            } else if (self.isUnusedHelper(m, ib)) continue;
             if (self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
             if (ib.import_record_index >= m.import_records.len) continue;
             const rec = m.import_records[ib.import_record_index];
@@ -2744,6 +2746,23 @@ pub const TreeShaker = struct {
         return false;
     }
 
+    /// Whether a file imports a helper that it does not read any more: early_reads.zig takes the
+    /// reads out. The writer uses other helpers without a read in the tree.
+    fn isUnusedHelper(self: *const TreeShaker, module: *const Module, binding: @import("../symbol/binding_scanner.zig").ImportBinding) bool {
+        if (binding.import_record_index >= module.import_records.len) return false;
+        const target = self.graph.getModule(module.import_records[binding.import_record_index].resolved) orelse return false;
+        if (!isReadHelper(target)) return false;
+        const semantic = if (module.semantic) |*value| value else return false;
+        const sid = @import("../analysis/import_usage.zig").sourceSemanticIndex(module, semantic, binding) orelse return false;
+        return semantic.symbols.items[sid].reference_count == 0;
+    }
+
+    /// A helper of which every use is a read in the tree.
+    fn isReadHelper(module: *const Module) bool {
+        const helper = module.runtime_helper_source orelse return false;
+        return helper.catalog == .tdz or helper.catalog == .keep_names;
+    }
+
     /// import binding → export 마킹 + canonical 모듈 포함.
     /// live_mod_idx가 non-null이면 StmtInfo 도달성 기반 추가 필터링 적용.
     fn processModuleImportsInner(self: *TreeShaker, m: Module, live_mod_idx: ?u32) !bool {
@@ -2767,9 +2786,9 @@ pub const TreeShaker = struct {
                 // Transformer 가 graph parse 단계에서 inject 한 runtime helper import 는
                 // source semantic binding이 없으므로 captured-ID liveness가 보수적으로 live를
                 // 돌려야 한다. Helper 주입 자체가 필요성을 증명하므로 여기서도 명시적으로 유지.
-                const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path);
+                const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and !isReadHelper(target_module);
                 if (!is_runtime_helper and !self.isImportBindingLive(idx, ib)) continue;
-            }
+            } else if (self.isUnusedHelper(&m, ib)) continue;
 
             if (target_module.wrap_kind == .cjs) {
                 if (ib.kind == .default) {

@@ -41,7 +41,7 @@ pub fn earlyReadIsUndefined(graph: *const @import("graph.zig").ModuleGraph) bool
     return graph.resolve_cache.platform == .react_native;
 }
 
-pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../linking/linker.zig").Linker) !bool {
+pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../linking/linker.zig").Linker, early: @import("early_reads.zig").EarlyFiles) !bool {
     if (graph.lexical_tdz_builtin == null) return false;
     const helper = try @import("../linking/lexical_initialization_builtin.zig").exact(graph);
     var changed_any = try @import("legacy_initialization_registry.zig").lower(graph);
@@ -71,6 +71,7 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
             if (linker.readsThroughDevExports(provider)) continue;
             const exported = provider.findExportBinding(resolved.canonical.export_name) orelse continue;
             const plan = (try ReadPlan.fromExport(provider, exported.*)) orelse continue;
+            if (!early.contains(module.index) or !early.contains(provider.index)) continue;
             const local = try module.checkedSourceImportLocalSymbol(binding);
             const sid = local.semanticIndex() orelse return error.InvalidLexicalInitializationRead;
             const export_index = (@intFromPtr(exported) - @intFromPtr(provider.export_bindings.ptr)) / @sizeOf(@import("module.zig").ExportBinding);

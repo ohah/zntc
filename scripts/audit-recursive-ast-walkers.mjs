@@ -289,6 +289,10 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',
   },
+  'src/bundler/domain/graph/early_reads.zig::dropFlagsOf': {
+    class: 'one_level',
+    note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',
+  },
   'src/transformer/legacy_static_field_block_certificate.zig::complete': {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',

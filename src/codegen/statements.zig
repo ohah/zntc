@@ -75,11 +75,16 @@ pub fn isSkipped(self: anytype, idx: NodeIndex) bool {
 /// 되던 cosmetic 갭 정리. esbuild/oxc 도 동일 동작.
 inline fn isElidedStmt(self: anytype, idx: NodeIndex) bool {
     if (isSkipped(self, idx)) return true;
-    if (!self.options.minify_whitespace) return false;
     // `NodeIndex.none` 은 sentinel max — bound check 가 자연 차단.
     const ni = @backingInt(idx);
     if (ni >= self.ast.nodes.items.len) return false;
-    return self.ast.nodes.items[ni].tag == .empty_statement;
+    return isEmptied(self, idx);
+}
+
+/// An empty statement without a place in the source stands for one that was taken out.
+pub fn isEmptied(self: anytype, idx: NodeIndex) bool {
+    const node = self.ast.getNode(idx);
+    return node.tag == .empty_statement and (self.options.minify_whitespace or node.span.len() == 0);
 }
 
 fn lastNonElidedStmt(self: anytype, indices: []const u32) ?NodeIndex {
