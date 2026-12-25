@@ -71,6 +71,21 @@ const cases: Record<string, string> = {
     }
     function* gen() { yield (() => r?.f?.()?.f?.())().n; }
     R(sync.map(show), (await inner(5)).map((v) => (v === undefined ? 'undefined' : v)), [...gen()], log);`,
+  'private names in the head of a switch': `
+    class C {
+      #k = 2; static #s = 3; get #g() { return 4; } #m() { return 5; }
+      run() {
+        const seen = [];
+        switch (this.#k) { case 2: seen.push(() => 'field'); }
+        switch (C.#s) { case this.#k: break; default: seen.push(() => 'static'); }
+        switch (this.#g) { }
+        switch (this.#m()) { case 5: { let q = this.#k; seen.push(() => q + this.#m()); } }
+        return seen.map((read) => read());
+      }
+      async later() { switch (await this.#m()) { case 5: return this.#g; } }
+      *each() { switch (this.#g) { case 4: yield this.#k; } }
+    }
+    R(new C().run(), await new C().later(), [...new C().each()]);`,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

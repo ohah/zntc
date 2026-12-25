@@ -467,8 +467,10 @@ pub fn PrivateFields(comptime Transformer: type) type {
                         }
                     }
                 }
+                // The head of a switch is evaluated outside of its scope.
+                const switch_head: NodeIndex = if (node.tag == .switch_statement) self.readNodeIdx(node.data.extra, 0) else .none;
                 var children = @import("../../parser/ast_walk.zig").children(self.ast, node);
-                while (children.next()) |child| try stack.append(self.allocator, .{ .node = child, .scope = scope });
+                while (children.next()) |child| try stack.append(self.allocator, .{ .node = child, .scope = if (child == switch_head) work.scope else scope });
             }
         }
 
