@@ -71,6 +71,15 @@ describe('resolveRnPolyfills', () => {
     expect(resolveRnPolyfills(dir)).toEqual(expected);
   });
 
+  test('격리 설치 — metro-config 가 의존하는 js-polyfills', () => {
+    const metroConfig = 'node_modules/@react-native/metro-config';
+    makePolyfillModule(`${metroConfig}/node_modules/@react-native/js-polyfills/index.js`, [
+      '/p.js',
+    ]);
+    writeFileSync(join(dir, metroConfig, 'package.json'), '{"name":"@react-native/metro-config"}');
+    expect(resolveRnPolyfills(dir)).toEqual(['/p.js']);
+  });
+
   test('두 candidate 모두 미설치 — console.warn + 빈 배열', () => {
     const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
     const result = resolveRnPolyfills(dir);

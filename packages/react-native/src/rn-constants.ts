@@ -3,6 +3,7 @@
 // 을 일관되게 사용 — RN 0.73 이전/이후 둘 다 호환.
 
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 
 const requireFromCli = createRequire(import.meta.url);
 
@@ -18,13 +19,20 @@ export function tryResolve(specifier: string, fromDir: string): string | null {
 /**
  * RN polyfill paths (console.js, error-guard.js 등) resolve.
  * - 1순위: `react-native/rn-get-polyfills` (RN 0.73+)
- * - 2순위: `@react-native/js-polyfills` (legacy)
- * 둘 다 미설치 시 console.warn + 빈 배열 반환 — caller 는 graceful skip.
+ * - 2순위: `@react-native/js-polyfills` (legacy, 그리고 RN 0.89+)
+ * - 3순위: `@react-native/metro-config` 가 의존하는 `@react-native/js-polyfills` —
+ *   pnpm 같은 격리 설치에서는 앱이 직접 의존하지 않는 패키지가 보이지 않는다.
+ * 모두 미설치 시 console.warn + 빈 배열 반환 — caller 는 graceful skip.
  */
 export function resolveRnPolyfills(projectRoot: string): string[] {
-  const candidates = ['react-native/rn-get-polyfills', '@react-native/js-polyfills'];
-  for (const candidate of candidates) {
-    const resolved = tryResolve(candidate, projectRoot);
+  const metroConfig = tryResolve('@react-native/metro-config/package.json', projectRoot);
+  const candidates = [
+    ['react-native/rn-get-polyfills', projectRoot],
+    ['@react-native/js-polyfills', projectRoot],
+    ['@react-native/js-polyfills', metroConfig && dirname(metroConfig)],
+  ] as const;
+  for (const [candidate, from] of candidates) {
+    const resolved = from && tryResolve(candidate, from);
     if (resolved) {
       try {
         return (requireFromCli(resolved) as () => string[])();
