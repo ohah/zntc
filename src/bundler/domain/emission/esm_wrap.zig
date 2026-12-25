@@ -2013,7 +2013,10 @@ fn collectNestedVarDecls(
         switch (node.tag) {
             .function_declaration,
             .function_expression,
+            .function,
             .arrow_function_expression,
+            // Of an object. It has no function node of its own.
+            .method_definition,
             .class_declaration,
             .class_expression,
             .ts_module_declaration,

@@ -8,7 +8,7 @@ import { createFixture, runZntc } from './helpers';
 // declared inside a top-level block (`if`, `try`, a loop head, `switch`, a
 // label) stayed a factory-local `var`, so an export of it threw
 // ReferenceError (or leaked a sloppy global). Like esbuild, those `var`s are
-// hoisted too and written as assignments. Node runs the sources natively for
+// hoisted too and written as assignments. The `var`s of a method stay in it. Node runs the sources natively for
 // the expected output.
 const lib = `if (globalThis) { var k = 1; }
 try { var j = 2; } finally {}
@@ -19,7 +19,15 @@ if (!globalThis) var z; else var w = 'w';
 label: { var { a, ...rest } = { a: 5, b: 6 }; }
 switch (1) { case 1: var s = 's'; }
 function f() { if (1) { var inner = 'fn'; } return inner; }
-export { k, j, i, n, p, x, y, z, w, a, rest, s, f };
+function cosh(v) { return v * 2; }
+const o = {};
+Object.assign(o, {
+  m(v) { if (v > 1) { var cosh = o.m(v - 1); } return cosh ?? v; },
+  get g() { var cosh = 3; return cosh; },
+  h: class { m() { var cosh = 6; return cosh; } static { var cosh = 7; this.s = cosh; } },
+});
+const own = [cosh(4), o.m(3), o.g, new o.h().m(), o.h.s, cosh(5)];
+export { k, j, i, n, p, x, y, z, w, a, rest, s, f, own };
 `;
 
 describe('__esm wrapper hoists block-nested var (#4749)', () => {
