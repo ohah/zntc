@@ -13,6 +13,7 @@
 
 - **RN preset** — `buildRnBundleOptions(input)` / `bundleRn(input)` / `watchRn(input)`. RN 전용 build 옵션(Hermes/ES5 타겟, Flow, automatic-dev JSX, worklets, dev mode, Fast Refresh, polyfills, RN prelude banner)을 자동으로 적용합니다.
 - **Metro 호환 dev server** — `serveRn(options)` / `buildRnDevServerOptions(input)`. per-platform watch, `/hot` 엔드포인트 위의 HMR bridge, terminal actions 를 한 번에 wiring 합니다.
+- **Expo** — `metro.config.js` 를 `withZntc()` 로 감싸면 Expo CLI 의 명령이 iOS·Android 번들을 ZNTC 로 만듭니다. [가이드](https://ohah.github.io/zntc/guides/react-native-expo/)
 - **Metro HMR adapter** — `createMetroHmrAdapter()` 가 RN runtime 의 HMRClient 인터페이스 호환 메시지(`hmr:update-start` / `hmr:update` / `hmr:update-done` / `hmr:reload` / `hmr:error` / `log`)를 송출합니다.
 - **RN runtime** — `runtime/zntc-hmr-client.cjs`, RN runtime 용 HMRClient 호환 클라이언트.
 - **Plugin factories** — `createAssetPlugin` / `createBabelPlugin` / `createCodegenPlugin` / `createRequireContextPlugin` / `createMetroResolveRequestPlugin`.

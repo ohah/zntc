@@ -1,11 +1,66 @@
 ---
 title: React Native + Expo
-description: Build and serve Expo / Expo Router projects with ZNTC's withExpo() helper.
+description: Keep the Expo CLI and its commands, and build the iOS and Android bundles with ZNTC.
 ---
 
-ZNTC adds Expo / Expo Router support on top of its generic React Native preset via the `withExpo()` helper from `@zntc/react-native`. You keep using Expo for native-shell generation (`expo prebuild`, EAS) — ZNTC only replaces the bundler and dev server.
+You can keep the Expo CLI and build only the iOS and Android bundles with ZNTC. It takes one line in `metro.config.js`.
 
-`@zntc/init`'s automatic setup currently supports only RN CLI projects. Use the manual setup below for Expo; an automatic init adapter is tracked in the [Roadmap](/zntc/en/roadmap/) under "Framework integration — Expo".
+## Installation
+
+```bash
+npm install -D @zntc/core @zntc/react-native
+```
+
+```js
+// metro.config.js
+const { getDefaultConfig } = require("expo/metro-config");
+const { withZntc } = require("@zntc/react-native");
+
+module.exports = withZntc(getDefaultConfig(__dirname));
+```
+
+If you already have a `metro.config.js`, wrap the value it exports in `withZntc()`. The commands stay the same.
+
+| Command | What ZNTC does |
+| --- | --- |
+| `expo start`, `expo run:ios`, `expo run:android` | Native bundles, source maps, error locations, Fast Refresh |
+| Release builds by Xcode and Gradle, EAS Build | The bundle, images and fonts inside the app |
+| `expo export`, `eas update` | Native bundles and their Hermes bytecode |
+
+Expo and Metro keep the QR code, developer menu, tunnel, generated types, web, API routes and static rendering. Metro therefore still starts.
+
+Bundles for Expo SDK 55 to 58 and the beta of 59 were built and run, and their first screen compared with Metro's. This was not done on a device or a simulator yet. Node.js 24 or newer is required. The native projects (`ios/`, `android/`) are not changed.
+
+### What it takes from your app
+
+- `resolver` (`resolveRequest`, `sourceExts`, `assetExts`, `extraNodeModules`, `blockList`), `serializer.getPolyfills` and `getModulesRunBeforeMainModule` of `metro.config.js`
+- `paths` of the project's `tsconfig.json`
+- `EXPO_PUBLIC_*` from your `.env` files. Restart `expo start` after changing them.
+- The routes folder of Expo Router. The app reloads when you add or delete a route.
+
+### Options
+
+```js
+module.exports = withZntc(getDefaultConfig(__dirname), {
+  // Platforms that ZNTC bundles. Metro builds the others. Default: both.
+  platforms: ["ios"],
+  // ZNTC build options
+  override: { define: { "process.env.API_HOST": '"https://example.com"' } },
+});
+```
+
+### What does not work yet
+
+- **DOM components** (`"use dom"`): the build stops with an error.
+- **React Compiler**: it is not applied, and a message says so. The app behaves the same without the optimization.
+- **Your own Babel plugins**, and the JS and TS transform of a `babelTransformerPath`: they do not run. Tools that rely on them, such as NativeWind, do not work yet either. ZNTC transforms Reanimated's worklets itself.
+- **React Server Components and server functions**: when they are enabled, `withZntc()` does nothing and Metro builds everything.
+- **Splitting code by route** (`asyncRoutes`): a native bundle is one file.
+- **Bundle size**: the Hermes bytecode in the app is 20 to 30% larger than with Metro.
+
+---
+
+The rest of this page is about running `zntc dev` yourself instead of the development server of the Expo CLI.
 
 ## Project layout
 
@@ -20,7 +75,7 @@ my-expo-app/
 └── package.json
 ```
 
-## Setup
+## Setup (`zntc dev`)
 
 ### package.json scripts
 
@@ -278,7 +333,7 @@ const base = {
 export default detectExpo(__dirname) ? withExpo(base) : base;
 ```
 
-## Dev commands
+## Dev commands (`zntc dev`)
 
 ```bash
 # 1) one-time — generate the native shell
@@ -287,15 +342,15 @@ bun expo prebuild
 # 2) ZNTC dev server (sits in Metro's slot)
 bun run start
 
-# 3) in another terminal — run on a device
-bun expo run:ios     # or run:android
+# 3) in another terminal — run on a device, without Expo's own server
+bun expo run:ios --no-bundler     # or run:android
 ```
 
-iOS / Android build outputs are unchanged, so EAS Build, `expo run:*`, and the dev client (`expo-dev-client`) all work without additional configuration.
+`zntc dev` does not create Expo's manifest. Use `withZntc()` above for apps that open with `expo-dev-client` or Expo Go.
 
 ## Production bundle
 
-Use ZNTC's bundle command instead of `expo export`.
+This writes just a bundle file.
 
 ```bash
 zntc --bundle index.js --platform=react-native --rn-platform=ios --minify \
@@ -305,14 +360,14 @@ zntc --bundle index.js --platform=react-native --rn-platform=android --minify \
   -o android/app/src/main/assets/index.android.bundle
 ```
 
-EAS Build / `expo run:ios --configuration Release` packages those bundles as-is during the native build.
+Release builds by Xcode, Gradle and EAS Build do not use this file. They create the bundle again with `expo export:embed`. Use `withZntc()` to have ZNTC create that one too.
 
 ## Known limitations
 
-- `@zntc/init` automatic setup is RN CLI only. For Expo, use the manual setup above; auto-adapter is tracked in the [Roadmap — Framework integration](/zntc/en/roadmap/).
-- `expo export`'s web / PWA output (`--platform web`) is outside the verification matrix. Generic SPA builds still work with `zntc build`.
+- `@zntc/init` only sets up RN CLI projects. For Expo, add the configuration above yourself.
+- Metro builds the web app, also with `withZntc()`. Generic SPA builds work with `zntc build`.
 - Expo Router's filesystem-routing manifest in `app/` is produced by Expo itself; ZNTC only bundles the modules that manifest references.
 
 ## Example
 
-- [`examples/react-native-expo/`](https://github.com/ohah/zntc/tree/main/examples/react-native-expo) — Expo 55 / RN 0.83 / Expo Router. Verified with the ZNTC dev server (`bun run start:zntc`) + `expo run:ios`.
+- [`examples/react-native-expo/`](https://github.com/ohah/zntc/tree/main/examples/react-native-expo) — Expo 55 / RN 0.83 / Expo Router. It contains the setup for the Expo CLI (`metro.config.js`) and the one for `zntc dev` (`zntc.config.ts`).

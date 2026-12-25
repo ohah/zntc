@@ -140,3 +140,4 @@ export {
   withExpo,
   type ZntcRnExpoConfig,
 } from './withExpo.ts';
+export { type ExpoMetroConfig, withZntc, type WithZntcOptions } from './withZntc.ts';

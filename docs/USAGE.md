@@ -390,7 +390,7 @@ module.exports = {
 ### React Native CLI 초기화
 
 기존 React Native CLI 프로젝트에 ZNTC를 얹을 때는 `@zntc/init`을 사용한다.
-Expo 프로젝트 생성/초기화는 현재 범위 밖이다.
+Expo 프로젝트는 `metro.config.js` 를 `withZntc()` 로 감싸면 된다. 명령은 Expo CLI 의 것을 그대로 쓴다([RFC_EXPO.md](./RFC_EXPO.md)).
 
 ```bash
 npx @zntc/init

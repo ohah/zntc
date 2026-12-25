@@ -76,7 +76,7 @@ esbuild → ZNTC, Vite → ZNTC 설정 대응표를 확장합니다. 일부 가�
 
 각 프레임워크가 번들러를 내장하고 있어, 어댑터는 사실상 해당 프레임워크 compiler 의 부분 재구현을 의미합니다. 가장 마지막 단계로 잡혀 있습니다.
 
-- **Expo**: React Native 위에 얹힌 메타 프레임워크. 일반 React Native 앱은 이미 `--platform=react-native` 로 빌드 가능하지만, Expo Router 의 파일시스템 라우팅 manifest, Expo CLI 의 prebuild, EAS 빌드 파이프라인과의 통합은 별도 어댑터가 필요합니다.
+- **Expo**: iOS·Android 번들은 Expo CLI 명령을 그대로 쓰면서 ZNTC 로 만들 수 있습니다([React Native + Expo](/zntc/guides/react-native-expo/)). DOM 컴포넌트, React Compiler, `@zntc/init` 자동 설정이 남아 있고, 웹은 Metro 가 만듭니다.
 
 #### NativeWind (React Native + Tailwind)
 

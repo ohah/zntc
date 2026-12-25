@@ -76,7 +76,7 @@ Expand the esbuild → ZNTC and Vite → ZNTC mapping tables. Some material alre
 
 Each of these ships its own bundler tightly coupled to the framework, so an adapter ends up being a partial reimplementation of the framework's compiler. This is the last milestone.
 
-- **Expo**: A meta-framework on top of React Native. Plain React Native apps already build via `--platform=react-native`, but integrating with Expo Router's filesystem-routing manifest, the `expo prebuild` step, and the EAS build pipeline requires a dedicated adapter.
+- **Expo**: ZNTC can build the iOS and Android bundles while you keep the commands of the Expo CLI ([React Native + Expo](/zntc/en/guides/react-native-expo/)). DOM components, React Compiler and automatic setup by `@zntc/init` are still open, and Metro builds the web app.
 
 #### NativeWind (React Native + Tailwind)
 

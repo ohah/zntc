@@ -37,7 +37,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "default": "./dist/index.js"
     },
     "./commands": {
       "types": "./commands.d.cts",

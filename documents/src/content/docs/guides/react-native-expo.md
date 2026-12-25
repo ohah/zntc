@@ -1,11 +1,68 @@
 ---
 title: React Native + Expo
-description: Expo / Expo Router 프로젝트에서 ZNTC 의 withExpo() 헬퍼로 빌드하고 dev server 를 띄우는 방법입니다.
+description: Expo CLI 명령을 그대로 쓰면서 iOS·Android 번들을 ZNTC 로 만드는 방법입니다.
 ---
 
-ZNTC 는 일반 React Native (`--platform=react-native`) 위에 `@zntc/react-native` 의 `withExpo()` 헬퍼를 얹어 Expo 와 Expo Router 프로젝트를 지원합니다. Expo 의 native shell 자동 생성 (`expo prebuild` / EAS) 은 그대로 사용하시고, 번들링 / dev server 부분만 ZNTC 로 대체하는 방식입니다.
+Expo CLI 를 그대로 쓰면서 iOS·Android 번들만 ZNTC 로 만들 수 있습니다. `metro.config.js` 한 줄이면 됩니다.
 
-`@zntc/init` 의 자동 초기화는 현재 RN CLI 프로젝트만 지원하며, Expo 프로젝트는 아래 수동 설정 예제를 사용해 주세요. 자동 init 어댑터는 [Roadmap](/zntc/roadmap/) 의 "프레임워크 통합 — Expo" 항목에 잡혀 있습니다.
+## 설치
+
+```bash
+npm install -D @zntc/core @zntc/react-native
+```
+
+```js
+// metro.config.js
+const { getDefaultConfig } = require("expo/metro-config");
+const { withZntc } = require("@zntc/react-native");
+
+module.exports = withZntc(getDefaultConfig(__dirname));
+```
+
+이미 `metro.config.js` 가 있다면 마지막 값을 `withZntc()` 로 감싸면 됩니다. 명령은 바꾸지 않습니다.
+
+| 명령 | ZNTC 가 맡는 것 |
+| --- | --- |
+| `expo start`, `expo run:ios`, `expo run:android` | 네이티브 번들, 소스맵, 오류 위치, Fast Refresh |
+| Xcode·Gradle 릴리스 빌드, EAS Build | 앱에 들어가는 번들과 이미지·폰트 |
+| `expo export`, `eas update` | 네이티브 번들과 Hermes 바이트코드 |
+
+QR 코드, 개발 메뉴, 터널, 타입 생성, 웹, API 라우트, 정적 렌더링은 지금처럼 Expo 와 Metro 가 맡습니다. 그래서 Metro 도 함께 켜집니다.
+
+Expo SDK 55 부터 58 까지와 59 베타에서 번들을 만들고 실행해 첫 화면이 Metro 와 같은지 확인했습니다. 실제 기기와 시뮬레이터에서는 아직 확인하지 않았습니다. Node.js 24 이상이 필요합니다. 네이티브 프로젝트(`ios/`, `android/`)는 고치지 않습니다.
+
+### 앱 설정에서 가져오는 것
+
+- `metro.config.js` 의 `resolver`(`resolveRequest`, `sourceExts`, `assetExts`, `extraNodeModules`, `blockList`), `serializer.getPolyfills`, `getModulesRunBeforeMainModule`
+- 프로젝트의 `tsconfig.json` 에 적은 `paths`
+- `.env` 파일의 `EXPO_PUBLIC_*`. 개발 중에 값을 고치면 `expo start` 를 다시 시작해야 합니다.
+- Expo Router 의 라우트 폴더. 라우트를 더하거나 지우면 앱이 새로고침됩니다.
+
+### 옵션
+
+```js
+module.exports = withZntc(getDefaultConfig(__dirname), {
+  // ZNTC 가 만들 플랫폼. 적지 않은 플랫폼은 Metro 가 만듭니다. 기본값은 둘 다입니다.
+  platforms: ["ios"],
+  // ZNTC 빌드 옵션
+  override: { define: { "process.env.API_HOST": '"https://example.com"' } },
+});
+```
+
+### 아직 되지 않는 것
+
+- **DOM 컴포넌트**(`"use dom"`): 빌드 오류로 알려 줍니다.
+- **React Compiler**: 적용하지 않는다고 알리고 넘어갑니다. 앱 동작은 같고 최적화만 빠집니다.
+- **사용자 Babel 플러그인**과 `babelTransformerPath` 의 JS·TS 변환: 실행하지 않습니다. NativeWind 처럼 여기에 기대는 도구도 아직 쓸 수 없습니다. Reanimated 의 worklet 변환은 ZNTC 가 직접 합니다.
+- **React Server Components 와 서버 함수**: 켜져 있으면 `withZntc()` 는 아무 일도 하지 않고 Metro 가 모두 만듭니다.
+- **라우트별 코드 분할**(`asyncRoutes`): 네이티브 번들은 하나로 만듭니다.
+- **번들 크기**: 앱에 들어가는 Hermes 바이트코드가 Metro 보다 20~30% 큽니다.
+
+동작 방식과 앞으로의 계획은 [RFC: Expo CLI 를 쓰는 앱에서 ZNTC 쓰기](https://github.com/ohah/zntc/blob/main/docs/RFC_EXPO.md) 에 있습니다.
+
+---
+
+아래는 Expo CLI 의 개발 서버를 쓰지 않고 `zntc dev` 로 직접 띄우는 방법입니다.
 
 ## 프로젝트 구조
 
@@ -20,7 +77,7 @@ my-expo-app/
 └── package.json
 ```
 
-## 설정
+## 설정 (`zntc dev`)
 
 ### package.json scripts
 
@@ -278,7 +335,7 @@ const base = {
 export default detectExpo(__dirname) ? withExpo(base) : base;
 ```
 
-## 개발 명령
+## 개발 명령 (`zntc dev`)
 
 ```bash
 # 1) 처음 한 번 — native shell 생성
@@ -287,15 +344,15 @@ bun expo prebuild
 # 2) ZNTC dev server (Metro 자리)
 bun run start
 
-# 3) 다른 터미널에서 디바이스 실행
-bun expo run:ios     # or run:android
+# 3) 다른 터미널에서 디바이스 실행 — Expo 의 개발 서버는 켜지 않습니다
+bun expo run:ios --no-bundler     # or run:android
 ```
 
-iOS / Android 빌드 산출물을 그대로 사용하므로 EAS Build, `expo run:*`, dev client (`expo-dev-client`) 모두 추가 설정 없이 동작합니다.
+`zntc dev` 는 Expo 의 앱 정보(manifest)를 만들지 않습니다. `expo-dev-client` 나 Expo Go 로 여는 앱은 위의 `withZntc()` 를 사용해 주세요.
 
 ## 프로덕션 번들
 
-`expo export` 대신 ZNTC 의 bundle 명령을 사용합니다.
+번들 파일만 직접 만들 때 씁니다.
 
 ```bash
 zntc --bundle index.js --platform=react-native --rn-platform=ios --minify \
@@ -305,14 +362,14 @@ zntc --bundle index.js --platform=react-native --rn-platform=android --minify \
   -o android/app/src/main/assets/index.android.bundle
 ```
 
-EAS Build / `expo run:ios --configuration Release` 가 native 빌드 시 위 번들 산출물을 그대로 packaging 합니다.
+Xcode·Gradle 의 릴리스 빌드와 EAS Build 는 이 파일을 쓰지 않고 `expo export:embed` 로 번들을 다시 만듭니다. 그 번들까지 ZNTC 로 만들려면 `withZntc()` 를 사용해 주세요.
 
 ## 알려진 한계
 
-- `@zntc/init` 의 자동 초기화는 RN CLI 만 지원합니다. Expo 는 위 수동 설정을 사용하시고, 향후 자동 어댑터는 [Roadmap — 프레임워크 통합](/zntc/roadmap/) 참조.
-- `expo export` (web / PWA) 의 `--platform web` 출력은 별도 검증 매트릭스 밖입니다. 일반 SPA 빌드는 `zntc build` 로 가능합니다.
+- `@zntc/init` 의 자동 초기화는 RN CLI 만 지원합니다. Expo 는 위 설정을 직접 넣어 주세요.
+- 웹은 `withZntc()` 를 써도 Metro 가 만듭니다. 일반 SPA 빌드는 `zntc build` 로 가능합니다.
 - Expo Router `app/` 의 파일시스템 routing manifest 는 Expo 가 직접 생성합니다. ZNTC 는 그 manifest 가 가리키는 모듈만 번들합니다.
 
 ## 예제
 
-- [`examples/react-native-expo/`](https://github.com/ohah/zntc/tree/main/examples/react-native-expo) — Expo 55 / RN 0.83 / Expo Router. ZNTC dev server (`bun run start:zntc`) + `expo run:ios` 매트릭스로 검증.
+- [`examples/react-native-expo/`](https://github.com/ohah/zntc/tree/main/examples/react-native-expo) — Expo 55 / RN 0.83 / Expo Router. Expo CLI 와 함께 쓰는 설정(`metro.config.js`)과 `zntc dev` 설정(`zntc.config.ts`)이 모두 들어 있습니다.
