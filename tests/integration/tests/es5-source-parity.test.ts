@@ -283,4 +283,22 @@ describe('ES5 output behaves like its source', () => {
       expect([run.stderr, run.stdout]).toEqual(['', '/ function\n']);
     }
   });
+
+  test('a package has a function with the name of a runtime helper', async () => {
+    const fixture = await createFixture({
+      'entry.mjs': "import use from './use.cjs';\nconsole.log(use([1, 2]).join());",
+      'use.cjs':
+        "const { __values } = require('./tslib.mjs');\nconst { twice } = require('./list.mjs');\n" +
+        'module.exports = (list) => [...twice(list), typeof __values];',
+      'tslib.mjs': 'export function __values(o) { return o[Symbol.iterator](); }',
+      'list.mjs':
+        'export function twice(list) { const out = []; for (const x of list) out.push(x * 2); return out; }',
+    });
+    cleanup = fixture.cleanup;
+    const args = ['--platform=node', '--format=esm', '--target=es5', '-o', 'out.mjs'];
+    const result = await runZntcInDir(fixture.dir, ['--bundle', 'entry.mjs', ...args]);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const run = spawnSync('node', ['out.mjs'], { cwd: fixture.dir, encoding: 'utf8' });
+    expect([run.stderr, run.stdout]).toEqual(['', '2,4,function\n']);
+  });
 });
