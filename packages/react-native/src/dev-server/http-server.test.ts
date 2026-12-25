@@ -335,6 +335,24 @@ describe('createDevHttpServer — enhanceMiddleware', () => {
     }
   });
 
+  test('localhost is reachable over IPv4, an empty host over every interface', async () => {
+    for (const [host, address] of [
+      ['localhost', '127.0.0.1'],
+      ['', '::'],
+    ]) {
+      const h = await createDevHttpServer(
+        buildRnDevServerOptions({ bundle: BUNDLE, port: 0, host }),
+        { broadcast: () => {}, platforms: noopPlatforms },
+      );
+      try {
+        expect(h.server.address()).toMatchObject({ address });
+        expect(h.url).toStartWith('http://localhost:');
+      } finally {
+        await h.stop();
+      }
+    }
+  });
+
   test('invalid host → listen error reject', async () => {
     await expect(
       createDevHttpServer(

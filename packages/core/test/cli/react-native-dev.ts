@@ -15,6 +15,7 @@ import {
   RUNTIME,
   findFreePort,
   spawn,
+  occupyPort,
   stopSpawnedProcess,
   waitForServer,
   waitForText,
@@ -35,6 +36,81 @@ describe('CLI: dev --platform=react-native (#2605 PR #J)', () => {
     const { exitCode, stderr } = runCli(['--dev', '--platform=react-native', '--rn-platform=ios']);
     expect(exitCode).toBe(1);
     expect(stderr).toContain('entry');
+  });
+
+  /** Starts a server in a project without flags for the entry, the platform or the port. */
+  function startPlain(root: string, port: number, ...flags: string[]) {
+    return spawn(RUNTIME, [CLI, 'dev', '--platform=react-native', '--no-interactive', ...flags], {
+      cwd: root,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, RCT_METRO_PORT: String(port) },
+    });
+  }
+
+  test('finds the entry of each platform and builds only what an app asks for', async () => {
+    const root = join(dir, 'plain');
+    mkdirSync(root);
+    writeFileSync(join(root, 'index.ios.js'), 'console.log("for ios");');
+    writeFileSync(join(root, 'index.js'), 'console.log("for the rest");');
+    const port = await findFreePort();
+    const proc = startPlain(root, port);
+    let stdout = '';
+    proc.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    // The IPv4 address, which is all that an Android emulator can reach.
+    const load = (platform: string) =>
+      fetch(`http://127.0.0.1:${port}/index.bundle?platform=${platform}`).then((r) => r.text());
+    try {
+      await waitForText(() => stdout, 'listening on http://localhost:' + port, 10000);
+      expect(stdout).not.toContain('BUNDLE');
+      expect(await load('android')).toContain('for the rest');
+      expect(stdout).toContain('[android]');
+      expect(stdout).not.toContain('[ios]');
+      expect(await load('ios')).toContain('for ios');
+
+      const second = runCli(['dev', '--platform=react-native', `--port=${port}`], { cwd: root });
+      expect(second.stdout).toContain(`already runs on port ${port}`);
+      expect(second.exitCode).toBe(0);
+      const args = ['dev', '--platform=react-native', 'src/index.ts', `--port=${port}`];
+      const other = runCli(args, { cwd: dir });
+      expect(other.stderr).toContain(`port ${port} is used by the dev server of `);
+      expect(other.exitCode).toBe(1);
+    } finally {
+      await stopSpawnedProcess(proc);
+    }
+  }, 20000);
+
+  test('an empty --host= leaves the address to the config', async () => {
+    const root = join(dir, 'host');
+    mkdirSync(root);
+    writeFileSync(join(root, 'index.js'), '1;');
+    writeFileSync(join(root, 'zntc.config.json'), '{"server":{"host":"127.0.0.1"}}');
+    const port = await findFreePort();
+    const proc = startPlain(root, port, '--host=');
+    let stdout = '';
+    proc.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    try {
+      await waitForText(() => stdout, 'listening on http://127.0.0.1:' + port, 10000);
+    } finally {
+      await stopSpawnedProcess(proc);
+    }
+  });
+
+  test('a port that something else uses is an error', async () => {
+    const port = await findFreePort();
+    const release = await occupyPort(port);
+    try {
+      const args = ['dev', '--platform=react-native', 'src/index.ts', `--port=${port}`];
+      const { stderr, exitCode } = runCli(args, { cwd: dir });
+      expect(stderr).toContain(`port ${port} is used by another process`);
+      expect(exitCode).toBe(1);
+    } finally {
+      await release();
+    }
   });
 
   test('reloads an inherited server option while a Metro client is connected', async () => {

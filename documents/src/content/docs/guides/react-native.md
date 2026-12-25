@@ -398,6 +398,11 @@ zntc dev --platform=react-native --rn-platform=ios index.js \
   --port=8081 --host=localhost
 ```
 
+- 진입 파일을 적지 않으면 `index.<플랫폼>.js`, `index.js` 순서로 플랫폼마다 찾습니다.
+- `--rn-platform` 을 적으면 그 플랫폼을 서버가 뜰 때 미리 빌드합니다. 적지 않으면 앱이 처음 요청할 때 그 플랫폼만 빌드합니다.
+- 포트는 `--port`, 설정의 `server.port`, `RCT_METRO_PORT` 환경 변수, 8081 순서로 정합니다. 같은 프로젝트의 서버가 이미 떠 있으면 그렇다고 알리고 끝나고, 다른 프로그램이 쓰는 포트면 오류로 끝납니다.
+- 기본 주소는 이 컴퓨터에서만 열리는 `localhost` 입니다. 같은 Wi-Fi 의 실제 기기에서 접속하려면 `--host=0.0.0.0` 을 주세요.
+
 엔드포인트 (Metro 호환):
 
 - `GET /status` — packager live check (`packager-status:running`).

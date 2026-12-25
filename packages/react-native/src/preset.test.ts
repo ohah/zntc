@@ -34,6 +34,17 @@ describe('buildRnBundleOptions — 기본 RN preset 필드', () => {
     expect(opts.entryPoints).toEqual([join(dir, 'src/index.ts')]);
   });
 
+  test('an entry without an extension is the file of the platform', () => {
+    writeFileSync(join(dir, 'index.js'), '');
+    writeFileSync(join(dir, 'index.ios.js'), '');
+    const entryOf = (rnPlatform: 'ios' | 'android', entry = 'index') =>
+      buildRnBundleOptions(baseInput({ entry, rnPlatform })).entryPoints;
+    expect(entryOf('ios')).toEqual([join(dir, 'index.ios.js')]);
+    expect(entryOf('android')).toEqual([join(dir, 'index.js')]);
+    expect(entryOf('ios', 'index.js')).toEqual([join(dir, 'index.js')]);
+    expect(entryOf('ios', 'missing')).toEqual([join(dir, 'missing')]);
+  });
+
   test("platform = 'react-native'", () => {
     const opts = buildRnBundleOptions(baseInput());
     expect(opts.platform).toBe('react-native');

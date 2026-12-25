@@ -9,7 +9,10 @@ export type CustomizeFrame = (frame: FrameInfo) => Promise<{ collapse?: boolean 
 export interface RnDevServerOptions {
   bundle: RnBundleInput;
   port: number;
+  /** Address to listen on. Empty for every interface, so that devices in the network connect. */
   host: string;
+  /** Builds `bundle.rnPlatform` before the first request. Off, a platform waits for its app. */
+  prebuild: boolean;
   /** Asset resolution 의 fallback (monorepo / pnpm / bun 의 .bun 디렉토리 등). */
   nodeModulesPaths: readonly string[];
   enhanceMiddleware?: (mw: Middleware, ctx: MiddlewareEnhanceContext) => Middleware;
@@ -34,6 +37,7 @@ export function buildRnDevServerOptions(input: RnDevServerOptionsInput): RnDevSe
     bundle: input.bundle,
     port: input.port ?? 8081,
     host: input.host ?? 'localhost',
+    prebuild: input.prebuild ?? true,
     nodeModulesPaths: input.nodeModulesPaths ?? [],
     enhanceMiddleware: input.enhanceMiddleware,
     rewriteRequestUrl: input.rewriteRequestUrl,

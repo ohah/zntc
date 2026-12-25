@@ -51,8 +51,8 @@ function makeNoopBroadcast(): Broadcast {
 }
 
 /**
- * dev server lifecycle 시작. 첫 platform 의 initial build 까지 대기 후 handle
- * 반환. 종료는 `handle.stop()` — http server close + watch handles stop +
+ * dev server lifecycle 시작. `prebuild` 면 첫 platform 의 initial build 까지 대기 후
+ * handle 반환. 종료는 `handle.stop()` — http server close + watch handles stop +
  * terminal raw mode 복원 순서로 graceful.
  */
 export interface ServeRnExtras {
@@ -77,7 +77,7 @@ export async function serveRn(
   const [cliServerApi, devMiddleware] = await Promise.all([
     loadCliServerApi({
       port: options.port,
-      host: options.host,
+      host: options.host || 'localhost',
       projectRoot: options.bundle.projectRoot,
     }),
     loadDevMiddleware({ port: options.port, projectRoot: options.bundle.projectRoot }),
@@ -110,6 +110,12 @@ export async function serveRn(
       } else if (event.errors?.length) {
         logError(`Build error [${state.platform}]: ${formatErrors(event.errors)}`);
       }
+      if (!state.buildError && state.bundle !== null) {
+        const sizeKB = (Buffer.byteLength(state.bundle) / 1024).toFixed(1);
+        const ms = Date.now() - state.lastRebuildTime; // set when the platform was started
+        const detail = `(${state.fileCount} files, ${sizeKB} KB, ${ms}ms)`;
+        logBundle('done', state.platform, options.bundle.entry, detail);
+      }
     },
     onRebuild(state, event) {
       if (hmrBridge) hmrBridge.callbacks.onRebuild?.(state, event);
@@ -133,19 +139,7 @@ export async function serveRn(
   });
 
   // initial platform pre-spawn + first build 대기.
-  const buildStart = Date.now();
-  const firstState = platforms.getOrCreate(options.bundle.rnPlatform);
-  await waitForBuild(firstState);
-  if (!extras.silent && !firstState.buildError && firstState.bundle !== null) {
-    const sizeKB = (Buffer.byteLength(firstState.bundle) / 1024).toFixed(1);
-    const buildMs = Date.now() - buildStart;
-    logBundle(
-      'done',
-      options.bundle.rnPlatform,
-      options.bundle.entry,
-      `(${firstState.fileCount} files, ${sizeKB} KB, ${buildMs}ms)`,
-    );
-  }
+  if (options.prebuild) await waitForBuild(platforms.getOrCreate(options.bundle.rnPlatform));
 
   const terminalCleanup = setupTerminalActions(
     {
@@ -175,7 +169,8 @@ export async function serveRn(
     { enabled: options.terminalActions },
   );
   if (!extras.silent) {
-    logInfo(`Dev server listening on ${httpHandle.url} (platform=${options.bundle.rnPlatform})`);
+    const platform = options.prebuild ? ` (platform=${options.bundle.rnPlatform})` : '';
+    logInfo(`Dev server listening on ${httpHandle.url}${platform}`);
     if (options.terminalActions) printDefaultShortcuts();
   }
 

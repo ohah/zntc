@@ -12,6 +12,32 @@ describe('buildRnDevServerInput — server config 추출 (#2605)', () => {
     expect(input?.host).toBe('0.0.0.0');
   });
 
+  test('the port of run-ios and run-android, below the ones of the user', async () => {
+    const buildRnDevServerInput = await loadBuildRnDevServerInput();
+    const port = (opts: object, config: object) =>
+      buildRnDevServerInput({ entryPoints: ['i.js'], ...opts }, config)?.port;
+    const saved = process.env.RCT_METRO_PORT;
+    try {
+      delete process.env.RCT_METRO_PORT;
+      expect(port({}, {})).toBe(8081);
+      process.env.RCT_METRO_PORT = '9100';
+      expect(port({}, {})).toBe(9100);
+      expect(port({}, { server: { port: 9000 } })).toBe(9000);
+      expect(port({ port: 7777 }, { server: { port: 9000 } })).toBe(7777);
+    } finally {
+      if (saved === undefined) delete process.env.RCT_METRO_PORT;
+      else process.env.RCT_METRO_PORT = saved;
+    }
+  });
+
+  test('only a chosen platform is built before the first request', async () => {
+    const buildRnDevServerInput = await loadBuildRnDevServerInput();
+    const prebuild = (opts: object) =>
+      buildRnDevServerInput({ entryPoints: ['i.js'], ...opts }, {})?.prebuild;
+    expect(prebuild({ rnPlatform: 'android' })).toBe(true);
+    expect(prebuild({})).toBe(false);
+  });
+
   test('config.projectRoot > config.root → bundle.projectRoot 매핑', async () => {
     const buildRnDevServerInput = await loadBuildRnDevServerInput();
     const input = buildRnDevServerInput(

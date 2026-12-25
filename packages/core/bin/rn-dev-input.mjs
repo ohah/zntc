@@ -2,6 +2,7 @@
 // 별도 module 로 분리해 단위 테스트가 zntc.mjs 의 entry main() 트리거 없이
 // helper 만 import 가능.
 
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 /**
@@ -180,13 +181,19 @@ export function buildRnBundleOverride({ config, opts = {}, override } = {}) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** The entry that Gradle and Xcode assume as well. Each platform resolves its own file of it. */
+function findDefaultEntry(projectRoot) {
+  const names = ['index.js', 'index.ios.js', 'index.android.js'];
+  return names.some((name) => existsSync(resolve(projectRoot, name))) ? 'index' : undefined;
+}
+
 /**
  * 번개 BungaeConfig 의 `root` / `entry` / `dev` / `minify` / `server.*` /
  * `resolver.*` / `transformer.*` / `serializer.*` / `symbolicator.*` /
  * `watchFolders` 영역 인식.
  *
- * CLI flag 우선 → config 영역 → default 순서 fallback. entry 가 없으면 null —
- * caller 가 friendly error 처리.
+ * CLI flag 우선 → config 영역 → default 순서 fallback. entry 는 `index.js` 까지
+ * 찾아보고, 그것도 없으면 null — caller 가 friendly error 처리.
  *
  * 미지원 필드 (graph-bundler 전용 + placeholder) 는 stderr 에 한 번 경고 —
  * `transformer.inlineRequires` / `transformer.minifier` / `serializer.prelude` /
@@ -195,7 +202,7 @@ export function buildRnBundleOverride({ config, opts = {}, override } = {}) {
 export function buildRnDevServerInput(opts, config) {
   const cfg = config ?? {};
   const projectRoot = resolve(opts.rnProjectRoot ?? cfg.projectRoot ?? cfg.root ?? '.');
-  const entry = opts.entryPoints?.[0] ?? cfg.entry;
+  const entry = opts.entryPoints?.[0] ?? cfg.entry ?? findDefaultEntry(projectRoot);
   if (!entry) return null;
   const rnPlatform = opts.rnPlatform === 'android' ? 'android' : 'ios';
   const server = cfg.server ?? {};
@@ -235,8 +242,11 @@ export function buildRnDevServerInput(opts, config) {
       extra: buildRnBundleExtra(cfg, opts),
       override: buildRnBundleOverride({ config: cfg, opts }),
     },
-    port: opts.port ?? server.port ?? 8081,
+    // `run-ios` and `run-android` pass the port of the app in this variable.
+    port: opts.port ?? server.port ?? (Number(process.env.RCT_METRO_PORT) || 8081),
     host: opts.host ?? server.host ?? 'localhost',
+    // Without a chosen platform every app that connects gets its own build, and nothing else.
+    prebuild: opts.rnPlatform !== undefined,
     nodeModulesPaths: resolver.nodeModulesPaths ?? [],
     enhanceMiddleware: server.enhanceMiddleware,
     rewriteRequestUrl: server.rewriteRequestUrl,

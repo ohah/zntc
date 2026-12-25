@@ -9,7 +9,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, get } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -637,7 +637,8 @@ function mergeServerConfigIntoOpts(opts, config) {
   if (opts.port === undefined && Number.isInteger(server.port)) {
     opts.port = server.port;
   }
-  if (opts.host === undefined) {
+  // An empty `--host=` asks for every interface, unless the config names one.
+  if (!opts.host) {
     const host = normalizeServerHost(server.host);
     if (host !== undefined) opts.host = host;
   }
@@ -653,6 +654,8 @@ function mergeServerConfigIntoOpts(opts, config) {
 }
 
 function applyServerDefaults(opts) {
+  // The React Native server has defaults of its own, the ones its apps connect to.
+  if (opts.appCommand === 'dev' && opts.platform === 'react-native') return;
   if (opts.port === undefined) opts.port = 12300;
   if (opts.host === undefined) opts.host = 'localhost';
 }
@@ -1195,6 +1198,22 @@ async function runRnBundle(opts, config) {
   return result;
 }
 
+/** Who answers on the port. Binding does not tell: another address of it may still be free. */
+function findPortOwner({ port, bundle }) {
+  return new Promise((done) => {
+    const request = get({ host: 'localhost', port, path: '/status', timeout: 2000 }, (response) => {
+      response.resume();
+      const root = response.headers['x-react-native-project-root'];
+      if (root === bundle.projectRoot) done('this project');
+      else done(root ? `the dev server of ${root}` : 'another process');
+    });
+    request.on('timeout', () => request.destroy(new Error('timeout')));
+    request.on('error', ({ code }) => {
+      done(code === 'ECONNREFUSED' || code === 'EADDRNOTAVAIL' ? undefined : 'another process');
+    });
+  });
+}
+
 /**
  * `zntc dev --platform=react-native` (#2605) — @zntc/react-native 의 serveRn lazy
  * import. cli-server-api / dev-middleware / RN runtime peer optional.
@@ -1208,6 +1227,18 @@ async function runRnDev(opts, config) {
     );
     process.exit(1);
   }
+  // `run-ios` and `run-android` may have started one for the same app.
+  const owner = await findPortOwner(input);
+  if (owner === 'this project') {
+    console.log(`A dev server for this project already runs on port ${input.port}.`);
+    process.exit(0);
+  }
+  if (owner) {
+    throw new Error(
+      `port ${input.port} is used by ${owner}. Stop it, or choose another port with --port`,
+    );
+  }
+
   // banner / bundle log 모두 serveRn 내부가 출력 — version 만 주입.
   const handle = await rn.serveRn(rn.buildRnDevServerOptions(input), {
     silent: opts.logLevel === 'silent',

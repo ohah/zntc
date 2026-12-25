@@ -48,7 +48,7 @@ import {
 } from './rn-constants.ts';
 
 export interface RnBundleInput {
-  /** 절대 경로 entry. */
+  /** 절대 경로 entry. 확장자를 빼면 platform 에 맞는 파일(`index.ios.js`, `index.js`)을 찾는다. */
   entry: string;
   /** 프로젝트 루트 — RN polyfill / InitializeCore / Reanimated worklets resolve 의 base. */
   projectRoot: string;
@@ -237,6 +237,12 @@ function buildResolveExtensions(
   }
 
   return extensions;
+}
+
+/** `index` finds `index.ios.js` or `index.js`, like the entry of a request to Metro does. */
+function resolveEntry(entry: string, extensions: readonly string[]): string {
+  if (existsSync(entry)) return entry;
+  return extensions.map((ext) => entry + ext).find((file) => existsSync(file)) ?? entry;
 }
 
 function buildAssetLoaders(assetExts: readonly string[]): Record<string, string> {
@@ -493,8 +499,10 @@ export function buildRnBundleOptions(input: RnBundleInput): BuildOptions {
 
   const baseLoader = buildAssetLoaders(assetExts);
 
+  const resolveExtensions = buildResolveExtensions(rnPlatform, sourceExts);
+
   const preset: BuildOptions = {
-    entryPoints: [resolve(projectRoot, entry)],
+    entryPoints: [resolveEntry(resolve(projectRoot, entry), resolveExtensions)],
     platform: 'react-native',
     sourcemap: sourcemap ?? dev,
     minify: minify ?? false,
@@ -530,7 +538,7 @@ export function buildRnBundleOptions(input: RnBundleInput): BuildOptions {
         extra?.metroResolveRequest ||
         extra?.babelTransformerPath
       ),
-    resolveExtensions: buildResolveExtensions(rnPlatform, sourceExts),
+    resolveExtensions,
     mainFields: ['react-native', 'browser', 'main'],
     loader: baseLoader,
     // RN core package 는 singleton 이어야 한다. pnpm peer folder 에서

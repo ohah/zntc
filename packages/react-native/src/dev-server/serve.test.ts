@@ -40,6 +40,21 @@ describe('serveRn — lifecycle', () => {
     }
   });
 
+  test('without prebuild a platform waits for its first request', async () => {
+    const options = buildRnDevServerOptions({
+      bundle: { entry: entryPath, projectRoot: dir, rnPlatform: 'ios', dev: true },
+      port: 0,
+      prebuild: false,
+      terminalActions: false,
+    });
+    const handle = await serveRn(options, { silent: true });
+    try {
+      expect(handle.platforms.platforms.size).toBe(0);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test('hmr.enabled=false → hmrBridge undefined', async () => {
     const options = buildRnDevServerOptions({
       bundle: { entry: entryPath, projectRoot: dir, rnPlatform: 'ios', dev: true },

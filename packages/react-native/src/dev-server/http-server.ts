@@ -51,6 +51,11 @@ export interface DevHttpServerHandle {
   stop(): Promise<void>;
 }
 
+/** Where `options.host` listens. An Android emulator only reaches the IPv4 side of localhost. */
+function listenAddress(host: string): string | undefined {
+  return host === 'localhost' ? '127.0.0.1' : host || undefined;
+}
+
 /**
  * Base middleware — status/reload/devmenu/open-url 4 라우트만 처리. 매칭 못
  * 한 path 는 next() 로 위임. user enhanceMiddleware (rozenite 등) 가 chain
@@ -70,7 +75,7 @@ export function createBaseMiddleware(
         : normalized;
       req.url = jscSafeUrl.toNormalUrl(rewritten);
     }
-    const url = parseRequestUrl(req, options.host, options.port);
+    const url = parseRequestUrl(req, options.host || 'localhost', options.port);
     const pathname = url.pathname;
     const method = req.method;
 
@@ -180,7 +185,7 @@ function attachWebSocketEndpoints(
   const listener: UpgradeListener = (req, socket, head) => {
     upgraded.add(socket);
     socket.once('close', () => upgraded.delete(socket));
-    const url = parseRequestUrl(req, options.host, options.port);
+    const url = parseRequestUrl(req, options.host || 'localhost', options.port);
     if (hmr && (url.pathname === hmr.path || url.pathname.startsWith(`${hmr.path}?`))) {
       hmr.acceptUpgrade(req, socket as never);
       return;
@@ -236,12 +241,12 @@ export async function createDevHttpServer(
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(options.port, options.host);
+    server.listen(options.port, listenAddress(options.host));
   });
 
   return {
     server,
-    url: `http://${options.host}:${options.port}`,
+    url: `http://${options.host || 'localhost'}:${options.port}`,
     port: options.port,
     stop: () =>
       new Promise<void>((resolve, reject) => {
@@ -343,7 +348,7 @@ export async function createBunDevHttpServer(
 
   const serveOpts: Record<string, unknown> = {
     port: options.port,
-    hostname: options.host,
+    hostname: listenAddress(options.host),
     // fetch 는 동기적으로 server.upgrade(req) 를 먼저 시도(첫 await 전)해야 native
     // WebSocket 업그레이드가 성립한다. /hot 이외는 어댑터로 미들웨어 체인 실행.
     async fetch(req: Request, server: BunServer): Promise<Response | undefined> {
@@ -379,7 +384,7 @@ export async function createBunDevHttpServer(
     // node Server 가 아니라 Bun server — DevHttpServerHandle.server 타입과 다르지만
     // serve.ts 는 url/port/stop 만 사용한다. 타입 호환을 위해 cast.
     server: server as unknown as Server,
-    url: `http://${options.host}:${server.port}`,
+    url: `http://${options.host || 'localhost'}:${server.port}`,
     port: server.port,
     stop: () =>
       new Promise<void>((resolve) => {
