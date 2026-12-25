@@ -2455,8 +2455,9 @@ test "react_native preserve_symlinks: CJS-wrapped package ESM imports resolve fr
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require(\"code-push/script/acquisition-sdk\")") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require(\"hoist-non-react-statics\")") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "NativeCodePush = require(\"react-native\")") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "require_code_push") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "require_hoist_non_react_statics") != null);
+    // Development registers a module by its path. Nothing outside of a module sees its wrapper.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "/code-push/script/acquisition-sdk.js\"(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "/hoist-non-react-statics/index.js\"(") != null);
 }
 
 test "react_native preserve_symlinks: workspace symlink package resolves app logical dependencies first" {
