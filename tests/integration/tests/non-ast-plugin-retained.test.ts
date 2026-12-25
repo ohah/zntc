@@ -1150,7 +1150,8 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
         expect(code).not.toContain('Alias');
         expect(code).not.toContain('Shape');
         expect(code).not.toContain('result');
-        expect(code).not.toContain('read');
+        // The text of a helper contains "readonlyWrite".
+        expect(code).not.toMatch(/\bread\b/);
         expect(code).not.toContain('=>');
         expect(code).not.toMatch(/1\s*\+\s*2/);
         expect(code).not.toContain('interface Shape');
