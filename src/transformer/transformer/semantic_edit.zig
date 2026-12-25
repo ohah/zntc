@@ -1142,8 +1142,11 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
     defer output_var_bindings.deinit(self.allocator);
     var stack: std.ArrayList(OutputScopeWork) = .empty;
     defer stack.deinit(self.allocator);
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer seen.deinit(self.allocator);
+    var seen = try std.DynamicBitSet.initEmpty(self.allocator, self.ast.nodes.items.len);
+    defer seen.deinit();
+    // The walk itself adds a scope only for the node that it stands on.
+    var scope_owners = try collectScopeOwners(self);
+    defer scope_owners.deinit(self.allocator);
     var output_refs: std.ArrayList(OutputReferenceScope) = .empty;
     defer output_refs.deinit(self.allocator);
     var output_bindings: std.ArrayList(OutputBindingCandidate) = .empty;
@@ -1155,8 +1158,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
     while (stack.pop()) |work| {
         if (work.node.isNone() or @backingInt(work.node) >= self.ast.nodes.items.len) continue;
         const raw = @backingInt(work.node);
-        if (seen.contains(raw)) continue;
-        try seen.put(self.allocator, raw, {});
+        if (raw >= seen.capacity()) try seen.resize(self.ast.nodes.items.len, false);
+        if (seen.isSet(raw)) continue;
+        seen.set(raw);
         const node = self.ast.getNode(work.node);
         // A var pattern's physical leaves have the same function-storage role
         // as its scalar binding. Select them from this actual declaration edge,
@@ -1175,7 +1179,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                 }
             }
         }
-        var scope = self.outputOwnedScope(work.node) orelse work.scope;
+        var scope = (if (scope_owners.contains(raw)) self.outputOwnedScope(work.node) else null) orelse work.scope;
         if (node.tag == .import_expression) {
             const provenance = editor.node_scope_provenance.get(work.node) orelse return error.InvalidScope;
             if (provenance.scope != scope) return error.InvalidScope;
@@ -1386,6 +1390,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         }
         var it = @import("../../parser/ast_walk.zig").children(self.ast, node);
         while (it.next()) |child| {
+            if (child.isNone()) continue;
             const child_scope = if (childSkipsOutputScope(self.ast, raw, @backingInt(child))) work.scope else scope;
             try stack.append(self.allocator, .{ .node = child, .scope = child_scope, .parent = work.node, .grandparent = work.parent });
         }
@@ -2160,18 +2165,19 @@ fn scopeWithin(scopes: []const @import("../../semantic/scope.zig").Scope, scope:
 /// their output scope. Generated function owners must therefore have scopes
 /// before that pass, rather than only during final symbol completion.
 pub fn registerGeneratedFunctionScopes(self: *Transformer, root: NodeIndex, root_scope: ScopeId) Transformer.Error!void {
-    if (!self.semantic_edit_enabled) return;
+    if (!self.semantic_edit_enabled or !hasGeneratedFunctionWithoutScope(self)) return;
     const Work = struct { node: NodeIndex, scope: ScopeId };
     var stack: std.ArrayList(Work) = .empty;
     defer stack.deinit(self.allocator);
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer seen.deinit(self.allocator);
+    var seen = try std.DynamicBitSet.initEmpty(self.allocator, self.ast.nodes.items.len);
+    defer seen.deinit();
     try stack.append(self.allocator, .{ .node = root, .scope = root_scope });
     while (stack.pop()) |work| {
         if (work.node.isNone() or @backingInt(work.node) >= self.ast.nodes.items.len) continue;
         const raw = @backingInt(work.node);
-        if (seen.contains(raw)) continue;
-        try seen.put(self.allocator, raw, {});
+        if (raw >= seen.capacity()) try seen.resize(self.ast.nodes.items.len, false);
+        if (seen.isSet(raw)) continue;
+        seen.set(raw);
         const node = self.ast.getNode(work.node);
         var scope = self.outputOwnedScope(work.node) orelse work.scope;
         if (isFunctionBoundary(node.tag) and self.outputOwnedScope(work.node) == null and raw >= self.parser_node_count) {
@@ -2187,17 +2193,20 @@ pub fn registerGeneratedFunctionScopes(self: *Transformer, root: NodeIndex, root
 
 pub fn completeGeneratedStateSymbols(self: *Transformer, root: NodeIndex, root_scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
+    // Builds with safety also look at the names of the functions in the source.
+    if (!std.debug.runtime_safety and self.deferred_generator_helper_refs.count() == 0 and !hasGeneratedFunctionWithoutScope(self)) return;
     const Work = struct { node: NodeIndex, scope: ScopeId };
     var stack: std.ArrayList(Work) = .empty;
     defer stack.deinit(self.allocator);
-    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer seen.deinit(self.allocator);
+    var seen = try std.DynamicBitSet.initEmpty(self.allocator, self.ast.nodes.items.len);
+    defer seen.deinit();
     try stack.append(self.allocator, .{ .node = root, .scope = root_scope });
     while (stack.pop()) |work| {
         if (work.node.isNone() or @backingInt(work.node) >= self.ast.nodes.items.len) continue;
         const raw = @backingInt(work.node);
-        if (seen.contains(raw)) continue;
-        try seen.put(self.allocator, raw, {});
+        if (raw >= seen.capacity()) try seen.resize(self.ast.nodes.items.len, false);
+        if (seen.isSet(raw)) continue;
+        seen.set(raw);
         const node = self.ast.getNode(work.node);
         var scope = self.outputOwnedScope(work.node) orelse work.scope;
         if (isFunctionBoundary(node.tag)) {
@@ -2224,6 +2233,15 @@ pub fn completeGeneratedStateSymbols(self: *Transformer, root: NodeIndex, root_s
         }
     }
     self.deferred_generator_helper_refs.clearRetainingCapacity();
+}
+
+/// The nodes that the parser made come first. Most functions behind them are copies that have
+/// their scope from the source.
+fn hasGeneratedFunctionWithoutScope(self: *Transformer) bool {
+    for (self.ast.nodes.items[self.parser_node_count..], self.parser_node_count..) |node, raw| {
+        if (isFunctionBoundary(node.tag) and self.outputOwnedScope(@fromBackingInt(@intCast(raw))) == null) return true;
+    }
+    return false;
 }
 
 fn isFunctionBoundary(tag: @import("../../parser/ast.zig").Node.Tag) bool {
@@ -2996,6 +3014,24 @@ pub fn reparentMovedStaticInitializerScopes(
         var children = @import("../../parser/ast_walk.zig").children(self.ast, self.ast.getNode(node));
         while (children.next()) |child| try stack.append(self.allocator, child);
     }
+}
+
+/// The nodes that own a scope now, for a walk that asks `outputOwnedScope` about every node.
+/// Few nodes own one, and each question goes through three maps.
+fn collectScopeOwners(self: *Transformer) Transformer.Error!ast_walk.NodeMap(void) {
+    var owners: ast_walk.NodeMap(void) = .empty;
+    errdefer owners.deinit(self.allocator);
+    try owners.ensureNodes(self.allocator, self.ast.nodes.items.len);
+    const maps = [_]?*const std.AutoHashMapUnmanaged(u32, u32){
+        &self.transformed_scope_owner_map,
+        &self.scope_owner_map,
+        if (self.semantic_editor) |*editor| &editor.scope_owner_map else null,
+    };
+    for (maps) |maybe_map| {
+        var nodes = (maybe_map orelse continue).keyIterator();
+        while (nodes.next()) |raw| if (raw.* < self.ast.nodes.items.len) try owners.put(self.allocator, raw.*, {});
+    }
+    return owners;
 }
 
 /// Generated class expressions can lack an analyzer-owned class scope. Return
