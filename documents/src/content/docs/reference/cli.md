@@ -113,7 +113,7 @@ Options:
 
 | 옵션                                              | 설명                                                               |
 | ------------------------------------------------- | ------------------------------------------------------------------ |
-| `--format=esm\|cjs\|iife\|umd\|amd`               | 모듈 포맷 (기본: `esm`)                                            |
+| `--format=esm\|cjs\|iife\|umd\|amd`               | 모듈 포맷 (기본: `esm`, React Native 번들은 `iife`)                 |
 | `--platform=browser\|node\|neutral\|react-native` | 타겟 플랫폼                                                        |
 | `--rn-platform=ios\|android`                      | RN 서브 플랫폼 (`.ios.*`/`.android.*` 확장자)                      |
 | `--target=<spec>`                                 | ES 타겟: `es2015`~`esnext` 또는 엔진 버전 (`chrome80,safari14` 등) |

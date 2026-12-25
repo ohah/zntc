@@ -320,6 +320,12 @@ pub fn emitBundleRuntimeHelpers(
     // 실제 wrap 은 emit 단계에서 module init 호출 site 별로 `__zntc_guarded(fn)` 으로 emit.
     if (options.entry_error_guard and options.entry_guard_runtime_name == null) {
         try output.appendSlice(allocator, rt.guardedRuntime(options.minify_whitespace, options.code_splitting));
+        // The code of an update runs as a script of its own and calls it, too.
+        if (options.useDevModuleRegistry()) {
+            const guard = rt.guardFunctionName(options.minify_whitespace, options.code_splitting);
+            const names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
+            for ([_][]const u8{ names.global, ".", guard, "=", guard, ";\n" }) |part| try output.appendSlice(allocator, part);
+        }
     }
     // silent_console_error_patterns: 패턴 비어있으면 emit X — vanilla RN 등 trigger 없는
     // 환경에서 dead code 0. consumer 가 환경 (e.g. expo) 감지 후 패턴 주입.

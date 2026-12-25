@@ -57,6 +57,13 @@ pub const ReactNativeBoolPreset = struct {
 };
 pub const RN_BOOL_PRESET: ReactNativeBoolPreset = .{};
 
+/// Whether a bundle without an explicit format is wrapped in a function. React Native runs it as
+/// a classic script, where every top-level variable is a property of the global object. One that
+/// has the name of a global replaces it: `import ErrorUtils` took React Native its error handler.
+pub fn wrapsByDefault(platform: Platform, code_splitting: bool, preserve_modules: bool) bool {
+    return platform == .react_native and !code_splitting and !preserve_modules;
+}
+
 /// RN 프리셋에서 asset_registry 미지정 시 사용할 기본 AssetRegistry 모듈 경로.
 /// 설치된 버전에 맞는 실제 경로는 자산을 읽을 때 정한다 (`loaders.assetRegistryPath`).
 pub const RN_DEFAULT_ASSET_REGISTRY: []const u8 = @import("../domain/graph/assets.zig").default_asset_registry;

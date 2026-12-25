@@ -256,8 +256,8 @@ describe.each([
       'user.js': `import * as all from './barrel'; import { one, own } from './barrel';
         import { one as passed } from './top';
         import { held } from './holder'; const required = require('./barrel');
-        const values = (value) => Object.keys(value).sort().map((name) => value[name]).join('+');
-        globalThis.show = () => [values(all), values(held()), values(required), one, own, passed,
+        const show = (value) => Object.keys(value).sort().map((name) => value[name]).join('+');
+        globalThis.show = () => [show(all), show(held()), show(required), one, own, passed,
           held().one].join(' ');`,
     };
     const app = await session(files, options);

@@ -944,6 +944,7 @@ export interface ModuleFederationConfig {
 
 interface BuildOptionsCommon {
   entryPoints: string[];
+  /** Default: `esm`. A React Native bundle in one file defaults to `iife`, because its variables would be globals otherwise. */
   format?: 'esm' | 'cjs' | 'iife' | 'umd' | 'amd';
   external?: string[];
   /**

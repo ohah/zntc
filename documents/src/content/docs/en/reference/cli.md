@@ -126,7 +126,7 @@ Options:
 
 | Option                                            | Description                                                           |
 | ------------------------------------------------- | --------------------------------------------------------------------- |
-| `--format=esm\|cjs\|iife\|umd\|amd`               | Module format (default: `esm`)                                        |
+| `--format=esm\|cjs\|iife\|umd\|amd`               | Module format (default: `esm`, React Native bundles: `iife`)          |
 | `--platform=browser\|node\|neutral\|react-native` | Target platform                                                       |
 | `--rn-platform=ios\|android`                      | RN sub-platform (`.ios.*`/`.android.*` extensions)                    |
 | `--target=<spec>`                                 | ES target: `es2015`–`esnext` or engine versions (`chrome80,safari14`) |

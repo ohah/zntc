@@ -35,6 +35,7 @@ const Transformer = @import("../../../transformer/transformer.zig").Transformer;
 const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").RuntimeHelpers;
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
+const OuterScopes = @import("outer_scopes.zig").OuterScopes;
 const passed_exports = @import("passed_exports.zig");
 pub const CompiledOutputCache = cache_mod.CompiledOutputCache;
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
@@ -1016,6 +1017,11 @@ pub fn emitWithTreeShaking(
     var prelude_scope = profile.begin(.emit_prelude);
 
     // 포맷별 prologue
+    const wrapper_at = output.items.len;
+    var outer_scopes: OuterScopes = .{ .allocator = allocator };
+    defer outer_scopes.deinit();
+    const may_nest = options.platform == .react_native and options.format == .iife and options.global_name == null and
+        ext_param_names.len == 0 and !factory_async;
     try emitFormatPrologue(&output, allocator, options.format, options.global_name, factory_fn, ext_specifiers.items, ext_global_names, ext_param_names, allBundledModulesStrict(sorted.items));
     if (linker) |l| {
         if (options.format == .esm) try reportWithInEsmOutput(l, sorted.items);
@@ -1501,11 +1507,20 @@ pub fn emitWithTreeShaking(
         }
 
         if (!skip_bundle_concat) {
+            const code_at = module_output.items.len;
             if (joins_declaration)
                 try joinVarDeclaration(&module_output, allocator, code_to_append)
             else
                 try module_output.appendSlice(allocator, code_to_append);
             prev_was_cjs_var_minify = is_cjs_var_minify;
+            if (may_nest) {
+                const names = if (m.wrap_kind != .none) 1 else if (m.semantic) |*sem|
+                    (if (sem.scope_maps.len > 0) sem.scope_maps[0].count() else 0)
+                else
+                    0;
+                const exports = if (joins_declaration) null else m.getExportsName(if (linker) |l| &l.rename_table else null);
+                try outer_scopes.visit(module_output.items[code_at..], exports, names);
+            }
             // #4598: 래핑되지 않은(scope-hoist) TLA 모듈은 `lowerProgram` 이 만든
             // `var <temp> = (async () => {…})();` 를 **아무도 기다리지 않는다** → export 값이
             // 조용히 `undefined` 가 된다(리뷰 실측: main `V= 41` → `V= undefined`).
@@ -1722,6 +1737,7 @@ pub fn emitWithTreeShaking(
     try emitFormatEpilogue(&output, allocator, options.format, ext_global_names_buf.items);
 
     const rewritten = try applyTextOptions(text_arena.allocator(), allocator, graph, options, &output, body_start);
+    try outer_scopes.wrap(&output, wrapper_at);
 
     const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
     var legal = legal_comments.List.init(allocator);

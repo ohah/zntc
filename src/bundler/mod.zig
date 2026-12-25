@@ -91,6 +91,7 @@ pub const mf_options = @import("domain/federation/mf_options.zig"); // #3318 mf 
 pub const OutputExports = bundler_core.OutputExports;
 pub const BundleResult = bundler_core.BundleResult;
 pub const RN_BOOL_PRESET = bundler_core.RN_BOOL_PRESET;
+pub const wrapsByDefault = bundler_core.wrapsByDefault;
 pub const RN_DEFAULT_ASSET_REGISTRY = bundler_core.RN_DEFAULT_ASSET_REGISTRY;
 pub const RN_DEFAULT_BLOCK_LIST = bundler_core.RN_DEFAULT_BLOCK_LIST;
 pub const Plugin = plugin.Plugin;
@@ -147,6 +148,7 @@ test {
     _ = @import("domain/emission/dev.zig");
     _ = @import("domain/emission/dead_store.zig"); // exact export SID guards DSE liveness
     _ = @import("domain/emission/hot_importers.zig");
+    _ = @import("domain/emission/outer_scopes.zig");
     _ = @import("domain/emission/entry_exports.zig"); // public wrapped-entry writer regressions
     _ = @import("domain/emission/chunks.zig"); // inline test (rewriteImportSpecifier 등)
     _ = @import("domain/tree_shaking/cjs_patterns.zig"); // inline retained-graph fallback regressions

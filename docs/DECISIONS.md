@@ -914,5 +914,18 @@
 - **노출(PR-A)**: `build`/`watch` 옵션에 `lazyCompilation`(bool), `lazyForceParse`(string[]); 결과에 `lazySeeds: [{ pathHash, path }]`(`pathHash` = `truncate(u32, Wyhash(0,path))` 8-hex, entry 의 `__zntc_load_chunk("<stem>-<pathHash>.js")` 와 매칭). `restrictToChunk` 는 PR-B 로 유보(JS 가 build-all 후 `moduleIds` 로 청크 선택 가능).
 - **후속**: PR-B(JS dev 서버 lazy 라우트+캐시), PR-C(watch/HMR 연동 + `--lazy`).
 
+### D106: React Native 번들은 함수로 감싼다 (2026-12-26, 2026-04-06 결정 변경)
+- **결정**: `--format` 이 없으면 React Native 번들 전체를 함수 하나로 감싼다(`iife`). 파일이 여러 개인 출력(`splitting`, `preserveModules`)은 그대로 `esm` 이다. 기본값은 `wrapsByDefault`(`src/bundler/application/build.zig`) 한 곳에서 정하고 CLI · Node.js API · WASM 이 같이 쓴다.
+- **이전 결정 (265ff68ba)**: "Metro 도 전역에서 실행하고, 우리 모듈은 `__esm` 이 격리한다"고 보고 감싸는 함수를 뺐다. 그때 고친 고장은 없었다. 전제 두 가지가 모두 틀렸다.
+  1. Metro 의 번들은 전역에서 실행되지만, 모듈 하나하나가 함수(`__d(function …)`)다. 모듈의 변수는 전역이 되지 않는다.
+  2. `__esm` 은 모듈의 **실행**만 미룬다. 변수는 다른 모듈이 읽을 수 있도록 함수 밖 최상위에 `var` 로 선언한다.
+- **그래서 생긴 고장**: 클래식 스크립트의 최상위 `var` 는 전역 객체의 속성이다. 이름이 같은 전역이 있으면 덮어쓴다. React Native 는 `ErrorUtils.js` 에서 `global.ErrorUtils` 를 읽는데, 그 모듈을 `import ErrorUtils` 하는 쪽의 변수가 먼저 그 자리에 들어갔다. 앱은 첫 화면 전에 멈췄다(0.85 · 0.89, 개발 · 릴리스). `EventTarget` · `Event` 등을 다시 등록할 때 나오던 경고도 같은 원인이다.
+- **이름을 바꾸는 것으로는 부족하다**: 전역 이름은 엔진 · React Native 버전 · 네이티브 모듈마다 다르고, 앱이 직접 만들기도 한다. 목록으로는 다 막을 수 없다.
+- **한도**: Hermes 는 한 함수에서 클로저가 쓰는 변수가 65,536개를 넘으면 컴파일하지 않는다(`Error encoding bytecode`, 확인한 모든 버전). 최상위에는 이 한도가 없었다. 개발 번들은 모듈 7,000개 안팎에서 닿으므로, 그 뒤 모듈의 변수는 바깥쪽에 함수를 하나씩 더 두고 거기에 선언한다(`src/bundler/domain/emission/outer_scopes.zig`). 작은 번들의 출력은 함수 하나다.
+- **크기와 속도** (RN 예제 앱, 릴리스, 감싸기 전 → 후): 소스맵을 만들 때의 바이트코드는 0.85 · 0.89 에서 4%, 0.79 · 0.83 에서 12% 작다. 압축(`minify`)한 번들은 각각 0.4%, 8% 작고, 읽어들이는 데 드는 명령 수는 9~11% 적다. 대신 `hermesc` 가 더 오래 걸린다(0.85 에서 CPU 1.9초 → 2.9초). JavaScript 는 33~42KB 크다.
+- **개발 번들의 시작 시간**: Hermes 는 큰 소스를 함수마다 처음 부를 때 컴파일한다. 0.83 이하의 Hermes 는 그때마다 바깥 함수의 변수를 모두 다시 읽어서, 예제 앱의 첫 화면까지 CPU 시간이 0.35초에서 2.0초로 는다(Mac 에서 잰 값). 0.85 · 0.89 의 Hermes 는 차이가 없다(0.65초). 드는 시간은 **보이는 변수의 수**에 비례하므로, 변수를 여러 함수로 나눠도 줄지 않는다(함수마다 1,000 · 4,000 · 16,000 · 50,000개로 재 봤다).
+- **지키는 테스트**: `tests/integration/tests/react-native-globals.test.ts` 는 번들을 실행한 뒤 전역 객체가 그대로인지 본다. **감싸는 함수를 다시 빼려면** 이 테스트가 통과하는 다른 격리 방법이 먼저 있어야 한다.
+- **바뀌는 것**: 번들의 최상위 변수를 전역으로 읽던 코드는 더 이상 읽지 못한다. 필요하면 `globalThis.name = …` 으로 직접 올린다. 진입 파일의 `export` 는 출력에 남지 않는다. 다른 번들러가 읽을 라이브러리를 만들 때는 `format: 'esm'` 을 적는다. ES 모듈은 이제 명세대로 strict 로 실행된다(전에는 `esm` 출력을 스크립트로 실행해서 아니었다).
+
 ### Phase 6 (Advanced) 미결정 사항
 - 개발 서버 고급 기능 (증분 재빌드, 프레임워크 통합)

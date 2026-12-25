@@ -548,7 +548,8 @@ export interface BundleResult {
 
 /// build() / buildChunks() 가 받는 옵션. ZNTC bundler 의 BundleOptions subset.
 export interface BundleOptionsInput {
-  /// 출력 모듈 형식. 기본 "esm". umd/amd 는 IIFE 계열 (함수 래퍼).
+  /// 출력 모듈 형식. 기본 "esm", 플랫폼이 "react-native" 이고 파일이 하나면 "iife".
+  /// umd/amd 는 IIFE 계열 (함수 래퍼).
   format?: 'esm' | 'cjs' | 'iife' | 'umd' | 'amd';
   /// 타겟 플랫폼. 기본 "browser". import.meta polyfill / Node 빌트인 처리 등 영향.
   platform?: 'browser' | 'node' | 'neutral' | 'react-native';
