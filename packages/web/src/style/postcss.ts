@@ -76,7 +76,7 @@ export function logPostcssProcessed(
   );
 }
 
-interface LoadedPostcss {
+export interface LoadedPostcss {
   postcss: (plugins: unknown[]) => {
     process: (input: string, options: unknown) => Promise<PostcssResult>;
   };
@@ -146,57 +146,31 @@ export async function loadPostcssConfig(
   };
 }
 
-/**
- * `cssDir` 의 모든 CSS 파일 (skipDir 제외) 에 postcss 실행 → in-place 덮어쓰기.
- * postcss config 가 없으면 no-op. `runPostcssForAppDev` 와 달리 outdir 분리 안 함.
- *
- * `override` 가 truthy 면 자동 발견 skip — 사용자 explicit `plugins: [css({
- * postcss: {...override} })]` 의 caller-side pre-warm path (RFC #3833 v3 D1a'').
- * Vite parity: `override.plugins` 가 빈 배열이어도 explicit no-op 으로 처리
- * (auto-discover 로 fallback 안 함). `postcss` 자체는 동일 fallback chain 으로
- * require — 미설치 시 logLevel != silent 면 warn 출력 후 skip (override path
- * 가 silently no-op 안 되도록 가시성 확보).
- */
-export interface RunPostcssIfConfiguredResult {
-  /** issue #3850 — PostCSS message 의 dep tracking. tailwind @source 등의
-   *  file dependency. caller (prepareAppCssPipelineRoot) 가 보존 후 dev path
-   *  의 skipPostcssRun 가 watch trigger 정합 위해 사용. */
-  deps: Set<string>;
-  /** issue #3850 — PostCSS message 의 dir-dep tracking. tailwind v4 의
-   *  @source "../html" 같은 directory watch. */
-  dirDeps: Set<string>;
-  /** The same inputs, kept per stylesheet. */
-  graph: StylesheetGraph;
+export interface PostcssOverride {
+  plugins: unknown[];
+  options?: Record<string, unknown>;
+  /** issue #3851 — css({root}) 의 root override. postcss module require 의
+   *  base. 미지정 시 root 인자 사용. */
+  root?: string;
 }
 
-export async function runPostcssIfConfigured(
+/** The PostCSS setup of the application at `root`, or null when it uses none. */
+export async function loadAppPostcss(
   root: string,
-  cssDir: string,
-  skipDir: string | null,
   configEnv: ConfigEnv,
   logLevel: string | undefined,
   fallbackRequire: NodeRequire,
-  override?: {
-    plugins: unknown[];
-    options?: Record<string, unknown>;
-    /** issue #3851 — css({root}) 의 root override. postcss module require 의
-     *  base. 미지정 시 root 인자 사용. */
-    root?: string;
-  } | null,
+  override?: PostcssOverride | null,
   /** issue #3857 — css({root}) 단독 명시 시 auto-discover path 의 search base.
    *  override 없을 때 loadPostcssConfig(cssAutoDiscoverRoot ?? root) 로 호출 →
    *  postcss.config 가 monorepo root 에 있고 app 이 sub-package 인 시나리오 cover.
    *  미지정 시 root 인자 사용 — 기존 동작 유지. */
   cssAutoDiscoverRoot?: string | null,
-): Promise<RunPostcssIfConfiguredResult> {
-  const deps = new Set<string>();
-  const dirDeps = new Set<string>();
-  const graph: StylesheetGraph = new Map();
-  let loaded: LoadedPostcss | null;
+): Promise<LoadedPostcss | null> {
   if (override) {
     // explicit override path. plugins 가 빈 배열이면 PostCSS process 자체 skip
     // (Vite 식 'explicit no-op' — auto-discover 로 fallback 안 함).
-    if (override.plugins.length === 0) return { deps, dirDeps, graph };
+    if (override.plugins.length === 0) return null;
     // postcss 자체만 require (app-first / fallback-second).
     // issue #3851 — override.root 가 있으면 그것 use, 아니면 root.
     const requireBase = override.root ?? root;
@@ -213,10 +187,10 @@ export async function runPostcssIfConfigured(
       if (logLevel !== 'silent') {
         console.error('[postcss] override path: postcss require 실패 — skip');
       }
-      return { deps, dirDeps, graph };
+      return null;
     }
     const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
-    loaded = {
+    return {
       postcss,
       plugins: override.plugins,
       options: override.options ?? {},
@@ -230,10 +204,18 @@ export async function runPostcssIfConfigured(
     // The directories around a private copy are those of the workspace. Their
     // config does not apply to the application unless it asks for it.
     const searchDir = cssAutoDiscoverRoot ?? root;
-    loaded = await loadPostcssConfig(searchDir, configEnv, fallbackRequire, root, searchDir);
+    return loadPostcssConfig(searchDir, configEnv, fallbackRequire, root, searchDir);
   }
-  if (!loaded) return { deps, dirDeps, graph };
-  const cssFiles = collectAppFiles(cssDir, { skipDir, predicate: isCssFile });
+}
+
+/** Process every stylesheet below `cssDir` in place. Returns what each one depends on. */
+export async function processStylesheets(
+  loaded: LoadedPostcss,
+  cssDir: string,
+  logLevel: string | undefined,
+): Promise<StylesheetGraph> {
+  const graph: StylesheetGraph = new Map();
+  const cssFiles = collectAppFiles(cssDir, { predicate: isCssFile });
   const outputs = await Promise.all(
     cssFiles.map(async (file) => {
       const input = readFileSync(file, 'utf8');
@@ -247,8 +229,6 @@ export async function runPostcssIfConfigured(
       const inputs = { files: new Set<string>(), dirs: new Set<string>() };
       collectPostcssMessages(result.messages, inputs.files, inputs.dirs);
       graph.set(file, inputs);
-      for (const dep of inputs.files) deps.add(dep);
-      for (const dir of inputs.dirs) dirDeps.add(dir);
       const path = relative(cssDir, file);
       const css = { path, contents: Buffer.from(result.css) };
       return result.map
@@ -259,7 +239,7 @@ export async function runPostcssIfConfigured(
   // Preprocessing mutates only the private working tree, including maps.
   writeOutputArtifacts(outputs.flat(), { entryPoints: [], outdir: cssDir });
   logPostcssProcessed(logLevel, cssFiles.length, loaded.configFile);
-  return { deps, dirDeps, graph };
+  return graph;
 }
 
 /** One stylesheet to process again after an edit. */
@@ -286,14 +266,10 @@ export interface AppDevPostcssOptions {
   stylesheets?: readonly StylesheetUpdate[] | null;
   fallbackRequire: NodeRequire;
   /** caller-side pre-warm 으로 전달되는 PostCSS override (RFC #3833 v3 D1a''
-   *  Phase 2). build path 의 `runPostcssIfConfigured` 와 동일 시맨틱 — truthy
+   *  Phase 2). `loadAppPostcss` 와 동일 시맨틱 — truthy
    *  면 자동발견 skip, plugins.length === 0 면 explicit no-op. issue #3851:
    *  root override 도 routing (postcss require base). */
-  postcssOverride?: {
-    plugins: unknown[];
-    options?: Record<string, unknown>;
-    root?: string;
-  } | null;
+  postcssOverride?: PostcssOverride | null;
   /** dev path zero-config double-pass 회피 (issue #3847). controller 의
    *  prepare 가 PostCSS 처리 (auto-discover 또는 override) 했음을 caller 가
    *  알린 경우 true — runPostcssForAppDev 가 PostCSS 호출 skip + sourceRoot
@@ -442,7 +418,7 @@ export async function runPostcssForAppDev(
     return { ...unprocessed, primaryHref };
   }
   // override 가 있으면 자동발견 skip. plugins.length === 0 면 explicit no-op
-  // (build path 의 runPostcssIfConfigured 와 동일 시맨틱).
+  // (`loadAppPostcss` 와 동일 시맨틱).
   // issue #3857 — auto-discover path 의 search base. cssAutoDiscoverRoot 가
   // 있으면 그것 사용 (monorepo edge).
   const configPath = postcssOverride ? null : findPostcssConfig(cssAutoDiscoverRoot ?? root);
@@ -451,44 +427,24 @@ export async function runPostcssForAppDev(
     return mirrorUnprocessed();
   }
 
-  let loaded: LoadedPostcss | null;
-  if (postcssOverride) {
-    if (postcssOverride.plugins.length === 0) {
-      // explicit no-op — primaryHref 만 첫 CSS 로 채워 link 유지. 단 watch deps
-      // 는 모든 .css 파일 추가 — controller 의 isCssOnlyChange / cssDeps 가 변경
-      // 감지에 사용. 빈 deps 반환 시 watch 가 reload trigger 누락 가능 (/code-review
-      // max #3).
-      const allCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
-      for (const f of allCssFiles) deps.add(resolve(f));
-      if (allCssFiles[0]) primaryHref = joinUrl(base, relative(root, allCssFiles[0]));
-      return { ...unprocessed, primaryHref };
-    }
-    // issue #3851 — override.root 가 있으면 그것 use, 아니면 root.
-    const requireBase = postcssOverride.root ?? root;
-    let postcssModule: { default?: LoadedPostcss['postcss'] } & LoadedPostcss['postcss'];
-    try {
-      postcssModule = requireFromAppRoot(
-        requireBase,
-        fallbackRequire,
-        'postcss',
-      ) as typeof postcssModule;
-    } catch {
-      if (logLevel !== 'silent') {
-        console.error('[postcss] override path (dev): postcss require 실패 — skip');
-      }
-      return { ...unprocessed, primaryHref };
-    }
-    const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
-    loaded = {
-      postcss,
-      plugins: postcssOverride.plugins,
-      options: postcssOverride.options ?? {},
-      configFile: null,
-    };
-  } else {
-    // issue #3857 — auto-discover path 의 search base. require base 는 app root.
-    loaded = await loadPostcssConfig(cssAutoDiscoverRoot ?? root, configEnv, fallbackRequire, root);
+  // explicit no-op — primaryHref 만 첫 CSS 로 채워 link 유지. 단 watch deps
+  // 는 모든 .css 파일 추가 — controller 의 isCssOnlyChange / cssDeps 가 변경
+  // 감지에 사용. 빈 deps 반환 시 watch 가 reload trigger 누락 가능 (/code-review
+  // max #3).
+  if (postcssOverride?.plugins.length === 0) {
+    const allCssFiles = collectAppFiles(root, { skipDir: outdir, predicate: isCssFile });
+    for (const f of allCssFiles) deps.add(resolve(f));
+    if (allCssFiles[0]) primaryHref = joinUrl(base, relative(root, allCssFiles[0]));
+    return { ...unprocessed, primaryHref };
   }
+  const loaded = await loadAppPostcss(
+    root,
+    configEnv,
+    logLevel,
+    fallbackRequire,
+    postcssOverride,
+    cssAutoDiscoverRoot,
+  );
   if (!loaded) {
     // #3858/#3861 — postcss config 발견됐어도 plugins=[] / no-op 인 경우.
     return mirrorUnprocessed();

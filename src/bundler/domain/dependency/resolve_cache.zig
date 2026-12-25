@@ -983,7 +983,10 @@ pub const ResolveCache = struct {
         if (interned != .file) return interned;
         var resolver = self.resolver;
         resolver.io = io;
-        const copy = try resolver.copyOf(interned.file.path) orelse return interned;
+        const copy = resolver.copyOf(interned.file.path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.NotPrepared => return error.ModuleNotFound,
+        } orelse return interned;
         defer self.allocator.free(copy);
         var file = interned.file;
         file.path = try self.path_pool.intern(copy);

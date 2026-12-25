@@ -15,17 +15,26 @@ import {
 
 /**
  * Build `apps/web` of a workspace made of `files` and return all its output.
- * `link` builds it through a symbolic link of that name instead.
+ * `link` builds it through a symbolic link of that name instead, and `links` maps
+ * other paths to the targets of symbolic links.
  */
 export function buildWorkspace(
   files: Record<string, string>,
-  { link, args = [] }: { link?: string; args?: string[] } = {},
+  {
+    link,
+    links = {},
+    args = [],
+  }: { link?: string; links?: Record<string, string>; args?: string[] } = {},
 ): string {
   const workspace = mkdtempSync(join(tmpdir(), 'zntc-app-outside-'));
   try {
     for (const [path, contents] of Object.entries(files)) {
       mkdirSync(dirname(join(workspace, path)), { recursive: true });
       writeFileSync(join(workspace, path), contents);
+    }
+    for (const [path, target] of Object.entries(links)) {
+      mkdirSync(dirname(join(workspace, path)), { recursive: true });
+      symlinkSync(target, join(workspace, path), 'dir');
     }
     let app = join(workspace, 'apps/web');
     if (link) {
@@ -41,10 +50,14 @@ export function buildWorkspace(
     // What is outside the app is only read.
     for (const [path, contents] of Object.entries(files)) {
       expect(readFileSync(join(workspace, path), 'utf8')).toBe(contents);
+      const generated = readdirSync(dirname(join(workspace, path))).filter((n) =>
+        n.includes('.zntc'),
+      );
+      expect(generated).toEqual([]);
     }
-    return readdirSync(outdir, { withFileTypes: true })
+    return readdirSync(outdir, { withFileTypes: true, recursive: true })
       .filter((entry) => entry.isFile())
-      .map((entry) => readFileSync(join(outdir, entry.name), 'utf8'))
+      .map((entry) => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
       .join('\n');
   } finally {
     rmSync(workspace, { recursive: true, force: true });

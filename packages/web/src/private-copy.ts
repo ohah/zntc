@@ -9,11 +9,16 @@ import {
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 
 import { isInside } from './style/dependencies.ts';
 
 const PREFIX = 'zntc-postcss-';
+
+// What is made of stylesheets around the application. The bundler knows these names.
+const PREPARED_DIR = '.zntc-prepared';
+export const PREPARED_CSS = '.zntc.css';
+export const PREPARED_MODULE = '.zntc.js';
 
 interface PrivateCopy {
   /** Temporary directory that stands for the root of the file system. */
@@ -98,18 +103,39 @@ export function linkFallbackPackages(copyRoot: string, dir: string): void {
 export interface SourceCopy {
   originals: string[];
   root: string;
+  /** Temporary directory around the copy, and the root of the file system it stands for. */
+  base: string;
+  top: string;
 }
 
 /** The configuration may spell the application's root as given or as it really is. */
 export function describePrivateCopy(root: string, copyRoot: string): SourceCopy {
-  return { originals: [...new Set([resolve(root), realpathSync(root)])], root: copyRoot };
+  const { base, top, original } = copies.get(copyRoot)!;
+  return { originals: [...new Set([resolve(root), original])], root: copyRoot, base, top };
 }
 
 /** Original of a path that leaves the private copy through its surroundings. */
 export function leavePrivateCopy(copyRoot: string, path: string): string {
   const copy = copies.get(copyRoot);
   if (!copy || isInside(copyRoot, path) || !isInside(copy.base, path)) return path;
-  return join(copy.top, relative(copy.base, path));
+  const prepared = join(copy.base, PREPARED_DIR);
+  if (!isInside(prepared, path)) return join(copy.top, relative(copy.base, path));
+  return join(copy.top, relative(prepared, path)).replace(/\.zntc\.(?:css|js)$/, '');
+}
+
+/** Original of any path in or around the private copy. */
+export function originalPath(copyRoot: string, path: string): string {
+  const copy = copies.get(copyRoot);
+  if (copy && isInside(copyRoot, path)) return join(copy.original, relative(copyRoot, path));
+  return leavePrivateCopy(copyRoot, path);
+}
+
+/** Path for what is made of `source`, a stylesheet around the application, without a suffix. */
+export function preparedPath(copyRoot: string, source: string): string {
+  const { base, top } = copies.get(copyRoot)!;
+  const place = relative(top, source);
+  if (isAbsolute(place)) throw new Error(`${source} is on another drive than the app`);
+  return join(base, PREPARED_DIR, place);
 }
 
 export function cleanupPostcssTempRoot(copyRoot: string): void {

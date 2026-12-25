@@ -567,6 +567,7 @@ fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errors: Errors) void {
     for (errs, 0..) |e, idx| {
         var js_entry: c.napi_value = undefined;
         _ = c.napi_create_object(env, &js_entry);
+        common.setStringProp(env, js_entry, "code", @tagName(e.code));
         common.setStringProp(env, js_entry, "file", e.file);
         common.setStringProp(env, js_entry, "message", e.message);
         if (e.line) |line| common.setUint32Prop(env, js_entry, "line", line);

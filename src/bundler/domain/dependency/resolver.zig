@@ -739,11 +739,59 @@ pub const Resolver = struct {
         return null;
     }
 
-    /// The copy of an original source, or null if the build has to use that one.
-    pub fn copyOf(self: *const Resolver, path: []const u8) error{OutOfMemory}!?[]const u8 {
-        const copy = try self.copiedPath(path) orelse return null;
-        if (self.fileExists(types.stripPathQuery(copy))) return copy;
-        self.allocator.free(copy);
+    /// The copy of an original source, or null if the build has to use that one. A stylesheet the
+    /// host has yet to compile is an error, and noted like a missing file.
+    pub fn copyOf(self: *const Resolver, path: []const u8) error{ OutOfMemory, NotPrepared }!?[]const u8 {
+        const copy = blk: {
+            const copy = try self.copiedPath(path) orelse break :blk null;
+            if (self.fileExists(types.stripPathQuery(copy))) break :blk copy;
+            self.allocator.free(copy);
+            break :blk null;
+        };
+        errdefer if (copy) |name| self.allocator.free(name);
+        const prepared = try self.preparedStyle(copy orelse path) orelse return copy;
+        if (copy) |name| self.allocator.free(name);
+        return prepared;
+    }
+
+    /// Sass, CSS Modules and PostCSS run before the build. What to use instead of the stylesheet
+    /// `path`, or null if the host leaves it alone.
+    fn preparedStyle(self: *const Resolver, path: []const u8) error{ OutOfMemory, NotPrepared }!?[]const u8 {
+        const copy = self.source_copy;
+        if (copy.root.len == 0 or (self.url_kind and !self.stylesheet_import)) return null;
+        const file = types.stripPathQuery(path);
+        const is_sass = types.SourceCopy.isSass(file);
+        const is_module = !is_sass and std.mem.endsWith(u8, file, ".module.css");
+        if (!is_sass and !std.mem.endsWith(u8, file, ".css")) return null;
+        // An `@import` of a CSS Module takes the file as it is.
+        if (is_module and self.stylesheet_import) return null;
+        const query = path[file.len..];
+
+        if (pathBelow(copy.root, file)) |rest| if (!isUnderNodeModules(rest)) {
+            if (!is_sass and !is_module) return null;
+            const name = try std.mem.concat(self.allocator, u8, &.{
+                if (is_sass) file[0 .. file.len - ".scss".len] else file,
+                if (is_sass) ".css" else "",
+                if (self.stylesheet_import) "" else ".js",
+                query,
+            });
+            errdefer self.allocator.free(name);
+            if (self.fileExists(types.stripPathQuery(name))) return name;
+            if (self.missing) |set| try set.add(types.stripPathQuery(name));
+            return error.NotPrepared;
+        };
+
+        for ([_][]const u8{ types.SourceCopy.prepared_module, types.SourceCopy.prepared_css }) |suffix| {
+            if (self.stylesheet_import and std.mem.eql(u8, suffix, types.SourceCopy.prepared_module)) continue;
+            const name = try copy.preparedPath(self.allocator, file, suffix) orelse return null;
+            if (!self.fileExists(name)) {
+                self.allocator.free(name);
+                continue;
+            }
+            if (query.len == 0) return name;
+            defer self.allocator.free(name);
+            return try std.mem.concat(self.allocator, u8, &.{ name, query });
+        }
         return null;
     }
 
@@ -875,7 +923,9 @@ pub const Resolver = struct {
         const has_vite_query = types.ViteQuery.fromPath(specifier) != null;
         const bare_specifier = if (has_vite_query) types.stripPathQuery(specifier) else specifier;
 
-        var result = try self.resolveInner(source_dir, bare_specifier);
+        const original_dir = try self.source_copy.sourceDir(self.allocator, source_dir);
+        defer if (original_dir) |dir| self.allocator.free(dir);
+        var result = try self.resolveInner(original_dir orelse source_dir, bare_specifier);
         if (self.block_list.len > 0 and !result.disabled) {
             const bl = @import("block_list.zig");
             for (self.block_list) |pat| {
@@ -1550,9 +1600,16 @@ pub const Resolver = struct {
         };
         errdefer self.allocator.free(resolved);
         // A link, or a package that is the app itself, can lead here as well.
-        if (try self.copyOf(resolved)) |copy| {
+        const copy = self.copyOf(resolved) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotPrepared => {
+                self.allocator.free(resolved);
+                return null;
+            },
+        };
+        if (copy) |name| {
             self.allocator.free(resolved);
-            resolved = copy;
+            resolved = name;
         }
         const resolve_dir = if (self.preserve_symlinks and
             self.resolve_symlink_siblings and

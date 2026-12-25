@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,7 +12,6 @@ import {
   isCssModuleFile,
   isValidExportName,
   rewriteCssModuleClasses,
-  rewriteCssModuleReferences,
   scanCssModuleClassTokens,
   transformCssModules,
 } from './css-modules.ts';
@@ -26,13 +25,6 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
-
-function touch(rel: string, content = ''): string {
-  const path = join(dir, rel);
-  mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, content);
-  return path;
-}
 
 describe('isCssModuleFile', () => {
   test('.module.css 만 true', () => {
@@ -194,40 +186,6 @@ describe('buildCssModuleProxy', () => {
   });
 });
 
-describe('rewriteCssModuleReferences', () => {
-  test('import "x.module.css" → "x.module.css.js"', () => {
-    const path = touch('entry.ts', `import "./styles.module.css";\n`);
-    rewriteCssModuleReferences([path]);
-    expect(readFileSync(path, 'utf8')).toBe(`import "./styles.module.css.js";\n`);
-  });
-
-  test('HTML 의 link 는 skip (.module.css 도 일반 CSS 로 취급)', () => {
-    const original = `<link href="./x.module.css">`;
-    const path = touch('index.html', original);
-    rewriteCssModuleReferences([path]);
-    expect(readFileSync(path, 'utf8')).toBe(original);
-  });
-
-  test('query/fragment suffix 보존', () => {
-    const path = touch('entry.ts', `import "./a.module.css?inline";`);
-    rewriteCssModuleReferences([path]);
-    expect(readFileSync(path, 'utf8')).toBe(`import "./a.module.css.js?inline";`);
-  });
-
-  test('.module.css 가 없는 파일은 변경 없음', () => {
-    const original = `import "./a.css";`;
-    const path = touch('entry.ts', original);
-    rewriteCssModuleReferences([path]);
-    expect(readFileSync(path, 'utf8')).toBe(original);
-  });
-
-  test('작은따옴표 import 도 정상 처리', () => {
-    const path = touch('entry.ts', `import './x.module.css';`);
-    rewriteCssModuleReferences([path]);
-    expect(readFileSync(path, 'utf8')).toBe(`import './x.module.css.js';`);
-  });
-});
-
 // a1-#2 (RFC #3833): plain `{}` 의 prototype shadowing 가드.
 // `.constructor` / `.toString` / `.__proto__` / `.hasOwnProperty` 같은
 // Object.prototype 메서드 이름이 CSS class 로 쓰일 시, mapping = {} 의 lookup
@@ -246,7 +204,7 @@ describe('transformCssModules — prototype-shadowing class name (a1-#2 가드)'
       'a.module.css',
       '.constructor { color: red; }\n.toString { color: blue; }\n.regular { color: green; }',
     );
-    transformCssModules(root, [file], [], 'silent');
+    transformCssModules(root, [file], 'silent');
 
     // generated .module.zntc.css 에 scoped 클래스가 모두 있어야 (native fn stringify 가 아니라)
     const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
@@ -268,7 +226,7 @@ describe('transformCssModules — prototype-shadowing class name (a1-#2 가드)'
       'b.module.css',
       '.__proto__ { color: red; }\n.hasOwnProperty { color: blue; }',
     );
-    transformCssModules(root, [file], [], 'silent');
+    transformCssModules(root, [file], 'silent');
 
     const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
     // __proto__ 는 sha hash 가 다른 형식. SAFE_LOCAL_RE 가 _ 로 치환하지 않음 (alnum + _ 라).
@@ -283,7 +241,7 @@ describe('transformCssModules — prototype-shadowing class name (a1-#2 가드)'
       'c.module.css',
       '.primary { color: red; }\n.danger { color: darkred; }',
     );
-    transformCssModules(root, [file], [], 'silent');
+    transformCssModules(root, [file], 'silent');
 
     const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
     expect(generated).toMatch(/\.c_primary__[A-Za-z0-9_-]{8}/);

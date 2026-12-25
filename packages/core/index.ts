@@ -1483,6 +1483,8 @@ export type BuildOptions =
     });
 
 export interface WatchErrorEntry {
+  /** What kind of error it is, as in a build result. */
+  code?: string;
   file: string;
   message: string;
   /** One-based line, when the error has a place in the source. */
@@ -1891,6 +1893,13 @@ export interface AppBuildOptions {
    * Object / Array 두 형태 모두 지원한다 (#4649).
    */
   alias?: Record<string, string> | Array<{ find: string | RegExp; replacement: string }>;
+  /**
+   * @internal Receives the stylesheets from outside the application that nobody has prepared.
+   * Nothing is written while there are any.
+   */
+  _unpreparedStyles?: string[] | undefined;
+  /** @internal Whether plain CSS from outside the application has to be prepared as well. */
+  _usesPostcss?: boolean | undefined;
   /** Minify emitted JavaScript and CSS when supported by the underlying builder. */
   minify?: boolean;
   /** Emit sourcemaps for bundled application assets. */
@@ -1945,6 +1954,8 @@ export interface AppDevPrepareOptions {
   _stylesOnly?: boolean;
   /** @internal False leaves the public files copied by an earlier call in place. */
   _copyPublic?: boolean;
+  /** @internal The private copy `root` is, for a host that prepares stylesheets in one. */
+  _sourceCopy?: object | undefined;
   /** @internal Source files behind the web adapter's temporary working tree. */
   _configInputs?: readonly string[];
   /** Permit intentional replacement of input files. */
@@ -3492,7 +3503,8 @@ export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   const result: BuildResult = wrapOutputFiles(n.buildAppSync(napiOptions));
   if (dispatcher) {
     collectPluginDiagnostics(result, dispatcher);
-    dispatcher('closeBundle', undefined, null);
+    // A build that is about to be repeated has written no bundle.
+    if (!options._unpreparedStyles?.length) dispatcher('closeBundle', undefined, null);
     collectPluginDiagnostics(result, dispatcher);
   }
   return result;

@@ -76,7 +76,6 @@ export {
   type PostcssMessage,
   POSTCSS_CONFIG_NAMES,
   runPostcssForAppDev,
-  runPostcssIfConfigured,
 } from './style/postcss.ts';
 export {
   buildCssPreprocessorProxy,
@@ -86,9 +85,7 @@ export {
   cssPreprocessorProxyPath,
   isCssModulePreprocessorFile,
   isCssPreprocessorFile,
-  isStyleReferenceSource,
   loadSassCompiler,
-  rewriteSassReferences,
   transformCssPreprocessors,
   type TransformCssPreprocessorOptions,
 } from './style/sass.ts';
@@ -102,7 +99,6 @@ export {
   isCssModuleFile,
   isValidExportName,
   rewriteCssModuleClasses,
-  rewriteCssModuleReferences,
   scanCssModuleClassTokens,
   transformCssModules,
   type TransformCssModulesOptions,
@@ -119,6 +115,7 @@ export {
   resolvePublicDir,
 } from './dev-controller.ts';
 export { cleanupPostcssTempRoot } from './private-copy.ts';
+export { OutsideStyles } from './style/outside.ts';
 export {
   type ExternalInputs,
   ExternalInputWatcher,

@@ -162,6 +162,41 @@ pub const SourceCopy = struct {
     originals: []const []const u8 = &.{},
     /// Real path of the copy.
     root: []const u8 = "",
+    /// The copy lies below `base`, which stands for `top`, the root of the file system.
+    base: []const u8 = "",
+    top: []const u8 = "",
+
+    /// Directory in `base` for what the host makes of stylesheets around the app. Each result
+    /// has the path of its source, followed by one of the suffixes.
+    const prepared_dir = std.fs.path.sep_str ++ ".zntc-prepared" ++ std.fs.path.sep_str;
+    pub const prepared_css = ".zntc.css";
+    pub const prepared_module = ".zntc.js";
+
+    pub fn preparedPath(self: SourceCopy, allocator: std.mem.Allocator, source: []const u8, suffix: []const u8) error{OutOfMemory}!?[]const u8 {
+        if (self.base.len == 0) return null;
+        // Links around the copy lead out of it, but a path can still be spelled through them.
+        const place = if (!std.mem.startsWith(u8, source, self.base))
+            if (std.mem.startsWith(u8, source, self.top)) source[self.top.len..] else return null
+        else if (std.mem.startsWith(u8, source[self.base.len..], prepared_dir))
+            return null
+        else
+            source[@min(source.len, self.base.len + 1)..];
+        return try std.mem.concat(allocator, u8, &.{ self.base, prepared_dir, place, suffix });
+    }
+
+    /// Relative names in a prepared stylesheet mean the neighbours of its source. Null for any
+    /// other directory.
+    pub fn sourceDir(self: SourceCopy, allocator: std.mem.Allocator, dir: []const u8) error{OutOfMemory}!?[]const u8 {
+        if (self.base.len == 0 or !std.mem.startsWith(u8, dir, self.base)) return null;
+        const rest = dir[self.base.len..];
+        if (!std.mem.startsWith(u8, rest, prepared_dir)) return null;
+        return try std.mem.concat(allocator, u8, &.{ self.top, rest[prepared_dir.len..] });
+    }
+
+    pub fn isSass(path: []const u8) bool {
+        const ext = std.fs.path.extension(path);
+        return std.mem.eql(u8, ext, ".scss") or std.mem.eql(u8, ext, ".sass");
+    }
 };
 
 /// Fallback 엔트리 (webpack `resolve.fallback` / Metro `resolver.extraNodeModules` 호환).

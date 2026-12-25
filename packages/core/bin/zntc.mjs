@@ -801,21 +801,32 @@ async function runAppBuild(opts, config, configEnv) {
   // plugin (예: `__cssOptions:{someFutureKey}` — extract null) 등록 시
   // BundleFailed 회귀 가능. 무조건 drop 으로 future-key 안전 + 양쪽 path 일관.
   const dispatchPlugins = dropCallerPreWarmedCssPlugin(appPlugins);
-  let pipelineRoot = null;
-  try {
-    const pipeline = await web.prepareAppCssPipelineRoot(
+  const outsideStyles = new web.OutsideStyles(root);
+  const prepareStyles = (previous) =>
+    web.prepareAppCssPipelineRoot(
       root,
       outdir,
       configEnv,
       opts.logLevel,
       'build',
       { fallbackRequire: requireFromCli, cliNodeModules },
-      { postcssOverride, cssAutoDiscoverRoot },
+      {
+        postcssOverride,
+        cssAutoDiscoverRoot,
+        outsideStyles,
+        ...(previous && {
+          existingTempRoot: previous.tempRoot,
+          dirtyPaths: [],
+          cache: previous.cache,
+        }),
+      },
     );
-    pipelineRoot = pipeline?.tempRoot ?? null;
-    const result = buildAppSync({
-      root: pipelineRoot ?? root,
+  const bundle = (pipeline, unpreparedStyles) =>
+    buildAppSync({
+      root: pipeline?.tempRoot ?? root,
       _sourceCopy: pipeline?.sourceCopy,
+      _unpreparedStyles: unpreparedStyles,
+      _usesPostcss: pipeline?.usesPostcss,
       outdir,
       clean: opts.clean,
       allowOverwrite: opts.allowOverwrite,
@@ -853,6 +864,23 @@ async function runAppBuild(opts, config, configEnv) {
       compiler: config?.compiler,
       plugins: dispatchPlugins.length > 0 ? dispatchPlugins : undefined,
     });
+  let pipeline = null;
+  try {
+    pipeline = await prepareStyles(null);
+    // Only the bundler knows which stylesheets the app uses from outside its directory. It
+    // writes nothing until all of them are prepared. One that cannot be is an error.
+    let result;
+    for (let repeat = true; repeat; ) {
+      const found = [];
+      result = bundle(pipeline, found);
+      if (found.length === 0) break;
+      repeat = outsideStyles.adopt(found, {
+        copyRoot: pipeline?.tempRoot ?? null,
+        usesPostcss: pipeline?.usesPostcss ?? false,
+      });
+      if (repeat) pipeline = await prepareStyles(pipeline);
+      else result = bundle(pipeline, undefined);
+    }
     const { warnings: htmlWarnings } = web.applyHtmlEnvTokens(outdir, opts._htmlEnv);
     if (opts.logLevel !== 'silent') {
       for (const w of htmlWarnings) console.error(`[html-env] ${w}`);
@@ -860,7 +888,7 @@ async function runAppBuild(opts, config, configEnv) {
     }
     return result;
   } finally {
-    if (pipelineRoot) web.cleanupPostcssTempRoot(pipelineRoot);
+    if (pipeline) web.cleanupPostcssTempRoot(pipeline.tempRoot);
   }
 }
 
@@ -2201,18 +2229,23 @@ async function runServe(opts, config, { appDev = null } = {}) {
   const watchBundleOnServe = opts.bundle && opts.watch && opts.entryPoints.length > 0;
   // Settled by the first result of the current watch session. An app whose HTML
   // names another entry starts a new session, which is awaited the same way.
-  let watchReadyResolve = null;
-  const expectWatchReady = () =>
-    new Promise((r) => {
-      watchReadyResolve = r;
-    });
+  const watchReadyResolvers = [];
+  const expectWatchReady = () => new Promise((r) => watchReadyResolvers.push(r));
   const watchReadyPromise = expectWatchReady();
   const markWatchReady = () => {
-    watchReadyResolve?.();
-    watchReadyResolve = null;
+    for (const ready of watchReadyResolvers.splice(0)) ready();
   };
   if (!watchBundleOnServe) markWatchReady();
   let watchAppEntry = null;
+  // Runs the style pipeline again once the app is being served.
+  let refreshStyles = null;
+  // The bundler reached stylesheets outside the app that have to be prepared first.
+  const adoptStyles = (event) => {
+    const errors = event?.errors ?? [];
+    const unloadable = errors.filter((e) => e.code === 'no_loader').map((e) => e.file);
+    const isComplete = event?.success !== false && errors.length === 0;
+    return appDev.adoptStyles(event?.cssModules ?? [], unloadable, isComplete);
+  };
   // Set while the full style pipeline runs and rebuilds the bundle itself.
   let fullRebuild = false;
 
@@ -2518,6 +2551,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     watchBuildOpts.onReady = async (event) => {
       try {
+        if (adoptStyles(event)) {
+          const prepared = await appDev.prepare([]);
+          opts._protectedInputs = prepared.protectedInputs;
+          opts._sourceCopy = prepared.sourceCopy;
+          await watchAppEntry(prepared.entryPaths);
+          return;
+        }
         const errors = printWatchErrors(event, opts.logLevel);
         if (errors.length) hmr.reportError(errors);
         else hmr.clearError();
@@ -2532,6 +2572,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         await appDev.afterBundle();
       } catch (err) {
         console.error('[serve] initial appDev hooks failed:', err);
+        hmr.reportThrownError(err);
       } finally {
         markWatchReady();
       }
@@ -2539,6 +2580,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
     watchBuildOpts.onRebuild = (event) => {
       // A worker initialization error arrives here without an onReady event.
       if (event?.success === false) markWatchReady();
+      if (refreshStyles && adoptStyles(event)) {
+        refreshStyles();
+        return;
+      }
       printWatchErrors(event, opts.logLevel);
       void (async () => {
         try {
@@ -2857,15 +2902,19 @@ async function runServe(opts, config, { appDev = null } = {}) {
     let pageStale = false;
 
     // The entry changes with the HTML's script, and when the app starts or stops
-    // needing a private copy (its first Sass file, a new PostCSS config).
+    // needing a private copy (its first Sass file, a new PostCSS config). A running
+    // watcher also keeps the paths it has found for stylesheets outside the app.
     async function followAppEntry(prepared) {
       opts._protectedInputs = prepared.protectedInputs;
       opts._sourceCopy = prepared.sourceCopy;
-      if (prepared.entryPaths.join('\0') === opts.entryPoints.join('\0')) return false;
+      const sameEntry = prepared.entryPaths.join('\0') === opts.entryPoints.join('\0');
+      if (sameEntry && !prepared.stylesAdopted) return false;
       hmr?.clearError();
       await watchAppEntry(prepared.entryPaths);
       hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
-      if (opts.logLevel !== 'silent') console.error('[serve] entry changed, rebuilt');
+      if (opts.logLevel !== 'silent') {
+        console.error(`[serve] ${sameEntry ? 'rebuilt' : 'entry changed, rebuilt'}`);
+      }
       return true;
     }
 
@@ -2925,9 +2974,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
       if (rebuilding) return;
       rebuilding = true;
       try {
-        while (dirty.size > 0) {
+        while (dirty.size > 0 || stylesFound) {
           const paths = Array.from(dirty);
           dirty.clear();
+          if (stylesFound) {
+            stylesFound = false;
+            await rebuildAppDevFull(paths);
+            continue;
+          }
           // A JS save and stylesheet creation can arrive in one fs.watch batch.
           // Keep the source mirror current even when native HMR handles the JS.
           const styles = paths.filter((p) => appDev.isCssLikeChange(p));
@@ -2981,9 +3035,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
       } finally {
         rebuilding = false;
         externalWatcher?.update(appDev.externalInputs());
-        if (dirty.size > 0) drain();
+        if (dirty.size > 0 || stylesFound) drain();
       }
     }
+
+    let stylesFound = false;
+    refreshStyles = () => {
+      stylesFound = true;
+      void drain();
+    };
 
     let watcher;
     let externalWatcher;

@@ -85,9 +85,12 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 번들하고 감시한다. 아직 없는 파일을 먼저 import한 경우에도 그 파일을 만들면 다시 번들한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
 워크스페이스 패키지, Tailwind `@source` 폴더, 앱 밖의 `--public-dir` 등) 같은 방식으로 갱신한다.
 PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 폴더의 복사본에서 처리하고, 앱 밖은 링크로 연결한다. 그래서
-`../../shared/tokens` 같은 상대 경로와 상위 폴더에 설치된 `node_modules`도 그대로 찾는다. 단, 이 처리는
-앱 안의 스타일에만 적용된다. 앱 밖의 CSS를 HTML이나 JS에서 직접 쓰면 PostCSS를 거치지 않고, 앱 밖의
-`.scss`와 `.module.css`는 JS에서 직접 import할 수 없다. 앱 안의 스타일에서 `@import`·`@use`로 가져온다.
+`../../shared/tokens` 같은 상대 경로와 상위 폴더에 설치된 `node_modules`도 그대로 찾는다.
+
+앱 밖의 스타일(공용 폴더, 워크스페이스 패키지)도 JS·CSS·HTML에서 바로 쓸 수 있다. 앱 안의 스타일과 똑같이
+Sass → PostCSS → CSS Modules 순서로 처리하며, 설정은 앱의 것을 쓴다. `node_modules`에 설치된 패키지의 `.scss`와
+`.module.css`도 같은 방식으로 처리하지만, 일반 CSS는 배포된 그대로 쓰고 PostCSS를 거치지 않는다. 처리할 앱 밖의
+스타일이 있으면 어떤 파일이 쓰이는지 알아내려고 한 번 더 번들하므로, 그때는 플러그인도 다시 실행된다.
 `--outdir`을 지정하지 않으면 시작할 때 `.zntc-dev`를 비운다.
 
 JS가 import한 CSS는 패키지의 CSS(`import 'lib/style.css'`)까지 모두 `zntc build`와 같은 순서로

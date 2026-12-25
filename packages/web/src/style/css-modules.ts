@@ -165,8 +165,8 @@ export function isValidExportName(name: string): boolean {
 export function buildCssModuleProxy(
   generatedCssPath: string,
   mapping: Record<string, string>,
+  cssImport = `./${basename(generatedCssPath)}`,
 ): string {
-  const cssImport = `./${basename(generatedCssPath)}`;
   const stylesJson = JSON.stringify(mapping);
   const named = Object.keys(mapping)
     .filter(isValidExportName)
@@ -183,37 +183,36 @@ export function buildCssModuleProxy(
     .join('\n');
 }
 
-/**
- * `import \"x.module.css\"` → `\"x.module.css.js\"` proxy redirect.
- * HTML 의 `<link href=\"x.module.css\">` 는 일반 CSS 로 취급되므로 skip.
- */
-export function rewriteCssModuleReferences(sourceFiles: readonly string[]): void {
-  for (const source of sourceFiles) {
-    const input = readFileSync(source, 'utf8');
-    const output = redirectCssModuleReferences(source, input);
-    if (output !== input) writeFileSync(source, output);
-  }
-}
-
-/** `source` 의 내용 `input` 에서 CSS Module import 를 proxy 로 바꾼 결과. */
-export function redirectCssModuleReferences(source: string, input: string): string {
-  if (/\.html?$/i.test(source) || !input.includes('.module.css')) return input;
-  return input.replace(
-    /(["'])([^"']+\.module\.css)([?#][^"']*)?\1/g,
-    (_match, quote, spec, suffix = '') => `${quote}${spec}.js${suffix}${quote}`,
-  );
-}
-
 export interface TransformCssModulesOptions {
   /** dirty Set — 그 안에 들어있는 파일만 재처리. null 이면 전체. */
   dirtyOnly?: ReadonlySet<string> | null;
-  /** dirty source files — `rewriteCssModuleReferences` 의 대상 한정. */
-  dirtySources?: readonly string[] | null;
+}
+
+/**
+ * CSS Module 하나의 class 이름을 고유하게 바꾼 CSS 와 그 이름표.
+ *
+ * a1-#2 (RFC #3833): 이름표가 plain `{}` 이면 Object.prototype 상속 → `.constructor` 같은
+ * class name 에서 `!mapping[token.local]` 가 truthy → 매핑 누락 + CSS 에 garbage 삽입.
+ */
+export function scopeCssModule(
+  root: string,
+  file: string,
+  css: string,
+): { css: string; mapping: Record<string, string> } {
+  // 단일 scan 으로 token + mapping 동시 생성 — collect + rewrite 의 중복 scan 회피.
+  const tokens = scanCssModuleClassTokens(css);
+  const rel = relative(root, file).replaceAll(sep, '/');
+  const fileName = basename(file, '.module.css').replace(SAFE_LOCAL_RE, '_');
+  const mapping: Record<string, string> = Object.create(null) as Record<string, string>;
+  for (const token of tokens) {
+    mapping[token.local] ??= cssModuleLocalNameWithCachedFile(rel, fileName, token.local);
+  }
+  return { css: rewriteCssModuleClassesWithTokens(css, tokens, mapping), mapping };
 }
 
 /**
  * `moduleFiles` 의 `.module.css` 를 generated `.module.zntc.css` + `.module.css.js`
- * proxy 로 변환. `styleSources` 의 `import \"x.module.css\"` 는 proxy 로 redirect.
+ * proxy 로 변환. `import "x.module.css"` 는 번들러가 옆에 있는 proxy 로 해석한다.
  *
  * dirtyOnly 가 주어지면 그 안에 든 파일만 재처리하지만 반환은 전체 list —
  * incremental rebuild 시에도 caller 가 일관된 set 을 받도록.
@@ -221,38 +220,20 @@ export interface TransformCssModulesOptions {
 export function transformCssModules(
   root: string,
   moduleFiles: readonly string[],
-  styleSources: readonly string[],
   logLevel: string | undefined,
   options: TransformCssModulesOptions = {},
 ): string[] {
   if (moduleFiles.length === 0) return [];
-  const { dirtyOnly = null, dirtySources = null } = options;
+  const { dirtyOnly = null } = options;
   const targets = dirtyOnly ? moduleFiles.filter((f) => dirtyOnly.has(f)) : moduleFiles;
   if (targets.length === 0) return moduleFiles.map(cssModuleGeneratedCssPath);
 
   for (const file of targets) {
-    const css = readFileSync(file, 'utf8');
-    // 단일 scan 으로 token + mapping 동시 생성 — collect + rewrite 의 중복 scan 회피.
-    const tokens = scanCssModuleClassTokens(css);
-    const rel = relative(root, file).replaceAll(sep, '/');
-    const fileName = basename(file, '.module.css').replace(SAFE_LOCAL_RE, '_');
-    // a1-#2 (RFC #3833): plain `{}` 은 Object.prototype 상속 → `.constructor`/
-    // `.toString`/`.__proto__` 같은 class name 시 `!mapping[token.local]` 가 truthy
-    // (native function lookup) → 매핑 누락 + rewrite 가 native fn 을 stringify 해
-    // CSS 에 garbage 삽입. `Object.create(null)` 은 prototype-less 라 안전.
-    const mapping: Record<string, string> = Object.create(null) as Record<string, string>;
-    for (const token of tokens) {
-      if (!mapping[token.local]) {
-        mapping[token.local] = cssModuleLocalNameWithCachedFile(rel, fileName, token.local);
-      }
-    }
-    const rewrittenCss = rewriteCssModuleClassesWithTokens(css, tokens, mapping);
+    const { css, mapping } = scopeCssModule(root, file, readFileSync(file, 'utf8'));
     const generatedCssPath = cssModuleGeneratedCssPath(file);
-    writeFileSync(generatedCssPath, rewrittenCss);
+    writeFileSync(generatedCssPath, css);
     writeFileSync(cssModuleProxyPath(file), buildCssModuleProxy(generatedCssPath, mapping));
   }
-
-  rewriteCssModuleReferences(dirtySources ?? styleSources);
 
   if (logLevel !== 'silent') {
     console.error(`[css-modules] processed ${targets.length} CSS module file(s)`);

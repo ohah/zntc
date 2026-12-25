@@ -86,7 +86,15 @@ pub fn getSourceCopy(
         for (originals[i..]) |rest| native_alloc.free(rest);
         return err;
     };
-    return .{ .originals = originals, .root = root };
+    var copy: bundler_mod.types.SourceCopy = .{ .originals = originals, .root = root };
+    inline for (.{ "base", "top" }) |field| if (getObjectString(env, value, field, native_alloc)) |path| {
+        strings.append(native_alloc, path) catch |err| {
+            native_alloc.free(path);
+            return err;
+        };
+        @field(copy, field) = path;
+    };
+    return copy;
 }
 
 /// `sourcemapMode` 옵션 (#2152) — `"linked"` / `"external"` / `"inline"` 한정.

@@ -101,6 +101,43 @@ test "app build leaves module scripts of other sites to the browser" {
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, html, "src=\"/m-"));
 }
 
+test "app build lists stylesheets that the host has to prepare, and writes nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = std.testing;
+    try tmp.dir.createDirPath(t.io, "app/src");
+    for ([_][2][]const u8{
+        .{ "app/index.html", "<link rel=\"stylesheet\" href=\"./src/own.css\"><script type=\"module\" src=\"/src/m.js\"></script>" },
+        .{ "app/src/own.css", "@import '../../linked.css'; .own { color: red }" },
+        .{ "app/src/m.js", "import '../../used.css'; import '../../look.scss'; import '../../card.module.css'; import './own.css';" },
+        .{ "linked.css", "@import './nested.scss';" },
+        .{ "nested.scss", "" },
+        .{ "used.css", "" },
+        .{ "look.scss", "" },
+        .{ "card.module.css", "" },
+    }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(t.io, "app", t.allocator);
+    defer t.allocator.free(root);
+
+    for ([_]bool{ true, false }) |plain_css| {
+        var styles: build.UnpreparedStyles = .{ .allocator = t.allocator, .plain_css = plain_css };
+        defer styles.deinit();
+        _ = try build.buildApp(t.allocator, t.io, .{ .root = root, .unprepared = &styles });
+        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "app/dist", .{}));
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(t.allocator);
+        for (styles.paths.items) |path| {
+            try names.appendSlice(t.allocator, std.fs.path.basename(path));
+            try names.append(t.allocator, ' ');
+        }
+        for ([_][]const u8{ "look.scss ", "card.module.css ", "nested.scss " }) |name|
+            try t.expect(std.mem.indexOf(u8, names.items, name) != null);
+        for ([_][]const u8{ "used.css ", "linked.css " }) |name|
+            try t.expectEqual(plain_css, std.mem.indexOf(u8, names.items, name) != null);
+        try t.expect(std.mem.indexOf(u8, names.items, "own.css") == null);
+    }
+}
+
 test "app build does not collide when bundler emits CSS that HTML also references" {
     // entry main.ts 가 import './main.css' 하고 HTML 도 같은 파일을 link 로 참조하는 시나리오.
     // bundler 는 entry basename 기반으로 main.css 를 asset_output 으로 emit (splitting=false 이면

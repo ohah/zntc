@@ -20,6 +20,8 @@ import {
   leavePrivateCopy,
   linkFallbackPackages,
   linkSurroundings,
+  originalPath,
+  preparedPath,
 } from './private-copy.ts';
 
 let workspace: string;
@@ -84,6 +86,19 @@ describe('private copy', () => {
     for (const path of [join(copy, 'index.html'), copy, outside]) {
       expect(leavePrivateCopy(copy, path)).toBe(path);
     }
+  });
+
+  test('keeps what is made of files outside apart from them', () => {
+    const installed = join(app, 'node_modules/theme/look.scss');
+    for (const source of [join(workspace, 'shared/tokens.css'), installed]) {
+      const prepared = preparedPath(copy, source);
+      expect(prepared.startsWith(copy) || prepared.startsWith(workspace)).toBe(false);
+      for (const suffix of ['.zntc.css', '.zntc.js']) {
+        expect(leavePrivateCopy(copy, prepared + suffix)).toBe(source);
+      }
+    }
+    expect(originalPath(copy, join(copy, 'node_modules/theme/look.scss'))).toBe(installed);
+    expect(originalPath(copy, installed)).toBe(installed);
   });
 
   test('follows a link to the application', () => {

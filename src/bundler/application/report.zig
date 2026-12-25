@@ -140,11 +140,30 @@ pub fn failureOverlay(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
     return aw.toOwnedSlice();
 }
 
+/// The files that no loader could read. A host may have a way to prepare some of them.
+pub const Unloadable = struct {
+    diagnostics: []const Diagnostic,
+
+    pub fn of(result: *const BundleResult) Unloadable {
+        return .{ .diagnostics = result.getDiagnostics() };
+    }
+
+    pub fn next(self: *Unloadable) ?[]const u8 {
+        while (self.diagnostics.len > 0) {
+            const first = self.diagnostics[0];
+            self.diagnostics = self.diagnostics[1..];
+            if (first.code == .no_loader) return first.file_path;
+        }
+        return null;
+    }
+};
+
 /// Errors that outlive their result, for a host that delivers them on another thread.
 pub const Errors = struct {
     items: []Entry = &.{},
 
     pub const Entry = struct {
+        code: @FieldType(Diagnostic, "code"),
         file: []const u8,
         message: []const u8,
         /// One-based line and zero-based byte column, as in a build result.
@@ -164,7 +183,7 @@ pub const Errors = struct {
             const file = try allocator.dupe(u8, d.file_path);
             errdefer allocator.free(file);
             const message = try std.fmt.allocPrint(allocator, "{f}", .{Message{ .d = d }});
-            items.appendAssumeCapacity(.{ .file = file, .message = message, .line = d.line, .column = d.column });
+            items.appendAssumeCapacity(.{ .code = d.code, .file = file, .message = message, .line = d.line, .column = d.column });
         }
         return .{ .items = try items.toOwnedSlice(allocator) };
     }

@@ -1012,6 +1012,86 @@ test "resolve: sources of an app come from its private copy" {
     }
 }
 
+test "resolve: stylesheets the host has prepared are used instead of their sources" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "ws/app/a.scss",
+        "ws/app/a.module.css",
+        "ws/app/plain.css",
+        "ws/app/node_modules/p/c.scss",
+        "ws/shared/b.scss",
+        "ws/shared/b.module.css",
+        "ws/shared/b.css",
+        "ws/shared/raw.css",
+        // The private copy of the app, with what was compiled next to it.
+        "base/ws/app/a.scss",
+        "base/ws/app/a.css",
+        "base/ws/app/a.css.js",
+        "base/ws/app/a.module.css",
+        "base/ws/app/a.module.css.js",
+        "base/ws/app/plain.css",
+        "base/ws/app/late.scss",
+        // What was made of stylesheets around the app.
+        "base/.zntc-prepared/ws/shared/b.scss.zntc.css",
+        "base/.zntc-prepared/ws/shared/b.module.css.zntc.js",
+        "base/.zntc-prepared/ws/shared/b.module.css.zntc.css",
+        "base/.zntc-prepared/ws/shared/b.css.zntc.css",
+        "base/.zntc-prepared/ws/app/node_modules/p/c.scss.zntc.css",
+    }) |path| try createFile(tmp.dir, path);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    const app = try std.fs.path.join(allocator, &.{ root, "ws/app" });
+    defer allocator.free(app);
+    const base = try std.fs.path.join(allocator, &.{ root, "base" });
+    defer allocator.free(base);
+    const copy = try std.fs.path.join(allocator, &.{ base, "ws/app" });
+    defer allocator.free(copy);
+    const top = try std.mem.concat(allocator, u8, &.{ root, std.fs.path.sep_str });
+    defer allocator.free(top);
+
+    var missing: @import("../domain/dependency/input_set.zig").InputSet = .{ .allocator = allocator };
+    defer missing.deinit();
+    var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
+    resolver.source_copy = .{ .originals = &.{app}, .root = copy, .base = base, .top = top };
+    resolver.missing = &missing;
+    const shared = "/base/.zntc-prepared/ws/shared";
+    const cases = [_]struct { from: []const u8, specifier: []const u8, script: []const u8, stylesheet: []const u8 }{
+        .{ .from = "base/ws/app", .specifier = "./a.scss", .script = "/base/ws/app/a.css.js", .stylesheet = "/base/ws/app/a.css" },
+        .{ .from = "base/ws/app", .specifier = "./a.module.css", .script = "/base/ws/app/a.module.css.js", .stylesheet = "/base/ws/app/a.module.css" },
+        .{ .from = "base/ws/app", .specifier = "./plain.css", .script = "/base/ws/app/plain.css", .stylesheet = "/base/ws/app/plain.css" },
+        .{ .from = "ws/shared", .specifier = "../app/a.scss", .script = "/base/ws/app/a.css.js", .stylesheet = "/base/ws/app/a.css" },
+        .{ .from = "ws/shared", .specifier = "./b.scss", .script = shared ++ "/b.scss.zntc.css", .stylesheet = shared ++ "/b.scss.zntc.css" },
+        .{ .from = "ws/shared", .specifier = "./b.module.css", .script = shared ++ "/b.module.css.zntc.js", .stylesheet = "/ws/shared/b.module.css" },
+        .{ .from = "ws/shared", .specifier = "./b.css", .script = shared ++ "/b.css.zntc.css", .stylesheet = shared ++ "/b.css.zntc.css" },
+        .{ .from = "ws/shared", .specifier = "../app/node_modules/p/c.scss", .script = "/base/.zntc-prepared/ws/app/node_modules/p/c.scss.zntc.css", .stylesheet = "/base/.zntc-prepared/ws/app/node_modules/p/c.scss.zntc.css" },
+        // Nobody has prepared it.
+        .{ .from = "ws/shared", .specifier = "./raw.css", .script = "/ws/shared/raw.css", .stylesheet = "/ws/shared/raw.css" },
+        // A relative name in a prepared stylesheet means a neighbour of its source.
+        .{ .from = "base/.zntc-prepared/ws/shared", .specifier = "./raw.css", .script = "/ws/shared/raw.css", .stylesheet = "/ws/shared/raw.css" },
+        .{ .from = "base/.zntc-prepared/ws/shared", .specifier = "./b.css", .script = shared ++ "/b.css.zntc.css", .stylesheet = shared ++ "/b.css.zntc.css" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |stylesheet| {
+        resolver.url_kind = stylesheet;
+        resolver.stylesheet_import = stylesheet;
+        const from = try std.fs.path.join(allocator, &.{ root, case.from });
+        defer allocator.free(from);
+        const result = try resolver.resolve(std.testing.io, from, case.specifier);
+        defer allocator.free(result.path);
+        errdefer std.debug.print("{s} -> {s}\n", .{ case.specifier, result.path });
+        try std.testing.expect(pathEndsWith(result.path, if (stylesheet) case.stylesheet else case.script));
+    };
+
+    // Copied, but not compiled yet. The build waits for the result to appear.
+    resolver.url_kind = false;
+    resolver.stylesheet_import = false;
+    try std.testing.expectError(error.ModuleNotFound, resolver.resolve(std.testing.io, copy, "./late.scss"));
+    const late = try std.fs.path.join(allocator, &.{ copy, "late.css.js" });
+    defer allocator.free(late);
+    try std.testing.expect(missing.paths.contains(late));
+}
+
 test "resolve: a failed lookup notes the names that would satisfy it" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -236,11 +236,16 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     }
 
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
+    // The CLI prepares the stylesheets listed here and builds again.
+    const js_unprepared = getNamedProperty(env, opts_obj, "_unpreparedStyles");
+    var unprepared: zntc_lib.app.build.UnpreparedStyles = .{ .allocator = native_alloc, .plain_css = getObjectBool(env, opts_obj, "_usesPostcss", false) };
+    defer unprepared.deinit();
     var failure: std.Io.Writer.Allocating = .init(native_alloc);
     defer failure.deinit();
     failure.writer.writeAll("Build failed\n") catch return throwError(env, "OutOfMemory");
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
         .failure = &failure.writer,
+        .unprepared = if (js_unprepared != null) &unprepared else null,
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -287,6 +292,10 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         return throwError(env, message[0 .. message.len - 1 :0].ptr);
     };
 
+    if (js_unprepared) |paths| for (unprepared.paths.items, 0..) |path, i| {
+        if (!recordPath(env, paths, i, path)) return throwError(env, "failed to record stylesheet path");
+    };
+
     var js_result: c.napi_value = undefined;
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
 
@@ -305,6 +314,12 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     return js_result;
 }
 
+fn recordPath(env: c.napi_env, paths: c.napi_value, i: usize, path: []const u8) bool {
+    var item: c.napi_value = undefined;
+    return c.napi_create_string_utf8(env, path.ptr, path.len, &item) == c.napi_ok and
+        c.napi_set_element(env, paths, @intCast(i), item) == c.napi_ok;
+}
+
 pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
     var argc: usize = 1;
     var argv: [1]c.napi_value = undefined;
@@ -317,6 +332,12 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     defer {
         for (owned_strings.items) |s| native_alloc.free(s);
         owned_strings.deinit(native_alloc);
+    }
+
+    var owned_arrays: std.ArrayList([]const []const u8) = .empty;
+    defer {
+        for (owned_arrays.items) |arr| native_alloc.free(arr);
+        owned_arrays.deinit(native_alloc);
     }
 
     const opts_obj = argv[0];
@@ -353,6 +374,7 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         .emit_defines = false,
         .styles_only = getObjectBool(env, opts_obj, "_stylesOnly", false),
         .copy_public = getObjectBool(env, opts_obj, "_copyPublic", true),
+        .source_copy = options_mod.getSourceCopy(env, opts_obj, &owned_strings, &owned_arrays) catch return throwError(env, "OutOfMemory"),
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,
@@ -375,30 +397,23 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
     // Only the web controller asks which sheets are already published.
     // Keep the public result shape unchanged for direct API callers.
-    const record = struct {
-        fn f(e: c.napi_env, paths: c.napi_value, i: usize, path: []const u8) bool {
-            var item: c.napi_value = undefined;
-            return c.napi_create_string_utf8(e, path.ptr, path.len, &item) == c.napi_ok and
-                c.napi_set_element(e, paths, @intCast(i), item) == c.napi_ok;
-        }
-    }.f;
     if (getNamedProperty(env, opts_obj, "_linkedStylesheets")) |paths| {
         for (result.stylesheets, 0..) |sheet, i| {
-            if (!record(env, paths, i, sheet.output)) return throwError(env, "failed to record stylesheet path");
+            if (!recordPath(env, paths, i, sheet.output)) return throwError(env, "failed to record stylesheet path");
         }
     }
     // Sources of everything published next to the HTML, for its watcher.
     if (getNamedProperty(env, opts_obj, "_pageInputs")) |paths| {
         for (result.stylesheets, 0..) |sheet, i| {
-            if (!record(env, paths, i, sheet.source)) return throwError(env, "failed to record page input");
+            if (!recordPath(env, paths, i, sheet.source)) return throwError(env, "failed to record page input");
         }
         for (result.assets, result.stylesheets.len..) |path, i| {
-            if (!record(env, paths, i, path)) return throwError(env, "failed to record page input");
+            if (!recordPath(env, paths, i, path)) return throwError(env, "failed to record page input");
         }
     }
     if (getNamedProperty(env, opts_obj, "_publicFiles")) |paths| {
         for (result.public_files, 0..) |name, i| {
-            if (!record(env, paths, i, name)) return throwError(env, "failed to record public file");
+            if (!recordPath(env, paths, i, name)) return throwError(env, "failed to record public file");
         }
     }
     var js_entry: c.napi_value = undefined;
@@ -407,7 +422,7 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
     var js_entries: c.napi_value = undefined;
     if (c.napi_create_array_with_length(env, result.entry_paths.len, &js_entries) != c.napi_ok) return throwError(env, "failed to create entries");
     for (result.entry_paths, 0..) |path, i| {
-        if (!record(env, js_entries, i, path)) return throwError(env, "failed to record entry");
+        if (!recordPath(env, js_entries, i, path)) return throwError(env, "failed to record entry");
     }
     _ = c.napi_set_named_property(env, js_result, "entryPaths", js_entries);
     var js_count: c.napi_value = undefined;
