@@ -39,10 +39,11 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit work stack over constructor parameters that prunes function bodies and stops at the first observable default',
   },
-  'src/bundler/domain/emission/runtime/native_async_module_plan.zig::hasOnlyProgramAsyncResources': {
-    class: 'iterative_safe',
-    note: 'explicit heap node stack with visited set; function bodies are pruned while checking physical program-level async resource statements',
-  },
+  'src/bundler/domain/emission/runtime/native_async_module_plan.zig::hasOnlyProgramAsyncResources':
+    {
+      class: 'iterative_safe',
+      note: 'explicit heap node stack with visited set; function bodies are pruned while checking physical program-level async resource statements',
+    },
   'src/transformer/runtime_builtin_global_roles.zig::hasPrivateWrite': {
     class: 'iterative_safe',
     note: 'pending node/write-role worklist and per-node two-bit visited mask bound actual private PutValue demand to at most two visits per node',
@@ -83,10 +84,11 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit node stack and reachable set prove memo membership in the actual completed IIFE body',
   },
-  'src/bundler/domain/emission/runtime/native_async_disposal_publication.zig::retainedDeclaration': {
-    class: 'iterative_safe',
-    note: 'explicit node stack and visited set scan selected module statements; function bodies are pruned and exact declaration SID/scope anchors authenticate the retained native resource',
-  },
+  'src/bundler/domain/emission/runtime/native_async_disposal_publication.zig::retainedDeclaration':
+    {
+      class: 'iterative_safe',
+      note: 'explicit node stack and visited set scan selected module statements; function bodies are pruned and exact declaration SID/scope anchors authenticate the retained native resource',
+    },
   'src/bundler/domain/emission/runtime/lowered_tla_publication.zig::hasSuspension': {
     class: 'iterative_safe',
     note: 'explicit work stack and visited set over the selected owned initializer; source function boundaries are skipped',
@@ -447,6 +449,10 @@ const ALLOWLIST = {
   'src/parser/ast_walk.zig::collectChildrenInto': {
     class: 'iterative_safe',
     note: 'sanctioned child-collection entry point for iterative worklists (#4123 PR-2c)',
+  },
+  'src/bundler/domain/analysis/exports_reads.zig::run': {
+    class: 'iterative_safe',
+    note: 'the path from the statement to the current node is an explicit stack of child iterators; no recursion',
   },
   'src/bundler/domain/analysis/stmt_info.zig::mapReachableNodesToStmts': {
     class: 'iterative_safe',

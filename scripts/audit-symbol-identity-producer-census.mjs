@@ -34,19 +34,19 @@ const testOnlyHelpers = new Set([
 const constructorHelpers = new Set(constructors);
 
 const expected = {
-  revision: '2798e2548 - Flow match lowering',
+  revision: 'four loop and class bindings made exact',
   total: 152,
   files: 49,
   functions: 100,
   byConstructor: {
-    makeSyntheticBinding: 57,
-    makeExactSyntheticBinding: 44,
-    makeExactSyntheticBindingFromSpan: 36,
+    makeSyntheticBinding: 53,
+    makeExactSyntheticBinding: 46,
+    makeExactSyntheticBindingFromSpan: 38,
     createSyntheticTempBinding: 9,
     makeUsingBinding: 4,
     createSyntheticTempBindingWithIdentity: 2,
   },
-  fingerprint: '77670d813148d934ed47af381c0b5e983520c1ac9eb0a3c01f73c215db0199e8',
+  fingerprint: '4546734441ff0e749fd92de0c0f2cfece6b9941dda5e35bd126a54e78ea7d84e',
 };
 
 const historicalBaseline = {
