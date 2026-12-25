@@ -264,6 +264,19 @@ ZNTC 의 ES5 다운레벨링으로 Hermes 엔진과 호환되는 출력을 생�
 zntc --bundle index.js --platform=react-native --target=hermes0.70 -o bundle.js
 ```
 
+### Hermes 바이트코드
+
+`--hermes-bytecode` 를 붙이면 JS 대신 Hermes 바이트코드를 출력 파일에 씁니다. OTA 업데이트처럼 번들만 따로 만들 때 씁니다. Xcode 와 Gradle 의 release 빌드는 번들을 받은 뒤 스스로 바이트코드로 바꾸므로 거기서는 필요 없습니다.
+
+```bash
+zntc bundle index.js --platform=react-native --rn-platform=ios --hermes-bytecode \
+  --bundle-output dist/main.jsbundle --sourcemap-output dist/main.jsbundle.map --assets-dest dist
+```
+
+- 컴파일러는 프로젝트에 설치된 React Native 가 쓰는 `hermesc` 입니다. 다른 Hermes 로 만든 바이트코드는 앱이 읽지 못하기 때문입니다. 직접 고르려면 `HERMES_CLI_PATH` 환경 변수에 경로를 넣으세요.
+- 소스맵은 바이트코드 위치에서 원본 소스로 바로 이어지도록 합쳐집니다. `--sourcemap-debug-ids` 의 ID도 그대로 남습니다.
+- `--dev` 빌드는 디버깅할 수 있게 최적화를 줄입니다 (`-Og`).
+
 ### Watch + NDJSON
 
 외부 도구 연동을 위한 NDJSON 이벤트 출력:

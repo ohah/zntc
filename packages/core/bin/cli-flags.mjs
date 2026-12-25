@@ -149,6 +149,8 @@ export const FLAG_REGISTRY = [
   { kind: 'string', flag: '--assets-dest', target: 'assetsDest' },
   { kind: 'string', flag: '--asset-catalog-dest', target: 'assetCatalogDest' },
   { kind: 'string', flag: '--bundle-encoding', target: 'bundleEncoding' },
+  // hermesc 로 바이트코드를 만드는 것은 번들이 끝난 뒤의 일이라 BuildOptions 에는 없다.
+  { kind: 'bool', flag: '--hermes-bytecode', target: 'hermesBytecode' },
   { kind: 'string', flag: '--unstable-transform-profile', target: 'unstableTransformProfile' },
   { kind: 'string', flag: '--source-root', target: 'sourceRoot', forms: ['equal'] },
   // #2159 — `--output-exports=auto|named|default|none` (Rollup output.exports 호환).

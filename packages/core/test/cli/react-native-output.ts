@@ -15,6 +15,8 @@ import {
   join,
   runCli,
   runNodeEval,
+  spawnSync,
+  PROJECT_ROOT,
 } from './helpers';
 
 // A project with just enough of React Native to run its bundle in Node.
@@ -148,6 +150,78 @@ describe('CLI: files of a React Native bundle', () => {
     expect(map.debugId).toMatch(/^[0-9a-f-]{36}$/);
     // One link, without the directory of the machine that built the app.
     expect(comments).toEqual([`//# debugId=${map.debugId}`, '//# sourceMappingURL=app.map']);
+  });
+
+  // The Hermes of the repository instead of the one that belongs to a React Native version,
+  // because it comes with a virtual machine to run the bytecode in.
+  const hermes = join(
+    PROJECT_ROOT,
+    'node_modules/hermes-engine-cli',
+    process.platform === 'darwin' ? 'osx-bin' : 'linux64-bin',
+  );
+  const compose = join(
+    PROJECT_ROOT,
+    'packages/react-native/node_modules/react-native/scripts/compose-source-maps.js',
+  );
+  const canRunHermes = existsSync(join(hermes, 'hermes')) && existsSync(compose);
+
+  test.skipIf(!canRunHermes)('--hermes-bytecode runs, and its map leads to the source', () => {
+    put(
+      'node_modules/react-native/scripts/compose-source-maps.js',
+      `require(${JSON.stringify(compose)});`,
+    );
+    put('src/boom.js', "\n\nexports.boom = () => {\n  throw new Error('from the source');\n};\n");
+    put(
+      'boom.js',
+      "print('hello'); try { require('./src/boom').boom(); } catch (e) { print(e.stack); }",
+    );
+    const out = join(dir, 'hbc');
+    const { exitCode, stderr } = runCli(
+      [
+        'bundle',
+        'boom.js',
+        '--platform=react-native',
+        '--rn-platform=ios',
+        '--hermes-bytecode',
+      ].concat([
+        '--sourcemap-debug-ids',
+        '--sourcemap-output=hbc/app.map',
+        '-o',
+        'hbc/main.jsbundle',
+      ]),
+      { cwd: dir, env: { ...process.env, HERMES_CLI_PATH: join(hermes, 'hermesc') } },
+    );
+    expect(stderr).not.toContain('error');
+    expect(exitCode).toBe(0);
+
+    const result = spawnSync(join(hermes, 'hermes'), ['-b', join(out, 'main.jsbundle')]);
+    const [hello, message, frame] = result.stdout.toString().split('\n');
+    expect([hello, message]).toEqual(['hello', 'Error: from the source']);
+    const address = Number(/address at .*:1:(\d+)\)/.exec(frame!)?.[1]);
+    const mapFile = join(out, 'app.map');
+    const { stdout } = runNodeEval(
+      `const { SourceMap } = require('node:module');
+      const map = new SourceMap(JSON.parse(require('node:fs').readFileSync(${JSON.stringify(mapFile)}, 'utf8')));
+      const { originalSource, originalLine } = map.findEntry(0, ${address - 1});
+      console.log(originalSource.split('/').slice(-2).join('/') + ':' + (originalLine + 1));`,
+    );
+    expect(stdout.trim()).toBe('src/boom.js:4');
+    expect(JSON.parse(readFileSync(mapFile, 'utf8')).debugId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  test('--hermes-bytecode says what it needs, and writes nothing without a compiler', () => {
+    const { out, exitCode, stderr } = bundle('ios', '--hermes-bytecode');
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain('hermesc was not found for react-native 0.85.0');
+    expect(existsSync(out)).toBe(false);
+    const failing = (...args: string[]) => {
+      const result = runCli(['bundle', 'index.js', '--hermes-bytecode', ...args], { cwd: dir });
+      expect(result.exitCode).toBe(1);
+      return result.stderr;
+    };
+    expect(failing('--platform=react-native')).toContain('needs an output file');
+    expect(failing('-o', 'x.js')).toContain('zntc bundle --platform=react-native');
+    expect(existsSync(join(dir, 'x.js'))).toBe(false);
   });
 
   test('says when the assets are not copied', () => {

@@ -145,6 +145,7 @@ Options:
 | `--assets-dest=<dir>` | Asset copy destination (iOS 1x/2x/3x, Android `res/`) |
 | `--asset-catalog-dest=<dir>` | Folder with the `RNAssets.xcassets` to put iOS images in |
 | `--bundle-encoding=<utf8\|utf16le\|ascii>` | Bundle file encoding (default `utf-8`) |
+| `--hermes-bytecode` | Write Hermes bytecode instead of JavaScript, with the `hermesc` of the project's React Native |
 | `--reset-cache` | Invalidate the cache on startup |
 | `--max-workers=<n>` | Parallel worker count — alias of `--jobs` |
 | `--rn-project-root=<dir>` | RN preset projectRoot (defaults to cwd; set for monorepo roots) |

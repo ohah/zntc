@@ -378,6 +378,7 @@ describe('CLI flag ↔ BuildOptions / TranspileOptions schema sync', () => {
     '--asset-catalog-dest=',
     '--bundle-encoding',
     '--bundle-encoding=',
+    '--hermes-bytecode',
     '--unstable-transform-profile',
     '--unstable-transform-profile=',
     '--reset-cache',

@@ -86,6 +86,12 @@ export {
   type RnDevServerOptionsInput,
   waitForBuild,
 } from './dev-server/index.ts';
+export {
+  compileHermesBytecode,
+  findHermesCompiler,
+  type HermesBytecodeInput,
+  type HermesBytecodeOutput,
+} from './hermes.ts';
 export { createMetroHmrAdapter, type MetroHmrAdapter } from './metro-hmr-adapter.ts';
 export type {
   CustomResolver,

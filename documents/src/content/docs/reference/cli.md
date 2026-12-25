@@ -132,6 +132,7 @@ Options:
 | `--assets-dest=<dir>` | asset 복사 대상 (iOS 1x/2x/3x, Android `res/`) |
 | `--asset-catalog-dest=<dir>` | iOS 이미지를 넣을 `RNAssets.xcassets` 가 있는 폴더 |
 | `--bundle-encoding=<utf8\|utf16le\|ascii>` | 번들 파일 인코딩 (기본 `utf-8`) |
+| `--hermes-bytecode` | JS 대신 Hermes 바이트코드를 출력. 프로젝트의 React Native 가 쓰는 `hermesc` 사용 |
 | `--reset-cache` | 시작 시 캐시 무효화 |
 | `--max-workers=<n>` | 병렬 워커 수 — `--jobs` alias |
 | `--rn-project-root=<dir>` | RN preset projectRoot (기본 cwd, monorepo root 지정 시) |

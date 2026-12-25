@@ -325,6 +325,12 @@ ESM의 청크 분할 또는 모듈 보존 출력에서 타깃이 top-level await
     | 참고: `--target=esnext` (다운레벨 없음, 천장) | 66 KB | 3.1 KB |
 
     class/async/generator 를 네이티브로 보존해 ES5 보일러플레이트(`_inherits`/`_createClass`/regenerator state machine)를 제거한 결과. precise→native 잔여 gap 은 #1299 안전망(arrow→function, let/const→var) + private-field 다운레벨. (합성 벤치라 실앱 수치는 코드 구성에 따라 달라짐.)
+- `--platform=react-native --hermes-bytecode` → JS 대신 Hermes 바이트코드를 출력 파일에 쓴다. `zntc bundle` 전용
+  - 프로젝트에 설치된 `react-native` 가 쓰는 `hermesc` 로 만든다. 찾는 순서: `HERMES_CLI_PATH` → `REACT_NATIVE_OVERRIDE_HERMES_DIR` 와 소스에서 빌드한 Hermes → `react-native/sdks/hermesc`(0.82까지) → `react-native` 가 의존하는 `hermes-compiler`(0.83부터). 없으면 찾아본 경로를 모두 적은 오류로 끝난다
+  - 최적화 옵션은 React Native 의 빌드 스크립트와 같다. 기본 `-O`, `--dev` 이면 `-Og`
+  - 소스맵을 켜면 `react-native/scripts/compose-source-maps.js` 로 두 맵을 합쳐, 바이트코드 위치가 원본 소스로 바로 이어진다. `--sourcemap-debug-ids` 의 ID도 남는다
+  - Xcode 와 Gradle 의 release 빌드는 번들을 받은 뒤 직접 `hermesc` 를 돌린다. 이 옵션은 OTA 업데이트처럼 번들만 따로 만들 때 쓴다
+  - JS API: `@zntc/react-native` 의 `compileHermesBytecode({ projectRoot, code, map?, dev? })`, `findHermesCompiler(projectRoot)`
 - `--packages=external` → 모든 bare package import를 external 처리. relative/absolute import는 기존처럼 번들
 
 ### React Native CLI 초기화

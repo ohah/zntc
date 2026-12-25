@@ -264,6 +264,19 @@ ZNTC's ES5 downleveling produces Hermes-compatible output.
 zntc --bundle index.js --platform=react-native --target=hermes0.70 -o bundle.js
 ```
 
+### Hermes bytecode
+
+With `--hermes-bytecode` the output file holds Hermes bytecode instead of JavaScript. Use it when you build a bundle on its own, for example for an over-the-air update. Release builds of Xcode and Gradle compile the bundle themselves and don't need it.
+
+```bash
+zntc bundle index.js --platform=react-native --rn-platform=ios --hermes-bytecode \
+  --bundle-output dist/main.jsbundle --sourcemap-output dist/main.jsbundle.map --assets-dest dist
+```
+
+- The compiler is the `hermesc` of the React Native version in your project, because an app can't load bytecode of another Hermes. Set the `HERMES_CLI_PATH` environment variable to pick a different one.
+- The source map is composed, so a position in the bytecode leads straight to the original source. The id of `--sourcemap-debug-ids` is kept.
+- `--dev` builds are optimized less to stay debuggable (`-Og`).
+
 ### Watch + NDJSON
 
 Stream NDJSON events for external tooling:

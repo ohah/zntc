@@ -159,6 +159,7 @@ function usageLines(command) {
       '  --outfile <file>, -o <file> Output file',
       '  --outdir <dir>             Output directory',
       '  --platform=<name>          browser, node, neutral or react-native',
+      '  --hermes-bytecode          Write Hermes bytecode (react-native only)',
       '  --format=<name>            esm, cjs, iife, umd or amd',
       '  --splitting                Split shared and dynamic imports into chunks',
       '  --minify                   Minify output',
@@ -1078,11 +1079,15 @@ async function runRnBundle(opts, config) {
   const wantsSourcemap = Boolean(opts.sourcemap || opts.sourcemapOutput || opts.sourceMapUrl);
 
   // outfile 명시 + 추가 path 옵션 (sourcemapOutput / sourceMapUrl / bundleEncoding /
-  // sourcemapSourcesRoot / sourcemapUseAbsolutePath) 있으면 caller-side 로 직접
-  // write — NAPI write:true 회피 후 sourcemap 후처리.
+  // sourcemapSourcesRoot / sourcemapUseAbsolutePath / hermesBytecode) 있으면
+  // caller-side 로 직접 write — NAPI write:true 회피 후 sourcemap 후처리.
+  if (opts.hermesBytecode && !outfile) {
+    throw new Error('--hermes-bytecode needs an output file (--bundle-output or -o)');
+  }
   const callerWrite =
     outfile &&
-    (opts.sourcemapOutput ||
+    (opts.hermesBytecode ||
+      opts.sourcemapOutput ||
       opts.sourceMapUrl ||
       opts.bundleEncoding ||
       typeof opts.sourcemapSourcesRoot === 'string' ||
@@ -1148,10 +1153,18 @@ async function runRnBundle(opts, config) {
         });
         mapFile = { path: mapPath, contents: Buffer.from(mapJson) };
       }
-      files[0] = {
-        path: files[0].path,
-        contents: Buffer.from(bundleCode, opts.bundleEncoding ?? 'utf-8'),
-      };
+      let contents = Buffer.from(bundleCode, opts.bundleEncoding ?? 'utf-8');
+      if (opts.hermesBytecode) {
+        const compiled = await rn.compileHermesBytecode({
+          projectRoot,
+          code: bundleCode,
+          map: mapFile?.contents,
+          dev: Boolean(opts.devMode),
+        });
+        contents = compiled.bytecode;
+        if (mapFile) mapFile.contents = Buffer.from(compiled.map);
+      }
+      files[0] = { path: files[0].path, contents };
     }
     const assetsDest = opts.assetsDest ? resolve(opts.assetsDest) : undefined;
     const { assetCatalogDest } = opts;
@@ -3158,6 +3171,15 @@ async function runTest262(opts) {
  * 반환 형태가 다른 두 호출 사이트의 drift 를 차단 — 모드 분기/추가가 1곳에서 끝남.
  */
 async function dispatchBuild(opts, config, configEnv) {
+  const rnBundle =
+    opts.bundle &&
+    opts.platform === 'react-native' &&
+    !opts.appCommand &&
+    !opts.serve &&
+    !opts.watch;
+  if (opts.hermesBytecode && !rnBundle) {
+    throw new Error('--hermes-bytecode needs a build with `zntc bundle --platform=react-native`');
+  }
   if (opts.appCommand === 'build') {
     const result = await runAppBuild(opts, config, configEnv);
     return { errors: result.errors.length };
@@ -3189,7 +3211,7 @@ async function dispatchBuild(opts, config, configEnv) {
     await runWatch(opts, config);
     return { errors: 0 };
   }
-  if (opts.bundle && opts.platform === 'react-native') {
+  if (rnBundle) {
     // #2540 PR #7 — RN platform 시 @zntc/react-native 의 preset 호출. lazy
     // import 라 web/transpile/bundle 일반 사용자 영향 0.
     const result = await runRnBundle(opts, config);
