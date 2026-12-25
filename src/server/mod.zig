@@ -12,6 +12,7 @@ pub const boringssl = @import("boringssl.zig");
 pub const tls = @import("tls.zig");
 
 test {
+    _ = @import("access.zig");
     _ = @import("dev_server.zig");
     _ = @import("file_watcher.zig");
     _ = @import("tracked_file_set.zig");

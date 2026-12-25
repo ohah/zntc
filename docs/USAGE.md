@@ -61,6 +61,7 @@ hashed JS/CSS/assets와 rewritten `dist/index.html`을 출력한다. `public/` �
   거부해 CSS/JS 가 참조하는 자산을 제어할 방법이 없었다). 이미지/폰트/미디어 확장자는 기본
   `file` 로더가 붙으므로 보통은 무설정으로 동작한다 — 아래 [Asset / RN](#asset--rn) 참고.
 - `--mode`, `--env-prefix`, `--env-dir`, `--outdir`, `--port`, `--host`, `--proxy`, `--certfile`, `--keyfile`
+- `--allowed-hosts <hosts>` — 개발 서버가 추가로 응답할 호스트. 아래 [접근 제한](#dev-server-접근-제한) 참고
 - `--jsx`, `--jsx-dev`, `--jsx-import-source`, `--jsx-factory`, `--jsx-fragment` — JSX runtime. 미지정 시
   앱의 `tsconfig.json` `compilerOptions.jsx` / `jsxImportSource`를 읽어 적용한다 (`zntc bundle`과 동일
   우선순위: CLI > tsconfig > default classic `React.createElement`). preact/solid 등 비-React JSX 앱은
@@ -391,6 +392,21 @@ Options:
 - `/reset-cache` — Control API, 외부에서 캐시 무효화 트리거
 
 상세: [docs/HMR.md](./HMR.md)
+
+### Dev server 접근 제한
+
+개발자가 방문한 웹사이트가 앱의 소스를 읽지 못하도록 `--serve`, `zntc dev`, `zntc preview`는 다음을 확인한다.
+막은 요청에는 이유와 필요한 옵션을 적어 403으로 응답한다. 네이티브 CLI와 JS CLI의 규칙은 같다.
+
+- `Host`가 `localhost`, `*.localhost`, IP 주소, `--host`로 지정한 이름일 때만 응답한다.
+- 이 컴퓨터의 페이지(`localhost`, `*.localhost`, `127.*`, `[::1]`)와 서버와 같은 호스트의 페이지에만 CORS 헤더를
+  보낸다. 포트는 달라도 된다. IP 주소로 된 웹사이트도 있으므로 다른 IP 주소의 페이지는 허용하지 않는다.
+- HMR WebSocket, `/sse/events`, `/reset-cache`는 그 밖의 페이지에서 쓸 수 없다. 다른 사이트의 `<script src>`도
+  막는다. CORS 없이도 번들을 실행해 등록된 모듈을 읽을 수 있기 때문이다.
+- 터널, 리버스 프록시, 배포된 Module Federation host처럼 다른 이름을 쓰려면 `--allowed-hosts=a.example,.b.example`이나
+  `server.allowedHosts`(JS CLI), `startDevServer({ allowedHosts })`로 허용한다. `.`으로 시작하면 하위 도메인을 포함한다.
+- `.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`, `zntc.workspace.*`와 서빙 폴더 밖을
+  가리키는 심볼릭 링크는 제공하지 않는다. `node_modules` 안의 링크는 예외다.
 
 ### ES 다운레벨링
 

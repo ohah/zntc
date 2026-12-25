@@ -65,6 +65,8 @@ pub const CliOptions = struct {
     is_serve: bool = false,
     serve_port: u16 = 12300,
     serve_host: []const u8 = "localhost",
+    /// `--allowed-hosts=a.example,.b.example`
+    allowed_hosts_list: std.ArrayList([]const u8) = .empty,
     serve_open: bool = false,
     /// `--certfile` — TLS cert (PEM). `serve_key_path` 와 함께 둘 다 set 되면 HTTPS.
     serve_cert_path: ?[]const u8 = null,
@@ -297,6 +299,7 @@ pub const CliOptions = struct {
         self.polyfill_list.deinit(alloc);
         self.global_identifier_list.deinit(alloc);
         self.proxy_list.deinit(alloc);
+        self.allowed_hosts_list.deinit(alloc);
         self.resolve_extensions_list.deinit(alloc);
         self.main_fields_list.deinit(alloc);
         self.drop_labels_list.deinit(alloc);
@@ -712,6 +715,15 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             } else {
                 opts.serve_host = "0.0.0.0";
             }
+        } else if (std.mem.eql(u8, arg, "--allowed-hosts") or std.mem.startsWith(u8, arg, "--allowed-hosts=")) {
+            const value = if (std.mem.indexOfScalar(u8, arg, '=')) |eq| arg[eq + 1 ..] else blk: {
+                i += 1;
+                if (i < args.len) break :blk args[i];
+                try stderr.print("zntc: --allowed-hosts requires host names (e.g. a.example,.b.example)\n", .{});
+                std.process.exit(1);
+            };
+            var hosts = std.mem.tokenizeAny(u8, value, ", ");
+            while (hosts.next()) |host| try opts.allowed_hosts_list.append(allocator, host);
         } else if (std.mem.eql(u8, arg, "--open")) {
             opts.serve_open = true;
         } else if (std.mem.eql(u8, arg, "--certfile")) {
@@ -1264,6 +1276,16 @@ test "parseArgs: cert/key 미지정 시 둘 다 null (plain HTTP 기본)" {
     defer opts.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_cert_path);
     try std.testing.expectEqual(@as(?[]const u8, null), opts.serve_key_path);
+}
+
+test "parseArgs: --allowed-hosts takes a list in either form and adds up" {
+    const args = [_][]const u8{ "zntc", "--serve", "--allowed-hosts=a.example,.b.example", "--allowed-hosts", "c.example", "dir" };
+    var opts = (parseCliArguments(&args, std.testing.allocator, std.testing.io) catch return error.TestUnexpectedResult) orelse return error.TestUnexpectedResult;
+    defer opts.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), opts.allowed_hosts_list.items.len);
+    try std.testing.expectEqualStrings(".b.example", opts.allowed_hosts_list.items[1]);
+    try std.testing.expectEqualStrings("c.example", opts.allowed_hosts_list.items[2]);
+    try std.testing.expectEqualStrings("dir", opts.input_file.?);
 }
 
 test "parseArgs: --cache-dir <path> → disk_cache_dir (#4438)" {

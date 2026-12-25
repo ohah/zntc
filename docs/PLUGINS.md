@@ -342,6 +342,7 @@ new Worker(new URL('./worker.ts', import.meta.url))
 - `--watch-delay`
 - `--line-limit`
 - `--certfile`, `--keyfile`
+- `--allowed-hosts` — 개발 서버의 응답을 읽을 수 있는 호스트 (CORS 포함)
 
 ### CLI에 노출됨
 
@@ -352,4 +353,3 @@ new Worker(new URL('./worker.ts', import.meta.url))
 ### 아직 CLI에 미노출
 - `--mangle-props`, `--mangle-cache`, `--reserve-props`
 - `--log-override`
-- CORS 설정

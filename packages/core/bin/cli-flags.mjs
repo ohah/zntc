@@ -226,6 +226,7 @@ export const FLAG_REGISTRY = [
   // ─── kind=csv — `,` 분리 → array ───
   { kind: 'csv', flag: '--drop-labels', target: 'dropLabels', forms: ['equal'] },
   { kind: 'csv', flag: '--env-prefix', target: 'envPrefixes' },
+  { kind: 'csv', flag: '--allowed-hosts', target: 'allowedHosts' },
   { kind: 'csv', flag: '--resolve-extensions', target: 'resolveExtensions', forms: ['equal'] },
   { kind: 'csv', flag: '--main-fields', target: 'mainFields', forms: ['equal'] },
   { kind: 'csv', flag: '--conditions', target: 'conditions', forms: ['equal'] },

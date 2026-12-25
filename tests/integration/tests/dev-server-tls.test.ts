@@ -156,10 +156,12 @@ describe('Zig dev server TLS (#2538 4-2)', () => {
   });
 
   test('HTTPS CORS Allow-Origin 헤더', async () => {
+    const origin = 'http://localhost:3000';
     const res = await fetch(`https://localhost:${port}/`, {
+      headers: { origin },
       tls: { rejectUnauthorized: false },
     } as RequestInit);
-    expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
   });
 
   test('HTTPS CSS 정적 파일 응답', async () => {

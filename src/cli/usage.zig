@@ -55,7 +55,8 @@ pub fn printUsage(writer: anytype) !void {
         \\Dev server:
         \\  --serve [dir]                    Start static file server (default: .)
         \\  --serve --bundle <entry.ts>      Bundle and serve entry point
-        \\  --port <number>                  Server port (default: 3000)
+        \\  --port <number>                  Server port (default: 12300)
+        \\  --allowed-hosts=<hosts>          More host names to answer to, for tunnels (a.example,.b.example)
         \\
         \\App builder:
         \\  --entry-html <file>              HTML entry relative to root (default: index.html)

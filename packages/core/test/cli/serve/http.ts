@@ -83,8 +83,9 @@ describe('CLI: serve', () => {
     await new Promise((r) => setTimeout(r, 500));
 
     try {
-      const res = await fetch(`http://localhost:${port}/`);
-      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      const origin = 'http://localhost:3000';
+      const res = await fetch(`http://localhost:${port}/`, { headers: { origin } });
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
     } finally {
       proc.kill();
     }

@@ -307,6 +307,7 @@ identity, so `./x.png` and `./x.png?raw` are different modules. Unknown queries
 | `--serve [dir]`                 | Static file server (default: `.`)                                                                       |
 | `--port <n>`                    | Server port                                                                                             |
 | `--host [addr]`                 | Binding address                                                                                         |
+| `--allowed-hosts=<hosts>`       | More hosts to answer to, separated by commas (e.g. `a.example,.b.example`)                              |
 | `--strict-port`                 | Fail instead of falling through to the next port when the requested port is busy                        |
 | `--certfile <path>`             | HTTPS certificate file (`preview`/serve)                                                                |
 | `--keyfile <path>`              | HTTPS private key file (`preview`/serve)                                                                |

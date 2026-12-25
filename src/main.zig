@@ -440,6 +440,7 @@ fn runCliSession(
             .port = opts.serve_port,
             .polyfills = opts.polyfill_list.items,
             .host = opts.serve_host,
+            .allowed_hosts = opts.allowed_hosts_list.items,
             .open = opts.serve_open,
             .proxy = opts.proxy_list.items,
             .cert_path = opts.serve_cert_path,

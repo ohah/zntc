@@ -662,6 +662,8 @@ export interface StartDevServerOptions {
   port?: number;
   /** Bind host. "localhost"/"127.0.0.1" (default) 또는 "0.0.0.0". */
   host?: string;
+  /** See {@link DevServerOptions.allowedHosts}. */
+  allowedHosts?: string[];
   /** `--bundle` entry. 지정 시 dev server 가 bundle 결과 서빙. */
   entry?: string;
   /** Open default browser at server URL. Default false. */
@@ -891,6 +893,13 @@ export interface DevServerOptions {
   port?: number;
   /** Host to listen on. `true` means `0.0.0.0`, matching Vite. CLI `--host` overrides this value. */
   host?: string | boolean;
+  /**
+   * More host names the server answers to, for tunnels and reverse proxies. Their pages
+   * may also read from the server, as other pages on this machine can. `localhost`, its
+   * subdomains, IP addresses and `host` always work. `.a.example` includes every name
+   * below it. CLI `--allowed-hosts` overrides this value.
+   */
+  allowedHosts?: string[];
   /** Exit if the configured port is already in use instead of trying the next port. */
   strictPort?: boolean;
   /** Open the served URL in the browser after startup. CLI `--open` overrides this value. */

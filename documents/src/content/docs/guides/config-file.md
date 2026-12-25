@@ -182,6 +182,7 @@ export default defineConfig({
   server: {
     port: 5173,
     host: true,         // true → 0.0.0.0 (Vite 동일)
+    allowedHosts: ['.ngrok-free.app'], // 터널 등에서 추가로 응답할 호스트
     strictPort: false,  // true 면 포트 충돌 시 다음 포트 시도하지 않고 종료
     open: false,
   },
@@ -192,6 +193,7 @@ export default defineConfig({
 | ---- | ---- | ---- |
 | `port` | `number` | CLI `--port` override |
 | `host` | `string \| boolean` | `true` = `0.0.0.0`. CLI `--host` override |
+| `allowedHosts` | `string[]` | 추가로 응답할 호스트. `.` 으로 시작하면 하위 도메인 포함. CLI `--allowed-hosts` override |
 | `strictPort` | `boolean` | 충돌 시 fallback 금지 |
 | `open` | `boolean` | 시작 후 브라우저 자동 오픈. CLI `--open` override |
 

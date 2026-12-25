@@ -61,10 +61,12 @@ describe('CLI: serve HTTPS status and CORS', () => {
     const { dir, certFile, keyFile } = createHttpsFixture('zntc-cli-https-cors-', '<h1>CORS</h1>');
     const { port, proc } = await startHttpsServe(dir, certFile, keyFile);
     try {
+      const origin = 'http://localhost:3000';
       const res = await fetch(`https://localhost:${port}/`, {
+        headers: { origin },
         tls: { rejectUnauthorized: false },
       } as any);
-      expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+      expect(res.headers.get('Access-Control-Allow-Origin')).toBe(origin);
     } finally {
       proc.kill();
       rmSync(dir, { recursive: true, force: true });

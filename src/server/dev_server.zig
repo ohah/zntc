@@ -2,6 +2,7 @@ const std = @import("std");
 const spin = @import("../util/spin_lock.zig");
 const builtin = @import("builtin");
 const http = std.http;
+const access = @import("access.zig");
 const mime = @import("mime.zig");
 const DevWatch = @import("dev_watch.zig").DevWatch;
 const tls = @import("tls.zig");
@@ -100,6 +101,7 @@ pub const DevServer = struct {
     /// port (옵션이 0 이었던 경우) 포함 실제 값. NAPI `getDevServerPort` 가 이 필드 노출.
     port: u16,
     host: []const u8,
+    allowed_hosts: []const []const u8,
     open: bool,
     /// stderr 출력 silence. NAPI embed 등 외부 logger 가 있을 때 true.
     quiet: bool,
@@ -323,6 +325,9 @@ pub const DevServer = struct {
         root_dir: []const u8 = ".",
         port: u16 = 12300,
         host: []const u8 = "localhost",
+        /// More names to answer to, and websites that may use the server. Local names and
+        /// IP addresses need no entry. `.a.example` includes every name below it.
+        allowed_hosts: []const []const u8 = &.{},
         open: bool = false,
         /// Modules that run in one bundle, in this order. None serves files only.
         entry_points: []const []const u8 = &.{},
@@ -358,6 +363,8 @@ pub const DevServer = struct {
     const max_file_size: u64 = 50 * 1024 * 1024;
     const bundle_path = "/bundle.js";
     const hmr_path = "/__hmr";
+    const sse_path = "/sse/events";
+    const reset_cache_path = "/reset-cache";
     const app_dev_client_path = "/__zntc_app_dev_client__";
     /// dev overlay client 의 raw template — `__ZNTC_HMR_*__` sentinel 들이 박힌 상태.
     /// 그대로는 동작하지 않음. init 의 substituteOverlayPlaceholders 가 치환한 결과를
@@ -366,13 +373,8 @@ pub const DevServer = struct {
     /// 같은 치환을 적용한다 (#2538 4-3).
     const overlay_client_template = @embedFile("dev_overlay_client.js");
 
-    const js_headers = cors_headers ++ [_]http.Header{
-        .{ .name = "Content-Type", .value = "application/javascript; charset=utf-8" },
-    };
-
-    const html_headers = cors_headers ++ [_]http.Header{
-        .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
-    };
+    const js_type = "application/javascript; charset=utf-8";
+    const json_type = "application/json; charset=utf-8";
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !DevServer {
         // init 의 진단 로그 — `quiet` 와 **무관** 하게 항상 stderr 출력. 사용자가
@@ -442,6 +444,7 @@ pub const DevServer = struct {
             .root_path = options.root_dir,
             .port = options.port,
             .host = options.host,
+            .allowed_hosts = options.allowed_hosts,
             .open = options.open,
             .quiet = options.quiet,
             .tcp_server = null,
@@ -652,7 +655,7 @@ pub const DevServer = struct {
     }
 
     /// HTTP 프록시: 클라이언트 요청을 백엔드 서버로 전달 (헤더+바디 포함)
-    fn handleProxy(self: *DevServer, request: *http.Server.Request, rule: ProxyRule) !void {
+    fn handleProxy(self: *DevServer, request: *http.Server.Request, rule: ProxyRule, headers: *ResponseHeaders) !void {
         const allocator = self.allocator;
 
         // 0.16: std.net 제거 → std.Io.net. connect 는 mode 필수(.stream).
@@ -753,12 +756,13 @@ pub const DevServer = struct {
                 }
             }
 
-            const proxy_headers = cors_headers ++ [_]http.Header{
-                .{ .name = "Content-Type", .value = content_type },
-            };
-            try request.respond(body, .{ .extra_headers = &proxy_headers });
+            // The value ends with this function, the caller may answer once more.
+            const common = headers.len;
+            defer headers.len = common;
+            headers.add("Content-Type", content_type);
+            try request.respond(body, .{ .extra_headers = headers.slice() });
         } else {
-            try request.respond(response_bytes, .{ .extra_headers = &cors_headers });
+            try request.respond(response_bytes, .{ .extra_headers = headers.slice() });
         }
     }
 
@@ -910,6 +914,9 @@ pub const DevServer = struct {
                 },
             };
 
+            const refused = self.refuse(&request) catch return;
+            if (refused) continue;
+
             switch (request.upgradeRequested()) {
                 .websocket => |opt_key| {
                     const key = opt_key orelse {
@@ -922,10 +929,7 @@ pub const DevServer = struct {
                     const path_end = std.mem.indexOfScalar(u8, target, '?') orelse target.len;
                     const ws_path = target[0..path_end];
                     if (!std.mem.eql(u8, ws_path, hmr_path)) {
-                        request.respond("400 Bad Request", .{
-                            .status = .bad_request,
-                            .extra_headers = &cors_headers,
-                        }) catch {};
+                        self.respond(&request, "400 Bad Request", .{ .status = .bad_request }) catch {};
                         return;
                     }
 
@@ -937,10 +941,7 @@ pub const DevServer = struct {
                     return;
                 },
                 .other => {
-                    request.respond("400 Bad Request", .{
-                        .status = .bad_request,
-                        .extra_headers = &cors_headers,
-                    }) catch {};
+                    self.respond(&request, "400 Bad Request", .{ .status = .bad_request }) catch {};
                     return;
                 },
                 .none => {},
@@ -1044,18 +1045,17 @@ pub const DevServer = struct {
     /// `/sse/events` — Server-Sent Events 스트림.
     /// long-lived HTTP 응답으로 이벤트 수신자 등록, 연결 종료 시 제거.
     fn handleSse(self: *DevServer, request: *http.Server.Request) !void {
-        const sse_headers = cors_headers ++ [_]http.Header{
-            .{ .name = "Content-Type", .value = "text/event-stream" },
-            .{ .name = "Cache-Control", .value = "no-cache" },
-            .{ .name = "Connection", .value = "keep-alive" },
-            .{ .name = "X-Accel-Buffering", .value = "no" },
-        };
+        var headers: ResponseHeaders = .{};
+        headers.fill(self, request);
+        headers.add("Content-Type", "text/event-stream");
+        headers.add("Connection", "keep-alive");
+        headers.add("X-Accel-Buffering", "no");
 
         // respondStreaming + chunked transfer encoding 명시 (Bun fetch 등 클라이언트 호환).
         var body_buf: [1024]u8 = undefined;
         var response = request.respondStreaming(&body_buf, .{
             .respond_options = .{
-                .extra_headers = &sse_headers,
+                .extra_headers = headers.slice(),
                 .transfer_encoding = .chunked,
             },
         }) catch return;
@@ -1127,20 +1127,20 @@ pub const DevServer = struct {
 
     fn handleRequest(self: *DevServer, request: *http.Server.Request) !void {
         if (request.head.method == .OPTIONS) {
-            try request.respond("", .{
-                .status = .no_content,
-                .extra_headers = &cors_headers,
-            });
+            try self.respond(request, "", .{ .status = .no_content });
             return;
         }
 
         // 프록시 매칭: 경로 prefix가 일치하면 백엔드로 전달
         for (self.proxy) |rule| {
             if (std.mem.startsWith(u8, request.head.target, rule.path)) {
-                self.handleProxy(request, rule) catch {
+                // Reading the body of the request overwrites its headers.
+                var headers: ResponseHeaders = .{};
+                headers.fill(self, request);
+                self.handleProxy(request, rule, &headers) catch {
                     request.respond("502 Bad Gateway", .{
                         .status = .bad_gateway,
-                        .extra_headers = &cors_headers,
+                        .extra_headers = headers.slice(),
                     }) catch {};
                 };
                 return;
@@ -1154,27 +1154,21 @@ pub const DevServer = struct {
             const raw_path_early = target_early[0..path_end_early];
 
             // /sse/events — GET (event-stream)
-            if (std.mem.eql(u8, raw_path_early, "/sse/events")) {
+            if (std.mem.eql(u8, raw_path_early, sse_path)) {
                 self.handleSse(request) catch {};
                 return;
             }
 
             // Control API: /reset-cache — 모든 HTTP method 허용
-            if (std.mem.eql(u8, raw_path_early, "/reset-cache")) {
+            if (std.mem.eql(u8, raw_path_early, reset_cache_path)) {
                 self.cache_reset_requested.store(true, .release);
-                request.respond("{\"ok\":true,\"action\":\"reset_cache\"}", .{
-                    .status = .ok,
-                    .extra_headers = &json_headers,
-                }) catch {};
+                self.respond(request, "{\"ok\":true,\"action\":\"reset_cache\"}", .{ .content_type = json_type }) catch {};
                 return;
             }
         }
 
         if (request.head.method != .GET and request.head.method != .HEAD) {
-            try request.respond("405 Method Not Allowed", .{
-                .status = .method_not_allowed,
-                .extra_headers = &cors_headers,
-            });
+            try self.respond(request, "405 Method Not Allowed", .{ .status = .method_not_allowed });
             return;
         }
 
@@ -1184,10 +1178,7 @@ pub const DevServer = struct {
         const raw_path = self.stripBasePath(raw_path_with_base);
 
         const rel_path = sanitizePath(raw_path) orelse {
-            try request.respond("403 Forbidden", .{
-                .status = .forbidden,
-                .extra_headers = &cors_headers,
-            });
+            try self.respond(request, "403 Forbidden", .{ .status = .forbidden });
             return;
         };
 
@@ -1212,10 +1203,7 @@ pub const DevServer = struct {
             if (std.mem.eql(u8, raw_path, bundle_path)) {
                 self.serveBundle(request) catch |err| {
                     self.routineLog("zntc: bundle failed: {}\n", .{err});
-                    request.respond("500 Bundle Error", .{
-                        .status = .internal_server_error,
-                        .extra_headers = &cors_headers,
-                    }) catch {};
+                    self.respond(request, "500 Bundle Error", .{ .status = .internal_server_error }) catch {};
                 };
                 return;
             }
@@ -1250,10 +1238,7 @@ pub const DevServer = struct {
                         else => return e2,
                     };
                 } else {
-                    try request.respond("404 Not Found", .{
-                        .status = .not_found,
-                        .extra_headers = &cors_headers,
-                    });
+                    try self.respond(request, "404 Not Found", .{ .status = .not_found });
                 }
             },
             else => return err,
@@ -1315,9 +1300,7 @@ pub const DevServer = struct {
             result.sourcemap = null; // deinit에서 이중 해제 방지
         }
 
-        try request.respond(result.output, .{
-            .extra_headers = &js_headers,
-        });
+        try self.respond(request, result.output, .{ .content_type = js_type });
 
         self.routineLog("  200 {s} (bundled)\n", .{bundle_path});
     }
@@ -1367,12 +1350,7 @@ pub const DevServer = struct {
         defer self.allocator.free(contents);
 
         const content_type = mime.fromExtension(rel_path);
-        try request.respond(contents, .{
-            .extra_headers = &.{
-                .{ .name = "content-type", .value = content_type },
-                .{ .name = "cache-control", .value = "no-cache" },
-            },
-        });
+        try self.respond(request, contents, .{ .content_type = content_type });
         self.routineLog("  200 /{s} (bundled asset)\n", .{rel_path});
         return true;
     }
@@ -1413,7 +1391,7 @@ pub const DevServer = struct {
         var lines = std.mem.splitScalar(u8, reason, '\n');
         while (lines.next()) |line| try w.print("// [error] {s}\n", .{line});
         try w.writeAll("console.error('ZNTC: bundle failed, see server logs');\n");
-        try request.respond(w.buffered(), .{ .status = .internal_server_error, .extra_headers = &js_headers });
+        try self.respond(request, w.buffered(), .{ .status = .internal_server_error, .content_type = js_type });
         self.routineLog("  500 {s} (bundle errors)\n", .{label});
     }
 
@@ -1499,17 +1477,14 @@ pub const DevServer = struct {
 
         const outputs = result.outputs orelse {
             // code_splitting 인데 outputs 가 없으면 비정상 — 단일 output 으로 폴백.
-            try request.respond(result.output, .{ .extra_headers = &js_headers });
+            try self.respond(request, result.output, .{ .content_type = js_type });
             self.routineLog("  200 {s} (lazy entry, single)\n", .{bundle_path});
             return;
         };
 
         const entry_idx = findChunkContaining(outputs, abs_entry) orelse {
             self.routineLog("  500 {s} (lazy: entry 청크 미발견)\n", .{abs_entry});
-            try request.respond("500 Lazy entry chunk not found", .{
-                .status = .internal_server_error,
-                .extra_headers = &cors_headers,
-            });
+            try self.respond(request, "500 Lazy entry chunk not found", .{ .status = .internal_server_error });
             return;
         };
 
@@ -1521,7 +1496,7 @@ pub const DevServer = struct {
             self.sourcemap_cache.data = sm;
         }
 
-        try request.respond(outputs[entry_idx].contents, .{ .extra_headers = &js_headers });
+        try self.respond(request, outputs[entry_idx].contents, .{ .content_type = js_type });
         self.routineLog("  200 {s} (lazy entry, {d} seeds)\n", .{ bundle_path, self.lazy_state.seed_paths.len });
     }
 
@@ -1567,7 +1542,7 @@ pub const DevServer = struct {
         // 캐시 히트 — 사본으로 응답.
         if (cached_copy) |bytes| {
             defer self.allocator.free(bytes);
-            request.respond(bytes, .{ .extra_headers = &js_headers }) catch {};
+            self.respond(request, bytes, .{ .content_type = js_type }) catch {};
             self.routineLog("  200 /{s} (lazy cache)\n", .{requested});
             return true;
         }
@@ -1577,19 +1552,13 @@ pub const DevServer = struct {
             defer self.allocator.free(sp);
             self.serveLazyChunkBuild(request, requested, sp) catch |err| {
                 self.routineLog("  500 /{s} (lazy build: {})\n", .{ requested, err });
-                request.respond("500 Lazy chunk build error", .{
-                    .status = .internal_server_error,
-                    .extra_headers = &cors_headers,
-                }) catch {};
+                self.respond(request, "500 Lazy chunk build error", .{ .status = .internal_server_error }) catch {};
             };
             return true;
         }
 
         // 여기 도달 = lazy 청크로 식별됐으나 dupe OOM. static fallback 말고 500(처리됨).
-        request.respond("500 Lazy chunk OOM", .{
-            .status = .internal_server_error,
-            .extra_headers = &cors_headers,
-        }) catch {};
+        self.respond(request, "500 Lazy chunk OOM", .{ .status = .internal_server_error }) catch {};
         return true;
     }
 
@@ -1670,7 +1639,7 @@ pub const DevServer = struct {
         const built = try self.buildLazyChunkBytes(seed_path);
         defer self.deinitLazyChunkBuild(built);
 
-        try request.respond(built.bytes, .{ .extra_headers = &js_headers });
+        try self.respond(request, built.bytes, .{ .content_type = js_type });
 
         // 캐시 저장(독립 사본) + 중첩 seed 누적. race 로 캐시에 이미 있으면 skip.
         self.lazy_state.mutex.lock();
@@ -1690,31 +1659,20 @@ pub const DevServer = struct {
         self.routineLog("  200 /{s} (lazy built, seed={s})\n", .{ requested, seed_path });
     }
 
-    const sourcemap_headers = cors_headers ++ [_]http.Header{
-        .{ .name = "Content-Type", .value = "application/json; charset=utf-8" },
-    };
-
     fn serveSourceMap(self: *DevServer, request: *http.Server.Request) !void {
         self.sourcemap_cache.mutex.lock();
         defer self.sourcemap_cache.mutex.unlock();
 
         if (self.sourcemap_cache.data) |sm| {
-            try request.respond(sm, .{
-                .extra_headers = &sourcemap_headers,
-            });
+            try self.respond(request, sm, .{ .content_type = json_type });
             self.routineLog("  200 /bundle.js.map\n", .{});
         } else {
-            try request.respond("", .{
-                .status = .not_found,
-                .extra_headers = &cors_headers,
-            });
+            try self.respond(request, "", .{ .status = .not_found });
         }
     }
 
     fn serveAppDevClient(self: *DevServer, request: *http.Server.Request) !void {
-        try request.respond(self.overlay_client, .{
-            .extra_headers = &js_headers,
-        });
+        try self.respond(request, self.overlay_client, .{ .content_type = js_type });
         self.routineLog("  200 {s}\n", .{app_dev_client_path});
     }
 
@@ -1747,7 +1705,7 @@ pub const DevServer = struct {
                         \\// react-refresh not installed — run: npm install react-refresh
                         \\window.__ReactRefresh = undefined;
                     ;
-                    try request.respond(noop, .{ .extra_headers = &js_headers });
+                    try self.respond(request, noop, .{ .content_type = js_type });
                     self.routineLog("  200 /@react-refresh (noop — not installed)\n", .{});
                     return;
                 },
@@ -1788,7 +1746,7 @@ pub const DevServer = struct {
         try output.appendSlice(self.allocator, runtime_code);
         try output.appendSlice(self.allocator, epilogue);
 
-        try request.respond(output.items, .{ .extra_headers = &js_headers });
+        try self.respond(request, output.items, .{ .content_type = js_type });
         self.routineLog("  200 /@react-refresh\n", .{});
     }
 
@@ -1806,9 +1764,7 @@ pub const DevServer = struct {
             \\</html>
         ;
 
-        try request.respond(html, .{
-            .extra_headers = &html_headers,
-        });
+        try self.respond(request, html, .{ .content_type = "text/html; charset=utf-8" });
 
         self.routineLog("  200 / (auto html)\n", .{});
     }
@@ -1819,18 +1775,31 @@ pub const DevServer = struct {
         const app = if (self.config_source) |source| source.app else null;
         if (app) |active| active.mutex.lockUncancelable(self.io);
         defer if (app) |active| active.mutex.unlock(self.io);
+        if (!try self.isShared(rel_path)) return error.NotShared;
         return self.root_dir.readFileAlloc(self.io, rel_path, self.allocator, std.Io.Limit.limited(max_file_size));
+    }
+
+    fn isShared(self: *const DevServer, rel_path: []const u8) !bool {
+        if (access.isPrivate(rel_path)) return false;
+        var root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var file_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const root = root_buf[0..try self.root_dir.realPath(self.io, &root_buf)];
+        const real = file_buf[0..try self.root_dir.realPathFile(self.io, rel_path, &file_buf)];
+        return access.isShared(root, real, rel_path);
     }
 
     fn serveStaticFile(self: *DevServer, request: *http.Server.Request, rel_path: []const u8) !void {
         // 0.16: openFile + File.readToEndAlloc 제거 → Dir.readFileAlloc(io, ...).
         // 크기 초과 에러는 FileTooBig → StreamTooLong 로 명칭 변경.
         const content = self.readStaticFile(rel_path) catch |err| switch (err) {
+            error.NotShared => return self.respond(request,
+                \\403 Forbidden
+                \\Environment files, keys, certificates, .git and the configuration of zntc are never
+                \\served, nor are links that lead out of the served directory.
+                \\
+            , .{ .status = .forbidden, .content_type = "text/plain; charset=utf-8" }),
             error.StreamTooLong => {
-                try request.respond("413 Payload Too Large", .{
-                    .status = .payload_too_large,
-                    .extra_headers = &cors_headers,
-                });
+                try self.respond(request, "413 Payload Too Large", .{ .status = .payload_too_large });
                 return;
             },
             else => return err,
@@ -1838,23 +1807,16 @@ pub const DevServer = struct {
         defer self.allocator.free(content);
 
         const content_type = mime.fromExtension(rel_path);
-        const headers = cors_headers ++ [_]http.Header{
-            .{ .name = "Content-Type", .value = content_type },
-        };
 
         if (self.entry_point != null and std.mem.eql(u8, rel_path, "index.html")) {
             const injected = try self.injectAppDevClient(content);
             defer self.allocator.free(injected);
-            try request.respond(injected, .{
-                .extra_headers = &headers,
-            });
+            try self.respond(request, injected, .{ .content_type = content_type });
             self.routineLog("  200 {s}\n", .{rel_path});
             return;
         }
 
-        try request.respond(content, .{
-            .extra_headers = &headers,
-        });
+        try self.respond(request, content, .{ .content_type = content_type });
 
         self.routineLog("  200 {s}\n", .{rel_path});
     }
@@ -1888,16 +1850,80 @@ pub const DevServer = struct {
         return raw_path;
     }
 
-    const cors_headers = [_]http.Header{
-        .{ .name = "Access-Control-Allow-Origin", .value = "*" },
-        .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, OPTIONS" },
-        .{ .name = "Access-Control-Allow-Headers", .value = "*" },
-        .{ .name = "Cache-Control", .value = "no-cache, no-store, must-revalidate" },
+    const Reply = struct {
+        status: http.Status = .ok,
+        content_type: ?[]const u8 = null,
     };
 
-    const json_headers = cors_headers ++ [_]http.Header{
-        .{ .name = "Content-Type", .value = "application/json; charset=utf-8" },
+    /// Answers a request whose body has not been read.
+    fn respond(self: *const DevServer, request: *http.Server.Request, body: []const u8, reply: Reply) !void {
+        var headers: ResponseHeaders = .{};
+        headers.fill(self, request);
+        if (reply.content_type) |content_type| headers.add("Content-Type", content_type);
+        try request.respond(body, .{ .status = reply.status, .extra_headers = headers.slice() });
+    }
+
+    /// The headers of one response. Must not move, they refer to the origin kept here.
+    const ResponseHeaders = struct {
+        list: [8]http.Header = undefined,
+        len: usize = 0,
+        origin: [512]u8 = undefined,
+
+        fn fill(self: *ResponseHeaders, server: *const DevServer, request: *const http.Server.Request) void {
+            self.add("Cache-Control", "no-cache, no-store, must-revalidate");
+            self.add("Vary", "Origin");
+            // Gone when an answer failed halfway and an error follows.
+            if (request.server.reader.state != .received_head) return;
+            const reader = access.Source.read(request.iterateHeaders()).reader(server.names()) orelse return;
+            if (reader.len > self.origin.len) return;
+            @memcpy(self.origin[0..reader.len], reader);
+            self.add("Access-Control-Allow-Origin", self.origin[0..reader.len]);
+            self.add("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+            self.add("Access-Control-Allow-Headers", "*");
+        }
+
+        fn add(self: *ResponseHeaders, name: []const u8, value: []const u8) void {
+            self.list[self.len] = .{ .name = name, .value = value };
+            self.len += 1;
+        }
+
+        fn slice(self: *const ResponseHeaders) []const http.Header {
+            return self.list[0..self.len];
+        }
     };
+
+    fn names(self: *const DevServer) access.Names {
+        return .{ .own = self.host, .extra = self.allowed_hosts };
+    }
+
+    /// Answers a request that this server must not serve. False when it may.
+    fn refuse(self: *const DevServer, request: *http.Server.Request) !bool {
+        const target = request.head.target;
+        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+        const is_control = for ([_][]const u8{ hmr_path, sse_path, reset_cache_path }) |control| {
+            if (std.mem.eql(u8, path, control)) break true;
+        } else false;
+        const refusal = access.Source.read(request.iterateHeaders()).refusal(self.names(), is_control) orelse return false;
+
+        self.routineLog("  403 {s}\n", .{target});
+        const reason = try switch (refusal) {
+            .host => |name| std.fmt.allocPrint(self.allocator,
+                \\403 Forbidden
+                \\This server does not answer to the host "{s}".
+                \\To allow it, start the server with --allowed-hosts={s} (allowedHosts in the API).
+                \\
+            , .{ name orelse "", name orelse "<host>" }),
+            .site => |site| std.fmt.allocPrint(self.allocator,
+                \\403 Forbidden
+                \\Pages of {s} may not use this server.
+                \\To allow them, start the server with --allowed-hosts={s} (allowedHosts in the API).
+                \\
+            , .{ site orelse "other websites", site orelse "<host of the page>" }),
+        };
+        defer self.allocator.free(reason);
+        try self.respond(request, reason, .{ .status = .forbidden, .content_type = "text/plain; charset=utf-8" });
+        return true;
+    }
 };
 
 /// URL path를 안전한 상대 경로로 변환한다.

@@ -22,6 +22,7 @@ pub const Options = struct {
     env_prefixes_explicit: bool = false,
     port: u16 = 12300,
     host: []const u8 = "localhost",
+    allowed_hosts: std.ArrayList([]const u8) = .empty,
     open: bool = false,
     clean: bool = false,
     allow_overwrite: bool = false,
@@ -47,6 +48,7 @@ pub const Options = struct {
     pub fn deinit(self: *Options, allocator: std.mem.Allocator) void {
         self.env_prefixes.deinit(allocator);
         self.proxy_list.deinit(allocator);
+        self.allowed_hosts.deinit(allocator);
         self.loader_list.deinit(allocator);
     }
 };
@@ -99,6 +101,8 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
             }
         } else if (std.mem.startsWith(u8, arg, "--host=")) {
             opts.host = arg["--host=".len..];
+        } else if (try appStringFlag(args, &i, "--allowed-hosts")) |value| {
+            try appendCsv(&opts.allowed_hosts, allocator, value);
         } else if (std.mem.eql(u8, arg, "--open")) {
             opts.open = true;
         } else if (std.mem.eql(u8, arg, "--clean")) {
@@ -271,6 +275,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .config_source = .{ .explicit = explicit, .app = &app },
                 .port = opts.port,
                 .host = opts.host,
+                .allowed_hosts = opts.allowed_hosts.items,
                 .open = opts.open,
                 .entry_points = app.prepared.entry_paths,
                 .proxy = opts.proxy_list.items,
@@ -300,6 +305,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
                 .root_dir = preview_abs,
                 .port = opts.port,
                 .host = opts.host,
+                .allowed_hosts = opts.allowed_hosts.items,
                 .open = opts.open,
                 .proxy = opts.proxy_list.items,
                 .base_path = base,

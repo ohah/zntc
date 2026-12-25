@@ -182,6 +182,7 @@ export default defineConfig({
   server: {
     port: 5173,
     host: true,         // true → 0.0.0.0 (same as Vite)
+    allowedHosts: ['.ngrok-free.app'], // more hosts to answer to, e.g. a tunnel
     strictPort: false,  // true: exit on port conflict instead of trying next port
     open: false,
   },
@@ -192,6 +193,7 @@ export default defineConfig({
 | ---- | ---- | ---- |
 | `port` | `number` | CLI `--port` override |
 | `host` | `string \| boolean` | `true` = `0.0.0.0`. CLI `--host` override |
+| `allowedHosts` | `string[]` | More hosts to answer to. A leading `.` includes subdomains. CLI `--allowed-hosts` override |
 | `strictPort` | `boolean` | No fallback on conflict |
 | `open` | `boolean` | Auto-open browser after start. CLI `--open` override |
 

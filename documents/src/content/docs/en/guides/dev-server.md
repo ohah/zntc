@@ -260,6 +260,7 @@ export default defineConfig({
   server: {
     port: 12300,
     host: "0.0.0.0",      // boolean true also means 0.0.0.0 (Vite parity)
+    allowedHosts: ["app.example.com"], // also answer to this name
     strictPort: true,     // exit instead of trying the next port
     open: true,           // open the served URL in the browser after startup
   },
@@ -270,8 +271,28 @@ export default defineConfig({
 |---|---|---|---|
 | `port` | `number` | `12300` | Listen port. CLI `--port` overrides. |
 | `host` | `string \| boolean` | `"127.0.0.1"` | `true` = `0.0.0.0` (Vite parity). CLI `--host` overrides. |
+| `allowedHosts` | `string[]` | `[]` | More host names to answer to. CLI `--allowed-hosts` overrides. See [Access](#access----allowed-hosts) below. |
 | `strictPort` | `boolean` | `false` | If `true`, exit on port conflict instead of falling back to the next port. |
 | `open` | `boolean` | `false` | Open the served URL in the browser after startup. CLI `--open` overrides. |
+
+## Access — `--allowed-hosts`
+
+Any website open in your browser can send requests to a dev server on `localhost`. To keep them from reading the sources of your app, the dev server and `zntc preview` check the following. A blocked request gets a `403` that says why.
+
+- **The requested host**: only `localhost`, `*.localhost`, IP addresses and the name given with `--host` are answered.
+- **The requesting page**: only pages on this machine (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`) and pages on the same host as the dev server can read responses. The port may differ. Other websites get no CORS headers. They cannot run the bundle with `<script>` or use the HMR WebSocket, `/sse/events` and `/reset-cache` either.
+
+To use a tunnel such as ngrok, a reverse proxy or a domain of your own, allow its name. A leading `.` includes every subdomain.
+
+```bash
+zntc dev . --allowed-hosts=app.example.com,.ngrok-free.app
+```
+
+The same applies when a page at another address loads files from the dev server, as with Module Federation. Nothing is needed while host and remote are both on `localhost`. To load a local remote from a deployed host, allow the name of the host on the dev server of the remote.
+
+### Files that are not served
+
+`.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, files below `.git`, `zntc.config.*` and `zntc.workspace.*` answer with `403` even inside the served directory. Symbolic links that lead out of it are not followed either, except those a package manager made in `node_modules`.
 
 ## HTTPS — `--certfile` / `--keyfile`
 

@@ -123,8 +123,9 @@ describe('Dev Server', () => {
     ]);
     killServer = server.kill;
 
-    const res = await fetch(`http://localhost:12396/bundle.js`);
-    expect(res.headers.get('access-control-allow-origin')).toBe('*');
+    const origin = 'http://localhost:3000';
+    const res = await fetch(`http://localhost:12396/bundle.js`, { headers: { origin } });
+    expect(res.headers.get('access-control-allow-origin')).toBe(origin);
   });
 
   test('--proxy forwards requests to backend', async () => {

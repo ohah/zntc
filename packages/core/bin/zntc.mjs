@@ -27,6 +27,13 @@ import {
   buildRnDevServerInput,
 } from './rn-dev-input.mjs';
 import { applyColorPreference, printZntcBanner } from './banner.mjs';
+import {
+  corsHeaders,
+  isPrivatePath,
+  isSharedFile,
+  PRIVATE_FILE,
+  refuseRequest,
+} from './serve-access.mjs';
 
 function isMissingBuiltCore(error) {
   if (!error || error.code !== 'ERR_MODULE_NOT_FOUND') return false;
@@ -116,6 +123,7 @@ function usageLines(command) {
       'Options:',
       '  --host [host]              Host to listen on (default: localhost)',
       '  --port <port>              Port to listen on (default: 12300)',
+      '  --allowed-hosts=<hosts>    More host names to answer to, for tunnels (a.example,.b.example)',
       '  --open                     Open the app URL in the browser',
       '  --lazy                     Compile dynamic import() chunks on demand',
       '  --mode <mode>              Load mode-specific config and .env files',
@@ -169,6 +177,7 @@ function usageLines(command) {
       '  --host [host]              Host to listen on (default: localhost)',
       '  --port <port>              Port to listen on (default: 12300)',
       '  --strict-port              Exit if the specified port is already in use',
+      '  --allowed-hosts=<hosts>    More host names to answer to, for tunnels (a.example,.b.example)',
       '  --open                     Open the preview URL in the browser',
       '  --base <path>              Base public path',
       '  --spa-fallback[=path]      Serve an HTML fallback for app routes',
@@ -297,6 +306,7 @@ function parseArgs(argv) {
     serveDir: '.',
     port: undefined,
     host: undefined,
+    allowedHosts: [],
     strictPort: false,
     open: false,
     proxy: {},
@@ -629,6 +639,9 @@ function mergeServerConfigIntoOpts(opts, config) {
   if (opts.host === undefined) {
     const host = normalizeServerHost(server.host);
     if (host !== undefined) opts.host = host;
+  }
+  if (opts.allowedHosts.length === 0 && Array.isArray(server.allowedHosts)) {
+    opts.allowedHosts = server.allowedHosts.filter((host) => typeof host === 'string');
   }
   if (opts.strictPort === false && server.strictPort === true) {
     opts.strictPort = true;
@@ -2265,8 +2278,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
   // 가 fetch 함. RN bridge 의 `/__zntc_hmr_map/<id>` 와 동일 path.
   const HMR_MAP_PATH = '/__zntc_hmr_map/';
 
-  function handleRequest(reqUrl, accept = '') {
-    let pathname = new URL(reqUrl, 'http://localhost').pathname;
+  function handleRequest(pathname, accept) {
     if (appDev && pathname === APP_DEV_HMR_CLIENT_PATH) {
       return {
         status: 200,
@@ -2284,20 +2296,22 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // app 의 routing 우선순위 (base prefix 처리) 보다 앞에 위치 — `__zntc_hmr_map/`
     // 는 internal prefix 라 base 영향 무관.
     if (appDev && pathname.startsWith(HMR_MAP_PATH) && nativeWatchHandle) {
-      const moduleId = decodeURIComponent(pathname.slice(HMR_MAP_PATH.length));
       try {
+        const moduleId = decodeURIComponent(pathname.slice(HMR_MAP_PATH.length));
         const sm = nativeWatchHandle.getHmrSourceMap(moduleId);
         if (sm) {
           return { status: 200, body: sm, type: 'application/json' };
         }
       } catch {
-        // handle stop 또는 unwrap 실패 — 404
+        // handle stop, unwrap 실패, 잘못된 인코딩 — 404
       }
       return { status: 404, body: 'Not Found', type: 'text/plain' };
     }
     pathname = stripBase(pathname);
     if (pathname === '/') pathname = '/index.html';
 
+    const forbidden = { status: 403, body: PRIVATE_FILE, type: 'text/plain' };
+    if (isPrivatePath(pathname)) return forbidden;
     let filePath = join(serveDir, pathname);
     // A directory has no contents to send, so its address is an application route.
     if (!isExistingFile(filePath)) {
@@ -2314,6 +2328,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       filePath = fallbackPath;
     }
 
+    if (!isSharedFile(serveDir, filePath, pathname)) return forbidden;
     const ext = extname(filePath);
     const type = mimeTypes[ext] || 'application/octet-stream';
     const body = readFileSync(filePath);
@@ -2405,9 +2420,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   // #4062 PR-B-2 — lazy on-demand 라우트. 반환 null = lazy 라우트가 처리 안 함(기존 handleRequest 로).
   //   ① `/bundle.js` (served index.html 이 참조) → lazy entry 청크 alias.
   //   ② `/<stem>-<8hex>.js` → seed 역참조 후 그 seed 만 force-parse 한 단발 build() 로 동적 청크 생성.
-  async function tryServeLazy(reqUrl) {
+  async function tryServeLazy(pathname) {
     if (!lazyMode) return null;
-    let pathname = new URL(reqUrl, 'http://localhost').pathname;
     pathname = stripBase(pathname);
     // ① entry alias — served index.html 의 `/bundle.js` 를 lazy entry 청크로.
     if ((pathname === '/bundle.js' || pathname === '/index.js') && lazyEntryFiles[0]) {
@@ -2490,6 +2504,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
   }
 
   const useTls = opts.certfile && opts.keyfile;
+  const names = { own: opts.host, extra: opts.allowedHosts };
+
+  // Same answers on Node and Bun. Proxied requests and sockets do not come here.
+  async function answer(pathname, header) {
+    const lazy = await tryServeLazy(pathname);
+    const { status, body, type } = lazy ?? handleRequest(pathname, header('accept') ?? '');
+    return { status, body, headers: { 'Content-Type': type, ...corsHeaders(header, names) } };
+  }
 
   // #3796/#3798 root-cause — watch handle 을 HTTP listen 전에 띄움. cold-start runBundle 제거
   // 후 watch worker 가 outdir 출력 + appDev hooks 담당. HTTP listen 은 watchReadyPromise 까지
@@ -2717,7 +2739,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
       port: opts.port,
       hostname: opts.host,
       async fetch(req, server) {
-        const url = new URL(req.url);
+        const header = (name) => req.headers.get(name);
+        // Not an address when the host is not valid.
+        const url = URL.parse(req.url);
+        const isSocket = hmr !== null && url?.pathname === APP_DEV_HMR_WS_PATH;
+        const refusal = refuseRequest(header, names, isSocket);
+        if (refusal) return new Response(refusal, { status: 403 });
+        if (!url) return new Response('Bad Request', { status: 400 });
         // /__hmr WebSocket upgrade — Bun-native API 사용 (Node 분기는 server.on('upgrade')).
         // upgrade 는 첫 await 전에 동기 실행돼 async fetch 여도 안전.
         if (hmr && url.pathname === APP_DEV_HMR_WS_PATH) {
@@ -2731,26 +2759,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           }
         }
 
-        // #4062 PR-B-2 — lazy 라우트(entry alias + on-demand 동적 청크). null = 정적 처리로.
-        const lazy = await tryServeLazy(req.url);
-        if (lazy) {
-          return new Response(lazy.body, {
-            status: lazy.status,
-            headers: {
-              'Content-Type': lazy.type,
-              'Access-Control-Allow-Origin': '*',
-            },
-          });
-        }
-
-        const { status, body, type } = handleRequest(req.url, req.headers.get('accept') ?? '');
-        return new Response(body, {
-          status,
-          headers: {
-            'Content-Type': type,
-            'Access-Control-Allow-Origin': '*',
-          },
-        });
+        const { status, body, headers } = await answer(url.pathname, header);
+        return new Response(body, { status, headers });
       },
     };
     if (hmr) {
@@ -2776,9 +2786,19 @@ async function runServe(opts, config, { appDev = null } = {}) {
     });
   } else {
     // Node.js http/https
-    const handler = async (req, res) => {
+    // `//x` is a path here, not the address of another host.
+    const requestUrl = (req) =>
+      new URL(req.url.startsWith('/') ? `http://localhost${req.url}` : req.url);
+    const serveRequest = async (req, res) => {
+      const header = (name) => req.headers[name];
+      const refusal = refuseRequest(header, names);
+      if (refusal) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end(refusal);
+        return;
+      }
       // 프록시 처리
-      const url = new URL(req.url, `${useTls ? 'https' : 'http'}://${req.headers.host}`);
+      const url = requestUrl(req);
       for (const [prefix, target] of Object.entries(opts.proxy)) {
         if (url.pathname.startsWith(prefix)) {
           try {
@@ -2797,24 +2817,17 @@ async function runServe(opts, config, { appDev = null } = {}) {
         }
       }
 
-      // #4062 PR-B-2 — lazy 라우트(entry alias + on-demand 동적 청크). null = 정적 처리로.
-      const lazy = await tryServeLazy(req.url);
-      if (lazy) {
-        res.writeHead(lazy.status, {
-          'Content-Type': lazy.type,
-          'Access-Control-Allow-Origin': '*',
-        });
-        res.end(Buffer.isBuffer(lazy.body) ? lazy.body : Buffer.from(lazy.body));
-        return;
-      }
-
-      const { status, body, type } = handleRequest(req.url, req.headers.accept ?? '');
-      res.writeHead(status, {
-        'Content-Type': type,
-        'Access-Control-Allow-Origin': '*',
-      });
+      const { status, body, headers } = await answer(url.pathname, header);
+      res.writeHead(status, headers);
       res.end(body);
     };
+    // A request that cannot be served must not end the server.
+    const handler = (req, res) =>
+      serveRequest(req, res).catch((err) => {
+        console.error('[serve] request failed:', err);
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
     const server = useTls
       ? createHttpsServer(
           { cert: readFileSync(opts.certfile), key: readFileSync(opts.keyfile) },
@@ -2823,9 +2836,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
       : createServer(handler);
     if (hmr) {
       server.on('upgrade', (req, socket) => {
-        const pathname = new URL(req.url, `${useTls ? 'https' : 'http'}://${req.headers.host}`)
-          .pathname;
-        if (pathname !== APP_DEV_HMR_WS_PATH) {
+        const refusal = refuseRequest((name) => req.headers[name], names, true);
+        if (refusal) {
+          socket.on('error', () => {});
+          socket.end(
+            `HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${refusal}`,
+          );
+          return;
+        }
+        if (req.url.split('?')[0] !== APP_DEV_HMR_WS_PATH) {
           socket.destroy();
           return;
         }

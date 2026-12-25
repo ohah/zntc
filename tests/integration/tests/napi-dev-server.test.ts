@@ -12,6 +12,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execSync } from 'node:child_process';
+import { get } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -63,6 +64,23 @@ describe('NAPI startDevServer / stopDevServer', () => {
   test('exports 존재', () => {
     expect(typeof native.startDevServer).toBe('function');
     expect(typeof native.stopDevServer).toBe('function');
+  });
+
+  test('allowedHosts adds names the server answers to', async () => {
+    const port = reservePort();
+    const handle = native.startDevServer({ rootDir: tmpRoot, port, allowedHosts: ['a.example'] });
+    try {
+      await waitUntilReady(`http://127.0.0.1:${port}/index.html`);
+      const statusFor = (host: string) =>
+        new Promise<number>((resolve, reject) => {
+          const request = { port, host: '127.0.0.1', headers: { host } };
+          get(request, (res) => resolve(res.resume().statusCode!)).on('error', reject);
+        });
+      expect(await statusFor('a.example')).toBe(200);
+      expect(await statusFor('b.example')).toBe(403);
+    } finally {
+      native.stopDevServer(handle);
+    }
   });
 
   test('HTTP — start → fetch index.html (200, body) → stop', async () => {

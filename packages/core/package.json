@@ -39,6 +39,7 @@
     "bin/cli-flags.mjs",
     "bin/rn-asset-copy.mjs",
     "bin/rn-dev-input.mjs",
+    "bin/serve-access.mjs",
     "bin/verify.mjs",
     "bin/zntc.mjs"
   ],

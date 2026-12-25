@@ -173,6 +173,7 @@ src/
   server/                   # Phase 6b: 개발 서버 + HMR ✅
     mod.zig                 #   서버 엔트리 + re-export
     dev_server.zig          #   HTTP + WebSocket 서버 (HMR, Fast Refresh, SSE, Control API)
+    access.zig              #   개발 서버의 접근 규칙 (Host·Origin 확인, 제공하지 않는 파일)
     dev_watch.zig           #   감시 빌드의 개발 서버 쪽 (페이지에 HMR·오류 전달, 독립 CSS 교체)
     change_feed.zig         #   OS 이벤트를 내용이 바뀐 파일 묶음으로 변환 (N-API)
     file_watcher.zig        #   파일 변경 감지 (watch/serve, watchFolders 지원)

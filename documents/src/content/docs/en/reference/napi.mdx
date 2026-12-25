@@ -217,6 +217,7 @@ build({ loader: { ".png": "file", ".svg": "text", ".wasm": "binary" } });
 |---|---|
 | `port` | Listen port. CLI `--port` overrides |
 | `host` | Listen host. `true` means `0.0.0.0` (Vite-compatible) |
+| `allowedHosts` | More hosts to answer to. CLI `--allowed-hosts` overrides |
 | `strictPort` | Exit if port is taken instead of trying the next one |
 | `open` | Open the URL in a browser after startup |
 

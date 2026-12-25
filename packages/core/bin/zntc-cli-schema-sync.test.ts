@@ -344,6 +344,8 @@ describe('CLI flag ↔ BuildOptions / TranspileOptions schema sync', () => {
     '--host',
     '--host=',
     '--strict-port',
+    '--allowed-hosts',
+    '--allowed-hosts=',
     '--certfile',
     '--keyfile',
     '--proxy',

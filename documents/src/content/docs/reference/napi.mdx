@@ -216,6 +216,7 @@ build({ loader: { ".png": "file", ".svg": "text", ".wasm": "binary" } });
 |---|---|
 | `port` | 리스닝 포트. CLI `--port` 가 override |
 | `host` | 호스트. `true` 면 `0.0.0.0` (Vite 호환) |
+| `allowedHosts` | 추가로 응답할 호스트. CLI `--allowed-hosts` 가 override |
 | `strictPort` | port 충돌 시 다음 port 시도 대신 종료 |
 | `open` | 시작 후 브라우저 자동 열기 |
 

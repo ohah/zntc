@@ -78,6 +78,7 @@ pub const ServeOptions = struct {
     input_file: ?[]const u8,
     port: u16,
     host: []const u8,
+    allowed_hosts: []const []const u8 = &.{},
     open: bool,
     proxy: []const lib.server.DevServer.ProxyRule,
     /// TLS cert/key — 둘 다 set 되면 HTTPS, 둘 다 null 이면 plain. 한쪽만 set 은
@@ -107,6 +108,7 @@ pub fn runServe(allocator: std.mem.Allocator, io: std.Io, opts: ServeOptions) !v
         .config_source = opts.config_source,
         .port = opts.port,
         .host = opts.host,
+        .allowed_hosts = opts.allowed_hosts,
         .open = opts.open,
         .entry_points = if (entry) |*path| path[0..1] else &.{},
         .polyfills = opts.polyfills,

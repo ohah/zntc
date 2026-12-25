@@ -285,6 +285,7 @@ factory 미사용). 예: 프로젝트는 React(`jsx: react-jsx`)지만 한 파�
 | `--serve [dir]`                 | 정적 파일 서버 (기본: `.`)                                                      |
 | `--port <n>`                    | 서버 포트                                                                       |
 | `--host [addr]`                 | 바인딩 주소                                                                     |
+| `--allowed-hosts=<hosts>`       | 추가로 응답할 호스트. 쉼표로 구분 (예: `a.example,.b.example`)                   |
 | `--strict-port`                 | 지정한 포트를 사용할 수 없으면 다음 포트로 넘어가지 않고 실패                   |
 | `--certfile <path>`             | HTTPS 인증서 파일 (`preview`/serve)                                             |
 | `--keyfile <path>`              | HTTPS 개인키 파일 (`preview`/serve)                                             |

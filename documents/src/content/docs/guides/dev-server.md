@@ -260,6 +260,7 @@ export default defineConfig({
   server: {
     port: 12300,
     host: "0.0.0.0",      // boolean true 도 0.0.0.0 의미 (Vite 동등)
+    allowedHosts: ["app.example.com"], // 이 이름으로 온 요청에도 응답
     strictPort: true,     // 점유 시 다음 포트 시도 안 하고 종료
     open: true,           // 시작 후 브라우저 자동 열기
   },
@@ -270,8 +271,28 @@ export default defineConfig({
 |---|---|---|---|
 | `port` | `number` | `12300` | listen 포트. CLI `--port` 가 override. |
 | `host` | `string \| boolean` | `"127.0.0.1"` | `true` = `0.0.0.0` (Vite 호환). CLI `--host` 가 override. |
+| `allowedHosts` | `string[]` | `[]` | 추가로 응답할 호스트 이름. CLI `--allowed-hosts` 가 override. 아래 [접근 제한](#접근-제한----allowed-hosts) 참고. |
 | `strictPort` | `boolean` | `false` | `true` 면 포트 점유 시 다음 포트로 fallback 하지 않고 종료. |
 | `open` | `boolean` | `false` | 시작 후 served URL 을 브라우저에서 자동 열기. CLI `--open` 가 override. |
+
+## 접근 제한 — `--allowed-hosts`
+
+브라우저로 방문한 아무 웹사이트나 `localhost` 의 dev server 에 요청을 보낼 수 있습니다. 앱의 소스를 읽어 가지 못하도록 dev server 와 `zntc preview` 는 다음을 확인하고, 막은 요청에는 이유와 함께 `403` 으로 응답합니다.
+
+- **요청한 호스트**: `localhost`, `*.localhost`, IP 주소, `--host` 로 지정한 이름에만 응답합니다.
+- **요청한 페이지**: 이 컴퓨터의 페이지(`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`)와 dev server 와 같은 호스트의 페이지만 응답을 읽을 수 있습니다. 포트는 달라도 됩니다. 다른 웹사이트에는 CORS 헤더를 보내지 않고, 번들을 `<script>` 로 실행하거나 HMR WebSocket, `/sse/events`, `/reset-cache` 를 쓰는 것도 막습니다.
+
+ngrok 같은 터널이나 리버스 프록시, 직접 정한 도메인으로 접속하려면 그 이름을 허용합니다. `.` 으로 시작하면 하위 도메인까지 포함합니다.
+
+```bash
+zntc dev . --allowed-hosts=app.example.com,.ngrok-free.app
+```
+
+Module Federation 처럼 다른 주소의 페이지가 dev server 의 파일을 불러올 때도 같습니다. host 와 remote 가 모두 `localhost` 면 설정이 필요 없습니다. 배포된 host 에서 로컬 remote 를 불러오려면 remote 쪽 dev server 에 host 의 이름을 허용하세요.
+
+### 제공하지 않는 파일
+
+`.env`, `.env.*`, `*.pem`, `*.key`, `*.crt`, `.git` 아래의 파일, `zntc.config.*`, `zntc.workspace.*` 는 서빙 폴더에 있어도 `403` 입니다. 서빙 폴더 밖을 가리키는 심볼릭 링크도 따라가지 않습니다. 패키지 매니저가 `node_modules` 에 만든 링크는 예외입니다.
 
 ## HTTPS — `--certfile` / `--keyfile`
 

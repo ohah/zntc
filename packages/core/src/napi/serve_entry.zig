@@ -1,6 +1,6 @@
 //! HTTPS-capable dev server NAPI entry.
 //!
-//! `startDevServer({rootDir, port?, host?, entry?, open?, certPath?, keyPath?, quiet?, lazyCompilation?})`
+//! `startDevServer({rootDir, port?, host?, allowedHosts?, entry?, open?, certPath?, keyPath?, quiet?, lazyCompilation?})`
 //!   → opaque handle (napi_external).
 //! `stopDevServer(handle)` → undefined. shutdown + thread join + deinit.
 //!
@@ -45,6 +45,7 @@ const DevServerHandle = struct {
     // server.deinit() 이후 free (server 가 reference 끊은 후).
     root_dir: []u8,
     host: []u8,
+    allowed_hosts: []const []const u8,
     entry: ?[]u8,
     cert_path: ?[]u8,
     key_path: ?[]u8,
@@ -63,11 +64,17 @@ const DevServerHandle = struct {
         native_alloc.destroy(self.server);
         native_alloc.free(self.root_dir);
         native_alloc.free(self.host);
+        freeStrings(self.allowed_hosts);
         if (self.entry) |s| native_alloc.free(s);
         if (self.cert_path) |s| native_alloc.free(s);
         if (self.key_path) |s| native_alloc.free(s);
     }
 };
+
+fn freeStrings(list: []const []const u8) void {
+    for (list) |item| native_alloc.free(item);
+    native_alloc.free(list);
+}
 
 /// thread entry — server.start() 호출. start() 가 정상 종료 (shutdown_requested)
 /// 되면 thread 도 종료. fail 시 stderr log 만.
@@ -185,9 +192,12 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         return throwError(env, "startDevServer: both 'certPath' and 'keyPath' must be provided together (or neither)");
     }
 
+    const allowed_hosts = common.getObjectStringArray(env, argv[0], "allowedHosts", native_alloc) orelse &.{};
+
     // heap alloc DevServer — thread 가 reference 유지하는 동안 살아있어야.
     const server = native_alloc.create(DevServer) catch {
         cleanupStrings(root_dir, host, entry, cert_path, key_path);
+        freeStrings(allowed_hosts);
         return throwError(env, "startDevServer: out of memory (DevServer alloc)");
     };
 
@@ -195,6 +205,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         .root_dir = root_dir.?,
         .port = port,
         .host = host.?,
+        .allowed_hosts = allowed_hosts,
         .open = open,
         .entry_points = if (entry) |*path| path[0..1] else &.{},
         .config_source = .{},
@@ -205,6 +216,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
     }) catch |err| {
         native_alloc.destroy(server);
         cleanupStrings(root_dir, host, entry, cert_path, key_path);
+        freeStrings(allowed_hosts);
         var msg_buf: [256]u8 = undefined;
         const msg = std.mem.printSentinel(&msg_buf, "startDevServer: DevServer.init failed: {}", .{err}, 0) catch
             "startDevServer: DevServer.init failed";
@@ -215,6 +227,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         server.deinit();
         native_alloc.destroy(server);
         cleanupStrings(root_dir, host, entry, cert_path, key_path);
+        freeStrings(allowed_hosts);
         return throwError(env, "startDevServer: out of memory (handle alloc)");
     };
 
@@ -223,6 +236,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         server.deinit();
         native_alloc.destroy(server);
         cleanupStrings(root_dir, host, entry, cert_path, key_path);
+        freeStrings(allowed_hosts);
         return throwError(env, "startDevServer: failed to spawn thread");
     };
 
@@ -231,6 +245,7 @@ pub fn napiStartDevServer(env: c.napi_env, info: c.napi_callback_info) callconv(
         .thread = thread,
         .root_dir = root_dir.?,
         .host = host.?,
+        .allowed_hosts = allowed_hosts,
         .entry = entry,
         .cert_path = cert_path,
         .key_path = key_path,
