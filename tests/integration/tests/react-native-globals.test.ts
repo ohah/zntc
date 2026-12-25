@@ -145,6 +145,33 @@ describe('globals of React Native', () => {
     expect(start(code).app.show()).toBe(shown(`${400 * 301}`));
   });
 
+  // Its strict function moves into a variable in front of the export, and both are needed.
+  test('a default function of a file in a cycle stays in a release', async () => {
+    fixture = await createFixture({
+      'package.json': '{"sideEffects":false}',
+      'index.js': "import { build } from './style'; globalThis.out = build(2);",
+      'style.js': `export { default as createBuilder } from './create';
+        export { build } from './props';`,
+      'props.js': `'use strict'; import createBuilder from './create';
+        const builder = createBuilder({ x: 1 }); export const build = (x) => builder.x + x;`,
+      'create.js': `'use strict'; import { limit } from './limit';
+        export default function createBuilder({ x }) { return { x: Math.min(x, limit) }; }`,
+      'limit.js': `'use strict'; import * as style from './style';
+        export const all = () => style; export const limit = 5;`,
+    });
+    for (const minify of [false, true]) {
+      const options = {
+        entryPoints: [join(fixture.dir, 'index.js')],
+        minify,
+        write: false,
+      } as const;
+      const { outputFiles } = await build({ ...options, platform: 'react-native' });
+      const app = createContext({});
+      runInContext(outputFiles[0]!.text, app);
+      expect(app.out).toBe(3);
+    }
+  });
+
   test('survive a bundle of the command line', async () => {
     const entry = files['index.js'].replace(/throw new Error.*/, '');
     fixture = await createFixture({ ...files, 'index.js': entry });

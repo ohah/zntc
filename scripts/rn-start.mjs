@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Builds a React Native app for development and for release and runs both bundles up to the first
-// screen, without a device: scripts/rn-start/host.js stands for the native side. See docs/TESTING.md.
+// Builds React Native apps for development and for release, also minified, and runs the bundles up to
+// the first screen without a device: scripts/rn-start/host.js stands for the native side. See
+// docs/TESTING.md.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -13,7 +14,7 @@ import vm from 'node:vm';
 const here = dirname(fileURLToPath(import.meta.url));
 const { values: args } = parseArgs({
   options: {
-    app: { type: 'string', default: join(here, '../examples/react-native-bare') },
+    app: { type: 'string', multiple: true, default: [join(here, '../examples/react-native-bare')] },
     entry: { type: 'string', default: 'index.js' },
     name: { type: 'string' },
     packages: { type: 'string', default: join(here, '../packages') },
@@ -38,15 +39,14 @@ if (args.run) {
   ])
     vm.runInContext(readFileSync(file, 'utf8'), context, { filename: file });
 } else {
-  process.exitCode = (await check()) ? 0 : 1;
-}
-
-async function check() {
-  const app = resolve(args.app);
   const load = (name) => import(pathToFileURL(resolve(args.packages, name, 'dist/index.js')).href);
   const { init } = await load('core');
   init(args.addon && resolve(args.addon));
   const { bundleRn } = await load('react-native');
+  for (const app of args.app) if (!(await check(resolve(app), bundleRn))) process.exitCode = 1;
+}
+
+async function check(app, bundleRn) {
   const version = createRequire(join(app, 'package.json'))('react-native/package.json').version;
   const name = args.name ?? JSON.parse(readFileSync(join(app, 'app.json'), 'utf8')).name;
   const [major, minor, patch] = version.split('.').map((part) => Number.parseInt(part, 10));
@@ -58,14 +58,18 @@ async function check() {
       `globalThis.REACT_NATIVE_VERSION = ${JSON.stringify({ major, minor, patch, prerelease: null })};\n`,
     );
     writeFileSync(join(dir, 'start.js'), `START_APP(${JSON.stringify(name)});\n`);
-    for (const dev of [true, false]) {
+    for (const [title, dev, minify] of [
+      ['개발', true, false],
+      // What an Xcode or Gradle build with Hermes asks for.
+      ['릴리스', false, false],
+      ['압축한 릴리스', false, true],
+    ]) {
       const { outputFiles, errors } = await bundleRn({
         entry: args.entry,
         projectRoot: app,
         rnPlatform: 'ios',
         dev,
-        // What an Xcode or Gradle build with Hermes asks for.
-        minify: false,
+        minify,
         sourcemap: false,
         override: { write: false },
       });
@@ -87,9 +91,7 @@ async function check() {
       const printed = `${stdout ?? ''}${stderr ?? ''}`;
       const good = !error && /^DRAWN \[\{/m.test(printed) && !/^ERROR /m.test(printed);
       ok &&= good;
-      console.log(
-        `React Native ${version}, ${dev ? '개발' : '릴리스'}: ${good ? '첫 화면을 그렸다' : '실패'}`,
-      );
+      console.log(`React Native ${version}, ${title}: ${good ? '첫 화면을 그렸다' : '실패'}`);
       if (!good)
         console.log(
           String(error ?? printed)
