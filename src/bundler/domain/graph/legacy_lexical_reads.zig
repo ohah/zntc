@@ -45,12 +45,15 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
     if (graph.lexical_tdz_builtin == null) return false;
     const helper = try @import("../linking/lexical_initialization_builtin.zig").exact(graph);
     var changed_any = try @import("legacy_initialization_registry.zig").lower(graph);
+    const has_checked_exports = anyCheckedExport(graph);
     for (0..graph.moduleCount()) |index| {
         const module = graph.moduleAtMut(@import("../types.zig").ModuleIndex.fromUsize(index)) orelse continue;
         if (module.legacy_lexical_reads.len != 0) {
+            // An earlier build wrote these reads. Their provider may be another file by now.
             try validate(graph, module);
             continue;
         }
+        if (!has_checked_exports) continue;
         const tree = if (module.ast) |*value| value else continue;
         const semantic = if (module.semantic) |*value| value else continue;
         const a = module.parse_arena.?.allocator();
@@ -76,26 +79,13 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
         }
         if (imports.items.len == 0) continue;
         const root = tree.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(tree.nodes.items.len - 1))));
-        const live = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndices(a, tree);
-        var live_set: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-        var forbidden: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-        var shorthand: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty;
-        for (live) |raw| {
-            const node: NodeIndex = @fromBackingInt(raw);
-            try live_set.put(a, node, {});
-            const data = tree.getNode(node);
-            if (data.tag == .export_specifier) {
-                try forbidden.put(a, data.data.binary.left, {});
-                try forbidden.put(a, data.data.binary.right, {});
-            }
-            if (data.tag == .object_property and data.data.binary.right.isNone() and !data.data.binary.left.isNone())
-                try shorthand.put(a, data.data.binary.left, node);
-        }
+        var positions = try ReadPositions.collect(graph.allocator, tree, root);
+        defer positions.deinit(graph.allocator);
         var by_symbol: std.AutoHashMapUnmanaged(u32, std.ArrayList(Reference)) = .empty;
         for (semantic.references) |reference| {
             if (!reference.isValueUse() or !reference.flags.read or reference.flags.write or
-                reference.symbol_id.isNone() or !wanted.contains(@backingInt(reference.symbol_id)) or reference.node_index.isNone() or !live_set.contains(reference.node_index) or
-                forbidden.contains(reference.node_index) or tree.getNode(reference.node_index).tag != .identifier_reference) continue;
+                reference.symbol_id.isNone() or reference.node_index.isNone() or !wanted.contains(@backingInt(reference.symbol_id)) or
+                !positions.readable.isSet(@backingInt(reference.node_index)) or tree.getNode(reference.node_index).tag != .identifier_reference) continue;
             const entry = try by_symbol.getOrPut(a, @backingInt(reference.symbol_id));
             if (!entry.found_existing) entry.value_ptr.* = .empty;
             try entry.value_ptr.append(a, reference);
@@ -155,7 +145,7 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
                 const true_span = try tree.addString("true");
                 const ready = try tree.addNode(.{ .tag = .boolean_literal, .span = true_span, .data = .{ .none = 1 } });
                 const check = try tree.addNode(.{ .tag = .binary_expression, .span = original.span, .data = .{ .binary = .{ .left = flag, .right = ready, .flags = @backingInt(@import("../../../lexer/token.zig").Kind.eq3) } } });
-                if (shorthand.get(reference.node_index)) |property_node| {
+                if (positions.shorthand.get(reference.node_index)) |property_node| {
                     const key = if (@import("../../../lexer/scanner.zig").Scanner.identifierValueEquals(tree.identifierNameText(original), "__proto__")) computed: {
                         const text = try stringLiteral(a, tree, "__proto__");
                         break :computed try tree.addNode(.{ .tag = .computed_property_key, .span = original.span, .data = .{ .unary = .{ .operand = text, .flags = 0 } } });
@@ -178,14 +168,62 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
         try @import("../linking/strict_function_context.zig").remapProgram(&semantic.strict_output_context, root, next_root);
         tree.transformed_root = next_root;
         try builder.validate();
-        semantic.applyEdit(try editor.finish());
+        semantic.applyEdit(try editor.finishTrusted());
         if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
         module.legacy_lexical_reads = receipts.items;
-        try validate(graph, module);
+        if (std.debug.runtime_safety) try validate(graph, module);
         changed_any = true;
     }
     return changed_any;
 }
+
+/// Whether an import of any module can need a check. On most targets no export does.
+fn anyCheckedExport(graph: *const @import("graph.zig").ModuleGraph) bool {
+    for (0..graph.moduleCount()) |index| {
+        const module = graph.getModule(@import("../types.zig").ModuleIndex.fromUsize(index)) orelse continue;
+        for (module.export_bindings) |exported| {
+            // A broken export is reported where something imports it.
+            if ((ReadPlan.fromExport(module, exported) catch return true) != null) return true;
+        }
+    }
+    return false;
+}
+
+/// Where the program can hold a read that gets a check.
+const ReadPositions = struct {
+    /// Nodes of the program, without the names in export lists: those are no reads.
+    readable: std.DynamicBitSetUnmanaged,
+    /// The property of a value written as `{ value }`.
+    shorthand: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
+
+    fn collect(a: std.mem.Allocator, tree: *const Ast.Ast, root: NodeIndex) !ReadPositions {
+        const nodes = tree.nodes.items;
+        var self: ReadPositions = .{ .readable = try .initEmpty(a, nodes.len) };
+        errdefer self.deinit(a);
+        var names: std.ArrayList(NodeIndex) = .empty;
+        defer names.deinit(a);
+        var pending: std.ArrayList(NodeIndex) = .empty;
+        defer pending.deinit(a);
+        try pending.append(a, root);
+        while (pending.pop()) |index| {
+            if (index.isNone() or @backingInt(index) >= nodes.len or self.readable.isSet(@backingInt(index))) continue;
+            self.readable.set(@backingInt(index));
+            const node = nodes[@backingInt(index)];
+            if (node.tag == .export_specifier) try names.appendSlice(a, &.{ node.data.binary.left, node.data.binary.right });
+            if (node.tag == .object_property and node.data.binary.right.isNone() and !node.data.binary.left.isNone())
+                try self.shorthand.put(a, node.data.binary.left, index);
+            var children = @import("../../../parser/ast_walk.zig").children(tree, node);
+            while (children.next()) |child| try pending.append(a, child);
+        }
+        for (names.items) |name| if (!name.isNone() and @backingInt(name) < nodes.len) self.readable.unset(@backingInt(name));
+        return self;
+    }
+
+    fn deinit(self: *ReadPositions, a: std.mem.Allocator) void {
+        self.readable.deinit(a);
+        self.shorthand.deinit(a);
+    }
+};
 
 fn voidZero(tree: *Ast.Ast) !NodeIndex {
     const zero = try tree.addNode(.{ .tag = .numeric_literal, .span = try tree.addString("0"), .data = .{ .none = 0 } });

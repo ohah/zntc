@@ -514,11 +514,19 @@ pub const Linker = struct {
     };
 
     const GraphSourceNames = struct {
+        /// A helper named `__esm` becomes `__esm$1` at worst, and nearly all helpers start with
+        /// `_` or `$`. For them the many other names of a graph are not worth collecting.
+        every_name: bool = false,
         all: std.StringHashMapUnmanaged(void) = .empty,
         /// 둘 이상의 곳에서 쓰인 이름. 헬퍼 자신의 선언을 빼고도 남는 이름인지 가린다.
         repeated: std.StringHashMapUnmanaged(void) = .empty,
 
+        fn startsLikeHelper(name: []const u8) bool {
+            return name.len != 0 and (name[0] == '_' or name[0] == '$');
+        }
+
         fn add(self: *GraphSourceNames, allocator: std.mem.Allocator, name: []const u8) !void {
+            if (!self.every_name and !startsLikeHelper(name)) return;
             const entry = try self.all.getOrPut(allocator, name);
             if (entry.found_existing) try self.repeated.put(allocator, name, {});
         }
@@ -2726,8 +2734,9 @@ pub const Linker = struct {
         if (previous_name) |name| _ = self.canonical_names_used.fetchRemove(name);
         errdefer if (previous_name) |name| self.canonical_names_used.put(self.allocator, name, {}) catch {};
 
-        const shared = !avoid_dynamic_eval and self.cross_chunk_global_names.count() == 0 and self.graph_source_names != null;
-        var own_names: GraphSourceNames = .{};
+        const like_helper = GraphSourceNames.startsLikeHelper(base);
+        const shared = !avoid_dynamic_eval and like_helper and self.cross_chunk_global_names.count() == 0 and self.graph_source_names != null;
+        var own_names: GraphSourceNames = .{ .every_name = !like_helper };
         defer own_names.deinit(self.allocator);
         const names = if (shared) &self.graph_source_names.? else &own_names;
         if (names.all.count() == 0) try self.collectGraphSourceNames(names);
@@ -2740,7 +2749,7 @@ pub const Linker = struct {
         if (owner_module.semantic) |sem| if (sem.scope_maps.len != 0) {
             var entries = sem.scope_maps[0].iterator();
             while (entries.next()) |entry| {
-                if (entry.value_ptr.* != @backingInt(symbol_id.inner) or names.repeated.contains(entry.key_ptr.*)) continue;
+                if (entry.value_ptr.* != @backingInt(symbol_id.inner) or names.repeated.contains(entry.key_ptr.*) or !names.all.contains(entry.key_ptr.*)) continue;
                 try declarations.append(self.allocator, entry.key_ptr.*);
                 _ = names.all.remove(entry.key_ptr.*);
             }
@@ -4158,8 +4167,11 @@ pub const Linker = struct {
     /// 루프)라 `nonminify_nested_shadow_modules` 로 표시. ⚠️ eval/`with` 소비자는 caller 가 미리 걸러야
     /// 한다(동적 이름 참조 → 리네임 시 ReferenceError).
     fn renameConsumerScopeBindings(self: *Linker, ci: u32, c: *const Module, csem: *const ModuleSemanticData, name: []const u8, name_to_owners: *const NameToOwnersMap, min_scope: usize) !void {
+        // A module has far more scopes than wrapper names, and hardly ever such a binding.
+        const nested = if (self.nested_binding_cache.getPtr(ci)) |names| names.contains(name) else true;
         for (csem.scope_maps, 0..) |scope_map, sidx| {
             if (sidx < min_scope) continue;
+            if (sidx != 0 and !nested) break;
             const sym_idx = scope_map.get(name) orelse continue;
             try self.validateScopeMapOwnerIdentity(c.*, csem, name, sidx, sym_idx);
             const sid = bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(ci))), sym_idx);
