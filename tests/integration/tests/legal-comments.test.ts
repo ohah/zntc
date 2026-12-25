@@ -143,6 +143,8 @@ test('the output runs in every mode and format', async () => {
         ]);
         expect(build.exitCode, build.stderr).toBe(0);
         const file = join(fx.dir, 'out', `entry${args[1].slice(-4)}`);
+        const code = readFileSync(file, 'utf8');
+        expect(code.includes('//! entry line')).toBe(mode === 'inline' || mode === 'eof');
         expect((await runNode(file)).stdout, [mode, ...args, ...layout].join(' ')).toBe(stdout);
       }
     }
@@ -215,6 +217,7 @@ test('comments in front of a directive do not hide it', async () => {
 test('inline comments do not shift the source map', async () => {
   const read = await bundle(['--legal-comments=inline', '--sourcemap', '-o', 'out.mjs']);
   const lines = read('out.mjs').split('\n');
+  expect(lines).toContain('//! entry line');
   const mappings = decodeMappings(JSON.parse(read('out.mjs.map')).mappings);
   for (const [name, text] of [
     ['entry.js', 'console.log("entry"'],
