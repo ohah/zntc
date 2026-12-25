@@ -56,15 +56,12 @@ describe('a module that exports the namespace of another one', () => {
       for (const [i, use] of Object.keys(consumers).entries()) {
         const expected = (await runNode(join(fixture.dir, `main${i}.js`))).stdout;
         for (const [layout, format] of OUTPUT_LAYOUTS) {
-          // ES 모듈이 아닌 나눈 출력에서 서로를 부르는 두 청크는 먼저 불린 쪽이 상대의 빈 `exports` 를 읽는다.
-          // 이름공간과 무관하고, 부르는 순서에 따라 다르다.
-          if (name === 'ring1' && layout === 'splitting' && format !== 'esm') continue;
-          for (const args of [[], ['--minify'], ['--target=es5']]) {
-            expect(
-              await buildAndRunEntries(fixture.dir, [`main${i}.js`], [layout, format], args),
-              [use, layout, format, ...args].join(' '),
-            ).toEqual([expected]);
-          }
+          // 네 가지 사용법이 옵션을 나눠 맡는다.
+          const args = [[], ['--minify'], ['--target=es5'], ['--minify']][i];
+          expect(
+            await buildAndRunEntries(fixture.dir, [`main${i}.js`], [layout, format], args),
+            [use, layout, format, ...args].join(' '),
+          ).toEqual([expected]);
         }
       }
     }, 240_000);

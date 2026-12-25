@@ -2168,6 +2168,7 @@ pub fn Build(comptime Host: type) type {
                             .inline_dynamic_imports = self.options.inline_dynamic_imports,
                             .run_before_main = self.options.run_before_main,
                             .reg_split = self.options.format.isWrappedFormat() and !self.options.preserve_modules,
+                            .shares_namespaces = !self.options.dev_mode,
                         });
                     defer chunk_graph.deinit();
                     try @import("../domain/emission/runtime/runtime_entry_guard_calls.zig").place(graph, &chunk_graph);

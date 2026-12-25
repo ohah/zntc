@@ -677,7 +677,12 @@ export default { entryNames: '[name]', cssNames: '[name]' };
 청크는 `chunk.kind == .entry_point` 가 아니므로 entry_names 가 적용되지
 않는다 (PR B-4b sub-3 fix).
 
-- 순환 참조: 같은 청크로 묶기
+- 순환 참조: 같은 청크로 묶기. 순환하는 모듈은 늘 같은 엔트리에서 도달하므로 공통 청크에 함께 있다.
+  `import()` 로 여는 모듈은 자기 청크를 갖지만, 공통 청크의 모듈과 순환하면 공통 청크에 남고 `import()` 는
+  거기서 이름공간을 읽는다(`chunk.zig` 의 `staysInSharedChunk`). 나누면 두 청크가 서로를 부른다. 그러면 파일이
+  원래와 다른 순서로 실행되고, ES 모듈이 아닌 출력에서는 먼저 불린 쪽이 상대의 빈 `exports` 를 읽는다.
+  **알려진 한계**: 엔트리 자신이 순환에 있고 다른 엔트리도 그 모듈에 도달하면 청크가 여전히 서로를 부른다.
+  엔트리의 코드가 아직 자기 파일을 떠날 수 없기 때문이다.
 - 런타임 로더: 청크를 동적 로드하는 코드 생성 (ESM 기반)
 
 ### 동적 import specifier 정책 (literal-only)

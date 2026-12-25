@@ -5251,10 +5251,19 @@ fn rewriteDynamicImports(
         //    이 청크에 로컬 식별자로 바인딩됐다는 보장이 없어(타 청크 binding 을
         //    cross-chunk import 배선으로 참조) 객체에 넣으면 ReferenceError. 키가
         //    JS 식별자가 아니면(ES2022 string export) quote.
+        // The module stayed in a shared chunk because of a circle. That chunk has its namespace.
+        const shared_namespace: ?[]const u8 = if (linker) |l| shared: {
+            const home = chunk_graph.getChunk(target_chunk_idx);
+            const target_mod = graph.getModule(rec.resolved) orelse break :shared null;
+            if (home.kind != .common or target_mod.wrap_kind != .none or !l.readsNamespaceObject(rec.resolved.toU32(), rec.resolved.toU32())) break :shared null;
+            const reference = l.sharedNamespaceOutputRef(rec.resolved) orelse break :shared null;
+            break :shared l.sharedNamespaceEmittedName(reference);
+        } else null;
+
         if (same_chunk) {
             const target_mod = graph.getModule(rec.resolved) orelse continue;
             const tmi: u32 = rec.resolved.toU32();
-            const replacement_expr = switch (target_mod.wrap_kind) {
+            const replacement_expr = if (shared_namespace) |name| try thenOf(allocator, name, !emit_options.unsupported.arrow) else switch (target_mod.wrap_kind) {
                 .esm => try dynamicEsmNamespaceExpr(allocator, graph, target_mod, if (linker) |l| &l.rename_table else null, !emit_options.unsupported.arrow),
                 .cjs => blk: {
                     // (#4510) `import('./x.cjs')` 의 결과는 **module namespace** 라 `default` 가
@@ -5346,8 +5355,10 @@ fn rewriteDynamicImports(
             // 청크에 병합돼 들어온 경우엔 provider 가 그 모듈용 namespace 를 안 낸다.)
             break :blk mi == rec.resolved;
         };
-        const unwrap: []const u8 = if (cjs_dyn_unwrap) ".default" else "";
-        const only_default = exportsOnlyDefault(allocator, graph, target_chunk, emit_options);
+        const member = if (shared_namespace) |name| try std.fmt.allocPrint(allocator, ".{s}", .{name}) else null;
+        defer if (member) |text| allocator.free(text);
+        const unwrap: []const u8 = member orelse if (cjs_dyn_unwrap) ".default" else "";
+        const only_default = member == null and exportsOnlyDefault(allocator, graph, target_chunk, emit_options);
         const open: []const u8 = if (only_default) "({default:" else "";
         const close: []const u8 = if (only_default) "})" else "";
 
@@ -5502,7 +5513,11 @@ fn rewriteDynamicImports(
         // 뒤에 붙는 함수의 인자는 import() 와 함께 계산되므로 스크립트와 시트를 동시에 받는다.
         var after: std.ArrayList(u8) = .empty;
         defer after.deinit(allocator);
-        if (cjs_dyn_unwrap) try after.appendSlice(allocator, ".then((m)=>m.default)");
+        if (unwrap.len > 0) {
+            try after.appendSlice(allocator, if (emit_options.unsupported.arrow) ".then(function(m){return m" else ".then((m)=>m");
+            try after.appendSlice(allocator, unwrap);
+            try after.appendSlice(allocator, if (emit_options.unsupported.arrow) "})" else ")");
+        }
         if (emit_options.chunk_css_sheets) |sheets| {
             // 부르는 청크는 실행 중이니 그 청크의 시트는 이미 있고, 새 시트보다 먼저다.
             const loaded: []const []const u8 = if (src_chunk_idx.isNone()) &.{} else sheets[@backingInt(src_chunk_idx)];

@@ -668,6 +668,8 @@ pub const GenerateOptions = struct {
     /// esm/cjs 는 cross-chunk RBM 이 valid ESM `import` 로 동작하므로 사용자의 manualChunks 배치를
     /// 존중(강제 co-locate 하면 caching/split 전략을 무성 무효화).
     reg_split: bool = false,
+    /// 함께 쓰는 청크가 모듈의 이름공간 객체를 내보낼 수 있는가. dev 의 이름공간은 모듈의 `exports` 이다.
+    shares_namespaces: bool = false,
 };
 
 /// 너무 작은 `common` 청크를, 그 청크가 도달 가능한 모든 entry 가 항상 함께
@@ -753,6 +755,45 @@ fn entryBit(entries: []const EntryInfo, idx: ModuleIndex) ?u32 {
         if (e.module_idx == idx) return @intCast(bit);
     }
     return null;
+}
+
+/// `import()` 로 여는 모듈이 함께 쓰는 청크의 모듈과 순환하면 자기 청크로 나누지 않는다. 나누면 두 청크가 서로를
+/// 부른다. 그러면 파일이 원래와 다른 순서로 실행되고, ES 모듈이 아니면 먼저 불린 쪽이 상대의 빈 `exports` 를
+/// 읽는다. 순환하는 모듈은 늘 같은 엔트리에서 도달하므로 한 청크에 있어도 더 불러오는 것이 없다. `import()` 는
+/// 그 청크에서 모듈의 이름공간을 읽는다.
+fn staysInSharedChunk(graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, entry: EntryInfo, shared: ChunkIndex) !bool {
+    if (!entry.is_dynamic or !entry.is_import_call or chunk_graph.getChunk(shared).kind != .common) return false;
+    const module = graph.getModule(entry.module_idx) orelse return false;
+    if (module.wrap_kind != .none or !hasKnownExports(graph, entry.module_idx, 0)) return false;
+    const members = chunk_graph.getChunk(shared).modules.items;
+    // 그 청크 안에서 정적 import 만 따라가 자기 자신에게 돌아오는지 본다.
+    var reached = std.AutoHashMap(ModuleIndex, void).init(chunk_graph.allocator);
+    defer reached.deinit();
+    var pending: std.ArrayList(ModuleIndex) = .empty;
+    defer pending.deinit(chunk_graph.allocator);
+    try pending.append(chunk_graph.allocator, entry.module_idx);
+    while (pending.pop()) |index| {
+        const current = graph.getModule(index) orelse continue;
+        for (current.dependencies.items) |dependency| {
+            if (dependency == entry.module_idx) return true;
+            if (std.mem.indexOfScalar(ModuleIndex, members, dependency) == null) continue;
+            if (!(try reached.getOrPut(dependency)).found_existing) try pending.append(chunk_graph.allocator, dependency);
+        }
+    }
+    return false;
+}
+
+/// 이름공간 객체를 빌드 때 만들 수 있는가. CommonJS 나 외부 모듈의 `export *` 는 실행해야 이름을 안다.
+fn hasKnownExports(graph: *const ModuleGraph, index: ModuleIndex, depth: u8) bool {
+    if (depth > ns_chain_max_depth) return true;
+    const module = graph.getModule(index) orelse return false;
+    if (module.is_external or module.wrap_kind == .cjs) return false;
+    for (module.export_bindings) |binding| {
+        if (binding.kind != .re_export_star) continue;
+        const record = binding.import_record_index orelse return false;
+        if (record >= module.import_records.len or !hasKnownExports(graph, module.import_records[record].resolved, depth + 1)) return false;
+    }
+    return true;
 }
 
 pub fn generateChunks(
@@ -1329,6 +1370,7 @@ pub fn generateChunks(
             chunk_graph.assignModuleToChunk(entry.module_idx, chunk_idx);
             try chunk_graph.getChunkMut(chunk_idx).addModule(allocator, entry.module_idx);
         } else if (current != chunk_idx) {
+            if (options.shares_namespaces and try staysInSharedChunk(graph, &chunk_graph, entry, current)) continue;
             // manual chunk 에 있으면 그대로 유지. (#4553) **user entry** 는 위 seed/BFS 에서 이미
             // manual 제외라 여기 걸리지 않는다 — 이 예외가 지금 보호하는 건 **dynamic import 대상**이
             // manual seed 의 static dep 로 Phase 2.5 전파돼 manual 청크에 흡수된 경우다(seed 는 dynamic
@@ -1836,6 +1878,8 @@ fn shareNamespaceObjects(
         }
     }
 
+    try shareImportedNamespaces(allocator, chunk_graph, graph, lnk);
+
     // 객체의 멤버가 다시 namespace 이면 객체가 있는 청크도 그 객체를 읽는다.
     var expanded: std.AutoHashMapUnmanaged(Linker.NamespaceReader, void) = .empty;
     defer expanded.deinit(allocator);
@@ -1851,6 +1895,46 @@ fn shareNamespaceObjects(
         var seen_static = try staticImportsOf(allocator, chunk);
         defer seen_static.deinit(allocator);
         try readInnerNamespaces(allocator, chunk_graph, graph, chunk, &seen_static, lnk, target);
+    }
+}
+
+/// 함께 쓰는 청크에 남은 `import()` 대상(`staysInSharedChunk`)의 객체를 만들고, 다른 청크가 읽으면 내보낸다.
+/// 읽는 청크는 `import()` 가 실행될 때 부르므로 정적 import 를 더하지 않는다.
+fn shareImportedNamespaces(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    graph: *const ModuleGraph,
+    lnk: *const Linker,
+) !void {
+    if (chunk_graph.preserve_modules) return;
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| {
+        const reader = chunk_graph.getModuleChunk(module.index);
+        if (reader.isNone()) continue;
+        for (module.dynamic_imports.items) |target| {
+            const home = chunk_graph.getModuleChunk(target);
+            if (home.isNone() or chunk_graph.getChunk(home).kind != .common) continue;
+            const provider = graph.getModule(target) orelse continue;
+            if (provider.wrap_kind != .none) continue;
+            const chunk = &chunk_graph.chunks.items[@backingInt(home)];
+            var seen_static = try staticImportsOf(allocator, chunk);
+            defer seen_static.deinit(allocator);
+            try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, target);
+            if (reader == home) continue;
+            const name = try lnk.ensureSharedNsVar(target);
+            const output_ref = lnk.sharedNamespaceOutputRef(target) orelse return error.SharedNamespaceOwnerMissing;
+            for (chunk.exports_to_bindings.items) |known| {
+                if (known.canonical_module == target.toU32() and std.mem.eql(u8, known.name, name)) break;
+            } else {
+                try chunk.exports_to.put(allocator, name, {});
+                try chunk.exports_to_bindings.append(allocator, .{
+                    .name = name,
+                    .canonical_module = target.toU32(),
+                    .provider = try @import("cross_chunk_export.zig").Provider.capture(lnk, target.toU32(), name, .{ .shared_namespace = output_ref }),
+                    .namespace_output = output_ref,
+                });
+            }
+        }
     }
 }
 
@@ -1959,6 +2043,13 @@ pub fn computeCrossChunkGlobalNames(
                     .lazy_identity = if (lnk.graph.lazy_compilation) try provider.localIdentity() else null,
                 });
             }
+        }
+        // `import()` 만 읽는 namespace 객체는 어느 청크도 정적으로 import 하지 않는다.
+        for (chunk.exports_to_bindings.items) |sym| {
+            if (sym.namespace_output == null) continue;
+            _ = try sym.checkedProvider(lnk);
+            if ((try seen.getOrPut(allocator, .{ .module_index = sym.canonical_module, .name = sym.name })).found_existing) continue;
+            try syms.append(allocator, .{ .mod = sym.canonical_module, .name = sym.name, .namespace_output = sym.namespace_output, .lazy_identity = null });
         }
     }
 
@@ -2299,7 +2390,7 @@ pub fn computeCrossChunkLinks(
             };
         }
 
-        if (chunk.kind == .entry_point) if (linker) |lnk|
+        if (chunk.kind == .entry_point and chunk.modules.items.len > 0) if (linker) |lnk|
             try linkEntryNamespaces(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, module_count);
 
         for (chunk.modules.items) |mod_idx| {
