@@ -1342,6 +1342,14 @@ pub fn emitEsmWrappedModule(
             defer allocator.free(call);
             try star_init_buf.print(allocator, "{s}({s}, {s});\n", .{ esm_interop_names.get(.copy_props), exports_name, call });
         }
+        const inherited = try @import("../linking/star_sources.zig").inherited(allocator, l, module);
+        defer allocator.free(inherited);
+        if (inherited.len > 0) {
+            // An update in dev mode deletes what the module does not export any more.
+            const copies = try @import("entry_exports.zig").emitStarCopies(allocator, l, inherited, exports_name, options.configurable_exports or options.dev_mode);
+            defer allocator.free(copies);
+            try star_init_buf.appendSlice(allocator, copies);
+        }
 
         // Side-effect-only import (`import './x';`) → target이 ESM 래핑일 때만
         // barrel의 preamble에 init 호출을 추가한다. export_bindings에는 포함되지

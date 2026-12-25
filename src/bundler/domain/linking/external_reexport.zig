@@ -184,19 +184,32 @@ pub fn readAssumed(linker: *const Linker, target: ModuleIndex, name: []const u8)
 /// Whether `import * as ns` reads names that only the running program knows, because they come from
 /// `export *` of an external module. The object has to be complete then.
 pub fn namespaceNeedsCopies(linker: *const Linker, binding: ImportBinding, target: ModuleIndex) !bool {
-    if (linker.external_namespaces.count() == 0) return false;
     const module = linker.graph.getModule(target) orelse return false;
+    // The object that a wrapped file has for its exports gets the names when the file starts.
+    if (module.wrap_kind == .esm and linker.usesCjsLiveWrapperNamespaces()) return false;
     const sources = try @import("star_sources.zig").collect(linker.allocator, linker, module);
     defer linker.allocator.free(sources);
     const outside = for (sources) |source| {
         if (source == .external) break true;
     } else false;
-    if (!outside) return false;
+    const inherited = try @import("star_sources.zig").inherited(linker.allocator, linker, module);
+    defer linker.allocator.free(inherited);
+    // The names of a CommonJS file that `target` itself passes on are copied elsewhere (`namespaceHasCjsStar`).
+    const behind_commonjs = for (inherited) |source| {
+        if (source == .commonjs) break true;
+    } else false;
+    if (!outside and !behind_commonjs) return false;
+    // Another preserved ES module is read as it is. It can pass on the names of an external module.
+    if (!behind_commonjs and linker.graph.preserve_modules and linker.format != .cjs) return false;
     // A member can be read from the external module itself (`readAssumed`).
-    if (linker.format == .esm and binding.namespace_used_properties != null) return false;
+    if (linker.format == .esm and binding.namespace_used_properties != null and !behind_commonjs) return false;
     for (binding.namespace_used_properties orelse return true) |name| {
-        const provided = linker.resolveExportChain(target, name, 0);
-        if (provided == null) if (try find(linker, target, name)) |origin| if (origin.assumed) return true;
+        if (linker.resolveExportChain(target, name, 0)) |symbol| {
+            const provider = linker.graph.getModule(symbol.module_index) orelse continue;
+            if (behind_commonjs and provider.wrap_kind == .cjs) return true;
+            continue;
+        }
+        if (try find(linker, target, name)) |origin| if (origin.assumed) return true;
     }
     return false;
 }
@@ -225,6 +238,11 @@ pub fn passesDefault(linker: *const Linker, target: ModuleIndex, names: ?[]const
 /// The external modules whose values the namespace objects of a file read by `import_pkg.name`.
 pub fn namespaceReads(a: std.mem.Allocator, linker: *const Linker, module: *const @import("../graph/module.zig").Module, specifiers: *std.StringArrayHashMapUnmanaged(void)) !void {
     if (linker.external_namespaces.count() == 0) return;
+    if (module.wrap_kind == .esm) {
+        const inherited = try @import("star_sources.zig").inherited(a, linker, module);
+        defer a.free(inherited);
+        for (inherited) |source| if (source == .external) try specifiers.put(a, source.external.externalName(), {});
+    }
     // The object of a namespace that several files share is written next to its module.
     if (linker.use_shared_ns_preamble and isNamespaceTarget(linker, module.index))
         try addAll(a, linker, module.index, specifiers);

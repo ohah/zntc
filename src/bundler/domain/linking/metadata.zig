@@ -284,9 +284,10 @@ pub fn pureCjsStarTarget(self: *const Linker, mod_idx: u32) ?u32 {
 /// star·inner(`export * as`)를 모두 포함한다. true 면 정적 ns-object 가 CJS 동적 멤버를
 /// 못 담으므로 per-module preamble 에서 `var ns={...}; __copyProps(ns, require())` 로
 /// 런타임 구성한다. (pure-single 케이스는 pureCjsStarTarget redirect 가 먼저 처리.)
-fn namespaceHasCjsStar(self: *const Linker, mod_idx: u32) bool {
+pub fn namespaceHasCjsStar(self: *const Linker, mod_idx: u32) bool {
     const m = self.getModule(mod_idx) orelse return false;
     if (m.wrap_kind == .cjs) return false; // 직접 CJS namespace 는 별도 경로
+    if (m.wrap_kind == .esm and self.usesCjsLiveWrapperNamespaces()) return false;
     for (m.export_bindings) |eb| {
         const is_star = eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*");
         const is_star_as = eb.kind == .re_export_namespace;
@@ -1445,8 +1446,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // 처리하므로 여기서 중복 emit 하지 않는다 — 그쪽에 CJS-star copyProps 추가.
                 const cjs_star_target = self.getModule(canonical_mod);
                 const target_included = if (cjs_star_target) |cm| cm.is_included else true;
-                // Another preserved ES module is read as it is; a preserved CommonJS file writes an object.
-                if (!self.dev_mode and (!self.graph.preserve_modules or format == .cjs) and
+                if (!self.dev_mode and
                     try @import("external_reexport.zig").namespaceNeedsCopies(self, ib, rec.resolved))
                 {
                     const preamble_name = importBindingName(self, module_index, ib, local_name);
@@ -1458,6 +1458,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const copies = try @import("../emission/entry_exports.zig").emitStarCopies(self.allocator, self, sources, preamble_name, false);
                     defer self.allocator.free(copies);
                     try preamble.write(copies);
+                    try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                     const hoisted = try self.allocator.dupe(u8, preamble_name);
                     errdefer self.allocator.free(hoisted);
                     try ns_var_list.append(self.allocator, hoisted);
@@ -1488,6 +1489,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, src.toU32());
                         try preamble.writeNamespaceCopyProps(preamble_name, req_var);
                     }
+                    try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                     const hoisted = try self.allocator.dupe(u8, preamble_name);
                     errdefer self.allocator.free(hoisted);
                     try ns_var_list.append(self.allocator, hoisted);

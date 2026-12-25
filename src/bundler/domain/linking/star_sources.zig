@@ -22,6 +22,28 @@ pub fn collect(a: std.mem.Allocator, linker: *const Linker, module: *const Modul
     return sources.toOwnedSlice(a);
 }
 
+/// The sources that `module` only has through other files, whose names those files copy at run time.
+pub fn inherited(a: std.mem.Allocator, linker: *const Linker, module: *const Module) ![]const Source {
+    const all = try collect(a, linker, module);
+    defer a.free(all);
+    var found: std.ArrayList(Source) = .empty;
+    errdefer found.deinit(a);
+    next: for (all) |source| {
+        for (module.export_bindings) |binding| {
+            if (binding.kind != .re_export_star) continue;
+            const index = binding.import_record_index orelse continue;
+            if (index >= module.import_records.len) continue;
+            const record = &module.import_records[index];
+            switch (source) {
+                .external => |other| if (other == record) continue :next,
+                .commonjs => |file| if (record.resolved == file.index) continue :next,
+            }
+        }
+        try found.append(a, source);
+    }
+    return found.toOwnedSlice(a);
+}
+
 fn visit(a: std.mem.Allocator, linker: *const Linker, module: *const Module, sources: *std.ArrayList(Source), seen: *std.AutoHashMapUnmanaged(ModuleIndex, void)) !void {
     if ((try seen.getOrPut(a, module.index)).found_existing) return;
     next: for (module.export_bindings) |binding| {

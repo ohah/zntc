@@ -2422,7 +2422,7 @@ pub fn computeCrossChunkLinks(
                         try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                 }
 
-                // `export *` of CommonJS modules is copied by the file that has the `exports` object.
+                // `export *` of CommonJS modules is copied by the files that have an object for their exports.
                 const is_exporter = chunk.kind == .entry_point and chunk.kind.entry_point.module == mod_idx;
                 for (m.export_bindings) |binding| {
                     if (binding.kind != .re_export_star) continue;
@@ -2434,11 +2434,27 @@ pub fn computeCrossChunkLinks(
                             if (record.resolved == provider.index) break true;
                         } else false;
                         const source_chunk = chunk_graph.getModuleChunk(provider.index);
-                        if (source_chunk.isNone() or source_chunk == chunk.index or !(is_exporter or direct)) continue;
+                        if (source_chunk.isNone() or source_chunk == chunk.index or !(is_exporter or direct or m.wrap_kind == .esm)) continue;
                         try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
                     }
                     break;
                 }
+                // So does the object of `import * as ns`.
+                if (!lnk.dev_mode) for (m.import_bindings) |binding| {
+                    if (binding.kind != .namespace or binding.import_record_index >= m.import_records.len) continue;
+                    const target = graph.getModule(m.import_records[binding.import_record_index].resolved) orelse continue;
+                    if (target.wrap_kind == .cjs) continue;
+                    if (!@import("../linking/metadata.zig").namespaceHasCjsStar(lnk, target.index.toU32()) and
+                        !try @import("../linking/external_reexport.zig").namespaceNeedsCopies(lnk, binding, target.index)) continue;
+                    const sources = try @import("../linking/star_sources.zig").collect(allocator, lnk, target);
+                    defer allocator.free(sources);
+                    for (sources) |source| {
+                        const provider = if (source == .commonjs) source.commonjs else continue;
+                        const source_chunk = chunk_graph.getModuleChunk(provider.index);
+                        if (source_chunk.isNone() or source_chunk == chunk.index) continue;
+                        try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
+                    }
+                };
 
                 for (m.export_bindings) |binding| {
                     const source = m.esmReExportWrapperSource(binding) orelse continue;
