@@ -1169,7 +1169,7 @@ pub const ResolveCache = struct {
         // 치기 때문에(`util/types`) `url(path/logo.png)` / `url(url/x.png)` 처럼 첫 세그먼트가
         // builtin 이름과 겹치는 자산 디렉토리가 `--platform=node` 에서 통째로 external 로 빠져
         // 원문 방출(= 404) 됐다. CSS 의 `url()` 이 `require("path")` 를 가리킬 리는 없다.
-        const is_url_relative_kind = kind == .worker or kind == .css_url;
+        const is_url_relative_kind = kind == .worker or kind.isAssetUrl();
 
         // 상대/절대 경로는 Node builtin 이 될 수 없으므로 builtin 목록 선형 탐색을 피한다.
         if (self.platform == .node and !is_path and !is_url_relative_kind and isNodeBuiltin(specifier)) return true;
@@ -1263,7 +1263,7 @@ fn isUrlRelativeKind(kind: ImportKind) bool {
         // `.css_import` = CSS 의 `@import` (#4611). base 가 스타일시트 자신의 URL 이라
         // `url()` 과 같은 축이다. JS 의 `import "normalize.css"`(`.side_effect`)는 진짜
         // 패키지 지정자라 여기 들어오면 안 된다 — 그래서 kind 를 나눴다.
-        .worker, .css_url, .css_import => true,
+        .worker, .css_url, .css_import, .asset_url => true,
         else => false,
     };
 }

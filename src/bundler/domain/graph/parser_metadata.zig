@@ -60,6 +60,9 @@ pub fn materialize(
                 .context_mode = ctx_mode,
                 .context_invalid_reason = sr.context_invalid_reason,
                 .dynamic_invalid_reason = sr.dynamic_invalid_reason,
+                .css_url_suffix = sr.url_suffix,
+                .has_attributes = sr.has_attributes,
+                .is_deferred = sr.is_deferred,
                 .call_node = sr.call_node,
                 .source_node = sr.source_node,
             };

@@ -217,7 +217,10 @@ pub fn parseImportCallArgs(self: *Parser, start: u32) ParseError2!NodeIndex {
             const raw = self.ast.source[arg_node.span.start..arg_node.span.end];
             const spec = extractImportSpecifier(self, raw);
             const idx = appendImportRecord(self, spec, .dynamic_import, arg_node.span);
-            if (idx < self.scan_import_records.items.len) self.scan_import_records.items[idx].call_node = call_node;
+            if (idx < self.scan_import_records.items.len) {
+                self.scan_import_records.items[idx].call_node = call_node;
+                self.scan_import_records.items[idx].has_attributes = import_scanner.hasOnlyAttributes(&self.ast, call_node);
+            }
         } else {
             // 비-literal specifier: record(빈 specifier + reason). graph resolve
             // 가 warning 후 resolved=.none 유지 → 원본 import() 네이티브 passthrough.
@@ -505,6 +508,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
         const raw = self.ast.source[src_node.span.start..src_node.span.end];
         const spec = extractImportSpecifier(self, raw);
         const rec_idx = appendSourceImportRecord(self, spec, if (self.scratch.items.len == scratch_top) .side_effect else .static_import, src_node.span, source_node);
+        if (phase == .defer_ and rec_idx < self.scan_import_records.items.len) self.scan_import_records.items[rec_idx].is_deferred = true;
         try collectImportBindings(self, scratch_top, rec_idx);
         self.scan_result.has_esm_syntax = true;
     }

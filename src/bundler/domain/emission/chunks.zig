@@ -1,6 +1,7 @@
 //! Code splitting — emitChunks + hash/naming 유틸리티
 
 const std = @import("std");
+const css_scanner = @import("../dependency/css_scanner.zig");
 const types = @import("../types.zig");
 const ModuleIndex = types.ModuleIndex;
 const ModuleType = types.ModuleType;
@@ -2173,7 +2174,8 @@ fn emitChunksWithoutFacades(
             var map: std.StringHashMapUnmanaged([]const u8) = .empty;
             var targets = source.iterator();
             while (targets.next()) |target| {
-                const relative = try computeRelativePath(worker_alloc, directory, target.value_ptr.*, "");
+                const url = target.value_ptr.*;
+                const relative = if (css_scanner.isRelativeUrl(url)) try computeRelativePath(worker_alloc, directory, url, "") else url;
                 try map.put(worker_alloc, target.key_ptr.*, relative);
             }
             try relocated.put(worker_alloc, module.path, map);

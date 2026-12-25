@@ -6,6 +6,7 @@ const Ast = ast_mod.Ast;
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const dev = @import("../bundler/domain/emission/dev.zig");
+const css_scanner = @import("../bundler/domain/dependency/css_scanner.zig");
 const ImportRecord = @import("../bundler/domain/types.zig").ImportRecord;
 const precedence = @import("precedence.zig");
 const Level = precedence.Level;
@@ -485,7 +486,7 @@ fn isImportMetaUrl(self: anytype, idx: ast_mod.NodeIndex) bool {
     return std.mem.eql(u8, self.ast.getText(prop.span), "url");
 }
 
-/// `new URL("specifier", import.meta.url)` 가 worker 등록된 specifier 를 가리키면
+/// `new URL("specifier", import.meta.url)` 가 worker 나 방출된 자산의 specifier 를 가리키면
 /// `new URL("./<filename>", <import.meta.url polyfill>)` 로 직접 emit. 매칭 시 true 반환.
 /// graph.zig 가 worker_threads 패턴을 detect 해 worker_map 에 등록 → codegen 은 lookup 만.
 /// 매칭 안 되면 평범한 emitNew 흐름으로 fallback.
@@ -513,7 +514,7 @@ fn tryEmitWorkerURL(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, a
     const filename = worker_map.get(spec) orelse return false;
 
     try self.write("new URL(\"");
-    if (!std.mem.startsWith(u8, filename, "../") and !std.mem.startsWith(u8, filename, "./")) try self.write("./");
+    if (css_scanner.isRelativeUrl(filename) and !std.mem.startsWith(u8, filename, "../") and !std.mem.startsWith(u8, filename, "./")) try self.write("./");
     try writeJsStringContent(self, filename);
     try self.write("\", ");
     // Worker filenames are relative to the emitted artifact. A wrapper can

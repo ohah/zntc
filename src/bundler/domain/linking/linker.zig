@@ -2339,7 +2339,7 @@ pub const Linker = struct {
         while (modules.next()) |m| {
             if (self.tree_shaker_active and !m.is_included) continue;
             for (m.import_records) |rec| {
-                if (!rec.is_external or rec.kind == .worker or rec.kind == .css_url) continue;
+                if (!rec.is_external or rec.kind == .worker or rec.kind.isAssetUrl()) continue;
                 const external_name = rec.externalName();
                 if (self.external_param_names.contains(external_name)) continue;
 

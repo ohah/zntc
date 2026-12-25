@@ -1236,7 +1236,7 @@ pub const Module = struct {
         return switch (kind) {
             .side_effect => .init_only,
             .require => .init_and_namespace,
-            .static_import, .dynamic_import, .re_export, .worker, .glob, .require_context, .css_url, .css_import => .none,
+            .static_import, .dynamic_import, .re_export, .worker, .glob, .require_context, .css_url, .css_import, .asset_url => .none,
         };
     }
 

@@ -145,8 +145,27 @@ pub const WorkerState = struct {
     }
 };
 
+/// Where the files of `new URL(…, import.meta.url)` went. They are named like workers are, by
+/// what the source says, and the paths live as long as the graph.
+fn addAssetUrls(self: anytype, graph: *ModuleGraph, map: *WorkerMap) !void {
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| for (module.import_records) |record| {
+        const target = graph.getModule(graph.path_to_module.get(record.asset_path orelse continue) orelse continue) orelse continue;
+        const asset = target.asset_data orelse continue;
+        const a = graph.path_arena.allocator();
+        const entry = try map.getOrPut(self.allocator, module.path);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.put(
+            self.allocator,
+            try std.mem.concat(a, u8, &.{ record.specifier, record.css_url_suffix }),
+            try std.mem.concat(a, u8, &.{ self.options.public_path, asset.output_name, record.css_url_suffix }),
+        );
+    };
+}
+
 pub fn buildWorkers(self: anytype, io: std.Io, graph: *ModuleGraph, shaker: ?*const @import("../domain/analysis/reachability.zig").Reachability, original_rbm: []const []const u8, inline_polyfills: []const EmitOptions.PolyfillEntry, state: *WorkerState, worker_map_per_module: *WorkerMap) anyerror!void {
     const worker_output_files = state.files;
+    try addAssetUrls(self, graph, worker_map_per_module);
     // Worker subbuilds consume the parent's retained import edges. Dead
     // classic references must not change a live module worker's format.
     {

@@ -159,6 +159,7 @@ pub fn bundlerErrorCode(code: BundlerDiagnostic.ErrorCode) ?error_codes.Code {
         .require_context_invalid => .require_context_invalid,
         .require_context_no_handler => .require_context_no_handler,
         .plugin_error => .plugin_error,
+        .import_defer_ignored => null,
         .jsx_pragma_ignored => .jsx_pragma_ignored,
         .regex_modifier_unsupported => .regex_modifier_unsupported,
         .exponentiation_dynamic_scope => .exponentiation_dynamic_scope,

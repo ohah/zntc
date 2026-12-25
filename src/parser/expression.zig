@@ -1339,6 +1339,7 @@ fn finishNewExpressionWithArgs(self: *Parser, start: u32, callee: NodeIndex, arg
         .data = .{ .extra = ne },
     });
     if (self.enable_scan and self.scan_dead_depth == 0) {
+        scan.scanAssetUrl(self, callee, arg_list);
         scan.scanWorkerNewExpression(self, callee, arg_list);
     }
     return new_expr;
@@ -1853,7 +1854,10 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
 
                 // import.source(...) / import.defer(...) — dynamic import 변형
                 if (self.current() == .l_paren) {
-                    return self.parseImportCallArgs(span.start);
+                    const call = try self.parseImportCallArgs(span.start);
+                    const records = self.scan_import_records.items;
+                    if (is_defer and records.len > 0 and records[records.len - 1].call_node == call) records[records.len - 1].is_deferred = true;
+                    return call;
                 }
 
                 // import.source/defer without () → 에러

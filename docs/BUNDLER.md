@@ -388,6 +388,11 @@ asset Module (loader = .file, inline-limit 무시)
   만들어도 같은 주소를 기준으로 경로를 계산한다. 현재 스크립트 주소가 없으면
   `document.baseURI`를 쓰고, 문서가 없는 중첩 Worker에서는 `location.href`를 쓴다.
 
+- **`new URL(f, import.meta.url)`** 은 `.asset_url` import record 가 된다. 파일은 `?url` 모듈로
+  그래프에 들어가지만 실행할 JS가 아니므로 의존성으로 연결하지 않는다. 방출한 이름은 Worker와 같은
+  표(`worker_map_per_module`)로 codegen 에 전달돼, 청크 폴더와 클래식 스크립트의 기준 주소도 Worker와
+  똑같이 처리된다.
+
 - **`Module.diskPath()`**: `path` 는 query 를 유지하므로 파일 열기 / basename / 확장자 계산에는
   query 를 뗀 경로를 써야 한다. 이걸 빼먹으면 `icon.png?url` 의 확장자가 `.png?url` 이 된다.
 - **알려지지 않은 query 는 건드리지 않는다** — `?vue&type=style&lang.css` 는 플러그인이 가상

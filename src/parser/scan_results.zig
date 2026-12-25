@@ -19,6 +19,9 @@ pub const ImportKind = enum {
     worker,
     glob,
     require_context,
+    css_url,
+    css_import,
+    asset_url,
 };
 
 /// require.context mode — bundler types.RequireContextMode와 1:1.
@@ -75,6 +78,12 @@ pub const ScanImportRecord = struct {
     /// dynamic import(): 비-literal specifier reason. graph resolve 가 warning
     /// 으로 변환, record 는 resolved=.none 유지 → native import() passthrough.
     dynamic_invalid_reason: ?[]const u8 = null,
+    /// asset_url: `?query` / `#fragment` behind the file.
+    url_suffix: []const u8 = "",
+    /// `import()`: the second argument says nothing but attributes.
+    has_attributes: bool = false,
+    /// `import defer` or `import.defer()`.
+    is_deferred: bool = false,
 };
 
 /// import 바인딩 종류.

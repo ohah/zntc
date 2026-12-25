@@ -274,6 +274,11 @@ pub fn hasUriScheme(s: []const u8) bool {
     return false;
 }
 
+/// Whether an emitted URL depends on the place of the file that names it.
+pub fn isRelativeUrl(url: []const u8) bool {
+    return url.len > 0 and url[0] != '/' and !hasUriScheme(url);
+}
+
 /// `?query` / `#fragment` 를 경로에서 분리. 둘 중 먼저 나오는 것 기준.
 /// app 빌더의 HTML 참조 처리(app/build.zig)도 같은 규칙을 쓴다.
 pub fn splitUrlSuffix(s: []const u8) struct { path: []const u8, suffix: []const u8 } {

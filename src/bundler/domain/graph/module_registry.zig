@@ -67,6 +67,15 @@ pub fn markRecordLazyResolved(self: *ModuleGraph, mod_idx: usize, rec_i: usize) 
     m.import_records[rec_i].is_lazy_resolved = true;
 }
 
+/// The id of the file that `new URL(…, import.meta.url)` names. It is always emitted as a file,
+/// also a small one or a script, so it is another module than an import of the same file.
+pub fn urlAssetPath(self: *ModuleGraph, path: []const u8) ![]const u8 {
+    if (types.ViteQuery.fromPath(path) != null) return path;
+    const id = try std.mem.concat(self.allocator, u8, &.{ path, "?url" });
+    defer self.allocator.free(id);
+    return self.resolve_cache.path_pool.intern(id);
+}
+
 /// 모듈을 그래프에 추가하고 파싱한다.
 /// 이미 존재하면 기존 인덱스를 반환.
 pub fn addModule(self: *ModuleGraph, io: std.Io, abs_path: []const u8) !ModuleIndex {

@@ -5,8 +5,9 @@
 
 import { describe, test, expect, afterEach } from 'bun:test';
 import { spawn } from 'bun';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bundleAndRun, createFixture, runZntc } from './helpers';
+import { bundleAndRun, createFixture, runNode, runZntc } from './helpers';
 
 describe('#2209: dynamic import default lazy-wrap', () => {
   let cleanup: (() => Promise<void>) | undefined;
@@ -300,4 +301,33 @@ describe('#2209: dynamic import default lazy-wrap', () => {
     expect(result.runStderr).not.toContain('Cannot find module');
     expect(result.runOutput).toContain('entry: A');
   });
+
+  for (const flags of [[], ['--minify'], ['--splitting'], ['--splitting', '--minify']]) {
+    test(`import() with attributes loads the bundled module (${flags.join(' ') || 'default'})`, async () => {
+      const fixture = await createFixture({
+        'index.ts':
+          "import('./data.json', { with: { type: 'json' } }).then((m) => console.log(m.default.name));",
+        'data.json': '{"name":"bundled"}',
+      });
+      cleanup = fixture.cleanup;
+      const out = join(fixture.dir, 'out');
+      const target = flags.includes('--splitting')
+        ? ['--outdir', out]
+        : ['-o', join(out, 'index.js')];
+      const built = await runZntc([
+        '--bundle',
+        join(fixture.dir, 'index.ts'),
+        '--format=esm',
+        '--platform=node',
+        ...flags,
+        ...target,
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      await rm(join(fixture.dir, 'data.json'));
+      await writeFile(join(out, 'package.json'), '{"type":"module"}');
+
+      const run = await runNode(join(out, 'index.js'));
+      expect(run.stdout, run.stderr).toBe('bundled');
+    });
+  }
 });

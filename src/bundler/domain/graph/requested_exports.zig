@@ -151,7 +151,7 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
     switch (record.kind) {
         // .css_url: asset 을 찾으려면 resolve 는 반드시 돌아야 한다. JS 의존성
         // 엣지를 만들지 않는 것은 recordResolvedDep 이 따로 처리 (#4466).
-        .side_effect, .css_import, .require, .dynamic_import, .worker, .glob, .require_context, .css_url => return true,
+        .side_effect, .css_import, .require, .dynamic_import, .worker, .glob, .require_context, .css_url, .asset_url => return true,
         .static_import, .re_export => {},
     }
     if (record.ts_elided) return false;
@@ -169,7 +169,7 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
 }
 
 pub fn shouldResolveRecordForModule(self: anytype, mod_idx: usize, rec_i: usize, record: ImportRecord) bool {
-    if (record.resolved != .none or record.is_external or record.resolve_failed) return false;
+    if (record.resolved != .none or record.asset_path != null or record.is_external or record.resolve_failed) return false;
     return shouldLinkResolvedRecordForModule(self, mod_idx, rec_i, record);
 }
 
@@ -389,7 +389,7 @@ pub fn requestDependencyExports(
         // CSS url() 이 가리키는 asset 은 JS 그래프 밖에 있다 — 요청할 export 가
         // 없다. requestAll 을 부르면 asset 모듈이 "전 export 필요" 로 표시돼
         // JS 번들 쪽으로 딸려 들어갈 여지를 만든다 (#4466).
-        .css_url => return false,
+        .css_url, .asset_url => return false,
     }
 }
 

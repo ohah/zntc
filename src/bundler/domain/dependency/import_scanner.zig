@@ -41,6 +41,7 @@ const import_specifier_unescape = @import("../../../parser/import_specifier.zig"
 const DefineEntry = scan_results.DefineEntry;
 const Span = @import("../../../lexer/token.zig").Span;
 const types = @import("../types.zig");
+const css_scanner = @import("css_scanner.zig");
 const ImportRecord = types.ImportRecord;
 const ImportKind = types.ImportKind;
 
@@ -303,9 +304,14 @@ pub fn extractImportsWithCjsDetectionAndDefines(
                 }
             },
             .new_expression => {
-                if (tryExtractWorkerNew(ast, node)) |record| {
-                    try records.append(allocator, record);
-                }
+                const record = tryExtractWorkerNew(ast, node) orelse assetUrl(ast, node) orelse continue;
+                const same = for (records.items, 0..) |other, i| {
+                    if ((other.kind == .worker or other.kind == .asset_url) and std.meta.eql(other.span, record.span)) break i;
+                } else null;
+                if (same) |i| {
+                    // The URL of a worker is no asset.
+                    if (record.kind == .worker) records.items[i] = record;
+                } else try records.append(allocator, record);
             },
             .assignment_expression => {
                 if (!has_module_exports and isModuleExportsAssign(ast, node)) {
@@ -551,6 +557,7 @@ fn tryExtractImportDecl(ast: *const Ast, node: Node) ?ImportRecord {
         .specifier = specifier,
         .kind = if (specs_len == 0) .side_effect else .static_import,
         .span = source_node.span,
+        .is_deferred = x.phase == .defer_,
     };
 }
 
@@ -635,6 +642,7 @@ fn tryExtractDynamicImport(ast: *const Ast, node: Node, call_node: NodeIndex) ?I
         .kind = .dynamic_import,
         .call_node = call_node,
         .span = arg_node.span,
+        .has_attributes = hasOnlyAttributes(ast, call_node),
     };
 }
 
@@ -1077,6 +1085,43 @@ fn getStringLiteralText(ast: *const Ast, idx: NodeIndex) ?[]const u8 {
     return import_specifier_unescape.unescape(ast.allocator, stripped);
 }
 
+/// Whether the options of an `import()` only name attributes, so that nothing is lost without them.
+pub fn hasOnlyAttributes(ast: *const Ast, call: NodeIndex) bool {
+    return callAttributes(ast, call) != null;
+}
+
+/// The attributes in the options of an `import()`. Null if there are none, if they are not all
+/// literals or if the options say anything else.
+fn callAttributes(ast: *const Ast, call: NodeIndex) ?[]const u32 {
+    const options = objectItems(ast, ast.getNode(call).data.binary.right) orelse return null;
+    if (options.len != 1) return null;
+    const option = ast.getNode(@fromBackingInt(@intCast(options[0])));
+    if (option.tag != .object_property) return null;
+    if (!isKey(ast, option.data.binary.left, "with") and !isKey(ast, option.data.binary.left, "assert")) return null;
+    const attributes = objectItems(ast, option.data.binary.right) orelse return null;
+    for (attributes) |raw| {
+        const attribute = ast.getNode(@fromBackingInt(@intCast(raw)));
+        if (attribute.tag != .object_property) return null;
+        const pair = attribute.data.binary;
+        if (pair.left.isNone() or ast.getNode(pair.left).tag == .computed_property_key) return null;
+        if (pair.right.isNone() or ast.getNode(pair.right).tag != .string_literal) return null;
+    }
+    return attributes;
+}
+
+fn objectItems(ast: *const Ast, object: NodeIndex) ?[]const u32 {
+    if (object.isNone() or ast.getNode(object).tag != .object_expression) return null;
+    const list = ast.getNode(object).data.list;
+    if (list.start + list.len > ast.extra_data.items.len) return null;
+    return ast.extra_data.items[list.start .. list.start + list.len];
+}
+
+fn isKey(ast: *const Ast, key: NodeIndex, name: []const u8) bool {
+    if (key.isNone()) return false;
+    const text = ast.getText(ast.getNode(key).span);
+    return std.mem.eql(u8, stripQuotes(text) orelse text, name);
+}
+
 /// `new Worker(url, { type: 'module' })` 의 두 번째 인자가 module worker 옵션인지 (#4603).
 /// module worker 는 ESM 으로 방출해야 external `import` 를 보존할 수 있다.
 pub fn isModuleWorkerOptions(ast: *const Ast, idx: NodeIndex) bool {
@@ -1099,6 +1144,33 @@ pub fn isModuleWorkerOptions(ast: *const Ast, idx: NodeIndex) bool {
         return std.mem.eql(u8, text, "module");
     }
     return false;
+}
+
+/// `new URL("./logo.png", import.meta.url)`: a file next to this one. A folder, another origin
+/// and a path from the root of the site mean nothing to a build.
+fn assetUrl(ast: *const Ast, node: Node) ?ImportRecord {
+    const e = node.data.extra;
+    if (!ast.hasExtra(e, 2)) return null;
+    return assetUrlOf(ast, ast.readExtraNode(e, 0), ast.readExtra(e, 1), ast.readExtra(e, 2));
+}
+
+pub fn assetUrlOf(ast: *const Ast, callee: NodeIndex, args_start: u32, args_len: u32) ?ImportRecord {
+    if (args_len != 2 or args_start + 1 >= ast.extra_data.items.len) return null;
+    if (callee.isNone() or ast.getNode(callee).tag != .identifier_reference) return null;
+    if (!std.mem.eql(u8, ast.getText(ast.getNode(callee).span), "URL")) return null;
+    if (!isImportMetaUrl(ast, ast.readExtraNode(args_start, 1))) return null;
+    const file_node = ast.readExtraNode(args_start, 0);
+    const text = getStringLiteralText(ast, file_node) orelse return null;
+    if (css_scanner.classifyCssUrl(text) != .relative) return null;
+    const url = css_scanner.splitUrlSuffix(text);
+    const name = url.path[if (std.mem.lastIndexOfScalar(u8, url.path, '/')) |slash| slash + 1 else 0..];
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+    return .{
+        .specifier = url.path,
+        .css_url_suffix = url.suffix,
+        .kind = .asset_url,
+        .span = ast.getNode(file_node).span,
+    };
 }
 
 /// new Worker(new URL('./worker.ts', import.meta.url)) 패턴 감지.

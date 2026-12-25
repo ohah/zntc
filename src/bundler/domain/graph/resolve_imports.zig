@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const types = @import("../types.zig");
+const module_registry = @import("module_registry.zig");
+const import_scanner = @import("../dependency/import_scanner.zig");
 const ModuleIndex = types.ModuleIndex;
 const CachedResolvedDep = @import("module.zig").CachedResolvedDep;
 const plugin_mod = @import("../../ports/plugin.zig");
@@ -114,6 +116,10 @@ pub fn replayCachedResolvedDeps(self: *ModuleGraph, io: std.Io, mod_idx: usize) 
                 if (dep.is_context_dep) {
                     self.modules.at(@backingInt(dep_idx)).is_context_dep = true;
                 }
+                if (dep.kind == .asset_url) {
+                    mod_ptr.import_records[dep.record_index orelse continue].asset_path = dep.path.bytes();
+                    continue;
+                }
                 try replayLinkResolvedDep(self, io, mod_index, mod_idx, dep, dep_idx);
             },
             .disabled => {
@@ -151,6 +157,8 @@ pub fn replayCachedResolvedDeps(self: *ModuleGraph, io: std.Io, mod_idx: usize) 
                 defer s_rd.end();
                 if (dep.kind == .dynamic_import) {
                     try self.linkDynamicImport(mod_index, ext_idx);
+                } else if (dep.kind == .asset_url) {
+                    // Left to the runtime.
                 } else if (dep.kind == .css_url) {
                     // external 로 분류된 css_url 도 JS 의존성 엣지를 만들지 않는다.
                     if (dep.record_index) |rec_idx| {
@@ -346,6 +354,20 @@ fn prepareCssUrlAsset(self: *ModuleGraph, mod_idx: usize, rec_i: usize, dep_idx:
     }
 }
 
+/// A bundled module is loaded as JS, so what the attributes of its `import()` say about the file
+/// no longer holds.
+fn dropImportOptions(module: *@import("module.zig").Module, record: types.ImportRecord) void {
+    const ast = &(module.ast orelse return);
+    // The transforms may have replaced the call the record was made from.
+    for (ast.nodes.items, 0..) |*call, i| {
+        if (call.tag != .import_expression or call.data.binary.left.isNone()) continue;
+        const name = ast.getNode(call.data.binary.left);
+        if (name.tag == .string_literal and std.mem.eql(u8, import_scanner.stripQuotes(ast.getText(name.span)) orelse continue, record.specifier) and
+            import_scanner.hasOnlyAttributes(ast, @fromBackingInt(@intCast(i))))
+            call.data.binary.right = .none;
+    }
+}
+
 pub fn applyResolveResult(
     self: *ModuleGraph,
     io: std.Io,
@@ -393,7 +415,7 @@ pub fn applyResolveResult(
         // 빈 모듈로 삼키지 않는다 (#4606) — 아래 일반 실패 경로로 보내 오류로 보고한다.
         // esbuild·rspack·rolldown 도 이 경우 빌드를 실패시킨다.
         const mapped_target_missing = self.modules.at(mod_idx).import_records[rec_i].mapped_target_missing;
-        if (record.kind != .css_url and !mapped_target_missing and
+        if (!record.kind.isAssetUrl() and !mapped_target_missing and
             self.resolve_cache.platform.isBrowserLike() and
             resolve_cache_mod.isNodeBuiltin(record.specifier))
         {
@@ -448,11 +470,13 @@ pub fn applyResolveResult(
         // 지금까지 (재작성은 안 되지만) 멀쩡히 빌드되던 프로젝트가 업그레이드
         // 하자마자 깨진다. 해석 실패한 url 은 emitter 가 원문 그대로 흘려보낸다.
         const sev: types.BundlerDiagnostic.Severity = switch (record.kind) {
-            .dynamic_import, .css_url => .warning,
+            .dynamic_import, .css_url, .asset_url => .warning,
             else => .@"error",
         };
         const msg = if (record.kind == .css_url)
             "Cannot resolve CSS url() asset — left unchanged"
+        else if (record.kind == .asset_url)
+            "Cannot find the file of new URL() — left unchanged"
         else
             "Cannot resolve module";
         self.addDiag(.unresolved_import, sev, self.modules.at(mod_idx).path, record.span, .resolve, msg, record.specifier);
@@ -475,12 +499,45 @@ pub fn applyResolveResult(
         // 뜻이 아니다 — `Cannot resolve module` 은 계속 error 로 나간다 (rspack 과 동형).
         // ⚠️ `.css_url` 은 제외. CSS `url()` 대상은 모듈이 아니라 파일이고, 해석 실패 시
         // emitter 가 원문을 그대로 흘려보내는 별도 경로를 탄다 (#4466).
-        if (record.kind != .css_url) failed_rec.is_external = true;
+        if (!record.kind.isAssetUrl()) failed_rec.is_external = true;
         return;
     }
 
     if (record.kind == .worker)
         retireWorkerResolutionFailure(self.modules.at(mod_idx), self.allocator, rec_i);
+    if (record.is_deferred) self.addDiag(
+        .import_defer_ignored,
+        .warning,
+        self.modules.at(mod_idx).path,
+        record.span,
+        .resolve,
+        "'import defer' is not supported: the module runs right away, not when its namespace is first used",
+        record.specifier,
+    );
+    if (record.kind == .asset_url) if (resolved) |target| {
+        // React Native has no URLs, its assets are registered.
+        if (target == .external or self.asset_registry != null) {
+            self.modules.at(mod_idx).import_records[rec_i].is_external = true;
+            return;
+        }
+        const found = switch (target) {
+            .file => |f| f.path,
+            else => null,
+        };
+        // Nothing may be added to the name of a file in a URL, as is done for a module.
+        if (found == null or !std.mem.eql(u8, std.fs.path.basename(types.stripPathQuery(found.?)), std.fs.path.basename(record.specifier)))
+            return applyResolveResult(self, io, mod_idx, rec_i, record, null, true);
+        const path = try module_registry.urlAssetPath(self, found.?);
+        _ = try self.addModule(io, path);
+        self.modules.at(mod_idx).import_records[rec_i].asset_path = path;
+        return appendResolvedDep(self, mod_idx, .{
+            .record_index = @intCast(rec_i),
+            .kind = record.kind,
+            .target = .file,
+            .path = .{ .interned = path },
+        });
+    };
+    if (record.has_attributes) if (resolved) |target| if (target != .external) dropImportOptions(self.modules.at(mod_idx), record);
     if (resolved) |m| {
         // Phase 1 의 cache 와 plugin (fromLegacy 통과) 는 file/disabled variant 만 반환.
         // virtual/dataurl/external/custom 은 PR 5 plugin layer 도입 시 처리.
@@ -650,7 +707,7 @@ pub fn applyResolveResult(
         });
         if (record.kind == .dynamic_import) {
             try self.linkDynamicImport(mod_index, ext_idx);
-        } else if (record.kind == .css_url or record.kind == .worker) {
+        } else if (record.kind.isAssetUrl() or record.kind == .worker) {
             // external 로 분류된 css_url / worker 는 JS 의존성 엣지를 만들면 안 된다.
             // 이것들은 import 가 아니라 **URL 문자열**이다 — 엣지를 걸면 UMD/AMD 의
             // 의존성 배열(`define(["css.worker.js"], …)`)에 딸려 들어가 AMD 로더가 worker
@@ -729,7 +786,7 @@ pub fn resolveModuleImports(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) !v
                 continue;
             }
         }
-        if (record.resolved != .none or record.is_external or record.resolve_failed) continue;
+        if (record.resolved != .none or record.asset_path != null or record.is_external or record.resolve_failed) continue;
         const should_link = graph_requested_exports.shouldLinkResolvedRecordForModule(self, mod_idx, rec_i, record);
 
         // Plugin: resolveId 훅 — 기본 resolver 전에 플러그인에게 경로 해석 기회를 줌

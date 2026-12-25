@@ -358,6 +358,15 @@ pub const ImportKind = enum {
     /// 갈라지는 건 resolve 순서 하나뿐이다 (`isUrlRelativeKind`).
     css_import,
 
+    /// `new URL("./logo.png", import.meta.url)`. Like `css_url`, the file is emitted but it is
+    /// no dependency of the JS that names it.
+    asset_url,
+
+    /// The target is a file that is emitted and referred to by its URL, not a module that runs.
+    pub fn isAssetUrl(self: ImportKind) bool {
+        return self == .css_url or self == .asset_url;
+    }
+
     /// importer 본문보다 먼저 평가 효과가 발생해야 하는 정적 ESM 의존성 종류.
     /// `export { x } from`/`export * from`(re_export)도 source 모듈의 side effect 를
     /// eager 초기화해야 하므로 포함한다.
@@ -911,6 +920,10 @@ pub const ImportRecord = struct {
     /// 이 record 는 resolved=.none 유지 → chunk/codegen 이 무시(원본 import()
     /// 가 네이티브 런타임 import() 로 그대로 passthrough). null = literal/valid.
     dynamic_invalid_reason: ?[]const u8 = null,
+    /// `import()`: the second argument says nothing but attributes.
+    has_attributes: bool = false,
+    /// `import defer` or `import.defer()`. The bundle evaluates the module right away.
+    is_deferred: bool = false,
     /// require.context: 매칭된 파일 목록. host plugin (`resolveContext`) 또는 내장 fallback 이
     /// graph 단계에서 채운다. codegen 이 이 목록을 보고 webpackContext 함수를 emit (Phase 3).
     /// null = 아직 평가 안 됨, &.{} = 매칭 0개 (empty context).
@@ -939,12 +952,15 @@ pub const ImportRecord = struct {
     /// layer/supports semantic 을 유지 (esbuild parity). JS record 는 미사용
     /// — 빈 string default.
     css_condition_tail: []const u8 = "",
-    /// `.css_url` record 전용 — specifier 뒤에 붙어 있던 `?query` / `#fragment`
+    /// `.css_url` / `.asset_url` 전용 — specifier 뒤에 붙어 있던 `?query` / `#fragment`
     /// 원문 (예: `url(./f.ttf?#iefix)` → `"?#iefix"`, `url(./i.svg#icon)` →
     /// `"#icon"`). specifier 는 suffix 를 뗀 파일 경로라 resolve 가 성공하고,
     /// emit 시 재작성된 URL 뒤에 이 suffix 를 그대로 다시 붙인다 (#4466).
     /// IE9 `?#iefix` 훅과 SVG fragment 참조를 보존하기 위함. JS record 는 미사용.
     css_url_suffix: []const u8 = "",
+    /// `.asset_url`: the module of the file. `resolved` stays empty, since everything that
+    /// follows it takes the target for JS that runs.
+    asset_path: ?[]const u8 = null,
 };
 
 // ============================================================
@@ -1015,6 +1031,8 @@ pub const BundlerDiagnostic = struct {
         plugin_error,
         /// `output.exports = "default"` 모드 + named export 섞임. Rollup 도 동일 케이스 throw. #2159
         output_exports_conflict,
+        /// `import defer` of a module that the bundle evaluates right away. warning severity.
+        import_defer_ignored,
         /// CJS 모듈이 top-level await 를 쓰는 모듈을 **동기 require** 로 소비 (#4598).
         /// Node 도 같은 위상을 `ERR_REQUIRE_ASYNC_MODULE` 로 거부한다 — 동기 require 는
         /// 비동기 초기화를 기다릴 수단이 없어 초기화 전 exports 를 읽는다.

@@ -569,8 +569,26 @@ const w = new W();
   **합성**해 기존 worker 기계를 재사용한다. 별도 청크로 빌드되고 URL 이 최종 파일명으로 재작성된다.
 - `?vue&type=style&lang.css` 같은 **알려지지 않은 query 는 건드리지 않는다** — 플러그인이 가상
   경로로 처리하는 기존 관용구다.
-- 표준 대체도 여전히 동작한다: `?url` ≈ `new URL(f, import.meta.url)`,
+- 표준 대체도 동작한다: `?url` ≈ `new URL(f, import.meta.url).href`,
   `?worker` ≈ `new Worker(new URL(f, import.meta.url), {type:"module"})`.
+
+### `new URL(파일, import.meta.url)`
+
+```js
+const logo = new URL("./logo.svg", import.meta.url); // 파일을 내보내고 그 주소를 가리킨다
+```
+
+- 가리키는 파일은 `?url` 처럼 크기와 상관없이 항상 파일로 나온다. 이름은 `--asset-names`, 주소는
+  `--public-path` 를 따른다.
+- 스크립트도 변환 없이 그대로 복사한다. 번들로 만들어야 하는 스크립트는 `new Worker(new URL(…))` 처럼
+  바로 넘긴다.
+- 폴더(`./`, `./assets/`), 다른 사이트의 주소, `/` 로 시작하는 주소는 건드리지 않는다. 변수가 들어간
+  주소는 찾지 않는다.
+- 파일이 없으면 경고하고 주소를 그대로 둔다.
+
+### `import defer`
+
+실행을 미루지 않는다. 번들에 넣으면 모듈이 바로 실행되고, 그 위치를 경고로 알린다.
 
 상세: [docs/BUNDLER.md](./BUNDLER.md)
 

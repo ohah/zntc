@@ -858,7 +858,7 @@ pub fn emitWithTreeShaking(
                 // worker / css_url 은 import 가 아니라 **URL 문자열**이다. external 로
                 // 분류돼도 UMD/AMD 의존성 배열에 넣으면 AMD 로더가 그 URL 을 메인 번들의
                 // 모듈 의존성으로 fetch·실행하려 들어 페이지가 부팅에 실패한다 (#4483).
-                if (rec.kind == .worker or rec.kind == .css_url) continue;
+                if (rec.kind == .worker or rec.kind.isAssetUrl()) continue;
                 // ⚠️ `--globals` 는 **원문 지정자** 기준이다 (rolldown 실측: `paths` 로 이름을
                 // 바꿔도 `globals` 키는 원래 id). 방출 이름으로 조회하면 `--external-alias` 와
                 // `--globals` 를 같이 쓴 사용자가 매칭에 실패해 external 이 통째로 빠진다.

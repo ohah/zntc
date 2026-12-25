@@ -195,13 +195,31 @@ pub fn scanWorkerNewExpression(self: *Parser, callee_raw: NodeIndex, arg_list: N
     const meta_url_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[url_args_start + 1]));
     if (!isImportMetaUrlNode(self, meta_url_idx)) return;
 
-    self.scan_import_records.append(self.allocator, .{
+    const record: scan_results_mod.ScanImportRecord = .{
         .specifier = specifier,
         .kind = .worker,
         .span = spec_node.span,
         .url_span = url_new.span,
         .worker_module = arg_list.len >= 2 and arg_list.start + 1 < self.ast.extra_data.items.len and
             import_scanner.isModuleWorkerOptions(&self.ast, @fromBackingInt(@intCast(self.ast.extra_data.items[arg_list.start + 1]))),
+    };
+    // `scanAssetUrl` has seen the URL on its own already.
+    for (self.scan_import_records.items) |*asset| {
+        if (asset.kind != .asset_url or !std.meta.eql(asset.span, record.span)) continue;
+        asset.* = record;
+        return;
+    }
+    self.scan_import_records.append(self.allocator, record) catch {};
+}
+
+/// `new URL("./logo.png", import.meta.url)` names a file that has to be emitted.
+pub fn scanAssetUrl(self: *Parser, callee: NodeIndex, arg_list: NodeList) void {
+    const found = import_scanner.assetUrlOf(&self.ast, stripParenFreeTypeWrappers(self, callee), arg_list.start, arg_list.len) orelse return;
+    self.scan_import_records.append(self.allocator, .{
+        .specifier = found.specifier,
+        .url_suffix = found.css_url_suffix,
+        .kind = .asset_url,
+        .span = found.span,
     }) catch {};
 }
 
