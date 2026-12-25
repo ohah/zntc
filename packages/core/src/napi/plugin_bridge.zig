@@ -193,8 +193,8 @@ pub const NapiPlugin = struct {
             resp.code = contents;
         }
         if (resp.code == null) {
-            if (getObjectString(env, js_result, "code", native_alloc)) |code| {
-                resp.code = code;
+            if (getNamedProperty(env, js_result, "code")) |code| {
+                resp.code = common.getStringArgAllowEmpty(env, code, native_alloc);
             }
         }
         if (getObjectString(env, js_result, "map", native_alloc)) |map_json| {

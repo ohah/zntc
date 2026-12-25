@@ -23,6 +23,15 @@ const parseScaleSuffix = graph_assets.parseScaleSuffix;
 const graph_mod = @import("graph.zig");
 const ModuleGraph = graph_mod.ModuleGraph;
 
+/// The arena of a new source. The arena of a load hook already holds its contents.
+pub fn sourceArena(self: *ModuleGraph, module: *Module) ?std.mem.Allocator {
+    if (!module.source_from_plugin) module.parse_arena = module_mod.createParseArena(self.allocator) orelse {
+        module.state = .ready;
+        return null;
+    };
+    return module.parse_arena.?.allocator();
+}
+
 /// CSS 모듈을 파싱한다.
 /// 파일을 읽어서 @import 규칙을 추출하고, import_records에 등록한다.
 /// CSS 소스는 module.source에 보존하여 css_emitter에서 사용한다.
@@ -33,11 +42,7 @@ pub fn parseCssModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
         return;
     }
 
-    module.parse_arena = module_mod.createParseArena(self.allocator) orelse {
-        module.state = .ready;
-        return;
-    };
-    const arena_alloc = module.parse_arena.?.allocator();
+    const arena_alloc = sourceArena(self, module) orelse return;
 
     // 파일 읽기
     if (module.source.len == 0) {
@@ -178,11 +183,7 @@ fn assetRegistryPath(self: *ModuleGraph, io: std.Io, module: *const Module, conf
 /// asset_registry 모드의 .file/.copy는 loader를 .javascript로 바꿔 fall-through
 /// 신호를 보내고, 호출자가 일반 JS 파이프라인을 이어 실행한다.
 pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
-    module.parse_arena = module_mod.createParseArena(self.allocator) orelse {
-        module.state = .ready;
-        return;
-    };
-    const arena_alloc = module.parse_arena.?.allocator();
+    const arena_alloc = sourceArena(self, module) orelse return;
 
     // 라벨: inline-limit 이 걸린 .file 은 파일 방출 코드를 건너뛰고 공통 꼬리
     // (CJS wrap 설정) 로 바로 빠진다.
@@ -385,6 +386,7 @@ pub fn readModuleSourceWithMtime(
     max_bytes: usize,
     step: BundlerDiagnostic.Step,
 ) ?[]const u8 {
+    if (module.source_from_plugin) return module.source;
     if (module.mtime != 0) return readModuleSource(self, io, module, alloc, max_bytes, step);
 
     // Fresh build (CLI / 첫 빌드): module_store / compiled_cache / changed_files 모두

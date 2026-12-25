@@ -682,6 +682,8 @@ pub const Module = struct {
     dev_id: []const u8 = "",
     /// 소스 코드. parse_arena에서 할당 (Module.arena가 소유).
     source: []const u8,
+    /// `source` came from a load hook, so no loader may read the file. It can be empty.
+    source_from_plugin: bool = false,
     /// Borrowed from this module's actual winning builtin load constructor.
     runtime_helper_source: ?@import("../../../runtime_helper_source_origin.zig").Origin = null,
     runtime_helper_constructor: ?@import("../../../runtime_helper_source_origin.zig").ModuleConstructor = null,

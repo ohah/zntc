@@ -207,7 +207,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // 플러그인이 내용을 반환하면 JS 모듈로 전환 (예: .css → JS export).
     const plugin_load_result = self.runPluginLoadForModule(module, plugin_runner);
     if (plugin_load_result == .done) return;
-    const plugin_load_applied = plugin_load_result == .applied;
+    const plugin_load_applied = plugin_load_result != .skipped;
 
     // compiled_cache key 는 mtime 을 요구한다. 디스크 source 를 읽는 경로는
     // readModuleSourceWithMtime 가 같은 file handle 에서 source+mtime 을 채운다.
@@ -234,7 +234,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // 일반 JS 파이프라인으로 흘려보낸다. 합성 소스의 `new Worker(new URL(...))` 를
     // import_scanner 가 잡아 기존 worker 기계가 별도 청크로 빌드한다.
     // 플러그인이 이미 source 를 준 경우엔 건너뛴다 (플러그인 우선).
-    if (module.source.len == 0) {
+    if (!plugin_load_applied and module.source.len == 0) {
         if (types.ViteQuery.fromPath(module.path)) |vq| {
             if (vq == .worker or vq == .shared_worker) self.parseWorkerWrapperModule(module, vq);
         }
@@ -242,7 +242,9 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 
     // Asset 로더: 파일을 읽어서 fake JS 모듈로 변환 (rolldown 방식)
     // 플러그인이 이미 소스를 반환한 경우 건너뜀 (플러그인 우선)
-    if (module.loader.isAsset() and module.source.len == 0) {
+    if (plugin_load_result == .applied_file or
+        (module.loader.isAsset() and !plugin_load_applied and module.source.len == 0))
+    {
         self.parseAssetModule(io, module);
         // asset_registry 모드(.file/.copy)에서만 loader를 .javascript로 전환해
         // 일반 JS 파이프라인이 source의 require()를 ImportRecord로 추출하게 한다.

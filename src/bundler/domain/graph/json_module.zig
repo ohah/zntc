@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const Module = @import("module.zig").Module;
-const module_mod = @import("module.zig");
 const json_to_esm = @import("json_to_esm.zig");
 const import_scanner = @import("../dependency/import_scanner.zig");
 const binding_scanner_mod = @import("../symbol/binding_scanner.zig");
@@ -21,11 +20,7 @@ const ModuleGraph = graph_mod.ModuleGraph;
 /// `export default <json_value>;` 형태의 AST를 생성하여
 /// semantic → import_scanner → binding_scanner를 공유한다.
 pub fn parse(self: *ModuleGraph, io: std.Io, module: *Module) void {
-    module.parse_arena = module_mod.createParseArena(self.allocator) orelse {
-        module.state = .ready;
-        return;
-    };
-    const arena_alloc = module.parse_arena.?.allocator();
+    const arena_alloc = graph_loaders.sourceArena(self, module) orelse return;
     module.source = graph_loaders.readModuleSourceWithMtime(self, io, module, arena_alloc, 10 * 1024 * 1024, .parse) orelse return;
 
     var failed_at: u32 = 0;

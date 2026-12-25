@@ -15,6 +15,8 @@ const moduleTypeForLoader = graph_parse_helpers.moduleTypeForLoader;
 pub const LoadHookResult = enum {
     skipped,
     applied,
+    /// The hook gave the contents of a file that goes to the output as it is.
+    applied_file,
     done,
 };
 
@@ -107,6 +109,7 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
     module.runtime_helper_source = null;
     module.runtime_helper_constructor = null;
     module.runtime_helper_cache_source = null;
+    module.source_from_plugin = false;
     const plugin_runner = runner orelse return .skipped;
     if (!shouldRunLoad(self, module.path)) return .skipped;
 
@@ -134,6 +137,7 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
 
     if (load_result) |outcome| {
         const plugin_result = outcome.result;
+        module.source_from_plugin = true;
         if (hook_ctx.source_maps == null or hook_ctx.source_maps.?.len == 0) {
             module.runtime_helper_source = runtime_helper_modules.acceptWinningLoad(outcome, &self.helper_plugin_opts);
             module.runtime_helper_constructor = runtime_helper_modules.acceptWinningModuleConstructor(outcome, &self.helper_plugin_opts);
@@ -182,8 +186,12 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
                 module.state = .ready;
                 return .done;
             }
-            // 여기서 값 표현식으로 낮출 수 없는 loader는 JS 파이프라인으로 계속 진행한다.
+            // 여기서 값 표현식으로 낮출 수 없는 loader는 각자의 파이프라인으로 계속 진행한다.
             module.source = plugin_result.contents;
+            if (loader_override == .file or loader_override == .copy) {
+                module.loader_explicit = true;
+                return .applied_file;
+            }
         } else {
             // plugin contract: load 가 loader 명시 안 하면 contents 는 JS 로 가정.
             // 기본은 `.javascript` + `.js` 로 강제 (esbuild / rolldown 동일 — #3024 회귀
