@@ -1710,14 +1710,22 @@ pub const HMR_RUNTIME =
     \\    if (rt) rt.performReactRefresh();
     \\  }, 50);
     \\}
-    \\function __zntc_make_hot(id) {
+    \\// ids: what the module calls its imports -> their module IDs.
+    \\function __zntc_make_hot(id, ids) {
     \\  if (!__zntc_hot_cbs[id]) __zntc_hot_cbs[id] = {};
     \\  return {
     \\    get data() { return __zntc_hot_data[id]; },
     \\    accept: function(deps, cb) {
-    \\      if (typeof deps === "function") { cb = deps; deps = undefined; }
-    \\      __zntc_hot_cbs[id].accept = cb || true;
-    \\      if (Array.isArray(deps)) __zntc_hot_cbs[id].acceptDeps = deps;
+    \\      var cbs = __zntc_hot_cbs[id];
+    \\      if (typeof deps === "string" || Array.isArray(deps)) {
+    \\        (cbs.deps || (cbs.deps = [])).push({
+    \\          ids: [].concat(deps).map(function(name) { return ids && ids[name] || name; }),
+    \\          one: typeof deps === "string",
+    \\          cb: cb
+    \\        });
+    \\        return;
+    \\      }
+    \\      cbs.accept = typeof deps === "function" ? deps : cb || true;
     \\    },
     \\    dispose: function(cb) { __zntc_hot_cbs[id].dispose = cb; },
     \\    prune: function(cb) { __zntc_hot_cbs[id].prune = cb; },
@@ -1759,15 +1767,25 @@ pub const HMR_RUNTIME =
     \\// HMR 업데이트: globalEvalWithSourceUrl (RN) 또는 indirect eval (브라우저).
     \\// per-module IIFE에 런타임 헬퍼 로컬 alias가 포함되므로 파라미터 전달 불필요.
     \\function __zntc_apply_update(updates) {
+    \\  // 이 모듈의 갱신을 `accept(dep, cb)` 로 받겠다고 한 모듈들.
+    \\  function takersOf(id) {
+    \\    var takers = [];
+    \\    for (var owner in __zntc_hot_cbs) (__zntc_hot_cbs[owner].deps || []).forEach(function(dep) {
+    \\      if (dep.ids.indexOf(id) >= 0) takers.push({ owner: owner, dep: dep });
+    \\    });
+    \\    return takers;
+    \\  }
     \\  for (var i = 0; i < updates.length; i++) {
     \\    var id = updates[i].id;
-    \\    var cbs = __zntc_hot_cbs[id];
-    \\    if (!cbs || !cbs.accept) { __zntc_reload(); return; }
+    \\    var cbs = __zntc_hot_cbs[id] || {};
+    \\    var takers = cbs.accept ? [] : takersOf(id);
+    \\    if (!cbs.accept && !takers.length) { __zntc_reload(); return; }
     \\    try {
     \\      if (cbs.dispose) {
     \\        __zntc_hot_data[id] = {};
     \\        cbs.dispose(__zntc_hot_data[id]);
     \\      }
+    \\      cbs.deps = null;
     \\      var evalFn = __zntc_g.globalEvalWithSourceUrl;
     \\      if (evalFn) {
     \\        evalFn(updates[i].code, "hmr-update:" + id);
@@ -1775,11 +1793,19 @@ pub const HMR_RUNTIME =
     \\        (0, eval)(updates[i].code);
     \\      }
     \\      // eval은 __esm factory를 등록만 함 — fn()을 호출해야 모듈 본문 실행 + $RefreshReg$ 트리거
-    \\      var entry = __zntc_modules[id];
-    \\      if (entry && entry.fn) entry.fn();
-    \\      if (typeof cbs.accept === "function") {
-    \\        cbs.accept(entry && entry.exports ? entry.exports : {});
-    \\      }
+    \\      var entry = __zntc_modules[id] || {};
+    \\      // 받지 않는 모듈이 하나라도 이 모듈을 쓰면 그쪽에는 옛 값이 남는다.
+    \\      if (!cbs.accept && !(entry.importers || []).every(function(importer) {
+    \\        return takers.some(function(taker) { return taker.owner === importer; });
+    \\      })) { __zntc_reload(); return; }
+    \\      var ran = entry.fn && entry.fn();
+    \\      var current = entry.exports || ran || {};
+    \\      if (typeof cbs.accept === "function") cbs.accept(current);
+    \\      takers.forEach(function(taker) {
+    \\        if (typeof taker.dep.cb === "function") taker.dep.cb(taker.dep.one ? current : taker.dep.ids.map(function(other) {
+    \\          return other === id ? current : void 0;
+    \\        }));
+    \\      });
     \\    } catch(e) { console.error("[zntc] HMR update failed:", e); __zntc_reload(); }
     \\  }
     \\}
@@ -1865,7 +1891,7 @@ pub const HMR_CHUNK_REGISTER =
 ;
 
 pub const HMR_RUNTIME_MIN =
-    \\var __zntc_g=typeof globalThis!=="undefined"?globalThis:typeof global!=="undefined"?global:typeof window!=="undefined"?window:this,__zntc_modules=__zntc_g.__zntc_modules||(__zntc_g.__zntc_modules=typeof Proxy!=="undefined"?new Proxy({},{get:function(t,k){if(Object.prototype.hasOwnProperty.call(t,k))return t[k];if(typeof k==="string"&&k.length>=4&&k.slice(-4)===".css")return{fn:function(){},exports:{}};return undefined}}):{}),__zntc_hot_cbs={},__zntc_hot_data={};function __zntc_schedule(f){typeof setTimeout=="function"?setTimeout(f,0):f()}var __zntc_reload=function(reason){__zntc_schedule(function(){var why=reason||"ZNTC HMR fallback";if(typeof require=="function")try{var rn=require("react-native");if(rn&&rn.DevSettings&&typeof rn.DevSettings.reload=="function"){rn.DevSettings.reload(why);return}}catch(_e){}if(typeof location!="undefined"&&location&&typeof location.reload=="function"){location.reload();return}if(__zntc_g.nativeModuleProxy&&__zntc_g.nativeModuleProxy.DevSettings){var ds=__zntc_g.nativeModuleProxy.DevSettings;if(typeof ds.reloadWithReason=="function")ds.reloadWithReason(why);else if(typeof ds.reload=="function")ds.reload()}})};function __zntc_resolveRefresh(){if(__zntc_g.__ReactRefresh)return __zntc_g.__ReactRefresh;var __rid=__zntc_g.__zntc_refresh_id;if(__rid&&__zntc_g.__zntc_modules){try{var __e=__zntc_g.__zntc_modules[__rid];if(__e){var __fr=__e.fn?__e.fn():null;var __re=__e.exports||__fr;if(__re&&__re.injectIntoGlobalHook){__zntc_g.__ReactRefresh=__re;__zntc_g.__REACT_REFRESH_RUNTIME__=__re;__re.injectIntoGlobalHook(__zntc_g);return __re}}}catch(_e){}}try{var r=require("react-refresh/runtime");__zntc_g.__ReactRefresh=r;__zntc_g.__REACT_REFRESH_RUNTIME__=r;return r}catch(e){}return null}function __zntc_isReactRefreshBoundary(m){var rt=__zntc_g.__ReactRefresh||__zntc_resolveRefresh();if(!rt)return false;if(rt.isLikelyComponentType(m))return true;if(m==null||typeof m!="object")return false;var h=false;for(var k in m){if(k==="__esModule")continue;h=true;if(!rt.isLikelyComponentType(m[k]))return false}return h}var __zntc_refreshTimer;function __zntc_enqueueUpdate(){if(__zntc_refreshTimer!=null)return;__zntc_refreshTimer=setTimeout(function(){__zntc_refreshTimer=null;var rt=__zntc_g.__ReactRefresh||__zntc_resolveRefresh();if(rt)rt.performReactRefresh()},50)}function __zntc_make_hot(id){if(!__zntc_hot_cbs[id])__zntc_hot_cbs[id]={};return{get data(){return __zntc_hot_data[id]},accept:function(d,c){if(typeof d==="function"){c=d;d=void 0}__zntc_hot_cbs[id].accept=c||true;if(Array.isArray(d))__zntc_hot_cbs[id].acceptDeps=d},dispose:function(c){__zntc_hot_cbs[id].dispose=c},prune:function(c){__zntc_hot_cbs[id].prune=c},invalidate:function(){__zntc_reload()},get refresh(){return __zntc_g.__ReactRefresh||__zntc_resolveRefresh()},refreshUtils:{isReactRefreshBoundary:__zntc_isReactRefreshBoundary,enqueueUpdate:__zntc_enqueueUpdate}}}var __zntc_oc=typeof __zntc_hmr_commonjs_factory__!="undefined"?__zntc_hmr_commonjs_factory__:null,__zntc_oe=typeof __zntc_hmr_esm_factory__!="undefined"?__zntc_hmr_esm_factory__:null;if(__zntc_oc)__zntc_hmr_commonjs_factory__=function(cb,mod){var id=Object.keys(cb)[0];var fn=__zntc_oc(cb,mod);__zntc_modules[id]={type:"cjs",fn:fn,reset:function(){fn=__zntc_oc(cb);__zntc_modules[id].fn=fn}};return fn};if(__zntc_oe)__zntc_hmr_esm_factory__=function(fn,res,eo){var id=Object.keys(fn)[0];var init=__zntc_oe(fn,res);var old=__zntc_modules[id]&&__zntc_modules[id].exports;__zntc_modules[id]={type:"esm",fn:init,exports:eo,reset:function(){init=__zntc_oe(fn);__zntc_modules[id].fn=init}};if(old&&eo&&old!==eo)Object.keys(old).concat(Object.keys(eo)).forEach(function(n){Object.defineProperty(old,n,{enumerable:true,configurable:true,get:function(){return __zntc_modules[id].exports[n]}})});return init};function __zntc_apply_update(u){for(var i=0;i<u.length;i++){var id=u[i].id;var c=__zntc_hot_cbs[id];if(!c||!c.accept){__zntc_reload();return}try{if(c.dispose){__zntc_hot_data[id]={};c.dispose(__zntc_hot_data[id])}var ev=__zntc_g.globalEvalWithSourceUrl;if(ev){ev(u[i].code,"hmr-update:"+id)}else{(0,eval)(u[i].code)}var ent=__zntc_modules[id];if(ent&&ent.fn)ent.fn();if(typeof c.accept==="function"){c.accept(ent&&ent.exports?ent.exports:{})}}catch(e){console.error("[zntc] HMR update failed:",e);__zntc_reload()}}}(function(g){"use strict";g.$RefreshReg$=function(){};g.$RefreshSig$=function(){return function(t){return t}};g.__zntc_apply_update=__zntc_apply_update;g.__zntc_reload=__zntc_reload;g.__zntc_make_hot=__zntc_make_hot;g.__zntc_modules=__zntc_modules;g.__zntc_resolveRefresh=__zntc_resolveRefresh;g.__zntc_isReactRefreshBoundary=__zntc_isReactRefreshBoundary;g.__zntc_enqueueUpdate=__zntc_enqueueUpdate;if(typeof __zntc_hmr_esm_factory__!="undefined")g.__esm=__zntc_hmr_esm_factory__;if(typeof __export!="undefined")g.__export=__export;if(typeof __zntc_hmr_commonjs_factory__!="undefined")g.__commonJS=__zntc_hmr_commonjs_factory__;if(typeof __defProp!="undefined")g.__defProp=__defProp;if(typeof __toESM!="undefined")g.__toESM=__toESM;if(typeof __toCommonJS!="undefined")g.__toCommonJS=__toCommonJS;if(typeof __copyProps!="undefined")g.__copyProps=__copyProps})(__zntc_g)
+    \\var __zntc_g=typeof globalThis!=="undefined"?globalThis:typeof global!=="undefined"?global:typeof window!=="undefined"?window:this,__zntc_modules=__zntc_g.__zntc_modules||(__zntc_g.__zntc_modules=typeof Proxy!=="undefined"?new Proxy({},{get:function(t,k){if(Object.prototype.hasOwnProperty.call(t,k))return t[k];if(typeof k==="string"&&k.length>=4&&k.slice(-4)===".css")return{fn:function(){},exports:{}};return undefined}}):{}),__zntc_hot_cbs={},__zntc_hot_data={};function __zntc_schedule(f){typeof setTimeout=="function"?setTimeout(f,0):f()}var __zntc_reload=function(reason){__zntc_schedule(function(){var why=reason||"ZNTC HMR fallback";if(typeof require=="function")try{var rn=require("react-native");if(rn&&rn.DevSettings&&typeof rn.DevSettings.reload=="function"){rn.DevSettings.reload(why);return}}catch(_e){}if(typeof location!="undefined"&&location&&typeof location.reload=="function"){location.reload();return}if(__zntc_g.nativeModuleProxy&&__zntc_g.nativeModuleProxy.DevSettings){var ds=__zntc_g.nativeModuleProxy.DevSettings;if(typeof ds.reloadWithReason=="function")ds.reloadWithReason(why);else if(typeof ds.reload=="function")ds.reload()}})};function __zntc_resolveRefresh(){if(__zntc_g.__ReactRefresh)return __zntc_g.__ReactRefresh;var __rid=__zntc_g.__zntc_refresh_id;if(__rid&&__zntc_g.__zntc_modules){try{var __e=__zntc_g.__zntc_modules[__rid];if(__e){var __fr=__e.fn?__e.fn():null;var __re=__e.exports||__fr;if(__re&&__re.injectIntoGlobalHook){__zntc_g.__ReactRefresh=__re;__zntc_g.__REACT_REFRESH_RUNTIME__=__re;__re.injectIntoGlobalHook(__zntc_g);return __re}}}catch(_e){}}try{var r=require("react-refresh/runtime");__zntc_g.__ReactRefresh=r;__zntc_g.__REACT_REFRESH_RUNTIME__=r;return r}catch(e){}return null}function __zntc_isReactRefreshBoundary(m){var rt=__zntc_g.__ReactRefresh||__zntc_resolveRefresh();if(!rt)return false;if(rt.isLikelyComponentType(m))return true;if(m==null||typeof m!="object")return false;var h=false;for(var k in m){if(k==="__esModule")continue;h=true;if(!rt.isLikelyComponentType(m[k]))return false}return h}var __zntc_refreshTimer;function __zntc_enqueueUpdate(){if(__zntc_refreshTimer!=null)return;__zntc_refreshTimer=setTimeout(function(){__zntc_refreshTimer=null;var rt=__zntc_g.__ReactRefresh||__zntc_resolveRefresh();if(rt)rt.performReactRefresh()},50)}function __zntc_make_hot(id,ids){if(!__zntc_hot_cbs[id])__zntc_hot_cbs[id]={};return{get data(){return __zntc_hot_data[id]},accept:function(d,c){var h=__zntc_hot_cbs[id];if(typeof d==="string"||Array.isArray(d)){(h.deps||(h.deps=[])).push({ids:[].concat(d).map(function(n){return ids&&ids[n]||n}),one:typeof d==="string",cb:c});return}h.accept=typeof d==="function"?d:c||true},dispose:function(c){__zntc_hot_cbs[id].dispose=c},prune:function(c){__zntc_hot_cbs[id].prune=c},invalidate:function(){__zntc_reload()},get refresh(){return __zntc_g.__ReactRefresh||__zntc_resolveRefresh()},refreshUtils:{isReactRefreshBoundary:__zntc_isReactRefreshBoundary,enqueueUpdate:__zntc_enqueueUpdate}}}var __zntc_oc=typeof __zntc_hmr_commonjs_factory__!="undefined"?__zntc_hmr_commonjs_factory__:null,__zntc_oe=typeof __zntc_hmr_esm_factory__!="undefined"?__zntc_hmr_esm_factory__:null;if(__zntc_oc)__zntc_hmr_commonjs_factory__=function(cb,mod){var id=Object.keys(cb)[0];var fn=__zntc_oc(cb,mod);__zntc_modules[id]={type:"cjs",fn:fn,reset:function(){fn=__zntc_oc(cb);__zntc_modules[id].fn=fn}};return fn};if(__zntc_oe)__zntc_hmr_esm_factory__=function(fn,res,eo){var id=Object.keys(fn)[0];var init=__zntc_oe(fn,res);var old=__zntc_modules[id]&&__zntc_modules[id].exports;__zntc_modules[id]={type:"esm",fn:init,exports:eo,reset:function(){init=__zntc_oe(fn);__zntc_modules[id].fn=init}};if(old&&eo&&old!==eo)Object.keys(old).concat(Object.keys(eo)).forEach(function(n){Object.defineProperty(old,n,{enumerable:true,configurable:true,get:function(){return __zntc_modules[id].exports[n]}})});return init};function __zntc_apply_update(u){function tk(id){var t=[];for(var o in __zntc_hot_cbs)(__zntc_hot_cbs[o].deps||[]).forEach(function(d){if(d.ids.indexOf(id)>=0)t.push({owner:o,dep:d})});return t}for(var i=0;i<u.length;i++){var id=u[i].id;var c=__zntc_hot_cbs[id]||{};var t=c.accept?[]:tk(id);if(!c.accept&&!t.length){__zntc_reload();return}try{if(c.dispose){__zntc_hot_data[id]={};c.dispose(__zntc_hot_data[id])}c.deps=null;var ev=__zntc_g.globalEvalWithSourceUrl;if(ev){ev(u[i].code,"hmr-update:"+id)}else{(0,eval)(u[i].code)}var ent=__zntc_modules[id]||{};if(!c.accept&&!(ent.importers||[]).every(function(m){return t.some(function(k){return k.owner===m})})){__zntc_reload();return}var ran=ent.fn&&ent.fn();var cur=ent.exports||ran||{};if(typeof c.accept==="function")c.accept(cur);t.forEach(function(k){if(typeof k.dep.cb==="function")k.dep.cb(k.dep.one?cur:k.dep.ids.map(function(o){return o===id?cur:void 0}))})}catch(e){console.error("[zntc] HMR update failed:",e);__zntc_reload()}}}(function(g){"use strict";g.$RefreshReg$=function(){};g.$RefreshSig$=function(){return function(t){return t}};g.__zntc_apply_update=__zntc_apply_update;g.__zntc_reload=__zntc_reload;g.__zntc_make_hot=__zntc_make_hot;g.__zntc_modules=__zntc_modules;g.__zntc_resolveRefresh=__zntc_resolveRefresh;g.__zntc_isReactRefreshBoundary=__zntc_isReactRefreshBoundary;g.__zntc_enqueueUpdate=__zntc_enqueueUpdate;if(typeof __zntc_hmr_esm_factory__!="undefined")g.__esm=__zntc_hmr_esm_factory__;if(typeof __export!="undefined")g.__export=__export;if(typeof __zntc_hmr_commonjs_factory__!="undefined")g.__commonJS=__zntc_hmr_commonjs_factory__;if(typeof __defProp!="undefined")g.__defProp=__defProp;if(typeof __toESM!="undefined")g.__toESM=__toESM;if(typeof __toCommonJS!="undefined")g.__toCommonJS=__toCommonJS;if(typeof __copyProps!="undefined")g.__copyProps=__copyProps})(__zntc_g)
 ;
 
 /// HMR 런타임의 줄 수 (소스맵 오프셋 계산용, comptime)

@@ -62,6 +62,11 @@ import.meta.hot.accept('./logger', (newLogger) => { ... });
 import.meta.hot.accept(['./a', './b'], ([newA, newB]) => { ... });
 ```
 
+- Name a dependency exactly as in the `import`.
+- Only the dependency runs again, not the module with the callback. What that module has already made with the old version stays, so replace it in the callback.
+- With several dependencies, only the changed one has a value. The others are `undefined`.
+- The page reloads if another module that does not accept the change uses the dependency as well, and if a module that the dependency imports has changed.
+
 ### Cleanup — `dispose`
 
 Called right before the module is replaced. Use it to clean up timers / listeners / sockets:

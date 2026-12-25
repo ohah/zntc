@@ -260,6 +260,7 @@ pub fn emitEsmWrappedModule(
         rt_names.defaultEsmInteropRuntimeNames(options.minify_whitespace);
     const hmr_names = if (linker) |l| l.currentHmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
     const rc_init_refs = try parent.requireContextInitRefs(arena_alloc, module, linker, options);
+    const import_meta_hot = try parent.hotCall(arena_alloc, options, linker, module, hmr_names.make_hot);
 
     const init_name = try module.allocInitName(allocator, rename_tbl);
     defer allocator.free(init_name);
@@ -697,6 +698,7 @@ pub fn emitEsmWrappedModule(
             .require_generated_iife_symbols = true,
             .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
             .replace_import_meta = options.format != .esm,
+            .import_meta_hot = import_meta_hot,
             .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
             .lower_unicode_brace = options.unsupported.unicode_brace_escape,
             .lower_arrow = options.unsupported.arrow,
@@ -1049,6 +1051,7 @@ pub fn emitEsmWrappedModule(
         .require_generated_iife_symbols = true,
         .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
         .replace_import_meta = options.format != .esm,
+        .import_meta_hot = import_meta_hot,
         .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
         .lower_unicode_brace = options.unsupported.unicode_brace_escape,
         .lower_arrow = options.unsupported.arrow,
@@ -1089,6 +1092,7 @@ pub fn emitEsmWrappedModule(
             .require_generated_iife_symbols = true,
             .namespace_declaration_owners = if (module.semantic) |*sem| &sem.namespace_declaration_owners else null,
             .replace_import_meta = options.format != .esm,
+            .import_meta_hot = import_meta_hot,
             .lower_strict_block_functions = parent.lowersStrictBlockFunctions(options, module),
             .lower_unicode_brace = options.unsupported.unicode_brace_escape,
             .lower_arrow = options.unsupported.arrow,

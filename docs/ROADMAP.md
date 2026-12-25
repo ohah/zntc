@@ -99,7 +99,7 @@
 
 ~~**HMR 고도화**~~ — ✅ 완료
 
-- `import.meta.hot.accept()` / `dispose()` / `decline()` 구현
+- `import.meta.hot.accept()` (자기 자신, 의존성) / `dispose()` / `invalidate()` 구현
 - WebSocket HMR 채널 + 파일 감시 + React Fast Refresh
 
 ~~**설정 파일 + JS Build API**~~ — ✅ 완료

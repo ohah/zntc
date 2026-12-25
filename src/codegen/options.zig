@@ -209,10 +209,10 @@ pub const CodegenOptions = struct {
     /// `undefined` fallback). `var` 강등 후엔 ESM live binding 의미를 *대부분* 보존:
     /// cycle init 중 read 는 `undefined`, init 후 read 는 정상 값.
     force_var_for_cycle: bool = false,
-    /// dev mode 모듈 ID. 설정 시 import.meta.hot -> __zntc_make_hot("id") 변환.
+    /// dev mode 에서 ESM 래퍼 없이 출력하는 모듈의 ID.
     dev_module_id: ?[]const u8 = null,
-    /// Graph-selected lexical name emitted by the raw HMR runtime.
-    dev_hmr_make_hot_name: []const u8 = "__zntc_make_hot",
+    /// What `import.meta.hot` becomes, such as `__zntc_make_hot("main.js")`. Null outside dev mode.
+    import_meta_hot: ?[]const u8 = null,
     /// Graph-selected lexical name for the HMR module registry.
     dev_hmr_modules_name: []const u8 = "__zntc_modules",
     /// require.context match 의 abs path -> module ID 변환 base.

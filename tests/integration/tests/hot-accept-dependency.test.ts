@@ -1,0 +1,131 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { close, init, watch, type WatchRebuildEvent } from '../../../packages/core/index';
+import { createFixture } from './helpers';
+
+beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
+afterAll(() => close());
+
+/** Runs the bundle in a page of its own and applies every edit to it as a dev server does. */
+async function session(files: Record<string, string>) {
+  const fixture = await createFixture({ 'package.json': '{"type":"module"}', ...files });
+  const at = (name: string) => join(fixture.dir, name);
+  const ready = Promise.withResolvers<unknown>();
+  let next = Promise.withResolvers<WatchRebuildEvent>();
+  const handle = watch({
+    entryPoints: [at('main.js')],
+    outfile: at('out.js'),
+    format: 'esm',
+    platform: 'browser',
+    devMode: true,
+    collectModuleCodes: true,
+    onReady: ready.resolve,
+    onRebuild: (event) => next.resolve(event),
+  });
+  await ready.promise;
+  const log: string[] = [];
+  const page = createContext({
+    log: (...text: unknown[]) => log.push(text.join(' ')),
+    location: { reload: () => log.push('reload') },
+    setTimeout: (run: () => void) => run(),
+    console,
+  });
+  // As in a module script, an update cannot see the variables of the bundle.
+  runInContext(`(function () {${readFileSync(at('out.js'), 'utf8')}\n})()`, page);
+  return {
+    log,
+    async edit(name: string, text: string) {
+      log.length = 0;
+      next = Promise.withResolvers();
+      writeFileSync(at(name), text);
+      const event = await next.promise;
+      expect(event.success).toBe(true);
+      expect(event.graphChanged).toBeFalsy();
+      page.updates = event.updates;
+      runInContext('__zntc_apply_update(updates)', page);
+      return [...log];
+    },
+    async stop() {
+      handle.stop();
+      await fixture.cleanup();
+    },
+  };
+}
+
+describe('import.meta.hot.accept with dependencies', () => {
+  test('one dependency hands its new exports to the callback', async () => {
+    const page = await session({
+      'dep.js': 'log("dep runs"); export const value = 1;',
+      'main.js': `import { value } from './dep.js'; log('main', value);
+        import.meta.hot?.accept('./dep.js', (dep) => log('accepted', dep.value));`,
+    });
+    try {
+      expect(page.log).toEqual(['dep runs', 'main 1']);
+      // The importer does not run again, also not on the second edit.
+      for (const value of [2, 3]) {
+        const edited = `log("dep runs"); export const value = ${value};`;
+        expect(await page.edit('dep.js', edited)).toEqual(['dep runs', `accepted ${value}`]);
+      }
+      const main = "import { value } from './dep.js'; log('main', value);";
+      // That the importer accepts something else does not make it accept itself.
+      expect(await page.edit('main.js', main)).toEqual(['reload']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+
+  test('several dependencies come as a list with only the new one', async () => {
+    const page = await session({
+      'a.js': 'export const a = 1;',
+      'lib/b.js': 'export const b = 1;',
+      'main.js': `import { a } from './a.js'; import { b } from './lib/b.js'; log(a, b);
+        if (import.meta.hot) import.meta.hot.accept(['./a.js', './lib/b.js'], ([one, two]) => {
+          log('accepted', one && one.a, two && two.b);
+        });`,
+    });
+    try {
+      expect(await page.edit('lib/b.js', 'export const b = 2;')).toEqual(['accepted  2']);
+      expect(await page.edit('a.js', 'export const a = 3;')).toEqual(['accepted 3 ']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+
+  test('the page loads again if another importer would keep the old version', async () => {
+    const page = await session({
+      'dep.js': 'export const value = 1;',
+      'other.js': "import { value } from './dep.js'; log('other', value);",
+      'main.js': `import './other.js'; import { value } from './dep.js'; log('main', value);
+        import.meta.hot.accept('./dep.js', () => log('accepted'));`,
+    });
+    try {
+      expect(await page.edit('dep.js', 'export const value = 2;')).toEqual(['reload']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+
+  test('a module with imports accepts itself and keeps its data', async () => {
+    const source = (step: number) => `import { value } from './dep.js';
+      const count = (import.meta.hot.data?.count ?? 0) + ${step};
+      log('count', count, value);
+      if (import.meta.hot) {
+        import.meta.hot.accept((self) => log('self', self.step));
+        import.meta.hot.dispose((data) => { data.count = count; });
+      }
+      export const step = ${step};`;
+    const page = await session({
+      'dep.js': 'export const value = 1;',
+      'part.js': source(1),
+      'main.js': "import { step } from './part.js'; log('main', step);",
+    });
+    try {
+      expect(page.log).toEqual(['count 1 1', 'main 1']);
+      expect(await page.edit('part.js', source(10))).toEqual(['count 11 1', 'self 10']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+});

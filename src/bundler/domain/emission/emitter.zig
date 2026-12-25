@@ -1482,7 +1482,9 @@ pub fn emitWithTreeShaking(
             const hmr_names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
             const imports = try update_imports.declare(allocator, linker, m, code, hmr_names);
             defer allocator.free(imports);
-            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_names);
+            const importers = try hotImporters(allocator, graph, m, options.root_dir, hmr_names);
+            defer allocator.free(importers);
+            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, importers, options.sourcemap.enable, hmr_names);
 
             // 모듈별 standalone sourcemap (Issue #1248): HMR 클라이언트가 전체 번들
             // sourcemap을 재처리하지 않고 변경 모듈만 매핑할 수 있게 한다.
@@ -1898,6 +1900,53 @@ pub const UpdateImports = struct {
     }
 };
 
+/// What `import.meta.hot` of `module` becomes. It learns the IDs of its imports if it may accept
+/// updates of them.
+pub fn hotCall(allocator: std.mem.Allocator, options: *const EmitOptions, linker: ?*const Linker, module: *const Module, make_hot: []const u8) !?[]const u8 {
+    if (!options.dev_mode or module.dev_id.len == 0) return null;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    const w = &out.writer;
+    try w.print("{s}(\"{s}\"", .{ make_hot, module.dev_id });
+    if (linker) |l| if (std.mem.indexOf(u8, module.source, "accept") != null) {
+        try w.writeAll(",{");
+        for (module.import_records) |record| {
+            const target = l.graph.getModule(record.resolved) orelse continue;
+            if (target.dev_id.len == 0) continue;
+            try std.json.Stringify.value(record.specifier, .{}, w);
+            try w.writeByte(':');
+            try std.json.Stringify.value(target.dev_id, .{}, w);
+            try w.writeByte(',');
+        }
+        try w.writeByte('}');
+    };
+    try w.writeByte(')');
+    return out.written();
+}
+
+/// A statement for the update of `module` that tells the runtime who imports it. Only they can
+/// tell whether a new version of it is enough or the page has to load again.
+pub fn hotImporters(
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    module: *const Module,
+    root_dir: ?[]const u8,
+    hmr_names: rt_names.HmrRuntimeInternalNames,
+) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("({s}[", .{hmr_names.modules});
+    try std.json.Stringify.value(makeModuleId(module.path, root_dir), .{}, w);
+    try w.writeAll("]||{}).importers=[");
+    for ([_][]const ModuleIndex{ module.importers.items, module.dynamic_importers.items }) |list| for (list) |index| {
+        const importer = graph.getModule(index) orelse continue;
+        try std.json.Stringify.value(makeModuleId(importer.path, root_dir), .{}, w);
+        try w.writeAll(",");
+    };
+    try w.writeAll("];\n");
+    return out.toOwnedSlice();
+}
+
 /// dev HMR per-module code wrap: IIFE + 런타임 헬퍼 로컬 alias.
 /// `__zntc_apply_update` 가 eval 하는 단위. 단일 번들(emitWithTreeShaking)과
 /// split(chunks.emitChunks)이 *동일* 형식을 쓰도록 공유한다 (HMR client 호환).
@@ -1909,6 +1958,8 @@ pub fn wrapDevModuleCode(
     mod_id: []const u8,
     /// `UpdateImports.declare` for the module.
     imports: []const u8,
+    /// `hotImporters` of the module.
+    importers: []const u8,
     with_source_url: bool,
     hmr_names: rt_names.HmrRuntimeInternalNames,
 ) ![]const u8 {
@@ -1968,7 +2019,9 @@ pub fn wrapDevModuleCode(
         imports,
         ";\n",
         code,
-        "\n})();\n",
+        "\n",
+        importers,
+        "})();\n",
         source_url_buf,
     });
 }
@@ -3349,9 +3402,8 @@ pub fn emitModuleWithHolderReservations(
         .sourcemap_function_map = options.sourcemap.enable and options.sourcemap.function_map,
         // JSX: Transformer가 이미 call_expression으로 lowering 완료.
         // codegen은 jsx_element/jsx_fragment를 만나지 않으므로 JSX 옵션 불필요.
-        // dev mode: import.meta.hot → __zntc_make_hot("dev_id")
         .dev_module_id = if (options.dev_mode and module.dev_id.len > 0) module.dev_id else null,
-        .dev_hmr_make_hot_name = hmr_names.make_hot,
+        .import_meta_hot = try hotCall(arena_alloc, options, linker, module, hmr_names.make_hot),
         .dev_hmr_modules_name = hmr_names.modules,
         .require_context_module_id_root = options.root_dir,
         .require_context_init_refs = rc_init_refs,
