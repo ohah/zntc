@@ -2234,6 +2234,10 @@ pub fn computeCrossChunkLinks(
                                 if (ib.kind == .namespace)
                                     try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                             }
+                            // An import that the compiler added, such as `jsx` of the automatic JSX runtime,
+                            // is read by a call in this chunk (`require_x().jsx`), so it needs the thunk.
+                            if (ib.is_helper and provider.wrap_kind == .cjs and !source_chunk.isNone() and source_chunk != chunk.index)
+                                try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
                         };
                     }
                     // canonical 모듈: resolved binding 이 있으면 그것, 없으면 **직접 CJS import** fallback.
