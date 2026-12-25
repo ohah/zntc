@@ -4,13 +4,18 @@
 //
 //   node scripts/compare-packages.mjs [--only react,axios] [--modes browser+esm,node+cjs] [--jobs 3]
 //     [--core packages/core] [--addon <file>] [--max-growth 2%] [--details] [--keep <dir>]
+//     [--packages <folder with package.json and node_modules>]
 //     [--against <folder of another @zntc/core>] [--against-addon <file>]
 //     [--json <file>]     saves all results
 //     [--from <file>]     evaluates saved results and builds nothing
 //
+// The packages are installed on their own, in the versions of a lockfile:
+//
+//   bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages
+//
 // Exits with 1 when something is wrong that the other version gets right, when the output grew
-// more than --max-growth, and when an entry of "expected" or "growth" in compare-packages.json is
-// not needed any more.
+// more than --max-growth, when Node cannot load a package that is not in "skipped" of
+// compare-packages.json, and when an entry of that file is not needed any more.
 
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
@@ -34,6 +39,7 @@ const { values: options } = parseArgs({
     keep: { type: 'string' },
     json: { type: 'string' },
     from: { type: 'string' },
+    packages: { type: 'string', default: join(import.meta.dirname, 'compare-packages') },
     // One share of the packages for one version, in a process of its own.
     worker: { type: 'string' },
   },
@@ -72,14 +78,17 @@ const MODES = allModes().filter(
 const entryFile = (index, kind, format) =>
   `${index}.${kind === 'dynamic' && format !== 'esm' ? 'then' : kind}.${kind === 'require' ? 'cjs' : 'mjs'}`;
 
+/** An output must not find the packages. What it does not contain is missing for its users, too. */
+const inputs = (work) => join(work, 'in');
+
 function writeEntries(work, packages) {
-  for (const [index, { name, dir }] of packages.entries()) {
-    const link = join(work, 'node_modules', packageOf(name));
-    fs.mkdirSync(dirname(link), { recursive: true });
-    if (!fs.existsSync(link)) fs.symlinkSync(dir, link);
+  fs.mkdirSync(inputs(work));
+  fs.symlinkSync(resolve(options.packages, 'node_modules'), join(inputs(work), 'node_modules'));
+  for (const [index, { name }] of packages.entries()) {
     // With a slash it is the package, not the module of Node with the same name.
     const from = JSON.stringify(/^(buffer|events|process|util)$/.test(name) ? `${name}/` : name);
-    const write = (kind, code) => fs.writeFileSync(join(work, `${index}.${kind}`), `${code}\n`);
+    const write = (kind, code) =>
+      fs.writeFileSync(join(inputs(work), `${index}.${kind}`), `${code}\n`);
     write('static.mjs', `import * as m from ${from}; __report(m);`);
     write('dynamic.mjs', `const m = await import(${from}); __report(m);`);
     write('then.mjs', `import(${from}).then(__report);`);
@@ -113,16 +122,27 @@ process.on('uncaughtException', (error) => print({ error: (error?.name + ': ' + 
 
 const packageOf = (name) => name.match(/^(@[^/]+\/)?[^/]+/)[0];
 
-/** The newest version of a package that is installed anywhere in the repository. */
-function findPackage(name) {
-  const store = join(root, 'node_modules/.bun');
-  const prefix = `${packageOf(name).replace('/', '+')}@`;
-  const versions = fs
-    .readdirSync(store)
-    .filter((dir) => dir.startsWith(prefix) && /\d/.test(dir[prefix.length]));
-  const newest = versions.sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
-  return newest && join(store, newest, 'node_modules', packageOf(name));
+/** Another version, or none, would compare something else than the last run. */
+function checkVersions(names) {
+  const read = (...path) => JSON.parse(fs.readFileSync(join(options.packages, ...path), 'utf8'));
+  const { dependencies } = read('package.json');
+  const wrong = [...new Set(names.map(packageOf))].flatMap((name) => {
+    if (!dependencies[name]) return [`${name} is not in ${join(options.packages, 'package.json')}`];
+    if (!fs.existsSync(join(options.packages, 'node_modules', name)))
+      return [`${name} is not installed`];
+    const { version } = read('node_modules', name, 'package.json');
+    return version === dependencies[name]
+      ? []
+      : [`${name} is ${version}, not ${dependencies[name]}`];
+  });
+  if (wrong.length === 0) return;
+  const install = 'bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages';
+  throw new Error(`the packages are not ready, run "${install}":\n  ${wrong.join('\n  ')}`);
 }
+
+/** What Node shows for a package. A mode of Node in which the package fails says nothing. */
+const references = (nodes, name, kind) =>
+  nodes.map((node) => node[`${name}|${kind}`]).filter((result) => result && !result.error);
 
 // ---------------------------------------------------------------------------------------------
 // One engine: this file again, once for each job. A crash of the compiler ends such a process; the
@@ -187,11 +207,11 @@ async function work({ name: engine, core: from, addon, work: folder, shard, jobs
     task.finally(() => running.delete(task));
   };
   for (let index = shard; index < packages.length; index += jobs) {
-    const { name } = packages[index];
+    const { name, kinds = KINDS } = packages[index];
     for (const mode of core ? MODES : [{ format: 'esm' }]) {
-      for (const kind of KINDS) {
+      for (const kind of kinds) {
         const id = core ? [name, kind, modeName(mode)].join('|') : [name, kind].join('|');
-        const entry = join(folder, entryFile(index, kind, mode.format));
+        const entry = join(inputs(folder), entryFile(index, kind, mode.format));
         if (known.has(id)) continue;
         if (!core) {
           await later(id, { main: entry }, folder);
@@ -271,7 +291,6 @@ const typeOf = (value) => value?.split(':')[0];
  *  names of a CommonJS package that it can see without running it. */
 function missing(result, node) {
   if (!result) return 'no result';
-  if (node.error) return null;
   if (result.build) return `does not build: ${result.build}`;
   if (result.error) return `does not run: ${result.error}`;
   for (const [name, kind] of Object.entries(node.names)) {
@@ -303,7 +322,7 @@ function differs(results, name, kind, mode) {
 
 function problem(results, nodes, name, kind, mode) {
   const result = results[[name, kind, modeName(mode)].join('|')];
-  const problems = nodes.map((node) => missing(result, node[[name, kind].join('|')]));
+  const problems = references(nodes, name, kind).map((node) => missing(result, node));
   if (problems.every(Boolean)) {
     // Without a default of its own, the package has another file for ES modules.
     const own = results[[name, 'static', modeName(mode)].join('|')];
@@ -338,17 +357,12 @@ async function main() {
   );
   const only = options.only?.split(',');
   const wanted = ({ name }) => !only || only.includes(name);
+  const missingName = only?.find((name) => !list.packages.includes(name));
+  if (missingName) throw new Error(`${missingName} is not in compare-packages.json`);
   if (options.from) {
     const { packages, nodes, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
     process.exit(report(packages.filter(wanted), nodes, results, list) ? 0 : 1);
   }
-  const published = `@zntc+core-${process.platform}-${process.arch}`;
-  const store = join(root, 'node_modules/.bun');
-  const newest = fs
-    .readdirSync(store)
-    .filter((dir) => dir.startsWith(`${published}@`))
-    .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
-    .at(-1);
   const core = resolve(options.core);
   const ours = { core, addon: options.addon && resolve(options.addon) };
   const other = {
@@ -357,18 +371,20 @@ async function main() {
   };
   // Only the addon of the published version is installed. It works with the JavaScript of this one.
   if (!options.against && !other.addon) {
+    const published = `@zntc+core-${process.platform}-${process.arch}`;
+    const store = join(root, 'node_modules/.bun');
+    const newest = fs
+      .readdirSync(store)
+      .filter((dir) => dir.startsWith(`${published}@`))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+      .at(-1);
     if (!newest)
       throw new Error('no published version is installed: name one with --against-addon');
     other.addon = join(store, newest, 'node_modules', published.replace('+', '/'), 'zntc.node');
   }
 
-  const packages = [];
-  for (const name of list.packages) {
-    if (!wanted({ name })) continue;
-    const dir = findPackage(name);
-    if (dir) packages.push({ name, dir });
-    else console.log(`not installed: ${name}`);
-  }
+  let packages = list.packages.map((name) => ({ name })).filter(wanted);
+  checkVersions(packages.map(({ name }) => name));
   const folder = fs.mkdtempSync(join(options.keep ? resolve(options.keep) : tmpdir(), 'packages-'));
   try {
     writeEntries(folder, packages);
@@ -379,6 +395,11 @@ async function main() {
       await engine('node', {}),
       await engine('node-production', { env: { NODE_ENV: 'production' } }),
     ];
+    packages = packages.map(({ name }) => ({
+      name,
+      kinds: KINDS.filter((kind) => references(nodes, name, kind).length > 0),
+    }));
+    fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(packages));
     const results = { other: await engine('other', other), ours: await engine('ours', ours) };
     const loaded = (name) => fs.readFileSync(join(folder, `${name}.loaded`), 'utf8');
     if (loaded('ours') === loaded('other')) throw new Error(`both versions use ${loaded('ours')}`);
@@ -404,6 +425,7 @@ function report(packages, nodes, { ours, other }, list) {
     const problems = [];
     for (const { name } of packages) {
       for (const kind of KINDS) {
+        if (references(nodes, name, kind).length === 0) continue;
         const now = problem(ours, nodes, name, kind, mode);
         const rule = now && findRule(list.expected, now, name, kind, mode);
         if (rule) {
@@ -444,15 +466,40 @@ function report(packages, nodes, { ours, other }, list) {
     }
   }
   const grown = reportSizes(sizes, list.growth, used);
+  const unknown = reportSkipped(packages, nodes, list.skipped, used);
   const ran = new Set(packages.map(({ name }) => name));
   const complete = !options.modes;
-  const done = [...list.expected, ...list.growth].filter(
+  const done = [...list.expected, ...list.growth, ...list.skipped].filter(
     (rule) => complete && !used.has(rule) && rule.packages?.some((name) => ran.has(name)),
   );
   for (const { packages: names, reason } of done) {
     console.log(`FAIL "${reason}" (${names}) is right now: remove it from compare-packages.json`);
   }
-  return worse === 0 && grown === 0 && done.length === 0;
+  return worse === 0 && grown === 0 && unknown === 0 && done.length === 0;
+}
+
+/** What Node cannot load has nothing to compare with. Returns how much of it has no known reason. */
+function reportSkipped(packages, nodes, known, used) {
+  let compared = 0;
+  let unknown = 0;
+  const lines = [];
+  for (const { name } of packages) {
+    const without = KINDS.filter((kind) => references(nodes, name, kind).length === 0);
+    if (without.length < KINDS.length) compared++;
+    for (const kind of without) {
+      const rule = findRule(known, '', name, kind, {});
+      if (rule) used.add(rule);
+      else unknown++;
+      const reason = rule?.reason ?? nodes[0][`${name}|${kind}`]?.error ?? 'no result';
+      lines.push(`${rule ? 'ok  ' : 'FAIL'} ${name}, ${kind}: not compared, because ${reason}`);
+    }
+  }
+  const builds = packages.length * KINDS.length - lines.length;
+  console.log(
+    `\nCompared ${compared} of ${packages.length} packages, ${builds * MODES.length} builds for each version`,
+  );
+  for (const line of lines) console.log(line);
+  return unknown;
 }
 
 /** Compares the sizes of what is right in both versions. Returns how many forms grew too much. */

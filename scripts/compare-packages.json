@@ -171,6 +171,22 @@
       "kinds": ["static", "dynamic"],
       "message": "default is function",
       "reason": "Has a file for ES modules that Node does not take."
+    },
+    {
+      "packages": ["react-dom/server"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "renderToPipeableStream is missing",
+      "reason": "Its file for browsers has no streams of Node."
+    },
+    {
+      "packages": ["process"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "_debugEnd is missing",
+      "reason": "Its file for browsers has only a part of the names."
     }
   ],
   "growth": [
@@ -180,6 +196,13 @@
         "splitting": true
       },
       "reason": "0.1.10 loses its tables."
+    }
+  ],
+  "skipped": [
+    {
+      "packages": ["buffer", "events", "process", "util"],
+      "kinds": ["static", "dynamic"],
+      "reason": "an import in Node cannot load a folder, and without the slash Node takes its own module"
     }
   ]
 }

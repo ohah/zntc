@@ -172,6 +172,7 @@ bun run smoke.ts -- --keep-output               # 산출물 보존 (디버깅)
 ```bash
 # release 빌드가 빠르다. zntc.node 와 dist 를 먼저 만든다
 zig build napi -Doptimize=ReleaseFast && cp zig-out/lib/zntc.node packages/core/ && bun run --cwd packages/core build:js
+bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 비교할 패키지 (약 310MB)
 
 node scripts/compare-packages.mjs                                        # 마지막으로 배포된 버전과 비교
 node scripts/compare-packages.mjs --only react,axios --modes browser+esm # 몇 개만
@@ -181,7 +182,10 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
 
 - `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
   번들한다. `splitting`, `minify`, es5도 포함해 버전마다 약 7,000번이다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
-- 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다.
+- 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다. 출력은 `node_modules`가 보이지 않는
+  폴더에서 실행하므로, 번들에 들어가지 않은 패키지가 있으면 실패한다.
+- Node가 불러오지 못하는 것은 비교하지 않고 이유와 함께 따로 적는다. 이유가 json의 `skipped`에 없으면 `FAIL`이다. 마지막에 실제로
+  비교한 패키지와 빌드 수를 적는다.
 - 방식마다 한 줄을 쓴다. `FAIL`은 이전 버전에서 되던 것이 지금 안 된다는 뜻이고 종료 코드가 1이다. 두 버전에서 모두 틀린 것까지 보려면
   `--details`를 붙인다. `--json <파일>`로 결과를 저장하면 `--from <파일>`로 다시 볼 수 있다.
 - 두 버전에서 모두 맞는 것은 크기도 비교한다. 불러오는 방법과 출력 방식마다 합계를 내고, `--max-growth`(기본 2%)보다 커지면 `FAIL`이다.
@@ -190,7 +194,8 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
   `--against-addon <파일>`로, 지금 버전은 `--core`와 `--addon`으로 고른다.
 - 실패가 당연한 것은 json의 `expected`에 이유와 함께 적는다 (예: IIFE는 Node 모듈을 import할 수 없다). 고쳐져서 더 이상 실패하지 않으면
   지우라고 알리고 종료 코드가 1이다.
-- 새 패키지는 `packages`에 이름을 넣으면 된다. 저장소 어딘가에 설치돼 있어야 한다.
+- 패키지 버전은 `scripts/compare-packages/package.json`과 `bun.lock`에 고정돼 있다. 설치된 버전이 다르면 시작하지 않는다. 새 패키지는
+  그 폴더에서 `bun add --exact <이름>`으로 넣고 json의 `packages`에 이름을 적는다.
 
 ## iOS 시뮬레이터 스모크
 
