@@ -66,7 +66,8 @@ const Session = struct {
             const code = for (expected.module_dev_codes.?) |candidate| {
                 if (std.mem.eql(u8, candidate.id, update.id)) break candidate.code;
             } else return error.UnknownUpdatedModule;
-            try std.testing.expectEqualStrings(code, update.code);
+            // The last one also tells who imports the changed modules.
+            try std.testing.expect(std.mem.startsWith(u8, update.code, code));
         }
         try std.testing.expect(found);
         self.ib.settle(result, true);

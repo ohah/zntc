@@ -2728,7 +2728,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           }
           // Before the result itself: a client that swaps a stylesheet also closes
           // the overlay, which must stay open for the errors reported below.
-          if (css?.hrefs.length && !css.linksChanged && !event.graphChanged) {
+          if (css?.hrefs.length && !css.linksChanged && (!event.graphChanged || event.updates)) {
             for (const href of css.hrefs) {
               hmr.broadcast({ type: web.HMR_MSG.CssUpdate, href, timestamp: Date.now() });
             }
@@ -2748,7 +2748,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // as a change of the module graph. An open page has no link to swap.
           const outcome = web.broadcastRebuildEvent(
             hmr,
-            css?.linksChanged ? { ...annotated, graphChanged: true } : annotated,
+            css?.linksChanged
+              ? { ...annotated, graphChanged: true, updates: undefined }
+              : annotated,
           );
           // #4079: lazy(splitting) dev 는 분할 청크가 dev HMR 모듈 레지스트리에 없어 module-level
           // HMR 이 불가하다(dev init lowering 이 production init 로 fallback). 그래서 lazy 청크
@@ -3010,6 +3012,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // the page is prepared again. Stays set until that succeeds, so an edit that
     // arrived together with a failing one is not lost.
     let pageStale = false;
+    /** Whether the stale page can already have used one of the files that changed. */
+    let pageUsedIt = false;
 
     // The entry changes with the HTML's script, and when the app starts or stops
     // needing a private copy (its first Sass file, a new PostCSS config). A running
@@ -3064,6 +3068,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     async function runFullPipeline(dirtyPaths) {
       const prepared = await appDev.prepare(dirtyPaths);
       pageStale = false;
+      pageUsedIt = false;
       if (await followAppEntry(prepared)) return;
       const bundleResult = await runBundle(opts, config, web.blameOriginals);
       if (bundleResult.errors.length > 0) {
@@ -3097,6 +3102,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           const styles = paths.filter((p) => appDev.isCssLikeChange(p));
           const pageFiles = paths.filter((p) => appDev.affectsPage(p));
           if (pageFiles.length > 0) pageStale = true;
+          if (pageFiles.some((p) => !appDev.isNewFile(p))) pageUsedIt = true;
           if (styles.some((p) => !appDev.isCssOnlyChange(p) || appDev.isPostcssConfig(p))) {
             await rebuildAppDevFull(paths);
             continue;
@@ -3132,8 +3138,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
           }
           if (pageStale) {
             const prepared = await appDev.updatePage(pageFiles);
+            const reload = pageUsedIt;
             pageStale = false;
+            pageUsedIt = false;
             if (await followAppEntry(prepared)) continue;
+            // A new file is only published. If the app imports it, that arrives as an update.
+            if (!reload) continue;
             hmr?.clearError();
             hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
             if (opts.logLevel !== 'silent') console.error('[serve] file changed, full reload');

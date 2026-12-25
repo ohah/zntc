@@ -11,5 +11,6 @@ import './dev-hmr/page-updates';
 import './dev-hmr/external-inputs';
 import './dev-hmr/new-css-import';
 import './dev-hmr/missing-files';
+import './dev-hmr/new-files';
 import './dev-hmr/sourcemap-endpoint';
 import './dev-hmr/comprehensive-e2e';

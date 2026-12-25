@@ -26,6 +26,8 @@ pub const ModuleDevCode = struct {
     /// watch 는 changed=true 만 HMR update 로 올려 변경 안 된 모듈의 phantom update 를 막는다.
     /// 기본 true — initial 빌드/전체 방출(splitting 등 비-게이트 경로) 과 하위호환.
     changed: bool = true,
+    /// The module in the graph of the same build.
+    module: ModuleIndex = .none,
 
     /// 각 항목의 소유 메모리만 해제 (백킹 slice 는 호출자 소유 — 예: ArrayList).
     pub fn freeItems(codes: []const ModuleDevCode, allocator: std.mem.Allocator) void {

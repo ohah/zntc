@@ -1567,6 +1567,10 @@ export interface WatchRebuildEvent {
    */
   errors?: WatchErrorEntry[];
   changed?: string[];
+  /**
+   * Modules were added or dropped, or the app has to start over for another reason. With
+   * `updates`, those are enough to catch up. Without them, load the whole output again.
+   */
   graphChanged?: boolean;
   updates?: Array<{
     id: string;

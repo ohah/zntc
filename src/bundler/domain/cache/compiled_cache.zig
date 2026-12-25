@@ -471,9 +471,13 @@ pub const CompiledOutputCache = struct {
     /// 비교해 다르면(드묾) fast-path 전역 off → 전 모듈 full source-hash(stale 방지).
     last_options_hash: u64 = 0,
 
+    /// The number of the current build, for `dropUnused`.
+    build: u64 = 0,
+
     pub const Entry = struct {
         input_hash: u64,
         compiled: CompiledModule,
+        last_used: u64,
     };
 
     pub fn init(allocator: std.mem.Allocator) CompiledOutputCache {
@@ -520,6 +524,7 @@ pub const CompiledOutputCache = struct {
             return null;
         }
         self.hits += 1;
+        ptr.last_used = self.build;
         return &ptr.compiled;
     }
 
@@ -528,7 +533,21 @@ pub const CompiledOutputCache = struct {
     /// input_hash 가 자기 자신과 일치(tryHit 자기 hit 과 동치). caller 가 input_hashes[i] 에
     /// ent.input_hash 를 그대로 재사용해 Phase 2.5 put 정합 유지.
     pub fn peekEntry(self: *CompiledOutputCache, path: []const u8) ?*const Entry {
-        return self.entries.getPtr(path);
+        const entry = self.entries.getPtr(path) orelse return null;
+        entry.last_used = self.build;
+        return entry;
+    }
+
+    /// Forget the modules that the last build did not have. One that comes back is emitted again,
+    /// so that its code can be sent.
+    pub fn dropUnused(self: *CompiledOutputCache) !void {
+        var unused: std.ArrayList([]const u8) = .empty;
+        defer unused.deinit(self.allocator);
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.last_used != self.build) try unused.append(self.allocator, entry.key_ptr.*);
+        }
+        for (unused.items) |path| self.invalidate(path);
     }
 
     /// emit 결과를 cache 에 저장. `compiled` 의 slice 들은 cache allocator 로 dupe.
@@ -544,13 +563,13 @@ pub const CompiledOutputCache = struct {
 
         if (self.entries.getPtr(path)) |existing| {
             existing.compiled.deinit(self.allocator);
-            existing.* = .{ .input_hash = input_hash, .compiled = owned };
+            existing.* = .{ .input_hash = input_hash, .compiled = owned, .last_used = self.build };
             return;
         }
 
         const owned_key = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(owned_key);
-        try self.entries.put(self.allocator, owned_key, .{ .input_hash = input_hash, .compiled = owned });
+        try self.entries.put(self.allocator, owned_key, .{ .input_hash = input_hash, .compiled = owned, .last_used = self.build });
     }
 
     /// 디버그 로그에 hit/miss stats 출력 + 카운터 리셋. `ZNTC_DEBUG=compiled_cache`

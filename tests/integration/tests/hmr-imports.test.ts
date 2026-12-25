@@ -65,8 +65,14 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
 
   return {
     show: () => runInContext('show()', page) as string,
-    /** Saves a file, applies the update and returns what went wrong. */
-    async edit(name: string, text: string) {
+    write: (name: string, text: string) => writeFileSync(join(dir, name), text),
+    /** As if the page had been loaded while nothing imported the file. */
+    forget: (id: string) => runInContext(`delete __zntc_modules['${id}']`, page),
+    /**
+     * Saves a file, applies the update and returns what went wrong. The modules in `accept` take
+     * their own updates, as React components do whenever they run. Without it all of them do.
+     */
+    async edit(name: string, text: string, { otherModules = false, accept = [] as string[] } = {}) {
       problems.length = 0;
       next = Promise.withResolvers();
       writeFileSync(join(dir, name), text);
@@ -74,11 +80,16 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
       expect([event.success, event.errors ?? [], event.graphChanged ?? false]).toEqual([
         true,
         [],
-        false,
+        otherModules,
       ]);
       page.updates = event.updates;
-      // Every module takes its own updates, as React components do whenever they run.
-      runInContext('for (var id in __zntc_modules) __zntc_make_hot(id).accept()', page);
+      page.accept = accept;
+      runInContext(
+        `for (var id in __zntc_modules)
+          if (!accept.length || accept.some(function (name) { return id.endsWith(name); }))
+            __zntc_make_hot(id).accept()`,
+        page,
+      );
       runInContext('__zntc_apply_update(updates)', page);
       return [...problems];
     },
@@ -194,5 +205,54 @@ describe.each([
     expect(await app.edit('header.js', header)).toEqual([]);
     expect(await app.edit('screen.js', files['screen.js'].replace('v1', 'v2'))).toEqual([]);
     expect(app.show()).toBe('v2 header title default row row');
+  }, 30000);
+
+  test('new and dropped files do not start the app over', async () => {
+    const runs = (name: string) => `globalThis.ran = (globalThis.ran || '') + ' ${name}';`;
+    /** Shows what it imports, the state of a file nobody saves, and which modules ran since. */
+    const screen = (version: string, use = "''", code = '') => `${code}
+      import { add, label } from './state'; ${runs('screen')}
+      globalThis.show = () => {
+        const seen = ['${version}', label, add(), ${use}].join();
+        // React Native runs a file when something of it is used first.
+        const ran = globalThis.ran.split(' ').sort().join(' ');
+        globalThis.ran = '';
+        return seen + ran;
+      };`;
+    // The new file declares names that are taken already.
+    const extra = (text: string) =>
+      `const label = '${text}'; export { label }; export const add = 1; ${runs('extra')}`;
+    const files = {
+      'main.js': `import './screen'; ${runs('main')}`,
+      'state.js': `export const label = 'state'; let count = 0; export const add = () => ++count;
+        ${runs('state')}`,
+      'screen.js': screen('v1'),
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('v1,state,1, main screen state');
+    const added = { otherModules: true, accept: ['screen.js'] };
+    const saved = { accept: ['screen.js'] };
+
+    app.write('extra.js', extra('extra'));
+    const withExtra = "import { label as extra } from './extra';";
+    expect(await app.edit('screen.js', screen('v2', 'extra', withExtra), added)).toEqual([]);
+    expect(app.show()).toBe('v2,state,2,extra extra screen');
+    // From now on it is a file like any other.
+    expect(await app.edit('extra.js', extra('again'), saved)).toEqual([]);
+    expect(app.show()).toBe('v2,state,3,again extra screen');
+
+    // The first CommonJS file of the app.
+    app.write('old.cjs', `exports.word = 'old'; ${runs('old')}`);
+    const withOld = `${withExtra} import old, { word } from './old.cjs'; export * from './old.cjs';`;
+    const useOld = '[extra, old.word, word]';
+    expect(await app.edit('screen.js', screen('v3', useOld, withOld), added)).toEqual([]);
+    expect(app.show()).toBe('v3,state,4,again,old,old old screen');
+
+    // Files that nobody imports any more, and one that comes back.
+    expect(await app.edit('screen.js', screen('v4'), added)).toEqual([]);
+    expect(app.show()).toBe('v4,state,5, screen');
+    app.forget('extra.js');
+    expect(await app.edit('screen.js', screen('v5', 'extra', withExtra), added)).toEqual([]);
+    expect(app.show()).toBe('v5,state,6,again extra screen');
   }, 30000);
 });

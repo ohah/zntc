@@ -32,7 +32,7 @@ export interface RebuildEventLike {
  * 한 번의 rebuild event 를 적절한 HMR 메시지 sequence 로 변환해 broadcast.
  *
  * - `success=false` → `reportError`
- * - `graphChanged=true` → `clearError` + `FullReload`
+ * - `graphChanged=true`, `updates` 없음 → `clearError` + `FullReload`
  * - `updates` 있음 → `clearError` + `UpdateStart` → `Update(modules)` → `UpdateDone`
  * - 그 외 (code 변경 없음) → `clearError` 만 호출 (#3799 — success 한 rebuild 라 이전 error
  *   latch 도 자동 해제. 사용자가 syntax error 를 whitespace-only edit 등으로 fix 했을 때
@@ -57,7 +57,8 @@ export function broadcastRebuildEvent(
   if (event.errors && event.errors.length > 0) {
     hmr.reportError(event.errors);
   }
-  if (event.graphChanged) {
+  // With updates, they already contain the modules that were added.
+  if (event.graphChanged && !event.updates?.length) {
     // errors 가 있다면 reportError 가 latch — clearError 호출 안 함 (overlay 유지).
     if (!event.errors || event.errors.length === 0) hmr.clearError();
     hmr.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import type { WatchHandle, WatchRebuildEvent } from '@zntc/core';
 
@@ -329,13 +329,13 @@ describe('createPlatformState — onReady/onRebuild 콜백 (Finding #7)', () => 
     }
   }, 10000);
 
-  test('dev graphChanged 는 reload callback 전 풀 bundle 을 갱신', async () => {
+  test('dev 에서 새 import 는 update 로 가고, 풀 bundle 은 필요할 때 갱신', async () => {
     const opts = buildRnDevServerOptions({
       bundle: { entry: entryPath, projectRoot: dir, rnPlatform: 'ios', dev: true },
     });
     const { promise: rebuildP, resolve: rebuildDone } = Promise.withResolvers<{
       state: PlatformState;
-      event: { success: boolean; graphChanged?: boolean };
+      event: WatchRebuildEvent;
     }>();
     const registry = createPlatformStateRegistry(opts, {
       onRebuild(state, event) {
@@ -355,7 +355,9 @@ describe('createPlatformState — onReady/onRebuild 콜백 (Finding #7)', () => 
       const { state, event } = await rebuildP;
       expect(event.success).toBe(true);
       expect(event.graphChanged).toBe(true);
-      expect(state.bundleStale).toBe(false);
+      expect(event.updates?.map(({ id }) => basename(id)).sort()).toEqual(['index.ts', 'util.ts']);
+      expect(state.bundleStale).toBe(true);
+      await state.refreshBundle();
       expect(state.bundle).toContain('graph-second');
     } finally {
       await registry.stopAll();

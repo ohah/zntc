@@ -395,7 +395,7 @@ Key fields on `WatchRebuildEvent`:
 | `success` | `boolean` | Whether the rebuild succeeded. |
 | `error` | `string?` | The fatal diagnostic message on failure. |
 | `changed` | `string[]?` | Absolute paths of files that triggered this rebuild. **It is `changed`, not `changedFiles`.** |
-| `graphChanged` | `boolean?` | Whether the module graph topology changed. |
+| `graphChanged` | `boolean?` | Whether modules were added or dropped, or the app has to start over for another reason. If `updates` comes with it, applying those is enough. Without `updates`, load the whole output again. |
 | `updates` | `Array<{ id, code, map? }>?` | HMR delta. `map` is the per-module standalone sourcemap V3 JSON (when sourcemap is enabled). |
 | `bytes` | `number?` | Output byte count. |
 | `reparsedModules` | `number?` | Modules that missed the cache and were re-parsed (not exposed for full builds). |

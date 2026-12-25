@@ -24,6 +24,8 @@ export interface DevApp {
   waitFor(path: string, text: string): Promise<string>;
   /** Edit until a matching message arrives. `attempt` keeps retries distinct. */
   edit(change: (attempt: number) => void, type: string): Promise<HmrMessage | undefined>;
+  /** The types of all messages of such an edit, up to the matching one. */
+  editTypes(change: (attempt: number) => void, type: string): Promise<string[]>;
 }
 
 /**
@@ -69,6 +71,10 @@ export async function withDevApp(
       },
       async edit(change, type) {
         return (await waitForHmrBroadcast(port, change, (m) => m.type === type)).result;
+      },
+      async editTypes(change, type) {
+        const { received } = await waitForHmrBroadcast(port, change, (m) => m.type === type);
+        return received.map((message) => message.type);
       },
     });
   } finally {

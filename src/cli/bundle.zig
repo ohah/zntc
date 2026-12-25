@@ -285,8 +285,9 @@ pub const Watch = struct {
                 try w.writeByte('}');
             }
             try w.writeByte(']');
+            if (round.delivery.other_modules) try w.writeAll(",\"graph_changed\":true");
         } else {
-            // 모듈 집합 변경 (새 import 추가/삭제) → full reload
+            // updates 로 따라잡을 수 없는 변경 → full reload
             try w.writeAll(",\"graph_changed\":true");
         }
         try w.print(",\"bytes\":{d}}}\n", .{round.published.bytes});

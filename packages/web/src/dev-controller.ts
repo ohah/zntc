@@ -657,6 +657,11 @@ export interface AppDevController {
    * scripts it uses.
    */
   affectsPage(absPath: string): boolean;
+  /**
+   * Whether `absPath` was created while the server runs and the page does not name it. If the
+   * bundle imports it or a plugin reads it, the native watcher reports its changes.
+   */
+  isNewFile(absPath: string): boolean;
   /** Whether `absPath` is a Sass file, or a plain file one of them reads. */
   isSassInput(absPath: string): boolean;
   /** Inputs in use that a recursive watcher on `root` does not report. */
@@ -733,6 +738,7 @@ export function createAppDevController(
   let sourceInputs: string[] = [];
   let firstPrepare = true;
   const publicDir = resolvePublicDir(root, opts.publicDir);
+  const startedAt = Date.now();
   // Public files changed since they were last copied to the output directory.
   let publicStale = true;
   let publicFiles = new Set<string>();
@@ -1191,6 +1197,12 @@ export function createAppDevController(
       if (isExternal(absPath)) return pageInputs.has(absPath) && !outsideStyles.has(absPath);
       if (controller.isCssLikeChange(absPath)) return false;
       return pageInputs.has(absPath) || !/\.[cm]?[jt]sx?$/.test(absPath);
+    },
+    isNewFile(absPath) {
+      // A page can have asked in vain for a public file, or for one that its HTML names.
+      if (isPublicFile(absPath) || isExternal(absPath) || pageInputs.has(absPath)) return false;
+      const created = statSync(absPath, { throwIfNoEntry: false })?.birthtimeMs ?? 0;
+      return created > startedAt;
     },
     isSassInput(absPath) {
       if (sassReverseDep.has(toPrivate(absPath))) return true;

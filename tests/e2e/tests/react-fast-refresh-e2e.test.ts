@@ -133,6 +133,20 @@ test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
     await expect(page.getByTestId('ver')).toHaveText('COUNTER_V3', { timeout: 15000 });
     await expect(page.getByTestId('title')).toHaveText('TITLE_V2');
 
+    // 새 파일을 만들어 import 해도, 그 import 를 다시 지워도 상태가 남는다.
+    writeFileSync(
+      join(dir, 'src/Badge.tsx'),
+      'export const Badge = () => <span data-testid="badge">BADGE</span>;\n',
+    );
+    const withBadge = APP_V1.replace('<Title />', '<Title /><Badge />');
+    writeFileSync(join(dir, 'src/App.tsx'), `import { Badge } from './Badge';\n${withBadge}`);
+    await expect(page.getByTestId('badge')).toHaveText('BADGE', { timeout: 15000 });
+    await expect(page.getByTestId('count')).toHaveText('2');
+    writeFileSync(join(dir, 'src/App.tsx'), APP_V1.replace('COUNTER_V1', 'COUNTER_V5'));
+    await expect(page.getByTestId('ver')).toHaveText('COUNTER_V5', { timeout: 15000 });
+    await expect(page.getByTestId('badge')).not.toBeAttached();
+    await expect(page.getByTestId('count')).toHaveText('2');
+
     // 오타를 저장했다가 고쳐도 상태가 남는다.
     writeFileSync(join(dir, 'src/App.tsx'), `${APP_V1}\nconst broken = ;\n`);
     await expect(page.locator('#zntc-error-overlay')).toBeAttached({ timeout: 15000 });

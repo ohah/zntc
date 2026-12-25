@@ -146,6 +146,7 @@ test {
     // dev 를 직접 reference 안 하면 test reachability 안 잡힘.
     _ = @import("domain/emission/dev.zig");
     _ = @import("domain/emission/dead_store.zig"); // exact export SID guards DSE liveness
+    _ = @import("domain/emission/hot_importers.zig");
     _ = @import("domain/emission/entry_exports.zig"); // public wrapped-entry writer regressions
     _ = @import("domain/emission/chunks.zig"); // inline test (rewriteImportSpecifier 등)
     _ = @import("domain/tree_shaking/cjs_patterns.zig"); // inline retained-graph fallback regressions

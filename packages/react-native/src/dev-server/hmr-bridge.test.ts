@@ -94,6 +94,18 @@ describe('createHmrBridge — onRebuild', () => {
     expect(recorded.map((m) => m.type)).toEqual(['hmr:reload']);
   });
 
+  test('graphChanged=true with updates sends them: they contain the new modules', () => {
+    const bridge = createHmrBridge({ path: '/hot', silent: true });
+    const recorded = recordMessages(bridge.adapter);
+    const updates = [{ id: 'src/new.ts', code: 'new' }] as never;
+    bridge.callbacks.onRebuild!(fakeState(), rebuild({ graphChanged: true, updates }));
+    expect(recorded.map((m) => m.type)).toEqual([
+      'hmr:update-start',
+      'hmr:update',
+      'hmr:update-done',
+    ]);
+  });
+
   test('updates 있음 → start/update/done sequence + sourceMappingURL annotation', () => {
     const bridge = createHmrBridge({ path: '/hot' });
     const recorded = recordMessages(bridge.adapter);

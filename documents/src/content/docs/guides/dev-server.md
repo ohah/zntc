@@ -395,7 +395,7 @@ watch({
 | `success` | `boolean` | rebuild 성공 여부. |
 | `error` | `string?` | 실패 시 fatal diagnostic message. |
 | `changed` | `string[]?` | 이번 rebuild 를 트리거한 파일 절대 경로. **`changedFiles` 아님 — `changed`.** |
-| `graphChanged` | `boolean?` | 모듈 그래프 토폴로지 변화 여부. |
+| `graphChanged` | `boolean?` | 모듈이 늘거나 줄었거나, 다른 이유로 처음부터 다시 읽어야 하는지. `updates` 가 함께 오면 그것만 적용해도 되고, 없으면 출력 전체를 다시 읽어야 합니다. |
 | `updates` | `Array<{ id, code, map? }>?` | HMR delta. `map` 은 모듈별 standalone sourcemap V3 JSON (sourcemap 활성 시). |
 | `bytes` | `number?` | 출력 바이트 수. |
 | `reparsedModules` | `number?` | 캐시 미스로 재파싱된 모듈 수 (전체 빌드에선 미노출). |

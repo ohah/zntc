@@ -949,7 +949,7 @@ const NodeHost = struct {
         const ok = report.ok() and round.failure == null;
         event.* = .{
             .success = ok,
-            .graph_changed = report.ok() and round.delivery.full,
+            .graph_changed = report.ok() and (round.delivery.full or round.delivery.other_modules),
             .error_msg = if (report.blocked) error_report.text(native_alloc, result) catch null else null,
             .output_error = report.failure orelse round.failure,
             .bytes = report.bytes,

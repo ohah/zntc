@@ -207,7 +207,7 @@ export function createPlatformState(
       // rebuild 마다 cache invalidate — 다음 요청 시 lazy getter 가 swap fetch.
       state.sourceMapCache = null;
       if (platformBundle.dev) {
-        if (event.graphChanged) {
+        if (event.graphChanged && !event.updates?.length) {
           refresher.markStale();
           return state.refreshBundle().then(() => {
             if (state.buildError) {

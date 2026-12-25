@@ -165,6 +165,18 @@ describe('broadcastRebuildEvent', () => {
     ]);
   });
 
+  test('graphChanged=true with updates sends them: they contain the new modules', () => {
+    const { ch, client } = attach();
+    const updates = [{ id: '/src/new.ts', code: 'new' }];
+    expect(broadcastRebuildEvent(ch, { success: true, graphChanged: true, updates })).toBe(
+      'update',
+    );
+    expect(parsed(client)[1]).toMatchObject({ type: HMR_MSG.Update, modules: updates });
+    expect(broadcastRebuildEvent(ch, { success: true, graphChanged: true, updates: [] })).toBe(
+      'full-reload',
+    );
+  });
+
   test('updates 비어있음 + graphChanged=false → noop (broadcast 0건)', () => {
     const { ch, client } = attach();
     const outcome = broadcastRebuildEvent(ch, { success: true, updates: [] });
@@ -194,18 +206,6 @@ describe('broadcastRebuildEvent', () => {
     ch.addBunClient(fresh);
     const freshTypes = fresh.received.map((t) => JSON.parse(t).type);
     expect(freshTypes).toEqual([HMR_MSG.Connected]);
-  });
-
-  test('graphChanged=true 이면 updates 있어도 FullReload 만 (분기 mutually exclusive)', () => {
-    const { ch, client } = attach();
-    const event: RebuildEventLike = {
-      success: true,
-      graphChanged: true,
-      updates: [{ id: '/src/a.ts', code: 'x' }],
-    };
-    const outcome = broadcastRebuildEvent(ch, event);
-    expect(outcome).toBe('full-reload');
-    expect(parsed(client).map((m) => m.type)).toEqual([HMR_MSG.FullReload]);
   });
 
   test('update 메시지의 modules 는 id/code 만 — sourcemap 등 extra field 누락', () => {

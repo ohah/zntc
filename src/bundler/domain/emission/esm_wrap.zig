@@ -1007,6 +1007,11 @@ pub fn emitEsmWrappedModule(
                 const src_mod = l.graph.getModule(src_idx) orelse continue;
                 if (src_mod.wrap_kind != .cjs) continue;
                 const copy_props = esm_interop_names.get(.copy_props);
+                // An update may bring this CommonJS module as well, so it waits for all of them.
+                if (options.useDevModuleRegistry()) {
+                    try wrapped.appendSlice(allocator, hmr_names.make_hot);
+                    try wrapped.appendSlice(allocator, ".link(function(){");
+                }
                 try wrapped.appendSlice(allocator, copy_props);
                 try wrapped.appendSlice(allocator, "(");
                 try wrapped.appendSlice(allocator, exports_name);
@@ -1015,7 +1020,7 @@ pub fn emitEsmWrappedModule(
                     try wrapped.appendSlice(allocator, hmr_names.modules);
                     try wrapped.appendSlice(allocator, "[\"");
                     try wrapped.appendSlice(allocator, src_mod.dev_id);
-                    try wrapped.appendSlice(allocator, "\"].fn());\n");
+                    try wrapped.appendSlice(allocator, "\"].fn());});\n");
                 } else {
                     const rv = try src_mod.allocRequireName(allocator, rename_tbl);
                     defer allocator.free(rv);

@@ -197,7 +197,7 @@ pub fn rebuildPage(session: *IncrementalBundler, io: std.Io, changed_files: ?*co
     return .{ .success = .{
         .paths = session.last_paths orelse &.{},
         .changed_modules = delivery.updates orelse &.{},
-        .graph_changed = delivery.full,
+        .graph_changed = delivery.full or delivery.other_modules,
         .profile_snapshot = snapshot,
     } };
 }

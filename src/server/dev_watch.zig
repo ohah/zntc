@@ -307,9 +307,9 @@ pub const DevWatch = struct {
         self.publishDone(round.result);
 
         if (round.delivery.full) {
-            // 그래프 구조 변경 → full-reload (새 import 추가 등)
+            // update 로 따라잡을 수 없는 변경 → full-reload (stylesheet, 설정, polyfill 등)
             server.ws_clients.broadcast(server.io, "{\"type\":\"full-reload\"}");
-            server.routineLog("  [hmr] graph changed, full-reload\n", .{});
+            server.routineLog("  [hmr] inputs changed, full-reload\n", .{});
         } else if (updates.len > 0) {
             // 변경 모듈만 HMR update
             server.ws_clients.broadcast(server.io, "{\"type\":\"update-start\"}");

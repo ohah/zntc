@@ -150,7 +150,8 @@ function publishRebuild(
     const ms =
       (event as unknown as { phaseDurations?: { total?: number } }).phaseDurations?.total ??
       Date.now() - state.lastRebuildTime;
-    if (event.graphChanged) {
+    // With updates, they already contain the modules that were added.
+    if (event.graphChanged && !event.updates?.length) {
       adapter.sendReload(accepts);
       if (!opts.silent) {
         logInfo(

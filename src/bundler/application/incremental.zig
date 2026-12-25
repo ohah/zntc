@@ -7,6 +7,7 @@ const BundleResult = @import("build.zig").BundleResult;
 const ResolveCache = @import("../domain/dependency/resolve_cache.zig").ResolveCache;
 const module_store = @import("../domain/graph/module_store.zig");
 const FileStat = @import("../ports/filesystem.zig").FileStat;
+const HotImporters = @import("../domain/emission/hot_importers.zig").HotImporters;
 const CompiledOutputCache = @import("../domain/cache/compiled_cache.zig").CompiledOutputCache;
 const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
 const PreservedRenames = @import("../domain/symbol/symbol.zig").PreservedRenames;
@@ -24,6 +25,8 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         module_cache: std.StringHashMapUnmanaged(CachedModule) = .empty,
         /// 마지막 번들의 모듈 경로 목록
         last_paths: ?[]const []const u8 = null,
+        /// The stylesheets among them.
+        last_styles: ?[]const []const u8 = null,
         /// 전체 재빌드가 필요한지 (첫 빌드 또는 그래프 변경)
         needs_full_rebuild: bool = true,
 
@@ -159,11 +162,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             }
             self.module_cache.clearRetainingCapacity();
 
-            if (self.last_paths) |paths| {
-                for (paths) |p| self.allocator.free(p);
-                self.allocator.free(paths);
-            }
-            self.last_paths = null;
+            self.forgetPaths();
         }
 
         pub const Request = struct {
@@ -311,9 +310,11 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
 
         /// How a consumer catches up with the last build.
         pub const Delivery = struct {
-            /// It has to start over: a first or repaired output, or another set of modules.
+            /// It has to start over: a first output, or one that updates cannot lead to.
             full: bool = true,
-            /// Modules to replace in place. Null without module codes, or with `full`.
+            /// Modules were added or dropped, and the updates account for them.
+            other_modules: bool = false,
+            /// Modules to replace or add in place. Null without module codes, or with `full`.
             updates: ?[]const BundleResult.ModuleDevCode = null,
 
             pub fn deinit(self: Delivery, allocator: std.mem.Allocator) void {
@@ -325,23 +326,29 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             /// Leave out modules only the emitter changed, for a client that reloads on every
             /// module nobody accepts.
             reparsed_only: bool = false,
-            /// Start over for any new or dropped input, a stylesheet for example, and not only
-            /// for modules.
+            /// Start over for a new or dropped input that is no module, a stylesheet for example.
             any_input: bool = false,
         };
 
         /// Compare a published result with what the consumer has. `settle` has to follow.
         pub fn deliver(self: *IncrementalBundler, result: *const BundleResult, policy: Policy) !Delivery {
             var full = self.start_over;
+            const modules = result.module_dev_codes;
+            const other_modules = if (modules) |codes| self.moduleSetChanged(codes) else false;
             if (policy.any_input) {
-                const changed = !self.pathSetsEqual(result.module_paths);
-                try self.updatePaths(result);
-                if (changed and !full) self.compiled_cache.clear();
-                full = full or changed;
+                const other_styles = !try samePaths(self.allocator, self.last_styles, result.css_module_paths);
+                const other_paths = !try samePaths(self.allocator, self.last_paths, result.module_paths);
+                try self.rememberPaths(result);
+                // A new module comes with new lookups.
+                const other_inputs = other_styles or (other_paths and !other_modules);
+                if (other_inputs and !full) self.compiled_cache.clear();
+                full = full or other_inputs;
             }
-            const codes = result.module_dev_codes orelse return .{ .full = full };
-            if (full or self.moduleSetChanged(codes)) return .{};
-            return .{ .full = false, .updates = try self.copyChanges(codes, if (policy.reparsed_only) result.reparsed_paths else null) };
+            const codes = modules orelse return .{ .full = full };
+            if (full or (other_modules and self.lostCode(codes))) return .{};
+            // New modules shift the names in files that nobody touched. Those still run as they are.
+            const reparsed = if (policy.reparsed_only or other_modules) result.reparsed_paths else null;
+            return .{ .full = false, .other_modules = other_modules, .updates = try self.copyChanges(codes, reparsed, result.hot_importers) };
         }
 
         /// Record whether the consumer got the output. `result` is its new baseline for
@@ -359,45 +366,60 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
 
         /// 빌드 결과의 모듈 경로 집합이 캐시와 동일한지 비교 (#951).
         /// 카운트만 비교하면 빌드 경로 차이로 false positive가 발생할 수 있다.
-        fn pathSetsEqual(self: *const IncrementalBundler, new_paths_opt: ?[]const []const u8) bool {
-            const old_paths = self.last_paths orelse return new_paths_opt == null;
-            const new_paths = new_paths_opt orelse return false;
-
-            if (old_paths.len != new_paths.len) return false;
-
-            // old_paths를 해시셋에 넣고 new_paths 전부가 존재하는지 확인
+        fn samePaths(allocator: std.mem.Allocator, old_opt: ?[]const []const u8, new_opt: ?[]const []const u8) !bool {
+            const old = old_opt orelse return new_opt == null;
+            const new = new_opt orelse return false;
+            if (old.len != new.len) return false;
             var set: std.StringHashMapUnmanaged(void) = .empty;
-            defer set.deinit(self.allocator);
-            set.ensureTotalCapacity(self.allocator, @intCast(old_paths.len)) catch return false;
-            for (old_paths) |p| {
-                set.putAssumeCapacity(p, {});
-            }
-            for (new_paths) |p| {
-                if (!set.contains(p)) return false;
-            }
+            defer set.deinit(allocator);
+            try set.ensureTotalCapacity(allocator, @intCast(old.len));
+            for (old) |p| set.putAssumeCapacity(p, {});
+            for (new) |p| if (!set.contains(p)) return false;
             return true;
         }
 
-        fn updatePaths(self: *IncrementalBundler, result: *const BundleResult) !void {
-            const paths = result.module_paths orelse &.{};
-            const copied = try self.allocator.alloc([]const u8, paths.len);
-            errdefer self.allocator.free(copied);
+        fn rememberPaths(self: *IncrementalBundler, result: *const BundleResult) !void {
+            const paths = if (result.module_paths) |paths| try dupePaths(self.allocator, paths) else null;
+            errdefer if (paths) |copy| freePaths(self.allocator, copy);
+            const styles = try dupePaths(self.allocator, result.css_module_paths);
+            self.forgetPaths();
+            self.last_paths = paths;
+            self.last_styles = styles;
+        }
+
+        fn forgetPaths(self: *IncrementalBundler) void {
+            if (self.last_paths) |paths| freePaths(self.allocator, paths);
+            if (self.last_styles) |paths| freePaths(self.allocator, paths);
+            self.last_paths = null;
+            self.last_styles = null;
+        }
+
+        fn dupePaths(allocator: std.mem.Allocator, paths: []const []const u8) ![]const []const u8 {
+            const copied = try allocator.alloc([]const u8, paths.len);
+            errdefer allocator.free(copied);
             var filled: usize = 0;
-            errdefer for (copied[0..filled]) |path| self.allocator.free(path);
+            errdefer for (copied[0..filled]) |path| allocator.free(path);
             for (paths, copied) |path, *copy| {
-                copy.* = try self.allocator.dupe(u8, path);
+                copy.* = try allocator.dupe(u8, path);
                 filled += 1;
             }
-            if (self.last_paths) |old| {
-                for (old) |path| self.allocator.free(path);
-                self.allocator.free(old);
-            }
-            self.last_paths = if (result.module_paths == null) null else copied;
+            return copied;
+        }
+
+        fn freePaths(allocator: std.mem.Allocator, paths: []const []const u8) void {
+            for (paths) |path| allocator.free(path);
+            allocator.free(paths);
         }
 
         fn moduleSetChanged(self: *const IncrementalBundler, codes: []const BundleResult.ModuleDevCode) bool {
             if (codes.len != self.module_cache.count()) return true;
             for (codes) |code| if (!self.module_cache.contains(code.id)) return true;
+            return false;
+        }
+
+        /// A module that comes back unchanged is a cache hit, and those carry no code.
+        fn lostCode(self: *const IncrementalBundler, codes: []const BundleResult.ModuleDevCode) bool {
+            for (codes) |code| if (!code.changed and !self.module_cache.contains(code.id)) return true;
             return false;
         }
 
@@ -412,6 +434,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self: *const IncrementalBundler,
             codes: []const BundleResult.ModuleDevCode,
             reparsed_paths: ?[]const []const u8,
+            hot_importers: ?HotImporters,
         ) ![]const BundleResult.ModuleDevCode {
             var reparsed: std.StringHashMapUnmanaged(void) = .empty;
             defer reparsed.deinit(self.allocator);
@@ -423,8 +446,11 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             var updates: std.ArrayList(BundleResult.ModuleDevCode) = .empty;
             defer updates.deinit(self.allocator);
             errdefer BundleResult.ModuleDevCode.freeItems(updates.items, self.allocator);
-            for (codes) |code| {
-                if (reparsed.count() > 0 and !reparsed.contains(code.id)) continue;
+            var positions: std.ArrayList(u32) = .empty;
+            defer positions.deinit(self.allocator);
+            for (codes, 0..) |code, position| {
+                const known = self.module_cache.contains(code.id);
+                if (known and reparsed.count() > 0 and !reparsed.contains(code.id)) continue;
                 if (!self.codeChanged(code)) continue;
                 const id = try self.allocator.dupe(u8, code.id);
                 errdefer self.allocator.free(id);
@@ -432,8 +458,18 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 errdefer self.allocator.free(bytes);
                 const map = if (code.map) |m| try self.allocator.dupe(u8, m) else null;
                 errdefer if (map) |m| self.allocator.free(m);
+                try positions.append(self.allocator, @intCast(position));
                 try updates.append(self.allocator, .{ .id = id, .code = bytes, .map = map });
             }
+            if (updates.items.len > 0) if (hot_importers) |importers| {
+                const statement = try importers.allocStatement(self.allocator, codes, positions.items);
+                defer self.allocator.free(statement);
+                // Behind the code, where it moves no line of the source map.
+                const last = &updates.items[updates.items.len - 1];
+                const joined = try std.mem.concat(self.allocator, u8, &.{ last.code, statement });
+                self.allocator.free(last.code);
+                last.code = joined;
+            };
             return updates.toOwnedSlice(self.allocator);
         }
 
@@ -454,6 +490,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                     self.allocator.free(old.id);
                     self.allocator.free(old.code);
                 }
+                try self.compiled_cache.dropUnused();
             }
             for (codes) |code| {
                 if (self.module_cache.getPtr(code.id)) |old| {
@@ -634,6 +671,59 @@ test "a repair updates what runs, unless other inputs changed as well" {
     }
 }
 
+test "added modules are sent, also one that comes back, and modules nobody touched are not" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // All of them declare the same name, so every new module shifts the names of the others.
+    try helpers.writeFile(tmp.dir, "a.js", "export const word = 'a';");
+    try helpers.writeFile(tmp.dir, "b.js", "export const word = 'b';");
+    try helpers.writeFile(tmp.dir, "page.css", "body { margin: 0 }");
+    const with_a = "import { word } from './a'; console.log(word);";
+    const with_b = "import { word } from './a'; import { word as b } from './b'; console.log(word, b);";
+    try helpers.writeFile(tmp.dir, "entry.js", with_a);
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    var session = Session.initWatch(t.allocator, .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .collect_module_codes = true,
+    }, .live);
+    defer session.deinit();
+    const Round = struct { entry: []const u8, full: bool = false, others: bool = true, sent: []const []const u8 = &.{} };
+    for ([_]Round{
+        .{ .entry = with_a, .full = true },
+        .{ .entry = with_b, .sent = &.{ "b.js", "entry.js" } },
+        .{ .entry = with_a, .sent = &.{"entry.js"} },
+        .{ .entry = with_b, .sent = &.{ "b.js", "entry.js" } },
+        .{ .entry = with_b ++ "// edit\nconsole.log(1);", .others = false, .sent = &.{"entry.js"} },
+        // A page has no link for its first stylesheet.
+        .{ .entry = "import './page.css';" ++ with_b, .full = true },
+        .{ .entry = "import './page.css';" ++ with_a, .sent = &.{"entry.js"} },
+    }) |round| {
+        try helpers.writeFile(tmp.dir, "entry.js", round.entry);
+        const result = try session.build(t.io, .{ .changed_paths = &.{entry} });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors());
+        const delivery = try session.deliver(&result, .{ .any_input = true });
+        defer delivery.deinit(t.allocator);
+        try t.expectEqual(round.full, delivery.full);
+        try t.expectEqual(round.others and !round.full, delivery.other_modules);
+        const updates = delivery.updates orelse &.{};
+        try t.expectEqual(round.sent.len, updates.len);
+        for (round.sent) |name| {
+            for (updates) |update| {
+                if (!std.mem.endsWith(u8, update.id, name)) continue;
+                try t.expect(update.code.len > 0);
+                break;
+            } else return error.MissingUpdate;
+        }
+        session.settle(&result, true);
+    }
+}
+
 test "published module baseline preserves cache hits and detects replacements with the same count" {
     const Session = @import("../composition.zig").incremental.IncrementalBundler;
     var session = Session.init(std.testing.allocator, .{ .entry_points = &.{} });
@@ -649,9 +739,10 @@ test "published module baseline preserves cache hits and detects replacements wi
     try std.testing.expect(session.codeChanged(.{ .id = "old", .code = "unpublished" }));
     try std.testing.expect(!session.codeChanged(old));
     const emitted: BundleResult.ModuleDevCode = .{ .id = "old", .code = "updated", .map = "{}" };
-    const updates = try session.copyChanges(&.{ emitted, replacement }, &.{"old"});
+    const updates = try session.copyChanges(&.{ emitted, replacement }, &.{"old"}, null);
     defer BundleResult.ModuleDevCode.freeAll(updates, std.testing.allocator);
-    try std.testing.expectEqual(1, updates.len);
+    // The new one is sent although it was not parsed again.
+    try std.testing.expectEqual(2, updates.len);
     try std.testing.expectEqualStrings("updated", updates[0].code);
     try std.testing.expectEqualStrings("{}", updates[0].map.?);
     try session.storeOutput(&.{replacement});

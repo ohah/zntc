@@ -3941,13 +3941,11 @@ fn emitChunksWithoutFacades(
                     defer update_imports.deinit(allocator);
                     const imports = try update_imports.declare(allocator, linker, m, code, hmr_runtime_names);
                     defer allocator.free(imports);
-                    const importers = try parent.hotImporters(allocator, graph, m, options.root_dir, hmr_runtime_names, false);
-                    defer allocator.free(importers);
-                    const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, importers, options.sourcemap.enable, hmr_runtime_names);
+                    const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_runtime_names);
                     errdefer allocator.free(hmr_code);
                     const id_dup = try allocator.dupe(u8, mod_id);
                     errdefer allocator.free(id_dup);
-                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code });
+                    try chunk_dev_codes.append(allocator, .{ .id = id_dup, .code = hmr_code, .module = m.index });
                 }
             }
             batch_start = batch_end;

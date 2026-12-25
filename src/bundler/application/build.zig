@@ -23,6 +23,7 @@ const BundlerDiagnostic = types.BundlerDiagnostic;
 const ModuleIndex = types.ModuleIndex;
 const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
 const EmitStore = @import("../domain/emission/emit_store.zig").EmitStore;
+const HotImporters = @import("../domain/emission/hot_importers.zig").HotImporters;
 const ResolveCache = @import("../domain/dependency/resolve_cache.zig").ResolveCache;
 const Platform = @import("../domain/dependency/resolve_cache.zig").Platform;
 const emitter = @import("../domain/emission/emitter.zig");
@@ -168,6 +169,8 @@ pub const BundleResult = struct {
     /// dev mode: JS 모듈별 __zntc_register(...) 코드. HMR 모듈 단위 업데이트용.
     /// id로 매칭 (module_paths와 인덱스 대응 아님). allocator 소유.
     module_dev_codes: ?[]const ModuleDevCode = null,
+    /// Their importers. Null without module codes.
+    hot_importers: ?HotImporters = null,
     /// asset 파일 출력 (file/copy 로더). allocator 소유.
     /// JS 청크와 별도로 출력 디렉토리에 복사해야 하는 파일들.
     asset_outputs: ?[]OutputFile = null,
@@ -270,6 +273,7 @@ pub const BundleResult = struct {
         if (self.module_dev_codes) |codes| {
             ModuleDevCode.freeAll(codes, allocator);
         }
+        if (self.hot_importers) |importers| importers.deinit(allocator);
         if (self.asset_outputs) |outs| {
             for (outs) |o| {
                 allocator.free(o.path);
@@ -2438,6 +2442,8 @@ pub fn Build(comptime Host: type) type {
 
                 // 6. Dev mode: per-module codes (동일 타입이므로 변환 불필요)
                 const module_dev_codes = module_dev_codes_from_emit;
+                const hot_importers = if (module_dev_codes) |codes| try HotImporters.init(self.allocator, graph, codes) else null;
+                errdefer if (hot_importers) |importers| importers.deinit(self.allocator);
 
                 // 7. Metafile JSON 생성 (--metafile / --analyze)
                 var metafile_scope = profile.begin(.emit_metafile);
@@ -2753,6 +2759,7 @@ pub fn Build(comptime Host: type) type {
                     .missing_inputs = inputs.missing_inputs,
                     .lazy_seed_paths = lazy_seed_paths,
                     .module_dev_codes = module_dev_codes,
+                    .hot_importers = hot_importers,
                     .asset_outputs = final_asset_outputs,
                     .rn_asset_metadata = rn_asset_metadata_out,
                     .metafile_json = metafile_json,

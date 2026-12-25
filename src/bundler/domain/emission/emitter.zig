@@ -1187,6 +1187,7 @@ pub fn emitWithTreeShaking(
         // 재사용해 eMod O(N) 해시를 제거한다. 가드: options_hash 가 직전과 같을 때만(options 변동 시
         // 전 모듈 full hash). fast-path 비활성/peek-miss/dupe 실패면 종전 computeInputHash 로 fall-through.
         const fast_path = graph.changed_emit_paths != null and options_hash == cache.last_options_hash;
+        cache.build += 1;
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
             if (m.mtime == 0) {
@@ -1219,9 +1220,6 @@ pub fn emitWithTreeShaking(
         }
         cache.last_options_hash = options_hash; // 다음 빌드 fast-path 가드용
     }
-
-    // Updates are made for every build. A first one, or a large one, is loaded as a whole.
-    const few_changes = std.mem.count(bool, hit_mask, &.{false}) <= 64;
 
     if (linker) |l| {
         @constCast(l).use_shared_ns_preamble = true;
@@ -1526,6 +1524,7 @@ pub fn emitWithTreeShaking(
                     .id = try allocator.dupe(u8, mod_id),
                     .code = try allocator.dupe(u8, ""),
                     .changed = false,
+                    .module = m.index,
                 });
                 continue;
             }
@@ -1534,9 +1533,7 @@ pub fn emitWithTreeShaking(
             const hmr_names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
             const imports = try update_imports.declare(allocator, linker, m, code, hmr_names);
             defer allocator.free(imports);
-            const importers = try hotImporters(allocator, graph, m, options.root_dir, hmr_names, few_changes);
-            defer allocator.free(importers);
-            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, importers, options.sourcemap.enable, hmr_names);
+            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_names);
 
             // 모듈별 standalone sourcemap (Issue #1248): HMR 클라이언트가 전체 번들
             // sourcemap을 재처리하지 않고 변경 모듈만 매핑할 수 있게 한다.
@@ -1579,6 +1576,7 @@ pub fn emitWithTreeShaking(
                 .map = module_map,
                 .sm_builder = module_sm_builder,
                 .changed = true,
+                .module = m.index,
             });
         }
     }
@@ -1944,6 +1942,10 @@ pub const UpdateImports = struct {
         // Split chunks read the exports objects from the registry itself.
         if (linked.code_splitting) return out.toOwnedSlice();
         try self.fill(allocator, linked);
+        // The update may bring a module it reads, so the objects are looked up after all of them
+        // are registered.
+        var lookups: std.Io.Writer.Allocating = .init(allocator);
+        defer lookups.deinit();
         var declared: std.AutoHashMapUnmanaged(*const Module, void) = .empty;
         defer declared.deinit(allocator);
         var at: usize = 0;
@@ -1953,8 +1955,10 @@ pub const UpdateImports = struct {
             if (start > 0 and isNameByte(code[start - 1])) continue;
             const owner = self.by_name.get(code[start..at]) orelse continue;
             if (owner == module or (try declared.getOrPut(allocator, owner)).found_existing) continue;
-            try out.writer.print(",{s}={s}[\"{s}\"].exports", .{ code[start..at], hmr_names.modules, owner.dev_id });
+            try out.writer.print(",{s}", .{code[start..at]});
+            try lookups.writer.print("{s}={s}[\"{s}\"].exports;", .{ code[start..at], hmr_names.modules, owner.dev_id });
         }
+        if (declared.count() > 0) try out.writer.print(";{s}.link(function(){{{s}}})", .{ hmr_names.make_hot, lookups.written() });
         return out.toOwnedSlice();
     }
 
@@ -1995,44 +1999,6 @@ pub fn hotCall(allocator: std.mem.Allocator, options: *const EmitOptions, linker
     return out.written();
 }
 
-/// A statement for the update of `module` that tells the runtime who imports it and, with
-/// `whole_chain`, who imports those. Along these edges the runtime looks for modules that accept
-/// the change. A longer way than `max_hot_edges` is cut off, and the page loads again.
-pub fn hotImporters(
-    allocator: std.mem.Allocator,
-    graph: *const ModuleGraph,
-    module: *const Module,
-    root_dir: ?[]const u8,
-    hmr_names: rt_names.HmrRuntimeInternalNames,
-    whole_chain: bool,
-) ![]const u8 {
-    const max_hot_edges = 2000;
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    var chain: std.AutoArrayHashMapUnmanaged(ModuleIndex, void) = .empty;
-    defer chain.deinit(allocator);
-    try chain.put(allocator, module.index, {});
-    try w.print("Object.assign({s}.importers,{{", .{hmr_names.make_hot});
-    var next: usize = 0;
-    var edges: usize = 0;
-    while (next < chain.count() and edges < max_hot_edges) : (next += 1) {
-        const current = graph.getModule(chain.keys()[next]) orelse continue;
-        try std.json.Stringify.value(makeModuleId(current.path, root_dir), .{}, w);
-        try w.writeAll(":[");
-        for ([_][]const ModuleIndex{ current.importers.items, current.dynamic_importers.items }) |list| for (list) |index| {
-            const importer = graph.getModule(index) orelse continue;
-            try std.json.Stringify.value(makeModuleId(importer.path, root_dir), .{}, w);
-            try w.writeAll(",");
-            edges += 1;
-            if (whole_chain) try chain.put(allocator, index, {});
-        };
-        try w.writeAll("],");
-    }
-    try w.writeAll("});\n");
-    return out.toOwnedSlice();
-}
-
 /// dev HMR per-module code wrap: IIFE + 런타임 헬퍼 로컬 alias.
 /// `__zntc_apply_update` 가 eval 하는 단위. 단일 번들(emitWithTreeShaking)과
 /// split(chunks.emitChunks)이 *동일* 형식을 쓰도록 공유한다 (HMR client 호환).
@@ -2044,8 +2010,6 @@ pub fn wrapDevModuleCode(
     mod_id: []const u8,
     /// `UpdateImports.declare` for the module.
     imports: []const u8,
-    /// `hotImporters` of the module.
-    importers: []const u8,
     with_source_url: bool,
     hmr_names: rt_names.HmrRuntimeInternalNames,
 ) ![]const u8 {
@@ -2105,9 +2069,7 @@ pub fn wrapDevModuleCode(
         imports,
         ";\n",
         code,
-        "\n",
-        importers,
-        "})();\n",
+        "\n})();\n",
         source_url_buf,
     });
 }
