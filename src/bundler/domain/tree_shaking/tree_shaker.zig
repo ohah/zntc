@@ -1232,7 +1232,7 @@ pub const TreeShaker = struct {
                             has_invalid_export_identity = true;
                             break;
                         };
-                        try self.enqueueSymbolLiveStatements(@intCast(i), infos, sym_idx, reachable_stmts, &queue);
+                        try self.enqueueExportStatements(@intCast(i), infos, eb.exported_name, sym_idx, reachable_stmts, &queue);
                         // `import * as ns; export { ns }`: 밖에서 ns 의 어떤 이름을 읽을지 알 수 없다.
                         if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import)
                             try self.seedExport(@intCast(i), eb.exported_name, &queue, module_stmt_infos, reachable_stmts);
@@ -1347,7 +1347,8 @@ pub const TreeShaker = struct {
                     const needs_local_identity = eb.kind == .local or eb.symbol.semanticIndex() != null;
                     if (!needs_local_identity) continue;
                     const sym_idx = m.exportBindingLocalNodeSemanticIndex(eb) orelse continue;
-                    if (infos.declaredStmtBySymbol(sym_idx)) |stmt_idx| {
+                    const statement = if (std.mem.eql(u8, eb.exported_name, "default")) infos.default_name_stmt else null;
+                    if (statement orelse infos.declaredStmtBySymbol(sym_idx)) |stmt_idx| {
                         if (reachable_stmts[i] != null and reachable_stmts[i].?.isSet(stmt_idx)) {
                             try self.markExportUsed(@intCast(i), eb.exported_name);
                         }
@@ -1391,6 +1392,21 @@ pub const TreeShaker = struct {
                 }
             }
         }
+    }
+
+    /// The statements that the export `name` with the symbol `sym_idx` needs.
+    fn enqueueExportStatements(
+        self: *TreeShaker,
+        mod: u32,
+        infos: StmtInfos,
+        name: []const u8,
+        sym_idx: u32,
+        reachable: []?std.DynamicBitSet,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+    ) std.mem.Allocator.Error!void {
+        try self.enqueueSymbolLiveStatements(mod, infos, sym_idx, reachable, queue);
+        if (std.mem.eql(u8, name, "default")) if (infos.default_name_stmt) |statement|
+            try self.enqueue(mod, statement, reachable, queue);
     }
 
     fn enqueueSymbolLiveStatements(
@@ -1723,7 +1739,7 @@ pub const TreeShaker = struct {
             defer enqueue_scope.end();
 
             try self.seedSideEffectStmts(target_u32, target_infos, queue, reachable_stmts);
-            try self.enqueueSymbolLiveStatements(target_u32, target_infos, direct_sym, reachable_stmts, queue);
+            try self.enqueueExportStatements(target_u32, target_infos, binding.exported_name, direct_sym, reachable_stmts, queue);
         }
 
         return true;
@@ -1920,7 +1936,7 @@ pub const TreeShaker = struct {
                                 break :mid_owner_check;
                             };
                             if (module_stmt_infos[target_mod]) |mid_infos| {
-                                try self.enqueueSymbolLiveStatements(@intCast(target_mod), mid_infos, @intCast(mid_sym), reachable_stmts, queue);
+                                try self.enqueueExportStatements(@intCast(target_mod), mid_infos, imported_name, @intCast(mid_sym), reachable_stmts, queue);
                             } else {
                                 try self.markAndSeedAllStmts(@intCast(target_mod), queue, module_stmt_infos, reachable_stmts);
                             }
@@ -1971,7 +1987,7 @@ pub const TreeShaker = struct {
             // can drop unused modules, but it must not remove observable
             // top-level initialization inside an evaluated module.
             try self.seedSideEffectStmts(@intCast(canon_mod), target_infos, queue, reachable_stmts);
-            try self.enqueueSymbolLiveStatements(@intCast(canon_mod), target_infos, @intCast(sym_idx), reachable_stmts, queue);
+            try self.enqueueExportStatements(@intCast(canon_mod), target_infos, canonical.export_name, @intCast(sym_idx), reachable_stmts, queue);
         }
 
         // Symbol-attached side-effect statements are also lazily seeded by enqueue().

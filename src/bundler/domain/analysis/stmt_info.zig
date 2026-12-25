@@ -80,6 +80,8 @@ pub const ModuleStmtInfos = struct {
     /// computeReachable BFS 가 추가 엣지로 사용. 선언 stmt 자체는 별도 경로(`symbol_to_stmt`)
     /// 로 처리되므로 여기서는 제외.
     sym_to_writer_stmts: []const []const u32,
+    /// `export default name` 문장. export 의 심볼은 `name` 이라 `symbol_to_stmt` 로는 찾을 수 없다.
+    default_name_stmt: ?u32 = null,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *ModuleStmtInfos) void {
@@ -154,9 +156,9 @@ pub const ModuleStmtInfos = struct {
         var queue: std.ArrayListUnmanaged(u32) = .empty;
         defer queue.deinit(allocator);
 
-        // seed: side-effectful statements
+        // seed: side-effectful statements. `used_export_sym_indices` 로는 default 를 쓰는지 알 수 없다.
         for (self.stmts, 0..) |stmt, i| {
-            if (stmt.has_side_effects) {
+            if (stmt.has_side_effects or self.default_name_stmt == @as(u32, @intCast(i))) {
                 try seedStmt(allocator, &reachable_stmts, &queue, @intCast(i));
             }
         }
@@ -194,6 +196,16 @@ pub const ModuleStmtInfos = struct {
         }
     }
 };
+
+fn defaultNameStatement(ast: *const Ast, stmts: []const StmtInfo) ?u32 {
+    for (stmts, 0..) |stmt, i| {
+        if (stmt.node_idx >= ast.nodes.items.len) continue;
+        const node = ast.nodes.items[stmt.node_idx];
+        if (node.tag != .export_default_declaration or node.data.unary.operand.isNone()) continue;
+        if (ast.getNode(node.data.unary.operand).tag == .identifier_reference) return @intCast(i);
+    }
+    return null;
+}
 
 fn seedStmt(
     allocator: std.mem.Allocator,
@@ -1876,6 +1888,7 @@ pub fn buildFromSemantic(
         .sym_to_side_effect_stmts = reverse.sym_to_side_effect_stmts,
         .sym_to_referencing_stmts = reverse.sym_to_referencing_stmts,
         .sym_to_writer_stmts = sym_to_writer_stmts,
+        .default_name_stmt = defaultNameStatement(ast, stmts),
         .allocator = allocator,
     };
 }
@@ -2154,6 +2167,7 @@ pub fn build(
         .sym_to_side_effect_stmts = reverse.sym_to_side_effect_stmts,
         .sym_to_referencing_stmts = reverse.sym_to_referencing_stmts,
         .sym_to_writer_stmts = sym_to_writer_stmts,
+        .default_name_stmt = defaultNameStatement(ast, stmts),
         .allocator = allocator,
     };
 }
