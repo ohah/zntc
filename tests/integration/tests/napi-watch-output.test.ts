@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   build,
   buildSync,
@@ -21,7 +22,7 @@ import {
   type WatchReadyEvent,
   type WatchRebuildEvent,
 } from '../../../packages/core/index';
-import { createFixture } from './helpers';
+import { createFixture, runNode } from './helpers';
 
 function source(value: string) {
   return `import "./style.css"; export const marker = "${value}";`;
@@ -513,11 +514,19 @@ describe('NAPI watch output publication', () => {
         strictExecutionOrder ? `export function launch(){ ${launch} } launch();` : launch,
       );
       const ready = await start({ devMode: true, collectModuleCodes: true, strictExecutionOrder });
+      // The page is in another folder than the bundle, and a module script is no currentScript.
+      const page = join(fixture.dir, 'page.mjs');
+      writeFileSync(
+        page,
+        `globalThis.document = { currentScript: null, baseURI: 'http://localhost/docs/page/' };
+        globalThis.Worker = class { constructor(url) { console.log(String(url)); process.exit(); } };
+        await import(${JSON.stringify(join(outdir, 'bundle.js'))});`,
+      );
+      const workerAddress = async () => (await runNode(page)).stdout;
+      const addressOf = (file: string) => pathToFileURL(realpathSync(join(outdir, file))).href;
       const oldWorker = ready.outputs?.find((path) => path.endsWith('.js') && path !== 'bundle.js');
       expect(oldWorker).toBeDefined();
-      expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain(
-        `new URL("./${oldWorker}", import.meta.url)`,
-      );
+      expect(await workerAddress()).toBe(addressOf(oldWorker!));
       const event = await changeFile(dep, 'export const value = "WORKER_NEW";');
       expect(event.success).toBe(true);
       expect(event.graphChanged).toBe(true);
@@ -526,9 +535,7 @@ describe('NAPI watch output publication', () => {
       expect(newWorker).toBeDefined();
       expect(newWorker).not.toBe(oldWorker);
       expect(readFileSync(join(outdir, newWorker!), 'utf8')).toContain('WORKER_NEW');
-      expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toContain(
-        `new URL("./${newWorker}", import.meta.url)`,
-      );
+      expect(await workerAddress()).toBe(addressOf(newWorker!));
     }, 10000);
   }
 
