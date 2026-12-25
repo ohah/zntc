@@ -1,3 +1,6 @@
+import { afterEach, beforeEach } from 'bun:test';
+import { renameSync } from 'node:fs';
+
 import {
   describe,
   test,
@@ -507,6 +510,144 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
       proc.kill();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  describe('what reloads the page', () => {
+    let dir: string;
+    let proc: ReturnType<typeof spawn>;
+    let messages: string[];
+    let socket: WebSocket;
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-reload-'));
+      mkdirSync(join(dir, 'src'));
+      writeFileSync(
+        join(dir, 'index.html'),
+        '<link rel="stylesheet" href="/src/style.css"><script type="module" src="/src/main.ts"></script>',
+      );
+      writeFileSync(join(dir, 'src', 'main.ts'), 'console.log("ok");');
+      writeFileSync(join(dir, 'src', 'style.css'), '.x{color:red}');
+      writeFileSync(join(dir, 'postcss.config.mjs'), 'export default { plugins: [] };\n');
+    });
+    afterEach(() => {
+      socket?.close();
+      proc?.kill();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    async function start(...nodeArgs: string[]) {
+      const port = await findFreePort();
+      proc = spawn(RUNTIME, [...nodeArgs, CLI, 'dev', dir, `--port=${port}`], { cwd: dir });
+      await waitForServer(port);
+      messages = [];
+      socket = new WebSocket(`ws://localhost:${port}/__hmr`);
+      await new Promise<void>((resolve) => {
+        socket.onmessage = (event) => {
+          messages.push(JSON.parse(String(event.data)).type);
+          resolve();
+        };
+      });
+    }
+    async function received(type: string) {
+      for (let i = 0; i < 200 && !messages.includes(type); i++) await pause(25);
+      // A reload could still follow.
+      await pause(300);
+      return messages;
+    }
+
+    test('not files written before the server started, which macOS reports late', async () => {
+      const late = join(dir, 'node_modules', 'late.mjs');
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(
+        late,
+        `import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const { watch } = fs;
+        fs.watch = (dir, options, listener) => {
+          const names = ['src', 'index.html', 'src/main.ts', 'src/style.css', 'postcss.config.mjs', 'gone.txt'];
+          if (options?.recursive) setTimeout(() => names.forEach((name) => listener('rename', name)), 200);
+          return watch(dir, options, listener);
+        };
+        syncBuiltinESMExports();`,
+      );
+      await start('--import', late);
+      await pause(500);
+      writeFileSync(join(dir, 'src', 'style.css'), '.x{color:blue}');
+      expect(await received('css-update')).toEqual(['connected', 'css-update']);
+    });
+
+    test('but a save that the system does not report still arrives', async () => {
+      const silent = join(dir, 'node_modules', 'silent.mjs');
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(
+        silent,
+        `import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const { watch } = fs;
+        fs.watch = (dir, options, listener) => watch(dir, options, options?.recursive ? () => {} : listener);
+        syncBuiltinESMExports();`,
+      );
+      // Somebody saves right after the server has read the file.
+      writeFileSync(
+        join(dir, 'postcss.config.mjs'),
+        `import { writeFileSync } from 'node:fs';
+        export default { plugins: [{ postcssPlugin: 'save', Once() {
+          if (!globalThis.saved) writeFileSync(${JSON.stringify(join(dir, 'src', 'style.css'))}, '.x{color:green}');
+          globalThis.saved = true;
+        } }] };`,
+      );
+      await start('--import', silent);
+      const served = () =>
+        fetch(socket.url.replace('ws:', 'http:').replace('/__hmr', '/src/style.css')).then((r) =>
+          r.text(),
+        );
+      for (let i = 0; i < 100 && !(await served()).includes('green'); i++) await pause(50);
+      expect(await served()).toContain('green');
+      await pause(300);
+      messages = [];
+      writeFileSync(join(dir, 'src', 'style.css'), '.x{color:blue}');
+      expect(await received('css-update')).toEqual(['css-update']);
+      expect(await served()).toContain('blue');
+    });
+
+    for (const [saved, text, expected] of [
+      ['src/style.css', '.x{color:blue}', 'css-update'],
+      ['src/main.ts', 'console.log("changed");', 'update'],
+    ] as const) {
+      test(`not an editor that saves ${saved} through another file`, async () => {
+        await start();
+        const file = join(dir, saved);
+        writeFileSync(`${file}___tmp`, text);
+        await pause(100);
+        renameSync(`${file}___tmp`, file);
+        const all = await received(expected);
+        expect(all).toContain(expected);
+        expect(all).not.toContain('full-reload');
+      });
+
+      test(`not an editor that keeps a copy of ${saved} while it saves`, async () => {
+        await start();
+        const file = join(dir, saved);
+        writeFileSync(join(dir, 'src', '4913'), '');
+        await pause(100);
+        rmSync(join(dir, 'src', '4913'));
+        renameSync(file, `${file}~`);
+        writeFileSync(file, text);
+        await pause(100);
+        rmSync(`${file}~`);
+        const all = await received(expected);
+        expect(all).toContain(expected);
+        expect(all).not.toContain('full-reload');
+      });
+    }
+
+    test('but a file that was there and that the page may use', async () => {
+      writeFileSync(join(dir, 'data.txt'), 'one');
+      await start();
+      writeFileSync(join(dir, 'data.txt'), 'changed');
+      expect(await received('full-reload')).toContain('full-reload');
+    });
   });
 
   // RFC #3833 v3 D1a'' Phase 2 — dev path 도 caller-side pre-warm. 사용자 explicit

@@ -41,6 +41,7 @@ import {
   injectAppDevReactRefreshPreamble,
 } from './inject.ts';
 import { buildReactRefreshPreamble } from './react-refresh-preamble.ts';
+import { SeenFiles } from './seen-files.ts';
 import {
   cssModuleGeneratedCssPath,
   cssModuleProxyPath,
@@ -658,6 +659,13 @@ export interface AppDevController {
    */
   affectsPage(absPath: string): boolean;
   /**
+   * Whether a file of the application is new, gone or different since the last call for it.
+   * An event of the system alone does not tell.
+   */
+  hasChanged(absPath: string): boolean;
+  /** The files of the application for which `hasChanged` is true now. */
+  allChanged(): string[];
+  /**
    * Whether `absPath` was created while the server runs and the page does not name it. If the
    * bundle imports it or a plugin reads it, the native watcher reports its changes.
    */
@@ -739,6 +747,7 @@ export function createAppDevController(
   let firstPrepare = true;
   const publicDir = resolvePublicDir(root, opts.publicDir);
   const startedAt = Date.now();
+  const seenFiles = new SeenFiles(root, outdir);
   // Public files changed since they were last copied to the output directory.
   let publicStale = true;
   let publicFiles = new Set<string>();
@@ -1198,9 +1207,17 @@ export function createAppDevController(
       if (controller.isCssLikeChange(absPath)) return false;
       return pageInputs.has(absPath) || !/\.[cm]?[jt]sx?$/.test(absPath);
     },
+    hasChanged(absPath) {
+      return seenFiles.changed(absPath);
+    },
+    allChanged() {
+      return seenFiles.allChanged();
+    },
     isNewFile(absPath) {
       // A page can have asked in vain for a public file, or for one that its HTML names.
       if (isPublicFile(absPath) || isExternal(absPath) || pageInputs.has(absPath)) return false;
+      // Also one that is gone again, like the file an editor writes before it replaces another.
+      if (!seenFiles.wasThereAtFirst(absPath)) return true;
       const created = statSync(absPath, { throwIfNoEntry: false })?.birthtimeMs ?? 0;
       return created > startedAt;
     },

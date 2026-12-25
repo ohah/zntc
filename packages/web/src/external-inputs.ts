@@ -51,7 +51,7 @@ export function createExternalInputFilter(
 }
 
 // What lies below a directory is reported by name, so only its identity matters.
-const version = (path: string): string | null => {
+export const version = (path: string): string | null => {
   const stat = stats(path);
   if (!stat) return null;
   return stat.isDirectory() ? `${stat.ino}` : [stat.ino, stat.size, stat.mtimeNs].join('/');
@@ -182,5 +182,5 @@ export class ExternalInputWatcher {
   }
 }
 
-const isGeneratedDirName = (name: string): boolean =>
+export const isGeneratedDirName = (name: string): boolean =>
   name === 'node_modules' || name === '.git' || name.startsWith('.zntc-');

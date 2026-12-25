@@ -2323,6 +2323,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
   let watchAppEntry = null;
   // Runs the style pipeline again once the app is being served.
   let refreshStyles = null;
+  // Takes the files that the native watcher found changed.
+  let noteChanges = null;
   // The bundler reached stylesheets outside the app that have to be prepared first.
   const adoptStyles = (event) => {
     const errors = event?.errors ?? [];
@@ -2691,6 +2693,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     watchBuildOpts.onRebuild = (event) => {
       // A worker initialization error arrives here without an onReady event.
       if (event?.success === false) markWatchReady();
+      noteChanges?.(event?.changed ?? []);
       if (refreshStyles && adoptStyles(event)) {
         refreshStyles();
         return;
@@ -3182,12 +3185,24 @@ async function runServe(opts, config, { appDev = null } = {}) {
         clearTimeout(debounceTimer);
         debounceTimer = setTimeout(drain, opts.watchDelay ?? 16);
       };
-      watcher = fsWatch(dir, { recursive: true }, (_event, filename) => {
+      const onAppFile = (filename) => {
         if (skipWatchPath(filename)) return;
         const absPath = resolve(dir, filename);
         if (outdirAbs && (absPath === outdirAbs || absPath.startsWith(outdirPrefix))) return;
-        onInput(absPath);
-      });
+        if (appDev.hasChanged(absPath)) onInput(absPath);
+      };
+      watcher = fsWatch(dir, { recursive: true }, (_event, filename) => onAppFile(filename));
+      // macOS drops events when it is busy, and reports none until its watcher has really
+      // started. The native watcher looks at the files. What both report counts once.
+      const realDir = realpathSync(dir);
+      noteChanges = (paths) => {
+        for (const path of paths) {
+          const name = relative(realDir, path);
+          if (name.split(sep)[0] !== '..' && !isAbsolute(name)) onAppFile(name);
+        }
+      };
+      // Saved during the first build.
+      for (const path of appDev.allChanged()) onInput(path);
       attachWatcherErrorHandler(watcher, dir, opts.logLevel);
       externalWatcher = new web.ExternalInputWatcher({
         ignored: outdirAbs ? [dir, outdirAbs] : [dir],
