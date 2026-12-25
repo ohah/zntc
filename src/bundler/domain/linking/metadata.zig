@@ -831,6 +831,10 @@ pub fn buildMetadataForAstWithHolderReservations(
     var cjs_static_init_set: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer cjs_static_init_set.deinit(self.allocator);
 
+    // The records of namespace imports whose reads all go somewhere else. Their import statement in
+    // a wrapped module has nothing to assign, and would replace the object that the others read.
+    var settled_namespaces: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer settled_namespaces.deinit(self.allocator);
     var ns_var_list: std.ArrayListUnmanaged([]const u8) = .empty;
     // ns_var_list 소유권은 metadata.dev_ns_vars로 이전됨 (정상 경로)
     // 에러 시에만 여기서 해제
@@ -1409,6 +1413,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const owner = self.graph.getModule(namespace.module) orelse return error.MissingWrapperSymbol;
                     const value = owner.getExportsName(null) orelse return error.MissingWrapperSymbol;
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, value);
+                    try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                     continue;
                 }
 
@@ -1457,6 +1462,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const namespace = try namespace_owner.esmNamespaceSymbol();
                     const reference = try namespace_owner.esmWrapperName(namespace, &self.rename_table);
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, reference);
+                    try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                     continue;
                 }
 
@@ -1498,6 +1504,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (self.ns_preamble_chunked and self.readsNamespaceObject(module_index, @intCast(canonical_mod)))
                         try shared_namespaces.put(self.allocator, @intCast(canonical_mod), {});
                 }
+                if (inline_name != null or !exported_locals.contains(local_name))
+                    try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                 continue;
             }
 
@@ -1847,7 +1855,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     }
                 } else if (tmod.wrap_kind == .esm and tidx != module_index) {
                     // __esm → __esm live binding: named import만 skip.
-                    // namespace import는 body codegen이 exports_xxx 할당을 생성해야 함.
+                    // namespace import는 공유 객체가 없을 때만 body codegen이 exports_xxx 할당을 생성한다.
                     // 단 tree-shaking 이 target wrapper 를 제거한 경우에는 원본 import
                     // lowering 도 반드시 제거해야 한다. 그렇지 않으면 body 에
                     // `(init_removed(), __toCommonJS(exports_removed))` orphan 호출이 남아
@@ -1855,7 +1863,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // self-import는 제외 (순환 자기 참조 시 body codegen이 처리).
                     var has_namespace = false;
                     for (m.import_bindings) |binding| {
-                        if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered) has_namespace = true;
+                        if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered and
+                            !settled_namespaces.contains(@intCast(rec_i))) has_namespace = true;
                     }
                     // The name of a namespace read from the exports object is the variable of its
                     // own module. An assignment here would replace it. The object that chunks share is
@@ -2197,10 +2206,16 @@ pub fn buildMetadataForAstWithHolderReservations(
         const rename = renames.get(sid) orelse return error.MissingNamespaceInlineObjectRename;
         if (!entry.isWrittenAs(rename)) return error.InvalidNamespaceInlineObjectRename;
     }
+    if (m.wrap_kind == .esm) for (ns_inline_list.items) |entry| {
+        if (entry.object_literal.len == 0) continue;
+        const hoisted = try self.allocator.dupe(u8, entry.var_name);
+        errdefer self.allocator.free(hoisted);
+        try ns_var_list.append(self.allocator, hoisted);
+    };
     const ns_result = blk: {
         var ns_scope = profile.begin(.metadata_finalize_ns);
         defer ns_scope.end();
-        break :blk try finalizeNamespaceData(self.allocator, &ns_rewrite_list, &ns_inline_list, cjs_import_preamble);
+        break :blk try finalizeNamespaceData(self.allocator, &ns_rewrite_list, &ns_inline_list, cjs_import_preamble, m.wrap_kind == .esm);
     };
     const ns_rewrites = ns_result.rewrites;
     const ns_inlines = ns_result.inlines;
@@ -2760,6 +2775,8 @@ pub fn finalizeNamespaceData(
     ns_rewrite_list: *std.ArrayList(LinkingMetadata.NsMemberRewrites.Entry),
     ns_inline_list: *std.ArrayList(LinkingMetadata.NsInlineObjects.Entry),
     cjs_import_preamble: ?[]const u8,
+    /// A wrapped module declares the variables outside of its factory.
+    assign_only: bool,
 ) !struct {
     rewrites: LinkingMetadata.NsMemberRewrites,
     inlines: LinkingMetadata.NsInlineObjects,
@@ -2782,7 +2799,7 @@ pub fn finalizeNamespaceData(
     defer ns_preamble.deinit();
     for (ns_inlines.entries) |entry| {
         if (entry.object_literal.len == 0) continue;
-        try ns_preamble.writeNamespaceObject(entry.var_name, entry.object_literal, false);
+        try ns_preamble.writeNamespaceObject(entry.var_name, entry.object_literal, assign_only);
     }
     const combined_preamble = try ns_preamble.concatWith(cjs_import_preamble);
 
