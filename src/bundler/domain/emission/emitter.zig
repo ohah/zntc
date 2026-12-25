@@ -2547,6 +2547,13 @@ pub fn emitModuleWithHolderReservations(
         purity.clearPureCallFlags(transformer.ast);
     } else {
         purity.markUserPureCalls(transformer.ast, options.pure);
+        // Cross-module @__NO_SIDE_EFFECTS__ 전파: import 한 함수가 원본 모듈에서 no_side_effects 로
+        // 선언되었으면 현재 모듈의 해당 호출에 is_pure 를 설정한다. 아래 minify pass 가 결과를 쓰지
+        // 않는 호출을 지우므로 그 앞에서 한다. dev_mode 에선 그 pass 를 건너뛰어 표시할 이유가 없다.
+        if (linker) |l| if (!options.dev_mode) {
+            const symbol_ids = if (transformer.symbol_ids.items.len > 0) transformer.symbol_ids.items else if (module.semantic) |sem| sem.symbol_ids else &.{};
+            _ = try @import("../tree_shaking/cross_module_purity.zig").mark(l, l.graph, module, transformer.ast, symbol_ids, arena_alloc);
+        };
     }
 
     // AST constant folding + dead branch DCE — --minify 여부와 무관하게 항상 실행(#1552).
@@ -2821,20 +2828,6 @@ pub fn emitModuleWithHolderReservations(
         }
 
         metadata = md;
-    }
-
-    // Cross-module @__NO_SIDE_EFFECTS__ 전파:
-    // import한 함수가 원본 모듈에서 no_side_effects로 선언되었으면
-    // 현재 모듈의 해당 호출에 is_pure 플래그를 자동 설정한다.
-    //
-    // **dev_mode 예외**: is_pure 플래그는 minify 의 DCE 만이 읽는다. dev_mode 에선
-    // minify pass 전체가 skip 되므로 전파 결과가 소비되지 않는다. HMR rebuild 체감
-    // 우선 — scope map 스캔 + 2단계 AST 순회 비용 제거.
-    if (linker) |l| {
-        if (!options.dev_mode) {
-            const sym_ids = if (metadata) |md| md.symbol_ids else &.{};
-            emitter_tree_shake.propagateCrossModulePurity(l, module, transformer.ast, sym_ids, arena_alloc);
-        }
     }
 
     // Identifier mangling은 단일 파일 트랜스파일(main.zig)에서만 적용.

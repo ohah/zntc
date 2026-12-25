@@ -35,7 +35,9 @@ const runtime_helper_modules = @import("../../../runtime_helper_modules.zig");
 const cjs_patterns = @import("cjs_patterns.zig");
 const const_materialize = @import("const_materialize.zig");
 const import_records = @import("import_records.zig");
+const cross_module_purity = @import("cross_module_purity.zig");
 const module_effects = @import("module_effects.zig");
+const purity = @import("../analysis/purity.zig");
 const re_export_namespace = @import("re_export_namespace.zig");
 const graph_requested_exports = @import("../graph/requested_exports.zig");
 const profile = @import("../../../profile.zig");
@@ -283,6 +285,40 @@ pub const TreeShaker = struct {
         self.links.refreshAfterAstMutation();
     }
 
+    fn hasAnnotatedFunctions(self: *const TreeShaker) bool {
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            const semantic = module.semantic orelse continue;
+            for (semantic.symbols.items) |symbol| if (symbol.decl_flags.no_side_effects) return true;
+        }
+        return false;
+    }
+
+    /// An unused call of a function from another module that has no side effects can go, as long
+    /// as its arguments have none either. The marks are only for the statements built from them:
+    /// the tree is kept for later builds, in which the other module may have changed.
+    fn markPureCalls(self: *TreeShaker, index: u32) ![]const u32 {
+        const module = self.moduleAtMut(index) orelse return &.{};
+        const semantic = &(module.semantic orelse return &.{});
+        const ast = &(module.ast orelse return &.{});
+        const calls = try cross_module_purity.mark(self.links, self.graph, module, ast, semantic.symbol_ids, self.allocator);
+        for (calls) |call| {
+            const arguments = ast.extra_data.items[ast.readExtra(call, 1)..][0..ast.readExtra(call, 2)];
+            for (arguments) |argument| {
+                if (purity.isExprPure(ast, @fromBackingInt(@intCast(argument)), &semantic.unresolved_references)) continue;
+                cross_module_purity.unmark(ast, &.{call});
+                break;
+            }
+        }
+        return calls;
+    }
+
+    fn unmarkPureCalls(self: *TreeShaker, index: u32, calls: []const u32) void {
+        if (calls.len == 0) return;
+        cross_module_purity.unmark(&self.moduleAtMut(index).?.ast.?, calls);
+        self.allocator.free(calls);
+    }
+
     /// Tree-shaking 분석 (fixpoint 방식).
     ///
     /// 포함된 모듈의 import만 export 사용으로 카운트한다.
@@ -518,8 +554,11 @@ pub const TreeShaker = struct {
 
             var prebuilt_mask = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             self.prebuilt_mask = prebuilt_mask;
+            const has_annotations = !self.graph.ignore_annotations and self.hasAnnotatedFunctions();
             for (0..mod_count) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
+                const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
+                defer self.unmarkPureCalls(@intCast(i), pure_calls);
                 // .esm wrap 은 emit shape (lazy init) 일 뿐이라 reachability 분석에 의미 영향
                 // 없지만, 기존 opaque 가정에 의존하는 코드 경로 (barrel re-export indirection 의
                 // emit-vs-shake 좌표 등) 가 있어 _명시적으로 pure 표시된_ 모듈에만 StmtInfo
@@ -542,7 +581,7 @@ pub const TreeShaker = struct {
                     m.memberAugmentGate(self.graph.transform_options_base.minify_syntax);
 
                 if (m.wrap_kind != .cjs) {
-                    if (gate_member_augment) {
+                    if (gate_member_augment or pure_calls.len > 0) {
                         if (m.semantic) |*sem| {
                             if (m.ast) |*ast| {
                                 if (stmt_info_mod.buildFromSemantic(
@@ -554,7 +593,7 @@ pub const TreeShaker = struct {
                                     sem.references,
                                     &sem.unresolved_references,
                                     false,
-                                    true,
+                                    gate_member_augment,
                                 ) catch null) |rebuilt| {
                                     module_stmt_infos[i] = rebuilt;
                                     continue;

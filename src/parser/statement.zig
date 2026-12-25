@@ -618,6 +618,8 @@ fn parseWithStatement(self: *Parser) ParseError2!NodeIndex {
 
 fn parseVariableDeclaration(self: *Parser) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
+    // `/* @__NO_SIDE_EFFECTS__ */ const f = () => {}` marks the first function declared.
+    const annotated = self.current() == .kw_const and self.scanner.token.has_no_side_effects_comment;
     const kind: VariableDeclarationKind = switch (self.current()) {
         .kw_var => .@"var",
         .kw_let => .let,
@@ -629,7 +631,7 @@ fn parseVariableDeclaration(self: *Parser) ParseError2!NodeIndex {
 
     const scratch_top = self.saveScratch();
     while (true) {
-        const decl = try parseVariableDeclarator(self);
+        const decl = try parseVariableDeclarator(self, annotated and self.scratch.items.len == scratch_top);
         if (kind.isLexical() and !decl.isNone()) try checkLexicalNames(self, decl);
         // const without initializer → SyntaxError (ECMAScript 14.3.1)
         // for-in/for-of에서는 const 이니셜라이저 불필요 (for (const x of ...))
@@ -683,7 +685,7 @@ fn checkLexicalNames(self: *Parser, declarator: NodeIndex) ParseError2!void {
     }
 }
 
-fn parseVariableDeclarator(self: *Parser) ParseError2!NodeIndex {
+fn parseVariableDeclarator(self: *Parser, annotated: bool) ParseError2!NodeIndex {
     const start = self.currentSpan().start;
 
     // 바인딩 패턴 (identifier, [array], {object} destructuring)
@@ -709,6 +711,7 @@ fn parseVariableDeclarator(self: *Parser) ParseError2!NodeIndex {
     //   두 경우 모두 `in`을 소비하지 않아야 for-in으로 올바르게 파싱됨
     var init_expr = NodeIndex.none;
     if (try self.eat(.eq)) {
+        const no_side_effects = annotated or self.scanner.token.has_no_side_effects_comment;
         if (self.for_loop_init) {
             // for 초기화절: allow_in=false 유지하여 `in`을 for-in 키워드로 보존
             init_expr = try self.parseAssignmentExpression();
@@ -718,6 +721,7 @@ fn parseVariableDeclarator(self: *Parser) ParseError2!NodeIndex {
             init_expr = try self.parseAssignmentExpression();
             self.restoreContext(init_saved);
         }
+        if (no_side_effects) @import("declaration.zig").markNoSideEffects(self, init_expr);
     }
 
     // name, type_ann, init_expr → extra_data

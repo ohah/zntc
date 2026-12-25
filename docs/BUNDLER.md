@@ -441,7 +441,9 @@ const Module = struct {
 ## Tree-shaking 전략
 
 - ✅ **1단계**: export 사용 추적 — 모듈 수준 tree-shaking (미사용 모듈 제거, fixpoint 분석)
-- ✅ **2단계**: `@__PURE__` / `@__NO_SIDE_EFFECTS__` 활용 — 렉서 감지 → semantic/cross-module 전파 → 순수 호출 판별
+- ✅ **2단계**: `@__PURE__` / `@__NO_SIDE_EFFECTS__` 활용 — 렉서 감지 → semantic/cross-module 전파 → 순수 호출 판별.
+  `@__NO_SIDE_EFFECTS__` 는 함수 선언, 함수 식, 화살표 함수에 쓴다. `const` 앞에 적으면 첫 번째 변수의
+  함수에 적용된다. 다른 모듈에서 부른 결과를 쓰지 않으면, 인자에 부작용이 없는 호출을 함께 지운다
 - ✅ **2.1단계**: 사용자 pure hint — `--pure:callee` / `BuildOptions.pure`를 기존 pure flag로 반영
 - ✅ **2.5단계**: sideEffects 지원 — package.json `sideEffects: false` + 자동 순수 판별
 - ✅ **2.5b**: sideEffects 글롭 패턴 — `sideEffects: ["*.css"]` 배열 형태 (matchGlob 기반)

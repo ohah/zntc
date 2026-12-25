@@ -8397,7 +8397,7 @@ fn checkAliasedPurity(source: []const u8, expected_pure: bool, missing_import_si
         call_count += 1;
     };
     try std.testing.expectEqual(@as(usize, 1), call_count);
-    @import("tree_shake.zig").propagateCrossModulePurity(&linker, m, ast, sem.symbol_ids, std.testing.allocator);
+    std.testing.allocator.free(try @import("../tree_shaking/cross_module_purity.zig").mark(&linker, &graph, m, ast, sem.symbol_ids, std.testing.allocator));
     for (ast.nodes.items) |node| if (node.tag == .call_expression) {
         try std.testing.expectEqual(expected_pure, ast.extra_data.items[node.data.extra + 3] & @import("../../../parser/ast.zig").CallFlags.is_pure != 0);
     };

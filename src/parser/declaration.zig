@@ -78,6 +78,18 @@ fn parseFunctionBodyOrOverload(self: *Parser) ParseError2!NodeIndex {
     return self.parseFunctionBody();
 }
 
+/// An expression behind a @__NO_SIDE_EFFECTS__ comment. Only a function takes the mark.
+pub fn markNoSideEffects(self: *Parser, expression: NodeIndex) void {
+    if (expression.isNone()) return;
+    const node = self.ast.getNode(expression);
+    const extras = self.ast.extra_data.items;
+    switch (node.tag) {
+        .arrow_function_expression => extras[node.data.extra + ast_mod.ArrowExtra.flags] |= ast_mod.ArrowFlags.no_side_effects,
+        .function_expression => extras[node.data.extra + ast_mod.FunctionExtra.flags] |= FunctionFlags.no_side_effects,
+        else => {},
+    }
+}
+
 pub fn parseFunctionDeclaration(self: *Parser) ParseError2!NodeIndex {
     return parseFunctionDeclarationWithFlags(self, 0);
 }

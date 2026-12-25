@@ -70,3 +70,73 @@ describe('cross-module purity uses the actual export binding', () => {
     });
   }
 });
+
+describe('unused calls of a function that another module marks with @__NO_SIDE_EFFECTS__', () => {
+  const files = {
+    'package.json': '{"type":"module"}',
+    'lib.js': `
+      const log = (text) => { console.log(text); return text; };
+      /* @__NO_SIDE_EFFECTS__ */ export function fn(value) { return log('fn ' + value); }
+      /* #__NO_SIDE_EFFECTS__ */ export const arrow = () => log('arrow');
+      export const inner = /* @__NO_SIDE_EFFECTS__ */ async () => log('inner');
+      /* @__NO_SIDE_EFFECTS__ */ export const first = () => log('first'), second = () => log('second');
+      export let changed = /* @__NO_SIDE_EFFECTS__ */ () => {};
+      export function change() { changed = () => log('changed'); }
+      export default /* @__NO_SIDE_EFFECTS__ */ function () { log('default'); }`,
+    'barrel.js': "export * from './lib.js'; export { fn as renamed } from './lib.js';",
+    'part.js': `
+      import byDefault, { fn, arrow, inner, first, second, change, changed } from './lib.js';
+      import { renamed, arrow as throughStar } from './barrel.js';
+      const unused = fn('unused'); fn('statement'); arrow(); inner(); first(); byDefault();
+      renamed('renamed'); throughStar();
+      const nested = { a: arrow(), b: [fn('nested')] };
+      fn(console.log('argument'));
+      second(); change(); changed();
+      export const used = fn('used'); export const other = arrow();`,
+    'main.js': `
+      import { used } from './part.js'; import { fn } from './lib.js';
+      fn('entry'); console.log('main ' + used);`,
+  };
+  // What is left has to run: its arguments, the unmarked function and the one assigned later.
+  const expected = ['argument', 'second', 'changed', 'fn used', 'main fn used'];
+
+  for (const args of [[], ['--minify'], ['--splitting']]) {
+    test(['default', ...args].join(' '), async () => {
+      const { dir, cleanup } = await createFixture(files);
+      try {
+        const cmd = [ZNTC_BIN, '--bundle', join(dir, 'main.js'), '--format=esm', '--outdir', dir];
+        const built = await run([...cmd, ...args, '--entry-names=out', '--allow-overwrite']);
+        expect(built.status, built.stderr).toBe(0);
+        const file = args.includes('--splitting') ? 'out.js' : 'bundle.js';
+        const { stdout } = await runNode(join(dir, file));
+        expect(stdout.split('\n').filter((line) => line !== 'fn undefined')).toEqual(expected);
+      } finally {
+        await cleanup();
+      }
+    });
+  }
+
+  test('--ignore-annotations keeps them', async () => {
+    const { dir, cleanup } = await createFixture(files);
+    try {
+      const out = join(dir, 'out.js');
+      const cmd = [ZNTC_BIN, '--bundle', join(dir, 'main.js'), '--format=esm', '-o', out];
+      const built = await run([...cmd, '--ignore-annotations']);
+      expect(built.status, built.stderr).toBe(0);
+      const { stdout } = await runNode(out);
+      for (const line of [
+        'fn unused',
+        'arrow',
+        'inner',
+        'first',
+        'default',
+        'fn renamed',
+        'fn entry',
+      ]) {
+        expect(stdout.split('\n')).toContain(line);
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+});

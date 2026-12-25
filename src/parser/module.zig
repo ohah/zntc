@@ -733,7 +733,9 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                         break :blk fn_decl;
                     }
                 }
+                const annotated = self.scanner.token.has_no_side_effects_comment;
                 const expr = try self.parseAssignmentExpression();
+                if (annotated) @import("declaration.zig").markNoSideEffects(self, expr);
                 try self.expectSemicolon();
                 break :blk expr;
             },

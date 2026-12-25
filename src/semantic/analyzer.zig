@@ -1838,6 +1838,15 @@ pub const SemanticAnalyzer = struct {
         };
     }
 
+    /// The same for a value that is such a function by its name.
+    fn valueHasNoSideEffects(self: *const SemanticAnalyzer, idx: NodeIndex) bool {
+        if (idx.isNone()) return false;
+        const node = self.ast.getNode(idx);
+        if (node.tag != .identifier_reference) return self.isFunctionWithNoSideEffects(node);
+        const sym_idx = self.symbol_ids.items[@backingInt(idx)] orelse return false;
+        return self.symbols.items[sym_idx].decl_flags.no_side_effects;
+    }
+
     /// destructuring **패턴**의 프로퍼티 key 가 computed(`[expr]`)면 그 표현식을 방문한다.
     ///
     /// 패턴의 key 는 보통 프로퍼티 이름일 뿐이라 순회하지 않는다 — 순회하면 `{k: v}` 의 `k`
@@ -5236,12 +5245,14 @@ pub const SemanticAnalyzer = struct {
         const inner_idx = node.data.unary.operand;
         const unresolved_default_identifier = self.isUnresolvedDefaultIdentifier(inner_idx);
         const needs_facade = module_parser.defaultExportNeedsFacade(self.ast, inner_idx, node.data.unary.flags);
+        var facade: ?usize = null;
 
         if (needs_facade) {
             // _default facade 심볼 생성 — declareSymbolWithNode 우회 (재선언 검증 불필요)
             const module_scope = self.findVarScope();
             if (!module_scope.isNone()) {
                 const sym_index = self.symbols.items.len;
+                facade = sym_index;
                 const facade_name = try self.ast.addString("_default");
                 try self.symbols.append(self.allocator, .{
                     .name = facade_name,
@@ -5293,6 +5304,7 @@ pub const SemanticAnalyzer = struct {
 
         // 내부 선언 순회
         try self.visitNode(inner_idx);
+        if (facade) |sym_index| self.symbols.items[sym_index].decl_flags.no_side_effects = self.valueHasNoSideEffects(inner_idx);
 
         // needs_facade=false 경로는 named function/class declaration뿐이다.
         // Identifier expressions keep their own source identity but export a snapshot facade.
