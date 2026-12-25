@@ -1219,10 +1219,12 @@ pub fn specifierToParamName(allocator: std.mem.Allocator, specifier: []const u8)
     defer buf.deinit(allocator);
     var capitalize_next = true; // PascalCase: 첫 글자 대문자
     for (base) |c| {
-        if (c == '-' or c == '/' or c == '.' or c == '@') {
+        // Every byte that cannot be in a name ends a word, like the colon of `node:path`.
+        if (c < 0x80 and !std.ascii.isAlphanumeric(c) and c != '_' and c != '$') {
             capitalize_next = true;
             continue;
         }
+        if (buf.items.len == 0 and std.ascii.isDigit(c)) try buf.append(allocator, '_');
         if (capitalize_next) {
             try buf.append(allocator, std.ascii.toUpper(c));
             capitalize_next = false;
@@ -1230,7 +1232,7 @@ pub fn specifierToParamName(allocator: std.mem.Allocator, specifier: []const u8)
             try buf.append(allocator, c);
         }
     }
-    if (buf.items.len == 0) return try allocator.dupe(u8, specifier);
+    if (buf.items.len == 0) try buf.append(allocator, '_');
     return try buf.toOwnedSlice(allocator);
 }
 
