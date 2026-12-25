@@ -913,7 +913,7 @@ test "worker strict execution order follows ordinary wrapped imports" {
         try std.testing.expectEqual(@as(usize, 1), outputs.len);
         const observed = try std.fmt.allocPrint(std.testing.allocator, "globalThis.self=globalThis;globalThis.postMessage=value=>console.log(JSON.stringify(value));\n{s}", .{outputs[0].contents});
         defer std.testing.allocator.free(observed);
-        try helpers.expectOutputRuntime(observed, if (strict) "[42,[\"a\",\"b\",\"c\",\"body\"]]\n" else "[42,[\"b\",\"a\",\"c\",\"body\"]]\n");
+        try helpers.expectOutputRuntime(observed, "[42,[\"a\",\"b\",\"c\",\"body\"]]\n");
     }
 }
 

@@ -9314,7 +9314,7 @@ test "callsite shadow resolver rejects a scope map redirected to another valid S
     var linker = Linker.init(a, &graph, .esm);
     defer linker.deinit();
     try linker.link();
-    try @constCast(&semantic.scope_maps[0]).put(a, "value", wrong_shadow);
+    @constCast(&semantic.scope_maps[0]).getPtr("value").?.* = wrong_shadow;
     var name_to_owners: Linker.NameToOwnersMap = .empty;
     defer name_to_owners.deinit(a);
     try std.testing.expect(value_sid != wrong_sid);
@@ -9324,7 +9324,7 @@ test "callsite shadow resolver rejects a scope map redirected to another valid S
     );
     try std.testing.expectEqual(@as(usize, 0), linker.rename_table.count());
 
-    try @constCast(&semantic.scope_maps[0]).put(a, "value", value_shadow);
+    @constCast(&semantic.scope_maps[0]).getPtr("value").?.* = value_shadow;
     var missing_owner = binding;
     missing_owner.local_declaration_node = null;
     try std.testing.expectError(
