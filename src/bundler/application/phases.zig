@@ -183,6 +183,7 @@ pub fn linkAndLowerLegacy(linker: *Linker) !void {
     defer early.deinit();
     // Before the linker copies the symbols of the exports.
     try early_reads.simplify(linker.graph, early);
+    try @import("../domain/graph/default_export_alias.zig").apply(linker.graph, early);
     try linker.link();
     _ = try @import("../domain/graph/legacy_lexical_reads.zig").lower(linker.graph, linker, early);
     _ = try @import("../domain/graph/legacy_default_names.zig").lower(linker.graph);
