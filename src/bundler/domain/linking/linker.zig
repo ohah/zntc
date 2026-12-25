@@ -763,10 +763,18 @@ pub const Linker = struct {
     /// 동일한 판별을 사용하도록 helper 추출 (drift 방지).
     fn isNamespaceAnalysisCandidate(self: *const Linker, importer: *const Module, ib: ImportBinding) bool {
         if (ib.kind == .namespace) return true;
-        if (ib.kind == .named and ib.namespace_used_properties == null) return true;
+        if ((ib.kind == .named or ib.kind == .default) and ib.namespace_used_properties == null) return true;
         if (self.isCjsDefaultBinding(importer, ib)) return true;
         if (self.isEsmWrapperDefaultBinding(importer, ib)) return true;
         return false;
+    }
+
+    /// The module whose namespace the export `name` of `module` is: `export * as ns` or
+    /// `import * as ns; export { ns }`, also behind other files.
+    pub fn exportedNamespace(self: *const Linker, module: ModuleIndex, name: []const u8) ?ModuleIndex {
+        const nsReExportTarget = @import("../chunk/chunk.zig").nsReExportTarget;
+        const canonical = self.resolveExportChain(module, name, 0) orelse return nsReExportTarget(self.graph, module, name);
+        return nsReExportTarget(self.graph, canonical.module_index, canonical.export_name);
     }
 
     /// 링킹 실행: export 맵 구축 → import 바인딩 해결.
@@ -7570,7 +7578,6 @@ pub const Linker = struct {
 
             for (importer.import_bindings) |*ib| {
                 const is_namespace = ib.kind == .namespace;
-                const is_named_candidate = ib.kind == .named and ib.namespace_used_properties == null;
                 if (ib.import_record_index >= importer.import_records.len) continue;
                 const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
                 if (source_mod_idx.isNone()) continue;
@@ -7579,23 +7586,16 @@ pub const Linker = struct {
                 const is_esm_wrapper_default_candidate = ib.kind == .default and
                     !is_cjs_default_candidate and
                     source.default_export_named_local;
+                const is_named_candidate = !is_cjs_default_candidate and !is_esm_wrapper_default_candidate and
+                    (ib.kind == .named or ib.kind == .default) and ib.namespace_used_properties == null;
                 const should_analyze_binding = is_namespace or is_named_candidate or
                     is_cjs_default_candidate or is_esm_wrapper_default_candidate;
                 if (!should_analyze_binding) continue;
 
-                // `.named` 경로는 virtual namespace (re_export_namespace 타겟)일 때만 처리.
+                // `.named` 경로는 다른 파일이 내보낸 namespace 일 때만 처리.
                 // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
                 // 사용 패턴을 export pruning으로 연결.
-                if (is_named_candidate) {
-                    var is_virtual_ns = false;
-                    for (source.export_bindings) |eb| {
-                        if (eb.kind == .re_export_namespace and std.mem.eql(u8, eb.exported_name, ib.imported_name)) {
-                            is_virtual_ns = true;
-                            break;
-                        }
-                    }
-                    if (!is_virtual_ns) continue;
-                }
+                if (is_named_candidate and self.exportedNamespace(source.index, ib.imported_name) == null) continue;
 
                 // A missing SymbolRef can still use its retained scanner-owned
                 // anchor. With neither exact identity carrier, clear the result

@@ -1909,12 +1909,6 @@ fn readNamespaceObject(
     try addCrossChunkSymbol(allocator, chunk_graph, chunk, lnk, seen_static, home, ns_var, @backingInt(target), .{ .shared_namespace = output_ref });
 }
 
-/// `module` 의 export `name` 이 가리키는 namespace 의 모듈. 여러 파일을 거쳐도 따라간다.
-fn exportedNamespace(graph: *const ModuleGraph, lnk: *const Linker, module: ModuleIndex, name: []const u8) ?ModuleIndex {
-    const canonical = lnk.resolveExportChain(module, name, 0) orelse return nsReExportTarget(graph, module, name);
-    return nsReExportTarget(graph, canonical.module_index, canonical.export_name);
-}
-
 /// namespace 를 값으로 쓰는 청크는 모두 그 모듈의 청크에 있는 객체 하나를 읽는다. 소비자마다 객체를 만들면
 /// `===` 가 거짓이 되고, 객체 안의 이름은 소비자 청크에서 다른 것을 가리키거나 아예 없다.
 /// 모든 청크의 import 가 정해진 뒤에 부른다.
@@ -1937,7 +1931,7 @@ fn shareNamespaceObjects(
                 const source = graph.getModule(module.import_records[binding.import_record_index].resolved) orelse continue;
                 if (lnk.reachability) |view| if (!view.isImportBindingLive(module, binding)) continue;
                 const target = if (binding.kind != .namespace)
-                    exportedNamespace(graph, lnk, source.index, binding.imported_name) orelse continue
+                    lnk.exportedNamespace(source.index, binding.imported_name) orelse continue
                 else if (source.wrap_kind != .cjs) source.index else continue;
                 const whole = binding.namespace_used_properties == null or for (module.export_bindings) |exported| {
                     if (exported.symbol.isValid() and exported.symbol.eql(binding.local_symbol)) break true;
@@ -1948,7 +1942,7 @@ fn shareNamespaceObjects(
                     try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, target);
                 const used = binding.namespace_used_properties orelse continue;
                 // `ns.inner.x` 에서 `ns` 의 멤버는 풀리지만 `inner` 는 그 객체를 읽는다.
-                for (used) |name| if (exportedNamespace(graph, lnk, target, name)) |inner|
+                for (used) |name| if (lnk.exportedNamespace(target, name)) |inner|
                     try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, inner);
             }
         }

@@ -1626,27 +1626,35 @@ pub const TreeShaker = struct {
             return;
         }
 
-        // #1603 Phase 1b: `.named` 바인딩이 target의 `export * as X`를 겨냥하고
-        // namespace_used_properties가 populate 되어 있으면, 해당 subset을 re-export 소스 모듈에 seed.
-        // 이렇게 하지 않으면 seedExport가 idx.ts의 "M"를 resolve해도 idx.ts scope에
-        // "M" 로컬이 없어 enqueue가 실패 → source 모듈 statement 도달성 누락.
-        if (ib.kind == .named and ib.namespace_used_properties != null) {
-            const ns_source_map = try self.ensureReExportNamespaceSourceMap(@intCast(target));
-            if (ns_source_map) |map| {
-                if (map.get(ib.imported_name)) |inner_src| {
-                    // inner_src를 include + 각 member를 seed
-                    if (!self.included.isSet(inner_src)) self.included.set(inner_src);
-                    for (ib.namespace_used_properties.?) |prop_name| {
-                        try self.seedExport(@intCast(inner_src), prop_name, queue, module_stmt_infos, reachable_stmts);
-                    }
-                    // target(idx.ts)의 "M" export도 마킹 — includeReExportSources에서 tryMarkReExportNsSubset이 동작하도록.
-                    try self.markExportUsed(@intCast(target), ib.imported_name);
-                    return;
-                }
-            }
-        }
+        if (try self.seedNamespaceMembers(@intCast(target), ib, queue, module_stmt_infos, reachable_stmts)) return;
 
         try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
+    }
+
+    /// `import { ns } from "./a.js"` 의 ns 를 다른 파일이 이름공간으로 내보내고(`export * as ns`, `import * as ns;
+    /// export { ns }`) 여기서 멤버만 읽으면, 읽는 멤버만 시드한다. 그런 import 가 아니면 false.
+    fn seedNamespaceMembers(
+        self: *TreeShaker,
+        target: u32,
+        ib: @import("../symbol/binding_scanner.zig").ImportBinding,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+        module_stmt_infos: []?StmtInfos,
+        reachable_stmts: []?std.DynamicBitSet,
+    ) std.mem.Allocator.Error!bool {
+        if (ib.kind == .namespace) return false;
+        const members = ib.namespace_used_properties orelse return false;
+        const canonical = self.links.resolveExportChain(@fromBackingInt(target), ib.imported_name, 0) orelse return false;
+        const source = @import("../chunk/chunk.zig").nsReExportTarget(self.graph, canonical.module_index, canonical.export_name) orelse return false;
+        self.included.set(source.toU32());
+        for (members) |member| try self.seedExport(source.toU32(), member, queue, module_stmt_infos, reachable_stmts);
+        // 이름공간을 내보내는 파일들도 쓰인다. includeReExportSources 의 tryMarkReExportNsSubset 이 이 표시를 읽는다.
+        try self.markExportUsed(target, ib.imported_name);
+        const exporter = canonical.module_index.toU32();
+        if (exporter != target) {
+            try self.markExportUsed(exporter, canonical.export_name);
+            self.included.set(exporter);
+        }
+        return true;
     }
 
     fn seedDirectLocalExport(
@@ -1921,6 +1929,15 @@ pub const TreeShaker = struct {
                 }
             }
         }
+
+        // `export * as ns` 는 변수가 없다. ns 의 모듈은 위에서 표시했고, 이 파일에서는 실행되는 문장만 필요하다.
+        if (canon_m.findExportBinding(canonical.export_name)) |binding| if (binding.kind == .re_export_namespace) {
+            if (module_stmt_infos[canon_mod]) |infos|
+                try self.seedSideEffectStmts(@intCast(canon_mod), infos, queue, reachable_stmts)
+            else
+                try self.seedOpaqueModule(@intCast(canon_mod), queue, module_stmt_infos, reachable_stmts);
+            return;
+        };
 
         const target_module = canon_m;
         var semantic_scope = profile.begin(.shake_fixpoint_bfs_seed_export_semantic_lookup);
@@ -2226,19 +2243,9 @@ pub const TreeShaker = struct {
                     try self.seedAllStmts(@intCast(target), queue, module_stmt_infos, reachable_stmts);
                 }
             } else {
-                if (ib.kind == .named and ib.namespace_used_properties != null) {
-                    const ns_source_map = try self.ensureReExportNamespaceSourceMap(@intCast(target));
-                    if (ns_source_map) |map| {
-                        if (map.get(ib.imported_name)) |inner_src| {
-                            if (!self.included.isSet(target)) self.included.set(target);
-                            if (!self.included.isSet(inner_src)) self.included.set(inner_src);
-                            for (ib.namespace_used_properties.?) |prop_name| {
-                                try self.seedExport(@intCast(inner_src), prop_name, queue, module_stmt_infos, reachable_stmts);
-                            }
-                            try self.markExportUsed(@intCast(target), ib.imported_name);
-                            continue;
-                        }
-                    }
+                if (try self.seedNamespaceMembers(@intCast(target), ib, queue, module_stmt_infos, reachable_stmts)) {
+                    self.included.set(target);
+                    continue;
                 }
                 try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
             }

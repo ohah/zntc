@@ -146,8 +146,23 @@ fn nsForceInline(
     module_index: u32,
     local_name: []const u8,
 ) bool {
-    return isNamespaceUsedAsValue(self.allocator, ast, symbol_ids, sym_id) or
+    return (outputReadsNamespace(self, module_index, sym_id, local_name) and isNamespaceUsedAsValue(self.allocator, ast, symbol_ids, sym_id)) or
         self.isNamespaceExportConsumed(module_index, local_name);
+}
+
+/// False when only statements that are not in the output, or exports that nobody uses, name the import.
+fn outputReadsNamespace(self: *const Linker, module_index: u32, sym_id: u32, local_name: []const u8) bool {
+    const reachability = self.reachability orelse return true;
+    const module = self.getModule(module_index) orelse return true;
+    // Both write statements that the analysis does not call reachable.
+    if (module.wrap_kind != .none or self.graph.preserve_modules) return true;
+    if (reachability.isImportSymbolLive(module_index, bundler_symbol.SymbolRef.makeSemantic(module.index, sym_id))) return true;
+    if (reachability.isExportUsed(module_index, "*")) return true;
+    for (module.export_bindings) |binding| {
+        if (reachability.isExportUsed(module_index, binding.exported_name) and
+            std.mem.eql(u8, module.exportBindingLocalName(binding), local_name)) return true;
+    }
+    return false;
 }
 
 /// Resolve the current module's import binding by its captured semantic identity.
@@ -1576,7 +1591,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // 안 하면 그 X_ns 는 dead — linker.isNamespaceExportConsumed 로
                 // cross-module 사용 여부 확인 (effect 의 60 X_ns 중 34 dead 케이스).
                 // shadow 충돌은 registerNamespaceRewrites 가 자체 감지해 ns_inline_list 활성화.
-                const force_inline = isNamespaceUsedAsValue(self.allocator, ast, effective_syms, ns_sym_id) or
+                const is_read = outputReadsNamespace(self, module_index, ns_sym_id, local_name);
+                const force_inline = (is_read and
+                    isNamespaceUsedAsValue(self.allocator, ast, effective_syms, ns_sym_id)) or
                     (exported_locals.contains(local_name) and
                         self.isNamespaceExportConsumed(module_index, local_name));
                 const inline_name = try self.registerNamespaceRewrites(
@@ -1588,7 +1605,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     holder_reservations,
                     force_inline,
                     false,
-                    ib.namespace_used_properties,
+                    if (is_read) ib.namespace_used_properties else &.{},
                     module_index,
                     ns_sym_id,
                     @intCast(canonical_mod),
@@ -1710,7 +1727,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                                 holder_reservations,
                                                 nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name),
                                                 true,
-                                                ib.namespace_used_properties,
+                                                if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) ib.namespace_used_properties else &.{},
                                                 module_index,
                                                 @intCast(import_sym_id),
                                                 @backingInt(src),
@@ -1747,7 +1764,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                     holder_reservations,
                                     nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(imp_sym), module_index, ib.local_name),
                                     true,
-                                    ib.namespace_used_properties,
+                                    if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) ib.namespace_used_properties else &.{},
                                     module_index,
                                     @intCast(imp_sym),
                                     @intCast(ns_target_mod),
