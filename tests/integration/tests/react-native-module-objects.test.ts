@@ -1,8 +1,32 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { createFixture } from './helpers';
+import { createFixture, runZntcInDir } from './helpers';
 
+async function run(files: Record<string, string>, ...options: string[]) {
+  const fixture = await createFixture(files);
+  try {
+    const built = await runZntcInDir(fixture.dir, [
+      '--bundle',
+      'entry.js',
+      '--define:__DEV__=false',
+      ...options,
+      '-o',
+      'out.js',
+    ]);
+    expect(built.exitCode, built.stderr).toBe(0);
+    const child = spawnSync('node', ['-e', "globalThis.global = globalThis; require('./out.js')"], {
+      cwd: fixture.dir,
+      encoding: 'utf8',
+    });
+    const code = await Bun.file(join(fixture.dir, 'out.js')).text();
+    return { output: child.stderr + child.stdout, code };
+  } finally {
+    await fixture.cleanup();
+  }
+}
+
+const RN = '--platform=react-native';
 describe('the start of a module', () => {
   // Only the JS API reports the errors of a module to ErrorUtils by default.
   test('a dependency is started without a function of its own', async () => {
@@ -33,5 +57,24 @@ describe('the start of a module', () => {
     } finally {
       await fixture.cleanup();
     }
+  });
+
+  test('the helpers of lowered code are ready without a start', async () => {
+    const { output, code } = await run(
+      {
+        'base.js': 'export class Base { name = "base"; static make() { return new this(); } }',
+        'derived.js':
+          "import { Base } from './base.js'; export class Derived extends Base { constructor() { super(); this.kind = 'derived'; } }",
+        'entry.js': `
+          import { Derived } from './derived.js';
+          async function main() { const { name, kind } = await Derived.make(); console.log(name, kind); }
+          main();
+        `,
+      },
+      RN,
+    );
+    expect(output).toBe('base derived\n');
+    expect(code).toContain('__extends');
+    expect(code).not.toMatch(/init_(extends|class_call_check|call_super|public_field|async)\b/);
   });
 });

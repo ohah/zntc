@@ -8506,7 +8506,6 @@ test "runtime helper CJS factory scope zero shadows rename the exact provider" {
         const local = binding.local_symbol.semanticIndex().?;
         const symbols_before = try std.testing.allocator.dupe(semantic_symbol.Symbol, entry.semantic.?.symbols.items);
         defer std.testing.allocator.free(symbols_before);
-        const roles_before: @import("../domain/graph/module.zig").RuntimeIdentitySnapshot = if (entry.semantic.?.runtime_identities) |roles| roles.* else .{};
         const ids_before = try std.testing.allocator.dupe(?u32, entry.semantic.?.symbol_ids);
         defer std.testing.allocator.free(ids_before);
         const refs_before = try std.testing.allocator.dupe(@TypeOf(entry.semantic.?.references[0]), entry.semantic.?.references);
@@ -8530,7 +8529,8 @@ test "runtime helper CJS factory scope zero shadows rename the exact provider" {
         } else {
             try std.testing.expectEqualStrings("__callSuper", selected);
         }
-        try expectOnlyInteropRolePublication(symbols_before, roles_before, entry, &result.linker);
+        // Without a wrapped ES module no interop helper is published.
+        try std.testing.expectEqualDeep(symbols_before, entry.semantic.?.symbols.items);
         try std.testing.expectEqualDeep(ids_before, entry.semantic.?.symbol_ids);
         try std.testing.expectEqualDeep(refs_before, entry.semantic.?.references);
         try std.testing.expectEqualDeep(scopes_before, entry.semantic.?.scopes);
@@ -8671,7 +8671,7 @@ test "runtime helper CJS factory scope zero shadows rename the exact provider" {
                 ));
             }
         }
-        try expectOnlyInteropRolePublication(symbols_before, roles_before, entry, &result.linker);
+        try std.testing.expectEqualDeep(symbols_before, entry.semantic.?.symbols.items);
     }
 }
 
@@ -12610,60 +12610,6 @@ test "canonical export COW publication preserves actual source receipts and reje
         try std.testing.expect((try receipt.localName(&r.linker)) != null);
         try std.testing.expect(r.linker.getCanonicalForExport(next.*, index.toU32()) != null);
     }
-}
-
-fn expectOnlyInteropRolePublication(
-    before: []const @import("../../semantic/symbol.zig").Symbol,
-    roles_before: @import("../domain/graph/module.zig").RuntimeIdentitySnapshot,
-    owner: *const @import("../domain/graph/module.zig").Module,
-    linker: anytype,
-) !void {
-    const mod = @import("../domain/graph/module.zig");
-    const names = @import("../../runtime_helper_names.zig");
-    const sem = owner.semantic orelse return error.MissingInteropSemantic;
-    try std.testing.expect(sem.symbols.items.len >= before.len);
-    try std.testing.expectEqualDeep(before, sem.symbols.items[0..before.len]);
-    const roles = sem.runtime_identities orelse return error.MissingInteropRoles;
-    const helpers = roles.interop_helpers orelse return error.MissingInteropHelpers;
-    const internals = roles.interop_internal orelse return error.MissingInteropInternals;
-    try std.testing.expect(mod.validEsmInteropHelperIds(helpers, sem.symbols.items));
-    try std.testing.expect(mod.validEsmInteropInternalIds(internals, sem.symbols.items));
-    try std.testing.expectEqualDeep(helpers, owner.esm_interop_runtime_helper_symbols orelse return error.MissingInteropHelperMirror);
-    try std.testing.expectEqualDeep(internals, owner.esm_interop_runtime_internal_symbols orelse return error.MissingInteropInternalMirror);
-    const maximum = names.ESM_INTEROP_RUNTIME_HELPERS.len + mod.ESM_INTEROP_INTERNAL_ROWS.len;
-    const appended = sem.symbols.items.len - before.len;
-    try std.testing.expect(appended <= maximum);
-    var selected: [maximum]bool = @splat(false);
-    inline for (names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
-        const sid = @field(helpers, @tagName(helper));
-        const actual = linker.esm_interop_runtime_symbol_ids[@backingInt(helper)] orelse return error.MissingLinkerInteropRole;
-        try std.testing.expectEqual(owner.index, actual.module);
-        try std.testing.expectEqual(sid, actual.inner);
-        if (roles_before.interop_helpers) |old| {
-            try std.testing.expectEqual(@field(old, @tagName(helper)), sid);
-            try std.testing.expect(@backingInt(sid) < before.len);
-        } else {
-            const raw = @backingInt(sid);
-            try std.testing.expect(raw >= before.len and raw < sem.symbols.items.len);
-            const offset = raw - before.len;
-            try std.testing.expect(!selected[offset]);
-            selected[offset] = true;
-        }
-    }
-    inline for (@typeInfo(mod.EsmInteropRuntimeInternalSymbolIds).@"struct".field_names) |field| {
-        const sid = @field(internals, field);
-        if (roles_before.interop_internal) |old| {
-            try std.testing.expectEqual(@field(old, field), sid);
-            try std.testing.expect(@backingInt(sid) < before.len);
-        } else {
-            const raw = @backingInt(sid);
-            try std.testing.expect(raw >= before.len and raw < sem.symbols.items.len);
-            const offset = raw - before.len;
-            try std.testing.expect(!selected[offset]);
-            selected[offset] = true;
-        }
-    }
-    for (selected[0..appended]) |present| try std.testing.expect(present);
 }
 
 // A/B is a re-export cycle, E is an outgoing leaf, and X is an external

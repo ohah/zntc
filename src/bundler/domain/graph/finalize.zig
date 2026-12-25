@@ -177,6 +177,7 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
             // scope-hoist 유지. re_export 가 있는 barrel 은 wrap 필수 (#1340/#1193 —
             // barrel factory body 의 init 호출이 side-effect import 전파).
             // dev_mode 는 HMR 위해 모두 wrap (factory 단위 swap).
+            if (!self.dev_mode and isPlainHelper(m)) continue;
             if (!self.dev_mode and !m.side_effects and m.cycle_group == 0 and !m.uses_top_level_await and !m.is_context_dep and !moduleHasReExport(m)) continue;
             m.wrap_kind = .esm;
         }
@@ -1739,7 +1740,7 @@ fn wrapDependenciesOfWrapped(self: *ModuleGraph, after: ?u32) void {
                 if (!record.kind.isEagerEvalDependency() or record.callsite_lowered) continue;
                 const target = resolveImportTarget(self, m, record_index) orelse continue;
                 if (after) |position| if (target.exec_index <= position) continue;
-                if (isInjectedRoot(self, target)) continue;
+                if (isInjectedRoot(self, target) or isPlainHelper(target)) continue;
                 if (promoteToEsmWrap(target)) changed = true;
             }
             for (m.export_bindings) |eb| {
@@ -1758,6 +1759,13 @@ fn isInjectedRoot(self: *const ModuleGraph, target: *const Module) bool {
     if (target.cycle_group != 0 or target.uses_top_level_await) return false;
     for (self.inject_files) |path| if (std.mem.eql(u8, path, target.path)) return true;
     return false;
+}
+
+/// A runtime helper only defines functions, and its position is before every module that
+/// uses it. Wrapped, each of those modules would have to call its initializer.
+fn isPlainHelper(target: *const Module) bool {
+    return @import("../../../runtime_helper_modules.zig").isVirtualId(target.path) and
+        target.cycle_group == 0 and !target.uses_top_level_await;
 }
 
 /// The position of the first module whose own body awaits at the top level.

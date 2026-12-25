@@ -277,6 +277,8 @@ fn eagerHelpers(graph: anytype, linker: anytype, module: *const Module, root: No
         const target = graph.getModule(record.resolved) orelse return error.InvalidGuardedImportBinding;
         if (linker.tree_shaker_active and !target.is_included) continue;
         if (try synchronousTdzHelperRecord(graph, module, target, record_index)) continue;
+        // A runtime helper without a wrapper has nothing to start.
+        if (target.wrap_kind == .none and @import("../../../../runtime_helper_modules.zig").isVirtualId(target.path)) continue;
         if (target.wrap_kind == .none and !(graph.preserve_modules and (linker.format == .esm or linker.format == .cjs) and module.wrap_kind == .esm and record.kind == .static_import)) continue;
         if (record.kind == .re_export) {
             if (module.wrap_kind != .esm or target.wrap_kind != .esm or !target.shouldGuard(true) or target.in_async_cone) return &.{};
@@ -975,7 +977,7 @@ test "guarded imported value reads keep exact local identity scope and receivers
     }
 }
 
-test "guarded unwrapped helpers own Scope0 calls before source global mutations" {
+test "runtime helpers of an unwrapped module need no start" {
     const Bundler = @import("../../../composition.zig").Bundler;
     const helpers = @import("../../../tests/test_helpers.zig");
     for ([_]bool{ false, true }) |minify| {
@@ -1001,23 +1003,15 @@ test "guarded unwrapped helpers own Scope0 calls before source global mutations"
         try std.testing.expect(!output.hasErrors());
         const module = graph.getModule(graph.path_to_module.get(entry).?).?;
         try std.testing.expectEqual(@TypeOf(module.wrap_kind).none, module.wrap_kind);
-        var helpers_owned: usize = 0;
-        var guard_reads: usize = 0;
+        var helper_imports: usize = 0;
         for (module.import_bindings) |binding| {
-            if (binding.is_helper and binding.guarded_eager_init_lowered) helpers_owned += 1;
-            const target = binding.callsite_target orelse continue;
-            if (target.role != .entry_guard and target.role != .esm_init) continue;
-            try @import("runtime_callsite_targets.zig").validateTargetRole(&graph, target);
-            const local = binding.local_symbol.semanticIndex().?;
-            for (module.semantic.?.references) |reference| {
-                if (@backingInt(reference.symbol_id) != local or !reference.isValueUse()) continue;
-                guard_reads += 1;
-                try std.testing.expectEqual(@as(usize, 0), reference.scope_id.toIndex());
-                try std.testing.expect(reference.stmt_idx != Reference.NO_STMT);
-                try std.testing.expectEqual(reference.stmt_idx, reference.scope_stmt_idx);
-            }
+            if (!binding.is_helper) continue;
+            helper_imports += 1;
+            const provider = graph.getModule(module.import_records[binding.import_record_index].resolved).?;
+            try std.testing.expectEqual(@TypeOf(provider.wrap_kind).none, provider.wrap_kind);
+            try std.testing.expect(!binding.guarded_eager_init_lowered);
         }
-        try std.testing.expect(helpers_owned != 0 and guard_reads >= 2);
+        try std.testing.expect(helper_imports != 0);
         try helpers.writeFile(tmp.dir, "package.json", "{\"type\":\"module\"}");
         for (output.outputs.?) |file| try helpers.writeFile(tmp.dir, std.fs.path.basename(file.path), file.contents);
         const emitted = try helpers.absPath(&tmp, "entry.js");

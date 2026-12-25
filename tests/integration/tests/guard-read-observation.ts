@@ -229,6 +229,8 @@ export function helperGuardSites(outputs: readonly Output[], outputDirectory: st
     )
       initializerLocals.add(node.id.value);
   });
+  // A helper that is ready when its file is loaded has no initializer to observe.
+  if (!initializerLocals.size) return [];
   walk(providerAst, (node) => {
     if (node.type === 'ExportNamedDeclaration')
       for (const specifier of node.specifiers)
