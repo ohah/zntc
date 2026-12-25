@@ -685,11 +685,15 @@ fn canonicalIdentifier(allocator: std.mem.Allocator, name: []const u8) std.mem.A
 /// initializers read (#5668). Lowered fields run at the top of the
 /// constructor body, so `class K { f = x; constructor() { var x } }` read the
 /// constructor's `x`. Renaming those constructor bindings keeps the
-/// initializers on the outer binding, as esbuild does (`var x2`).
-pub fn collectFieldCaptureRenames(self: anytype) std.mem.Allocator.Error!Table {
+/// initializers on the outer binding.
+///
+/// The variables of a block, which move to the top of the constructor when blocks are lowered,
+/// go to `block_bindings`.
+pub fn collectFieldCaptureRenames(self: anytype, block_bindings: *Table) std.mem.Allocator.Error!Table {
     var result: Table = .empty;
     errdefer result.deinit(self.allocator);
-    const lowers_public_fields = self.options.unsupported.class_field or !self.options.use_define_for_class_fields;
+    const lowers_public_fields = self.options.unsupported.class_field or self.options.unsupported.class or
+        !self.options.use_define_for_class_fields;
     if (!lowers_public_fields and !@import("native_parameter_cells.zig").hasPotentialClassWork(self)) return result;
     const symbols = symbolsOf(self);
     const scopes = scopesOf(self);
@@ -725,6 +729,7 @@ pub fn collectFieldCaptureRenames(self: anytype) std.mem.Allocator.Error!Table {
         if (!lowers_public_fields and
             !try @import("native_parameter_cells.zig").applies(self, @fromBackingInt(ctor))) continue;
         if (names.count() == 0) continue;
+        if (self.options.unsupported.block_scoping) try collectBlockBindings(self, @fromBackingInt(ctor), &names, block_bindings);
         const scopes_to_check = [_]?u32{ scope_owners.get(ctor), if (functionParamsNode(self, ctor)) |p| scope_owners.get(p) else null };
         for (scopes_to_check) |maybe_scope| {
             const scope_raw = maybe_scope orelse continue;
@@ -750,6 +755,42 @@ pub fn collectFieldCaptureRenames(self: anytype) std.mem.Allocator.Error!Table {
         }
     }
     return result;
+}
+
+/// Variables with one of these names in the blocks of a function, but not in functions inside of it.
+fn collectBlockBindings(self: anytype, function: ast_mod.NodeIndex, names: *const std.StringHashMapUnmanaged(void), out: *Table) std.mem.Allocator.Error!void {
+    const symbols = symbolsOf(self);
+    const scopes = scopesOf(self);
+    const scope_maps = scopeMapsOf(self);
+    const scope_owners = scopeOwnersOf(self);
+    var pending: std.ArrayList(ast_mod.NodeIndex) = .empty;
+    defer pending.deinit(self.allocator);
+    try pending.append(self.allocator, function);
+    while (pending.pop()) |index| {
+        if (index.isNone()) continue;
+        const node = self.ast.getNode(index);
+        if (index != function) switch (node.tag) {
+            .function, .function_declaration, .function_expression, .arrow_function_expression, .method_definition, .class_body => continue,
+            else => {},
+        };
+        // The scope of a class holds its own name for the class, which does not move.
+        if (scope_owners.get(@backingInt(index))) |raw| if (raw < scopes.len and raw < scope_maps.len and
+            (scopes[raw].kind == .block or scopes[raw].kind == .switch_block))
+        {
+            var bindings = scope_maps[raw].iterator();
+            while (bindings.next()) |entry| {
+                if (!containsIdentifierName(names, entry.key_ptr.*) or entry.value_ptr.* >= symbols.len) continue;
+                const symbol = symbols[entry.value_ptr.*];
+                if (symbol.scope_id.toIndex() != raw) continue;
+                switch (symbol.kind) {
+                    .variable_let, .variable_const, .class_decl, .function_decl => try out.put(self.allocator, @intCast(entry.value_ptr.*), {}),
+                    else => {},
+                }
+            }
+        };
+        var children = ast_walk.children(self.ast, node);
+        while (children.next()) |child| try pending.append(self.allocator, child);
+    }
 }
 
 fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.StringHashMapUnmanaged(void)) std.mem.Allocator.Error!void {

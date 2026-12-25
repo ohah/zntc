@@ -269,6 +269,18 @@ const cases: Record<string, string> = {
     await later();
     R([...each()], made.map((Made) => new Made().z));
   `,
+  'field initializers and variables of the constructor with the same name': `
+    const x = 'outer', made = [];
+    class Block { z = x; #p = x; constructor() { { let x = 'inner'; this.y = x; } } get p() { return this.#p; } }
+    class Loop extends Block { a = x; later = () => x; constructor() { super(); for (const x of ['inner']) this.b = x; } }
+    class Case { z = x; constructor() { switch (1) { case 1: class x {} this.y = typeof x; } } }
+    class Body { z = x; constructor() { let x = 'inner'; this.y = x; } }
+    class Parameter { z = () => x; constructor(x) { this.y = x; } }
+    { const it = 1; made.push(class { z = it; }); }
+    { const it = 2; made.push(class { z = it; }); }
+    const loop = new Loop(), parameter = new Parameter('inner');
+    R(loop.z, loop.p, loop.y, loop.a, loop.later(), loop.b, new Case(), new Body(), parameter.z(), parameter.y, made.map((Made) => new Made().z));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

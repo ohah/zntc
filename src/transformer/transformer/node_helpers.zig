@@ -163,7 +163,9 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
     }
     // Constructor bindings that hide a name a lowered field initializer reads
     // are renamed like a split parameter environment (#5668).
-    var field_capture_renames = try @import("../parameter_environment.zig").collectFieldCaptureRenames(self);
+    var field_capture_blocks: @import("../block_rename_table.zig").Table = .empty;
+    defer field_capture_blocks.deinit(self.allocator);
+    var field_capture_renames = try @import("../parameter_environment.zig").collectFieldCaptureRenames(self, &field_capture_blocks);
     defer field_capture_renames.deinit(self.allocator);
     var field_captures = field_capture_renames.keyIterator();
     while (field_captures.next()) |id| try parameter_renames.put(self.allocator, id.*, {});
@@ -215,6 +217,8 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
             .ctx = self.ast,
             .nameOf = Ctx.nameOf,
         });
+        var block_captures = field_capture_blocks.keyIterator();
+        while (block_captures.next()) |id| if (!scopes[symbols[id.*].scope_id.toIndex()].blocksMangling()) try table.put(self.allocator, id.*, {});
     }
     var map: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     errdefer map.deinit(self.allocator);

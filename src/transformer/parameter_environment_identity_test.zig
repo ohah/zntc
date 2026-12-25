@@ -106,7 +106,9 @@ test "parameter environment field-capture rename uses anchored constructor bindi
     transformer.unresolved_references = &analyzer.unresolved_references;
     transformer.semantic_edit_enabled = true;
 
-    var renames = try parameter_environment.collectFieldCaptureRenames(&transformer);
+    var blocks: @import("block_rename_table.zig").Table = .empty;
+    defer blocks.deinit(allocator);
+    var renames = try parameter_environment.collectFieldCaptureRenames(&transformer, &blocks);
     defer renames.deinit(allocator);
     try std.testing.expect(renames.contains(constructor_parameter));
     try std.testing.expect(!renames.contains(@intCast(outer_id)));
@@ -209,7 +211,9 @@ test "parameter field-capture rename accepts an escaped equal body-var name" {
         }
     }
     const body_var = body_var_id orelse return error.MissingEscapedBodyVar;
-    var field_capture_renames = try parameter_environment.collectFieldCaptureRenames(&transformer);
+    var blocks: @import("block_rename_table.zig").Table = .empty;
+    defer blocks.deinit(allocator);
+    var field_capture_renames = try parameter_environment.collectFieldCaptureRenames(&transformer, &blocks);
     defer field_capture_renames.deinit(allocator);
     try std.testing.expect(field_capture_renames.contains(id));
     try std.testing.expect(field_capture_renames.contains(body_var));

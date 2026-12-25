@@ -77,6 +77,11 @@ pub fn build(allocator: std.mem.Allocator, in: Input) std.mem.Allocator.Error!Ta
     var table: Table = .empty;
     errdefer table.deinit(allocator);
 
+    // 클로저에 잡힌 심볼 — 선언과 다른 함수 스코프에서 참조된다. 클래스 필드의 초기값도 나중에
+    // 실행되지만 자기 함수 스코프가 없으므로 클래스 본문을 지나면 잡힌 것으로 본다.
+    var captured = try std.DynamicBitSet.initEmpty(allocator, in.symbols.len);
+    defer captured.deinit();
+
     // (3) 함수 F → F 안에서 F 바깥 바인딩을 가리키는 참조의 이름들.
     var outside_refs: NameSets = .empty;
     defer deinitSets(allocator, &outside_refs);
@@ -90,6 +95,7 @@ pub fn build(allocator: std.mem.Allocator, in: Input) std.mem.Allocator.Error!Ta
         var s = ref.scope_id;
         while (!s.isNone() and s != decl_scope) {
             const sc = in.scopes[s.toIndex()];
+            if (sc.kind.isVarScope() or sc.kind == .class_body) captured.set(sym_i);
             if (sc.kind.isVarScope()) {
                 const gop = try outside_refs.getOrPut(allocator, s.toIndex());
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -97,16 +103,6 @@ pub fn build(allocator: std.mem.Allocator, in: Input) std.mem.Allocator.Error!Ta
             }
             s = sc.parent;
         }
-    }
-
-    // 클로저에 잡힌 심볼 — 선언과 다른 함수 스코프에서 참조된다.
-    var captured = try std.DynamicBitSet.initEmpty(allocator, in.symbols.len);
-    defer captured.deinit();
-    for (in.references) |ref| {
-        if (ref.symbol_id.isNone()) continue;
-        const sym_i = @backingInt(ref.symbol_id);
-        if (sym_i >= in.symbols.len) continue;
-        if (nearestVarScope(in.scopes, ref.scope_id) != nearestVarScope(in.scopes, in.symbols[sym_i].scope_id)) captured.set(sym_i);
     }
 
     // (2) 함수 F → 이미 F 로 끌어올린 블록 바인딩 이름 → 그 바인딩이 클로저에 잡혔는지.
