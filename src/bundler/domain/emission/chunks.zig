@@ -266,7 +266,7 @@ const PhysicalChunkImports = struct {
 
 const PhysicalImportsByChunk = std.AutoHashMapUnmanaged(usize, []const ChunkIndex);
 
-fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, chunk: *const Chunk, options: *const EmitOptions, l: *Linker, physical_imports: *PhysicalChunkImports) !OutputFile {
+fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, chunk: *const Chunk, options: *const EmitOptions, l: *Linker, physical_imports: *PhysicalChunkImports, hashbang_owner: ?*const Module) !OutputFile {
     if (chunk.modules.items.len != 1) return error.InvalidSynchronousModuleChunk;
     const module = graph.getModule(chunk.modules.items[0]) orelse return error.InvalidSynchronousModuleChunk;
     const plan = @import("runtime/pm_cjs_module_plan.zig");
@@ -472,6 +472,9 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         break :lowered lowered.code;
     } else output.items;
     var final_contents: std.ArrayList(u8) = .empty;
+    var banner: ?[]const u8 = null;
+    try parent.appendHashbang(&final_contents, a, hashbang_owner, &banner);
+    const first_line: u32 = @intCast(std.mem.count(u8, final_contents.items, "\n"));
     try final_contents.appendSlice(a, contents);
     // Node's CJS lexer cannot infer named exports through the descriptor
     // callback. Emit hints after final lowering so its DCE cannot erase them.
@@ -491,7 +494,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
             .source = module.source,
             .maps = final_mappings,
             .module_names = body_names,
-            .base_line = 0,
+            .base_line = first_line,
             .preamble_lines = 0,
             .sources_content = options.sourcemap.sources_content,
             .indent_offset = false,
@@ -1685,7 +1688,7 @@ const PublicEntryFacade = struct {
     }
 };
 
-fn makePublicEntryFacadeOutput(allocator: std.mem.Allocator, facade: PublicEntryFacade, source_owner_path: []const u8, implementation_path: []const u8, guard_implementation_path: ?[]const u8) !OutputFile {
+fn makePublicEntryFacadeOutput(allocator: std.mem.Allocator, facade: PublicEntryFacade, source_owner: *const Module, implementation_path: []const u8, guard_implementation_path: ?[]const u8) !OutputFile {
     const relative = try computeRelativePath(allocator, std.fs.path.dirname(facade.public_path) orelse "", implementation_path, "");
     defer allocator.free(relative);
     const quoted_path = try std.json.Stringify.valueAlloc(allocator, relative, .{});
@@ -1737,11 +1740,18 @@ fn makePublicEntryFacadeOutput(allocator: std.mem.Allocator, facade: PublicEntry
     defer allocator.free(raw_code);
     const program = try @import("compiler_output_program.zig").Program.create(allocator, raw_code);
     errdefer program.destroy();
-    const code = try program.emit(allocator);
+    const body = try program.emit(allocator);
+    defer allocator.free(body);
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(allocator);
+    var banner: ?[]const u8 = null;
+    try parent.appendHashbang(&file, allocator, source_owner, &banner);
+    try file.appendSlice(allocator, body);
+    const code = try file.toOwnedSlice(allocator);
     errdefer allocator.free(code);
     const path = try allocator.dupe(u8, facade.public_path);
     errdefer allocator.free(path);
-    const source_path = try allocator.dupe(u8, source_owner_path);
+    const source_path = try allocator.dupe(u8, source_owner.path);
     errdefer allocator.free(source_path);
     const imports = try allocator.alloc([]const u8, if (facade.entryGuard() != null) 2 else 1);
     errdefer allocator.free(imports);
@@ -2119,7 +2129,7 @@ fn emitChunksImpl(
             }
             if (guard_path == null) return error.InvalidPublicEntryFacadeOwner;
         }
-        const facade_output = try makePublicEntryFacadeOutput(allocator, facade, owner.path, implementation.path, guard_path);
+        const facade_output = try makePublicEntryFacadeOutput(allocator, facade, owner, implementation.path, guard_path);
         errdefer facade_output.deinit(allocator);
         try outputs.append(allocator, facade_output);
     }
@@ -2341,7 +2351,7 @@ fn emitChunksWithoutFacades(
             if (try @import("runtime/pm_cjs_module_plan.zig").contains(graph, source)) {
                 var physical_imports: PhysicalChunkImports = .{};
                 defer physical_imports.deinit(allocator);
-                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, &physical_imports);
+                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, &physical_imports, hashbangOwner(graph, chunk, facades));
                 errdefer file.deinit(allocator);
                 try outputs.ensureUnusedCapacity(allocator, 1);
                 const imports = try physical_imports.order.toOwnedSlice(allocator);
@@ -2404,9 +2414,13 @@ fn emitChunksWithoutFacades(
         // RSC: 디렉티브가 파일 첫 문장이어야 React/Next가 인식.
         var hoisted_directives: std.ArrayList(u8) = .empty;
         defer hoisted_directives.deinit(allocator);
+        var moved_mappings: std.ArrayList(SourceMap.Mapping) = .empty;
+        defer moved_mappings.deinit(allocator);
         var banner_js = options.banner_js;
         var intro_js = options.intro_js;
-        var directive_start: usize = 0;
+        const prefix_js = if (banner_js == null and !reg_split) &intro_js else &banner_js;
+        try parent.appendHashbang(&chunk_output, allocator, hashbangOwner(graph, chunk, facades), prefix_js);
+        const directive_start = chunk_output.items.len;
 
         // A preserve-modules file has its own strictness boundary. Preserve
         // the source program's strictness outside its initialization wrapper,
@@ -2416,30 +2430,6 @@ fn emitChunksWithoutFacades(
             if (graph.getModule(chunk.modules.items[0])) |module| {
                 if (module.semantic) |sem| {
                     if (sem.scopes.len > 0 and sem.scopes[0].is_strict) {
-                        // A prefix hashbang must remain the first physical line,
-                        // before both strict and subsequently hoisted RSC directives.
-                        const prefix = if (banner_js != null) &banner_js else &intro_js;
-                        if (prefix.*) |text| {
-                            if (std.mem.startsWith(u8, text, "#!")) {
-                                var end = text.len;
-                                var rest = text.len;
-                                for ([_][]const u8{ "\n", "\r", "\xe2\x80\xa8", "\xe2\x80\xa9" }) |terminator| {
-                                    if (std.mem.indexOf(u8, text, terminator)) |at| {
-                                        if (at < end) {
-                                            end = at;
-                                            rest = at + terminator.len;
-                                        }
-                                    }
-                                }
-                                if (end < text.len and text[end] == '\r' and rest < text.len and text[rest] == '\n') rest += 1;
-                                try chunk_output.appendSlice(allocator, text[0..end]);
-                                // Normalize the hashbang terminator so generated
-                                // line accounting sees the same one physical line.
-                                try chunk_output.append(allocator, '\n');
-                                directive_start = chunk_output.items.len;
-                                prefix.* = if (rest < text.len) text[rest..] else null;
-                            }
-                        }
                         try chunk_output.appendSlice(allocator, "\"use strict\";\n");
                     }
                 }
@@ -3861,14 +3851,15 @@ fn emitChunksWithoutFacades(
                 if (chunk_sm) |*sm| if (module_mappings) |maps| {
                     const region_lines: u32 = if (options.minify_whitespace) 0 else 1;
                     const endregion_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                    const moved = try mappingsAfterPrefix(&moved_mappings, allocator, maps, module_preamble_lines, code[0 .. code.len - stripped.len]);
                     try parent.addModuleMappings(.{
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
                         .source = m.source,
-                        .maps = maps,
+                        .maps = moved.maps,
                         .module_names = module_names,
                         .base_line = pm_mapping_base orelse (module_line.? - region_lines),
-                        .preamble_lines = module_preamble_lines,
+                        .preamble_lines = moved.preamble_lines,
                         .sources_content = options.sourcemap.sources_content,
                         .indent_offset = false,
                         .pre_lines = region_lines,
@@ -4637,6 +4628,10 @@ fn emitChunksWithoutFacades(
 
         if (hoisted_directives.items.len > 0) {
             try chunk_output.insertSlice(allocator, directive_start, hoisted_directives.items);
+            if (chunk_sm) |*sm| {
+                const lines: u32 = @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
+                for (sm.mappings.items) |*mapping| mapping.generated_line += lines;
+            }
         }
 
         // rolldown `chunk.moduleIds` 호환 — 이 chunk 에 포함된 모듈 경로 목록.
@@ -4891,6 +4886,44 @@ pub fn extractLeadingDirectives(
     }
 
     return code[last_directive_end..];
+}
+
+/// Where a module's mappings point once `prefix` is gone from the start of its
+/// code. A changed copy goes to `buffer`: the originals may belong to a cache.
+pub fn mappingsAfterPrefix(
+    buffer: *std.ArrayList(SourceMap.Mapping),
+    allocator: std.mem.Allocator,
+    maps: []const SourceMap.Mapping,
+    preamble_lines: u32,
+    prefix: []const u8,
+) !struct { maps: []const SourceMap.Mapping, preamble_lines: u32 } {
+    if (prefix.len == 0) return .{ .maps = maps, .preamble_lines = preamble_lines };
+    const lines: u32 = @intCast(std.mem.count(u8, prefix, "\n"));
+    if (preamble_lines > lines) return .{ .maps = maps, .preamble_lines = preamble_lines - lines };
+    const column = @import("../../../codegen/writer.zig").trailingColumn(prefix);
+    buffer.clearRetainingCapacity();
+    for (maps) |mapping| {
+        var moved = mapping;
+        const line = mapping.generated_line + preamble_lines;
+        if (line < lines or (line == lines and mapping.generated_column < column)) continue;
+        moved.generated_line = line - lines;
+        if (line == lines) moved.generated_column -= column;
+        try buffer.append(allocator, moved);
+    }
+    return .{ .maps = buffer.items, .preamble_lines = 0 };
+}
+
+/// The entry module whose `#!` line starts the file of `chunk`. With a public
+/// facade that file is the facade, and the chunk only holds the implementation.
+fn hashbangOwner(graph: *const ModuleGraph, chunk: *const Chunk, facades: []const PublicEntryFacade) ?*const Module {
+    const info = switch (chunk.kind) {
+        .entry_point => |info| info,
+        .common, .manual => return null,
+    };
+    if (info.is_dynamic) return null;
+    for (facades) |facade| if (facade.chunk_index == chunk.index) return null;
+    const module = graph.getModule(info.module) orelse return null;
+    return if (module.is_entry_point) module else null;
 }
 
 /// RSC 디렉티브 리터럴 상수 (single/double quote 양쪽).
@@ -8602,11 +8635,11 @@ const RawFacadeProgramCheck = struct {
     }
 };
 
-fn checkPublicFacadeOutputAllocation(allocator: std.mem.Allocator, facade: PublicEntryFacade, source_path: []const u8) !void {
-    const output = try makePublicEntryFacadeOutput(allocator, facade, source_path, facade.implementation_path, null);
+fn checkPublicFacadeOutputAllocation(allocator: std.mem.Allocator, facade: PublicEntryFacade, owner: *const Module) !void {
+    const output = try makePublicEntryFacadeOutput(allocator, facade, owner, facade.implementation_path, null);
     defer output.deinit(allocator);
     try std.testing.expectEqualStrings(facade.public_path, output.path);
-    try std.testing.expectEqualStrings(source_path, output.public_entry_facade.?.source_path);
+    try std.testing.expectEqualStrings(owner.path, output.public_entry_facade.?.source_path);
     try std.testing.expectEqual(facade.module_index, output.public_entry_facade.?.module_index);
     try std.testing.expectEqual(facade.chunk_index, output.public_entry_facade.?.implementation_chunk);
     try std.testing.expectEqual(@as(usize, 0), output.module_ids.len);
@@ -8703,8 +8736,8 @@ test "public entry facade owner rejects foreign roles and frees every artifact a
     poison = facade;
     poison.projection.esm_default.awaited = !facade.isAwaited();
     try std.testing.expectError(error.InvalidPublicEntryFacadeOwner, poison.checkedOwner(&graph, &chunks));
-    try checkPublicFacadeOutputAllocation(a, facade, owner.path);
-    try std.testing.checkAllAllocationFailures(a, checkPublicFacadeOutputAllocation, .{ facade, owner.path });
+    try checkPublicFacadeOutputAllocation(a, facade, owner);
+    try std.testing.checkAllAllocationFailures(a, checkPublicFacadeOutputAllocation, .{ facade, owner });
     try std.testing.expect((try facade.checkedOwner(&graph, &chunks)) == owner);
 }
 
@@ -9123,8 +9156,8 @@ test "public entry raw CJS facade validates its actual wrapper owner and project
     poison = facade;
     poison.projection.cjs_result.external_reexports = &.{"node:fs"};
     try std.testing.expectError(error.InvalidPublicEntryFacadeOwner, poison.checkedOwner(&graph, &chunks));
-    try checkPublicFacadeOutputAllocation(a, facade, owner.path);
-    try std.testing.checkAllAllocationFailures(a, checkPublicFacadeOutputAllocation, .{ facade, owner.path });
+    try checkPublicFacadeOutputAllocation(a, facade, owner);
+    try std.testing.checkAllAllocationFailures(a, checkPublicFacadeOutputAllocation, .{ facade, owner });
     try std.testing.expect((try facade.checkedOwner(&graph, &chunks)) == owner);
 }
 

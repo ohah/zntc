@@ -398,6 +398,8 @@ pub fn buildSkipNodes(allocator: std.mem.Allocator, ast: *const Ast, skip_import
             // export default → codegen이 linking_metadata 체크하여 키워드만 생략
             .export_default_declaration => {},
             .export_all_declaration => skip_nodes.set(node_idx),
+            // Only valid as the first line of a file. The file writer puts it there.
+            .hashbang => skip_nodes.set(node_idx),
             else => {},
         }
     }

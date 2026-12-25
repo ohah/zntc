@@ -624,6 +624,38 @@ fn reportEvalReadingRenamedBinding(linker: *const Linker, modules: []const *cons
     }
 }
 
+/// The `#!` line of `text` without its line break, and what follows it.
+fn splitHashbang(text: []const u8) ?struct { line: []const u8, rest: []const u8 } {
+    if (!std.mem.startsWith(u8, text, "#!")) return null;
+    var end = text.len;
+    var rest = text.len;
+    for ([_][]const u8{ "\n", "\r", "\xe2\x80\xa8", "\xe2\x80\xa9" }) |terminator| {
+        if (std.mem.indexOf(u8, text, terminator)) |at| if (at < end) {
+            end = at;
+            rest = at + terminator.len;
+        };
+    }
+    if (std.mem.startsWith(u8, text[end..], "\r\n")) rest += 1;
+    return .{ .line = text[0..end], .rest = text[rest..] };
+}
+
+/// Writes the first line of an output file that starts with `#!`. A `#!` in
+/// the banner replaces that of the entry, and is taken out of the banner.
+pub fn appendHashbang(output: *std.ArrayList(u8), allocator: std.mem.Allocator, entry: ?*const Module, banner: *?[]const u8) !void {
+    var line: ?[]const u8 = null;
+    if (entry) |module| {
+        if (module.module_type.isJavaScriptLike()) {
+            if (splitHashbang(module.source)) |own| line = own.line;
+        }
+    }
+    if (banner.*) |text| if (splitHashbang(text)) |own| {
+        line = own.line;
+        banner.* = if (own.rest.len > 0) own.rest else null;
+    };
+    try output.appendSlice(allocator, line orelse return);
+    try output.append(allocator, '\n');
+}
+
 fn isCssOnlyAsset(m: *const Module) bool {
     if (!m.loader.isAsset()) return false;
     if (m.is_entry_point) return false;
@@ -765,8 +797,21 @@ pub fn emitWithTreeShaking(
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
 
+    // 엔트리 모듈 인덱스 (final exports / CJS auto-invoke용).
+    // Module.is_entry_point 플래그로 정확히 식별 — 정렬 순서나 exec_index와 무관.
+    const entry_idx: ?u32 = blk: {
+        for (sorted.items) |m| {
+            if (m.is_entry_point) break :blk m.index.toU32();
+        }
+        break :blk null;
+    };
+
+    var banner_js = options.banner_js;
+    try appendHashbang(&output, allocator, if (entry_idx) |ei| graph.getModule(@fromBackingInt(ei)) else null, &banner_js);
+    const directive_start = output.items.len;
+
     // banner 삽입 (포맷별 prologue 직전)
-    if (options.banner_js) |banner| {
+    if (banner_js) |banner| {
         try output.appendSlice(allocator, banner);
         try output.append(allocator, '\n');
     }
@@ -965,15 +1010,6 @@ pub fn emitWithTreeShaking(
 
     // 런타임 헬퍼 수집: 모듈별 transform에서 실제 사용된 헬퍼만 추적
     var collected_helpers: RuntimeHelpers = .{};
-
-    // 엔트리 모듈 인덱스 (final exports / CJS auto-invoke용).
-    // Module.is_entry_point 플래그로 정확히 식별 — 정렬 순서나 exec_index와 무관.
-    const entry_idx: ?u32 = blk: {
-        for (sorted.items) |m| {
-            if (m.is_entry_point) break :blk m.index.toU32();
-        }
-        break :blk null;
-    };
 
     var single_deferred_exports: DeferredAsyncEntryExports = .{
         .module_index = entry_idx orelse 0,
@@ -1211,6 +1247,9 @@ pub fn emitWithTreeShaking(
     var hoisted_directives: std.ArrayList(u8) = .empty;
     defer hoisted_directives.deinit(allocator);
 
+    var moved_mappings: std.ArrayList(SourceMap.Mapping) = .empty;
+    defer moved_mappings.deinit(allocator);
+
     // dev mode per-module code 수집 (HMR용)
     var dev_module_codes: std.ArrayList(types.ModuleDevCode) = .empty;
     if (options.dev_mode and options.collect_module_codes) {
@@ -1339,34 +1378,6 @@ pub fn emitWithTreeShaking(
             module_line += 1;
         }
 
-        // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
-        // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
-        if (bundle_sm) |*sm| {
-            if (results[i].mappings) |maps| {
-                const region_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                const endregion_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                try addModuleMappings(.{
-                    .sm = sm,
-                    .module_id = sourcemapSourcePath(m.path, options),
-                    .source = m.source,
-                    .maps = maps,
-                    .module_names = results[i].names,
-                    .base_line = module_line - region_lines,
-                    .preamble_lines = results[i].preamble_lines,
-                    .sources_content = options.sourcemap.sources_content,
-                    .indent_offset = false,
-                    .pre_lines = region_lines,
-                    .total_code_lines = @intCast(std.mem.count(u8, code, "\n")),
-                    .post_lines = endregion_lines,
-                    .plugin_source_maps = m.plugin_source_maps,
-                });
-                // function map: source 추가 순서와 동기화
-                if (options.sourcemap.function_map) {
-                    try per_source_fn_maps.append(allocator, results[i].fn_map_json);
-                }
-            }
-        }
-
         // #2211: single-file output 의 dynamic import 호출 재작성. emit 함수는
         // chunk_graph 없는 path 라 chunks.rewriteDynamicImports 의 chunk 검증을
         // 우회하는 single-file 전용 헬퍼 사용. wrap_kind=.esm 인 dynamic target 의
@@ -1381,6 +1392,36 @@ pub fn emitWithTreeShaking(
             chunks.extractLeadingDirectives(code_after_rewrite, &hoisted_directives, allocator) catch code_after_rewrite
         else
             code_after_rewrite;
+
+        // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
+        // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
+        if (bundle_sm) |*sm| {
+            if (results[i].mappings) |maps| {
+                // The code after the hoisted directives keeps its own positions.
+                const moved = try chunks.mappingsAfterPrefix(&moved_mappings, allocator, maps, results[i].preamble_lines, code_after_rewrite[0 .. code_after_rewrite.len - code_to_append.len]);
+                const region_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                const endregion_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                try addModuleMappings(.{
+                    .sm = sm,
+                    .module_id = sourcemapSourcePath(m.path, options),
+                    .source = m.source,
+                    .maps = moved.maps,
+                    .module_names = results[i].names,
+                    .base_line = module_line - region_lines,
+                    .preamble_lines = moved.preamble_lines,
+                    .sources_content = options.sourcemap.sources_content,
+                    .indent_offset = false,
+                    .pre_lines = region_lines,
+                    .total_code_lines = @intCast(std.mem.count(u8, code_to_append, "\n")),
+                    .post_lines = endregion_lines,
+                    .plugin_source_maps = m.plugin_source_maps,
+                });
+                // function map: source 추가 순서와 동기화
+                if (options.sourcemap.function_map) {
+                    try per_source_fn_maps.append(allocator, results[i].fn_map_json);
+                }
+            }
+        }
 
         if (!skip_bundle_concat) {
             // sequential CJS var wrap 모듈을 single declaration 으로 합침
@@ -1511,13 +1552,13 @@ pub fn emitWithTreeShaking(
     // (experimental), HMR, entry_error_guard, console_error 는 RuntimeHelpers 비트맵 외
     // 경로라 위 `emitBundleRuntimeHelpers` 가 처리 (별개).
 
+    if (hoisted_directives.items.len > 0) {
+        try output.insertSlice(allocator, directive_start, hoisted_directives.items);
+        for (polyfill_ranges.items) |*range| range.content_start_line += @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
+    }
     // prologue(banner/polyfill/runtime helper) 줄 수 → 소스맵 오프셋에 반영
     // module_output 합류 전에 계산해야 함 — 합류 후에 세면 전체 줄 수가 됨
     const prologue_lines: u32 = @intCast(std.mem.count(u8, output.items, "\n"));
-
-    if (hoisted_directives.items.len > 0) {
-        try output.insertSlice(allocator, 0, hoisted_directives.items);
-    }
 
     // helper 정의 (`var $c=...;`) 와 첫 cjs module (`var X=$c(...)`) 가 인접하면
     // single var declaration 으로 합침. 마지막 helper (cjs runtime) 가 `arrow);` 로
@@ -3465,6 +3506,15 @@ pub fn emitModuleWithHolderReservations(
         var dir_buf: std.ArrayList(u8) = .empty;
         defer dir_buf.deinit(allocator);
         const code_no_dir = chunks.extractLeadingDirectives(code, &dir_buf, allocator) catch code;
+        if (mappings_out) |out| if (out.*) |maps| {
+            var buffer: std.ArrayList(SourceMap.Mapping) = .empty;
+            const moved = try chunks.mappingsAfterPrefix(&buffer, arena_alloc, maps, 0, code[0 .. code.len - code_no_dir.len]);
+            if (moved.maps.ptr != maps.ptr) {
+                const kept = try allocator.dupe(SourceMap.Mapping, moved.maps);
+                allocator.free(maps);
+                out.* = kept;
+            }
+        };
 
         // preamble_lines: 디렉티브 + preamble 내 줄바꿈 수 (코드 매핑 오프셋용)
         if (preamble_lines_out) |out| {

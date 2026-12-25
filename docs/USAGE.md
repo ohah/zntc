@@ -457,7 +457,7 @@ Options:
   - 실행 환경을 지정하려던 것이면 → `--platform=node` / `platform: 'node'`
   - 특정 런타임 버전으로 다운레벨하려던 것이면 → `--target=node16` 처럼 **버전을 붙인다**
   - 다운레벨이 필요 없었다면(예전에 무시되던 상태를 유지) → **그냥 지운다**
-- ES2023: hashbang(`#!`) strip
+- hashbang(`#!`)은 어떤 타겟에서도 지우지 않는다. 번들에서는 진입 파일의 것만 첫 줄에 남는다.
 - ES2025: `using` / `await using` 다운레벨, duplicate named capture group (`/(?<y>..)|(?<y>..)/`) — es2018~es2024 타겟에서도 strip+`__wrapRegExp` 로 다운레벨 (#4199)
 
 ### 런타임 API 폴리필
