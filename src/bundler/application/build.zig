@@ -708,6 +708,9 @@ pub fn Build(comptime Host: type) type {
             /// code splitting 활성화. true이면 dynamic import 경계에서 청크를 분리하고
             /// 공유 모듈을 공통 청크로 추출한다. 결과는 BundleResult.outputs에 다중 파일로 반환.
             code_splitting: bool = false,
+            /// Whether plugins may emit chunks. `init` sets it to what the caller asked for: a dev build in
+            /// one file has no `code_splitting`, but takes the module of such a chunk into that file.
+            emitted_chunks: bool = false,
             /// Rollup `output.inlineDynamicImports` — dynamic import target 을 importer 와 같은
             /// chunk 로 흡수하고 `import("./x")` 호출을 `__esm` 래퍼 init/exports 호출로 재작성.
             /// `code_splitting=true` 와 조합해야 의미 있음. 결과 번들은 단일 파일로 실행 가능.
@@ -1129,6 +1132,7 @@ pub fn Build(comptime Host: type) type {
                 // preference 가 아니다(어떤 번들러도 청크 없이 raw import 를 유지하지 못한다). 따라서
                 // 여기서 true 로 정규화하는 것은 옵션을 override 하는 게 아니라 invalid 조합을 유일한
                 // 유효값으로 normalize 하는 것이다. CLI 는 이 조합에 친절한 에러를 추가로 낸다.
+                if (opts.code_splitting or opts.preserve_modules) opts.emitted_chunks = true;
                 if (opts.dev_mode and !opts.lazy_compilation) opts.code_splitting = false;
                 const single_file = !opts.code_splitting and (opts.dev_mode or !opts.preserve_modules);
                 if (single_file) opts.inline_dynamic_imports = true;

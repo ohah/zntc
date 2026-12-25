@@ -59,6 +59,7 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.emotion_extra_css_sources = options.emotion_extra_css_sources;
     graph.emotion_extra_styled_sources = options.emotion_extra_styled_sources;
     graph.code_splitting = options.code_splitting;
+    graph.emitted_chunks = options.emitted_chunks;
     graph.preserve_modules = options.preserve_modules;
     graph.pm_cjs_module_environments = options.preserve_modules and options.format == .cjs;
     graph.pm_cjs_default_bindings = options.preserve_modules and options.format == .cjs and

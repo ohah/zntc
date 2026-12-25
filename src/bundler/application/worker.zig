@@ -329,6 +329,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     var worker_options = self.options;
     worker_options.format = format;
     worker_options.code_splitting = false;
+    worker_options.emitted_chunks = false;
     worker_options.preserve_modules = false;
     worker_options.inline_dynamic_imports = true;
     var worker_context = @TypeOf(self.*).initWithResolveCache(arena_alloc, worker_options, &worker_resolve_cache);

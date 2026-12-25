@@ -275,8 +275,7 @@ fn injectEmittedChunks(self: *ModuleGraph, io: std.Io) !void {
     // emit chunk 는 별도 chunk 분리가 가능한 모드에서만 의미. 단일파일 모드(splitting:false)면
     // chunk 분리가 없어 is_entry_point=true 가 단일파일 entry 오선택을 일으키므로 거부한다
     // (code-review: silent 오동작 방지).
-    const splittable = self.code_splitting or self.preserve_modules;
-    if (!splittable) {
+    if (!self.emitted_chunks) {
         for (store.chunks.items) |chk| {
             self.addDiag(
                 .plugin_error,
