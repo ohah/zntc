@@ -45,10 +45,11 @@ test "lowered ESM publication rejects only selected split and PM initializer dem
 }
 
 test "lowered ESM publication preserves no TLA nested async dropped labels and shaken modules" {
-    const cases = [_]struct { source: []const u8, labels: []const []const u8 = &.{}, unused: bool = false }{
+    const cases = [_]struct { source: []const u8, labels: []const []const u8 = &.{}, unused: bool = false, console: bool = false }{
         .{ .source = "export const value=42;" },
         .{ .source = "export async function later(){await Promise.resolve();return 7}export const value=42;" },
         .{ .source = "TRACE:{await Promise.resolve(7)}export const value=42;", .labels = &.{"TRACE"} },
+        .{ .source = "console.log(await Promise.resolve(7));export const value=42;", .console = true },
         .{ .source = "import './unused.mjs';export const value=42;", .unused = true },
     };
     for (cases) |case| {
@@ -59,7 +60,7 @@ test "lowered ESM publication preserves no TLA nested async dropped labels and s
         if (case.unused) try helpers.writeFile(tmp.dir, "unused.mjs", "export let unused=0;await Promise.resolve();unused=7;");
         const entry = try helpers.absPath(&tmp, "entry.mjs");
         defer std.testing.allocator.free(entry);
-        var bundler = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .code_splitting = true, .drop_labels = case.labels, .unsupported = compat.fromESTarget(.es5) });
+        var bundler = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .format = .esm, .code_splitting = true, .drop_labels = case.labels, .drop_console = case.console, .unsupported = compat.fromESTarget(.es5) });
         defer bundler.deinit();
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);

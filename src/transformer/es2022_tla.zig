@@ -781,8 +781,11 @@ pub fn lowerProgram(comptime Transformer: type, self: *Transformer, source_progr
             }
         }
         // The wrapper is visited as a whole below. A loop or a block must not be lowered twice,
-        // and nothing outside of the wrapper can see what it declares.
-        if ((wrapper_started or starts_wrapper) and declaresNothing(child_node.tag)) {
+        // and nothing outside of the wrapper can see what it declares. A statement that an
+        // option removes must not get that far: it may be the only one with an await.
+        if ((wrapper_started or starts_wrapper) and declaresNothing(child_node.tag) and
+            !@import("transformer/drop.zig").shouldDropNode(self, child_node))
+        {
             wrapper_started = true;
             try self.scratch.append(self.allocator, child);
             continue;
