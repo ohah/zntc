@@ -1773,7 +1773,12 @@ export interface PluginBuild {
   onLoad(
     /** With `namespace`, only modules of that namespace. `file` stands for files. */
     options: { filter: RegExp; namespace?: string },
-    callback: (args: { path: string; namespace: string }) => HookResult<{
+    callback: (args: {
+      path: string;
+      namespace: string;
+      /** `{ type }` if an import attribute asks for the file to be read in another way. */
+      with: Record<string, string>;
+    }) => HookResult<{
       contents: string | Uint8Array;
       /** Defaults to `js` in a namespace. */
       loader?: string;
@@ -2239,7 +2244,13 @@ type HookEntry = {
   callback: (...args: any[]) => any;
 };
 /** What a module is called towards plugins, and the plugin that put it into a namespace. */
-type ModuleName = { path: string; namespace: string; pluginName?: string };
+type ModuleName = {
+  path: string;
+  namespace: string;
+  pluginName?: string;
+  /** The import attribute that made it another module than a plain import of the file. */
+  with?: { type: string };
+};
 type PluginDispatcherLifecycle = {
   takeLifecycleFailures(): PluginFailureResult[];
   /** plugin hook 의 `this.warn(...)` 으로 수집된 경고를 꺼내 result.warnings 로 surfacing. */
@@ -2371,10 +2382,15 @@ function collectPluginRegistry(plugins: ZntcPlugin[]): PluginRegistry {
 }
 
 function moduleName(reg: PluginRegistry, id: string): ModuleName {
-  return reg.namespaced.get(id) ?? { path: id, namespace: 'file' };
+  const known = reg.namespaced.get(id);
+  if (known) return known;
+  const type = /[?&]with=(text|bytes|json|css)$/.exec(id);
+  return type
+    ? { path: id.slice(0, type.index), namespace: 'file', with: { type: type[1] } }
+    : { path: id, namespace: 'file' };
 }
 
-function moduleId(name: ModuleName): string {
+function moduleId(name: Pick<ModuleName, 'path' | 'namespace'>): string {
   return name.namespace === 'file' ? name.path : `${name.namespace}:${name.path}`;
 }
 
@@ -2697,7 +2713,7 @@ function* dispatchHook(
   const subject = moduleName(reg, fallbackFile ?? '');
   const path = isLoad ? subject.path : (arg1 as string);
   const cbArgs = isLoad
-    ? { path, namespace: subject.namespace }
+    ? { path, namespace: subject.namespace, with: subject.with ?? {} }
     : {
         path,
         importer: arg2 === null ? null : subject.path,

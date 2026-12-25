@@ -72,7 +72,6 @@ ZNTC는 **TypeScript/Flow 트랜스파일러 + library/app 번들러 + dev serve
 
 | 항목 | ZNTC 정책 |
 | ---- | -------- |
-| import attributes loader override | `with { type }`은 pass-through metadata. loader 선택은 확장자/loader 옵션 기준 |
 | physical device runtime target | `iPhone 8` 같은 물리 디바이스 이름은 받지 않음. Browserslist query를 사용 |
 | auto node polyfill | 자동 polyfill 묶음은 제공하지 않음. `fallback`, `alias`, plugin으로 명시 |
 | property mangle | public API 안정성과 디버깅 비용 때문에 우선순위 낮음 |

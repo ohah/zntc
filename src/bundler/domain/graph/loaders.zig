@@ -135,6 +135,33 @@ fn cssFileName(arena: std.mem.Allocator, address: []const u8) []const u8 {
     return if (std.mem.indexOfAny(u8, name, "#?") == null) name else address;
 }
 
+/// `with { type: "css" }`: the default export is a stylesheet that nobody has applied yet.
+/// Such a sheet cannot load anything relative to its file, and nothing here could rewrite it.
+fn constructStylesheet(self: *ModuleGraph, module: *Module, arena: std.mem.Allocator, css: []const u8) void {
+    const name = std.fs.path.basename(module.diskPath());
+    const imports = css_scanner_mod.extractCssImportsWithPrefixes(arena, css).imports;
+    const has_files = for (css_scanner_mod.extractCssUrls(arena, css, 0)) |url| {
+        if (url.kind == .relative) break true;
+    } else false;
+    const problem: ?[]const u8 = if (!std.mem.endsWith(u8, name, ".css") or std.mem.endsWith(u8, name, ".module.css"))
+        "Only a plain .css file can be imported with type \"css\""
+    else if (imports.len > 0)
+        "A stylesheet imported with type \"css\" cannot use @import"
+    else if (has_files)
+        "A stylesheet imported with type \"css\" cannot use a relative url()"
+    else
+        null;
+    if (problem) |message| {
+        self.addDiag(.css_import_unsupported, .@"error", module.diskPath(), Span.EMPTY, .parse, message, "Import it without the attribute to add it to the page");
+        return;
+    }
+    module.source = std.fmt.allocPrint(
+        arena,
+        "(function(sheet) {{ sheet.replaceSync({s}); return sheet; }})(new CSSStyleSheet())",
+        .{module.source},
+    ) catch return;
+}
+
 /// 프리셋 기본값이면 설치된 React Native 에 있는 쪽을 고른다. 사용자가 정한 경로는 그대로 쓴다.
 fn assetRegistryPath(self: *ModuleGraph, io: std.Io, module: *const Module, configured: []const u8) []const u8 {
     if (!std.mem.eql(u8, configured, graph_assets.default_asset_registry)) return configured;
@@ -168,6 +195,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                 module.state = .ready;
                 return;
             };
+            if (types.PathAttribute.fromPath(module.path) == .css) constructStylesheet(self, module, arena_alloc, raw);
         },
         .dataurl => {
             // data URL 은 한 번만 만든다 — CSS `url()` 은 따옴표 없는 원문이,

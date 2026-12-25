@@ -67,6 +67,17 @@ pub fn markRecordLazyResolved(self: *ModuleGraph, mod_idx: usize, rec_i: usize) 
     m.import_records[rec_i].is_lazy_resolved = true;
 }
 
+/// The id of the module that `with { type: "…" }` asks for: the file itself if it is read
+/// that way anyway. Owned by the pool of paths.
+pub fn attributedPath(self: *ModuleGraph, path: []const u8, attribute: types.PathAttribute.Type) ![]const u8 {
+    const query = types.ViteQuery.fromPath(path);
+    const usual = (if (query) |q| q.loader() else null) orelse resolveLoader(self, loaderExtensionFor(path)).loader;
+    if (attribute != .css and usual == types.PathAttribute.loader(attribute)) return path;
+    const id = try types.PathAttribute.append(self.allocator, path, attribute);
+    defer self.allocator.free(id);
+    return self.resolve_cache.path_pool.intern(id);
+}
+
 /// The id of the file that `new URL(…, import.meta.url)` names. It is always emitted as a file,
 /// also a small one or a script, so it is another module than an import of the same file.
 pub fn urlAssetPath(self: *ModuleGraph, path: []const u8) ![]const u8 {
@@ -127,6 +138,11 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
             module.loader_explicit = true;
             module.module_type = moduleTypeForLoader(module.module_type, l);
         }
+    }
+    if (types.PathAttribute.fromPath(abs_path)) |attribute| {
+        module.loader = types.PathAttribute.loader(attribute);
+        module.loader_explicit = true;
+        module.module_type = moduleTypeForLoader(module.module_type, module.loader);
     }
     s_alloc.end();
 

@@ -542,7 +542,9 @@ pub fn applyResolveResult(
         // Phase 1 의 cache 와 plugin (fromLegacy 통과) 는 file/disabled variant 만 반환.
         // virtual/dataurl/external/custom 은 PR 5 plugin layer 도입 시 처리.
         switch (m) {
-            .file => |f| {
+            .file => |file| {
+                var f = file;
+                if (record.attribute_type) |attribute| f.path = try module_registry.attributedPath(self, f.path, attribute);
                 // PR resolve interning: f.path / f.resolve_dir 는 path_pool 소유 (borrow only).
                 // Worker: 메인 그래프에 모듈로 추가하지 않고 경로만 수집
                 if (record.kind == .worker) {

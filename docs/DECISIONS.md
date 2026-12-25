@@ -841,8 +841,10 @@
   - `packages/plugin/` (886줄), `src/bundler/subprocess_plugin.zig` (790줄), 통합 테스트 `plugin.test.ts`(700줄) + `config-options.test.ts`(246줄) 제거 — 총 ~2600줄 감소.
   - `zntc.config.json` (JSON-only) 자동 로드는 유지 (D099).
 
-### D102: Import attributes `with { type }` — loader override 미지원 (rolldown 정책) (2026-04-25)
-- **결정**: ES2024 `with { type }` 는 **pass-through 메타데이터** 로만 취급. 파싱 + AST 보존 + codegen 라운드트립까지 수행하되, **loader 선택은 오직 확장자 기반** (`ModuleType.fromExtension`). attrs 기반 loader override 는 도입하지 않음.
+### D102: Import attributes `with { type }` — `text` / `bytes` / `json` / `css` 는 읽는 방식을 정한다 (2026-12-25, 2026-04-25 결정 변경)
+- **현재 결정**: 번들에 들어가는 파일은 `type` 이 확장자와 `--loader` 를 이긴다. `css` 는 적용되지 않은 `CSSStyleSheet` 를 준다. 상대 `url()` 이나 `@import` 가 있으면 고칠 방법이 없어 오류다. 그 밖의 `type` 과 키는 예전처럼 읽지 않는다. 외부 모듈에 붙은 속성은 그대로 출력한다. 플러그인이 내용을 준 모듈은 플러그인이 정한 로더를 쓴다.
+- **바꾼 이유**: `bytes` 는 문자열, `css` 는 정의되지 않은 변수가 됐는데 아무 경고가 없었다. `bytes` 와 `text` 는 표준 제안에 뜻이 정해져 있다.
+- **예전 결정 (아래는 당시 기록)**: ES2024 `with { type }` 는 **pass-through 메타데이터** 로만 취급. 파싱 + AST 보존 + codegen 라운드트립까지 수행하되, **loader 선택은 오직 확장자 기반** (`ModuleType.fromExtension`). attrs 기반 loader override 는 도입하지 않음.
 - **실측 비교 (2026-04-25)**:
   - **esbuild**: attrs = loader override 도구. `.txt` + `type: "json"` → JSON 로더 강제, 알 수 없는 type (`yaml` 등) → 명시적 에러.
   - **rolldown**: attrs = 스펙 준수용 pass-through. 확장자 우선, attrs 는 출력 라운드트립만. 검증 없음.

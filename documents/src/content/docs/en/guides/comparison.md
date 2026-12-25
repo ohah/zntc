@@ -72,7 +72,6 @@ ZNTC focuses on providing a **TypeScript/Flow transpiler, library/app bundler, a
 
 | Item | ZNTC policy |
 | ---- | ---------- |
-| Import attributes loader override | `with { type }` is pass-through metadata. Loader selection is extension/loader-option based |
 | Physical device runtime target | physical names such as `iPhone 8` are rejected. Use Browserslist queries |
 | Auto node polyfill bundle | not provided. Use explicit `fallback`, `alias`, or plugins |
 | Property mangle | lower priority due to public API stability and debugging cost |

@@ -62,6 +62,7 @@ pub fn materialize(
                 .dynamic_invalid_reason = sr.dynamic_invalid_reason,
                 .css_url_suffix = sr.url_suffix,
                 .has_attributes = sr.has_attributes,
+                .attribute_type = sr.attribute_type,
                 .is_deferred = sr.is_deferred,
                 .call_node = sr.call_node,
                 .source_node = sr.source_node,

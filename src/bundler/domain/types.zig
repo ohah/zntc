@@ -928,6 +928,8 @@ pub const ImportRecord = struct {
     dynamic_invalid_reason: ?[]const u8 = null,
     /// `import()`: the second argument says nothing but attributes.
     has_attributes: bool = false,
+    /// How `with { type: "…" }` asks for the file to be read.
+    attribute_type: ?@import("../../parser/scan_results.zig").ImportAttributeType = null,
     /// `import defer` or `import.defer()`. The bundle evaluates the module right away.
     is_deferred: bool = false,
     /// require.context: 매칭된 파일 목록. host plugin (`resolveContext`) 또는 내장 fallback 이
@@ -1039,6 +1041,8 @@ pub const BundlerDiagnostic = struct {
         output_exports_conflict,
         /// `import defer` of a module that the bundle evaluates right away. warning severity.
         import_defer_ignored,
+        /// `with { type: "css" }` of a stylesheet that cannot be constructed.
+        css_import_unsupported,
         /// CJS 모듈이 top-level await 를 쓰는 모듈을 **동기 require** 로 소비 (#4598).
         /// Node 도 같은 위상을 `ERR_REQUIRE_ASYNC_MODULE` 로 거부한다 — 동기 require 는
         /// 비동기 초기화를 기다릴 수단이 없어 초기화 전 exports 를 읽는다.
@@ -1344,6 +1348,34 @@ pub const ViteQuery = enum {
             .worker => "Worker",
             .shared_worker => "SharedWorker",
             else => null,
+        };
+    }
+};
+
+/// `with { type: "…" }` of an import. A file that is read in another way than usual is another
+/// module, so its path carries the type as a query, like `?raw` does.
+pub const PathAttribute = struct {
+    pub const Type = @import("../../parser/scan_results.zig").ImportAttributeType;
+    const key = "with=";
+
+    pub fn fromPath(path: []const u8) ?Type {
+        const at = std.mem.lastIndexOf(u8, path, key) orelse return null;
+        if (at == 0 or (path[at - 1] != '?' and path[at - 1] != '&')) return null;
+        return std.meta.stringToEnum(Type, path[at + key.len ..]);
+    }
+
+    /// Caller owns the result.
+    pub fn append(allocator: std.mem.Allocator, path: []const u8, attribute: Type) ![]const u8 {
+        const separator = if (std.mem.indexOfScalar(u8, path, '?') == null) "?" else "&";
+        return std.mem.concat(allocator, u8, &.{ path, separator, key, @tagName(attribute) });
+    }
+
+    pub fn loader(attribute: Type) Loader {
+        return switch (attribute) {
+            // The text of a stylesheet becomes the argument of a constructed one.
+            .text, .css => .text,
+            .bytes => .binary,
+            .json => .json,
         };
     }
 };

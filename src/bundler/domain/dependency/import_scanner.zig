@@ -557,6 +557,7 @@ fn tryExtractImportDecl(ast: *const Ast, node: Node) ?ImportRecord {
         .specifier = specifier,
         .kind = if (specs_len == 0) .side_effect else .static_import,
         .span = source_node.span,
+        .attribute_type = attributeType(ast, x.attrs_start, x.attrs_len),
         .is_deferred = x.phase == .defer_,
     };
 }
@@ -591,6 +592,7 @@ fn tryExtractExportAll(ast: *const Ast, node: Node) ?ImportRecord {
         .specifier = specifier,
         .kind = .re_export,
         .span = source_node.span,
+        .attribute_type = attributeType(ast, x.attrs_start, x.attrs_len),
     };
 }
 
@@ -607,12 +609,14 @@ fn tryExtractExportNamed(ast: *const Ast, node: Node) ?ImportRecord {
     const specifier = getStringLiteralText(ast, source_idx) orelse return null;
     const source_node = ast.getNode(source_idx);
     const specs_len = ast.extra_data.items[e + 2];
+    const x = module_parser.readExportNamedExtras(ast, e);
 
     return .{
         .source_node = source_idx,
         .specifier = specifier,
         .kind = if (specs_len == 0) .side_effect else .re_export,
         .span = source_node.span,
+        .attribute_type = attributeType(ast, x.attrs_start, x.attrs_len),
     };
 }
 
@@ -643,6 +647,7 @@ fn tryExtractDynamicImport(ast: *const Ast, node: Node, call_node: NodeIndex) ?I
         .call_node = call_node,
         .span = arg_node.span,
         .has_attributes = hasOnlyAttributes(ast, call_node),
+        .attribute_type = callAttributeType(ast, call_node),
     };
 }
 
@@ -1107,6 +1112,26 @@ fn callAttributes(ast: *const Ast, call: NodeIndex) ?[]const u32 {
         if (pair.right.isNone() or ast.getNode(pair.right).tag != .string_literal) return null;
     }
     return attributes;
+}
+
+/// `type` of the `with { … }` behind a module name, null if it does not say how to read a file.
+pub fn attributeType(ast: *const Ast, start: u32, len: u32) ?scan_results.ImportAttributeType {
+    if (start + len > ast.extra_data.items.len) return null;
+    return typeAmong(ast, ast.extra_data.items[start .. start + len]);
+}
+
+/// The same for the options of an `import()`.
+pub fn callAttributeType(ast: *const Ast, call: NodeIndex) ?scan_results.ImportAttributeType {
+    return typeAmong(ast, callAttributes(ast, call) orelse return null);
+}
+
+fn typeAmong(ast: *const Ast, attributes: []const u32) ?scan_results.ImportAttributeType {
+    for (attributes) |raw| {
+        const attribute = ast.getNode(@fromBackingInt(@intCast(raw))).data.binary;
+        if (isKey(ast, attribute.left, "type"))
+            return std.meta.stringToEnum(scan_results.ImportAttributeType, getStringLiteralText(ast, attribute.right) orelse return null);
+    }
+    return null;
 }
 
 fn objectItems(ast: *const Ast, object: NodeIndex) ?[]const u32 {

@@ -220,6 +220,7 @@ pub fn parseImportCallArgs(self: *Parser, start: u32) ParseError2!NodeIndex {
             if (idx < self.scan_import_records.items.len) {
                 self.scan_import_records.items[idx].call_node = call_node;
                 self.scan_import_records.items[idx].has_attributes = import_scanner.hasOnlyAttributes(&self.ast, call_node);
+                self.scan_import_records.items[idx].attribute_type = import_scanner.callAttributeType(&self.ast, call_node);
             }
         } else {
             // 비-literal specifier: record(빈 specifier + reason). graph resolve
@@ -332,7 +333,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
             const src_node = self.ast.getNode(source_node);
             const raw = self.ast.source[src_node.span.start..src_node.span.end];
             const spec = extractImportSpecifier(self, raw);
-            _ = appendSourceImportRecord(self, spec, .side_effect, src_node.span, source_node);
+            _ = appendSourceImportRecord(self, spec, .side_effect, src_node.span, source_node, attrs);
             self.scan_result.has_esm_syntax = true;
         }
 
@@ -442,7 +443,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
                     const src_node = self.ast.getNode(source_node);
                     const raw = self.ast.source[src_node.span.start..src_node.span.end];
                     const specifier = extractImportSpecifier(self, raw);
-                    const rec_idx = appendSourceImportRecord(self, specifier, .static_import, src_node.span, source_node);
+                    const rec_idx = appendSourceImportRecord(self, specifier, .static_import, src_node.span, source_node, attrs);
                     try collectImportBindings(self, scratch_top, rec_idx);
                     self.scan_result.has_esm_syntax = true;
                 }
@@ -507,7 +508,7 @@ pub fn parseImportDeclaration(self: *Parser) ParseError2!NodeIndex {
         const src_node = self.ast.getNode(source_node);
         const raw = self.ast.source[src_node.span.start..src_node.span.end];
         const spec = extractImportSpecifier(self, raw);
-        const rec_idx = appendSourceImportRecord(self, spec, if (self.scratch.items.len == scratch_top) .side_effect else .static_import, src_node.span, source_node);
+        const rec_idx = appendSourceImportRecord(self, spec, if (self.scratch.items.len == scratch_top) .side_effect else .static_import, src_node.span, source_node, attrs);
         if (phase == .defer_ and rec_idx < self.scan_import_records.items.len) self.scan_import_records.items[rec_idx].is_deferred = true;
         try collectImportBindings(self, scratch_top, rec_idx);
         self.scan_result.has_esm_syntax = true;
@@ -847,7 +848,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
             const src_node = self.ast.getNode(source_node);
             const raw = self.ast.source[src_node.span.start..src_node.span.end];
             const spec = extractImportSpecifier(self, raw);
-            const rec_idx = appendSourceImportRecord(self, spec, .re_export, src_node.span, source_node);
+            const rec_idx = appendSourceImportRecord(self, spec, .re_export, src_node.span, source_node, attrs);
 
             if (!exported_name.isNone() and @backingInt(exported_name) < self.ast.nodes.items.len) {
                 // export * as ns from "module"
@@ -942,7 +943,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                 const src_node = self.ast.getNode(source_node);
                 const raw = self.ast.source[src_node.span.start..src_node.span.end];
                 const spec = extractImportSpecifier(self, raw);
-                rec_idx = appendSourceImportRecord(self, spec, if (self.scratch.items.len == scratch_top) .side_effect else .re_export, src_node.span, source_node);
+                rec_idx = appendSourceImportRecord(self, spec, if (self.scratch.items.len == scratch_top) .side_effect else .re_export, src_node.span, source_node, attrs);
             }
 
             for (self.scratch.items[scratch_top..]) |spec_idx| {
@@ -1468,16 +1469,17 @@ fn collectImportBindings(self: *Parser, scratch_top: usize, rec_idx: u32) ParseE
 
 /// import 레코드를 추가하고 인덱스를 반환한다.
 fn appendImportRecord(self: *Parser, specifier: []const u8, kind: scan_results_mod.ImportKind, span: Span) u32 {
-    return appendSourceImportRecord(self, specifier, kind, span, .none);
+    return appendSourceImportRecord(self, specifier, kind, span, .none, .{ .start = 0, .len = 0 });
 }
 
-fn appendSourceImportRecord(self: *Parser, specifier: []const u8, kind: scan_results_mod.ImportKind, span: Span, source_node: NodeIndex) u32 {
+fn appendSourceImportRecord(self: *Parser, specifier: []const u8, kind: scan_results_mod.ImportKind, span: Span, source_node: NodeIndex, attrs: NodeList) u32 {
     const rec_idx: u32 = @intCast(self.scan_import_records.items.len);
     self.scan_import_records.append(self.allocator, .{
         .source_node = source_node,
         .specifier = specifier,
         .kind = kind,
         .span = span,
+        .attribute_type = import_scanner.attributeType(&self.ast, attrs.start, attrs.len),
     }) catch {};
     return rec_idx;
 }

@@ -195,7 +195,8 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
             const is_virtual_id = isPluginVirtualId(module.path);
             const has_explicit_non_js_loader = module.loader != .javascript and module.loader != .none;
             const is_typescript_module_type = module.module_type == .ts or module.module_type == .tsx;
-            const keep_module_typing = is_virtual_id and
+            // A plugin gives JS for an import with an attribute as well.
+            const keep_module_typing = is_virtual_id and types.PathAttribute.fromPath(module.path) == null and
                 (has_explicit_non_js_loader or
                     (module.loader == .javascript and is_typescript_module_type));
             if (!keep_module_typing) {

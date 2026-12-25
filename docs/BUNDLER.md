@@ -393,6 +393,8 @@ asset Module (loader = .file, inline-limit 무시)
   만들어도 같은 주소를 기준으로 경로를 계산한다. 현재 스크립트 주소가 없으면
   `document.baseURI`를 쓰고, 문서가 없는 중첩 Worker에서는 `location.href`를 쓴다.
 
+- **`with { type }`** 은 해석이 끝난 경로에 `?with=<type>` 을 붙여 같은 방식으로 처리한다. 그 파일을
+  원래 같은 로더로 읽는다면 붙이지 않는다. 플러그인에는 query 를 뗀 경로와 `with` 를 넘긴다.
 - **`new URL(f, import.meta.url)`** 은 `.asset_url` import record 가 된다. 파일은 `?url` 모듈로
   그래프에 들어가지만 실행할 JS가 아니므로 의존성으로 연결하지 않는다. 방출한 이름은 Worker와 같은
   표(`worker_map_per_module`)로 codegen 에 전달돼, 청크 폴더와 클래식 스크립트의 기준 주소도 Worker와

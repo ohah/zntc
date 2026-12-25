@@ -47,6 +47,9 @@ pub const DefineEntry = struct {
 pub const dynamic_import_non_literal_reason =
     "dynamic import() requires a string literal specifier; non-literal (variable/template/concatenated) specifiers are left as native runtime import() and not code-split";
 
+/// The values of `with { type: "…" }` that decide how a file is read.
+pub const ImportAttributeType = enum { text, bytes, json, css };
+
 pub const ScanImportRecord = struct {
     /// Exact static module-source literal, captured when the record is created.
     source_node: @import("ast.zig").NodeIndex = .none,
@@ -82,6 +85,7 @@ pub const ScanImportRecord = struct {
     url_suffix: []const u8 = "",
     /// `import()`: the second argument says nothing but attributes.
     has_attributes: bool = false,
+    attribute_type: ?ImportAttributeType = null,
     /// `import defer` or `import.defer()`.
     is_deferred: bool = false,
 };

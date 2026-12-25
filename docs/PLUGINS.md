@@ -127,6 +127,7 @@ build.onLoad({ filter: /.*/, namespace: "env" }, args => ({
 - 모듈 안의 상대 경로와 패키지는 `onLoad`가 돌려준 `resolveDir`에서 찾는다. 없으면 `path`가 절대
   경로일 때는 그 폴더, 아니면 작업 폴더에서 찾는다.
 - 출력, 소스맵, `vitePlugin()`에는 `env:PORT`처럼 `네임스페이스:경로`로 나온다.
+- `with { type: "…" }`이 붙은 import는 `onLoad`의 `args.with`로 알 수 있다.
 
 **제한사항**: `buildSync()`에서는 **async 플러그인 훅**이 미지원 (메인 스레드 데드락). sync 훅은 sync dispatcher 로 동작한다. async 훅이 필요하면 `build()` / `watch()`를 사용.
 

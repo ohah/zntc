@@ -592,8 +592,23 @@ const w = new W();
   **합성**해 기존 worker 기계를 재사용한다. 별도 청크로 빌드되고 URL 이 최종 파일명으로 재작성된다.
 - `?vue&type=style&lang.css` 같은 **알려지지 않은 query 는 건드리지 않는다** — 플러그인이 가상
   경로로 처리하는 기존 관용구다.
-- 표준 대체도 동작한다: `?url` ≈ `new URL(f, import.meta.url).href`,
+- 표준 대체도 동작한다: `?raw` ≈ `with { type: "text" }`, `?url` ≈ `new URL(f, import.meta.url).href`,
   `?worker` ≈ `new Worker(new URL(f, import.meta.url), {type:"module"})`.
+
+### `import … with { type }`
+
+```js
+import text from "./data.txt" with { type: "text" };    // 문자열
+import bytes from "./data.bin" with { type: "bytes" };  // Uint8Array
+import json from "./data.config" with { type: "json" }; // JSON 값
+import sheet from "./theme.css" with { type: "css" };   // CSSStyleSheet
+document.adoptedStyleSheets.push(sheet);
+```
+
+- `type` 은 확장자나 `--loader` 보다 우선한다. `import()` 와 `export … from` 에서도 같다.
+  같은 파일을 여러 방식으로 읽으면 각각 다른 모듈이다.
+- `type: "css"` 로 가져온 CSS는 페이지에 자동으로 적용되지 않는다. 이런 스타일시트는 자기 파일의
+  위치를 모르므로 상대 `url()` 과 `@import` 를 쓰면 빌드 오류다.
 
 ### `new URL(파일, import.meta.url)`
 
