@@ -206,7 +206,14 @@ pub const TsConfig = struct {
     /// Appended names belong to the caller, just like the returned directory.
     pub fn findTsconfigTracking(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8, missing: ?*std.ArrayList([]const u8)) !?[]const u8 {
         const cwd = std.Io.Dir.cwd();
-        const current = try std.fs.path.resolve(allocator, &.{start_dir});
+        // The folders above the working directory are only reached from an absolute path.
+        const current = if (std.fs.path.isAbsolute(start_dir))
+            try std.fs.path.resolve(allocator, &.{start_dir})
+        else blk: {
+            const base_dir = try std.process.currentPathAlloc(io, allocator);
+            defer allocator.free(base_dir);
+            break :blk try std.fs.path.resolve(allocator, &.{ base_dir, start_dir });
+        };
         defer allocator.free(current);
         var dir: []const u8 = current;
 

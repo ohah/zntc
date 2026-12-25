@@ -333,7 +333,8 @@ CLI와 앱 빌드는 파일에 선언되고 접두사 필터를 통과한 키에
   찾을 수 없거나 JSON 이 잘못됐거나 서로를 참조하는 설정은 건너뛰고, 그 이름을 경고로 알린다.
   `--tsconfig-raw` 의 `extends` 는 기준 폴더가 없어 읽지 않는다.
 - `--tsconfig-raw=<json>` 이 있으면 파일 기반 `-p path` / `--project=path` 및 자동 탐색보다 우선한다.
-- `-p path` / `--project=path` 로 명시 지정. 미지정 시 entry 부모 디렉토리부터 cwd 까지 탐색.
+- `-p path` / `--project=path` 로 명시 지정. 미지정 시 entry 가 있는 폴더부터 위로 올라가며 처음 나오는
+  `tsconfig.json` 을 쓴다. entry 를 상대 경로로 적어도 같다.
 
 ## conflict 케이스 (실측 예시)
 
