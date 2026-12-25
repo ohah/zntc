@@ -267,7 +267,7 @@ pub const Codegen = struct {
             const context = self.options.native_module_using orelse return error.InvalidNativeModuleDefault;
             if (context.domain != self.ast or context.root != root) return error.InvalidNativeModuleDefault;
         }
-        if (self.options.assert_no_raw_private_syntax) {
+        if (std.debug.runtime_safety and self.options.assert_no_raw_private_syntax) {
             for (stmt_indices) |raw_idx| {
                 std.debug.assert(!hasRawPrivateSyntax(self.ast, @fromBackingInt(@intCast(raw_idx))));
             }
@@ -305,7 +305,7 @@ pub const Codegen = struct {
         var scope = profile.begin(.codegen);
         defer scope.end();
 
-        if (self.options.assert_no_raw_private_syntax) {
+        if (std.debug.runtime_safety and self.options.assert_no_raw_private_syntax) {
             std.debug.assert(!hasRawPrivateSyntax(self.ast, root));
         }
 

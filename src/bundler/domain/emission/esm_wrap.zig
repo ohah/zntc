@@ -351,9 +351,8 @@ pub fn emitEsmWrappedModule(
     var strict_factories: std.AutoHashMapUnmanaged(NodeIndex, @import("../linking/strict_function_context.zig").Role) = .empty;
     defer strict_factories.deinit(allocator);
     if (module.semantic) |semantic| {
-        try @import("../linking/strict_function_context.zig").validateContext(esm_ast, semantic, arena_alloc);
+        if (std.debug.runtime_safety) try @import("../linking/strict_function_context.zig").validateContext(esm_ast, semantic, arena_alloc);
         for (semantic.strict_output_context.functions) |role| {
-            try @import("../linking/strict_function_context.zig").validate(esm_ast, semantic, role, arena_alloc);
             if (role.kind != .factory) continue;
             const slot = try strict_factories.getOrPut(allocator, role.declaration);
             if (slot.found_existing) return error.InvalidStrictFunctionRole;

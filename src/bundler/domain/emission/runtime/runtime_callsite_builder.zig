@@ -40,7 +40,9 @@ pub const Builder = struct {
         self.module.import_bindings = self.bindings.items;
     }
 
+    /// The builder made these references itself. Builds with safety prove that they fit.
     pub fn validate(self: *Builder) !void {
+        if (!std.debug.runtime_safety) return;
         for (self.references.items) |expected| {
             const raw = @backingInt(expected.node);
             if (raw >= self.ast.nodes.items.len or raw >= self.editor.symbol_ids.items.len or

@@ -140,10 +140,10 @@ pub fn lower(graph: *Graph) !bool {
         try @import("../linking/strict_function_context.zig").remapProgram(&semantic.strict_output_context, root, next);
         tree.transformed_root = next;
         try builder.validate();
-        semantic.applyEdit(try editor.finish());
+        semantic.applyEdit(try editor.finishTrusted());
         if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
         module.legacy_lexical_writes = receipts.items;
-        try validate(graph, module);
+        if (std.debug.runtime_safety) try validate(graph, module);
         changed = true;
     }
     return changed;
@@ -442,10 +442,13 @@ test "legacy lexical TDZ registry captures source module identity before body an
 }
 
 pub fn collectMetaNodes(graph: anytype, module: *const Module, a: std.mem.Allocator, out: *std.AutoHashMapUnmanaged(u32, void)) !void {
-    if (module.legacy_lexical_writes.len != 0) try validate(graph, module);
-    if (module.legacy_lexical_reads.len != 0) try @import("legacy_lexical_reads.zig").validate(graph, module);
+    // Linking made these rows or checked those of an earlier build.
+    if (std.debug.runtime_safety) {
+        if (module.legacy_lexical_writes.len != 0) try validate(graph, module);
+        if (module.legacy_lexical_reads.len != 0) try @import("legacy_lexical_reads.zig").validate(graph, module);
+    }
     if (module.legacy_module_identity) |identity| {
-        try @import("legacy_module_identity.zig").validate(module);
+        if (std.debug.runtime_safety) try @import("legacy_module_identity.zig").validate(module);
         for (identity.captures.items) |capture| try out.put(a, @backingInt(capture.meta), {});
     }
 }

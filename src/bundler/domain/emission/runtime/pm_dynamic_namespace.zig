@@ -69,7 +69,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, format: @impo
         try editor.remapScopeOwner(root, next_root);
         ast.transformed_root = next_root;
         try builder.validate();
-        sem.applyEdit(try editor.finish());
+        sem.applyEdit(try editor.finishTrusted());
         if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;
     }
 }

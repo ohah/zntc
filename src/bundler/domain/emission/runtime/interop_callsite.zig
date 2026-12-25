@@ -161,7 +161,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
         try editor.remapScopeOwner(old_root, root);
         ast.transformed_root = root;
         try validateAll(&builder, callbacks.items);
-        sem.applyEdit(try editor.finish());
+        sem.applyEdit(try editor.finishTrusted());
         if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;
         try @import("runtime_dynamic_import_ast.zig").activate(graph, shaker);
     }

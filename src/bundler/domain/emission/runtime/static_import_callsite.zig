@@ -252,7 +252,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
         try @import("../../linking/strict_function_context.zig").remapProgram(&sem.strict_output_context, root, new_root);
         ast.transformed_root = new_root;
         try builder.validate();
-        sem.applyEdit(try editor.finish());
+        sem.applyEdit(try editor.finishTrusted());
         if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;
     }
 }

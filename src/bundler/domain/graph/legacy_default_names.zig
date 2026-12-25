@@ -108,7 +108,7 @@ pub fn lower(graph: *Graph) !bool {
         try @import("../linking/strict_function_context.zig").remapProgram(&sem.strict_output_context, root, replacement);
         tree.transformed_root = replacement;
         try builder.validate();
-        sem.applyEdit(try editor.finish());
+        sem.applyEdit(try editor.finishTrusted());
         const projected = (try @import("../linking/statement_owner_projection.zig").project(a, tree, replacement, sem)) orelse return error.InvalidDefaultNameProducer;
         sem.references = projected;
         if (module.transform_cache) |*cache| cache.symbol_ids = sem.symbol_ids;

@@ -6517,7 +6517,7 @@ pub const Linker = struct {
             const sem = owner.semantic orelse continue;
             if (sem.strict_output_context.functions.len == 0) continue;
             const ast = if (owner.ast) |*value| value else return error.InvalidCrossChunkExport;
-            try @import("strict_function_context.zig").validateContext(ast, sem, scratch.allocator());
+            if (std.debug.runtime_safety) try @import("strict_function_context.zig").validateContext(ast, sem, scratch.allocator());
             var roles: std.AutoHashMapUnmanaged(@import("../../../semantic/symbol.zig").SymbolId, *const @import("strict_function_context.zig").Role) = .empty;
             for (sem.strict_output_context.functions) |*role| {
                 const slot = try roles.getOrPut(scratch.allocator(), role.symbol);
