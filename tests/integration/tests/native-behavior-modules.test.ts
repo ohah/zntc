@@ -81,6 +81,23 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       })),
     ),
   },
+  'a file with a folded expression requires another': {
+    modes: [
+      ['--format=cjs', '--minify-syntax'],
+      ['--format=cjs', '--minify'],
+      ['--format=cjs', '--minify-syntax', '--target=es5'],
+      ['--format=cjs', '--minify-syntax', '--platform=react-native'],
+    ],
+    files: [
+      'get: function() { return N; } });\nfunction Inner() { return 1; }\nconst N = Inner;\n',
+      'value: function() { return 1; } });\n',
+    ].map((rest) => ({
+      'e.mjs': "import {root} from './root.cjs';console.log(root());\n",
+      'root.cjs':
+        "exports.root = root;\nconst n = require('./n.cjs');\nfunction root() { return 'a' === 'b' ? 0 : n.N(); }\n",
+      'n.cjs': `Object.defineProperty(exports, 'N', { enumerable: true, ${rest}`,
+    })),
+  },
   'modules that only import() reaches': {
     modes: [
       ['--format=esm'],

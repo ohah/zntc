@@ -1275,18 +1275,8 @@ pub const TreeShaker = struct {
                                     try self.seedSideEffectStmts(@intCast(target_mod_idx), target_infos, &queue, reachable_stmts);
                                     continue;
                                 }
-                                try self.markAndSeedAllStmts(@intCast(target_mod_idx), &queue, module_stmt_infos, reachable_stmts);
-                                continue;
                             }
-                            if (target_module.wrap_kind.isWrapped()) {
-                                // `require()` observes the module namespace. For an
-                                // ESM facade, the facade body alone is not enough:
-                                // its re-export sources contain the actual CJS
-                                // export facts used by generated RN asset modules
-                                // such as `require(AssetRegistry).registerAsset(...)`.
-                                try self.markAndSeedAllStmts(@intCast(target_mod_idx), &queue, module_stmt_infos, reachable_stmts);
-                                try self.seedReExportSourcesForRequireNamespace(@intCast(target_mod_idx), &queue, module_stmt_infos, reachable_stmts);
-                            }
+                            try self.seedRequiredModule(target_module, &queue, module_stmt_infos, reachable_stmts);
                         }
                     }
                 }
@@ -2220,6 +2210,13 @@ pub const TreeShaker = struct {
                 }
             }
         }
+        // 문장 정보가 있으면 BFS 가 `require()` 를 그 문장에서 처리한다.
+        if (mod_idx < module_stmt_infos.len and module_stmt_infos[mod_idx] != null) return;
+        for (m.import_records) |rec| {
+            if (rec.kind != .require) continue;
+            const target = self.graph.getModule(rec.resolved) orelse continue;
+            try self.seedRequiredModule(target, queue, module_stmt_infos, reachable_stmts);
+        }
     }
 
     /// 모듈의 모든 statement를 BFS 큐에 추가.
@@ -2337,6 +2334,24 @@ pub const TreeShaker = struct {
         if (infos) |target_infos| {
             try self.seedAllCjsExportFacts(mod_idx, target_infos, queue, reachable_stmts);
         }
+    }
+
+    /// `require()` hands out the whole module.
+    fn seedRequiredModule(
+        self: *TreeShaker,
+        target: *const Module,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+        module_stmt_infos: []?StmtInfos,
+        reachable_stmts: []?std.DynamicBitSet,
+    ) std.mem.Allocator.Error!void {
+        if (!target.wrap_kind.isWrapped()) return;
+        const mod_idx = target.index.toU32();
+        try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
+        // For an ESM facade, the facade body alone is not enough: its re-export
+        // sources contain the actual CJS export facts used by generated RN asset
+        // modules such as `require(AssetRegistry).registerAsset(...)`.
+        if (target.wrap_kind == .esm)
+            try self.seedReExportSourcesForRequireNamespace(mod_idx, queue, module_stmt_infos, reachable_stmts);
     }
 
     fn seedReExportSourcesForRequireNamespace(
