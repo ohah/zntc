@@ -93,6 +93,8 @@ Options:
   --zntc-version <range>     Version range for @zntc packages (default: latest)
   --package-manager <pm>     Install command hint: bun, npm, pnpm, or yarn
   --no-metro-fallback        Do not add Metro fallback scripts
+  --commands                 Keep the scripts. Register ZNTC for react-native start and
+                             bundle, for Xcode and for Gradle instead
   --force                    Overwrite an existing zntc.config.ts
   --dry-run                  Print planned changes without writing files
   --help, -h                 Show this help message
@@ -105,6 +107,7 @@ Options:
 | `--zntc-version <range>`                   | Version range for `@zntc/core` and `@zntc/react-native`       |
 | `--package-manager <bun\|npm\|pnpm\|yarn>` | Install command hint printed after initialization             |
 | `--no-metro-fallback`                      | Do not add Metro fallback scripts                             |
+| `--commands`                               | Keep the scripts and make `react-native start` / `bundle`, Xcode and Gradle use ZNTC |
 | `--force`                                  | Overwrite an existing `zntc.config.ts`                        |
 | `--dry-run`                                | Print planned changes without writing files                   |
 | `--help`, `-h`                             | Show help                                                     |

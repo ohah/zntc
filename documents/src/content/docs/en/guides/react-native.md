@@ -87,6 +87,7 @@ web options:
 | ------------------------------- | -------------------------------------------------------------- |
 | `--platform <ios\|android>`     | Default RN platform for the `start` script. Defaults to `ios`. |
 | `--no-metro-fallback`           | Skip `start:metro` / `bundle:metro:*` fallback scripts.        |
+| `--commands`                    | Keep the scripts and run the [`react-native` commands](#keep-the-react-native-commands) with ZNTC. |
 
 ## Manual setup
 

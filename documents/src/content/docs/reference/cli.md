@@ -80,6 +80,8 @@ Options:
   --zntc-version <range>     Version range for @zntc packages (default: latest)
   --package-manager <pm>     Install command hint: bun, npm, pnpm, or yarn
   --no-metro-fallback        Do not add Metro fallback scripts
+  --commands                 Keep the scripts. Register ZNTC for react-native start and
+                             bundle, for Xcode and for Gradle instead
   --force                    Overwrite an existing zntc.config.ts
   --dry-run                  Print planned changes without writing files
   --help, -h                 Show this help message
@@ -92,6 +94,7 @@ Options:
 | `--zntc-version <range>`                   | 추가할 `@zntc/core` / `@zntc/react-native` 버전 범위 |
 | `--package-manager <bun\|npm\|pnpm\|yarn>` | 초기화 후 출력할 install 명령 힌트                   |
 | `--no-metro-fallback`                      | Metro fallback script를 추가하지 않음                |
+| `--commands`                               | script를 바꾸지 않고 `react-native start` / `bundle`, Xcode, Gradle이 ZNTC를 쓰도록 설정 |
 | `--force`                                  | 기존 `zntc.config.ts` 덮어쓰기                       |
 | `--dry-run`                                | 파일을 쓰지 않고 변경 계획만 출력                    |
 | `--help`, `-h`                             | 도움말 출력                                          |
