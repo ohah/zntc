@@ -1819,9 +1819,12 @@ test "linker: AST-less CJS wrapper names have recoverable exact SymbolIds" {
     // The exact wrapper ScopeId is an invariant, even when the convenience
     // symbol IDs are still present and point to valid symbols.
     first.semantic.?.symbols.items[@backingInt(first_exports_param)].scope_id = @fromBackingInt(@intCast(0));
+    // A module that is registered already is left alone. The next registration has to notice.
+    first.cjs_wrapper_registration = null;
     try std.testing.expectError(error.CjsWrapperParameterScopeMismatch, graph_finalize.registerWrapperSymbols(graph));
     first.semantic.?.symbols.items[@backingInt(first_exports_param)].scope_id = first_wrapper_scope;
     first.semantic.?.symbols.items[@backingInt(first_exports_param)].origin_scope = .none;
+    first.cjs_wrapper_registration = null;
     try std.testing.expectError(error.CjsWrapperParameterScopeMismatch, graph_finalize.registerWrapperSymbols(graph));
 }
 
@@ -11912,6 +11915,7 @@ fn expectCjsExportEqualsWrapper(minify: bool, format: types.Format) !void {
         }
         dep.transform_cache.?.cjs_export_assignment_references = rows[0..if (poison == 7) 2 else 1];
         graph.wrapper_symbols_registered = false;
+        dep.cjs_wrapper_registration = null;
         try std.testing.expectError(error.InvalidCjsWrapperReference, graph_finalize.registerWrapperSymbols(&graph));
         dep.transform_cache.?.cjs_export_assignment_references = records;
         graph.wrapper_symbols_registered = true;
