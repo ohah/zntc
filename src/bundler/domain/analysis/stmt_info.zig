@@ -1135,7 +1135,7 @@ fn invalidateFactsForNestedExportsAccess(
     symbols: []const Symbol,
     unresolved_globals: ?*const purity.GlobalRefSet,
 ) void {
-    if (facts.len == 0) return;
+    if (!anySafeToPrune(facts)) return;
     const watch_exports = refersToCjsObject(symbols, unresolved_globals, "exports", .cjs_wrapper_exports_parameter);
     const watch_module = refersToCjsObject(symbols, unresolved_globals, "module", .cjs_wrapper_module_parameter);
     if (!watch_exports and !watch_module) return;
@@ -1182,6 +1182,12 @@ fn invalidateFactsForNestedExportsAccess(
     }
 }
 
+/// The checks that keep an export read the whole file. Without such a fact they change nothing.
+fn anySafeToPrune(facts: []const CjsExportFact) bool {
+    for (facts) |fact| if (fact.is_safe_to_prune) return true;
+    return false;
+}
+
 /// Keeps the exports that the file reads itself, whoever imports it.
 fn invalidateFactsReadByModule(
     allocator: std.mem.Allocator,
@@ -1191,7 +1197,7 @@ fn invalidateFactsReadByModule(
     symbols: []const Symbol,
     unresolved_globals: ?*const purity.GlobalRefSet,
 ) !void {
-    if (facts.len == 0) return;
+    if (!anySafeToPrune(facts)) return;
     var reads = try @import("exports_reads.zig").collect(allocator, ast, stmts, facts, .{
         .exports = refersToCjsObject(symbols, unresolved_globals, "exports", .cjs_wrapper_exports_parameter),
         .module = refersToCjsObject(symbols, unresolved_globals, "module", .cjs_wrapper_module_parameter),

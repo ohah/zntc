@@ -273,13 +273,14 @@ pub fn prepareNames(allocator: std.mem.Allocator, io: std.Io, l: *Linker, option
     return .{};
 }
 
-pub fn analyze(allocator: std.mem.Allocator, graph: *ModuleGraph, linker: *Linker, entries: []const []const u8) !TreeShaker {
+pub fn analyze(allocator: std.mem.Allocator, io: std.Io, graph: *ModuleGraph, linker: *Linker, entries: []const []const u8) !TreeShaker {
     var shaker = init: {
         var scope = profile.begin(.shake_init);
         defer scope.end();
         break :init try TreeShaker.init(allocator, graph, linker.analysisLinks());
     };
     errdefer shaker.deinit();
+    shaker.io = io;
     var scope = profile.begin(.shake_analyze);
     defer scope.end();
     try shaker.analyze(entries);

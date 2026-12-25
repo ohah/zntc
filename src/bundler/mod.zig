@@ -159,9 +159,11 @@ test {
     _ = @import("tests/bundler_test.zig");
     _ = @import("domain/symbol/build_path.zig");
     _ = @import("domain/linking/statement_owner_projection.zig"); // erased declaration coordinate regressions
+    _ = @import("domain/analysis/exports_reads.zig");
     _ = @import("domain/emission/runtime/runtime_interop_ast.zig");
     _ = @import("domain/emission/runtime/interop_callsite.zig");
     _ = @import("domain/linking/strict_function_context.zig");
+    _ = @import("domain/graph/module_workers.zig");
     _ = @import("domain/emission/runtime/static_import_callsite.zig");
     _ = @import("tests/static_import_source_anchor_test.zig");
     _ = @import("tests/module_map_binding_semantic_test.zig");

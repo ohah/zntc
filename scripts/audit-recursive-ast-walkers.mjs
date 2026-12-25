@@ -470,6 +470,10 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit pending list marks every node of the program once; no recursion',
   },
+  'src/bundler/domain/analysis/exports_reads.zig::onlyDefinesExports': {
+    class: 'iterative_safe',
+    note: 'explicit pending list of nodes that stops at every function; no recursion',
+  },
   'src/bundler/domain/analysis/stmt_info.zig::mapReachableNodesToStmts': {
     class: 'iterative_safe',
     note: 'explicit node stack per top-level statement; each node visited once (#5446)',

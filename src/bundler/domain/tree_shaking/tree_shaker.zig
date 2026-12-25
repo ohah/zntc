@@ -47,8 +47,60 @@ const profile = @import("../../../profile.zig");
 /// (export_bindings의 `exported_name == "*"`는 wildcard re-export로 의미가 다름 — 같은 문자열, 다른 공간)
 pub const ALL_EXPORTS_SENTINEL = @import("../analysis/reachability.zig").ALL_EXPORTS_SENTINEL;
 
+/// The statements of one module, read from its own tree.
+const StatementBuild = struct {
+    module: *const Module,
+    gate_member_augment: bool,
+    /// The module has statements from parsing, but they are not exact enough here.
+    again: bool,
+
+    fn run(self: StatementBuild, allocator: std.mem.Allocator) ?StmtInfos {
+        const m = self.module;
+        const sem = if (m.semantic) |*value| value else return null;
+        const ast = if (m.ast) |*value| value else return null;
+        if (self.again) {
+            if (stmt_info_mod.buildFromSemantic(
+                allocator,
+                ast,
+                sem.symbols.items,
+                sem.scopes,
+                sem.references,
+                &sem.unresolved_references,
+                false,
+                self.gate_member_augment,
+            ) catch null) |rebuilt| return rebuilt;
+            // The caller falls back to them.
+            if (m.prebuilt_stmt_info != null) return null;
+        }
+        return stmt_info_mod.build(
+            allocator,
+            ast,
+            sem.symbols.items,
+            sem.scopes,
+            sem.symbol_ids,
+            &sem.unresolved_references,
+            m.wrap_kind == .cjs,
+            self.gate_member_augment,
+        ) catch null;
+    }
+};
+
+const StatementBuilds = struct {
+    allocator: std.mem.Allocator,
+    builds: []const StatementBuild,
+    /// By module.
+    infos: []?StmtInfos,
+
+    fn step(self: *const StatementBuilds, index: usize) void {
+        const build = self.builds[index];
+        self.infos[build.module.index.toU32()] = build.run(self.allocator);
+    }
+};
+
 pub const TreeShaker = struct {
     allocator: std.mem.Allocator,
+    /// The threads for work on many modules. Null: all on the calling thread.
+    io: ?std.Io = null,
     /// Module storage 접근 포인터 (#1779 PR #2). 기존 `[]const Module` slice
     /// 필드를 대체. `analyze` 내부에서 `module.side_effects` 를 mutate 하므로 non-const.
     graph: *ModuleGraph,
@@ -559,10 +611,12 @@ pub const TreeShaker = struct {
             var prebuilt_mask = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             self.prebuilt_mask = prebuilt_mask;
             const has_annotations = !self.graph.ignore_annotations and self.hasAnnotatedFunctions();
+            // Reading a whole module for its statements is the heavy part, and it needs no other
+            // module, so the threads of the build share it.
+            var builds: std.ArrayList(StatementBuild) = .empty;
+            defer builds.deinit(self.allocator);
             for (0..mod_count) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
-                const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
-                defer self.unmarkPureCalls(@intCast(i), pure_calls);
                 // .esm wrap 은 emit shape (lazy init) 일 뿐이라 reachability 분석에 의미 영향
                 // 없지만, 기존 opaque 가정에 의존하는 코드 경로 (barrel re-export indirection 의
                 // emit-vs-shake 좌표 등) 가 있어 _명시적으로 pure 표시된_ 모듈에만 StmtInfo
@@ -571,6 +625,8 @@ pub const TreeShaker = struct {
                 // rolldown 의 `try_extract_lazy_barrel_info` (DeterminedSideEffects::UserDefined(false))
                 // 와 동일 게이트.
                 if (m.wrap_kind == .esm and !m.isUserDeclaredPure()) continue;
+                const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
+                defer self.unmarkPureCalls(@intCast(i), pure_calls);
 
                 // package sideEffects 는 transform_prepass(=prebuilt_stmt_info
                 // 생성 시점) **이후**에 applySideEffectsFromPackageJson 으로
@@ -583,47 +639,28 @@ pub const TreeShaker = struct {
                 // prebuilt 과 같은 references 기반 buildFromSemantic 을 쓴다.
                 const gate_member_augment =
                     m.memberAugmentGate(self.graph.transform_options_base.minify_syntax);
-
-                if (m.wrap_kind != .cjs) {
-                    if (gate_member_augment or pure_calls.len > 0) {
-                        if (m.semantic) |*sem| {
-                            if (m.ast) |*ast| {
-                                if (stmt_info_mod.buildFromSemantic(
-                                    self.allocator,
-                                    ast,
-                                    sem.symbols.items,
-                                    sem.scopes,
-                                    sem.references,
-                                    &sem.unresolved_references,
-                                    false,
-                                    gate_member_augment,
-                                ) catch null) |rebuilt| {
-                                    module_stmt_infos[i] = rebuilt;
-                                    continue;
-                                }
-                            }
-                        }
-                        // 재빌드 실패 → prebuilt fallback (게이트 미적용, 안전).
-                    }
-                    if (m.prebuilt_stmt_info) |prebuilt| {
-                        module_stmt_infos[i] = prebuilt;
-                        prebuilt_mask.set(i);
-                        continue;
-                    }
-                }
-
-                const sem = m.semantic orelse continue;
-                const ast = &(m.ast orelse continue);
-                module_stmt_infos[i] = stmt_info_mod.build(
-                    self.allocator,
-                    ast,
-                    sem.symbols.items,
-                    sem.scopes,
-                    sem.symbol_ids,
-                    &sem.unresolved_references,
-                    m.wrap_kind == .cjs,
-                    gate_member_augment,
-                ) catch null;
+                const job: StatementBuild = .{
+                    .module = m,
+                    .gate_member_augment = gate_member_augment,
+                    .again = m.wrap_kind != .cjs and (gate_member_augment or pure_calls.len > 0),
+                };
+                if (m.wrap_kind != .cjs and !job.again and m.prebuilt_stmt_info != null) {
+                    module_stmt_infos[i] = m.prebuilt_stmt_info;
+                    prebuilt_mask.set(i);
+                } else if (pure_calls.len > 0) {
+                    // The marks in the tree are gone after this turn.
+                    module_stmt_infos[i] = job.run(self.allocator);
+                } else try builds.append(self.allocator, job);
+            }
+            const work: StatementBuilds = .{ .allocator = self.allocator, .builds = builds.items, .infos = module_stmt_infos };
+            @import("../graph/module_workers.zig").forEach(self.io, self.graph.runtime.parallelism(self.graph.max_threads), builds.items.len, &work, StatementBuilds.step);
+            for (module_stmt_infos, 0..) |*infos, i| {
+                if (infos.* != null) continue;
+                const m = self.getModule(@intCast(i)) orelse continue;
+                // 재빌드 실패 → prebuilt fallback (게이트 미적용, 안전).
+                if (m.wrap_kind == .cjs or (m.wrap_kind == .esm and !m.isUserDeclaredPure())) continue;
+                infos.* = m.prebuilt_stmt_info orelse continue;
+                prebuilt_mask.set(i);
             }
         }
 

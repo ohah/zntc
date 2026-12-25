@@ -43,6 +43,7 @@ pub fn collect(
     var reads: Reads = .{ .arena = .init(allocator) };
     errdefer reads.deinit();
     var walk: Walk = .{ .ast = ast, .reads = &reads, .a = reads.arena.allocator(), .objects = objects };
+    if (try walk.onlyDefinesExports(stmts, facts)) return reads;
     for (stmts) |stmt| try walk.run(@fromBackingInt(stmt.node_idx), .aliases);
     var fact: usize = 0;
     for (stmts, 0..) |stmt, index| {
@@ -100,6 +101,46 @@ const Walk = struct {
                 },
             }
         }
+    }
+
+    /// Whether the file mentions its exports object only to define exports. Then nothing reads it.
+    /// Large libraries are built like this, and the answer takes no look into their functions.
+    fn onlyDefinesExports(self: *Walk, stmts: []const stmt_info.StmtInfo, facts: []const stmt_info.CjsExportFact) !bool {
+        var defining: usize = 0;
+        for (facts, 0..) |fact, i| {
+            // This gives the object a second name.
+            if (fact.kind == .assignment and self.isExportsObject(self.ast.nodes.items[fact.export_assignment_node].data.binary.left)) return false;
+            if (i == 0 or facts[i - 1].statement_index != fact.statement_index) defining += 1;
+        }
+        var mentions: usize = 0;
+        for (self.ast.nodes.items) |node| switch (node.tag) {
+            .identifier_reference, .assignment_target_identifier => {
+                const name = self.ast.getText(node.span);
+                if ((self.objects.exports and std.mem.eql(u8, name, "exports")) or
+                    (self.objects.module and std.mem.eql(u8, name, "module"))) mentions += 1;
+            },
+            else => {},
+        };
+        // A statement that defines an export mentions the object at least once.
+        if (mentions > defining) return false;
+        var pending: std.ArrayList(NodeIndex) = .empty;
+        for (stmts) |stmt| try pending.append(self.a, @fromBackingInt(stmt.node_idx));
+        while (pending.pop()) |index| {
+            if (!self.valid(index)) continue;
+            const node = self.ast.getNode(index);
+            if (node.tag == .this_expression) return false;
+            if (hasOwnThis(node.tag)) continue;
+            var children = ast_walk.children(self.ast, node);
+            while (children.next()) |child| try pending.append(self.a, child);
+        }
+        return true;
+    }
+
+    fn hasOwnThis(tag: ast_mod.Node.Tag) bool {
+        return switch (tag) {
+            .function_declaration, .function_expression, .function, .method_definition, .property_definition, .accessor_property, .static_block => true,
+            else => false,
+        };
     }
 
     fn valid(self: *const Walk, index: NodeIndex) bool {
@@ -242,10 +283,7 @@ const Walk = struct {
 
     /// Outside of functions and classes `this` is the exports object.
     fn isFileThis(self: *const Walk) bool {
-        for (self.path.items) |frame| switch (self.ast.getNode(frame.node).tag) {
-            .function_declaration, .function_expression, .function, .method_definition, .property_definition, .accessor_property, .static_block => return false,
-            else => {},
-        };
+        for (self.path.items) |frame| if (hasOwnThis(self.ast.getNode(frame.node).tag)) return false;
         return true;
     }
 
@@ -274,4 +312,35 @@ const Walk = struct {
 fn isPlain(assignment: ast_mod.Node) bool {
     const op: TokenKind = @fromBackingInt(@intCast(assignment.data.binary.flags));
     return op == .eq;
+}
+
+test "a file that only defines exports is told apart without a look into its functions" {
+    const Case = struct { source: []const u8, only_defines: bool, read: []const u8 = "" };
+    for ([_]Case{
+        .{ .source = "exports.a = 1; exports.b = function () { return this.a; };", .only_defines = true },
+        .{ .source = "Object.defineProperty(exports, '__esModule', { value: true }); exports.a = 1;", .only_defines = true },
+        .{ .source = "exports.a = 1; exports.b = exports.a + 1;", .only_defines = false, .read = "a" },
+        .{ .source = "exports.a = 1; function f() { return exports.a; }", .only_defines = false, .read = "a" },
+        .{ .source = "exports.a = 1; var f = () => this.a;", .only_defines = false, .read = "a" },
+        .{ .source = "exports.a = 1; if (this.a) f();", .only_defines = false, .read = "a" },
+        .{ .source = "module.exports = api; api.a = 1; f(api.a); function api() {}", .only_defines = false, .read = "a" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try @import("../../../lexer/scanner.zig").Scanner.init(a, case.source);
+        var parser = @import("../../../parser/parser.zig").Parser.init(a, &scanner);
+        parser.configureFromExtension(".cjs");
+        _ = try parser.parse();
+        var analyzer = @import("../../../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+        try analyzer.analyze();
+        const infos = (try stmt_info.build(a, &parser.ast, analyzer.symbols.items, analyzer.scopes.items, analyzer.symbol_ids.items, &analyzer.unresolved_references, true, false)).?;
+        const objects: Objects = .{ .exports = true, .module = true };
+        var reads = try collect(a, &parser.ast, infos.stmts, infos.cjs_export_facts, objects);
+        var walk: Walk = .{ .ast = &parser.ast, .reads = &reads, .a = a, .objects = objects };
+        try std.testing.expectEqual(case.only_defines, try walk.onlyDefinesExports(infos.stmts, infos.cjs_export_facts));
+        try std.testing.expectEqual(!case.only_defines, reads.any());
+        if (case.read.len != 0) try std.testing.expect(reads.contains(case.read));
+    }
 }
