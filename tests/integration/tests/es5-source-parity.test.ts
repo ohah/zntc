@@ -224,6 +224,22 @@ const programs: Record<string, Record<string, string>> = {
       "const m = new Map([[1, 'one'], [2, 'two'], [3, 'three']]);\nexport const reg = (x) => m.get(x);",
     'n.js': "export const k = 'k';",
   },
+  'export * from CommonJS waits until the module is loaded': {
+    'entry.js': `
+      import { load } from './load.cjs';
+      globalThis.LOG = ['entry'];
+      globalThis.DONE = import('./star.js').then(async (star) => {
+        const again = load();
+        globalThis.OUT = JSON.stringify([globalThis.LOG, star.pick([1, 2]), star.first, again.first, star.own]);
+      });`,
+    'load.cjs': "exports.load = () => require('./star.js');",
+    'star.js': "export * from './names.cjs';\nexport const own = 'own';",
+    'names.cjs': `
+      globalThis.LOG.push('names');
+      const later = (list) => { const seen = []; for (const x of list) seen.push(() => x + base); return seen.map((read) => read()); };
+      const base = 10;
+      exports.pick = later; exports.first = later([5])[0];`,
+  },
   'an anonymous default export next to a CommonJS module': {
     'entry.js': `
       import make from './make.js';

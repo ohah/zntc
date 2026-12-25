@@ -1049,44 +1049,6 @@ pub fn emitEsmWrappedModule(
 
             try wrapped.appendSlice(allocator, "});\n");
         }
-
-        // (#3975) `export * from <CJS>`: CJS 는 정적 export_bindings 가 없어 위 getter
-        // 열거로 안 잡힌다. wrapped 모듈의 exports 객체에 CJS 동적 멤버를 런타임 복사
-        // (`__copyProps(exports_x, require_cjs())`) → `import * as ns`(__toESM(exports))·
-        // named re-import 모두 CJS 멤버를 본다. esbuild __reExport 대응. plain CJS 는
-        // default 키가 없어 default 누출 없음(`export *` 는 default 비전파, spec 일치).
-        if (linker) |l| {
-            for (module.export_bindings) |eb| {
-                if (!(eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*"))) continue;
-                const rec_idx = eb.import_record_index orelse continue;
-                if (rec_idx >= module.import_records.len) continue;
-                const src_idx = module.import_records[rec_idx].resolved;
-                if (src_idx.isNone()) continue;
-                const src_mod = l.graph.getModule(src_idx) orelse continue;
-                if (src_mod.wrap_kind != .cjs) continue;
-                const copy_props = esm_interop_names.get(.copy_props);
-                // An update may bring this CommonJS module as well, so it waits for all of them.
-                if (options.useDevModuleRegistry()) {
-                    try wrapped.appendSlice(allocator, hmr_names.make_hot);
-                    try wrapped.appendSlice(allocator, ".link(function(){");
-                }
-                try wrapped.appendSlice(allocator, copy_props);
-                try wrapped.appendSlice(allocator, "(");
-                try wrapped.appendSlice(allocator, exports_name);
-                try wrapped.appendSlice(allocator, ", ");
-                if (options.useDevModuleRegistry()) {
-                    try wrapped.appendSlice(allocator, hmr_names.modules);
-                    try wrapped.appendSlice(allocator, "[\"");
-                    try wrapped.appendSlice(allocator, src_mod.dev_id);
-                    try wrapped.appendSlice(allocator, "\"].fn());});\n");
-                } else {
-                    const rv = try src_mod.allocRequireName(allocator, rename_tbl);
-                    defer allocator.free(rv);
-                    try wrapped.appendSlice(allocator, rv);
-                    try wrapped.appendSlice(allocator, "());\n");
-                }
-            }
-        }
     }
 
     // 5. body codegen (variable_declaration/class → 할당문만)
@@ -1346,6 +1308,20 @@ pub fn emitEsmWrappedModule(
         }
 
         try appendExternalReExports(&star_init_buf, allocator, l, module, options, exports_name, esm_interop_names.get(.to_esm));
+
+        // (#3975) The names of a CommonJS module are only known once it has run, so
+        // `export * from './x.cjs'` copies them. That has to wait for the first use of this
+        // module. A default never comes along, CommonJS has no such key.
+        for (module.export_bindings) |eb| {
+            if (!eb.kind.isReExportAll() or !std.mem.eql(u8, eb.exported_name, "*")) continue;
+            const rec_idx = eb.import_record_index orelse continue;
+            if (rec_idx >= module.import_records.len or module.import_records[rec_idx].resolved.isNone()) continue;
+            const src_mod = l.graph.getModule(module.import_records[rec_idx].resolved) orelse continue;
+            if (src_mod.wrap_kind != .cjs or (l.tree_shaker_active and !src_mod.is_included)) continue;
+            const call = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
+            defer allocator.free(call);
+            try star_init_buf.print(allocator, "{s}({s}, {s});\n", .{ esm_interop_names.get(.copy_props), exports_name, call });
+        }
 
         // Side-effect-only import (`import './x';`) → target이 ESM 래핑일 때만
         // barrel의 preamble에 init 호출을 추가한다. export_bindings에는 포함되지
