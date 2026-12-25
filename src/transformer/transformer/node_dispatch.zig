@@ -272,9 +272,9 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             if (self.options.unsupported.destructuring and !discarded.isNone()) {
                 const Destructuring = @import("../es2015_destructuring.zig").ES2015Destructuring(Transformer);
                 if (try Destructuring.referenceExpressionNeedsIterator(self, discarded))
-                    return self.visitNode((try Destructuring.prepareReferenceExpressionStatement(self, discarded, .{ .use_scope = self.current_scope })).statement);
+                    return self.visitNode((try Destructuring.prepareReferenceExpressionStatement(self, discarded, .{ .use_scope = Destructuring.statementScope(self) })).statement);
                 if (try Destructuring.expressionNeedsIteratorStatements(self, discarded)) {
-                    const plan = try Destructuring.prepareIteratorExpressionStatement(self, discarded, .{ .use_scope = self.current_scope });
+                    const plan = try Destructuring.prepareIteratorExpressionStatement(self, discarded, .{ .use_scope = Destructuring.statementScope(self) });
                     return self.visitNode(plan.statement);
                 }
             }

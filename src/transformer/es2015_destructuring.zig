@@ -907,8 +907,18 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             return if (assignmentNeedsIteratorStatements(self, assignment)) assignment else null;
         }
 
+        /// The scope that a statement stands in. A state machine takes blocks apart and visits their
+        /// statements from the function.
+        pub fn statementScope(self: *Transformer) @import("../semantic/scope.zig").ScopeId {
+            const inner = self.generator_operation_scope;
+            if (!self.semantic_edit_enabled or inner.isNone()) return self.current_scope;
+            var cursor = inner;
+            while (!cursor.isNone()) : (cursor = self.outputScopeParent(cursor)) if (cursor == self.current_scope) return inner;
+            return self.current_scope;
+        }
+
         pub fn lowerIteratorValueStatement(self: *Transformer, statement: Node, expression: NodeIndex) Transformer.Error!NodeIndex {
-            const source_scope = self.current_scope;
+            const source_scope = statementScope(self);
             const region = try newPatternBlock(self, source_scope, statement.span);
             const plan = try prepareIteratorExpressionStatement(self, expression, .{ .use_scope = region.scope, .source_scope = source_scope });
             const saved = self.current_scope;
@@ -1677,7 +1687,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                         );
                     } else access;
                     if (comptime @hasDecl(Transformer, "patternPutValue")) {
-                        if (try self.patternPutValue(key_idx, rhs, self.current_scope)) |checked| {
+                        if (try self.patternPutValue(key_idx, rhs, null)) |checked| {
                             try self.scratch.append(self.allocator, checked);
                             continue;
                         }
@@ -1822,7 +1832,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             }
             if (target_node.tag == .assignment_target_identifier or target_node.tag == .identifier_reference) {
                 if (comptime @hasDecl(Transformer, "patternPutValue")) {
-                    if (try self.patternPutValue(target_old_idx, value, self.current_scope)) |checked| {
+                    if (try self.patternPutValue(target_old_idx, value, null)) |checked| {
                         try self.scratch.append(self.allocator, checked);
                         return;
                     }

@@ -294,6 +294,25 @@ const cases: Record<string, string> = {
     for (const key of ['b', 'c']) { kept.push(() => key); for (const it of ['d']) { const copy = it; kept.push(() => copy + key); } }
     R(kept.map((read) => read()), new Other());
   `,
+  'patterns that are assigned in a generator or async function': `
+    const seen = [];
+    function* each(b) {
+      while (b > 2) { let a; [a, b] = [b, b - 1]; yield a; }
+      for (const i of [1, 2]) { let a, rest, box = {}; [a = 5, ...rest] = [undefined, i, b]; [box.p, [box.q]] = [i, [a]]; yield [a, rest, box]; }
+      if (b) { let a; const read = () => a; [a] = [b]; yield read(); } else { let c; [c] = [b]; yield c; }
+      try { let a; [a] = [7]; yield a; throw [a, 4]; } catch (error) { let x; [x, error] = error; yield [x, error]; } finally { let z; [z] = [8]; yield z; }
+      switch (b) { case 2: let a; [a] = [b]; yield a; default: let c; [c, a] = [a, 5]; yield [a, c]; }
+      for (;;) { let a; for ([a, b] of [[b, b - 1]]) yield a; if (!b) break; }
+      { let a; b = 3, [a, b] = [b, 9]; yield a; b > 1 ? ([a, b] = [b, 0]) : ([a] = [1]); yield [a, b]; }
+      while (true) { let a; try { throw ([a, b] = [1, 2]); } catch (error) { yield [a, error]; } return ([a, b] = [b, a]); }
+    }
+    async function later(b) {
+      while (b) { let a; [a, b] = [await b, b - 1]; seen.push(() => a); [a] = [a * 2]; }
+      for await ([b] of [[1], [2]]) { let a; [a] = [b]; seen.push(() => a); }
+    }
+    await later(3);
+    R([...each(4)], seen.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

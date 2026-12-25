@@ -520,7 +520,8 @@ pub fn assignment(self: anytype, source: NodeIndex) !?NodeIndex {
 /// target before consuming its reference and the already prepared RHS once.
 /// A complete expression also represents a permanently uninitialized iterable
 /// head without materializing an unreachable, incorrectly rebound target.
-pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex, use_scope: ScopeId) !?NodeIndex {
+/// The write stays in the scope of the target unless its statement got a scope of its own.
+pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex, own_scope: ?ScopeId) !?NodeIndex {
     const plan = self.lexical_tdz_plan orelse return null;
     const node = self.ast.getNode(source_target);
     if (plan.iterable_references.get(@backingInt(source_target))) |role| {
@@ -532,6 +533,7 @@ pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex
     const sid = self.getSymbolIdAt(source_target) orelse @panic("pattern PutValue lost its original source SymbolId");
     const cell = plan.cells.get(sid) orelse return null;
     if (!cell.demand or cell.written) return null;
+    const use_scope = own_scope orelse try self.sourceWriteUseScope(source_target, sid);
     const target = try self.visitNode(source_target);
     const checked = try writeCheck(self, cell, use_scope, value, node.span);
     return try helpers.makeAssignExpr(self, target, checked, node.span, @backingInt(Kind.eq));
@@ -563,10 +565,8 @@ pub fn suspendedIterableRead(self: anytype, source_target: NodeIndex) !?NodeInde
 pub fn suspendedWrite(self: anytype, source_target: NodeIndex, value: NodeIndex) !?NodeIndex {
     const plan = self.lexical_tdz_plan orelse return null;
     const raw = @backingInt(source_target);
-    if (plan.iterable_references.contains(raw)) return patternPutValue(self, source_target, value, .none);
-    if (!plan.writes.contains(raw)) return null;
-    const sid = self.getSymbolIdAt(source_target) orelse return null;
-    return patternPutValue(self, source_target, value, try self.sourceWriteUseScope(source_target, sid));
+    if (!plan.iterable_references.contains(raw) and !plan.writes.contains(raw)) return null;
+    return patternPutValue(self, source_target, value, null);
 }
 
 fn writeCheck(self: anytype, cell: Cell, reference_scope: ScopeId, value: NodeIndex, span: @import("../lexer/token.zig").Span) !NodeIndex {
