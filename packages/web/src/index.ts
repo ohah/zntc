@@ -114,7 +114,7 @@ export {
   type PrepareAppCssPipelineRootOptions,
   resolvePublicDir,
 } from './dev-controller.ts';
-export { cleanupPostcssTempRoot } from './private-copy.ts';
+export { blameOriginals, cleanupPostcssTempRoot } from './private-copy.ts';
 export { OutsideStyles } from './style/outside.ts';
 export {
   type ExternalInputs,

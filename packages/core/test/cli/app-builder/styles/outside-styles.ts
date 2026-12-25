@@ -278,6 +278,32 @@ import card from "@shared/card.module.css"; console.log(card.card, "keep/this.sc
     });
   }, 60000);
 
+  test('errors of a styled app name its own files', async () => {
+    const files = {
+      'postcss.config.mjs': MARK,
+      'index.html': page(),
+      'src/main.js': 'import "./missing.js";',
+      'src/own.css': '.own { color: red }',
+    };
+    const inApp = Object.entries(files).map(([path, contents]) => [`apps/web/${path}`, contents]);
+    let message = '';
+    try {
+      buildWorkspace(Object.fromEntries(inApp));
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toMatch(/zntc-app-outside-\w+\/apps\/web\/src\/main\.js:1:8/);
+    expect(message).not.toContain('zntc-postcss-');
+    await withDevApp(files, async (app) => {
+      const error = await app.edit(
+        (n) => app.put('src/main.js', `import "./missing${n}.js";`),
+        'error',
+      );
+      expect(JSON.stringify(error)).toMatch(/app\/src\/main\.js/);
+      expect(JSON.stringify(error)).not.toContain('zntc-postcss-');
+    });
+  }, 30000);
+
   test('are left to a plugin that loads them', async () => {
     const config = `export default { plugins: [{ name: 'own-sass', setup(build) {
       build.onLoad({ filter: /\\.scss$/ }, () => ({ contents: '.by-plugin { color: red }', loader: 'css' }));

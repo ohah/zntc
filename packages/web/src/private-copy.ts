@@ -9,7 +9,7 @@ import {
   symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
 import { isInside } from './style/dependencies.ts';
 
@@ -112,6 +112,39 @@ export interface SourceCopy {
 export function describePrivateCopy(root: string, copyRoot: string): SourceCopy {
   const { base, top, original } = copies.get(copyRoot)!;
   return { originals: [...new Set([resolve(root), original])], root: copyRoot, base, top };
+}
+
+function nameOriginals(message: string): string {
+  const cwd = process.cwd();
+  let named = message;
+  for (const [root, { base, top, original }] of copies) {
+    named = named
+      .replaceAll(root, original)
+      // Sass names files as seen from the current directory.
+      .replaceAll(relative(cwd, root), relative(cwd, original))
+      .replaceAll(join(base, PREPARED_DIR) + sep, top)
+      .replace(/(\.(?:css|scss|sass))\.zntc\.(?:css|js)\b/g, '$1')
+      .replaceAll(base + sep, top);
+  }
+  return named;
+}
+
+/** Let an error, or the result of a build with its errors, name the files of the user. */
+export function blameOriginals<T>(value: T): T {
+  if (copies.size === 0 || typeof value !== 'object' || value === null) return value;
+  const fields = value as Record<string, unknown>;
+  for (const key of ['message', 'stack', 'text', 'file', 'error', 'outputError']) {
+    const text = fields[key];
+    if (typeof text !== 'string') continue;
+    try {
+      fields[key] = nameOriginals(text);
+    } catch {
+      // An error class may offer the text for reading only.
+    }
+  }
+  blameOriginals(fields['location']);
+  if (Array.isArray(fields['errors'])) fields['errors'].forEach(blameOriginals);
+  return value;
 }
 
 /** Original of a path that leaves the private copy through its surroundings. */

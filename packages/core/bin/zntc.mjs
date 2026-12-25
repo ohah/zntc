@@ -887,6 +887,8 @@ async function runAppBuild(opts, config, configEnv) {
       console.error(`[build] wrote ${result.outputCount ?? 0} files to ${outdir}`);
     }
     return result;
+  } catch (err) {
+    throw web.blameOriginals(err);
   } finally {
     if (pipeline) web.cleanupPostcssTempRoot(pipeline.tempRoot);
   }
@@ -930,7 +932,9 @@ async function runAppDev(opts, config, configEnv) {
     configEnv,
     { fallbackRequire: requireFromCli, cliNodeModules },
   );
-  const prepared = await appDev.prepare();
+  const prepared = await appDev.prepare().catch((err) => {
+    throw web.blameOriginals(err);
+  });
   opts._protectedInputs = prepared.protectedInputs;
   opts._sourceCopy = prepared.sourceCopy;
   opts.clean = false; // Only the initial prepare owns directory cleanup.
@@ -1793,7 +1797,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
   };
 }
 
-async function runBundle(opts, config) {
+async function runBundle(opts, config, inspect = (result) => result) {
   const buildOpts = await buildBundleOptions(opts, config);
   // 디스크 기록은 **JS 한 곳**(아래 writeOutputArtifacts)에서만 한다. 네이티브 기본값이
   // `write: true` 라 그대로 두면 아래의 "발행 차단 에러면 산출물 보류" 게이트를 건너뛰고
@@ -1809,7 +1813,7 @@ async function runBundle(opts, config) {
     (Array.isArray(buildOpts.plugins) && buildOpts.plugins.length > 0) ||
     Array.isArray(buildOpts.alias);
   const result = needsAsync ? await build(buildOpts) : buildSync(buildOpts);
-  return publishBundleResult(opts, result);
+  return publishBundleResult(opts, inspect(result));
 }
 
 function publishBundleResult(opts, result) {
@@ -2571,6 +2575,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? []);
         await appDev.afterBundle();
       } catch (err) {
+        web.blameOriginals(err);
         console.error('[serve] initial appDev hooks failed:', err);
         hmr.reportThrownError(err);
       } finally {
@@ -2665,7 +2670,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       // pass for the first result of the session that replaced it.
       const session = (appWatchSession = Symbol('app watch'));
       const whileCurrent = (handler) => (event) =>
-        session === appWatchSession ? handler(event) : undefined;
+        session === appWatchSession ? handler(web.blameOriginals(event)) : undefined;
       try {
         nativeWatchHandle = watch({
           ...watchBuildOpts,
@@ -2955,7 +2960,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       const prepared = await appDev.prepare(dirtyPaths);
       pageStale = false;
       if (await followAppEntry(prepared)) return;
-      const bundleResult = await runBundle(opts, config);
+      const bundleResult = await runBundle(opts, config, web.blameOriginals);
       if (bundleResult.errors.length > 0) {
         hmr?.reportError(bundleResult.errors);
         return;
@@ -3030,6 +3035,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           }
         }
       } catch (err) {
+        web?.blameOriginals(err);
         console.error('[serve] rebuild error:', err);
         hmr?.reportThrownError(err);
       } finally {

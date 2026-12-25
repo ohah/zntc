@@ -12,9 +12,10 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 
 import {
+  blameOriginals,
   cleanupPostcssTempRoot,
   createPrivateCopyRoot,
   leavePrivateCopy,
@@ -99,6 +100,25 @@ describe('private copy', () => {
     }
     expect(originalPath(copy, join(copy, 'node_modules/theme/look.scss'))).toBe(installed);
     expect(originalPath(copy, installed)).toBe(installed);
+  });
+
+  test('errors name the originals', () => {
+    const tokens = join(workspace, 'shared/tokens.css');
+    const text = [
+      join(copy, 'main.js:1:2'),
+      join(copy, '../../shared/tokens.css'),
+      `${preparedPath(copy, tokens)}.zntc.css`,
+      relative(process.cwd(), join(copy, 'a.scss')),
+    ].join(' ');
+    const error = blameOriginals({ errors: [{ text, location: { file: join(copy, 'a.js') } }] });
+    expect(error.errors[0]!.text.split(' ')).toEqual([
+      join(app, 'main.js:1:2'),
+      tokens,
+      tokens,
+      relative(process.cwd(), join(app, 'a.scss')),
+    ]);
+    expect(error.errors[0]!.location.file).toBe(join(app, 'a.js'));
+    expect(blameOriginals(new Error(`in ${copy}`)).message).toBe(`in ${app}`);
   });
 
   test('follows a link to the application', () => {
