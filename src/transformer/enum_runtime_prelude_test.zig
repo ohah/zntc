@@ -26,7 +26,7 @@ test "enum runtime prelude native oracle preserves ordinary engine and strictnes
         try std.testing.expect(reference.term == .exited and reference.term.exited == 0);
         try std.testing.expectEqualStrings(case.expected, reference.stdout);
         errdefer std.debug.print("enum case={s} es5={} minify={} source={s}\n", .{ case.name, es5, minify, case.source });
-        const unsupported = if (es5) Options.compat.fromESTarget(.es5) else Options.compat.fromReactNativeVersion(0, 80);
+        const unsupported = if (es5) Options.compat.fromESTarget(.es5) else Options.compat.fromReactNativeVersion(0, 84);
         const result = try @import("../transpile.zig").transpile(a, case.source, "input.ts", .{ .unsupported = unsupported, .minify_identifiers = minify, .minify_syntax = minify, .minify_whitespace = minify });
         const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", result.code } });
         if (actual.term != .exited or actual.term.exited != 0 or !std.mem.eql(u8, case.expected, actual.stdout)) std.debug.print("enum code={s}\nstdout={s}stderr={s}\n", .{ result.code, actual.stdout, actual.stderr });

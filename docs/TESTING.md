@@ -113,6 +113,7 @@ watcher를 시작하지 않는 `napi-dev-jsx-binding.test.ts`, `napi-lazy-dev-hm
 - `compat-table.test.ts` (kangax ES5~ES2022, 237 subtests) + `compat-table-extract.cjs`
 - `swc-compare.test.ts` (29 cases × 9 targets)
 - `es5-rn.test.ts` / `es5-call-super.test.ts` / `es5-class-super-shared-node.test.ts` / `es5-stage3-decorator.test.ts`
+- `rn-version-hermesc.test.ts` — `--rn-version` 출력을 그 버전의 `hermesc`로 컴파일한다. `examples/`에 설치된 버전을 쓰고, `ZNTC_HERMESC_DIR=<폴더>`로 `<폴더>/0.79/hermesc`처럼 더 줄 수 있다. 컴파일러가 없으면 그 부분만 건너뛴다.
 - `hermes-runtime.test.ts` / `polyfill-rbm.test.ts` / `rn-refresh-prelude.test.ts` / `node-compat.test.ts`
 
 **Flow / RSC / 데코레이터**

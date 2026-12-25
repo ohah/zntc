@@ -30,7 +30,7 @@ test "native parameter initialized this preserves runtime and inferred names acr
         const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", source }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         try std.testing.expectEqual(@as(u8, 0), native.term.exited);
         for ([_]bool{ false, true }) |rn| for ([_]bool{ false, true }) |minify| {
-            var unsupported = if (rn) TransformOptions.compat.fromReactNativeVersion(0, 80) else TransformOptions.compat.fromESTarget(.es2022);
+            var unsupported = if (rn) TransformOptions.compat.fromReactNativeVersion(0, 84) else TransformOptions.compat.fromESTarget(.es2022);
             unsupported.arrow = true;
             const output = try @import("../transpile.zig").transpile(a, source, "input.cjs", .{ .unsupported = unsupported, .minify_identifiers = minify, .minify_syntax = minify, .minify_whitespace = minify });
             const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", output.code }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });

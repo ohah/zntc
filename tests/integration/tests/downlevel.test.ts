@@ -1519,7 +1519,7 @@ describe('ES 다운레벨링 런타임 테스트', () => {
           `,
         },
         'index.ts',
-        ['--platform=react-native', '--rn-version=0.80', '--format=cjs', '--minify-identifiers'],
+        ['--platform=react-native', '--rn-version=0.84', '--format=cjs', '--minify-identifiers'],
       );
       cleanup = result.cleanup;
       expect(result.exitCode).toBe(0);
@@ -1539,7 +1539,7 @@ describe('ES 다운레벨링 런타임 테스트', () => {
           `,
         },
         'index.ts',
-        ['--platform=react-native', '--rn-version=0.80', '--format=cjs'],
+        ['--platform=react-native', '--rn-version=0.84', '--format=cjs'],
       );
       cleanup = result.cleanup;
       expect(result.exitCode).toBe(0);
@@ -1563,7 +1563,7 @@ describe('ES 다운레벨링 런타임 테스트', () => {
         '--bundle',
         join(dir, 'index.ts'),
         '--platform=react-native',
-        '--rn-version=0.80',
+        '--rn-version=0.84',
         '--format=cjs',
         '-o',
         output,
@@ -1972,7 +1972,7 @@ describe('ES 다운레벨링 런타임 테스트', () => {
         '--bundle',
         join(dir, 'index.ts'),
         '--platform=react-native',
-        '--rn-version=0.80',
+        '--rn-version=0.84',
         '--format=cjs',
         '-o',
         output,

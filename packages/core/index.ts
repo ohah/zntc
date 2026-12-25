@@ -951,6 +951,8 @@ interface BuildOptionsCommon {
    * Implies `platform: 'react-native'` and applies a per-version downlevel matrix
    * derived from the RN javascript-environment docs (syntax the docs list as supported
    * stays native; everything else is downleveled) instead of the blunt Hermes preset.
+   * Classes and async functions are also downleveled before 0.84, whose compiler was
+   * the first to accept them.
    * `>=`/bare/`==` target that version; `<=`/`<` use the most conservative matrix.
    * Conflicts with `platform: 'node' | 'neutral'`.
    */

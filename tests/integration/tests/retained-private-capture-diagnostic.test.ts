@@ -127,7 +127,8 @@ const contexts = [
 function rejects(kind: string, target: string, bundle: boolean) {
   return (
     (kind === 'private' && (target === 'es5' || (target.startsWith('rn') && bundle))) ||
-    (kind === 'object' && target === 'es5')
+    // Classes are lowered before 0.84.
+    (kind === 'object' && (target === 'es5' || (target === 'rn080' && bundle)))
   );
 }
 describe('retained private capture diagnostic boundary', () => {

@@ -28640,7 +28640,7 @@ test "selective class certificate source candidate keeps independent preflight" 
     const allocator = arena.allocator();
     const source = "class P{} class D extends P{constructor(){var go=()=>super();go()}} console.log(new D() instanceof P);";
     var fixture = try runtimeHelperReanalysisTestFixture(allocator, source);
-    const options: TransformOptions = .{ .strip_types = true, .unsupported = @import("../../../transformer/compat.zig").fromReactNativeVersion(0, 80) };
+    const options: TransformOptions = .{ .strip_types = true, .unsupported = @import("../../../transformer/compat.zig").fromReactNativeVersion(0, 84) };
     const certificate = @import("../../../transformer/selective_class_certificate.zig");
     try std.testing.expect((try certificate.sourcePlan(allocator, &fixture.ast, &fixture.semantic, options)) != null);
     var module = Module.init(@fromBackingInt(0), "candidate.js");
@@ -28654,7 +28654,7 @@ test "selective class certificate source candidate keeps independent preflight" 
 }
 
 test "selective class certificate validates applied factory and helper edges" {
-    try checkAppliedClassCertificateForTest("class P{} class D extends P{constructor(){var go=()=>super();go()}} console.log(new D() instanceof P);", .{ .strip_types = true, .emit_runtime_helper_imports = true, .unsupported = @import("../../../transformer/compat.zig").fromReactNativeVersion(0, 80) });
+    try checkAppliedClassCertificateForTest("class P{} class D extends P{constructor(){var go=()=>super();go()}} console.log(new D() instanceof P);", .{ .strip_types = true, .emit_runtime_helper_imports = true, .unsupported = @import("../../../transformer/compat.zig").fromReactNativeVersion(0, 84) });
 }
 
 test "selective class certificate public ES5 constructor application" {

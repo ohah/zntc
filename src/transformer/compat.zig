@@ -821,6 +821,7 @@ pub fn fromHermesPreset() UnsupportedFeatures {
 // `--rn-version <spec>` 을 함께 주면 RN 버전별 정밀 매트릭스가 적용된다.
 //
 // 진실 소스: reactnative.dev/docs/<ver>/javascript-environment 의 "Syntax Transformers" 목록.
+// 단, 그 버전의 hermesc 가 거부하는 문법은 목록에 있어도 다운레벨한다 (RN_BEFORE_084_SUPPORTED).
 // 목록에 있는 기능(class/async/destructuring/optional-chaining 등)은 네이티브로 두고, 목록에
 // 없는 기능만 다운레벨한다. fromHermesPreset(blunt) 과는 *독립적으로* 도출된 집합 — 일부 regex
 // 기능(lookbehind/dup-named/modifiers)은 문서에 없어 blunt 보다 더 많이 다운레벨할 수 있다
@@ -848,7 +849,7 @@ const ALL_FEATURES_MASK: Bits = (@as(Bits, 1) << feature_names.len) - 1;
 ///     미검증이라 lookbehind 기반 m-modifier 재작성을 *비활성*하는 게 안전(broken regex 방지).
 ///   - hashbang: JS 문법 기능이 아니라 문서에 없음 → 여기서 "supported"로 표시해 strip 하지 않음
 ///     (fromHermesPreset 과 동일 동작; 복소 여집합이 의도치 않게 shebang 을 제거하는 것 방지).
-/// 진실 소스 검증(2026-06-15): 0.70 ~ 0.85 + latest 의 목록이 전부 byte 동일 → 단일 매트릭스.
+/// 문서 확인(2026-06-15): 0.70 ~ 0.85 + latest 의 목록이 전부 byte 동일.
 const RN_DOC_SUPPORTED = UnsupportedFeatures{
     .arrow = true, // ES2015 Arrow functions
     .block_scoping = true, // ES2015 Block scoping / Constants
@@ -871,13 +872,24 @@ const RN_DOC_SUPPORTED = UnsupportedFeatures{
     .hashbang = true, // 문서 외 — shebang 은 strip 안 함 (fromHermesPreset 정합)
 };
 
+/// 문서는 모든 버전에 class 와 async function 을 적었지만, RN 0.83 까지의 hermesc 는 둘을
+/// 컴파일하지 못한다 (`invalid statement encountered`, `async functions are unsupported`).
+/// 0.70 / 0.74 / 0.77 ~ 0.89 의 hermesc 로 확인(2026-12-25).
+const RN_BEFORE_084_SUPPORTED = blk: {
+    var supported = RN_DOC_SUPPORTED;
+    supported.class = false;
+    supported.class_field = false;
+    supported.async_await = false;
+    break :blk supported;
+};
+
 /// RN minor 버전별 "지원 기능" 변경점 (오름차순). 사이 버전은 직전 변경점을 상속한다
 /// (compat_table 과 동일한 sparse 표현 — 모든 minor 를 커버하되 변경점만 기록).
 /// 첫 엔트리(0.70) = 지원 최저 RN. 그 미만은 가장 보수적으로 0.70 데이터로 클램프.
-/// 현재 문서가 전 버전 동일하므로 변경점 1개. RN 이 목록을 바꾸면 여기에 추가하면 된다.
 const RnSupportChangePoint = struct { minor: u16, supported: UnsupportedFeatures };
 const rn_support_changepoints = [_]RnSupportChangePoint{
-    .{ .minor = 70, .supported = RN_DOC_SUPPORTED },
+    .{ .minor = 70, .supported = RN_BEFORE_084_SUPPORTED },
+    .{ .minor = 84, .supported = RN_DOC_SUPPORTED },
 };
 
 /// (major, minor) → 지원 기능 집합. 가장 높은 `minor <= 요청` 변경점을 상속.
@@ -894,7 +906,7 @@ fn rnSupportedFor(major: u16, minor: u16) UnsupportedFeatures {
 }
 
 /// RN 버전(major.minor) → UnsupportedFeatures.
-/// = (문서 지원 기능의 여집합) + #1299 안전망(arrow/block_scoping 강제 다운레벨).
+/// = (지원 기능의 여집합) + #1299 안전망(arrow/block_scoping 강제 다운레벨).
 pub fn fromReactNativeVersion(major: u16, minor: u16) UnsupportedFeatures {
     const supported = @as(Bits, @bitCast(rnSupportedFor(major, minor)));
     const unsupported = (~supported) & ALL_FEATURES_MASK;
@@ -1490,6 +1502,18 @@ test "RN target — 문서에 있는 지원 기능은 네이티브 유지 (liste
     try std.testing.expect(!f.exponentiation); // ES2016
     try std.testing.expect(!f.object_spread); // ES2018
     try std.testing.expect(!f.optional_catch_binding); // ES2019
+}
+
+test "RN target — 0.84 전의 hermesc 가 거부하는 class 와 async function 은 다운레벨" {
+    inline for (.{ "0.70", "0.79", "0.83.9", ">=0.80", "<=0.89" }) |v| {
+        const f = fromReactNativeVersionSpec(v).?;
+        try std.testing.expect(f.class and f.class_field and f.async_await);
+        try std.testing.expect(!f.destructuring and !f.spread and !f.optional_chaining);
+    }
+    inline for (.{ "0.84", "0.89", "1.0" }) |v| {
+        const f = fromReactNativeVersionSpec(v).?;
+        try std.testing.expect(!f.class and !f.class_field and !f.async_await);
+    }
 }
 
 test "RN target — 문서에 없는 기능은 다운레벨 (listed 외 = transpile)" {

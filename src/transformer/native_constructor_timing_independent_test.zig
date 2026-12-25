@@ -31,7 +31,7 @@ fn checkTypedName(source: []const u8, native_source: []const u8, filename: []con
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", native_source } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
     for ([_]bool{ false, true }) |minify| {
-        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80);
+        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
         unsupported.arrow = true;
         std.debug.print("NAME START case={d} minify={}\n", .{ case, minify });
         const result = try @import("../transpile.zig").transpile(a, source, filename, .{
@@ -90,7 +90,7 @@ fn checkBirth(source: []const u8) !void {
 }
 
 fn checkBirthOwned(source: []const u8, require_owned_clones: bool) !void {
-    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80);
+    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
     unsupported.arrow = true;
     return checkBirthWithOwnedOptions(source, ".cjs", unsupported, require_owned_clones, false);
 }
@@ -100,7 +100,7 @@ fn checkBirthProfile(source: []const u8, unsupported: @TypeOf(@import("transform
 }
 
 fn checkTypedBirth(source: []const u8, extension: []const u8) !void {
-    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80);
+    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
     unsupported.arrow = true;
     return checkBirthWithOptions(source, extension, unsupported);
 }
@@ -560,7 +560,7 @@ test "independent moved private owned clone native 3" {
 }
 
 test "independent moved private actual engine clone before output walker" {
-    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80);
+    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
     unsupported.arrow = true;
     try checkBirthWithOwnedOptions(private_owned_clone_sources[3], ".cjs", unsupported, true, true);
 }
@@ -576,7 +576,7 @@ test "independent initializer clone exact named role rejects foreign identities"
     analyzer.enable_stmt_info = true;
     analyzer.enable_exact_declaration_anchors = true;
     try analyzer.analyze();
-    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80);
+    var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
     unsupported.arrow = true;
     var t = try Transformer.init(a, &parser.ast, .{ .unsupported = unsupported });
     try t.initSymbolIds(analyzer.symbol_ids.items);
@@ -669,7 +669,7 @@ fn checkDeferredSuperSource(source: []const u8, case: usize) !void {
     const a = arena.allocator();
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", source } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
-    const Profiles = enum { es2015, es2017, es5, rn080_arrow };
+    const Profiles = enum { es2015, es2017, es5, rn084_arrow };
     var supported_failures: usize = 0;
     var residual_failures: usize = 0;
     inline for (std.meta.tags(Profiles)) |profile| {
@@ -677,9 +677,9 @@ fn checkDeferredSuperSource(source: []const u8, case: usize) !void {
             .es2015 => @import("transformer.zig").TransformOptions.compat.fromESTarget(.es2015),
             .es2017 => @import("transformer.zig").TransformOptions.compat.fromESTarget(.es2017),
             .es5 => @import("transformer.zig").TransformOptions.compat.fromESTarget(.es5),
-            .rn080_arrow => @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 80),
+            .rn084_arrow => @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
         };
-        if (profile == .rn080_arrow) unsupported.arrow = true;
+        if (profile == .rn084_arrow) unsupported.arrow = true;
         for ([_]bool{ false, true }) |minify| {
             std.debug.print("DEFERRED START case={d} profile={s} minify={}\n", .{ case, @tagName(profile), minify });
             const result = @import("../transpile.zig").transpile(a, source, "input.cjs", .{
@@ -690,7 +690,7 @@ fn checkDeferredSuperSource(source: []const u8, case: usize) !void {
                 .minify_identifiers = minify,
                 .minify_whitespace = minify,
             }) catch |err| {
-                if (profile != .rn080_arrow) supported_failures += 1 else residual_failures += 1;
+                if (profile != .rn084_arrow) supported_failures += 1 else residual_failures += 1;
                 std.debug.print("DEFERRED RESULT case={d} profile={s} minify={} status=transform-error error={s}\n", .{ case, @tagName(profile), minify, @errorName(err) });
                 continue;
             };
@@ -698,7 +698,7 @@ fn checkDeferredSuperSource(source: []const u8, case: usize) !void {
             const passed = actual.term == .exited and actual.term.exited == 0 and std.mem.eql(u8, native.stdout, actual.stdout);
             std.debug.print("DEFERRED RESULT case={d} profile={s} minify={} status={s}\n", .{ case, @tagName(profile), minify, if (passed) "pass" else "runtime-fail" });
             if (!passed) {
-                if (profile != .rn080_arrow) supported_failures += 1 else residual_failures += 1;
+                if (profile != .rn084_arrow) supported_failures += 1 else residual_failures += 1;
                 std.debug.print("DEFERRED FAILURE case={d} profile={s} minify={} expected={s} actual={s} stderr={s} code={s}\n", .{ case, @tagName(profile), minify, native.stdout, actual.stdout, actual.stderr, result.code });
             }
         }
@@ -1203,7 +1203,7 @@ test "lowered repeated super producer 9" {
 }
 
 test "RN deferred class producer preserves all birth tuples" {
-    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 80);
+    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 84);
     try std.testing.expect(!unsupported.class and unsupported.arrow);
     for (deferred_super_sources) |source|
         try checkDeferredSuperBirthWithFeatures(source, unsupported, true, true);
@@ -1222,7 +1222,7 @@ test "RN deferred class producer retains surrounding class contexts" {
         .{ .source = "class P{m(){return 8}}class D extends P{m(){const go=()=>8;return super.m()+go()-8}}console.log(JSON.stringify(new D().m()));", .lowered = false },
         .{ .source = "class P{}class D extends P{#value=2;constructor(){super()}read(){return this.#value}}console.log(JSON.stringify(new D().read()));", .lowered = false },
     };
-    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 80);
+    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 84);
     for (controls, 0..) |control, case| {
         std.debug.print("RN CONTEXT START case={d}\n", .{case});
         try checkDeferredSuperBirthWithFeatures(control.source, unsupported, control.lowered, control.lowered);
@@ -1244,7 +1244,7 @@ test "RN deferred class producer preserves native child timing eligibility" {
         "class P{}class D extends P{constructor(){const go=()=>super();go();class E extends P{x=42;constructor(){let saved=()=>this;super();this.saved=saved}}this.E=E}}const d=new D;const e=new d.E;console.log(JSON.stringify([e.x,e.saved()===e]));",
         "let saved;class P{}class D extends P{constructor(){const go=()=>super();go();class E extends P{x=saved();constructor(){saved=()=>this;super();this.saved=saved}}this.E=E}}const d=new D;const e=new d.E;console.log(JSON.stringify([e.x===e,e.saved()===e]));",
     };
-    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 80);
+    const unsupported = @import("compat.zig").fromReactNativeVersion(0, 84);
     for (controls, 0..) |source, case| {
         std.debug.print("RN CHILD START case={d}\n", .{case});
         try checkDeferredProfileRuntime(source, unsupported);

@@ -105,7 +105,8 @@ pub fn printUsage(writer: anytype) !void {
         \\  --platform=browser|node|neutral  Target platform (default: browser)
         \\  --rn-platform=ios|android        RN sub-platform (.ios.*/.android.* extensions)
         \\  --rn-version=<spec>              RN version target (implies platform=react-native). Downlevels per the RN
-        \\                                   javascript-environment docs instead of the blunt ES5 preset. Accepts
+        \\                                   javascript-environment docs instead of the blunt ES5 preset; classes and
+        \\                                   async functions stay native from 0.84 on. Accepts
         \\                                   '0.80', '>=0.74', '<=0.84', '==0.76' (>= / bare = that version; <= = most conservative).
         \\
         \\TypeScript options:

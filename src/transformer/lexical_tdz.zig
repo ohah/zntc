@@ -678,7 +678,7 @@ test "legacy lexical TDZ using handoff throws before registration and retains no
     };
     const expected = [_][]const u8{ "ReferenceError\n", "42,disposed\n" };
     const compat = @import("compat.zig");
-    const profiles = [_]compat.UnsupportedFeatures{ compat.fromESTarget(.es5), compat.fromReactNativeVersion(0, 76) };
+    const profiles = [_]compat.UnsupportedFeatures{ compat.fromESTarget(.es5), compat.fromReactNativeVersion(0, 84) };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();

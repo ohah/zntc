@@ -53,7 +53,7 @@ fn runCaseWithArrowSupport(index: usize, rn: bool, minify: bool, native_arrow: b
     const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", case.native } });
     try std.testing.expect(native.term == .exited and native.term.exited == 0);
     try std.testing.expectEqualStrings(case.expected, native.stdout);
-    var unsupported = if (rn) Options.compat.fromReactNativeVersion(0, 80) else Options.compat.fromESTarget(.es2022);
+    var unsupported = if (rn) Options.compat.fromReactNativeVersion(0, 84) else Options.compat.fromESTarget(.es2022);
     unsupported.arrow = !native_arrow;
     std.debug.print("NAMESPACE PROFILE {s} rn={} minify={} native_arrow={}\nsource:{s}\n", .{ case.name, rn, minify, native_arrow, case.source });
     const result = try @import("../transpile.zig").transpile(a, case.source, "input.ts", .{ .unsupported = unsupported, .minify_identifiers = minify, .minify_syntax = minify, .minify_whitespace = minify });
@@ -86,7 +86,7 @@ test "namespace live arguments identities exist before the output walker" {
         analyzer.enable_exact_declaration_anchors = true;
         try analyzer.analyze();
         try std.testing.expectEqual(@as(usize, 0), analyzer.errors.items.len);
-        var unsupported = Options.compat.fromReactNativeVersion(0, 80);
+        var unsupported = Options.compat.fromReactNativeVersion(0, 84);
         unsupported.arrow = true;
         var t = try Transformer.init(a, &parser.ast, .{ .unsupported = unsupported });
         try t.initSymbolIds(analyzer.symbol_ids.items);
@@ -212,10 +212,10 @@ test "namespace live arguments own-read native-default plain" {
 test "namespace live arguments own-read native-default minify" {
     try runCase(0, false, true);
 }
-test "namespace live arguments own-read rn080 plain" {
+test "namespace live arguments own-read rn084 plain" {
     try runCase(0, true, false);
 }
-test "namespace live arguments own-read rn080 minify" {
+test "namespace live arguments own-read rn084 minify" {
     try runCase(0, true, true);
 }
 test "namespace live arguments merged-invocation-lifetime native-default plain" {
@@ -224,10 +224,10 @@ test "namespace live arguments merged-invocation-lifetime native-default plain" 
 test "namespace live arguments merged-invocation-lifetime native-default minify" {
     try runCase(1, false, true);
 }
-test "namespace live arguments merged-invocation-lifetime rn080 plain" {
+test "namespace live arguments merged-invocation-lifetime rn084 plain" {
     try runCase(1, true, false);
 }
-test "namespace live arguments merged-invocation-lifetime rn080 minify" {
+test "namespace live arguments merged-invocation-lifetime rn084 minify" {
     try runCase(1, true, true);
 }
 test "namespace live arguments nested-owner native-default plain" {
@@ -236,10 +236,10 @@ test "namespace live arguments nested-owner native-default plain" {
 test "namespace live arguments nested-owner native-default minify" {
     try runCase(2, false, true);
 }
-test "namespace live arguments nested-owner rn080 plain" {
+test "namespace live arguments nested-owner rn084 plain" {
     try runCase(2, true, false);
 }
-test "namespace live arguments nested-owner rn080 minify" {
+test "namespace live arguments nested-owner rn084 minify" {
     try runCase(2, true, true);
 }
 test "namespace live arguments ordinary-owner-frontier native-default plain" {
@@ -248,10 +248,10 @@ test "namespace live arguments ordinary-owner-frontier native-default plain" {
 test "namespace live arguments ordinary-owner-frontier native-default minify" {
     try runCase(3, false, true);
 }
-test "namespace live arguments ordinary-owner-frontier rn080 plain" {
+test "namespace live arguments ordinary-owner-frontier rn084 plain" {
     try runCase(3, true, false);
 }
-test "namespace live arguments ordinary-owner-frontier rn080 minify" {
+test "namespace live arguments ordinary-owner-frontier rn084 minify" {
     try runCase(3, true, true);
 }
 test "namespace live arguments object-mutation native-default plain" {
@@ -260,10 +260,10 @@ test "namespace live arguments object-mutation native-default plain" {
 test "namespace live arguments object-mutation native-default minify" {
     try runCase(4, false, true);
 }
-test "namespace live arguments object-mutation rn080 plain" {
+test "namespace live arguments object-mutation rn084 plain" {
     try runCase(4, true, false);
 }
-test "namespace live arguments object-mutation rn080 minify" {
+test "namespace live arguments object-mutation rn084 minify" {
     try runCase(4, true, true);
 }
 test "namespace live arguments strict-callee native-default plain" {
@@ -272,10 +272,10 @@ test "namespace live arguments strict-callee native-default plain" {
 test "namespace live arguments strict-callee native-default minify" {
     try runCase(5, false, true);
 }
-test "namespace live arguments strict-callee rn080 plain" {
+test "namespace live arguments strict-callee rn084 plain" {
     try runCase(5, true, false);
 }
-test "namespace live arguments strict-callee rn080 minify" {
+test "namespace live arguments strict-callee rn084 minify" {
     try runCase(5, true, true);
 }
 test "namespace live arguments property-negative native-default plain" {
@@ -284,10 +284,10 @@ test "namespace live arguments property-negative native-default plain" {
 test "namespace live arguments property-negative native-default minify" {
     try runCase(6, false, true);
 }
-test "namespace live arguments property-negative rn080 plain" {
+test "namespace live arguments property-negative rn084 plain" {
     try runCase(6, true, false);
 }
-test "namespace live arguments property-negative rn080 minify" {
+test "namespace live arguments property-negative rn084 minify" {
     try runCase(6, true, true);
 }
 test "namespace live arguments source-alias-collision native-default plain" {
@@ -296,10 +296,10 @@ test "namespace live arguments source-alias-collision native-default plain" {
 test "namespace live arguments source-alias-collision native-default minify" {
     try runCase(7, false, true);
 }
-test "namespace live arguments source-alias-collision rn080 plain" {
+test "namespace live arguments source-alias-collision rn084 plain" {
     try runCase(7, true, false);
 }
-test "namespace live arguments source-alias-collision rn080 minify" {
+test "namespace live arguments source-alias-collision rn084 minify" {
     try runCase(7, true, true);
 }
 test "namespace live arguments nested-restored-outer native-default plain" {
@@ -308,10 +308,10 @@ test "namespace live arguments nested-restored-outer native-default plain" {
 test "namespace live arguments nested-restored-outer native-default minify" {
     try runCase(8, false, true);
 }
-test "namespace live arguments nested-restored-outer rn080 plain" {
+test "namespace live arguments nested-restored-outer rn084 plain" {
     try runCase(8, true, false);
 }
-test "namespace live arguments nested-restored-outer rn080 minify" {
+test "namespace live arguments nested-restored-outer rn084 minify" {
     try runCase(8, true, true);
 }
 test "namespace live arguments this-owner native-default plain" {
@@ -320,10 +320,10 @@ test "namespace live arguments this-owner native-default plain" {
 test "namespace live arguments this-owner native-default minify" {
     try runCase(9, false, true);
 }
-test "namespace live arguments this-owner rn080 plain" {
+test "namespace live arguments this-owner rn084 plain" {
     try runCase(9, true, false);
 }
-test "namespace live arguments this-owner rn080 minify" {
+test "namespace live arguments this-owner rn084 minify" {
     try runCase(9, true, true);
 }
 
@@ -333,10 +333,10 @@ test "namespace live arguments empty erasure native-default plain" {
 test "namespace live arguments empty erasure native-default minify" {
     try runCase(10, false, true);
 }
-test "namespace live arguments empty erasure rn080 plain" {
+test "namespace live arguments empty erasure rn084 plain" {
     try runCase(10, true, false);
 }
-test "namespace live arguments empty erasure rn080 minify" {
+test "namespace live arguments empty erasure rn084 minify" {
     try runCase(10, true, true);
 }
 
@@ -348,11 +348,11 @@ test "namespace live arguments native-arrow own-read es2022 minify" {
     try runCaseWithArrowSupport(0, false, true, true);
 }
 
-test "namespace live arguments native-arrow own-read rn080 plain" {
+test "namespace live arguments native-arrow own-read rn084 plain" {
     try runCaseWithArrowSupport(0, true, false, true);
 }
 
-test "namespace live arguments native-arrow own-read rn080 minify" {
+test "namespace live arguments native-arrow own-read rn084 minify" {
     try runCaseWithArrowSupport(0, true, true, true);
 }
 
@@ -364,11 +364,11 @@ test "namespace live arguments native-arrow merged-invocation-lifetime es2022 mi
     try runCaseWithArrowSupport(1, false, true, true);
 }
 
-test "namespace live arguments native-arrow merged-invocation-lifetime rn080 plain" {
+test "namespace live arguments native-arrow merged-invocation-lifetime rn084 plain" {
     try runCaseWithArrowSupport(1, true, false, true);
 }
 
-test "namespace live arguments native-arrow merged-invocation-lifetime rn080 minify" {
+test "namespace live arguments native-arrow merged-invocation-lifetime rn084 minify" {
     try runCaseWithArrowSupport(1, true, true, true);
 }
 
@@ -380,11 +380,11 @@ test "namespace live arguments native-arrow nested-owner es2022 minify" {
     try runCaseWithArrowSupport(2, false, true, true);
 }
 
-test "namespace live arguments native-arrow nested-owner rn080 plain" {
+test "namespace live arguments native-arrow nested-owner rn084 plain" {
     try runCaseWithArrowSupport(2, true, false, true);
 }
 
-test "namespace live arguments native-arrow nested-owner rn080 minify" {
+test "namespace live arguments native-arrow nested-owner rn084 minify" {
     try runCaseWithArrowSupport(2, true, true, true);
 }
 
@@ -396,11 +396,11 @@ test "namespace live arguments native-arrow ordinary-owner-frontier es2022 minif
     try runCaseWithArrowSupport(3, false, true, true);
 }
 
-test "namespace live arguments native-arrow ordinary-owner-frontier rn080 plain" {
+test "namespace live arguments native-arrow ordinary-owner-frontier rn084 plain" {
     try runCaseWithArrowSupport(3, true, false, true);
 }
 
-test "namespace live arguments native-arrow ordinary-owner-frontier rn080 minify" {
+test "namespace live arguments native-arrow ordinary-owner-frontier rn084 minify" {
     try runCaseWithArrowSupport(3, true, true, true);
 }
 
@@ -412,11 +412,11 @@ test "namespace live arguments native-arrow object-mutation es2022 minify" {
     try runCaseWithArrowSupport(4, false, true, true);
 }
 
-test "namespace live arguments native-arrow object-mutation rn080 plain" {
+test "namespace live arguments native-arrow object-mutation rn084 plain" {
     try runCaseWithArrowSupport(4, true, false, true);
 }
 
-test "namespace live arguments native-arrow object-mutation rn080 minify" {
+test "namespace live arguments native-arrow object-mutation rn084 minify" {
     try runCaseWithArrowSupport(4, true, true, true);
 }
 
@@ -428,11 +428,11 @@ test "namespace live arguments native-arrow strict-callee es2022 minify" {
     try runCaseWithArrowSupport(5, false, true, true);
 }
 
-test "namespace live arguments native-arrow strict-callee rn080 plain" {
+test "namespace live arguments native-arrow strict-callee rn084 plain" {
     try runCaseWithArrowSupport(5, true, false, true);
 }
 
-test "namespace live arguments native-arrow strict-callee rn080 minify" {
+test "namespace live arguments native-arrow strict-callee rn084 minify" {
     try runCaseWithArrowSupport(5, true, true, true);
 }
 
@@ -444,11 +444,11 @@ test "namespace live arguments native-arrow property-negative es2022 minify" {
     try runCaseWithArrowSupport(6, false, true, true);
 }
 
-test "namespace live arguments native-arrow property-negative rn080 plain" {
+test "namespace live arguments native-arrow property-negative rn084 plain" {
     try runCaseWithArrowSupport(6, true, false, true);
 }
 
-test "namespace live arguments native-arrow property-negative rn080 minify" {
+test "namespace live arguments native-arrow property-negative rn084 minify" {
     try runCaseWithArrowSupport(6, true, true, true);
 }
 
@@ -460,11 +460,11 @@ test "namespace live arguments native-arrow source-alias-collision es2022 minify
     try runCaseWithArrowSupport(7, false, true, true);
 }
 
-test "namespace live arguments native-arrow source-alias-collision rn080 plain" {
+test "namespace live arguments native-arrow source-alias-collision rn084 plain" {
     try runCaseWithArrowSupport(7, true, false, true);
 }
 
-test "namespace live arguments native-arrow source-alias-collision rn080 minify" {
+test "namespace live arguments native-arrow source-alias-collision rn084 minify" {
     try runCaseWithArrowSupport(7, true, true, true);
 }
 
@@ -476,11 +476,11 @@ test "namespace live arguments native-arrow nested-restored-outer es2022 minify"
     try runCaseWithArrowSupport(8, false, true, true);
 }
 
-test "namespace live arguments native-arrow nested-restored-outer rn080 plain" {
+test "namespace live arguments native-arrow nested-restored-outer rn084 plain" {
     try runCaseWithArrowSupport(8, true, false, true);
 }
 
-test "namespace live arguments native-arrow nested-restored-outer rn080 minify" {
+test "namespace live arguments native-arrow nested-restored-outer rn084 minify" {
     try runCaseWithArrowSupport(8, true, true, true);
 }
 
@@ -492,11 +492,11 @@ test "namespace live arguments native-arrow this-owner es2022 minify" {
     try runCaseWithArrowSupport(9, false, true, true);
 }
 
-test "namespace live arguments native-arrow this-owner rn080 plain" {
+test "namespace live arguments native-arrow this-owner rn084 plain" {
     try runCaseWithArrowSupport(9, true, false, true);
 }
 
-test "namespace live arguments native-arrow this-owner rn080 minify" {
+test "namespace live arguments native-arrow this-owner rn084 minify" {
     try runCaseWithArrowSupport(9, true, true, true);
 }
 
@@ -508,11 +508,11 @@ test "namespace live arguments native-arrow empty-erasure es2022 minify" {
     try runCaseWithArrowSupport(10, false, true, true);
 }
 
-test "namespace live arguments native-arrow empty-erasure rn080 plain" {
+test "namespace live arguments native-arrow empty-erasure rn084 plain" {
     try runCaseWithArrowSupport(10, true, false, true);
 }
 
-test "namespace live arguments native-arrow empty-erasure rn080 minify" {
+test "namespace live arguments native-arrow empty-erasure rn084 minify" {
     try runCaseWithArrowSupport(10, true, true, true);
 }
 

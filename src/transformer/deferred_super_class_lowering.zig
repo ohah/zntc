@@ -108,7 +108,7 @@ fn checkSelection(source: []const u8, expected: usize) !void {
     _ = try parser.parse();
     var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
     try analyzer.analyze();
-    var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = @import("compat.zig").fromReactNativeVersion(0, 80) });
+    var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = @import("compat.zig").fromReactNativeVersion(0, 84) });
     t.scopes = analyzer.scopes.items;
     t.scope_owner_map = analyzer.scope_owner_map;
     t.semantic_edit_enabled = true;

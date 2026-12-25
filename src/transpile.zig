@@ -16119,7 +16119,7 @@ test "static capture alias retirement consumes actual producer journal and prese
     const Retirement = @import("semantic/source_owned_retirement.zig");
     const Editor = @import("semantic/editor.zig").SemanticEditor;
     const source = "class C{static{enum E{A=Number((()=>this)()===undefined)}console.log(E.A)}}";
-    const unsupported = TransformOptions.compat.fromReactNativeVersion(0, 80);
+    const unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84);
     var scanner = try Scanner.init(a, source);
     var parser = Parser.init(a, &scanner);
     parser.configureFromExtension(".ts");
