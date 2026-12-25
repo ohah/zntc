@@ -26,10 +26,12 @@ const PORT = PORTS.LAZY_REACT_FAST_REFRESH;
 // 동적 import 로 분리되는 라우트 컴포넌트(= lazy split 청크의 Fast Refresh 경계).
 const ROUTE_V1 =
   "import { useState } from 'react';\n" +
+  "import { Title } from './Title';\n" +
   'export function Route() {\n' +
   '  const [n, setN] = useState(0);\n' +
   '  return (\n' +
   '    <div>\n' +
+  '      <Title />\n' +
   '      <span data-testid="ver">LAZY_COUNTER_V1</span>\n' +
   '      <span data-testid="count">{n}</span>\n' +
   '      <button data-testid="inc" onClick={() => setN((x) => x + 1)}>inc</button>\n' +
@@ -45,9 +47,12 @@ const FILES: Record<string, string> = {
   // 라우트를 *동적 import* 해 코드 스플릿 → lazy 청크. 로드되면 #root 에 렌더.
   'src/main.tsx':
     "import { createRoot } from 'react-dom/client';\n" +
+    "import { Title } from './Title';\n" + // 라우트가 쓰는 컴포넌트를 엔트리 청크에 둔다.
+    'globalThis.entryTitle = Title;\n' +
     "const root = createRoot(document.getElementById('root'));\n" +
     "import('./Route').then(({ Route }) => root.render(<Route />));\n",
   'src/Route.tsx': ROUTE_V1,
+  'src/Title.tsx': 'export const Title = () => <span data-testid="title">TITLE</span>;\n',
 };
 
 test.describe.serial('Lazy split React Fast Refresh (zntc dev --lazy)', () => {
@@ -129,5 +134,6 @@ test.describe.serial('Lazy split React Fast Refresh (zntc dev --lazy)', () => {
       'KEEP_ME',
     );
     await expect(page.getByTestId('count')).toHaveText('2');
+    await expect(page.getByTestId('title')).toHaveText('TITLE');
   });
 });

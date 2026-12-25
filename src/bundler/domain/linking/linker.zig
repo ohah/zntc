@@ -5738,6 +5738,34 @@ pub const Linker = struct {
         return symbol.write_count > 0 and !symbol.decl_flags.is_const;
     }
 
+    /// Whether imports from `owner` are read from its exports object. In dev they always are: the
+    /// code of an update is evaluated on its own and sees no variable of a bundle that is a module
+    /// script, and a running bundle may know the variable by a name from before an edit.
+    pub fn readsThroughDevExports(self: *const Linker, owner: *const Module) bool {
+        return owner.wrap_kind == .esm and self.useDevModuleRegistry();
+    }
+
+    /// The exports object of `owner`: `exports_x`, or its registry entry where chunks are split.
+    /// `emitter.UpdateImports` declares the former in the code of an update.
+    pub fn allocDevExports(self: *const Linker, owner: *const Module) ![]const u8 {
+        if (self.code_splitting)
+            return std.fmt.allocPrint(self.allocator, "{s}[\"{s}\"].exports", .{ self.currentHmrRuntimeInternalNames().modules, owner.dev_id });
+        return owner.allocExportsName(self.allocator, &self.rename_table);
+    }
+
+    /// A read of one export. The comma keeps a call from passing the object as `this`.
+    pub fn allocDevExportRead(self: *const Linker, owner: *const Module, target: SymbolRef) ![]const u8 {
+        const exports = try self.allocDevExports(owner);
+        defer self.allocator.free(exports);
+        const access = try preamble_writer.allocMemberAccess(self.allocator, target.export_name);
+        defer self.allocator.free(access);
+        const member = target.synthetic_member orelse
+            return std.fmt.allocPrint(self.allocator, "(0,{s}{s})", .{ exports, access });
+        const member_access = try preamble_writer.allocMemberAccess(self.allocator, member);
+        defer self.allocator.free(member_access);
+        return std.fmt.allocPrint(self.allocator, "(0,{s}{s}{s})", .{ exports, access, member_access });
+    }
+
     pub fn isCrossChunkConsumer(self: *const Linker, consumer_mod: u32, canonical_mod: u32) bool {
         const m2c = self.module_to_chunk orelse return false;
         if (consumer_mod >= m2c.len or canonical_mod >= m2c.len) return false;

@@ -10,8 +10,24 @@ const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
 const compat = @import("../../../transformer/transformer.zig").TransformOptions.compat;
 
+// In dev a read goes through the exports object of its module, which it initializes in place.
+fn expectDevLazyRead(output: []const u8, provider_path: []const u8, public_import: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const eager = try std.fmt.allocPrint(allocator, "__zntc_modules[\"{s}\"].fn();}});", .{provider_path});
+    defer allocator.free(eager);
+    try std.testing.expect(std.mem.indexOf(u8, output, eager) == null);
+    const in_place = try std.fmt.allocPrint(allocator, "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), ", .{provider_path});
+    defer allocator.free(in_place);
+    const start = std.mem.indexOf(u8, output, in_place) orelse return error.MissingLazyRead;
+    const end = std.mem.indexOfPos(u8, output, start, "))") orelse return error.MissingLazyRead;
+    const member = try std.fmt.allocPrint(allocator, ".{s}", .{public_import});
+    defer allocator.free(member);
+    try std.testing.expect(std.mem.endsWith(u8, output[start..end], member));
+}
+
 // Observe the exact Source import and its production-owned lazy projection.
-fn expectSourceLazyRead(graph: *const ModuleGraph, consumer_path: []const u8, provider_path: []const u8, public_import: []const u8, guarded: bool, nested: bool) !void {
+fn expectSourceLazyRead(graph: *const ModuleGraph, output: []const u8, consumer_path: []const u8, provider_path: []const u8, public_import: []const u8, guarded: bool, nested: bool) !void {
+    if (graph.dev_mode) return expectDevLazyRead(output, provider_path, public_import);
     const consumer = graph.getModule(graph.path_to_module.get(consumer_path).?).?;
     const tree = &consumer.ast.?;
     const semantic = &consumer.semantic.?;
@@ -4448,7 +4464,7 @@ test "react_native inlineRequires: defer function-only ESM imports across select
     // This unguarded classic read now owns its plain checked-read projection;
     // the guarded dev policy below still owns its actual entry-guard target.
     try expectRnObservedValue(result.output, "globalThis.__zntcInlineRequiresResult", "[true,\"READY_MARKER\"]");
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "sellerInitialState", false, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "sellerInitialState", false, true);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "READY_MARKER") != null);
 
     const options_dev_b: @import("../../composition.zig").BundleOptions = .{
@@ -4472,7 +4488,7 @@ test "react_native inlineRequires: defer function-only ESM imports across select
     try std.testing.expect(std.mem.indexOf(u8, dev_result.output, "__zntc_modules[") != null);
     try std.testing.expect(std.mem.indexOf(u8, dev_result.output, "sellerInitialState.ready") == null);
     try expectRnObservedValue(dev_result.output, "globalThis.__zntcInlineRequiresResult", "[true,\"READY_MARKER\"]");
-    try expectSourceLazyRead(&graph_dev_b, lazy_consumer, lazy_provider, "sellerInitialState", true, true);
+    try expectSourceLazyRead(&graph_dev_b, dev_result.output, lazy_consumer, lazy_provider, "sellerInitialState", true, true);
 }
 
 test "react_native inlineRequires: defer top-level ESM value imports to use site" {
@@ -4537,7 +4553,7 @@ test "react_native inlineRequires: defer top-level ESM value imports to use site
 
     const local = try absPath(&tmp, "local.js");
     defer std.testing.allocator.free(local);
-    try expectSourceLazyRead(&graph, local, remote, "getRemoteValue", true, false);
+    try expectSourceLazyRead(&graph, result.output, local, remote, "getRemoteValue", true, false);
 }
 
 test "react_native inlineRequires: package sideEffects pattern keeps static ESM init eager" {
@@ -4706,7 +4722,7 @@ test "react_native inlineRequires: named re-export initializes canonical source 
 
     const chained_lazy_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), createStackNavigator)",
+        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_createStackNavigator.default))",
         .{ barrel, source },
     );
     defer std.testing.allocator.free(chained_lazy_init);
@@ -4774,7 +4790,7 @@ test "react_native inlineRequires: named re-export preserves package entry side 
 
     const chained_lazy_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), getPerformance)",
+        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_modular.getPerformance))",
         .{ package_entry, modular },
     );
     defer std.testing.allocator.free(chained_lazy_init);
@@ -4852,6 +4868,7 @@ test "react_native inlineRequires: namespace member rewrite initializes source m
     // Sentry.init / modalSelectors.getFoo 축소 재현:
     // `import * as ns` 뒤의 `ns.member` 직접 치환도 namespace object getter와 동일하게
     // package entry와 canonical export source를 init해야 binding이 undefined로 남지 않는다.
+    // dev 는 모듈의 exports 객체에서 읽는다. entry 는 본문 앞에서, source 는 getter 가 init한다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4898,21 +4915,26 @@ test "react_native inlineRequires: namespace member rewrite initializes source m
 
     try std.testing.expect(!result.hasErrors());
 
-    const sentry_member_init = try std.fmt.allocPrint(
+    const source_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), init)()",
-        .{ package_entry, sdk },
+        "init: function() {{ return (__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), exports_sdk.init); }}",
+        .{sdk},
     );
-    defer std.testing.allocator.free(sentry_member_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, sentry_member_init) != null);
-
-    const selector_member_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), getVisible)",
-        .{selectors},
-    );
-    defer std.testing.allocator.free(selector_member_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, selector_member_init) != null);
+    defer std.testing.allocator.free(source_init);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, source_init) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_index.init()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_selectors.getVisible") != null);
+    // The variable of the namespace stays the one of its own module.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_selectors=") == null);
+    for ([_][]const u8{ package_entry, selectors }) |path| {
+        const entry_init = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn();}});",
+            .{path},
+        );
+        defer std.testing.allocator.free(entry_init);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, entry_init) != null);
+    }
 }
 
 test "react_native release: namespace member rewrite initializes export-star source modules" {
@@ -5003,12 +5025,12 @@ test "react_native inlineRequires: namespace import from export-star barrel init
 
     const getter_with_source_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "get fadeIn() {{ return (__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), fadeIn); }}",
+        "fadeIn: function() {{ return (__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), exports_fading.fadeIn); }}",
         .{fading},
     );
     defer std.testing.allocator.free(getter_with_source_init);
     try std.testing.expect(std.mem.indexOf(u8, result.output, getter_with_source_init) != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "get fadeIn() { return fadeIn; }") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "Object.keys(exports_index)") != null);
 }
 
 test "react_native inlineRequires: named import of namespace re-export stays eager" {
@@ -5143,7 +5165,7 @@ test "react_native inlineRequires: keeps default ESM imports eager for provider 
 
     const lazy_query_value = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), FirestoreQuery)",
+        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_FirestoreQuery.default))",
         .{query},
     );
     defer std.testing.allocator.free(lazy_query_value);
@@ -5176,28 +5198,30 @@ test "react_native inlineRequires: object parameter default visits ESM value imp
     defer std.testing.allocator.free(lazy_consumer);
     const lazy_provider = try absPath(&tmp, "tokens.js");
     defer std.testing.allocator.free(lazy_provider);
-    const options_b: @import("../../composition.zig").BundleOptions = .{
-        .entry_points = &.{entry},
-        .platform = .react_native,
-        .format = .iife,
-        .tree_shaking = false,
-        .dev_mode = true,
-        .entry_error_guard = true,
-    };
-    var cache_b = Bundler.initResolveCacheFromOptions(std.testing.allocator, options_b);
-    defer cache_b.deinit();
-    var graph_b = ModuleGraph.init(std.testing.allocator, &cache_b);
-    defer graph_b.deinit();
-    var b = Bundler.initWithGraph(std.testing.allocator, options_b, &cache_b, &graph_b);
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
+    for ([_]bool{ true, false }) |dev_mode| {
+        const options_b: @import("../../composition.zig").BundleOptions = .{
+            .entry_points = &.{entry},
+            .platform = .react_native,
+            .format = .iife,
+            .tree_shaking = false,
+            .dev_mode = dev_mode,
+            .entry_error_guard = true,
+        };
+        var cache_b = Bundler.initResolveCacheFromOptions(std.testing.allocator, options_b);
+        defer cache_b.deinit();
+        var graph_b = ModuleGraph.init(std.testing.allocator, &cache_b);
+        defer graph_b.deinit();
+        var b = Bundler.initWithGraph(std.testing.allocator, options_b, &cache_b, &graph_b);
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(std.testing.allocator);
 
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "backgroundColor=COLOR_TOKENS.bgPrimary") == null);
+        try std.testing.expect(!result.hasErrors());
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "backgroundColor=COLOR_TOKENS.bgPrimary") == null);
 
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "COLOR_TOKENS", true, true);
-    try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "\"primary-bg\"");
+        try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "COLOR_TOKENS", true, true);
+        try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "\"primary-bg\"");
+    }
 }
 
 test "react_native inlineRequires: simple parameter default visits ESM value import" {
@@ -5244,7 +5268,7 @@ test "react_native inlineRequires: simple parameter default visits ESM value imp
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "color=TOKENS.primary") == null);
 
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "TOKENS", true, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "TOKENS", true, true);
     try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "\"primary-default\"");
 }
 
@@ -5335,7 +5359,7 @@ test "react_native inlineRequires: array pattern default visits ESM value import
     try std.testing.expect(std.mem.indexOf(u8, result.output, "=TOKENS.primary") == null);
 
     // lazy expression 일부가 등장해야 한다 — array element default 위치.
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "TOKENS", true, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "TOKENS", true, true);
     try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "\"arr-default\"");
 }
 
@@ -5383,7 +5407,7 @@ test "react_native inlineRequires: nested destructuring default visits ESM value
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "color=TOKENS.primary") == null);
 
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "TOKENS", true, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "TOKENS", true, true);
     try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "\"nested-default\"");
 }
 
@@ -5438,7 +5462,7 @@ test "react_native inlineRequires: TS parameter property default visits ESM valu
     // 는 어디에도 남지 않아야 한다 — class lowering 으로 default 가
     // `if (color === void 0)` 형태로 풀릴 수 있어 prefix 는 다양하니
     // raw bare 부재 한 가지로 잠근다.
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "TOKENS", true, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "TOKENS", true, true);
     try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult.color", "\"ts-param-prop-default\"");
 
     // raw `TOKENS.primary` 가 lazy_marker 외부에 남지 않았는지 — marker 안의
@@ -5497,7 +5521,7 @@ test "react_native inlineRequires: for-of binding default visits ESM value impor
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "color=TOKENS.primary") == null);
 
-    try expectSourceLazyRead(&graph_b, lazy_consumer, lazy_provider, "TOKENS", true, true);
+    try expectSourceLazyRead(&graph_b, result.output, lazy_consumer, lazy_provider, "TOKENS", true, true);
     try expectRnObservedValue(result.output, "globalThis.__zntcParamDefaultResult", "[\"for-of-default\",\"for-of-default\"]");
 }
 

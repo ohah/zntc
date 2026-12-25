@@ -1436,6 +1436,13 @@ pub fn buildMetadataForAstWithHolderReservations(
                     continue;
                 }
 
+                if (canonical_m_opt) |owner| if (self.readsThroughDevExports(owner)) {
+                    const reference = try self.allocDevExports(owner);
+                    defer self.allocator.free(reference);
+                    try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, reference);
+                    continue;
+                };
+
                 const effective_syms = override_symbol_ids orelse sem.symbol_ids;
 
                 // esbuild 방식: ns.prop → 직접 치환, ns 값 사용 → 변수 선언 + 참조.
@@ -1528,8 +1535,16 @@ pub fn buildMetadataForAstWithHolderReservations(
                 }
             }
 
+            // A read through an object instead of a variable.
+            var live_target: ?[]const u8 = null;
+            defer if (live_target) |value| self.allocator.free(value);
+            if (resolved) |rb| if (self.graph.getModule(rb.canonical.module_index)) |owner| {
+                if (rb.canonical.module_index.toU32() != module_index and self.readsThroughDevExports(owner))
+                    live_target = try self.allocDevExportRead(owner, rb.canonical);
+            };
+
             var ns_inline_target_name: ?[]const u8 = null;
-            const target_name = blk: {
+            const target_name = if (live_target) |live| live else blk: {
                 if (resolved) |rb| {
                     const local = self.resolveToLocalName(rb.canonical) orelse continue;
                     // namespace re-export 감지: export * as X → local_name == exported_name
@@ -1624,7 +1639,7 @@ pub fn buildMetadataForAstWithHolderReservations(
             // 런타임 `ReferenceError` (빌드·파싱은 통과). 형제 호출부(cjs_interop / entry
             // exports)는 이미 `isCrossChunkConsumer` 로 게이트한다 — 여기만 빠져 있었다.
             var effective_target_role: Linker.ConsumerImportRole = .binding;
-            const effective_target = if (ns_inline_target_name) |inline_name| inline_name else if (resolved) |rb| blk_eff: {
+            const effective_target = if (live_target) |live| live else if (ns_inline_target_name) |inline_name| inline_name else if (resolved) |rb| blk_eff: {
                 const canon_mi = @backingInt(rb.canonical.module_index);
                 if (!self.isCrossChunkConsumer(module_index, canon_mi)) break :blk_eff target_name;
                 if (self.splitLexicalRead(module_index, canon_mi, rb.canonical.export_name)) |live| {
@@ -1647,9 +1662,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 }
                 break :blk_eff target_name;
             } else target_name;
-            var live_cjs_target: ?[]const u8 = null;
-            defer if (live_cjs_target) |value| self.allocator.free(value);
-            if (resolved) |binding| {
+            if (live_target == null) if (resolved) |binding| {
                 const owner_index = @backingInt(binding.canonical.module_index);
                 if (self.isCrossChunkConsumer(module_index, owner_index)) if (self.graph.getModule(binding.canonical.module_index)) |owner| {
                     if (self.readsWrappedExportThroughNamespace(owner, binding.canonical.export_name)) {
@@ -1661,16 +1674,16 @@ pub fn buildMetadataForAstWithHolderReservations(
                         if (binding.canonical.synthetic_member) |member| {
                             const member_key = try std.json.Stringify.valueAlloc(self.allocator, member, .{});
                             defer self.allocator.free(member_key);
-                            live_cjs_target = try std.fmt.allocPrint(self.allocator, "(0,{s}[{s}][{s}])", .{ namespace_name, key, member_key });
+                            live_target = try std.fmt.allocPrint(self.allocator, "(0,{s}[{s}][{s}])", .{ namespace_name, key, member_key });
                         } else {
-                            live_cjs_target = try std.fmt.allocPrint(self.allocator, "(0,{s}[{s}])", .{ namespace_name, key });
+                            live_target = try std.fmt.allocPrint(self.allocator, "(0,{s}[{s}])", .{ namespace_name, key });
                         }
                     }
                 };
-            }
+            };
             // Lexical names and producer-built expressions have different grammars.
             // Keep exact selected text/SID; a valid Unicode binding is not stale memory.
-            const valid_target = if (live_cjs_target != null) true else switch (effective_target_role) {
+            const valid_target = if (live_target != null) true else switch (effective_target_role) {
                 .binding => try @import("identifier_name.zig").isBindingName(self.allocator, effective_target, isReservedName),
                 .namespace_member_expression => effective_target.len > 0 and std.unicode.utf8ValidateSlice(effective_target),
             };
@@ -1682,7 +1695,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // 소유권 경로(owned_nested_renames)로 등록.
                     const synth_member: ?[]const u8 = if (resolved) |rb| rb.canonical.synthetic_member else null;
                     const lazy_prefix = lazy_esm_import and !ib.guarded_lazy_calls_lowered;
-                    const rename_value = if (live_cjs_target) |live|
+                    const rename_value = if (live_target) |live|
                         if (lazy_prefix)
                             try allocLazyEsmImportExpr(self, canonical_m_opt.?, lazy_esm_import_mod orelse canonical_m_opt.?, live)
                         else
@@ -1693,7 +1706,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try allocLazyEsmImportExpr(self, canonical_m_opt.?, lazy_esm_import_mod orelse canonical_m_opt.?, effective_target)
                     else
                         effective_target;
-                    if (live_cjs_target != null or synth_member != null or lazy_prefix) {
+                    if (live_target != null or synth_member != null or lazy_prefix) {
                         var rename_owned_by_list = false;
                         errdefer if (!rename_owned_by_list) self.allocator.free(rename_value);
                         try owned_nested_renames.append(self.allocator, rename_value);
@@ -1801,7 +1814,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                     for (m.import_bindings) |binding| {
                         if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered) has_namespace = true;
                     }
-                    if (!has_namespace or (self.tree_shaker_active and !tmod.is_included)) {
+                    // The name of a namespace read from the exports object is the variable of its
+                    // own module. An assignment here would replace it.
+                    if (!has_namespace or self.readsThroughDevExports(tmod) or (self.tree_shaker_active and !tmod.is_included)) {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
                 }

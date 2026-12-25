@@ -1115,6 +1115,9 @@ pub fn Build(comptime Host: type) type {
                 if (!opts.code_splitting and !opts.preserve_modules and !opts.dev_mode) {
                     opts.inline_dynamic_imports = true;
                 }
+
+                // An update redefines the exports of a module that is already running.
+                if (opts.dev_mode) opts.configurable_exports = true;
             }
 
             pub fn initResolveCacheFromOptions(allocator: std.mem.Allocator, options: BundleOptions) ResolveCache {

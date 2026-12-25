@@ -605,6 +605,12 @@ pub fn emitEsmWrappedModule(
     // 선언하고 init 안에서 `_jsxDEV = ...` (할당만) 으로 처리.
     for (module.import_bindings) |ib| {
         if (ib.is_helper) {
+            // The preamble assigns the variable of a helper from a CommonJS or an external module only.
+            // Any other one stays empty, and would hide the helper in the code of an update.
+            if (options.useDevModuleRegistry() and ib.import_record_index < module.import_records.len) if (linker) |l| {
+                const provider = l.graph.getModule(module.import_records[ib.import_record_index].resolved);
+                if (provider) |owner| if (!owner.is_external and owner.wrap_kind != .cjs) continue;
+            };
             const hoist_name = try checkedImportBindingOutputName(module, ib, linker);
             try hoisted_var_names.append(allocator, try arena_alloc.dupe(u8, hoist_name));
         }
@@ -801,7 +807,14 @@ pub fn emitEsmWrappedModule(
                     // getter는 소스 모듈의 exports 객체 자체를 참조
                     const getter_val = switch (src_mod.wrap_kind) {
                         .esm, .none => try makeNamespaceGetterValue(allocator, src_mod, options, rename_tbl, hmr_names),
-                        .cjs => try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names),
+                        .cjs => cjs: {
+                            const call = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
+                            // Imports read this getter in dev, and a namespace has a default export.
+                            if (!options.dev_mode) break :cjs call;
+                            defer allocator.free(call);
+                            const mode = if (cjsInteropMode(options, module) == .node) ", 1" else "";
+                            break :cjs try std.fmt.allocPrint(allocator, "{s}({s}{s})", .{ esm_interop_names.get(.to_esm), call, mode });
+                        },
                     };
                     try star_owned.append(allocator, getter_val);
                     if (!direct_exports.contains(eb.exported_name)) {
@@ -995,8 +1008,7 @@ pub fn emitEsmWrappedModule(
                 try wrapped.appendSlice(allocator, "(");
                 try wrapped.appendSlice(allocator, exports_name);
                 try wrapped.appendSlice(allocator, ", ");
-                // direct-buf: dev_split 만 registry, 그 외는 원래 lexical append 경계 유지(byte-identical).
-                if (options.isDevSplit()) {
+                if (options.useDevModuleRegistry()) {
                     try wrapped.appendSlice(allocator, hmr_names.modules);
                     try wrapped.appendSlice(allocator, "[\"");
                     try wrapped.appendSlice(allocator, src_mod.dev_id);
@@ -1203,8 +1215,7 @@ pub fn emitEsmWrappedModule(
                             const to_esm_name = esm_interop_names.get(.to_esm);
                             try reexport_buf.appendSlice(allocator, to_esm_name);
                             try reexport_buf.appendSlice(allocator, "(");
-                            // direct-buf: dev_split 만 registry, 그 외는 원래 lexical append 경계 유지.
-                            if (options.isDevSplit()) {
+                            if (options.useDevModuleRegistry()) {
                                 try reexport_buf.appendSlice(allocator, hmr_names.modules);
                                 try reexport_buf.appendSlice(allocator, "[\"");
                                 try reexport_buf.appendSlice(allocator, source_mod.dev_id);
@@ -1583,8 +1594,7 @@ fn appendWrappedInitCall(
                 try buf.appendSlice(allocator, options.guardFunctionName());
                 try buf.appendSlice(allocator, "(function(){return ");
             }
-            // .cjs init 은 기존에 단일번들 dev 도 lexical → dev_split 만 registry(isDevSplit).
-            if (options.isDevSplit()) {
+            if (options.useDevModuleRegistry()) {
                 try buf.appendSlice(allocator, hmr_names.modules);
                 try buf.appendSlice(allocator, "[\"");
                 try buf.appendSlice(allocator, src_mod.dev_id);
@@ -1706,15 +1716,13 @@ fn shouldLazyReExportInit(options: *const EmitOptions, src_mod: *const Module) b
 // 청크에서도 안전(레지스트리에 등록돼 있음) → dev_split 이면 same/cross 무관 레지스트리 통일.
 // 비-registry(production/비-lazy splitting)는 lexical 유지 → byte-identical.
 
-// getter value(`require_X().name`/`exports_X.name`)는 *기존*에 단일번들 dev·RN 에서 lexical 이었다
-// (getter 는 같은 번들 스코프라 lexical 로 충분). dev_split 만 크로스청크라 registry 가 필요 →
-// 이 두 헬퍼는 `isDevSplit()` 게이트로 좁혀 단일번들 dev·RN byte-identical 보존, dev_split 만
-// registry. (init-call 류는 호출처에서 원래 코드 구조를 그대로 유지 — append 횟수는 결과 바이트와
-// 무관하나, 리뷰 diff 를 최소화하고 비-dev_split 경로를 한눈에 byte-identical 로 보이게 하기 위함.)
+// CJS 는 모든 dev 번들이 registry 로 부른다: HMR 갱신 코드는 번들 스코프 밖에서 실행돼 `require_X` 를
+// 볼 수 없고, 갱신된 모듈은 registry 에만 있다. `exports_X` 는 갱신 코드가 직접 선언하므로
+// (`UpdateImports`) 단일번들 dev 는 이름 그대로 쓴다.
 
-/// CJS require 호출식. dev_split: `__zntc_modules["id"].fn()`, else: `require_X()`. =module.exports.
+/// CJS require 호출식. dev: `__zntc_modules["id"].fn()`, else: `require_X()`. =module.exports.
 fn allocCjsRequireCall(allocator: std.mem.Allocator, mod: *const Module, options: *const EmitOptions, rename_tbl: ?*const RenameTable, hmr_names: rt_names.HmrRuntimeInternalNames) ![]const u8 {
-    if (options.isDevSplit()) {
+    if (options.useDevModuleRegistry()) {
         return std.fmt.allocPrint(allocator, "{s}[\"{s}\"].fn()", .{ hmr_names.modules, mod.dev_id });
     }
     const rv = try mod.allocRequireName(allocator, rename_tbl);

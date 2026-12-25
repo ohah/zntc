@@ -2534,9 +2534,8 @@ test "Bundler: dev mode new expression wraps renamed CJS computed member callee"
     try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_modules[") == null);
 }
 
-test "Bundler: dev mode new expression keeps plain ESM import callee unwrapped" {
-    // call 포함 rename에만 괄호를 추가해야 한다. 일반 ESM import constructor까지
-    // 불필요하게 감싸지 않는지 확인한다.
+test "Bundler: dev mode new expression constructs an ESM import read from its exports" {
+    // `new exports_dep.Value(0)` 이면 되지만, 값으로 읽는 괄호가 생성자 호출을 바꾸면 안 된다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "dep.ts",
@@ -2563,8 +2562,7 @@ test "Bundler: dev mode new expression keeps plain ESM import callee unwrapped" 
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new Value(0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (Value)(0)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new (0,exports_dep.Value)(0)") != null);
 }
 
 test "Bundler: dev mode new expression keeps parens after minify syntax strips original parens" {

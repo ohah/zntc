@@ -1,0 +1,198 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import {
+  close,
+  init,
+  watch,
+  type WatchOptions,
+  type WatchRebuildEvent,
+} from '../../../packages/core/index';
+import { createFixture } from './helpers';
+
+// How the code of an update reaches what it imports from other modules of the app. A page loads
+// the bundle as a module script, so its variables are invisible to the update. React Native runs
+// it as one global script, where they are visible but may be numbered differently after an edit.
+
+const web: Partial<WatchOptions> = { format: 'esm', platform: 'browser' };
+// Older browsers need helpers for more of the code.
+const old: Partial<WatchOptions> = { ...web, target: 'es5' };
+const native: Partial<WatchOptions> = {
+  platform: 'react-native',
+  target: 'es5',
+  strictExecutionOrder: true,
+};
+
+let stop: (() => Promise<void>) | undefined;
+beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
+afterAll(() => close());
+afterEach(async () => {
+  await stop?.();
+  stop = undefined;
+});
+
+/** Runs the bundle of `main.js` and applies every edit to it, as a dev server and its client do. */
+async function session(files: Record<string, string>, options: Partial<WatchOptions>) {
+  const fixture = await createFixture({ 'package.json': '{"type":"module"}', ...files });
+  const dir = realpathSync(fixture.dir);
+  const ready = Promise.withResolvers<{ errors?: unknown[] }>();
+  let next = Promise.withResolvers<WatchRebuildEvent>();
+  const handle = watch({
+    entryPoints: [join(dir, 'main.js')],
+    outfile: join(dir, 'out.js'),
+    rootDir: dir,
+    devMode: true,
+    collectModuleCodes: true,
+    ...options,
+    onReady: ready.resolve,
+    onRebuild: (event) => next.resolve(event),
+  });
+  stop = async () => {
+    handle.stop();
+    await fixture.cleanup();
+  };
+  expect((await ready.promise).errors ?? []).toEqual([]);
+
+  const problems: string[] = [];
+  const page = createContext({
+    location: { reload: () => problems.push('reload') },
+    setTimeout: (run: () => void) => run(),
+    console: { ...console, error: (...text: unknown[]) => problems.push(text.join(' ')) },
+  });
+  const code = readFileSync(join(dir, 'out.js'), 'utf8');
+  runInContext(options.platform === 'react-native' ? code : `(function () {${code}\n})()`, page);
+  // Every module takes its own updates, as React components do.
+  runInContext('for (var id in __zntc_modules) __zntc_make_hot(id).accept()', page);
+
+  return {
+    show: () => runInContext('show()', page) as string,
+    /** Saves a file, applies the update and returns what went wrong. */
+    async edit(name: string, text: string) {
+      problems.length = 0;
+      next = Promise.withResolvers();
+      writeFileSync(join(dir, name), text);
+      const event = await next.promise;
+      expect([event.success, event.errors ?? [], event.graphChanged ?? false]).toEqual([
+        true,
+        [],
+        false,
+      ]);
+      page.updates = event.updates;
+      runInContext('__zntc_apply_update(updates)', page);
+      return [...problems];
+    },
+  };
+}
+
+const imports = {
+  'main.js': "import './screen';",
+  'named.js': `export const word = 'word';
+    export function self() { return this && this !== globalThis ? 'bound' : 'unbound'; }
+    export class Box { open() { return 'box'; } }`,
+  'default.js': "export default function () { return 'default'; }",
+  'object.js': "export default { kind: 'object' };",
+  'live.js': 'export let count = 0; export const add = () => { count++; };',
+  'barrel/index.js': `export { word as renamed } from '../named';
+    export { default as Def } from '../default';
+    export * from './star';
+    export * as space from '../named';
+    export * as old from '../common.cjs';`,
+  'barrel/star.js': "export const star = 'star';",
+  'cycle-a.js': `import { b } from './cycle-b';
+    export const a = () => 'a'; export const around = () => b();`,
+  'cycle-b.js': "import { a } from './cycle-a'; export const b = () => 'b' + a();",
+  'common.cjs': "exports.common = 'common';",
+  'mixed.js': `export const own = 'own';
+    export * from './common.cjs';
+    export { common as direct, default as whole } from './common.cjs';`,
+  'screen.js': `import { word, self, Box } from './named';
+    import def from './default';
+    import object from './object';
+    import * as live from './live';
+    import { count, add } from './live';
+    import { renamed, Def, star, space } from './barrel';
+    import * as barrel from './barrel';
+    import { around } from './cycle-a';
+    import { common } from './common.cjs';
+    import { own, common as starred, direct, whole } from './mixed';
+    export { word as again } from './named';
+    export { def };
+    const version = 'v1';
+    globalThis.show = () => {
+      add();
+      const keep = (value) => value;
+      // Older targets need helpers for these, which are imports as well.
+      class Local { #name = 'local'; get name() { return this.#name; } }
+      const { ...rest } = { ...{ wait: async () => {} } };
+      if (new Local().name !== 'local' || !(rest.wait() instanceof Promise)) return 'helpers';
+      return [version, word, { word }.word, self(), self\`x\`, typeof self, new Box().open(), def(),
+        object.kind, count, live.count, renamed, Def(), star, space.word, barrel.star,
+        barrel.old.default.common, Object.keys(barrel).join('+'), keep(barrel).Def(), around(), common,
+        own, starred, direct, whole.common].join(' ');
+    };`,
+};
+const shown = (version: string, count: number, word = 'word') =>
+  [version, word, word, 'unbound', 'unbound', 'function', 'box', 'default', 'object', count, count]
+    .concat([word, 'default', 'star', word, 'star', 'common', 'Def+old+renamed+space+star'])
+    .concat('default', 'ba')
+    .concat('common', 'own', 'common', 'common', 'common')
+    .join(' ');
+
+describe.each([
+  ['a page', web],
+  ['a page for old browsers', old],
+  ['React Native', native],
+])('updates in %s', (_name, options) => {
+  test('every way to import another module', async () => {
+    const app = await session(imports, options);
+    expect(app.show()).toBe(shown('v1', 1));
+    // Every module that imports something runs once more on its own.
+    for (const name of [
+      'screen.js',
+      'barrel/index.js',
+      'cycle-a.js',
+      'cycle-b.js',
+      'mixed.js',
+    ] as const) {
+      const text = imports[name].replace('v1', 'v2');
+      expect([name, await app.edit(name, `${text}\nglobalThis.saved = '${name}';`)]).toEqual([
+        name,
+        [],
+      ]);
+    }
+    // The state of a module that was not saved is still there, and its exports stay live.
+    expect(app.show()).toBe(shown('v2', 2));
+    expect(app.show()).toBe(shown('v2', 3));
+  }, 30000);
+
+  test('a new version reaches code that ran before it and code that runs after it', async () => {
+    const app = await session(imports, options);
+    const named = imports['named.js'].replace("'word'", "'WORD'");
+    expect(await app.edit('named.js', named)).toEqual([]);
+    expect(app.show()).toBe(shown('v1', 1, 'WORD'));
+    expect(await app.edit('screen.js', imports['screen.js'].replace('v1', 'v2'))).toEqual([]);
+    expect(app.show()).toBe(shown('v2', 2, 'WORD'));
+    expect(await app.edit('named.js', imports['named.js'])).toEqual([]);
+    expect(app.show()).toBe(shown('v2', 3));
+  }, 30000);
+
+  test('new names in one file do not get in the way of the next file', async () => {
+    const files = {
+      'main.js': "import './screen';",
+      'header.js': "export const Header = () => 'header';",
+      'title.js': "const label = 'title'; export const Title = () => label;",
+      'row.js': "export const label = 'row'; export default () => 'default row';",
+      'screen.js': `import { Header } from './header'; import { Title } from './title';
+        import Row, { label } from './row';
+        globalThis.show = () => ['v1', Header(), Title(), Row(), label].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('v1 header title default row row');
+    const header = `const label = 'new'; export const Extra = () => label;
+      export default () => 'default header'; ${files['header.js']}`;
+    expect(await app.edit('header.js', header)).toEqual([]);
+    expect(await app.edit('screen.js', files['screen.js'].replace('v1', 'v2'))).toEqual([]);
+    expect(app.show()).toBe('v2 header title default row row');
+  }, 30000);
+});

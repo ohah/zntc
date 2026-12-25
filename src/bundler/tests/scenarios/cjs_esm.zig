@@ -329,12 +329,15 @@ test "CJS: dev mode namespace of export*-from-CJS — wrapped exports 에 __copy
 
     try std.testing.expect(!result.hasErrors());
     // wrapped exports 객체에 CJS 멤버를 런타임 복사.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__copyProps(exports_mid, require_lib())") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__copyProps(exports_mid, __zntc_modules[\"") != null);
+    // 갱신 코드도 부를 수 있도록 registry 로 부른다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn());") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "require_lib()") == null);
 }
 
 test "CJS: dev mode namespace of export*-as-inner from CJS — __toESM 표현식 (#3975)" {
     // dev 모드 `export * as inner from <CJS>`: 빈 cjs_ns={} 대신 멤버 rewrite 가
-    // __toESM(require_lib()) 표현식이어야(접근 시점 평가, ordering 안전).
+    // __toESM(<CJS 호출>) 표현식이어야(접근 시점 평가, ordering 안전).
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "lib.cjs", "exports.alpha = 1;");
@@ -350,8 +353,9 @@ test "CJS: dev mode namespace of export*-as-inner from CJS — __toESM 표현식
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // 빈 객체 namespace 가 아니라 __toESM(require_lib()) 표현식으로 접근.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_lib())") != null);
+    // 빈 객체 namespace 가 아니라 __toESM(<CJS 호출>) 표현식으로 접근.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(__zntc_modules[\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn())") != null);
 }
 
 test "CJS: RN strict order defers named CJS import with inlineRequires" {

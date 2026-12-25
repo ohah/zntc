@@ -473,10 +473,8 @@ pub const EmitOptions = struct {
         return self.dev_mode and (!self.code_splitting or self.lazy_compilation);
     }
 
-    /// dev_split(dev+splitting+lazy) 전용 — 크로스청크 substrate 가 있는 경로. esm_wrap 의 getter
-    /// value(`exports_X.name`/`require_X().name`)·copyProps·.cjs init 처럼 *기존*에 단일번들 dev 에서
-    /// **lexical** 이던 사이트는 이 게이트로 좁혀, 단일번들 dev·RN 을 byte-identical 로 보존하고
-    /// dev_split 에서만 registry 로 크로스청크 해석한다(#3975/RN getter 테스트 보존).
+    /// dev_split(dev+splitting+lazy) 전용 — 크로스청크 substrate 가 있는 경로. 단일번들 dev 가
+    /// 이름(`exports_X`)으로 읽는 네임스페이스 객체를 여기서는 registry 로 크로스청크 해석한다.
     pub fn isDevSplit(self: *const EmitOptions) bool {
         return self.dev_mode and self.code_splitting and self.lazy_compilation;
     }
@@ -1256,6 +1254,8 @@ pub fn emitWithTreeShaking(
     defer moved_mappings.deinit();
 
     // dev mode per-module code 수집 (HMR용)
+    var update_imports: UpdateImports = .{};
+    defer update_imports.deinit(allocator);
     var dev_module_codes: std.ArrayList(types.ModuleDevCode) = .empty;
     if (options.dev_mode and options.collect_module_codes) {
         try dev_module_codes.ensureTotalCapacity(allocator, sorted.items.len);
@@ -1343,7 +1343,10 @@ pub fn emitWithTreeShaking(
         // helpers 합산 (bitwise OR)
         collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
-        const code = results[i].code orelse continue;
+        const emitted_code = results[i].code orelse continue;
+        const published_code = try allocPublishedTdz(allocator, linker, options, m, emitted_code);
+        defer if (published_code) |text| allocator.free(text);
+        const code = published_code orelse emitted_code;
         // A wrapped module only defines its factory here. The names must be in place before
         // the first body that runs, which is that of an unwrapped module.
         if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null and m.wrap_kind == .none)
@@ -1477,7 +1480,9 @@ pub fn emitWithTreeShaking(
 
             // wrap 형식(IIFE + 런타임 alias + sourceURL)은 split 경로와 공유 — 한 곳에서 정의.
             const hmr_names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
-            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, options.sourcemap.enable, hmr_names);
+            const imports = try update_imports.declare(allocator, linker, m, code, hmr_names);
+            defer allocator.free(imports);
+            const hmr_code = try wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_names);
 
             // 모듈별 standalone sourcemap (Issue #1248): HMR 클라이언트가 전체 번들
             // sourcemap을 재처리하지 않고 변경 모듈만 매핑할 수 있게 한다.
@@ -1804,6 +1809,95 @@ const dev = @import("dev.zig");
 pub const addModuleMappings = dev.addModuleMappings;
 pub const makeModuleId = dev.makeModuleId;
 
+/// The code of the module with the check for uninitialized bindings, plus a statement that hands the
+/// check to later updates. Null for every other module. It has no factory, so it is not registered.
+pub fn allocPublishedTdz(allocator: std.mem.Allocator, linker: ?*const Linker, options: *const EmitOptions, module: *const Module, code: []const u8) !?[]const u8 {
+    if (!options.useDevModuleRegistry()) return null;
+    const linked = linker orelse return null;
+    const builtin = linked.graph.lexical_tdz_builtin orelse return null;
+    if (builtin.module_index != module.index) return null;
+    const hmr_names = try linked.hmrRuntimeInternalNames();
+    return try std.fmt.allocPrint(allocator, "{s}{s}.__tdz={s};\n", .{ code, hmr_names.global, tdzName(linked) orelse return null });
+}
+
+fn tdzName(linker: *const Linker) ?[]const u8 {
+    const builtin = linker.graph.lexical_tdz_builtin orelse return null;
+    const owner = linker.graph.getModule(builtin.module_index) orelse return null;
+    if (owner.wrap_kind != .none) return null;
+    return linker.rename_table.get(SymbolID.make(builtin.module_index, @backingInt(builtin.symbol_id))) orelse owner.symbolName(builtin.symbol_id);
+}
+
+/// Declares what the code of an update reads from the bundle: exports objects of other modules
+/// (`Linker.allocDevExports`) and the check for uninitialized bindings. They are more variables
+/// behind the aliases of `wrapDevModuleCode`. The code is final here, so it tells which ones it
+/// reads, whoever wrote the reference.
+pub const UpdateImports = struct {
+    by_name: std.StringHashMapUnmanaged(*const Module) = .empty,
+
+    const PREFIX = "exports_";
+
+    pub fn deinit(self: *UpdateImports, allocator: std.mem.Allocator) void {
+        var names = self.by_name.keyIterator();
+        while (names.next()) |name| allocator.free(name.*);
+        self.by_name.deinit(allocator);
+    }
+
+    fn fill(self: *UpdateImports, allocator: std.mem.Allocator, linker: *const Linker) !void {
+        if (self.by_name.count() > 0) return;
+        for (0..linker.graph.moduleCount()) |index| {
+            const module = linker.graph.getModule(ModuleIndex.fromUsize(index)) orelse continue;
+            if (!linker.readsThroughDevExports(module)) continue;
+            const name = try module.allocExportsName(allocator, &linker.rename_table);
+            errdefer allocator.free(name);
+            const entry = try self.by_name.getOrPut(allocator, name);
+            if (entry.found_existing) allocator.free(name) else entry.value_ptr.* = module;
+        }
+    }
+
+    pub fn declare(
+        self: *UpdateImports,
+        allocator: std.mem.Allocator,
+        linker: ?*const Linker,
+        module: *const Module,
+        code: []const u8,
+        hmr_names: rt_names.HmrRuntimeInternalNames,
+    ) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const linked = linker orelse return out.toOwnedSlice();
+        if (tdzName(linked)) |name| if (module.index != linked.graph.lexical_tdz_builtin.?.module_index and reads(code, name))
+            try out.writer.print(",{s}={s}.__tdz", .{ name, hmr_names.global });
+        // Split chunks read the exports objects from the registry itself.
+        if (linked.code_splitting) return out.toOwnedSlice();
+        try self.fill(allocator, linked);
+        var declared: std.AutoHashMapUnmanaged(*const Module, void) = .empty;
+        defer declared.deinit(allocator);
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, code, at, PREFIX)) |start| {
+            at = start + PREFIX.len;
+            while (at < code.len and isNameByte(code[at])) at += 1;
+            if (start > 0 and isNameByte(code[start - 1])) continue;
+            const owner = self.by_name.get(code[start..at]) orelse continue;
+            if (owner == module or (try declared.getOrPut(allocator, owner)).found_existing) continue;
+            try out.writer.print(",{s}={s}[\"{s}\"].exports", .{ code[start..at], hmr_names.modules, owner.dev_id });
+        }
+        return out.toOwnedSlice();
+    }
+
+    fn reads(code: []const u8, name: []const u8) bool {
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, code, at, name)) |start| {
+            at = start + name.len;
+            if ((start == 0 or !isNameByte(code[start - 1])) and (at == code.len or !isNameByte(code[at]))) return true;
+        }
+        return false;
+    }
+
+    fn isNameByte(byte: u8) bool {
+        return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$' or byte >= 0x80;
+    }
+};
+
 /// dev HMR per-module code wrap: IIFE + 런타임 헬퍼 로컬 alias.
 /// `__zntc_apply_update` 가 eval 하는 단위. 단일 번들(emitWithTreeShaking)과
 /// split(chunks.emitChunks)이 *동일* 형식을 쓰도록 공유한다 (HMR client 호환).
@@ -1813,6 +1907,8 @@ pub fn wrapDevModuleCode(
     allocator: std.mem.Allocator,
     code: []const u8,
     mod_id: []const u8,
+    /// `UpdateImports.declare` for the module.
+    imports: []const u8,
     with_source_url: bool,
     hmr_names: rt_names.HmrRuntimeInternalNames,
 ) ![]const u8 {
@@ -1842,7 +1938,9 @@ pub fn wrapDevModuleCode(
         hmr_names.global,
         ".__toESM,__toCommonJS=",
         hmr_names.global,
-        ".__toCommonJS,",
+        ".__toCommonJS,__copyProps=",
+        hmr_names.global,
+        ".__copyProps,",
         hmr_names.modules,
         "=",
         hmr_names.global,
@@ -1866,7 +1964,9 @@ pub fn wrapDevModuleCode(
         hmr_names.reload,
         "=",
         hmr_names.global,
-        ".__zntc_reload;\n",
+        ".__zntc_reload",
+        imports,
+        ";\n",
         code,
         "\n})();\n",
         source_url_buf,

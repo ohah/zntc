@@ -24,16 +24,20 @@ const PORT = PORTS.REACT_FAST_REFRESH;
 // hoist canonical-name 회귀 = napi-dev-jsx-binding.test.ts 의 브라우저 버전).
 const APP_V1 =
   "import { useState } from 'react';\n" +
+  "import { Title } from './Title';\n" +
   'export function App() {\n' +
   '  const [n, setN] = useState(0);\n' +
   '  return (\n' +
   '    <div>\n' +
+  '      <Title />\n' +
   '      <span data-testid="ver">COUNTER_V1</span>\n' +
   '      <span data-testid="count">{n}</span>\n' +
   '      <button data-testid="inc" onClick={() => setN((x) => x + 1)}>inc</button>\n' +
   '    </div>\n' +
   '  );\n' +
   '}\n';
+
+const TITLE_V1 = 'export const Title = () => <span data-testid="title">TITLE_V1</span>;\n';
 
 const FILES: Record<string, string> = {
   'index.html':
@@ -45,6 +49,7 @@ const FILES: Record<string, string> = {
     "import { App } from './App';\n" +
     "createRoot(document.getElementById('root')).render(<App />);\n",
   'src/App.tsx': APP_V1,
+  'src/Title.tsx': TITLE_V1,
 };
 
 test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
@@ -107,6 +112,19 @@ test.describe.serial('React Fast Refresh (web native zntc dev)', () => {
     // (a) 변경 반영.
     await expect(page.getByTestId('ver')).toHaveText('COUNTER_V2', { timeout: 15000 });
     // (b) 리로드 없음(marker 생존) + (c) state 보존(카운터 여전히 2).
+    expect(await page.evaluate(() => (window as { __rfMarker?: string }).__rfMarker)).toBe(
+      'KEEP_ME',
+    );
+    await expect(page.getByTestId('count')).toHaveText('2');
+    await expect(page.getByTestId('title')).toHaveText('TITLE_V1');
+
+    // 다시 실행된 App 이 쓰는 컴포넌트를 고친다. 이름이 하나 늘어도 다음 저장이 깨지지 않는다.
+    const title = TITLE_V1.replace('TITLE_V1', 'TITLE_V2');
+    writeFileSync(join(dir, 'src/Title.tsx'), 'export const Other = () => null;\n' + title);
+    await expect(page.getByTestId('title')).toHaveText('TITLE_V2', { timeout: 15000 });
+    writeFileSync(join(dir, 'src/App.tsx'), APP_V1.replace('COUNTER_V1', 'COUNTER_V3'));
+    await expect(page.getByTestId('ver')).toHaveText('COUNTER_V3', { timeout: 15000 });
+    await expect(page.getByTestId('title')).toHaveText('TITLE_V2');
     expect(await page.evaluate(() => (window as { __rfMarker?: string }).__rfMarker)).toBe(
       'KEEP_ME',
     );

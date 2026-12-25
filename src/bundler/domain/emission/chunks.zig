@@ -3791,7 +3791,10 @@ fn emitChunksWithoutFacades(
 
                 const is_entry = if (entry_mod_idx) |ei| mi == ei else false;
                 const module_result = &module_results[batch_pos];
-                const raw_code = module_result.code orelse continue;
+                const emitted_code = module_result.code orelse continue;
+                const published_code = try parent.allocPublishedTdz(allocator, linker, options, m, emitted_code);
+                defer if (published_code) |text| allocator.free(text);
+                const raw_code = published_code orelse emitted_code;
                 if (module_result.native_self_import) {
                     if (physical_imports_by_chunk.contains(ci)) return error.InvalidDefaultNameProducer;
                     var physical: PhysicalChunkImports = .{};
@@ -3874,7 +3877,11 @@ fn emitChunksWithoutFacades(
                 // 레지스트리 부트스트랩/클라이언트 적용은 후속 PR. sourcemap 은 후속(PR 범위 축소).
                 if (collect_dev_codes) {
                     const mod_id = parent.makeModuleId(m.path, options.root_dir);
-                    const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, options.sourcemap.enable, hmr_runtime_names);
+                    var update_imports: parent.UpdateImports = .{};
+                    defer update_imports.deinit(allocator);
+                    const imports = try update_imports.declare(allocator, linker, m, code, hmr_runtime_names);
+                    defer allocator.free(imports);
+                    const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_runtime_names);
                     errdefer allocator.free(hmr_code);
                     const id_dup = try allocator.dupe(u8, mod_id);
                     errdefer allocator.free(id_dup);

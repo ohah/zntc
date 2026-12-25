@@ -29,6 +29,12 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
 ### D060. import.meta.hot: 모듈 래핑 dev 번들 방식 (A안 채택)
 - dev 모드에서 각 모듈을 함수로 감싸고 레지스트리에 등록
 - 변경 시 해당 모듈 함수만 재실행 (full-reload 대신)
+- 갱신 코드는 번들과 따로 평가되므로 번들의 변수를 볼 수 없다. 웹 번들은 module script이고,
+  React Native에서는 편집 뒤에 변수 번호가 달라진다. 그래서 dev 코드는 다른 모듈의 값을 레지스트리로만 읽는다.
+  - ES 모듈: 그 모듈의 exports 객체 (`(0,exports_x.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
+    `--splitting --lazy`에서는 `__zntc_modules["id"].exports`를 바로 읽는다.
+  - CommonJS 모듈: `__zntc_modules["id"].fn()`
+- 모듈이 다시 등록되면 예전 exports 객체의 getter가 새 객체로 이어진다. 먼저 실행된 코드도 새 값을 본다.
 - emitter에 dev 모드 추가, 프로덕션 빌드(scope hoisting)는 그대로 유지
 - B안(언번들 ESM, Vite 방식) 배제: dev/prod 동작 차이로 인한 버그 위험
 - C안(API 스텁 + full-reload) 배제: 실질적 가치 없음

@@ -64,6 +64,8 @@ pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../link
             const resolved = linker.getResolvedBinding(module.index.toU32(), binding.local_span) orelse continue;
             if (resolved.canonical.synthetic_member != null) continue;
             const provider = graph.getModule(resolved.canonical.module_index) orelse return error.InvalidLexicalInitializationRead;
+            // The getter of the exports object checks it.
+            if (linker.readsThroughDevExports(provider)) continue;
             const exported = provider.findExportBinding(resolved.canonical.export_name) orelse continue;
             const plan = (try ReadPlan.fromExport(provider, exported.*)) orelse continue;
             const local = try module.checkedSourceImportLocalSymbol(binding);
