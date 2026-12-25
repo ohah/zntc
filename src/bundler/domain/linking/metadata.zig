@@ -2623,6 +2623,8 @@ pub fn buildCrossModuleConstValuesProfiled(
     var const_values: std.AutoHashMapUnmanaged(u32, semantic_symbol.ConstValue) = .empty;
     errdefer const_values.deinit(self.allocator);
     if (m.import_bindings.len == 0) return const_values;
+    // An update replaces the file that exports the constant, and not this one.
+    if (self.useDevModuleRegistry()) return const_values;
     for (m.import_bindings) |ib| {
         // Namespace-holder P edges keep their graph-local provider witness
         // through tree-shaker output validation. Inlining the constant here

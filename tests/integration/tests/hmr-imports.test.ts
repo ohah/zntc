@@ -195,6 +195,23 @@ describe.each([
     expect(app.show()).toBe(shown('v2', 3));
   }, 30000);
 
+  test('constants of another file are not copied', async () => {
+    const config = (size: number, on: boolean, name: string) =>
+      `export const size = ${size}, on = ${on}, name = '${name}', none = null;`;
+    const files = {
+      'main.js': "import './screen';",
+      'config.js': config(1, false, 'a'),
+      'barrel.js': "export { size as passed } from './config';",
+      'screen.js': `import { size, on, name, none } from './config'; import { passed } from './barrel';
+        globalThis.show = () => [size, size + 1, on ? 'on' : 'off', name, none, passed].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('1 2 off a  1');
+    const saved = { accept: ['screen.js'] };
+    expect(await app.edit('config.js', config(5, true, 'b'), saved)).toEqual([]);
+    expect(app.show()).toBe('5 6 on b  5');
+  }, 30000);
+
   test('new names in one file do not get in the way of the next file', async () => {
     const files = {
       'main.js': "import './screen';",
