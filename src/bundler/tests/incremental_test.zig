@@ -4752,6 +4752,12 @@ test "an edit of an imported stylesheet does not start over" {
         },
         else => return error.UnexpectedFailure,
     }
+    // The import is resolved again, instead of reading a module that is gone.
+    try tmp.dir.deleteFile(std.testing.io, "inner.css");
+    var result = try ib.build(std.testing.io, .{ .changed_files = &changed, .changed_paths = &.{inner} });
+    defer result.deinit(allocator);
+    for (result.getDiagnostics()) |diagnostic| if (diagnostic.severity == .@"error") try std.testing.expectEqual(.unresolved_import, diagnostic.code);
+    for (result.css_module_paths) |path| try std.testing.expect(!std.mem.eql(u8, path, inner));
 }
 
 // React Native dev builds lower let/const, so reads across an import cycle are checked and

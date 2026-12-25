@@ -193,6 +193,14 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             return false;
         }
 
+        /// Imports of a deleted file have to be resolved again. They may find another one, or none.
+        fn inputRemoved(self: *const IncrementalBundler, io: std.Io, request: Request) bool {
+            for (request.changed_paths orelse return false) |path| {
+                _ = self.options.filesystem.statFile(io, path) catch |err| if (err == error.NotFound) return true;
+            }
+            return false;
+        }
+
         fn rememberAuxiliary(self: *IncrementalBundler, io: std.Io, paths: []const []const u8) !void {
             if (self.auxiliary.count() == paths.len) {
                 for (self.auxiliary.keys(), paths) |previous, path| {
@@ -230,7 +238,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 }
             }
             errdefer self.failed();
-            const cold = self.needs_full_rebuild or self.auxiliaryChanged(io, request);
+            const cold = self.needs_full_rebuild or self.auxiliaryChanged(io, request) or self.inputRemoved(io, request);
             const periodic = self.rebuild_reset_interval > 0 and self.rebuild_count >= self.rebuild_reset_interval;
             if (cold or periodic) {
                 if (self.resolve_cache != null) self.resetCompiler();
