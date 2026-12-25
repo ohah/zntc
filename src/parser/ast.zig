@@ -824,15 +824,15 @@ pub const Node = struct {
             };
         }
 
-        // ────────────────────────────────────────────────────
-        // comptime 전수 검증: 모든 Tag가 getLayout에 등록되어 있는지 확인.
-        // 태그를 추가하고 getLayout에 등록하지 않으면 컴파일 에러.
-        // ────────────────────────────────────────────────────
-        comptime {
-            for (std.enums.values(Tag)) |t| {
-                _ = getLayout(t);
-            }
-        }
+        /// `getLayout` of every tag. Each step of a walk over the tree looks here, up to three
+        /// times per child, so it has to be a load and not a switch over all tags.
+        const layouts = blk: {
+            @setEvalBranchQuota(10_000);
+            const tags = std.enums.values(Tag);
+            var table: [tags.len]Layout = undefined;
+            for (tags) |t| table[@backingInt(t)] = getLayout(t);
+            break :blk table;
+        };
 
         /// leaf 태그 중 **파서가** active variant 를 `string_ref`/`number_bytes`(8B)로 만들 수 있는
         /// 집합(직렬화 폭 8). 나머지 leaf 는 파서에서 `none`(4B)뿐이라 폭 4. (디스크 캐시는 transformer
@@ -872,7 +872,7 @@ pub const Node = struct {
 
         /// 태그의 데이터 레이아웃 종류를 반환한다.
         pub fn dataKind(tag: Tag) DataKind {
-            return getLayout(tag).kind;
+            return layouts[@backingInt(tag)].kind;
         }
 
         /// 이 태그의 active `Data` variant 가 실제로 의미를 갖는 바이트 폭.
@@ -890,7 +890,7 @@ pub const Node = struct {
         ///   list   : start(4)+len(4) = 8
         ///   extra  : u32 인덱스 = 4
         pub fn dataWidth(tag: Tag) usize {
-            const layout = getLayout(tag);
+            const layout = &layouts[@backingInt(tag)];
             return switch (layout.kind) {
                 .leaf => layout.leaf_width,
                 .unary, .list => 8,
@@ -902,21 +902,21 @@ pub const Node = struct {
         /// Exact runtime extra payload width, independent of allocation order.
         /// TS enums use five words (including runtime_prelude); Flow enums use four.
         pub fn runtimeExtraWords(tag: Tag) ?u8 {
-            const words = getLayout(tag).extra_words;
+            const words = layouts[@backingInt(tag)].extra_words;
             return if (words == 0) null else words;
         }
 
         /// extra 노드의 NodeIndex 자식 필드 오프셋을 반환한다.
         /// extra가 아닌 노드는 빈 배열 반환.
         pub fn extraChildOffsets(tag: Tag) []const u8 {
-            return getLayout(tag).child_offsets;
+            return layouts[@backingInt(tag)].child_offsets;
         }
 
         /// extra 노드의 간접 NodeIndex 리스트 필드 오프셋을 반환한다.
         /// 각 항목은 {start_offset, len_offset} 쌍.
         /// extra_data[e + start]부터 len개의 NodeIndex가 자식 리스트.
         pub fn extraListOffsets(tag: Tag) []const [2]u8 {
-            return getLayout(tag).list_offsets;
+            return layouts[@backingInt(tag)].list_offsets;
         }
     };
 
