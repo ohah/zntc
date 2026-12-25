@@ -450,6 +450,10 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'sanctioned child-collection entry point for iterative worklists (#4123 PR-2c)',
   },
+  'src/transformer/parameter_environment.zig::collectBlockBindings': {
+    class: 'iterative_safe',
+    note: 'explicit worklist over one function; nested functions and class bodies are pruned',
+  },
   'src/bundler/domain/analysis/exports_reads.zig::run': {
     class: 'iterative_safe',
     note: 'the path from the statement to the current node is an explicit stack of child iterators; no recursion',
