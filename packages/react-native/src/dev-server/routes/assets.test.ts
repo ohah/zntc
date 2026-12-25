@@ -263,6 +263,7 @@ describe('handleAssetRequest', () => {
       'app.tsx',
       'photo.PNG',
       'server.key',
+      '.yarnrc.yml',
       'zntc.config.json',
     ]) {
       writeFileSync(join(dir, name), 'text');
@@ -286,6 +287,7 @@ describe('handleAssetRequest', () => {
     }
     expect(await status('/assets/icon.png', ['json'])).toBe(404);
     expect(await status('/assets/server.key', ['key'])).toBe(404);
+    expect(await status('/assets/.yarnrc.yml', ['yml'])).toBe(404);
     expect(await status('/assets/zntc.config.json', ['json'])).toBe(404);
   });
 

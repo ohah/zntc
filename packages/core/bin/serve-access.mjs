@@ -140,27 +140,12 @@ export function restAfter(path, prefix) {
 }
 
 /**
- * Whether a path leads to something that must stay on this machine: environment files,
- * keys and certificates, the settings of package managers, which can hold access tokens,
- * the repository and the configuration of zntc.
- */
-export function isPrivatePath(path) {
-  // Windows also opens a file as `name:stream`, and ignores dots and spaces at its end.
-  return path
-    .split(/[/\\:]/)
-    .map((segment) => segment.replace(/[. ]+$/, ''))
-    .some((name) =>
-      /^\.(?:env|envrc|git|npmrc|yarnrc\.yml)$|^(?:\.env|zntc\.config|zntc\.workspace)\.|\.(?:pem|key|crt)$/i.test(
-        name,
-      ),
-    );
-}
-
-/**
  * Whether a server for `root` may give out the existing `file`, which was requested as
  * `path`. A link cannot hide what it leads to.
+ *
+ * @param {(path: string) => boolean} isPrivatePath The rule of `src/private-path.ts`.
  */
-export function isSharedFile(root, file, path) {
+export function isSharedFile(root, file, path, isPrivatePath) {
   // Unlike the default, the native variant also returns the case a name has on disk.
   const base = realpathSync.native(root);
   const real = realpathSync.native(file);

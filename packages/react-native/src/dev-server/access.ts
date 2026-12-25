@@ -13,17 +13,3 @@ export function isForeignOrigin(origin: string | undefined, ownHost: string): bo
   if (protocol !== 'http:' && protocol !== 'https:') return true;
   return !['localhost', '127.0.0.1', '[::1]', ownHost].includes(hostname);
 }
-
-/**
- * Whether a path leads to something that must stay on this machine, even with a registered
- * extension. `packages/core/bin/serve-access.mjs` holds the same list for web apps.
- */
-export function isPrivatePath(path: string): boolean {
-  // Windows also opens a file as `name:stream`, and ignores dots and spaces at its end.
-  return path
-    .split(/[/\\:]/)
-    .map((segment) => segment.replace(/[. ]+$/, ''))
-    .some((name) =>
-      /^\.env$|^\.git$|^(?:\.env|zntc\.config|zntc\.workspace)\.|\.(?:pem|key|crt)$/i.test(name),
-    );
-}

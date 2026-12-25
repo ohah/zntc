@@ -30,7 +30,6 @@ import { applyColorPreference, printZntcBanner } from './banner.mjs';
 import {
   corsHeaders,
   decodePath,
-  isPrivatePath,
   isSharedFile,
   PRIVATE_FILE,
   refuseRequest,
@@ -73,6 +72,7 @@ const {
   buildInputs,
   buildSync,
   watch,
+  isPrivatePath,
   envToDefine,
   filterWorkspaces,
   findConfigPath,
@@ -2398,7 +2398,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       filePath = fallbackPath;
     }
 
-    if (!isSharedFile(serveDir, filePath, pathname)) return forbidden;
+    if (!isSharedFile(serveDir, filePath, pathname, isPrivatePath)) return forbidden;
     const ext = extname(filePath);
     const type = mimeTypes[ext] || 'application/octet-stream';
     const body = readFileSync(filePath);

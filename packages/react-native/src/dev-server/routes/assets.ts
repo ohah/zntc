@@ -9,9 +9,10 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, extname, relative, resolve, sep } from 'node:path';
 
+import { isPrivatePath } from '@zntc/core';
+
 import { normalizeExt } from '../../plugins/internal.ts';
 import { DEFAULT_ASSET_EXTS } from '../../preset.ts';
-import { isPrivatePath } from '../access.ts';
 import { sendText } from '../http-utils.ts';
 
 export function isAssetRoute(pathname: string): boolean {

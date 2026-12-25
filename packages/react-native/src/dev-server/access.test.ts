@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { isForeignOrigin, isPrivatePath } from './access.ts';
+import { isForeignOrigin } from './access.ts';
 
 describe('isForeignOrigin', () => {
   test('apps, tools of this machine and the DevTools may use the server', () => {
@@ -32,21 +32,4 @@ describe('isForeignOrigin', () => {
     // Listening on every interface is not a name.
     expect(isForeignOrigin('https://evil.example', '')).toBe(true);
   });
-});
-
-test('isPrivatePath looks at every part of the path', () => {
-  for (const path of [
-    '.env',
-    'a/.ENV.local.png',
-    '.env. .',
-    '.git/x.png',
-    'x/Server.Key',
-    'a.pem',
-    'zntc.config.json',
-  ]) {
-    expect(isPrivatePath(path)).toBe(true);
-  }
-  for (const path of ['', 'env.png', '.environment', '.gitignore', '.github/x.png', 'keys/a.png']) {
-    expect(isPrivatePath(path)).toBe(false);
-  }
 });

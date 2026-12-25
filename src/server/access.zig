@@ -136,7 +136,8 @@ fn isAddress(name: []const u8) bool {
 
 /// Whether a path leads to something that must stay on this machine: environment files,
 /// keys and certificates, the settings of package managers, which can hold access tokens,
-/// the repository and the configuration of zntc.
+/// the repository and the configuration of zntc. The servers written in JavaScript take the
+/// list of `packages/core/src/private-path.ts`.
 pub fn isPrivate(path: []const u8) bool {
     // Windows also opens a file as `name:stream`.
     var segments = std.mem.tokenizeAny(u8, path, "/\\:");

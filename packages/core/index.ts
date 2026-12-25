@@ -441,6 +441,7 @@ export function envToDefine(
 
 export { describeError, eventErrors, formatError, formatErrors } from './src/build-errors.ts';
 export type { BuildErrorLike, BuildOutcomeLike, ErrorPlace } from './src/build-errors.ts';
+export { isPrivatePath } from './src/private-path.ts';
 export { KNOWN_CONFIG_KEYS, suggestKey, warnUnknownKeys } from './src/typo-suggest.ts';
 export {
   defineWorkspace,
