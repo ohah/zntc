@@ -673,6 +673,16 @@ fn nestedNamespace(self: *const Linker, emitter: u32, pair: NsExportPair) ?u32 {
     return target;
 }
 
+/// The name under which the preserved file of `importer` imports the namespace that `source`
+/// exports as `pair`. The importer has no other variable for it.
+pub fn importedNamespace(self: *const Linker, importer: u32, source: u32, pair: NsExportPair) ?[]const u8 {
+    if (!self.graph.preserve_modules or pair.ns_target_mod == null) return null;
+    const canonical = self.resolveExportChain(@fromBackingInt(source), pair.exported, 0) orelse return null;
+    if (canonical.module_index.toU32() == importer) return null;
+    const target = self.getConsumerImportTarget(canonical.module_index.toU32(), canonical.export_name) orelse return null;
+    return target.text;
+}
+
 /// Caller holds ns_cache_mutex and has checked the exact target cache miss.
 /// Ownership moves only on success; the caller retains the name on error.
 fn publishSharedNamespace(self: *Linker, target: u32, name: []const u8) WrapperNameError!void {
@@ -1327,11 +1337,17 @@ pub fn buildInlineObjectStr(
         if (!first) try buf.appendSlice(self.allocator, list_sep);
         first = false;
         const needs_quote = needsPropertyQuoteForExport(exp.exported);
-        if (nestedNamespace(self, emitter_mod_idx, exp)) |nested| {
+        const variable = if (importedNamespace(self, emitter_mod_idx, target_mod_idx, exp)) |name|
+            name
+        else if (nestedNamespace(self, emitter_mod_idx, exp)) |nested|
+            try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)))
+        else
+            null;
+        if (variable) |name| {
             try buf.appendSlice(self.allocator, "get ");
             try appendNamespaceKey(self.allocator, &buf, exp.exported, needs_quote, false);
             try buf.appendSlice(self.allocator, get_open);
-            try buf.appendSlice(self.allocator, try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested))));
+            try buf.appendSlice(self.allocator, name);
             try buf.appendSlice(self.allocator, get_close);
             continue;
         }
