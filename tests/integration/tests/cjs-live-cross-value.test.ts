@@ -149,7 +149,7 @@ describe('CJS live cross-chunk values (#4819)', () => {
             expect(native.status, native.stderr).toBe(0);
             const output = join(fixture.dir, split ? 'dist/entry.js' : 'output.cjs');
             const args = ['--bundle', 'entry.mjs', '--platform=react-native', '--format=cjs'];
-            if (split) args.push('second.mjs', '--splitting', '--outdir', 'dist');
+            if (split) args.push('second.mjs', '--preserve-modules', '--outdir', 'dist');
             else args.push('-o', output);
             if (minify) args.push('--minify-syntax', '--minify-identifiers');
             const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });
@@ -185,10 +185,11 @@ describe('ESM wrapper edge negative controls', () => {
             'entry.mjs',
             'second.mjs',
             '--format=cjs',
-            '--splitting',
             '--outdir',
             'dist',
-            wrapped ? '--platform=react-native' : '--platform=node',
+            ...(wrapped
+              ? ['--platform=react-native', '--preserve-modules']
+              : ['--platform=node', '--splitting']),
           ];
           if (minify) args.push('--minify-syntax', '--minify-identifiers');
           const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });
@@ -217,7 +218,8 @@ describe('ESM wrapper edge negative controls', () => {
 describe('CJS generated imports honor ES5 binding syntax', () => {
   for (const cjs of [false, true]) {
     for (const rn of [false, true]) {
-      for (const preserve of [false, true]) {
+      // React Native 는 파일 하나만 불러오므로 나누지 못한다.
+      for (const preserve of rn ? [true] : [false, true]) {
         for (const minify of [false, true]) {
           test(`cjs=${cjs}, rn=${rn}, preserve=${preserve}, minify=${minify}`, async () => {
             const dependency = cjs ? 'dep.cjs' : 'dep.mjs';
@@ -305,8 +307,9 @@ describe('CJS live namespace instantiation across real chunk cycles', () => {
               'import {left} from "./left.mjs";import {events} from "./trace.mjs";events.push("right body");' +
               (earlyCall ? 'events.push(left());' : '') +
               'export function readRight(){return left()+"right";}',
+            // `require()` 로도 읽으므로 두 파일은 감싸진다.
             'entry.mjs':
-              'import {read} from "./left.mjs";import {events} from "./trace.mjs";console.log(JSON.stringify([read(),events]));',
+              'import {read} from "./left.mjs";import {events} from "./trace.mjs";console.log(JSON.stringify([read(),events]));globalThis.later=()=>require("./left.mjs");',
             'second.mjs': 'import {readRight} from "./right.mjs";console.log(readRight());',
             'zntc.config.json': JSON.stringify({
               manualChunks: [
@@ -324,7 +327,7 @@ describe('CJS live namespace instantiation across real chunk cycles', () => {
               '--bundle',
               'entry.mjs',
               'second.mjs',
-              '--platform=react-native',
+              '--platform=node',
               '--format=cjs',
               '--splitting',
               '--outdir',
@@ -384,7 +387,7 @@ describe('binding-less wrapper record callers retain exact handles', () => {
                   ? 'output.cjs'
                   : 'output.mjs';
               const args = ['--bundle', entry, '--platform=react-native', `--format=${format}`];
-              if (split) args.push(second, '--splitting', '--outdir', 'dist');
+              if (split) args.push(second, '--preserve-modules', '--outdir', 'dist');
               else args.push('-o', output);
               if (minify) args.push('--minify-syntax', '--minify-identifiers');
               const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });
@@ -433,7 +436,7 @@ describe('wrapped re-export namespace getter uses actual owner', () => {
             'second.mjs',
             '--platform=react-native',
             `--format=${format}`,
-            '--splitting',
+            '--preserve-modules',
             '--outdir',
             'dist',
           ];
@@ -475,7 +478,7 @@ describe('raw CJS require wrapper prefix honors ES5 syntax', () => {
             `--platform=${platform}`,
             '--format=cjs',
             '--target=es5',
-            '--splitting',
+            platform === 'node' ? '--splitting' : '--preserve-modules',
             '--outdir',
             'dist',
           ];

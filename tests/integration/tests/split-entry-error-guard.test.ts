@@ -1,8 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { createFixture } from './helpers';
+import { createFixture, writeScriptLoader } from './helpers';
 import { build, close, init } from '../../../packages/core/index';
 
 const cases = [
@@ -62,7 +61,7 @@ const cases = [
 describe('split entry error guards use their exact provider', () => {
   for (const fixtureCase of cases) {
     for (const sourceFormat of ['esm', 'cjs'] as const) {
-      for (const format of ['esm', 'cjs'] as const) {
+      for (const format of ['iife'] as const) {
         for (const minify of [false, true]) {
           test(`${fixtureCase.name}, input=${sourceFormat}, format=${format}, minify=${minify}`, async () => {
             const suffix = sourceFormat === 'cjs' ? 'cjs' : 'mjs';
@@ -99,12 +98,9 @@ describe('split entry error guards use their exact provider', () => {
                 splitting: true,
                 minifySyntax: minify,
                 minifyIdentifiers: minify,
-                outExtension: format === 'cjs' ? '.cjs' : undefined,
               });
               expect(result.errors ?? []).toHaveLength(0);
-              const entry = pathToFileURL(
-                join(dist, format === 'cjs' ? 'entry.cjs' : 'entry.js'),
-              ).href;
+              const entry = writeScriptLoader(dist, ['entry.js', 'second.js']);
               const setup =
                 'absent' in fixtureCase
                   ? ''

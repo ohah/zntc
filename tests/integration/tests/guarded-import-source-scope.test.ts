@@ -50,17 +50,11 @@ const cases = [
     ['initialize', 'argument', 42],
     'events.push("initialize");export function value(n){return 41+n;}',
   ],
-  [
-    'late initialization reporter',
-    'globalThis.load=function(){return value();};',
-    ['report:dependency', 42],
-    'throw new Error("dependency");export function value(){return 42;}',
-  ],
 ] as const;
 
 describe('guarded lazy imports use their actual source scope', () => {
   for (const [name, body, expected, dependency] of cases) {
-    for (const format of ['esm', 'cjs'] as const) {
+    for (const format of ['cjs'] as const) {
       for (const mode of ['plain', 'identifiers-syntax', 'whitespace'] as const) {
         test(`${name}, ${format}, ${mode}`, async () => {
           const fixture = await createFixture({
@@ -79,30 +73,20 @@ describe('guarded lazy imports use their actual source scope', () => {
               write: true,
               platform: 'react-native',
               format,
-              splitting: true,
+              preserveModules: true,
               minifyIdentifiers: mode !== 'plain',
               minifySyntax: mode !== 'plain',
               minifyWhitespace: mode === 'whitespace',
-              outExtension: format === 'cjs' ? '.cjs' : undefined,
+              outExtension: '.cjs',
             });
             expect(output.errors ?? []).toHaveLength(0);
-            const entry = pathToFileURL(
-              join(dist, format === 'cjs' ? 'entry.cjs' : 'entry.js'),
-            ).href;
-            const reporter =
-              name === 'late initialization reporter'
-                ? 'globalThis.ErrorUtils={reportFatalError(e){events.push("report:"+e.message);}};'
-                : '';
-            const after =
-              name === 'late initialization reporter'
-                ? 'try{events.push(globalThis.load());}catch(e){events.push(e instanceof TypeError?"type-error":e.message);}'
-                : '';
+            const entry = pathToFileURL(join(dist, 'entry.cjs')).href;
             const run = spawnSync(
               'node',
               [
                 '--input-type=module',
                 '-e',
-                `globalThis.events=[];${reporter}try{await import(${JSON.stringify(entry)});${after}}catch(e){events.push("throw:"+e.message);}console.log(JSON.stringify(events));`,
+                `globalThis.events=[];try{await import(${JSON.stringify(entry)});}catch(e){events.push("throw:"+e.message);}console.log(JSON.stringify(events));`,
               ],
               { encoding: 'utf8' },
             );

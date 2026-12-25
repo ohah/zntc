@@ -20,7 +20,7 @@ const defaults = [
 
 describe('guarded source default facades retain executable source behavior', () => {
   for (const [name, value] of defaults) {
-    for (const format of ['esm', 'cjs'] as const) {
+    for (const format of ['cjs'] as const) {
       for (const mode of ['plain', 'identifiers-syntax', 'whitespace'] as const) {
         test(`${name}, ${format}, ${mode}`, async () => {
           const helper = name === 'helper initialization';
@@ -39,17 +39,15 @@ describe('guarded source default facades retain executable source behavior', () 
               outdir: dist,
               write: true,
               platform: 'react-native',
-              splitting: true,
+              preserveModules: true,
               format,
               minifyIdentifiers: mode !== 'plain',
               minifySyntax: mode !== 'plain',
               minifyWhitespace: mode === 'whitespace',
-              outExtension: format === 'cjs' ? '.cjs' : undefined,
+              outExtension: '.cjs',
             });
             expect(result.errors ?? []).toHaveLength(0);
-            const entry = pathToFileURL(
-              join(dist, format === 'cjs' ? 'entry.cjs' : 'entry.js'),
-            ).href;
+            const entry = pathToFileURL(join(dist, 'entry.cjs')).href;
             const execution = spawnSync(
               'node',
               [

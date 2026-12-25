@@ -69,7 +69,9 @@ describe('runtime helper variant dependencies (#4819)', () => {
             try {
               const output = join(fixture.dir, split ? 'dist/entry.js' : 'output.mjs');
               const args = ['--bundle', 'entry.mjs', '--format=esm', target];
-              if (split) args.push('second.mjs', '--splitting', '--outdir', 'dist');
+              const several =
+                target === '--platform=react-native' ? '--preserve-modules' : '--splitting';
+              if (split) args.push('second.mjs', several, '--outdir', 'dist');
               else args.push('-o', output);
               if (minify) args.push('--minify-syntax', '--minify-identifiers');
               const result = spawnSync(ZNTC_BIN, args, {
@@ -172,7 +174,9 @@ describe('commonjs virtual module exposes only its real factory', () => {
           try {
             const output = split ? 'dist/entry.js' : 'output.mjs';
             const args = ['--bundle', 'entry.mjs', '--format=esm', target];
-            if (split) args.push('second.mjs', '--splitting', '--outdir', 'dist');
+            const several =
+              target === '--platform=react-native' ? '--preserve-modules' : '--splitting';
+            if (split) args.push('second.mjs', several, '--outdir', 'dist');
             else args.push('-o', output);
             if (minify) args.push('--minify-syntax', '--minify-identifiers');
             const build = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });

@@ -24,7 +24,7 @@ ZNTC exposes options through four public surfaces. Use this matrix to catch docu
 | Source maps (`sourcemapMode`, `sourcesContent`, `sourceRoot`) | ✅ | ✅ | ✅ | ✅ | RN sourcemap output flags are covered by the RN CLI docs |
 | Resolver (`external`, `alias`, `fallback`, `conditions`) | ✅ | ✅ | ✅ | ❌ | array/RegExp alias requires async `build()` / `watch()` |
 | Loader / asset names / public path | ✅ | ✅ | ✅ | ❌ | separate from app-mode HTML/CSS asset rewriting |
-| Code splitting / preserve modules | ✅ | ✅ | ✅ | ❌ | `splitting` requires `outdir` |
+| Code splitting / preserve modules | ✅ | ✅ | ✅ | ❌ | `splitting` requires `outdir`. On `react-native` it works only with `format: "iife"` ([React Native guide](/zntc/en/guides/react-native/)) |
 | `manualChunks` | ❌ | ✅ | ✅ | ❌ | function form requires `zntc.config.{ts,js}` or JS API |
 | `metafile` / `analyze` | ✅ | ✅ | partial | ❌ | `metafile` is config-capable; `analyze` is CLI/API-oriented. Inspect `meta.json` at [/analyze/](/zntc/analyze/) |
 | Watch / serve / dev server | ✅ | ✅ | ✅ | ❌ | `watch()` exposes rich events and lazy sourcemap APIs |

@@ -24,7 +24,7 @@ ZNTC 옵션은 네 개의 surface로 노출됩니다. 새 기능을 추가하거
 | source map (`sourcemapMode`, `sourcesContent`, `sourceRoot`) | ✅ | ✅ | ✅ | ✅ | RN sourcemap 출력 옵션은 RN CLI 문서 참고 |
 | resolver (`external`, `alias`, `fallback`, `conditions`) | ✅ | ✅ | ✅ | ❌ | array/RegExp alias는 async `build()`/`watch()`만 |
 | loader / asset names / public path | ✅ | ✅ | ✅ | ❌ | app mode의 HTML/CSS asset rewrite와 별도 |
-| code splitting / preserve modules | ✅ | ✅ | ✅ | ❌ | `splitting`은 `outdir` 필요 |
+| code splitting / preserve modules | ✅ | ✅ | ✅ | ❌ | `splitting`은 `outdir` 필요. `react-native`에서는 `format: "iife"`일 때만 됩니다([React Native 가이드](/zntc/guides/react-native/)) |
 | `manualChunks` | ❌ | ✅ | ✅ | ❌ | 함수형은 `zntc.config.{ts,js}` 또는 JS API 전용 |
 | `metafile` / `analyze` | ✅ | ✅ | 부분 | ❌ | `metafile`은 config 가능, `analyze`는 CLI/API 중심. `meta.json`은 [/analyze/](/zntc/analyze/)에서 확인 가능 |
 | watch / serve / dev server | ✅ | ✅ | ✅ | ❌ | `watch()`는 rich event payload와 lazy sourcemap API 제공 |

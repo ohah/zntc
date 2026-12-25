@@ -1181,6 +1181,10 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
         opts.module_format = named_format orelse opts.module_format;
         opts.bundle_format = lib.bundler.defaultFormat(bundle_platform, opts.splitting, opts.preserve_modules, output_name);
     }
+    if (opts.is_bundle) if (lib.bundler.splittingConflict(bundle_platform, opts.bundle_format, opts.splitting, opts.preserve_modules, opts.dev)) |message| {
+        try stderr.print("zntc: {s}\n", .{message});
+        std.process.exit(1);
+    };
 
     // #2209/#4595: single-file output 모드에서 dynamic import 는 인라인만이 유일한 처리다
     // (청크로 분리할 chunk graph 가 없다). 자동 승격 자체는 **Bundler.init(bundler.zig

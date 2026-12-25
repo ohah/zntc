@@ -94,6 +94,16 @@ fn reportFormatConflicts(graph: *ModuleGraph, options: anytype) !void {
     });
 }
 
+/// What is wrong with a split build for this platform and format, or null. React Native loads one
+/// file, and Hermes cannot run `import` and `export`. The formats that register their chunks work
+/// for an app that loads further files itself. A dev build is one file even with splitting.
+pub fn splittingConflict(platform: Platform, format: EmitOptions.Format, code_splitting: bool, preserve_modules: bool, dev_mode: bool) ?[:0]const u8 {
+    if (platform != .react_native or !code_splitting or preserve_modules or dev_mode or format.isWrappedFormat()) return null;
+    return "splitting does not work with platform react-native: React Native loads one file. " ++
+        "Leave splitting out; import() works without it, the module is in the bundle and runs when import() is called. " ++
+        "An app that loads further files itself can use splitting with format iife and set globalThis.__zntc_load_chunk to a function that loads a file by name and returns a promise.";
+}
+
 /// RN 프리셋에서 asset_registry 미지정 시 사용할 기본 AssetRegistry 모듈 경로.
 /// 설치된 버전에 맞는 실제 경로는 자산을 읽을 때 정한다 (`loaders.assetRegistryPath`).
 pub const RN_DEFAULT_ASSET_REGISTRY: []const u8 = @import("../domain/graph/assets.zig").default_asset_registry;

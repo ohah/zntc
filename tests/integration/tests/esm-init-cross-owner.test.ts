@@ -100,7 +100,7 @@ describe('ESM initializer graph owners across chunks (#4819)', () => {
             expect(native.status, native.stderr).toBe(0);
             const output = join(fixture.dir, split ? 'dist/entry.js' : 'output.mjs');
             const args = ['--bundle', 'entry.mjs', '--platform=react-native', '--format=esm'];
-            if (split) args.push('second.mjs', '--splitting', '--outdir', 'dist');
+            if (split) args.push('second.mjs', '--preserve-modules', '--outdir', 'dist');
             else args.push('-o', output);
             if (minify) args.push('--minify-syntax', '--minify-identifiers');
             const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });
@@ -136,10 +136,11 @@ describe('ESM wrapper edge negative controls', () => {
             'entry.mjs',
             'second.mjs',
             '--format=esm',
-            '--splitting',
             '--outdir',
             'dist',
-            wrapped ? '--platform=react-native' : '--platform=node',
+            ...(wrapped
+              ? ['--platform=react-native', '--preserve-modules']
+              : ['--platform=node', '--splitting']),
           ];
           if (minify) args.push('--minify-syntax', '--minify-identifiers');
           const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });

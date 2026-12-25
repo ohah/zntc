@@ -103,6 +103,17 @@ MF는 마이크로프론트엔드 = 마이크로서비스의 프론트판이다.
 
 stock RN/Metro: `import()`는 네트워크 청크를 안 만들고 단일 번들에 인라인. RN엔 `<script>`·URL `import()` 없음, Hermes는 문자열 `eval` 차단. → "청크 분할 → 네트워크 다운 → 실행"은 **로더 교체로만 가능**하며 그 일부는 *반드시 네이티브*다.
 
+#### 2026-12-26 에 확인한 것 (React Native 0.85.1)
+
+코드 분할(`--splitting`)을 React Native 에서 쓰려면 무엇이 없는지 찾아본 결과다. 연합이 아니어도 같은 것이 필요하다.
+
+- **파일을 실행하는 자리는 이미 있다.** `ReactInstance::registerSegment(id, path)` 가 디스크의 파일을 읽어 실행 중인 엔진에서 실행한다. iOS 는 `RCTHost` 의 `registerSegmentWithId:path:`, Android 는 `ReactContext.registerSegment` / `ReactHostImpl.registerSegment`(internal) 로 부른다.
+- **JavaScript 에서 부를 길이 없다.** `setUpSegmentFetcher.js` 가 `global.__fetchSegment` 를 만들지만, 그것이 부르는 `NativeSegmentFetcher` 는 명세만 있고 네이티브 구현이 없다. TurboModule 하나를 만들어야 한다.
+- `globalEvalWithSourceUrl` 은 개발 모드에서 소스를 실행하는 데 쓴다(`loadBundleFromServer.js`). 릴리스의 Hermes 에는 컴파일러가 없는 것으로 알려져 있다(직접 확인하지는 않았다).
+- **파일 하나만 아는 자리가 네 곳이다**: `react-native bundle` 명령, 개발 서버의 `/index.bundle`, `--hermes-bytecode`, Xcode · Gradle 의 번들 단계.
+- 출력 형식은 `iife` 여야 한다. `esm` 청크는 `hermesc` 가 `'import' statement requires module mode` 로 거부한다. `iife` 청크는 컴파일되고, 앱이 `globalThis.__zntc_load_chunk` 를 정하면 그것으로 불러온다.
+- 그래서 지금은 React Native 에서 `splitting` 을 켜면 이유를 말하는 오류로 끝난다(`iife` 는 허용). 규칙은 `splittingConflict`(`src/bundler/application/build.zig`) 한 곳에 있다.
+
 ### 5.2 설계 척추: 네이티브는 최소, 페더레이션 로직은 JS
 
 | 레이어 | 언어 | 책임 | 안정성 |

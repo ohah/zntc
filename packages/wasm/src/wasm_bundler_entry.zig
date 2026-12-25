@@ -312,6 +312,10 @@ fn buildResult(
         .platform = .browser,
     };
     applyOptionsJson(arena_alloc, &options, options_json_ptr, options_json_len);
+    if (zntc_lib.bundler.splittingConflict(options.platform, options.format, options.code_splitting, options.preserve_modules, options.dev_mode)) |message| {
+        setLastError(message);
+        return 0;
+    }
 
     var bundler = Bundler.init(arena_alloc, options);
     const result = bundler.bundle(wasmIo()) catch |err| {

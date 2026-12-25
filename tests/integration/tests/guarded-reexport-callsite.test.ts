@@ -39,7 +39,6 @@ describe('guarded reexport initializers use real Scope0 caller edges', () => {
         const fixture = await createFixture({
           'package.json': '{"type":"module"}',
           'entry.mjs': `${body}export const marker=7;export{marker as publicAlias};globalThis.order.push('entry');`,
-          'second.mjs': 'import{value}from"./dep.mjs";globalThis.second=value;',
           'dep.mjs': 'export function value(){return 42;}',
           'other.mjs': `globalThis.order=[];globalThis.order.push('other');${provider}`,
         });
@@ -47,13 +46,12 @@ describe('guarded reexport initializers use real Scope0 caller edges', () => {
           await init();
           const dist = join(fixture.dir, 'dist');
           const result = await build({
-            entryPoints: [join(fixture.dir, 'entry.mjs'), join(fixture.dir, 'second.mjs')],
+            entryPoints: [join(fixture.dir, 'entry.mjs')],
             rootDir: fixture.dir,
-            outdir: dist,
+            outfile: join(dist, 'entry.js'),
             write: true,
             platform: 'react-native',
             format: 'esm',
-            splitting: true,
             minifyIdentifiers: mode !== 'plain',
             minifySyntax: mode !== 'plain',
             minifyWhitespace: mode === 'whitespace',

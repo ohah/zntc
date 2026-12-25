@@ -57,8 +57,6 @@ describe('names that come through several files', () => {
     ['--format=cjs', '--minify'],
     ['--format=esm', '--dev'],
     ['--format=cjs', react],
-    ['--format=esm', '--splitting', react],
-    ['--format=cjs', '--splitting', react],
     ['--format=esm', '--preserve-modules', react],
     ['--format=cjs', '--preserve-modules', react],
   ];

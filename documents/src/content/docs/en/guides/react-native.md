@@ -235,6 +235,20 @@ zntc --bundle index.js --platform=react-native --rn-platform=android -o bundle.j
 
 `.ios.*` / `.android.*` extension resolution kicks in once a sub-platform is specified.
 
+### `import()` and code splitting
+
+React Native loads one file. `import()` works as usual: the module is in the bundle and runs when `import()` is
+called for the first time.
+
+`--splitting` (`splitting: true`) ends with an error. React Native has nothing that loads the other files, and
+Hermes cannot run ES modules, which are the default output. An app with native code that loads files can split its
+bundle with `--format=iife --splitting`. The app is then responsible for this:
+
+- Run the shared chunks (`chunk-*.js`) before the entry file.
+- Set `globalThis.__zntc_load_chunk` in the entry file: a function that gets the name of a file, runs that file and
+  returns a promise that resolves afterwards.
+- Add the other files to the app. `react-native bundle`, the dev server and `--hermes-bytecode` handle one file only.
+
 ### Extension resolution order
 
 With `--rn-platform=ios`:

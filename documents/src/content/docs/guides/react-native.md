@@ -235,6 +235,20 @@ zntc --bundle index.js --platform=react-native --rn-platform=android -o bundle.j
 
 서브 플랫폼이 지정되면 `.ios.*` / `.android.*` extension resolution 이 활성화됩니다.
 
+### `import()` 와 코드 분할
+
+React Native 는 파일 하나만 불러옵니다. `import()` 는 그대로 쓸 수 있습니다. 대상 모듈은 번들 안에 들어가고,
+`import()` 를 부를 때 처음 실행됩니다.
+
+`--splitting` (`splitting: true`) 은 오류로 끝납니다. 나뉜 파일을 불러오는 기능이 React Native 에 없고, 기본
+출력인 ES 모듈은 Hermes 가 실행하지 못합니다. 앱이 파일을 직접 불러오는 네이티브 코드를 가지고 있으면
+`--format=iife --splitting` 으로 나눌 수 있습니다. 그때는 다음을 앱이 맡습니다.
+
+- 진입 파일보다 먼저 공유 청크(`chunk-*.js`)를 실행합니다.
+- 진입 파일에서 `globalThis.__zntc_load_chunk` 를 정합니다. 파일 이름을 받아 그 파일을 실행하고, 끝나면 이행되는
+  Promise 를 돌려주는 함수입니다.
+- `react-native bundle`, 개발 서버, `--hermes-bytecode` 는 파일 하나만 다루므로, 나머지 파일은 앱에 직접 넣습니다.
+
 ### 확장자 해석 순서
 
 `--rn-platform=ios` 시:

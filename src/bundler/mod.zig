@@ -93,6 +93,7 @@ pub const OutputExports = bundler_core.OutputExports;
 pub const BundleResult = bundler_core.BundleResult;
 pub const RN_BOOL_PRESET = bundler_core.RN_BOOL_PRESET;
 pub const defaultFormat = bundler_core.defaultFormat;
+pub const splittingConflict = bundler_core.splittingConflict;
 pub const RN_DEFAULT_ASSET_REGISTRY = bundler_core.RN_DEFAULT_ASSET_REGISTRY;
 pub const RN_DEFAULT_BLOCK_LIST = bundler_core.RN_DEFAULT_BLOCK_LIST;
 pub const Plugin = plugin.Plugin;

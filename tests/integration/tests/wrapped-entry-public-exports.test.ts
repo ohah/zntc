@@ -23,20 +23,18 @@ describe('wrapped ESM entry public exports keep their canonical local bindings',
         const fixture = await createFixture({
           'package.json': '{"type":"module"}',
           'entry.mjs': `import{value}from'./dep.mjs';${body}export const marker=7;export{marker as publicAlias};globalThis.entryValue=value;`,
-          'second.mjs': 'import{value}from"./dep.mjs";globalThis.second=value;',
           'dep.mjs': 'export function value(){return 42;}',
         });
         try {
           await init();
           const dist = join(fixture.dir, 'dist');
           const result = await build({
-            entryPoints: [join(fixture.dir, 'entry.mjs'), join(fixture.dir, 'second.mjs')],
+            entryPoints: [join(fixture.dir, 'entry.mjs')],
             rootDir: fixture.dir,
-            outdir: dist,
+            outfile: join(dist, 'entry.js'),
             write: true,
             platform: 'react-native',
             format: 'esm',
-            splitting: true,
             minifyIdentifiers: mode !== 'plain',
             minifySyntax: mode !== 'plain',
             minifyWhitespace: mode === 'whitespace',
@@ -85,20 +83,18 @@ describe('wrapped ESM entry identifier default expressions keep snapshot semanti
         const fixture = await createFixture({
           'package.json': '{"type":"module"}',
           'entry.mjs': scenario.entry,
-          'second.mjs': scenario.second,
           'dep.mjs': scenario.dependency,
         });
         try {
           await init();
           const dist = join(fixture.dir, 'dist');
           const result = await build({
-            entryPoints: [join(fixture.dir, 'entry.mjs'), join(fixture.dir, 'second.mjs')],
+            entryPoints: [join(fixture.dir, 'entry.mjs')],
             rootDir: fixture.dir,
-            outdir: dist,
+            outfile: join(dist, 'entry.js'),
             write: true,
             platform: 'react-native',
             format: 'esm',
-            splitting: true,
             minifyIdentifiers: mode !== 'plain',
             minifySyntax: mode !== 'plain',
             minifyWhitespace: mode === 'whitespace',
@@ -130,20 +126,18 @@ describe('wrapped ESM named default exports keep live binding semantics', () => 
         'package.json': '{"type":"module"}',
         'entry.mjs':
           "import{value}from'./dep.mjs';let state=value();export{state as default,state};state=value()+1;",
-        'second.mjs': "import{value}from'./dep.mjs';globalThis.second=value();",
         'dep.mjs': 'export function value(){return 42;}',
       });
       try {
         await init();
         const dist = join(fixture.dir, 'dist');
         const result = await build({
-          entryPoints: [join(fixture.dir, 'entry.mjs'), join(fixture.dir, 'second.mjs')],
+          entryPoints: [join(fixture.dir, 'entry.mjs')],
           rootDir: fixture.dir,
-          outdir: dist,
+          outfile: join(dist, 'entry.js'),
           write: true,
           platform: 'react-native',
           format: 'esm',
-          splitting: true,
           minifyIdentifiers: mode !== 'plain',
           minifySyntax: mode !== 'plain',
           minifyWhitespace: mode === 'whitespace',

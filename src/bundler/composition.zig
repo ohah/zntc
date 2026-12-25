@@ -22,6 +22,7 @@ pub const RnAssetMetadata = build.RnAssetMetadata;
 pub const ReactNativeBoolPreset = build.ReactNativeBoolPreset;
 pub const RN_BOOL_PRESET = build.RN_BOOL_PRESET;
 pub const defaultFormat = build.defaultFormat;
+pub const splittingConflict = build.splittingConflict;
 pub const RN_DEFAULT_ASSET_REGISTRY = build.RN_DEFAULT_ASSET_REGISTRY;
 pub const RN_DEFAULT_BLOCK_LIST = build.RN_DEFAULT_BLOCK_LIST;
 pub const OutputExports = build.OutputExports;

@@ -98,16 +98,10 @@ const cases = [
     'function run(__import_callsite_1){return value;}events.push(run(null)());',
     [42],
   ],
-  [
-    'late returned function',
-    'globalThis.load=function(__zntc_guarded){return value;};',
-    ['report:dependency', 42],
-    'throw new Error("dependency");export function value(){return 42;}',
-  ],
 ] as const;
 describe('guarded imported values retain evaluation order and receivers', () => {
   for (const [name, body, expected, dependency] of cases)
-    for (const format of ['esm', 'cjs'] as const)
+    for (const format of ['cjs'] as const)
       for (const mode of ['plain', 'identifiers-syntax', 'whitespace'] as const) {
         test(`${name}, ${format}, ${mode}`, async () => {
           const fixture = await createFixture({
@@ -126,27 +120,20 @@ describe('guarded imported values retain evaluation order and receivers', () => 
               write: true,
               platform: 'react-native',
               format,
-              splitting: true,
+              preserveModules: true,
               minifyIdentifiers: mode !== 'plain',
               minifySyntax: mode !== 'plain',
               minifyWhitespace: mode === 'whitespace',
-              outExtension: format === 'cjs' ? '.cjs' : undefined,
+              outExtension: '.cjs',
             });
             expect(result.errors ?? []).toHaveLength(0);
-            const entry = pathToFileURL(
-              join(dist, format === 'cjs' ? 'entry.cjs' : 'entry.js'),
-            ).href;
-            const late = name === 'late returned function';
-            const before = late
-              ? 'globalThis.ErrorUtils={reportFatalError(e){events.push("report:"+e.message);}};'
-              : '';
-            const after = late ? 'events.push(globalThis.load(null)());' : '';
+            const entry = pathToFileURL(join(dist, 'entry.cjs')).href;
             const execution = spawnSync(
               'node',
               [
                 '--input-type=module',
                 '-e',
-                `globalThis.events=[];${before}await import(${JSON.stringify(entry)});${after}console.log(JSON.stringify(events));`,
+                `globalThis.events=[];await import(${JSON.stringify(entry)});console.log(JSON.stringify(events));`,
               ],
               { encoding: 'utf8' },
             );

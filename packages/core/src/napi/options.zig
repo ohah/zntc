@@ -412,6 +412,16 @@ pub fn parseOptions(
     const platform = parsePlatform(env, opts_obj);
     const explicit_format = explicitFormat(env, opts_obj);
     const format = explicit_format orelse defaultFormat(env, opts_obj, platform);
+    if (bundler_mod.splittingConflict(
+        platform,
+        format,
+        getObjectBool(env, opts_obj, "splitting", false),
+        getObjectBool(env, opts_obj, "preserveModules", false),
+        getObjectBool(env, opts_obj, "devMode", false),
+    )) |message| {
+        _ = throwError(env, message);
+        return null;
+    }
 
     // #4438 디스크 캐시 (opt-in): cacheDir(경로) 우선, diskCache(bool)면 기본 node_modules/.cache/zntc.
     // bundler 가 이 경로로 내부 DiskModuleStore 를 생성/소유(disk_cache.init 이 root dupe — borrowed 안전).

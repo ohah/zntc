@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const PROJECT_ROOT = resolve(import.meta.dir, '../../..');
 export const ZNTC_BIN = join(PROJECT_ROOT, 'zig-out/bin/zntc');
@@ -710,6 +711,21 @@ export async function undeclaredNames(dir: string): Promise<string[]> {
 }
 
 // ─── 출력 배치 × 형식 실행 헬퍼 ───
+
+/** 나뉜 IIFE 출력 `out` 을 앱처럼 불러오는 모듈을 쓰고 그 URL 을 돌려준다: 다른 엔트리를 뺀 청크를 먼저 실행하고
+ *  `entries[0]` 을 마지막에 실행한다. */
+export function writeScriptLoader(out: string, entries: string[]): string {
+  const file = join(out, '__load.mjs');
+  writeFileSync(
+    file,
+    `import { readFileSync, readdirSync } from 'node:fs'; import vm from 'node:vm';
+const dir = import.meta.dirname + '/', entries = ${JSON.stringify(entries)};
+const run = (name) => vm.runInThisContext(readFileSync(dir + name, 'utf8'), { filename: dir + name });
+for (const name of readdirSync(dir)) if (name.endsWith('.js') && !entries.includes(name)) run(name);
+run(entries[0]);`,
+  );
+  return pathToFileURL(file).href;
+}
 
 export type OutputLayout = 'single' | 'splitting' | 'preserve-modules';
 export type OutputFormat = 'esm' | 'cjs' | 'iife' | 'umd';

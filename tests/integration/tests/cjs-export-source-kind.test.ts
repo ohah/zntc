@@ -62,7 +62,9 @@ describe('CJS export source kind follows exact lexical references', () => {
               expect(native.status, native.stderr).toBe(0);
               const args = ['--bundle', 'entry.mjs', '--format=esm', target];
               const output = split ? 'dist/entry.js' : 'output.mjs';
-              if (split) args.push('second.mjs', '--splitting', '--outdir', 'dist');
+              const several =
+                target === '--platform=react-native' ? '--preserve-modules' : '--splitting';
+              if (split) args.push('second.mjs', several, '--outdir', 'dist');
               else args.push('-o', output);
               if (minify) args.push('--minify-syntax', '--minify-identifiers');
               const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });
@@ -103,7 +105,7 @@ describe('actual CJS export writes retain their host wrapper', () => {
             expect(native.status, native.stderr).toBe(0);
             const args = ['--bundle', 'entry.cjs', '--format=cjs', '--platform=react-native'];
             const output = split ? 'dist/entry.js' : 'output.cjs';
-            if (split) args.push('second.cjs', '--splitting', '--outdir', 'dist');
+            if (split) args.push('second.cjs', '--preserve-modules', '--outdir', 'dist');
             else args.push('-o', output);
             if (minify) args.push('--minify-syntax', '--minify-identifiers');
             const built = spawnSync(ZNTC_BIN, args, { cwd: fixture.dir, encoding: 'utf8' });

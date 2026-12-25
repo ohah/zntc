@@ -1080,6 +1080,11 @@ async function runRnBundle(opts, config) {
   // RN CLI 호환 — `--bundle-output X` 가 `--outfile X` 와 동일 의미. 양쪽 다 받되
   // 명시 우선순위: --outfile > --bundle-output. 둘 다 미지정 시 in-memory.
   const outfile = opts.outfile ?? opts.bundleOutput;
+  // 파일이 여러 개인 출력. React Native 에서 나눌 수 있는 형식인지는 네이티브가 정한다.
+  const severalFiles = Boolean(opts.splitting || opts.preserveModules) && !opts.devMode;
+  if (severalFiles && opts.hermesBytecode) {
+    throw new Error('--hermes-bytecode compiles one file, not a build with --splitting');
+  }
 
   // `--sourcemap-output` 또는 `--source-map-url` 이 명시되면 sourcemap 자동 활성.
   // bungae build.ts L38-79 와 동일 패턴 — caller-side write 로 path 처리.
@@ -1116,7 +1121,19 @@ async function runRnBundle(opts, config) {
       config: cfg,
       opts,
       override: {
-        ...(outfile ? { outfile } : {}),
+        ...(severalFiles
+          ? {
+              splitting: opts.splitting,
+              preserveModules: opts.preserveModules,
+              preserveModulesRoot: opts.preserveModulesRoot,
+              format: opts.format,
+              outdir: opts.outdir,
+              // The preset puts them into the one file.
+              inlineDynamicImports: opts.inlineDynamicImports ?? false,
+            }
+          : outfile
+            ? { outfile }
+            : {}),
         write: false,
         allowOverwrite: opts.allowOverwrite,
         _configInputs: opts._configInputs,
@@ -1134,9 +1151,10 @@ async function runRnBundle(opts, config) {
   // Publish the RN bundle, map and registered assets as one checked layout.
   if (!result.hasErrors && result.errors.length === 0) {
     const registered = result.rnAssetMetadata ?? [];
-    const files = outfile ? withoutRegisteredAssets(result.outputFiles, registered) : [];
+    const written = severalFiles ? opts.outdir : outfile;
+    const files = written ? withoutRegisteredAssets(result.outputFiles, registered) : [];
     let mapFile;
-    if (callerWrite && files.length) {
+    if (callerWrite && !severalFiles && files.length) {
       const mapPath = opts.sourcemapOutput
         ? resolve(opts.sourcemapOutput)
         : `${resolve(outfile)}.map`;
@@ -1184,7 +1202,7 @@ async function runRnBundle(opts, config) {
     if (assetsDest && assetCatalogDest && rnPlatform === 'ios') cleanAssetCatalog(assetCatalogDest);
     writeOutputArtifacts(
       files,
-      { ...opts, outfile },
+      severalFiles ? opts : { ...opts, outfile },
       files[0]?.path,
       buildInputs(result),
       mapFile,
@@ -1197,7 +1215,8 @@ async function runRnBundle(opts, config) {
   }
 
   if (result.errors.length === 0 && opts.logLevel !== 'silent') {
-    console.error(`[bundle] react-native ${rnPlatform} ${outfile ?? '(in-memory)'}`);
+    const target = (severalFiles ? opts.outdir : outfile) ?? '(in-memory)';
+    console.error(`[bundle] react-native ${rnPlatform} ${target}`);
   }
   return result;
 }
