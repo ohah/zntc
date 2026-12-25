@@ -145,7 +145,7 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  '36d1736ba51f58f6ec6531bc52fc6d9eb2fa4f52abc696916856f8ba3dc233cd';
+  'a6fc21b6d350836d7d363946a237a73eba17a15cc77bc624da70179dcc1f6c23';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
