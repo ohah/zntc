@@ -5290,10 +5290,7 @@ pub const Linker = struct {
                         // 같은 symbol 을 candidates 에 중복 추가하면
                         // mangleAll 의 renames.put 이 이전 value 를 덮어써 leak.
                         if (sym.synthetic_kind == .default_export) continue;
-                        // statement-level dead 가드 — esbuild Part.IsLive / rolldown
-                        // stmt_info_included 와 동일 효과. tree_shaker reconcile + namespace
-                        // getter dead-export skip 과 같은 진실의 원천.
-                        if (self.tree_shaker_active and !m.isStatementAliveBySym(sym_idx_usize)) continue;
+                        const needed = !self.tree_shaker_active or m.isStatementAliveBySym(sym_idx_usize);
 
                         // RFC #3940 L.4c: dedup key 를 build-scope rename_table 경유 (parity 로 동치).
                         const key = self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(mi))), sym_idx)) orelse sym_name;
@@ -5312,6 +5309,7 @@ pub const Linker = struct {
                             .symbol_id = sym_idx,
                             .name = key,
                             .ref_count = self.manglingReferenceCount(m.index, sym_idx, sym.reference_count),
+                            .needed = needed,
                             .module_path = m.path,
                             .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and
                                 (sym.requires_uppercase_first_char or is_jsx_component),

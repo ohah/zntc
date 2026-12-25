@@ -62,6 +62,9 @@ pub const TopLevelCandidate = struct {
     symbol_id: u32,
     name: []const u8,
     ref_count: u32,
+    /// False when nothing needs the statement of this name. The statement can still be in the
+    /// output, because some files are written as a whole. So it gets a name, after all others.
+    needed: bool = true,
     /// A preserved bare JSX component tag must not start with a lowercase letter.
     requires_uppercase_first_char: bool = false,
     /// `candidateLessThan` 의 tie-break — module_index 는 renumber 결정적이지만
@@ -73,6 +76,7 @@ pub const TopLevelCandidate = struct {
 /// symbol_id. name 은 computeRenames 이후 bundle-wide 유일하므로 보통 동률 없고,
 /// 합성 default 등 잔존 동률은 path 로 안정화.
 fn candidateLessThan(_: void, a: TopLevelCandidate, b: TopLevelCandidate) bool {
+    if (a.needed != b.needed) return a.needed;
     if (a.ref_count != b.ref_count) return a.ref_count > b.ref_count;
     const name_order = std.mem.order(u8, a.name, b.name);
     if (name_order != .eq) return name_order == .lt;
