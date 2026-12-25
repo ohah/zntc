@@ -1114,17 +1114,16 @@ pub fn Build(comptime Host: type) type {
                 // 게이트 근거:
                 //  - code_splitting / preserve_modules: 각자 chunk 재작성 경로가 있어 건드리지 않는다.
                 //  - dev_mode: lazy 청크(dev_split)만 여러 파일을 만든다. 나머지 dev 빌드는 한 파일이고
-                //    `import()` 는 HMR 레지스트리에서 대상을 찾아 실행한다.
+                //    `import()` 는 HMR 레지스트리에서 대상을 찾아 실행한다. 그래서 그때는 code_splitting 도
+                //    끈다: 뒤의 모든 단계가 code_splitting 을 "출력 파일이 여럿" 으로 읽는다.
                 //  - external dynamic import 는 resolved==.none 이라 인라인 대상에서 자연히 제외된다.
                 //
                 // 참고: 단일 번들에서 inline_dynamic_imports=false 는 "처리 불가능한 상태"이지 존중할
                 // preference 가 아니다(어떤 번들러도 청크 없이 raw import 를 유지하지 못한다). 따라서
                 // 여기서 true 로 정규화하는 것은 옵션을 override 하는 게 아니라 invalid 조합을 유일한
                 // 유효값으로 normalize 하는 것이다. CLI 는 이 조합에 친절한 에러를 추가로 낸다.
-                const single_file = if (opts.dev_mode)
-                    !(opts.code_splitting and opts.lazy_compilation)
-                else
-                    !opts.code_splitting and !opts.preserve_modules;
+                if (opts.dev_mode and !opts.lazy_compilation) opts.code_splitting = false;
+                const single_file = !opts.code_splitting and (opts.dev_mode or !opts.preserve_modules);
                 if (single_file) opts.inline_dynamic_imports = true;
 
                 // An update redefines the exports of a module that is already running.
