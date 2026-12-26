@@ -825,7 +825,7 @@ pub fn Build(comptime Host: type) type {
             /// Rollup `manualChunks(id)` 함수 시그니처 호환 (#1027 Phase 2).
             /// 모듈 경로마다 호출해 반환한 이름으로 동적 manual 청크 생성. null 반환이면 auto.
             /// resolver + record 공존 시 **resolver 결과 우선**.
-            manual_chunks_resolver: ?types.ManualChunksResolveFn = null,
+            manual_chunks_resolver: ?plugin_mod.ManualChunksResolveFn = null,
             /// resolver 에 전달할 user context (TSFN 핸들, 상태 포인터 등).
             manual_chunks_ctx: ?*anyopaque = null,
             /// dev mode: 각 모듈을 __zntc_register() 팩토리로 래핑하고

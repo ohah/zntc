@@ -655,7 +655,7 @@ pub const GenerateOptions = struct {
     /// Rollup record-form `manualChunks` (#1027). substring pattern → chunk name.
     manual_chunks: []const types.ManualChunkEntry = &.{},
     /// Rollup function-form `manualChunks(id, meta)` resolver. resolver 결과가 record 보다 우선.
-    manual_resolver: ?types.ManualChunksResolveFn = null,
+    manual_resolver: ?plugin_mod.ManualChunksResolveFn = null,
     /// resolver 에 전달할 user context (TSFN 핸들 등).
     manual_resolver_ctx: ?*anyopaque = null,
     /// Takes what the resolver said when it failed.

@@ -50,6 +50,20 @@ pub const AstGraphContract = enum {
     identity_preserving_visitor_edits,
 };
 
+/// Rollup `manualChunks(id, meta)` 호환 콜백.
+/// 모듈 절대경로 `id` 를 받아 청크 이름을 반환하면 그 이름의 manual 청크로 묶인다.
+/// null 반환이면 기존 auto 분배. resolver 로 동적 생성된 청크는 `ManualChunkEntry`
+/// record 와 동일 파이프라인 (bit 할당 / BFS / transitive dep 포함) 을 탄다.
+///
+/// `ctx` 는 caller 가 원하는 상태 (TSFN 핸들, 카운터 등) 를 전달.
+/// `graph` 는 ModuleLookup opaque — `getModuleInfo` 로 meta 조회용. null 이면 meta 미지원.
+pub const ManualChunksResolveFn = *const fn (
+    ctx: ?*anyopaque,
+    id: []const u8,
+    graph: ?*const anyopaque,
+    hook_ctx: *HookContext,
+) PluginError!?[]const u8;
+
 /// fallible plugin hook 의 out-param. 호출자가 stack 에 만들어 hook 으로 전달하면
 /// hook 이 실패 metadata 와 (load/transform 의 경우) source map chain 을 채운다.
 /// 이전에는 threadlocal 두 개로 같은 데이터를 흘렸지만 thread-safety/생명주기/계약

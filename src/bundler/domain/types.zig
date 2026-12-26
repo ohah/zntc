@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const Span = @import("../../lexer/token.zig").Span;
-const plugin = @import("../ports/plugin.zig");
 const SourceMapBuilder = @import("../../codegen/sourcemap.zig").SourceMapBuilder;
 
 /// dev mode에서 모듈별 HMR 업데이트 코드 (per-module code).
@@ -241,20 +240,6 @@ pub const GlobalEntry = struct {
     }
 };
 
-/// Rollup `manualChunks(id, meta)` 호환 콜백.
-/// 모듈 절대경로 `id` 를 받아 청크 이름을 반환하면 그 이름의 manual 청크로 묶인다.
-/// null 반환이면 기존 auto 분배. resolver 로 동적 생성된 청크는 `ManualChunkEntry`
-/// record 와 동일 파이프라인 (bit 할당 / BFS / transitive dep 포함) 을 탄다.
-///
-/// `ctx` 는 caller 가 원하는 상태 (TSFN 핸들, 카운터 등) 를 전달.
-/// `graph` 는 ModuleLookup opaque — `getModuleInfo` 로 meta 조회용. null 이면 meta 미지원.
-pub const ManualChunksResolveFn = *const fn (
-    ctx: ?*anyopaque,
-    id: []const u8,
-    graph: ?*const anyopaque,
-    hook_ctx: *plugin.HookContext,
-) plugin.PluginError!?[]const u8;
-
 /// Rollup `manualChunks(id, meta)` 의 `meta.getModuleInfo(id)` 반환 타입.
 /// 모든 slice 는 graph 수명 동안 borrowed — 추가 alloc/free 없음.
 /// NAPI 레이어는 ModuleIndex 배열을 `getModulePathByIndex` 로 순회해 JS string 배열을 만든다.
@@ -314,7 +299,7 @@ pub fn getModulePathByIndex(opaque_lookup: ?*const anyopaque, idx: ModuleIndex) 
 ///
 /// 매칭된 모듈은 pseudo-entry 로 BFS 에 참여 → transitive dependency 도 자동으로
 /// 같은 청크에 따라가고, dynamic import target 도 async chunk 대신 manual 청크에 포함.
-/// regex / 순환 의존 diagnostic 은 미구현 (function form 은 `ManualChunksResolveFn`).
+/// regex / 순환 의존 diagnostic 은 미구현 (function form 은 `plugin.ManualChunksResolveFn`).
 pub const ManualChunkEntry = struct {
     name: []const u8,
     patterns: []const []const u8,
