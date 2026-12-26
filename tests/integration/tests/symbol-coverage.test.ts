@@ -230,7 +230,7 @@ const REQUIRED_PRODUCER_OBSERVATIONS: ReadonlyArray<{
     observations: [
       { report: 'exact', field: 'generated_bindings', minimum: 16 },
       { report: 'exact', field: 'generated_references', minimum: 68 },
-      { report: 'exact', field: 'generated_scope_owners_checked', minimum: 28 },
+      { report: 'exact', field: 'generated_scope_owners_checked', minimum: 27 },
       { report: 'strict', field: 'marked_synthetic', minimum: 1 },
     ],
   },
@@ -252,7 +252,7 @@ const REQUIRED_PRODUCER_OBSERVATIONS: ReadonlyArray<{
     observations: [
       { report: 'exact', field: 'generated_bindings', minimum: 1 },
       { report: 'exact', field: 'generated_references', minimum: 1 },
-      { report: 'exact', field: 'generated_scope_owners_checked', minimum: 5 },
+      { report: 'exact', field: 'generated_scope_owners_checked', minimum: 4 },
       { report: 'strict', field: 'marked_synthetic', minimum: 1 },
     ],
   },
@@ -2059,6 +2059,24 @@ function exactMatrixTargetDiagnosticProblems(
   return [];
 }
 
+// ES5 defines the methods and accessors of a class with this helper. The code of the class names no
+// global `Object` there that a variable of the program could catch, but it names the helper.
+const METHODS_HELPER = '__classMethods';
+
+/** Each program as it is, and with its own variable `Object` under the name of the helper. */
+function withHelperShadows<T extends { readonly name: string; readonly source: string }>(
+  fixtures: readonly T[],
+): T[] {
+  return fixtures.flatMap((fixture) => [
+    fixture,
+    {
+      ...fixture,
+      name: `${fixture.name}-named-like-the-helper`,
+      source: fixture.source.replace(/\bObject\b/g, METHODS_HELPER),
+    },
+  ]);
+}
+
 describe('symbol identity coverage gate (#4819)', () => {
   const fixtures = collectFixtures(FIXTURE_DIR);
 
@@ -2463,9 +2481,9 @@ describe('symbol identity coverage gate (#4819)', () => {
       ),
     ).toEqual([
       '4819-generator-state-observation.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=4,strict.marked_synthetic>=1',
-      '4819-generator-state-scopes.mjs:es5:exact.generated_bindings>=16,exact.generated_references>=68,exact.generated_scope_owners_checked>=28,strict.marked_synthetic>=1',
+      '4819-generator-state-scopes.mjs:es5:exact.generated_bindings>=16,exact.generated_references>=68,exact.generated_scope_owners_checked>=27,strict.marked_synthetic>=1',
       '4819-for-in-loop-capture.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=4,strict.marked_synthetic>=1',
-      '4819-private-generator.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=5,strict.marked_synthetic>=1',
+      '4819-private-generator.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=4,strict.marked_synthetic>=1',
       '4801-static-field-arrow-this-observation.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=8,exact.generated_scope_owners_checked>=2,strict.marked_synthetic>=1',
       '4819-import-equals-producer-observation.ts:es5:exact.generated_bindings>=1',
       '4819-standalone-named-regexp-helper.mjs:es5:exact.generated_references>=1,strict.marked_synthetic>=1',
@@ -16578,14 +16596,10 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         );
       expect(report, proc.stderr).toBeDefined();
       for (const counter of EXACT_ZERO_COUNTERS) {
-        // Only the class getter still names the global Object: the spread
-        // helper lives in its own module.
-        const expected = counter === 'shadowed_external_reference' ? 1 : 0;
-        expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(
-          expected,
-        );
+        // The spread and the getter are defined by helpers in modules of their own.
+        expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(0);
       }
-      expect(report).toMatch(/clean=0(?:\s|$)/);
+      expect(report).toMatch(/clean=1(?:\s|$)/);
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
       expect(actual.stdout).toBe('42 7\n');
@@ -16601,7 +16615,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'instance-getter',
         graph: 'retained',
-        shadowedExternal: 1,
+        shadowedExternal: 0,
         body: [
           'class C { get value() { return 7; } }',
           'console.log(copied.value, new C().value);',
@@ -16610,7 +16624,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'instance-setter',
         graph: 'retained',
-        shadowedExternal: 2,
+        shadowedExternal: 0,
         body: [
           'class C { set value(next) { this.saved = next; } read() { return this.saved; } }',
           'var instance = new C(); instance.value = 7;',
@@ -16620,7 +16634,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       {
         name: 'static-getter',
         graph: 'retained',
-        shadowedExternal: 1,
+        shadowedExternal: 0,
         body: [
           'class C { static get value() { return 7; } }',
           'console.log(copied.value, C.value);',
@@ -16725,7 +16739,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               `${fixture.name}: ${counter}: ${report}`,
             ).toBe(expected);
           }
-          expect(report).toMatch(/clean=0(?:\s|$)/);
+          expect(report).toMatch(
+            fixture.shadowedExternal === 0 ? /clean=1(?:\s|$)/ : /clean=0(?:\s|$)/,
+          );
         }
 
         const actual = spawnSync('node', [output], { encoding: 'utf8' });
@@ -26164,7 +26180,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     const fixtures = [
       {
         name: 'module-binding',
-        shadowed: true,
         source: [
           shared,
           'var Object = api;',
@@ -26175,7 +26190,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'function-parameter',
-        shadowed: true,
         source: [
           shared,
           'function run(Object) {',
@@ -26188,7 +26202,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'function-local-var',
-        shadowed: true,
         source: [
           shared,
           'function run() {',
@@ -26202,7 +26215,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'transitive-enclosing-parameter',
-        shadowed: true,
         source: [
           shared,
           'function run(Object) {',
@@ -26218,7 +26230,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'unrelated-function-binding',
-        shadowed: false,
         source: [
           shared,
           'function unrelated(Object) { return Object.marker; }',
@@ -26236,7 +26247,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     try {
       expect(fixtures).toHaveLength(5);
       expect(modes).toHaveLength(2);
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -26269,16 +26280,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected =
-              counter === 'shadowed_external_reference' ? (fixture.shadowed ? 1 : 0) : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report, fixture.name).toMatch(
-            fixture.shadowed ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/,
-          );
+          expect(report, fixture.name).toMatch(/clean=1(?:\s|$)/);
 
           const graphMode = lines.find(
             (line) =>
@@ -26452,7 +26459,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
 
     try {
       expect(fixtures).toHaveLength(10);
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -26485,13 +26492,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected = counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report, fixture.name).toMatch(/clean=0(?:\s|$)/);
+          expect(report, fixture.name).toMatch(/clean=1(?:\s|$)/);
 
           const graphMode = lines.find(
             (line) =>
@@ -26501,22 +26507,20 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
             'semantic_graph=retained',
           );
           const emitted = readFileSync(output, 'utf8');
-          expect(emitted).toContain('Object.defineProperty');
+          if (mode.name !== 'es5-minify') {
+            expect(emitted).toMatch(/\b__classMethods(?:\$\d+)?\(/);
+          }
           const actual = spawnSync('node', [output], { encoding: 'utf8' });
           expect(actual.status, `${fixture.name}/${mode.name}: ${actual.stderr}`).toBe(0);
           expect(actual.stdout, `${fixture.name}/${mode.name}`).toBe(native.stdout);
         }
       }
 
-      // Lexical source shadows produce the same pre-final-name observation;
-      // verify both ordinary and minified output keep the generated global separate.
-      for (const declaration of ['const', 'let'] as const) {
-        const source = [
-          shared,
-          `${declaration} Object = api;`,
-          instanceClass,
-          observeInstance,
-        ].join('\n');
+      const lexical = (['const', 'let'] as const).map((declaration) => ({
+        name: declaration,
+        source: [shared, `${declaration} Object = api;`, instanceClass, observeInstance].join('\n'),
+      }));
+      for (const { name: declaration, source } of withHelperShadows(lexical)) {
         writeFileSync(input, source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${declaration} baseline: ${native.stderr}`).toBe(0);
@@ -26547,13 +26551,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, `${declaration}/${mode.name}: ${proc.stderr}`).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected = counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${declaration}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report, `${declaration}/${mode.name}`).toMatch(/clean=0(?:\s|$)/);
+          expect(report, `${declaration}/${mode.name}`).toMatch(/clean=1(?:\s|$)/);
           const graphMode = lines.find(
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
@@ -26563,13 +26566,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
 
           const emitted = readFileSync(output, 'utf8');
-          const sourceObjectName = emitted.match(/([\w$]+)(?:\))?\.marker\b/)?.[1];
-          expect(sourceObjectName, `${declaration}/${mode.name}`).toBeDefined();
-          expect(sourceObjectName, `${declaration}/${mode.name}`).not.toBe('Object');
-          expect(emitted, `${declaration}/${mode.name}`).toContain('Object.defineProperty');
-          expect(emitted, `${declaration}/${mode.name}`).not.toMatch(
-            /\b(?:var|let|const)\s+Object\b/,
-          );
+          if (mode.name !== 'es5-minify') {
+            expect(emitted, `${declaration}/${mode.name}`).toMatch(/\b__classMethods(?:\$\d+)?\(/);
+          }
           const actual = spawnSync('node', [output], { encoding: 'utf8' });
           expect(actual.status, `${declaration}/${mode.name}: ${actual.stderr}`).toBe(0);
           expect(actual.stdout, `${declaration}/${mode.name}`).toBe(native.stdout);
@@ -26676,7 +26675,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     try {
       expect(fixtures).toHaveLength(5);
       expect(modes).toHaveLength(2);
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -26708,13 +26707,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected = counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report, fixture.name).toMatch(/clean=0(?:\s|$)/);
+          expect(report, fixture.name).toMatch(/clean=1(?:\s|$)/);
           const graphMode = lines.find(
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
@@ -26945,7 +26943,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
 
     try {
       expect(fixtures).toHaveLength(9);
-      for (const fixture of fixtures) {
+      const shadows = withHelperShadows(fixtures.filter((fixture) => fixture.shadowedObject));
+      expect(shadows).toHaveLength(2);
+      for (const fixture of [...fixtures, shadows[1]!]) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -26977,16 +26977,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected =
-              fixture.shadowedObject && counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report, fixture.name).toMatch(
-            fixture.shadowedObject ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/,
-          );
+          expect(report, fixture.name).toMatch(/clean=1(?:\s|$)/);
           const graphMode = lines.find(
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
@@ -29009,7 +29005,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         source:
           'var Object = { marker: "shadow" }; class Box { async *items() { for await (const value of [Promise.resolve("item")]) yield value + ":" + Object.marker; } } drain(new Box().items(), [], function (values) { console.log(values.join(",")); });',
         expected: 'item:shadow\n',
-        allowedShadowObservation: true,
       },
     ] as const;
     const modes = [
@@ -29019,8 +29014,11 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
 
     try {
       expect(fixtures).toHaveLength(10);
-      for (const fixture of fixtures) {
-        const hasShadowObservation = 'allowedShadowObservation' in fixture;
+      const shadows = withHelperShadows(fixtures.slice(-1));
+      expect(shadows.map((fixture) => fixture.name)).toContain(
+        'source-object-shadow-named-like-the-helper',
+      );
+      for (const fixture of [...fixtures, shadows[1]!]) {
         writeFileSync(input, `${drain}\n${fixture.source}\n`);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -29060,16 +29058,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.js'),
           );
           expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toBeDefined();
-          expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toMatch(
-            hasShadowObservation ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/,
-          );
+          expect(report, `${fixture.name}/${mode.name}: ${proc.stderr}`).toMatch(/clean=1(?:\s|$)/);
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expectedCounter =
-              hasShadowObservation && counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}/${mode.name}: ${counter}: ${report}`,
-            ).toBe(expectedCounter);
+            ).toBe(0);
           }
 
           const actual = spawnSync('node', [output], { encoding: 'utf8' });
@@ -29274,7 +29268,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('ES5 async generator class Object.defineProperty exposes ten compileable shadow mutants', () => {
+  test('ES5 async generator class method definition exposes ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-async-generator-class-object-shadow-mutants-'));
     const entry = join(dir, 'entry.ts');
     const output = join(dir, 'output.cjs');
@@ -29302,10 +29296,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       expect(proc.stderr).toContain('semantic_graph=retained');
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
-      const globalBuiltinMatch = emitted.match(/Object\.defineProperty(?=\s*\()/);
+      const globalBuiltinMatch = emitted.match(/\b__classMethods(?=\()/);
       expect(sourceObjectName).toBeDefined();
-      expect(sourceObjectName).not.toBe('Object');
-      expect(globalBuiltinMatch?.[0]).toBe('Object.defineProperty');
+      expect(globalBuiltinMatch?.[0]).toBe(METHODS_HELPER);
       const expected = '1,6 source\n';
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -29331,7 +29324,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         const mutated =
           emitted.slice(0, offset) +
           mutation.expression +
-          emitted.slice(offset + 'Object.defineProperty'.length);
+          emitted.slice(offset + METHODS_HELPER.length);
         const mutantPath = join(dir, `${mutation.name}.cjs`);
         writeFileSync(mutantPath, mutated);
         const syntax = spawnSync('node', ['--check', mutantPath], { encoding: 'utf8' });
@@ -29396,7 +29389,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('ES5 sync generator class Object.defineProperty exposes ten compileable shadow mutants', () => {
+  test('ES5 sync generator class method definition exposes ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-generator-class-object-shadow-mutants-'));
     const entry = join(dir, 'entry.ts');
     const output = join(dir, 'output.cjs');
@@ -29423,10 +29416,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       expect(proc.stderr).toContain('semantic_graph=retained');
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
-      const globalBuiltinMatch = emitted.match(/Object\.defineProperty(?=\s*\()/);
+      const globalBuiltinMatch = emitted.match(/\b__classMethods(?=\()/);
       expect(sourceObjectName).toBeDefined();
-      expect(sourceObjectName).not.toBe('Object');
-      expect(globalBuiltinMatch?.[0]).toBe('Object.defineProperty');
+      expect(globalBuiltinMatch?.[0]).toBe(METHODS_HELPER);
       const expected = '1,6 source\n';
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -29452,7 +29444,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         const mutated =
           emitted.slice(0, offset) +
           mutation.expression +
-          emitted.slice(offset + 'Object.defineProperty'.length);
+          emitted.slice(offset + METHODS_HELPER.length);
         const mutantPath = join(dir, `${mutation.name}.cjs`);
         writeFileSync(mutantPath, mutated);
         const syntax = spawnSync('node', ['--check', mutantPath], { encoding: 'utf8' });
@@ -29519,7 +29511,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
 
     try {
       expect(fixtures).toHaveLength(10);
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, `${fixture.name}: ${native.stderr}`).toBe(0);
@@ -29539,7 +29531,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
           );
-        const retained = fixture.name === 'async-generator-await';
+        const retained = fixture.name.startsWith('async-generator-await');
         expect(graphMode, `${fixture.name}: ${proc.stderr}`).toContain('semantic_graph=retained');
         if (retained) {
           const report = (proc.stderr ?? '')
@@ -29548,13 +29540,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
               (line) =>
                 line.startsWith('zntc: symbol-identity-prepass ') && line.includes('entry.ts'),
             );
-          expect(report, `${fixture.name}: ${proc.stderr}`).toMatch(/clean=0(?:\s|$)/);
+          expect(report, `${fixture.name}: ${proc.stderr}`).toMatch(/clean=1(?:\s|$)/);
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected = counter === 'shadowed_external_reference' ? 1 : 0;
             expect(
               Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1),
               `${fixture.name}: ${counter}: ${report}`,
-            ).toBe(expected);
+            ).toBe(0);
           }
         }
         const actual = spawnSync('node', [output], { encoding: 'utf8' });
@@ -29566,7 +29557,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('ES5 async class Object.defineProperty lowering exposes ten compileable shadow mutants', () => {
+  test('ES5 async class method definition lowering exposes ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-async-class-object-shadow-mutants-'));
     const entry = join(dir, 'entry.ts');
     const output = join(dir, 'output.cjs');
@@ -29593,10 +29584,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       expect(proc.stderr).toContain('semantic_graph=retained');
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
-      const globalBuiltinMatch = emitted.match(/Object\.defineProperty(?=\s*\()/);
+      const globalBuiltinMatch = emitted.match(/\b__classMethods(?=\()/);
       expect(sourceObjectName).toBeDefined();
-      expect(sourceObjectName).not.toBe('Object');
-      expect(globalBuiltinMatch?.[0]).toBe('Object.defineProperty');
+      expect(globalBuiltinMatch?.[0]).toBe(METHODS_HELPER);
       const expected = '48 source\n';
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -29622,7 +29612,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         const mutated =
           emitted.slice(0, offset) +
           mutation.expression +
-          emitted.slice(offset + 'Object.defineProperty'.length);
+          emitted.slice(offset + METHODS_HELPER.length);
         const mutantPath = join(dir, `${mutation.name}.cjs`);
         writeFileSync(mutantPath, mutated);
         const syntax = spawnSync('node', ['--check', mutantPath], { encoding: 'utf8' });
@@ -29638,7 +29628,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('class Object.defineProperty lowering exposes ten compileable shadow mutants', () => {
+  test('class definition lowering exposes ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-class-method-object-shadow-mutants-'));
     const entry = join(dir, 'entry.ts');
     const output = join(dir, 'output.cjs');
@@ -29670,20 +29660,16 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         );
       expect(report, proc.stderr).toBeDefined();
       for (const counter of EXACT_ZERO_COUNTERS) {
-        const expected = counter === 'shadowed_external_reference' ? 1 : 0;
-        expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(
-          expected,
-        );
+        expect(Number(report?.match(new RegExp(`${counter}=(\\d+)`))?.[1] ?? -1), report).toBe(0);
       }
-      expect(report).toMatch(/clean=0(?:\s|$)/);
+      expect(report).toMatch(/clean=1(?:\s|$)/);
 
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
-      const globalBuiltinMatch = emitted.match(/Object\.defineProperty(?=\s*\()/);
+      const globalBuiltinMatch = emitted.match(/\b__classMethods(?=\()/);
       const globalBuiltin = globalBuiltinMatch?.[0];
       expect(sourceObjectName).toBeDefined();
-      expect(sourceObjectName).not.toBe('Object');
-      expect(globalBuiltin).toBe('Object.defineProperty');
+      expect(globalBuiltin).toBe(METHODS_HELPER);
       const expected = '42 source\n';
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -30153,8 +30139,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     const fixtures = [
       {
         name: 'module-static-pair',
-        shadowed: true,
-        shadowedReferences: 2,
+        // The static field next to the pair is still defined by `Object.defineProperty`.
+        shadowedReferences: 1,
         source: [
           shared,
           'var Object = api;',
@@ -30166,8 +30152,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'function-parameter-instance-pair',
-        shadowed: true,
-        shadowedReferences: 1,
+        shadowedReferences: 0,
         source: [
           shared,
           'function run(Object) {',
@@ -30181,8 +30166,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'function-local-static-pair',
-        shadowed: true,
-        shadowedReferences: 1,
+        shadowedReferences: 0,
         source: [
           shared,
           'function run() {',
@@ -30197,8 +30181,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'transitive-enclosing-parameter-instance-pair',
-        shadowed: true,
-        shadowedReferences: 1,
+        shadowedReferences: 0,
         source: [
           shared,
           'function run(Object) {',
@@ -30215,7 +30198,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'unrelated-function-binding',
-        shadowed: false,
         shadowedReferences: 0,
         source: [
           shared,
@@ -30235,7 +30217,10 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     try {
       expect(fixtures).toHaveLength(5);
       expect(modes).toHaveLength(2);
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
+        const shadowedReferences = fixture.name.endsWith('-helper')
+          ? 0
+          : fixture.shadowedReferences;
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, fixture.name + ': ' + native.stderr).toBe(0);
@@ -30268,14 +30253,13 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, proc.stderr).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected =
-              counter === 'shadowed_external_reference' ? fixture.shadowedReferences : 0;
+            const expected = counter === 'shadowed_external_reference' ? shadowedReferences : 0;
             expect(
               Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1),
               fixture.name + '/' + mode.name + ': ' + counter + ': ' + report,
             ).toBe(expected);
           }
-          expect(report).toMatch(fixture.shadowed ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/);
+          expect(report).toMatch(shadowedReferences ? /clean=0(?:\s|$)/ : /clean=1(?:\s|$)/);
           const graphMode = lines.find(
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
@@ -30307,7 +30291,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     }
   });
 
-  test('class-accessor Object.defineProperty has ten compileable shadow mutants', () => {
+  test('class-accessor definition has ten compileable shadow mutants', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-class-accessor-object-shadow-mutants-'));
     const entry = join(dir, 'entry.ts');
     const output = join(dir, 'output.cjs');
@@ -30339,20 +30323,16 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         );
       expect(report, proc.stderr).toBeDefined();
       for (const counter of EXACT_ZERO_COUNTERS) {
-        const expected = counter === 'shadowed_external_reference' ? 1 : 0;
-        expect(Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1), report).toBe(
-          expected,
-        );
+        expect(Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1), report).toBe(0);
       }
-      expect(report).toMatch(/clean=0(?:\s|$)/);
+      expect(report).toMatch(/clean=1(?:\s|$)/);
 
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
-      const globalBuiltinMatch = emitted.match(/Object\.defineProperty(?=\s*\()/);
+      const globalBuiltinMatch = emitted.match(/\b__classMethods(?=\()/);
       const globalBuiltin = globalBuiltinMatch?.[0];
       expect(sourceObjectName).toBeDefined();
-      expect(sourceObjectName).not.toBe('Object');
-      expect(globalBuiltin).toBe('Object.defineProperty');
+      expect(globalBuiltin).toBe(METHODS_HELPER);
       const expected = '42 source\n';
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -30400,7 +30380,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     const fixtures = [
       {
         name: 'module-static-nonadjacent-pairs',
-        shadowedReferences: 3,
         source: [
           'var api = { marker: "source", alpha: "", beta: "", defineProperty: function () { throw new Error("source Object.defineProperty was called"); } };',
           'var Object = api;',
@@ -30418,7 +30397,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'parameter-instance-nonadjacent-pairs',
-        shadowedReferences: 2,
         source: [
           'var api = { marker: "source", gamma: "", delta: "", defineProperty: function () { throw new Error("source Object.defineProperty was called"); } };',
           'function run(Object) {',
@@ -30437,7 +30415,6 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       },
       {
         name: 'parameter-static-and-instance-same-key',
-        shadowedReferences: 2,
         source: [
           'var api = { marker: "source", staticSaved: "", instanceSaved: "", defineProperty: function () { throw new Error("source Object.defineProperty was called"); } };',
           'function run(Object) {',
@@ -30461,7 +30438,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
     ] as const;
 
     try {
-      for (const fixture of fixtures) {
+      for (const fixture of withHelperShadows(fixtures)) {
         writeFileSync(input, fixture.source);
         const native = spawnSync('node', [input], { encoding: 'utf8' });
         expect(native.status, fixture.name + ': ' + native.stderr).toBe(0);
@@ -30494,14 +30471,12 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           );
           expect(report, proc.stderr).toBeDefined();
           for (const counter of EXACT_ZERO_COUNTERS) {
-            const expected =
-              counter === 'shadowed_external_reference' ? fixture.shadowedReferences : 0;
             expect(
               Number(report?.match(new RegExp(counter + '=(\\d+)'))?.[1] ?? -1),
               fixture.name + '/' + mode.name + ': ' + counter + ': ' + report,
-            ).toBe(expected);
+            ).toBe(0);
           }
-          expect(report).toMatch(/clean=0(?:\s|$)/);
+          expect(report).toMatch(/clean=1(?:\s|$)/);
           const graphMode = lines.find(
             (line) =>
               line.startsWith('zntc: symbol-identity-prepass-mode ') && line.includes('entry.ts'),
@@ -30546,9 +30521,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       const emitted = readFileSync(output, 'utf8');
       const sourceObjectName = emitted.match(/([\w$]+)\.marker\b/)?.[1];
       expect(sourceObjectName).toBeDefined();
-      const globalBuiltin = /Object\.defineProperty(?=\s*\()/g;
-      const matches = [...emitted.matchAll(globalBuiltin)];
-      expect(matches).toHaveLength(3);
+      // One call defines all three members.
+      const matches = [...emitted.matchAll(/\b__classMethods(?=\()/g)];
+      expect(matches).toHaveLength(1);
       expect(spawnSync('node', [output], { encoding: 'utf8' }).stdout).toBe(fixtures[0]!.expected);
 
       const local = sourceObjectName!;
@@ -30572,7 +30547,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           const mutated =
             emitted.slice(0, offset) +
             mutation.expression +
-            emitted.slice(offset + 'Object.defineProperty'.length);
+            emitted.slice(offset + METHODS_HELPER.length);
           const mutantPath = join(dir, callIndex + '-' + mutation.name + '.cjs');
           writeFileSync(mutantPath, mutated);
           const syntax = spawnSync('node', ['--check', mutantPath], { encoding: 'utf8' });
@@ -32146,147 +32121,153 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         expression: '[undefined]',
         value: 'global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*undefined\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)undefined(?=\s*,)/,
       },
       {
         name: 'void',
         expression: '[void undefined]',
         value: 'void-global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*void\s+undefined\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)void\s+undefined(?=\s*,)/,
       },
       {
         name: 'typeof',
         expression: '[typeof undefined]',
         value: 'typeof-global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")(?=\s*,)/,
       },
       {
         name: 'typeof-parenthesized',
         expression: '[typeof (undefined)]',
         value: 'typeof-parenthesized-global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")(?=\s*,)/,
       },
       {
         name: 'typeof-deeply-parenthesized',
         expression: '[typeof (((undefined)))]',
         value: 'typeof-deeply-parenthesized-global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:typeof\s*\(*\s*undefined\s*\)*|"undefined")(?=\s*,)/,
       },
       {
         name: 'not',
         expression: '[!undefined]',
         value: 'not-global-key-value',
         property: 'true',
-        emitted: /__toPropertyKey\(\s*(?:!\s*\(*\s*undefined\s*\)*|true|"true")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:!\s*\(*\s*undefined\s*\)*|true|"true")(?=\s*,)/,
       },
       {
         name: 'plus',
         expression: '[+undefined]',
         value: 'plus-global-key-value',
         property: 'NaN',
-        emitted: /__toPropertyKey\(\s*(?:\+\s*\(*\s*undefined\s*\)*|NaN|"NaN")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:\+\s*\(*\s*undefined\s*\)*|NaN|"NaN")(?=\s*,)/,
       },
       {
         name: 'minus',
         expression: '[-undefined]',
         value: 'minus-global-key-value',
         property: 'NaN',
-        emitted: /__toPropertyKey\(\s*(?:-\s*\(*\s*undefined\s*\)*|NaN|"NaN")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:-\s*\(*\s*undefined\s*\)*|NaN|"NaN")(?=\s*,)/,
       },
       {
         name: 'tilde',
         expression: '[~undefined]',
         value: 'tilde-global-key-value',
         property: '-1',
-        emitted: /__toPropertyKey\(\s*(?:~\s*\(*\s*undefined\s*\)*|-1|"-1")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:~\s*\(*\s*undefined\s*\)*|-1|"-1")(?=\s*,)/,
       },
       {
         name: 'chain-double-not',
         expression: '[!!undefined]',
         value: 'double-not-global-key-value',
         property: 'false',
-        emitted: /__toPropertyKey\(\s*(?:!!\s*\(*\s*undefined\s*\)*|false|"false")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:!!\s*\(*\s*undefined\s*\)*|false|"false")(?=\s*,)/,
       },
       {
         name: 'chain-double-tilde',
         expression: '[~~undefined]',
         value: 'double-tilde-global-key-value',
         property: '0',
-        emitted: /__toPropertyKey\(\s*(?:~~\s*\(*\s*undefined\s*\)*|0|"0")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:~~\s*\(*\s*undefined\s*\)*|0|"0")(?=\s*,)/,
       },
       {
         name: 'chain-nested-typeof',
         expression: '[typeof typeof undefined]',
         value: 'nested-typeof-global-key-value',
         property: 'string',
-        emitted: /__toPropertyKey\(\s*(?:typeof\s+typeof\s+undefined|"string")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:typeof\s+typeof\s+undefined|"string")(?=\s*,)/,
       },
       {
         name: 'chain-mixed',
         expression: '[!void undefined]',
         value: 'mixed-global-key-value',
         property: 'true',
-        emitted: /__toPropertyKey\(\s*(?:!\s*void\s+undefined|true|"true")\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:!\s*void\s+undefined|true|"true")(?=\s*,)/,
       },
       {
         name: 'addition-empty-string',
         expression: '[undefined + ""]',
         value: 'addition-empty-string-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*undefined\s*\+\s*["']["']\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)undefined\s*\+\s*["']["'](?=\s*,)/,
       },
       {
         name: 'addition-proto-suffix',
         expression: '["__proto__" + undefined]',
         value: 'addition-proto-suffix-value',
         property: '__proto__undefined',
-        emitted: /__toPropertyKey\(\s*["']__proto__["']\s*\+\s*undefined\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)["']__proto__["']\s*\+\s*undefined(?=\s*,)/,
       },
       {
         name: 'comparison-binary-equality',
         expression: '[undefined === undefined]',
         value: 'comparison-binary-equality-value',
         property: 'true',
-        emitted: /__toPropertyKey\(\s*undefined\s*===\s*undefined\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)undefined\s*===\s*undefined(?=\s*,)/,
       },
       {
         name: 'logical-and',
         expression: '[undefined && "__proto__"]',
         value: 'logical-and-global-key-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*(?:undefined\s*&&\s*["']__proto__["']|undefined)\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:undefined\s*&&\s*["']__proto__["']|undefined)(?=\s*,)/,
       },
       {
         name: 'logical-and-right-undefined',
         expression: '[true && undefined]',
         value: 'logical-and-right-undefined-value',
         property: 'undefined',
-        emitted: /__toPropertyKey\(\s*(?:true\s*&&\s*undefined|undefined)\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:true\s*&&\s*undefined|undefined)(?=\s*,)/,
       },
       {
         name: 'logical-and-falsy-left',
         expression: '[0 && undefined]',
         value: 'logical-and-falsy-left-value',
         property: '0',
-        emitted: /__toPropertyKey\(\s*(?:0\s*&&\s*undefined|0)\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)(?:0\s*&&\s*undefined|0)(?=\s*,)/,
       },
       {
         name: 'logical-or-undefined-left',
         expression: '[undefined || "safe"]',
         value: 'logical-or-undefined-left-value',
         property: 'safe',
-        emitted: /__toPropertyKey\(\s*(?:undefined\s*\|\|\s*["']safe["']|["']safe["'])\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:undefined\s*\|\|\s*["']safe["']|["']safe["'])(?=\s*,)/,
       },
       {
         name: 'logical-or-undefined-right',
         expression: '["safe" || undefined]',
         value: 'logical-or-undefined-right-value',
         property: 'safe',
-        emitted: /__toPropertyKey\(\s*(?:["']safe["']\s*\|\|\s*undefined|["']safe["'])\s*\)/,
+        emitted:
+          /(?<=__publicField\(\w+,\s*)(?:["']safe["']\s*\|\|\s*undefined|["']safe["'])(?=\s*,)/,
       },
       {
         name: 'logical-nullish-undefined-left',
@@ -32294,7 +32275,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         value: 'logical-nullish-undefined-left-value',
         property: 'safe',
         emitted:
-          /__toPropertyKey\(\s*(?:undefined\s*\?\?\s*["']safe["']|undefined\s*!=\s*null\s*\?\s*undefined\s*:\s*["']safe["']|["']safe["'])\s*\)/,
+          /(?<=__publicField\(\w+,\s*)(?:undefined\s*\?\?\s*["']safe["']|undefined\s*!=\s*null\s*\?\s*undefined\s*:\s*["']safe["']|["']safe["'])(?=\s*,)/,
       },
       {
         name: 'logical-nullish-undefined-right',
@@ -32302,21 +32283,21 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         value: 'logical-nullish-undefined-right-value',
         property: 'safe',
         emitted:
-          /__toPropertyKey\(\s*(?:["']safe["']\s*\?\?\s*undefined|\(\s*([A-Za-z_$][\w$]*)\s*=\s*["']safe["']\s*\)\s*!=\s*null\s*\?\s*\1\s*:\s*undefined|["']safe["'])\s*\)/,
+          /(?<=__publicField\(\w+,\s*)(?:["']safe["']\s*\?\?\s*undefined|\(\s*([A-Za-z_$][\w$]*)\s*=\s*["']safe["']\s*\)\s*!=\s*null\s*\?\s*\1\s*:\s*undefined|["']safe["'])(?=\s*,)/,
       },
       {
         name: 'numeric-binary-shift',
         expression: '[undefined << 1]',
         value: 'numeric-binary-shift-value',
         property: '0',
-        emitted: /__toPropertyKey\(\s*undefined\s*<<\s*1\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)undefined\s*<<\s*1(?=\s*,)/,
       },
       {
         name: 'exponentiation-number',
         expression: '[undefined ** 0]',
         value: 'exponentiation-number-value',
         property: '1',
-        emitted: /__toPropertyKey\(\s*Math\.pow\(\s*undefined\s*,\s*0\s*\)\s*\)/,
+        emitted: /(?<=__publicField\(\w+,\s*)Math\.pow\(\s*undefined\s*,\s*0\s*\)(?=\s*,)/,
       },
     ] as const;
 
@@ -32422,8 +32403,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
           if (mode.name === 'classic') {
             const emitted = readFileSync(output, 'utf8');
             expect(emitted).toContain('__spreadValues(');
-            const expression = emitted.match(keyCase.emitted)?.[0];
-            expect(expression, emitted).toBeDefined();
+            const found = emitted.match(keyCase.emitted);
+            expect(found?.index, emitted).toBeDefined();
             for (let mutation = 0; mutation < 10; mutation++) {
               const mutatedOutput = join(dir, `mutant-${mutation}.cjs`);
               const typeofAlternatives = [
@@ -32587,27 +32568,30 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
                   ? logicalAndFalsyLeftAlternatives
                   : logicalAndAlternatives;
               const replacement = keyCase.name.startsWith('typeof')
-                ? `__toPropertyKey(${typeofAlternatives[mutation]})`
+                ? typeofAlternatives[mutation]
                 : keyCase.name === 'not'
-                  ? `__toPropertyKey(${notAlternatives[mutation]})`
+                  ? notAlternatives[mutation]
                   : isNumericUndefinedKey
-                    ? `__toPropertyKey(${numericAlternatives[mutation]})`
+                    ? numericAlternatives[mutation]
                     : isUndefinedUnaryChain
-                      ? `__toPropertyKey(${chainAlternatives[mutation]})`
+                      ? chainAlternatives[mutation]
                       : isUndefinedAddition
-                        ? `__toPropertyKey(${additionAlternatives[mutation]})`
+                        ? additionAlternatives[mutation]
                         : isUndefinedExponentiation
-                          ? `__toPropertyKey(${exponentiationAlternatives[mutation]})`
+                          ? exponentiationAlternatives[mutation]
                           : isUndefinedNumericBinary
-                            ? `__toPropertyKey(${numericBinaryAlternatives[mutation]})`
+                            ? numericBinaryAlternatives[mutation]
                             : isUndefinedBooleanBinary
-                              ? `__toPropertyKey(${booleanBinaryAlternatives[mutation]})`
+                              ? booleanBinaryAlternatives[mutation]
                               : isUndefinedLogicalFallback
-                                ? `__toPropertyKey(${logicalFallbackAlternatives[mutation]})`
+                                ? logicalFallbackAlternatives[mutation]
                                 : isUndefinedLogicalAnd
-                                  ? `__toPropertyKey(${logicalAndMutations[mutation]})`
-                                  : `__toPropertyKey(${keyCase.name === 'void' ? 'void ' : ''}__zntc_missing_global_undefined_${mutation})`;
-              const mutated = emitted.replace(expression ?? '', replacement);
+                                  ? logicalAndMutations[mutation]
+                                  : `${keyCase.name === 'void' ? 'void ' : ''}__zntc_missing_global_undefined_${mutation}`;
+              const mutated =
+                emitted.slice(0, found!.index) +
+                replacement +
+                emitted.slice(found!.index! + found![0].length);
               writeFileSync(mutatedOutput, mutated);
               const mutantRun = spawnSync('node', [mutatedOutput], { encoding: 'utf8' });
               expect(mutated, `${label} compileable mutation ${mutation}`).not.toBe(emitted);
@@ -32700,7 +32684,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       expect(report).toMatch(/clean=1(?:\s|$)/);
       const emitted = readFileSync(output, 'utf8');
       expect(emitted).toContain('__spreadValues(');
-      expect(emitted).toMatch(/__toPropertyKey\(\s*undefined\s*<\s*1\s*\)/);
+      expect(emitted).toMatch(/__publicField\(\w+,\s*undefined\s*<\s*1\s*,/);
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
       expect(actual.stdout).toBe(JSON.stringify(['value', true, true, ['false', 'key'], 1]) + '\n');
@@ -32765,7 +32749,7 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       const emitted = readFileSync(output, 'utf8');
       expect(emitted).toContain('__spreadValues(');
       expect(emitted).toMatch(
-        /__toPropertyKey\(\s*(?:undefined\s*&&\s*['"]__proto__['"]|undefined)\s*\)/,
+        /__publicField\(\w+,\s*(?:undefined\s*&&\s*['"]__proto__['"]|undefined)\s*,/,
       );
       const actual = spawnSync('node', [output], { encoding: 'utf8' });
       expect(actual.status, actual.stderr).toBe(0);
@@ -37305,8 +37289,7 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
   }, 120_000);
 
   test('downlevel class descriptor globals preserve user Object bindings through the public API', () => {
-    // The same ten inputs are also exercised by the external hostile matrix.
-    const sources = [
+    const programs = [
       'var Object=17;class C{get value(){return 7}}console.log(new C().value);\n',
       'function run(Object){class C{get value(){return 7}}return new C().value}console.log(run(17));\n',
       'function run(Obj\\u0065ct){class C{get value(){return 7}}return new C().value}console.log(run(17));\n',
@@ -37318,13 +37301,21 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
       'function run(Object){class B{get value(){return 6}}class C extends B{get value(){return super.value+1}}return new C().value}console.log(run(17));\n',
       'class C{get value(){return 7}}console.log(new C().value);\n',
     ];
+    // Only a static field still names the global `Object`: methods and accessors are defined by a
+    // helper, whose name the last programs take for themselves.
+    const sources = [
+      ...programs,
+      ...programs
+        .filter((source) => source.includes('Object') && !source.includes('static value=7'))
+        .map((source) => source.replace(/\bObject\b/g, METHODS_HELPER)),
+    ];
     const dir = mkdtempSync(join(tmpdir(), 'zntc-class-object-global-'));
     const entry = join(dir, 'entry-class-object.js');
     const oracle = join(dir, 'native.cjs');
     const output = join(dir, 'output.cjs');
     const coreEntry = join(import.meta.dir, '../../../packages/core/index.ts');
     try {
-      for (const [sourceIndex, source] of sources.entries()) {
+      for (const source of sources) {
         writeFileSync(entry, source);
         writeFileSync(oracle, source);
         const native = spawnSync('node', [oracle], { encoding: 'utf8' });
@@ -37364,8 +37355,7 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
                 // Keep its real lexical collision finding; all other schema
                 // fields and counters must still pass the common checker.
                 const prepass = report.startsWith('zntc: symbol-identity-prepass ');
-                const shadowCounts = [1, 1, 1, 1, 1, 1, 1, 1, 2, 0];
-                const shadow = prepass ? shadowCounts[sourceIndex] : 0;
+                const shadow = prepass && source.includes('static value=7') ? 1 : 0;
                 const expectedProblems =
                   shadow > 0
                     ? [`shadowed_external_reference=${shadow}, expected 0`, 'clean=0, expected 1']
@@ -44056,6 +44046,20 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
           'var Object = { marker: "source", defineProperty: function () { throw new Error("source Object.defineProperty was called"); } }; class Shadowed { static value() { return 9; } } console.log(Shadowed.value(), Object.marker);',
         graph: 'retained',
         output: '9 source\n',
+      },
+      {
+        name: 'static method with a source binding that has the name of the helper',
+        source:
+          'var __classMethods = { marker: "source" }; class Shadowed { static value() { return 9; } } console.log(Shadowed.value(), __classMethods.marker);',
+        graph: 'retained',
+        output: '9 source\n',
+      },
+      {
+        name: 'static method with a runtime key and a source Object binding',
+        source:
+          'var Object = { marker: "source", defineProperty: function () { throw new Error("source Object.defineProperty was called"); } }; class Shadowed { static ["val" + "ue"]() { return 9; } } console.log(Shadowed.value(), Object.marker);',
+        graph: 'retained',
+        output: '9 source\n',
         // The generated Object.defineProperty reference is explicitly global.
         shadowedExternal: true,
       },
@@ -47190,7 +47194,7 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
         "const Object$1 = 'occupied';",
         'function unrelated(Object) { return Object.marker; }',
         'function make(Object) {',
-        "  class Shadowed { static value() { return 'ok'; } }",
+        "  class Shadowed { static ['val' + 'ue']() { return 'ok'; } }",
         '  return Shadowed;',
         '}',
         'const O\\u0062ject = {',
