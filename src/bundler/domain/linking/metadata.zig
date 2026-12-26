@@ -980,6 +980,14 @@ pub fn buildMetadataForAstWithHolderReservations(
             if (ib.callsite_target) |target| {
                 const local = @import("../symbol/binding_scanner.zig").resolveImportLocalSymbol(ib, .{ .module_index = m.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
                 const raw = local.semanticIndex() orelse return error.InvalidCallsiteBinding;
+                // Nothing in the output reads the flag of a variable that is not in there itself.
+                if (target.role == .lexical_initialization_flag) if (self.reachability) |*view| {
+                    if (!view.isDeclared(target.symbol)) {
+                        if (target.declaration.isNone() or @backingInt(target.declaration) >= ast.nodes.items.len) return error.InvalidCallsiteBinding;
+                        skip_nodes.set(@backingInt(target.declaration));
+                        continue;
+                    }
+                };
                 var owned_dev_init: ?[]const u8 = null;
                 defer if (owned_dev_init) |text| self.allocator.free(text);
                 const name = if ((target.role == .tdz_helper or target.role == .keep_names_helper) and self.isCrossChunkConsumer(module_index, target.symbol.module.toU32())) selected_helper: {

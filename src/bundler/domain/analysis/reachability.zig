@@ -35,6 +35,15 @@ pub const Reachability = struct {
         return statement >= reachable.capacity() or reachable.isSet(statement);
     }
 
+    /// Whether the bundle has the statement that declares `symbol`.
+    pub fn isDeclared(self: *const Reachability, symbol: bundler_symbol.SymbolID) bool {
+        const index = symbol.module.toU32();
+        if (!self.isIncluded(index)) return false;
+        const infos = self.getModuleStmtInfos(index) orelse return true;
+        const statement = infos.declaredStmtBySymbol(@backingInt(symbol.inner)) orelse return true;
+        return self.isStmtReachable(index, statement);
+    }
+
     /// Stands for the statements of a module that the bundle needs.
     pub fn statementsHash(self: *const Reachability, index: u32) u64 {
         if (index >= self.reachable_stmts.len) return 0;
