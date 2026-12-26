@@ -38,8 +38,8 @@ test "cross chunk anonymous default facade remains declared after identifier man
         if (std.mem.indexOf(u8, output.contents, "//#region provider.mjs") == null) continue;
         providers += 1;
         try std.testing.expect(std.mem.indexOf(u8, output.contents, "FACADE_LIVE_MARKER") != null);
-        const local = try splitExportLocalName(output.contents, "_default");
-        try std.testing.expect(outputDeclaresIdentifier(output.contents, local));
+        const exported = try splitOnlyExport(output.contents);
+        try std.testing.expect(outputDeclaresIdentifier(output.contents, exported.local));
     }
     try std.testing.expectEqual(@as(usize, 1), providers);
 }
@@ -67,17 +67,17 @@ fn outputDeclaresIdentifier(output: []const u8, name: []const u8) bool {
     return false;
 }
 
-fn splitExportLocalName(output: []const u8, public_name: []const u8) ![]const u8 {
-    var marker_buf: [160]u8 = undefined;
-    const marker = try std.fmt.bufPrint(&marker_buf, " as {s}", .{public_name});
-    const marker_pos = std.mem.indexOf(u8, output, marker) orelse return error.TestUnexpectedResult;
+const SplitExport = struct { local: []const u8, public: []const u8 };
 
-    var end = marker_pos;
-    while (end > 0 and isWhitespaceByte(output[end - 1])) end -= 1;
-    var start = end;
-    while (start > 0 and isIdentifierByte(output[start - 1])) start -= 1;
-    if (start == end) return error.TestUnexpectedResult;
-    return output[start..end];
+/// The one name of `export { local as public }` at the end of a chunk.
+fn splitOnlyExport(output: []const u8) !SplitExport {
+    const marker = "export {";
+    const start = (std.mem.lastIndexOf(u8, output, marker) orelse return error.TestUnexpectedResult) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, output, start, '}') orelse return error.TestUnexpectedResult;
+    const item = std.mem.trim(u8, output[start..end], " \r\n\t");
+    if (std.mem.indexOfScalar(u8, item, ',') != null) return error.TestUnexpectedResult;
+    const as = std.mem.indexOf(u8, item, " as ") orelse return .{ .local = item, .public = item };
+    return .{ .local = item[0..as], .public = item[as + " as ".len ..] };
 }
 
 fn pathBasename(path: []const u8) []const u8 {
@@ -138,15 +138,21 @@ fn identifierInitializedWith(output: []const u8, value: []const u8) ![]const u8 
     return output[cursor..end];
 }
 
-fn exportAssignmentLocal(output: []const u8, export_name: []const u8) ![]const u8 {
-    var marker_buf: [160]u8 = undefined;
-    const marker = try std.fmt.bufPrint(&marker_buf, "exports.{s}", .{export_name});
-    const marker_pos = std.mem.indexOf(u8, output, marker) orelse return error.TestUnexpectedResult;
-    var cursor = marker_pos + marker.len;
-    skipWhitespace(output, &cursor);
-    if (cursor == output.len or output[cursor] != '=') return error.TestUnexpectedResult;
-    cursor += 1;
-    return parseIdentifier(output, &cursor);
+/// The key that `exports.key = local` hands out a variable under.
+fn exportAssignmentKey(output: []const u8, local: []const u8) ![]const u8 {
+    const marker = "exports.";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, output, from, marker)) |pos| {
+        var cursor = pos + marker.len;
+        from = cursor;
+        const key = try parseIdentifier(output, &cursor);
+        skipWhitespace(output, &cursor);
+        if (cursor == output.len or output[cursor] != '=') continue;
+        cursor += 1;
+        const value = parseIdentifier(output, &cursor) catch continue;
+        if (std.mem.eql(u8, value, local)) return key;
+    }
+    return error.TestUnexpectedResult;
 }
 
 fn crossChunkImportLocal(output: []const u8, provider_path: []const u8, export_name: []const u8, is_iife: bool) ![]const u8 {
@@ -189,7 +195,6 @@ const SplitIdentityFile = struct {
 const SplitIdentityFixture = struct {
     name: []const u8,
     public_name: []const u8,
-    cross_chunk_key: ?[]const u8 = null,
     entry_source: []const u8,
     lazy_source: []const u8,
     shared_source: []const u8,
@@ -216,22 +221,12 @@ fn expectSplitIdentityConnection(is_iife: bool, fixture: SplitIdentityFixture) !
 
     var provider_index: ?usize = null;
     for (outs, 0..) |out, index| {
-        for (out.exports) |name| {
-            if (std.mem.eql(u8, name, fixture.public_name) and
-                std.mem.indexOf(u8, out.contents, "PROVIDER_VALUE_MARKER") != null)
-            {
-                provider_index = index;
-                break;
-            }
-        }
-        if (provider_index != null) break;
+        if (std.mem.indexOf(u8, out.contents, "PROVIDER_VALUE_MARKER") != null) provider_index = index;
     }
     const provider_idx = provider_index orelse return error.TestUnexpectedResult;
     const provider = outs[provider_idx];
-    const cross_chunk_key = fixture.cross_chunk_key orelse fixture.public_name;
     const provider_local = try identifierInitializedWith(provider.contents, "PROVIDER_VALUE_MARKER");
-    const exported_local = try exportAssignmentLocal(provider.contents, cross_chunk_key);
-    try std.testing.expect(std.mem.eql(u8, provider_local, exported_local));
+    const cross_chunk_key = try exportAssignmentKey(provider.contents, provider_local);
     try std.testing.expect(!std.mem.eql(u8, provider_local, fixture.public_name));
     try std.testing.expect(outputDeclaresIdentifier(provider.contents, provider_local));
 
@@ -368,22 +363,19 @@ test "SplitMangle: cross-chunk import 이름과 export 이름이 minify 후에�
 
     var provider_index: ?usize = null;
     for (outs, 0..) |out, index| {
-        for (out.exports) |name| {
-            if (std.mem.eql(u8, name, "sharedExportedValue")) {
-                provider_index = index;
-                break;
-            }
-        }
-        if (provider_index != null) break;
+        if (std.mem.indexOf(u8, out.contents, "//#region shared.ts") != null) provider_index = index;
     }
     const provider_idx = provider_index orelse return error.TestUnexpectedResult;
     const provider = outs[provider_idx];
-    const local_name = try splitExportLocalName(provider.contents, "sharedExportedValue");
+    const exported = try splitOnlyExport(provider.contents);
 
-    // 실제 chunk export alias와 declaration을 연결한다. 공개 계약 이름은 유지되지만
-    // provider 내부 local은 minify 되고, writer가 그 local을 export 해야 한다.
-    try std.testing.expect(!std.mem.eql(u8, local_name, "sharedExportedValue"));
-    try std.testing.expect(outputDeclaresIdentifier(provider.contents, local_name));
+    // 실제 chunk export alias와 declaration을 연결한다. provider 내부 local과 청크끼리 쓰는
+    // 이름이 모두 minify 되고, writer가 그 local을 export 해야 한다.
+    try std.testing.expect(!std.mem.eql(u8, exported.local, "sharedExportedValue"));
+    try std.testing.expect(exported.public.len <= 3);
+    try std.testing.expectEqual(@as(usize, 1), provider.exports.len);
+    try std.testing.expectEqualStrings(exported.public, provider.exports[0]);
+    try std.testing.expect(outputDeclaresIdentifier(provider.contents, exported.local));
     try std.testing.expect(std.mem.indexOf(u8, provider.contents, "anotherInternalHelper") == null);
 
     var found_consumer = false;
@@ -398,7 +390,10 @@ test "SplitMangle: cross-chunk import 이름과 export 이름이 minify 후에�
         }
         if (!imports_provider) continue;
         found_consumer = true;
-        try std.testing.expect(std.mem.indexOf(u8, out.contents, "sharedExportedValue") != null);
+        var import_buf: [32]u8 = undefined;
+        const import = try std.fmt.bufPrint(&import_buf, "import {{ {s} }} from", .{exported.public});
+        try std.testing.expect(std.mem.indexOf(u8, out.contents, import) != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.contents, "sharedExportedValue") == null);
     }
     try std.testing.expect(found_consumer);
 }
@@ -462,7 +457,6 @@ test "SplitMangle: ten hostile inputs keep CJS and IIFE provider-consumer identi
         .{
             .name = "default export key survives provider and consumer local mangling",
             .public_name = "default",
-            .cross_chunk_key = "providerLongBindingName",
             .entry_source = "import { default as entryLongImportedName, auxiliaryLongName } from './shared';\nimport './collision';\nconst lazy = import('./lazy');\nconsole.log(entryLongImportedName, \"ENTRY_CONSUMER_MARKER\", auxiliaryLongName, lazy);\n",
             .lazy_source = "import { default as lazyLongImportedName, auxiliaryLongName } from './shared';\nconsole.log(lazyLongImportedName, \"LAZY_CONSUMER_MARKER\", auxiliaryLongName);\n",
             .shared_source = "const providerLongBindingName = \"PROVIDER_VALUE_MARKER\";\nexport { providerLongBindingName as default };\nexport const auxiliaryLongName = \"AUXILIARY_MARKER\";\n",
@@ -471,7 +465,6 @@ test "SplitMangle: ten hostile inputs keep CJS and IIFE provider-consumer identi
         .{
             .name = "reserved word export key survives provider and consumer local mangling",
             .public_name = "delete",
-            .cross_chunk_key = "providerLongBindingName",
             .entry_source = "import { delete as entryLongImportedName } from './shared';\nimport './collision';\nconst lazy = import('./lazy');\nconsole.log(entryLongImportedName, \"ENTRY_CONSUMER_MARKER\", lazy);\n",
             .lazy_source = "import { delete as lazyLongImportedName } from './shared';\nconsole.log(lazyLongImportedName, \"LAZY_CONSUMER_MARKER\");\n",
             .shared_source = "const providerLongBindingName = \"PROVIDER_VALUE_MARKER\";\nexport { providerLongBindingName as delete };\n",

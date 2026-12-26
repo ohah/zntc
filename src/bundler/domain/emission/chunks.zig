@@ -4913,9 +4913,11 @@ fn emitChunksWithoutFacades(
                 for (names.items) |n| allocator.free(n);
                 names.deinit(allocator);
             }
-            var eit = chunk.exports_to.iterator();
-            while (eit.next()) |entry| {
-                try appendOwnedUniqueExportName(allocator, &names, entry.key_ptr.*);
+            // The names that stand in the file. An entry keeps its public ones.
+            for (chunk.exports_to_bindings.items) |sym| {
+                const public = options.preserve_modules or entryChunkExportsPublicName(graph, chunk, sym.name, options);
+                const shared = if (public) null else if (linker) |l| l.getCrossChunkGlobalName(sym.canonical_module, sym.name) else null;
+                try appendOwnedUniqueExportName(allocator, &names, shared orelse sym.name);
             }
             if (options.preserve_modules and options.format == .cjs) if (linker) |l| {
                 for (sorted_mods) |mod_idx| {

@@ -2216,6 +2216,8 @@ pub fn computeCrossChunkGlobalNames(
     // Generated namespace locals have an exact module owner but no source ExportBinding. Keep
     // their names occupied so no ordinary export can claim one before its owner is processed.
     try lnk.reserveSharedNamespaceVarNames(allocator, &used);
+    var short_names = try @import("short_export_names.zig").ShortExportNames.init(allocator, lnk, chunk_graph.preserve_modules);
+    defer if (short_names) |*names| names.deinit();
     for (syms.items) |s| {
         // Lazy export-all exposes a provider binding by its one local spelling.
         // Two public export names may point to that same exact binding; assigning
@@ -2293,7 +2295,11 @@ pub fn computeCrossChunkGlobalNames(
             synth = b;
             break :blk b;
         };
-        const candidate = try deconflictGlobalNameAvoiding(allocator, &used, &free_globals, preferred);
+        const short = if (is_shared_namespace_var) null else if (short_names) |*names|
+            if (lnk.getModule(s.mod)) |owner| try names.select(allocator, owner, s.name, &used, &free_globals) else null
+        else
+            null;
+        const candidate = short orelse try deconflictGlobalNameAvoiding(allocator, &used, &free_globals, preferred);
         // candidate 소유권을 맵으로 이전. used 는 맵의 저장본을 borrow(used.deinit 가 키 미해제).
         try lnk.putCrossChunkGlobalName(s.mod, s.name, candidate);
         const global_name = lnk.getCrossChunkGlobalName(s.mod, s.name).?;

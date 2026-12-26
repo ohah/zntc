@@ -175,15 +175,14 @@ export const d2 = () => "d2:" + fade({ b: 3, g: 4 });
 
       // cross-chunk 경계를 **실제로** 검증한다 (런타임 출력만 보면 청킹 휴리스틱이
       // channel.js 를 다이어그램 청크마다 복제해버려도 green 이라 fix 가 우회된다).
-      // diagram 청크가 별도 청크에서 `channel` 을 import 하는 edge 가 있어야 한다.
+      // diagram 청크가 별도 청크에서 `channel` 을 import 하는 edge 가 있어야 한다. 청크끼리 쓰는
+      // 이름은 두세 글자다.
       const chunkFiles = readdirSync(outDir).filter(
         (f) => f.startsWith('diagram') && f.endsWith('.js'),
       );
       expect(chunkFiles.length).toBeGreaterThan(0);
       const importsChannel = chunkFiles.some((f) =>
-        /import\{[^}]*\bchannel\b[^}]*\}from"\.\/chunk-/.test(
-          readFileSync(join(outDir, f), 'utf-8'),
-        ),
+        /import\{[\w$]{2,3}\}from"\.\/chunk-/.test(readFileSync(join(outDir, f), 'utf-8')),
       );
       expect(
         importsChannel,
