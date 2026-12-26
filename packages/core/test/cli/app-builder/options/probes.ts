@@ -278,7 +278,8 @@ export const PROBES: Record<string, Probe> = {
       'src/second.js': "console.log('SECOND');",
       'src/before.js': "console.log('BEFORE');",
     }),
-    shows: has(/^init_before\(\);$/m),
+    // The development server calls modules by number.
+    shows: has(/^init_before\(\);$|var (init_\d+) = __esm\(\{\s*"[^"]*\/before\.js"[^]*^\1\(\);$/m),
   },
   globalIdentifiers: {
     flag: ['--global-identifier=taken'],
