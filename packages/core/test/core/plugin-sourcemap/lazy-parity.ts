@@ -15,6 +15,7 @@ import {
   expectMarkerMappedToSourceLine,
 } from './helpers';
 import type { ZntcPlugin } from './helpers';
+import { decodeSourceMapMappings } from '../helpers';
 
 describe('@zntc/core plugin transform sourcemap chain > lazy parity', () => {
   test('plugin transform map은 eager/lazy sourcemap JSON에서 동일하게 반영', async () => {
@@ -63,7 +64,21 @@ describe('@zntc/core plugin transform sourcemap chain > lazy parity', () => {
     await readyP;
     const lazyMap = JSON.parse(handle.getBundleSourceMap()!);
     expect(lazyMap.sources).toEqual(eagerMap.sources);
-    expect(lazyMap.mappings).toEqual(eagerMap.mappings);
+    // Only a build that is watched has the line that tells updates whether import.meta.url is
+    // there, so the lines after it are one further down.
+    const eagerLines = decodeSourceMapMappings(eagerMap.mappings);
+    const lazyLines = decodeSourceMapMappings(lazyMap.mappings);
+    expect(lazyLines.length).toBe(eagerLines.length + 1);
+    const entry = eagerMap.sources.findIndex((source: string) => source.endsWith('entry.ts'));
+    const inEntry = (lines: typeof lazyLines) =>
+      lines
+        .map((line) =>
+          // The file begins in the line of the prelude otherwise.
+          line.filter((one) => one.sourceIndex === entry).map(({ genCol: _, ...rest }) => rest),
+        )
+        .filter((line) => line.length > 0);
+    expect(inEntry(lazyLines).length).toBeGreaterThan(0);
+    expect(inEntry(lazyLines)).toEqual(inEntry(eagerLines));
     expectMarkerMappedToSourceLine(
       {
         outputFiles: [
