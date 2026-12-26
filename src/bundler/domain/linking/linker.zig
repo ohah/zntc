@@ -9057,7 +9057,7 @@ test "consumer shadow renaming rejects a same-name SID from another scope" {
 
     // The root spelling still reads "target", but the row now points to the
     // nested declaration's valid, same-spelling SymbolId.
-    try @constCast(&semantic.scope_maps[0]).put(std.testing.allocator, "target", wrong_owner);
+    try @constCast(&semantic.scope_maps[0]).put(module.parse_arena.?.allocator(), "target", wrong_owner);
     var name_to_owners: Linker.NameToOwnersMap = .empty;
     try std.testing.expectError(
         error.InvalidTopLevelOwnerSymbolIdentity,

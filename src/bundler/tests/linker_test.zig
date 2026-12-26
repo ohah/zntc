@@ -748,7 +748,7 @@ fn poisonCanonicalExportLocalNames(
             return error.MissingCanonicalExportSymbol;
         const decoy_index = semantic.scope_maps[0].get(decoy_name) orelse return error.MissingCanonicalExportDecoy;
         export_ids[i] = bundler_symbol.SymbolID.make(module.index, symbol_index);
-        try scope_map.put(allocator, local_name, decoy_index);
+        try scope_map.put(module.parse_arena.?.allocator(), local_name, decoy_index);
     }
     return export_ids;
 }
@@ -3333,7 +3333,7 @@ test "linker: cross-module const facts follow multi-hop ESM exports by exact bin
     if (export_local_names[0] == null) return error.MissingProviderExport;
     var poisoned_scope = @constCast(&provider_sem.scope_maps[0]);
     for (export_local_names) |maybe_name| {
-        if (maybe_name) |name| try poisoned_scope.put(std.testing.allocator, name, decoy_symbol);
+        if (maybe_name) |name| try poisoned_scope.put(provider.parse_arena.?.allocator(), name, decoy_symbol);
     }
 
     var const_values = try r.linker.buildCrossModuleConstValues(entry, sem);
