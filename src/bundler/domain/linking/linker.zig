@@ -7762,6 +7762,7 @@ pub const Linker = struct {
         return self.dev_mode and (!self.code_splitting or self.graph.lazy_compilation);
     }
     pub const appendSharedNamespacePreamble = shared_namespace.appendSharedNamespacePreamble;
+    pub const appendSharedNamespacesOf = shared_namespace.appendSharedNamespacesOf;
     pub const appendSharedNamespacePreambleFiltered = shared_namespace.appendSharedNamespacePreambleFiltered;
     pub const restoreSharedNamespaceDecls = shared_namespace.restoreSharedNamespaceDecls;
     pub const collectSharedNamespaceDecls = shared_namespace.collectSharedNamespaceDecls;

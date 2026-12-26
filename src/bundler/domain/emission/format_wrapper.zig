@@ -13,8 +13,8 @@ pub fn emitFormatPrologue(
     external_specifiers: []const []const u8,
     external_global_names: []const []const u8,
     ext_param_names: []const []const u8,
-    /// cjs: every bundled module is strict, so a file-level `"use strict"`
-    /// keeps their semantics without changing any sloppy module (#5455).
+    /// Every bundled module is strict, so `"use strict"` at the start keeps their
+    /// semantics without changing any sloppy module (#5455).
     all_modules_strict: bool,
 ) !void {
     switch (format) {
@@ -63,11 +63,11 @@ pub fn emitFormatPrologue(
             try writeParamList(output, allocator, ext_param_names);
             try output.appendSlice(allocator, ") {\n");
         },
-        // esbuild/rolldown never force a file-level directive; a sloppy CommonJS
-        // dependency (`with`, legacy octal, `arguments` aliasing) must stay sloppy.
-        .cjs => if (all_modules_strict) try output.appendSlice(allocator, "\"use strict\";\n"),
-        .esm => {},
+        .cjs, .esm => {},
     }
+    // A sloppy CommonJS dependency (`with`, legacy octal, `arguments` aliasing) must stay
+    // sloppy, so nothing forces the directive.
+    if (all_modules_strict and format != .esm) try output.appendSlice(allocator, @import("strict_output.zig").DIRECTIVE);
 }
 
 // UMD/AMD prologue 헬퍼: 반복되는 리스트 출력을 공유.

@@ -816,6 +816,14 @@ pub fn appendSharedNamespacePreamble(self: *const Linker, out: *std.ArrayList(u8
     try appendSharedNamespacePreambleFiltered(self, out, null);
 }
 
+/// The objects of these modules. They have to stand where the variables of the modules can be read.
+pub fn appendSharedNamespacesOf(self: *const Linker, out: *std.ArrayList(u8), modules: []const *const Module) WrapperNameError!void {
+    var targets: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer targets.deinit(self.allocator);
+    for (modules) |module| try targets.put(self.allocator, module.index.toU32(), module.index.toU32());
+    try appendSharedNamespacePreambleFiltered(self, out, &targets);
+}
+
 /// 특정 청크의 정의자 모듈에 속한 namespace 만 emit. `target_filter` 가 non-null 이면
 /// 그 set 에 속한 target_mod_idx 만 inline — splitting / manualChunks 시 referrer
 /// 청크가 아닌 정의자 청크의 preamble 에 namespace 가 위치하도록 한다.

@@ -572,17 +572,6 @@ pub fn emit(
 ///
 /// 청크 경로(chunk.zig)는 도달성 BitSet 이 비면 이미 skip 하므로 영향 없다 —
 /// 이 가드는 non-splitting 단일 번들과 dev per-module emit 경로용이다.
-/// Whether every bundled JavaScript module is strict code. Modules without
-/// semantic data (JSON, assets, CSS) carry no strictness and are ignored.
-fn allBundledModulesStrict(modules: []const *const Module) bool {
-    for (modules) |m| {
-        const sem = m.semantic orelse continue;
-        if (sem.scopes.len == 0) continue;
-        if (!sem.scopes[0].is_strict) return false;
-    }
-    return true;
-}
-
 /// ESM output is module code and therefore strict, so a sloppy module's `with`
 /// statement fails when the bundle is loaded as a module (esbuild rejects an
 /// explicit `--format=esm`). A bundle without import/export may still run as a
@@ -1035,7 +1024,8 @@ pub fn emitWithTreeShaking(
         ext_param_names.len == 0 and !factory_async;
     // Modules of a development bundle reach each other through the registry and exports objects.
     const scopes_modules = may_nest and options.useDevModuleRegistry() and linker != null;
-    try emitFormatPrologue(&output, allocator, options.format, options.global_name, factory_fn, ext_specifiers.items, ext_global_names, ext_param_names, allBundledModulesStrict(sorted.items));
+    const strictness = try strict_output.plan(allocator, sorted.items, options.format, options.polyfills.len != 0);
+    try emitFormatPrologue(&output, allocator, options.format, options.global_name, factory_fn, ext_specifiers.items, ext_global_names, ext_param_names, strictness == .whole);
     if (linker) |l| {
         if (options.format == .esm) try reportWithInEsmOutput(l, sorted.items);
         try reportEvalReadingRenamedBinding(l, sorted.items);
@@ -1419,8 +1409,11 @@ pub fn emitWithTreeShaking(
         try module_output.ensureTotalCapacity(allocator, module_output_estimate);
     }
 
+    // The exports of an entry that has to be awaited are written behind all modules.
+    const strict_from = if (strictness == .from and !skip_bundle_concat and !scopes_modules and
+        single_module_options.defer_async_entry_exports == null) strictness.from else sorted.items.len;
     if (linker) |l| if (l.use_shared_ns_preamble) {
-        try l.appendSharedNamespacePreamble(&module_output);
+        if (strict_from == sorted.items.len) try l.appendSharedNamespacePreamble(&module_output) else try l.appendSharedNamespacesOf(&module_output, sorted.items[0..strict_from]);
     };
 
     const emit_top_level_rbm = options.run_before_main.len > 0;
@@ -1447,7 +1440,25 @@ pub fn emitWithTreeShaking(
         sortEarlyCjsInits(&early_cjs_inits);
     }
 
+    var strict_function: ?strict_output.Function = null;
+    const entry_returns = returns: {
+        if (!options.format.isWrappedFormat() or (options.format == .iife and options.global_name == null)) break :returns false;
+        const entry = graph.getModule(@fromBackingInt(entry_idx orelse break :returns false)) orelse break :returns false;
+        break :returns entry.wrap_kind == .none and entry.export_bindings.len != 0;
+    };
     for (sorted.items, 0..) |m, i| {
+        if (strict_from == i) {
+            strict_function = .{
+                .arrow = use_arrow,
+                .minify = options.minify_whitespace,
+                .is_async = factory_async,
+                .returns = entry_returns,
+            };
+            try strict_function.?.open(&module_output, allocator);
+            if (linker) |l| if (l.use_shared_ns_preamble) try l.appendSharedNamespacesOf(&module_output, sorted.items[i..]);
+            prev_was_cjs_var_minify = false;
+        }
+
         // helpers 합산 (bitwise OR)
         collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
@@ -1668,6 +1679,7 @@ pub fn emitWithTreeShaking(
             });
         }
     }
+    if (strict_function) |function| try function.close(&module_output, allocator);
     if (emit_top_level_rbm and !rbm_calls_emitted) {
         try appendRunBeforeMainCalls(&module_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
         rbm_calls_emitted = true;
@@ -4100,6 +4112,7 @@ fn addIdentityMappings(sm: *SourceMap.SourceMapBuilder, source_idx: u32, gen_sta
 }
 
 // --- 포맷별 래핑 (prologue/epilogue) ---
+const strict_output = @import("strict_output.zig");
 const emitFormatPrologue = format_wrapper.emitFormatPrologue;
 const emitFormatEpilogue = format_wrapper.emitFormatEpilogue;
 

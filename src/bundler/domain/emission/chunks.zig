@@ -26,6 +26,7 @@ const SourceMap = @import("../../../codegen/sourcemap.zig");
 const text_moves = @import("../../../codegen/text_moves.zig");
 const TextPosition = text_moves.TextPosition;
 const legal_comments = @import("legal_comments.zig");
+const strict_output = @import("strict_output.zig");
 const linker_mod = @import("../linking/linker.zig");
 const Linker = @import("../linking/linker.zig").Linker;
 const SymbolID = @import("../symbol/symbol.zig").SymbolID;
@@ -2612,8 +2613,7 @@ fn emitChunksWithoutFacades(
 
         // A preserve-modules file has its own strictness boundary. Preserve
         // the source program's strictness outside its initialization wrapper,
-        // where exported function declarations are created. Never apply this
-        // to a mixed chunk: its CommonJS modules may require sloppy semantics.
+        // where exported function declarations are created.
         if (options.preserve_modules and options.format == .cjs and chunk.modules.items.len == 1) {
             if (graph.getModule(chunk.modules.items[0])) |module| {
                 if (module.semantic) |sem| {
@@ -2623,6 +2623,10 @@ fn emitChunksWithoutFacades(
                 }
             }
         }
+        // The function of a registered chunk contains no polyfills, a CommonJS file does.
+        const has_scripts = !reg_split and options.polyfills.len != 0;
+        const chunk_is_strict = !options.preserve_modules and try chunkStrictness(allocator, graph, chunk.modules.items, options.format, has_scripts) == .whole;
+        if (chunk_is_strict and !reg_split) try chunk_output.appendSlice(allocator, if (options.quotes == .single) "'use strict';\n" else strict_output.DIRECTIVE);
 
         // 출력 확장자 (cross-chunk import 경로 + 파일명에 공용)
         const ext = options.out_extension_js orelse ".js";
@@ -2715,6 +2719,7 @@ fn emitChunksWithoutFacades(
                 "\":function(exports,module,require){"
             else
                 "\": function(exports, module, require) {\n");
+            if (chunk_is_strict) try chunk_output.appendSlice(allocator, strict_output.DIRECTIVE);
         }
 
         // CSS 코드스플리팅. ESM: 부르는 쪽이 시트를 기다린다. 그 밖: 청크가 자기 CSS 를 <link> 로 넣는다.
@@ -3600,6 +3605,14 @@ fn emitChunksWithoutFacades(
             }
         };
         std.mem.sort(ModuleIndex, sorted_mods, ModSortCtx{ .graph = graph }, ModSortCtx.lessThan);
+        const provider_is_async = !options.preserve_modules and options.format != .esm and firstAsyncChunkModule(chunk, graph) != null;
+        const split_needs_readiness = !options.preserve_modules and options.format != .esm and
+            (split_async_import_depth > 0 or provider_is_async);
+        // A chunk that has to be awaited closes functions of its own behind the modules.
+        const strictness = if (options.preserve_modules or split_needs_readiness) .none else try chunkStrictness(allocator, graph, sorted_mods, options.format, has_scripts);
+        var strict_function: ?strict_output.Function = null;
+        var strict_namespaces: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer strict_namespaces.deinit(allocator);
 
         // Import emission already selected these exact lexical locals. Do
         // not reselect provider names or treat live namespace member reads as
@@ -3715,6 +3728,11 @@ fn emitChunksWithoutFacades(
                 while (copies.next()) |copy| if (copy.chunk == chunk.index)
                     try chunk_targets.put(allocator, copy.target.toU32(), chunk.modules.items[0].toU32());
             }
+            // They stand where the variables of their module can be read.
+            if (strictness == .from) for (sorted_mods[strictness.from..]) |module| {
+                _ = chunk_targets.remove(module.toU32());
+                try strict_namespaces.put(allocator, module.toU32(), module.toU32());
+            };
             // appendSharedNamespacePreambleFiltered 는 linker 의 allocator 로 append 하므로
             // deinit 도 같은 allocator 로 (기존엔 chunk_output 에 직접 append 했었다).
             var ns_preamble: std.ArrayList(u8) = .empty;
@@ -3729,7 +3747,6 @@ fn emitChunksWithoutFacades(
         // Both publication phases consume the same ordered typed identities.
         var publications: std.ArrayList(wrapper_edge.Publication) = .empty;
         defer publications.deinit(allocator);
-        const provider_is_async = !options.preserve_modules and options.format != .esm and firstAsyncChunkModule(chunk, graph) != null;
         var wrapper_keys = chunk.wrappers.exports.keyIterator();
         while (wrapper_keys.next()) |id| {
             const publication = try chunk_graph.wrapperPublication(graph, chunk.index, id.*);
@@ -3823,8 +3840,6 @@ fn emitChunksWithoutFacades(
         var split_deferred_exports: parent.DeferredAsyncEntryExports = .{ .module_index = entry_mod_idx orelse 0, .cjs_value = !chunk_is_user_entry or options.format == .cjs };
         defer if (split_deferred_exports.value) |value| allocator.free(value);
         var split_emit_options = if (reg_split) iife_emit_opts else options.*;
-        const split_needs_readiness = !options.preserve_modules and options.format != .esm and
-            (split_async_import_depth > 0 or provider_is_async);
         const split_contexts = try allocator.alloc(parent.DeferredAsyncEntryExports, if (split_needs_readiness) module_count else 0);
         defer allocator.free(split_contexts);
         for (split_contexts, 0..) |*context, index| context.* = .{ .module_index = @intCast(index), .cjs_value = !chunk_is_user_entry or options.format == .cjs };
@@ -4008,6 +4023,11 @@ fn emitChunksWithoutFacades(
 
             for (batch_mods, 0..) |mod_idx, batch_pos| {
                 const sorted_pos = batch_start + batch_pos;
+                if (strictness == .from and strictness.from == sorted_pos) {
+                    strict_function = .{ .arrow = !options.unsupported.arrow, .minify = options.minify_whitespace };
+                    try strict_function.?.open(&chunk_output, allocator);
+                    if (linker) |l| if (l.use_shared_ns_preamble) try l.appendSharedNamespacePreambleFiltered(&chunk_output, &strict_namespaces);
+                }
                 const mi = @backingInt(mod_idx);
                 if (mi >= module_count) continue;
                 const m = graph.getModule(mod_idx) orelse continue;
@@ -4653,6 +4673,8 @@ fn emitChunksWithoutFacades(
                 }
             }
         }
+
+        if (strict_function) |function| try function.close(&chunk_output, allocator);
 
         // IIFE splitting: self-register factory 닫기 + (entry) bootstrap.
         // prefix `(function(g){<INSTALL>({"id":function(exports,module,require){`
@@ -6714,6 +6736,13 @@ fn emitWrappedDynamicEntryExports(
         try out.appendSlice(allocator, pair.exported);
         try out.appendSlice(allocator, if (minify_whitespace) ";" else ";\n");
     }
+}
+
+fn chunkStrictness(allocator: std.mem.Allocator, graph: *const ModuleGraph, indices: []const ModuleIndex, format: types.Format, has_scripts: bool) !strict_output.Plan {
+    var modules: std.ArrayListUnmanaged(*const Module) = .empty;
+    defer modules.deinit(allocator);
+    for (indices) |index| try modules.append(allocator, graph.getModule(index) orelse return .none);
+    return strict_output.plan(allocator, modules.items, format, has_scripts);
 }
 
 fn chunkRestrictSkip(chunk: *const Chunk, ci: usize, restrict_to_chunk: ?usize) bool {
