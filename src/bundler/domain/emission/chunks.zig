@@ -8827,7 +8827,7 @@ fn checkAliasedPurity(source: []const u8, expected_pure: bool, missing_import_si
         try std.testing.expect(local_sid != decoy_sid);
         saved_local = binding.local_symbol;
         binding.local_symbol = .invalid;
-        try @constCast(sem.scope_maps)[0].put(std.testing.allocator, "visible", decoy_sid);
+        try @constCast(sem.scope_maps)[0].put(m.parse_arena.?.allocator(), "visible", decoy_sid);
     }
     if (redirect == .imported_name) {
         const binding = for (m.import_bindings) |*candidate| {

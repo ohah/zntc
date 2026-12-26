@@ -867,19 +867,19 @@ test "import liveness keeps the captured SID when the root map is poisoned" {
 
     // An exact captured import remains live even when the spelling map points
     // at another valid SID or an out-of-range index.
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", decoy_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", decoy_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", semantic.symbols.items.len + 7);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", semantic.symbols.items.len + 7);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
 
     // A missing cached SID still uses its exact source anchor, regardless of
     // whether the spelling map contains a decoy, invalid index, or right row.
     binding.local_symbol = .invalid;
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", decoy_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", decoy_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", semantic.symbols.items.len + 7);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", semantic.symbols.items.len + 7);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", actual_nested_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", actual_nested_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
 
     // A forged same-spelling row still fails the role check when its owner is
@@ -888,12 +888,12 @@ test "import liveness keeps the captured SID when the root map is poisoned" {
     const original_decoy_name = mutable_symbols[decoy_sid].name;
     mutable_symbols[decoy_sid].name = mutable_symbols[binding_sid].name;
     _ = mutable_scope_maps[0].remove("decoy");
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", decoy_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", decoy_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
     mutable_symbols[decoy_sid].name = original_decoy_name;
-    try mutable_scope_maps[0].put(std.testing.allocator, "decoy", decoy_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "decoy", decoy_sid);
 
-    try mutable_scope_maps[0].put(std.testing.allocator, "used", binding_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "used", binding_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, binding.*));
 
     // The exact anchor can preserve accurate liveness when the root row points
@@ -902,14 +902,14 @@ test "import liveness keeps the captured SID when the root map is poisoned" {
     const idle_sid = idle_ref.semanticIndex() orelse return error.MissingIdleImportSymbol;
     const idle_anchor = idle_binding.local_symbol_node orelse return error.MissingIdleImportAnchor;
     idle_binding.local_symbol = .invalid;
-    try mutable_scope_maps[0].put(std.testing.allocator, "idle", binding_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "idle", binding_sid);
     try std.testing.expect(!r.shaker.isImportBindingLive(entry_index, idle_binding.*));
     try std.testing.expect(!idle_binding.local_symbol.isValid());
 
     // Without either exact carrier, even the correctly spelled root row must
     // not reconstruct the missing SID; stay conservative and keep the import.
     idle_binding.local_symbol_node = null;
-    try mutable_scope_maps[0].put(std.testing.allocator, "idle", idle_sid);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "idle", idle_sid);
     try std.testing.expect(r.shaker.isImportBindingLive(entry_index, idle_binding.*));
     idle_binding.local_symbol = idle_ref;
     idle_binding.local_symbol_node = idle_anchor;
@@ -1024,7 +1024,7 @@ test "tree-shaking fails closed when a local export root map points at a decoy" 
     // The direct local-export fast path must not mark the decoy declaration as live.
     export_binding.symbol = .invalid;
     const mutable_scope_maps = @constCast(semantic.scope_maps);
-    try mutable_scope_maps[0].put(allocator, "live", decoy_sid);
+    try mutable_scope_maps[0].put(provider.parse_arena.?.allocator(), "live", decoy_sid);
 
     var shaker = try TreeShaker.init(allocator, setup.graph, setup.linker.analysisLinks());
     defer shaker.deinit();
@@ -1110,7 +1110,7 @@ test "tree-shaking fails closed when canonical export fallback sees a decoy SID"
     // provider carrier then makes the poisoned spelling map the only SID source.
     export_binding.symbol = .invalid;
     const mutable_scope_maps = @constCast(semantic.scope_maps);
-    try mutable_scope_maps[0].put(allocator, "live", decoy_sid);
+    try mutable_scope_maps[0].put(provider.parse_arena.?.allocator(), "live", decoy_sid);
 
     var shaker = try TreeShaker.init(allocator, setup.graph, setup.linker.analysisLinks());
     defer shaker.deinit();
@@ -1140,7 +1140,7 @@ test "tree-shaking fails closed when an intermediate re-export map points at a d
     const semantic = if (barrel.semantic) |*value| value else return error.MissingBarrelSemantic;
     const decoy_sid = semantic.scope_maps[0].get("decoy") orelse return error.MissingDecoySymbol;
     const mutable_scope_maps = @constCast(semantic.scope_maps);
-    try mutable_scope_maps[0].put(allocator, "live", decoy_sid);
+    try mutable_scope_maps[0].put(barrel.parse_arena.?.allocator(), "live", decoy_sid);
 
     var shaker = try TreeShaker.init(allocator, setup.graph, setup.linker.analysisLinks());
     defer shaker.deinit();

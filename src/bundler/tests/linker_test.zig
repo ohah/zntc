@@ -3047,7 +3047,7 @@ test "metadata external IIFE import preamble uses exact source anchor when cache
     // The external global should bind the source import local even if its
     // derived SID is missing and the same-spelling map row points elsewhere.
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     const ast: *const Ast = &(entry.ast orelse return error.MissingEntryAst);
     var anchored = try linker.buildMetadataForAst(ast, entry_index.toU32(), true, null, linker.format, true);
     defer anchored.deinit();
@@ -3070,7 +3070,7 @@ test "metadata external IIFE import preamble uses exact source anchor when cache
     // Without the exact scanner anchor, a correct-looking scope-map row is
     // insufficient to recreate the import identity.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     const ast_without_anchor: *const Ast = &(entry.ast orelse return error.MissingEntryAst);
     var anchorless = try linker.buildMetadataForAst(ast_without_anchor, entry_index.toU32(), true, null, linker.format, true);
     defer anchorless.deinit();
@@ -3524,7 +3524,7 @@ test "linker: cross-module const facts use the source anchor when the cached imp
     const decoy_sid_u32: u32 = @intCast(decoy_sid);
 
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(std.testing.allocator, "value", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "value", decoy_sid);
     var const_values = try r.linker.buildCrossModuleConstValues(entry, semantic);
     defer const_values.deinit(std.testing.allocator);
     const fact = const_values.get(source_sid) orelse return error.MissingAnchoredConstFact;
@@ -3536,7 +3536,7 @@ test "linker: cross-module const facts use the source anchor when the cached imp
     // With both exact carriers absent, a correct-looking name row must not
     // reconstruct a const fact from spelling alone.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(std.testing.allocator, "value", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "value", source_sid);
     var anchorless_values = try r.linker.buildCrossModuleConstValues(entry, semantic);
     defer anchorless_values.deinit(std.testing.allocator);
     try std.testing.expect(anchorless_values.get(source_sid) == null);
@@ -4621,7 +4621,7 @@ test "namespace access analysis uses import identity anchors under hostile scope
     for (decoy_names) |decoy_name| {
         const decoy_symbol = semantic.scope_maps[0].get(decoy_name) orelse return error.MissingNamespaceDecoy;
         try std.testing.expect(decoy_symbol != binding_symbol);
-        try mutable_scope_maps[0].put(allocator, "ns", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "ns", decoy_symbol);
 
         r.linker.populateNamespaceAccesses();
 
@@ -4639,7 +4639,7 @@ test "namespace access analysis uses import identity anchors under hostile scope
     // An invalid low-level SymbolRef must still prefer the retained import AST
     // anchor over a poisoned spelling row when the semantic graph is present.
     entry.import_bindings[binding_index].local_symbol = .invalid;
-    try mutable_scope_maps[0].put(allocator, "ns", decoy_symbol);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "ns", decoy_symbol);
     r.linker.populateNamespaceAccesses();
     const recovered = entry.import_bindings[binding_index].namespace_used_properties orelse
         return error.MissingNamespaceProperties;
@@ -4655,11 +4655,11 @@ test "namespace access analysis uses import identity anchors under hostile scope
     // Without either exact identity carrier, even a correct-looking spelling
     // row cannot reconstruct the source binding SID.
     entry.import_bindings[binding_index].local_symbol_node = null;
-    try mutable_scope_maps[0].put(allocator, "ns", binding_symbol);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "ns", binding_symbol);
     r.linker.populateNamespaceAccesses();
     try std.testing.expect(entry.import_bindings[binding_index].namespace_used_properties == null);
 
-    try mutable_scope_maps[0].put(allocator, "ns", decoy_symbol);
+    try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "ns", decoy_symbol);
     r.linker.populateNamespaceAccesses();
     try std.testing.expect(entry.import_bindings[binding_index].namespace_used_properties == null);
     entry.import_bindings[binding_index].local_symbol_node = binding_anchor;
@@ -4759,7 +4759,7 @@ test "namespace re-export metadata uses the import binding SymbolId under a host
         for (decoy_names) |decoy_name| {
             const decoy_symbol = semantic.scope_maps[0].get(decoy_name) orelse return error.MissingNamespaceDecoy;
             try std.testing.expect(decoy_symbol != binding_symbol);
-            try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+            try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
 
             var metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
             defer metadata.deinit();
@@ -4776,7 +4776,7 @@ test "namespace re-export metadata uses the import binding SymbolId under a host
         const saved_local = binding_ptr.local_symbol;
         binding_ptr.local_symbol = .invalid;
         const decoy_symbol = semantic.scope_maps[0].get("decoy9") orelse return error.MissingNamespaceDecoy;
-        try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
 
         var missing_sid_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer missing_sid_metadata.deinit();
@@ -4833,7 +4833,7 @@ test "namespace hostile metadata rejects foreign and alias SymbolRefs, and uses 
 
         // A valid same-module SymbolRef wins over a poisoned spelling map and
         // keeps the namespace rewrite attached to the captured binding SID.
-        try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
         var local_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer local_metadata.deinit();
         try std.testing.expect(local_metadata.ns_member_rewrites.get(binding_symbol) != null);
@@ -4842,7 +4842,7 @@ test "namespace hostile metadata rejects foreign and alias SymbolRefs, and uses 
         // A valid-looking SID from another module must fail closed, even when its
         // numeric symbol index happens to overlap with a local binding.
         binding.local_symbol = bundler_symbol.SymbolRef.makeSemantic(provider_index, binding_symbol);
-        try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
         var foreign_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer foreign_metadata.deinit();
         try std.testing.expect(foreign_metadata.ns_member_rewrites.get(binding_symbol) == null);
@@ -4859,14 +4859,14 @@ test "namespace hostile metadata rejects foreign and alias SymbolRefs, and uses 
         // A missing derived SID uses the exact retained source anchor even when
         // the spelling row is poisoned, and does not repair local_symbol.
         binding.local_symbol = .invalid;
-        try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
         var missing_sid_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer missing_sid_metadata.deinit();
         try std.testing.expect(missing_sid_metadata.ns_member_rewrites.get(binding_symbol) != null);
         try std.testing.expect(missing_sid_metadata.ns_member_rewrites.get(@intCast(decoy_symbol)) == null);
         try std.testing.expect(!binding.local_symbol.isValid());
 
-        try mutable_scope_maps[0].put(allocator, "value", semantic.symbols.items.len + 7);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", semantic.symbols.items.len + 7);
         var out_of_range_map_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer out_of_range_map_metadata.deinit();
         try std.testing.expect(out_of_range_map_metadata.ns_member_rewrites.get(binding_symbol) != null);
@@ -4878,26 +4878,26 @@ test "namespace hostile metadata rejects foreign and alias SymbolRefs, and uses 
         const original_decoy_name = mutable_symbols[decoy_symbol].name;
         mutable_symbols[decoy_symbol].name = mutable_symbols[binding_symbol].name;
         _ = mutable_scope_maps[0].remove("decoy0");
-        try mutable_scope_maps[0].put(allocator, "value", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", decoy_symbol);
         var wrong_kind_map_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer wrong_kind_map_metadata.deinit();
         try std.testing.expect(wrong_kind_map_metadata.ns_member_rewrites.get(binding_symbol) != null);
         try std.testing.expect(wrong_kind_map_metadata.ns_member_rewrites.get(@intCast(decoy_symbol)) == null);
         mutable_symbols[decoy_symbol].name = original_decoy_name;
-        try mutable_scope_maps[0].put(allocator, "decoy0", decoy_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "decoy0", decoy_symbol);
 
         // If both the derived SID and exact source anchor are absent from an
         // AST-backed module, even a correct-looking name row cannot reconstruct
         // identity. Keep this distinct from graphless legacy callers.
         binding.local_symbol_node = null;
-        try mutable_scope_maps[0].put(allocator, "value", binding_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", binding_symbol);
         var anchorless_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer anchorless_metadata.deinit();
         try std.testing.expect(anchorless_metadata.ns_member_rewrites.get(binding_symbol) == null);
         try std.testing.expect(anchorless_metadata.ns_member_rewrites.get(@intCast(decoy_symbol)) == null);
         binding.local_symbol_node = source_anchor;
 
-        try mutable_scope_maps[0].put(allocator, "value", binding_symbol);
+        try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "value", binding_symbol);
         var anchored_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
         defer anchored_metadata.deinit();
         try std.testing.expect(anchored_metadata.ns_member_rewrites.get(binding_symbol) != null);
@@ -4927,7 +4927,7 @@ test "namespace member rewrite uses exact source anchor when cached import SID i
     try std.testing.expect(source_sid != decoy_sid);
 
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "ns", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "ns", decoy_sid);
     var anchored_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
     defer anchored_metadata.deinit();
     try std.testing.expect(anchored_metadata.ns_member_rewrites.get(source_sid) != null);
@@ -4937,7 +4937,7 @@ test "namespace member rewrite uses exact source anchor when cached import SID i
     // An in-range, correct-looking root map cannot replace both absent exact
     // carriers on an AST-backed module.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "ns", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "ns", source_sid);
     var anchorless_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
     defer anchorless_metadata.deinit();
     try std.testing.expect(anchorless_metadata.ns_member_rewrites.get(source_sid) == null);
@@ -5567,22 +5567,22 @@ test "metadata self renames preserve exact scope-map SymbolIds across ten hostil
         const selected_nested_scope = nested_scope_index orelse return error.MissingNestedMetadataIdentityScope;
         const selected_nested_symbol = nested_outer orelse return error.MissingNestedMetadataIdentitySymbol;
         const mutable_scope_maps = @constCast(sem.scope_maps);
-        try mutable_scope_maps[selected_nested_scope].put(std.testing.allocator, "outer", outer);
+        try mutable_scope_maps[selected_nested_scope].put(module.parse_arena.?.allocator(), "outer", outer);
         try expectMetadataIdentityError(&result, entry_index.toU32(), false);
-        try mutable_scope_maps[selected_nested_scope].put(std.testing.allocator, "outer", selected_nested_symbol);
+        try mutable_scope_maps[selected_nested_scope].put(module.parse_arena.?.allocator(), "outer", selected_nested_symbol);
 
         // Both metadata builders also consume root map rows as rename owners.
         // A valid SID for another spelling must be rejected in either path.
-        try mutable_scope_maps[0].put(std.testing.allocator, "outer", neighbor);
+        try mutable_scope_maps[0].put(module.parse_arena.?.allocator(), "outer", neighbor);
         try expectMetadataIdentityError(&result, entry_index.toU32(), false);
         try expectMetadataIdentityError(&result, entry_index.toU32(), true);
 
         // A same-spelling nested SID and an out-of-range SID are also invalid
         // root owners. Check both metadata entry points against both shapes.
-        try mutable_scope_maps[0].put(std.testing.allocator, "outer", selected_nested_symbol);
+        try mutable_scope_maps[0].put(module.parse_arena.?.allocator(), "outer", selected_nested_symbol);
         try expectMetadataIdentityError(&result, entry_index.toU32(), false);
         try expectMetadataIdentityError(&result, entry_index.toU32(), true);
-        try mutable_scope_maps[0].put(std.testing.allocator, "outer", sem.symbols.items.len + 7);
+        try mutable_scope_maps[0].put(module.parse_arena.?.allocator(), "outer", sem.symbols.items.len + 7);
         try expectMetadataIdentityError(&result, entry_index.toU32(), false);
         try expectMetadataIdentityError(&result, entry_index.toU32(), true);
     }
@@ -5650,7 +5650,7 @@ test "metadata CJS named import rename uses exact source anchor when cached SID 
     try std.testing.expect(source_sid != sibling_sid);
 
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     r.linker.rename_table.clear();
 
     var direct_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
@@ -5699,7 +5699,7 @@ test "metadata CJS named import rename uses exact source anchor when cached SID 
     // With both exact carriers absent, a correct-looking spelling row must
     // not be used to recreate either direct or cross-chunk rename identity.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     var anchorless_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
     defer anchorless_metadata.deinit();
     try std.testing.expect(anchorless_metadata.renames.get(source_sid) == null);
@@ -5767,7 +5767,7 @@ test "CJS live-wrapper export getter metadata validates exact import identity" {
     // A poisoned spelling map cannot override the exact scanner anchor. The
     // missing derived SID stays absent while the getter uses the source name.
     selected.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     var anchored_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
     defer anchored_metadata.deinit();
     const getter = anchored_metadata.export_getter_overrides.get("selected") orelse
@@ -5801,7 +5801,7 @@ test "CJS live-wrapper export getter metadata validates exact import identity" {
     // A cached SID without its source anchor is not enough in an AST-backed
     // module, even when the spelling map is restored to the expected SID.
     selected.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     try std.testing.expectError(
         error.InvalidImportLocalSymbol,
         buildMetadataForModule(&r, entry_index.toU32(), true),
@@ -5835,7 +5835,7 @@ test "metadata CJS default import preamble uses exact source anchor when cached 
     const decoy_sid = semantic.scope_maps[0].get("decoy") orelse return error.MissingDecoy;
 
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     r.linker.rename_table.clear();
 
     var anchored_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
@@ -5852,7 +5852,7 @@ test "metadata CJS default import preamble uses exact source anchor when cached 
     // The anchorless state must fail closed even when the root map claims the
     // right spelling; no preamble or rename may be built from that claim.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     try std.testing.expectError(
         error.InvalidImportLocalSymbol,
         buildMetadataForModule(&r, entry_index.toU32(), true),
@@ -5884,7 +5884,7 @@ test "metadata CJS namespace import preamble uses exact source anchor when cache
     const decoy_sid = semantic.scope_maps[0].get("decoy") orelse return error.MissingDecoy;
 
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     r.linker.rename_table.clear();
 
     var anchored_metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
@@ -5899,7 +5899,7 @@ test "metadata CJS namespace import preamble uses exact source anchor when cache
     try std.testing.expect(!binding.local_symbol.isValid());
 
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     try std.testing.expectError(
         error.InvalidImportLocalSymbol,
         buildMetadataForModule(&r, entry_index.toU32(), true),
@@ -5945,7 +5945,7 @@ test "type-only import classification uses exact source anchor when cached SID i
     // decoy and turn this type-only import into a runtime dependency.
     binding.source_type_only = null;
     binding.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "Shape", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "Shape", decoy_sid);
 
     try std.testing.expect(@import("../domain/linking/metadata.zig").isImportBindingTypeOnly(entry, &semantic, binding.*));
     try std.testing.expect(@import("../domain/linking/metadata.zig").isImportElided(entry, &semantic, binding.*));
@@ -5960,7 +5960,7 @@ test "type-only import classification uses exact source anchor when cached SID i
     // With no exact source anchor, even a root row pointing back to the
     // original SID cannot prove type-only use.
     binding.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "Shape", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "Shape", source_sid);
     try std.testing.expect(!@import("../domain/linking/metadata.zig").isImportBindingTypeOnly(entry, &semantic, binding.*));
     try std.testing.expect(!@import("../domain/linking/metadata.zig").isImportElided(entry, &semantic, binding.*));
     binding.local_symbol_node = source_anchor;
@@ -6198,7 +6198,7 @@ test "dev metadata named import renames require exact source identity" {
     // Missing cached SID uses the scanner-owned node even when the root name
     // map points at another same-kind import, without repairing the field.
     selected.local_symbol = .invalid;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", decoy_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", decoy_sid);
     var anchored_metadata = try r.linker.buildDevMetadataForAst(ast, entry_index.toU32());
     defer anchored_metadata.deinit();
     try std.testing.expectEqualStrings(
@@ -6225,7 +6225,7 @@ test "dev metadata named import renames require exact source identity" {
     );
 
     selected.local_symbol_node = null;
-    try @constCast(semantic.scope_maps)[0].put(allocator, "selected", source_sid);
+    try @constCast(semantic.scope_maps)[0].put(entry.parse_arena.?.allocator(), "selected", source_sid);
     try std.testing.expectError(
         error.InvalidImportLocalSymbol,
         r.linker.buildDevMetadataForAst(ast, entry_index.toU32()),
@@ -8589,14 +8589,14 @@ test "runtime helper CJS factory scope zero shadows rename the exact provider" {
                 break raw;
             } else return error.MissingNestedDecoy;
             const mutable_scope_maps = @constCast(semantic.scope_maps);
-            try mutable_scope_maps[0].put(std.testing.allocator, "__callSuper", nested_decoy);
+            try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "__callSuper", nested_decoy);
             try std.testing.expect(result.linker.preserveRuntimeHelperImportIsShadowed(
                 entry_index.toU32(),
                 provider.index.toU32(),
                 resolved.canonical.export_name,
                 "__callSuper",
             ));
-            try mutable_scope_maps[0].put(std.testing.allocator, "__callSuper", source_binding_id);
+            try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "__callSuper", source_binding_id);
             try std.testing.expect(mutable_scope_maps[0].remove("__callSuper"));
             try std.testing.expect(result.linker.preserveRuntimeHelperImportIsShadowed(
                 entry_index.toU32(),
@@ -8604,7 +8604,7 @@ test "runtime helper CJS factory scope zero shadows rename the exact provider" {
                 resolved.canonical.export_name,
                 "__callSuper",
             ));
-            try mutable_scope_maps[0].put(std.testing.allocator, "__callSuper", source_binding_id);
+            try mutable_scope_maps[0].put(entry.parse_arena.?.allocator(), "__callSuper", source_binding_id);
             const saved_scope_maps = mutable_entry.semantic.?.scope_maps;
             mutable_entry.semantic.?.scope_maps = &.{};
             try std.testing.expect(result.linker.preserveRuntimeHelperImportIsShadowed(
@@ -9383,7 +9383,7 @@ fn checkForeignNamespaceCorruption(attack: ForeignNamespaceCorruption) !void {
         .provider_ast => @constCast(provider.ast.?.nodes.items)[initializer_index].tag = .string_literal,
         .provider_owner => provider.semantic.?.owner_token = .unassigned,
         .provider_symbol => @constCast(provider.semantic.?.symbol_ids)[@backingInt(provider_witness.local_symbol_node)] = std.math.maxInt(u32),
-        .provider_scope_map => try @constCast(provider.semantic.?.scope_maps)[0].put(a, "value", 999),
+        .provider_scope_map => try @constCast(provider.semantic.?.scope_maps)[0].put(provider.parse_arena.?.allocator(), "value", 999),
         .provider_export_binding => @constCast(provider.export_bindings)[1].local_symbol_node = value_export_anchor,
     }
     var rejected = false;
@@ -9403,7 +9403,7 @@ fn checkForeignNamespaceCorruption(attack: ForeignNamespaceCorruption) !void {
         .provider_ast => provider.ast = saved_provider_ast,
         .provider_owner => provider.semantic.?.owner_token = saved_provider_owner,
         .provider_symbol => @constCast(provider.semantic.?.symbol_ids)[@backingInt(provider_witness.local_symbol_node)] = @backingInt(provider_witness.symbol.inner),
-        .provider_scope_map => try @constCast(provider.semantic.?.scope_maps)[0].put(a, "value", @backingInt(provider_witness.symbol.inner)),
+        .provider_scope_map => try @constCast(provider.semantic.?.scope_maps)[0].put(provider.parse_arena.?.allocator(), "value", @backingInt(provider_witness.symbol.inner)),
         .provider_export_binding => @constCast(provider.export_bindings)[1] = saved_unused_export,
     }
     if (attack == .provider_ast) @constCast(provider.ast.?.nodes.items)[initializer_index] = saved_initializer;
