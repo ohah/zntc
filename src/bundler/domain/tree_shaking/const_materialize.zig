@@ -785,7 +785,9 @@ fn prepareJournalConstMinification(
     var editor = try sem.beginEdit(a, ast);
     var origins: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer origins.deinit(self.allocator);
-    const phase = try journal.applyReferenceAndOwnerEdits(&editor, root, &origins, &sem.class_self_symbol_map);
+    var live = try @import("../../../parser/ast_walk.zig").reachableSet(self.allocator, ast, root);
+    defer live.deinit(self.allocator);
+    const phase = try journal.applyReferenceAndOwnerEdits(&editor, root, &live, &origins, &sem.class_self_symbol_map);
     defer journal.freeApplicationReceipt(phase);
     var receipt = phase;
     const changes = try a.alloc(function_receipt.ReferenceChange, materialization_changes.items.len + phase.reference_changes.len);
@@ -798,7 +800,7 @@ fn prepareJournalConstMinification(
         if (selected.len != 0 and !try editor.retireSelectedSourceOwnedFunctions(source, selected, receipt)) return false;
     }
     try journal.retireInlinedBindings(&editor, root, receipt);
-    try journal.retireDeadDeclarationAnchors(&editor, root);
+    try journal.retireDeadDeclarationAnchors(&editor, &live);
     sem.applyEdit(try editor.finish());
     if (m.transform_cache) |*cache| {
         if (!try journal.accountsForBaselineDeltas(phase, cache.ref_deltas)) return false;

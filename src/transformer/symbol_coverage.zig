@@ -1780,34 +1780,46 @@ pub fn validateNodeScopeProvenance(
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     provenance: *const @import("../semantic/node_scope_provenance.zig").Map,
 ) std.mem.Allocator.Error!bool {
-    const reachable = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
-    defer allocator.free(reachable);
     var parents: Parents = .empty;
     defer parents.deinit(allocator);
     try parents.ensureNodes(allocator, ast.nodes.items.len);
-    for (reachable) |raw| {
-        var children = ast_walk.children(ast, ast.nodes.items[raw]);
-        while (children.next()) |child| {
-            if (child.isNone()) continue;
+    var reachable: NodeSet = .empty;
+    defer reachable.deinit(allocator);
+    try reachable.ensureNodes(allocator, ast.nodes.items.len);
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root);
+    var has_with = false;
+    while (stack.pop()) |idx| {
+        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
+        const raw = @backingInt(idx);
+        if ((try reachable.getOrPut(allocator, raw)).found_existing) continue;
+        const node = ast.nodes.items[raw];
+        if (node.tag == .with_statement) has_with = true;
+        if (node.tag == .import_expression and !provenance.contains(idx)) return false;
+        const first = stack.items.len;
+        try ast_walk.pushChildren(allocator, ast, node, &stack);
+        for (stack.items[first..]) |child| {
             if (@backingInt(child) >= ast.nodes.items.len) return false;
             const entry = try parents.getOrPut(allocator, @backingInt(child));
             if (entry.found_existing and entry.value_ptr.* != raw and provenance.contains(child)) return false;
             entry.value_ptr.* = raw;
         }
     }
-    for (reachable) |raw| {
-        const node: NodeIndex = @fromBackingInt(raw);
-        const entry = provenance.get(node) orelse {
-            if (ast.nodes.items[raw].tag == .import_expression) return false;
-            continue;
-        };
+    var uses = provenance.iterator();
+    while (uses.next()) |use| {
+        const node = use.key_ptr.*;
+        const raw = @backingInt(node);
+        if (!reachable.contains(raw)) continue;
+        const entry = use.value_ptr.*;
         if (entry.source_node.isNone() or @backingInt(entry.source_node) >= ast.nodes.items.len) return false;
         const expected = expectedReferenceScope(ast, root, &parents, scope_owner_map, raw) orelse return false;
         if (entry.scope.isNone() or @backingInt(entry.scope) != expected.scope) return false;
         var child = raw;
         var with_environment = false;
         var hops: usize = 0;
-        while (parents.get(child)) |parent| : (hops += 1) {
+        while (has_with) : (hops += 1) {
+            const parent = parents.get(child) orelse break;
             if (hops >= ast.nodes.items.len) return false;
             const ancestor = ast.nodes.items[parent];
             if (ancestor.tag == .with_statement and @backingInt(ancestor.data.binary.right) == child) with_environment = true;

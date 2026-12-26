@@ -542,12 +542,7 @@ fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet
         live.set(ni);
 
         if (ni >= ast.nodes.items.len) continue;
-        const node = ast.nodes.items[ni];
-        var it = ast_walk.children(ast, node);
-        while (it.next()) |child| {
-            if (child.isNone()) continue;
-            queue.append(scratch, child) catch break;
-        }
+        ast_walk.pushChildren(scratch, ast, ast.nodes.items[ni], queue) catch return;
     }
 }
 
@@ -1921,8 +1916,10 @@ pub fn mergeDeclsWithPolicy(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.
             .program, .block_statement, .function_body => parents.append(scratch, raw) catch return,
             else => {},
         }
-        var children = ast_walk.children(ast, node);
-        while (children.next()) |child| stack.append(scratch, child) catch return;
+        const first = stack.items.len;
+        ast_walk.pushChildren(scratch, ast, node, &stack) catch return;
+        // The last child comes first here.
+        std.mem.reverse(NodeIndex, stack.items[first..]);
     }
     for (preserved_declarations) |declaration| {
         if (!declaration.isNone() and @backingInt(declaration) < shared.capacity()) shared.set(@backingInt(declaration));

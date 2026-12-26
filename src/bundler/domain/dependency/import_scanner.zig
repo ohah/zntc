@@ -233,10 +233,9 @@ pub fn extractImportsWithCjsDetectionAndDefines(
 
     var dead_ranges: std.ArrayList(Span) = .empty;
     defer dead_ranges.deinit(allocator);
-    if (defines.len > 0) try collectDeadIfRanges(allocator, ast, defines, &dead_ranges);
-
     const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
     defer allocator.free(reachable);
+    if (defines.len > 0) try collectDeadIfRanges(allocator, ast, reachable, defines, &dead_ranges);
     var top_level = try ast_walk.topLevelStatementMask(ast);
     defer top_level.deinit();
 
@@ -352,12 +351,10 @@ pub fn extractImportsWithCjsDetectionAndDefines(
 fn collectDeadIfRanges(
     allocator: std.mem.Allocator,
     ast: *const Ast,
+    reachable: []const u32,
     defines: []const DefineEntry,
     dead_ranges: *std.ArrayList(Span),
 ) !void {
-    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
-    defer allocator.free(reachable);
-
     for (reachable) |ni| {
         const node = ast.nodes.items[ni];
         // if_statement: `if (__DEV__) require(...)` — dead branch 의 stmt

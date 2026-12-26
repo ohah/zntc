@@ -345,6 +345,9 @@ pub fn extractImportBindings(
         try source_to_record.put(allocator, key, @intCast(i));
     }
 
+    for (ast.nodes.items) |node| {
+        if (node.tag == .import_declaration) break;
+    } else return &.{};
     const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
     defer allocator.free(reachable);
 
@@ -476,14 +479,9 @@ pub fn extractExportBindings(
         try import_by_name.put(allocator, ib.local_name, ib);
     }
 
-    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
-    defer allocator.free(reachable);
-    var top_level = try ast_walk.topLevelStatementMask(ast);
-    defer top_level.deinit();
-
-    for (reachable) |ni| {
+    for (ast_walk.topLevelStatementIndices(ast) orelse &.{}) |ni| {
+        if (ni >= ast.nodes.items.len) continue;
         const node = ast.nodes.items[ni];
-        if (!top_level.isSet(ni)) continue;
         switch (node.tag) {
             .export_named_declaration => {
                 const e = node.data.extra;

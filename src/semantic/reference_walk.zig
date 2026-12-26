@@ -100,6 +100,10 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
             if (extra + 3 >= ast.extra_data.items.len or ast.extra_data.items[extra + 3] != 0) continue;
         }
 
+        if (hasOnlyUses(node.tag)) {
+            try ast_walk.pushChildren(allocator, ast, node, &stack);
+            continue;
+        }
         children.clearRetainingCapacity();
         var it = ast_walk.children(ast, node);
         while (it.next()) |child| {
@@ -187,6 +191,14 @@ pub fn isTypeOnly(tag: Node.Tag) bool {
 fn isComputed(ast: *const Ast, idx: NodeIndex) bool {
     return !idx.isNone() and @backingInt(idx) < ast.nodes.items.len and
         ast.getNode(idx).tag == .computed_property_key;
+}
+
+/// The most frequent kinds that `acceptChild` takes every child of and that have no extra edges.
+fn hasOnlyUses(tag: Node.Tag) bool {
+    return switch (tag) {
+        .program, .block_statement, .expression_statement, .return_statement, .if_statement, .variable_declaration, .variable_declarator, .call_expression, .binary_expression, .logical_expression, .assignment_expression, .conditional_expression, .unary_expression, .sequence_expression, .parenthesized_expression, .array_expression, .object_expression, .computed_member_expression, .function_declaration, .function_expression, .arrow_function_expression, .formal_parameters => true,
+        else => false,
+    };
 }
 
 fn acceptChild(ast: *const Ast, parent: Node, slot: u32, child: NodeIndex) bool {
@@ -479,4 +491,35 @@ test "#4819 reference walk: value Reference node set matches analyzer on resolve
             return error.WalkerAnalyzerMismatch;
         }
     }
+}
+
+test "the kinds that skip the slot rules have none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a,
+        \\import { q as r } from "x"; export { r as s }; label: for (const { a: b = 1, ...c } of [1, , ...r]) { if (b) continue label; else break; }
+        \\@r class K extends r { #p = 1; [r]() { return this.#p + super.x; } @r get y() { return new.target; } static { r(); } }
+        \\const f = (x = r, { y }) => (x, y), g = async function* n(...z) { yield* z?.[r]?.(f); }; r.a.b = !f ? `${f}` : (g && r) || typeof f;
+        \\enum E { A = 1, B = A } namespace N { export const v = { r, [f]: g, m() {}, "k": r }; } switch (f) { case r: default: throw g; }
+    );
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".ts");
+    _ = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    const ast = &parser.ast;
+    var seen: usize = 0;
+    for (ast.nodes.items) |node| {
+        if (!hasOnlyUses(node.tag)) continue;
+        seen += 1;
+        var it = ast_walk.children(ast, node);
+        while (it.next()) |child| {
+            const slot = it.cursor - 1;
+            if (!child.isNone()) try std.testing.expect(acceptChild(ast, node, slot, child));
+        }
+        var extra: std.ArrayList(NodeIndex) = .empty;
+        try appendExtraEdges(ast, node, &extra, a);
+        try std.testing.expectEqual(@as(usize, 0), extra.items.len);
+    }
+    try std.testing.expect(seen > 40);
 }

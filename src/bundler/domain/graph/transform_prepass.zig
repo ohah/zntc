@@ -14617,6 +14617,9 @@ fn hasIntroducedWithStatement(
     ast: *const ast_mod.Ast,
     root: ast_mod.NodeIndex,
 ) bool {
+    for (ast.nodes.items) |node| {
+        if (node.tag == .with_statement and node.data.binary.flags & ast_mod.WithFlags.source == 0) break;
+    } else return false;
     const reachable = ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root) catch return true;
     defer allocator.free(reachable);
     for (reachable) |raw| {
@@ -14638,6 +14641,9 @@ fn reachableDirectEvalCallsHaveScopeFacts(
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
 ) bool {
     if (root.isNone() or @backingInt(root) >= ast.nodes.items.len) return false;
+    for (ast.nodes.items) |node| {
+        if (node.tag == .call_expression and @import("../../../transformer/static_class_capture.zig").isDirectEvalCall(.{ .ast = ast }, node)) break;
+    } else return true;
 
     const ParentFrame = struct { node: ast_mod.NodeIndex, parent: ?u32 };
     var stack: std.ArrayList(ParentFrame) = .empty;
@@ -22017,7 +22023,8 @@ fn completeGenericPrepassCandidate(
 
 /// Optional syntax edits publish their actual ordered copy/owner/reference
 /// receipt and source-owned retirement together. A refused optimization keeps
-/// the exact pre-minify graph; it never invokes semantic analysis.
+/// the exact pre-minify graph; it never invokes semantic analysis. The result is what the program
+/// still contains, or null when the graph stays as it was.
 fn minifyGenericPrepassGraph(
     self: anytype,
     module: *Module,
@@ -22029,7 +22036,7 @@ fn minifyGenericPrepassGraph(
     parser_node_count: u32,
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     pre_transform_scope_count: usize,
-) !bool {
+) !?std.DynamicBitSet {
     return minify_transaction: {
         const semantic = &module.semantic.?;
         const minify_mod = @import("../../../transformer/minify.zig");
@@ -22042,19 +22049,19 @@ fn minifyGenericPrepassGraph(
         defer if (!published) transformer.ast.restore(&original_ast);
         var editor = SemanticEditor.init(work, transformer.ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, transformer.symbol_ids.items, semantic.helper_scope_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         editor.importScopeHistory(semantic.scope_history) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         editor.importSourceOwnedRetirements(semantic.source_owned_retirements) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         editor.importNodeScopeProvenance(semantic.node_scope_provenance) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         var source_functions: std.ArrayList(KnownFunction) = .empty;
         const source_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, transformer.ast, root);
@@ -22090,12 +22097,12 @@ fn minifyGenericPrepassGraph(
             .source_owned_retirements = semantic.source_owned_retirements,
             .scope_history = @import("../../../semantic/scope_frame_history.zig").Recorder.fromHistory(work, semantic.scope_history) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => break :minify_transaction false,
+                else => break :minify_transaction null,
             },
         };
         const retirement = if (source_functions.items.len != 0) editor.borrowFunctionRetirementSources(work, source_functions.items, &before) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         } else null;
         var candidate_origins = try transformer.reference_origin_map.clone(work);
         var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
@@ -22110,25 +22117,26 @@ fn minifyGenericPrepassGraph(
         ctx.semantic_journal = &journal;
         ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
         minify_mod.minify(transformer.ast, ctx, work, root);
+        // Nothing to shorten: the graph describes this tree already.
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
+            std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
+        const live = try ast_walk.reachableSet(work, transformer.ast, root);
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
-        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
+        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &live, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         defer journal.freeApplicationReceipt(receipt);
         if (retirement) |plan| {
-            const live_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, transformer.ast, root);
-            var live = try std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len);
-            for (live_nodes) |raw| live.set(raw);
             var selected: std.ArrayList(@import("../../../parser/ast.zig").NodeIndex) = .empty;
             var selected_nodes = try std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len);
             for (plan.functions) |known| {
                 const raw = @backingInt(known.owner);
-                if (live.isSet(raw) or selected_nodes.isSet(raw)) continue;
+                if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
                 const closure = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, plan.source, known.owner);
                 var wholly_dead = true;
-                for (closure) |child| if (live.isSet(child)) {
+                for (closure) |child| if (live.contains(child)) {
                     wholly_dead = false;
                     break;
                 };
@@ -22148,24 +22156,24 @@ fn minifyGenericPrepassGraph(
             }
             if (selected.items.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected.items, receipt) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => break :minify_transaction false,
-            })) break :minify_transaction false;
+                else => break :minify_transaction null,
+            })) break :minify_transaction null;
         }
         journal.retireDiscardedGeneratedBranches(&editor, root, receipt) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         journal.retireInlinedBindings(&editor, root, receipt) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
-        journal.retireDeadDeclarationAnchors(&editor, root) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, &live) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
         const edited = editor.finish() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction false,
+            else => break :minify_transaction null,
         };
 
         // Syntax minification is optional. A contracted AST plugin may have
@@ -22204,7 +22212,7 @@ fn minifyGenericPrepassGraph(
                 pre_transform_scope_count,
                 true,
             ) catch null;
-            if (exact == null or !exact.?.isClean()) break :minify_transaction false;
+            if (exact == null or !exact.?.isClean()) break :minify_transaction null;
         }
 
         const kept = try edited.clone(arena_alloc);
@@ -22225,7 +22233,7 @@ fn minifyGenericPrepassGraph(
         transformer.scope_history = semantic.scope_history;
         transformer.helper_scope_map = semantic.helper_scope_map;
         semantic.class_self_symbol_map = transformer.class_self_symbol_map;
-        break :minify_transaction true;
+        break :minify_transaction .{ .allocator = work, .unmanaged = live.present };
     };
 }
 
@@ -22870,7 +22878,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const prepass_ref_deltas: []u32 = &.{};
     var minified_live: ?std.DynamicBitSet = null;
     if (self.transform_options_base.minify_syntax) {
-        const optimized = minifyGenericPrepassGraph(
+        minified_live = minifyGenericPrepassGraph(
             self,
             module,
             &transformer,
@@ -22886,13 +22894,8 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             else => return,
         };
         if (@import("builtin").is_test)
-            self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, optimized });
-        if (optimized) {
-            var live = std.DynamicBitSet.initEmpty(work, transformer.ast.nodes.items.len) catch return;
-            for (ast_walk.collectReachableNodeIndicesFrom(work, transformer.ast, root) catch return) |raw| live.set(raw);
-            dropMinifiedNodes(arena_alloc, &transformer, &live) catch return;
-            minified_live = live;
-        }
+            self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, minified_live != null });
+        if (minified_live) |*live| dropMinifiedNodes(arena_alloc, &transformer, live) catch return;
     }
     const live_after_minify: ?*const std.DynamicBitSet = if (minified_live) |*live| live else null;
 

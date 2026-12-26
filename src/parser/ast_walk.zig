@@ -146,16 +146,12 @@ pub fn NodeMap(comptime T: type) type {
         pub const GetOrPut = struct { value_ptr: *T, found_existing: bool };
         pub const Iterator = struct {
             map: *const Self,
+            nodes: std.DynamicBitSetUnmanaged.Iterator(.{}),
             key: u32 = 0,
-            next_key: usize = 0,
 
             pub fn next(self: *Iterator) ?Entry {
-                while (self.next_key < self.map.values.len) {
-                    self.key = @intCast(self.next_key);
-                    self.next_key += 1;
-                    if (self.map.present.isSet(self.key)) return .{ .key_ptr = &self.key, .value_ptr = &self.map.values[self.key] };
-                }
-                return null;
+                self.key = @intCast(self.nodes.next() orelse return null);
+                return .{ .key_ptr = &self.key, .value_ptr = &self.map.values[self.key] };
             }
         };
 
@@ -213,9 +209,21 @@ pub fn NodeMap(comptime T: type) type {
             (try self.getOrPut(allocator, node)).value_ptr.* = value;
         }
 
+        pub fn remove(self: *Self, node: u32) bool {
+            if (!self.contains(node)) return false;
+            self.present.unset(node);
+            self.len -= 1;
+            return true;
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.present.unsetAll();
+            self.len = 0;
+        }
+
         /// In the order of the node numbers.
         pub fn iterator(self: *const Self) Iterator {
-            return .{ .map = self };
+            return .{ .map = self, .nodes = self.present.iterator(.{}) };
         }
 
         pub fn keyIterator(self: *const Self) KeyIterator {
@@ -726,6 +734,23 @@ pub fn collectReachableSourceNodeIndicesFrom(allocator: std.mem.Allocator, ast: 
     return collectReachable(allocator, ast, root_idx, .with_decorators);
 }
 
+/// The nodes that are reachable from `root_idx`, as a set for steps that follow each other
+/// without changing the tree.
+pub fn reachableSet(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex) std.mem.Allocator.Error!NodeMap(void) {
+    var visited: NodeMap(void) = .empty;
+    errdefer visited.deinit(allocator);
+    try visited.ensureNodes(allocator, ast.nodes.items.len);
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    defer stack.deinit(allocator);
+    try stack.append(allocator, root_idx);
+    while (stack.pop()) |idx| {
+        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
+        if ((try visited.getOrPut(allocator, @backingInt(idx))).found_existing) continue;
+        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], &stack);
+    }
+    return visited;
+}
+
 /// Appends what is reachable from `root_idx` and not in `visited` yet, in the same order as
 /// `collectReachableNodeIndicesFrom`. Several roots cost one walk, also when they are nested.
 pub fn appendReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32)) !void {
@@ -1010,6 +1035,10 @@ test "a node map answers like a hash map, also when it has to grow" {
         slot.value_ptr.* = i;
         try expected.put(a, node, i);
         try set.put(a, node, {});
+        if (i % 3 != 0) continue;
+        const gone = random.random().uintLessThan(u32, 1200);
+        try std.testing.expectEqual(expected.remove(gone), actual.remove(gone));
+        _ = set.remove(gone);
     }
     try std.testing.expectEqual(expected.count(), actual.count());
     try std.testing.expectEqual(expected.count(), set.count());
@@ -1024,6 +1053,9 @@ test "a node map answers like a hash map, also when it has to grow" {
         try std.testing.expectEqual(expected.get(entry.key_ptr.*).?, entry.value_ptr.*);
         last = entry.key_ptr.*;
     }
+    actual.clearRetainingCapacity();
+    try std.testing.expectEqual(0, actual.count());
+    for (0..1100) |node| try std.testing.expect(!actual.contains(@intCast(node)));
 }
 
 test "appendReachable walks nested roots once" {

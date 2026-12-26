@@ -1,4 +1,5 @@
 const std = @import("std");
+const ast_walk = @import("../../parser/ast_walk.zig");
 const ast_mod = @import("../../parser/ast.zig");
 const Parser = @import("../../parser/parser.zig").Parser;
 const Scanner = @import("../../lexer/scanner.zig").Scanner;
@@ -285,14 +286,14 @@ test "minifier semantic journal separates declaration retirement from reference 
     const body = &f.parser.ast.nodes.items[@backingInt(f.root)].data.list;
     body.start += 1;
     body.len -= 1;
-    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, null, null);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, &try ast_walk.reachableSet(a, f.editor.ast, f.root), null, null);
     defer journal.freeApplicationReceipt(receipt);
     var present = false;
     for (f.editor.references.items) |row| if (std.meta.eql(row, declaration.?)) {
         present = true;
     };
     try std.testing.expect(present);
-    try journal.retireDeadDeclarationAnchors(&f.editor, f.root);
+    try journal.retireDeadDeclarationAnchors(&f.editor, &try ast_walk.reachableSet(a, f.editor.ast, f.root));
     for (f.editor.references.items) |row| try std.testing.expect(!std.meta.eql(row, declaration.?));
 }
 
@@ -304,7 +305,7 @@ test "minifier semantic journal rejects a physically foreign AST domain" {
     const foreign = try Fixture.init(a, "const value=7;console.log(value);");
     var journal = try first.createJournal(a);
     const before = foreign.editor.references.items.len;
-    try std.testing.expectError(error.InvalidReferenceIdentity, journal.applyReferenceAndOwnerEdits(&foreign.editor, foreign.root, null, null));
+    try std.testing.expectError(error.InvalidReferenceIdentity, journal.applyReferenceAndOwnerEdits(&foreign.editor, foreign.root, &try ast_walk.reachableSet(a, foreign.editor.ast, foreign.root), null, null));
     try std.testing.expectEqual(before, foreign.editor.references.items.len);
 }
 
@@ -324,7 +325,7 @@ test "minifier semantic journal accounts only source backed historical delta edg
     try std.testing.expectEqual(@as(u32, 2), f.editor.symbols.items[sid].reference_count);
     var journal = try f.createJournal(a);
     try std.testing.expectEqual(@as(usize, 1), journal.baseline_edges.items.len);
-    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, null, null);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, &try ast_walk.reachableSet(a, f.editor.ast, f.root), null, null);
     defer journal.freeApplicationReceipt(receipt);
     try std.testing.expectEqual(@as(u32, 1), f.editor.symbols.items[sid].reference_count);
     try std.testing.expect(try journal.accountsForBaselineDeltas(receipt, old_deltas));
@@ -399,7 +400,7 @@ const ActualInlineFixture = struct {
         minify.minify(&f.parser.ast, ctx, a, f.root);
         try std.testing.expect(journal.failure == null);
         try std.testing.expectEqual(@as(usize, 1), journal.inlined_bindings.items.len);
-        const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, null, null);
+        const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, &try ast_walk.reachableSet(a, f.editor.ast, f.root), null, null);
         return .{ .fixture = f, .journal = journal, .receipt = receipt };
     }
 };
@@ -745,7 +746,7 @@ fn actualCopiedBindingInline(a: std.mem.Allocator) !struct { actual: ActualInlin
     }, a, f.root);
     try std.testing.expect(journal.failure == null);
     try std.testing.expectEqual(@as(usize, 1), journal.inlined_bindings.items.len);
-    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, null, null);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, &try ast_walk.reachableSet(a, f.editor.ast, f.root), null, null);
     try std.testing.expectEqual(@as(usize, 1), receipt.inactive_bindings.len);
     try std.testing.expectEqual(source, receipt.inactive_bindings[0].node);
     try std.testing.expectEqual(sid, receipt.inactive_bindings[0].symbol_id);

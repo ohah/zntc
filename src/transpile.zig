@@ -5540,23 +5540,21 @@ fn transpileConfigured(
         minify_mod.mergeDeclsWithPolicy(transformer.ast, root, null, &.{}, arena_alloc, !snapshot.flags.decl_coalesce_disabled);
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
-        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
+        const live = try ast_walk.reachableSet(arena_alloc, transformer.ast, root);
+        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &live, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
         defer journal.freeApplicationReceipt(receipt);
         if (retirement) |plan| {
-            const live_nodes = try @import("parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root);
-            var live = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
-            for (live_nodes) |raw| live.set(raw);
             var selected: std.ArrayList(@import("parser/ast.zig").NodeIndex) = .empty;
             var selected_nodes = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
             for (plan.functions) |known| {
                 const raw = @backingInt(known.owner);
-                if (live.isSet(raw) or selected_nodes.isSet(raw)) continue;
+                if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
                 const closure = try @import("parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, plan.source, known.owner);
                 var wholly_dead = true;
-                for (closure) |child| if (live.isSet(child)) {
+                for (closure) |child| if (live.contains(child)) {
                     wholly_dead = false;
                     break;
                 };
@@ -5609,7 +5607,7 @@ fn transpileConfigured(
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
-        journal.retireDeadDeclarationAnchors(&editor, root) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, &live) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
@@ -16242,7 +16240,8 @@ test "static capture alias retirement consumes actual producer journal and prese
     minify.minify(t.ast, .{ .symbols = editor.symbols.items, .symbol_ids = editor.symbol_ids.items, .symbol_ids_mut = editor.symbol_ids.items, .semantic_journal = &journal, .scopes = editor.scopes.items, .references = editor.references.items, .unresolved_globals = null, .allow_top_level_inline = true, .preserve_inferred_names = false }, a, root);
     var origins = t.reference_origin_map;
     var class_self = analyzer.class_self_symbol_map;
-    const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &origins, &class_self);
+    const kept = try ast_walk.reachableSet(a, t.ast, root);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &kept, &origins, &class_self);
     const before_rows = try a.dupe(SemanticReference, editor.references.items);
     const before_ids = try a.dupe(?u32, editor.symbol_ids.items);
     for (0..8) |poison| {
@@ -16384,7 +16383,8 @@ test "function name elision scope boundary rejects overstatement with journal hi
     minify.minify(t.ast, .{ .symbols = editor.symbols.items, .symbol_ids = editor.symbol_ids.items, .symbol_ids_mut = editor.symbol_ids.items, .semantic_journal = &journal, .scopes = editor.scopes.items, .references = editor.references.items, .unresolved_globals = null, .allow_top_level_inline = true, .preserve_inferred_names = false }, a, root);
     var origins = t.reference_origin_map;
     var class_self = analyzer.class_self_symbol_map;
-    const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &origins, &class_self);
+    const kept = try ast_walk.reachableSet(a, t.ast, root);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &kept, &origins, &class_self);
     try std.testing.expectEqual(captures.len, receipt.function_name_elisions.len);
     std.debug.print("NAME_ELISION source_count={d} actual_events={d} selected_clone_owner={d} nameSID={d} N={d} P={d} G={d} outer={d}\n", .{ captures.len, receipt.function_name_elisions.len, @backingInt(original.witness.event.owner), sid, @backingInt(original.witness.name_scope), @backingInt(original.witness.parameter_scope), @backingInt(original.witness.body_scope), @backingInt(original.witness.outer_scope) });
     const before_rows = try a.dupe(SemanticReference, editor.references.items);

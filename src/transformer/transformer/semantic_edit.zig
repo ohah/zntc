@@ -955,16 +955,28 @@ fn collectOutputNonSimpleParameterScopes(
     self: *Transformer,
     editor: *SemanticEditor,
     root: NodeIndex,
+    scope_owners: *ast_walk.NodeMap(void),
     scopes: *std.AutoHashMapUnmanaged(u32, void),
 ) Transformer.Error!void {
+    const Params = @import("../es2015_params.zig").ES2015Params(Transformer);
+    var owners = scope_owners.keyIterator();
+    while (owners.next()) |raw| {
+        const node = self.ast.nodes.items[raw.*];
+        switch (node.tag) {
+            .arrow_function_expression, .function_declaration, .function_expression, .function, .method_definition => {},
+            else => continue,
+        }
+        const params = self.ast.functionParamsList(node);
+        if (params.len != 0 and Params.hasDefaultOrRest(self, params)) break;
+    } else return;
     const reachable = ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root) catch return error.OutOfMemory;
     defer self.allocator.free(reachable);
-    const Params = @import("../es2015_params.zig").ES2015Params(Transformer);
     // Scopes already owned by an emitted node; a parameter scope taken over by
     // a lowering (a Flow component wrapper, for example) keeps that owner.
     var owned: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer owned.deinit(self.allocator);
     for (reachable) |raw| {
+        if (!scope_owners.contains(raw)) continue;
         if (self.outputOwnedScope(@fromBackingInt(@intCast(raw)))) |scope| try owned.put(self.allocator, scope.toIndex(), {});
     }
     for (reachable) |raw| {
@@ -999,6 +1011,7 @@ fn collectOutputNonSimpleParameterScopes(
         if (editor.scopes.items[parameter_scope.toIndex()].kind != .function) continue;
         if (owned.contains(parameter_scope.toIndex())) continue;
         editor.putScopeOwner(params_idx, parameter_scope) catch |err| return editError(err);
+        try scope_owners.put(self.allocator, @backingInt(params_idx), {});
         try owned.put(self.allocator, parameter_scope.toIndex(), {});
     }
 }
@@ -1145,16 +1158,16 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
     }
     var non_simple_parameter_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer non_simple_parameter_scopes.deinit(self.allocator);
-    try collectOutputNonSimpleParameterScopes(self, editor, root, &non_simple_parameter_scopes);
+    // The walk below adds a scope only for the node that it stands on.
+    var scope_owners = try collectScopeOwners(self);
+    defer scope_owners.deinit(self.allocator);
+    try collectOutputNonSimpleParameterScopes(self, editor, root, &scope_owners, &non_simple_parameter_scopes);
     var output_var_bindings: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer output_var_bindings.deinit(self.allocator);
     var stack: std.ArrayList(OutputScopeWork) = .empty;
     defer stack.deinit(self.allocator);
     var seen = try std.DynamicBitSet.initEmpty(self.allocator, self.ast.nodes.items.len);
     defer seen.deinit();
-    // The walk itself adds a scope only for the node that it stands on.
-    var scope_owners = try collectScopeOwners(self);
-    defer scope_owners.deinit(self.allocator);
     var output_refs: std.ArrayList(OutputReferenceScope) = .empty;
     defer output_refs.deinit(self.allocator);
     var output_bindings: std.ArrayList(OutputBindingCandidate) = .empty;
@@ -1162,6 +1175,8 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         for (output_bindings.items) |binding| if (binding.canonical_name_owned) self.allocator.free(binding.canonical_name);
         output_bindings.deinit(self.allocator);
     }
+    var children: std.ArrayList(NodeIndex) = .empty;
+    defer children.deinit(self.allocator);
     try stack.append(self.allocator, .{ .node = root, .scope = root_scope });
     while (stack.pop()) |work| {
         if (work.node.isNone() or @backingInt(work.node) >= self.ast.nodes.items.len) continue;
@@ -1187,26 +1202,27 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                 }
             }
         }
-        var scope = (if (scope_owners.contains(raw)) self.outputOwnedScope(work.node) else null) orelse work.scope;
+        const owned = if (scope_owners.contains(raw)) self.outputOwnedScope(work.node) else null;
+        var scope = owned orelse work.scope;
         if (node.tag == .import_expression) {
             const provenance = editor.node_scope_provenance.get(work.node) orelse return error.InvalidScope;
             if (provenance.scope != scope) return error.InvalidScope;
             try self.transformed_node_scope_provenance.put(self.allocator, work.node, provenance);
         }
-        if (node.tag == .block_statement and self.outputOwnedScope(work.node) == null) {
+        if (node.tag == .block_statement and owned == null) {
             const function_body = !work.parent.isNone() and switch (self.ast.getNode(work.parent).tag) {
                 .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => true,
                 else => false,
             };
             if (!function_body) scope = try self.addGeneratedScope(work.scope, work.node, ScopeKind.block);
-        } else if (node.tag == .block_statement and self.outputOwnedScope(work.node) != null and !work.scope.isNone() and
+        } else if (node.tag == .block_statement and owned != null and !work.scope.isNone() and
             !scopeWithin(editor.scopes.items, scope, work.scope) and !scopeWithin(editor.scopes.items, work.scope, scope))
         {
             const source_parent = editor.scopes.items[scope.toIndex()].parent;
             try bridgeOutputParentToSourceParent(editor, work.scope, source_parent);
             editor.reparentScope(scope, work.scope) catch |err| return editError(err);
         }
-        if (node.tag == .catch_clause and self.outputOwnedScope(work.node) == null) {
+        if (node.tag == .catch_clause and owned == null) {
             scope = try self.addGeneratedCatchScope(work.scope, work.node);
         } else if (node.tag == .catch_clause and !scopeWithin(editor.scopes.items, scope, work.scope)) {
             if (scopeWithin(editor.scopes.items, work.scope, scope)) std.debug.panic("output catch scope encloses its AST parent scope", .{});
@@ -1222,7 +1238,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             }
         }
         if ((node.tag == .for_statement or node.tag == .for_in_statement or node.tag == .for_of_statement or node.tag == .for_await_of_statement) and
-            self.outputOwnedScope(work.node) != null and !work.scope.isNone() and scope != work.scope and
+            owned != null and !work.scope.isNone() and scope != work.scope and
             !scopeWithin(editor.scopes.items, scope, work.scope) and !scopeWithin(editor.scopes.items, work.scope, scope))
         {
             // Preserve source bindings when extraction moved the emitted loop
@@ -1233,12 +1249,12 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                 editor.reparentScope(scope, work.scope) catch |err| return editError(err);
             }
         }
-        if (node.tag == .switch_statement and self.outputOwnedScope(work.node) == null) {
+        if (node.tag == .switch_statement and owned == null) {
             scope = try self.addGeneratedScope(work.scope, work.node, ScopeKind.switch_block);
         }
         if ((node.tag == .function_declaration or node.tag == .function_expression or node.tag == .function or
             node.tag == .arrow_function_expression or node.tag == .method_definition) and
-            self.outputOwnedScope(work.node) != null and !work.scope.isNone() and
+            owned != null and !work.scope.isNone() and
             !scopeWithin(editor.scopes.items, scope, work.scope) and !scopeWithin(editor.scopes.items, work.scope, scope))
         {
             const source_parent = editor.scopes.items[scope.toIndex()].parent;
@@ -1396,9 +1412,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             }
             continue;
         }
-        var it = @import("../../parser/ast_walk.zig").children(self.ast, node);
-        while (it.next()) |child| {
-            if (child.isNone()) continue;
+        children.clearRetainingCapacity();
+        try ast_walk.pushChildren(self.allocator, self.ast, node, &children);
+        while (children.pop()) |child| {
             const child_scope = if (childSkipsOutputScope(self.ast, raw, @backingInt(child))) work.scope else scope;
             try stack.append(self.allocator, .{ .node = child, .scope = child_scope, .parent = work.node, .grandparent = work.parent });
         }
@@ -1756,8 +1772,9 @@ const GeneratedNodeVisitKey = struct { node: u32, scope: u32 };
 fn collectGeneratedNodeTraces(self: *Transformer, root: NodeIndex, root_scope: ScopeId) Transformer.Error!std.AutoHashMapUnmanaged(u32, GeneratedNodeTrace) {
     var traces: std.AutoHashMapUnmanaged(u32, GeneratedNodeTrace) = .empty;
     errdefer traces.deinit(self.allocator);
-    var visited: std.AutoHashMapUnmanaged(GeneratedNodeVisitKey, void) = .empty;
-    defer visited.deinit(self.allocator);
+    // The first way to a node is in `traces`. Few nodes have another one.
+    var other_ways: std.AutoHashMapUnmanaged(GeneratedNodeVisitKey, void) = .empty;
+    defer other_ways.deinit(self.allocator);
     var stack: std.ArrayList(GeneratedNodeVisit) = .empty;
     defer stack.deinit(self.allocator);
     try stack.append(self.allocator, .{ .node = root, .incoming = root_scope });
@@ -1775,15 +1792,15 @@ fn collectGeneratedNodeTraces(self: *Transformer, root: NodeIndex, root_scope: S
         }
         const trace = try traces.getOrPut(self.allocator, raw);
         if (trace.found_existing) {
-            if (trace.value_ptr.scope != scope) trace.value_ptr.ambiguous_scope = true;
             trace.value_ptr.flags.read = trace.value_ptr.flags.read or visit.flags.read;
             trace.value_ptr.flags.write = trace.value_ptr.flags.write or visit.flags.write;
+            if (trace.value_ptr.scope == scope) continue;
+            trace.value_ptr.ambiguous_scope = true;
+            const key: GeneratedNodeVisitKey = .{ .node = raw, .scope = @backingInt(scope) };
+            if ((try other_ways.getOrPut(self.allocator, key)).found_existing) continue;
         } else {
             trace.value_ptr.* = .{ .scope = scope, .flags = visit.flags };
         }
-        const key: GeneratedNodeVisitKey = .{ .node = raw, .scope = @backingInt(scope) };
-        const prior = try visited.getOrPut(self.allocator, key);
-        if (prior.found_existing) continue;
         const parent = self.ast.getNode(visit.node);
         // A function declaration owns its own scope, but its name binds in the
         // scope the declaration was reached from (#5453).
@@ -3124,15 +3141,20 @@ pub fn remapCopiedScopeOwner(self: *Transformer, old: NodeIndex, new: NodeIndex)
 
 /// Resolve branch copies only after transform() has installed the final root.
 /// Two reachable copies of one scope cannot safely share its ScopeId.
-fn resolveReachableScopeOwners(self: *Transformer) Transformer.Error!void {
+fn resolveReachableScopeOwners(self: *Transformer, reachable: *const ast_walk.NodeMap(void)) Transformer.Error!void {
     if (self.scope_owner_remaps.count() == 0) return;
-    const reachable = @import("../../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast) catch return error.OutOfMemory;
-    defer self.allocator.free(reachable);
     var final_by_origin: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     defer final_by_origin.deinit(self.allocator);
-    for (reachable) |node| {
-        if (self.scope_owner_removed.contains(node)) continue;
-        const origin = self.scope_owner_origins.get(node) orelse if (self.scope_owner_map.contains(node)) node else continue;
+    // The owners of the source, and those that copies of them brought along.
+    var owners: std.ArrayList(u32) = .empty;
+    defer owners.deinit(self.allocator);
+    var copies = self.scope_owner_origins.keyIterator();
+    while (copies.next()) |node| try owners.append(self.allocator, node.*);
+    var sources = self.scope_owner_map.keyIterator();
+    while (sources.next()) |node| if (!self.scope_owner_origins.contains(node.*)) try owners.append(self.allocator, node.*);
+    for (owners.items) |node| {
+        if (!reachable.contains(node) or self.scope_owner_removed.contains(node)) continue;
+        const origin = self.scope_owner_origins.get(node) orelse node;
         if (final_by_origin.get(origin)) |existing| {
             if (existing != node) std.debug.panic("one scope owner {d} has reachable copies {d}:{s}(removed={any}) and {d}:{s}(removed={any})", .{
                 origin,
@@ -5675,8 +5697,10 @@ fn reanchorDetachedDeclarations(
     reachable: *const ast_walk.NodeMap(void),
 ) Transformer.Error!void {
     const EmittedDeclaration = struct { node: u32, count: u32 = 1 };
-    var emitted_bindings: std.AutoHashMapUnmanaged(u32, EmittedDeclaration) = .empty;
+    // By the number of the symbol.
+    var emitted_bindings: ast_walk.NodeMap(EmittedDeclaration) = .empty;
     defer emitted_bindings.deinit(self.allocator);
+    try emitted_bindings.ensureNodes(self.allocator, editor.symbols.items.len);
     var declarations = try symbol_coverage.collectDeclarationNodes(self.allocator, self.ast, reachable);
     defer declarations.deinit(self.allocator);
     var nodes = declarations.iterator();
@@ -5694,7 +5718,7 @@ fn reanchorDetachedDeclarations(
     // Repeated source declarations (`var x; var x;`) can leave one emitted
     // binding. Its own row keeps the anchor; the merged-away rows are dropped,
     // since anchoring them too would count one declaration twice.
-    var anchored: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var anchored: ast_walk.NodeMap(void) = .empty;
     defer anchored.deinit(self.allocator);
     for (editor.references.items) |reference| {
         if (!reference.flags.declare) continue;
@@ -6245,7 +6269,13 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
         std.debug.panic("static class capture has no completed output owner", .{});
     if (self.pending_static_initializer_transfers.items.len != 0)
         std.debug.panic("static initializer has no completed class IIFE owner", .{});
-    try resolveReachableScopeOwners(self);
+    const output_root = self.ast.transformed_root orelse if (self.ast.nodes.items.len == 0)
+        NodeIndex.none
+    else
+        @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(self.ast.nodes.items.len - 1))));
+    var live = try ast_walk.reachableSet(self.allocator, self.ast, output_root);
+    defer live.deinit(self.allocator);
+    try resolveReachableScopeOwners(self, &live);
     // Scope-owner remaps are semantic edits even when no binding/reference was
     // synthesized. Arrow-to-function and copied body scopes need a final map.
     if (self.semantic_editor == null and (self.scope_owner_remaps.count() > 0 or self.node_scope_provenance_changed)) {
@@ -6306,22 +6336,18 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     // nodes cannot keep stale scope ownership or inflate symbol use counts.
     if (self.ast.transformed_root) |root| {
         if (!root.isNone()) {
-            const reachable = @import("../../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast) catch return error.OutOfMemory;
-            defer self.allocator.free(reachable);
-            var live: ast_walk.NodeMap(void) = .empty;
-            defer live.deinit(self.allocator);
-            try live.ensureNodes(self.allocator, self.ast.nodes.items.len);
-            for (reachable) |raw| try live.put(self.allocator, raw, {});
             if (!validateDeferredGeneratedTempHandoffs(self, editor, &live))
                 std.debug.panic("semantic edit finished with unresolved deferred generated temp handoffs", .{});
             try retireErasedImportBindings(self, editor, &live);
-            var i = editor.references.items.len;
-            while (i > 0) {
-                i -= 1;
-                const ref = editor.references.items[i];
-                if (ref.node_index.isNone() or live.contains(@backingInt(ref.node_index))) continue;
-                try removeReference(self, editor, ref.node_index);
+            var gone: std.ArrayList(NodeIndex) = .empty;
+            defer gone.deinit(self.allocator);
+            for (editor.references.items) |ref| {
+                if (!ref.node_index.isNone() and !live.contains(@backingInt(ref.node_index))) try gone.append(self.allocator, ref.node_index);
             }
+            editor.removeReferences(gone.items) catch |err| return editError(err);
+            for (gone.items) |node| if (@backingInt(node) < self.symbol_ids.items.len) {
+                self.symbol_ids.items[@backingInt(node)] = null;
+            };
             var stale_uses: std.ArrayList(NodeIndex) = .empty;
             defer stale_uses.deinit(self.allocator);
             var uses = editor.node_scope_provenance.keyIterator();

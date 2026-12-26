@@ -166,10 +166,6 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'direct-child iteration builds parent edges over an already collected node list without recursive descent',
   },
-  'src/semantic/statement_coordinates.zig::collect': {
-    class: 'iterative_safe',
-    note: 'explicit stack heap worklist enqueues children without recursive descent',
-  },
   'src/transformer/class_initializer_publication.zig::parents': {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',
@@ -313,10 +309,6 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
-  'src/transformer/minify.zig::mergeDeclsWithPolicy': {
-    class: 'iterative_safe',
-    note: 'explicit stack heap worklist enqueues children without recursive descent',
-  },
   'src/transformer/native_arrow_statement_publication.zig::localOwner': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
@@ -377,10 +369,6 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
-  'src/transformer/symbol_coverage.zig::validateNodeScopeProvenance': {
-    class: 'one_level',
-    note: 'flat direct-child edge scan over reachable from the iterative reachable-node collector',
-  },
   'src/transformer/symbol_coverage.zig::hasExactReachableScopeOwnership': {
     class: 'one_level',
     note: 'builds parent edges from direct children of the caller-provided iterative reachable-node list',
@@ -412,10 +400,6 @@ const ALLOWLIST = {
   'src/transformer/transformer/legacy_decorator_helpers.zig::moveDecoratorExpression': {
     class: 'iterative_safe',
     note: 'explicit pending heap worklist enqueues children without recursive descent',
-  },
-  'src/transformer/transformer/semantic_edit.zig::bindOutputScopesAndReferencesChecked': {
-    class: 'iterative_safe',
-    note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
   'src/transformer/transformer/semantic_edit.zig::retargetDeferredGeneratorForInBodyReferences': {
     class: 'iterative_safe',
@@ -498,7 +482,6 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit (node, owner scope) stack with a visited set, so a node with two parents is seen once per scope',
   },
-  'src/transformer/minify.zig::markReachableNodes': { class: 'iterative_safe', note: 'BFS queue' },
   'src/transformer/es2015_arrow.zig::findLexicalNewTargetSpan': {
     class: 'iterative_safe',
     note: 'NodeIndex stack + seen set; lexical new.target search skips non-arrow function/class boundaries',

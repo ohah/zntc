@@ -29,6 +29,8 @@ pub fn collect(
     var stack: std.ArrayListUnmanaged(MinifiedStatementFrame) = .empty;
     defer stack.deinit(allocator);
     try stack.append(allocator, .{ .node = root, .context = .{} });
+    var children: std.ArrayListUnmanaged(ast_mod.NodeIndex) = .empty;
+    defer children.deinit(allocator);
 
     while (stack.pop()) |frame| {
         if (frame.node.isNone()) continue;
@@ -80,10 +82,9 @@ pub fn collect(
             continue;
         }
 
-        var children = ast_walk.children(ast, node);
-        while (children.next()) |child| {
-            try stack.append(allocator, .{ .node = child, .context = frame.context });
-        }
+        children.clearRetainingCapacity();
+        try ast_walk.pushChildren(allocator, ast, node, &children);
+        for (children.items) |child| try stack.append(allocator, .{ .node = child, .context = frame.context });
     }
     return contexts;
 }

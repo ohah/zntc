@@ -85,7 +85,7 @@ pub const SemanticEditor = struct {
     node_scope_provenance: @import("node_scope_provenance.zig").Map = .empty,
     helper_scope_map: std.StringHashMapUnmanaged(usize) = .empty,
     references: std.ArrayList(Reference) = .empty,
-    reference_index: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+    reference_index: @import("../parser/ast_walk.zig").NodeMap(u32) = .empty,
     reference_index_built: bool = false,
     declaration_rows: @import("declaration_rows.zig").DeclarationRows = .{},
     symbol_ids: std.ArrayList(?u32) = .empty,
@@ -183,18 +183,13 @@ pub const SemanticEditor = struct {
     }
 
     fn validate(self: *SemanticEditor) Error!void {
+        const provenance_root = self.ast.transformed_root orelse if (self.ast.nodes.items.len == 0) NodeIndex.none else @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(self.ast.nodes.items.len - 1))));
         // Every reachable source import expression must retain its actual use
         // scope. Expression provenance is never inferred from scope ownership.
-        const reachable = try @import("../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast);
-        defer self.allocator.free(reachable);
-        for (reachable) |raw| {
-            const node: NodeIndex = @fromBackingInt(@intCast(raw));
-            if (self.ast.getNode(node).tag != .import_expression) continue;
-            const scope = self.node_scope_provenance.get(node) orelse return error.InvalidScope;
-            if (!self.validScope(scope.scope)) return error.InvalidScope;
-        }
-        const provenance_root = self.ast.transformed_root orelse if (self.ast.nodes.items.len == 0) NodeIndex.none else @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(self.ast.nodes.items.len - 1))));
-        if (self.node_scope_provenance.count() > 0 and !try @import("../transformer/symbol_coverage.zig").validateNodeScopeProvenance(self.allocator, self.ast, provenance_root, &self.scope_owner_map, &self.node_scope_provenance)) return error.InvalidScope;
+        const has_uses = self.node_scope_provenance.count() > 0 or for (self.ast.nodes.items) |node| {
+            if (node.tag == .import_expression) break true;
+        } else false;
+        if (has_uses and !try @import("../transformer/symbol_coverage.zig").validateNodeScopeProvenance(self.allocator, self.ast, provenance_root, &self.scope_owner_map, &self.node_scope_provenance)) return error.InvalidScope;
         var uses = self.node_scope_provenance.iterator();
         while (uses.next()) |entry| {
             if (entry.key_ptr.isNone() or @backingInt(entry.key_ptr.*) >= self.ast.nodes.items.len) return error.InvalidNode;
@@ -807,7 +802,7 @@ pub const SemanticEditor = struct {
         if (self.reference_index_built and !ref.node_index.isNone()) {
             const key = @backingInt(ref.node_index);
             if (self.reference_index.contains(key)) return error.AlreadyBound;
-            try self.reference_index.put(self.allocator, key, self.references.items.len);
+            try self.reference_index.put(self.allocator, key, @intCast(self.references.items.len));
             errdefer _ = self.reference_index.remove(key);
         }
         try self.references.append(self.allocator, ref);
@@ -815,10 +810,11 @@ pub const SemanticEditor = struct {
 
     fn ensureReferenceIndex(self: *SemanticEditor) Error!void {
         if (self.reference_index_built) return;
+        try self.reference_index.ensureNodes(self.allocator, self.ast.nodes.items.len);
         for (self.references.items, 0..) |ref, i| {
-            if (!ref.node_index.isNone() and !self.reference_index.contains(@backingInt(ref.node_index))) {
-                try self.reference_index.put(self.allocator, @backingInt(ref.node_index), i);
-            }
+            if (ref.node_index.isNone()) continue;
+            const row = try self.reference_index.getOrPut(self.allocator, @backingInt(ref.node_index));
+            if (!row.found_existing) row.value_ptr.* = @intCast(i);
         }
         self.reference_index_built = true;
     }
@@ -1798,7 +1794,7 @@ pub const SemanticEditor = struct {
         _ = self.reference_index.remove(key);
         for (self.references.items[i..], i..) |moved, new_i| {
             if (!moved.node_index.isNone()) {
-                if (self.reference_index.getPtr(@backingInt(moved.node_index))) |indexed| indexed.* = new_i;
+                if (self.reference_index.getPtr(@backingInt(moved.node_index))) |indexed| indexed.* = @intCast(new_i);
             }
         }
         if (key < self.symbol_ids.items.len) self.symbol_ids.items[key] = null;
@@ -1838,7 +1834,7 @@ pub const SemanticEditor = struct {
                 self.references.items[write] = ref;
                 if (!ref.node_index.isNone()) {
                     if (self.reference_index.getPtr(@backingInt(ref.node_index))) |indexed| {
-                        indexed.* = write;
+                        indexed.* = @intCast(write);
                     }
                 }
             }
@@ -1986,6 +1982,39 @@ pub const SemanticEditor = struct {
         self.symbols.items[@backingInt(input.symbol)].kind = .variable_const;
         self.symbols.items[@backingInt(input.symbol)].decl_flags = SymbolKind.variable_const.declFlags();
         self.references.items[input.declaration_row].declaration_node_index = input.output_binding;
+    }
+
+    /// `removeDeclarationAtNode` for every declaration that the program no longer contains, with
+    /// one pass over the references instead of two for each of them.
+    pub fn removeUnreachableDeclarations(self: *SemanticEditor, reachable: *const @import("../parser/ast_walk.zig").NodeMap(void)) Error!void {
+        var gone: @import("../parser/ast_walk.zig").NodeMap(SymbolId) = .empty;
+        defer gone.deinit(self.allocator);
+        for (self.references.items) |row| {
+            if (!row.flags.declare or row.declaration_node_index.isNone()) continue;
+            const raw = @backingInt(row.declaration_node_index);
+            if (reachable.contains(raw)) continue;
+            if (!self.validSymbol(row.symbol_id)) return error.InvalidSymbol;
+            if (raw >= self.ast.nodes.items.len or self.ast.getNode(row.declaration_node_index).tag != .binding_identifier) return error.InvalidNode;
+            if (raw >= self.symbol_ids.items.len or self.symbol_ids.items[raw] != @backingInt(row.symbol_id)) return error.InvalidSymbol;
+            try gone.ensureNodes(self.allocator, self.ast.nodes.items.len);
+            const entry = try gone.getOrPut(self.allocator, raw);
+            if (entry.found_existing) return if (entry.value_ptr.* == row.symbol_id) error.DuplicateBinding else error.InvalidSymbol;
+            entry.value_ptr.* = row.symbol_id;
+        }
+        if (gone.count() == 0) return;
+        var write: usize = 0;
+        for (self.references.items) |row| {
+            if (row.flags.declare and gone.contains(@backingInt(row.declaration_node_index))) {
+                self.removeCounts(row.symbol_id, row.flags);
+                continue;
+            }
+            self.references.items[write] = row;
+            write += 1;
+        }
+        self.references.shrinkRetainingCapacity(write);
+        self.reference_index.clearRetainingCapacity();
+        self.reference_index_built = false;
+        self.declaration_rows.clear();
     }
 
     pub fn removeDeclarationAtNode(self: *SemanticEditor, binding: NodeIndex, expected: SymbolId) Error!usize {
@@ -3237,7 +3266,7 @@ pub const SemanticEditor = struct {
             for (self.references.items[declaration..], declaration..) |reference, index| {
                 if (reference.node_index.isNone()) continue;
                 if (self.reference_index.getPtr(@backingInt(reference.node_index))) |stored_index|
-                    stored_index.* = index;
+                    stored_index.* = @intCast(index);
             }
         }
         self.symbol_ids.items[raw] = null;
@@ -3305,7 +3334,7 @@ pub const SemanticEditor = struct {
             for (self.references.items[declaration..], declaration..) |reference, index| {
                 if (reference.node_index.isNone()) continue;
                 if (self.reference_index.getPtr(@backingInt(reference.node_index))) |stored_index|
-                    stored_index.* = index;
+                    stored_index.* = @intCast(index);
             }
         }
         self.symbol_ids.items[raw] = null;
@@ -5947,4 +5976,40 @@ test "iterator Reference for publication rejects foreign source scope and reset 
             try std.testing.expectError(error.InvalidSymbol, result);
         } else try std.testing.expectError(error.InvalidNode, result);
     }
+}
+
+test "removeUnreachableDeclarations does what removeDeclarationAtNode does for each of them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const NodeSet = @import("../parser/ast_walk.zig").NodeMap(void);
+    var ast = Ast.init(a, "");
+    var editors: [2]SemanticEditor = undefined;
+    var bindings: [5]NodeIndex = undefined;
+    for (&bindings, 0..) |*binding, i| {
+        const name = try ast.addString(try std.fmt.allocPrint(a, "name{d}", .{i}));
+        binding.* = try ast.addNode(.{ .tag = .binding_identifier, .span = name, .data = .{ .string_ref = name } });
+    }
+    for (&editors) |*editor| {
+        editor.* = try SemanticEditor.init(a, &ast, &.{}, &.{}, &.{}, .empty, &.{}, &.{}, .empty);
+        const root = try editor.addScope(.none, .none, .global, false);
+        for (bindings) |binding| _ = try editor.declare(binding, ast.getNode(binding).span, Span.EMPTY, root, .variable_let, 0, 0);
+    }
+    var reachable: NodeSet = .empty;
+    for ([_]usize{ 0, 3 }) |i| try reachable.put(a, @backingInt(bindings[i]), {});
+    try editors[0].removeUnreachableDeclarations(&reachable);
+    for ([_]usize{ 4, 2, 1 }) |i| {
+        const id: SymbolId = @fromBackingInt(editors[1].symbol_ids.items[@backingInt(bindings[i])].?);
+        _ = try editors[1].removeDeclarationAtNode(bindings[i], id);
+    }
+    try std.testing.expectEqual(@as(usize, 2), editors[0].references.items.len);
+    for (editors[0].references.items, editors[1].references.items) |batched, single| try std.testing.expectEqual(single, batched);
+    for (editors[0].symbols.items, editors[1].symbols.items) |batched, single| try std.testing.expectEqual(single.reference_count, batched.reference_count);
+
+    // A row that is there twice is refused before anything changes.
+    var twice = try SemanticEditor.init(a, &ast, editors[1].symbols.items, editors[1].scopes.items, editors[1].scope_maps.items, editors[1].scope_owner_map, editors[1].references.items, editors[1].symbol_ids.items, .empty);
+    try twice.references.append(a, twice.references.items[0]);
+    var nothing: NodeSet = .empty;
+    try std.testing.expectError(error.DuplicateBinding, twice.removeUnreachableDeclarations(&nothing));
+    try std.testing.expectEqual(@as(usize, 3), twice.references.items.len);
 }

@@ -602,16 +602,19 @@ pub const SemanticJournal = struct {
     /// Drain into the caller's candidate editor. Original inputs remain owned
     /// by the caller. A failure must discard this candidate, never reanalyze it.
     pub fn apply(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !void {
-        const receipt = try self.applyReferenceAndOwnerEdits(editor, root, origins, class_self);
+        var reachable = try ast_walk.reachableSet(self.allocator, editor.ast, root);
+        defer reachable.deinit(self.allocator);
+        const receipt = try self.applyReferenceAndOwnerEdits(editor, root, &reachable, origins, class_self);
         defer self.freeApplicationReceipt(receipt);
         try self.retireDiscardedGeneratedBranches(editor, root, receipt);
         try self.retireInlinedBindings(editor, root, receipt);
-        try self.retireDeadDeclarationAnchors(editor, root);
+        try self.retireDeadDeclarationAnchors(editor, &reachable);
     }
 
     /// Phase 1 leaves every declaration row intact. A source-owned function
     /// consumer must run between this phase and generic declaration retirement.
-    pub fn applyReferenceAndOwnerEdits(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !RetirementReceipt.ApplicationReceipt {
+    /// `reachable` is what `root` contains after minification, also for the steps that follow.
+    pub fn applyReferenceAndOwnerEdits(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, reachable: *const ast_walk.NodeMap(void), origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !RetirementReceipt.ApplicationReceipt {
         if (self.failure) |err| return err;
         if (editor.ast != self.domain or editor.references.items.len != self.source_references.len) return error.InvalidReferenceIdentity;
         for (editor.references.items, self.source_references) |current, source| {
@@ -620,15 +623,15 @@ pub const SemanticJournal = struct {
         const ast = editor.ast;
         var live = try collectUses(self.allocator, ast, root);
         defer live.deinit(self.allocator);
-        var index = editor.references.items.len;
-        while (index > 0) {
-            index -= 1;
-            const reference = editor.references.items[index];
+        var gone: std.ArrayList(ast_mod.NodeIndex) = .empty;
+        defer gone.deinit(self.allocator);
+        for (editor.references.items) |reference| {
             if (reference.flags.declare or reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);
             if (!live.contains(raw) or self.targets.contains(raw) or raw >= editor.symbol_ids.items.len or
-                editor.symbol_ids.items[raw] != @as(?u32, @backingInt(reference.symbol_id))) try editor.removeReference(reference.node_index);
+                editor.symbol_ids.items[raw] != @as(?u32, @backingInt(reference.symbol_id))) try gone.append(self.allocator, reference.node_index);
         }
+        try editor.removeReferences(gone.items);
         var targets = self.targets.keyIterator();
         while (targets.next()) |target| {
             if (!live.contains(target.*)) continue;
@@ -640,12 +643,6 @@ pub const SemanticJournal = struct {
             const origin = map.get(event.source) orelse event.source;
             if (event.target != origin) try map.put(self.allocator, event.target, origin) else _ = map.remove(event.target);
         };
-        const reachable_nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, ast, root);
-        defer self.allocator.free(reachable_nodes);
-        var reachable: ast_walk.NodeMap(void) = .empty;
-        defer reachable.deinit(self.allocator);
-        try reachable.ensureNodes(self.allocator, ast.nodes.items.len);
-        for (reachable_nodes) |raw| try reachable.put(self.allocator, raw, {});
         for (self.events.items) |event| {
             if (event.inline_scope) |plan| {
                 try editor.elideEmptyArrowScopeOwner(plan);
@@ -764,21 +761,9 @@ pub const SemanticJournal = struct {
         _ = try editor.retireInlinedLocalBindings(receipt.inlined_bindings, root, receipt);
     }
 
-    pub fn retireDeadDeclarationAnchors(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex) !void {
+    pub fn retireDeadDeclarationAnchors(self: *const SemanticJournal, editor: *SemanticEditor, reachable: *const ast_walk.NodeMap(void)) !void {
         if (editor.ast != self.domain) return error.InvalidReferenceIdentity;
-        const nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, editor.ast, root);
-        defer self.allocator.free(nodes);
-        var reachable: ast_walk.NodeMap(void) = .empty;
-        defer reachable.deinit(self.allocator);
-        try reachable.ensureNodes(self.allocator, editor.ast.nodes.items.len);
-        for (nodes) |raw| try reachable.put(self.allocator, raw, {});
-        var index = editor.references.items.len;
-        while (index > 0) {
-            index -= 1;
-            const row = editor.references.items[index];
-            if (!row.flags.declare or row.declaration_node_index.isNone() or reachable.contains(@backingInt(row.declaration_node_index))) continue;
-            _ = try editor.removeDeclarationAtNode(row.declaration_node_index, row.symbol_id);
-        }
+        try editor.removeUnreachableDeclarations(reachable);
     }
 
     pub fn freeApplicationReceipt(self: *const SemanticJournal, receipt: RetirementReceipt.ApplicationReceipt) void {
