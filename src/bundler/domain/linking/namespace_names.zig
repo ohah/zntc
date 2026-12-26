@@ -76,7 +76,7 @@ pub const Collector = struct {
         const semantic = if (owner.semantic) |*value| value else return null;
         if (id >= semantic.symbols.items.len or semantic.symbols.items[id].kind != .import_binding) return null;
         for (owner.import_bindings) |binding| {
-            if (binding.kind == .namespace and binding.local_symbol.semanticIndex() == id) return binding.import_record_index;
+            if (binding.kind == .namespace and @import("../analysis/import_usage.zig").sourceSemanticIndex(owner, semantic, binding) == id) return binding.import_record_index;
         }
         return null;
     }

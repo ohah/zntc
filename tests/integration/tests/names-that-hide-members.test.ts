@@ -77,4 +77,45 @@ describe('a local name does not hide a member of a namespace', () => {
       expect(stdout.split('\n'), form.join(' ')).toEqual(['ownright', 'ownright']);
     }
   });
+
+  test('a member of a namespace that another file exports, in one file', async () => {
+    const imports = [
+      "import { z } from './named.js'",
+      "import z from './named.js'",
+      "import z from './default.js'",
+      "import { again as z } from './far.js'",
+    ];
+    const files = {
+      'package.json': '{ "type": "module" }',
+      'two.js': two,
+      'named.js': "import * as z from './two.js'; export { z, z as default };",
+      'default.js': "import * as z from './two.js'; export default z;",
+      'far.js': "export { z as again } from './named.js';",
+      ...Object.fromEntries(
+        imports.map((code, i) => [
+          `main${i}.js`,
+          `${code}; const read = (w) => w + z.named(); console.log(read('own'));`,
+        ]),
+      ),
+    };
+    const one = await createFixture(files);
+    try {
+      for (const [i, code] of imports.entries()) {
+        for (const form of [[], ['--minify'], ['--target=es5']]) {
+          const out = join(one.dir, 'out.js');
+          const built = await runZntcInDir(one.dir, [
+            '--bundle',
+            `main${i}.js`,
+            '-o',
+            out,
+            ...form,
+          ]);
+          expect(built.exitCode, built.stderr).toBe(0);
+          expect((await runNode(out)).stdout, [code, ...form].join(' ')).toBe('ownright');
+        }
+      }
+    } finally {
+      await one.cleanup();
+    }
+  });
 });
