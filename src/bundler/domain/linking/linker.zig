@@ -7721,6 +7721,12 @@ pub const Linker = struct {
             self.ns_object_readers.contains(.{ .chunk = self.ns_chunks[module_index], .target = @fromBackingInt(target) });
     }
 
+    /// Whether that object is in another chunk, so that its members are no variables here.
+    pub fn readsObjectOfOtherChunk(self: *const Linker, module_index: u32, target: u32) bool {
+        return self.ns_preamble_chunked and !self.dev_mode and !self.graph.preserve_modules and
+            self.readsNamespaceObject(module_index, target) and self.ns_chunks[module_index] != self.ns_chunks[target];
+    }
+
     /// dev 모듈 레지스트리(`__zntc_modules[dev_id].fn()`)로 모듈 참조를 lowering 할지.
     /// 레지스트리는 청크 경계를 넘어 모듈을 주소화하므로 크로스청크 해석이 가능하다.
     /// - 단일번들 dev(`dev and !splitting`): 레지스트리(기존 동작).

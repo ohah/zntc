@@ -783,7 +783,7 @@ fn staysInSharedChunk(graph: *const ModuleGraph, chunk_graph: *const ChunkGraph,
 }
 
 /// 이름공간 객체를 빌드 때 만들 수 있는가. CommonJS 나 외부 모듈의 `export *` 는 실행해야 이름을 안다.
-fn hasKnownExports(graph: *const ModuleGraph, index: ModuleIndex, depth: u8) bool {
+pub fn hasKnownExports(graph: *const ModuleGraph, index: ModuleIndex, depth: u8) bool {
     if (depth > ns_chain_max_depth) return true;
     const module = graph.getModule(index) orelse return false;
     if (module.is_external or module.wrap_kind == .cjs) return false;
@@ -1661,6 +1661,12 @@ fn addCrossChunkSymbol(
     // `export {}` 도, 소비자의 `import {}` 도 여기 한 곳에서만 나온다.
     if (lnk.getModule(canonical_module)) |m| if (crossChunkExportIsShaken(m, export_name)) return;
 
+    // 이름공간의 이름 자체는 아무도 읽지 않는다. 멤버는 하나씩 가져오고, 통째로 쓰는 쪽은 객체를 가져온다.
+    if (hint == .ordinary_export and !chunk_graph.preserve_modules and !lnk.dev_mode) {
+        if (lnk.exportedNamespace(ModuleIndex.fromUsize(canonical_module), export_name)) |target|
+            if (hasKnownExports(lnk.graph, target, 0)) return;
+    }
+
     // 심볼의 canonical 청크가 *직접 의존*이 아닐 수 있다(re-export 체인
     // importer→page→inner: importer 는 inner 를 직접 의존 안 함). emitter 는
     // cross_chunk_imports 를 순회하며 imports_from 을 조회하므로, canonical
@@ -1836,6 +1842,38 @@ fn fanOutModuleExports(
     try lnk.collectExportsRecursive(&exps, &seen_e, &visited_e, src_mod, 0);
     for (exps.items) |e|
         try linkReExportName(allocator, chunk_graph, chunk, seen_static, lnk, src_mod, e.exported, module_count);
+}
+
+/// `import` 한 namespace 에서 이 청크가 읽는 것만 가져온다. false 면 무엇을 읽는지 빌드가 다 알지 못해 전부 필요하다.
+/// 통째로 쓰는 namespace 는 객체 하나로 충분하다. 그 객체는 `shareNamespaceObjects` 가 가져오고, 멤버도 객체에서
+/// 읽는다 (`registerNamespaceRewrites`).
+fn linkReadMembers(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    lnk: *const Linker,
+    binding: @import("../symbol/binding_scanner.zig").ImportBinding,
+    target: ModuleIndex,
+) !bool {
+    if (chunk_graph.preserve_modules or lnk.dev_mode or !hasKnownExports(lnk.graph, target, 0)) return false;
+    for (binding.namespace_used_properties orelse return true) |name|
+        try linkReExportName(allocator, chunk_graph, chunk, seen_static, lnk, target, name, lnk.graph.moduleCount());
+    return true;
+}
+
+fn linkImportedNamespace(
+    allocator: std.mem.Allocator,
+    chunk_graph: *ChunkGraph,
+    chunk: *Chunk,
+    seen_static: *std.AutoHashMapUnmanaged(u32, void),
+    seen_ns_target: *std.AutoHashMapUnmanaged(u32, void),
+    lnk: *const Linker,
+    binding: @import("../symbol/binding_scanner.zig").ImportBinding,
+    target: ModuleIndex,
+) !void {
+    if (!try linkReadMembers(allocator, chunk_graph, chunk, seen_static, lnk, binding, target))
+        try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, seen_static, seen_ns_target, lnk, target, lnk.graph.moduleCount());
 }
 
 /// `linkNamespaceCrossChunk` 의 청크-단위 dedup 래퍼. 3경로(consumer
@@ -2566,7 +2604,7 @@ pub fn computeCrossChunkLinks(
                     // 합성 ns 객체 필요. 대상 모듈을 cross-chunk fan-out.
                     // (CJS canonical 은 export_bindings 가 없어 항상 null → no-op.)
                     if (nsReExportTarget(graph, canonical.module_index, canonical.export_name)) |ns_target|
-                        try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ns_target, module_count);
+                        try linkImportedNamespace(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ib, ns_target);
                 }
 
                 for (m.import_records) |record| {
@@ -2657,6 +2695,9 @@ pub fn computeCrossChunkLinks(
                         else => continue,
                     }
                     const ns_target = nsReExportTarget(graph, mod_idx, eb.exported_name) orelse continue;
+                    // 감싼 모듈의 `exports` 만 그 객체를 읽는다. 엔트리는 linkEntryNamespaces 가, 다른 청크의
+                    // 소비자는 자기 import 가 맡는다.
+                    if (!chunk_graph.preserve_modules and !graph.dev_mode and m.wrap_kind == .none) continue;
                     try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ns_target, module_count);
                 }
 
@@ -2668,7 +2709,7 @@ pub fn computeCrossChunkLinks(
                     const src_mod = m.import_records[ib.import_record_index].resolved;
                     if (src_mod.isNone()) continue;
                     if (nsReExportTarget(graph, src_mod, ib.imported_name)) |ns_target| {
-                        try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ns_target, module_count);
+                        try linkImportedNamespace(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ib, ns_target);
                         continue;
                     }
                     // (#4532 증상2 / #4560) direct leaf `import * as ns from "./dep"` 의 멤버 접근
@@ -2693,6 +2734,7 @@ pub fn computeCrossChunkLinks(
                             if (dep.wrap_kind != .cjs) {
                                 const dep_chunk = chunk_graph.getModuleChunk(src_mod);
                                 if (!dep_chunk.isNone() and dep_chunk != chunk.index) {
+                                    if (try linkReadMembers(allocator, chunk_graph, chunk, &seen_static, lnk, ib, src_mod)) continue;
                                     const gop = try seen_ns_fanout.getOrPut(allocator, @backingInt(src_mod));
                                     if (!gop.found_existing)
                                         try fanOutModuleExports(allocator, chunk_graph, chunk, &seen_static, lnk, src_mod, module_count);

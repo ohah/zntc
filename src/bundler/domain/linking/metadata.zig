@@ -145,9 +145,30 @@ fn nsForceInline(
     sym_id: u32,
     module_index: u32,
     local_name: []const u8,
+    target: u32,
 ) bool {
-    return (outputReadsNamespace(self, module_index, sym_id, local_name) and isNamespaceUsedAsValue(self.allocator, ast, symbol_ids, sym_id)) or
-        self.isNamespaceExportConsumed(module_index, local_name);
+    if (outputReadsNamespace(self, module_index, sym_id, local_name) and isNamespaceUsedAsValue(self.allocator, ast, symbol_ids, sym_id)) return true;
+    return exportsLocal(self, module_index, local_name) and passesOnObject(self, module_index, target);
+}
+
+/// Whether a file with `export { ns }` needs the object of the namespace for that. Between chunks the readers
+/// are known, and they get the object from the chunk of its module. A wrapped file has it in its exports.
+fn passesOnObject(self: *const Linker, module_index: u32, target: u32) bool {
+    if (!self.ns_preamble_chunked or self.dev_mode or self.graph.preserve_modules) return true;
+    const module = self.getModule(module_index) orelse return true;
+    return module.wrap_kind != .none or self.readsNamespaceObject(module_index, target) or
+        !@import("../chunk/chunk.zig").hasKnownExports(self.graph, @fromBackingInt(target), 0);
+}
+
+/// Whether the module passes this import on to somebody. Every name counts as used in an entry, also
+/// one that it does not export.
+fn exportsLocal(self: *const Linker, module_index: u32, local_name: []const u8) bool {
+    const module = self.getModule(module_index) orelse return true;
+    for (module.export_bindings) |binding| {
+        if (std.mem.eql(u8, module.exportBindingLocalName(binding), local_name) and
+            self.isNamespaceExportConsumed(module_index, binding.exported_name)) return true;
+    }
+    return false;
 }
 
 /// False when only statements that are not in the output, or exports that nobody uses, name the import.
@@ -1591,10 +1612,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // cross-module 사용 여부 확인 (effect 의 60 X_ns 중 34 dead 케이스).
                 // shadow 충돌은 registerNamespaceRewrites 가 자체 감지해 ns_inline_list 활성화.
                 const is_read = outputReadsNamespace(self, module_index, ns_sym_id, local_name);
-                const force_inline = (is_read and
-                    isNamespaceUsedAsValue(self.allocator, ast, effective_syms, ns_sym_id)) or
-                    (exported_locals.contains(local_name) and
-                        self.isNamespaceExportConsumed(module_index, local_name));
+                const force_inline = nsForceInline(self, ast, effective_syms, ns_sym_id, module_index, local_name, @intCast(canonical_mod));
                 const inline_name = try self.registerNamespaceRewrites(
                     &ns_rewrite_list,
                     &ns_inline_list,
@@ -1724,7 +1742,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                                 &ns_target_to_var,
                                                 &nested_bindings_cache,
                                                 holder_reservations,
-                                                nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name),
+                                                nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name, @backingInt(src)),
                                                 true,
                                                 if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) ib.namespace_used_properties else &.{},
                                                 module_index,
@@ -1761,7 +1779,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                     &ns_target_to_var,
                                     &nested_bindings_cache,
                                     holder_reservations,
-                                    nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(imp_sym), module_index, ib.local_name),
+                                    nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(imp_sym), module_index, ib.local_name, @intCast(ns_target_mod)),
                                     true,
                                     if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) ib.namespace_used_properties else &.{},
                                     module_index,

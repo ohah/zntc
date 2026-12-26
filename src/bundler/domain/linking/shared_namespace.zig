@@ -408,11 +408,14 @@ pub fn registerNamespaceRewrites(
         try ownExportsNamespace(self, target_mod_idx, owned_rewrite_values)
     else
         null;
+    // 다른 청크에 있는 객체를 통째로 쓰면 멤버도 그 객체에서 읽는다. 이름은 따로 가져오지 않는다 (`linkReadMembers`).
+    const from_object = exports_object == null and used_properties == null and self.readsObjectOfOtherChunk(importer_mod_idx, target_mod_idx);
+    if (from_object) has_shadow = true;
 
     // (#3982) 2+ `export *` 소스가 있는 barrel 만 ambiguity 검사(흔한 0~1 star 는 비용 0).
     const ambiguity_possible = self.starReExportCount(@fromBackingInt(@intCast(target_mod_idx))) >= 2;
 
-    for (cached_exports) |exp| {
+    if (!from_object) for (cached_exports) |exp| {
         const is_shadow = blk: {
             if (ns_rewrite) break :blk false;
             const nb = nested_bindings_cache.* orelse break :blk false;
@@ -528,7 +531,7 @@ pub fn registerNamespaceRewrites(
             continue;
         }
         try inner_map.put(self.allocator, exp.exported, member_name);
-    }
+    };
     if (used_properties) |used| for (used) |name| {
         if (inner_map.contains(name)) continue;
         const value = try @import("external_reexport.zig").readAssumed(self, @fromBackingInt(@intCast(target_mod_idx)), name) orelse continue;

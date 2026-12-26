@@ -31,6 +31,10 @@ pub fn isNamespaceUsedAsValue(allocator: std.mem.Allocator, ast: *const Ast, sym
                 const obj_idx = ast.readExtra(e, 0);
                 if (obj_idx < node_count) safe.set(obj_idx);
             }
+        } else if (node.tag == .import_specifier or node.tag == .export_specifier) {
+            // The name in `import { ns }` declares it. What `export { ns }` needs depends on its readers.
+            const local = if (node.tag == .import_specifier) node.data.binary.right else node.data.binary.left;
+            if (!local.isNone() and @backingInt(local) < node_count) safe.set(@backingInt(local));
         }
         // (#4596) ⚠️ `jsx_member_expression` 의 object 는 **의도적으로 safe 로 세지 않는다**.
         // 이 술어의 실제 질문은 "namespace 객체 생성을 생략하고 멤버를 직접 치환할 수 있나" 다
