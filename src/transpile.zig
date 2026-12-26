@@ -4006,25 +4006,42 @@ fn reserveStandaloneOutputName(
     if (decoded.ptr != name.ptr) try reserved.put(allocator, decoded, {});
 }
 
-/// Inline helper globals are outside the source program's identity space.
-/// Reserve their fixed output roles in the mangler; in nonmangled output give
-/// only a proven root source binding a collision-free SID-keyed output name.
+/// Globals that the texts of inline helpers name.
+const inline_helper_globals = [_][]const u8{
+    "Array",           "BigInt", "Error",   "Function",   "Map",       "Math",           "Object",
+    "Promise",         "Proxy",  "RegExp",  "RangeError", "Reflect",   "Set",            "String",
+    "SuppressedError", "Symbol", "WeakMap", "WeakSet",    "TypeError", "ReferenceError", "Buffer",
+    "Uint8Array",      "atob",
+};
+
+fn inlineHelperText(allocator: std.mem.Allocator, transformer: *const Transformer, minify: bool) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try rt.appendRuntimeHelpersWithStandaloneLocalNames(&text, allocator, transformer.runtime_helpers, minify, transformer.runtime_es5_compat, .{
+        .spread_intrinsics_isolated = transformer.spread_intrinsics_isolated,
+        .spread_props = if (transformer.spread_props_used) "__spreadProps" else null,
+        .spread_values = if (transformer.spread_values_used) "__spreadValues" else null,
+        .native_setter = if (transformer.native_setter_used) "__nativeSetter" else null,
+        .suspension_invoke = if (transformer.suspension_invoke_used) "__suspensionInvoke" else null,
+        .class_methods = if (transformer.class_methods_used) "__classMethods" else null,
+    });
+    return text.items;
+}
+
+/// The helpers stand at the top of the file, so a variable of the file with the name of a global
+/// that they use would be read by them: `const Object = 9` broke the `__extends` above it.
+/// The mangler does not hand these names out. A proven root source binding that keeps its name,
+/// because nothing is mangled or because it is exported, gets a collision-free SID-keyed one.
 /// Match the existing explicit-global policy at dynamic-scope boundaries.
-fn reserveStandaloneTdzConstructorShadows(
+fn reserveStandaloneHelperGlobalShadows(
     allocator: std.mem.Allocator,
     transformer: *const Transformer,
+    mangled_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
     output_names: *std.AutoHashMapUnmanaged(u32, []const u8),
 ) !void {
-    if (!transformer.runtime_helpers.tdz or transformer.scopes.len == 0 or
-        transformer.scopes[0].blocksMangling()) return;
-    var reservations = try es_helpers.PrivateNameAllocator.init(allocator, transformer.ast);
-    defer reservations.deinit();
-    var existing_names = output_names.valueIterator();
-    while (existing_names.next()) |name| {
-        const decoded = try Scanner.decodeIdentifierEscapesAlloc(allocator, name.*);
-        if (!reservations.reserved.contains(decoded))
-            try reservations.reserved.put(allocator, try allocator.dupe(u8, decoded), {});
-    }
+    if (transformer.scopes.len == 0 or transformer.scopes[0].blocksMangling()) return;
+    var helper_text: ?[]const u8 = null;
+    var free_names: ?es_helpers.PrivateNameAllocator = null;
+    defer if (free_names) |*names| names.deinit();
     for (transformer.symbols, 0..) |symbol, sid| {
         if (symbol.synthetic_kind != null or symbol.scope_id.isNone()) continue;
         const owner = symbol.scope_id.toIndex();
@@ -4032,9 +4049,12 @@ fn reserveStandaloneTdzConstructorShadows(
         const scope = transformer.scopes[owner];
         if (!scope.parent.isNone() or (scope.kind != .global and scope.kind != .module)) continue;
         const source_name = transformer.ast.getText(symbol.name);
-        for (rt.lexical_tdz_constructors) |constructor| {
-            const global = constructor.globalName();
+        for (inline_helper_globals) |global| {
             if (!Scanner.identifierValueEquals(source_name, global)) continue;
+            if (mangled_names) |names| if (names.get(@intCast(sid))) |name| if (!std.mem.eql(u8, name, global)) continue;
+            const text = helper_text orelse try inlineHelperText(allocator, transformer, false);
+            helper_text = text;
+            if (countIdentifierOccurrences(text, global) == 0) continue;
             // Selection comes from the actual Symbol record above. This map
             // check proves that its source scope still publishes that SID.
             var found = false;
@@ -4044,10 +4064,19 @@ fn reserveStandaloneTdzConstructorShadows(
                 if (!Scanner.identifierValueEquals(binding.key_ptr.*, global)) return error.TransformError;
                 found = true;
             }
-            if (!found) return error.TransformError;
+            if (!found) continue;
             const selected = output_names.get(@intCast(sid)) orelse source_name;
             if (!Scanner.identifierValueEquals(selected, global)) continue;
-            try output_names.put(allocator, @intCast(sid), try reservations.makeUniqueName(global));
+            if (free_names == null) {
+                free_names = try es_helpers.PrivateNameAllocator.init(allocator, transformer.ast);
+                var existing_names = output_names.valueIterator();
+                while (existing_names.next()) |name| {
+                    const decoded = try Scanner.decodeIdentifierEscapesAlloc(allocator, name.*);
+                    if (!free_names.?.reserved.contains(decoded))
+                        try free_names.?.reserved.put(allocator, try allocator.dupe(u8, decoded), {});
+                }
+            }
+            try output_names.put(allocator, @intCast(sid), try free_names.?.makeUniqueName(global));
         }
     }
 }
@@ -5668,14 +5697,9 @@ fn transpileConfigured(
                 reserveCommonJsCodegenNames(arena_alloc, &reserved) catch return error.OutOfMemory;
             }
             reserveFlowEnumCodegenNames(arena_alloc, transformer.ast, &reserved) catch return error.OutOfMemory;
-            if (transformer.spread_props_used or transformer.spread_values_used) {
-                for ([_][]const u8{ "Object", "Reflect" }) |global|
-                    try reserved.put(arena_alloc, global, {});
-            }
-            if (transformer.runtime_helpers.read) try reserved.put(arena_alloc, "Symbol", {});
-            if (transformer.runtime_helpers.tdz) {
-                for (rt.lexical_tdz_constructors) |constructor|
-                    try reserved.put(arena_alloc, constructor.globalName(), {});
+            const helper_text = try inlineHelperText(arena_alloc, &transformer, options.minify_whitespace);
+            for (inline_helper_globals) |global| {
+                if (countIdentifierOccurrences(helper_text, global) != 0) try reserved.put(arena_alloc, global, {});
             }
             if (options.keep_names) {
                 const staging_name = try standaloneRuntimeHelperSymbolName(&transformer, "__name", options.minify_whitespace);
@@ -5930,8 +5954,7 @@ fn transpileConfigured(
         }
     }
     if (analyzer_storage != null) {
-        if (mangle_metadata == null)
-            try reserveStandaloneTdzConstructorShadows(arena_alloc, &transformer, &codegen_symbol_name_overrides_storage);
+        try reserveStandaloneHelperGlobalShadows(arena_alloc, &transformer, helper_final_renames, &codegen_symbol_name_overrides_storage);
         reserveStandaloneExplicitGlobalShadows(
             arena_alloc,
             &transformer,

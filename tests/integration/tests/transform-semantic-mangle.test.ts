@@ -2799,19 +2799,14 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { env: { ...process.env, ZNTC_DEBUG_SYMBOL_COVERAGE: '1' } },
     );
     expect(result.exitCode, result.stderr).toBe(0);
-    // This audit runs before final names are assigned. It reports the two deliberate
-    // transform-generated Object globals as shadowed, while the CJS reservation makes
-    // the source binding take another name before codegen.
-    expect(result.stderr).toMatch(/symbol-coverage .*missing=2 wrong=0/);
-    expect(result.stderr).toContain('missing Object(identifier_reference) x2');
+    // The methods name no global `Object` themselves. The helpers above them do, so the variable of
+    // the source takes another name.
+    expect(result.stderr).toMatch(/symbol-coverage .*missing=0 wrong=0/);
     const identity = result.stderr
       .split(/\r?\n/)
       .find((line) => line.includes('zntc: symbol-identity '));
     expect(identity).toBeDefined();
-    expect(identity).toMatch(/shadowed_external_reference=2(?:\s|$)/);
-    for (const counter of EXACT_ZERO_COUNTERS.filter(
-      (name) => name !== 'shadowed_external_reference',
-    )) {
+    for (const counter of EXACT_ZERO_COUNTERS) {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
     }
     const emitted = readFileSync(output, 'utf8');
@@ -2981,14 +2976,22 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
   });
 
   test('standalone transpile keeps generated Object external before a shadow initializes', () => {
-    const source = `
-      class Shadowed { static value() { return 'ok'; } }
+    // The second program still names the global `Object` itself, because its key is known only when
+    // it runs.
+    const programs = [
+      { member: 'value', generated: 'getOwnPropertyNames' },
+      { member: "['val' + 'ue']", generated: 'Object.defineProperty' },
+    ].map(({ member, generated }) => ({
+      generated,
+      source: `
+      class Shadowed { static ${member}() { return 'ok'; } }
       const Object = {
         defineProperty() { throw new Error('source Object was called before initialization'); },
         marker: 42,
       };
       console.log(Shadowed.value(), Object.marker);
-    `;
+    `,
+    }));
     const execute = (code: string) => {
       const output: string[] = [];
       const consoleStub = {
@@ -2997,8 +3000,6 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       new Function('console', code)(consoleStub);
       return output.join('\n');
     };
-    const expected = execute(source);
-    expect(expected).toBe('ok 42');
 
     const configurations = [
       { name: 'default', options: {} },
@@ -3006,17 +3007,19 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       { name: 'syntax-only', options: { minifySyntax: true } },
       { name: 'identifier-minify', options: { minifyIdentifiers: true } },
     ];
-    for (const configuration of configurations) {
-      const result = transpile(source, {
-        filename: `object-shadow-${configuration.name}.js`,
-        target: 'es5',
-        format: 'cjs',
-        platform: 'node',
-        ...configuration.options,
-      });
-      expect(result.code, configuration.name).toContain('Object.defineProperty');
-      expect(execute(result.code), configuration.name).toBe(expected);
-    }
+    for (const { source, generated } of programs)
+      for (const configuration of configurations) {
+        const result = transpile(source, {
+          filename: `object-shadow-${configuration.name}.js`,
+          target: 'es5',
+          format: 'cjs',
+          platform: 'node',
+          ...configuration.options,
+        });
+        expect(result.code, configuration.name).toContain(generated);
+        expect(execute(source)).toBe('ok 42');
+        expect(execute(result.code), configuration.name).toBe('ok 42');
+      }
   });
 
   test('standalone transpile renames only Object bindings visible to generated class helpers', () => {
@@ -3024,7 +3027,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       const Object$1 = 'occupied';
       function unrelated(Object) { return Object.marker; }
       function make(Object) {
-        class Shadowed { static value() { return 'ok'; } }
+        class Shadowed { static ['val' + 'ue']() { return 'ok'; } }
         return Shadowed;
       }
       const O\\u0062ject = {
@@ -3051,6 +3054,80 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(result.code).toContain('Object.defineProperty');
     expect(result.code).toContain('Object$2');
     expect(result.code).toContain('function unrelated(Object)');
+  });
+
+  test('standalone helpers keep the globals that the file has variables for', () => {
+    // The helpers stand at the top of the same file. Each program declares a name that its helpers
+    // read, and uses a form that needs these helpers.
+    const programs = [
+      {
+        name: 'Object',
+        source: `const Object = 9; class A { m() { return 1; } } class B extends A {}
+          console.log(new B().m(), Object);`,
+      },
+      {
+        name: 'Array',
+        source: `const Array = 2; const list = (...a) => [...a, ...'xy']; console.log(list(1).join(), Array);`,
+      },
+      {
+        name: 'Symbol',
+        source: `let Symbol = 3; const [a, ...b] = new Set([1, 2, 3]); console.log(a, b.join(), Symbol);`,
+      },
+      {
+        name: 'Reflect',
+        source: `var Reflect = 4; class A {} class B extends A { x = 1 } console.log({ ...new B() }.x, Reflect);`,
+      },
+      {
+        name: 'TypeError',
+        source: `class TypeError {} class A {} let e; try { A(); } catch (x) { e = x; }
+          console.log(e instanceof TypeError, e.name, typeof TypeError);`,
+      },
+      {
+        name: 'WeakMap',
+        source: `const WeakMap = 5; class A { #x = 1; get() { return this.#x; } } console.log(new A().get(), WeakMap);`,
+      },
+    ];
+    const execute = (code: string) => {
+      const output: string[] = [];
+      const consoleStub = {
+        log: (...values: unknown[]) => output.push(values.map(String).join(' ')),
+      };
+      new Function('console', code)(consoleStub);
+      return output.join('\n');
+    };
+    for (const { name, source } of programs) {
+      const expected = execute(source);
+      for (const format of ['cjs', 'esm'] as const)
+        for (const options of [{}, { minifyIdentifiers: true }, { minify: true }]) {
+          const label = `${name} ${format} ${JSON.stringify(options)}`;
+          const { code } = transpile(source, {
+            filename: 'own-names.js',
+            target: 'es5',
+            format,
+            ...options,
+          });
+          expect(execute(code), label).toBe(expected);
+        }
+    }
+  });
+
+  test('an exported variable with the name of a global keeps its name outside', async () => {
+    const fixture = await createFixture({
+      'package.json': '{"type":"module"}',
+      'input.js': `export const Object = { own: 7 }; class A { m() { return 1; } }
+        export class B extends A {}`,
+      'user.js': "import { Object, B } from './output.js'; console.log(Object.own, new B().m());",
+    });
+    cleanup = fixture.cleanup;
+    const output = join(fixture.dir, 'output.js');
+    for (const flags of [[], ['--minify']]) {
+      const input = join(fixture.dir, 'input.js');
+      const result = await runZntc([input, '-o', output, '--target=es5', ...flags]);
+      expect(result.exitCode, result.stderr).toBe(0);
+      const { stdout, stderr } = await runNode(join(fixture.dir, 'user.js'));
+      expect(stderr).toBe('');
+      expect(stdout).toBe('7 1');
+    }
   });
 
   test('CommonJS script mangling preserves direct eval and with lookup names', async () => {
