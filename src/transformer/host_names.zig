@@ -9,6 +9,7 @@ const Ast = ast_mod.Ast;
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const Kind = @import("../lexer/token.zig").Kind;
+const Span = @import("../lexer/token.zig").Span;
 const es_helpers = @import("es_helpers.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const define_mod = @import("transformer/define.zig");
@@ -26,6 +27,8 @@ pub const HostNames = struct {
     needs_helper: bool = false,
     /// Only for the options of a whole build: React Native gives `require` to ES modules, too.
     to_every_file: bool = false,
+    /// The output is an ES module for Node. That has `__filename` and `__dirname` in `import.meta`.
+    paths_in_meta: bool = false,
     /// What `require.main === module` asks, for the options of a build in an entry.
     main: Main = .unknown,
 
@@ -55,6 +58,7 @@ pub const HostNames = struct {
             .require = has_require,
             .module = file.is_commonjs,
             .needs_helper = has_require and build.needs_helper,
+            .paths_in_meta = has_require and build.paths_in_meta,
             .main = if (!file.is_commonjs) .unknown else if (file.is_entry) build.main else .never,
         };
     }
@@ -64,11 +68,20 @@ pub const HostNames = struct {
             .require => if (self.require) "\"function\"" else null,
             .module, .exports => if (self.module) "\"object\"" else null,
             .define => if (self.module) "\"undefined\"" else null,
+            .__filename, .__dirname => null,
         };
     }
 };
 
-const Name = enum { require, module, exports, define };
+const Name = enum { require, module, exports, define, __filename, __dirname };
+
+fn propertyOfMeta(name: Name) ?[]const u8 {
+    return switch (name) {
+        .__filename => "filename",
+        .__dirname => "dirname",
+        else => null,
+    };
+}
 
 fn nameOf(ast: *const Ast, index: NodeIndex) ?Name {
     if (index.isNone() or @backingInt(index) >= ast.nodes.items.len) return null;
@@ -120,6 +133,7 @@ fn importCallee(ast: *const Ast, node: Node) ?NodeIndex {
 
 /// Whether the transform has something to do here. May be true for a name that is not read.
 pub fn isUsed(ast: *const Ast, host: HostNames, free_names: *const std.StringHashMapUnmanaged(void)) bool {
+    if (host.paths_in_meta and (free_names.contains("__filename") or free_names.contains("__dirname"))) return true;
     var asked: std.EnumSet(Name) = .empty;
     for (std.enums.values(Name)) |name| {
         if (host.typeOf(name) != null and free_names.contains(@tagName(name))) asked.insert(name);
@@ -195,7 +209,7 @@ fn isHostName(self: *Transformer, index: NodeIndex, name: Name) Error!bool {
 }
 
 /// Whether `index` reads the `require` of the file and has to read the helper instead.
-pub fn readsRequire(self: *Transformer, index: NodeIndex) Error!bool {
+fn readsRequire(self: *Transformer, index: NodeIndex) Error!bool {
     if (!self.options.host_names.needs_helper or nameOf(self.ast, index) != .require) return false;
     if (self.ast.getNode(index).tag != .identifier_reference or !try isHostName(self, index, .require)) return false;
     const callees = &self.host_name_uses.?.import_callees;
@@ -214,10 +228,35 @@ pub fn replace(self: *Transformer, index: NodeIndex, node: Node) Error!?NodeInde
         return try self.ast.addNode(.{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } });
     }
     if (self.options.host_names.main != .unknown) if (mainTest(self.ast, node)) |test_| return replaceMainTest(self, node, test_);
-    if (node.tag != .identifier_reference or !try readsRequire(self, index)) return null;
+    if (node.tag != .identifier_reference) return null;
+    if (try readsPath(self, index)) |property| {
+        try self.removeSemanticReference(index);
+        return try makeMetaMember(self, property, node.span);
+    }
+    if (!try readsRequire(self, index)) return null;
     try self.removeSemanticReference(index);
     self.runtime_helpers.runtime_require = true;
     return try es_helpers.makeRuntimeHelperRef(self, HELPER);
+}
+
+/// The property of `import.meta` that `index` has to read instead.
+fn readsPath(self: *Transformer, index: NodeIndex) Error!?[]const u8 {
+    if (!self.options.host_names.paths_in_meta) return null;
+    const name = nameOf(self.ast, index) orelse return null;
+    const property = propertyOfMeta(name) orelse return null;
+    if (self.ast.getNode(index).tag != .identifier_reference or !try isHostName(self, index, name)) return null;
+    return if (try define_mod.readsValue(self, index)) property else null;
+}
+
+/// Whether the name at `index` becomes another expression. `{ require }` then needs its name in front.
+pub fn isReplaced(self: *Transformer, index: NodeIndex) Error!bool {
+    return try readsRequire(self, index) or try readsPath(self, index) != null;
+}
+
+fn makeMetaMember(self: *Transformer, property: []const u8, span: Span) Error!NodeIndex {
+    const text = try self.ast.addString("import.meta");
+    const meta = try self.ast.addNode(.{ .tag = .meta_property, .span = text, .data = .{ .none = 0 } });
+    return es_helpers.makeStaticMember(self, meta, try es_helpers.makePropertyName(self, property), span);
 }
 
 fn replaceMainTest(self: *Transformer, node: Node, asked: MainTest) Error!?NodeIndex {
@@ -240,8 +279,6 @@ fn replaceMainTest(self: *Transformer, node: Node, asked: MainTest) Error!?NodeI
     try self.removeSemanticReference(asked.require);
     try self.removeSemanticReference(asked.module);
     if (main == .never) return try es_helpers.makeBoolLiteral(self, !asked.is_equal);
-    const text = try self.ast.addString("import.meta");
-    const meta = try self.ast.addNode(.{ .tag = .meta_property, .span = text, .data = .{ .none = 0 } });
-    const is_main = try es_helpers.makeStaticMember(self, meta, try es_helpers.makePropertyName(self, "main"), node.span);
+    const is_main = try makeMetaMember(self, "main", node.span);
     return if (asked.is_equal) is_main else try es_helpers.makeUnaryNot(self, is_main, node.span);
 }

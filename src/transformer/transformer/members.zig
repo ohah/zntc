@@ -558,7 +558,7 @@ pub fn visitObjectProperty(self: *Transformer, idx: NodeIndex, node: Node) Error
     // The value of a define has no name, either.
     if (node.data.binary.right.isNone() and (self.options.unsupported.object_extensions or
         try @import("define.zig").defineValueAt(self, node.data.binary.left) != null or
-        try @import("../host_names.zig").readsRequire(self, node.data.binary.left)))
+        try @import("../host_names.zig").isReplaced(self, node.data.binary.left)))
     {
         return es2015_shorthand.ES2015Shorthand(Transformer).expandShorthand(self, node);
     }
