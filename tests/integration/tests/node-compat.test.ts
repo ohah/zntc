@@ -155,9 +155,7 @@ describe('Node.js 호환 edge case', () => {
       const inputs = Object.keys(meta.inputs);
       // realpath 로 안 따라감 → .store 경로 미등장 + link path (.store 미포함) 등장.
       expect(inputs.some((p) => p.includes('/.store/foo@1/'))).toBe(false);
-      expect(
-        inputs.some((p) => p.endsWith('/node_modules/foo/index.js') && !p.includes('/.store/')),
-      ).toBe(true);
+      expect(inputs).toContain('node_modules/foo/index.js');
     });
   });
 
