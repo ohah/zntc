@@ -88,7 +88,8 @@ export function symbolicateFrame(
       : pathResolve(projectRoot, pos.source);
     return {
       file: sourcePath,
-      methodName: pos.name ?? frame.methodName ?? null,
+      // A name of the map stands for what is called at this place, not for the function around it.
+      methodName: frame.methodName ?? null,
       lineNumber: pos.line,
       column: pos.column ?? 0,
     };

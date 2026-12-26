@@ -100,13 +100,18 @@ describe('symbolicateFrame', () => {
       source: 'src/x.ts',
       line: 10,
       column: 4,
-      name: 'foo',
+      // `const [count] = useState(0)` in the function App.
+      name: 'useState',
     }));
     expect(
-      symbolicateFrame(consumer as never, { file: 'b.js', lineNumber: 1, column: 0 }, '/proj'),
+      symbolicateFrame(
+        consumer as never,
+        { file: 'b.js', lineNumber: 1, column: 0, methodName: 'App' },
+        '/proj',
+      ),
     ).toEqual({
       file: '/proj/src/x.ts',
-      methodName: 'foo',
+      methodName: 'App',
       lineNumber: 10,
       column: 4,
     });
