@@ -1313,7 +1313,9 @@ const SYMBOL_COVERAGE_SCHEMA_FIELDS = new Set<string>([
 function expectCjsWrapperModuleParamMatchesBody(bundle: string, moduleId: string) {
   const escapedModuleId = moduleId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const wrapper = bundle.match(
-    new RegExp(`"${escapedModuleId}"\\(([^,]+),\\s*([^)]+)\\) \\{([\\s\\S]*?)\\n\\t\\}\\n\\}\\);`),
+    new RegExp(
+      `//#region [^\\n]*${escapedModuleId}\\n[^\\n]*__commonJS\\((?:function)?\\(([^,]+),\\s*([^)]+)\\)(?: =>)? \\{([\\s\\S]*?)\\n\\}\\);`,
+    ),
   );
   expect(wrapper, `${moduleId}: CommonJS wrapper missing`).not.toBeNull();
   const moduleParam = wrapper?.[2].trim();
@@ -8617,12 +8619,12 @@ describe('symbol identity coverage gate (#4819)', () => {
         stdout: '42',
       },
       {
-        name: 'direct eval reads a parameter after a simple define and console drop',
+        name: 'a parameter with the name of a define keeps its value, also for direct eval',
         source:
           "function read(__FLAG__) { const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read(40)));",
         args: ['--define:__FLAG__=false', '--minify-identifiers'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'direct eval keeps its parameter with a true define and console drop',
@@ -8630,7 +8632,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read(__FLAG__) { const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read(40)));",
         args: ['--define:__FLAG__=true'],
         graph: 'retained',
-        stdout: '41',
+        stdout: '80',
       },
       {
         name: 'direct eval keeps its parameter with a null define and console drop',
@@ -8638,7 +8640,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read(__FLAG__) { const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read(40)));",
         args: ['--define:__FLAG__=null'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'direct eval keeps its parameter with an undefined define and console drop',
@@ -8646,7 +8648,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read(__FLAG__) { const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read(40)));",
         args: ['--define:__FLAG__=undefined'],
         graph: 'retained',
-        stdout: 'NaN',
+        stdout: '80',
       },
       {
         name: 'direct eval reads a local const after a simple define and console drop',
@@ -8654,7 +8656,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read() { const __FLAG__ = 40; const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read()));",
         args: ['--define:__FLAG__=false'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'direct eval reads a local var after a simple define and console drop',
@@ -8662,7 +8664,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read() { var __FLAG__ = 40; const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read()));",
         args: ['--define:__FLAG__=false'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'direct eval reads a block binding after a simple define and console drop',
@@ -8670,7 +8672,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read() { { let __FLAG__ = 40; const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } } process.stdout.write(String(read()));",
         args: ['--define:__FLAG__=false'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'nested direct eval reads a captured parameter after a simple define',
@@ -8678,7 +8680,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read(__FLAG__) { function nested() { const saved = __FLAG__; console.log('gone'); return eval('__FLAG__') + saved; } return nested(); } process.stdout.write(String(read(40)));",
         args: ['--define:__FLAG__=false'],
         graph: 'retained',
-        stdout: '40',
+        stdout: '80',
       },
       {
         name: 'multiple simple defines preserve both eval-visible bindings',
@@ -8686,7 +8688,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read() { const __LEFT__ = 20, __RIGHT__ = 22; const saved = __LEFT__ + __RIGHT__; console.log('gone'); return eval('__LEFT__ + __RIGHT__') + saved; } process.stdout.write(String(read()));",
         args: ['--define:__LEFT__=false', '--define:__RIGHT__=false'],
         graph: 'retained',
-        stdout: '42',
+        stdout: '84',
       },
       {
         name: 'string define leaves the source binding visible to direct eval',
@@ -8694,7 +8696,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           "function read() { const __FLAG__ = 40; const __TEXT__ = 'source'; const saved = __TEXT__; console.log('gone'); return eval('__FLAG__') + saved; } process.stdout.write(String(read()));",
         args: ['--define:__TEXT__="defined"'],
         graph: 'retained',
-        stdout: '40defined',
+        stdout: '40source',
       },
       {
         name: 'define used only in the removed console call keeps the eval binding',
