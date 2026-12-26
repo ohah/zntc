@@ -300,7 +300,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
         /// Retain that immutable birth and publish only this actual edge move.
         fn recordExpressionHeritage(self: *Transformer, output: NodeIndex, class_scope: ScopeId, parent: ScopeId, capture_epoch: u32) Transformer.Error!void {
             if (!self.semantic_edit_enabled) return;
-            const editor = if (self.semantic_editor) |*value| value else return;
+            // A class expression can be the first thing in the file that is edited.
+            const editor = try @import("transformer/semantic_edit.zig").editorFor(self);
             const known: ?@import("../semantic/source_external_origin.zig").ClassHeritageTransfer = if (sourceHeritage(self, class_scope)) |source|
                 .{ .owner = source.owner, .class_scope = class_scope, .heritage = source.heritage, .evaluation_scope = parent, .capture_epoch = capture_epoch }
             else
