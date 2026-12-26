@@ -976,6 +976,8 @@ pub const Module = struct {
     /// Whether loading this file runs what it imports. Not so for one with `"sideEffects": false` of
     /// which nothing is used (`TreeShaker.moduleRuns`): its style sheets are not needed either.
     imports_run: bool = true,
+    /// Whether the output has anything of this file but `import` and `export ... from`.
+    has_own_code: bool = true,
     /// counter$4 fix: tree_shaker.analyze 가 finalize 시점에 mirror — true 면 tree-shaker 가
     /// active 라 `is_included`/`reachable_stmts` 가 의미 있다. false 면 tree_shaking=false /
     /// dev_mode → 두 field 의 default 가 false/null 이라 잘못 dead 판정하면 안 됨 (fallback alive).

@@ -2343,7 +2343,7 @@ fn shouldSkipLazyBarrelEmit(
     if (module.wrap_kind != .none) return false;
     if (module.uses_top_level_await or module.is_context_dep) return false;
     if (module.cycle_group != 0) return false;
-    if (module.side_effects) return false;
+    if (module.side_effects or module.has_own_code) return false;
     if (module.legal_comments.len != 0) return false;
     if (module.ast == null) return false;
     if (module.import_records.len == 0 or module.export_bindings.len == 0) return false;

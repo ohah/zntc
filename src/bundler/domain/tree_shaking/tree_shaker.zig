@@ -725,6 +725,8 @@ pub const TreeShaker = struct {
                 if (self.entry_set.isSet(i) or module_effects.hasEvaluationEffect(m)) continue;
                 if (dyn_import_targets.isSet(i)) continue; // #1260: dynamic import target 보호
                 if (m.is_context_dep) continue; // require.context match 는 runtime require 대상
+                // 이름공간 전체가 쓰이는 파일은 남의 이름만 내보내도 자기 문장을 실행한다.
+                if (self.isExportUsed(@intCast(i), ALL_EXPORTS_SENTINEL) and self.hasReachableOwnStmt(m, @intCast(i))) continue;
                 if (!self.hasAnyUsedExport(@intCast(i)) and !self.hasAnyUsedExportDirect(@intCast(i))) {
                     self.included.unset(i);
                 }
@@ -764,6 +766,7 @@ pub const TreeShaker = struct {
                 const m = self.moduleAtMut(@intCast(i)) orelse continue;
                 m.is_included = self.included.isSet(i);
                 m.imports_run = !m.isUserDeclaredPure() or (m.is_included and self.moduleRuns(@intCast(i)));
+                m.has_own_code = self.hasReachableOwnStmt(m, @intCast(i));
                 // counter$4 fix: tree_shaker_active=true mirror — isStatementAliveBySym /
                 // isBindingAliveBySymbol 가 reachable_stmts=null + is_included=false 케이스를
                 // *진짜 dead* 로 처리하기 위한 신호. tree_shaking=false 면 이 mirror 자체가
@@ -1170,6 +1173,10 @@ pub const TreeShaker = struct {
                         }
                         continue;
                     }
+                    // A file that is used runs, also in a package without side effects. A file without exports
+                    // is not used by the `export *` that marked it, but `import()` runs that one, too.
+                    if (m.export_bindings.len != 0 or m.dynamic_importers.items.len != 0 or m.is_context_dep)
+                        try self.seedSideEffectStmts(@intCast(i), infos, &queue, reachable_stmts);
 
                     const sem = m.semantic orelse {
                         try self.markAndSeedAllStmts(@intCast(i), &queue, module_stmt_infos, reachable_stmts);
