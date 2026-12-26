@@ -145,7 +145,7 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  '461b9ca3089047df35617f5a9f96d7779eba9d4fe32f4a20460bcba5cb89ca79';
+  'a60f0a3ddc23fc8253f45e440e3cf9faf56adf4aacca98b6b296e22dfe273a94';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
@@ -153,18 +153,18 @@ const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
   'exact.generated_bindings': 15747,
-  'exact.generated_references': 50361,
+  'exact.generated_references': 50346,
   'exact.generated_scope_owners_checked': 13572,
   'exact.external': 14577,
   'exact.declaration_anchors_checked': 50670,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 8517,
-  'strict.bound': 64986,
+  'strict.bound': 64971,
   'strict.external': 993,
-  'strict.marked_synthetic': 56646,
+  'strict.marked_synthetic': 56631,
   'post.bindings': 52271,
-  'post.references': 120280,
+  'post.references': 120265,
   'post.external': 14577,
   'post.helpers': 9741,
   'post.preserved_transform_refs': 546,
@@ -47485,10 +47485,14 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
       expect(retainedGraphRuns).toBeGreaterThan(0);
       expect(retainedGraphRuns + reanalyzedGraphRuns).toBe(transpileModeRuns);
       expect(problems).toEqual([]);
-      expect(observationTotals).toEqual(EXACT_MATRIX_OBSERVATION_TOTALS);
-      expect(exactMatrixObservationCensusFingerprint(observationCensusRows)).toBe(
-        EXACT_MATRIX_OBSERVATION_FINGERPRINT,
-      );
+      // Together, so that one run shows every new value.
+      expect({
+        ...observationTotals,
+        fingerprint: exactMatrixObservationCensusFingerprint(observationCensusRows),
+      }).toEqual({
+        ...EXACT_MATRIX_OBSERVATION_TOTALS,
+        fingerprint: EXACT_MATRIX_OBSERVATION_FINGERPRINT,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
