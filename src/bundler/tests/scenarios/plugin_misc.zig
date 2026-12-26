@@ -892,7 +892,8 @@ test "Worker: platform node cjs emits cjs worker and file URL" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "new Worker(new URL(\"./worker-") != null);
+    // Worker comes from a package, and CommonJS output reads such a name where it is used.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "Worker(new URL(\"./worker-") != null);
     // import.meta.url polyfill 은 codegen 의 IMPORT_META_URL_NODE 와 일치 (drift 없음).
     try std.testing.expect(std.mem.indexOf(u8, result.output, ".cjs\", require(\"url\").pathToFileURL(__filename).href)") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "./worker.ts") == null);

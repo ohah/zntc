@@ -1205,7 +1205,7 @@ describe('manualChunks NAPI bridge', () => {
   // manual 청크)을 dynamic import 하면 namespace **스냅샷**으로 재작성된다. 그 스냅샷은 page 가 *타
   // 청크*(innerchunk)에서 re-export 한 심볼(rx)을 못 넣어 undefined(문서화된 한계) — 크래시 없이
   // .local(pv) 은 정상. (entry 는 relocate 안 돼 이 병합에 안 끼므로, 병합 주체를 non-entry 로 둔다.)
-  test('#4553 non-entry 병합 동적 대상의 타-청크 re-export 는 스냅샷에서 제외(undefined, 크래시 없음)', async () => {
+  test('#4553 non-entry 병합 동적 대상은 다른 청크에서 넘겨받은 이름도 보여 준다', async () => {
     const fixture = await createFixture({
       'inner.ts': `export const rx = "RX";`,
       'page.ts': `export { rx } from "./inner";\nexport const pv = "PV";`,
@@ -1234,9 +1234,9 @@ describe('manualChunks NAPI bridge', () => {
     expect(mainChunk.text).toContain('Promise.resolve().then(');
     writeOutputs(fixture.dir, outs);
     const entry = outs.find((o) => o.path.includes('index') && o.path.endsWith('.js'))!;
-    // .local(pv) 정상, 타-청크 re-export(rx) 는 스냅샷에서 제외 → undefined. 크래시 없음.
+    // pv 는 이 청크의 이름이고, rx 는 다른 청크에서 온다.
     const { stdout } = await runNode(join(fixture.dir, entry.path));
-    expect(stdout).toBe('PV PV undefined');
+    expect(stdout).toBe('PV PV string');
   });
 
   // (#4553) manualChunks 가 user entry 를 매칭해도 **entry 는 자기 entry_point 청크에 남는다**
