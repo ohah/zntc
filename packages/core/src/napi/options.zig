@@ -360,6 +360,27 @@ pub fn napiOutputFormat(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     return value;
 }
 
+/// Options of the bundler for a page. Only their defaults differ.
+pub fn parsePageOptions(
+    env: c.napi_env,
+    opts_obj: c.napi_value,
+    owned_strings: *std.ArrayList([]const u8),
+    owned_string_arrays: *std.ArrayList([]const []const u8),
+    source: *zntc_lib.server.watch_config.Source,
+) ?BundleOptions {
+    var opts = parseOptions(env, opts_obj, owned_strings, owned_string_arrays, source) orelse return null;
+    const defaults = zntc_lib.app.build.default_bundle;
+    inline for (.{
+        .{ "splitting", "code_splitting" },
+        .{ "entryNames", "entry_names" },
+        .{ "chunkNames", "chunk_names" },
+        .{ "cssNames", "css_names" },
+    }) |names| {
+        if (getNamedProperty(env, opts_obj, names[0]) == null) @field(opts, names[1]) = @field(defaults, names[1]);
+    }
+    return opts;
+}
+
 /// 옵션 파싱 함수. owned_strings/owned_string_arrays에 할당된 메모리를 추적.
 /// 반환된 BundleOptions의 문자열은 owned 리스트가 소유.
 pub fn parseBuildOptions(
@@ -371,12 +392,13 @@ pub fn parseBuildOptions(
     return parseOptions(env, opts_obj, owned_strings, owned_string_arrays, null);
 }
 
+/// With `source` the caller loads the tsconfig itself, from what is written there.
 pub fn parseOptions(
     env: c.napi_env,
     opts_obj: c.napi_value,
     owned_strings: *std.ArrayList([]const u8),
     owned_string_arrays: *std.ArrayList([]const []const u8),
-    watch_source: ?*?zntc_lib.server.watch_config.Source,
+    source: ?*zntc_lib.server.watch_config.Source,
 ) ?BundleOptions {
     // 문자열 소유권 추적 헬퍼 (OOM 시 false 반환)
     const trackStr = struct {
@@ -728,7 +750,12 @@ pub fn parseOptions(
     // #3795 — `watch()` 경로에서 worker thread 가 outdir-relative output path 를 결합할 때 사용.
     // build/buildSync 는 JS 측 writeOutputFiles 가 처리하므로 bundler/emitter 는 이 필드를 보지 않음.
     const outdir = ownStr(env, opts_obj, "outdir", owned_strings);
-    const outbase = ownStr(env, opts_obj, "outbase", owned_strings);
+    // Compared with the real paths of the entries.
+    const outbase: ?[]const u8 = if (ownStr(env, opts_obj, "outbase", owned_strings)) |dir| blk: {
+        const real = bundler_mod.fs.realpath(common.io(), native_alloc, dir) catch break :blk dir;
+        if (!trackStr(owned_strings, real)) return null;
+        break :blk real;
+    } else null;
     const tsconfig_raw = ownStr(env, opts_obj, "tsconfigRaw", owned_strings);
     const tsconfig_path_js = ownStr(env, opts_obj, "tsconfigPath", owned_strings);
 
@@ -739,7 +766,7 @@ pub fn parseOptions(
     var tsconfig_holder: TsConfig = .{};
     var autodiscovered_dir: ?[]const u8 = null;
     defer if (autodiscovered_dir) |d| native_alloc.free(d);
-    const tsconfig_path_opt: ?[]const u8 = if (tsconfig_raw != null or watch_source != null) null else tsconfig_path_js orelse blk: {
+    const tsconfig_path_opt: ?[]const u8 = if (tsconfig_raw != null or source != null) null else tsconfig_path_js orelse blk: {
         // entry 가 하나라도 있으면 그 dirname 기준, 없으면 cwd ("." → dirname → ".") 부터 탐색.
         const start_path: []const u8 = if (entries.len > 0) entries[0] else ".";
         autodiscovered_dir = TsConfig.autodiscoverFromEntry(native_alloc, common.io(), start_path);
@@ -783,13 +810,12 @@ pub fn parseOptions(
         .jsx_import_source = jsx_import_source,
         .runnable = getObjectBool(env, opts_obj, "devMode", false) or getObjectBool(env, opts_obj, "_runnable", false),
     };
-    if (watch_source) |out| {
-        if (tsconfig_raw == null) out.* = .{
-            .project = tsconfig_path_js,
-            .explicit = explicit,
-            .extra_inputs = config_inputs,
-        };
-    }
+    if (source) |out| out.* = .{
+        .project = tsconfig_path_js,
+        .raw = tsconfig_raw,
+        .explicit = explicit,
+        .extra_inputs = config_inputs,
+    };
     const merged_tsconfig = tsconfig_merge.merge(&tsconfig_holder, explicit);
     const experimental_decorators_eff = merged_tsconfig.experimental_decorators;
     const emit_decorator_metadata_eff = merged_tsconfig.emit_decorator_metadata;
@@ -1065,6 +1091,7 @@ pub fn parseOptions(
         .packages_external = getObjectBool(env, opts_obj, "packagesExternal", false),
         .preserve_symlinks = getObjectBool(env, opts_obj, "preserveSymlinks", false),
         .resolve_symlink_siblings = getObjectBool(env, opts_obj, "resolveSymlinkSiblings", false),
+        .disable_hierarchical_lookup = getObjectBool(env, opts_obj, "disableHierarchicalLookup", false),
         .ignore_annotations = getObjectBool(env, opts_obj, "ignoreAnnotations", false),
         .jsx_side_effects = getObjectBool(env, opts_obj, "jsxSideEffects", false),
         .analyze = getObjectBool(env, opts_obj, "analyze", false),

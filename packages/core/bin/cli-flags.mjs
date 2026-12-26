@@ -23,6 +23,7 @@
  *   value:   bool flag 가 설정할 값. 생략 시 true (`--no-*` alias 는 false 지정).
  *   enum:    enum→bool 매핑 (`{ utf8: true }` → `--charset=utf8` 시 charsetUtf8=true).
  *   noop:    true 면 매칭만 하고 set 안 함 (deprecated/TODO flag).
+ *   only:    이 flag 가 뜻을 갖는 명령. 다른 앱 명령에 쓰면 오류다 (unusedFlags).
  *
  * kind:
  *   bool          — boolean toggle. 정확 매칭만.
@@ -38,6 +39,14 @@
  *   enum-bool     — `--key=enumValue` 시 spec.enum 의 매핑 적용. `--charset=utf8` → charsetUtf8=true.
  *   string-bool   — `--key=anything` → true, `--key=false` → false. default=true 옵션의 toggle.
  */
+export const SERVER = ['zntc dev', 'zntc preview', '--serve'];
+const DEVELOPMENT = ['zntc dev'];
+const FINISHED = ['zntc build', 'zntc bundle'];
+const WATCH = ['zntc dev', 'zntc bundle --watch'];
+const REACT_NATIVE = ['--platform=react-native'];
+const SINGLE_FILE = ['zntc <file>'];
+const VERIFY = ['zntc verify'];
+
 export const FLAG_REGISTRY = [
   // ─── kind=bool — boolean toggle ───
   { kind: 'bool', flag: '--help', target: 'help', aliases: ['-h'] },
@@ -48,18 +57,23 @@ export const FLAG_REGISTRY = [
   // 색상 출력 강제/억제. 미지정 시 NO_COLOR/FORCE_COLOR env + TTY 자동 판정.
   { kind: 'bool', flag: '--color', target: 'color' },
   { kind: 'bool', flag: '--no-color', target: 'color', value: false },
-  { kind: 'bool', flag: '--bundle', target: 'bundle' },
-  { kind: 'bool', flag: '--watch', target: 'watch', aliases: ['-w'] },
-  { kind: 'bool', flag: '--watch-json', target: 'watchJson', extra: { watch: true } },
-  { kind: 'bool', flag: '--open', target: 'open' },
+  { kind: 'bool', flag: '--bundle', target: 'bundle', only: ['zntc <file>', '--serve'] },
+  { kind: 'bool', flag: '--watch', target: 'watch', aliases: ['-w'], only: WATCH },
+  { kind: 'bool', flag: '--watch-json', target: 'watchJson', extra: { watch: true }, only: WATCH },
+  { kind: 'bool', flag: '--open', target: 'open', only: SERVER },
   // #4062 PR-C-3 — `zntc dev --lazy`: 동적 import 타겟을 on-demand 로 컴파일(미사용 라우트
   // 미파싱·미emit). dev 서버가 브라우저 요청 시점에 그 청크만 빌드한다. env ZNTC_LAZY=1 와 동치.
-  { kind: 'bool', flag: '--lazy', target: 'lazy' },
+  { kind: 'bool', flag: '--lazy', target: 'lazy', only: DEVELOPMENT },
   // RN CLI 호환 (#2605 audit P0)
-  { kind: 'bool', flag: '--reset-cache', target: 'resetCache' },
-  { kind: 'bool', flag: '--sourcemap-use-absolute-path', target: 'sourcemapUseAbsolutePath' },
+  { kind: 'bool', flag: '--reset-cache', target: 'resetCache', only: REACT_NATIVE },
+  {
+    kind: 'bool',
+    flag: '--sourcemap-use-absolute-path',
+    target: 'sourcemapUseAbsolutePath',
+    only: REACT_NATIVE,
+  },
   // Metro UI 의 `--no-interactive` 호환 — terminal actions 비활성. RN CLI 호출 시.
-  { kind: 'bool', flag: '--no-interactive', target: 'noInteractive' },
+  { kind: 'bool', flag: '--no-interactive', target: 'noInteractive', only: REACT_NATIVE },
   { kind: 'bool', flag: '--minify', target: 'minify' },
   { kind: 'bool', flag: '--minify-whitespace', target: 'minifyWhitespace' },
   { kind: 'bool', flag: '--minify-identifiers', target: 'minifyIdentifiers' },
@@ -75,17 +89,35 @@ export const FLAG_REGISTRY = [
     extra: { sourcemap: true },
   },
   { kind: 'bool', flag: '--sourcemap-debug-ids', target: 'sourcemapDebugIds' },
-  { kind: 'bool', flag: '--splitting', target: 'splitting' },
-  { kind: 'bool', flag: '--no-splitting', target: 'splitting', value: false },
+  { kind: 'bool', flag: '--splitting', target: 'splitting', only: FINISHED },
+  { kind: 'bool', flag: '--no-splitting', target: 'splitting', value: false, only: FINISHED },
   // tree shaking / scope hoisting / .map 디스크 쓰기 — 엔진 기본값 true.
   // string-bool toggle (`--tree-shaking=false`) + 명시적 `--no-*` bool 양쪽 제공
   // (`--no-splitting` 선례와 동형). `--no-*` 는 opts=false 로 두는데, config 머지
   // default=true 루프가 `opts===true` 일 때만 동작하므로 config true 가 못 덮는다.
-  { kind: 'bool', flag: '--no-tree-shaking', target: 'treeShaking', value: false },
+  { kind: 'bool', flag: '--no-tree-shaking', target: 'treeShaking', value: false, only: FINISHED },
   { kind: 'bool', flag: '--no-scope-hoist', target: 'scopeHoist', value: false },
-  { kind: 'bool', flag: '--no-emit-disk-sourcemap', target: 'emitDiskSourcemap', value: false },
-  { kind: 'bool', flag: '--no-react-refresh', target: 'reactRefresh', value: false },
-  { kind: 'bool', flag: '--analyze', target: 'analyze', extra: { metafile: 'meta.json' } },
+  {
+    kind: 'bool',
+    flag: '--no-emit-disk-sourcemap',
+    target: 'emitDiskSourcemap',
+    value: false,
+    only: WATCH,
+  },
+  {
+    kind: 'bool',
+    flag: '--no-react-refresh',
+    target: 'reactRefresh',
+    value: false,
+    only: DEVELOPMENT,
+  },
+  {
+    kind: 'bool',
+    flag: '--analyze',
+    target: 'analyze',
+    extra: { metafile: 'meta.json' },
+    only: FINISHED,
+  },
   { kind: 'bool', flag: '--flow', target: 'flow' },
   { kind: 'bool', flag: '--experimental-decorators', target: 'experimentalDecorators' },
   { kind: 'bool', flag: '--emit-decorator-metadata', target: 'emitDecoratorMetadata' },
@@ -93,20 +125,25 @@ export const FLAG_REGISTRY = [
   { kind: 'bool', flag: '--verbatim-module-syntax', target: 'verbatimModuleSyntax' },
   { kind: 'bool', flag: '--keep-names', target: 'keepNames' },
   { kind: 'bool', flag: '--shim-missing-exports', target: 'shimMissingExports' },
-  { kind: 'bool', flag: '--ascii-only', target: 'asciiOnly' },
+  { kind: 'bool', flag: '--ascii-only', target: 'asciiOnly', only: FINISHED },
   { kind: 'bool', flag: '--preserve-modules', target: 'preserveModules' },
-  { kind: 'bool', flag: '--inline-dynamic-imports', target: 'inlineDynamicImports' },
+  {
+    kind: 'bool',
+    flag: '--inline-dynamic-imports',
+    target: 'inlineDynamicImports',
+    only: FINISHED,
+  },
   { kind: 'bool', flag: '--preserve-symlinks', target: 'preserveSymlinks' },
   { kind: 'bool', flag: '--resolve-symlink-siblings', target: 'resolveSymlinkSiblings' },
   { kind: 'bool', flag: '--disable-hierarchical-lookup', target: 'disableHierarchicalLookup' },
   { kind: 'bool', flag: '--jsx-dev', target: 'jsxDev' },
   { kind: 'bool', flag: '--clean', target: 'clean' },
-  { kind: 'bool', flag: '--strict-port', target: 'strictPort' },
+  { kind: 'bool', flag: '--strict-port', target: 'strictPort', only: SERVER },
   { kind: 'bool', flag: '--allow-overwrite', target: 'allowOverwrite' },
-  { kind: 'bool', flag: '--jsx-side-effects', target: 'jsxSideEffects' },
-  { kind: 'bool', flag: '--ignore-annotations', target: 'ignoreAnnotations' },
+  { kind: 'bool', flag: '--jsx-side-effects', target: 'jsxSideEffects', only: FINISHED },
+  { kind: 'bool', flag: '--ignore-annotations', target: 'ignoreAnnotations', only: FINISHED },
   // dev 모드 — HMR 런타임 주입 등 dev 동작 활성화. NAPI BuildOptions.devMode 와 동일.
-  { kind: 'bool', flag: '--dev', target: 'devMode' },
+  { kind: 'bool', flag: '--dev', target: 'devMode', only: DEVELOPMENT },
 
   // ─── kind=string — string scalar (`--key=value` 단방향) ───
   { kind: 'string', flag: '--format', target: 'format', forms: ['equal'] },
@@ -117,41 +154,74 @@ export const FLAG_REGISTRY = [
   { kind: 'string', flag: '--jsx-import-source', target: 'jsxImportSource', forms: ['equal'] },
   { kind: 'string', flag: '--global-name', target: 'globalName', forms: ['equal'] },
   { kind: 'string', flag: '--public-path', target: 'publicPath', forms: ['equal'] },
-  { kind: 'string', flag: '--entry-names', target: 'entryNames', forms: ['equal'] },
-  { kind: 'string', flag: '--chunk-names', target: 'chunkNames', forms: ['equal'] },
+  { kind: 'string', flag: '--entry-names', target: 'entryNames', forms: ['equal'], only: FINISHED },
+  { kind: 'string', flag: '--chunk-names', target: 'chunkNames', forms: ['equal'], only: FINISHED },
   { kind: 'string', flag: '--asset-names', target: 'assetNames', forms: ['equal'] },
-  { kind: 'string', flag: '--css-names', target: 'cssNames', forms: ['equal'] },
-  { kind: 'string', flag: '--quotes', target: 'quotes', forms: ['equal'] },
+  { kind: 'string', flag: '--css-names', target: 'cssNames', forms: ['equal'], only: FINISHED },
+  { kind: 'string', flag: '--quotes', target: 'quotes', forms: ['equal'], only: FINISHED },
   { kind: 'string', flag: '--log-level', target: 'logLevel', forms: ['equal'] },
-  { kind: 'string', flag: '--legal-comments', target: 'legalComments', forms: ['equal'] },
+  {
+    kind: 'string',
+    flag: '--legal-comments',
+    target: 'legalComments',
+    forms: ['equal'],
+    only: FINISHED,
+  },
   {
     kind: 'string',
     flag: '--preserve-modules-root',
     target: 'preserveModulesRoot',
     forms: ['equal'],
   },
-  { kind: 'string', flag: '--rn-platform', target: 'rnPlatform', forms: ['equal', 'pair'] },
+  {
+    kind: 'string',
+    flag: '--rn-platform',
+    target: 'rnPlatform',
+    forms: ['equal', 'pair'],
+    only: REACT_NATIVE,
+  },
   // RN 버전 타겟 — platform=react-native 함의 + RN 문서 기준 버전별 정밀 다운레벨.
   // 예: --rn-version=0.80 / --rn-version ">=0.74" / "<=0.84" / "==0.76"
   { kind: 'string', flag: '--rn-version', target: 'rnVersion', forms: ['equal', 'pair'] },
   // #2540 PR #7 — RN preset 의 projectRoot. 기본 cwd, 사용자 monorepo root 지정 시 사용.
-  { kind: 'string', flag: '--rn-project-root', target: 'rnProjectRoot', forms: ['equal', 'pair'] },
+  {
+    kind: 'string',
+    flag: '--rn-project-root',
+    target: 'rnProjectRoot',
+    forms: ['equal', 'pair'],
+    only: REACT_NATIVE,
+  },
   // #4438 디스크 캐시 opt-in: --disk-cache(활성, 기본 node_modules/.cache/zntc) / --cache-dir <path>.
   { kind: 'bool', flag: '--disk-cache', target: 'diskCache' },
-  { kind: 'string', flag: '--cache-dir', target: 'cacheDir', forms: ['equal', 'pair'] },
+  {
+    kind: 'string',
+    flag: '--cache-dir',
+    target: 'cacheDir',
+    forms: ['equal', 'pair'],
+  },
   // ─── RN CLI 호환 flag 매트릭스 (#2605 audit P0) ───
   // `react-native bundle` / Metro CLI 의 standard flag 들 — `zntc bundle --platform=react-native`
   // 가 dropin 으로 동작하기 위한 호환 layer. zntc 내부 옵션 (outfile 등) 과 별개로 받아 매핑.
-  { kind: 'string', flag: '--bundle-output', target: 'bundleOutput' },
-  { kind: 'string', flag: '--sourcemap-output', target: 'sourcemapOutput' },
-  { kind: 'string', flag: '--source-map-url', target: 'sourceMapUrl' },
-  { kind: 'string', flag: '--sourcemap-sources-root', target: 'sourcemapSourcesRoot' },
-  { kind: 'string', flag: '--assets-dest', target: 'assetsDest' },
-  { kind: 'string', flag: '--asset-catalog-dest', target: 'assetCatalogDest' },
-  { kind: 'string', flag: '--bundle-encoding', target: 'bundleEncoding' },
+  { kind: 'string', flag: '--bundle-output', target: 'bundleOutput', only: REACT_NATIVE },
+  { kind: 'string', flag: '--sourcemap-output', target: 'sourcemapOutput', only: REACT_NATIVE },
+  { kind: 'string', flag: '--source-map-url', target: 'sourceMapUrl', only: REACT_NATIVE },
+  {
+    kind: 'string',
+    flag: '--sourcemap-sources-root',
+    target: 'sourcemapSourcesRoot',
+    only: REACT_NATIVE,
+  },
+  { kind: 'string', flag: '--assets-dest', target: 'assetsDest', only: REACT_NATIVE },
+  { kind: 'string', flag: '--asset-catalog-dest', target: 'assetCatalogDest', only: REACT_NATIVE },
+  { kind: 'string', flag: '--bundle-encoding', target: 'bundleEncoding', only: REACT_NATIVE },
   // hermesc 로 바이트코드를 만드는 것은 번들이 끝난 뒤의 일이라 BuildOptions 에는 없다.
-  { kind: 'bool', flag: '--hermes-bytecode', target: 'hermesBytecode' },
-  { kind: 'string', flag: '--unstable-transform-profile', target: 'unstableTransformProfile' },
+  { kind: 'bool', flag: '--hermes-bytecode', target: 'hermesBytecode', only: REACT_NATIVE },
+  {
+    kind: 'string',
+    flag: '--unstable-transform-profile',
+    target: 'unstableTransformProfile',
+    only: REACT_NATIVE,
+  },
   { kind: 'string', flag: '--source-root', target: 'sourceRoot', forms: ['equal'] },
   // #2159 — `--output-exports=auto|named|default|none` (Rollup output.exports 호환).
   { kind: 'string', flag: '--output-exports', target: 'outputExports', forms: ['equal'] },
@@ -159,21 +229,45 @@ export const FLAG_REGISTRY = [
   { kind: 'string', flag: '--footer', target: 'footer', forms: ['equal'] },
   { kind: 'string', flag: '--intro', target: 'intro', forms: ['equal'] },
   { kind: 'string', flag: '--outro', target: 'outro', forms: ['equal'] },
-  { kind: 'string', flag: '--profile-level', target: 'profileLevel', forms: ['equal'] },
-  { kind: 'string', flag: '--profile-format', target: 'profileFormat', forms: ['equal'] },
-  { kind: 'string', flag: '--stop-after', target: 'stopAfter', forms: ['equal'] },
-  { kind: 'string', flag: '--tokenize-format', target: 'tokenizeFormat', forms: ['equal'] },
+  {
+    kind: 'string',
+    flag: '--profile-level',
+    target: 'profileLevel',
+    forms: ['equal'],
+    only: FINISHED,
+  },
+  {
+    kind: 'string',
+    flag: '--profile-format',
+    target: 'profileFormat',
+    forms: ['equal'],
+    only: FINISHED,
+  },
+  {
+    kind: 'string',
+    flag: '--stop-after',
+    target: 'stopAfter',
+    forms: ['equal'],
+    only: SINGLE_FILE,
+  },
+  {
+    kind: 'string',
+    flag: '--tokenize-format',
+    target: 'tokenizeFormat',
+    forms: ['equal'],
+    only: SINGLE_FILE,
+  },
   { kind: 'string', flag: '--runtime-polyfills', target: 'runtimePolyfills', forms: ['equal'] },
   { kind: 'string', flag: '--core-js', target: 'coreJs', forms: ['equal'] },
 
   // ─── kind=string — `--key value` 또는 `--key=value` 둘 다 ───
   { kind: 'string', flag: '--target', target: 'target' },
   { kind: 'string', flag: '--browserslist', target: 'browserslist' },
-  { kind: 'string', flag: '--outbase', target: 'outbase' },
+  { kind: 'string', flag: '--outbase', target: 'outbase', only: FINISHED },
   { kind: 'string', flag: '--outfile', target: 'outfile', aliases: ['-o'], forms: ['pair'] },
   { kind: 'string', flag: '--outdir', target: 'outdir', forms: ['pair'] },
-  { kind: 'string', flag: '--certfile', target: 'certfile', forms: ['pair'] },
-  { kind: 'string', flag: '--keyfile', target: 'keyfile', forms: ['pair'] },
+  { kind: 'string', flag: '--certfile', target: 'certfile', forms: ['pair'], only: SERVER },
+  { kind: 'string', flag: '--keyfile', target: 'keyfile', forms: ['pair'], only: SERVER },
   // tsc-style alias (`-p`, `--project`) + NAPI naming alias (`--tsconfig-path`).
   { kind: 'string', flag: '--project', target: 'project', aliases: ['-p', '--tsconfig-path'] },
   { kind: 'string', flag: '--tsconfig-raw', target: 'tsconfigRaw', forms: ['equal'] },
@@ -185,25 +279,43 @@ export const FLAG_REGISTRY = [
   { kind: 'string', flag: '--entry-html', target: 'entryHtml' },
   { kind: 'string', flag: '--public-dir', target: 'publicDir' },
   { kind: 'string', flag: '--base', target: 'base' },
-  { kind: 'string', flag: '--test262', target: 'test262' },
-  { kind: 'string', flag: '--host', target: 'host', forms: ['equal'] },
+  { kind: 'string', flag: '--test262', target: 'test262', only: SINGLE_FILE },
+  { kind: 'string', flag: '--host', target: 'host', forms: ['equal'], only: SERVER },
 
   // ─── kind=int — parseInt ───
-  { kind: 'int', flag: '--watch-delay', target: 'watchDelay', forms: ['equal'] },
+  { kind: 'int', flag: '--watch-delay', target: 'watchDelay', forms: ['equal'], only: WATCH },
   { kind: 'int', flag: '--jobs', target: 'jobs', forms: ['equal'] },
-  { kind: 'int', flag: '--port', target: 'port' },
-  { kind: 'int', flag: '--log-limit', target: 'logLimit', forms: ['equal'] },
+  { kind: 'int', flag: '--port', target: 'port', only: SERVER },
+  { kind: 'int', flag: '--log-limit', target: 'logLimit', forms: ['equal'], only: FINISHED },
   { kind: 'int', flag: '--line-limit', target: 'lineLimit', forms: ['equal'] },
   // Rollup output.experimentalMinChunkSize 류 — 작은 common 청크 자동 병합 (bytes).
-  { kind: 'int', flag: '--min-chunk-size', target: 'minChunkSize', forms: ['equal'] },
+  {
+    kind: 'int',
+    flag: '--min-chunk-size',
+    target: 'minChunkSize',
+    forms: ['equal'],
+    only: FINISHED,
+  },
   // #4466 — 이 byte 수 이하 asset 을 data URL 로 인라인 (0 = 끔). 기본 4096.
   { kind: 'int', flag: '--asset-inline-limit', target: 'assetInlineLimit', forms: ['equal'] },
   // RN CLI 호환 — `--max-workers N` (Metro). zntc `--jobs` 와 의미 동일이므로 alias.
   { kind: 'int', flag: '--max-workers', target: 'jobs', forms: ['equal'] },
 
   // ─── kind=string-default — bool 단독 시 default, `--key=val` 시 val ───
-  { kind: 'string-default', flag: '--metafile', target: 'metafile', default: 'meta.json' },
-  { kind: 'string-default', flag: '--spa-fallback', target: 'spaFallback', default: 'index.html' },
+  {
+    kind: 'string-default',
+    flag: '--metafile',
+    target: 'metafile',
+    default: 'meta.json',
+    only: FINISHED,
+  },
+  {
+    kind: 'string-default',
+    flag: '--spa-fallback',
+    target: 'spaFallback',
+    default: 'index.html',
+    only: SERVER,
+  },
 
   // ─── kind=array — push (반복 지정) ───
   { kind: 'array', flag: '--external', target: 'external' },
@@ -213,31 +325,37 @@ export const FLAG_REGISTRY = [
   { kind: 'array', flag: '--plugin', target: 'pluginPaths', forms: ['pair'] },
   { kind: 'array', flag: '--runtime-target', target: 'runtimeTargetQueries' },
   // scope hoisting 시 예약할 전역 식별자 (반복 가능). NAPI BuildOptions.globalIdentifiers.
-  { kind: 'array', flag: '--global-identifier', target: 'globalIdentifiers', forms: ['equal'] },
+  {
+    kind: 'array',
+    flag: '--global-identifier',
+    target: 'globalIdentifiers',
+    forms: ['equal'],
+    only: FINISHED,
+  },
   // 번들 시작 시 즉시 실행할 폴리필 경로 / 엔트리 모듈 직전 실행 모듈 (반복 가능, 경로 abs 변환).
   { kind: 'array', flag: '--polyfill', target: 'polyfills', forms: ['equal'] },
   { kind: 'array', flag: '--run-before-main', target: 'runBeforeMain', forms: ['equal'] },
   // 번들 그래프 밖 디렉토리를 감시 루트에 추가 (반복 가능, abs 변환). NAPI BuildOptions.watchFolders.
   // 주의: RN-CLI 호환 csv flag `--watchFolders` (target=rnWatchFolders, 위 csv 섹션) 와 별개 —
   // 이쪽은 zntc 네이티브 watcher, 저쪽은 Metro graph-bundler 경로.
-  { kind: 'array', flag: '--watch-folder', target: 'watchFolders', forms: ['equal'] },
+  { kind: 'array', flag: '--watch-folder', target: 'watchFolders', forms: ['equal'], only: WATCH },
   // watchFolders 스캔 시 포함/제외 glob (반복 가능, 루트 기준 상대 경로 — abs 변환 안 함).
-  { kind: 'array', flag: '--watch-include', target: 'watchInclude', forms: ['equal'] },
-  { kind: 'array', flag: '--watch-exclude', target: 'watchExclude', forms: ['equal'] },
+  { kind: 'array', flag: '--watch-include', target: 'watchInclude', forms: ['equal'], only: WATCH },
+  { kind: 'array', flag: '--watch-exclude', target: 'watchExclude', forms: ['equal'], only: WATCH },
 
   // ─── kind=csv — `,` 분리 → array ───
   { kind: 'csv', flag: '--drop-labels', target: 'dropLabels', forms: ['equal'] },
   { kind: 'csv', flag: '--env-prefix', target: 'envPrefixes' },
-  { kind: 'csv', flag: '--allowed-hosts', target: 'allowedHosts' },
+  { kind: 'csv', flag: '--allowed-hosts', target: 'allowedHosts', only: SERVER },
   { kind: 'csv', flag: '--resolve-extensions', target: 'resolveExtensions', forms: ['equal'] },
   { kind: 'csv', flag: '--main-fields', target: 'mainFields', forms: ['equal'] },
   { kind: 'csv', flag: '--conditions', target: 'conditions', forms: ['equal'] },
   { kind: 'csv', flag: '--node-paths', target: 'nodePaths', forms: ['equal'] },
-  { kind: 'csv', flag: '--profile', target: 'profile', forms: ['equal'] },
+  { kind: 'csv', flag: '--profile', target: 'profile', forms: ['equal'], only: FINISHED },
   // RN CLI 호환 (#2605 audit P0) — Metro 의 camelCase flag.
   // 주의: zntc 네이티브 watcher 용 kebab flag `--watch-folder` (target=watchFolders, 위 array 섹션) 와 별개.
-  { kind: 'csv', flag: '--watchFolders', target: 'rnWatchFolders' },
-  { kind: 'csv', flag: '--sourceExts', target: 'rnSourceExts' },
+  { kind: 'csv', flag: '--watchFolders', target: 'rnWatchFolders', only: REACT_NATIVE },
+  { kind: 'csv', flag: '--sourceExts', target: 'rnSourceExts', only: REACT_NATIVE },
 
   // ─── kind=key-value — `--key:K=V` → opts[target][K]=V ───
   { kind: 'key-value', flag: '--define', target: 'define' },
@@ -253,19 +371,19 @@ export const FLAG_REGISTRY = [
   // `--resolver-option key=value`. 반복 지정 가능. zntc 내부에는 직접 매핑되지
   // 않지만 `runRnBundle` 이 collected dict 를 platform-specific 처리 (현재는
   // 무시 — Metro graph-bundler 전용. 미지원 stderr 경고만).
-  { kind: 'key-value', flag: '--transform-option', target: 'transformOptions' },
-  { kind: 'key-value', flag: '--resolver-option', target: 'resolverOptions' },
+  { kind: 'key-value', flag: '--transform-option', target: 'transformOptions', only: REACT_NATIVE },
+  { kind: 'key-value', flag: '--resolver-option', target: 'resolverOptions', only: REACT_NATIVE },
 
   // ─── kind=ns-array — `--key:VALUE` → opts[target].push(VALUE) ───
   { kind: 'ns-array', flag: '--inject', target: 'inject' },
-  { kind: 'ns-array', flag: '--pure', target: 'pure' },
+  { kind: 'ns-array', flag: '--pure', target: 'pure', only: FINISHED },
 
   // ─── kind=ns-string — `--key:NS=VALUE` 호환 alias (NS 무시, banner=value 와 동일) ───
   // BuildOptions 가 단일 string 인 동안 namespace key 는 무의미하지만 esbuild 사용자 호환.
   // 향후 CSS bundling 도입 시 namespace 의미 회복.
   { kind: 'ns-string', flag: '--banner:js', target: 'banner' },
   { kind: 'ns-string', flag: '--footer:js', target: 'footer' },
-  { kind: 'ns-string', flag: '--out-extension:.js', target: 'outExtension' },
+  { kind: 'ns-string', flag: '--out-extension:.js', target: 'outExtension', only: FINISHED },
 
   // ─── kind=enum-bool — `--key=enumValue` → opts[target] = spec.enum[enumValue] ───
   {
@@ -278,21 +396,26 @@ export const FLAG_REGISTRY = [
 
   // ─── kind=string-bool — default=true 의 toggle. `--key=false` → false, 그 외 → true ───
   { kind: 'string-bool', flag: '--sources-content', target: 'sourcesContent' },
-  { kind: 'string-bool', flag: '--tree-shaking', target: 'treeShaking' },
+  { kind: 'string-bool', flag: '--tree-shaking', target: 'treeShaking', only: FINISHED },
   { kind: 'string-bool', flag: '--scope-hoist', target: 'scopeHoist' },
-  { kind: 'string-bool', flag: '--emit-disk-sourcemap', target: 'emitDiskSourcemap' },
+  { kind: 'string-bool', flag: '--emit-disk-sourcemap', target: 'emitDiskSourcemap', only: WATCH },
   { kind: 'string-bool', flag: '--use-define-for-class-fields', target: 'useDefineForClassFields' },
-  { kind: 'string-bool', flag: '--tokenize', target: 'tokenize' },
+  { kind: 'string-bool', flag: '--tokenize', target: 'tokenize', only: SINGLE_FILE },
   // React Fast Refresh. `zntc dev` 는 기본 on(아래 dev 블록) — `--react-refresh=false`
   // / `--no-react-refresh` 로 opt-out. NAPI BuildOptions.reactRefresh 와 동일 target.
-  { kind: 'string-bool', flag: '--react-refresh', target: 'reactRefresh' },
+  { kind: 'string-bool', flag: '--react-refresh', target: 'reactRefresh', only: DEVELOPMENT },
 
   // ─── `zntc verify` 전용. 다른 모드와 silent 충돌 방지를 위해 prefix 강제 ───
-  { kind: 'int', flag: '--verify-timeout', target: 'verifyTimeout' },
-  { kind: 'array', flag: '--verify-ignore', target: 'verifyIgnore' },
-  { kind: 'bool', flag: '--verify-allow-console-error', target: 'verifyAllowConsoleError' },
-  { kind: 'bool', flag: '--verify-json', target: 'verifyJson' },
-  { kind: 'string', flag: '--verify-report', target: 'verifyReport' },
+  { kind: 'int', flag: '--verify-timeout', target: 'verifyTimeout', only: VERIFY },
+  { kind: 'array', flag: '--verify-ignore', target: 'verifyIgnore', only: VERIFY },
+  {
+    kind: 'bool',
+    flag: '--verify-allow-console-error',
+    target: 'verifyAllowConsoleError',
+    only: VERIFY,
+  },
+  { kind: 'bool', flag: '--verify-json', target: 'verifyJson', only: VERIFY },
+  { kind: 'string', flag: '--verify-report', target: 'verifyReport', only: VERIFY },
 ];
 
 /**
@@ -312,6 +435,13 @@ export function normalizeFallback(fb) {
 
 /** spec 의 canonical + alias 를 한 array 로. spec.flag (canonical) 항상 첫번째. */
 export const flagsOf = (spec) => [spec.flag, ...(spec.aliases ?? [])];
+
+/** Flags that were given although this command does nothing with them, one line for each. */
+export function unusedFlags(used, command) {
+  return used
+    .filter(({ only }) => only && !only.includes(command))
+    .map(({ flag, only }) => `${flag} has no effect on '${command}', only on ${only.join(', ')}`);
+}
 
 /**
  * 알려진 CLI flag 이름 (canonical + aliases) — typo-suggest 등 외부 소비자가 사용.

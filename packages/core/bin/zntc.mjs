@@ -19,6 +19,8 @@ import {
   KNOWN_FLAGS,
   matchFlagFromRegistry,
   normalizeFallback,
+  SERVER,
+  unusedFlags,
 } from './cli-flags.mjs';
 import { cleanAssetCatalog, planRnAssets, withoutRegisteredAssets } from './rn-asset-copy.mjs';
 import {
@@ -66,6 +68,7 @@ const {
   transpile,
   build,
   buildAppSync,
+  DEVELOPMENT_OPTIONS,
   eventErrors,
   formatError,
   formatErrors,
@@ -92,6 +95,7 @@ const {
   tokenize,
   configureProfile,
   profileReport,
+  refusedPageOptions,
   validateTsConfigRaw,
   warnUnknownKeys,
   writeOutputArtifacts,
@@ -282,6 +286,7 @@ function parseArgs(argv) {
   const opts = {
     appCommand,
     usageCommand: appCommand ?? bundleCommand,
+    _usedFlags: [],
     help: false,
     version: false,
     // config 자동 탐색·로드 우회 (--no-config). --config 명시보다 우선.
@@ -384,7 +389,7 @@ function parseArgs(argv) {
     stdin: false,
     project: undefined,
     tsconfigRaw: undefined,
-    logLevel: 'info',
+    logLevel: undefined,
     jobs: undefined,
     logLimit: undefined,
     lineLimit: undefined,
@@ -490,7 +495,11 @@ function parseArgs(argv) {
     // positional (파일 경로)
     if (!arg.startsWith('-')) {
       if (opts.appCommand === 'dev' || opts.appCommand === 'build') {
-        opts.appRoot = opts.appRoot ?? arg;
+        if (opts.appRoot !== undefined) {
+          console.error(`error: unexpected argument '${arg}', the page is in '${opts.appRoot}'`);
+          opts.parseError = true;
+        }
+        opts.appRoot ??= arg;
       } else if (opts.appCommand === 'preview') {
         opts.previewDir = opts.previewDir ?? arg;
       } else if (opts.appCommand === 'verify') {
@@ -505,6 +514,7 @@ function parseArgs(argv) {
     const matched = matchFlagFromRegistry(arg, args, i);
     if (matched) {
       applyFlagAction(opts, matched.spec, matched.action);
+      opts._usedFlags.push(matched.spec);
       i += matched.consumed - 1;
       continue;
     }
@@ -514,6 +524,7 @@ function parseArgs(argv) {
     // `--serve [DIR]` — 다음 토큰이 flag 아니면 serveDir 로 사용 (next-arg optional, default 유지)
     if (arg === '--serve') {
       opts.serve = true;
+      opts._usedFlags.push({ flag: arg, only: SERVER });
       if (i + 1 < args.length && !args[i + 1].startsWith('-')) {
         opts.serveDir = args[++i];
       }
@@ -523,12 +534,14 @@ function parseArgs(argv) {
     // `--host [VALUE]` — pair-form 이지만 누락 시 default "0.0.0.0".
     // registry 의 string kind 와 의미 다름 (누락 시 undefined 가 아닌 명시 default).
     if (arg === '--host') {
+      opts._usedFlags.push({ flag: arg, only: SERVER });
       opts.host = args[++i] || '0.0.0.0';
       continue;
     }
 
     // dev-server proxy — `--proxy /api=http://localhost:8080` 형식 (특수 parser)
     if (arg.startsWith('--proxy')) {
+      opts._usedFlags.push({ flag: '--proxy', only: SERVER });
       const [path, target] =
         arg.split('=').length > 1
           ? [arg.split(' ')[0].replace('--proxy', '').replace('=', ''), args[i].split('=')[1]]
@@ -791,22 +804,39 @@ function dropCallerPreWarmedCssPlugin(plugins) {
   return plugins.filter((p) => !(p?.name === '@zntc/web/css' && p?.__cssOptions !== undefined));
 }
 
-async function runAppBuild(opts, config, configEnv) {
-  // JS plugin 로드 — bundle pipeline 의 buildBundleOptions 와 동일 패턴. app
-  // pipeline 도 plugin dispatcher 통과 (#2538 4-4 PR-1).
-  const appPlugins = [];
-  if (config && Array.isArray(config.plugins)) {
-    appPlugins.push(...config.plugins);
-  }
+/** What a page cannot use is an error: nobody should have to find out in a browser. */
+function refuseForPage(opts, config) {
+  const given = Object.entries(opts).filter(([, value]) => value !== undefined);
+  const refused = [
+    ...unusedFlags(opts._usedFlags, `zntc ${opts.appCommand}`),
+    ...refusedPageOptions({ ...config, ...Object.fromEntries(given) }),
+  ];
+  if (refused.length > 0) throw new Error(refused.join('\n'));
+}
+
+/** The plugins of the config and those of --plugin. */
+async function collectPlugins(opts, config) {
+  const plugins = Array.isArray(config?.plugins) ? [...config.plugins] : [];
   for (const pluginPath of opts.pluginPaths) {
-    const absPath = resolve(pluginPath);
-    const cfg = await importAndResolveDefault(absPath);
-    if (Array.isArray(cfg.plugins)) {
-      appPlugins.push(...cfg.plugins);
-    } else if (typeof cfg.setup === 'function') {
-      appPlugins.push(cfg);
-    }
+    // importAndResolveDefault 는 pathToFileURL 으로 Windows 경로를 안전하게 처리하고
+    // ENOENT/객체 검증을 통일한다 (config-loader 와 공유).
+    const loaded = await importAndResolveDefault(resolve(pluginPath));
+    if (Array.isArray(loaded.plugins)) plugins.push(...loaded.plugins);
+    else if (typeof loaded.setup === 'function') plugins.push(loaded);
   }
+  return plugins;
+}
+
+async function runAppBuild(opts, config, configEnv) {
+  refuseForPage(opts, config);
+  opts.splitting ??= true;
+  const appPlugins = await collectPlugins(opts, config);
+  opts._resolvedPlugins = appPlugins;
+  // Everything a bundle can have. dropCallerPreWarmedCssPlugin 은 sentinel 가진 css plugin 을 항상
+  // 제거한다 (조건부 분기는 `__cssOptions` 에 새 키만 있을 때 BundleFailed 회귀).
+  const options = await buildBundleOptions(opts, config, { filterCallerPreWarmCss: true });
+  // A config that 'zntc dev' reads as well.
+  for (const name of DEVELOPMENT_OPTIONS) delete options[name];
   const web = await loadWebModule();
   const root = resolve(opts.appRoot ?? '.');
   const outdir = resolve(opts.outdir ?? join(root, 'dist'));
@@ -815,12 +845,6 @@ async function runAppBuild(opts, config, configEnv) {
   // issue #3857 — css({root}) 단독 명시 시 findPostcssConfig search base
   // (monorepo edge: app 이 sub-package, postcss.config 가 monorepo root).
   const cssAutoDiscoverRoot = extractCssAutoDiscoverRoot(appPlugins);
-  // dropCallerPreWarmedCssPlugin: sentinel 가진 css plugin 을 항상 dispatcher 에서
-  // 제거 (buildBundleOptions 와 동일 무조건 적용). /code-review max #5: 조건부
-  // (postcssOverride truthy 시만) 분기는 비대칭 — 사용자가 sentinel 만 가진
-  // plugin (예: `__cssOptions:{someFutureKey}` — extract null) 등록 시
-  // BundleFailed 회귀 가능. 무조건 drop 으로 future-key 안전 + 양쪽 path 일관.
-  const dispatchPlugins = dropCallerPreWarmedCssPlugin(appPlugins);
   const outsideStyles = new web.OutsideStyles(root);
   const prepareStyles = (previous) =>
     web.prepareAppCssPipelineRoot(
@@ -843,7 +867,16 @@ async function runAppBuild(opts, config, configEnv) {
     );
   const bundle = (pipeline, unpreparedStyles) =>
     buildAppSync({
+      ...options,
+      // 사람이 읽을 진단은 아래에서 한 번만 출력한다 (runBundle 과 동일).
+      logLevel: 'warning',
+      logLimit: 0,
       root: pipeline?.tempRoot ?? root,
+      // The same folder in the private copy of the sources.
+      outbase:
+        options.outbase && pipeline
+          ? join(pipeline.tempRoot, relative(root, resolve(options.outbase)))
+          : options.outbase,
       _sourceCopy: pipeline?.sourceCopy,
       _unpreparedStyles: unpreparedStyles,
       _usesPostcss: pipeline?.usesPostcss,
@@ -863,26 +896,6 @@ async function runAppBuild(opts, config, configEnv) {
       envDir: opts.envDir,
       envPrefixes: opts.envPrefixes,
       _envValues: opts._envValues,
-      define: Object.keys(opts.define).length > 0 ? opts.define : undefined,
-      // #4649 — app 파이프라인이 config 의 alias 를 resolver 로 전달하지 않았다.
-      // `buildAppSync` 는 나머지 옵션을 그대로 native 로 흘리므로, 여기서 빠지면
-      // alias 가 조용히 사라진다.
-      alias: opts.alias && Object.keys(opts.alias).length > 0 ? opts.alias : undefined,
-      minify: opts.minify || opts.minifyWhitespace || opts.minifyIdentifiers || opts.minifySyntax,
-      sourcemap: opts.sourcemap,
-      splitting: opts.splitting,
-      jsx: opts.jsx,
-      jsxImportSource: opts.jsxImportSource,
-      jsxFactory: opts.jsxFactory,
-      jsxFragment: opts.jsxFragment,
-      experimentalDecorators: opts.experimentalDecorators,
-      emitDecoratorMetadata: opts.emitDecoratorMetadata,
-      useDefineForClassFields: opts.useDefineForClassFields,
-      verbatimModuleSyntax: opts.verbatimModuleSyntax,
-      tsconfigPath: opts.project,
-      tsconfigRaw: opts.tsconfigRaw,
-      compiler: config?.compiler,
-      plugins: dispatchPlugins.length > 0 ? dispatchPlugins : undefined,
     });
   let pipeline = null;
   try {
@@ -901,11 +914,14 @@ async function runAppBuild(opts, config, configEnv) {
       if (repeat) pipeline = await prepareStyles(pipeline);
       else result = bundle(pipeline, undefined);
     }
+    printResultDiagnostics(result, opts.logLevel, opts.logLimit);
+    reportMetafile(opts, result);
     const { warnings: htmlWarnings } = web.applyHtmlEnvTokens(outdir, opts._htmlEnv);
     if (opts.logLevel !== 'silent') {
       for (const w of htmlWarnings) console.error(`[html-env] ${w}`);
       console.error(`[build] wrote ${result.outputCount ?? 0} files to ${outdir}`);
     }
+    printProfile(opts);
     return result;
   } catch (err) {
     throw web.blameOriginals(err);
@@ -919,6 +935,7 @@ async function runAppBuild(opts, config, configEnv) {
 // (web 의 dist 에 server 가 inline). #2539 PR #6a cut over.
 
 async function runAppDev(opts, config, configEnv) {
+  refuseForPage(opts, config);
   printZntcBanner({
     flavor: 'web',
     version: getCliVersion(),
@@ -930,15 +947,7 @@ async function runAppDev(opts, config, configEnv) {
   // that were deleted since. A directory chosen by the user needs --clean.
   if (!opts.outdir && !resumedWatch) opts.clean = true;
   opts.outdir = opts.outdir || join(root, '.zntc-dev');
-  // RFC #3833 v3 D1a'' Phase 2: build path 와 동일 plugin walk + helper 추출.
-  const devUserPlugins = [];
-  if (config && Array.isArray(config.plugins)) devUserPlugins.push(...config.plugins);
-  for (const pluginPath of opts.pluginPaths) {
-    const absPath = resolve(pluginPath);
-    const cfg = await importAndResolveDefault(absPath);
-    if (Array.isArray(cfg.plugins)) devUserPlugins.push(...cfg.plugins);
-    else if (typeof cfg.setup === 'function') devUserPlugins.push(cfg);
-  }
+  const devUserPlugins = await collectPlugins(opts, config);
   const appDev = web.createAppDevController(
     {
       ...opts,
@@ -966,6 +975,8 @@ async function runAppDev(opts, config, configEnv) {
   opts.cssNames = lazy ? `${web.APP_DEV_BUNDLE_CSS}-[name]` : web.APP_DEV_BUNDLE_CSS;
   opts.define = { ...envToDefine(opts._envValues, configEnv.mode, appDev.base), ...opts.define };
   opts.serveDir = opts.outdir;
+  // Also for the modules that an edit sends.
+  opts.sourcemap = true;
   // issue #3858 — runServe 의 watchFolders 자동 set 위해 app root 를 stash.
   // opts.serveDir 은 outdir(`.zntc-dev`) 이라 사용자 source code root 가 아님 —
   // 별도 channel 필요.
@@ -1500,6 +1511,7 @@ async function loadDirectoryConfig(paths, env, onInput) {
 
 function applyCliConfig(opts, config, environment) {
   mergeConfigIntoOpts(opts, config);
+  if (opts.jsxDev) opts.jsx = 'automatic-dev';
   applyServerDefaults(opts);
   const { env, dotenvVars, envDir, htmlEnv } = environment;
   if (htmlEnv) {
@@ -1735,29 +1747,8 @@ function mergeCliRuntimeTargets(runtimePolyfills, runtimeTargetQueries) {
  * runBundle (single-shot) 와 watch (incremental HMR, #3779) 의 옵션 drift 차단.
  */
 async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false } = {}) {
-  // issue #3852 — caller (runAppDev) 가 이미 plugin walk 했으면 `_resolvedPlugins`
-  // 로 stash → 재import skip. ESM cache hit 이라 시맨틱 회귀 없지만 perf +
-  // cache invalidate edge 안전.
-  let plugins;
-  if (Array.isArray(opts._resolvedPlugins)) {
-    plugins = [...opts._resolvedPlugins];
-  } else {
-    plugins = [];
-    if (config && Array.isArray(config.plugins)) {
-      plugins.push(...config.plugins);
-    }
-    for (const pluginPath of opts.pluginPaths) {
-      const absPath = resolve(pluginPath);
-      // importAndResolveDefault 는 pathToFileURL 으로 Windows 경로를 안전하게 처리하고
-      // ENOENT/객체 검증을 통일한다 (config-loader 와 공유).
-      const cfg = await importAndResolveDefault(absPath);
-      if (Array.isArray(cfg.plugins)) {
-        plugins.push(...cfg.plugins);
-      } else if (typeof cfg.setup === 'function') {
-        plugins.push(cfg);
-      }
-    }
-  }
+  // issue #3852 — caller (runAppDev/runAppBuild) 가 이미 모았으면 재import 하지 않는다.
+  const plugins = opts._resolvedPlugins ?? (await collectPlugins(opts, config));
   // RFC #3833 v3 D1a'' caller-side pre-warm — dropCallerPreWarmedCssPlugin helper
   // 로 sentinel 가진 css plugin 을 dispatcher chain 에서 제거. **app caller
   // (runServe with appDev) 만 적용** — bundle/transpile 모드 사용자가 css()
@@ -1769,7 +1760,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
 
   applySingleFileDynamicImportDefault(opts);
 
-  return {
+  const options = {
     entryPoints: opts.entryPoints.map((e) => resolve(e)),
     // JS inputs require reloading the module graph. Native watch owns tsconfig
     // and source edits only, so it cannot publish with old JS options first.
@@ -1833,8 +1824,8 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     dropLabels: opts.dropLabels.length > 0 ? opts.dropLabels : undefined,
     pure: opts.pure.length > 0 ? opts.pure : undefined,
     // bundle 모드도 transpile 과 동일하게 drop console/debugger 적용 (#2155).
-    dropConsole: opts.drop.includes('console'),
-    dropDebugger: opts.drop.includes('debugger'),
+    dropConsole: opts.drop.includes('console') || undefined,
+    dropDebugger: opts.drop.includes('debugger') || undefined,
     useDefineForClassFields: opts.useDefineForClassFields,
     experimentalDecorators: opts.experimentalDecorators,
     emitDecoratorMetadata: opts.emitDecoratorMetadata,
@@ -1910,6 +1901,10 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     // (native CLI 만 zntc.config.json mf 를 직접 읽어 동작했던 갭).
     mf: config?.mf,
   };
+  // What a config says and nothing above has decided arrives as it is, so no option is lost silently.
+  const { plugins: _, ...rest } = config ?? {};
+  for (const [name, value] of Object.entries(rest)) options[name] ??= value;
+  return options;
 }
 
 async function runBundle(opts, config, inspect = (result) => result) {
@@ -1967,12 +1962,29 @@ function publishBundleResult(opts, result) {
       process.stdout.write(result.outputFiles[0].text);
   }
   if (opts.metafile && result.metafile && opts.analyze) console.error(result.metafile);
-
-  if (opts.profile.length > 0) {
-    process.stderr.write(profileReport(opts.profileFormat ?? 'table'));
-  }
-
+  printProfile(opts);
   return result;
+}
+
+function printProfile(opts) {
+  if (opts.profile.length > 0) process.stderr.write(profileReport(opts.profileFormat ?? 'table'));
+}
+
+/** The files of a page are written natively. The metafile is asked for by its own path. */
+function reportMetafile(opts, result) {
+  if (!opts.metafile || !result.metafile) return;
+  if (opts.analyze) {
+    console.error(result.metafile);
+    return;
+  }
+  const metadata = { path: opts.metafile, contents: Buffer.from(result.metafile) };
+  writeOutputArtifacts(
+    [],
+    { entryPoints: [], allowOverwrite: opts.allowOverwrite },
+    '',
+    [],
+    metadata,
+  );
 }
 
 function applySingleFileDynamicImportDefault(opts) {
@@ -2416,6 +2428,11 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     pathname = stripBase(pathname);
     if (pathname === '/') pathname = '/index.html';
+    // The watcher keeps the map of the current bundle in memory.
+    if (appDev && nativeWatchHandle && pathname === '/bundle.js.map') {
+      const map = nativeWatchHandle.getBundleSourceMap();
+      if (map) return { status: 200, body: map, type: 'application/json' };
+    }
 
     const forbidden = { status: 403, body: PRIVATE_FILE, type: 'text/plain' };
     if (isPrivatePath(pathname)) return forbidden;
@@ -3288,7 +3305,8 @@ async function dispatchBuild(opts, config, configEnv) {
     !opts.appCommand &&
     !opts.serve &&
     !opts.watch;
-  if (opts.hermesBytecode && !rnBundle) {
+  // The commands for a page name all flags that they cannot use.
+  if (opts.hermesBytecode && !rnBundle && !opts.appCommand) {
     throw new Error('--hermes-bytecode needs a build with `zntc bundle --platform=react-native`');
   }
   if (opts.appCommand === 'build') {

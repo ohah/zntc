@@ -2,11 +2,13 @@ const std = @import("std");
 const lib = @import("zntc_lib");
 const BundleOptions = lib.bundler.BundleOptions;
 const usage_cli = @import("usage.zig");
+const config_flags = @import("config_flags.zig");
 /// mf DTO→Bundle 변환 + seam 유도 단일 소스(CLI·NAPI 공용). 과거
 /// 이 로직이 cli/options.zig 에만 있어 NAPI 가 silent drift → 발행
 /// @zntc/core 에서 MF 미동작했던 갭을 구조적으로 봉인(#3318).
 const mf_options = lib.bundler.mf_options;
 const bundler_types = lib.bundler.types;
+const compat = lib.transformer.TransformOptions.compat;
 
 pub const LoaderFlagError = error{ MissingEquals, UnknownLoader };
 
@@ -32,6 +34,8 @@ pub const loader_help = "expected: file, dataurl, base64, text, binary, copy, js
 /// main()에서 개별 변수 30여 개로 흩어져 있던 옵션을 하나로 모은다.
 pub const CliOptions = struct {
     input_file: ?[]const u8 = null,
+    /// `entryPoints` of the config. The command line replaces them.
+    configured_entries: []const []const u8 = &.{},
     /// 추가 entry points (다중 entry CLI 지원). 첫 번째는 input_file로 들어가고
     /// 두 번째 이후가 여기에 누적된다. --bundle + --splitting 또는 --preserve-modules
     /// 에서 다중 entry 번들링에 사용.
@@ -142,6 +146,8 @@ pub const CliOptions = struct {
     // PR B-4b sub-2: default `[name]` → `[dir]/[name]` (esbuild parity).
     entry_names: []const u8 = "[dir]/[name]",
     chunk_names: []const u8 = "[name]-[hash]",
+    /// 청크의 CSS 파일명 패턴 (--css-names)
+    css_names: []const u8 = "[dir]/[name]",
     asset_names: []const u8 = "[name]-[hash]",
     /// --asset-inline-limit=<bytes>: 이 크기 이하 asset 은 data URL 로 인라인.
     /// 0 = 인라인 끔 (항상 파일 방출). 기본 4096 (#4466).
@@ -287,6 +293,137 @@ pub const CliOptions = struct {
 
     const LogLevel = @import("zntc_lib").bundler.report.Level;
 
+    /// What these options say to the bundler. Who builds adds the entries and what the tsconfig says.
+    pub fn bundleOptions(self: *const CliOptions) BundleOptions {
+        return .{
+            .entry_points = &.{},
+            .format = self.bundle_format,
+            .format_is_default = !self.bundle_format_explicit,
+            .platform = self.platform,
+            .external = self.external_list.items,
+            .mf = self.mf, // Module Federation (#3318 P1-1). null=비-MF.
+            .minify_whitespace = self.minify_whitespace,
+            .minify_identifiers = self.minify_identifiers,
+            .minify_syntax = self.minify_syntax,
+            .code_splitting = self.splitting,
+            .define = self.define_list.items,
+            .experimental_decorators = self.experimental_decorators orelse false,
+            .emit_decorator_metadata = self.emit_decorator_metadata,
+            .use_define_for_class_fields = self.use_define_for_class_fields orelse true,
+            .verbatim_module_syntax = self.verbatim_module_syntax orelse false,
+            .unsupported = if (self.unsupported.hasAny()) self.unsupported else if (self.es_target) |target| compat.fromESTarget(target) else .{},
+            // --rn-version 매트릭스를 번들러로 전달 (applyPlatformPreset 가 blunt 프리셋 대신 사용).
+            // spec 에서 직접 재도출 — self.unsupported 에 의존하지 않아(read-after-write 결합 제거)
+            // 제어흐름 변경에 견고. 동일 pure 함수라 재파싱해도 drift 없음. (parse 시 검증됨 → .?)
+            .rn_version_matrix = if (self.rn_version) |spec|
+                compat.fromReactNativeVersionSpec(spec)
+            else
+                null,
+            .conditions = self.conditions_list.items,
+            .preserve_symlinks = self.preserve_symlinks,
+            .resolve_symlink_siblings = self.resolve_symlink_siblings,
+            .disable_hierarchical_lookup = self.disable_hierarchical_lookup,
+            .alias = self.alias_list.items,
+            .external_alias = self.external_alias_list.items,
+            .fallback = self.fallback_list.items,
+            .manual_chunks = self.manual_chunks_list.items,
+            .block_list = self.block_list.items,
+            .public_path = self.public_path orelse "",
+            .banner_js = self.banner_js,
+            .footer_js = self.footer_js,
+            .intro_js = self.intro_js,
+            .outro_js = self.outro_js,
+            .global_name = self.global_name,
+            .globals = self.globals_list.items,
+            .out_extension_js = self.out_extension_js,
+            .charset_utf8 = self.charset_utf8,
+            .ascii_only = self.ascii_only,
+            .quotes = self.quote_style,
+            .entry_names = self.entry_names,
+            .chunk_names = self.chunk_names,
+            .css_names = self.css_names,
+            .asset_names = self.asset_names,
+            .asset_inline_limit = self.asset_inline_limit,
+            .asset_registry = self.asset_registry,
+            .loader_overrides = self.loader_list.items,
+            .metafile = self.metafile_path != null or self.analyze,
+            .mangle_report = self.mangle_report_path != null,
+            .mf_sign_key_path = self.mf_sign_key_path,
+            .analyze = self.analyze,
+            .legal_comments = self.legal_comments,
+            .inject = self.inject_list.items,
+            .run_before_main = self.run_before_main_list.items,
+            .polyfills = self.polyfill_list.items,
+            .global_identifiers = self.global_identifier_list.items,
+            .keep_names = self.keep_names,
+            .shim_missing_exports = self.shim_missing_exports,
+            .max_threads = self.max_threads,
+            .flow = self.flow,
+            .jsx_in_js = self.jsx_in_js,
+            .configurable_exports = self.configurable_exports or self.dev, // HMR: export 재정의 필요
+            .strict_execution_order = self.strict_execution_order,
+            .entry_error_guard = self.entry_error_guard,
+            .worklet_transform = self.worklet_transform,
+            .codegen_transform = self.codegen_transform,
+            .jsx_runtime = self.jsx_runtime orelse .classic,
+            .jsx_factory = self.jsx_factory,
+            .jsx_fragment = self.jsx_fragment,
+            .jsx_import_source = self.jsx_import_source,
+            .resolve_extensions = self.resolve_extensions_list.items,
+            .main_fields = self.main_fields_list.items,
+            .sourcemap = .{
+                .enable = self.sourcemap,
+                .mode = self.sourcemap_mode,
+                .debug_ids = self.sourcemap_debug_ids,
+                .function_map = self.sourcemap_function_map,
+                .source_root = self.source_root,
+                .sources_content = self.sources_content,
+                // CLI 빌드는 eager 유지 — lazy 는 NAPI watch 세션 전용 (Issue #1727).
+            },
+            .output_filename = if (self.output_file) |of| std.fs.path.basename(of) else "bundle.js",
+            .outbase = self.outbase,
+            .packages_external = self.packages_external,
+            .ignore_annotations = self.ignore_annotations,
+            .jsx_side_effects = self.jsx_side_effects,
+            .drop_labels = self.drop_labels_list.items,
+            .drop_console = self.drop_console,
+            .drop_debugger = self.drop_debugger,
+            .output_exports = self.output_exports orelse .auto,
+            .pure = self.pure_list.items,
+            .tsconfig_raw = self.tsconfig_raw,
+            .node_paths = self.node_paths_list.items,
+            .line_limit = self.line_limit,
+            .preserve_modules = self.preserve_modules,
+            .preserve_modules_root = self.preserve_modules_root,
+            .inline_dynamic_imports = self.inline_dynamic_imports,
+            .min_chunk_size = self.min_chunk_size,
+            .dev_mode = self.dev,
+            .react_refresh = self.dev,
+            // #4438 디스크 캐시 opt-in: CLI(--disk-cache / --cache-dir <path>) 우선, env(ZNTC_DISK_CACHE) 하위호환.
+            .disk_cache_dir = self.disk_cache_dir orelse if (lib.env_flag.get("ZNTC_DISK_CACHE")) |dir| (if (dir.len > 0) dir else null) else null,
+        };
+    }
+
+    /// The compiler settings that were given. They win over the tsconfig. `?bool` 필드는 직접 forward,
+    /// `bool` 필드 (sourcemap / emit_decorator_metadata) 는 truthy 일 때만 explicit 으로 전달 (default false 와
+    /// explicit false 구분 불가). jsx_factory/fragment/import_source 의 default 문자열도 미설정으로 간주.
+    pub fn explicitFlags(self: *const CliOptions) lib.tsconfig_merge.ExplicitFlags {
+        return .{
+            .experimental_decorators = self.experimental_decorators,
+            .emit_decorator_metadata = if (self.emit_decorator_metadata) true else null,
+            .use_define_for_class_fields = self.use_define_for_class_fields,
+            .verbatim_module_syntax = self.verbatim_module_syntax,
+            .sourcemap = if (self.sourcemap) true else null,
+            .es_target = self.es_target,
+            .unsupported = if (self.unsupported.hasAny()) self.unsupported else null,
+            .jsx_runtime = self.jsx_runtime,
+            .jsx_factory = if (std.mem.eql(u8, self.jsx_factory, "React.createElement")) null else self.jsx_factory,
+            .jsx_fragment = if (std.mem.eql(u8, self.jsx_fragment, "React.Fragment")) null else self.jsx_fragment,
+            .jsx_import_source = if (std.mem.eql(u8, self.jsx_import_source, "react")) null else self.jsx_import_source,
+            .runnable = self.is_serve or self.dev,
+        };
+    }
+
     pub fn deinit(self: *CliOptions, alloc: std.mem.Allocator) void {
         self.extra_inputs.deinit(alloc);
         self.external_list.deinit(alloc);
@@ -353,10 +490,12 @@ fn parseGlobalsArg(opts: *CliOptions, allocator: std.mem.Allocator, val: []const
 ///    manualChunks (record form)
 ///
 /// function-form `manualChunks` 는 JS-only 라 JSON 에서는 record form 만 받는다.
-fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocator) !void {
+fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocator, dir: []const u8, stderr: *std.Io.Writer) ![]const []const u8 {
     // 0.16: File.readToEndAlloc 제거 → Dir.readFileAlloc 로 open+read 일괄
     // (없으면 FileNotFound — caller 가 처리).
-    const content = try std.Io.Dir.cwd().readFileAlloc(io, "zntc.config.json", allocator, std.Io.Limit.limited(1 * 1024 * 1024));
+    const path = try std.fs.path.join(allocator, &.{ dir, "zntc.config.json" });
+    defer allocator.free(path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, std.Io.Limit.limited(1 * 1024 * 1024));
     defer allocator.free(content);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -365,10 +504,17 @@ fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocat
 
     // raw DTO 파싱 — `optionsFromJson` 은 TranspileOptions 만 추출하므로 bundler-only
     // 필드를 동시에 매핑하려면 DTO 직접 파싱이 필요.
-    const dto = std.json.parseFromSliceLeaky(
+    // The arguments live as long as the options, so they do not go into the arena of this function.
+    var config = std.json.parseFromSliceLeaky(std.json.Value, allocator, content, .{ .allocate = .alloc_always }) catch return error.InvalidConfig;
+    if (config != .object) return error.InvalidConfig;
+    if (config.object.get("entryPoints")) |entries| {
+        opts.configured_entries = std.json.parseFromValueLeaky([]const []const u8, allocator, entries, .{}) catch return error.InvalidConfig;
+    }
+    const args = try config_flags.take(allocator, &config.object, stderr);
+    const dto = std.json.parseFromValueLeaky(
         lib.transpile.ConfigOptionsDto,
         arena_alloc,
-        content,
+        config,
         .{ .ignore_unknown_fields = true },
     ) catch return error.InvalidConfig;
 
@@ -434,6 +580,9 @@ fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocat
     if (dto.chunkNames) |s| if (s.len > 0) {
         opts.chunk_names = try allocator.dupe(u8, s);
     };
+    if (dto.cssNames) |s| if (s.len > 0) {
+        opts.css_names = try allocator.dupe(u8, s);
+    };
     if (dto.assetNames) |s| if (s.len > 0) {
         opts.asset_names = try allocator.dupe(u8, s);
     };
@@ -479,7 +628,15 @@ fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocat
             if (mfb.exposes.len > 0) opts.splitting = true;
         }
     }
+    return args;
 }
+
+const replaced_lists = .{
+    "external_list",    "conditions_list",    "resolve_extensions_list", "main_fields_list",
+    "inject_list",      "polyfill_list",      "run_before_main_list",    "pure_list",
+    "drop_labels_list", "block_list",         "node_paths_list",         "global_identifier_list",
+    "watch_roots_list", "watch_include_list", "watch_exclude_list",      "allowed_hosts_list",
+};
 
 /// 배열 옵션 머지 정책: CLI 가 하나라도 값을 지정하면 config 분(앞쪽 `cfg_len`
 /// 개)을 버리고 CLI 값만 남긴다(concat 금지). CONFIG.md case 4 / D099(CLI > config).
@@ -523,36 +680,16 @@ fn isPlatformNameConfusion(val: []const u8) bool {
     return false;
 }
 
-pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator, io: std.Io) !?CliOptions {
-    // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
-    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
-    const stdout = &stdout_state.interface;
-    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
-    const stderr = &stderr_state.interface;
-
-    if (args.len < 2) {
-        try usage_cli.printUsage(stdout);
-        return null;
-    }
-
-    var opts = CliOptions{};
-    // zntc.config.json이 있으면 defaults를 그쪽으로 초기화. CLI 인자는 뒤에서
-    // 파싱되며 이 값을 덮어쓴다 ("CLI > config" 우선순위).
-    applyZntcConfigJson(&opts, io, allocator) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => {
-            try stderr.print("[zntc] zntc.config.json load failed: {}\n", .{err});
-        },
-    };
-
-    // config 가 채운 배열 옵션 길이 스냅샷 — 아래 CLI 루프가 끝난 뒤 CLI > config
-    // 우선순위로 머지하기 위함(배열은 CLI 가 비어있지 않으면 config 를 대체).
-    const cfg_external_len = opts.external_list.items.len;
-    const cfg_conditions_len = opts.conditions_list.items.len;
-    const cfg_resolve_ext_len = opts.resolve_extensions_list.items.len;
-    const cfg_main_fields_len = opts.main_fields_list.items.len;
-
-    var i: usize = 1;
+/// False if there is nothing left to do, as after `--help`.
+fn readArguments(
+    opts: *CliOptions,
+    args: []const []const u8,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+) !bool {
+    var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--test262")) {
@@ -767,6 +904,10 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             }
         } else if (std.mem.eql(u8, arg, "--splitting")) {
             opts.splitting = true;
+        } else if (std.mem.eql(u8, arg, "--no-splitting")) {
+            opts.splitting = false;
+        } else if (std.mem.startsWith(u8, arg, "--css-names=")) {
+            opts.css_names = arg["--css-names=".len..];
         } else if (std.mem.eql(u8, arg, "--preserve-modules")) {
             opts.preserve_modules = true;
         } else if (std.mem.startsWith(u8, arg, "--preserve-modules-root=")) {
@@ -805,11 +946,11 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             // --globals react=React (다음 인자)
             if (i + 1 < args.len) {
                 i += 1;
-                try parseGlobalsArg(&opts, allocator, args[i], stderr);
+                try parseGlobalsArg(opts, allocator, args[i], stderr);
             }
         } else if (std.mem.startsWith(u8, arg, "--globals=")) {
             const val = arg["--globals=".len..];
-            if (val.len > 0) try parseGlobalsArg(&opts, allocator, val, stderr);
+            if (val.len > 0) try parseGlobalsArg(opts, allocator, val, stderr);
         } else if (std.mem.startsWith(u8, arg, "--conditions=")) {
             const val = arg["--conditions=".len..];
             // 쉼표로 분리된 조건 목록 (esbuild 호환: --conditions=production,development)
@@ -881,7 +1022,6 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             opts.verbatim_module_syntax = false;
         } else if (std.mem.startsWith(u8, arg, "--target=")) {
             const val = arg["--target=".len..];
-            const compat = lib.transformer.TransformOptions.compat;
             opts.target_explicit = true;
             // ES 타겟 먼저 시도 (es5, es2015, ..., esnext)
             if (std.meta.stringToEnum(compat.ESTarget, val)) |es| {
@@ -905,7 +1045,6 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             }
         } else if (std.mem.startsWith(u8, arg, "--browserslist=")) {
             const val = arg["--browserslist=".len..];
-            const compat = lib.transformer.TransformOptions.compat;
             opts.unsupported = compat.browserslistToUnsupported(val) orelse {
                 try stderr.print(
                     "zntc: invalid --browserslist='{s}' (expected: 'chrome >= 87, firefox 78'; stat queries like 'defaults' / 'last 2 versions' require the JS wrapper)\n",
@@ -1033,7 +1172,9 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
         } else if (std.mem.eql(u8, arg, "--shim-missing-exports")) {
             opts.shim_missing_exports = true;
         } else if (std.mem.startsWith(u8, arg, "--outbase=")) {
-            opts.outbase = arg["--outbase=".len..];
+            // Compared with the real paths of the entries.
+            const dir = arg["--outbase=".len..];
+            opts.outbase = lib.bundler.fs.realpath(io, allocator, dir) catch dir;
         } else if (std.mem.eql(u8, arg, "--packages=external")) {
             opts.packages_external = true;
         } else if (std.mem.eql(u8, arg, "--allow-overwrite")) {
@@ -1154,7 +1295,7 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             try opts.loader_list.append(allocator, override);
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             try usage_cli.printUsage(stdout);
-            return null;
+            return false;
         } else if (arg.len == 0) {
             // An empty argument (`zntc ""`, an unset shell variable) is neither
             // an input nor an option.
@@ -1170,6 +1311,49 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
             try stderr.print("zntc: unknown option: {s}\n", .{arg});
             std.process.exit(1);
         }
+    }
+    return true;
+}
+
+pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator, io: std.Io) !?CliOptions {
+    return parseFrom(.{}, ".", args, allocator, io);
+}
+
+/// `defaults` holds where neither `zntc.config.json` in `config_dir` nor the command line says something else.
+/// Without a folder no config is read.
+pub fn parseFrom(defaults: CliOptions, config_dir: ?[]const u8, all_args: []const []const u8, allocator: std.mem.Allocator, io: std.Io) !?CliOptions {
+    // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
+    var stdout_state = std.Io.File.stdout().writerStreaming(io, &.{});
+    const stdout = &stdout_state.interface;
+    var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
+    const stderr = &stderr_state.interface;
+
+    var opts = defaults;
+    // zntc.config.json이 있으면 defaults를 그쪽으로 초기화. CLI 인자는 뒤에서
+    // 파싱되며 이 값을 덮어쓴다 ("CLI > config" 우선순위).
+    var config_args: []const []const u8 = &.{};
+    if (config_dir) |dir| if (applyZntcConfigJson(&opts, io, allocator, dir, stderr)) |found| {
+        config_args = found;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            try stderr.print("[zntc] zntc.config.json load failed: {}\n", .{err});
+        },
+    };
+    if (all_args.len < 2 and opts.configured_entries.len == 0) {
+        try usage_cli.printUsage(stdout);
+        return null;
+    }
+
+    // config 가 채운 배열 옵션 길이 스냅샷 — 아래 CLI 루프가 끝난 뒤 CLI > config
+    // 우선순위로 머지하기 위함(배열은 CLI 가 비어있지 않으면 config 를 대체).
+    var configured_len: [replaced_lists.len]usize = undefined;
+
+    for ([_][]const []const u8{ config_args, all_args[1..] }, 0..) |args, round| {
+        if (round == 1) inline for (replaced_lists, &configured_len) |name, *len| {
+            len.* = @field(opts, name).items.len;
+        };
+        if (!try readArguments(&opts, args, allocator, io, stdout, stderr)) return null;
     }
 
     // --rn-version 은 react-native 를 뜻한다.
@@ -1235,15 +1419,14 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
 
     // ─── CLI ↔ config 머지 우선순위 적용 (CONFIG.md / D099: CLI > config) ────────
     // 배열 옵션: CLI 가 하나라도 지정하면 config 분을 버린다(concat 금지).
-    mergeArrayReplace(&opts.external_list, cfg_external_len);
-    mergeArrayReplace(&opts.conditions_list, cfg_conditions_len);
-    mergeArrayReplace(&opts.resolve_extensions_list, cfg_resolve_ext_len);
-    mergeArrayReplace(&opts.main_fields_list, cfg_main_fields_len);
+    inline for (replaced_lists, configured_len) |name, len| mergeArrayReplace(&@field(opts, name), len);
     // 객체 옵션: 키 기준 last-wins — config(앞) 항목을 동일 키의 CLI(뒤) 항목이 override.
     dedupKeepLast(&opts.define_list, "key");
     dedupKeepLast(&opts.alias_list, "from");
     dedupKeepLast(&opts.external_alias_list, "from");
     dedupKeepLast(&opts.loader_list, "ext");
+    dedupKeepLast(&opts.fallback_list, "from");
+    dedupKeepLast(&opts.globals_list, "specifier");
 
     return opts;
 }
@@ -1251,6 +1434,7 @@ pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator,
 const DefineEntry = lib.transformer.DefineEntry;
 
 test {
+    _ = config_flags;
     _ = @import("options_test.zig");
 }
 

@@ -61,9 +61,12 @@ CSS Modules + Sass 도입 (PR #2225) 후 식별된 후속 작업.
 | ~~72~~ | ~~E2E `setTimeout(2000-2500)` → readiness poll~~ | ✅ 해결 (PR #3532): `tests/e2e/tests/wait-for-server.ts` 폴링 helper 도입, `zntc-app-builder-e2e.test.ts` 의 서버 기동 `setTimeout` 12곳 일괄 대체 + 로컬 중복 helper 제거. 200 한정이 아니라 **임의 HTTP 응답 = bind 완료** (error-overlay fixture 가 500/에러 HTML 을 주므로). |
 | ~~74~~ | ~~크로스-스위트 `waitForServer` 통합~~ | ✅ 해결: `tests/test-helpers/wait-for-server.ts` 정본을 `@zntc/test-helpers` 워크스페이스로 추출, `packages/core/test/cli/helpers.ts`(호환 wrapper)·`tests/integration/tests/devserver-sse.test.ts`(직접 사용)가 공유 모듈 import. 실질 중복 제거 완료. |
 | ~~73~~ | ~~Dev mode 에서 bundler 가 CSS chunk 를 emit 하지 않음~~ | ✅ 해결: bundler 측은 그대로 두고, JS 파이프라인이 sass / css-modules 컴파일 산출물을 tempRoot → outdir 로 mirror 하고 HTML 에 `<link>` 를 주입. inline `<style>` 우회 (`buildDevStyleInjector`) 제거. |
-| 75 | `zntc build`가 `entryNames`/`chunkNames`/`cssNames`/`assetNames`를 말없이 무시한다 | config나 CLI로 적어도 앱 빌드에는 전달되지 않는다. 전달하거나, 쓸 수 없다고 알려야 한다 (D108에서 제외) |
+| 75 | 소스 파일이 심볼릭 링크면 링크의 경로를 기준으로 해석한다 | `src/link.js -> ../real/real.js`가 `./near.js`를 import하면 `real/near.js`가 아니라 `src/near.js`를 쓴다. 설치된 패키지의 링크는 맞다. Node는 실제 경로를 쓴다 |
 | 76 | HTML과 HTML이 거는 CSS에 적은 이미지에는 해시가 없다 | `logo.png`, `bg.png`. JS와 JS가 import한 CSS의 자산에는 있다. 배포 뒤 옛 이미지가 캐시에 남을 수 있다 |
 | 77 | ES5에서 쓰지 않는 값이 도우미 호출 때문에 남는다 | 템플릿 문자열은 `"a " + __toPropertyKey(x)`, 객체 spread는 `__spreadValues(…)`가 된다. 이 도우미들은 해롭지 않은 호출로 표시되어 있지 않다. 크기만의 문제다 (D109) |
+| 78 | PostCSS 설정이 있는 앱에서 하위 폴더의 `node_modules`를 찾지 못한다 | 앱 폴더 안에 있는 패키지(`src/kit/node_modules/dep`)를 `src/kit/index.js`가 import하면 `ZNTC0100`이다. 스타일을 처리하려고 만드는 사본에 하위 `node_modules`가 없기 때문이다. PostCSS 설정이 없으면 된다 |
+| 79 | `verbatimModuleSyntax`가 진입 파일에만 지켜진다 | `main.js`가 `v.ts`를 import하고 `v.ts`에 `import { Type } from './types.ts'`가 있으면 `types.ts`가 실행되지 않는다. `v.ts`가 진입 파일이면 실행된다 |
+| 80 | `--scope-hoist=false` 번들이 실행되지 않는다 | 번들 안에 소스 파일의 `import … from './part.js'`가 그대로 남는다. HTML 페이지에서는 이유를 적은 에러로 거절한다 |
 
 ---
 

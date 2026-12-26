@@ -1145,7 +1145,7 @@ pub const NapiSyncPlugin = struct {
 // NapiPlugin 의 축약 버전 (1 hook, no filter, sync only, promise 불필요).
 
 pub const NapiManualChunksResolver = struct {
-    tsfn: c.napi_threadsafe_function,
+    call: Call,
     /// JS resolver 가 반환한 chunk name 의 dedup cache. parseJsResult 가
     /// `native_alloc.dupe` 한 owned slice 를 보관, 같은 이름이 다시 반환되면
     /// cache hit 으로 기존 slice 재사용 → 중복 alloc 0. chunk graph 가 이
@@ -1169,6 +1169,12 @@ pub const NapiManualChunksResolver = struct {
     /// stop_flag 로 worker 종료 후. 향후 caller flow 변경 시 이 invariant 보전.
     name_cache: std.StringHashMap(void),
     interrupt: Interrupt = .{},
+
+    const Call = union(enum) {
+        tsfn: c.napi_threadsafe_function,
+        /// `buildSync` blocks the JS thread and plans its chunks there, so it calls the function itself.
+        js_thread: struct { env: c.napi_env, callback: c.napi_value },
+    };
 
     const CallContext = struct {
         id: []const u8,
@@ -1420,10 +1426,21 @@ pub const NapiManualChunksResolver = struct {
     fn resolve(ctx_ptr: ?*anyopaque, id: []const u8, graph: ?*const anyopaque) ?[]const u8 {
         const self: *NapiManualChunksResolver = @ptrCast(@alignCast(ctx_ptr.?));
         if (self.interrupt.refuses()) return null;
+        const tsfn = switch (self.call) {
+            .tsfn => |tsfn| tsfn,
+            .js_thread => |js| {
+                var scope: c.napi_handle_scope = undefined;
+                if (c.napi_open_handle_scope(js.env, &scope) != c.napi_ok) return null;
+                defer _ = c.napi_close_handle_scope(js.env, scope);
+                var own: CallContext = .{ .id = id, .graph = graph };
+                callJsCallback(js.env, js.callback, self, &own);
+                return own.result;
+            },
+        };
         const ctx = native_alloc.create(CallContext) catch return null;
         ctx.* = .{ .id = id, .graph = graph };
 
-        if (c.napi_call_threadsafe_function(self.tsfn, ctx, c.napi_tsfn_blocking) != c.napi_ok) {
+        if (c.napi_call_threadsafe_function(tsfn, ctx, c.napi_tsfn_blocking) != c.napi_ok) {
             native_alloc.destroy(ctx);
             return null;
         }
@@ -1433,8 +1450,13 @@ pub const NapiManualChunksResolver = struct {
         return ctx.result;
     }
 
+    fn install(self: *NapiManualChunksResolver, opts: *BundleOptions) void {
+        opts.manual_chunks_resolver = resolve;
+        opts.manual_chunks_ctx = @ptrCast(self);
+    }
+
     pub fn deinit(self: *NapiManualChunksResolver) void {
-        _ = c.napi_release_threadsafe_function(self.tsfn, c.napi_tsfn_release);
+        if (self.call == .tsfn) _ = c.napi_release_threadsafe_function(self.call.tsfn, c.napi_tsfn_release);
         // dedup cache 의 owned chunk name slice 들 free + map deinit. chunk_graph
         // 가 이 resolver 의 lifetime 동안만 cache 의 slice 를 borrow 하므로
         // 안전.
@@ -1445,6 +1467,17 @@ pub const NapiManualChunksResolver = struct {
     }
 };
 
+/// The resolver of a build that blocks the JS thread. `fn_val` lives as long as the native call.
+pub fn installSyncManualChunksResolver(env: c.napi_env, fn_val: c.napi_value, opts: *BundleOptions) ?*NapiManualChunksResolver {
+    const resolver = native_alloc.create(NapiManualChunksResolver) catch return null;
+    resolver.* = .{
+        .call = .{ .js_thread = .{ .env = env, .callback = fn_val } },
+        .name_cache = std.StringHashMap(void).init(native_alloc),
+    };
+    resolver.install(opts);
+    return resolver;
+}
+
 /// JS 함수 값 → NapiManualChunksResolver 생성 + BundleOptions 에 설치.
 /// 성공 시 resolver 포인터 반환 (caller 가 deinit 책임), 실패 시 null.
 pub fn installManualChunksResolver(
@@ -1454,7 +1487,7 @@ pub fn installManualChunksResolver(
 ) ?*NapiManualChunksResolver {
     const resolver = native_alloc.create(NapiManualChunksResolver) catch return null;
     resolver.* = .{
-        .tsfn = undefined,
+        .call = .{ .tsfn = undefined },
         .name_cache = std.StringHashMap(void).init(native_alloc),
     };
 
@@ -1471,7 +1504,7 @@ pub fn installManualChunksResolver(
         null,
         @ptrCast(resolver),
         NapiManualChunksResolver.callJsCallback,
-        &resolver.tsfn,
+        &resolver.call.tsfn,
     ) != c.napi_ok) {
         // StringHashMap.init 은 zero-alloc 이라 현재 leak 0 이지만, 추후 init
         // 변경 시 fragile — defensive deinit.
@@ -1480,8 +1513,7 @@ pub fn installManualChunksResolver(
         return null;
     }
 
-    opts.manual_chunks_resolver = NapiManualChunksResolver.resolve;
-    opts.manual_chunks_ctx = @ptrCast(resolver);
+    resolver.install(opts);
     return resolver;
 }
 

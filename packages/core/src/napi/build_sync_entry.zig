@@ -2,8 +2,6 @@ const std = @import("std");
 const zntc_lib = @import("zntc_lib");
 const bundler_mod = zntc_lib.bundler;
 const Bundler = bundler_mod.Bundler;
-const transformer_mod = zntc_lib.transformer.transformer;
-const JsxRuntime = zntc_lib.codegen.codegen.JsxRuntime;
 const common = @import("common.zig");
 const env_adapter = @import("env.zig");
 const options_mod = @import("options.zig");
@@ -16,18 +14,16 @@ const native_alloc = common.nativeAlloc();
 const throwError = common.throwError;
 const getNamedProperty = common.getNamedProperty;
 const getObjectBool = common.getObjectBool;
-const getObjectBoolOptional = common.getObjectBoolOptional;
 const getObjectString = common.getObjectString;
 const getObjectStringArray = common.getObjectStringArray;
-const getObjectKeyValuePairs = common.getObjectKeyValuePairs;
 
-const getAutoLabelMode = options_mod.getAutoLabelMode;
 const parseLogFilterOptions = options_mod.parseLogFilterOptions;
 const parseBuildOptions = options_mod.parseBuildOptions;
 const freeOptionsTypedSlices = options_mod.freeOptionsTypedSlices;
 const buildResultToJS = result_napi_mod.buildResultToJS;
 const Plugin = bundler_mod.plugin.Plugin;
 const NapiSyncPlugin = plugin_bridge.NapiSyncPlugin;
+const installSyncManualChunksResolver = plugin_bridge.installSyncManualChunksResolver;
 
 pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
     var argc: usize = 1;
@@ -80,6 +76,11 @@ pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
         bundle_opts.plugins = sync_plugin_storage[0..1];
     }
 
+    const chunk_names = getNamedProperty(env, argv[0], "_manualChunks");
+    const chunks = if (chunk_names) |function| installSyncManualChunksResolver(env, function, &bundle_opts) else null;
+    defer if (chunks) |resolver| resolver.deinit();
+    if (chunk_names != null and chunks == null) return throwError(env, "failed to install manualChunks resolver");
+
     common.setJobs(bundle_opts.max_threads); // #4004: --jobs → io async_limit
     var bundler = Bundler.init(native_alloc, bundle_opts);
     defer bundler.deinit();
@@ -123,97 +124,21 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         }
     }.f;
 
-    const root = ownStr(env, opts_obj, "root", &owned_strings) orelse ".";
-    const outdir = ownStr(env, opts_obj, "outdir", &owned_strings) orelse "dist";
-    const entry_html = ownStr(env, opts_obj, "entryHtml", &owned_strings) orelse "index.html";
-    const public_dir_value = ownStr(env, opts_obj, "publicDir", &owned_strings);
-    const public_dir: ?[]const u8 = if (getObjectBool(env, opts_obj, "disablePublicDir", false)) null else (public_dir_value orelse "public");
-    const base = ownStr(env, opts_obj, "base", &owned_strings) orelse "/";
-    const mode = ownStr(env, opts_obj, "mode", &owned_strings) orelse "production";
-    const env_dir = ownStr(env, opts_obj, "envDir", &owned_strings);
+    var project: zntc_lib.server.watch_config.Source = .{};
+    var bundle = options_mod.parsePageOptions(env, opts_obj, &owned_strings, &owned_arrays, &project) orelse
+        return throwError(env, "invalid build options");
+    defer freeOptionsTypedSlices(&bundle);
 
-    const config_inputs = getObjectStringArray(env, opts_obj, "_configInputs", native_alloc);
-    defer if (config_inputs) |paths| {
-        for (paths) |name| native_alloc.free(name);
-        native_alloc.free(paths);
-    };
+    const public_dir_value = ownStr(env, opts_obj, "publicDir", &owned_strings);
     var env_arena = std.heap.ArenaAllocator.init(native_alloc);
     defer env_arena.deinit();
     const host = env_adapter.Host.init(env, opts_obj, env_arena.allocator()) catch |err| return throwError(env, @errorName(err));
 
-    const define_pairs = getObjectKeyValuePairs(env, opts_obj, "define", native_alloc);
-    var define_entries: []const transformer_mod.DefineEntry = &.{};
-    if (define_pairs) |pairs| {
-        const defs = native_alloc.alloc(transformer_mod.DefineEntry, pairs.len) catch return throwError(env, "OutOfMemory");
-        for (pairs, 0..) |pair, i| {
-            owned_strings.append(native_alloc, pair[0]) catch return throwError(env, "OutOfMemory");
-            owned_strings.append(native_alloc, pair[1]) catch return throwError(env, "OutOfMemory");
-            defs[i] = .{ .key = pair[0], .value = pair[1] };
-        }
-        native_alloc.free(pairs);
-        define_entries = defs;
-    }
-    defer if (define_entries.len > 0) native_alloc.free(define_entries);
-
-    // #4649 — app 파이프라인도 `alias` 를 받는다. `define` 과 같은 key-value 형태.
-    // 예전엔 여기서 안 읽어 config 의 alias 가 native 까지 도달하지 못했다.
-    const alias_pairs = getObjectKeyValuePairs(env, opts_obj, "alias", native_alloc);
-    var alias_entries: []const bundler_mod.types.AliasEntry = &.{};
-    if (alias_pairs) |pairs| {
-        const items = native_alloc.alloc(bundler_mod.types.AliasEntry, pairs.len) catch return throwError(env, "OutOfMemory");
-        for (pairs, 0..) |pair, i| {
-            owned_strings.append(native_alloc, pair[0]) catch return throwError(env, "OutOfMemory");
-            owned_strings.append(native_alloc, pair[1]) catch return throwError(env, "OutOfMemory");
-            items[i] = .{ .from = pair[0], .to = pair[1] };
-        }
-        native_alloc.free(pairs);
-        alias_entries = items;
-    }
-    defer if (alias_entries.len > 0) native_alloc.free(alias_entries);
-
-    const emotion_extra_css = getObjectStringArray(env, opts_obj, "emotionExtraCssSources", native_alloc);
-    if (emotion_extra_css) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
-    const emotion_extra_styled = getObjectStringArray(env, opts_obj, "emotionExtraStyledSources", native_alloc);
-    if (emotion_extra_styled) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
-    const sc_meaningless = getObjectStringArray(env, opts_obj, "styledComponentsMeaninglessFileNames", native_alloc);
-    if (sc_meaningless) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
-    const sc_top_level = getObjectStringArray(env, opts_obj, "styledComponentsTopLevelImportPaths", native_alloc);
-    if (sc_top_level) |arr| {
-        for (arr) |s| owned_strings.append(native_alloc, s) catch return throwError(env, "OutOfMemory");
-        owned_arrays.append(native_alloc, arr) catch return throwError(env, "OutOfMemory");
-    }
-
-    // Unset fields stay null, so the app's tsconfig can supply them. An unknown
-    // runtime is rejected like in buildSync: a silent fallback hides typos.
-    const jsx_str = ownStr(env, opts_obj, "jsx", &owned_strings);
-    const explicit: zntc_lib.tsconfig_merge.ExplicitFlags = .{
-        .experimental_decorators = getObjectBoolOptional(env, opts_obj, "experimentalDecorators"),
-        .emit_decorator_metadata = getObjectBoolOptional(env, opts_obj, "emitDecoratorMetadata"),
-        .use_define_for_class_fields = getObjectBoolOptional(env, opts_obj, "useDefineForClassFields"),
-        .verbatim_module_syntax = getObjectBoolOptional(env, opts_obj, "verbatimModuleSyntax"),
-        .jsx_runtime = if (jsx_str) |s| JsxRuntime.fromString(s) orelse
-            return throwError(env, "invalid 'jsx' option (expected automatic / automatic-dev / classic / preserve)") else null,
-        .jsx_import_source = ownStr(env, opts_obj, "jsxImportSource", &owned_strings),
-        .jsx_factory = ownStr(env, opts_obj, "jsxFactory", &owned_strings),
-        .jsx_fragment = ownStr(env, opts_obj, "jsxFragment", &owned_strings),
-    };
-
     // JS plugin dispatcher — `napiBuildSync` 의 동일 패턴. `_pluginDispatcherSync`
-    // 미지정 시 plugin 없는 build. AppBuildOptions.plugins 로 전달돼 buildApp 의
-    // Bundler.init 이 받는다 (#2538 4-4 PR-1).
+    // 미지정 시 plugin 없는 build (#2538 4-4 PR-1).
     var sync_plugin: ?*NapiSyncPlugin = null;
     defer if (sync_plugin) |sp| sp.deinit();
     var sync_plugin_storage: [1]Plugin = undefined;
-    var plugins_slice: []const Plugin = &.{};
     if (getNamedProperty(env, opts_obj, "_pluginDispatcherSync")) |dispatcher_fn| {
         const sp = native_alloc.create(NapiSyncPlugin) catch return throwError(env, "OutOfMemory");
         sp.* = .{
@@ -232,9 +157,15 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         }
         sync_plugin = sp;
         sync_plugin_storage[0] = sp.toPlugin();
-        plugins_slice = sync_plugin_storage[0..1];
+        bundle.plugins = sync_plugin_storage[0..1];
     }
 
+    const chunk_names = getNamedProperty(env, opts_obj, "_manualChunks");
+    const chunks = if (chunk_names) |function| installSyncManualChunksResolver(env, function, &bundle) else null;
+    defer if (chunks) |resolver| resolver.deinit();
+    if (chunk_names != null and chunks == null) return throwError(env, "failed to install manualChunks resolver");
+
+    common.setJobs(bundle.max_threads);
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
     // The CLI prepares the stylesheets listed here and builds again.
     const js_unprepared = getNamedProperty(env, opts_obj, "_unpreparedStyles");
@@ -243,47 +174,30 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     var failure: std.Io.Writer.Allocating = .init(native_alloc);
     defer failure.deinit();
     failure.writer.writeAll("Build failed\n") catch return throwError(env, "OutOfMemory");
+    var js_result: c.napi_value = undefined;
+    if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
+    var reports: Reports = .{ .env = env, .js_result = js_result, .log = parseLogFilterOptions(env, opts_obj) };
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
         .failure = &failure.writer,
+        .inspector = .{ .context = &reports, .call = Reports.add },
         .unprepared = if (js_unprepared != null) &unprepared else null,
-        .root = root,
-        .outdir = outdir,
-        .entry_html = entry_html,
+        .root = ownStr(env, opts_obj, "root", &owned_strings) orelse ".",
+        .outdir = ownStr(env, opts_obj, "outdir", &owned_strings) orelse "dist",
+        .entry_html = ownStr(env, opts_obj, "entryHtml", &owned_strings) orelse "index.html",
         .clean = getObjectBool(env, opts_obj, "clean", false),
         .allow_overwrite = getObjectBool(env, opts_obj, "allowOverwrite", false),
-        .config_inputs = config_inputs orelse &.{},
-        .public_dir = public_dir,
-        .base = base,
-        .mode = mode,
-        .env_dir = env_dir,
+        .config_inputs = bundle.config_inputs,
+        .public_dir = if (getObjectBool(env, opts_obj, "disablePublicDir", false)) null else public_dir_value orelse "public",
+        .base = ownStr(env, opts_obj, "base", &owned_strings) orelse "/",
+        .mode = ownStr(env, opts_obj, "mode", &owned_strings) orelse "production",
+        .env_dir = ownStr(env, opts_obj, "envDir", &owned_strings),
         .env_prefixes = host.prefixes,
         .shell = host.shellPort(),
         .env_values = if (host.values) |*map| map else null,
-        .define = define_entries,
-        .alias = alias_entries,
-        .source_copy = options_mod.getSourceCopy(env, opts_obj, &owned_strings, &owned_arrays) catch return throwError(env, "OutOfMemory"),
-        .minify = getObjectBool(env, opts_obj, "minify", false),
-        .sourcemap = getObjectBool(env, opts_obj, "sourcemap", false),
-        .splitting = getObjectBool(env, opts_obj, "splitting", true),
-        .styled_components = getObjectBool(env, opts_obj, "styledComponents", false),
-        .styled_components_ssr = getObjectBool(env, opts_obj, "styledComponentsSsr", true),
-        .styled_components_minify = getObjectBool(env, opts_obj, "styledComponentsMinify", false),
-        .styled_components_file_name = getObjectBool(env, opts_obj, "styledComponentsFileName", true),
-        .styled_components_pure = getObjectBool(env, opts_obj, "styledComponentsPure", false),
-        .styled_components_namespace = ownStr(env, opts_obj, "styledComponentsNamespace", &owned_strings) orelse "",
-        .styled_components_meaningless_file_names = sc_meaningless orelse &.{"index"},
-        .styled_components_top_level_import_paths = sc_top_level orelse &.{},
-        .styled_components_css_prop = getObjectBool(env, opts_obj, "styledComponentsCssProp", false),
-        .emotion = getObjectBool(env, opts_obj, "emotion", false),
-        .emotion_auto_label = getAutoLabelMode(env, opts_obj, native_alloc),
-        .emotion_source_map = getObjectBool(env, opts_obj, "emotionSourceMap", false),
-        .emotion_label_format = ownStr(env, opts_obj, "emotionLabelFormat", &owned_strings) orelse "",
-        .emotion_extra_css_sources = emotion_extra_css orelse &.{},
-        .emotion_extra_styled_sources = emotion_extra_styled orelse &.{},
-        .tsconfig_path = ownStr(env, opts_obj, "tsconfigPath", &owned_strings),
-        .tsconfig_raw = ownStr(env, opts_obj, "tsconfigRaw", &owned_strings),
-        .explicit = explicit,
-        .plugins = plugins_slice,
+        .tsconfig_path = project.project,
+        .tsconfig_raw = project.raw,
+        .explicit = project.explicit,
+        .bundle = bundle,
     }) catch |err| {
         if (err != error.BundleFailed) return throwError(env, bundler_mod.report.failure(err));
         // The last line break is not part of the message.
@@ -296,23 +210,29 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
         if (!recordPath(env, paths, i, path)) return throwError(env, "failed to record stylesheet path");
     };
 
-    var js_result: c.napi_value = undefined;
-    if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
-
-    var js_outputs: c.napi_value = undefined;
-    _ = c.napi_create_array(env, &js_outputs);
-    _ = c.napi_set_named_property(env, js_result, "outputFiles", js_outputs);
-    var js_errors: c.napi_value = undefined;
-    _ = c.napi_create_array(env, &js_errors);
-    _ = c.napi_set_named_property(env, js_result, "errors", js_errors);
-    var js_warnings: c.napi_value = undefined;
-    _ = c.napi_create_array(env, &js_warnings);
-    _ = c.napi_set_named_property(env, js_result, "warnings", js_warnings);
+    // Without a report the build is about to be repeated.
+    for ([_][*:0]const u8{ "outputFiles", "errors", "warnings" }) |name| {
+        if (getNamedProperty(env, js_result, name) != null) continue;
+        var list: c.napi_value = undefined;
+        _ = c.napi_create_array(env, &list);
+        _ = c.napi_set_named_property(env, js_result, name, list);
+    }
     var js_count: c.napi_value = undefined;
     _ = c.napi_create_uint32(env, @intCast(output_count), &js_count);
     _ = c.napi_set_named_property(env, js_result, "outputCount", js_count);
     return js_result;
 }
+
+const Reports = struct {
+    env: c.napi_env,
+    js_result: c.napi_value,
+    log: options_mod.LogFilterOptions,
+
+    fn add(context: *anyopaque, result: *const bundler_mod.BundleResult) anyerror!void {
+        const self: *Reports = @ptrCast(@alignCast(context));
+        result_napi_mod.setReports(self.env, self.js_result, result, self.log);
+    }
+};
 
 fn recordPath(env: c.napi_env, paths: c.napi_value, i: usize, path: []const u8) bool {
     var item: c.napi_value = undefined;

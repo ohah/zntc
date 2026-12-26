@@ -8,7 +8,6 @@ const Transformer = lib.transformer.Transformer;
 const Codegen = lib.codegen.Codegen;
 const TsConfig = lib.config.TsConfig;
 const Bundler = lib.bundler.Bundler;
-const BundleOptions = lib.bundler.BundleOptions;
 const error_report = lib.bundler.report;
 const app_command = @import("cli/app.zig");
 const bench_command = @import("cli/bench.zig");
@@ -302,7 +301,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "bundle")) args[1] = "--bundle";
     if (args.len >= 2) {
         if (app_command.parseCommandName(args[1])) |command| {
-            var app_opts = app_command.parseArgs(allocator, io, command, args[2..]) catch |err| switch (err) {
+            var app_arena = std.heap.ArenaAllocator.init(allocator);
+            defer app_arena.deinit();
+            const app_opts = app_command.parseArgs(app_arena.allocator(), io, command, args[2..]) catch |err| switch (err) {
                 error.HelpRequested => {
                     try usage_cli.printUsage(stdout);
                     return;
@@ -313,7 +314,8 @@ pub fn main(init: std.process.Init) !void {
                     std.process.exit(1);
                 },
             };
-            defer app_opts.deinit(allocator);
+            const profile_format = try startSession(&app_opts.bundle, &threaded, stderr);
+            defer reportProfile(&app_opts.bundle, profile_format, stderr);
             return app_command.run(allocator, io, app_opts, lib.app.env.shellFromMap(init.environ_map));
         }
     }
@@ -333,6 +335,36 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// --jobs and --profile, which concern the process.
+fn startSession(opts: *const cli_options.CliOptions, threaded: *std.Io.Threaded, stderr: *std.Io.Writer) !?lib.profile.Format {
+    // #4004: --jobs → io async_limit. 여기부터의 bundle/transpile(graph discover·emit
+    // 의 Io.Group)이 반영받는다. --jobs=1 → .nothing(inline 순차, 디버깅/재현).
+    if (lib.bundler.asyncLimitForJobs(opts.max_threads)) |lim| threaded.setAsyncLimit(lim);
+
+    // --profile / --profile-level / --profile-format 반영 (env 와 합집합).
+    if (opts.profile_csv) |csv| lib.profile.addFromCsv(csv);
+    if (opts.profile_level) |lvl| {
+        if (lib.profile.Level.fromString(lvl)) |parsed| {
+            lib.profile.setLevel(parsed);
+        } else {
+            try stderr.print("zntc: invalid --profile-level='{s}' (expected summary|detailed|per-module|per-pass)\n", .{lvl});
+            stderr.flush() catch {};
+            std.process.exit(1);
+        }
+    }
+    const name = opts.profile_format orelse return null;
+    return lib.profile.Format.fromString(name) orelse {
+        try stderr.print("zntc: invalid --profile-format='{s}' (expected table|tree|json|csv)\n", .{name});
+        stderr.flush() catch {};
+        std.process.exit(1);
+    };
+}
+
+/// 작업 완료 후 profile 수집 결과 출력 (활성 category 가 있을 때만).
+fn reportProfile(opts: *const cli_options.CliOptions, format: ?lib.profile.Format, stderr: *std.Io.Writer) void {
+    if (opts.profile_csv != null or format != null) lib.profile.report(stderr, format orelse .table) catch {};
+}
+
 /// CLI config can change both compilation and publication. Reparse from the
 /// original arguments so removed settings disappear and CLI overrides still win.
 /// Keep the process, output exclusion set and NDJSON stream across generations.
@@ -350,38 +382,13 @@ fn runCliSession(
     defer options_arena.deinit();
     const option_allocator = options_arena.allocator();
     var opts = try cli_options.parseCliArguments(args, option_allocator, io) orelse return;
-
-    // #4004: --jobs → io async_limit. 여기부터의 bundle/transpile(graph discover·emit
-    // 의 Io.Group)이 반영받는다. --jobs=1 → .nothing(inline 순차, 디버깅/재현).
-    if (lib.bundler.asyncLimitForJobs(opts.max_threads)) |lim| threaded.setAsyncLimit(lim);
-
-    // --profile / --profile-level / --profile-format 반영 (env 와 합집합).
-    if (opts.profile_csv) |csv| lib.profile.addFromCsv(csv);
-    if (opts.profile_level) |lvl| {
-        if (lib.profile.Level.fromString(lvl)) |parsed| {
-            lib.profile.setLevel(parsed);
-        } else {
-            try stderr.print("zntc: invalid --profile-level='{s}' (expected summary|detailed|per-module|per-pass)\n", .{lvl});
-            stderr.flush() catch {};
-            std.process.exit(1);
-        }
+    if (opts.input_file == null and (opts.is_bundle or !opts.is_serve) and opts.configured_entries.len > 0) {
+        opts.input_file = opts.configured_entries[0];
+        try opts.extra_inputs.appendSlice(option_allocator, opts.configured_entries[1..]);
     }
-    const profile_report_format: ?lib.profile.Format = if (opts.profile_format) |fmt| blk: {
-        if (lib.profile.Format.fromString(fmt)) |parsed| {
-            break :blk parsed;
-        }
-        try stderr.print("zntc: invalid --profile-format='{s}' (expected table|tree|json|csv)\n", .{fmt});
-        stderr.flush() catch {};
-        std.process.exit(1);
-    } else null;
 
-    // 작업 완료 후 profile 수집 결과 출력 (활성 category 가 있을 때만).
-    defer {
-        if (opts.profile_csv != null or profile_report_format != null) {
-            const fmt = profile_report_format orelse .table;
-            lib.profile.report(stderr, fmt) catch {};
-        }
-    }
+    const profile_format = try startSession(&opts, threaded, stderr);
+    defer reportProfile(&opts, profile_format, stderr);
 
     // crash report 컨텍스트: panic 시 어떤 입력/타겟에서 죽었는지 알려 준다.
     lib.crash_handler.setContext(.{
@@ -402,24 +409,7 @@ fn runCliSession(
         return standalone_modes.runTokenize(allocator, io, opts.input_file);
     }
 
-    // ExplicitFlags 빌드 — `?bool` 필드는 직접 forward, `bool` 필드 (sourcemap /
-    // emit_decorator_metadata) 는 truthy 일 때만 explicit 으로 전달 (default false 와 explicit false
-    // 구분 불가 — 기존 manual merge 의 한계 그대로 보존). jsx_factory/fragment/import_source 의
-    // default 문자열 ("React.createElement" 등) 도 explicit 미설정으로 간주.
-    const explicit: lib.tsconfig_merge.ExplicitFlags = .{
-        .experimental_decorators = opts.experimental_decorators,
-        .emit_decorator_metadata = if (opts.emit_decorator_metadata) true else null,
-        .use_define_for_class_fields = opts.use_define_for_class_fields,
-        .verbatim_module_syntax = opts.verbatim_module_syntax,
-        .sourcemap = if (opts.sourcemap) true else null,
-        .es_target = opts.es_target,
-        .unsupported = if (opts.unsupported.hasAny()) opts.unsupported else null,
-        .jsx_runtime = opts.jsx_runtime,
-        .jsx_factory = if (std.mem.eql(u8, opts.jsx_factory, "React.createElement")) null else opts.jsx_factory,
-        .jsx_fragment = if (std.mem.eql(u8, opts.jsx_fragment, "React.Fragment")) null else opts.jsx_fragment,
-        .jsx_import_source = if (std.mem.eql(u8, opts.jsx_import_source, "react")) null else opts.jsx_import_source,
-        .runnable = opts.is_serve or opts.dev,
-    };
+    const explicit = opts.explicitFlags();
     const config_source: ?lib.server.watch_config.Source = if (opts.tsconfig_raw == null) .{
         .project = opts.project_path,
         .explicit = explicit,
@@ -438,47 +428,11 @@ fn runCliSession(
             .is_bundle = opts.is_bundle,
             .input_file = opts.input_file,
             .port = opts.serve_port,
-            .bundle = .{
-                .entry_points = &.{},
-                .external = opts.external_list.items,
-                .packages_external = opts.packages_external,
-                .alias = opts.alias_list.items,
-                .external_alias = opts.external_alias_list.items,
-                .fallback = opts.fallback_list.items,
-                .block_list = opts.block_list.items,
-                .conditions = opts.conditions_list.items,
-                .main_fields = opts.main_fields_list.items,
-                .resolve_extensions = opts.resolve_extensions_list.items,
-                .node_paths = opts.node_paths_list.items,
-                .preserve_symlinks = opts.preserve_symlinks,
-                .resolve_symlink_siblings = opts.resolve_symlink_siblings,
-                .disable_hierarchical_lookup = opts.disable_hierarchical_lookup,
-                .loader_overrides = opts.loader_list.items,
-                .asset_names = opts.asset_names,
-                .asset_inline_limit = opts.asset_inline_limit,
-                .define = opts.define_list.items,
-                .inject = opts.inject_list.items,
-                .run_before_main = opts.run_before_main_list.items,
-                .polyfills = opts.polyfill_list.items,
-                .global_identifiers = opts.global_identifier_list.items,
-                .banner_js = opts.banner_js,
-                .footer_js = opts.footer_js,
-                .intro_js = opts.intro_js,
-                .outro_js = opts.outro_js,
-                .drop_labels = opts.drop_labels_list.items,
-                .drop_console = opts.drop_console,
-                .drop_debugger = opts.drop_debugger,
-                .pure = opts.pure_list.items,
-                .ignore_annotations = opts.ignore_annotations,
-                .jsx_side_effects = opts.jsx_side_effects,
-                .keep_names = opts.keep_names,
-                .shim_missing_exports = opts.shim_missing_exports,
-                .flow = opts.flow,
-                .jsx_in_js = opts.jsx_in_js,
-            },
+            .bundle = opts.bundleOptions(),
             .host = opts.serve_host,
             .allowed_hosts = opts.allowed_hosts_list.items,
             .open = opts.serve_open,
+            .quiet = opts.log_level == .silent,
             .proxy = opts.proxy_list.items,
             .cert_path = opts.serve_cert_path,
             .key_path = opts.serve_key_path,
@@ -772,125 +726,12 @@ fn runCliSession(
         else
             null;
         defer if (cli_root) |root| allocator.free(root);
-        const bundle_opts: BundleOptions = .{
-            .entry_points = entries_list.items,
-            .config_inputs = config_inputs.items,
-            .config_warnings = tsconfig.warnings.items,
-            .format = opts.bundle_format,
-            .format_is_default = !opts.bundle_format_explicit,
-            .platform = opts.platform,
-            .external = opts.external_list.items,
-            .mf = opts.mf, // Module Federation (#3318 P1-1). null=비-MF.
-            .minify_whitespace = opts.minify_whitespace,
-            .minify_identifiers = opts.minify_identifiers,
-            .minify_syntax = opts.minify_syntax,
-            .code_splitting = opts.splitting,
-            .define = opts.define_list.items,
-            .experimental_decorators = opts.experimental_decorators orelse false,
-            .emit_decorator_metadata = opts.emit_decorator_metadata,
-            .use_define_for_class_fields = opts.use_define_for_class_fields orelse true,
-            .verbatim_module_syntax = opts.verbatim_module_syntax orelse false,
-            .unsupported = opts.unsupported,
-            // --rn-version 매트릭스를 번들러로 전달 (applyPlatformPreset 가 blunt 프리셋 대신 사용).
-            // spec 에서 직접 재도출 — opts.unsupported 에 의존하지 않아(read-after-write 결합 제거)
-            // 제어흐름 변경에 견고. 동일 pure 함수라 재파싱해도 drift 없음. (parse 시 검증됨 → .?)
-            .rn_version_matrix = if (opts.rn_version) |spec|
-                lib.transformer.TransformOptions.compat.fromReactNativeVersionSpec(spec)
-            else
-                null,
-            .conditions = opts.conditions_list.items,
-            .preserve_symlinks = opts.preserve_symlinks,
-            .resolve_symlink_siblings = opts.resolve_symlink_siblings,
-            .disable_hierarchical_lookup = opts.disable_hierarchical_lookup,
-            .alias = opts.alias_list.items,
-            .external_alias = opts.external_alias_list.items,
-            .ts_paths = resolved_paths.entries,
-            .fallback = opts.fallback_list.items,
-            .manual_chunks = opts.manual_chunks_list.items,
-            .block_list = opts.block_list.items,
-            .public_path = opts.public_path orelse "",
-            .banner_js = opts.banner_js,
-            .footer_js = opts.footer_js,
-            .intro_js = opts.intro_js,
-            .outro_js = opts.outro_js,
-            .global_name = opts.global_name,
-            .globals = opts.globals_list.items,
-            .out_extension_js = opts.out_extension_js,
-            .charset_utf8 = opts.charset_utf8,
-            .ascii_only = opts.ascii_only,
-            .quotes = opts.quote_style,
-            .entry_names = opts.entry_names,
-            .chunk_names = opts.chunk_names,
-            .asset_names = opts.asset_names,
-            .asset_inline_limit = opts.asset_inline_limit,
-            .asset_registry = opts.asset_registry,
-            .loader_overrides = opts.loader_list.items,
-            .metafile = opts.metafile_path != null or opts.analyze,
-            .mangle_report = opts.mangle_report_path != null,
-            .mf_sign_key_path = opts.mf_sign_key_path,
-            .analyze = opts.analyze,
-            .legal_comments = opts.legal_comments,
-            .inject = opts.inject_list.items,
-            .run_before_main = opts.run_before_main_list.items,
-            .polyfills = opts.polyfill_list.items,
-            .global_identifiers = opts.global_identifier_list.items,
-            .keep_names = opts.keep_names,
-            .shim_missing_exports = opts.shim_missing_exports,
-            .max_threads = opts.max_threads,
-            .flow = opts.flow,
-            .jsx_in_js = opts.jsx_in_js,
-            .configurable_exports = opts.configurable_exports or opts.dev, // HMR: export 재정의 필요
-            .strict_execution_order = opts.strict_execution_order,
-            .entry_error_guard = opts.entry_error_guard,
-            .worklet_transform = opts.worklet_transform,
-            .codegen_transform = opts.codegen_transform,
-            .jsx_runtime = opts.jsx_runtime.?,
-            .jsx_factory = opts.jsx_factory,
-            .jsx_fragment = opts.jsx_fragment,
-            .jsx_import_source = opts.jsx_import_source,
-            .resolve_extensions = opts.resolve_extensions_list.items,
-            .main_fields = opts.main_fields_list.items,
-            .sourcemap = .{
-                .enable = opts.sourcemap,
-                .mode = opts.sourcemap_mode,
-                .debug_ids = opts.sourcemap_debug_ids,
-                .function_map = opts.sourcemap_function_map,
-                .source_root = opts.source_root,
-                .sources_content = opts.sources_content,
-                // CLI 빌드는 eager 유지 — lazy 는 NAPI watch 세션 전용 (Issue #1727).
-            },
-            .output_filename = if (opts.output_file) |of| std.fs.path.basename(of) else "bundle.js",
-            .outbase = opts.outbase,
-            .packages_external = opts.packages_external,
-            .ignore_annotations = opts.ignore_annotations,
-            .jsx_side_effects = opts.jsx_side_effects,
-            .drop_labels = opts.drop_labels_list.items,
-            .drop_console = opts.drop_console,
-            .drop_debugger = opts.drop_debugger,
-            .output_exports = opts.output_exports orelse .auto,
-            .pure = opts.pure_list.items,
-            .tsconfig_raw = opts.tsconfig_raw,
-            .node_paths = opts.node_paths_list.items,
-            .line_limit = opts.line_limit,
-            .preserve_modules = opts.preserve_modules,
-            .preserve_modules_root = opts.preserve_modules_root,
-            .inline_dynamic_imports = opts.inline_dynamic_imports,
-            .min_chunk_size = opts.min_chunk_size,
-            .dev_mode = opts.dev,
-            .react_refresh = opts.dev,
-            .root_dir = if (opts.dev or opts.sourcemap) cli_root else null,
-        };
-
-        var initial_opts = bundle_opts;
-
-        // #4438 디스크 캐시 opt-in: CLI(--disk-cache / --cache-dir <path>) 우선, env
-        // (ZNTC_DISK_CACHE) 하위호환. bundler 가 disk_cache_dir 로 내부 store 를 생성/소유하므로
-        // 여기선 경로 문자열만 전달한다(미설정이면 비활성 → 디스크 미접근).
-        if (opts.disk_cache_dir) |dir| {
-            initial_opts.disk_cache_dir = dir;
-        } else if (env_flag.get("ZNTC_DISK_CACHE")) |dir| {
-            if (dir.len > 0) initial_opts.disk_cache_dir = dir;
-        }
+        var initial_opts = opts.bundleOptions();
+        initial_opts.entry_points = entries_list.items;
+        initial_opts.config_inputs = config_inputs.items;
+        initial_opts.config_warnings = tsconfig.warnings.items;
+        initial_opts.ts_paths = resolved_paths.entries;
+        initial_opts.root_dir = if (opts.dev or opts.sourcemap) cli_root else null;
 
         if (watch_config.source) |*source| {
             source.cli_root = cli_root;
@@ -909,7 +750,7 @@ fn runCliSession(
         };
         defer result.deinit(allocator);
 
-        try error_report.write(stderr, &result, opts.log_level, .{});
+        try error_report.write(stderr, &result, opts.log_level, .{ .limit = opts.log_limit });
 
         // CLI exit status includes unresolved imports even when output is usable.
         const fail_after_output = result.hasErrors() and !opts.watch and !opts.is_serve;
@@ -946,6 +787,11 @@ fn runCliSession(
         try usage_cli.printUsage(stdout);
         return;
     };
+    if (opts.extra_inputs.items.len > 0) {
+        try stderr.print("zntc: several files need --bundle, or a folder with --outdir\n", .{});
+        stderr.flush() catch {};
+        std.process.exit(1);
+    }
 
     // useDefineForClassFields: CLI 미지정이면 tsconfig에서 가져옴 (tsconfig 파싱 필요 — 아래 참고)
     // 주의: tsconfig에 useDefineForClassFields가 없고 experimentalDecorators=true이면
@@ -1055,6 +901,18 @@ fn runCliSession(
         defer allocator.free(source);
         transpileFile(allocator, io, file_path, source, opts.output_file, options) catch std.process.exit(1);
     } else {
+        var disk = lib.app.DiskOutput.init(allocator, io, requested_outdir orelse ".");
+        defer disk.deinit();
+        if (requested_outdir != null and opts.output_file == null) {
+            disk.allow_overwrite = options.allow_overwrite;
+            try disk.protectAll(options.config_inputs);
+            opts.output_file = try watch_cli.planTranspileTarget(&disk, file_path, std.fs.path.basename(file_path), options.core.sourcemap);
+            disk.validate() catch |err| {
+                try stderr.print("zntc: invalid output: {}\n", .{err});
+                stderr.flush() catch {};
+                std.process.exit(1);
+            };
+        }
         transpileFile(allocator, io, file_path, null, opts.output_file, options) catch std.process.exit(1);
         if (opts.watch) {
             watch_cli.watchFile(transpileFile, allocator, io, file_path, opts.output_file, opts.watch_delay_ms, options, stderr) catch std.process.exit(1);

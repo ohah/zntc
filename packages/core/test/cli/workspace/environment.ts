@@ -173,6 +173,8 @@ test('workspace app build and dev share JS and %KEY% values and separate file-on
   const args = ['--workspace=my-app', '--env-prefix=CUSTOM_'];
   try {
     writeFileSync(join(root, '.env'), 'CUSTOM_ROOT=parent\nZNTC_TITLE=from-file');
+    // The page names the entries, not the config.
+    writeFileSync(join(app, 'zntc.config.json'), JSON.stringify({ outdir: './dist' }));
     writeFileSync(join(app, '.env'), 'CUSTOM_SHELL=local\nZNTC_SUB=app-html');
     writeFileSync(join(app, '.env.production'), 'CUSTOM_MODE=built');
     writeFileSync(join(app, '.env.development'), 'CUSTOM_MODE=served');

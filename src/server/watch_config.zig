@@ -109,6 +109,8 @@ pub const Source = struct {
     project: ?[]const u8 = null,
     raw: ?[]const u8 = null,
     explicit: merge.ExplicitFlags = .{},
+    /// Win over the environment of an app.
+    define: []const lib.app.env.DefineEntry = &.{},
     extra_inputs: []const []const u8 = &.{},
     // Only the native CLI inherits target and sourceMap from tsconfig.
     cli_defaults: bool = false,
@@ -217,7 +219,7 @@ pub const State = struct {
         else
             &.{};
         try self.trackGeneration(io, &ts, opts, reload_app);
-        if (source.app) |app| opts.define = try app.copyDefines(io, a);
+        if (source.app) |app| opts.define = try lib.app.build.mergeDefines(a, try app.copyDefines(io, a), source.define);
         const flags = merge.merge(&ts, source.explicit);
         flags.apply(opts);
         if (source.cli_defaults) {

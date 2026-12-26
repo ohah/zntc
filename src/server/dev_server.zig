@@ -1263,6 +1263,13 @@ pub const DevServer = struct {
         options.dev_mode = true;
         options.root_dir = self.root_path;
         options.react_refresh = true;
+        // The page loads one ES module, `/bundle.js`.
+        options.format = .esm;
+        options.code_splitting = false;
+        options.preserve_modules = false;
+        options.metafile = false;
+        options.analyze = false;
+        options.output_filename = "bundle.js";
         options.plugins = self.plugins;
         options.define = self.define;
         options.loader_overrides = self.loader_overrides;

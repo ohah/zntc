@@ -57,25 +57,8 @@ const JsOutput = struct {
     }
 };
 
-pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) c.napi_value {
-    var js_result: c.napi_value = undefined;
-    if (c.napi_create_object(env, &js_result) != c.napi_ok) return null;
-
-    // Logging controls diagnostic visibility, never publication authority.
-    var js_has_errors: c.napi_value = undefined;
-    _ = c.napi_get_boolean(env, result.hasErrors(), &js_has_errors);
-    _ = c.napi_set_named_property(env, js_result, "hasErrors", js_has_errors);
-
-    var blocked: c.napi_value = undefined;
-    if (c.napi_get_boolean(env, bundler_mod.publication.hasBlockingError(result), &blocked) != c.napi_ok) return null;
-    if (c.napi_set_named_property(env, js_result, "hasBlockingErrors", blocked) != c.napi_ok) return null;
-
-    var js_outputs: c.napi_value = undefined;
-    if (c.napi_create_array(env, &js_outputs) != c.napi_ok) return null;
-    var sink = JsOutput{ .env = env, .files = js_outputs };
-    _ = bundler_mod.publication.publish(common.nativeAlloc(), result, .{}, &sink) catch return null;
-    if (c.napi_set_named_property(env, js_result, "outputFiles", js_outputs) != c.napi_ok) return null;
-
+/// `errors`, `warnings` and `metafile`: what a build says about itself.
+pub fn setReports(env: c.napi_env, js_result: c.napi_value, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) void {
     var js_errors: c.napi_value = undefined;
     _ = c.napi_create_array(env, &js_errors);
     var js_warnings: c.napi_value = undefined;
@@ -144,6 +127,28 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
         _ = c.napi_create_string_utf8(env, mf.ptr, mf.len, &js_mf);
         _ = c.napi_set_named_property(env, js_result, "metafile", js_mf);
     }
+}
+
+pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) c.napi_value {
+    var js_result: c.napi_value = undefined;
+    if (c.napi_create_object(env, &js_result) != c.napi_ok) return null;
+
+    // Logging controls diagnostic visibility, never publication authority.
+    var js_has_errors: c.napi_value = undefined;
+    _ = c.napi_get_boolean(env, result.hasErrors(), &js_has_errors);
+    _ = c.napi_set_named_property(env, js_result, "hasErrors", js_has_errors);
+
+    var blocked: c.napi_value = undefined;
+    if (c.napi_get_boolean(env, bundler_mod.publication.hasBlockingError(result), &blocked) != c.napi_ok) return null;
+    if (c.napi_set_named_property(env, js_result, "hasBlockingErrors", blocked) != c.napi_ok) return null;
+
+    var js_outputs: c.napi_value = undefined;
+    if (c.napi_create_array(env, &js_outputs) != c.napi_ok) return null;
+    var sink = JsOutput{ .env = env, .files = js_outputs };
+    _ = bundler_mod.publication.publish(common.nativeAlloc(), result, .{}, &sink) catch return null;
+    if (c.napi_set_named_property(env, js_result, "outputFiles", js_outputs) != c.napi_ok) return null;
+
+    setReports(env, js_result, result, log_opts);
 
     if (result.module_dev_codes) |codes| {
         // NOTE(durability): one-shot build() 는 compiled_cache 를 주입하지 않으므로 emit 의

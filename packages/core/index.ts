@@ -18,6 +18,7 @@ import { createRequire } from 'module';
 import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 import { join, dirname, resolve, isAbsolute, relative, sep } from 'path';
 import { fileURLToPath } from 'url';
+import { type NotForPage, refusedPageOptions } from './src/page-options.ts';
 import { PLATFORMS, formatSupportedPlatforms, subPackageName } from './src/platforms.ts';
 
 export type { Target, Platform, TranspileOptions, TranspileResult } from '../shared/index';
@@ -444,6 +445,8 @@ export function envToDefine(
 export { describeError, eventErrors, formatError, formatErrors } from './src/build-errors.ts';
 export type { BuildErrorLike, BuildOutcomeLike, ErrorPlace } from './src/build-errors.ts';
 export { isPrivatePath } from './src/private-path.ts';
+export { DEVELOPMENT_OPTIONS } from './src/page-options.ts';
+export { refusedPageOptions };
 export { KNOWN_CONFIG_KEYS, suggestKey, warnUnknownKeys } from './src/typo-suggest.ts';
 export {
   defineWorkspace,
@@ -1924,16 +1927,19 @@ export interface BuildResult {
 }
 
 /**
- * Options for building a Vite-style browser application from an HTML entry.
+ * Options for building a Vite-style browser application from an HTML entry: those of a bundle, apart
+ * from what the page decides itself.
  */
-export interface AppBuildOptions {
-  /** Permit intentional replacement of input files. */
-  allowOverwrite?: boolean;
+export interface AppBuildOptions extends Omit<BuildOptionsCommon, NotForPage> {
+  /** ES downlevel target. */
+  target?: BuildTarget;
+  /** browserslist query (string or string[]). Takes precedence over target when set. */
+  browserslist?: string | string[];
   /** Remove prior output only after validating every destination. */
   clean?: boolean;
   /** Application root directory used to resolve index.html, public/, and env files. */
   root?: string;
-  /** Output directory for the production app build. Defaults to "dist". */
+  /** Output directory, below `root`. Defaults to "dist". */
   outdir?: string;
   /** HTML entry file to scan for module scripts, stylesheets, and static assets. */
   entryHtml?: string;
@@ -1949,13 +1955,6 @@ export interface AppBuildOptions {
   envPrefixes?: string[];
   /** @internal Effective root and package values captured by the CLI before config execution. */
   _envValues?: Record<string, string> | undefined;
-  /** Additional compile-time defines merged into the underlying bundle build. */
-  define?: Record<string, string>;
-  /**
-   * Import path aliases for the underlying bundle build (`BuildOptions.alias` 와 같은 의미).
-   * Object / Array 두 형태 모두 지원한다 (#4649).
-   */
-  alias?: Record<string, string> | Array<{ find: string | RegExp; replacement: string }>;
   /**
    * @internal Receives the stylesheets from outside the application that nobody has prepared.
    * Nothing is written while there are any.
@@ -1963,44 +1962,7 @@ export interface AppBuildOptions {
   _unpreparedStyles?: string[] | undefined;
   /** @internal Whether plain CSS from outside the application has to be prepared as well. */
   _usesPostcss?: boolean | undefined;
-  /** Minify emitted JavaScript and CSS when supported by the underlying builder. */
-  minify?: boolean;
-  /** Emit sourcemaps for bundled application assets. */
-  sourcemap?: boolean;
-  /** Enable code splitting for the application bundle. */
-  splitting?: boolean;
-  /** JSX runtime: "automatic" / "automatic-dev" / "classic" / "preserve". */
-  jsx?: 'classic' | 'automatic' | 'automatic-dev' | 'preserve';
-  /** JSX import source for the automatic runtime (e.g. "react", "@emotion/react"). */
-  jsxImportSource?: string;
-  /** Classic-runtime JSX factory (e.g. "React.createElement", "h"). */
-  jsxFactory?: string;
-  /** Classic-runtime JSX fragment (e.g. "React.Fragment"). */
-  jsxFragment?: string;
-  /** Same meaning as in BuildOptions. An unset field takes its tsconfig value. */
-  experimentalDecorators?: boolean;
-  emitDecoratorMetadata?: boolean;
-  useDefineForClassFields?: boolean;
   verbatimModuleSyntax?: boolean;
-  /**
-   * tsconfig.json file or the directory holding it. Defaults to the nearest one
-   * at or above the entry script, as in `zntc dev`.
-   */
-  tsconfigPath?: string;
-  /** Inline tsconfig JSON string. No tsconfig file is read when it is set. */
-  tsconfigRaw?: string;
-  /**
-   * Per-library 1st-party transform (`@next/swc` `compiler`-compatible
-   * surface). Same meaning as in BuildOptions — both bundle / app builds use
-   * the same option representation.
-   */
-  compiler?: CompilerOptions;
-  /**
-   * Rollup-compatible JS plugins. Same `resolveId`/`load`/`transform` hooks as
-   * `BuildOptions.plugins` — app build pipeline 도 같은 dispatcher 를 받는다
-   * (#2538 4-4 PR-1).
-   */
-  plugins?: ZntcPlugin[];
 }
 
 /**
@@ -3077,51 +3039,8 @@ function prepareNapiOptions(options: BuildOptions): {
     }
     delete napiOptions.target;
   }
-  // compiler.styledComponents / compiler.emotion → flat NAPI fields.
-  // boolean 또는 객체 (세밀 제어 옵션). 현재 인식 객체 옵션: ssr.
   delete napiOptions.compiler;
-  const sc = options.compiler?.styledComponents;
-  if (sc !== undefined && sc !== false) {
-    napiOptions.styledComponents = true;
-    if (typeof sc === 'object') {
-      if (sc.ssr === false) napiOptions.styledComponentsSsr = false;
-      if (sc.minify === true) napiOptions.styledComponentsMinify = true;
-      if (sc.fileName === false) napiOptions.styledComponentsFileName = false;
-      if (sc.pure === true) napiOptions.styledComponentsPure = true;
-      if (typeof sc.namespace === 'string' && sc.namespace.length > 0) {
-        napiOptions.styledComponentsNamespace = sc.namespace;
-      }
-      if (Array.isArray(sc.meaninglessFileNames)) {
-        napiOptions.styledComponentsMeaninglessFileNames = sc.meaninglessFileNames;
-      }
-      if (Array.isArray(sc.topLevelImportPaths)) {
-        napiOptions.styledComponentsTopLevelImportPaths = sc.topLevelImportPaths;
-      }
-      if (sc.cssProp === true) napiOptions.styledComponentsCssProp = true;
-    }
-  }
-  const em = options.compiler?.emotion;
-  if (em !== undefined && em !== false) {
-    napiOptions.emotion = true;
-    if (typeof em === 'object') {
-      // autoLabel: string ("never"|"always"|"dev-only") 또는 boolean (legacy false=never).
-      // 누락 시 NAPI 측 default `.always`.
-      if (em.autoLabel === false) {
-        napiOptions.emotionAutoLabel = 'never';
-      } else if (em.autoLabel === true) {
-        napiOptions.emotionAutoLabel = 'always';
-      } else if (typeof em.autoLabel === 'string') {
-        napiOptions.emotionAutoLabel = em.autoLabel;
-      }
-      if (em.sourceMap === true) napiOptions.emotionSourceMap = true;
-      if (typeof em.labelFormat === 'string' && em.labelFormat.length > 0) {
-        napiOptions.emotionLabelFormat = em.labelFormat;
-      }
-      const extras = collectEmotionImportMapExtras(em.importMap);
-      if (extras.css.length > 0) napiOptions.emotionExtraCssSources = extras.css;
-      if (extras.styled.length > 0) napiOptions.emotionExtraStyledSources = extras.styled;
-    }
-  }
+  Object.assign(napiOptions, buildCompilerNapiFields(options.compiler));
   const runtimePolyfills = applyRuntimePolyfillsToNapiOptions(napiOptions, {
     entryPoints: options.entryPoints,
     platform: options.platform,
@@ -3609,26 +3528,24 @@ export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   const n = diskNative();
   validateTsConfigRaw(options.tsconfigRaw);
 
-  // plugins 는 JS-only — napi 로 spread 시 closure marshalling 비용/타입 mismatch
-  // 잠재. 명시 strip (prepareNapiOptions 와 동일 정책).
-  const { publicDir, compiler, plugins: _plugins, ...rest } = options;
-  void _plugins;
-  // JS plugin dispatcher — bundle pipeline 의 `buildSync` 와 동일 패턴.
-  // resolveDispatcher 가 옵션의 plugins 를 native 가 호출할 sync dispatcher 로
-  // wrap. 미지정 시 plugin 없는 build (#2538 4-4 PR-1).
-  const dispatcher = resolveDispatcher(options as unknown as BuildOptions, 'sync');
-  const napiOptions: Record<string, unknown> = {
+  const { publicDir, ...rest } = options;
+  const refused = refusedPageOptions(rest);
+  if (refused.length > 0) throw new Error(refused.join('\n'));
+  // JS plugin dispatcher — bundle pipeline 의 `buildSync` 와 동일 패턴 (#2538 4-4 PR-1).
+  const dispatcher = resolveDispatcher(rest as BuildOptions, 'sync');
+  // Everything that the bundler knows is prepared as for a bundle. Core-js is looked up next to the page.
+  const page = join(resolve(options.root ?? '.'), options.entryHtml ?? 'index.html');
+  const { napiOptions } = prepareNapiOptions({
     ...rest,
-    ...appEnvironment(options),
     define: withDefaultAppBuildDefines(options),
-    ...(publicDir === false
-      ? { disablePublicDir: true }
-      : publicDir !== undefined
-        ? { publicDir }
-        : {}),
-    // compiler.* → flat NAPI fields. `prepareNapiOptions` 와 동일 변환을 한 곳에서.
-    ...buildCompilerNapiFields(compiler),
-  };
+    entryPoints: [page],
+  } as BuildOptions);
+  Object.assign(napiOptions, appEnvironment(options), {
+    // The scripts of the page are the entries.
+    entryPoints: [],
+    outdir: options.outdir,
+    ...(publicDir === false ? { disablePublicDir: true } : { publicDir }),
+  });
   if (dispatcher) napiOptions._pluginDispatcherSync = dispatcher;
   // buildSync 와 동일한 lifecycle 후처리: native 호출 후 takeLifecycleFailures /
   // takePluginWarnings 동기화 + closeBundle 발화 (NapiPluginAdapter.closeBundle 는
@@ -3644,9 +3561,8 @@ export function buildAppSync(options: AppBuildOptions = {}): BuildResult {
   return result;
 }
 
-/// `compiler.styledComponents` / `compiler.emotion` (boolean / 객체 form) 를 평면 NAPI
-/// 필드로 변환. `prepareNapiOptions` (buildSync) 와 `buildAppSync` 양쪽이 공유.
-function buildCompilerNapiFields(compiler: AppBuildOptions['compiler']): Record<string, unknown> {
+/// `compiler.styledComponents` / `compiler.emotion` (boolean / 객체 form) 를 평면 NAPI 필드로 변환.
+function buildCompilerNapiFields(compiler: BuildOptions['compiler']): Record<string, unknown> {
   const out: Record<string, unknown> = {};
 
   const sc = compiler?.styledComponents;

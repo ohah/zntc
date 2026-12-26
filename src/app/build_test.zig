@@ -3,6 +3,12 @@
 const std = @import("std");
 const build = @import("build.zig");
 
+const one_script = blk: {
+    var options = build.default_bundle;
+    options.code_splitting = false;
+    break :blk options;
+};
+
 /// A script or sheet of a build, found by its name without the hash.
 const Built = struct {
     arena: std.heap.ArenaAllocator,
@@ -196,7 +202,7 @@ test "app build does not collide when bundler emits CSS that HTML also reference
         .root = root,
         .base = "/",
         .public_dir = null,
-        .splitting = false,
+        .bundle = one_script,
     });
 
     const html_path = try std.fs.path.join(std.testing.allocator, &.{ root, "dist", "index.html" });
@@ -260,7 +266,7 @@ test "app build takes paths and JSX from the tsconfig closest to the entry" {
     defer allocator.free(root);
 
     // First the app's own tsconfig, then a closer one, then an option of the build.
-    var options: build.AppBuildOptions = .{ .root = root, .public_dir = null, .splitting = false, .clean = true };
+    var options: build.AppBuildOptions = .{ .root = root, .public_dir = null, .bundle = one_script, .clean = true };
     for ([_][]const u8{ "h(\"b\"", "near(\"b\"", "own(\"b\"" }, 0..) |expected, round| {
         if (round == 1) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/tsconfig.json", .data = "{\"extends\":\"../tsconfig.json\",\"compilerOptions\":{\"jsxFactory\":\"near\"}}" });
         if (round == 2) options.explicit.jsx_factory = "own";
@@ -270,6 +276,42 @@ test "app build takes paths and JSX from the tsconfig closest to the entry" {
         try std.testing.expect(std.mem.indexOf(u8, js.text, "FROM_PATHS") != null);
         try std.testing.expect(std.mem.indexOf(u8, js.text, expected) != null);
     }
+}
+
+test "app build hands the options of a bundle on, apart from what the page decides" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "index.html", "<link rel=\"stylesheet\" href=\"/css/page.css\"><script type=\"module\" src=\"/main.js\"></script>" },
+        .{ "css/page.css", ".page{color:red}" },
+        .{ "main.js", "import { dep } from 'dep'; debugger; console.log(window.a?.b, dep);" },
+    };
+    try tmp.dir.createDirPath(t.io, "css");
+    for (files) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+
+    var options = build.default_bundle;
+    options.format = .cjs;
+    options.platform = .node;
+    options.unsupported = @import("../transformer/compat.zig").fromESTarget(.es2015);
+    options.external = &.{"dep"};
+    options.drop_debugger = true;
+    options.entry_names = "E-[name]";
+    options.css_names = "S/[name]";
+    _ = try build.buildApp(t.allocator, t.io, .{ .root = root, .public_dir = null, .bundle = options });
+
+    const js = try tmp.dir.readFileAlloc(t.io, "dist/E-main.js", t.allocator, .limited(1024 * 1024));
+    defer t.allocator.free(js);
+    try t.expect(std.mem.indexOf(u8, js, "?.") == null);
+    try t.expect(std.mem.indexOf(u8, js, "debugger") == null);
+    try t.expect(std.mem.indexOf(u8, js, "from\"dep\"") != null or std.mem.indexOf(u8, js, "from \"dep\"") != null);
+    try t.expect(std.mem.indexOf(u8, js, "require(") == null);
+    const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", t.allocator, .limited(4096));
+    defer t.allocator.free(html);
+    try t.expect(std.mem.indexOf(u8, html, "src=\"/E-main.js\"") != null);
+    try t.expect(std.mem.indexOf(u8, html, "href=\"/S/css/page.css\"") != null);
 }
 
 test "app environment uses one declared-key shell snapshot for HTML and JavaScript" {
@@ -299,7 +341,7 @@ test "app environment uses one declared-key shell snapshot for HTML and JavaScri
         .env_dir = dir,
         .env_prefixes = &.{"CUSTOM_"},
         .shell = env.shellFromMap(&shell),
-        .splitting = false,
+        .bundle = one_script,
     });
     const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", a, .limited(4096));
     defer a.free(html);
@@ -340,7 +382,7 @@ test "app environment borrows resolved values, including empty maps, without a s
     try t.expect(std.mem.indexOf(u8, initial, "%VITE_TITLE%:development") != null);
     try map.put(a, "VITE_TITLE", "from-workspace");
     try map.put(a, "MODE", "custom-mode");
-    _ = try build.buildApp(a, t.io, .{ .root = root, .shell = shell, .env_values = &map, .splitting = false });
+    _ = try build.buildApp(a, t.io, .{ .root = root, .shell = shell, .env_values = &map, .bundle = one_script });
     var ready = try build.prepareDev(a, t.io, .{ .root = root, .shell = shell, .env_values = &map });
     defer ready.deinit(a);
     map.clearRetainingCapacity();

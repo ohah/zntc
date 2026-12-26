@@ -194,6 +194,7 @@ pub const ConfigOptionsDto = struct {
     assetInlineLimit: ?u32 = null,
     chunkNames: ?[]const u8 = null,
     entryNames: ?[]const u8 = null,
+    cssNames: ?[]const u8 = null,
     preserveModules: ?bool = null,
     preserveModulesRoot: ?[]const u8 = null,
     inlineDynamicImports: ?bool = null,

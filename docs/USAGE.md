@@ -50,7 +50,15 @@ HTML이나 HTML이 거는 CSS에 적은 이미지는 `logo.png`처럼 원래 이
 >
 > `zntc <파일>` (한 파일 변환) / `zntc bundle <진입 파일>` (라이브러리 번들) 은 web 불필요.
 
-지원 옵션:
+**번들 옵션은 모두 쓸 수 있다.** `--target`, `--browserslist`, `--external`, `--loader`, `--drop`, `--conditions`, `--inject` 등
+`zntc bundle`이 받는 옵션을 `zntc build`와 `zntc dev`도 플래그와 설정 파일로 받는다. 페이지가 스스로 정하는 것은 오류로 거절한다:
+`entryPoints`(HTML에 적은 스크립트가 진입점이다), `format`·`outputExports`·`globalName`·`globals`(ES 모듈이다), `platform`·`rnVersion`
+(브라우저에서 돈다), `outfile`·`output`·`preserveModules`(`--outdir`만 고를 수 있다), `scopeHoist: false`.
+
+설정 파일은 두 명령이 함께 읽으므로, 한쪽에만 뜻이 있는 설정은 다른 쪽에서 조용히 넘어간다. 예를 들어 `entryNames`와 `metafile`은
+`zntc build`에만, `server`는 `zntc dev`에만 쓰인다. 플래그로 주면 그 명령에 효과가 없다는 오류가 난다. `zntc dev`는 소스맵을 항상 제공한다.
+
+앱에만 있는 옵션:
 
 - `--entry-html <file>` — 기본 `index.html`
 - `--public-dir <dir|false>` — 기본 `public`
@@ -59,10 +67,10 @@ HTML이나 HTML이 거는 CSS에 적은 이미지는 `logo.png`처럼 원래 이
   않고, 브라우저가 그 청크를 실제로 요청할 때 그 모듈만 컴파일해 응답한다. 진입하지 않은 라우트는
   파싱조차 안 하므로 라우트가 많은 앱일수록 cold-start 가 빨라진다. 파일을 편집해도 미요청 청크는
   계속 lazy 로 유지된다. (dev 전용 — 프로덕션 `zntc build` 는 모든 청크를 정적으로 출력.)
-- `--loader:.ext=type`, `--asset-names <pattern>`, `--asset-inline-limit <bytes>` — 자산 옵션.
-  `zntc --bundle` 과 같은 vocab 이다 (#4466 이전엔 app 모드가 `--loader` 를 `unknown option` 으로
-  거부해 CSS/JS 가 참조하는 자산을 제어할 방법이 없었다). 이미지/폰트/미디어 확장자는 기본
+- `--loader:.ext=type`, `--asset-names=<pattern>`, `--asset-inline-limit=<bytes>` — 자산 옵션. 이미지/폰트/미디어 확장자는 기본
   `file` 로더가 붙으므로 보통은 무설정으로 동작한다 — 아래 [Asset / RN](#asset--rn) 참고.
+- `--entry-names`, `--chunk-names`, `--css-names` — 기본은 `[name]-[hash]`이다. `[hash]`를 빼면 브라우저가 옛 파일을 계속 쓸 수 있다.
+  HTML이 거는 시트는 패턴에 `[dir]`이 없어도 폴더를 유지한다.
 - `--mode`, `--env-prefix`, `--env-dir`, `--outdir`, `--port`, `--host`, `--proxy`, `--certfile`, `--keyfile`
 - `--allowed-hosts <hosts>` — 개발 서버가 추가로 응답할 호스트. 아래 [접근 제한](#dev-server-접근-제한) 참고
 - `--jsx`, `--jsx-dev`, `--jsx-import-source`, `--jsx-factory`, `--jsx-fragment` — JSX runtime. 미지정 시
@@ -166,11 +174,8 @@ CLI 실행 시 cwd에 `zntc.config.json`이 있으면 자동으로 로드되어 
 스키마는 `zig build schema`로 생성되는 `transpile-options.schema.json`과 일치하며,
 `"$schema": "./transpile-options.schema.json"` 선언으로 VSCode 등에서 자동완성된다.
 
-매핑되는 필드: `target`, `sourcemap`, `minify`, `jsx*`, `platform`, `format`, `quotes`,
-`drop*`, `dropLabels`, `flow`, `experimentalDecorators`, `emitDecoratorMetadata`,
-`minifyWhitespace/Identifiers/Syntax`, `sourcemapDebugIds`, `sourcesContent`, `sourceRoot`,
-`allowOverwrite` 등.
-번들러 전용 필드(`external`, `alias` 등)는 **미처리** — CLI 또는 JS 빌드 API에서 지정.
+읽는 필드는 [CONFIG.md의 표](./CONFIG.md#옵션별-source-매핑)에 있다. 네이티브 실행 파일(`zig-out/bin/zntc`)은 그중 플래그가 있는 것을 읽는다.
+`define`, `alias`, `loader`는 객체로 쓴다. 플러그인처럼 읽지 않는 필드는 이름을 적어 경고한다.
 
 `outfile` 또는 `outdir` 계산 결과가 입력 파일과 같으면 기본적으로 에러가 난다.
 정말 제자리 덮어쓰기가 필요한 경우에만 `--allow-overwrite` 또는

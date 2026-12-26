@@ -1343,10 +1343,13 @@ pub fn napiWatch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     }
 
     // 옵션 파싱
-    var opts = options_mod.parseOptions(env, argv[0], &async_data.owned_strings, &async_data.owned_string_arrays, &async_data.config_source) orelse {
+    var project: watch_config.Source = .{};
+    var opts = options_mod.parseOptions(env, argv[0], &async_data.owned_strings, &async_data.owned_string_arrays, &project) orelse {
         async_data.unref();
         return throwError(env, "invalid watch options");
     };
+    // Inline JSON is no file that could change.
+    if (project.raw == null) async_data.config_source = project;
     // typed slices 를 정리 대상으로 즉시 등록 — 이후 에러 경로의 unref→deinit 가 해제.
     async_data.options = opts;
     async_data.options_set = true;

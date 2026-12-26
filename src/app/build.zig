@@ -36,14 +36,6 @@ pub const AppBuildOptions = struct {
     /// A caller that already resolved its workspace environment lends that
     /// exact snapshot to HTML and JS. An empty snapshot is authoritative.
     env_values: ?*const app_env.EnvMap = null,
-    define: []const DefineEntry = &.{},
-    /// import 경로 별칭 (#4649). `zntc.config` 의 `alias` 가 app 파이프라인까지
-    /// 내려오도록 — 예전엔 이 필드가 없어 config 의 alias 가 조용히 사라졌다.
-    alias: []const bundler_types.AliasEntry = &.{},
-    minify: bool = false,
-    sourcemap: bool = false,
-    splitting: bool = true,
-    source_copy: bundler_types.SourceCopy = .{},
     /// A tsconfig file or its folder. Without one the nearest to the entry
     /// applies, which is what the development server uses as well.
     tsconfig_path: ?[]const u8 = null,
@@ -51,54 +43,33 @@ pub const AppBuildOptions = struct {
     tsconfig_raw: ?[]const u8 = null,
     /// Compiler settings the caller was given. They win over the tsconfig.
     explicit: tsconfig_merge.ExplicitFlags = .{},
-    /// styled-components 1st-party transform 활성화 (compiler.styledComponents).
-    styled_components: bool = false,
-    /// styled-components.ssr 옵션 — false 면 componentId 생략.
-    styled_components_ssr: bool = true,
-    /// styled-components.minify 옵션 — CSS template whitespace collapse.
-    styled_components_minify: bool = false,
-    /// styled-components.fileName 옵션 — displayName 에 `<basename>__` prefix.
-    styled_components_file_name: bool = true,
-    /// styled-components.pure 옵션 — `/* @__PURE__ */` annotation (tree-shaking).
-    styled_components_pure: bool = false,
-    /// styled-components.namespace 옵션 — componentId 에 `<namespace>__` prefix.
-    styled_components_namespace: []const u8 = "",
-    /// styled-components.meaninglessFileNames 옵션 — basename fallback list (default `["index"]`).
-    styled_components_meaningless_file_names: []const []const u8 = &.{"index"},
-    /// styled-components.topLevelImportPaths 옵션 — vendored fork import source list.
-    styled_components_top_level_import_paths: []const []const u8 = &.{},
-    /// styled-components.cssProp 옵션 — `<div css={...}>` JSX prop 을 styled component
-    /// 로 extract. transform 구현은 후속 PR — 현재는 옵션 surface 만.
-    styled_components_css_prop: bool = false,
-    /// emotion 1st-party transform (compiler.emotion).
-    emotion: bool = false,
-    /// emotion.autoLabel 모드 — `.never` / `.always` (default) / `.dev_only`.
-    emotion_auto_label: @import("../transformer/transformer.zig").AutoLabelMode = .always,
-    /// emotion.sourceMap 옵션 — true 면 css 템플릿 끝에 inline sourceMap 주석을 append.
-    emotion_source_map: bool = false,
-    /// emotion.labelFormat 옵션 — label 포맷 템플릿.
-    emotion_label_format: []const u8 = "",
-    /// emotion.importMap re-export 케이스 단순화 — vendored emotion css source.
-    emotion_extra_css_sources: []const []const u8 = &.{},
-    /// emotion.importMap re-export 케이스 단순화 — vendored emotion styled source.
-    emotion_extra_styled_sources: []const []const u8 = &.{},
-    /// 확장자별 로더 오버라이드 (--loader:.ttf=file). 앱 빌더도 번들러와 동일한
-    /// loader vocab 을 받는다 — 예전엔 `zntc build` 가 --loader 를 아예 거부해
-    /// CSS/JS 가 참조하는 자산을 제어할 방법이 없었다 (#4466).
-    loader_overrides: []const bundler_types.LoaderOverride = &.{},
-    /// 에셋 파일명 패턴 (--asset-names).
-    asset_names: []const u8 = "[name]-[hash]",
-    /// 이 크기(byte) 이하의 asset 은 data URL 로 인라인 (--asset-inline-limit).
-    /// 0 = 인라인 끔. 기본 4096 (#4466).
-    asset_inline_limit: u32 = bundler_types.default_asset_inline_limit,
-    /// JS plugin dispatcher 들 — `napiBuildAppSync` 의 `_pluginDispatcherSync` 를
-    /// 통해 전달. 비어 있으면 plugin 없는 build. bundle pipeline 의 Bundler.init 에
-    /// 그대로 전달 (#2538 4-4 PR-1).
-    plugins: []const Plugin = &.{},
+    /// Every option of the bundler. `buildApp` only replaces what the page decides itself, so an
+    /// option that the bundler learns works for pages, too.
+    bundle: BundleOptions = default_bundle,
     /// Receives the errors behind `error.BundleFailed`.
     failure: ?*std.Io.Writer = null,
+    /// Sees what the bundler has to say about a build without errors, before anything is written.
+    inspector: ?Inspector = null,
     /// Set by a host that prepares stylesheets. Nothing is written when some are missing.
     unprepared: ?*UnpreparedStyles = null,
+};
+
+pub const Inspector = struct {
+    context: *anyopaque,
+    call: *const fn (context: *anyopaque, result: *const bundler_mod.BundleResult) anyerror!void,
+};
+
+/// Everything that the page loads has a hash in its name: a browser may keep such a file for ever, and an
+/// old style sheet never meets a new script.
+const hashed_names = "[name]-[hash]";
+
+/// What a page has unless somebody asks for something else.
+pub const default_bundle: BundleOptions = .{
+    .entry_points = &.{},
+    .code_splitting = true,
+    .entry_names = hashed_names,
+    .chunk_names = hashed_names,
+    .css_names = hashed_names,
 };
 
 /// Stylesheets from outside the application that a build has reached, but that the host has not
@@ -380,7 +351,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
 
     const env_defines = try app_env.envToDefine(allocator, env_map, opts.mode, base);
     defer app_env.freeDefines(allocator, env_defines);
-    const merged_defines = try mergeDefines(allocator, env_defines, opts.define);
+    const merged_defines = try mergeDefines(allocator, env_defines, opts.bundle.define);
     defer allocator.free(merged_defines);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -388,48 +359,17 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     const project = try Project.load(arena.allocator(), io, opts, entry_points[0]);
     try disk.protectAll(project.inputs);
 
-    var bundle_options: BundleOptions = .{
-        .entry_points = entry_points,
-        .format = .esm,
-        .platform = .browser,
-        .define = merged_defines,
-        .alias = opts.alias,
-        .ts_paths = project.paths,
-        .source_copy = opts.source_copy,
-        .minify_whitespace = opts.minify,
-        .minify_identifiers = opts.minify,
-        .minify_syntax = opts.minify,
-        .code_splitting = opts.splitting,
-        .sourcemap = .{ .enable = opts.sourcemap },
-        .public_path = base,
-        // Everything that the page loads has a hash in its name: a browser may keep such a file for ever,
-        // and an old style sheet never meets a new script.
-        .entry_names = hashed_names,
-        .chunk_names = hashed_names,
-        .css_names = hashed_names,
-        .page_links_css = true,
-        .asset_names = opts.asset_names,
-        .asset_inline_limit = opts.asset_inline_limit,
-        .loader_overrides = opts.loader_overrides,
-        .output_filename = try SingleScript.nameWithoutHash(arena.allocator(), entry_points[0]),
-        .root_dir = root,
-        .styled_components = opts.styled_components,
-        .styled_components_ssr = opts.styled_components_ssr,
-        .styled_components_minify = opts.styled_components_minify,
-        .styled_components_file_name = opts.styled_components_file_name,
-        .styled_components_pure = opts.styled_components_pure,
-        .styled_components_namespace = opts.styled_components_namespace,
-        .styled_components_meaningless_file_names = opts.styled_components_meaningless_file_names,
-        .styled_components_top_level_import_paths = opts.styled_components_top_level_import_paths,
-        .styled_components_css_prop = opts.styled_components_css_prop,
-        .emotion = opts.emotion,
-        .emotion_auto_label = opts.emotion_auto_label,
-        .emotion_source_map = opts.emotion_source_map,
-        .emotion_label_format = opts.emotion_label_format,
-        .emotion_extra_css_sources = opts.emotion_extra_css_sources,
-        .emotion_extra_styled_sources = opts.emotion_extra_styled_sources,
-        .plugins = opts.plugins,
-    };
+    var bundle_options = opts.bundle;
+    // What the page decides.
+    bundle_options.entry_points = entry_points;
+    bundle_options.format = .esm;
+    bundle_options.platform = .browser;
+    bundle_options.define = merged_defines;
+    bundle_options.ts_paths = project.paths;
+    bundle_options.public_path = base;
+    bundle_options.page_links_css = true;
+    bundle_options.output_filename = try SingleScript.nameWithoutHash(arena.allocator(), root, entry_points[0], &opts.bundle);
+    bundle_options.root_dir = root;
     project.flags.apply(&bundle_options);
     var bundler = Bundler.init(allocator, bundle_options);
     defer bundler.deinit();
@@ -438,13 +378,14 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     defer result.deinit(allocator);
     if (opts.unprepared) |styles| {
         try styles.addBundled(root, &result);
-        try styles.addLinked(io, root, opts.source_copy, html_dir, html_entry.stylesheets.items);
+        try styles.addLinked(io, root, opts.bundle.source_copy, html_dir, html_entry.stylesheets.items);
         if (styles.paths.items.len > 0) return 0;
     }
     if (result.hasErrors()) {
         if (opts.failure) |w| try bundler_mod.report.write(w, &result, .@"error", .{ .place_below = true });
         return error.BundleFailed;
     }
+    if (opts.inspector) |inspector| try inspector.call(inspector.context, &result);
 
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     defer reserved.deinit(allocator);
@@ -522,9 +463,10 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .allocator = allocator,
         .io = io,
         .root = root,
-        .source_copy = opts.source_copy,
+        .source_copy = opts.bundle.source_copy,
         .html_dir = html_dir,
         .base = base,
+        .css_names = opts.bundle.css_names,
         .disk = &disk,
         .reserved = &reserved,
         .reserved_keys = &reserved_keys,
@@ -537,7 +479,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     try edits.repeat(html_entry.values.items);
     var html = try edits.render(env_map, opts.mode, base);
     defer allocator.free(html);
-    if (opts.splitting) {
+    if (opts.bundle.code_splitting) {
         if (result.outputs) |outs| {
             const next = try injectModulePreloads(allocator, html, outs, entry_points.len, base);
             allocator.free(html);
@@ -715,6 +657,7 @@ const PageAssets = struct {
     base: []const u8,
     disk: *DiskOutput,
     dev: bool = false,
+    css_names: []const u8 = hashed_names,
     public_dir: ?[]const u8,
     reserved: *std.StringHashMapUnmanaged(void),
     reserved_keys: *std.ArrayList([]const u8),
@@ -752,7 +695,7 @@ const PageAssets = struct {
                     const contents = try self.stylesheet(style_path, rel);
                     defer allocator.free(contents);
                     // The development server finds a sheet by its name.
-                    const output = if (self.dev) try allocator.dupe(u8, rel) else try hashedName(allocator, rel, contents);
+                    const output = if (self.dev) try allocator.dupe(u8, rel) else try self.sheetName(rel, contents);
                     errdefer allocator.free(output);
                     // A script can import the same sheet.
                     if (!self.reserved.contains(output)) {
@@ -775,6 +718,32 @@ const PageAssets = struct {
                 try edits.replaceUrl(href, self.base, name_of_sheet, href_parts.suffix);
             }
         }
+    }
+
+    /// The name of a linked stylesheet. It keeps its folder, also where the pattern has no `[dir]`.
+    fn sheetName(self: PageAssets, path: []const u8, contents: []const u8) ![]const u8 {
+        const allocator = self.allocator;
+        const extension = std.fs.path.extension(path);
+        const whole = path[0 .. path.len - extension.len];
+        const has_dir = std.mem.indexOf(u8, self.css_names, "[dir]") != null;
+        var hash: [8]u8 = undefined;
+        bundler_mod.emitter.contentHash(contents, &hash);
+        var name: std.ArrayList(u8) = .empty;
+        defer name.deinit(allocator);
+        try bundler_mod.emitter.applyNamingPatternWithDir(
+            &name,
+            allocator,
+            self.css_names,
+            if (has_dir) std.fs.path.basename(whole) else whole,
+            &hash,
+            if (has_dir) std.fs.path.dirname(whole) orelse "" else "",
+        );
+        if (!std.mem.endsWith(u8, name.items, extension)) try name.appendSlice(allocator, extension);
+        // Without a hash the name can belong to a sheet with other contents.
+        if (std.mem.indexOf(u8, self.css_names, "[hash]") == null and
+            (self.reserved.contains(name.items) or try self.publicFileExists(name.items)))
+            return std.fmt.allocPrint(allocator, "{s}-{s}{s}", .{ whole, hash, extension });
+        return name.toOwnedSlice(allocator);
     }
 
     /// The contents to publish for a linked stylesheet. Only the sheet itself has an address,
@@ -1066,7 +1035,8 @@ const PageAssets = struct {
     }
 };
 
-fn mergeDefines(allocator: std.mem.Allocator, env_defines: []const app_env.DefineEntry, user_defines: []const DefineEntry) ![]DefineEntry {
+/// `user_defines` win over the environment.
+pub fn mergeDefines(allocator: std.mem.Allocator, env_defines: []const app_env.DefineEntry, user_defines: []const DefineEntry) ![]DefineEntry {
     var user_keys: std.StringHashMapUnmanaged(void) = .empty;
     defer user_keys.deinit(allocator);
     try user_keys.ensureTotalCapacity(allocator, @intCast(user_defines.len));
@@ -1180,16 +1150,6 @@ fn injectIntoHtml(allocator: std.mem.Allocator, html: []const u8, tag: []const u
     return std.fmt.allocPrint(allocator, "{s}\n{s}", .{ tag, html });
 }
 
-const hashed_names = "[name]-[hash]";
-
-/// Puts the hash of `contents` into the name of a file, as `hashed_names` does it for the bundler.
-fn hashedName(allocator: std.mem.Allocator, path: []const u8, contents: []const u8) ![]const u8 {
-    var hash: [8]u8 = undefined;
-    bundler_mod.emitter.contentHash(contents, &hash);
-    const extension = std.fs.path.extension(path);
-    return std.fmt.allocPrint(allocator, "{s}-{s}{s}", .{ path[0 .. path.len - extension.len], hash, extension });
-}
-
 /// Without splitting there is one script. Its text contains its own name (the comment for the source map),
 /// so it is written with a placeholder for the hash first.
 const SingleScript = struct {
@@ -1199,8 +1159,13 @@ const SingleScript = struct {
 
     const placeholder = "zntc3f9d61c07be25a48";
 
-    fn nameWithoutHash(allocator: std.mem.Allocator, entry: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "{s}-{s}.js", .{ std.fs.path.stem(entry), placeholder });
+    fn nameWithoutHash(allocator: std.mem.Allocator, root: []const u8, entry: []const u8, options: *const BundleOptions) ![]const u8 {
+        const dir = std.fs.path.dirname(entry) orelse root;
+        const below = if (isOutside(root, entry)) "" else std.mem.trimStart(u8, dir[root.len..], std.fs.path.sep_str);
+        var name: std.ArrayList(u8) = .empty;
+        try bundler_mod.emitter.applyNamingPatternWithDir(&name, allocator, options.entry_names, std.fs.path.stem(entry), placeholder, below);
+        try name.appendSlice(allocator, options.out_extension_js orelse ".js");
+        return name.items;
     }
 
     fn init(allocator: std.mem.Allocator, result: *const bundler_mod.BundleResult, name: []const u8) !SingleScript {

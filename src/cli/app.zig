@@ -3,53 +3,33 @@
 const std = @import("std");
 const lib = @import("zntc_lib");
 
-const JsxRuntime = lib.codegen.codegen.JsxRuntime;
-const bundler_types = lib.bundler.types;
+const app_build = lib.app.build;
+const bundle_cli = @import("bundle.zig");
 const cli_options = @import("options.zig");
+const CliOptions = cli_options.CliOptions;
 
 pub const Command = enum { dev, build, preview };
 
+/// What only an application has. All other options are those of a bundle.
 pub const Options = struct {
     command: Command,
     root_or_outdir: ?[]const u8 = null,
     outdir: ?[]const u8 = null,
     entry_html: []const u8 = "index.html",
     public_dir: ?[]const u8 = "public",
-    base: []const u8 = "/",
+    base: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     env_dir: ?[]const u8 = null,
     env_prefixes: std.ArrayList([]const u8) = .empty,
     env_prefixes_explicit: bool = false,
-    port: u16 = 12300,
-    host: []const u8 = "localhost",
-    allowed_hosts: std.ArrayList([]const u8) = .empty,
-    open: bool = false,
-    clean: bool = false,
-    allow_overwrite: bool = false,
-    minify: bool = false,
-    sourcemap: bool = false,
-    splitting: bool = true,
-    // JSX 옵션 — `zntc --bundle` 과 동일 vocab. null 은 "미지정 → tsconfig 또는 default".
-    jsx_runtime: ?JsxRuntime = null,
-    jsx_import_source: ?[]const u8 = null,
-    jsx_factory: ?[]const u8 = null,
-    jsx_fragment: ?[]const u8 = null,
-    proxy_list: std.ArrayList(lib.server.DevServer.ProxyRule) = .empty,
-    // Asset 옵션 — `zntc --bundle` 과 동일 vocab (#4466). 예전엔 app 커맨드가
-    // --loader 를 아예 거부해 CSS/JS 가 참조하는 자산 처리를 제어할 수 없었다.
-    loader_list: std.ArrayList(bundler_types.LoaderOverride) = .empty,
-    asset_names: []const u8 = "[name]-[hash]",
-    asset_inline_limit: u32 = bundler_types.default_asset_inline_limit,
+    bundle: CliOptions,
 
     fn envPrefixes(self: *const Options) []const []const u8 {
         return if (self.env_prefixes_explicit) self.env_prefixes.items else lib.app.env.default_prefixes;
     }
 
-    pub fn deinit(self: *Options, allocator: std.mem.Allocator) void {
-        self.env_prefixes.deinit(allocator);
-        self.proxy_list.deinit(allocator);
-        self.allowed_hosts.deinit(allocator);
-        self.loader_list.deinit(allocator);
+    fn baseUrl(self: *const Options) []const u8 {
+        return self.base orelse self.bundle.public_path orelse "/";
     }
 };
 
@@ -60,24 +40,50 @@ pub fn parseCommandName(name: []const u8) ?Command {
     return null;
 }
 
+/// Flags that a command does nothing with. Each is an error, so nobody waits for an effect.
+const Foreign = struct { flags: []const []const u8, only: []const u8 };
+const server_flags: Foreign = .{ .flags = &.{ "--port", "--host", "--open", "--proxy", "--allowed-hosts" }, .only = "zntc dev, zntc preview, --serve" };
+const foreign_flags = [_]Foreign{
+    .{ .flags = &.{ "--certfile", "--keyfile" }, .only = "--serve" },
+    .{ .flags = &.{ "--watch", "-w", "--watch-json", "--watch-delay", "--watch-folder", "--watch-include", "--watch-exclude" }, .only = "zntc bundle --watch" },
+    .{ .flags = &.{ "--bundle", "--serve", "--dev", "--stop-after", "--tokenize", "--test262" }, .only = "zntc <file>" },
+    .{ .flags = &.{ "--rn-platform", "--asset-registry", "--no-asset-registry", "--worklet-transform", "--codegen-transform" }, .only = "--platform=react-native" },
+};
+
+fn foreignFlag(command: Command, arg: []const u8) ?struct { flag: []const u8, only: []const u8 } {
+    for (foreign_flags ++ [_]Foreign{server_flags}, 0..) |group, i| {
+        if (i == foreign_flags.len and command != .build) continue;
+        for (group.flags) |flag| {
+            if (std.mem.startsWith(u8, arg, flag) and (arg.len == flag.len or arg[flag.len] == '=')) return .{ .flag = flag, .only = group.only };
+        }
+    }
+    return null;
+}
+
+/// Everything is allocated for the whole run. The caller hands in an arena.
 pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, args: []const []const u8) !Options {
     // 0.16: deprecatedWriter 제거. length-0 buffer = unbuffered (exit 전 flush 불필요).
     var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
-    var opts = Options{ .command = command };
-    errdefer opts.deinit(allocator);
+    var opts: Options = .{ .command = command, .bundle = .{} };
+    // The rest is read like the arguments of a bundle, after the name of the program.
+    var rest: std.ArrayList([]const u8) = .empty;
+    try rest.append(allocator, "zntc");
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return error.HelpRequested;
+        } else if (foreignFlag(command, arg)) |foreign| {
+            try stderr.print("zntc {s}: {s} has no effect on 'zntc {s}', only on {s}\n", .{ @tagName(command), foreign.flag, @tagName(command), foreign.only });
+            std.process.exit(1);
         } else if (try appStringFlag(args, &i, "--outdir")) |value| {
             opts.outdir = value;
         } else if (try appStringFlag(args, &i, "--entry-html")) |value| {
             opts.entry_html = value;
         } else if (try appStringFlag(args, &i, "--public-dir")) |value| {
-            opts.public_dir = value;
+            opts.public_dir = if (std.mem.eql(u8, value, "false")) null else value;
         } else if (try appStringFlag(args, &i, "--base")) |value| {
             opts.base = value;
         } else if (try appStringFlag(args, &i, "--mode")) |value| {
@@ -87,80 +93,61 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
         } else if (try appStringFlag(args, &i, "--env-prefix")) |value| {
             opts.env_prefixes_explicit = true;
             try appendCsv(&opts.env_prefixes, allocator, value);
-        } else if (try appStringFlag(args, &i, "--port")) |value| {
-            opts.port = std.fmt.parseInt(u16, value, 10) catch {
-                try stderr.print("zntc {s}: invalid --port value: {s}\n", .{ @tagName(command), value });
-                std.process.exit(1);
-            };
-        } else if (std.mem.eql(u8, arg, "--host")) {
-            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
-                i += 1;
-                opts.host = args[i];
-            } else {
-                opts.host = "0.0.0.0";
-            }
-        } else if (std.mem.startsWith(u8, arg, "--host=")) {
-            opts.host = arg["--host=".len..];
-        } else if (try appStringFlag(args, &i, "--allowed-hosts")) |value| {
-            try appendCsv(&opts.allowed_hosts, allocator, value);
-        } else if (std.mem.eql(u8, arg, "--open")) {
-            opts.open = true;
-        } else if (std.mem.eql(u8, arg, "--clean")) {
-            opts.clean = true;
-        } else if (std.mem.eql(u8, arg, "--allow-overwrite")) {
-            opts.allow_overwrite = true;
-        } else if (std.mem.eql(u8, arg, "--minify")) {
-            opts.minify = true;
-        } else if (std.mem.eql(u8, arg, "--sourcemap")) {
-            opts.sourcemap = true;
-        } else if (std.mem.eql(u8, arg, "--splitting")) {
-            opts.splitting = true;
-        } else if (std.mem.eql(u8, arg, "--no-splitting")) {
-            opts.splitting = false;
-        } else if (try appStringFlag(args, &i, "--jsx")) |value| {
-            opts.jsx_runtime = JsxRuntime.fromString(value) orelse .classic;
-        } else if (std.mem.eql(u8, arg, "--jsx-dev")) {
-            opts.jsx_runtime = .automatic_dev;
-        } else if (try appStringFlag(args, &i, "--jsx-import-source")) |value| {
-            opts.jsx_import_source = value;
-        } else if (try appStringFlag(args, &i, "--jsx-factory")) |value| {
-            opts.jsx_factory = value;
-        } else if (try appStringFlag(args, &i, "--jsx-fragment")) |value| {
-            opts.jsx_fragment = value;
-        } else if (try appStringFlag(args, &i, "--proxy")) |value| {
-            try parseProxy(&opts, allocator, value, stderr);
-        } else if (std.mem.startsWith(u8, arg, "--loader:")) {
-            // --loader:.ttf=file — `zntc --bundle` 과 **같은 파서**를 쓴다 (cli/options.zig).
-            const override = cli_options.parseLoaderKeyValue(arg["--loader:".len..]) catch |err| switch (err) {
-                error.MissingEquals => {
-                    try stderr.print("zntc {s}: --loader requires .EXT=TYPE format: {s}\n", .{ @tagName(command), arg });
-                    std.process.exit(1);
-                },
-                error.UnknownLoader => {
-                    try stderr.print("zntc {s}: unknown loader in '{s}' ({s})\n", .{ @tagName(command), arg, cli_options.loader_help });
-                    std.process.exit(1);
-                },
-            };
-            try opts.loader_list.append(allocator, override);
-        } else if (try appStringFlag(args, &i, "--asset-names")) |value| {
-            opts.asset_names = value;
-        } else if (try appStringFlag(args, &i, "--asset-inline-limit")) |value| {
-            opts.asset_inline_limit = std.fmt.parseInt(u32, value, 10) catch {
-                try stderr.print("zntc {s}: --asset-inline-limit requires a number (bytes): {s}\n", .{ @tagName(command), value });
-                std.process.exit(1);
-            };
-        } else if (arg.len > 0 and arg[0] != '-') {
-            if (opts.root_or_outdir == null) {
-                opts.root_or_outdir = arg;
-            } else {
-                try stderr.print("zntc {s}: unexpected positional argument: {s}\n", .{ @tagName(command), arg });
-                std.process.exit(1);
-            }
+        } else for ([_][]const u8{ "--port=", "--host=", "--proxy=" }) |flag| {
+            // A bundle that is served takes the value as an argument of its own.
+            if (!std.mem.startsWith(u8, arg, flag)) continue;
+            try rest.appendSlice(allocator, &.{ arg[0 .. flag.len - 1], arg[flag.len..] });
+            break;
         } else {
-            try stderr.print("zntc {s}: unknown option: {s}\n", .{ @tagName(command), arg });
-            std.process.exit(1);
+            try rest.append(allocator, arg);
         }
     }
+
+    // The folder of the page is known after a first look, and its config after the second one.
+    const start: CliOptions = switch (command) {
+        .preview => .{},
+        .dev, .build => .{
+            .is_bundle = true,
+            .dev = command == .dev,
+            .splitting = app_build.default_bundle.code_splitting,
+            .entry_names = app_build.default_bundle.entry_names,
+            .chunk_names = app_build.default_bundle.chunk_names,
+            .css_names = app_build.default_bundle.css_names,
+        },
+    };
+    const first = try cli_options.parseFrom(start, null, rest.items, allocator, io) orelse return error.HelpRequested;
+    opts.root_or_outdir = first.input_file;
+    if (first.extra_inputs.items.len > 0) {
+        try stderr.print("zntc {s}: unexpected positional argument: {s}\n", .{ @tagName(command), first.extra_inputs.items[0] });
+        std.process.exit(1);
+    }
+    const config_dir = if (command == .preview) null else opts.root_or_outdir orelse ".";
+    opts.bundle = (try cli_options.parseFrom(start, config_dir, rest.items, allocator, io)).?;
+    if (command == .preview) return opts;
+
+    var refused = false;
+    const bundle = &opts.bundle;
+    const esm = "the scripts of a page are ES modules";
+    const browser = "a page runs in a browser";
+    const files = "a page has several files with names of their own, --outdir says where they go";
+    for ([_]struct { []const u8, bool, []const u8 }{
+        .{ "entryPoints", bundle.configured_entries.len > 0, "the scripts that the page names are the entries" },
+        .{ "format", bundle.bundle_format_explicit and bundle.bundle_format != .esm, esm },
+        .{ "outputExports", (bundle.output_exports orelse .auto) != .auto, esm },
+        .{ "globalName", bundle.global_name != null, esm },
+        .{ "globals", bundle.globals_list.items.len > 0, esm },
+        .{ "platform", bundle.platform != .browser, browser },
+        .{ "rnVersion", bundle.rn_version != null, browser },
+        .{ "outfile", bundle.output_file != null, files },
+        .{ "preserveModules", bundle.preserve_modules, files },
+        .{ "preserveModulesRoot", bundle.preserve_modules_root != null, files },
+    }) |option| {
+        const name, const is_set, const reason = option;
+        if (!is_set) continue;
+        refused = true;
+        try stderr.print("zntc {s}: '{s}' cannot be set for an HTML page: {s}\n", .{ @tagName(command), name, reason });
+    }
+    if (refused) std.process.exit(1);
     return opts;
 }
 
@@ -183,86 +170,85 @@ fn appendCsv(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, val
     }
 }
 
-fn parseProxy(opts: *Options, allocator: std.mem.Allocator, value: []const u8, stderr: anytype) !void {
-    const eq_pos = std.mem.indexOf(u8, value, "=") orelse {
-        try stderr.print("zntc {s}: --proxy requires PATH=TARGET\n", .{@tagName(opts.command)});
-        std.process.exit(1);
-    };
-    // host/port 추출 + scheme 기본 포트(https=443)는 ProxyRule.fromTarget 공유.
-    try opts.proxy_list.append(allocator, lib.server.DevServer.ProxyRule.fromTarget(value[0..eq_pos], value[eq_pos + 1 ..]));
-}
+/// What the bundler says about a page: warnings, the metafile and its analysis.
+const Report = struct {
+    io: std.Io,
+    bundle: *const CliOptions,
+    stderr: *std.Io.Writer,
+
+    fn add(context: *anyopaque, result: *const lib.bundler.BundleResult) anyerror!void {
+        const self: *Report = @ptrCast(@alignCast(context));
+        try lib.bundler.report.write(self.stderr, result, self.bundle.log_level, .{ .limit = self.bundle.log_limit });
+        if (self.bundle.metafile_path) |path| if (result.metafile_json) |json|
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = json });
+        try bundle_cli.writeAnalysis(self.stderr, self.bundle, result);
+    }
+};
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.app.env.Shell) !void {
     var stderr_state = std.Io.File.stderr().writerStreaming(io, &.{});
     const stderr = &stderr_state.interface;
-    const app_build = lib.app.build;
     const mode = opts.mode orelse if (opts.command == .build) "production" else "development";
-    const root = if (opts.command == .preview) "." else opts.root_or_outdir orelse ".";
-    const env_prefixes = opts.envPrefixes();
+    const root = opts.root_or_outdir orelse ".";
+    const bundle = &opts.bundle;
 
     // Both commands load the tsconfig nearest to the entry and let these win.
-    const explicit: lib.tsconfig_merge.ExplicitFlags = .{
-        .jsx_runtime = opts.jsx_runtime,
-        .jsx_factory = opts.jsx_factory,
-        .jsx_fragment = opts.jsx_fragment,
-        .jsx_import_source = opts.jsx_import_source,
-        .runnable = true,
-    };
+    var explicit = bundle.explicitFlags();
+    explicit.runnable = true;
 
     switch (opts.command) {
         .build => {
-            const outdir = opts.outdir orelse "dist";
+            const outdir = opts.outdir orelse bundle.output_dir orelse "dist";
+            var report: Report = .{ .io = io, .bundle = bundle, .stderr = stderr };
             const written = app_build.buildApp(allocator, io, .{
                 .failure = stderr,
+                .inspector = .{ .context = &report, .call = Report.add },
                 .root = root,
                 .outdir = outdir,
-                .clean = opts.clean,
-                .allow_overwrite = opts.allow_overwrite,
+                .clean = bundle.clean,
+                .allow_overwrite = bundle.allow_overwrite,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
-                .base = opts.base,
+                .base = opts.baseUrl(),
                 .mode = mode,
                 .env_dir = opts.env_dir,
-                .env_prefixes = env_prefixes,
+                .env_prefixes = opts.envPrefixes(),
                 .shell = shell,
-                .minify = opts.minify,
-                .sourcemap = opts.sourcemap,
-                .splitting = opts.splitting,
+                .tsconfig_path = bundle.project_path,
+                .tsconfig_raw = bundle.tsconfig_raw,
                 .explicit = explicit,
-                .loader_overrides = opts.loader_list.items,
-                .asset_names = opts.asset_names,
-                .asset_inline_limit = opts.asset_inline_limit,
+                .bundle = bundle.bundleOptions(),
             }) catch |err| {
                 // What is wrong with the source has been printed already.
                 if (err != error.BundleFailed) try stderr.print("zntc build: app build failed: {s}\n", .{lib.bundler.report.failure(err)});
                 std.process.exit(1);
             };
-            try stderr.print("[build] wrote {d} files to {s}\n", .{ written, outdir });
+            if (bundle.log_level != .silent) try stderr.print("[build] wrote {d} files to {s}\n", .{ written, outdir });
         },
         .dev => {
-            const dev_outdir = opts.outdir orelse ".zntc-dev";
+            const dev_outdir = opts.outdir orelse bundle.output_dir orelse ".zntc-dev";
             var tsconfig = try lib.config.TsConfig.loadForBuild(allocator, io, root);
             defer tsconfig.deinit();
             var app = lib.server.watch_config.App.init(allocator, io, .{
                 .root = root,
                 .outdir = dev_outdir,
                 // Our own directory still holds what an earlier session served.
-                .clean = opts.clean or opts.outdir == null,
-                .allow_overwrite = opts.allow_overwrite,
+                .clean = bundle.clean or (opts.outdir == null and bundle.output_dir == null),
+                .allow_overwrite = bundle.allow_overwrite,
                 .config_inputs = tsconfig.input_paths.items,
                 .entry_html = opts.entry_html,
                 .public_dir = opts.public_dir,
-                .base = opts.base,
+                .base = opts.baseUrl(),
                 .mode = mode,
                 .env_dir = opts.env_dir,
-                .env_prefixes = env_prefixes,
+                .env_prefixes = opts.envPrefixes(),
                 .shell = shell,
             }) catch |err| {
                 try stderr.print("zntc dev: app prepare failed: {}\n", .{err});
                 std.process.exit(1);
             };
             defer app.deinit();
-            const base = try app_build.normalizeBase(allocator, opts.base);
+            const base = try app_build.normalizeBase(allocator, opts.baseUrl());
             defer allocator.free(base);
 
             const root_abs = try std.fs.path.resolve(allocator, &.{root});
@@ -270,21 +256,24 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
             const dev_outdir_abs = try std.fs.path.resolve(allocator, &.{ root_abs, dev_outdir });
             defer allocator.free(dev_outdir_abs);
 
+            const options = bundle.bundleOptions();
             var dev_server = lib.server.DevServer.init(allocator, io, .{
                 .root_dir = dev_outdir_abs,
-                .config_source = .{ .explicit = explicit, .app = &app },
-                .port = opts.port,
-                .host = opts.host,
-                .allowed_hosts = opts.allowed_hosts.items,
-                .open = opts.open,
+                .config_source = .{ .explicit = explicit, .project = bundle.project_path, .raw = bundle.tsconfig_raw, .app = &app, .define = options.define },
+                .port = bundle.serve_port,
+                .host = bundle.serve_host,
+                .allowed_hosts = bundle.allowed_hosts_list.items,
+                .open = bundle.serve_open,
+                .quiet = bundle.log_level == .silent,
+                .cert_path = bundle.serve_cert_path,
+                .key_path = bundle.serve_key_path,
                 .entry_points = app.prepared.entry_paths,
-                .proxy = opts.proxy_list.items,
+                .proxy = bundle.proxy_list.items,
                 .base_path = base,
-                // dev 도 build 와 같은 자산 처리를 해야 한다 — 안 그러면 dev 에서만
-                // 되거나 build 에서만 되는 차이가 생긴다 (#4466).
-                .loader_overrides = opts.loader_list.items,
-                .asset_names = opts.asset_names,
-                .asset_inline_limit = opts.asset_inline_limit,
+                .bundle = options,
+                .loader_overrides = options.loader_overrides,
+                .asset_names = options.asset_names,
+                .asset_inline_limit = options.asset_inline_limit,
             }) catch |err| {
                 try stderr.print("zntc dev: failed to start dev server: {}\n", .{err});
                 std.process.exit(1);
@@ -296,18 +285,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
             };
         },
         .preview => {
-            const base = try app_build.normalizeBase(allocator, opts.base);
+            const base = try app_build.normalizeBase(allocator, opts.baseUrl());
             defer allocator.free(base);
             const preview_dir = opts.root_or_outdir orelse opts.outdir orelse "dist";
             const preview_abs = try std.fs.path.resolve(allocator, &.{preview_dir});
             defer allocator.free(preview_abs);
             var server = lib.server.DevServer.init(allocator, io, .{
                 .root_dir = preview_abs,
-                .port = opts.port,
-                .host = opts.host,
-                .allowed_hosts = opts.allowed_hosts.items,
-                .open = opts.open,
-                .proxy = opts.proxy_list.items,
+                .port = bundle.serve_port,
+                .host = bundle.serve_host,
+                .allowed_hosts = bundle.allowed_hosts_list.items,
+                .open = bundle.serve_open,
+                .quiet = bundle.log_level == .silent,
+                .cert_path = bundle.serve_cert_path,
+                .key_path = bundle.serve_key_path,
+                .proxy = bundle.proxy_list.items,
                 .base_path = base,
             }) catch |err| {
                 try stderr.print("zntc preview: failed to start server: {}\n", .{err});
@@ -324,14 +316,33 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, opts: Options, shell: lib.a
 
 test "app environment prefix defaults differ from an explicit empty CLI list" {
     const t = std.testing;
-    var defaults = try parseArgs(t.allocator, t.io, .dev, &.{});
-    defer defaults.deinit(t.allocator);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const defaults = try parseArgs(a, t.io, .dev, &.{});
     try t.expectEqual(lib.app.env.default_prefixes.len, defaults.envPrefixes().len);
-    var empty = try parseArgs(t.allocator, t.io, .build, &.{"--env-prefix="});
-    defer empty.deinit(t.allocator);
+    const empty = try parseArgs(a, t.io, .build, &.{"--env-prefix="});
     try t.expectEqual(@as(usize, 0), empty.envPrefixes().len);
-    var explicit = try parseArgs(t.allocator, t.io, .dev, &.{ "--env-prefix", "A_, B_", "--env-prefix=C_" });
-    defer explicit.deinit(t.allocator);
+    const explicit = try parseArgs(a, t.io, .dev, &.{ "--env-prefix", "A_, B_", "--env-prefix=C_" });
     try t.expectEqual(@as(usize, 3), explicit.envPrefixes().len);
     try t.expectEqualStrings("B_", explicit.envPrefixes()[1]);
+}
+
+test "an app takes the options of a bundle, and its own defaults" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const build = try parseArgs(arena.allocator(), t.io, .build, &.{ "web", "--target=es2015", "--external", "dep", "--project", "other.json", "--minify-syntax" });
+    try t.expectEqualStrings("web", build.root_or_outdir.?);
+    try t.expectEqualStrings("other.json", build.bundle.project_path.?);
+    const options = build.bundle.bundleOptions();
+    try t.expect(options.unsupported.hasAny());
+    try t.expect(options.minify_syntax and !options.minify_whitespace);
+    try t.expectEqualStrings("dep", options.external[0]);
+    try t.expect(options.code_splitting);
+    try t.expectEqualStrings("[name]-[hash]", options.entry_names);
+    try t.expectEqualStrings("[name]-[hash]", options.css_names);
+    const dev = try parseArgs(arena.allocator(), t.io, .dev, &.{ "--port=4000", "--no-splitting" });
+    try t.expectEqual(4000, dev.bundle.serve_port);
+    try t.expect(!dev.bundle.splitting);
 }

@@ -462,7 +462,7 @@ export default defineConfig({
 CLI 도 동일:
 
 ```bash
-zntc build entry.ts --platform=browser \
+zntc bundle entry.ts --platform=browser \
   --alias:process/browser=./node_modules/process/browser.js \
   --fallback:fs=false \
   --fallback:crypto=crypto-browserify
