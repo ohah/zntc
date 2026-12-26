@@ -132,7 +132,7 @@ const Names = struct {
 pub fn check(linker: *const Linker, module: *const Module, texts: *const LinkingMetadata) !void {
     const chosen = &(linker.unified_result orelse return);
     const semantic = if (module.semantic) |*value| value else return;
-    const index = module.index.toU32();
+    const place = chosen.placeOf(module.index.toU32()) orelse return;
     var arena = std.heap.ArenaAllocator.init(linker.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -143,7 +143,7 @@ pub fn check(linker: *const Linker, module: *const Module, texts: *const Linking
     @memset(scopes, .empty);
     for (semantic.symbols.items, 0..) |symbol, id| {
         if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() == 0 or symbol.scope_id.toIndex() >= scopes.len) continue;
-        const name = chosen.nestedName(index, id) orelse continue;
+        const name = chosen.nestedName(place, id) orelse continue;
         try scopes[symbol.scope_id.toIndex()].append(a, .{ .symbol = @intCast(id), .name = name });
     }
 

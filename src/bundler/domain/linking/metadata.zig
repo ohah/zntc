@@ -636,12 +636,12 @@ fn mergeUnifiedPhaseB(
     owned: *std.ArrayListUnmanaged([]const u8),
 ) !void {
     const ur = &(self.unified_result orelse return);
-    if (module_index >= self.unified_module_scopes.len) return;
-    const module_bits = &self.unified_module_scopes[module_index];
+    const place = ur.placeOf(module_index) orelse return;
+    if (place >= self.unified_module_scopes.len) return;
+    const module_bits = &self.unified_module_scopes[place];
 
-    if (module_index >= ur.nested.len) return;
-    for (0..ur.nested[module_index].len) |i| {
-        const name = ur.nestedName(module_index, i) orelse continue;
+    for (0..ur.nested[place].len) |i| {
+        const name = ur.nestedName(place, i) orelse continue;
         const sid: u32 = @intCast(i);
         if (sid < module_bits.capacity() and module_bits.isSet(sid)) continue;
         if (renames.contains(sid)) continue;

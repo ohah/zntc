@@ -96,6 +96,9 @@ fn candidateLessThan(_: void, a: TopLevelCandidate, b: TopLevelCandidate) bool {
 pub const UnifiedMangleInput = struct {
     trace: runtime.Trace = .{},
     modules: []const ModuleMangleInput,
+    /// The number in the graph of each file in `modules`, ascending. Empty: `modules` are all files
+    /// of the graph. An output of many holds few of them.
+    files: []const u32 = &.{},
     top_level_candidates: []const TopLevelCandidate,
     /// 런타임 헬퍼 이름 등 외부 예약어. Phase A 초기 reserved set 에 포함.
     global_reserved: []const []const u8 = &.{},
@@ -104,6 +107,8 @@ pub const UnifiedMangleInput = struct {
 pub const UnifiedMangleResult = struct {
     /// Names of the variables of the files.
     renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty,
+    /// See `UnifiedMangleInput`. Owned.
+    files: []const u32 = &.{},
     /// Per file and symbol the number of a name in `table`: what is inside of the functions.
     nested: []const []const u32 = &.{},
     table: scope_names.Table,
@@ -117,17 +122,33 @@ pub const UnifiedMangleResult = struct {
         self.renames.deinit(self.allocator);
         for (self.nested) |numbers| self.allocator.free(numbers);
         self.allocator.free(self.nested);
+        self.allocator.free(self.files);
         self.table.deinit();
         self.allocator.free(self.phase_b_modules);
     }
 
-    /// The new name of a symbol inside of the functions of a file.
-    pub fn nestedName(self: *const UnifiedMangleResult, module: usize, symbol: usize) ?[]const u8 {
-        if (module >= self.nested.len or symbol >= self.nested[module].len) return null;
-        const number = self.nested[module][symbol];
+    /// Where `nested` has the file with this number in the graph. Null: the output does not hold it.
+    pub fn placeOf(self: *const UnifiedMangleResult, module: u32) ?usize {
+        const place = placeIn(self.files, module) orelse return null;
+        return if (place < self.nested.len) place else null;
+    }
+
+    /// The new name of a symbol inside of the functions of the file at `place`.
+    pub fn nestedName(self: *const UnifiedMangleResult, place: usize, symbol: usize) ?[]const u8 {
+        if (symbol >= self.nested[place].len) return null;
+        const number = self.nested[place][symbol];
         return if (number == scope_names.NONE) null else self.table.texts.items[number];
     }
 };
+
+fn placeIn(files: []const u32, module: u32) ?usize {
+    if (files.len == 0) return module;
+    return std.sort.binarySearch(u32, files, module, struct {
+        fn order(wanted: u32, file: u32) std.math.Order {
+            return std.math.order(wanted, file);
+        }
+    }.order);
+}
 
 /// 단일 호출 mangler. Phase A (최상위, 빈도순 base54) + Phase B (모듈마다 함수 안)
 /// 를 counter/reserved 공유 상태로 순차 실행.
@@ -231,15 +252,17 @@ pub fn mangleAll(
     var phase_a_internal_wrapped: usize = 0;
 
     for (sorted) |cand| {
-        if (cand.module_index < native_masks.len and cand.symbol_id < native_masks[cand.module_index].capacity() and
-            native_masks[cand.module_index].isSet(cand.symbol_id)) continue;
+        // 단위 테스트는 candidate 만 두고 modules 를 비울 수 있다 (Phase A 만 검증).
+        const place = if (placeIn(input.files, cand.module_index)) |found| (if (found < input.modules.len) found else null) else null;
+        if (place) |file| if (cand.symbol_id < native_masks[file].capacity() and native_masks[file].isSet(cand.symbol_id)) continue;
         if (audit_enabled) {
             if (cross_module_ref_set.contains(.{ .module_index = cand.module_index, .symbol_id = cand.symbol_id })) {
                 phase_a_cross_module += 1;
             } else {
                 phase_a_internal += 1;
-                if (cand.module_index < input.modules.len and input.modules[cand.module_index].wrapper_isolated)
+                if (place) |file| if (input.modules[file].wrapper_isolated) {
                     phase_a_internal_wrapped += 1;
+                };
             }
         }
         const new_name = if (cand.requires_uppercase_first_char)
@@ -247,12 +270,6 @@ pub fn mangleAll(
         else
             mangler.nextNonReservedBase54Name(&name_counter, &name_buf, &reserved, &phase_a_skips_1char);
         phase_a_slot_name_length_sum += new_name.len;
-
-        // 일반적으로 production caller (linker.collectUnifiedInput) 는 candidate 의
-        // module_index 가 input.modules.len 미만임을 보장한다. 단위 테스트는 candidate 만
-        // 두고 modules 를 비울 수 있어 (Phase A 만 검증), 그 경우 per_mod_reserved 갱신은
-        // 의미 없으므로 skip — 그 module 에 Phase B 호출 자체가 없어 shadow 도 발생 불가.
-        const has_mod_slot = cand.module_index < per_mod_reserved.len;
 
         const final_name = if (!std.mem.eql(u8, cand.name, new_name)) renamed: {
             const duped = try allocator.dupe(u8, new_name);
@@ -267,11 +284,12 @@ pub fn mangleAll(
         // 원본과 동일해도 다음 Phase A 후보가 같은 이름을 집지 못하도록 reserved.
         try reserved.put(allocator, final_name, {});
         if (cand.found_by_text) try global_reserved_set.put(allocator, final_name, {});
-        if (has_mod_slot) {
+        // Without a file there is no function that could hide the name.
+        if (place) |file| {
             if (cand.written_anywhere)
-                try per_mod_reserved[cand.module_index].put(allocator, final_name, {})
+                try per_mod_reserved[file].put(allocator, final_name, {})
             else
-                try per_mod_outer[cand.module_index].append(allocator, .{ .symbol = cand.symbol_id, .name = final_name });
+                try per_mod_outer[file].append(allocator, .{ .symbol = cand.symbol_id, .name = final_name });
         }
     }
 
@@ -313,6 +331,8 @@ pub fn mangleAll(
         for (nested) |numbers| allocator.free(numbers);
         allocator.free(nested);
     }
+    const files = try allocator.dupe(u32, input.files);
+    errdefer allocator.free(files);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     for (input.modules, 0..) |m, i| {
@@ -392,6 +412,7 @@ pub fn mangleAll(
 
     return .{
         .renames = renames,
+        .files = files,
         .nested = nested,
         .table = table,
         .allocator = allocator,
@@ -453,6 +474,31 @@ test "mangleAll: global_reserved blocks name assignment" {
 
     const got = result.renames.get(.{ .module_index = 0, .symbol_id = 0 }).?;
     try std.testing.expect(!std.mem.eql(u8, got, "e"));
+}
+
+test "mangleAll: an output with a few files of the graph finds them by their number" {
+    var masks: [2]std.DynamicBitSet = undefined;
+    for (&masks) |*mask| mask.* = try std.DynamicBitSet.initEmpty(std.testing.allocator, 0);
+    defer for (&masks) |*mask| mask.deinit();
+    const empty: ModuleMangleInput = .{ .scopes = &.{}, .symbols = &.{}, .scope_maps = &.{}, .references = &.{}, .source = "", .module_scope_symbols = masks[0] };
+    var second = empty;
+    second.module_scope_symbols = masks[1];
+    var result = try mangleAll(std.testing.allocator, .{
+        .modules = &.{ empty, second },
+        .files = &.{ 3, 7 },
+        .top_level_candidates = &.{.{ .module_index = 7, .symbol_id = 1, .name = "inTheSecond", .ref_count = 1, .module_path = "b.ts" }},
+    });
+    defer result.deinit();
+
+    try std.testing.expectEqual(0, result.placeOf(3));
+    try std.testing.expectEqual(1, result.placeOf(7));
+    for ([_]u32{ 0, 1, 5, 8 }) |other| try std.testing.expectEqual(null, result.placeOf(other));
+    try std.testing.expect(result.renames.contains(.{ .module_index = 7, .symbol_id = 1 }));
+
+    var all = try mangleAll(std.testing.allocator, .{ .modules = &.{ empty, second }, .top_level_candidates = &.{} });
+    defer all.deinit();
+    try std.testing.expectEqual(1, all.placeOf(1));
+    try std.testing.expectEqual(null, all.placeOf(2));
 }
 
 test "mangleAll: Phase B loop runs with empty module (counter carried through)" {

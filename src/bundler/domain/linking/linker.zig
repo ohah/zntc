@@ -445,7 +445,7 @@ pub const Linker = struct {
 
     /// #1760 Step 3c: `computeMangling` 이 mangleAll 결과 전체를 보관.
     /// `metadata.buildMetadataForAst` 이 현 모듈의 Phase B rename 을 여기서 조회.
-    /// Phase A 와 Phase B 구분은 `unified_module_scopes[module_index]` bitset.
+    /// Phase A 와 Phase B 구분은 `unified_module_scopes` 의 bitset. 순서는 `unified_result` 의 `files` 다.
     unified_result: ?@import("../../../codegen/unified_mangler.zig").UnifiedMangleResult = null,
     /// 각 모듈의 module scope symbol bitset. `unified_result.renames` 의 entry 가
     /// Phase A (top-level) 인지 Phase B (nested) 인지 이 bitset 으로 판정.
@@ -5182,14 +5182,6 @@ pub const Linker = struct {
         return true;
     }
 
-    /// unified_mangler.mangleAll() 을 호출하기 위한 입력 수집. `(module_index,
-    /// symbol_id)` 단위 후보를 개별 생성한다 (이름별 집계 없음). 결과는
-    /// caller 가 `deinit` 해야 함.
-    /// `chunk_modules` 가 non-null 이면 그 집합에 포함된 모듈만 mangle candidate / Phase B
-    /// 대상으로 삼는다 (#4045 per-chunk mangle). 나머지 모듈은 빈 입력으로 skip (bitset 만
-    /// 보존해 `unified_module_scopes` 인덱싱 유지). `extra_reserved` 는 cross-chunk import 로
-    /// 이 청크에 도입되는 이름 — 청크 내부 mangle 이 그 이름을 재사용하지 않도록 reserved 에
-    /// 합친다. 전역 mangle(`computeMangling`)은 `(null, &.{})` 로 호출해 기존 동작 유지.
     /// Whether the output has another name wherever this file uses the import, so that its own name
     /// is free.
     fn importIsReplaced(self: *const Linker, m: *const Module, binding: ImportBinding, symbol: bundler_symbol.SymbolRef) !bool {
@@ -5208,9 +5200,16 @@ pub const Linker = struct {
         return id < semantic.symbols.items.len and semantic.symbols.items[id].kind != .import_binding;
     }
 
+    /// unified_mangler.mangleAll() 을 호출하기 위한 입력 수집. `(module_index,
+    /// symbol_id)` 단위 후보를 개별 생성한다 (이름별 집계 없음). 결과는
+    /// caller 가 `deinit` 해야 함.
+    /// `files` 가 non-null 이면 그 파일들만 모은다 (#4045 per-chunk mangle): 그래프 번호, 오름차순.
+    /// `modules` 와 `bitsets` 는 이 목록의 순서를 따른다. `extra_reserved` 는 cross-chunk import 로
+    /// 이 청크에 도입되는 이름 — 청크 내부 mangle 이 그 이름을 재사용하지 않도록 reserved 에
+    /// 합친다. 전역 mangle(`computeMangling`)은 `(null, &.{})` 로 호출한다.
     pub fn collectUnifiedInput(
         self: *const Linker,
-        chunk_modules: ?*const std.AutoHashMapUnmanaged(ModuleIndex, void),
+        files: ?[]const u32,
         extra_reserved: []const []const u8,
     ) !UnifiedCollect {
         const um = @import("../../../codegen/unified_mangler.zig");
@@ -5229,7 +5228,8 @@ pub const Linker = struct {
             }
         }.make;
 
-        const mod_count = self.graph.moduleCount();
+        // A build can write many outputs, so this must not look at the files of the others.
+        const mod_count = if (files) |list| list.len else self.graph.moduleCount();
         const modules = try self.allocator.alloc(um.ModuleMangleInput, mod_count);
         errdefer self.allocator.free(modules);
 
@@ -5286,10 +5286,9 @@ pub const Linker = struct {
             try reserved.put(self.allocator, name.*, {});
         }
 
-        var mit = self.graph.modulesIterator();
-        while (mit.next()) |m| {
-            // The names of other chunks and of files that are left out do not meet the names here.
-            if (chunk_modules) |chunk| if (!chunk.contains(m.index)) continue;
+        for (0..mod_count) |place| {
+            const m = self.getModule(if (files) |list| list[place] else @intCast(place)).?;
+            // The names of files that are left out do not meet the names here.
             if (self.tree_shaker_active and !m.is_included) continue;
             if (m.is_entry_point) {
                 for (m.export_bindings) |eb| {
@@ -5369,31 +5368,20 @@ pub const Linker = struct {
             }
         }
 
-        for (0..mod_count) |mi| {
+        for (0..mod_count) |place| {
+            // Cross-chunk 로 참조되는 이름은 extra_reserved 가 이미 보호한다.
+            const mi: usize = if (files) |list| list[place] else place;
             const m = self.getModule(@intCast(mi)).?;
             const sem_opt = m.semantic;
-
-            // #4045 per-chunk mangle: 이 청크에 속하지 않은 모듈은 candidate / Phase B
-            // 양쪽 제외 (emptyInput). 다른 청크 모듈의 심볼은 이 청크 mangle 에서 이름을
-            // 받지 않으며, cross-chunk 로 참조되는 이름은 extra_reserved 가 이미 보호한다.
-            // bitset 슬롯은 unified_module_scopes 인덱싱(metadata) 때문에 유지하되, 청크
-            // 비포함 모듈은 그 청크 emit 시 읽히지 않으므로 0-bit 로 할당 — 다청크 빌드에서
-            // 청크마다 전체 모듈 sym_count 만큼 bit storage 를 잡던 비용을 제거한다(#4 효율).
-            const in_chunk = if (chunk_modules) |cm| cm.contains(@as(ModuleIndex, @fromBackingInt(@intCast(mi)))) else true;
-            const sym_count = if (in_chunk) (if (sem_opt) |s| s.symbols.items.len else 0) else 0;
+            const sym_count = if (sem_opt) |s| s.symbols.items.len else 0;
             bitsets[created] = try std.DynamicBitSet.initEmpty(self.allocator, sym_count);
             created += 1;
-
-            if (!in_chunk) {
-                modules[mi] = emptyInput(m.source, bitsets[mi]);
-                continue;
-            }
 
             // tree-shake 후 dead 로 판정된 모듈은 후보에서 제외 — 짧은 이름 풀이
             // emit 안 될 binding 으로 잠식되는 회귀 방지. tree_shaker_active=false
             // 일 땐 is_included 가 default false 라 잘못 skip 되므로 active 일 때만 가드.
             if (self.tree_shaker_active and !m.is_included) {
-                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                modules[place] = emptyInput(m.source, bitsets[place]);
                 continue;
             }
 
@@ -5401,7 +5389,7 @@ pub const Linker = struct {
             // (`$aS` / `$gn` 등) 는 transformer 가 이미 축약 이름으로 emit 한 결과.
             // mangler 가 추가 rename 하면 cross-module binding 이 깨진다 (main 의
             // `$aS` import 호출 site 와 helper 의 var declaration 이 다른 이름).
-            // helper module 은 후보 / Phase B 양쪽 skip — modules[mi] 는 빈 entry 로 init.
+            // helper module 은 후보 / Phase B 양쪽 skip — modules[place] 는 빈 entry 로 init.
             const is_helper_module = helper_modules.isVirtualId(m.path);
             if (is_helper_module) {
                 if (sem_opt) |sem| {
@@ -5431,7 +5419,7 @@ pub const Linker = struct {
                         }
                     }
                 }
-                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                modules[place] = emptyInput(m.source, bitsets[place]);
                 continue;
             }
 
@@ -5458,7 +5446,7 @@ pub const Linker = struct {
                         const sym_idx: u32 = @intCast(sym_idx_usize);
 
                         // Phase B 는 module scope 심볼 skip (Phase A 담당).
-                        bitsets[mi].set(sym_idx_usize);
+                        bitsets[place].set(sym_idx_usize);
 
                         if (blocks) continue;
                         // The CJS callback parameter and its body references
@@ -5521,7 +5509,7 @@ pub const Linker = struct {
                 try self.forEachHoistedBlockOwner(m, HoistedCtx, .{ .list = &hoisted, .allocator = self.allocator }, HoistedCtx.add);
                 for (hoisted.items) |sym_idx| {
                     // Phase B would name them like locals of the module.
-                    bitsets[mi].set(sym_idx);
+                    bitsets[place].set(sym_idx);
                     if (blocks or (self.tree_shaker_active and !m.isStatementAliveBySym(sym_idx))) continue;
                     const sym = &sem.symbols.items[sym_idx];
                     const key = self.rename_table.get(bundler_symbol.SymbolID.make(m.index, sym_idx)) orelse sym.nameText(m.source);
@@ -5560,7 +5548,7 @@ pub const Linker = struct {
                             // scope even when a same-spelled user binding occupies the
                             // scope map's single textual key. Include both exact IDs in
                             // the minifier's module-scope candidate set.
-                            bitsets[mi].set(si);
+                            bitsets[place].set(si);
                         }
                         if (sk == .runtime_helper_import and self.shared_cjs_imports.readers.contains(bundler_symbol.SymbolID.make(m.index, si))) continue;
                         if (sk == .enum_iife_member) continue;
@@ -5629,7 +5617,7 @@ pub const Linker = struct {
                         const object_can_go = sk == .cjs_exports and m.wrap_kind == .esm and !m.is_entry_point and m.dynamic_importers.items.len == 0;
                         // Phase A owns this actual synthetic SID even when its
                         // lexical scope is nested. Phase B must not rename it again.
-                        bitsets[mi].set(si);
+                        bitsets[place].set(si);
                         try candidates.append(self.allocator, .{
                             .module_index = @intCast(mi),
                             .symbol_id = @intCast(si),
@@ -5648,13 +5636,13 @@ pub const Linker = struct {
                 const ir_owned = try @import("written_names.zig").of(self, m);
                 import_ref_slices.appendAssumeCapacity(ir_owned);
 
-                modules[mi] = .{
+                modules[place] = .{
                     .scopes = sem.scopes,
                     .symbols = sem.symbols.items,
                     .scope_maps = sem.scope_maps,
                     .references = sem.references,
                     .source = m.source,
-                    .module_scope_symbols = bitsets[mi],
+                    .module_scope_symbols = bitsets[place],
                     .cross_module_imports = ir_owned,
                     .class_names = class_names,
                     // Without the pass over the whole graph a file is still transformed when it is written.
@@ -5664,7 +5652,7 @@ pub const Linker = struct {
                     .preserve_jsx_components = self.graph.jsx_runtime == .preserve,
                 };
             } else {
-                modules[mi] = emptyInput(m.source, bitsets[mi]);
+                modules[place] = emptyInput(m.source, bitsets[place]);
             }
         }
 
@@ -5740,14 +5728,14 @@ pub const Linker = struct {
 
     /// `collectUnifiedInput` → `mangleAll` → Phase A 주입 → Phase B 보관 시퀀스.
     /// 전역(`computeMangling`)과 per-chunk(`computeChunkMangling`)가 공유한다. 호출자가
-    /// `chunk_modules`/`extra_reserved` 와 `reserved_globals`(전역=collectReservedGlobals,
+    /// `files`/`extra_reserved` 와 `reserved_globals`(전역=collectReservedGlobals,
     /// per-chunk=청크 unresolved)를 미리 세팅한다.
     fn runUnifiedMangle(
         self: *Linker,
-        chunk_modules: ?*const std.AutoHashMapUnmanaged(ModuleIndex, void),
+        files: ?[]const u32,
         extra_reserved: []const []const u8,
     ) !void {
-        var collected = try self.collectUnifiedInput(chunk_modules, extra_reserved);
+        var collected = try self.collectUnifiedInput(files, extra_reserved);
         // bitsets 는 성공 시 takeBitsets 로 linker 이관, 그 전에 에러나면 여기서 해제
         // (mangleAll / dupe OOM 누수 방지). takeBitsets 후엔 collected.bitsets=&.{} 라
         // errdefer 가 실행돼도 빈 슬라이스 — 단, takeBitsets 뒤엔 try 가 없어 미실행.
@@ -5769,6 +5757,7 @@ pub const Linker = struct {
         var result = try unified_mangler.mangleAll(self.allocator, .{
             .trace = self.graph.runtime.trace,
             .modules = collected.modules,
+            .files = files orelse &.{},
             .top_level_candidates = collected.top_level_candidates,
             .global_reserved = collected.reserved_names,
         });
@@ -5777,11 +5766,11 @@ pub const Linker = struct {
 
         try self.injectPhaseARenames(collected.top_level_candidates, &result);
 
-        // mangle_report / mangle_dump 진단은 *전역* mangle(chunk_modules==null)에서만 낸다.
+        // mangle_report / mangle_dump 진단은 *전역* mangle(files==null)에서만 낸다.
         // per-chunk(splitting)에서 내면 top_level 이 청크마다 덮어써지고 recordNested 가
         // 모듈을 청크 수만큼 중복 기록한다 — 리팩터 전 computeChunkMangling 은 두 블록 다
         // 없었으므로 동작 보존.
-        if (chunk_modules == null) {
+        if (files == null) {
             if (self.mangle_report) |r| {
                 r.top_level = result.phase_a;
                 r.top_level_reserved_pool = result.phase_a.reserved_size;
@@ -5792,7 +5781,7 @@ pub const Linker = struct {
             }
         }
 
-        if (chunk_modules == null and self.graph.runtime.trace.enabled(.mangle_dump)) {
+        if (files == null and self.graph.runtime.trace.enabled(.mangle_dump)) {
             self.graph.runtime.trace.print(.mangle_dump, "module\tsymbol_id\torig\tmangled\tref_count\tkind\tmod_included\n", .{});
             for (collected.top_level_candidates) |cand| {
                 const key: unified_mangler.ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
@@ -6400,9 +6389,12 @@ pub const Linker = struct {
                 const key = entry.key_ptr.*;
                 hashes[key.module_index] +%= std.hash.Wyhash.hash(key.symbol_id, entry.value_ptr.*);
             }
-            for (result.nested, 0..) |numbers, module| for (0..numbers.len) |symbol| {
-                if (result.nestedName(module, symbol)) |name| hashes[module] +%= std.hash.Wyhash.hash(symbol, name);
-            };
+            for (0..hashes.len) |module| {
+                const place = result.placeOf(@intCast(module)) orelse continue;
+                for (0..result.nested[place].len) |symbol| {
+                    if (result.nestedName(place, symbol)) |name| hashes[module] +%= std.hash.Wyhash.hash(symbol, name);
+                }
+            }
         }
         return hashes;
     }
@@ -8994,16 +8986,16 @@ pub const Linker = struct {
         // 이전 청크의 Phase B 산출물 해제 (다음 emit 전 fresh). 첫 청크는 null → no-op.
         self.clearMangling();
 
-        // 청크 멤버 집합 — collectUnifiedInput candidate 필터.
-        var chunk_set: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
-        defer chunk_set.deinit(self.allocator);
-        try chunk_set.ensureUnusedCapacity(self.allocator, @intCast(module_indices.len));
-        for (module_indices) |mi| chunk_set.putAssumeCapacity(mi, {});
+        // In the order of the graph, as for one file: the names depend on it.
+        const files = try self.allocator.alloc(u32, module_indices.len);
+        defer self.allocator.free(files);
+        for (files, module_indices) |*number, index| number.* = index.toU32();
+        std.mem.sortUnstable(u32, files, {}, std.sort.asc(u32));
 
         // deconflict 가 먼저 넣은 rename_table stale entry 는 injectPhaseARenames 의
         // assignSymbolCanonical 이 used set 에서 제거 후 덮어쓴다. occupied_names 는
         // cross-chunk import 경계 → collectUnifiedInput 이 reserved 로 보호.
-        try self.runUnifiedMangle(&chunk_set, occupied_names);
+        try self.runUnifiedMangle(files, occupied_names);
     }
 };
 
