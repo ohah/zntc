@@ -2053,21 +2053,25 @@ pub fn build(
     // from the exact specifier edge instead of inferring it from source spans.
     var import_local_nodes = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
     defer import_local_nodes.deinit();
-    for (ast.nodes.items, 0..) |node, node_i| {
+    const has_import = for (stmt_raw_indices) |raw| {
+        if (raw < ast.nodes.items.len and ast.nodes.items[raw].tag == .import_declaration) break true;
+    } else false;
+    if (has_import) for (ast.nodes.items, 0..) |node, node_i| {
         if (node.tag != .import_specifier or reachable_stmt[node_i] == no_stmt) continue;
         const local = node.data.binary.right;
         if (!local.isNone() and @backingInt(local) < ast.nodes.items.len)
             import_local_nodes.set(@backingInt(local));
-    }
+    };
 
     for (ast.nodes.items, 0..) |n, node_i| {
+        // Most nodes have no symbol, and the search by position is only for those that have one.
+        if (node_i >= symbol_ids.len) break;
+        const sym_idx = symbol_ids[node_i] orelse continue;
+        if (sym_idx >= symbols.len) continue;
         const stmt_i = if (reachable_stmt[node_i] != no_stmt)
             reachable_stmt[node_i]
         else
             findStmtForPos(stmt_spans, n.span.start) orelse continue;
-        if (node_i >= symbol_ids.len) continue;
-        const sym_idx = symbol_ids[node_i] orelse continue;
-        if (sym_idx >= symbols.len) continue;
 
         const sym = &symbols[sym_idx];
         const sym_idx_u32: u32 = @intCast(sym_idx);
