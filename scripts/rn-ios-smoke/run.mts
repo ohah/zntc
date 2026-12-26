@@ -163,6 +163,20 @@ function writeApp(): void {
     );
   }
   writeFileSync(join(smoke, 'only3x@3x.png'), png(60, [220, 60, 60]));
+  // Several steps read what the app logs, and a project can switch that off.
+  const name = ['ts', 'js']
+    .map((ending) => `zntc.config.${ending}`)
+    .find((n) => existsSync(join(project, n)));
+  const base = name ? `import base from '../${name}';` : 'const base = {};';
+  writeFileSync(
+    join(smoke, 'zntc.config.mjs'),
+    `${base}
+export default async (env) => {
+  const own = typeof base === 'function' ? await base(env) : base;
+  return { ...own, server: { ...own.server, forwardClientLogs: true } };
+};
+`,
+  );
 }
 
 function change(file: string, from: string, to: string): void {
@@ -187,6 +201,7 @@ async function startServer(): Promise<void> {
     'smoke/index.js',
     '--platform=react-native',
     '--rn-platform=ios',
+    '--config=smoke/zntc.config.mjs',
     `--port=${port}`,
   ];
   server = spawn(process.execPath, args, {
@@ -466,6 +481,7 @@ async function release(): Promise<void> {
 
 async function cleanUp(): Promise<void> {
   await stopServer();
+  writeFileSync(join(shots, 'server.log'), output);
   control.closeAllConnections();
   control.close();
   rmSync(smoke, { recursive: true, force: true });
@@ -490,7 +506,6 @@ try {
 } finally {
   await cleanUp();
 }
-writeFileSync(join(shots, 'server.log'), output);
 const failed = results.filter((result) => !result.ok).length;
 console.log(
   `${results.length - failed} of ${results.length} steps passed. Report: ${join(shots, 'report.md')}`,
