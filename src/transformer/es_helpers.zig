@@ -1504,13 +1504,52 @@ pub fn makeToPropertyKey(self: anytype, key: NodeIndex, span: Span) !NodeIndex {
 }
 
 pub fn makePropertyKeyValue(self: anytype, key: NodeIndex, span: Span) !NodeIndex {
-    switch (self.ast.getNode(key).tag) {
-        .string_literal, .numeric_literal => return key,
-        else => {},
-    }
+    if (isPlainPrimitive(self, key)) return key;
     self.runtime_helpers.to_property_key = true;
     const callee = try makeRuntimeHelperRef(self, "__toPropertyKey");
     return makeCallExpr(self, callee, &.{key}, span);
+}
+
+/// Whether the value is a string, number, bigint, boolean, null or undefined, whatever runs.
+pub fn isPlainPrimitive(self: anytype, index: NodeIndex) bool {
+    if (index.isNone()) return false;
+    const node = self.ast.getNode(index);
+    return switch (node.tag) {
+        .string_literal, .numeric_literal, .bigint_literal, .boolean_literal, .null_literal, .template_literal, .update_expression => true,
+        .unary_expression => true,
+        .binary_expression => true,
+        .parenthesized_expression => isPlainPrimitive(self, node.data.unary.operand),
+        .logical_expression => isPlainPrimitive(self, node.data.binary.left) and isPlainPrimitive(self, node.data.binary.right),
+        .conditional_expression => isPlainPrimitive(self, node.data.ternary.b) and isPlainPrimitive(self, node.data.ternary.c),
+        .identifier_reference => if (fixedSymbol(self, index)) |symbol| symbol.const_kind != .none else false,
+        else => false,
+    };
+}
+
+/// Whether reading the value has no effect and always gives the same.
+pub fn isFixed(self: anytype, index: NodeIndex) bool {
+    return switch (self.ast.getNode(index).tag) {
+        .string_literal, .numeric_literal, .bigint_literal, .boolean_literal, .null_literal, .this_expression => true,
+        .identifier_reference => fixedSymbol(self, index) != null,
+        else => false,
+    };
+}
+
+/// The symbol of a name of this file that nothing assigns again.
+fn fixedSymbol(self: anytype, index: NodeIndex) ?@import("../semantic/symbol.zig").Symbol {
+    const id = self.getSymbolIdAt(index) orelse return null;
+    if (id >= self.symbols.len) return null;
+    const symbol = self.symbols[id];
+    if (symbol.write_count != 0 or symbol.decl_flags.is_import) return null;
+    return symbol;
+}
+
+/// Whether creating the value runs nothing and depends on nothing that other code can change.
+pub fn isInert(self: anytype, index: NodeIndex) bool {
+    return switch (self.ast.getNode(index).tag) {
+        .function_expression, .arrow_function_expression => true,
+        else => isFixed(self, index),
+    };
 }
 
 /// 기존 method_definition 의 key 만 새 노드로 교체한 사본을 반환.
@@ -3675,10 +3714,29 @@ pub fn makeObjectAssignCall(self: anytype, args: []const NodeIndex, span: Span) 
 /// evaluate later values (including await operands) before copying earlier
 /// spread getters. The first spread always copies into a fresh target, even
 /// when its operand itself happens to be an object literal.
+fn copySpreadValues(self: anytype, target: NodeIndex, source: NodeIndex, span: Span) !NodeIndex {
+    self.spread_values_used = true;
+    return makeCallExpr(self, try makeRuntimeHelperRef(self, "__spreadValues"), &.{ target, source }, span);
+}
+
+/// The same with the accessors and the prototype of `group`.
 fn copyObjectPropertyGroup(self: anytype, target: NodeIndex, group: NodeIndex, span: Span) !NodeIndex {
     self.spread_props_used = true;
-    const callee = try makeRuntimeHelperRef(self, "__spreadProps");
-    return makeCallExpr(self, callee, &.{ target, group }, span);
+    return makeCallExpr(self, try makeRuntimeHelperRef(self, "__spreadProps"), &.{ target, group }, span);
+}
+
+/// Whether the property is more than a value: an accessor or `__proto__: value`.
+fn definesMoreThanValue(self: anytype, property: Node) !bool {
+    switch (property.tag) {
+        .object_property => {
+            if (property.data.binary.right.isNone()) return false;
+            const name = try self.ast.directStaticKeyName(self.allocator, property.data.binary.left) orelse return false;
+            defer self.allocator.free(name);
+            return std.mem.eql(u8, name, "__proto__");
+        },
+        .method_definition => return self.readU32(property.data.extra, ast_mod.MethodExtra.flags) & (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0,
+        else => return true,
+    }
 }
 
 const IdentityObjectGroupFinalizer = struct {
@@ -3704,17 +3762,12 @@ pub fn lowerObjectSpreadPropsWithFinalizer(self: anytype, properties: []const No
     var result: NodeIndex = .none;
     for (owned_props) |prop_idx| {
         const prop = self.ast.getNode(prop_idx);
-        if (prop.tag != .spread_element) {
-            if (!result.isNone()) {
-                // After a spread, each definition must reach the target before
-                // the next one. Collapsing `x: 0, get x(){}` into one literal
-                // loses the intervening data definition that clears an older
-                // setter (computed keys can alias in exactly the same way).
-                const literal = try makeObjectLiteral(self, &.{prop_idx}, span);
-                const group = try finalizer.finalize(self, literal);
-                result = try copyObjectPropertyGroup(self, result, group, span);
-                continue;
-            }
+        const spreads = prop.tag == .spread_element;
+        // After a spread, an accessor must meet what is defined before it. Collapsing
+        // `x: 0, get x(){}` into one literal loses the intervening data definition that
+        // clears an older setter (computed keys can alias in exactly the same way).
+        const alone = !spreads and !result.isNone() and try definesMoreThanValue(self, prop);
+        if (!spreads and !alone) {
             try self.scratch.append(self.allocator, prop_idx);
             continue;
         }
@@ -3723,18 +3776,21 @@ pub fn lowerObjectSpreadPropsWithFinalizer(self: anytype, properties: []const No
             const literal = try makeObjectLiteral(self, self.scratch.items[scratch_top..], span);
             const group = try finalizer.finalize(self, literal);
             self.scratch.shrinkRetainingCapacity(scratch_top);
-            result = if (result.isNone()) group else try copyObjectPropertyGroup(self, result, group, span);
+            result = if (result.isNone()) group else try copySpreadValues(self, result, group, span);
+        }
+        if (alone) {
+            const group = try finalizer.finalize(self, try makeObjectLiteral(self, &.{prop_idx}, span));
+            result = try copyObjectPropertyGroup(self, result, group, span);
+            continue;
         }
         if (result.isNone()) result = try makeObjectLiteral(self, &.{}, span);
-        self.spread_props_used = true;
-        const spread_callee = try makeRuntimeHelperRef(self, "__spreadValues");
-        result = try makeCallExpr(self, spread_callee, &.{ result, prop.data.unary.operand }, span);
+        result = try copySpreadValues(self, result, prop.data.unary.operand, span);
     }
 
     if (self.scratch.items.len > scratch_top) {
         const literal = try makeObjectLiteral(self, self.scratch.items[scratch_top..], span);
         const group = try finalizer.finalize(self, literal);
-        result = if (result.isNone()) group else try copyObjectPropertyGroup(self, result, group, span);
+        result = if (result.isNone()) group else try copySpreadValues(self, result, group, span);
     }
     return if (result.isNone()) makeObjectLiteral(self, &.{}, span) else result;
 }

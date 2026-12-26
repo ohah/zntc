@@ -852,8 +852,7 @@ test "JSX automatic + ES5: multiple spread operands preserve property definition
         \\const x = <div {...a} {...b} id="c" />;
     , .es5);
     defer r.deinit();
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, r.output, "__spreadValues("));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.output, "__spreadProps("));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, r.output, "__spreadValues("));
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...") == null);
 }
 

@@ -213,7 +213,8 @@ test "#4819 assignment destructuring temp refs receive their producer SymbolId" 
         if (reference.flags.read) reads += 1;
         if (reference.flags.write) writes += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), reads);
+    // Nobody takes the value of the whole assignment.
+    try std.testing.expectEqual(@as(usize, 1), reads);
     try std.testing.expectEqual(@as(usize, 1), writes);
 
     const binding = try es_helpers.makeSyntheticBinding(&transformer, temp_span);

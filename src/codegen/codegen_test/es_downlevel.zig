@@ -1543,13 +1543,13 @@ test "ES2018: props then spread" {
 test "ES2018: spread then props" {
     var r = try e2eTarget(std.testing.allocator, "const x = { ...obj, b: 2 };", .es2017);
     defer r.deinit();
-    try std.testing.expectEqualStrings("const x=__spreadProps(__spreadValues({},obj),{b:2});", r.output);
+    try std.testing.expectEqualStrings("const x=__spreadValues(__spreadValues({},obj),{b:2});", r.output);
 }
 
 test "ES2018: mixed spread" {
     var r = try e2eTarget(std.testing.allocator, "const x = { a: 1, ...obj, b: 2 };", .es2017);
     defer r.deinit();
-    try std.testing.expectEqualStrings("const x=__spreadProps(__spreadValues({a:1},obj),{b:2});", r.output);
+    try std.testing.expectEqualStrings("const x=__spreadValues(__spreadValues({a:1},obj),{b:2});", r.output);
 }
 
 test "ES2018: multiple spreads" {
@@ -1635,25 +1635,25 @@ test "ES2015: no-substitution template" {
 test "ES2015: template with substitution" {
     var r = try e2eTarget(std.testing.allocator, "var x=`a${b}c`;", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("var x=\"a\"+__toPropertyKey(b)+\"c\";", r.output);
+    try std.testing.expectEqualStrings("var x=\"a\".concat(b,\"c\");", r.output);
 }
 
 test "ES2015: template empty head" {
     var r = try e2eTarget(std.testing.allocator, "var x=`${a}`;", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("var x=\"\"+__toPropertyKey(a);", r.output);
+    try std.testing.expectEqualStrings("var x=\"\".concat(a);", r.output);
 }
 
 test "ES2015: template multiple substitutions" {
     var r = try e2eTarget(std.testing.allocator, "var x=`${a}${b}`;", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("var x=\"\"+__toPropertyKey(a)+__toPropertyKey(b);", r.output);
+    try std.testing.expectEqualStrings("var x=\"\".concat(a).concat(b);", r.output);
 }
 
 test "ES2015: template with text between substitutions" {
     var r = try e2eTarget(std.testing.allocator, "var x=`a${b}c${d}e`;", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("var x=\"a\"+__toPropertyKey(b)+\"c\"+__toPropertyKey(d)+\"e\";", r.output);
+    try std.testing.expectEqualStrings("var x=\"a\".concat(b,\"c\").concat(d,\"e\");", r.output);
 }
 
 test "ES2015: empty template" {
@@ -3602,7 +3602,7 @@ test "ES2015: template with actual newline" {
 test "ES2015: template with newline and substitution" {
     var r = try e2eTarget(std.testing.allocator, "var s=`a\n${b}\nc`;", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("var s=\"a\\n\"+__toPropertyKey(b)+\"\\nc\";", r.output);
+    try std.testing.expectEqualStrings("var s=\"a\\n\".concat(b,\"\\nc\");", r.output);
 }
 
 test "ES2015: template with carriage return" {

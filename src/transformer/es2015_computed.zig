@@ -53,6 +53,51 @@ pub fn ES2015Computed(comptime Transformer: type) type {
             return needsNativeSetter(self, member);
         }
 
+        /// `{ [1]: 'TEXT', ['a']: 2 }` is `{ 1: 'TEXT', 'a': 2 }`. Null when a key is not a constant.
+        pub fn withPlainKeys(self: *Transformer, node: Node) Transformer.Error!?NodeIndex {
+            const scratch_top = self.scratch.items.len;
+            defer self.scratch.shrinkRetainingCapacity(scratch_top);
+            for (0..node.data.list.len) |i| {
+                const member_idx: NodeIndex = @fromBackingInt(self.ast.extra_data.items[node.data.list.start + i]);
+                const member = self.ast.getNode(member_idx);
+                if (!needsPropertyDefinitionLowering(self, member)) {
+                    try self.scratch.append(self.allocator, member_idx);
+                    continue;
+                }
+                if (member.tag != .object_property or member.data.binary.right.isNone()) return null;
+                var constant = self.ast.getNode(member.data.binary.left).data.unary.operand;
+                if (constant.isNone()) return null;
+                switch (self.ast.getNode(constant).tag) {
+                    .numeric_literal => {},
+                    .unary_expression => constant = try negativeKey(self, self.ast.getNode(constant)) orelse return null,
+                    .string_literal => {
+                        const name = try self.ast.staticKeyName(self.allocator, constant) orelse return null;
+                        defer self.allocator.free(name);
+                        if (std.mem.eql(u8, name, "__proto__")) return null;
+                    },
+                    else => return null,
+                }
+                try self.scratch.append(self.allocator, try self.ast.addNode(.{
+                    .tag = .object_property,
+                    .span = member.span,
+                    .data = .{ .binary = .{ .left = constant, .right = member.data.binary.right, .flags = member.data.binary.flags } },
+                }));
+            }
+            return try self.ast.addNode(.{ .tag = .object_expression, .span = node.span, .data = .{ .list = try self.ast.addNodeList(self.scratch.items[scratch_top..]) } });
+        }
+
+        /// `-1` as a key is "-1". Null for other operators, and for numbers with another text.
+        fn negativeKey(self: *Transformer, node: Node) Transformer.Error!?NodeIndex {
+            const operand = self.ast.getNode(self.ast.readExtraNode(node.data.extra, 0));
+            if (self.ast.readExtra(node.data.extra, 1) & 0xff != @backingInt(token_mod.Kind.minus) or operand.tag != .numeric_literal) return null;
+            const digits = self.ast.getText(operand.span);
+            if (digits.len > 15 or digits[0] == '0') return null;
+            for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+            var text: [18]u8 = undefined;
+            const span = try self.ast.addString(std.fmt.bufPrint(&text, "\"-{s}\"", .{digits}) catch unreachable);
+            return try self.ast.addNode(.{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } });
+        }
+
         fn needsNativeSetter(self: *const Transformer, member: Node) bool {
             if (!self.options.unsupported.default_params or member.tag != .method_definition) return false;
             const me = member.data.extra;
@@ -240,7 +285,9 @@ pub fn ES2015Computed(comptime Transformer: type) type {
 
                 if (self.ast.getNode(key_idx).tag == .computed_property_key) {
                     var property_key = try keyArgument(self, key_idx, visited);
-                    if ((try pe.keyName(self, key_idx, false)) == null) {
+                    // An object is converted to a key before the value runs, and the call converts it after.
+                    const early = !es_helpers.isPlainPrimitive(self, property_key) and !es_helpers.isInert(self, if (val_idx.isNone()) key_idx else val_idx);
+                    if (early and (try pe.keyName(self, key_idx, false)) == null) {
                         self.runtime_helpers.to_property_key = true;
                         const to_property_key = try es_helpers.makeRuntimeHelperRef(self, "__toPropertyKey");
                         property_key = try es_helpers.makeCallExpr(self, to_property_key, &.{property_key}, span);

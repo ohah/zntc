@@ -1436,6 +1436,7 @@ fn visitObjectExpressionLowering(self: *Transformer, idx: NodeIndex, node: ast_m
     }
     if (self.options.unsupported.object_extensions) {
         if (es2015_computed.ES2015Computed(Transformer).hasComputedProperty(self, node)) {
+            if (try es2015_computed.ES2015Computed(Transformer).withPlainKeys(self, node)) |plain| return self.visitListNode(plain);
             return es2015_computed.ES2015Computed(Transformer).lowerComputedPropertiesWithSource(self, idx, node, null);
         }
     }

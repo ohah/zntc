@@ -636,50 +636,43 @@ pub const CLASS_CALL_CHECK_RUNTIME_MIN = "var " ++ NAMES.CLASS_CALL_CHECK_MIN ++
 // Ordinary object groups define properties; unlike spread operands, their
 // accessors must not be invoked while composing the final object.
 pub const SPREAD_VALUES_RUNTIME =
-    \\var __spreadValues = (function(O,R) {
-    \\  var ownKeys=R&&R.ownKeys, names=O.getOwnPropertyNames, symbols=O.getOwnPropertySymbols, descriptor=O.getOwnPropertyDescriptor, define=O.defineProperty, create=O.create;
-    \\  return function(target,source) {
-    \\    if (source==null) return target;
-    \\    source=O(source);
-    \\    var keys=ownKeys?ownKeys(source):names(source), extra=!ownKeys&&symbols?symbols(source):[], d=create(null);
-    \\    d.enumerable=true;d.configurable=true;d.writable=true;
-    \\    for(var pass=0;pass<2;pass++) {
-    \\      var list=pass?extra:keys;
-    \\      for(var i=0;i<list.length;i++) {
-    \\        var key=list[i], property=descriptor(source,key);
-    \\        if(property&&property.enumerable){d.value=source[key];define(target,key,d);}
-    \\      }
-    \\    }
+    \\var __spreadValues = (function(O, R) {
+    \\  var names = O.getOwnPropertyNames, symbols = O.getOwnPropertySymbols, descriptor = O.getOwnPropertyDescriptor, define = O.defineProperty, keys = R && R.ownKeys;
+    \\  return function(target, source) {
+    \\    if (source == null) return target;
+    \\    source = O(source);
+    \\    var all = (keys || names)(source), pass = 0, i, d;
+    \\    do for (i = 0; i < all.length; i++) {
+    \\      d = descriptor(source, all[i]);
+    \\      if (d && d.enumerable) define(target, all[i], { __proto__: null, value: source[all[i]], enumerable: true, configurable: true, writable: true });
+    \\    } while (!keys && symbols && !pass++ && (all = symbols(source)));
     \\    return target;
     \\  };
-    \\})(({}).constructor,typeof Reflect==="object"&&Reflect!==null?Reflect:null);
+    \\})({}.constructor, typeof Reflect === "object" && Reflect);
+    \\
 ;
-pub const SPREAD_VALUES_RUNTIME_MIN = "var " ++ NAMES.SPREAD_VALUES_MIN ++ "=(function(O,R){var n=R&&R.ownKeys,u=O.getOwnPropertyNames,s=O.getOwnPropertySymbols,f=O.getOwnPropertyDescriptor,p=O.defineProperty,h=O.create;return function(r,t){if(t==null)return r;t=O(t);var g=n?n(t):u(t),_=!n&&s?s(t):[],d=h(null);d.enumerable=!0;d.configurable=!0;d.writable=!0;for(var a=0;a<2;a++){var c=a?_:g;for(var i=0;i<c.length;i++){var o=c[i],l=f(t,o);if(l&&l.enumerable)d.value=t[o],p(r,o,d)}}return r}})({}.constructor,typeof Reflect==\"object\"&&Reflect!==null?Reflect:null);";
+pub const SPREAD_VALUES_RUNTIME_MIN = "var " ++ NAMES.SPREAD_VALUES_MIN ++ "=(function(t,a){var p=t.getOwnPropertyNames,i=t.getOwnPropertySymbols,u=t.getOwnPropertyDescriptor,y=t.defineProperty,f=a&&a.ownKeys;return function(l,e){if(e==null)return l;e=t(e);var n=(f||p)(e),s=0,r,o;do for(r=0;r<n.length;r++)o=u(e,n[r]),o&&o.enumerable&&y(l,n[r],{__proto__:null,value:e[n[r]],enumerable:!0,configurable:!0,writable:!0});while(!f&&i&&!s++&&(n=i(e)));return l}})({}.constructor,typeof Reflect==\"object\"&&Reflect);";
 
+// One half of an accessor leaves the other half that is already there.
 pub const SPREAD_PROPS_RUNTIME =
     \\var __spreadProps = (function(O) {
-    \\  var getProto=O.getPrototypeOf,setProto=O.setPrototypeOf,objectProto=O.prototype,names=O.getOwnPropertyNames,symbols=O.getOwnPropertySymbols,descriptor=O.getOwnPropertyDescriptor,define=O.defineProperty,create=O.create;
-    \\  var copy=function(target,source) {
-    \\    var proto=getProto(source);
-    \\    if(proto!==objectProto)setProto(target,proto);
-    \\    var keys=names(source),extra=symbols?symbols(source):[];
-    \\    for(var pass=0;pass<2;pass++) {
-    \\      var list=pass?extra:keys;
-    \\      for(var i=0;i<list.length;i++) {
-    \\        var key=list[i],original=descriptor(source,key),d=create(null);
-    \\        d.enumerable=original.enumerable;d.configurable=original.configurable;
-    \\        if(descriptor(original,"value")){d.value=original.value;d.writable=original.writable;}
-    \\        else {if(original.get!==void 0)d.get=original.get;if(original.set!==void 0)d.set=original.set;}
-    \\        define(target,key,d);
-    \\      }
-    \\    }
+    \\  var names = O.getOwnPropertyNames, symbols = O.getOwnPropertySymbols, descriptor = O.getOwnPropertyDescriptor, define = O.defineProperty, proto = O.getPrototypeOf, setProto = O.setPrototypeOf;
+    \\  function copy(target, source) {
+    \\    var p = proto(source), pass = 0, all = names(source), i, d;
+    \\    if (p !== O.prototype) setProto(target, p);
+    \\    do for (i = 0; i < all.length; i++) {
+    \\      d = descriptor(source, all[i]);
+    \\      if (d.get === void 0) delete d.get;
+    \\      if (d.set === void 0) delete d.set;
+    \\      define(target, all[i], setProto ? setProto(d, null) : d);
+    \\    } while (symbols && !pass++ && (all = symbols(source)));
     \\    return target;
-    \\  };
-    \\  var property=create(null);property.value=getProto;define(copy,"getPrototypeOf",property);
-    \\  return copy;
-    \\})(({}).constructor);
+    \\  }
+    \\  return define(copy, "getPrototypeOf", { __proto__: null, value: proto });
+    \\})({}.constructor);
+    \\
 ;
-pub const SPREAD_PROPS_RUNTIME_MIN = "var " ++ NAMES.SPREAD_PROPS_MIN ++ "=(function(O){var o=O.getPrototypeOf,v=O.setPrototypeOf,y=O.prototype,b=O.getOwnPropertyNames,s=O.getOwnPropertySymbols,c=O.getOwnPropertyDescriptor,l=O.defineProperty,u=O.create,f=function(r,n){var h=o(n);h!==y&&v(r,h);var x=b(n),S=s?s(n):[];for(var a=0;a<2;a++){var g=a?S:x;for(var i=0;i<g.length;i++){var _=g[i],t=c(n,_),d=u(null);d.enumerable=t.enumerable;d.configurable=t.configurable;if(c(t,\"value\"))d.value=t.value,d.writable=t.writable;else{if(t.get!==void 0)d.get=t.get;if(t.set!==void 0)d.set=t.set}l(r,_,d)}}return r},p=u(null);p.value=o;l(f,\"getPrototypeOf\",p);return f})({}.constructor);";
+pub const SPREAD_PROPS_RUNTIME_MIN = "var " ++ NAMES.SPREAD_PROPS_MIN ++ "=(function(e){var d=e.getOwnPropertyNames,l=e.getOwnPropertySymbols,P=e.getOwnPropertyDescriptor,s=e.defineProperty,f=e.getPrototypeOf,n=e.setPrototypeOf;function a(i,r){var y=f(r),g=0,p=d(r),o,t;y!==e.prototype&&n(i,y);do for(o=0;o<p.length;o++)t=P(r,p[o]),t.get===void 0&&delete t.get,t.set===void 0&&delete t.set,s(i,p[o],n?n(t,null):t);while(l&&!g++&&(p=l(r)));return i}return s(a,\"getPrototypeOf\",{__proto__:null,value:f})})({}.constructor);";
 
 // Dynamic source names stay visible to eval. These providers capture their
 // intrinsics before source execution and never read its Object/Reflect cells.
@@ -882,74 +875,54 @@ pub const TDZ_REGISTRY_RUNTIME_MIN = "var $td = (function() {var ObjectConstruct
 
 /// array destructuring의 iterable protocol read helper. TypeScript __read와 같은
 /// 구조로 limit 개수만 읽고 iterator.return()으로 close한다.
-// The optional third argument is a per-pattern iterator protocol operation:
-// 0 open, 1 step/value, 2 elision, 3 rest, 4 close (n = pending throw).
-// Two-argument callers retain the original eager ABI during their migration.
-const READ_FACTORY =
-    \\(function(O,iteratorKey) {
-    \\  var call=(function(){}).call, invoke=call.bind((function(){}).apply), define=O.defineProperty, create=O.create;
-    \\  if(!iteratorKey&&O.getOwnPropertySymbols){
-    \\    var prototype=O.getPrototypeOf([]),values=O.getOwnPropertyDescriptor(prototype,"values");
-    \\    if(values&&typeof values.value==="function"){
-    \\      var keys=O.getOwnPropertySymbols(prototype),candidate;
-    \\      for(var index=0;index<keys.length;index++){
-    \\        var descriptor=O.getOwnPropertyDescriptor(prototype,keys[index]);
-    \\        if(descriptor&&descriptor.value===values.value){if(candidate!==void 0){candidate=void 0;break;}candidate=keys[index];}
-    \\      }
-    \\      iteratorKey=candidate;
-    \\    }
+// The optional third argument is one step of a pattern whose parts run code:
+// 0 open, 1 step/value, 2 elision, 3 rest, 4 close (n = pending throw), 5 not null.
+// Without it the first n values, or all, are read at once. The intrinsics are taken before the
+// program can replace them, and nothing here reads a name that a file may declare itself.
+pub const READ_RUNTIME =
+    \\var __read = (function(O, key) {
+    \\  var call = O.call, invoke = call.bind(call), define = O.defineProperty, list = [].constructor.prototype;
+    \\  if (!key && O.getOwnPropertySymbols) O.getOwnPropertySymbols(list).forEach(function(k) { if (list.values && list[k] === list.values) key = k; });
+    \\  function check(v) {
+    \\    if (v === null || typeof v !== "object" && typeof v !== "function") invoke();
+    \\    return v;
     \\  }
-    \\  function object(value){return value!==null&&(typeof value==="object"||typeof value==="function");}
-    \\  function fail(){invoke(void 0,void 0,[]);}
-    \\  function step(record,valueWanted){
-    \\    if(record.done)return void 0;
-    \\    try{
-    \\      var result=invoke(record.next,record.iterator,[]);
-    \\      if(!object(result))fail();
-    \\      if(result.done){record.done=true;return void 0;}
-    \\      return valueWanted?result.value:void 0;
-    \\    }catch(error){record.done=true;throw error;}
+    \\  function step(it, wanted) {
+    \\    if (!it.done) try {
+    \\      var r = check(invoke(it.next, it.iterator));
+    \\      if (r.done) it.done = true;
+    \\      else if (wanted) return r.value;
+    \\    } catch (e) { it.done = true; throw e; }
     \\  }
-    \\  return function(o,n,operation){
-    \\    if(operation===void 0){
-    \\      var m=typeof Symbol==="function"&&o[Symbol.iterator];
-    \\      if(!m){if(typeof o.length!=="number")fail();return o;}
-    \\      var iterator=m.call(o),r,ar=[],e;
-    \\      try{while((n===void 0||n-- >0)&&!(r=iterator.next()).done)ar.push(r.value);}
-    \\      catch(error){e={error:error};}
-    \\      finally{try{if(r&&!r.done&&(m=iterator.return))m.call(iterator);}finally{if(e)throw e.error;}}
-    \\      return ar;
+    \\  return function read(o, n, op) {
+    \\    var i = 0, v, f = [];
+    \\    if (op === 0) {
+    \\      v = key ? check(invoke(o[key], o)) : { next: function() { return { done: i >= o.length, value: o[i++] }; } };
+    \\      return { iterator: v, next: v.next, done: false };
     \\    }
-    \\    if(operation===0){
-    \\      var method=iteratorKey&&o[iteratorKey];
-    \\      if(method==null||method===false)fail();
-    \\      var value=invoke(method,o,[]);
-    \\      if(!object(value))fail();
-    \\      return {iterator:value,next:value.next,done:false};
-    \\    }
-    \\    if(operation===1)return step(o,true);
-    \\    if(operation===2){step(o,false);return;}
-    \\    if(operation===3){
-    \\      var rest=[],index=0,property=create(null);property.enumerable=true;property.configurable=true;property.writable=true;
-    \\      while(!o.done){var item=step(o,true);if(!o.done){property.value=item;define(rest,index++,property);}}
-    \\      return rest;
-    \\    }
-    \\    if(operation===5){if(o==null)fail();return o;}
-    \\    if(operation===4){
-    \\      if(!o||o.done)return;
-    \\      o.done=true;
-    \\      try{
-    \\        var close=o.iterator.return;
-    \\        if(close!=null){var result=invoke(close,o.iterator,[]);if(!object(result))fail();}
-    \\      }catch(error){if(!n)throw error;}
+    \\    if (op === 1) return step(o, true);
+    \\    if (op === 2) return step(o);
+    \\    if (op === 4) {
+    \\      if (o && !o.done) try {
+    \\        o.done = true;
+    \\        v = o.iterator.return;
+    \\        if (v != null) check(invoke(v, o.iterator));
+    \\      } catch (e) { if (!n) throw e; }
     \\      return;
     \\    }
-    \\    fail();
+    \\    if (op === 5) {
+    \\      if (o == null) invoke();
+    \\      return o;
+    \\    }
+    \\    if (op !== 3) o = read(o, 0, 0);
+    \\    while ((op === 3 || n === void 0 || i < n) && (v = step(o, true), !o.done)) define(f, i++, { __proto__: null, value: v, enumerable: true, configurable: true, writable: true });
+    \\    if (op !== 3) read(o, 0, 4);
+    \\    return f;
     \\  };
-    \\})(({}).constructor,typeof Symbol==="function"?Symbol.iterator:void 0)
+    \\})({}.constructor, typeof Symbol === "function" ? Symbol.iterator : void 0);
+    \\
 ;
-pub const READ_RUNTIME = "var __read = " ++ READ_FACTORY ++ ";";
-pub const READ_RUNTIME_MIN = "var " ++ NAMES.READ_MIN ++ "=" ++ READ_FACTORY ++ ";";
+pub const READ_RUNTIME_MIN = "var " ++ NAMES.READ_MIN ++ "=(function(f,l){var s=f.call,i=s.bind(s),y=f.defineProperty,a=[].constructor.prototype;!l&&f.getOwnPropertySymbols&&f.getOwnPropertySymbols(a).forEach(function(r){a.values&&a[r]===a.values&&(l=r)});function c(r){return(r===null||typeof r!=\"object\"&&typeof r!=\"function\")&&i(),r}function d(r,e){if(!r.done)try{var u=c(i(r.next,r.iterator));if(u.done)r.done=!0;else if(e)return u.value}catch(t){throw r.done=!0,t}}return function r(e,u,t){var o=0,n,v=[];if(t===0)return n=l?c(i(e[l],e)):{next:function(){return{done:o>=e.length,value:e[o++]}}},{iterator:n,next:n.next,done:!1};if(t===1)return d(e,!0);if(t===2)return d(e);if(t===4){if(e&&!e.done)try{e.done=!0,n=e.iterator.return,n!=null&&c(i(n,e.iterator))}catch(b){if(!u)throw b}return}if(t===5)return e==null&&i(),e;for(t!==3&&(e=r(e,0,0));(t===3||u===void 0||o<u)&&(n=d(e,!0),!e.done);)y(v,o++,{__proto__:null,value:n,enumerable:!0,configurable:!0,writable:!0});return t!==3&&r(e,0,4),v}})({}.constructor,typeof Symbol==\"function\"?Symbol.iterator:void 0);";
 
 /// __async: async/await → generator 변환 시 주입 (esbuild 호환).
 /// generator-to-Promise wrapper. this/arguments를 fn.apply로 보존.
@@ -1280,24 +1253,14 @@ pub const ASYNC_GENERATOR_RUNTIME =
 /// 일 때는 이 헬퍼를 쓰지 않고 기존 assign 경로를 그대로 탄다. 인자가 둘이면 두 번째는 필드 여러 개를
 /// 담은 객체 리터럴이다.
 pub const PUBLIC_FIELD_RUNTIME =
-    \\var __publicField = (function(ObjectConstructor) {
-    \\  var defineProperty = ObjectConstructor.defineProperty;
-    \\  var create = ObjectConstructor.create;
-    \\  var keys = ObjectConstructor.keys;
-    \\  return function define(obj, key, value) {
-    \\    if (arguments.length < 3) {
-    \\      for (var i = 0, names = keys(key); i < names.length; i++) define(obj, names[i], key[names[i]]);
-    \\      return;
-    \\    }
-    \\    var descriptor = create(null);
-    \\    descriptor.enumerable = true;
-    \\    descriptor.configurable = true;
-    \\    descriptor.writable = true;
-    \\    descriptor.value = value;
-    \\    defineProperty(obj, typeof key === "symbol" ? key : key + "", descriptor);
+    \\var __publicField = (function(O) {
+    \\  var define = O.defineProperty, keys = O.keys;
+    \\  return function field(object, key, value) {
+    \\    if (arguments.length > 2) define(object, key, { __proto__: null, value: value, enumerable: true, configurable: true, writable: true });
+    \\    else for (var i = 0, names = keys(key); i < names.length; i++) field(object, names[i], key[names[i]]);
     \\    return value;
     \\  };
-    \\})(({}).constructor);
+    \\})({}.constructor);
     \\
 ;
 /// __toPropertyKey: lowered class/object computed keys are converted once at
@@ -1305,24 +1268,20 @@ pub const PUBLIC_FIELD_RUNTIME =
 /// inherited Object.prototype accessors (for example `get`) from being read
 /// as descriptor fields during the native ToPropertyKey operation.
 pub const TO_PROPERTY_KEY_RUNTIME =
-    \\var __toPropertyKey = (function(ObjectConstructor) {
-    \\  var defineProperty = ObjectConstructor.defineProperty;
-    \\  var create = ObjectConstructor.create;
-    \\  var keys = ObjectConstructor.keys;
-    \\  var symbols = ObjectConstructor.getOwnPropertySymbols;
+    \\var __toPropertyKey = (function(O) {
+    \\  var create = O.create, define = O.defineProperty, names = O.getOwnPropertyNames, symbols = O.getOwnPropertySymbols;
     \\  return function(key) {
-    \\  if (typeof key !== "object" && typeof key !== "function" || key === null) return typeof key === "symbol" ? key : key + "";
-    \\  var o = create(null), descriptor = create(null);
-    \\  descriptor.enumerable = true;
-    \\  descriptor.value = 0;
-    \\  defineProperty(o, key, descriptor);
-    \\  var k = keys(o);
-    \\  return k.length ? k[0] : symbols(o)[0];
+    \\    if (typeof key === "symbol") return key;
+    \\    if (key === null || typeof key !== "object" && typeof key !== "function") return key + "";
+    \\    var o = create(null);
+    \\    define(o, key, create(null));
+    \\    key = names(o);
+    \\    return key.length ? key[0] : symbols(o)[0];
     \\  };
-    \\})(({}).constructor);
+    \\})({}.constructor);
     \\
 ;
-pub const TO_PROPERTY_KEY_RUNTIME_MIN = "var " ++ NAMES.TO_PROPERTY_KEY_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create,k=O.keys,s=O.getOwnPropertySymbols;return function(x){if(typeof x!==\"object\"&&typeof x!==\"function\"||x===null)return typeof x===\"symbol\"?x:x+\"\";var o=c(null),p=c(null);p.enumerable=true;p.value=0;d(o,x,p);var y=k(o);return y.length?y[0]:s(o)[0]}})(({}).constructor);";
+pub const TO_PROPERTY_KEY_RUNTIME_MIN = "var " ++ NAMES.TO_PROPERTY_KEY_MIN ++ "=(function(t){var o=t.create,e=t.defineProperty,u=t.getOwnPropertyNames,f=t.getOwnPropertySymbols;return function(r){if(typeof r==\"symbol\")return r;if(r===null||typeof r!=\"object\"&&typeof r!=\"function\")return r+\"\";var n=o(null);return e(n,r,o(null)),r=u(n),r.length?r[0]:f(n)[0]}})({}.constructor);";
 /// __pow: `a ** b` for a target without `**` whose operands may be BigInts, which
 /// `Math.pow` rejects. The call passes `Math` and the helper derives its BigInt
 /// constants from the exponent, so a program's own `Math` or `BigInt` binding
@@ -1343,7 +1302,7 @@ pub const POW_RUNTIME =
     \\
 ;
 pub const POW_RUNTIME_MIN = "var " ++ NAMES.POW_MIN ++ "=function(m,a,b){a=-(-a);b=-(-b);if(typeof a!=\"bigint\"||typeof b!=\"bigint\")return m.pow(a,b);var z=b-b,o=-~z,t=o+o,r=o;if(b<z)return o/z;for(;b>z;b/=t){if(b%t)r*=a;if(b>o)a*=a}return r};";
-pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create,e=O.keys;return function f(o,k,v){if(arguments.length<3){for(var i=0,n=e(k);i<n.length;i++)f(o,n[i],k[n[i]]);return}var p=c(null);p.enumerable=true;p.configurable=true;p.writable=true;p.value=v;d(o,typeof k===\"symbol\"?k:k+\"\",p);return v}})(({}).constructor);";
+pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(n){var f=n.defineProperty,o=n.keys;return function i(u,e,l){if(arguments.length>2)f(u,e,{__proto__:null,value:l,enumerable:!0,configurable:!0,writable:!0});else for(var r=0,t=o(e);r<t.length;r++)i(u,t[r],e[t[r]]);return l}})({}.constructor);";
 
 /// __yieldStar: async generator 안의 `yield* X` 를 위임한다 (esbuild 호환).
 ///
@@ -1498,7 +1457,7 @@ pub const KEEP_NAMES_RUNTIME =
     \\    } else if (value !== null && (typeof value === "object" || typeof value === "function")) return target;
     \\    return define(target, "name", { __proto__: null, value: prefix ? prefix + " " + value : "" + value, configurable: true });
     \\  };
-    \\})(({}).constructor);
+    \\})({}.constructor);
     \\
 ;
 pub const KEEP_NAMES_RUNTIME_MIN =

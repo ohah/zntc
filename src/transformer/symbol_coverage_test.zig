@@ -3161,7 +3161,7 @@ test "#4819 tracked temp references reserve exact symbols in known scopes" {
     const allocator = arena.allocator();
     var scanner = try Scanner.init(
         allocator,
-        "const _a = 0; const key = 'value'; function build(key) { return { before: 0, [key]: 1 }; } const nested = build(key); const top = { before: 2, [key]: 3 }; console.log(nested.value, top.value, _a);",
+        "const _a = 0; const key = 'value'; function build(key) { return { before: 0, [key]: key.length }; } const nested = build(key); const top = { before: 2, [key]: key.length }; console.log(nested.value, top.value, _a);",
     );
     var parser = Parser.init(allocator, &scanner);
     parser.configureFromExtension(".mjs");

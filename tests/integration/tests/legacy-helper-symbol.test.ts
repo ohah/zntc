@@ -1135,7 +1135,7 @@ sum().then(total => console.log(${sourceName}, __values, total));
       const fixture = await createFixture({
         'input.ts': `
 var ${sourceName} = 40;
-const [first, second] = [7, 8];
+const [first, second] = new Set([7, 8]);
 console.log(${sourceName}, first, second);
 `,
       });

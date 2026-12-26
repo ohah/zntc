@@ -1,15 +1,14 @@
 //! ES2015 다운레벨링: template literal
 //!
 //! --target < es2015 일 때 활성화.
-//! `hello ${name}!` → "hello " + name + "!"
-//! `${a}${b}` → "" + a + b
+//! `hello ${name}!` → "hello ".concat(name, "!")
+//! `${a++}-${typeof b}` → "" + a++ + "-" + typeof b
 //! `text` → "text"
 //!
-//! 변환 알고리즘:
-//!   1. template_literal(list) → list의 element/expression을 순회
-//!   2. 각 template_element의 span에서 구분자(` } ${)를 제거하고 string_literal로 변환
-//!   3. element와 expression을 + 연산자로 연결
-//!   4. head가 빈 문자열이고 expression이 있으면 "" + expr 로 시작 (toString 보장)
+//! 템플릿은 객체를 `toString` 으로 바꾼다. `+` 는 `valueOf` 를 먼저 부르므로 객체일 수 없는
+//! 값에만 쓰고, 나머지는 같은 규칙으로 바꾸는 `concat` 에 넘긴다. 템플릿은 값을 하나 계산할
+//! 때마다 바로 문자열로 바꾸므로, 앞의 `toString` 이 바꿀 수 있는 값은 다음 `concat` 으로 간다:
+//! `${a}${b.c}` → "".concat(a).concat(b.c)
 //!
 //! 스펙:
 //! - https://tc39.es/ecma262/#sec-template-literals (ES2015)
@@ -26,13 +25,17 @@ const NodeIndex = ast_mod.NodeIndex;
 const Tag = Node.Tag;
 const token_mod = @import("../lexer/token.zig");
 const Span = token_mod.Span;
+const helpers = @import("es_helpers.zig");
 
-/// ToPropertyKey uses the same string-hint ToPrimitive as ToString, but
-/// preserves Symbols. Concatenate only that primitive key: Symbols throw and
-/// objects are never subjected to an incorrect default-hint coercion.
+/// Completes the conversion of one substitution where it stands.
 pub fn coerceTemplateSubstitution(self: anytype, value: NodeIndex, span: Span) !NodeIndex {
-    const key = try @import("es_helpers.zig").makePropertyKeyValue(self, value, span);
-    return buildBinaryPlus(self, try buildStringLiteral(self, ""), key, span);
+    if (helpers.isPlainPrimitive(self, value)) return value;
+    return buildConcat(self, try buildStringLiteral(self, ""), &.{value}, span);
+}
+
+fn buildConcat(self: anytype, text: NodeIndex, values: []const NodeIndex, span: Span) !NodeIndex {
+    const method = try helpers.makeStaticMember(self, text, try helpers.makePropertyName(self, "concat"), span);
+    return helpers.makeCallExpr(self, method, values, span);
 }
 
 pub fn ES2015Template(comptime Transformer: type) type {
@@ -96,35 +99,38 @@ pub fn ES2015Template(comptime Transformer: type) type {
                 return buildStringLiteral(self, head_text);
             }
 
-            // 빈 head라도 "" + expr 로 ��작해야 toString 보장
             var result = try buildStringLiteral(self, head_text);
+            // The values of the last `concat`, which is written when it is complete.
+            const scratch_top = self.scratch.items.len;
+            defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
-            // visitNode가 AST를 ���형하므로 인덱스 루프 사용 (슬라이스 캐시 금��)
+            // visitNode가 AST를 변형하므로 인덱스 루프 사용 (슬라이스 캐시 금지)
             var i: u32 = 1;
             while (i < tl_len) : (i += 1) {
-                const raw_idx = self.ast.extra_data.items[tl_start + i];
-                const member = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
+                const child: NodeIndex = @fromBackingInt(@as(u32, @intCast(self.ast.extra_data.items[tl_start + i])));
+                const member = self.ast.getNode(child);
+                const in_concat = self.scratch.items.len > scratch_top;
                 if (member.tag == .template_element) {
                     const text = getTemplateElementText(self.ast.source, member.span);
-                    if (text.len > 0) {
-                        const str_node = try buildStringLiteral(self, text);
-                        result = try buildBinaryPlus(self, result, str_node, span);
-                    }
-                } else {
-                    const child: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw_idx)));
-                    const visited = if (children_coerced) child else try self.visitNode(child);
-                    if (!visited.isNone()) {
-                        // The accumulated left operand is already a string.
-                        // Its concatenation completes ToString (and rejects a
-                        // Symbol) after this exact string-hint primitive step.
-                        const text = if (children_coerced) visited else try @import("es_helpers.zig").makePropertyKeyValue(self, visited, member.span);
-                        // 보간 표현식이 + 연산자 right에 올 때 우선순위 문제 방지.
-                        // 예: `${1+2}` → "" + (1 + 2), `${x ? "a" : "b"}` → "" + (x ? "a" : "b")
-                        // (paren removed) emitParen 투명화 + precedence 재유도가 괄호 처리 (#4042 PR8)
-                        result = try buildBinaryPlus(self, result, text, span);
-                    }
+                    if (text.len == 0) continue;
+                    const literal = try buildStringLiteral(self, text);
+                    if (in_concat) try self.scratch.append(self.allocator, literal) else result = try buildBinaryPlus(self, result, literal, span);
+                    continue;
                 }
+                const primitive = children_coerced or helpers.isPlainPrimitive(self, child);
+                const value = if (children_coerced) child else try self.visitNode(child);
+                if (value.isNone()) continue;
+                if (in_concat) {
+                    if (helpers.isFixed(self, value)) {
+                        try self.scratch.append(self.allocator, value);
+                        continue;
+                    }
+                    result = try buildConcat(self, result, self.scratch.items[scratch_top..], span);
+                    self.scratch.shrinkRetainingCapacity(scratch_top);
+                }
+                if (primitive) result = try buildBinaryPlus(self, result, value, span) else try self.scratch.append(self.allocator, value);
             }
+            if (self.scratch.items.len > scratch_top) result = try buildConcat(self, result, self.scratch.items[scratch_top..], span);
 
             return result;
         }

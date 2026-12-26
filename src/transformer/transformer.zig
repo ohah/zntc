@@ -995,6 +995,7 @@ pub const Transformer = struct {
     class_define_property_used: bool = false,
     native_setter_used: bool = false,
     spread_props_used: bool = false,
+    spread_values_used: bool = false,
     spread_intrinsics_isolated: bool = false,
     suspension_invoke_used: bool = false,
 

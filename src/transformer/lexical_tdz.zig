@@ -95,6 +95,13 @@ pub const Plan = struct {
         return false;
     }
 
+    /// Whether `binding` is a `let` or `const` of this file that no code can read before it has its value.
+    pub fn neverReadEarly(self: *const Plan, transformer: anytype, binding: NodeIndex) bool {
+        if (binding.isNone() or transformer.ast.getNode(binding).tag != .binding_identifier) return false;
+        const cell = self.cells.get(transformer.getSymbolIdAt(binding) orelse return false) orelse return false;
+        return !cell.demand;
+    }
+
     fn registerDeclaration(plan: *Plan, self: anytype, statement: ast.Node, owner: u32, body: NodeIndex, bypassable: bool) !void {
         if (statement.tag == .class_declaration) {
             if (!self.options.unsupported.class) return;
@@ -411,7 +418,6 @@ pub const Plan = struct {
             const body = try plan.bodies.getOrPut(allocator, @backingInt(entry.value_ptr.body));
             if (!body.found_existing) body.value_ptr.* = .empty;
             try body.value_ptr.append(allocator, entry.key_ptr.*);
-            try inferred_names.put(allocator, entry.key_ptr.*, {});
         }
         var module_cells = plan.cells.iterator();
         while (module_cells.next()) |entry| {

@@ -370,7 +370,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 if (index.isNone()) continue;
                 const node = self.ast.getNode(index);
                 switch (node.tag) {
-                    .array_pattern => return true,
+                    .array_pattern => if (!bindsAtOnce(self, node)) return true,
                     .object_pattern => {
                         const split = self.ast.nodeListSplitRest(node.data.list);
                         for (split.elements) |raw| {
@@ -385,6 +385,16 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 }
             }
             return false;
+        }
+
+        /// Whether the values of an array pattern can be read first and stored after. Between two of
+        /// them only the iterator runs, so nobody else can tell when no code reads the names before
+        /// all of them have a value. A hole skips a value without reading it, which needs a step.
+        fn bindsAtOnce(self: *Transformer, pattern: Node) bool {
+            const plan = self.lexical_tdz_plan orelse return false;
+            const split = self.ast.nodeListSplitRest(pattern.data.list);
+            for (split.elements) |raw| if (!plan.neverReadEarly(self, @fromBackingInt(raw))) return false;
+            return if (split.rest_operand) |rest| plan.neverReadEarly(self, rest) else true;
         }
 
         /// A statement-list consumer may publish a real try/finally region.
@@ -934,7 +944,19 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
 
         pub fn assignmentNeedsIteratorStatements(self: *Transformer, assignment: Node) bool {
             if (assignment.tag != .assignment_expression) return false;
-            return self.ast.getNode(assignment.data.binary.left).tag == .array_assignment_target;
+            return self.ast.getNode(assignment.data.binary.left).tag == .array_assignment_target and
+                !isPlainArray(self, assignment.data.binary.right);
+        }
+
+        /// An array literal holds its values already, nothing has to iterate over it.
+        fn isPlainArray(self: *Transformer, value: NodeIndex) bool {
+            const array = self.ast.getNode(value);
+            if (array.tag != .array_expression) return false;
+            var elements = self.ast.iterateExtraList(array.data.list);
+            while (elements.next()) |element| {
+                if (!element.isNone() and self.ast.getNode(element).tag == .spread_element) return false;
+            }
+            return true;
         }
 
         /// Statement-producing binding initialization. Each array owns its own
@@ -1603,7 +1625,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             }
 
             // 마지막에 _ref 반환 (array pattern 의 값은 원래 우변)
-            try self.scratch.append(self.allocator, if (value_temp) |temp| blk: {
+            if (value_used) try self.scratch.append(self.allocator, if (value_temp) |temp| blk: {
                 // The capture already owns the exact identity. Drop the
                 // span index before creating this final read so the known
                 // owner cannot silently fall back to name/span lookup.
@@ -2223,6 +2245,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
         }
 
         pub fn buildArrayRead(self: *Transformer, value: NodeIndex, pattern: Node, span: Span) Transformer.Error!NodeIndex {
+            if (isPlainArray(self, value)) return value;
             self.runtime_helpers.read = true;
             const callee = try es_helpers.makeRuntimeHelperRef(self, "__read");
             const read_len = arrayPatternReadLimit(self, pattern);

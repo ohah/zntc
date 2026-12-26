@@ -5254,12 +5254,10 @@ fn transpileConfigured(
     }
     if (transformer.used_unsupported_static_initializer_dynamic_scope)
         return error.StaticInitializerDynamicScope;
-    if (transformer.spread_props_used) {
-        // Both declarations belong to the same provider. A source containing
-        // only a spread operand may never create a __spreadProps call node.
+    if (transformer.spread_props_used)
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__spreadProps", options.minify_whitespace);
+    if (transformer.spread_values_used)
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__spreadValues", options.minify_whitespace);
-    }
     if (transformer.runtime_helpers.values or transformer.runtime_helpers.async_values) {
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__values", options.minify_whitespace);
     }
@@ -5668,7 +5666,7 @@ fn transpileConfigured(
                 reserveCommonJsCodegenNames(arena_alloc, &reserved) catch return error.OutOfMemory;
             }
             reserveFlowEnumCodegenNames(arena_alloc, transformer.ast, &reserved) catch return error.OutOfMemory;
-            if (transformer.spread_props_used) {
+            if (transformer.spread_props_used or transformer.spread_values_used) {
                 for ([_][]const u8{ "Object", "Reflect" }) |global|
                     try reserved.put(arena_alloc, global, {});
             }
@@ -5869,7 +5867,7 @@ fn transpileConfigured(
     // All output consumers share the producer's live map, with or without
     // identifier/syntax minification. Graphless callers retain their empty map.
     const codegen_symbol_ids = transformer.symbol_ids.items;
-    var has_helpers = transformer.runtime_helpers.hasAny() or transformer.spread_props_used or transformer.native_setter_used;
+    var has_helpers = transformer.runtime_helpers.hasAny() or transformer.spread_props_used or transformer.spread_values_used or transformer.native_setter_used;
     var helper_final_renames: ?*const std.AutoHashMapUnmanaged(u32, []const u8) = null;
     if (mangle_result) |*mr| helper_final_renames = &mr.renames;
     const helper_name_resolver: StandaloneRuntimeHelperNameResolver = .{
@@ -5938,11 +5936,11 @@ fn transpileConfigured(
         }
         if (transformer.runtime_helpers.class_call_check)
             local_names.class_call_check = try helper_name_resolver.resolve("__classCallCheck", options.minify_whitespace);
-        if (transformer.spread_props_used) {
+        local_names.spread_intrinsics_isolated = transformer.spread_intrinsics_isolated;
+        if (transformer.spread_props_used)
             local_names.spread_props = try helper_name_resolver.resolve("__spreadProps", options.minify_whitespace);
-            local_names.spread_intrinsics_isolated = transformer.spread_intrinsics_isolated;
+        if (transformer.spread_values_used)
             local_names.spread_values = try helper_name_resolver.resolve("__spreadValues", options.minify_whitespace);
-        }
         if (transformer.native_setter_used)
             local_names.native_setter = try helper_name_resolver.resolve("__nativeSetter", options.minify_whitespace);
         if (transformer.suspension_invoke_used)

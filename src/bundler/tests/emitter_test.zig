@@ -1788,7 +1788,7 @@ test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected generator 
     const await_index = std.mem.indexOf(u8, combined.items, "var __await2 = function __awaitCtor(v, s)").?;
     const async_generator_index = std.mem.indexOf(u8, combined.items, "var __asyncGenerator2 = function(thisArg, _arguments, generator)").?;
     const yield_star_index = std.mem.indexOf(u8, combined.items, "var __yieldStar2 = function(value)").?;
-    const public_field_index = std.mem.indexOf(u8, combined.items, "var __publicField2 = (function(ObjectConstructor)").?;
+    const public_field_index = std.mem.indexOf(u8, combined.items, "var __publicField2 = (function(O)").?;
     const wrap_regex_index = std.mem.indexOf(u8, combined.items, "var __wrapRegExp2 = function()").?;
     // The selected binding is the contract; the helper's capture parameters
     // can change without changing that output identity.
@@ -2538,8 +2538,8 @@ test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected public fie
         false,
         .{ .public_field = "__publicField2" },
     );
-    try std.testing.expect(std.mem.startsWith(u8, plain.items, "var __publicField2 = (function(ObjectConstructor)"));
-    try std.testing.expect(!std.mem.startsWith(u8, plain.items, "var __publicField = (function(ObjectConstructor)"));
+    try std.testing.expect(std.mem.startsWith(u8, plain.items, "var __publicField2 = (function(O)"));
+    try std.testing.expect(!std.mem.startsWith(u8, plain.items, "var __publicField = (function(O)"));
 
     var minified: std.ArrayList(u8) = .empty;
     defer minified.deinit(std.testing.allocator);
@@ -2551,8 +2551,8 @@ test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected public fie
         false,
         .{ .public_field = "$pb2" },
     );
-    try std.testing.expect(std.mem.startsWith(u8, minified.items, "var $pb2=(function(O)"));
-    try std.testing.expect(!std.mem.startsWith(u8, minified.items, "var $pb=(function(O)"));
+    try std.testing.expect(std.mem.startsWith(u8, minified.items, "var $pb2=(function("));
+    try std.testing.expect(!std.mem.startsWith(u8, minified.items, "var $pb=(function("));
 }
 
 test "appendRuntimeHelpersWithStandaloneLocalNames emits the selected rest local directly" {

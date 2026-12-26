@@ -35,7 +35,7 @@ pub fn ES2018(comptime Transformer: type) type {
             return false;
         }
 
-        /// `{ a: 1, ...obj, b: 2 }` → `__spreadProps(__spreadValues({ a: 1 }, obj), { b: 2 })`
+        /// `{ a: 1, ...obj, b: 2, c: 3 }` → `__spreadValues(__spreadValues({ a: 1 }, obj), { b: 2, c: 3 })`
         ///
         /// ast의 object_expression을 방문하면서 각 프로퍼티를 visitNode로 변환하고,
         /// 결과를 공통 visited-group finalizer에 넘겨 값 복사와 프로퍼티 정의를 구분한다.

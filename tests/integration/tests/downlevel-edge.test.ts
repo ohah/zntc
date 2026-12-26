@@ -187,7 +187,9 @@ describe('ES 다운레벨링 엣지케이스 (복합 조합)', () => {
       ]);
       expect(transpile.exitCode).toBe(0);
 
-      const output = readFileSync(outFile, 'utf8');
+      // 헬퍼에는 객체를 넘기는 호출이 있으므로 프로그램만 본다.
+      const output = readFileSync(outFile, 'utf8').replace(/^var __\w+ = [^]*?^\}\)\(.*$/gm, '');
+      expect(output).toContain('__read(');
       // ES5 에 없는 destructuring binding 패턴이 남으면 안 된다. 소스 객체 리터럴
       // (`var o = { b: { c: 5 } }`) 은 binding 이름이 `var` 와 `{` 사이에 있어 매칭 안 됨.
       // 잘못된 잔존(`var { c:c=2 } = ...`, `[c=2]`)은 `var`/`,` 직후 `{`/`[` 형태.
