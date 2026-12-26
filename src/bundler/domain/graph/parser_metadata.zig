@@ -8,6 +8,7 @@ const Span = @import("../../../lexer/token.zig").Span;
 const ScopeId = @import("../../../semantic/scope.zig").ScopeId;
 const profile = @import("../../../profile.zig");
 const import_scanner = @import("../dependency/import_scanner.zig");
+const local_require = @import("../dependency/local_require.zig");
 const binding_scanner = @import("../symbol/binding_scanner.zig");
 const graph_parse_helpers = @import("parse_helpers.zig");
 const graph_synthetic_imports = @import("synthetic_imports.zig");
@@ -27,12 +28,41 @@ pub fn capturePublicCjsFacadeKeys(module: *Module, arena_alloc: std.mem.Allocato
     module.cjs_public_facade_keys = registry;
 }
 
+/// The parser records `require("./x")` before it knows whose `require` that is.
+fn dropLocalRequires(allocator: std.mem.Allocator, parser: *Parser, symbol_ids: []const ?u32) !void {
+    const records = &parser.scan_import_records;
+    if (!local_require.hasRequire(records.items)) return;
+    var calls: local_require.Calls = try .collect(allocator, &parser.ast, symbol_ids);
+    defer calls.deinit(allocator);
+    if (calls.arguments.count() == 0 and calls.contexts.items.len == 0) return;
+    const places = try allocator.alloc(u32, records.items.len);
+    defer allocator.free(places);
+    var kept: u32 = 0;
+    for (records.items, places) |record, *place| {
+        place.* = kept;
+        if (calls.contains(record)) continue;
+        records.items[kept] = record;
+        kept += 1;
+    }
+    records.shrinkRetainingCapacity(kept);
+    for (parser.scan_import_bindings.items) |*binding| binding.import_record_index = places[binding.import_record_index];
+    for (parser.scan_export_bindings.items) |*binding| {
+        if (binding.import_record_index) |index| binding.import_record_index = places[index];
+    }
+    parser.scan_result.has_cjs_require = local_require.hasRequire(records.items);
+}
+
 pub fn materialize(
     self: anytype,
     module: *Module,
     parser: *Parser,
     arena_alloc: std.mem.Allocator,
 ) bool {
+    if (module.semantic) |semantic| dropLocalRequires(self.allocator, parser, semantic.symbol_ids) catch {
+        module.state = .ready;
+        return false;
+    };
+
     // Parser scan records -> bundler ImportRecord.
     {
         var records_scope = profile.begin(.graph_discover_pm_post_records);

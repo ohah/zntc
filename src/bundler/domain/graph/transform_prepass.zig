@@ -27806,6 +27806,7 @@ fn resyncModuleGraphMetadata(
 
         scan_result = try import_scanner.extractImportsAmong(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines, reachable);
         if (known.is_module) |is_module| scan_result.has_esm_syntax = is_module;
+        if (module.semantic) |semantic| try import_scanner.dropLocalRequires(self.allocator, ast, semantic.symbol_ids, &scan_result);
         module.import_records = try mergeImportRecords(arena_alloc, previous_import_records, scan_result.records);
         // specifier dupe — arena 로 owned 화 (#raw-require UAF 회피).
         for (module.import_records) |*r| {

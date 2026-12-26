@@ -147,6 +147,8 @@ pub const Codegen = struct {
     prev_op_end: usize = std.math.maxInt(usize),
     /// `undefinedPeepholeApplies` 의 모듈 단위 캐시. null = 아직 스캔 안 함.
     undefined_shadowed: ?bool = null,
+    /// See `calls.callsOwnRequire`.
+    created_requires: ?[]const u32 = null,
 
     /// `undefined` → `void 0` peephole 을 이 식별자에 적용할 수 있는가.
     ///
@@ -244,6 +246,7 @@ pub const Codegen = struct {
         // fn_name_stack 의 entries 는 fn_map_builder.names 의 owned slice 를 borrow —
         // builder.deinit() 가 이미 해제하므로 stack 자체만 deinit.
         self.fn_name_stack.deinit(self.allocator);
+        if (self.created_requires) |symbols| self.allocator.free(symbols);
         if (self.pending_fn_name) |s| self.allocator.free(s);
     }
 

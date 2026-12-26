@@ -1287,7 +1287,9 @@ test "Buffer actual dependency origin records distinguish host aliases and local
                     std.debug.print("BUFFER_DEPENDENCY_CALLEE variant={d} call={d} callee={d} sid={any} unresolved={}\n", .{ variant, raw, @backingInt(callee), sem.symbol_ids[@backingInt(callee)], sem.unresolved_references.contains("require") });
                 }
                 try std.testing.expectEqual(@as(usize, 1), object_count);
-                const rescanned = try @import("../dependency/import_scanner.zig").extractImportsWithCjsDetectionAndDefines(module.parse_arena.?.allocator(), ast, &.{});
+                const import_scanner = @import("../dependency/import_scanner.zig");
+                var rescanned = try import_scanner.extractImportsWithCjsDetectionAndDefines(module.parse_arena.?.allocator(), ast, &.{});
+                try import_scanner.dropLocalRequires(std.testing.allocator, ast, sem.symbol_ids, &rescanned);
                 try std.testing.expectEqual(module.import_records.len, rescanned.records.len);
                 for (module.import_records, rescanned.records) |initial, refreshed| {
                     try std.testing.expectEqual(initial.source_node, refreshed.source_node);

@@ -7,6 +7,7 @@ const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const dev = @import("../bundler/domain/emission/dev.zig");
 const css_scanner = @import("../bundler/domain/dependency/css_scanner.zig");
+const local_require = @import("../bundler/domain/dependency/local_require.zig");
 const ImportRecord = @import("../bundler/domain/types.zig").ImportRecord;
 const precedence = @import("precedence.zig");
 const Level = precedence.Level;
@@ -304,6 +305,15 @@ pub fn emitRequireRewriteOrCall(self: anytype, source: ast_mod.NodeIndex) !bool 
     return false;
 }
 
+/// 파일이 스스로 선언한 `require` 를 부르는지. 같은 경로를 import 하는 다른 `require` 가 있을 수 있다.
+fn callsOwnRequire(self: anytype, callee: ast_mod.NodeIndex) !bool {
+    const meta = self.options.linking_metadata orelse return false;
+    const symbol = self.resolveSymbolId(callee, meta) orelse return false;
+    if (self.created_requires == null)
+        self.created_requires = try local_require.collectCreated(self.allocator, self.ast, meta.symbol_ids);
+    return std.mem.indexOfScalar(u32, self.created_requires.?, symbol) == null;
+}
+
 /// CJS require('specifier') → require_xxx() 치환. 성공 시 true.
 fn tryRewriteRequire(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, args_len: u32) !bool {
     if (callee.isNone() or args_len != 1) return false;
@@ -312,7 +322,7 @@ fn tryRewriteRequire(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, 
     if (callee_node.tag != .identifier_reference) return false;
 
     const callee_text = self.ast.getText(callee_node.data.string_ref);
-    if (!std.mem.eql(u8, callee_text, "require")) return false;
+    if (!std.mem.eql(u8, callee_text, "require") or try callsOwnRequire(self, callee)) return false;
 
     if (args_start >= self.ast.extra_data.items.len) return false;
     const arg_idx: ast_mod.NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[args_start]));

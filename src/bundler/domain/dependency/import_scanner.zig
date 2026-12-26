@@ -43,6 +43,7 @@ const DefineEntry = scan_results.DefineEntry;
 const Span = @import("../../../lexer/token.zig").Span;
 const types = @import("../types.zig");
 const css_scanner = @import("css_scanner.zig");
+const local_require = @import("local_require.zig");
 const ImportRecord = types.ImportRecord;
 const ImportKind = types.ImportKind;
 
@@ -368,6 +369,21 @@ pub fn extractImportsAmong(
         .has_exports_dot = has_exports_dot,
         .has_esmodule_marker = has_esmodule_marker,
     };
+}
+
+/// Without `symbol_ids` a scan cannot tell a `require` that the file declares itself.
+pub fn dropLocalRequires(allocator: std.mem.Allocator, ast: *const Ast, symbol_ids: []const ?u32, scan: *ScanResult) !void {
+    if (!local_require.hasRequire(scan.records)) return;
+    var calls: local_require.Calls = try .collect(allocator, ast, symbol_ids);
+    defer calls.deinit(allocator);
+    var kept: usize = 0;
+    for (scan.records) |record| {
+        if (calls.contains(record)) continue;
+        scan.records[kept] = record;
+        kept += 1;
+    }
+    scan.records = scan.records[0..kept];
+    scan.has_cjs_require = local_require.hasRequire(scan.records);
 }
 
 fn collectDeadIfRanges(
