@@ -273,6 +273,9 @@ node scripts/rn-ios-smoke/run.mts --project <앱 폴더> --device <udid> \
 
 결과 폴더의 `report.md`에 항목별 통과 여부가, 그 옆에 화면 사진이 남는다. 시뮬레이터가 150초 안에 부팅되지 않으면 그 사실만 적고 멈춘다.
 
+컴퓨터가 바쁠 때 동작만 확인하려면 `--patience 4`로 모든 제한 시간을 네 배로 늘린다. 이때 나온 시간은 비교에 쓸 수 없다. 도중에 중단해도 개발 서버와
+시뮬레이터를 끄고 `smoke/`를 지운다.
+
 ## 기기 없이 React Native 앱 켜 보기
 
 React Native 앱을 개발용, 릴리스용, 압축한 릴리스용으로 번들하고, 세 번들을 첫 화면까지 실행한다. 네이티브 쪽은 `scripts/rn-start/host.js`가 흉내 낸다.

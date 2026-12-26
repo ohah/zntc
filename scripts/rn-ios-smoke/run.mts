@@ -2,7 +2,9 @@
 // without a server. See "iOS 시뮬레이터 스모크" in docs/TESTING.md.
 //
 //   node scripts/rn-ios-smoke/run.mts --project <app> --device <udid> --debug <Debug .app>
-//     [--release <Release .app>] [--metro] [--shots <dir>] [--runs 5]
+//     [--release <Release .app>] [--metro] [--shots <dir>] [--runs 5] [--patience 1]
+//
+// On a busy machine, --patience 4 multiplies every time limit. The measured times mean nothing then.
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import {
@@ -31,6 +33,7 @@ const { values: options } = parseArgs({
     shots: { type: 'string' },
     runs: { type: 'string', default: '5' },
     port: { type: 'string', default: '18081' },
+    patience: { type: 'string', default: '1' },
   },
 });
 if (!options.project || !options.device || !options.debug) {
@@ -44,7 +47,10 @@ const controlPort = port + 1;
 const shots = resolve(options.shots ?? join(project, '.smoke-shots'));
 const smoke = join(project, 'smoke');
 const here = dirname(fileURLToPath(import.meta.url));
-const wait = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+const patience = Number(options.patience);
+const pause = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+/** For something to happen that tells nobody. */
+const wait = (ms: number) => pause(ms * patience);
 
 // ---- What the app tells, and what it is told
 
@@ -72,7 +78,8 @@ const control = createServer((req, res) => {
 });
 
 async function until<T>(what: string, find: () => T | undefined | false, ms = 20_000): Promise<T> {
-  for (const end = Date.now() + ms; Date.now() < end; await wait(50)) {
+  ms *= patience;
+  for (const end = Date.now() + ms; Date.now() < end; await pause(50)) {
     const found = find();
     if (found) return found;
   }
@@ -87,7 +94,7 @@ const seen = (event: string, match: (report: Report) => boolean = () => true) =>
 
 function simctl(args: string[], ms = 60_000): Promise<string> {
   return new Promise((done, fail) => {
-    execFile('xcrun', ['simctl', ...args], { timeout: ms }, (error, stdout, stderr) => {
+    execFile('xcrun', ['simctl', ...args], { timeout: ms * patience }, (error, stdout, stderr) => {
       if (!error) done(stdout);
       else fail(new Error(`simctl ${args[0]} ${error.killed ? 'timed out' : 'failed'}: ${stderr}`));
     });
@@ -189,7 +196,7 @@ async function startServer(): Promise<void> {
   });
   for (const stream of [server.stdout!, server.stderr!])
     stream.on('data', (data) => (output += data));
-  for (const end = Date.now() + 60_000; Date.now() < end; await wait(200)) {
+  for (const end = Date.now() + 60_000 * patience; Date.now() < end; await pause(200)) {
     const status = await fetch(`http://localhost:${port}/status`).catch(() => null);
     if (status?.ok) return;
   }
@@ -367,7 +374,7 @@ async function dev(): Promise<void> {
 
 function run(command: string, args: string[]): Promise<void> {
   return new Promise((done, fail) => {
-    const limits = { cwd: project, maxBuffer: 1 << 28, timeout: 300_000 };
+    const limits = { cwd: project, maxBuffer: 1 << 28, timeout: 300_000 * patience };
     execFile(command, args, limits, (error, stdout, stderr) =>
       error ? fail(new Error(`${command} ${args[0]}: ${(stderr || stdout).slice(-1500)}`)) : done(),
     );
@@ -457,6 +464,17 @@ async function release(): Promise<void> {
   }
 }
 
+async function cleanUp(): Promise<void> {
+  await stopServer();
+  control.closeAllConnections();
+  control.close();
+  rmSync(smoke, { recursive: true, force: true });
+  await simctl(['shutdown', device]).catch(() => {});
+}
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => void cleanUp().finally(() => process.exit(130)));
+}
+
 mkdirSync(shots, { recursive: true });
 try {
   await new Promise<void>((done) => control.listen(controlPort, done));
@@ -470,11 +488,7 @@ try {
     }
   }
 } finally {
-  await stopServer();
-  control.closeAllConnections();
-  control.close();
-  rmSync(smoke, { recursive: true, force: true });
-  await simctl(['shutdown', device]).catch(() => {});
+  await cleanUp();
 }
 writeFileSync(join(shots, 'server.log'), output);
 const failed = results.filter((result) => !result.ok).length;
