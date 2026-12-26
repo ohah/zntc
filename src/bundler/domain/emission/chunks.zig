@@ -8428,9 +8428,10 @@ test "PM barrel import target actual source canonical selected export tuple" {
     corrupt = valid_pair;
     corrupt.canonical_import.?.canonical.synthetic_member = "member";
     try std.testing.expectEqual(@as(?[]const u8, null), try linker.selectedFinalImportLocal(barrel.index.toU32(), corrupt));
+    // A default that lowering made has no such proof. The name in the other file is no variable here.
     corrupt = valid_pair;
     corrupt.canonical_import = null;
-    try std.testing.expectEqual(@as(?[]const u8, null), try linker.selectedFinalImportLocal(barrel.index.toU32(), corrupt));
+    try std.testing.expectEqualStrings(selected, (try linker.selectedFinalImportLocal(barrel.index.toU32(), corrupt)).?);
     corrupt = valid_pair;
     corrupt.canonical_import.?.provider_symbol = .invalid;
     try std.testing.expectEqual(@as(?[]const u8, null), try linker.selectedFinalImportLocal(barrel.index.toU32(), corrupt));

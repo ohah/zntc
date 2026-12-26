@@ -2583,10 +2583,10 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
             else => return null,
         };
         if (!@import("../symbol/symbol.zig").SymbolRef.eql(actual_ref, handle.provider_symbol)) return null;
-    } else {
-        // `export *` 로 받은 이름은 이 파일에 import 가 없다. 보존된 파일은 원본에서 가져온 자리를 읽는다.
-        const module = self.graph.getModule(@fromBackingInt(module_index)) orelse return null;
-        if (!self.graph.preserve_modules or module.findExportBinding(pair.exported) != null) return null;
+    } else if (!self.graph.preserve_modules) {
+        // `export *` 로 받은 이름은 이 파일에 import 가 없고, 낮추면서 새로 만든 default 는 원본의 선언과 이어지지
+        // 않는다. 보존된 파일은 어느 쪽이든 원본에서 가져온 자리를 읽는다.
+        return null;
     }
     if (self.splitLexicalRead(module_index, canonical.module_index.toU32(), canonical.export_name)) |live| return live;
     if (imported_as) |name| return name;
