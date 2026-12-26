@@ -1316,8 +1316,9 @@ test "Minify: for-loop body var declaration has semicolon" {
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    const body_start = std.mem.indexOf(u8, output, "var x=i") orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(u8, ';'), output[body_start + 7]);
+    const body_start = std.mem.indexOf(u8, output, "++){var ") orelse return error.TestUnexpectedResult;
+    const next = std.mem.indexOfPos(u8, output, body_start, "console.log(") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, ';'), output[next - 1]);
 }
 
 test "Minify: template literal expression identifiers renamed (#493)" {

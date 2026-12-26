@@ -6982,6 +6982,63 @@ fn checkPostMinifyImpl(
     return report;
 }
 
+/// References that reach another variable when every variable has its name of the output.
+/// `names` has that name for each symbol, null when it is not known.
+pub fn countHiddenReferences(
+    references: []const Reference,
+    scopes: []const Scope,
+    scope_maps: []const std.StringHashMapUnmanaged(usize),
+    symbols: []const Symbol,
+    names: []const ?[]const u8,
+) usize {
+    var hidden: usize = 0;
+    for (references) |reference| {
+        const target: usize = @backingInt(reference.symbol_id);
+        if (reference.flags.declare or target >= symbols.len) continue;
+        const name = names[target] orelse continue;
+        var scope = reference.scope_id;
+        search: while (!scope.isNone() and scope != symbols[target].scope_id and scope.toIndex() < scopes.len) : (scope = scopes[scope.toIndex()].parent) {
+            if (scope.toIndex() >= scope_maps.len) continue;
+            var found = false;
+            var bindings = scope_maps[scope.toIndex()].valueIterator();
+            while (bindings.next()) |binding| {
+                if (binding.* == target) break :search;
+                if (binding.* < names.len) if (names[binding.*]) |other| {
+                    if (std.mem.eql(u8, name, other)) found = true;
+                };
+            }
+            if (found) {
+                hidden += 1;
+                break;
+            }
+        }
+    }
+    return hidden;
+}
+
+test "a variable of a function hides the one outside that has the same name in the output" {
+    const a = std.testing.allocator;
+    const scopes = [_]Scope{
+        .{ .parent = .none, .kind = .module, .is_strict = true },
+        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = true },
+    };
+    var symbols: [2]Symbol = undefined;
+    for (&symbols, 0..) |*symbol, i| symbol.* = .{
+        .name = .{ .start = 0, .end = 0 },
+        .scope_id = @fromBackingInt(@as(u32, @intCast(i))),
+        .origin_scope = @fromBackingInt(@as(u32, @intCast(i))),
+        .kind = .variable_const,
+        .declaration_span = .{ .start = 0, .end = 0 },
+    };
+    var maps = [_]std.StringHashMapUnmanaged(usize){ .empty, .empty };
+    defer for (&maps) |*map| map.deinit(a);
+    try maps[0].put(a, "outer", 0);
+    try maps[1].put(a, "inner", 1);
+    const references = [_]Reference{.{ .node_index = .none, .scope_id = @fromBackingInt(@as(u32, 1)), .symbol_id = @fromBackingInt(@as(u32, 0)), .flags = .{ .read = true } }};
+    try std.testing.expectEqual(0, countHiddenReferences(&references, &scopes, &maps, &symbols, &.{ "e", "t" }));
+    try std.testing.expectEqual(1, countHiddenReferences(&references, &scopes, &maps, &symbols, &.{ "e", "e" }));
+}
+
 const NativePostMutation = enum {
     none,
     foreign_reference,

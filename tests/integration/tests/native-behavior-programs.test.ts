@@ -1015,7 +1015,12 @@ describe('programs behave as they do in Node', () => {
             await mkdir(cwd);
             await writeFile(join(cwd, 'input.cjs'), source);
             const expected = await run('node', ['input.cjs'], cwd);
-            for (const [i, mode] of modes.entries()) {
+            for (const [i, each] of modes.entries()) {
+              // Short names replace the names of functions unless they have to stay.
+              const mode =
+                each.includes('--minify') && source.includes('.name')
+                  ? [...each, '--keep-names']
+                  : each;
               const output = `output${i}.cjs`;
               const build = await run(ZNTC_BIN, ['input.cjs', ...mode, '-o', output], cwd);
               const actual = await run('node', [output], cwd);

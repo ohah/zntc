@@ -5724,6 +5724,7 @@ fn transpileConfigured(
                 // `Linker.collectReservedGlobals` 가 같은 일을 한다.
                 .external_reserved = &reserved,
                 .skip_symbols = keep,
+                .block_scopes = !options.unsupported.block_scoping,
             }) catch null;
         }
     }
@@ -5757,11 +5758,14 @@ fn transpileConfigured(
         // the preamble/codegen resolver will emit, then restore their AST
         // spellings before normal codegen. Otherwise a source binding with the
         // helper's staging name can be mistaken for the helper's output target.
+        // With new names for the variables, a helper gets a name here that nothing in the source
+        // has: the tree still has the names of the source. The new names are compared below.
         var post_minify_helper_scope_map: std.StringHashMapUnmanaged(usize) = .empty;
         var helper_scope_entries = audit_graph.helper_scope_map.iterator();
         while (helper_scope_entries.next()) |entry| {
             try post_minify_helper_scope_map.put(arena_alloc, entry.key_ptr.*, entry.value_ptr.*);
         }
+        var helper_output_names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
         const HelperNameRewrite = struct {
             node_raw: u32,
             original_span: @import("lexer/token.zig").Span,
@@ -5800,7 +5804,9 @@ fn transpileConfigured(
                     }
                 }
                 const base_name = helper_base_name orelse return error.TransformError;
-                const output_name = try helper_name_resolver.resolve(base_name, options.minify_whitespace);
+                const final_name = try helper_name_resolver.resolve(base_name, options.minify_whitespace);
+                try helper_output_names.put(arena_alloc, helper_id, final_name);
+                const output_name = if (mangle_result != null) try std.fmt.allocPrint(arena_alloc, "$zntc_helper_{d}", .{helper_id}) else final_name;
                 if (post_minify_helper_scope_map.get(output_name)) |existing_id| {
                     if (existing_id != helper_id) return error.TransformError;
                 } else {
@@ -5823,7 +5829,7 @@ fn transpileConfigured(
         post_minify_analyzer.is_module = parser.is_module;
         post_minify_analyzer.collect_unresolved_reference_nodes = true;
         post_minify_analyzer.analyze() catch return error.SemanticError;
-        const post_minify_report = try post_minify_coverage.checkPostMinifyWithNativeOwners(
+        var post_minify_report = try post_minify_coverage.checkPostMinifyWithNativeOwners(
             arena_alloc,
             transformer.ast,
             root,
@@ -5841,6 +5847,25 @@ fn transpileConfigured(
             .{ .scopes = audit_graph.scopes.items, .scope_owner_map = &audit_graph.scope_owner_map },
             .{ .scopes = post_minify_analyzer.scopes.items, .scope_owner_map = &post_minify_analyzer.scope_owner_map },
         );
+        if (mangle_result) |*result| {
+            const names = try arena_alloc.alloc(?[]const u8, audit_graph.symbols.items.len);
+            for (names, audit_graph.symbols.items, 0..) |*name, symbol, i| name.* = helper_output_names.get(@intCast(i)) orelse
+                result.renames.get(@intCast(i)) orelse
+                (if (transformer.block_rename_map) |*renames| renames.get(@intCast(i)) else null) orelse
+                if (symbol.synthetic_name.len > 0) symbol.synthetic_name else transformer.ast.getText(symbol.name);
+            // The same names in the scopes that a new analysis finds in the output.
+            const fresh = try arena_alloc.alloc(?[]const u8, post_minify_analyzer.symbols.items.len);
+            @memset(fresh, null);
+            for (transformer.ast.nodes.items, 0..) |node, raw| {
+                if (node.tag != .binding_identifier or raw >= audit_symbol_ids.len or raw >= post_minify_analyzer.symbol_ids.items.len) continue;
+                const actual = audit_symbol_ids[raw] orelse continue;
+                const resolved = post_minify_analyzer.symbol_ids.items[raw] orelse continue;
+                if (actual < names.len and resolved < fresh.len) fresh[resolved] = names[actual];
+            }
+            post_minify_report.wrong_reference_target +=
+                post_minify_coverage.countHiddenReferences(audit_graph.references.items, audit_graph.scopes.items, audit_graph.scope_maps.items, audit_graph.symbols.items, names) +
+                post_minify_coverage.countHiddenReferences(post_minify_analyzer.references.items, post_minify_analyzer.scopes.items, post_minify_analyzer.scope_maps.items, post_minify_analyzer.symbols.items, fresh);
+        }
         snapshot.diagnostics.compilerAudit(file_path, .{ .post_minify = &post_minify_report });
     }
 

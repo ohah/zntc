@@ -1,25 +1,18 @@
-//! ZNTC Identifier Mangler — esbuild 식 scope-nesting slot 할당
+//! ZNTC Identifier Mangler
 //!
-//! 스코프 트리를 따라 로컬 변수 이름을 짧은 이름으로 교체한다. 번들 크기를 ~70% 절감하는 핵심 최적화.
+//! 변수 이름을 짧은 이름으로 교체한다. 번들 크기를 ~70% 절감하는 핵심 최적화.
 //!
-//! 알고리즘 (esbuild renamer.go / oxc 기반, O(N)):
-//!   1. parent 배열에서 children 역산 (O(n), 2-pass)
-//!   2~3. scope tree DFS — 자식 scope 가 부모의 현재 slot 카운트를 상속해 시작. 형제는 같은 slot
-//!        번호를 구성적으로 재사용(동시 live 불가 → 충돌 0), 자식 binding 은 부모 slot 이후만 받아
-//!        closure-shadow 불가. liveness BitSet/graph-coloring first-fit 스캔 없음 → 선형.
-//!   4. 빈도순 이름 할당 (Base54, 고빈도 심볼이 짧은 이름)
+//! 이름을 고르는 규칙은 `scope_names.zig` 에 있다. 여기에는 단일 파일용 입구와, 이름을 바꾸지 않는
+//! 심볼의 판정, 이름의 순서(Base54)가 있다.
 //!
 //! 규칙:
 //!   - export된 심볼은 mangling 하지 않음
 //!   - import 바인딩은 mangling 하지 않음 (번들러가 처리)
 //!   - 예약어/글로벌 이름은 건너뜀
 //!   - 함수 파라미터도 mangling 대상
-//!
-//! 참고:
-//!   - esbuild: internal/renamer/renamer.go (assignNestedScopeSlots)
-//!   - oxc: crates/oxc_mangler/src/lib.rs
 
 const std = @import("std");
+const scope_names = @import("scope_names.zig");
 const Scope = @import("../semantic/scope.zig").Scope;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const Symbol = @import("../semantic/symbol.zig").Symbol;
@@ -52,20 +45,20 @@ pub const ManglerResult = struct {
 /// Mangler 호출 1회의 측정값. Unified mangler 로 마이그레이션 전/후의
 /// property 검증 (번들 크기 ± 1%, 이름 길이 총합 등) 에 사용.
 pub const ManglerStats = struct {
-    /// slot 할당(Phase 2+3)에서 생성된 고유 slot 수 (= 고유 base54 이름 수).
+    /// 고유한 이름의 수.
     slot_count: usize = 0,
-    /// Phase 4 에서 할당된 slot 이름 길이의 합.
+    /// 고유한 이름 길이의 합.
     slot_name_length_sum: usize = 0,
-    /// Phase 4 종료 시점의 base54 name_counter 값 (예약어 스킵 포함 소비).
+    /// 쓴 이름 가운데 가장 뒤의 base54 번호 + 1 (예약어 스킵 포함).
     name_counter_final: u32 = 0,
-    /// slot 할당 종료 시점의 reserved_names set 크기.
+    /// 파일 전체가 피한 이름의 수.
     reserved_size: usize = 0,
-    /// Phase 5 후 renames 에 기록된 심볼 수 (원본과 동일하면 skip 되므로 slot_count 와 다를 수 있음).
+    /// 이름이 바뀐 심볼 수.
     renamed_symbol_count: usize = 0,
-    /// Phase 4 base54 발급 루프에서 reserved/global 충돌로 skip 된 1글자 후보 수.
-    /// 총 skip 수는 `name_counter_final - starting_name_counter - slot_count` 로 derivable
-    /// 이지만, 1-char skip 은 카운터 분포를 모르면 알 수 없어 별도 측정.
+    /// reserved/global 충돌로 아무도 쓰지 못한 1글자 이름의 수.
     reserved_skips_1char: usize = 0,
+    /// 참조가 쓰임을 다 보여 주지 않아 파일 안 모든 함수가 피한 이름의 수.
+    unsure: usize = 0,
 };
 
 /// mangle() 입력 데이터.
@@ -73,25 +66,16 @@ pub const MangleInput = struct {
     scopes: []const Scope,
     symbols: []const Symbol,
     scope_maps: []const std.StringHashMapUnmanaged(usize),
-    /// **scope-nesting 전환 후 mangle() 미사용** (과거 liveness graph-coloring 의 per-symbol
-    /// liveness 계산 입력이었음). slot 할당은 scope_maps + scope tree 만으로 결정. 호출처 호환
-    /// 및 다른 consumer(dead store / property mangle) 용으로 필드는 유지.
     references: []const Reference,
+    /// See `scope_names.Input`.
+    references_are_final: bool = true,
+    block_scopes: bool = true,
+    class_names: []const scope_names.ClassName = &.{},
     source: []const u8,
     /// 번들 모드에서 mangling 제외할 symbol indices (null이면 없음)
     skip_symbols: ?std.DynamicBitSet = null,
-    /// #1760 unified 경로: Phase A 가 소비한 counter 를 Phase B 가 이어받도록.
-    /// default=0 이면 기존 동작 그대로.
-    starting_name_counter: u32 = 0,
-    /// #1760 unified 경로: 외부에서 누적된 reserved set. mangle 시작 시
-    /// 내부 reserved_names 에 복사된다. borrowed — caller 소유 유지.
+    /// Names that no variable may get. Borrowed.
     external_reserved: ?*const std.StringHashMapUnmanaged(void) = null,
-    /// 모든 모듈에 공유되는 reserved (runtime helper 등). 매 모듈마다 복제하면
-    /// N×G 알로케이션 — caller 가 한 번만 build 후 borrow 로 share. lookup 시
-    /// internal/external_reserved 와 함께 검사하므로 internal copy 안 함.
-    /// `external_reserved` 가 *per-module* (예: Phase A 의 이 모듈 mangled 이름)
-    /// 라면 본 필드는 *전 모듈 공통* (예: runtime helper 이름) 으로 분리된다.
-    external_reserved_global: ?*const std.StringHashMapUnmanaged(void) = null,
     /// Keep preserved JSX component bindings out of the lowercase intrinsic-name space.
     preserve_jsx_components: bool = false,
     /// 변환 **뒤** AST 를 다시 분석한 심볼이면 이름이 원문이 아니라 `string_table` 에 있을 수
@@ -99,313 +83,52 @@ pub const MangleInput = struct {
     ast: ?*const @import("../parser/ast.zig").Ast = null,
 };
 
-/// scope-nesting 기반 mangling.
+/// Names the variables of one file.
 pub fn mangle(allocator: std.mem.Allocator, input: MangleInput) !ManglerResult {
-    const scopes = input.scopes;
-    const symbols = input.symbols;
-    const scope_maps = input.scope_maps;
-    const source = input.source;
-    var native_symbols = try @import("../semantic/native_name_affinity.zig").bindingMask(allocator, symbols);
-    defer native_symbols.deinit();
+    if (input.scopes.len == 0 or input.symbols.len == 0) return .{ .allocator = allocator };
+    var native = try @import("../semantic/native_name_affinity.zig").bindingMask(allocator, input.symbols);
+    defer native.deinit();
+    var skip = try std.DynamicBitSet.initEmpty(allocator, input.symbols.len);
+    defer skip.deinit();
     if (input.skip_symbols) |existing| {
         var it = existing.iterator(.{});
-        while (it.next()) |index| if (index < symbols.len) {
-            native_symbols.set(index);
-        };
+        while (it.next()) |index| if (index < input.symbols.len) skip.set(index);
     }
-    const skip_symbols: ?std.DynamicBitSet = native_symbols;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var table: scope_names.Table = .{ .allocator = allocator, .reserved = null };
+    defer table.deinit();
+    var stats: ManglerStats = .{};
+    const numbers = try scope_names.assign(arena.allocator(), &table, .{
+        .scopes = input.scopes,
+        .symbols = input.symbols,
+        .scope_maps = input.scope_maps,
+        .references = input.references,
+        .skip = skip,
+        .native = native,
+        .reserved = input.external_reserved,
+        .class_names = input.class_names,
+        .preserve_jsx_components = input.preserve_jsx_components,
+        .references_are_final = input.references_are_final,
+        .block_scopes = input.block_scopes,
+    }, &stats);
 
-    const scope_count = scopes.len;
-    const symbol_count = symbols.len;
-
-    if (scope_count == 0 or symbol_count == 0) {
-        return .{
-            .renames = .empty,
-            .allocator = allocator,
-        };
-    }
-
-    // ================================================================
-    // Phase 1: children 역산 (parent 배열 -> children adjacency list)
-    // ================================================================
-    const children = try buildChildrenList(allocator, scopes);
-    defer allocator.free(children.offsets);
-    defer allocator.free(children.list);
-
-    // ================================================================
-    // Phase 2+3: slot 할당 (symbol_idx → slot_id + slot 별 ref 합)
-    // ================================================================
-    // symbol_idx -> slot_id (null이면 미할당)
-    const symbol_to_slot = try allocator.alloc(?u32, symbol_count);
-    defer allocator.free(symbol_to_slot);
-    @memset(symbol_to_slot, null);
-
-    // mangling 제외 심볼의 원본 이름(shouldSkip/blocksMangling)은 출력에 그대로 남으므로
-    // base54 가 같은 이름을 다른 slot 에 재할당하면 중복 선언(#1609)/shadow 오염 → Phase 4
-    // 발급에서 reserved 로 회피. #1760: Phase A 누적 예약어(external_reserved)도 seed.
-    var reserved_names: std.StringHashMapUnmanaged(void) = .empty;
-    defer reserved_names.deinit(allocator);
-    if (input.external_reserved) |ext| {
-        var it = ext.keyIterator();
-        while (it.next()) |k| try reserved_names.put(allocator, k.*, {});
-    }
-
-    // slot_refs[slot_id] = 그 slot 을 공유하는 심볼들의 reference_count 합 (Phase 4 빈도 naming).
-    // esbuild/oxc 식 scope-nesting (O(N)): 자식 scope 가 부모 slot 카운트를 상속 → 형제는 같은
-    // slot 번호를 구성적으로 재사용(동시 live 불가 → 충돌 0), 자식 binding 은 부모 slot 번호
-    // 이후만 받아 closure-shadow 불가. liveness graph-coloring 과 동일 출력을 O(N²)→O(N) 으로 계산.
-    var slot_refs = try assignSlotsScopeNesting(allocator, scopes, symbols, scope_maps, skip_symbols, symbol_count, children, symbol_to_slot, &reserved_names);
-    defer slot_refs.deinit(allocator);
-
-    // ================================================================
-    // Phase 4: 빈도순 이름 할당 (Base54)
-    // ================================================================
-    const slot_count = slot_refs.items.len;
-    if (slot_count == 0) {
-        return .{
-            .renames = .empty,
-            .allocator = allocator,
-        };
-    }
-
-    const slot_requires_uppercase: ?[]bool = if (input.preserve_jsx_components)
-        try allocator.alloc(bool, slot_count)
-    else
-        null;
-    defer if (slot_requires_uppercase) |flags| allocator.free(flags);
-    if (slot_requires_uppercase) |flags| {
-        @memset(flags, false);
-        for (symbol_to_slot, 0..) |maybe_slot, sym_idx| {
-            const slot_id = maybe_slot orelse continue;
-            if (symbols[sym_idx].requires_uppercase_first_char) flags[slot_id] = true;
-        }
-    }
-
-    // slot 정렬: total_refs 내림차순, 동률이면 slot_id 오름차순
-    const sorted_slots = try allocator.alloc(SlotSortEntry, slot_count);
-    defer allocator.free(sorted_slots);
-    for (sorted_slots, 0..) |*entry, i| {
-        entry.* = .{
-            .slot_id = @intCast(i),
-            .total_refs = slot_refs.items[i],
-        };
-    }
-    std.mem.sortUnstable(SlotSortEntry, sorted_slots, {}, struct {
-        fn cmp(_: void, a: SlotSortEntry, b: SlotSortEntry) bool {
-            if (a.total_refs != b.total_refs) return a.total_refs > b.total_refs;
-            return a.slot_id < b.slot_id;
-        }
-    }.cmp);
-
-    // slot_id -> base54 이름 할당
-    var slot_names = try allocator.alloc(?[]const u8, slot_count);
-    defer {
-        // slot_names 자체만 해제 (이름 문자열은 renames가 소유)
-        allocator.free(slot_names);
-    }
-    @memset(slot_names, null);
-
-    var name_counter: u32 = input.starting_name_counter;
-    var name_buf: [8]u8 = undefined;
-    var slot_name_length_sum: usize = 0;
-    var reserved_skips_1char: usize = 0;
-    for (sorted_slots) |entry| {
-        // 예약어/글로벌 + mangling 제외 심볼의 원본 이름은 건너뜀 (#1609).
-        // K2-perf (#46): external_reserved_global 은 internal copy 하지 않고 lookup 시 직접
-        // 검사 — caller 가 모듈마다 복제하지 않고 한 번만 build 후 share.
-        const requires_uppercase = if (slot_requires_uppercase) |flags| flags[entry.slot_id] else false;
-        const name = if (requires_uppercase)
-            nextNonReservedBase54NameUppercase(
-                &name_counter,
-                &name_buf,
-                &reserved_names,
-                input.external_reserved_global,
-                &reserved_skips_1char,
-            )
-        else
-            nextNonReservedBase54NameTwo(
-                &name_counter,
-                &name_buf,
-                &reserved_names,
-                input.external_reserved_global,
-                &reserved_skips_1char,
-            );
-        slot_names[entry.slot_id] = try allocator.dupe(u8, name);
-        slot_name_length_sum += name.len;
-    }
-
-    // ================================================================
-    // Phase 5: renames 맵 생성
-    // ================================================================
     var renames: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
     errdefer {
         var it = renames.valueIterator();
         while (it.next()) |v| allocator.free(v.*);
         renames.deinit(allocator);
     }
-
-    for (symbol_to_slot, 0..) |maybe_slot, sym_idx| {
-        const slot_id = maybe_slot orelse continue;
-        const new_name = slot_names[slot_id] orelse continue;
-        const sym = symbols[sym_idx];
-        // AST 밖 preamble 선언과 generated IIFE parameters는 codegen이 SymbolId로
-        // 직접 소비하므로 rename map으로 출력 이름을 공유한다.
-        if (sym.isSynthetic() and
-            sym.synthetic_kind != .namespace_iife_parameter and
-            sym.synthetic_kind != .enum_iife_parameter and
-            sym.synthetic_kind != .runtime_helper_preamble and
-            sym.synthetic_kind != .runtime_helper_import and
-            sym.synthetic_kind != .worklet_factory_local) continue;
-        const orig_name = if (input.ast) |ast| sym.preferredOutputName(ast.source) else sym.preferredOutputName(source);
-
-        if (std.mem.eql(u8, orig_name, new_name)) continue;
-
-        // 이미 이름이 할당된 slot에서 왔으므로 dupe 필요 (여러 symbol이 같은 slot 공유)
-        try renames.put(allocator, @intCast(sym_idx), try allocator.dupe(u8, new_name));
+    const source = if (input.ast) |ast| ast.source else input.source;
+    for (numbers, 0..) |number, i| {
+        if (number == scope_names.NONE) continue;
+        const name = table.texts.items[number];
+        if (std.mem.eql(u8, input.symbols[i].preferredOutputName(source), name)) continue;
+        try renames.ensureUnusedCapacity(allocator, 1);
+        renames.putAssumeCapacity(@intCast(i), try allocator.dupe(u8, name));
     }
-
-    // slot_names에서 renames로 복사되지 않은 이름 해제
-    for (slot_names) |maybe_name| {
-        if (maybe_name) |name_str| {
-            // renames에 들어간 이름인지 확인하지 않고, 항상 원본을 해제.
-            // renames에는 dupe된 복사본이 들어가므로 원본 해제가 안전.
-            allocator.free(name_str);
-        }
-    }
-
-    return .{
-        .renames = renames,
-        .allocator = allocator,
-        .stats = .{
-            .slot_count = slot_count,
-            .slot_name_length_sum = slot_name_length_sum,
-            .name_counter_final = name_counter,
-            .reserved_size = reserved_names.count(),
-            .renamed_symbol_count = renames.count(),
-            .reserved_skips_1char = reserved_skips_1char,
-        },
-    };
-}
-
-// ============================================================
-// Slot 할당 (Phase 2+3) — binding 수집 + scope-nesting
-// ============================================================
-
-/// 한 scope 의 binding 을 수집해 `binding_buf` 에 채운다(sym_idx 오름차순 정렬).
-/// shouldSkip/blocksMangling/skip_symbols 로 mangle 제외 심볼은 제외하고, 출력에 남는
-/// 원본 이름은 `reserved_names` 에 등록.
-fn collectScopeBindings(
-    scope_idx: u32,
-    scope_maps: []const std.StringHashMapUnmanaged(usize),
-    symbols: []const Symbol,
-    scopes: []const Scope,
-    skip_symbols: ?std.DynamicBitSet,
-    symbol_count: usize,
-    binding_buf: *std.ArrayListUnmanaged(SymBinding),
-    reserved_names: *std.StringHashMapUnmanaged(void),
-    allocator: std.mem.Allocator,
-) !void {
-    binding_buf.items.len = 0;
-    if (scope_idx < scope_maps.len) {
-        var sit = scope_maps[@intCast(scope_idx)].iterator();
-        while (sit.next()) |entry| {
-            const sym_idx: u32 = @intCast(entry.value_ptr.*);
-            if (sym_idx >= symbol_count) continue;
-
-            const sym = symbols[sym_idx];
-            const name = entry.key_ptr.*;
-
-            // mangling 하지 않는 이름은 길이와 무관하게 예약한다. 고정된 JSX import
-            // alias가 `_jsx`처럼 base54 후보와 같을 수 있다.
-            if (shouldSkip(sym, name)) {
-                try reserved_names.put(allocator, name, {});
-                continue;
-            }
-            // direct eval / with 스코프 바인딩(#1258): 동적 lookup 대상이라 원본 이름 reserve.
-            if (!sym.scope_id.isNone()) {
-                const s_idx = sym.scope_id.toIndex();
-                if (s_idx < scopes.len and scopes[s_idx].blocksMangling()) {
-                    try reserved_names.put(allocator, name, {});
-                    continue;
-                }
-            }
-            // Phase A/다른 모듈 경로가 이름을 정하는 module-scope 심볼은 여기서 건너뛴다.
-            // shouldSkip/blocksMangling 인 이름은 위에서 먼저 예약해 자식 scope capture 를 막고,
-            // 나머지 출력 이름은 caller 의 external_reserved 가 관리한다.
-            if (skip_symbols) |ss| {
-                if (sym_idx < ss.capacity() and ss.isSet(sym_idx)) continue;
-            }
-            try binding_buf.append(allocator, .{ .sym_idx = sym_idx, .name = name });
-        }
-    }
-
-    // 결정론적 순서: symbol_idx 오름차순.
-    std.mem.sortUnstable(SymBinding, binding_buf.items, {}, struct {
-        fn cmp(_: void, a: SymBinding, b: SymBinding) bool {
-            return a.sym_idx < b.sym_idx;
-        }
-    }.cmp);
-}
-
-/// esbuild/oxc 식 scope-nesting slot 할당 (O(N)). 자식 scope 가 부모의 현재 slot 카운트를
-/// 상속받아 시작 → 형제 scope 는 같은 slot 번호를 구성적으로 재사용(동시 live 불가 → 충돌 0),
-/// 자식 binding 은 부모 slot 번호 이후만 받아 closure-shadow 불가(#2956 subtree-liveness 동치).
-/// liveness BitSet/graph-coloring first-fit 스캔 없음 → 대용량 단일 모듈도 선형.
-/// `symbol_to_slot`/`reserved_names` 를 채우고 `slot_refs`(slot_id→ref 합)를 반환.
-fn assignSlotsScopeNesting(
-    allocator: std.mem.Allocator,
-    scopes: []const Scope,
-    symbols: []const Symbol,
-    scope_maps: []const std.StringHashMapUnmanaged(usize),
-    skip_symbols: ?std.DynamicBitSet,
-    symbol_count: usize,
-    children: ChildrenList,
-    symbol_to_slot: []?u32,
-    reserved_names: *std.StringHashMapUnmanaged(void),
-) !std.ArrayListUnmanaged(u32) {
-    var slot_refs: std.ArrayListUnmanaged(u32) = .empty;
-    errdefer slot_refs.deinit(allocator);
-
-    var binding_buf: std.ArrayListUnmanaged(SymBinding) = .empty;
-    defer binding_buf.deinit(allocator);
-
-    const Frame = struct { scope_idx: u32, start_slot: u32 };
-    var stack: std.ArrayListUnmanaged(Frame) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, .{ .scope_idx = 0, .start_slot = 0 });
-
-    while (stack.items.len > 0) {
-        const frame = stack.pop().?;
-        const scope_idx = frame.scope_idx;
-        var local_slot = frame.start_slot;
-
-        try collectScopeBindings(scope_idx, scope_maps, symbols, scopes, skip_symbols, symbol_count, &binding_buf, reserved_names, allocator);
-
-        for (binding_buf.items) |binding| {
-            const sym_idx = binding.sym_idx;
-            if (symbol_to_slot[sym_idx] != null) continue; // 이미 할당됨 (var 호이스팅 등)
-            const slot_id = local_slot;
-            local_slot += 1;
-            symbol_to_slot[sym_idx] = slot_id;
-            // slot_id 는 항상 0..N 연속 (start_slot ≤ slot_refs.len 상속 + 1 씩 증가) → 아래
-            // while 은 0/1 개만 append. gap 이 생기면 phantom slot 이 base54 이름을 낭비하므로
-            // 불변식을 assert 로 명문화 (start_slot 상속 로직 변경 시 회귀 가드).
-            std.debug.assert(slot_id <= slot_refs.items.len);
-            while (slot_refs.items.len <= slot_id) try slot_refs.append(allocator, 0);
-            slot_refs.items[slot_id] += symbols[sym_idx].reference_count;
-        }
-
-        // 자식은 부모의 현재 slot 카운트(local_slot)를 start 로 상속. 역순 push(결정성).
-        const start = children.offsets[scope_idx];
-        const end = if (scope_idx + 1 < children.offsets.len) children.offsets[scope_idx + 1] else @as(u32, @intCast(children.list.len));
-        var ci = end;
-        while (ci > start) {
-            ci -= 1;
-            try stack.append(allocator, .{ .scope_idx = children.list[ci], .start_slot = local_slot });
-        }
-    }
-
-    return slot_refs;
+    stats.renamed_symbol_count = renames.count();
+    return .{ .renames = renames, .allocator = allocator, .stats = stats };
 }
 
 // ============================================================
@@ -419,7 +142,7 @@ const ChildrenList = struct {
     list: []u32,
 };
 
-fn buildChildrenList(allocator: std.mem.Allocator, scopes: []const Scope) !ChildrenList {
+pub fn buildChildrenList(allocator: std.mem.Allocator, scopes: []const Scope) !ChildrenList {
     const n = scopes.len;
 
     // Pass 1: 각 scope의 children 수 카운트
@@ -493,16 +216,6 @@ pub fn base54(n: u32, buf: *[8]u8) []const u8 {
 // 내부 타입
 // ============================================================
 
-const SymBinding = struct {
-    sym_idx: u32,
-    name: []const u8,
-};
-
-const SlotSortEntry = struct {
-    slot_id: u32,
-    total_refs: u32,
-};
-
 // ============================================================
 // mangling 제외 판정
 // ============================================================
@@ -520,11 +233,23 @@ pub fn preservesName(sym: Symbol) bool {
     return false;
 }
 
+/// Whether the output has this name of the source or of the compiler.
+pub fn keepsName(sym: Symbol, name: []const u8, scopes: []const Scope) bool {
+    if (shouldSkip(sym, name)) return true;
+    // direct eval / with 스코프 바인딩(#1258): 동적 lookup 대상이다.
+    if (!sym.scope_id.isNone() and sym.scope_id.toIndex() < scopes.len and scopes[sym.scope_id.toIndex()].blocksMangling()) return true;
+    // codegen 은 그 밖의 합성 심볼을 만들 때 고른 이름으로 쓴다.
+    const kind = sym.synthetic_kind orelse return false;
+    return switch (kind) {
+        .namespace_iife_parameter, .enum_iife_parameter, .runtime_helper_preamble, .runtime_helper_import, .worklet_factory_local => false,
+        else => true,
+    };
+}
+
 fn shouldSkip(sym: Symbol, name: []const u8) bool {
     if (hasFixedOutputName(sym)) return true;
     if (preservesName(sym)) return true;
     if (std.mem.eql(u8, name, "arguments")) return true;
-    if (name.len <= 1 and !sym.requires_uppercase_first_char) return true;
     return false;
 }
 
@@ -548,16 +273,25 @@ fn hasFixedOutputName(sym: Symbol) bool {
     };
 }
 
+/// The `n` of `base54(n)`, null for a name that it does not make.
+pub fn base54Number(name: []const u8) ?u32 {
+    if (name.len == 0 or name.len > 4) return null;
+    var rest: u32 = 0;
+    var i = name.len;
+    while (i > 1) {
+        i -= 1;
+        rest = rest * 64 + @as(u32, @intCast(std.mem.indexOfScalar(u8, BASE54_CHARS, name[i]) orelse return null)) + 1;
+    }
+    const first: u32 = @intCast(std.mem.indexOfScalar(u8, BASE54_CHARS[0..54], name[0]) orelse return null);
+    return rest * 54 + first;
+}
+
 // ============================================================
 // 예약어/글로벌 체크
 // ============================================================
 
 pub fn isReservedOrGlobal(name: []const u8) bool {
-    // Legacy CJS wrap alias path 의 단축 이름 (`e`, `m`). Bundler 기본 경로는
-    // Node/Metro 호환성을 위해 `(exports, module)` 을 유지하지만, 별도 alias 경로가
-    // 켜질 때 mangler 가 같은 이름을 부여하지 않도록 보존한다.
-    if (name.len == 1 and (name[0] == 'e' or name[0] == 'm')) return true;
-    // JS 예약어 + 리터럴 + 글로벌 (길이 2~6만 체크 — 1글자는 'e'/'m' 외엔 충돌 없고
+    // JS 예약어 + 리터럴 + 글로벌 (길이 2~6만 체크 — 1글자는 충돌이 없고
     // 7글자+는 base54에서 도달 어려움)
     const reserved = [_][]const u8{
         // 2글자
@@ -702,11 +436,10 @@ test "mangle: string_table 기반 생성 심볼도 rename 결과에 포함" {
     });
     defer result.deinit();
 
-    // base54 첫 이름 'e' 는 legacy CJS wrap alias 용으로 reserved (다음 후보 't').
-    try std.testing.expectEqualStrings("t", result.renames.get(0).?);
+    try std.testing.expectEqualStrings("e", result.renames.get(0).?);
 }
 
-test "mangle: scope-nesting 형제 scope 가 같은 slot 재사용 (충돌 0)" {
+test "mangle: 형제 scope 가 같은 이름을 쓴다" {
     const allocator = std.testing.allocator;
 
     // scope tree: 0(root) → 1(func), 2(func) — 형제.
@@ -756,13 +489,13 @@ test "mangle: scope-nesting 형제 scope 가 같은 slot 재사용 (충돌 0)" {
     });
     defer result.deinit();
 
-    // 형제 scope 의 두 binding 은 동시 live 불가 → 같은 slot → 같은 mangled 이름.
+    // 형제 함수는 서로의 변수를 볼 수 없다.
     const a = result.renames.get(0) orelse return error.NoRename0;
     const b = result.renames.get(1) orelse return error.NoRename1;
     try std.testing.expectEqualStrings(a, b);
 }
 
-test "mangle: scope-nesting 자식 binding 은 부모 slot 을 안 받음 (shadow 방지 #2956)" {
+test "mangle: 블록의 변수는 함수의 var 와 이름이 다르다 (#2956)" {
     const allocator = std.testing.allocator;
 
     // scope tree: 0(root) → 1(func) → 2(block). outer=scope1, inner=scope2(자식).
@@ -812,13 +545,13 @@ test "mangle: scope-nesting 자식 binding 은 부모 slot 을 안 받음 (shado
     });
     defer result.deinit();
 
-    // 자식 scope 의 inner 가 부모 outer 와 다른 slot → 다른 이름 (shadow 시 ReferenceError 방지).
+    // 자식 scope 의 inner 가 부모 outer 와 다른 이름 (shadow 시 ReferenceError 방지).
     const o = result.renames.get(0) orelse return error.NoRenameOuter;
     const i = result.renames.get(1) orelse return error.NoRenameInner;
     try std.testing.expect(!std.mem.eql(u8, o, i));
 }
 
-test "mangle: scope-nesting 깊이 3 — grandchild ≠ grandparent, cousin 은 재사용" {
+test "mangle: 깊이 3 — grandchild ≠ grandparent, cousin 은 재사용" {
     const allocator = std.testing.allocator;
 
     // scope tree: 0(root) → 1(func) → {2(block), 3(block)} ; 2 → 4(block).
@@ -846,6 +579,14 @@ test "mangle: scope-nesting 깊이 3 — grandchild ≠ grandparent, cousin 은 
         };
     }
 
+    var references: [4]Reference = undefined;
+    for (&references, 0..) |*reference, idx| reference.* = .{
+        .node_index = .none,
+        .scope_id = @fromBackingInt(@intCast(decl_scopes[idx])),
+        .symbol_id = @fromBackingInt(@intCast(idx)),
+        .flags = .{ .read = true },
+    };
+
     var maps: [5]std.StringHashMapUnmanaged(usize) = undefined;
     for (&maps) |*m| m.* = .empty;
     defer for (&maps) |*m| m.deinit(allocator);
@@ -858,7 +599,7 @@ test "mangle: scope-nesting 깊이 3 — grandchild ≠ grandparent, cousin 은 
         .scopes = &scopes,
         .symbols = &symbols,
         .scope_maps = &maps,
-        .references = &.{},
+        .references = &references,
         .source = "",
     });
     defer result.deinit();
@@ -868,11 +609,11 @@ test "mangle: scope-nesting 깊이 3 — grandchild ≠ grandparent, cousin 은 
     const beta = result.renames.get(2) orelse return error.NoBeta;
     const deepv = result.renames.get(3) orelse return error.NoDeep;
 
-    // cousin (alpha@2, beta@3): 같은 부모 slot 카운트 상속 → 같은 slot/이름.
+    // cousin (alpha@2, beta@3): 아무 함수도 붙잡지 않으므로 이름을 함께 쓴다.
     try std.testing.expectEqualStrings(alpha, beta);
-    // grandchild(deepv@4) ≠ grandparent(gp@1): 부모 slot 이후 상속 → 다른 이름.
+    // grandchild(deepv@4) ≠ grandparent(gp@1): 블록 안의 `var` 는 함수의 것이다.
     try std.testing.expect(!std.mem.eql(u8, deepv, gp));
-    // grandchild ≠ 자기 부모(alpha@2): deepv 는 alpha slot 이후.
+    // grandchild ≠ 자기 부모(alpha@2).
     try std.testing.expect(!std.mem.eql(u8, deepv, alpha));
     // 부모(gp) ≠ 자식(alpha).
     try std.testing.expect(!std.mem.eql(u8, gp, alpha));

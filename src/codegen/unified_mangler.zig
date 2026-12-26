@@ -1,17 +1,16 @@
 //! Unified Mangler.
 //!
-//! `mangleAll()` 한 번의 호출로 cross-module top-level + per-module nested
-//! mangling 을 순차 수행한다. 두 phase 가 같은 base54 counter + reserved set
-//! 을 공유해 shadow 를 원천 차단한다 (결과는 `(module_index, symbol_id)` 키 HashMap,
-//! linker 가 build-scope `rename_table` 로 옮긴다).
+//! `mangleAll()` 한 번의 호출로 한 출력의 모든 이름을 정한다. 먼저 파일들의 최상위 변수가 쓰이는 횟수
+//! 순서로 이름을 받는다. 한 출력에서 모두 같은 스코프에 있으므로 서로 달라야 한다. 다음으로 각 파일의 함수
+//! 안 변수가 이름을 받는다(`scope_names.zig`). 함수가 쓰는 최상위 변수의 이름만 피하면 된다.
 //!
-//! 현재 이 모듈이 mangling 의 라이브 경로다 — `linker.computeMangling` →
-//! `runUnifiedMangle` → `unified_mangler.mangleAll` 로 호출된다. (과거에는 단위
-//! 테스트/property 비교용 스켈레톤이었으나 bundler 호출 지점이 이미 교체됨.)
+//! `linker.computeMangling` → `runUnifiedMangle` 이 부르고, 결과는 linker 가 `rename_table` 과
+//! `unified_result` 에 둔다.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const mangler = @import("mangler.zig");
+const scope_names = @import("scope_names.zig");
 const runtime = @import("../bundler/ports/runtime.zig");
 const Scope = @import("../semantic/scope.zig").Scope;
 const Symbol = @import("../semantic/symbol.zig").Symbol;
@@ -22,14 +21,13 @@ pub const ModuleSymKey = struct {
     symbol_id: u32,
 };
 
-/// 이 모듈이 import 한 cross-module symbol 의 source 위치. Phase A → Phase B
-/// 사이에 각 source 의 mangled name 을 이 모듈의 per-mod reserved 에 등록
-/// (selective broadcast) — nested mangle 이 cross-module Phase A 이름과 충돌
-/// 회피. helper module / external 등 source 가 candidate 가 아닌 경우는 renames
-/// 에 없으므로 자동 skip.
+/// A variable of another file whose name this file uses.
 pub const ImportRef = struct {
     source_module_index: u32,
     source_symbol_id: u32,
+    /// The import that stands for it in this file. Null when the bundler writes the name itself,
+    /// in any function of the file.
+    local_symbol: ?u32 = null,
 };
 
 /// Phase B 가 per-module 로 호출하는 mangler 입력. `mangler.MangleInput`
@@ -46,6 +44,10 @@ pub const ModuleMangleInput = struct {
     module_scope_symbols: std.DynamicBitSet,
     /// 이 모듈이 import 한 cross-module symbol 의 source 위치.
     cross_module_imports: []const ImportRef = &.{},
+    class_names: []const scope_names.ClassName = &.{},
+    /// See `scope_names.Input`.
+    references_are_final: bool = true,
+    block_scopes: bool = true,
     /// wrapper (CJS `__commonJS` / ESM `__esm`) 로 감싸져 *function scope* 격리된
     /// 모듈인지. true 면 internal binding 이 다른 모듈과 이름 겹쳐도 안전 (per-module
     /// pool 후보). false (bare scope-hoist) 는 top-level 이 한 scope 라 globally
@@ -56,7 +58,7 @@ pub const ModuleMangleInput = struct {
 };
 
 /// Phase A 의 mangling 후보. 호출부가 빈도/필터링을 수행해 넘긴다
-/// (범주: exported/imported/1-char/default/arguments/import binding 제외).
+/// (범주: exported/imported/default/arguments/import binding 제외).
 pub const TopLevelCandidate = struct {
     module_index: u32,
     symbol_id: u32,
@@ -67,6 +69,12 @@ pub const TopLevelCandidate = struct {
     needed: bool = true,
     /// A preserved bare JSX component tag must not start with a lowercase letter.
     requires_uppercase_first_char: bool = false,
+    /// The bundler writes the name itself, in any function of the file. The references of the
+    /// file do not show that, so nothing in it may have the same name.
+    written_anywhere: bool = true,
+    /// `unused_exports.zig` looks for the name in the finished text to see whether anything uses it.
+    /// A variable of the same name in some function would count as a use.
+    found_by_text: bool = false,
     /// `candidateLessThan` 의 tie-break — module_index 는 renumber 결정적이지만
     /// path 는 입력 의존이라 더 강한 invariant. caller 가 반드시 채워야 함.
     module_path: []const u8,
@@ -94,7 +102,11 @@ pub const UnifiedMangleInput = struct {
 };
 
 pub const UnifiedMangleResult = struct {
+    /// Names of the variables of the files.
     renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty,
+    /// Per file and symbol the number of a name in `table`: what is inside of the functions.
+    nested: []const []const u32 = &.{},
+    table: scope_names.Table,
     allocator: std.mem.Allocator,
     phase_a: mangler.ManglerStats = .{},
     phase_b_modules: []mangler.ManglerStats = &.{},
@@ -103,11 +115,21 @@ pub const UnifiedMangleResult = struct {
         var it = self.renames.valueIterator();
         while (it.next()) |v| self.allocator.free(v.*);
         self.renames.deinit(self.allocator);
+        for (self.nested) |numbers| self.allocator.free(numbers);
+        self.allocator.free(self.nested);
+        self.table.deinit();
         self.allocator.free(self.phase_b_modules);
+    }
+
+    /// The new name of a symbol inside of the functions of a file.
+    pub fn nestedName(self: *const UnifiedMangleResult, module: usize, symbol: usize) ?[]const u8 {
+        if (module >= self.nested.len or symbol >= self.nested[module].len) return null;
+        const number = self.nested[module][symbol];
+        return if (number == scope_names.NONE) null else self.table.texts.items[number];
     }
 };
 
-/// 단일 호출 mangler. Phase A (빈도순 base54) + Phase B (per-module scope-nesting)
+/// 단일 호출 mangler. Phase A (최상위, 빈도순 base54) + Phase B (모듈마다 함수 안)
 /// 를 counter/reserved 공유 상태로 순차 실행.
 pub fn mangleAll(
     allocator: std.mem.Allocator,
@@ -133,10 +155,14 @@ pub fn mangleAll(
     for (input.modules, 0..) |module, index| {
         native_masks[index] = try @import("../semantic/native_name_affinity.zig").bindingMask(allocator, module.symbols);
         initialized_masks += 1;
-        for (module.scope_maps) |map| {
+        // A name of the file must not be one that a function in it keeps for something else.
+        for (module.scope_maps, 0..) |map, scope| {
+            const frozen = scope < module.scopes.len and module.scopes[scope].blocksMangling();
             var names = map.iterator();
             while (names.next()) |entry| {
-                if (entry.value_ptr.* < module.symbols.len and native_masks[index].isSet(entry.value_ptr.*))
+                if (entry.value_ptr.* >= module.symbols.len) continue;
+                if (frozen or native_masks[index].isSet(entry.value_ptr.*) or
+                    (scope > 0 and mangler.keepsName(module.symbols[entry.value_ptr.*], entry.key_ptr.*, module.scopes)))
                     try reserved.put(allocator, entry.key_ptr.*, {});
             }
         }
@@ -150,38 +176,20 @@ pub fn mangleAll(
     @memcpy(sorted, input.top_level_candidates);
     std.mem.sortUnstable(TopLevelCandidate, sorted, {}, candidateLessThan);
 
-    // Phase B 가 outer Phase A binding 과 shadow 충돌 (#1757) 을 피하려면 Phase A 가
-    // mangle 한 이름을 nested mangle 시 reserve 해야 한다.
-    //
-    // **자기 모듈 Phase A**: `per_mod_reserved[cand.module_index]` 에 항상 등록.
-    //
-    // **다른 모듈 Phase A (cross-module)**: 순수 ESM bundle 은 wrapper IIFE 없이 모든 모듈
-    // top-level 이 한 scope — 다른 모듈의 Phase A 이름도 visible 해 nested 가 shadow 가능
-    // (`let n=n(p)` self-init TDZ). Phase B 진입 *전* 에 selective 로 broadcast — 각 모듈
-    // 의 `cross_module_imports` 에 해당하는 source 의 mangled name 만 per-mod reserved 에
-    // 추가 (전역 broadcast 가 아니라 실제 import 한 source 만 — size 회귀 회피).
-    //
-    // cross-module import 의 shadow 방지는 *오직* 이 명시적 selective broadcast 가 담당한다.
-    // (Phase B `mangler.mangle` 은 `mangleAll` 내부에서 호출되어 rename_table 이 아직 비어있어
-    // mangler 단독으로는 source 이름을 알 수 없다.)
-    //
-    // (`renames` 만으로 derive 못 함 — Phase A 의 no-op rename, 즉 원본 이름과 mangled 이름이
-    // 같은 경우도 reserved 에 등록해야 하지만 `renames` 에는 안 들어가기 때문.)
-    //
-    // init pass 와 seed pass 를 분리 — `StringHashMap.init` 자체는 fail 하지 않으므로
-    // 두 번째 seed loop 의 `put` 이 OOM 해도 모든 entries 가 이미 init 되어 defer 의
-    // `deinit` 이 안전하게 실행된다 (uninit deinit UB 없음).
+    // Names of the files that everything inside of a file has to avoid, and those that only a
+    // function avoids that refers to the variable.
     var per_mod_reserved = try allocator.alloc(std.StringHashMapUnmanaged(void), input.modules.len);
     for (per_mod_reserved) |*s| s.* = .empty;
     defer {
         for (per_mod_reserved) |*s| s.deinit(allocator);
         allocator.free(per_mod_reserved);
     }
-    // K2-perf (#46): global_reserved (runtime helper 등) 는 모든 모듈에 동일하므로 N×G
-    // 알로케이션 (모듈마다 G entries put) 대신 한 번만 build 후 mangler 의 새
-    // `external_reserved_global` 인자로 borrow 로 share. lookup 시 internal/per_mod 와
-    // 함께 검사된다 (`nextNonReservedBase54NameTwo`). per_mod_reserved 는 이제 *Phase A
-    // mangled this-module names + cross-module imports* 만 보유 — 일반적으로 작음.
+    var per_mod_outer = try allocator.alloc(std.ArrayListUnmanaged(scope_names.Outer), input.modules.len);
+    for (per_mod_outer) |*s| s.* = .empty;
+    defer {
+        for (per_mod_outer) |*s| s.deinit(allocator);
+        allocator.free(per_mod_outer);
+    }
     var global_reserved_set: std.StringHashMapUnmanaged(void) = .empty;
     defer global_reserved_set.deinit(allocator);
     try global_reserved_set.ensureUnusedCapacity(allocator, @intCast(input.global_reserved.len));
@@ -246,18 +254,24 @@ pub fn mangleAll(
         // 의미 없으므로 skip — 그 module 에 Phase B 호출 자체가 없어 shadow 도 발생 불가.
         const has_mod_slot = cand.module_index < per_mod_reserved.len;
 
-        if (!std.mem.eql(u8, cand.name, new_name)) {
+        const final_name = if (!std.mem.eql(u8, cand.name, new_name)) renamed: {
             const duped = try allocator.dupe(u8, new_name);
             errdefer allocator.free(duped);
             try renames.put(allocator, .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id }, duped);
-            try reserved.put(allocator, duped, {});
-            if (has_mod_slot) try per_mod_reserved[cand.module_index].put(allocator, duped, {});
             phase_a_renamed += 1;
-        } else {
-            // 원본과 동일해도 다음 Phase A 후보가 같은 이름을 집지 못하도록 reserved.
-            try reserved.put(allocator, cand.name, {});
+            break :renamed duped;
+        } else kept: {
             try kept_names.put(allocator, .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id }, cand.name);
-            if (has_mod_slot) try per_mod_reserved[cand.module_index].put(allocator, cand.name, {});
+            break :kept cand.name;
+        };
+        // 원본과 동일해도 다음 Phase A 후보가 같은 이름을 집지 못하도록 reserved.
+        try reserved.put(allocator, final_name, {});
+        if (cand.found_by_text) try global_reserved_set.put(allocator, final_name, {});
+        if (has_mod_slot) {
+            if (cand.written_anywhere)
+                try per_mod_reserved[cand.module_index].put(allocator, final_name, {})
+            else
+                try per_mod_outer[cand.module_index].append(allocator, .{ .symbol = cand.symbol_id, .name = final_name });
         }
     }
 
@@ -268,7 +282,10 @@ pub fn mangleAll(
         for (m.cross_module_imports) |ref| {
             const key: ModuleSymKey = .{ .module_index = ref.source_module_index, .symbol_id = ref.source_symbol_id };
             if (renames.get(key) orelse kept_names.get(key)) |mangled| {
-                try per_mod_reserved[mi].put(allocator, mangled, {});
+                if (ref.local_symbol) |symbol|
+                    try per_mod_outer[mi].append(allocator, .{ .symbol = symbol, .name = mangled })
+                else
+                    try per_mod_reserved[mi].put(allocator, mangled, {});
             }
         }
     }
@@ -283,73 +300,56 @@ pub fn mangleAll(
     };
 
     // ================================================================
-    // Phase B — per-module scope-nesting slot 할당
+    // Phase B — 모듈마다 함수 안의 이름
     // ================================================================
     const phase_b_stats = try allocator.alloc(mangler.ManglerStats, input.modules.len);
     errdefer allocator.free(phase_b_stats);
 
-    // Phase B 는 *이 모듈* 의 Phase A mangled name 만 reserved 로 받는다 (per_mod_reserved).
-    // 다른 모듈의 Phase A 이름은 wrapper IIFE 격리로 nested 에서 직접 보이지 않으므로
-    // ban 하지 않아도 안전. cross-module reference 는 모두 import binding (module-scope,
-    // 위 selective broadcast 가 per_mod_reserved 에 추가) 또는 wrapper symbol 호출로만 접근.
+    var table: scope_names.Table = .{ .allocator = allocator, .reserved = &global_reserved_set };
+    errdefer table.deinit();
+    const nested = try allocator.alloc([]const u32, input.modules.len);
+    for (nested) |*numbers| numbers.* = &.{};
+    errdefer {
+        for (nested) |numbers| allocator.free(numbers);
+        allocator.free(nested);
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     for (input.modules, 0..) |m, i| {
-        var nested = try mangler.mangle(allocator, .{
+        phase_b_stats[i] = .{};
+        if (m.scopes.len == 0 or m.symbols.len == 0) continue;
+        _ = arena.reset(.retain_capacity);
+        const numbers = try scope_names.assign(arena.allocator(), &table, .{
             .scopes = m.scopes,
             .symbols = m.symbols,
             .scope_maps = m.scope_maps,
             .references = m.references,
-            .source = m.source,
-            .skip_symbols = m.module_scope_symbols,
-            .external_reserved = &per_mod_reserved[i],
-            .external_reserved_global = &global_reserved_set,
+            .skip = m.module_scope_symbols,
+            .native = native_masks[i],
+            .outer = per_mod_outer[i].items,
+            .class_names = m.class_names,
+            .reserved = &per_mod_reserved[i],
             .preserve_jsx_components = m.preserve_jsx_components,
-        });
-        defer nested.deinit();
-        phase_b_stats[i] = nested.stats;
-
-        // nested renames 을 unified renames 로 이관 (소유권 이전).
-        // OOM 경로에서 아직 이관 못 한 값이 leak 되지 않도록 capacity 를 먼저 확보하고
-        // body 는 putAssumeCapacity 만 사용 — put 이 실패할 지점이 없어진다.
-        var take = nested.takeRenames();
-        const take_count: u32 = @intCast(take.count());
-        errdefer {
-            var eit = take.iterator();
-            while (eit.next()) |e| allocator.free(e.value_ptr.*);
-            take.deinit(allocator);
+            .references_are_final = m.references_are_final,
+            .block_scopes = m.block_scopes,
+        }, &phase_b_stats[i]);
+        const own = try allocator.dupe(u32, numbers);
+        nested[i] = own;
+        for (own, m.symbols) |*number, symbol| {
+            if (number.* == scope_names.NONE) continue;
+            if (std.mem.eql(u8, symbol.preferredOutputName(m.source), table.texts.items[number.*])) number.* = scope_names.NONE else phase_b_stats[i].renamed_symbol_count += 1;
         }
-        try renames.ensureUnusedCapacity(allocator, take_count);
-
-        var it = take.iterator();
-        const mod_idx: u32 = @intCast(i);
-        while (it.next()) |entry| {
-            // RFC #3288 (a) collision invariant: Phase B 가 발급한 nested 이름은
-            // per_mod_reserved[i] (= Phase A this-module + cross-module import
-            // source mangled 이름 = 그 모듈에서 회피해야 할 외부 top-level 집합)
-            // 와 절대 겹치면 안 된다. nextNonReservedBase54Name 의 회피 로직이
-            // 이를 보장하므로 정상 경로에선 fire 0. fire 하면 bare scope-hoist
-            // 후 같은 top-level scope 에서 동일 이름 → silent broken (예: `.alias`
-            // re-export source 가 per_mod_reserved 누락 시). debug 빌드 안전망 —
-            // (c) 코어 통합이 1-char 압력을 키우기 전에 정합성을 기계 증명.
-            if (builtin.mode == .debug) {
-                if (per_mod_reserved[i].contains(entry.value_ptr.*)) {
-                    std.debug.panic(
-                        "RFC#3288 collision: module {d} nested '{s}' shadows reserved top-level name (silent-broken)",
-                        .{ mod_idx, entry.value_ptr.* },
-                    );
-                }
-            }
-            const key: ModuleSymKey = .{ .module_index = mod_idx, .symbol_id = entry.key_ptr.* };
-            renames.putAssumeCapacity(key, entry.value_ptr.*);
-        }
-        take.deinit(allocator);
     }
+    table.reserved = null;
 
     if (audit_enabled) {
         var sum_b_slots: usize = 0;
+        var sum_unsure: usize = 0;
         var sum_b_skips_1char: usize = 0;
         var sum_b_counter: u32 = 0;
         for (phase_b_stats) |s| {
             sum_b_slots += s.slot_count;
+            sum_unsure += s.unsure;
             sum_b_skips_1char += s.reserved_skips_1char;
             sum_b_counter += s.name_counter_final;
         }
@@ -365,12 +365,13 @@ pub fn mangleAll(
             phase_a_internal,
             phase_a_internal_wrapped,
         });
-        input.trace.print(.mangle_audit, "PhaseB[total]: modules={d} slot_sum={d} counter_sum={d} skips_sum={d} skips_1char_sum={d}\n", .{
+        input.trace.print(.mangle_audit, "PhaseB[total]: modules={d} slot_sum={d} counter_sum={d} skips_sum={d} skips_1char_sum={d} unsure_sum={d}\n", .{
             phase_b_stats.len,
             sum_b_slots,
             sum_b_counter,
             sum_b_skips,
             sum_b_skips_1char,
+            sum_unsure,
         });
         // per-module breakdown — 1-char 잠식이 가장 큰 모듈 식별. reserved_size 가 큰 모듈은
         // cross-module imports 다수 (의존성 큰 hub) — scope-local mangle 의 fix 후보.
@@ -391,6 +392,8 @@ pub fn mangleAll(
 
     return .{
         .renames = renames,
+        .nested = nested,
+        .table = table,
         .allocator = allocator,
         .phase_a = phase_a,
         .phase_b_modules = phase_b_stats,
@@ -547,10 +550,10 @@ test "mangleAll: candidate tie-break uses path, not module_index" {
 }
 
 test "mangleAll: identity rename (name already equals base54 head) — no rename entry" {
-    // 원본 이름이 base54 의 (reserved 'e'/'m' 을 skip 한 후) 첫 이름 "t" 와 같으면
+    // 원본 이름이 base54 의 첫 이름 "e" 와 같으면
     // renames 에 기록하지 않음 (no-op).
     const candidates = [_]TopLevelCandidate{
-        .{ .module_index = 0, .symbol_id = 0, .name = "t", .ref_count = 10, .module_path = "a.ts" },
+        .{ .module_index = 0, .symbol_id = 0, .name = "e", .ref_count = 10, .module_path = "a.ts" },
     };
 
     var result = try mangleAll(std.testing.allocator, .{

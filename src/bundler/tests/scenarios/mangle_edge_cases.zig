@@ -131,25 +131,9 @@ test "Mangle: nested 1-char 변수를 top-level mangled 이름이 shadow 하지 
     try std.testing.expect(!result.hasErrors());
     const out = result.output;
 
-    // for-loop 의 1-char init 변수 `i`/`j` 는 1-char 라 mangle skip → 원형 유지.
-    try std.testing.expect(std.mem.indexOf(u8, out, "i++") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "j++") != null or
-        std.mem.indexOf(u8, out, "j <=") != null or
-        std.mem.indexOf(u8, out, "j<=") != null);
-
-    // 현재 동작 고정: top-level mangle 은 1-char 이름을 새로 부여하지 않는다
-    // (모든 scope 의 1-char 가 reserved). top-level declaration 으로
-    // `function i(` / `var i=` / `let i=` 같은 1-char top-level binding 이
-    // 생기면 회귀.
-    for ([_][]const u8{ "function i(", "function j(", "var i=", "var j=" }) |needle| {
-        if (std.mem.indexOf(u8, out, needle)) |pos| {
-            std.debug.print(
-                "Regression: 1-char top-level binding `{s}` at byte {d} shadows nested loop var.\nOutput:\n{s}\n",
-                .{ needle, pos, out },
-            );
-            return error.OneCharTopLevelBindingShadowsNested;
-        }
-    }
+    // 함수가 쓰지 않는 최상위 이름은 안에서 다시 쓸 수 있지만, 반복문의 변수는 함수 안의 다른 변수와 다르다.
+    const expected = "(e) {\n\tlet t = 0;\n\tfor (let n = 0; n < e; n++) {\n\t\tt += n;\n\t}\n\treturn t;\n}";
+    try std.testing.expect(std.mem.indexOf(u8, out, expected) != null);
 }
 
 // ============================================================
@@ -237,9 +221,12 @@ test "Mangle: 1-char top-level binding `z` 가 entry import alias 와 충돌 회
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // entry 가 참조하는 `z` 는 1-char 라 reserved → mangle 안 됨, 동작 보존.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "z.parse") != null or
-        std.mem.indexOf(u8, result.output, "z.parse(1)") != null);
+    // entry 가 참조하는 `z` 는 선언과 같은 이름을 받는다.
+    const read = std.mem.indexOf(u8, result.output, ".parse(1)") orelse return error.MissingRead;
+    const start = (std.mem.lastIndexOfScalar(u8, result.output[0..read], '(') orelse return error.MissingRead) + 1;
+    var declaration_buf: [32]u8 = undefined;
+    const declaration = try std.fmt.bufPrint(&declaration_buf, "const {s} = ", .{result.output[start..read]});
+    try std.testing.expect(std.mem.indexOf(u8, result.output, declaration) != null);
     // 긴 internal 이름은 mangle 되어 사라진다.
     try std.testing.expect(std.mem.indexOf(u8, result.output, "makeLongInternalName") == null);
 }

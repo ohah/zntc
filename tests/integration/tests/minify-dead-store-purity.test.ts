@@ -303,7 +303,7 @@ describe('#4514: dead-store 가 평가 부수효과를 지우지 않는다', () 
       expect(r.runOutput).toBe('LIVE7P');
       // 앞의 세 store 는 전부 제거된다 → `let x; x="LIVE"`.
       expect(r.bundleOutput).not.toContain('DEAD_LITERAL');
-      expect(r.bundleOutput).toContain('let x;');
+      expect(r.bundleOutput).toMatch(/let [\w$]+;/);
     } finally {
       await r.cleanup();
     }

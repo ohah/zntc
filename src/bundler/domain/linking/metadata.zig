@@ -598,13 +598,13 @@ fn mergeUnifiedPhaseB(
     if (module_index >= self.unified_module_scopes.len) return;
     const module_bits = &self.unified_module_scopes[module_index];
 
-    var it = ur.renames.iterator();
-    while (it.next()) |entry| {
-        if (entry.key_ptr.module_index != module_index) continue;
-        const sid = entry.key_ptr.symbol_id;
+    if (module_index >= ur.nested.len) return;
+    for (0..ur.nested[module_index].len) |i| {
+        const name = ur.nestedName(module_index, i) orelse continue;
+        const sid: u32 = @intCast(i);
         if (sid < module_bits.capacity() and module_bits.isSet(sid)) continue;
         if (renames.contains(sid)) continue;
-        try putOwnedRename(self, renames, owned, sid, entry.value_ptr.*);
+        try putOwnedRename(self, renames, owned, sid, name);
     }
 }
 

@@ -24,12 +24,6 @@ test "#4819 namespace IIFE parameters receive final names by SymbolId" {
     const allocator = std.testing.allocator;
     const Span = @import("../lexer/token.zig").Span;
 
-    // Start directly at the two-character candidate to isolate the collision
-    // without manufacturing thousands of ordinary bindings.
-    var counter: u32 = 0;
-    var buf: [8]u8 = undefined;
-    while (!std.mem.eql(u8, base54(counter, &buf), "_N")) : (counter += 1) {}
-
     var root_map: std.StringHashMapUnmanaged(usize) = .empty;
     defer root_map.deinit(allocator);
     try root_map.put(allocator, "outer", 0);
@@ -66,14 +60,14 @@ test "#4819 namespace IIFE parameters receive final names by SymbolId" {
         .scope_maps = &scope_maps,
         .references = &.{},
         .source = "outer",
-        .starting_name_counter = counter,
     });
     defer namespace_result.deinit();
     try std.testing.expectEqual(@as(usize, 2), namespace_result.stats.slot_count);
     const outer_name = namespace_result.renames.get(0) orelse return error.MissingRename;
     const parameter_name = namespace_result.renames.get(1) orelse return error.MissingRename;
-    try std.testing.expectEqualStrings("_N", outer_name);
-    try std.testing.expect(!std.mem.eql(u8, parameter_name, outer_name));
+    // It is used ten times, and no reference says where.
+    try std.testing.expectEqualStrings("e", outer_name);
+    try std.testing.expectEqualStrings("t", parameter_name);
 }
 
 test "#4819 enum IIFE parameters receive final names by SymbolId" {
@@ -118,9 +112,9 @@ test "#4819 enum IIFE parameters receive final names by SymbolId" {
     });
     defer result.deinit();
 
-    const renamed = result.renames.get(1) orelse return error.MissingEnumParameterRename;
-    try std.testing.expect(!std.mem.eql(u8, renamed, "_Self"));
-    try std.testing.expect(!std.mem.eql(u8, renamed, result.renames.get(0).?));
+    // The function does not use the variable around it, so both get the shortest name.
+    try std.testing.expectEqualStrings("e", result.renames.get(1) orelse return error.MissingEnumParameterRename);
+    try std.testing.expectEqualStrings("e", result.renames.get(0).?);
 }
 
 test "#4819 standalone runtime helper preamble receives final name by SymbolId" {
@@ -170,17 +164,16 @@ test "#4819 standalone runtime helper preamble receives final name by SymbolId" 
     try std.testing.expect(!std.mem.eql(u8, renamed, result.renames.get(0).?));
 }
 
-test "mangle reserves preserved short module names before skipping Phase A symbols" {
+test "mangle does not give away a name that something else has" {
     const allocator = std.testing.allocator;
     const Span = @import("../lexer/token.zig").Span;
 
-    var counter: u32 = 0;
-    var buf: [8]u8 = undefined;
-    while (!std.mem.eql(u8, base54(counter, &buf), "a")) : (counter += 1) {}
-
+    var reserved: std.StringHashMapUnmanaged(void) = .empty;
+    defer reserved.deinit(allocator);
+    try reserved.put(allocator, "e", {});
     var root_map: std.StringHashMapUnmanaged(usize) = .empty;
     defer root_map.deinit(allocator);
-    try root_map.put(allocator, "a", 0);
+    try root_map.put(allocator, "e", 0);
     var function_map: std.StringHashMapUnmanaged(usize) = .empty;
     defer function_map.deinit(allocator);
     try function_map.put(allocator, "outer", 1);
@@ -216,25 +209,25 @@ test "mangle reserves preserved short module names before skipping Phase A symbo
         .symbols = &symbols,
         .scope_maps = &scope_maps,
         .references = &.{},
-        .source = "aouter",
+        .source = "eouter",
         .skip_symbols = skip_symbols,
-        .starting_name_counter = counter,
+        .external_reserved = &reserved,
     });
     defer result.deinit();
 
-    const outer_name = result.renames.get(1) orelse return error.MissingRename;
-    try std.testing.expect(!std.mem.eql(u8, outer_name, "a"));
+    try std.testing.expect(result.renames.get(0) == null);
+    try std.testing.expectEqualStrings("t", result.renames.get(1) orelse return error.MissingRename);
 }
 
-test "base54: 1글자 'e'/'m' 만 reserved (legacy CJS alias 충돌 방지)" {
+test "base54: every name of one letter can be given out" {
     var buf: [8]u8 = undefined;
-    // base54 첫 54개 (1글자) 중 'e' (idx 0) 와 'm' (idx 14) 만 reserved.
-    // 다른 1글자 이름은 free.
-    for (0..54) |i| {
-        const name = base54(@intCast(i), &buf);
-        const expect_reserved = name.len == 1 and (name[0] == 'e' or name[0] == 'm');
-        try std.testing.expectEqual(expect_reserved, isReservedOrGlobal(name));
-    }
+    for (0..54) |i| try std.testing.expect(!isReservedOrGlobal(base54(@intCast(i), &buf)));
+}
+
+test "base54Number finds the number of a name" {
+    var buf: [8]u8 = undefined;
+    for (0..300_000) |i| try std.testing.expectEqual(@as(?u32, @intCast(i)), mangler.base54Number(base54(@intCast(i), &buf)));
+    for ([_][]const u8{ "", "0a", "a-b", "é", "a.b", "longer" }) |name| try std.testing.expect(mangler.base54Number(name) == null);
 }
 
 test "isReservedOrGlobal" {
@@ -254,9 +247,6 @@ test "isReservedOrGlobal" {
     try std.testing.expect(!isReservedOrGlobal("foo"));
     // #4312: strict mode(ESM) 에서 `eval` 은 BindingIdentifier 금지 → base54 가 배정 못 하게 reserve.
     try std.testing.expect(isReservedOrGlobal("eval"));
-    // 'e', 'm' 은 legacy CJS alias path 용으로 reserved.
-    try std.testing.expect(isReservedOrGlobal("e"));
-    try std.testing.expect(isReservedOrGlobal("m"));
 }
 
 // #1618 / #1621: minify 모드에서 runtime helper 이름이 `$xx` 형태로 축약된다.

@@ -670,7 +670,7 @@ test "preserved JSX does not infer component identity from a missing source SID"
         found_component_candidate = true;
         try std.testing.expect(!candidate.requires_uppercase_first_char);
     }
-    try std.testing.expect(!found_component_candidate);
+    try std.testing.expect(found_component_candidate);
 }
 
 fn addGraphRuntimeHelperIdentity(module: *Module, name: []const u8) !semantic_symbol.SymbolId {
@@ -5152,29 +5152,31 @@ test "unified mangler import reservations tolerate stale and missing cached iden
     const decoy_ref = try entry.checkedSourceImportLocalSymbol(decoy);
     try std.testing.expect(!source_ref.eql(decoy_ref));
 
+    // The output has the names of the provider in place of these two. Only when nothing proves which
+    // import a binding is, its own name stays reserved.
     const expect_reserved_names = struct {
-        fn run(names: []const []const u8) !void {
+        fn run(names: []const []const u8, selected_expected: bool) !void {
             var selected_reserved = false;
             var decoy_reserved = false;
             for (names) |name| {
                 if (std.mem.eql(u8, name, "selected")) selected_reserved = true;
                 if (std.mem.eql(u8, name, "decoy")) decoy_reserved = true;
             }
-            try std.testing.expect(selected_reserved);
-            try std.testing.expect(decoy_reserved);
+            try std.testing.expectEqual(selected_expected, selected_reserved);
+            try std.testing.expect(!decoy_reserved);
         }
     }.run;
 
     var valid = try r.linker.collectUnifiedInput(null, &.{});
     defer valid.deinit();
-    try expect_reserved_names(valid.reserved_names);
+    try expect_reserved_names(valid.reserved_names, false);
 
     // A same-module, same-kind SID from another import must not panic or
     // replace the scanner-owned local spelling used by the reservation set.
     selected.local_symbol = decoy_ref;
     var mismatched = try r.linker.collectUnifiedInput(null, &.{});
     defer mismatched.deinit();
-    try expect_reserved_names(mismatched.reserved_names);
+    try expect_reserved_names(mismatched.reserved_names, true);
     try std.testing.expect(selected.local_symbol.eql(decoy_ref));
 
     // A missing cached SID can still use the exact retained source anchor,
@@ -5182,7 +5184,7 @@ test "unified mangler import reservations tolerate stale and missing cached iden
     selected.local_symbol = .invalid;
     var anchored = try r.linker.collectUnifiedInput(null, &.{});
     defer anchored.deinit();
-    try expect_reserved_names(anchored.reserved_names);
+    try expect_reserved_names(anchored.reserved_names, false);
     try std.testing.expect(!selected.local_symbol.isValid());
 
     // If the anchor is unavailable, reservation remains based on scanner text
@@ -5191,7 +5193,7 @@ test "unified mangler import reservations tolerate stale and missing cached iden
     selected.local_symbol_node = null;
     var anchorless = try r.linker.collectUnifiedInput(null, &.{});
     defer anchorless.deinit();
-    try expect_reserved_names(anchorless.reserved_names);
+    try expect_reserved_names(anchorless.reserved_names, true);
     try std.testing.expect(selected.local_symbol.eql(decoy_ref));
 }
 

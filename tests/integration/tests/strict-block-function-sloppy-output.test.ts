@@ -69,6 +69,18 @@ const cases = [
     },
   },
   {
+    name: 'switch reads variables of its function next to functions in its cases',
+    files: {
+      'b.js': `export function g(kind, other) {
+          switch (kind(other)) { case 2: function first() { return 'first'; } return first() + second(); function second() { return other; } }
+          return 0;
+        }
+        const top = [1, 2];
+        switch (top.length) { case 2: function inTop() { return 'top'; } globalThis.x = inTop(); }`,
+      'entry.js': `import { g } from './b.js'; console.log(g((v) => v + 1, 1), globalThis.x);`,
+    },
+  },
+  {
     // Switch-body functions exist on block entry, so a jump past the
     // declaring case can still call them (esbuild's in-place `let` throws here).
     name: 'switch case function is callable after jumping past its case',
@@ -83,6 +95,7 @@ const cases = [
     // ES5 output renames the colliding block function; `.name` must still be
     // the source name, including on every switch entry that skips the case.
     name: 'renamed block function keeps its source name',
+    readsNames: true,
     files: {
       'a.js': `export function f() { return 'a'; }`,
       'b.js': `import { f } from './a.js';
@@ -98,6 +111,7 @@ const cases = [
     // The discriminant reads the outer binding; the cases see the switch-body
     // function, even when the jump skips the declaring case.
     name: 'switch discriminant reads the name a case function shadows',
+    readsNames: true,
     files: {
       'a.js': `export function f() { return 'z'; }`,
       'b.js': `import { f } from './a.js';
@@ -165,6 +179,8 @@ describe('strict block functions in sloppy bundle output (#5454)', () => {
           '--bundle',
           join(created.dir, 'entry.js'),
           ...variant.args,
+          // Short names replace the names of functions unless they have to stay.
+          ...(variant.args.includes('--minify') && 'readsNames' in fixture ? ['--keep-names'] : []),
           '-o',
           out,
         ]);

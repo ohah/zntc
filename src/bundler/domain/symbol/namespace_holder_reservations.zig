@@ -166,6 +166,7 @@ pub const NamespaceHolderReservations = struct {
         if (linker.unified_result) |*result| {
             var nested = result.renames.valueIterator();
             while (nested.next()) |name| try self.reserveSelected(name.*);
+            for (result.table.texts.items) |name| try self.reserveSelected(name);
         }
         var imports = linker.consumer_import_local.valueIterator();
         while (imports.next()) |targets| {

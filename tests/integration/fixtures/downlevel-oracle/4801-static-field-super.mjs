@@ -15,6 +15,6 @@ class P {
   }
 }
 class Q extends P {
-  static t = () => super.s() + this.name;
+  static t = () => super.s() + this.name.length;
 }
 console.log(C.h(), mk().g(), Q.t());

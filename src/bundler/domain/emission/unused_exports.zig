@@ -101,6 +101,7 @@ const Search = struct {
                 const word = text[start..i];
                 if (word.len < search.shortest or word.len > search.longest or !search.isMarked(word)) continue;
                 const module = search.modules.get(word) orelse continue;
+                if (!isRead(text, start, i)) continue;
                 self.at = i;
                 return module;
             }
@@ -108,6 +109,19 @@ const Search = struct {
             return null;
         }
     };
+
+    /// A short name can also be the name of a member, or a word of a text: 'An entity cannot ...'.
+    /// Two words follow each other in code only when one of them is a keyword.
+    fn isRead(text: []const u8, start: usize, end: usize) bool {
+        const before = text[0..start];
+        if (std.mem.endsWith(u8, before, ".") and !std.mem.endsWith(u8, before, "...")) return false;
+        if (end + 1 >= text.len or text[end] != ' ' or !isNamePart(text[end + 1])) return true;
+        for ([_][]const u8{ "in", "instanceof", "of", "as" }) |keyword| {
+            const after = text[end + 1 ..];
+            if (std.mem.startsWith(u8, after, keyword) and (after.len == keyword.len or !isNamePart(after[keyword.len]))) return true;
+        }
+        return false;
+    }
 
     const name_parts = parts: {
         var set: [256]bool = undefined;
@@ -422,6 +436,22 @@ test "getters of minified and ES5 code" {
         .{ "a", "$x(a,{x:function(){return ({get k(){return 1;}})},s:function(){return r()[\",}\"]}});" },
         .{ "b", "$x(b,{s:function(){return a.s},x:function(){return a.x}});" },
     }, "b", "$x(b,{s:function(){return r()[\",}\"]},x:function(){return ({get k(){return 1;}})}});");
+}
+
+test "members and words of a text are no reads" {
+    const allocator = std.testing.allocator;
+    var search: Search = .{};
+    defer search.modules.deinit(allocator);
+    try search.add(allocator, "An", 7);
+    for ([_][]const u8{ "f(An)", "return An", "[...An]", "k in An", "An in k", "An instanceof f", "x=An", "An.y", "for(k of An)" }) |code| {
+        var finds = search.in(code);
+        try std.testing.expectEqual(7, finds.next());
+        try std.testing.expectEqual(null, finds.next());
+    }
+    for ([_][]const u8{ "x.An", "x?.An()", "'An entity'", "'An inner one'", "Any", "$An" }) |code| {
+        var finds = search.in(code);
+        try std.testing.expectEqual(null, finds.next());
+    }
 }
 
 test "two modules that only pass on each other's name" {
