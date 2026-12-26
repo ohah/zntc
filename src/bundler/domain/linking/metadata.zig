@@ -323,7 +323,7 @@ pub fn pureCjsStarTarget(self: *const Linker, mod_idx: u32) ?u32 {
 pub fn namespaceHasCjsStar(self: *const Linker, mod_idx: u32) bool {
     const m = self.getModule(mod_idx) orelse return false;
     if (m.wrap_kind == .cjs) return false; // 직접 CJS namespace 는 별도 경로
-    if (m.wrap_kind == .esm and self.usesCjsLiveWrapperNamespaces()) return false;
+    if (self.exportsAreNamespace(mod_idx)) return false;
     for (m.export_bindings) |eb| {
         const is_star = eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*");
         const is_star_as = eb.kind == .re_export_namespace;
@@ -1287,7 +1287,7 @@ pub fn buildMetadataForAstWithHolderReservations(
             // preamble 경로(`var ns = __toESM(require())`, per-module = CJS region 후, 올바른
             // ordering)로 처리. 정적 ns-object 경로는 shared-ns preamble 이 CJS wrapper 정의
             // *전* emit 돼 `require_x is not a function` 이 됐다(직접 import * as ns from cjs 와 동형화).
-            if (ib.kind == .namespace) {
+            if (ib.kind == .namespace and !@import("star_sources.zig").seesExactNames(ib)) {
                 if (pureCjsStarTarget(self, canonical_mod)) |cjs_idx| canonical_mod = cjs_idx;
             }
 
@@ -1551,8 +1551,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // 처리하므로 여기서 중복 emit 하지 않는다 — 그쪽에 CJS-star copyProps 추가.
                 const cjs_star_target = self.getModule(canonical_mod);
                 const target_included = if (cjs_star_target) |cm| cm.is_included else true;
-                if (!self.dev_mode and
-                    try @import("external_reexport.zig").namespaceNeedsCopies(self, ib, rec.resolved))
+                const has_cjs_star = namespaceHasCjsStar(self, canonical_mod) and !(self.tree_shaker_active and !target_included);
+                if (!self.dev_mode and ((has_cjs_star and @import("star_sources.zig").seesExactNames(ib)) or
+                    try @import("external_reexport.zig").namespaceNeedsCopies(self, ib, rec.resolved)))
                 {
                     const preamble_name = importBindingName(self, module_index, ib, local_name);
                     const obj = try self.buildNamespaceInlineObject(module_index, @intCast(canonical_mod), 0);
@@ -1570,9 +1571,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, preamble_name);
                     continue;
                 }
-                if (!self.dev_mode and namespaceHasCjsStar(self, canonical_mod) and
-                    !(self.tree_shaker_active and !target_included))
-                {
+                if (!self.dev_mode and has_cjs_star) {
                     const preamble_name = importBindingName(self, module_index, ib, local_name);
                     // ESM-local getter 객체 (CJS plain-star 멤버는 부재, inner-CJS 는 __toESM).
                     // emitter = 이 모듈(자기 self-preamble 로 들어감) → getter 이름이 이 청크 기준.
@@ -1602,7 +1601,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     continue;
                 }
 
-                if (self.usesCjsLiveWrapperNamespaces() and canonical_m_opt != null and canonical_m_opt.?.wrap_kind == .esm) {
+                if (canonical_m_opt != null and !self.graph.preserve_modules and self.exportsAreNamespace(@intCast(canonical_mod))) {
                     const namespace_owner = canonical_m_opt.?;
                     const namespace = try namespace_owner.esmNamespaceSymbol();
                     const reference = try namespace_owner.esmWrapperName(namespace, &self.rename_table);

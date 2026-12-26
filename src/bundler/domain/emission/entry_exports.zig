@@ -172,12 +172,14 @@ pub fn emitEsmEntryExports(
 }
 
 /// IIFE/UMD/AMD factory 반환값으로 entry exports를 출력.
+/// `copies` adds the names that only the running program knows to the object `e`.
 pub fn emitWrappedEntryExports(
     allocator: std.mem.Allocator,
     entries: []const FinalExportEntry,
+    copies: []const u8,
     minify_whitespace: bool,
 ) ![]const u8 {
-    if (entries.len == 0) return try allocator.dupe(u8, "");
+    if (entries.len == 0 and copies.len == 0) return try allocator.dupe(u8, "");
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -189,7 +191,9 @@ pub fn emitWrappedEntryExports(
     // `return + object literal` 의 minify-whitespace 정책. AST 기반 emit 가 아닌 순수 text
     // 합성이라 [[operandStartsIdentifierLikeDepth]] (statements.zig) 와 정책 동기화 필요 —
     // 변경 시 함께 update.
-    try out.appendSlice(allocator, if (minify_whitespace) "return{" else "return {");
+    if (copies.len > 0) {
+        try out.print(allocator, "return (function(e){{{s}return e;}})({{", .{copies});
+    } else try out.appendSlice(allocator, if (minify_whitespace) "return{" else "return {");
     for (entries, 0..) |e, i| {
         if (i > 0) try out.appendSlice(allocator, ",");
         if (!minify_whitespace) try out.append(allocator, ' ');
@@ -197,7 +201,7 @@ pub fn emitWrappedEntryExports(
         try appendEntryKey(&out, allocator, e);
         try out.print(allocator, "(){{return {s};}}", .{e.local});
     }
-    try out.appendSlice(allocator, if (minify_whitespace) "};\n" else " };\n");
+    try out.appendSlice(allocator, if (copies.len > 0) "});\n" else if (minify_whitespace) "};\n" else " };\n");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -343,7 +347,7 @@ pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sourc
         });
     }
     try appendStarCopies(&out, allocator, modules.items, target, configurable_exports);
-    if (std.mem.eql(u8, target, "exports")) for (sources) |source| if (source == .external)
+    if (linker.format == .cjs and std.mem.eql(u8, target, "exports")) for (sources) |source| if (source == .external)
         try appendStarHint(&out, allocator, source.external.externalName());
     return out.toOwnedSlice(allocator);
 }
@@ -532,7 +536,7 @@ test "emitWrappedEntryExports: emits object return from typed entries" {
         FinalExportEntry{ .local = "b$1", .exported = "b" },
         FinalExportEntry{ .local = "x", .exported = "default" },
     };
-    const out = try emitWrappedEntryExports(std.testing.allocator, entries, false);
+    const out = try emitWrappedEntryExports(std.testing.allocator, entries, "", false);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("return { get \"a\"(){return a;}, get \"b\"(){return b$1;}, get \"default\"(){return x;} };\n", out);
 }
@@ -542,7 +546,7 @@ test "emitWrappedEntryExports: minify 시 공백/newline 제거 (#3096)" {
         FinalExportEntry{ .local = "a", .exported = "a" },
         FinalExportEntry{ .local = "b$1", .exported = "b" },
     };
-    const out = try emitWrappedEntryExports(std.testing.allocator, entries, true);
+    const out = try emitWrappedEntryExports(std.testing.allocator, entries, "", true);
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("return{get \"a\"(){return a;},get \"b\"(){return b$1;}};\n", out);
 }

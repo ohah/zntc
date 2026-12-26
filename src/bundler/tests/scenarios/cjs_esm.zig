@@ -331,7 +331,8 @@ test "CJS: dev mode namespace of export*-from-CJS — wrapped exports 에 __copy
     // wrapped exports 객체에 CJS 멤버를 런타임 복사.
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__copyProps(exports_mid, __zntc_modules[\"") != null);
     // 갱신 코드도 부를 수 있도록 registry 로 부른다.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn());") != null);
+    // `export *` 는 `default` 를 넘기지 않는다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn(), \"default\");") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require_lib()") == null);
 }
 

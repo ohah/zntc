@@ -422,10 +422,12 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
             // <CJS>`, 자체 export 없음)면 metadata 가 underlying CJS 로 redirect 해 per-module
             // preamble 이 `var ns = __toESM(require())` 를 emit → __toESM 헬퍼 필요. redirect
             // 조건(metadata.zig pureCjsStarTarget)과 동일하게 감지한다.
-            if (isPureCjsStarReExport(target, graph)) return true;
+            // Exact names are copied without a helper.
+            const exact = @import("../linking/star_sources.zig").seesExactNames(ib);
+            if (!exact and isPureCjsStarReExport(target, graph)) return true;
             // (#3975) 혼합/다중/inner: per-module preamble 이 `__copyProps(ns, require())`
             // (+ inner 는 __toESM) 를 emit → 헬퍼 필요.
-            if (namespaceTargetHasCjsStar(target, graph)) return true;
+            if (!exact and namespaceTargetHasCjsStar(target, graph)) return true;
             // The getters of the namespace object read the defaults that the target re-exports.
             if (graph.preserve_modules and try moduleReExportsCjsDefaultNeedsToEsm(allocator, target, graph, linker)) return true;
             if (linker) |l| if (namespaceReadsCjsDefault(l, target)) return true;

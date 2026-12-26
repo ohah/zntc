@@ -1411,7 +1411,8 @@ fn moduleHasAnyNamedExport(
             const gop = seen.getOrPut(allocator, @backingInt(src_idx)) catch return true;
             if (gop.found_existing) continue; // 순환 방지
             const src = graph.getModule(src_idx) orelse return true;
-            if (moduleHasAnyNamedExport(allocator, graph, src, seen)) return true;
+            // The names of a CommonJS file are known only when it has run.
+            if (src.wrap_kind == .cjs or moduleHasAnyNamedExport(allocator, graph, src, seen)) return true;
         } else if (!std.mem.eql(u8, eb.exported_name, "default")) {
             return true; // 직접 named (re_export / re_export_namespace 포함)
         }
@@ -3866,6 +3867,10 @@ fn emitChunksWithoutFacades(
             }
             parent.sortEarlyCjsInits(&early_cjs_inits);
         }
+        var star_copies: @import("star_copies.zig").Pending = .{};
+        defer star_copies.deinit(allocator);
+        for (sorted_mods) |mod_idx| try star_copies.add(allocator, linker, graph.getModule(mod_idx) orelse continue);
+        star_copies.sort();
 
         // Each module body is independent after this chunk's rename table is
         // finalized. Emit large chunks in parallel, then keep import rewriting,
@@ -4123,6 +4128,7 @@ fn emitChunksWithoutFacades(
 
                 if (early_cjs_inits.items.len > 0)
                     try parent.appendEarlyCjsInitsBefore(&chunk_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
+                try star_copies.writeBefore(&chunk_output, allocator, linker, m);
 
                 const module_start: TextPosition = if (module_mappings == null)
                     .{}
@@ -4184,6 +4190,7 @@ fn emitChunksWithoutFacades(
             }
             batch_start = batch_end;
         }
+        try star_copies.writeBefore(&chunk_output, allocator, linker, null);
         if (emit_top_level_rbm and !rbm_calls_emitted) {
             try appendRunBeforeMainCalls(&chunk_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
             rbm_calls_emitted = true;
@@ -5389,7 +5396,8 @@ fn rewriteDynamicImports(
         const shared_namespace: ?[]const u8 = if (linker) |l| shared: {
             const home = chunk_graph.getChunk(target_chunk_idx);
             const target_mod = graph.getModule(rec.resolved) orelse break :shared null;
-            if ((!same_chunk and home.kind != .common) or target_mod.wrap_kind != .none or !l.readsNamespaceObject(rec.resolved.toU32(), rec.resolved.toU32())) break :shared null;
+            if (target_mod.wrap_kind != .none or !l.readsNamespaceObject(rec.resolved.toU32(), rec.resolved.toU32())) break :shared null;
+            if (!same_chunk and home.kind != .common and !try @import("../linking/star_sources.zig").importReadsObject(l, home, target_mod)) break :shared null;
             const reference = l.sharedNamespaceOutputRef(rec.resolved) orelse break :shared null;
             break :shared l.sharedNamespaceEmittedName(reference);
         } else null;

@@ -1342,7 +1342,7 @@ pub fn emitEsmWrappedModule(
 
         // (#3975) The names of a CommonJS module are only known once it has run, so
         // `export * from './x.cjs'` copies them. That has to wait for the first use of this
-        // module. A default never comes along, CommonJS has no such key.
+        // module. The `default` that a transpiled file has does not come along.
         for (module.export_bindings) |eb| {
             if (!eb.kind.isReExportAll() or !std.mem.eql(u8, eb.exported_name, "*")) continue;
             const rec_idx = eb.import_record_index orelse continue;
@@ -1351,7 +1351,7 @@ pub fn emitEsmWrappedModule(
             if (src_mod.wrap_kind != .cjs or (l.tree_shaker_active and !src_mod.is_included)) continue;
             const call = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
             defer allocator.free(call);
-            try star_init_buf.print(allocator, "{s}({s}, {s});\n", .{ esm_interop_names.get(.copy_props), exports_name, call });
+            try star_init_buf.print(allocator, "{s}({s}, {s}, \"default\");\n", .{ esm_interop_names.get(.copy_props), exports_name, call });
         }
         const inherited = try @import("../linking/star_sources.zig").inherited(allocator, l, module);
         defer allocator.free(inherited);

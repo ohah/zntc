@@ -803,6 +803,7 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
                     //    이 발생하지 않는다. 재작성 불필요 + CJS 동적 멤버 오인 방지 위해 skip.
                     if (!is_assign_target and
                         self.options.dev_module_id == null and
+                        !meta.ns_member_rewrites.isOpen(obj_sym_id) and
                         meta.ns_inline_objects.get(obj_sym_id) == null)
                     {
                         // `(void 0)` — paren 필수. 이 멤버 식은 call/member 의 피연산자가

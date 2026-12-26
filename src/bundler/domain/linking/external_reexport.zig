@@ -186,7 +186,7 @@ pub fn readAssumed(linker: *const Linker, target: ModuleIndex, name: []const u8)
 pub fn namespaceNeedsCopies(linker: *const Linker, binding: ImportBinding, target: ModuleIndex) !bool {
     const module = linker.graph.getModule(target) orelse return false;
     // The object that a wrapped file has for its exports gets the names when the file starts.
-    if (module.wrap_kind == .esm and linker.usesCjsLiveWrapperNamespaces()) return false;
+    if (linker.exportsAreNamespace(target.toU32())) return false;
     const sources = try @import("star_sources.zig").collect(linker.allocator, linker, module);
     defer linker.allocator.free(sources);
     const outside = for (sources) |source| {

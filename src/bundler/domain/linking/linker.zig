@@ -498,6 +498,8 @@ pub const Linker = struct {
     /// Everybody can see the exports of an entry and of a chunk that `import()` opens, so the
     /// object cannot be one of them.
     ns_object_copies: std.AutoHashMapUnmanaged(NamespaceReader, void) = .empty,
+    /// The files whose namespace gets names of CommonJS files while the program runs.
+    commonjs_names: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
     /// While the chunks are linked: the names that no new namespace object can have. Collecting
     /// them goes through the whole program, and an app can have an object for every file.
     ns_occupied_names: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = null,
@@ -717,6 +719,7 @@ pub const Linker = struct {
         self.ns_target_set.deinit(self.allocator);
         self.ns_object_readers.deinit(self.allocator);
         self.ns_object_copies.deinit(self.allocator);
+        self.commonjs_names.deinit(self.allocator);
         // #1791 fatal diag message 해제 (allocPrint owned)
         for (self.fatal_diagnostics.items) |d| self.allocator.free(d.message);
         self.fatal_diagnostics.deinit(self.allocator);
@@ -802,6 +805,9 @@ pub const Linker = struct {
     /// 링킹 실행: export 맵 구축 → import 바인딩 해결.
     pub fn link(self: *Linker) !void {
         self.semantic_import_fanout.clearRetainingCapacity();
+        self.commonjs_names.deinit(self.allocator);
+        self.commonjs_names = .empty;
+        self.commonjs_names = try @import("star_sources.zig").passing(self.allocator, self.graph);
         try self.buildExportMap();
 
         // re-export chain이 있으면 resolveExportChain 캐시 활성화.
@@ -3341,7 +3347,7 @@ pub const Linker = struct {
         return .{
             .copy_props_to = self.esmInteropInternalName(owner_index, ids.copy_props_to) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_from = self.esmInteropInternalName(owner_index, ids.copy_props_from) orelse return error.EsmInteropRuntimeInternalNameMissing,
-            .copy_props_desc = self.esmInteropInternalName(owner_index, ids.copy_props_desc) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_except = self.esmInteropInternalName(owner_index, ids.copy_props_except) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_keys = self.esmInteropInternalName(owner_index, ids.copy_props_keys) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_index = self.esmInteropInternalName(owner_index, ids.copy_props_index) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_key = self.esmInteropInternalName(owner_index, ids.copy_props_key) orelse return error.EsmInteropRuntimeInternalNameMissing,
@@ -3634,7 +3640,7 @@ pub const Linker = struct {
         return .{
             .copy_props_to = ids[0] orelse unreachable,
             .copy_props_from = ids[1] orelse unreachable,
-            .copy_props_desc = ids[2] orelse unreachable,
+            .copy_props_except = ids[2] orelse unreachable,
             .copy_props_keys = ids[3] orelse unreachable,
             .copy_props_index = ids[4] orelse unreachable,
             .copy_props_key = ids[5] orelse unreachable,
@@ -3657,7 +3663,7 @@ pub const Linker = struct {
         const values = .{
             .{ ids.copy_props_to, names.copy_props_to },
             .{ ids.copy_props_from, names.copy_props_from },
-            .{ ids.copy_props_desc, names.copy_props_desc },
+            .{ ids.copy_props_except, names.copy_props_except },
             .{ ids.copy_props_keys, names.copy_props_keys },
             .{ ids.copy_props_index, names.copy_props_index },
             .{ ids.copy_props_key, names.copy_props_key },
@@ -5993,10 +5999,12 @@ pub const Linker = struct {
     /// Whether the exports object of the module is its namespace for every reader, because
     /// `import * as` reads that one. Other modules have an object of their own.
     pub fn exportsAreNamespace(self: *const Linker, target: u32) bool {
-        const preserved = self.graph.preserve_modules and self.format == .cjs and !self.useDevModuleRegistry();
-        if (!preserved and !self.usesCjsLiveWrapperNamespaces()) return false;
+        if (self.useDevModuleRegistry()) return false;
         const module = self.getModule(target) orelse return false;
-        return module.wrap_kind == .esm;
+        if (module.wrap_kind != .esm) return false;
+        if (self.graph.preserve_modules) return self.format == .cjs;
+        // Names of CommonJS files are copied onto the exports when the file runs, nowhere else.
+        return self.usesCjsLiveWrapperNamespaces() or self.commonjs_names.contains(module.index);
     }
 
     /// Reads that object behind a file that only passes it on, and so does not run the module.
@@ -8266,6 +8274,7 @@ pub const Linker = struct {
         if (target.isNone()) return null;
         const tm = self.graph.getModule(target) orelse return null;
         if (tm.wrap_kind == .cjs) return .{ .module_index = target, .export_name = CJS_NS_EXPORT_NAME };
+        if (@import("star_sources.zig").seesExactNames(ib)) return null;
         const redirected = metadata_mod.pureCjsStarTarget(self, target.toU32()) orelse return null;
         return .{ .module_index = @fromBackingInt(@intCast(redirected)), .export_name = CJS_NS_EXPORT_NAME };
     }

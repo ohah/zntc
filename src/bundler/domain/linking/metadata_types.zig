@@ -94,7 +94,14 @@ pub const LinkingMetadata = struct {
         pub const Entry = struct {
             symbol_id: u32,
             map: std.StringHashMapUnmanaged([]const u8),
+            /// The object has more names than `map`, known only when the program runs.
+            open: bool = false,
         };
+
+        pub fn isOpen(self: *const NsMemberRewrites, sym_id: u32) bool {
+            for (self.entries) |e| if (e.symbol_id == sym_id) return e.open;
+            return false;
+        }
 
         /// symbol_id로 매핑 조회.
         pub fn get(self: *const NsMemberRewrites, sym_id: u32) ?*const std.StringHashMapUnmanaged([]const u8) {

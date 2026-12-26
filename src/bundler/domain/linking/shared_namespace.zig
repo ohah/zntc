@@ -348,6 +348,12 @@ pub fn registerNamespaceRewrites(
     // PR #3741 (C7 perf): capacity hint — cached_exports.len entries 예상.
     try inner_map.ensureTotalCapacity(self.allocator, @intCast(cached_exports.len));
     var has_shadow = false;
+    // A name of a CommonJS file behind `export *` is only in the object.
+    const any_name: []const []const u8 = &.{""};
+    const open = self.commonjs_names.contains(@fromBackingInt(@intCast(target_mod_idx))) and for (used_properties orelse any_name) |name| {
+        if (!seen_exports.contains(name)) break true;
+    } else false;
+    if (open) has_shadow = true;
     // target_init 은 target_mod_idx 에만 의존하므로 export 마다 재계산할 필요가 없다.
     // dev lazy runtime 에서는 access site 가 package entry 도 깨워야 하므로 target init 을
     // 포함한다. release 는 module preamble 이 target init 을 이미 보장하므로 source init 만
@@ -545,6 +551,7 @@ pub fn registerNamespaceRewrites(
     try ns_rewrite_list.append(self.allocator, .{
         .symbol_id = symbol_id,
         .map = inner_map,
+        .open = open,
     });
     inner_map_transferred = true;
 

@@ -12,6 +12,62 @@ pub const Source = union(enum) {
     commonjs: *const Module,
 };
 
+/// The ES modules whose namespace gets names of CommonJS files while the program runs.
+pub fn passing(a: std.mem.Allocator, graph: *const @import("../graph/graph.zig").ModuleGraph) !std.AutoHashMapUnmanaged(ModuleIndex, void) {
+    var found: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
+    errdefer found.deinit(a);
+    var files: std.ArrayList(*const Module) = .empty;
+    defer files.deinit(a);
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| {
+        if (module.wrap_kind == .cjs) continue;
+        for (module.export_bindings) |binding| {
+            if (binding.kind == .re_export_star) break;
+        } else continue;
+        try files.append(a, module);
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        next: for (files.items) |module| {
+            if (found.contains(module.index)) continue;
+            for (module.export_bindings) |binding| {
+                if (binding.kind != .re_export_star) continue;
+                const index = binding.import_record_index orelse continue;
+                if (index >= module.import_records.len) continue;
+                const source = graph.getModule(module.import_records[index].resolved) orelse continue;
+                if (source.wrap_kind != .cjs and !found.contains(source.index)) continue;
+                try found.put(a, module.index, {});
+                changed = true;
+                continue :next;
+            }
+        }
+    }
+    return found;
+}
+
+/// Whether a file can tell `module.exports` from the names that `export *` passes on, which have no
+/// `default`. It cannot when all it does is to read other names.
+pub fn seesExactNames(binding: @import("../symbol/binding_scanner.zig").ImportBinding) bool {
+    const names = binding.namespace_used_properties orelse return true;
+    for (names) |name| {
+        if (std.mem.eql(u8, name, "default") or std.mem.eql(u8, name, "__esModule")) return true;
+    }
+    return false;
+}
+
+/// Whether `import()` of a file has to read the object for its names: the chunk of the file is an ES
+/// module, and such a chunk cannot export what only the running program knows. The entries of the
+/// program keep their exports as they are.
+pub fn importReadsObject(linker: *const Linker, chunk: *const @import("../chunk/chunk.zig").Chunk, target: *const Module) !bool {
+    if (linker.format != .esm or linker.dev_mode or target.wrap_kind != .none or linker.graph.preserve_modules) return false;
+    if (chunk.kind != .entry_point or !chunk.kind.entry_point.is_dynamic or chunk.kind.entry_point.module != target.index) return false;
+    const sources = try collect(linker.allocator, linker, target);
+    defer linker.allocator.free(sources);
+    for (sources) |source| if (source == .commonjs) return true;
+    return false;
+}
+
 /// The sources behind `module`, in the order of evaluation. ES modules on the way are followed.
 pub fn collect(a: std.mem.Allocator, linker: *const Linker, module: *const Module) ![]const Source {
     var sources: std.ArrayList(Source) = .empty;

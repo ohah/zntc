@@ -169,8 +169,7 @@ pub const CJS_RUNTIME_ES5_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=function(cb
 /// __copyProps: getOwnPropertyNames로 non-enumerable 포함 전체 프로퍼티를 복사하고,
 /// 원본 descriptor의 enumerable 플래그를 보존한다. key는 per-iteration으로 capture
 /// (비-min: bind, min: IIFE) 하여 var 루프에서도 안전.
-/// 호출자는 모두 2-arg (`__toESM`, `__toCommonJS`) 이므로 except 매개변수는 사용되지 않는다.
-/// 참고: references/rolldown/crates/rolldown/src/runtime/index.js:86
+/// `except` 는 복사하지 않을 이름이다. `export *` 는 `default` 를 넘기지 않는다.
 pub const TOESM_RUNTIME =
     \\var __create = Object.create;
     \\var __getProtoOf = Object.getPrototypeOf;
@@ -178,12 +177,12 @@ pub const TOESM_RUNTIME =
     \\var __getOwnPropNames = Object.getOwnPropertyNames;
     \\var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
     \\var __hasOwn = Object.prototype.hasOwnProperty;
-    \\var __copyProps = (to, from, desc) => {
+    \\var __copyProps = (to, from, except) => {
     \\  if (from && typeof from === "object" || typeof from === "function") {
     \\    for (var keys = __getOwnPropNames(from), i = 0, key; i < keys.length; i++) {
     \\      key = keys[i];
-    \\      if (!__hasOwn.call(to, key))
-    \\        __defProp(to, key, { get: ((k) => from[k]).bind(null, key), enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    \\      if (key !== except && !__hasOwn.call(to, key))
+    \\        __defProp(to, key, { get: ((k) => from[k]).bind(null, key), enumerable: (__getOwnPropDesc(from, key) || { enumerable: true }).enumerable });
     \\    }
     \\  }
     \\  return to;
@@ -198,12 +197,12 @@ pub const TOESM_RUNTIME_MIN =
     NAMES.GET_OWN_PROP_NAMES_MIN ++ "=Object.getOwnPropertyNames," ++
     NAMES.GET_OWN_PROP_DESC_MIN ++ "=Object.getOwnPropertyDescriptor," ++
     NAMES.HAS_OWN_MIN ++ "=Object.prototype.hasOwnProperty," ++
-    NAMES.COPY_PROPS_MIN ++ "=(to,from,desc)=>{" ++
+    NAMES.COPY_PROPS_MIN ++ "=(to,from,except)=>{" ++
     "if(from&&typeof from===\"object\"||typeof from===\"function\"){" ++
     "for(var keys=" ++ NAMES.GET_OWN_PROP_NAMES_MIN ++ "(from),i=0,key;i<keys.length;i++){" ++
     "key=keys[i];" ++
-    "if(!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
-    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(k=>()=>from[k])(key),enumerable:!(desc=" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key))||desc.enumerable})" ++
+    "if(key!==except&&!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
+    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(k=>()=>from[k])(key),enumerable:(" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key)||{enumerable:true}).enumerable})" ++
     "}}return to};" ++
     "var " ++ NAMES.TOESM_MIN ++ "=(mod,isNodeMode,target)=>(" ++
     "target=mod!=null?" ++ NAMES.CREATE_MIN ++ "(" ++ NAMES.GET_PROTO_OF_MIN ++ "(mod)):{}," ++
@@ -220,12 +219,12 @@ pub const TOESM_RUNTIME_ES5 =
     \\var __getOwnPropNames = Object.getOwnPropertyNames;
     \\var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
     \\var __hasOwn = Object.prototype.hasOwnProperty;
-    \\var __copyProps = function(to, from, desc) {
+    \\var __copyProps = function(to, from, except) {
     \\  if (from && typeof from === "object" || typeof from === "function") {
     \\    for (var keys = __getOwnPropNames(from), i = 0, key; i < keys.length; i++) {
     \\      key = keys[i];
-    \\      if (!__hasOwn.call(to, key))
-    \\        __defProp(to, key, { get: (function(k) { return from[k]; }).bind(null, key), enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    \\      if (key !== except && !__hasOwn.call(to, key))
+    \\        __defProp(to, key, { get: (function(k) { return from[k]; }).bind(null, key), enumerable: (__getOwnPropDesc(from, key) || { enumerable: true }).enumerable });
     \\    }
     \\  }
     \\  return to;
@@ -240,12 +239,12 @@ pub const TOESM_RUNTIME_ES5_MIN =
     NAMES.GET_OWN_PROP_NAMES_MIN ++ "=Object.getOwnPropertyNames," ++
     NAMES.GET_OWN_PROP_DESC_MIN ++ "=Object.getOwnPropertyDescriptor," ++
     NAMES.HAS_OWN_MIN ++ "=Object.prototype.hasOwnProperty," ++
-    NAMES.COPY_PROPS_MIN ++ "=function(to,from,desc){" ++
+    NAMES.COPY_PROPS_MIN ++ "=function(to,from,except){" ++
     "if(from&&typeof from===\"object\"||typeof from===\"function\"){" ++
     "for(var keys=" ++ NAMES.GET_OWN_PROP_NAMES_MIN ++ "(from),i=0,key;i<keys.length;i++){" ++
     "key=keys[i];" ++
-    "if(!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
-    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(function(k){return from[k]}).bind(null,key),enumerable:!(desc=" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key))||desc.enumerable})" ++
+    "if(key!==except&&!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
+    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(function(k){return from[k]}).bind(null,key),enumerable:(" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key)||{enumerable:true}).enumerable})" ++
     "}}return to};" ++
     "var " ++ NAMES.TOESM_MIN ++ "=function(mod,isNodeMode,target){" ++
     "return target=mod!=null?" ++ NAMES.CREATE_MIN ++ "(" ++ NAMES.GET_PROTO_OF_MIN ++ "(mod)):{}," ++
@@ -263,12 +262,12 @@ pub const TOESM_RUNTIME_CONFIGURABLE =
     \\var __getOwnPropNames = Object.getOwnPropertyNames;
     \\var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
     \\var __hasOwn = Object.prototype.hasOwnProperty;
-    \\var __copyProps = function(to, from, desc) {
+    \\var __copyProps = function(to, from, except) {
     \\  if (from && typeof from === "object" || typeof from === "function") {
     \\    for (var keys = __getOwnPropNames(from), i = 0, key; i < keys.length; i++) {
     \\      key = keys[i];
-    \\      if (!__hasOwn.call(to, key))
-    \\        __defProp(to, key, { get: (function(k) { return from[k]; }).bind(null, key), enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable, configurable: true });
+    \\      if (key !== except && !__hasOwn.call(to, key))
+    \\        __defProp(to, key, { get: (function(k) { return from[k]; }).bind(null, key), enumerable: (__getOwnPropDesc(from, key) || { enumerable: true }).enumerable, configurable: true });
     \\    }
     \\  }
     \\  return to;
@@ -294,12 +293,12 @@ pub const TOESM_RUNTIME_CONFIGURABLE_MIN =
     NAMES.GET_OWN_PROP_NAMES_MIN ++ "=Object.getOwnPropertyNames," ++
     NAMES.GET_OWN_PROP_DESC_MIN ++ "=Object.getOwnPropertyDescriptor," ++
     NAMES.HAS_OWN_MIN ++ "=Object.prototype.hasOwnProperty," ++
-    NAMES.COPY_PROPS_MIN ++ "=function(to,from,desc){" ++
+    NAMES.COPY_PROPS_MIN ++ "=function(to,from,except){" ++
     "if(from&&typeof from===\"object\"||typeof from===\"function\"){" ++
     "for(var keys=" ++ NAMES.GET_OWN_PROP_NAMES_MIN ++ "(from),i=0,key;i<keys.length;i++){" ++
     "key=keys[i];" ++
-    "if(!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
-    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(function(k){return from[k]}).bind(null,key),enumerable:!(desc=" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key))||desc.enumerable,configurable:true})" ++
+    "if(key!==except&&!" ++ NAMES.HAS_OWN_MIN ++ ".call(to,key))" ++
+    NAMES.DEF_PROP_MIN ++ "(to,key,{get:(function(k){return from[k]}).bind(null,key),enumerable:(" ++ NAMES.GET_OWN_PROP_DESC_MIN ++ "(from,key)||{enumerable:true}).enumerable,configurable:true})" ++
     "}}return to};" ++
     "var " ++ NAMES.TOESM_MIN ++ "=function(mod,isNodeMode,target){" ++
     "if(!mod||typeof mod!==\"object\"&&typeof mod!==\"function\")return " ++ NAMES.COPY_PROPS_MIN ++ "(" ++ NAMES.DEF_PROP_MIN ++ "(mod!=null?" ++ NAMES.CREATE_MIN ++ "(" ++ NAMES.GET_PROTO_OF_MIN ++ "(mod)):{},\"default\",{value:mod,enumerable:true,configurable:true}),mod);" ++
@@ -3148,7 +3147,7 @@ pub fn appendToEsmRuntimeWithInternalNames(
     const replacements = [_]RuntimeIdentifierReplacement{
         .{ .from = "to", .to = internal_names.copy_props_to },
         .{ .from = "from", .to = internal_names.copy_props_from },
-        .{ .from = "desc", .to = internal_names.copy_props_desc },
+        .{ .from = "except", .to = internal_names.copy_props_except },
         .{ .from = "keys", .to = internal_names.copy_props_keys },
         .{ .from = "i", .to = internal_names.copy_props_index },
         .{ .from = "key", .to = internal_names.copy_props_key },

@@ -374,7 +374,7 @@ test "exact scope audit allows only detached graph-output symbol identities" {
         .{ .kind = .variable_var, .synthetic_kind = .esm_runtime_internal_local, .name = "f" },
         .{ .kind = .parameter, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.to" },
         .{ .kind = .parameter, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.from" },
-        .{ .kind = .parameter, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.desc" },
+        .{ .kind = .parameter, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.except" },
         .{ .kind = .variable_var, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.keys" },
         .{ .kind = .variable_var, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.index" },
         .{ .kind = .variable_var, .synthetic_kind = .esm_interop_runtime_internal_local, .name = "copy_props.key" },

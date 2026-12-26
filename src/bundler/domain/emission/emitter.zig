@@ -1444,6 +1444,13 @@ pub fn emitWithTreeShaking(
         }
         sortEarlyCjsInits(&early_cjs_inits);
     }
+    var star_copies: @import("star_copies.zig").Pending = .{};
+    defer star_copies.deinit(allocator);
+    if (!skip_bundle_concat) {
+        var files = graph.modulesIterator();
+        while (files.next()) |m| try star_copies.add(allocator, linker, m);
+        star_copies.sort();
+    }
 
     var strict_function: ?strict_output.Function = null;
     const entry_returns = returns: {
@@ -1489,6 +1496,11 @@ pub fn emitWithTreeShaking(
         if (early_cjs_inits.items.len > 0) {
             const before_len = module_output.items.len;
             try appendEarlyCjsInitsBefore(&module_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
+            if (module_output.items.len != before_len) prev_was_cjs_var_minify = false;
+        }
+        if (star_copies.entries.items.len > 0) {
+            const before_len = module_output.items.len;
+            try star_copies.writeBefore(&module_output, allocator, linker, m);
             if (module_output.items.len != before_len) prev_was_cjs_var_minify = false;
         }
 
@@ -1684,6 +1696,7 @@ pub fn emitWithTreeShaking(
             });
         }
     }
+    try star_copies.writeBefore(&module_output, allocator, linker, null);
     if (strict_function) |function| try function.close(&module_output, allocator);
     if (emit_top_level_rbm and !rbm_calls_emitted) {
         try appendRunBeforeMainCalls(&module_output, allocator, graph, options.run_before_main, options, if (linker) |l| &l.rename_table else null);
@@ -3874,9 +3887,18 @@ pub fn emitModuleWithHolderReservations(
     const raw_final_exports = if (metadata) |md| md.final_exports else null;
 
     var star_sources: []const @import("../linking/star_sources.zig").Source = &.{};
-    if (options.format == .cjs and options.output_exports != .none and (is_entry or options.preserve_modules)) if (linker) |l| {
+    // A chunk of a split script has `exports` like a CommonJS file.
+    if ((options.format == .cjs or options.iife_split_factory) and options.output_exports != .none and (is_entry or options.preserve_modules)) if (linker) |l| {
         star_sources = try @import("../linking/star_sources.zig").collect(arena_alloc, l, module);
     };
+    // A script returns the exports of its entry as an object.
+    const returned_copies: []const u8 = if (is_entry and module.tla_iife_stmt == null and !options.iife_split_factory and options.format.isWrappedFormat() and
+        (options.format != .iife or options.global_name != null))
+    copies: {
+        const l = linker orelse break :copies "";
+        const sources = try @import("../linking/star_sources.zig").collect(arena_alloc, l, module);
+        break :copies if (sources.len == 0) "" else try entry_exports.emitStarCopies(arena_alloc, l, sources, "e", false);
+    } else "";
 
     // 래핑 포맷 (IIFE/UMD/AMD): entry export entries → factory 반환값.
     // 래핑 + globalName 없음: export 구문은 syntax error → 제거.
@@ -3884,7 +3906,8 @@ pub fn emitModuleWithHolderReservations(
     var final_exports_buf: ?[]const u8 = null;
     defer if (final_exports_buf) |buf| allocator.free(buf);
 
-    const final_exports = if (final_export_entries) |entries| blk: {
+    const exported: @TypeOf(final_export_entries) = final_export_entries orelse if (returned_copies.len > 0) &.{} else null;
+    const final_exports = if (exported) |entries| blk: {
         if (options.defer_async_entry_exports) |deferred| {
             if (is_entry) {
                 if (deferred.module_index != module.index.toU32() or deferred.value != null) return error.InvalidAsyncEntryExportContext;
@@ -3932,7 +3955,7 @@ pub fn emitModuleWithHolderReservations(
                 final_exports_buf = if (is_entry and module.tla_delegated_to_chunk)
                     try entry_exports.emitReadyEntryExports(allocator, entries, null, false, options.output_exports, false, null)
                 else
-                    try emitWrappedEntryExports(allocator, entries, options.minify_whitespace);
+                    try emitWrappedEntryExports(allocator, entries, returned_copies, options.minify_whitespace);
                 break :blk final_exports_buf;
             }
             // 래핑 포맷 (globalName 없음, IIFE): export는 syntax error이므로 제거

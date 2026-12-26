@@ -2040,9 +2040,11 @@ fn shareImportedNamespaces(
         if (reader.isNone()) continue;
         for (module.dynamic_imports.items) |target| {
             const home = chunk_graph.getModuleChunk(target);
-            if (home.isNone() or (reader != home and chunk_graph.getChunk(home).kind != .common)) continue;
+            if (home.isNone()) continue;
             const provider = graph.getModule(target) orelse continue;
             if (provider.wrap_kind != .none) continue;
+            if (reader != home and chunk_graph.getChunk(home).kind != .common and
+                !try @import("../linking/star_sources.zig").importReadsObject(lnk, chunk_graph.getChunk(home), provider)) continue;
             const chunk = &chunk_graph.chunks.items[@backingInt(home)];
             var seen_static = try staticImportsOf(allocator, chunk);
             defer seen_static.deinit(allocator);
