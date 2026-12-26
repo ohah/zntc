@@ -21926,7 +21926,7 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
     var published_exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
     const source_classes: @import("../../../semantic/class_self_sidecars.zig").Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
     const source_receipt = @import("../../../semantic/class_self_sidecars.zig").Receipt.capture(prepared.source, &prepared.candidate, source_classes);
-    runCandidate(self, &prepared.candidate, source_classes, &source_receipt, arena_alloc, work.allocator(), &candidate_completed, &candidate_diagnosed, &published_exact);
+    runCandidate(self, &prepared.candidate, source_classes, &source_receipt, arena_alloc, &work, &candidate_completed, &candidate_diagnosed, &published_exact);
     if (!candidate_completed) {
         if (!candidate_diagnosed)
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass transaction failed", "The staged transform did not complete; the installed module was left unchanged.");
@@ -22052,12 +22052,13 @@ fn minifyGenericPrepassGraph(
     transformer: *Transformer,
     root: ast_mod.NodeIndex,
     arena_alloc: std.mem.Allocator,
-    work: std.mem.Allocator,
+    work_arena: *std.heap.ArenaAllocator,
     tracked_ast_plugin_graph: bool,
     parser_node_count: u32,
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     pre_transform_scope_count: usize,
 ) !?reference_walk.Program {
+    const work = work_arena.allocator();
     return minify_transaction: {
         const semantic = &module.semantic.?;
         const minify_mod = @import("../../../transformer/minify.zig");
@@ -22199,7 +22200,7 @@ fn minifyGenericPrepassGraph(
             else => break :minify_transaction null,
         };
         editor.output_nodes = &live.present;
-        const edited = editor.finish() catch |err| switch (err) {
+        var edited = editor.finish() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
@@ -22243,14 +22244,17 @@ fn minifyGenericPrepassGraph(
             if (exact == null or !exact.?.isClean()) break :minify_transaction null;
         }
 
-        const kept = try edited.clone(arena_alloc);
-        const origins = try candidate_origins.clone(arena_alloc);
-        const class_self = try candidate_class_self.clone(arena_alloc);
-        semantic.applyEdit(kept);
-        transformer.reference_origin_map = origins;
-        transformer.class_self_symbol_map = class_self;
+        // The edit also made lists and names that the rows point to. A plain copy of the rows would
+        // leave those in `work`.
+        var move = try @import("../../../util/relocation.zig").Relocation.init(work_arena, arena_alloc);
+        try move.value(&edited);
+        try move.value(&candidate_origins);
+        try move.value(&candidate_class_self);
+        semantic.applyEdit(edited);
+        transformer.reference_origin_map = candidate_origins;
+        transformer.class_self_symbol_map = candidate_class_self;
         published = true;
-        transformer.symbol_ids = .fromOwnedSlice(kept.symbol_ids);
+        transformer.symbol_ids = .fromOwnedSlice(edited.symbol_ids);
         transformer.symbols = semantic.symbols.items;
         transformer.references = semantic.references;
         transformer.scopes = semantic.scopes;
@@ -22298,8 +22302,9 @@ fn keepLiveBindings(comptime Binding: type, allocator: std.mem.Allocator, bindin
     return kept.toOwnedSlice(allocator);
 }
 
-fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, work: std.mem.Allocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
+fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, work_arena: *std.heap.ArenaAllocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
     if (module.ast == null) return;
+    const work = work_arena.allocator();
     const ast_ptr = &(module.ast.?);
 
     // emitter 와 동일한 옵션 결정 휴리스틱 — 결과 분기 시 cache mismatch.
@@ -22921,7 +22926,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             &transformer,
             root,
             arena_alloc,
-            work,
+            work_arena,
             tracked_ast_plugin_graph,
             parser_node_count,
             &unresolved_nodes,
@@ -35372,7 +35377,7 @@ test "class sidecar registered clone proofs reject fifteen foreign roles and cro
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, &arena, &completed, &diagnosed, &exact);
     if (!completed) for (graph.diagnostics.items) |diag| std.debug.print("class sidecar poison setup {s}\n", .{diag.message});
     try std.testing.expect(completed);
     const tree = &module.ast.?;
@@ -35459,7 +35464,7 @@ test "class sidecar registered clone proofs reject fifteen foreign roles and cro
     const second_receipt = Sidecars.Receipt.capture(&second_installed, &second.candidate, second_source);
     completed = false;
     diagnosed = false;
-    runCandidate(&graph, &second.candidate, second_source, &second_receipt, a, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, &second.candidate, second_source, &second_receipt, a, &arena, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     try std.testing.expectEqualStrings(source.tree.source, second_source.tree.source);
     try std.testing.expect(source.tree != second_source.tree and source.semantic != second_source.semantic);
@@ -35496,7 +35501,7 @@ test "class sidecar ordinary storage rejects foreign valid origins without chang
         var completed = false;
         var diagnosed = false;
         var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-        runCandidate(&graph, &prepared.candidate, source, &receipt, a, a, &completed, &diagnosed, &exact);
+        runCandidate(&graph, &prepared.candidate, source, &receipt, a, &arena, &completed, &diagnosed, &exact);
         try std.testing.expect(completed);
         const module = &prepared.candidate;
         const tree = &module.ast.?;
@@ -35529,6 +35534,54 @@ test "class sidecar ordinary storage rejects foreign valid origins without chang
     }
 }
 
+test "a minified module holds nothing of the memory for the work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Unwrapping the function notes for the read of the global that it moved to another scope.
+    const input = "const x = (() => location)(); console.log(x);";
+    const fixture = try genericPrepassTestFixture(a, input, true);
+    var installed = Module.init(@fromBackingInt(@as(u32, 0)), "input.js");
+    installed.source = input;
+    installed.module_type = .js;
+    installed.state = .ready;
+    installed.ast = fixture.ast;
+    installed.semantic = fixture.semantic;
+    const Sidecars = @import("../../../semantic/class_self_sidecars.zig");
+    var prepared = try PreparedGenericPrepass.init(&installed, a, a);
+    defer prepared.discard(a);
+    const module = &prepared.candidate;
+    const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
+    const receipt = Sidecars.Receipt.capture(&installed, module, source);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = @import("graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.minify_syntax = true;
+    graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.esnext);
+
+    const memory = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer std.testing.allocator.free(memory);
+    var fixed: std.heap.FixedBufferAllocator = .init(memory);
+    var work = std.heap.ArenaAllocator.init(fixed.allocator());
+    var completed = false;
+    var diagnosed = false;
+    var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
+    runCandidate(&graph, module, source, &receipt, a, &work, &completed, &diagnosed, &exact);
+    try std.testing.expect(completed);
+
+    var moves: usize = 0;
+    var entries = module.semantic.?.node_scope_provenance.valueIterator();
+    while (entries.next()) |entry| {
+        const list = (entry.source_external orelse continue).scope_moves;
+        moves += list.len;
+        if (list.len != 0) try std.testing.expect(!fixed.ownsSlice(@constCast(std.mem.sliceAsBytes(list))));
+    }
+    try std.testing.expect(moves != 0);
+}
+
 test "class sidecar native Creator copies reject ten cross-role substitutions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -35559,7 +35612,7 @@ test "class sidecar native Creator copies reject ten cross-role substitutions" {
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, &arena, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     const tree = &module.ast.?;
     const semantic = &module.semantic.?;
@@ -35633,7 +35686,7 @@ test "class sidecar staged lazy owner birth preserves unassigned installed sourc
     var completed = false;
     var diagnosed = false;
     var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
-    runCandidate(&graph, module, source, &receipt, a, a, &completed, &diagnosed, &exact);
+    runCandidate(&graph, module, source, &receipt, a, &arena, &completed, &diagnosed, &exact);
     try std.testing.expect(completed);
     try std.testing.expectEqual(born, module.semantic.?.owner_token);
     try std.testing.expectEqual(@import("module.zig").SemanticOwnerToken.unassigned, installed.semantic.?.owner_token);

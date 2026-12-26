@@ -108,26 +108,6 @@ pub const SemanticEditor = struct {
         helper_scope_map: std.StringHashMapUnmanaged(usize),
         references: []Reference,
         symbol_ids: []?u32,
-
-        /// A copy that is not larger than it has to be, for a graph that was edited elsewhere.
-        /// `allocator` is an arena, which also frees what a failure leaves behind.
-        pub fn clone(self: *const Result, allocator: std.mem.Allocator) error{OutOfMemory}!Result {
-            var copy = self.*;
-            copy.symbols = try .initCapacity(allocator, self.symbols.items.len);
-            copy.symbols.appendSliceAssumeCapacity(self.symbols.items);
-            inline for (@typeInfo(@TypeOf(copy.scope_history)).@"struct".field_names) |name| {
-                const rows = @field(self.scope_history, name);
-                @field(copy.scope_history, name) = try allocator.dupe(std.meta.Elem(@TypeOf(rows)), rows);
-            }
-            copy.scopes = try allocator.dupe(Scope, self.scopes);
-            copy.scope_maps = try allocator.alloc(std.StringHashMapUnmanaged(usize), self.scope_maps.len);
-            for (self.scope_maps, copy.scope_maps) |map, *target| target.* = try map.clone(allocator);
-            copy.references = try allocator.dupe(Reference, self.references);
-            copy.symbol_ids = try allocator.dupe(?u32, self.symbol_ids);
-            inline for (.{ "source_owned_retirements", "scope_owner_map", "node_scope_provenance", "helper_scope_map" }) |name|
-                @field(copy, name) = try @field(self, name).clone(allocator);
-            return copy;
-        }
     };
 
     pub fn init(
