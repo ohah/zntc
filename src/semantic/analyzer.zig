@@ -1123,14 +1123,39 @@ pub const SemanticAnalyzer = struct {
 
     /// 특정 스코프에서 이름으로 심볼 인덱스를 찾는다. 경계/.none/empty 매핑은 null.
     fn findSymbolIndexInScope(self: *SemanticAnalyzer, scope_id: ScopeId, name: []const u8) ?usize {
+        return self.findNameInScope(scope_id, .of(name));
+    }
+
+    /// A name that is looked up in one scope after the other. It is hashed only once.
+    const WantedName = struct {
+        text: []const u8,
+        hash_value: u64,
+        has_escape: bool,
+
+        fn of(text: []const u8) WantedName {
+            return .{ .text = text, .hash_value = std.hash_map.hashString(text), .has_escape = std.mem.indexOfScalar(u8, text, '\\') != null };
+        }
+
+        pub fn hash(self: WantedName, _: []const u8) u64 {
+            return self.hash_value;
+        }
+
+        pub fn eql(_: WantedName, wanted: []const u8, known: []const u8) bool {
+            return std.mem.eql(u8, wanted, known);
+        }
+    };
+
+    fn findNameInScope(self: *SemanticAnalyzer, scope_id: ScopeId, wanted: WantedName) ?usize {
+        const name = wanted.text;
         if (scope_id.isNone()) return null;
         const idx = scope_id.toIndex();
         if (idx >= self.scope_maps.items.len) return null;
         const scope_map = &self.scope_maps.items[idx];
-        if (scope_map.get(name)) |sym_idx| {
+        if (scope_map.getAdapted(name, wanted)) |sym_idx| {
             if (sym_idx < self.symbols.items.len) return sym_idx;
             return null;
         }
+        if (!wanted.has_escape) return null;
         const decoded_name = Scanner.decodeIdentifierEscapesAlloc(self.allocator, name) catch {
             self.alloc_failed = true;
             return null;
@@ -1447,12 +1472,14 @@ pub const SemanticAnalyzer = struct {
         }
 
         var scope_id = self.current_scope;
+        const wanted: WantedName = .of(name);
+        const is_arguments = std.mem.eql(u8, name, "arguments");
         // 스코프 체인을 따라 올라가며 심볼 검색
         while (!scope_id.isNone()) {
             const idx = scope_id.toIndex();
             if (idx >= self.scope_maps.items.len) break;
 
-            if (std.mem.eql(u8, name, "arguments")) {
+            if (is_arguments) {
                 if (self.implicit_arguments_owners.get(scope_id)) |owner| {
                     self.declareImplicitArguments(scope_id, owner) catch {
                         self.alloc_failed = true;
@@ -1460,7 +1487,7 @@ pub const SemanticAnalyzer = struct {
                     };
                 }
             }
-            if (self.findSymbolIndexInScope(scope_id, name)) |sym_idx| {
+            if (self.findNameInScope(scope_id, wanted)) |sym_idx| {
                 // reference_count / write_count 는 value 참조만 집계 (#1791 호환).
                 // mangler / tree-shaker 는 이 카운트를 "runtime 에 살아있는 참조 수" 로
                 // 사용하므로, type 문맥 (TS type annotation 등) 의 식별자는 runtime 에
