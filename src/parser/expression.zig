@@ -852,7 +852,8 @@ pub fn parseUnaryExpression(self: *Parser) ParseError2!NodeIndex {
             }
             // static initializer에서 await 사용 금지 (ECMAScript 15.7.14)
             // module mode에서 await expression으로 파싱되기 전에 체크해야 함
-            if (self.in_static_initializer) {
+            // The body of an async arrow function in the block may use it.
+            if (self.in_static_initializer and !(self.ctx.in_function and self.ctx.in_async)) {
                 try self.addErrorCode(self.currentSpan(), "'await' is not allowed in class static initializer", .await_in_static_initializer);
             }
             // formal parameter 안에서 await expression 금지 (ECMAScript 14.1.2)
