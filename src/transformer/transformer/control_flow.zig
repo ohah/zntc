@@ -212,7 +212,7 @@ fn collectActiveLoopHeaderNames(self: *Transformer, names: []const []const u8, b
 /// if-statement 의 then/else body 는 문법상 반드시 Statement 여야 한다.
 /// `--drop=console` 같은 pass 가 body expression_statement 를 `.none` 으로 지워도
 /// list context 처럼 제거하면 `if(cond)else ...` 가 되므로 empty_statement 로 보존한다.
-pub fn visitIfStatement(self: *Transformer, node: Node) Error!NodeIndex {
+pub fn visitIfStatement(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
     const t = node.data.ternary;
     const new_test = try self.visitNode(t.a);
     const raw_then = try self.visitNode(t.b);
@@ -222,6 +222,7 @@ pub fn visitIfStatement(self: *Transformer, node: Node) Error!NodeIndex {
         raw_else
     else
         try ensureStatementBody(self, t.c, raw_else, node.span);
+    if (new_test == t.a and new_then == t.b and new_else == t.c and self.keepsNode(idx)) return idx;
     return self.ast.addNode(.{
         .tag = .if_statement,
         .span = node.span,
@@ -848,8 +849,11 @@ pub fn visitSwitchStatement(self: *Transformer, source: NodeIndex, node: Node) E
 /// switch_case: extra_data = [test, stmts_start, stmts_len]
 pub fn visitSwitchCase(self: *Transformer, source: NodeIndex, node: Node) Error!NodeIndex {
     const e = node.data.extra;
-    const new_test = try @import("../lexical_tdz.zig").switchCaseTest(self, source, try self.visitNode(self.readNodeIdx(e, 0)));
-    const new_stmts = try @import("../lexical_tdz.zig").switchDefaultStatements(self, source, try self.visitExtraList(.{ .start = self.readU32(e, 1), .len = self.readU32(e, 2) }));
+    const old_test = self.readNodeIdx(e, 0);
+    const old_stmts: ast_mod.NodeList = .{ .start = self.readU32(e, 1), .len = self.readU32(e, 2) };
+    const new_test = try @import("../lexical_tdz.zig").switchCaseTest(self, source, try self.visitNode(old_test));
+    const new_stmts = try @import("../lexical_tdz.zig").switchDefaultStatements(self, source, try self.visitExtraList(old_stmts));
+    if (new_test == old_test and new_stmts.start == old_stmts.start and new_stmts.len == old_stmts.len and self.keepsNode(source)) return source;
     return self.addExtraNode(.switch_case, node.span, &.{ @backingInt(new_test), new_stmts.start, new_stmts.len });
 }
 

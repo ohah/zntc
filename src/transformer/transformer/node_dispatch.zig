@@ -481,7 +481,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return es2015_class.ES2015Class(Transformer).lowerSuperMember(self, node);
                 }
             }
-            return self.visitMemberExpression(node);
+            return self.visitMemberExpression(idx, node);
         },
         .private_field_expression => {
             if (try private_reference.PrivateReference(Transformer).lower(self, node, .normal)) |result| return result;
@@ -500,7 +500,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return result;
                 }
             }
-            const result = try self.visitMemberExpression(node);
+            const result = try self.visitMemberExpression(.none, node);
             try @import("../native_private_field_certificate.zig").record(self, .use_copy, idx, result);
             return result;
         },
@@ -518,23 +518,23 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return es2015_class.ES2015Class(Transformer).lowerSuperComputedMember(self, node);
                 }
             }
-            return self.visitMemberExpression(node);
+            return self.visitMemberExpression(idx, node);
         },
 
         // === unary/update expression: extra = [operand, operator_and_flags] ===
-        .unary_expression => self.visitUnaryExtra(node),
-        .update_expression => if (try @import("../lexical_tdz.zig").update(self, idx)) |checked| checked else self.visitUnaryExtra(node),
+        .unary_expression => self.visitUnaryExtra(idx, node),
+        .update_expression => if (try @import("../lexical_tdz.zig").update(self, idx)) |checked| checked else self.visitUnaryExtra(idx, node),
 
         // === 삼항 노드: 자식 3개 재귀 방문 ===
-        .if_statement => self.visitIfStatement(node),
-        .conditional_expression => self.visitTernaryNode(node),
+        .if_statement => self.visitIfStatement(idx, node),
+        .conditional_expression => self.visitTernaryNode(idx, node),
         .for_in_statement => {
             if (try self.tryLowerForInOfWriteTarget(node)) |result| return result;
             if (try self.maybeLowerForInOfDestructuring(idx, node)) |result| return result;
             return self.visitForInOfTernary(idx, node);
         },
         .try_statement,
-        => self.visitTernaryNode(node),
+        => self.visitTernaryNode(.none, node),
         .for_await_of_statement => {
             if (try es2025_using.ES2025Using(Transformer).normalizeForOfUsingHead(self, idx, false)) return self.visitNode(idx);
             // for-await 키워드는 ES2018. ES2018 미만 타겟에서는 async function 자체를
@@ -839,7 +839,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return es2015_spread.ES2015Spread(Transformer).lowerSpreadCall(self, node);
                 }
             }
-            return self.visitCallExpression(node);
+            return self.visitCallExpression(idx, node);
         },
         .new_expression => {
             if (self.options.unsupported.spread) {
@@ -847,12 +847,12 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                     return es2015_spread.ES2015Spread(Transformer).lowerSpreadNew(self, node);
                 }
             }
-            return self.visitNewExpression(node);
+            return self.visitNewExpression(idx, node);
         },
         .tagged_template_expression => self.visitTaggedTemplate(node),
         .method_definition => self.visitMethodDefinition(idx, node),
         .property_definition => self.visitPropertyDefinition(idx, node),
-        .object_property => self.visitObjectProperty(node),
+        .object_property => self.visitObjectProperty(idx, node),
         .formal_parameter => self.visitFormalParameter(node),
         .import_declaration => blk: {
             const trailing_top = self.trailing_nodes.items.len;

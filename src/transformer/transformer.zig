@@ -320,6 +320,9 @@ pub const Transformer = struct {
     /// 고정이라 init 시점에 한 번 계산. 함수 노드마다 호출되는 hot path 에서 path 재스캔 회피.
     refresh_enabled_cached: bool = false,
 
+    /// A node whose children did not change is not copied, see `lifecycle.zig`.
+    keeps_unchanged_nodes: bool = false,
+
     /// allocator (ArrayList 호출에 필요)
     allocator: std.mem.Allocator,
 
@@ -1442,6 +1445,7 @@ pub const Transformer = struct {
     // ================================================================
     const node_helpers = @import("transformer/node_helpers.zig");
     pub const copyNodeDirect = node_helpers.copyNodeDirect;
+    pub const keepsNode = node_helpers.keepsNode;
     pub const tryRenameIdentifierLike = node_helpers.tryRenameIdentifierLike;
     pub const getClassNameSpan = node_helpers.getClassNameSpan;
     pub const propagateSymbolId = node_helpers.propagateSymbolId;

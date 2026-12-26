@@ -24,7 +24,7 @@ pub fn lowerCallWithEvaluatedChildren(self: *Transformer, node: Node, callee: No
 }
 
 /// call_expression: extra = [callee, args_start, args_len, flags]
-pub fn visitCallExpression(self: *Transformer, node: Node) Error!NodeIndex {
+pub fn visitCallExpression(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
     const e = node.data.extra;
     if (e + 3 >= self.ast.extra_data.items.len) return NodeIndex.none;
     const callee_idx = self.readNodeIdx(e, 0);
@@ -53,12 +53,14 @@ pub fn visitCallExpression(self: *Transformer, node: Node) Error!NodeIndex {
     else
         try self.visitExtraList(.{ .start = args_start, .len = args_len });
 
+    if (new_callee == callee_idx and new_args.start == args_start and new_args.len == args_len and
+        self.keepsNode(idx) and self.ast.getNode(callee_idx).tag != .super_expression) return idx;
     const call = try lowerCallWithEvaluatedChildren(self, node, new_callee, new_args);
     return @import("../native_derived_this.zig").initializeAfterSuper(self, callee_idx, call, node.span);
 }
 
 /// new_expression: extra = [callee, args_start, args_len, flags]
-pub fn visitNewExpression(self: *Transformer, node: Node) Error!NodeIndex {
+pub fn visitNewExpression(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
     const e = node.data.extra;
     if (e + 3 >= self.ast.extra_data.items.len) return NodeIndex.none;
     const callee_idx = self.readNodeIdx(e, 0);
@@ -66,5 +68,6 @@ pub fn visitNewExpression(self: *Transformer, node: Node) Error!NodeIndex {
     const args_len = self.readU32(e, 2);
     const new_callee = try self.visitNode(callee_idx);
     const new_args = try self.visitExtraList(.{ .start = args_start, .len = args_len });
+    if (new_callee == callee_idx and new_args.start == args_start and new_args.len == args_len and self.keepsNode(idx)) return idx;
     return lowerCallWithEvaluatedChildren(self, node, new_callee, new_args);
 }

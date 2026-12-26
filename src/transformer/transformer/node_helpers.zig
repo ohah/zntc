@@ -33,6 +33,13 @@ pub fn copyNodeDirect(self: anytype, idx: NodeIndex) Error!NodeIndex {
     return idx;
 }
 
+/// Whether a visited node with the children it had stays what it is. `idx` is none when the caller
+/// needs a node of its own. A copy costs more than the node: its symbol, scope and origin are asked
+/// for and written again, and every node above it has to be copied as well.
+pub fn keepsNode(self: anytype, idx: NodeIndex) bool {
+    return self.keeps_unchanged_nodes and !idx.isNone();
+}
+
 /// ES2015 block scoping 격리: outer scope 와 충돌하는 inner `let`/`const` 가
 /// 심볼 표(`block_rename_map`)에 새 이름이 있으면 `name$N` 으로 치환된 새 노드 반환.
 /// identifier_reference / binding_identifier / assignment_target_identifier 가 공유.
@@ -399,7 +406,26 @@ fn copyDeferredGeneratorForInReference(self: anytype, src_raw: u32, dst_idx: Nod
     }
 }
 
+/// `propagateSymbolId` for a node that stayed: it has what it had, except for a name that an
+/// earlier step has chosen for it.
+fn settleSymbolId(self: anytype, idx: NodeIndex) Error!void {
+    if (self.symbol_ids.items.len == 0 or idx.isNone()) return;
+    const raw = @backingInt(idx);
+    if (self.capture_ref_by_origin.contains(raw)) return;
+    if (self.exact_output_ref_symbol_ids.get(raw)) |exact| {
+        try ensureSymbolIds(self, raw);
+        self.symbol_ids.items[raw] = exact;
+        return;
+    }
+    if (self.tracked_runtime_helper_ref_index.contains(raw)) return;
+    try ensureSymbolIds(self, raw);
+    if (self.ast.getNode(idx).tag == .binding_identifier) {
+        if (self.symbol_ids.items[raw]) |sid| try reanchorCopiedBinding(self, idx, idx, sid);
+    }
+}
+
 pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) Error!void {
+    if (old_idx == new_idx) return settleSymbolId(self, new_idx);
     try inheritSynthetic(self, old_idx, new_idx);
     // `_arguments` stands in for a top-level `arguments`; it is a binding of
     // its own and must not carry the record of that undeclared name.
@@ -421,8 +447,8 @@ pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) 
 
     try copyDeferredGeneratorForInReference(self, old_i, new_idx);
 
-    const class_replacement = old_i != new_i and @import("../worklet_class_clone.zig").isClassSelfReplacement(self, old_idx, new_idx);
-    if (old_i != new_i and self.plugins.worklet.class_reference_replacements.contains(new_i) and !class_replacement)
+    const class_replacement = @import("../worklet_class_clone.zig").isClassSelfReplacement(self, old_idx, new_idx);
+    if (self.plugins.worklet.class_reference_replacements.contains(new_i) and !class_replacement)
         @panic("worklet class-self replacement lost its exact creator pair");
     if (!class_replacement) if (self.exact_output_ref_scope_ids.get(old_i)) |planned_scope| {
         if (self.exact_output_ref_scope_ids.get(new_i)) |existing_scope| {
@@ -447,7 +473,6 @@ pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) 
     // A helper node has an exact helper SymbolId already. Cloning it must be
     // rebound to that identity instead of copying a same-spelled user binding.
     if (self.tracked_runtime_helper_ref_index.contains(old_i)) {
-        if (old_i == new_i) return;
         try ensureSymbolIds(self, new_i);
         self.symbol_ids.items[new_i] = null;
         try recordReferenceOrigin(self, old_idx, new_idx);
@@ -958,7 +983,7 @@ pub fn visitBinaryNode(self: anytype, idx: NodeIndex) Error!NodeIndex {
 }
 
 /// unary/update expression: extra = [operand, operator_and_flags]
-pub fn visitUnaryExtra(self: anytype, node: Node) Error!NodeIndex {
+pub fn visitUnaryExtra(self: anytype, idx: NodeIndex, node: Node) Error!NodeIndex {
     const Transformer = @TypeOf(self.*);
     const e = node.data.extra;
     if (e + 1 >= self.ast.extra_data.items.len) return NodeIndex.none;
@@ -1001,12 +1026,13 @@ pub fn visitUnaryExtra(self: anytype, node: Node) Error!NodeIndex {
     }
 
     const new_operand = try self.visitNode(operand_idx);
+    if (new_operand == operand_idx and keepsNode(self, idx)) return idx;
     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_operand), op_flags });
     return self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .extra = new_extra } });
 }
 
 /// member expression: extra = [object, property, flags]
-pub fn visitMemberExpression(self: anytype, node: Node) Error!NodeIndex {
+pub fn visitMemberExpression(self: anytype, idx: NodeIndex, node: Node) Error!NodeIndex {
     const e = node.data.extra;
     if (e + 2 >= self.ast.extra_data.items.len) return NodeIndex.none;
 
@@ -1023,15 +1049,18 @@ pub fn visitMemberExpression(self: anytype, node: Node) Error!NodeIndex {
         try self.visitNode(right_idx)
     else
         right_idx;
+    if (new_left == left_idx and new_right == right_idx and keepsNode(self, idx)) return idx;
     const new_extra = try self.ast.addExtras(&.{ @backingInt(new_left), @backingInt(new_right), flags });
     return self.ast.addNode(.{ .tag = node.tag, .span = node.span, .data = .{ .extra = new_extra } });
 }
 
 /// 삼항 노드: a, b, c를 재귀 방문 후 복사.
-pub fn visitTernaryNode(self: anytype, node: Node) Error!NodeIndex {
+pub fn visitTernaryNode(self: anytype, idx: NodeIndex, node: Node) Error!NodeIndex {
     const new_a = try self.visitNode(node.data.ternary.a);
     const new_b = try self.visitNode(node.data.ternary.b);
     const new_c = try self.visitNode(node.data.ternary.c);
+    if (new_a == node.data.ternary.a and new_b == node.data.ternary.b and new_c == node.data.ternary.c and
+        keepsNode(self, idx)) return idx;
     return self.ast.addNode(.{
         .tag = node.tag,
         .span = node.span,

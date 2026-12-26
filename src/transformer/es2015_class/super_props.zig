@@ -137,7 +137,7 @@ pub fn SuperProps(comptime Transformer: type) type {
         /// __callSuper가 반환하는 새 객체를 올바르게 참조.
         /// call_expression: extra = [callee, args_start, args_len, flags]
         pub fn lowerSuperCall(self: *Transformer, source_call: NodeIndex, node: Node) Transformer.Error!NodeIndex {
-            const super_class_span = self.current_super_class orelse return self.visitCallExpression(node);
+            const super_class_span = self.current_super_class orelse return self.visitCallExpression(.none, node);
             const e = node.data.extra;
             const args_start = self.readU32(e, 1);
             const args_len = self.readU32(e, 2);

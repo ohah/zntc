@@ -130,6 +130,7 @@ fn finishInit(
         .parser_node_count = parser_count,
         .options = opts,
         .refresh_enabled_cached = @import("refresh.zig").computeRefreshEnabled(opts),
+        .keeps_unchanged_nodes = keepsUnchangedNodes(opts, ast_ptr),
         .allocator = allocator,
         .scratch = .empty,
         .pending_nodes = .empty,
@@ -137,6 +138,21 @@ fn finishInit(
     };
     if (opts.unsupported.arrow) self.runtime_es5_compat = true;
     return self;
+}
+
+/// Lowering syntax visits some of the source twice, puts one node in two places or edits the nodes
+/// that it has visited. It needs copies for that. Where the target reads everything as it is written,
+/// an expression without a change can stay in the tree. Decorators, enums and namespaces are built
+/// from their source more than once for every target, plugins may do the same.
+fn keepsUnchangedNodes(opts: TransformOptions, ast: *const Ast) bool {
+    var lowered = opts.unsupported;
+    inline for (.{
+        "hashbang",           "using",                   "regex_sticky",                 "regex_dotall",
+        "regex_named_groups", "unicode_brace_escape",    "regex_duplicate_named_groups", "regex_modifiers",
+        "regex_lookbehind",   "decorator_auto_accessor",
+    }) |name| @field(lowered, name) = false;
+    return !lowered.hasAny() and opts.plugins.len == 0 and opts.use_define_for_class_fields and
+        !ast.has_decorator and !ast.has_ts_namespace_or_enum and !ast.has_flow_enum_declaration;
 }
 
 pub fn deinit(self: *Transformer) void {

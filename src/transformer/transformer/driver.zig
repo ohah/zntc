@@ -35,6 +35,43 @@ fn anchorSyntheticTopLevel(self: anytype, stmts: []const NodeIndex, anchor_start
     }
 }
 
+/// The expressions of the source before the visit. When unchanged ones stay in the output, whoever
+/// edits a visited expression edits the source, and the next visit of it reads something else.
+/// Only in builds with checks.
+const SourceRows = struct {
+    nodes: []const ast_mod.Node = &.{},
+    extras: []const u32 = &.{},
+
+    fn take(ast: *const ast_mod.Ast) Error!SourceRows {
+        const nodes = try std.heap.page_allocator.dupe(ast_mod.Node, ast.nodes.items);
+        errdefer std.heap.page_allocator.free(nodes);
+        return .{ .nodes = nodes, .extras = try std.heap.page_allocator.dupe(u32, ast.extra_data.items) };
+    }
+
+    fn expectSame(self: *SourceRows, ast: *const ast_mod.Ast) void {
+        defer std.heap.page_allocator.free(self.nodes);
+        defer std.heap.page_allocator.free(self.extras);
+        for (self.nodes, ast.nodes.items[0..self.nodes.len]) |before, after| {
+            const slots: usize, const has_list = switch (before.tag) {
+                .static_member_expression, .computed_member_expression => .{ 3, false },
+                .unary_expression, .update_expression => .{ 2, false },
+                .call_expression, .new_expression => .{ 4, true },
+                .switch_case => .{ 3, true },
+                .conditional_expression, .if_statement, .object_property => .{ 0, false },
+                else => continue,
+            };
+            const extra: usize = if (slots == 0) 0 else before.data.extra;
+            var same = std.mem.eql(u8, std.mem.asBytes(&before), std.mem.asBytes(&after)) and
+                std.mem.eql(u32, self.extras[extra..][0..slots], ast.extra_data.items[extra..][0..slots]);
+            if (same and has_list) {
+                const list = self.extras[extra + 1 ..][0..2];
+                same = std.mem.eql(u32, self.extras[list[0]..][0..list[1]], ast.extra_data.items[list[0]..][0..list[1]]);
+            }
+            if (!same) std.debug.panic("the transform edited a {t} that stays in the output: {s}", .{ before.tag, ast.getText(before.span) });
+        }
+    }
+};
+
 pub fn transform(self: anytype) Error!NodeIndex {
     const profile = @import("../../profile.zig");
     var scope = profile.begin(.transform);
@@ -97,6 +134,8 @@ pub fn transform(self: anytype) Error!NodeIndex {
     // (T1 도구 보강) sub-phase 측정: visit pass + pass2 + finalize. visitor 내부의
     // ts_strip / jsx / class_field / decorator 분리는 별도 작업 (visitor 코드 수정 필요).
     var root: NodeIndex = undefined;
+    var source_rows: SourceRows = if (std.debug.runtime_safety and self.keeps_unchanged_nodes) try .take(self.ast) else .{};
+    defer if (std.debug.runtime_safety) source_rows.expectSame(self.ast);
     {
         var visit_scope = profile.begin(.transform_visit);
         defer visit_scope.end();

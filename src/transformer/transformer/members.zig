@@ -556,7 +556,7 @@ pub fn visitAccessorProperty(self: *Transformer, node: Node) Error!NodeIndex {
 }
 
 /// object_property: binary = { left=key, right=value, flags }
-pub fn visitObjectProperty(self: *Transformer, node: Node) Error!NodeIndex {
+pub fn visitObjectProperty(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
     // ES2015: shorthand property 확장 ({ x } → { x: x })
     // The value of a define has no name, either.
     if (node.data.binary.right.isNone() and (self.options.unsupported.object_extensions or
@@ -677,6 +677,7 @@ pub fn visitObjectProperty(self: *Transformer, node: Node) Error!NodeIndex {
             new_value = try styled_components_mod.wrapStyledTagInExpr(self, new_value, prop_name);
         }
     }
+    if (keyed == key_idx and new_value == node.data.binary.right and self.keepsNode(idx)) return idx;
     return self.ast.addNode(.{
         .tag = .object_property,
         .span = node.span,
