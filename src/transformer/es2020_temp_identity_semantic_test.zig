@@ -608,7 +608,7 @@ fn checkES2020KnownOwnerTempProducerSlotReuse(
         transformer.state_machine_depth = @intFromBool(is_generator);
         transformer.generator_state_machine_scope = if (is_generator) function_scope else .none;
         if (is_generator) try std.testing.expect(reference_scope != function_scope);
-        const reservation_scope = if (is_generator) transformer.nearestVarScope(reference_scope) else reference_scope;
+        const reservation_scope = transformer.nearestVarScope(reference_scope);
 
         if (optional_chain) {
             const base = ES2020.findOptionalChainBase(&transformer, parser.ast.getNode(expression_node)) orelse

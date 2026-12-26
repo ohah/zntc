@@ -221,13 +221,9 @@ test "TreeShaking: class extends call expression preserved (#1261 edge)" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "EXTENDS_CALL_MARKER") != null);
 }
 
-test "#1291 실제 증상: \"use strict\" + non-simple params 있는 모듈이 graph에서 스킵됨" {
-    // 실제 이슈 재현: backend.js 같은 webpack UMD 번들이 내부 함수에
-    // `"use strict"` + destructuring params 조합을 가질 때 parser가 validation 에러를
-    // 내고 graph.zig가 모듈 전체를 스킵 → require 참조가 생기지만 정의는 없음.
-    //
-    // SyntaxError지만 V8/Hermes 런타임은 실행하므로 번들러는 경고로 처리해야 함
-    // (esbuild/rollup 동일 정책).
+test "#1291: \"use strict\" 와 단순하지 않은 매개변수를 같이 쓴 파일은 오류로 알린다" {
+    // 사양이 금지하는 코드라 Node.js 도 실행하지 않고 esbuild 도 오류로 알린다. 예전에는 이 모듈만
+    // 빠져서 정의가 없는 require 참조가 결과에 남았다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "lib.js",
@@ -252,8 +248,9 @@ test "#1291 실제 증상: \"use strict\" + non-simple params 있는 모듈이 g
     const result = try b.bundle(std.testing.io);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "require_lib = __commonJS") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "module.exports = foo") != null);
+    try std.testing.expect(result.hasErrors());
+    try std.testing.expect(std.mem.indexOf(u8, result.diagnostics.?[0].message, "\"use strict\" not allowed in function") != null);
+    try std.testing.expectEqualStrings("", result.output);
 }
 
 // kysely 회귀 #2052: TS interface-only 가 strip 후 빈 `export {}` 만 남고, post-transform
