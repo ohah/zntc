@@ -61,6 +61,7 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.code_splitting = options.code_splitting;
     graph.emitted_chunks = options.emitted_chunks;
     graph.preserve_modules = options.preserve_modules;
+    graph.output_strictness = if (options.format == .esm) .always else if (options.polyfills.len == 0) .when_all_modules_are else .never;
     graph.pm_cjs_module_environments = options.preserve_modules and options.format == .cjs;
     graph.pm_cjs_default_bindings = options.preserve_modules and options.format == .cjs and
         (options.output_exports == .auto or options.output_exports == .default_);

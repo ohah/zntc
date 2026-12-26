@@ -1058,6 +1058,9 @@ pub const Module = struct {
     /// TLA 경고를 이 모듈들에 대해 억제. 예전엔 `exec_index == maxInt` 로 대신
     /// 판별했으나, #4520 이 그 모듈들에도 exec_index 를 부여하면서 명시 플래그로 분리.
     only_dynamically_reached: bool = false,
+    /// 함수와 상수만 선언해서, `import()` 로만 닿아도 래퍼 없이 번들의 최상위에 놓이는 모듈
+    /// (`plain_modules.zig`). 이 모듈이 import 하는 모듈은 이 모듈을 import 하는 쪽이 시작한다.
+    plain: bool = false,
     /// 순환 참조 그룹 ID. 0 = 순환 없음 (D065)
     cycle_group: u32,
     /// Belongs to the thread that parses the module. The main thread asks `is_scanned` instead.
@@ -1889,12 +1892,14 @@ pub const Module = struct {
     /// 번들 출력 순서 comparator.
     /// 래핑된 모듈(__esm/__commonJS)을 scope-hoisted 모듈보다 먼저 배치.
     /// var init_xxx = __esm(...) 선언이 init_xxx() 호출보다 앞에 와야 하므로,
+    /// 그 다음은 `plain` 모듈이다. entry 가 `await import()` 하는 동안 상수가 이미 있어야 한다.
     /// 같은 그룹 내에서는 exec_index 오름차순. exec_index 동률 (보통 dynamic-only
     /// 미방문 모듈의 maxInt 마커) 시 path 사전순 — worker race 비결정 차단.
     pub fn bundleOrderLessThan(_: void, a: *const Module, b: *const Module) bool {
         const a_wrapped = a.wrap_kind != .none;
         const b_wrapped = b.wrap_kind != .none;
         if (a_wrapped != b_wrapped) return a_wrapped;
+        if (a.plain != b.plain) return a.plain;
         if (a.exec_index != b.exec_index) return a.exec_index < b.exec_index;
         return types.stringLessThan({}, a.path, b.path);
     }

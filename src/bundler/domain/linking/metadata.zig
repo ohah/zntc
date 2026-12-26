@@ -405,6 +405,7 @@ fn appendEsmInitCall(
     target_mod: *const Module,
     importer: *const Module,
 ) !void {
+    if (importer.plain) return; // Its importers do that.
     const needs_await = @import("../graph/module.zig").isAwaitableInit(target_mod, importer, &self.graph.transform_options_base);
     const guard = self.writesGuard(target_mod);
     if (needs_await) try preamble.write("await ");
@@ -1004,7 +1005,17 @@ pub fn buildMetadataForAstWithHolderReservations(
 
                 const target_idx: u32 = @intCast(@backingInt(rec.resolved));
                 switch (target_mod.wrap_kind) {
-                    .none => {},
+                    .none => {
+                        var starts: std.AutoArrayHashMapUnmanaged(ModuleIndex, void) = .empty;
+                        defer starts.deinit(self.allocator);
+                        try @import("../graph/plain_modules.zig").addStarts(self.graph, self.allocator, rec.resolved, &starts);
+                        for (starts.keys()) |start| {
+                            const started = self.graph.getModule(start).?;
+                            if (start == m.index or (self.tree_shaker_active and !started.is_included)) continue;
+                            if ((try esm_init_set.getOrPut(self.allocator, start.toU32())).found_existing) continue;
+                            try appendEsmInitCall(self, &preamble, started, &m);
+                        }
+                    },
                     .cjs => {
                         if (cjs_static_init_set.contains(target_idx)) continue;
                         try cjs_static_init_set.put(self.allocator, target_idx, {});
@@ -2194,7 +2205,7 @@ pub fn buildMetadataForAstWithHolderReservations(
     // Side-effect-only import has no ImportBinding, so scope-hoisted modules that
     // skip raw import declarations still need an explicit evaluation preamble for
     // wrapped targets.
-    if (!m.wrap_kind.isWrapped()) {
+    if (!m.wrap_kind.isWrapped() and !m.plain) {
         var bare_targets: std.AutoArrayHashMapUnmanaged(ModuleIndex, bool) = .empty;
         defer bare_targets.deinit(self.allocator);
         for (m.import_records) |rec| {

@@ -1467,8 +1467,8 @@ pub fn emitWithTreeShaking(
         defer if (published_code) |text| allocator.free(text);
         const code = published_code orelse emitted_code;
         // A wrapped module only defines its factory here. The names must be in place before
-        // the first body that runs, which is that of an unwrapped module.
-        if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null and m.wrap_kind == .none)
+        // the first body that runs, which is that of an unwrapped module that does more than declare.
+        if (default_names_pending and !default_names_emitted and m.runtime_helper_source == null and m.wrap_kind == .none and !m.plain)
             return error.MissingDefaultNameHelperInitialization;
 
         // Metro 는 factory 정의를 먼저 등록하고 append script 에서 runBeforeMainModule 을

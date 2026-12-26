@@ -6304,6 +6304,7 @@ pub const Linker = struct {
         var h: u64 = 0x4535;
         // 1. Module-level emit-영향 사실 (interop/wrap/reachability/TLA).
         h = h *% 31 +% @as(u64, @backingInt(m.wrap_kind));
+        h = h *% 31 +% @as(u64, @intFromBool(m.plain));
         h = h *% 31 +% @as(u64, @backingInt(m.exports_kind));
         h = h *% 31 +% @as(u64, @intFromBool(m.has_cjs_export_signal));
         h = h *% 31 +% @as(u64, @intFromBool(m.can_skip_cjs_default_interop));

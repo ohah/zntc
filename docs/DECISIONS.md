@@ -980,5 +980,14 @@
 - **대가**: 여러 폴더의 파일을 root 없이 빌드하던 사람은 출력 위치가 바뀐다 (`dist/x.js` → `dist/lib/x.js`). 모든 파일이 한 폴더에 있거나, root 아래에만 있는 빌드는 그대로다.
 - **남은 충돌**: `a.js` 와 `a.ts` 처럼 확장자만 다르거나, root 아래의 파일과 밖의 파일이 같은 이름이 될 때다. 빌드가 `OutputPathCollision` 오류로 멈춘다.
 
+### D112: 한 파일로 묶을 때 선언만 하는 모듈은 감싸지 않는다 (2026-12-26)
+- **결정**: `import()` 로만 닿는 모듈도 함수 · 화살표 함수 · 상수만 선언하면 `__esm` 으로 감싸지 않고 번들의 최상위에 놓는다. 판정은 `src/bundler/domain/graph/plain_modules.zig` 한 곳에서 하고, 그런 모듈에는 `Module.plain` 표시가 붙는다.
+- **이유**: `import()` 의 대상은 불러올 때까지 실행되면 안 되므로 감싼다. 하지만 선언만 하는 모듈은 실행할 것이 없다. `d3` · `lodash-es` · `date-fns` 는 모듈의 63~87% 가 그렇고, 모듈마다 감싸는 함수 · 시작하는 호출 · 변수 선언이 하나씩 더 들었다.
+- **실행 순서**: 이 모듈이 import 하는 모듈은 이 모듈을 import 하는 쪽이 **그 자리에서** 시작한다. 그래서 `import './setup.js'` 가 먼저 실행되는 순서는 감쌀 때와 같다.
+- **감싸는 경우**: `require()` 처럼 모듈 전체를 읽는 곳이 있는 모듈, 다시 내보내기(`export … from`) · `import * as` · `require()` · 외부 모듈이나 CommonJS 를 import 하는 모듈, `import()` 의 대상 자신, 계산이나 호출이 필요한 초기값. `import()` 로 닿는 모듈에 최상위 `await` 가 하나라도 있으면 모두 감싼다. 함수의 이름을 헬퍼로 붙이는 출력(ES5, `keepNames`)에서는 함수를 값으로 갖는 변수도 감싼다.
+- **적용하지 않는 곳**: 개발 빌드 · `splitting` · `preserveModules` · React Native, 그리고 strict 가 아닌 CommonJS 파일이나 `--polyfill` 이 섞인 `iife` · `umd` · `amd` · `cjs` 출력. 감싼 모듈의 함수는 strict 로 실행되는데, 이런 출력의 최상위는 strict 가 아니어서 함수 안의 `this` 가 전역 객체로 바뀐다. React Native 앱은 해당하는 모듈이 1,031개 중 125개뿐이라 얻는 것이 적다.
+- **크기** (`import()` 를 한 파일로, minify, 전 → 후 / 비교용 esbuild 0.28): `date-fns` 126,018 → 82,364 / 82,186, `lodash-es` 181,318 → 119,847 / 118,843, `rxjs` 101,395 → 77,571 / 73,523, `d3` 407,287 → 334,849 / 299,942. 앞 단계(읽지 않는 exports 객체를 빼는 변경)의 몫이 함께 들어 있다.
+- **지키는 테스트**: `tests/integration/tests/plain-modules.test.ts`, `import-order-in-wrappers.test.ts`.
+
 ### Phase 6 (Advanced) 미결정 사항
 - 개발 서버 고급 기능 (증분 재빌드, 프레임워크 통합)

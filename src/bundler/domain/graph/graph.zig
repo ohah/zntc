@@ -124,6 +124,8 @@ pub const ModuleGraph = struct {
     /// Preserve the public default-only CJS value while retaining cyclic reads.
     pm_cjs_default_bindings: bool = false,
     pm_cjs_module_environments: bool = false,
+    /// Does the code around the modules run in strict mode?
+    output_strictness: enum { always, when_all_modules_are, never } = .always,
     pm_cjs_module_environment_admitted: bool = false,
     pm_module_builtin: ?TlaReadinessAll = null,
     /// Generator callable selected before artifact lowering, never by its output spelling.

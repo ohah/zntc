@@ -213,12 +213,17 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
     if (self.inline_dynamic_imports) {
         var it = self.modules.iterator(0);
         while (it.next()) |m| {
+            m.plain = false;
             if (m.dynamic_importers.items.len == 0 and !m.only_dynamically_reached) continue;
             if (m.wrap_kind != .none) continue;
             if (m.exports_kind == .commonjs) continue; // Pass 1 책임
             if (m.exports_kind == .none) m.exports_kind = .esm;
             m.wrap_kind = .esm;
+            // 후보. `require()` 처럼 다른 이유로 이미 감싼 모듈은 위에서 걸러졌다.
+            m.plain = m.only_dynamically_reached;
         }
+        // 어느 모듈이 .cjs 인지 정해진 뒤에 고른다.
+        @import("plain_modules.zig").select(self);
         // 정적으로 닿는 모듈은 대개 `import()` 보다 먼저 끝난다. 다만 top-level await 가
         // 멈춘 사이에 `import()` 가 끝날 수 있으므로, 그 뒤에 놓이는 모듈은 먼저 부를 수
         // 있게 감싼다.
@@ -1782,10 +1787,10 @@ fn firstTopLevelAwait(self: *ModuleGraph) ?u32 {
     return first;
 }
 
-/// `.none` 상태의 ESM 모듈을 `.esm`으로 promote. 이미 래핑됐거나 ESM이 아니면
-/// no-op. 변경 발생 시 true (Pass 2.5 fixpoint loop의 changed 플래그용).
+/// `.none` 상태의 ESM 모듈을 `.esm`으로 promote. 이미 래핑됐거나, 래퍼가 필요 없거나
+/// (`plain`), ESM이 아니면 no-op. 변경 발생 시 true (Pass 2.5 fixpoint loop의 changed 플래그용).
 fn promoteToEsmWrap(target: *Module) bool {
-    if (target.wrap_kind != .none) return false;
+    if (target.wrap_kind != .none or target.plain) return false;
     if (!target.exports_kind.isEsm()) return false;
     target.wrap_kind = .esm;
     return true;
