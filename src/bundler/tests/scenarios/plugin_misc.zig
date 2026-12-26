@@ -3983,7 +3983,8 @@ test "entry_error_guard #16: guard 호출 형식 — esm_wrap / metadata 두 사
     // 두 사이트가 같은 모양으로 emit 해야 한다. helper 는 함수를 받아 인자 없이 부른다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "leaf.js", "export const v = getV();\nfunction getV() { return 1; }\nexport function late() { return v; }\n");
+    // Only in a circle can another file call `late` before `v` has its value.
+    try writeFile(tmp.dir, "leaf.js", "import { r } from './entry.js';\nexport const v = getV();\nfunction getV() { return 1; }\nexport function late() { return [v, r]; }\n");
     try writeFile(tmp.dir, "entry.js",
         \\import './leaf.js';
         \\import { v } from './leaf.js';
@@ -5212,8 +5213,10 @@ test "react_native inlineRequires: object parameter default visits ESM value imp
         \\import { TabTemplate } from './template';
         \\globalThis.__zntcParamDefaultResult = TabTemplate({});
     );
+    // The circle lets another file call `late` too early, so reads of the tokens are checked.
     try writeFile(tmp.dir, "tokens.js",
-        \\export function late() { return COLOR_TOKENS; }
+        \\import { TabTemplate } from './template';
+        \\export function late() { return [COLOR_TOKENS, TabTemplate]; }
         \\export const COLOR_TOKENS = { bgPrimary: 'primary-bg' };
     );
     try writeFile(tmp.dir, "template.js",

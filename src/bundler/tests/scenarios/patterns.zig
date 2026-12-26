@@ -684,9 +684,16 @@ test "Mixed: destructuring in import and export" {
         \\import { x, y } from './point';
         \\console.log(x, y);
     );
+    // Only files in a circle note that an export is initialized.
     try writeFile(tmp.dir, "point.ts",
+        \\import { sum } from './sum';
         \\const point = { x: 10, y: 20, z: 30 };
         \\export const { x, y } = point;
+        \\export const total = () => sum();
+    );
+    try writeFile(tmp.dir, "sum.ts",
+        \\import { x, y } from './point';
+        \\export const sum = () => x + y;
     );
 
     const entry = try absPath(&tmp, "entry.ts");
@@ -700,7 +707,7 @@ test "Mixed: destructuring in import and export" {
         try std.testing.expect(!native_result.hasErrors());
         try test_helpers.expectOutputRuntime(native_result.output, "10 20\n");
     }
-    // Only other platforms note that an export is initialized.
+    // React Native does not, where an early read gives undefined.
     const compat = @import("../../../transformer/transformer.zig").TransformOptions.compat;
     var unsupported = compat.fromHermesPreset();
     unsupported.destructuring = false;

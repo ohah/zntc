@@ -8,7 +8,9 @@ const test_helpers = @import("test_helpers.zig");
 const modules = 60;
 
 /// Every module reads two others, one of them through a namespace, and a CommonJS file, and has
-/// a function that only is strict because its file is a module.
+/// a function that only is strict because its file is a module. Another function can read a
+/// variable too early, since all modules are in a circle: such a read asks for guarded calls in
+/// the tree.
 fn writeProject(dir: std.Io.Dir, allocator: std.mem.Allocator) !void {
     const print = std.fmt.allocPrint;
     var entry: std.ArrayList(u8) = .empty;
@@ -19,6 +21,7 @@ fn writeProject(dir: std.Io.Dir, allocator: std.mem.Allocator) !void {
             \\import {{ value{1d} as left, isStrict{1d} }} from './m{1d}';
             \\import * as right from './m{2d}';
             \\import {{ old{0d} }} from './old{0d}.cjs';
+            \\export function early{0d}() {{ return value{0d}; }}
             \\export let value{0d} = {0d};
             \\export const read{0d} = () => [value{0d}++, left, right.value{2d}, old{0d}(), isStrict{1d}()].join();
             \\export function isStrict{0d}() {{ return this === undefined; }}
@@ -61,9 +64,8 @@ test "workers that lower wrapped modules write what one thread writes" {
             try std.testing.expect(!result.hasErrors());
             output.* = try arena.allocator().dupe(u8, result.output);
         }
-        // The guard has another name in minified output.
-        const guard = if (minify) "$zg(" else "__zntc_guarded(";
-        try std.testing.expect(std.mem.indexOf(u8, outputs[0], guard) != null);
+        // Calls that a pass puts into the tree have this name, those that are written as text a short one.
+        try std.testing.expect(std.mem.indexOf(u8, outputs[0], "__zntc_guarded(") != null);
         try std.testing.expectEqualStrings(outputs[0], outputs[1]);
     }
 }
