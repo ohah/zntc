@@ -166,6 +166,12 @@ pub const DirEntryCache = struct {
         return self.has(dir_path, .dir, dir_name);
     }
 
+    /// Whether this file is a symbolic link itself: only links count as both.
+    pub fn isLink(self: *DirEntryCache, dir_path: []const u8, name: []const u8) bool {
+        const set = self.getOrLoad(dir_path) orelse return false;
+        return set.files.contains(name) and set.dirs.contains(name);
+    }
+
     fn has(self: *DirEntryCache, dir_path: []const u8, kind: Kind, name: []const u8) bool {
         if (self.getOrLoad(dir_path)) |set| if (switch (kind) {
             .file => set.files.contains(name),
@@ -335,10 +341,8 @@ pub const DirEntryCache = struct {
 /// symlink 패턴 (디렉토리 단위 symlink) 을 그대로 cover 한다. 같은 디렉토리의
 /// 파일 1000 개 → realpath syscall 1 회.
 ///
-/// 한계: file-level symlink (개별 파일이 symlink 인 케이스) 는 dir-level resolve
-/// 뒤 basename join 이라 따라가지 못한다. ZNTC 가 import 하는 일반 source/dep
-/// 경로는 이 패턴이 거의 없어 영향 없음. preserve_symlinks=true 면 어차피 cache
-/// 우회 (기존 동작 동일).
+/// 파일 자체가 symlink 면 basename join 으로는 따라가지 못한다. 디렉토리 목록이 symlink 라고
+/// 알려 주는 파일만 전체 경로를 realpath 한다.
 /// dir-level realpath cache. 같은 dir 의 여러 path 가 자주 호출되므로 dir 만 realpath
 /// 한 후 basename join (R2 #3745 — symlink-heavy workspace 에서 syscall 80%+ 감소).
 ///
@@ -399,13 +403,14 @@ pub const RealpathCache = struct {
 
     /// path 의 realpath 를 owned slice 로 반환.
     /// dir-level 캐시 적중 시 syscall 0. 캐시 miss 면 dir 만 realpath 후 cache + join.
-    ///
-    pub fn resolve(self: *RealpathCache, path: []const u8) error{OutOfMemory}![]const u8 {
+    pub fn resolve(self: *RealpathCache, path: []const u8, entries: ?*DirEntryCache) error{OutOfMemory}![]const u8 {
         const dir = std.fs.path.dirname(path) orelse {
             // dirname 없음 (root path "/"). 그대로 dupe.
             return self.allocator.dupe(u8, path);
         };
         const basename = std.fs.path.basename(path);
+        if (entries) |known| if (known.isLink(dir, basename))
+            return self.filesystem.realpath(self.io, self.allocator, path) catch self.allocator.dupe(u8, path);
         // 조회 실패든 아니든 **같은 값**을 쓴다 — 한 빌드 안에서 같은 디렉토리가 호출마다 다른
         // 답을 주면 module identity 가 갈라져 같은 파일이 두 경로로 중복 번들된다.
         const shard = self.shardFor(dir);
@@ -1701,7 +1706,7 @@ pub const Resolver = struct {
             if (self.preserve_symlinks) {
                 if (self.resolve_symlink_siblings and std.mem.indexOf(u8, path, "node_modules") != null) {
                     const real_path = if (self.realpath_cache) |cache|
-                        cache.resolve(path) catch return error.OutOfMemory
+                        cache.resolve(path, self.dir_cache) catch return error.OutOfMemory
                     else
                         self.filesystem.realpath(self.io, self.allocator, path) catch
                             self.allocator.dupe(u8, path) catch return error.OutOfMemory;
@@ -1714,7 +1719,7 @@ pub const Resolver = struct {
                 break :blk self.allocator.dupe(u8, path) catch return error.OutOfMemory;
             }
             if (self.realpath_cache) |cache| {
-                break :blk cache.resolve(path) catch
+                break :blk cache.resolve(path, self.dir_cache) catch
                     self.allocator.dupe(u8, path) catch return error.OutOfMemory;
             }
             break :blk self.filesystem.realpath(self.io, self.allocator, path) catch
@@ -1758,7 +1763,7 @@ pub const Resolver = struct {
             var realpath_scope = profile.begin(.resolve_realpath);
             defer realpath_scope.end();
             if (self.realpath_cache) |cache| {
-                break :blk cache.resolve(path) catch return error.OutOfMemory;
+                break :blk cache.resolve(path, self.dir_cache) catch return error.OutOfMemory;
             }
             break :blk self.filesystem.realpath(self.io, self.allocator, path) catch
                 self.allocator.dupe(u8, path) catch return error.OutOfMemory;
