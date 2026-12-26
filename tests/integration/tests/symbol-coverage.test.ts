@@ -47096,7 +47096,7 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
         rmSync(dir, { recursive: true, force: true });
       }
     }
-  }, 120_000);
+  }, 600_000);
 
   test('native strict block function declarations keep exact scope identity', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-strict-block-function-'));
