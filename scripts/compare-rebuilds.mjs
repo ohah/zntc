@@ -369,6 +369,32 @@ function read(dir, folder = '') {
 // ---- One mode of one version
 
 /** Prints a line of JSON per project: for every save `right`, `unbuildable` or what is wrong. */
+/**
+ * Development code calls modules by number. A watch session keeps a number for every path it has
+ * seen, a new build counts again, so the path takes its place before two outputs are compared.
+ */
+function withPaths(text) {
+  const paths = new Map();
+  let path;
+  for (const [, opened, number] of text.matchAll(
+    /^\t"(.+)"\(.*\) \{$|^\}, (\d+)(?:, \$_\d+)?\);$/gm,
+  )) {
+    if (opened) path = opened;
+    else paths.set(number, `<${path}>`);
+  }
+  const named = (number) => paths.get(number) ?? number;
+  return (
+    text
+      // Spaces stand where the declaration of a numbered name was.
+      .replace(/^ +/gm, '')
+      .replace(
+        /(\$_|\binit_|\brequire_|__zntc_(?:run|fn)\(|^\}, )(\d+)/gm,
+        (_, before, n) => before + named(n),
+      )
+      .replace(/\bscope\(\[([\d,]+)\]/g, (_, list) => `scope([${list.split(',').map(named)}]`)
+  );
+}
+
 async function worker({ mode, core, addon, work }) {
   const { init, build, watch } = await import(pathToFileURL(join(core, 'dist/index.js')).href);
   init(addon);
@@ -432,9 +458,11 @@ async function worker({ mode, core, addon, work }) {
         continue;
       }
       const expected = read(fresh);
+      const plain = rest.devMode ? withPaths : (text) => text;
+      const texts = Object.entries(expected).map(([path, text]) => [path, plain(text)]);
       const same = () => {
         const actual = read(watched);
-        return Object.entries(expected).every(([path, text]) => actual[path] === text);
+        return texts.every(([path, text]) => path in actual && plain(actual[path]) === text);
       };
       // One save of several files can arrive as several rebuilds.
       let quiet = Date.now();
