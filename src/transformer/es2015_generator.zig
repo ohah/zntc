@@ -1511,7 +1511,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             defer capture_names.deinit(self.allocator);
             try capture_names.appendSlice(self.allocator, lexical_names.items);
             try BlockScoping.collectLoopBodyLexicalNames(self, body_idx, true, &capture_names);
-            if (!BlockScoping.hasCapturedClosure(self, body_idx, capture_names.items)) return .none;
+            if (!BlockScoping.hasCapturedClosure(self, body_idx, capture_names.items) and
+                !@import("object_super.zig").needsHomePerRoundInState(self, body_idx)) return .none;
             var var_names: std.ArrayList([]const u8) = .empty;
             defer var_names.deinit(self.allocator);
             try BlockScoping.collectLoopBodyVarNames(self, body_idx, &var_names);
@@ -3715,7 +3716,15 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const object_super = @import("object_super.zig");
                 const home_mark = self.object_super_homes.items.len;
                 defer object_super.release(self, home_mark);
-                const home = if (node.tag == .object_expression) try object_super.prepareHome(self, expr_idx, false) else null;
+                const last_suspending = object_super.lastPause(self, node);
+                const home = if (node.tag == .object_expression) blk: {
+                    // A method that is made before a pause reads the home in a later run of the state machine.
+                    if (last_suspending) |last| if (object_super.anyNeedsHome(self, node, last)) {
+                        const producer = try captureGeneratorTempProducer(self, try es_helpers.makeTempVarSpan(self), node.span);
+                        try object_super.declareHome(self, expr_idx, .{ .span = producer.name_span, .symbol_id = if (producer.symbol_id) |id| @fromBackingInt(id) else null, .in_state = true });
+                    };
+                    break :blk try object_super.prepareHome(self, expr_idx, false);
+                } else null;
                 var home_prefix_roots: std.ArrayList(NodeIndex) = .empty;
                 defer home_prefix_roots.deinit(self.allocator);
                 const builtin = @import("object_builtin_reference.zig");
@@ -3736,12 +3745,6 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 defer self.scratch.shrinkRetainingCapacity(scratch_top);
                 const list_start = node.data.list.start;
                 const list_len = node.data.list.len;
-                // visitExprWithYieldExtraction이 extra_data를 재할당할 수 있으므로 인덱스 루프 사용
-                var last_suspending: ?u32 = null;
-                for (0..list_len) |index| {
-                    const child: NodeIndex = @fromBackingInt(self.ast.extra_data.items[list_start + index]);
-                    if (es2015_scan.containsYield(self, child)) last_suspending = @intCast(index);
-                }
                 var i_elem: u32 = 0;
                 while (i_elem < list_len) : (i_elem += 1) {
                     const raw_idx = self.ast.extra_data.items[list_start + i_elem];

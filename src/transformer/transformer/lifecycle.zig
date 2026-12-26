@@ -204,6 +204,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     self.runtime_helper_ref_index.deinit(self.allocator);
     self.scope_owner_remaps.deinit(self.allocator);
     self.scope_owner_removed.deinit(self.allocator);
+    self.declared_object_homes.deinit(self.allocator);
     var retained_cells = self.retained_loop_key_cells.valueIterator();
     while (retained_cells.next()) |cells| self.allocator.free(cells.*);
     self.retained_loop_key_cells.deinit(self.allocator);

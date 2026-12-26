@@ -752,8 +752,8 @@ test "#4819 generator object super home temp reuses its exact callback binding" 
         \\function* build(proto) {
         \\  const object = {
         \\    __proto__: proto,
-        \\    read() { return super.value; },
         \\    yielded: yield 1,
+        \\    read() { return super.value; },
         \\  };
         \\  yield object;
         \\}
@@ -1001,27 +1001,27 @@ fn checkCallbackTempSymbolIdentity(source: []const u8) !void {
 
 test "#6004 callback temp allocator handoff preserves producer bindings across hostile inputs" {
     const fixtures = [_][]const u8{
-        "function* build(proto) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield 1 }; yield object; }",
-        "async function* build(proto) { const object = { __proto__: proto, read() { return super.value; }, awaited: await Promise.resolve(1) }; yield object; }",
+        "function* build(proto) { const object = { __proto__: proto, yielded: yield 1, read() { return super.value; } }; yield object; }",
+        "async function* build(proto) { const object = { __proto__: proto, awaited: await Promise.resolve(1), read() { return super.value; } }; yield object; }",
         "function* build(proto, key) { const object = { __proto__: proto, [yield key]: 1, read() { return super.value; } }; yield object; }",
         "function* build(proto, values) { const object = { __proto__: proto, ...(yield values), read() { return super.value; } }; yield object; }",
         "async function* build(proto, key) { const object = { __proto__: proto, [await Promise.resolve(key)]: 1, read() { return super.value; } }; yield object; }",
-        "function* build(proto, values) { let index = 0; while (index < values.length) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield values[index] }; yield object; index++; } }",
+        "function* build(proto, values) { let index = 0; while (index < values.length) { const object = { __proto__: proto, yielded: yield values[index], read() { return super.value; } }; yield object; index++; } }",
         "function* build(proto) { const object = { __proto__: proto, nested: { value: yield 1 }, read() { return super.value; } }; yield object; }",
-        "function* build(proto, values) { for (const value of values) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield value }; yield object; } }",
-        "function* build(proto, values) { for (const { value } of values) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield value }; yield object; } }",
-        "function* build(proto, values) { for (const key in values) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield values[key] }; yield object; } }",
-        "function* build(proto, values) { for (let index = 0; index < values.length; index++) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield values[index] }; yield object; } }",
+        "function* build(proto, values) { for (const value of values) { const object = { __proto__: proto, yielded: yield value, read() { return super.value; } }; yield object; } }",
+        "function* build(proto, values) { for (const { value } of values) { const object = { __proto__: proto, yielded: yield value, read() { return super.value; } }; yield object; } }",
+        "function* build(proto, values) { for (const key in values) { const object = { __proto__: proto, yielded: yield values[key], read() { return super.value; } }; yield object; } }",
+        "function* build(proto, values) { for (let index = 0; index < values.length; index++) { const object = { __proto__: proto, yielded: yield values[index], read() { return super.value; } }; yield object; } }",
         "function* build(proto, values, keys) { for (const value of values) { for (const key of keys) { const object = { __proto__: proto, [key]: yield value, read() { return super.value; } }; yield object; } } }",
-        "async function* build(proto, values) { for (const value of values) { const object = { __proto__: proto, read() { return super.value; }, awaited: await Promise.resolve(value) }; yield object; } }",
+        "async function* build(proto, values) { for (const value of values) { const object = { __proto__: proto, awaited: await Promise.resolve(value), read() { return super.value; } }; yield object; } }",
         "function* build(proto, values) { for (const value of values) { const object = { __proto__: proto, nested: { value: yield value }, read() { return super.value; } }; yield object; } }",
-        "function* build(proto, values) { outer: for (const value of values) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield value }; if (value) continue outer; yield object; } }",
-        "function* build(proto, values) { for (const value of values) { if (value !== 0) { const object = { __proto__: proto, read() { return super.value; }, yielded: yield value }; yield object; } } }",
-        "function* build(proto, values) { for (const value of values) { try { const object = { __proto__: proto, read() { return super.value; }, yielded: yield value }; yield object; } catch (error) { yield error; } } }",
-        "function* build(proto, entries) { for (const [key, value] of entries) { const object = { __proto__: proto, [key]: value, read() { return super.value; }, yielded: yield value }; yield object; } }",
-        "async function* build(proto, values) { for await (const value of values) { const object = { __proto__: proto, read() { return super.value; }, awaited: await Promise.resolve(value) }; yield object; } }",
-        "function* build(proto) { const first = { __proto__: proto, read() { return super.first; }, yielded: yield 1 }; const second = { __proto__: proto, read() { return super.second; }, yielded: yield 2 }; return [first, second]; }",
-        "function* outer(proto) { const first = { __proto__: proto, read() { return super.outer; }, yielded: yield 1 }; function* inner() { const nested = { __proto__: proto, read() { return super.inner; }, yielded: yield 2 }; yield nested; } yield inner(); yield first; }",
+        "function* build(proto, values) { outer: for (const value of values) { const object = { __proto__: proto, yielded: yield value, read() { return super.value; } }; if (value) continue outer; yield object; } }",
+        "function* build(proto, values) { for (const value of values) { if (value !== 0) { const object = { __proto__: proto, yielded: yield value, read() { return super.value; } }; yield object; } } }",
+        "function* build(proto, values) { for (const value of values) { try { const object = { __proto__: proto, yielded: yield value, read() { return super.value; } }; yield object; } catch (error) { yield error; } } }",
+        "function* build(proto, entries) { for (const [key, value] of entries) { const object = { __proto__: proto, [key]: value, yielded: yield value, read() { return super.value; } }; yield object; } }",
+        "async function* build(proto, values) { for await (const value of values) { const object = { __proto__: proto, awaited: await Promise.resolve(value), read() { return super.value; } }; yield object; } }",
+        "function* build(proto) { const first = { __proto__: proto, yielded: yield 1, read() { return super.first; } }; const second = { __proto__: proto, yielded: yield 2, read() { return super.second; } }; return [first, second]; }",
+        "function* outer(proto) { const first = { __proto__: proto, yielded: yield 1, read() { return super.outer; } }; function* inner() { const nested = { __proto__: proto, yielded: yield 2, read() { return super.inner; } }; yield nested; } yield inner(); yield first; }",
         "class Base {} class Derived extends Base { *read(key) { yield super[key]++; } }",
         "class Base {} class Derived extends Base { *read(key) { yield (super[key] += 1); } }",
         "class Base {} class Derived extends Base { *read(key) { yield (super[key] ??= 1); } }",

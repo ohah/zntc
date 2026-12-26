@@ -588,6 +588,8 @@ pub const Transformer = struct {
     native_constructor_statement_handoffs: std.AutoHashMapUnmanaged(u32, StatementPublication) = .empty,
     native_constructor_statement_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty,
     enum_capture_plan: ?*EnumCapturePlan = null,
+    /// Variables for literals whose methods read `super` that are declared before the literal is visited.
+    declared_object_homes: std.AutoHashMapUnmanaged(u32, @import("object_super.zig").Home.Declared) = .empty,
     retained_loop_key_cells: std.AutoHashMapUnmanaged(u32, []@import("retained_class_keys.zig").Cell) = .empty,
     retained_class_key_plan: ?*@import("retained_class_keys.zig").Plan = null,
     retained_field_name_cell: ?@import("retained_class_keys.zig").Cell = null,

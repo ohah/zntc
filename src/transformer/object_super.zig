@@ -145,6 +145,16 @@ pub const Home = struct {
     arguments_alias_span: ?Span = null,
     arguments_outer_ref: NodeIndex = .none,
 
+    /// The variable is declared already, see `declareHome`.
+    declared: ?Declared = null,
+
+    pub const Declared = struct {
+        span: Span,
+        symbol_id: ?SymbolId,
+        /// A variable next to the state machine, which keeps its value over a pause.
+        in_state: bool = false,
+    };
+
     pub const Wrap = enum {
         /// `_a = obj` — 함수 단위 `var` 임시 변수.
         assign,
@@ -345,30 +355,85 @@ fn isHoisted(self: *Transformer, producer_node: NodeIndex, node: Node) bool {
 /// Whether a loop with this body needs a function for it: each round has a home of its own, which
 /// methods read later.
 pub fn needsHomePerRound(self: *Transformer, body: NodeIndex) bool {
+    var literals: std.ArrayList(NodeIndex) = .empty;
+    defer literals.deinit(self.allocator);
+    collectHoisted(self, body, &literals) catch return true;
+    return literals.items.len != 0;
+}
+
+/// The same for a loop of a state machine. Each round is a call of its function, which declares the homes.
+/// Only a home that a method reads which was made before a pause is declared outside of it.
+pub fn needsHomePerRoundInState(self: *Transformer, body: NodeIndex) bool {
+    var literals: std.ArrayList(NodeIndex) = .empty;
+    defer literals.deinit(self.allocator);
+    collectHoisted(self, body, &literals) catch return true;
+    for (literals.items) |literal| {
+        const last_pause = lastPause(self, self.ast.getNode(literal)) orelse continue;
+        if (anyNeedsHome(self, self.ast.getNode(literal), last_pause)) return true;
+    }
+    return false;
+}
+
+/// Use a variable that is declared elsewhere as the home of this literal.
+pub fn declareHome(self: *Transformer, literal: NodeIndex, declared: Home.Declared) Transformer.Error!void {
+    try self.declared_object_homes.put(self.allocator, @backingInt(literal), declared);
+}
+
+/// The literals of a loop body whose home is hoisted, outside of nested functions.
+fn collectHoisted(self: *Transformer, body: NodeIndex, literals: *std.ArrayList(NodeIndex)) Transformer.Error!void {
     const has_super = self.file_has_super orelse for (self.ast.nodes.items) |node| {
         if (node.tag == .super_expression) break true;
     } else false;
     self.file_has_super = has_super;
-    if (!has_super) return false;
+    if (!has_super) return;
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
-    stack.append(self.allocator, body) catch return true;
+    try stack.append(self.allocator, body);
     while (stack.pop()) |current| {
         if (current.isNone()) continue;
         const node = self.ast.getNode(current);
         switch (node.tag) {
             .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => continue,
+            // The body of a loop inside is asked when that loop is visited.
+            .for_statement => {
+                for (0..3) |slot| try stack.append(self.allocator, self.readNodeIdx(node.data.extra, @intCast(slot)));
+                continue;
+            },
+            .for_in_statement, .for_of_statement, .for_await_of_statement => {
+                try stack.appendSlice(self.allocator, &.{ node.data.ternary.a, node.data.ternary.b });
+                continue;
+            },
+            .while_statement, .do_while_statement => {
+                try stack.append(self.allocator, node.data.binary.left);
+                continue;
+            },
             .object_expression => {
-                const spread_changes_home = spreadChangesHome(self, node);
-                var literal_members = self.ast.iterateExtraList(node.data.list);
-                const has_home = while (literal_members.next()) |member| {
-                    if (needsHome(self, spread_changes_home, self.ast.getNode(member))) break true;
-                } else false;
-                if (has_home and isHoisted(self, current, node)) return true;
+                if (anyNeedsHome(self, node, node.data.list.len) and isHoisted(self, current, node)) try literals.append(self.allocator, current);
             },
             else => {},
         }
-        ast_walk.pushChildren(self.allocator, self.ast, node, &stack) catch return true;
+        try ast_walk.pushChildren(self.allocator, self.ast, node, &stack);
+    }
+}
+
+/// The last member of a list that yields or awaits.
+pub fn lastPause(self: *Transformer, node: Node) ?usize {
+    const list = node.data.list;
+    var i: usize = list.len;
+    while (i > 0) {
+        i -= 1;
+        if (@import("es2015_generator/scan.zig").containsYield(self, @fromBackingInt(self.ast.extra_data.items[list.start + i]))) return i;
+    }
+    return null;
+}
+
+/// Whether one of the first `count` members reads the home.
+pub fn anyNeedsHome(self: *Transformer, literal: Node, count: usize) bool {
+    const spread_changes_home = spreadChangesHome(self, literal);
+    const list = literal.data.list;
+    for (0..count) |i| {
+        const member: NodeIndex = @fromBackingInt(self.ast.extra_data.items[list.start + i]);
+        if (!member.isNone() and needsHome(self, spread_changes_home, self.ast.getNode(member))) return true;
     }
     return false;
 }
@@ -381,6 +446,11 @@ fn needsHome(self: *Transformer, spread_changes_home: bool, member: Node) bool {
 }
 
 fn allocHome(self: *Transformer, producer_node: NodeIndex, node: Node, allow_late_output_name: bool) Transformer.Error!Home {
+    if (self.declared_object_homes.get(@backingInt(producer_node))) |declared| return .{
+        .identity = .{ .producer_node = producer_node, .span = declared.span },
+        .wrap = .assign,
+        .declared = declared,
+    };
     var arguments_alias_span: ?Span = null;
     const wrap: Home.Wrap = if (isHoisted(self, producer_node, node))
         .assign
@@ -607,6 +677,10 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
     } } });
     if (home.wrap == .assign) {
         const parent_scope = homeObjectParentScope(self, obj, self.current_scope);
+        if (home.declared) |declared| {
+            try trackHoistedHomeReferences(self, obj, prefix_roots, self.ast.getNode(assign).data.binary.left, home.identity, home.identity.span, parent_scope, declared.symbol_id, declared.in_state, .none, null, .none);
+            return assign;
+        }
         if (self.semantic_edit_enabled) {
             if (parent_scope.isNone()) return giveUp(self, "function-scoped object home temp has no output scope", .{});
             const parameter_output_scope = self.loweredParameterEnvironmentOutputScope(parent_scope);
@@ -660,6 +734,7 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
                 home.identity.span,
                 output_scope,
                 symbol_id,
+                false,
                 callback_binding,
                 deferred_temp_producer_id,
                 if (parameter_output_scope != null and parameter_output_scope.? != parent_scope)
@@ -863,6 +938,7 @@ fn trackHoistedHomeReferences(
     name_span: Span,
     root_scope: ScopeId,
     symbol_id: ?SymbolId,
+    in_state: bool,
     callback_binding: NodeIndex,
     deferred_temp_producer_id: ?u64,
     reparent_from_scope: ScopeId,
@@ -870,7 +946,9 @@ fn trackHoistedHomeReferences(
     if (!self.semantic_edit_enabled or root_scope.isNone()) return;
     var home_refs = try collectObjectSuperHomeReferences(self, identity);
     defer home_refs.deinit(self.allocator);
-    if (symbol_id) |id|
+    if (in_state)
+        try self.trackGeneratorStateReference(write_ref, symbol_id, root_scope, .{ .write = true })
+    else if (symbol_id) |id|
         try self.addSyntheticRefInScope(write_ref, id, root_scope, .{ .write = true })
     else if (!callback_binding.isNone())
         try self.trackGeneratedCallbackTempReference(callback_binding, write_ref, root_scope, .{ .write = true })
@@ -904,7 +982,9 @@ fn trackHoistedHomeReferences(
             if (self.outputScopeParent(boundary) == reparent_from_scope) try self.reparentGeneratedScope(boundary, root_scope);
         }
         if (home_refs.fetchRemove(raw) != null) {
-            if (symbol_id) |id|
+            if (in_state)
+                try self.trackGeneratorStateReference(work.node, symbol_id, scope, .{ .read = true })
+            else if (symbol_id) |id|
                 try self.addSyntheticRefInScope(work.node, id, scope, .{ .read = true })
             else if (!callback_binding.isNone())
                 try self.trackGeneratedCallbackTempReference(callback_binding, work.node, scope, .{ .read = true })
