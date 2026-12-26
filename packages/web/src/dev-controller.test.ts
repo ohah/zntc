@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -71,7 +72,9 @@ describe('prepareAppStyles', () => {
     touch('src/_tokens.scss', '$c: red;');
     touch('node_modules/dep/index.js');
     for (let i = 0; i < 50; i++) touch(`src/data/file${i}.json`, '{}');
-    const { prepared, generated, sourceInputs } = (await prepare())!;
+    const link = join(dir, 'src/linked.css');
+    symlinkSync(join(dir, 'src/plain.css'), link);
+    const { prepared, generated, sources, inputs } = (await prepare())!;
     try {
       const made = [
         'src/_tokens.css',
@@ -90,8 +93,11 @@ describe('prepareAppStyles', () => {
         'src/button.module.zntc.css',
         'src/look.css',
       ]);
-      expect(sourceInputs).toContain(join(dir, 'src/data/file7.json'));
-      expect(sourceInputs).not.toContain(join(dir, 'node_modules/dep/index.js'));
+      const real = realpathSync(dir);
+      expect(sources).toContain(join(real, 'src/data/file7.json'));
+      expect(sources).not.toContain(join(real, 'node_modules/dep/index.js'));
+      expect(sources).toHaveLength(55);
+      expect(inputs).toEqual([link]);
     } finally {
       prepared.dispose();
     }
@@ -331,6 +337,22 @@ describe('createAppDevController', () => {
     expect((await c.updateStyles([other])).hrefs).toEqual(['/src/other.css']);
     // The copy next to the page is refreshed either way.
     expect(readFileSync(join(dir, '.zntc-dev/src/bundled.css'), 'utf8')).toBe('.a{}');
+  });
+
+  test('a deleted stylesheet goes next to the page as well', async () => {
+    const c = controller();
+    const first = touch('src/first.css', '.a{}');
+    const second = touch('src/second.css', '.b{}');
+    const copies = () => readdirSync(join(dir, '.zntc-dev/src')).sort().join(' ');
+    c.publishStyles();
+    expect(copies()).toBe('first.css second.css');
+    rmSync(first);
+    await c.updateStyles([first]);
+    expect(copies()).toBe('second.css');
+    rmSync(second);
+    touch('src/third.css', '.c{}');
+    c.publishStyles();
+    expect(copies()).toBe('third.css');
   });
 
   test('rebuildScssIncremental — 처리된 적 없는 파일이면 null', async () => {

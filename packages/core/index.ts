@@ -193,6 +193,8 @@ export interface TokenizeOptions {
 interface NativeModule extends EnvironmentBinding {
   validateOutputPaths?(layout: {
     inputs: string[];
+    /** Real paths of regular files, which need no lookup. */
+    sources: string[];
     outputs: string[];
     roots: string[];
     allowOverwrite: boolean;
@@ -1965,6 +1967,8 @@ export interface AppBuildOptions extends Omit<BuildOptionsCommon, NotForPage> {
   _unpreparedStyles?: string[] | undefined;
   /** @internal Where a host has put the stylesheets that it prepared. */
   _preparedStyles?: object | undefined;
+  /** @internal Real paths of regular files that no output may replace. */
+  _sources?: readonly string[];
   verbatimModuleSyntax?: boolean;
 }
 
@@ -1984,6 +1988,8 @@ export interface AppDevPrepareOptions {
   _copyPublic?: boolean;
   /** @internal Where a host has put the stylesheets that it prepared. */
   _preparedStyles?: object | undefined;
+  /** @internal Real paths of regular files that no output may replace. */
+  _sources?: readonly string[];
   /** @internal Sources that no output may replace. */
   _configInputs?: readonly string[];
   /** Permit intentional replacement of input files. */
@@ -3212,12 +3218,15 @@ type OutputSettings = Pick<
   clean?: boolean;
   _configInputs?: string[];
   _protectedInputs?: string[];
+  /** Real paths of regular files that no output may replace, such as all sources of an app. */
+  _sources?: readonly string[];
   _onWrite?: (dest: string) => void;
 };
 type PendingFile = { dest: string; root: string } & ({ contents: Uint8Array } | { source: string });
 type OutputBatch = {
   files: PendingFile[];
   inputs: string[];
+  sources?: readonly string[];
   allowOverwrite: boolean;
   cleanRoot?: string;
 };
@@ -3265,6 +3274,7 @@ function planOutputs(
       ...(options._configInputs ?? []),
       ...(options._protectedInputs ?? []),
     ],
+    sources: options._sources,
     allowOverwrite: options.allowOverwrite === true,
     cleanRoot: options.clean && outdir ? resolve(outdir) : undefined,
   };
@@ -3281,7 +3291,7 @@ function diskNative() {
 }
 
 function validateOutputs(batch: OutputBatch): void {
-  const { files, inputs, allowOverwrite, cleanRoot } = batch;
+  const { files, inputs, sources = [], allowOverwrite, cleanRoot } = batch;
   if (!files.length) return;
   // A multi-format batch also contains graph inputs from formats kept in memory.
   // Exclude virtual module IDs only after gathering every format's dependencies.
@@ -3292,6 +3302,7 @@ function validateOutputs(batch: OutputBatch): void {
   }
   diskNative().validateOutputPaths({
     inputs: [...diskInputs],
+    sources: [...sources],
     outputs: files.map((f) => f.dest),
     roots: files.map((f) => f.root),
     allowOverwrite,

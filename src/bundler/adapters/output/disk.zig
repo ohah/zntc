@@ -15,6 +15,9 @@ allow_overwrite: bool = false,
 clean: bool = false,
 report: ?*Report = null,
 inputs: std.ArrayList([]const u8) = .empty,
+/// Regular files by their real paths, for example all sources of an app. An output replaces one of them
+/// only under the same name or through a hard link, so nobody has to look at each.
+sources: []const []const u8 = &.{},
 files: std.ArrayList(File) = .empty,
 /// Successful prefix, even if the next write fails.
 written_count: usize = 0,
@@ -145,6 +148,7 @@ pub fn validate(self: *DiskOutput) !void {
     const a = self.arena.allocator();
     var paths: Paths = .{};
     var escaped = false;
+    var has_hard_links = false;
     for (self.files.items) |file| {
         const target = try self.canonical(file.name);
         const stat = try self.fileStat(file.name);
@@ -153,6 +157,7 @@ pub fn validate(self: *DiskOutput) !void {
             const is_device = s.kind == .character_device and file.root == null;
             if (s.kind != .file and !is_device) return error.InvalidOutputPath;
             if (s.permissions.readOnly()) return error.AccessDenied;
+            if (builtin.os.tag == .windows or s.nlink > 1) has_hard_links = true;
         }
         paths.insert(a, target, stat) catch |err| {
             if (err == error.OutputPathCollision) self.conflict = file.name;
@@ -188,6 +193,16 @@ pub fn validate(self: *DiskOutput) !void {
         break :blk target;
     } else null;
     if (!self.allow_overwrite or self.clean or self.report != null) {
+        for (self.sources) |source| {
+            const name = try key(a, source);
+            const inode = if (has_hard_links) if (try self.fileStat(source)) |stat| stat.inode else null else null;
+            if (!self.allow_overwrite and (paths.names.contains(name) or (inode != null and paths.inodes.contains(inode.?))))
+                return error.WouldOverwriteInput;
+            if (clean_root) |root| if (within(root, name)) return error.UnsafeCleanDirectory;
+            if (report_key) |target| if (std.mem.eql(u8, name, target)) {
+                self.report.?.failure = error.OutputPathCollision;
+            };
+        }
         for (self.inputs.items) |input| {
             if (input.len == 0 or std.mem.indexOfScalar(u8, input, 0) != null) continue;
             const stat = try self.fileStat(input);
@@ -309,6 +324,40 @@ test "a session leaves unchanged files alone and restores the ones that differ" 
         const actual = try tmp.dir.readFileAlloc(io, "icon.png", allocator, .limited(64));
         defer allocator.free(actual);
         try std.testing.expectEqualStrings(step.icon, actual);
+    }
+}
+
+test "sources are protected by name and through hard links, without looking at each" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "dist");
+    for ([_][]const u8{ "src/a.css", "dist/old.css" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const source = try fs_path.join(allocator, &.{ root, "src/a.css" });
+    defer allocator.free(source);
+    const gone = try fs_path.join(allocator, &.{ root, "src/gone.css" });
+    defer allocator.free(gone);
+    const sources = [_][]const u8{ source, gone };
+    const Case = struct { outdir: []const u8, name: []const u8, clean: bool = false, expected: ?anyerror = null };
+    for ([_]Case{
+        .{ .outdir = "dist", .name = "a.css" },
+        .{ .outdir = "dist", .name = "old.css" },
+        .{ .outdir = "src", .name = "a.css", .expected = error.WouldOverwriteInput },
+        .{ .outdir = "src", .name = "new.css" },
+        .{ .outdir = "src", .name = "new.css", .clean = true, .expected = error.UnsafeCleanDirectory },
+    }) |case| {
+        var disk = init(allocator, io, try fs_path.join(allocator, &.{ root, case.outdir }));
+        defer allocator.free(disk.outdir);
+        defer disk.deinit();
+        disk.sources = &sources;
+        disk.clean = case.clean;
+        try disk.writeFile(case.name, "");
+        errdefer std.debug.print("{s}/{s}\n", .{ case.outdir, case.name });
+        if (case.expected) |err| try std.testing.expectError(err, disk.validate()) else try disk.validate();
     }
 }
 

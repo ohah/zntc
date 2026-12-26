@@ -22,6 +22,8 @@ const tsconfig_merge = @import("../tsconfig_merge.zig");
 
 pub const AppBuildOptions = struct {
     config_inputs: []const []const u8 = &.{},
+    /// Real paths of files that no output may replace.
+    sources: []const []const u8 = &.{},
     clean: bool = false,
     allow_overwrite: bool = false,
     root: []const u8 = ".",
@@ -193,6 +195,8 @@ pub const AppDevPrepareOptions = struct {
     copy_public: bool = true,
     prepared_styles: PreparedStyles = .{},
     config_inputs: []const []const u8 = &.{},
+    /// Real paths of files that no output may replace.
+    sources: []const []const u8 = &.{},
     clean: bool = false,
     allow_overwrite: bool = false,
     root: []const u8 = ".",
@@ -352,6 +356,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     disk.clean = opts.clean;
     try disk.protect(html_path);
     try disk.protectAll(opts.config_inputs);
+    disk.sources = opts.sources;
     try protectAppConfig(&disk, root, opts.env_dir orelse root, opts.mode);
 
     var scripts: std.ArrayList([]const u8) = .empty;
@@ -561,6 +566,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
     disk.clean = opts.clean and !opts.styles_only;
     try disk.protect(html_path);
     try disk.protectAll(opts.config_inputs);
+    disk.sources = opts.sources;
     try protectAppConfig(&disk, root, opts.env_dir orelse root, opts.mode);
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     defer reserved.deinit(allocator);

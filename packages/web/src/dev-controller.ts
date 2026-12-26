@@ -117,8 +117,10 @@ export interface AppStyles {
   prepared: PreparedStyles;
   /** For the bundler. */
   place: PreparedStylesPlace;
-  /** Every file a build may read, so that its output replaces none of them. */
-  sourceInputs: string[];
+  /** The files of the application by their real paths. No output may replace one. */
+  sources: string[];
+  /** Everything else that a build may read. */
+  inputs: string[];
   /** The CSS that Sass files and CSS Modules of the application turn into. */
   generated: string[];
   /** What the plugins of PostCSS read for each stylesheet, unless none was processed. */
@@ -146,6 +148,22 @@ function realPathOr(p: string): string {
 export function resolvePublicDir(root: string, publicDir?: string | false): string | false {
   return publicDir === false ? false : resolve(root, publicDir ?? 'public');
 }
+
+/** The files below `root` by their real paths. The walk has not followed any link. */
+function realPathsOf(root: string, files: readonly string[]): string[] {
+  const given = resolve(root);
+  const real = realpathSync(given);
+  return files.map((path) => (real === given ? path : real + path.slice(given.length)));
+}
+
+/** What `inputs` has besides `files`: plugins that look for class names report every script. */
+function otherInputs(files: readonly string[], inputs: readonly string[]): string[] {
+  const known = new Set(files);
+  return [...new Set(inputs)].filter((path) => !known.has(path));
+}
+
+const readBy = (graph: StylesheetGraph): string[] =>
+  Array.from(graph.values()).flatMap(({ files }) => Array.from(files));
 
 /** Directories of the application that hold output or packages rather than its sources. */
 function generatedDirs(root: string, outdir: string): string[] {
@@ -295,15 +313,13 @@ export async function prepareAppStyles(
     return {
       prepared,
       place: prepared.describe(usesPostcss),
-      sourceInputs: [
-        ...new Set([
-          ...files,
-          ...links,
-          ...(configPath ? [configPath] : []),
-          ...(outsideStyles?.inputs().files ?? []),
-          ...Array.from(postcssGraph.values()).flatMap((inputs) => Array.from(inputs.files)),
-        ]),
-      ],
+      sources: realPathsOf(root, files),
+      inputs: otherInputs(files, [
+        ...links,
+        ...(configPath ? [configPath] : []),
+        ...(outsideStyles?.inputs().files ?? []),
+        ...readBy(postcssGraph),
+      ]),
       // `card.module.css` is what the generated `card.module.zntc.css` is made of.
       generated: compiled.flatMap((source) =>
         prepared.names(source).filter((name) => isCssFile(name) && !isCssModuleFile(name)),
@@ -322,6 +338,8 @@ export interface AppDevPrepareResult {
   /** Every module script of the page in document order. */
   entryPaths: string[];
   protectedInputs: string[];
+  /** Real paths of the files of the application, which no output may replace either. */
+  sources: string[];
   /** Where the bundler finds the prepared stylesheets, if there are any. */
   preparedStyles?: PreparedStylesPlace;
   /** The bundler has to start over, because it used stylesheets as they are that have results now. */
@@ -467,7 +485,9 @@ export function createAppDevController(
   // 출력되면 노이즈 — Set 으로 1회 limit.
   let htmlEnvCache: { mode: string; dir: string; env: Record<string, string> } | null = null;
   const warnedHtmlEnv = new Set<string>();
-  let sourceInputs: string[] = [];
+  // The files of the application by their real paths, and everything else that is read.
+  let sources: string[] = [];
+  let inputs: string[] = [];
   let firstPrepare = true;
   const publicDir = resolvePublicDir(root, opts.publicDir);
   const startedAt = Date.now();
@@ -497,6 +517,8 @@ export function createAppDevController(
   const realRoot = realpathSync(root);
   const nameInApp = (path: string): string =>
     isInside(realRoot, path) ? join(root, relative(realRoot, path)) : path;
+  const realNameOf = (path: string): string =>
+    isInside(root, path) ? join(realRoot, relative(root, path)) : path;
 
   function publishPage(options: AppDevPrepareOptions): ReturnType<typeof prepareAppDevSync> {
     const linked: string[] = [];
@@ -563,20 +585,31 @@ export function createAppDevController(
     return true;
   }
 
+  // The stylesheets next to the page, relative to the root.
+  const copiedStyles = new Set<string>();
+
+  /** The stylesheet at `path` is gone. Its name may belong to something else by now. */
+  function removeStyle(path: string): void {
+    if (!copiedStyles.delete(path) || linkedStylesheets.has(path) || publicFiles.has(path)) return;
+    for (const name of [path, `${path}.map`]) rmSync(join(outdir, name), { force: true });
+  }
+
   /** Copy stylesheets next to the page. Those it links itself belong to the page builder. */
   function copyStyles(files: readonly { name: string; contents: Buffer }[]): void {
-    const protectedInputs =
-      sourceInputs.length > 0 ? sourceInputs : collectAppFiles(root, { skipDir: outdir });
-    writeOutputArtifacts(
-      files
-        .map(({ name, contents }) => ({ path: relative(root, name), contents }))
-        .filter(({ path }) => !linkedStylesheets.has(path)),
-      {
-        entryPoints: [...protectedInputs, ...files.map(({ name }) => name)],
-        outdir,
-        allowOverwrite: opts.allowOverwrite,
-      },
-    );
+    if (sources.length === 0) {
+      sources = realPathsOf(root, collectAppFiles(root, { skipDir: outdir }));
+    }
+    const outputs = files
+      .map(({ name, contents }) => ({ path: relative(root, name), contents }))
+      .filter(({ path }) => !linkedStylesheets.has(path));
+    writeOutputArtifacts(outputs, {
+      // Also a stylesheet that was created since.
+      entryPoints: [...inputs, ...files.map(({ name }) => name)],
+      _sources: sources,
+      outdir,
+      allowOverwrite: opts.allowOverwrite,
+    });
+    for (const { path } of outputs) if (isCssFile(path)) copiedStyles.add(path);
   }
 
   /** Put new results in place: next to the page, and where the bundler reads them. */
@@ -641,32 +674,36 @@ export function createAppDevController(
         failedStylesheets.clear();
       }
       const envDir = resolve(opts.envDir ?? root);
-      sourceInputs = [
+      sources = styles?.sources ?? realPathsOf(root, collectAppFiles(root, { skipDir: outdir }));
+      inputs = otherInputs(sources, [
         ...(opts._configInputs ?? []),
-        ...(styles?.sourceInputs ?? collectAppFiles(root, { skipDir: outdir })),
-        ...Array.from(stylesheetGraph.values()).flatMap(({ files }) => Array.from(files)),
+        ...(styles?.inputs ?? []),
+        ...readBy(stylesheetGraph).map(realNameOf),
         join(root, opts.entryHtml ?? 'index.html'),
-      ];
+      ]);
       const cssFiles = styles?.generated ?? [];
       const cssRels = cssFiles.map((name) => relative(root, name));
       // Check later CSS and bundle destinations before replacing HTML. The
       // initial prepare does not yet have a graph, so include original inputs.
       const bundleNames = ['index.html', 'bundle.js', `${APP_DEV_BUNDLE_CSS}.css`];
       const outputNames = new Set([...bundleNames, ...cssRels]);
-      for (const path of sourceInputs) {
-        const rel = relative(root, path);
-        if (isCssFile(path) && !rel.startsWith('..')) outputNames.add(rel);
-      }
+      for (const path of sources) if (isCssFile(path)) outputNames.add(relative(realRoot, path));
       validateOutputArtifacts(
         Array.from(outputNames, (path) => ({ path, contents: new Uint8Array() })),
-        { entryPoints: sourceInputs, outdir, allowOverwrite: opts.allowOverwrite },
+        {
+          entryPoints: inputs,
+          _sources: sources,
+          outdir,
+          allowOverwrite: opts.allowOverwrite,
+        },
       );
       const nextPlace = prepared?.describe(usesPostcss());
       const isMoved = JSON.stringify(nextPlace) !== JSON.stringify(place);
       place = nextPlace;
       const options: AppDevPrepareOptions = {
         root: styles ? realRoot : root,
-        _configInputs: sourceInputs,
+        _configInputs: inputs,
+        _sources: sources,
         allowOverwrite: opts.allowOverwrite,
         clean: firstPrepare && opts.clean,
         outdir,
@@ -722,7 +759,8 @@ export function createAppDevController(
       }
       return {
         ...page,
-        protectedInputs: sourceInputs,
+        protectedInputs: inputs,
+        sources,
         preparedStyles: place,
         stylesAdopted: outsideStyles.takeAdopted() || isMoved,
       };
@@ -755,12 +793,15 @@ export function createAppDevController(
           prepared?.drop(path);
           stylesheetGraph.delete(path);
           failedStylesheets.delete(path);
+          removeStyle(relative(root, path));
         }
       }
       if (pipeline.length > 0) return { pipeline, hrefs: [], recovered: false };
 
       const { logLevel } = opts;
-      const postcss = prepared ? await loadPostcss() : null;
+      // Most edits are scripts that no stylesheet reads.
+      const isNeeded = prepared !== null && (sources.length > 0 || outside.length > 0);
+      const postcss = isNeeded ? await loadPostcss() : null;
       const context = { root, postcss, logLevel, fallbackRequire };
       const outsideRecovered = outsideStyles.hasFailed(outside);
       if (outside.length > 0 && prepared) {
@@ -819,6 +860,8 @@ export function createAppDevController(
         if (outsideStyles.has(source)) continue;
         for (const name of prepared?.names(source) ?? []) if (isCssFile(name)) names.add(name);
       }
+      const paths = new Set(Array.from(names, (name) => relative(root, name)));
+      for (const path of copiedStyles) if (!paths.has(path)) removeStyle(path);
       copyStyles(Array.from(names, (name) => ({ name, contents: contentsOf(name) })));
     },
     publishBundleCss(outputs, sources) {

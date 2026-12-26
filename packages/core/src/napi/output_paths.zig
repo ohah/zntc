@@ -35,6 +35,7 @@ pub fn validateOutputPaths(env: c.napi_env, info: c.napi_callback_info) callconv
         disk.outdir = common.getStringArg(env, value, a) orelse return common.throwError(env, "invalid clean directory");
     }
     disk.protectAll(inputs) catch return common.throwError(env, "OutOfMemory");
+    disk.sources = paths(env, obj, "sources", a) orelse return common.throwError(env, "invalid source paths");
     for (outputs, roots) |file, root| disk.add(file, "", if (std.mem.eql(u8, root, "-")) null else root) catch |err|
         return common.throwError(env, @errorName(err));
     disk.validate() catch |err| return common.throwError(env, switch (err) {

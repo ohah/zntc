@@ -7,7 +7,7 @@
  * Watch/Serve는 JS 레이어에서 구현.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
 import { createServer, get } from 'node:http';
 import { createServer as createHttpsServer, get as getHttps } from 'node:https';
@@ -890,8 +890,9 @@ async function runAppBuild(opts, config, configEnv) {
       _configInputs: [
         ...(opts._configInputs ?? []),
         join(root, opts.entryHtml ?? 'index.html'),
-        ...(styles?.sourceInputs ?? []),
+        ...(styles?.inputs ?? []),
       ],
+      _sources: styles?.sources,
       entryHtml: opts.entryHtml ?? 'index.html',
       publicDir: web.resolvePublicDir(root, opts.publicDir),
       base: opts.base ?? opts.publicPath ?? '/',
@@ -961,6 +962,7 @@ async function runAppDev(opts, config, configEnv) {
   );
   const prepared = await appDev.prepare();
   opts._protectedInputs = prepared.protectedInputs;
+  opts._sources = prepared.sources;
   opts._preparedStyles = prepared.preparedStyles;
   opts.clean = false; // Only the initial prepare owns directory cleanup.
 
@@ -2220,65 +2222,6 @@ async function emitRestartAfter(opts, reason, beforeSpawn) {
 
 // ─── Serve 모드 ───
 
-/**
- * #3858 — raw root .css 의 diff 기반 reconcile. 이전 scan 결과와 비교해
- * **사라진 path** 만 outdir 에서 unlink. 이전 design (raw vs outdir set diff)
- * 은 outdir 의 bundler/sass/css-modules 가 emit 한 transient file (chunk.css,
- * Button.module.zntc.css 등) 을 stale 오판 → unlink 회귀 (/code-review max #4/#5).
- *
- * caller 가 closure 로 prevRawSet 보관 — 매 cycle current scan + diff:
- *   - removed = prev ∖ current → outdir 의 동일 rel path unlink
- *   - prev := current
- *
- * .scss/.sass 는 sass pipeline 이 별도 outdir 에 emit, raw root 의 .scss 자체
- * 삭제 시 sass 산출물도 dev_controller 가 cleanup. reconcile 은 plain raw .css
- * 만 cover (사용자가 직접 만든 .css 파일).
- *
- * cost: O(raw .css count) walk per rebuild — 일반적 small (dozens).
- */
-function createReconcileOutdirCss(rawRoot, outdir) {
-  let prevRawSet = new Set();
-
-  function scanRawCss() {
-    const set = new Set();
-    function walk(dir, relBase) {
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const e of entries) {
-        if (e.name === 'node_modules' || e.name === '.git') continue;
-        if (e.name.startsWith('.zntc-')) continue;
-        const rel = relBase ? `${relBase}/${e.name}` : e.name;
-        if (e.isDirectory()) walk(join(dir, e.name), rel);
-        else if (e.isFile() && e.name.endsWith('.css')) set.add(rel);
-      }
-    }
-    walk(rawRoot, '');
-    return set;
-  }
-
-  // 첫 호출 시 prev 를 현재 raw scan 으로 초기화 — 첫 reconcile cycle 에서
-  // 모든 outdir .css 가 stale 로 오판되는 것 회피.
-  prevRawSet = scanRawCss();
-
-  return function reconcile() {
-    const current = scanRawCss();
-    for (const rel of prevRawSet) {
-      if (current.has(rel)) continue;
-      const target = join(outdir, rel);
-      try {
-        unlinkSync(target);
-      } catch {
-        // best-effort — file 이 없거나 race
-      }
-    }
-    prevRawSet = current;
-  };
-}
-
 async function runServe(opts, config, { appDev = null } = {}) {
   const isBun = typeof globalThis.Bun !== 'undefined';
   // appDev 모드에서만 web 모듈 (HMR_MSG / APP_DEV_HMR_*_PATH / createHmrChannel /
@@ -2706,7 +2649,6 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // native watcher (TrackedFileSet 의 dir-watch) 가 처리하도록 root_dir 등록.
     // opts._appWatchRoot 는 runAppDev 가 stash 한 사용자 source code root (outdir
     // 아닌 진짜 src/ 컨테이너). 사용자 명시 watchFolders 가 있으면 union — 우선순위 유지.
-    let reconcileOutdir = null;
     if (opts._appWatchRoot) {
       const autoWatchRoot = resolve(opts._appWatchRoot);
       const existing = Array.isArray(watchBuildOpts.watchFolders)
@@ -2715,17 +2657,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
       if (!existing.includes(autoWatchRoot)) {
         watchBuildOpts.watchFolders = [...existing, autoWatchRoot];
       }
-      // issue #3858 — reconcileOutdir factory 생성 (closure 가 prev/current raw
-      // .css set 추적). onRebuild 마다 호출 — sass/.module/.chunk emit 영향 0.
-      if (opts.outdir) {
-        reconcileOutdir = createReconcileOutdirCss(autoWatchRoot, resolve(opts.outdir));
-      }
     }
     watchBuildOpts.onReady = async (event) => {
       try {
         if (adoptStyles(event)) {
           const prepared = await appDev.prepare([]);
           opts._protectedInputs = prepared.protectedInputs;
+          opts._sources = prepared.sources;
           opts._preparedStyles = prepared.preparedStyles;
           await watchAppEntry(prepared.entryPaths);
           return;
@@ -2771,12 +2709,6 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // PostCSS 를 전체 reprocess → "processed N" 회귀. drain 단일 처리로 통합.
           // graph 외 .css ADD case (#3858 핵심) 는 drain 의 fs.watch (recursive)
           // 가 신규 add event 받아 처리 — native 의 cssChanges 분기 redundant.
-          // issue #3858 — 매 rebuild 마다 outdir reconcile (raw root .css diff
-          // 후 사라진 path 만 outdir unlink). closure factory 의 prev/current
-          // diff 로 outdir 의 sass/.module/.chunk emit 영향 0.
-          if (event && event.success && reconcileOutdir) {
-            reconcileOutdir();
-          }
           // The full pipeline writes unprocessed styles first and publishes its own
           // result, so what the watcher sees in the meantime is not shown.
           let css = null;
@@ -3081,6 +3013,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // from outside, or plain CSS once there is a PostCSS config.
     async function followAppEntry(prepared) {
       opts._protectedInputs = prepared.protectedInputs;
+      opts._sources = prepared.sources;
       opts._preparedStyles = prepared.preparedStyles;
       const sameEntry = prepared.entryPaths.join('\0') === opts.entryPoints.join('\0');
       if (sameEntry && !prepared.stylesAdopted) return false;
@@ -3249,8 +3182,11 @@ async function runServe(opts, config, { appDev = null } = {}) {
       const realDir = realpathSync(dir);
       noteChanges = (paths) => {
         for (const path of paths) {
-          const name = relative(realDir, path);
-          if (name.split(sep)[0] !== '..' && !isAbsolute(name)) onAppFile(name);
+          // It names modules by their real path, and what it finds in the folder as we do.
+          const name = [realDir, dir]
+            .map((base) => relative(base, path))
+            .find((rest) => rest.split(sep)[0] !== '..' && !isAbsolute(rest));
+          if (name !== undefined) onAppFile(name);
         }
       };
       // Saved during the first build.
