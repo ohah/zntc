@@ -53,7 +53,7 @@ const CJS_RUNTIME_FIELDS = [_][]const u8{ "callback_parameter", "module_paramete
 const ESM_RUNTIME_FIELDS = [_][]const u8{ "factory_parameter", "result_parameter", "catch_parameter", "init_function", "factory_local" };
 
 const INTEROP_HELPER_FIELDS = [_][]const u8{ "create", "get_proto_of", "def_prop", "get_own_prop_names", "get_own_prop_desc", "has_own", "copy_props", "to_esm", "export_helper", "to_common_js" };
-const INTEROP_INTERNAL_FIELDS = [_][]const u8{ "copy_props_to", "copy_props_from", "copy_props_except", "copy_props_keys", "copy_props_index", "copy_props_key", "copy_props_closure_key", "to_esm_module", "to_esm_node_mode", "to_esm_target", "export_target", "export_all", "export_name", "to_common_js_module" };
+const INTEROP_INTERNAL_FIELDS = [_][]const u8{ "copy_props_to", "copy_props_from", "copy_props_desc", "copy_props_keys", "copy_props_index", "copy_props_key", "copy_props_closure_key", "to_esm_module", "to_esm_node_mode", "to_esm_target", "export_target", "export_all", "export_name", "to_common_js_module" };
 
 const HMR_RUNTIME_FIELDS = [_][]const u8{ "global", "modules", "hot_callbacks", "hot_data", "schedule", "reload", "resolve_refresh", "refresh_boundary", "refresh_timer", "enqueue_update", "make_hot", "original_commonjs", "original_esm", "apply_update" };
 
@@ -125,7 +125,7 @@ fn validRuntimeIdentityLayout(snapshot: module.RuntimeIdentitySnapshot, symbols_
         if (snapshot.interop_helpers) |x| x.to_common_js else null,
         if (snapshot.interop_internal) |x| x.copy_props_to else null,
         if (snapshot.interop_internal) |x| x.copy_props_from else null,
-        if (snapshot.interop_internal) |x| x.copy_props_except else null,
+        if (snapshot.interop_internal) |x| x.copy_props_desc else null,
         if (snapshot.interop_internal) |x| x.copy_props_keys else null,
         if (snapshot.interop_internal) |x| x.copy_props_index else null,
         if (snapshot.interop_internal) |x| x.copy_props_key else null,

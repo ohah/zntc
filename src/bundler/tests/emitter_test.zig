@@ -2926,7 +2926,7 @@ test "ESM interop runtime: every raw local uses its own exact internal name" {
     const interop_internal_names: runtime_names.EsmInteropRuntimeInternalNames = .{
         .copy_props_to = "localCopyTo",
         .copy_props_from = "localCopyFrom",
-        .copy_props_except = "localCopyDesc",
+        .copy_props_desc = "localCopyDesc",
         .copy_props_keys = "localKeys",
         .copy_props_index = "localIndex",
         .copy_props_key = "localKey",
@@ -2951,9 +2951,9 @@ test "ESM interop runtime: every raw local uses its own exact internal name" {
         "localCopyTo",    "localCopyFrom", "localCopyDesc",  "localKeys",         "localIndex",     "localKey",        "localClosureKey",
         "localEsmModule", "localNodeMode", "localEsmTarget", "localExportTarget", "localExportAll", "localExportName", "localCommonJsModule",
     };
-    const original_names = [_][]const u8{ "to", "from", "except", "keys", "i", "key", "k", "mod", "isNodeMode", "target", "all", "name" };
+    const original_names = [_][]const u8{ "to", "from", "desc", "keys", "i", "key", "k", "mod", "isNodeMode", "target", "all", "name" };
 
-    for (variants) |variant| {
+    for (variants) |variant| for ([_]bool{ false, true }) |leaves_out_name| {
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(std.testing.allocator);
         const helpers = runtime_names.defaultEsmInteropRuntimeNames(variant.minify);
@@ -2963,6 +2963,7 @@ test "ESM interop runtime: every raw local uses its own exact internal name" {
             variant.minify,
             variant.es5,
             variant.configurable,
+            leaves_out_name,
             helpers,
             interop_internal_names,
         );
@@ -2980,7 +2981,9 @@ test "ESM interop runtime: every raw local uses its own exact internal name" {
         );
         for (custom_names) |name| try std.testing.expect(containsJsIdentifier(output.items, name));
         for (original_names) |name| try std.testing.expect(!containsJsIdentifier(output.items, name));
-    }
+        try std.testing.expectEqual(leaves_out_name, std.mem.indexOf(u8, output.items, "localKey !== localCopyDesc") != null or
+            std.mem.indexOf(u8, output.items, "localKey!==localCopyDesc") != null);
+    };
 }
 
 fn containsJsIdentifier(source: []const u8, name: []const u8) bool {

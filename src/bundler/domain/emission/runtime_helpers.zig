@@ -253,7 +253,7 @@ pub fn emitBundleRuntimeHelpers(
                 try l.esmInteropRuntimeInternalNames()
             else
                 rt_names.EsmInteropRuntimeInternalNames{};
-            try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, helper_names, internal_names);
+            try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
         }
     }
     if (graph.interop_ast_provider) |provider| {
@@ -627,6 +627,14 @@ fn chunkContainsModule(ctx: *const anyopaque, target: ModuleIndex) bool {
 
 /// transformer 비트맵 외 경로의 helper (asset binary loader / `--keep-names` 옵션)
 /// preamble. emitBundleRuntimeHelpers / emitChunkRuntimeHelpers 양쪽 공용 (#1961 PR 1h).
+/// Whether a file copies the names of a CommonJS file onto its exports without `default`. An update of a
+/// development build can bring the first one.
+fn leavesOutName(graph: *const ModuleGraph, linker: ?*const Linker, options: anytype) bool {
+    if (options.dev_mode) return true;
+    if (linker) |l| return l.commonjs_names.count() > 0;
+    return @import("../linking/star_sources.zig").passesCommonJs(graph);
+}
+
 fn emitOptionPathHelpers(
     output: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -770,7 +778,7 @@ pub fn emitChunkRuntimeHelpers(
                 try l.esmInteropRuntimeInternalNames()
             else
                 rt_names.EsmInteropRuntimeInternalNames{};
-            try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, helper_names, internal_names);
+            try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
             interop_emitted.* = true;
         }
     } else if ((options.preserve_modules or reads_external_default or takesCommonJs(graph, chunk)) and needs_to_esm_runtime and graph.interop_ast_provider == null) {
@@ -790,7 +798,7 @@ pub fn emitChunkRuntimeHelpers(
             try l.esmInteropRuntimeInternalNames()
         else
             rt_names.EsmInteropRuntimeInternalNames{};
-        try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, helper_names, internal_names);
+        try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
         interop_emitted.* = true;
     }
     if (graph.interop_ast_provider) |provider| {

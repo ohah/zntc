@@ -2562,7 +2562,7 @@ test "linker: ESM interop raw locals recover by exact IDs and reject malformed r
     const expected = [_]struct { id: semantic_symbol.SymbolId, identity: []const u8, output_name: []const u8, kind: semantic_symbol.SymbolKind }{
         .{ .id = ids.copy_props_to, .identity = "copy_props.to", .output_name = names.copy_props_to, .kind = .parameter },
         .{ .id = ids.copy_props_from, .identity = "copy_props.from", .output_name = names.copy_props_from, .kind = .parameter },
-        .{ .id = ids.copy_props_except, .identity = "copy_props.except", .output_name = names.copy_props_except, .kind = .parameter },
+        .{ .id = ids.copy_props_desc, .identity = "copy_props.desc", .output_name = names.copy_props_desc, .kind = .parameter },
         .{ .id = ids.copy_props_keys, .identity = "copy_props.keys", .output_name = names.copy_props_keys, .kind = .variable_var },
         .{ .id = ids.copy_props_index, .identity = "copy_props.index", .output_name = names.copy_props_index, .kind = .variable_var },
         .{ .id = ids.copy_props_key, .identity = "copy_props.key", .output_name = names.copy_props_key, .kind = .variable_var },
@@ -2590,7 +2590,7 @@ test "linker: ESM interop raw locals recover by exact IDs and reject malformed r
     module.esm_interop_runtime_internal_symbols = .{
         .copy_props_to = @fromBackingInt(@intCast(999_999)),
         .copy_props_from = @fromBackingInt(@intCast(999_999)),
-        .copy_props_except = @fromBackingInt(@intCast(999_999)),
+        .copy_props_desc = @fromBackingInt(@intCast(999_999)),
         .copy_props_keys = @fromBackingInt(@intCast(999_999)),
         .copy_props_index = @fromBackingInt(@intCast(999_999)),
         .copy_props_key = @fromBackingInt(@intCast(999_999)),
@@ -2770,7 +2770,7 @@ fn expectEsmInteropRuntimeInternalNames(linker: *Linker, module_index: ModuleInd
     const values = .{
         .{ ids.copy_props_to, names.copy_props_to, "to" },
         .{ ids.copy_props_from, names.copy_props_from, "from" },
-        .{ ids.copy_props_except, names.copy_props_except, "except" },
+        .{ ids.copy_props_desc, names.copy_props_desc, "desc" },
         .{ ids.copy_props_keys, names.copy_props_keys, "keys" },
         .{ ids.copy_props_index, names.copy_props_index, "i" },
         .{ ids.copy_props_key, names.copy_props_key, "key" },

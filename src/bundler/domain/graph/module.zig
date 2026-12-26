@@ -81,7 +81,7 @@ pub const EsmInteropRuntimeHelperSymbolIds = struct {
 pub const EsmInteropRuntimeInternalSymbolIds = struct {
     copy_props_to: SemanticSymbolId,
     copy_props_from: SemanticSymbolId,
-    copy_props_except: SemanticSymbolId,
+    copy_props_desc: SemanticSymbolId,
     copy_props_keys: SemanticSymbolId,
     copy_props_index: SemanticSymbolId,
     copy_props_key: SemanticSymbolId,
@@ -106,7 +106,7 @@ pub const EsmInteropInternalRow = struct {
 pub const ESM_INTEROP_INTERNAL_ROWS = [_]EsmInteropInternalRow{
     .{ .identity = "copy_props.to", .kind = .parameter },
     .{ .identity = "copy_props.from", .kind = .parameter },
-    .{ .identity = "copy_props.except", .kind = .parameter },
+    .{ .identity = "copy_props.desc", .kind = .parameter },
     .{ .identity = "copy_props.keys", .kind = .variable_var },
     .{ .identity = "copy_props.index", .kind = .variable_var },
     .{ .identity = "copy_props.key", .kind = .variable_var },

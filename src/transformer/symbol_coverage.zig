@@ -1052,7 +1052,7 @@ fn exactDetachedOutputSymbolShape(symbol: *const Symbol) bool {
         .esm_interop_runtime_internal_local => switch (symbol.kind) {
             .parameter => std.mem.eql(u8, symbol.synthetic_name, "copy_props.to") or
                 std.mem.eql(u8, symbol.synthetic_name, "copy_props.from") or
-                std.mem.eql(u8, symbol.synthetic_name, "copy_props.except") or
+                std.mem.eql(u8, symbol.synthetic_name, "copy_props.desc") or
                 std.mem.eql(u8, symbol.synthetic_name, "copy_props.closure_key") or
                 std.mem.eql(u8, symbol.synthetic_name, "to_esm.module") or
                 std.mem.eql(u8, symbol.synthetic_name, "to_esm.node_mode") or

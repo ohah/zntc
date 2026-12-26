@@ -67,7 +67,10 @@ pub fn interopId(flavor: InteropFlavor) []const u8 {
 /// This does not make it a live root; consumers activate the provider later.
 pub fn interopSource(allocator: std.mem.Allocator, flavor: InteropFlavor, options: SourceOptions) ![]const u8 {
     const id = interopId(flavor);
-    return buildSource(allocator, findModule(id[ID_PREFIX.len..]).?, options);
+    const source = try buildSource(allocator, findModule(id[ID_PREFIX.len..]).?, options);
+    if (!options.leaves_out_name) return source;
+    defer allocator.free(source);
+    return rt.leavingOutName(allocator, source);
 }
 
 /// Helper 정의 변형. plain/min 은 필수, es5/configurable 은 해당 helper 가 그 variant

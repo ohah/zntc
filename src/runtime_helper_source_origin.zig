@@ -6,6 +6,8 @@ pub const SourceOptions = struct {
     configurable_exports: bool = false,
     /// The output may have more than one file.
     several_files: bool = false,
+    /// A file copies the names of a CommonJS file without its `default`.
+    leaves_out_name: bool = false,
 };
 pub const Catalog = enum { public_field, to_property_key, keep_names, super_get, super_set, wrap_regex, readiness_all, suspension_invoke, native_async_module, tdz, pm_default, pm_module, generator };
 pub const Variant = enum { plain, min, es5, es5_min, configurable, configurable_min, several_files, several_files_min };

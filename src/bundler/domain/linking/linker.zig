@@ -3346,7 +3346,7 @@ pub const Linker = struct {
         return .{
             .copy_props_to = self.esmInteropInternalName(owner_index, ids.copy_props_to) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_from = self.esmInteropInternalName(owner_index, ids.copy_props_from) orelse return error.EsmInteropRuntimeInternalNameMissing,
-            .copy_props_except = self.esmInteropInternalName(owner_index, ids.copy_props_except) orelse return error.EsmInteropRuntimeInternalNameMissing,
+            .copy_props_desc = self.esmInteropInternalName(owner_index, ids.copy_props_desc) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_keys = self.esmInteropInternalName(owner_index, ids.copy_props_keys) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_index = self.esmInteropInternalName(owner_index, ids.copy_props_index) orelse return error.EsmInteropRuntimeInternalNameMissing,
             .copy_props_key = self.esmInteropInternalName(owner_index, ids.copy_props_key) orelse return error.EsmInteropRuntimeInternalNameMissing,
@@ -3639,7 +3639,7 @@ pub const Linker = struct {
         return .{
             .copy_props_to = ids[0] orelse unreachable,
             .copy_props_from = ids[1] orelse unreachable,
-            .copy_props_except = ids[2] orelse unreachable,
+            .copy_props_desc = ids[2] orelse unreachable,
             .copy_props_keys = ids[3] orelse unreachable,
             .copy_props_index = ids[4] orelse unreachable,
             .copy_props_key = ids[5] orelse unreachable,
@@ -3662,7 +3662,7 @@ pub const Linker = struct {
         const values = .{
             .{ ids.copy_props_to, names.copy_props_to },
             .{ ids.copy_props_from, names.copy_props_from },
-            .{ ids.copy_props_except, names.copy_props_except },
+            .{ ids.copy_props_desc, names.copy_props_desc },
             .{ ids.copy_props_keys, names.copy_props_keys },
             .{ ids.copy_props_index, names.copy_props_index },
             .{ ids.copy_props_key, names.copy_props_key },

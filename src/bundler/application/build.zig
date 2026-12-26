@@ -1903,6 +1903,7 @@ pub fn Build(comptime Host: type) type {
                         .minify = self.options.minify_whitespace,
                         .es5 = self.options.unsupported.arrow,
                         .configurable_exports = self.options.configurable_exports,
+                        .leaves_out_name = @import("../domain/linking/star_sources.zig").passesCommonJs(graph),
                     });
                 }
 
@@ -1919,6 +1920,7 @@ pub fn Build(comptime Host: type) type {
                             .minify = self.options.minify_whitespace,
                             .es5 = self.options.unsupported.arrow,
                             .configurable_exports = self.options.configurable_exports,
+                            .leaves_out_name = @import("../domain/linking/star_sources.zig").passesCommonJs(graph),
                         });
                         break;
                     }

@@ -186,7 +186,7 @@ test "semantic_codec: merged namespace member owner IDs survive cache round-trip
         });
     }
     const esm_interop_internal_names = [_][]const u8{
-        "copy_props.to",    "copy_props.from",     "copy_props.except",      "copy_props.keys",
+        "copy_props.to",    "copy_props.from",     "copy_props.desc",        "copy_props.keys",
         "copy_props.index", "copy_props.key",      "copy_props.closure_key", "to_esm.module",
         "to_esm.node_mode", "to_esm.target",       "export.target",          "export.all",
         "export.name",      "to_common_js.module",

@@ -285,7 +285,7 @@ const Converter = struct {
         }
         const def_prop = names.get(.def_prop);
         if (needs_to_esm) {
-            try rt.appendToEsmRuntimeWithInternalNames(&out, self.a, minify, self.options.es5, false, names, .{});
+            try rt.appendToEsmRuntimeWithInternalNames(&out, self.a, minify, self.options.es5, false, false, names, .{});
         } else if (has_object) {
             try out.print(self.a, "var {s}{s}Object.defineProperty;\n", .{ def_prop, equals });
         }

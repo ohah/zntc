@@ -12,6 +12,22 @@ pub const Source = union(enum) {
     commonjs: *const Module,
 };
 
+/// Whether a file has `export *` of a CommonJS file.
+pub fn passesCommonJs(graph: *const @import("../graph/graph.zig").ModuleGraph) bool {
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| {
+        if (module.wrap_kind == .cjs) continue;
+        for (module.export_bindings) |binding| {
+            if (binding.kind != .re_export_star) continue;
+            const index = binding.import_record_index orelse continue;
+            if (index >= module.import_records.len) continue;
+            const source = graph.getModule(module.import_records[index].resolved) orelse continue;
+            if (source.wrap_kind == .cjs) return true;
+        }
+    }
+    return false;
+}
+
 /// The ES modules whose namespace gets names of CommonJS files while the program runs.
 pub fn passing(a: std.mem.Allocator, graph: *const @import("../graph/graph.zig").ModuleGraph) !std.AutoHashMapUnmanaged(ModuleIndex, void) {
     var found: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;
