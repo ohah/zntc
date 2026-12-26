@@ -46,6 +46,22 @@ fn matchDefineKey(text: []const u8, key: []const u8) bool {
     return false;
 }
 
+/// Whether `text` starts with the first name of a key or of a global root. The text of a member
+/// expression can be long, and hardly any of them is a define.
+fn startsLikeDefine(text: []const u8, defines: []const DefineEntry) bool {
+    if (text.len == 0) return true;
+    for (defines) |entry| {
+        if (entry.key.len == 0) return true;
+        if (entry.key[0] != text[0]) continue;
+        const end = std.mem.indexOfScalar(u8, entry.key, '.') orelse entry.key.len;
+        if (std.mem.startsWith(u8, text, entry.key[0..end])) return true;
+    }
+    for (GLOBAL_ROOT_PREFIXES) |pfx| {
+        if (pfx[0] == text[0] and std.mem.startsWith(u8, text, pfx[0 .. pfx.len - 1])) return true;
+    }
+    return false;
+}
+
 fn getDefineCandidateText(ast: *const Ast, node: Node) ?[]const u8 {
     return switch (node.tag) {
         .identifier_reference,
@@ -61,6 +77,7 @@ fn getDefineCandidateText(ast: *const Ast, node: Node) ?[]const u8 {
 /// normalization and first-match behavior.
 pub fn matchedDefineValue(ast: *const Ast, node: Node, defines: []const DefineEntry) ?[]const u8 {
     const raw_text = getDefineCandidateText(ast, node) orelse return null;
+    if (!startsLikeDefine(raw_text, defines)) return null;
 
     var norm_buf: [DEFINE_KEY_NORM_BUF]u8 = undefined;
     const text = if (std.mem.indexOfScalar(u8, raw_text, '?') != null)

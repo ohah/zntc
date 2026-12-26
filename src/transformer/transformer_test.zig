@@ -41,6 +41,40 @@ test "define matching preserves the first matching entry" {
     );
 }
 
+test "a define matches its key, behind a global root and with optional links, and no longer text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const defines = [_]transformer_mod.DefineEntry{
+        .{ .key = "process.env.NODE_ENV", .value = "\"production\"" },
+        .{ .key = "DEV", .value = "false" },
+    };
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "process.env.NODE_ENV", "\"production\"" },
+        .{ "process?.env?.NODE_ENV", "\"production\"" },
+        .{ "globalThis.process.env.NODE_ENV", "\"production\"" },
+        .{ "globalThis?.process?.env.NODE_ENV", "\"production\"" },
+        .{ "window.DEV", "false" },
+        .{ "self.DEV", "false" },
+        .{ "DEV", "false" },
+        .{ "DEVICE", null },
+        .{ "process.env", null },
+        .{ "process.env.NODE_ENVIRONMENT", null },
+        .{ "windows.DEV", null },
+        .{ "my.process.env.NODE_ENV", null },
+        .{ "D", null },
+    };
+    for (cases) |case| {
+        var ast = Ast.init(arena.allocator(), case[0]);
+        const node: Node = .{
+            .tag = .static_member_expression,
+            .span = .{ .start = 0, .end = @intCast(case[0].len) },
+            .data = .{ .extra = 0 },
+        };
+        const value = @import("transformer/define.zig").matchedDefineValue(&ast, node, &defines);
+        if (case[1]) |expected| try std.testing.expectEqualStrings(expected, value.?) else try std.testing.expectEqual(null, value);
+    }
+}
+
 test "define-use census ignores static import and export names" {
     const Case = struct {
         source: []const u8,

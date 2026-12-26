@@ -13023,10 +13023,12 @@ fn canKeepPrepassSemanticGraphPrepared(
     const native_classes_preserve_type_import_elision =
         canRetainTypeOnlyImportsWithNativeClasses(ast, options);
     for (ast.nodes.items, 0..) |node, raw_node_idx| {
-        const tag_name = @tagName(node.tag);
         const is_flow_enum_tag = node.tag == .flow_enum_declaration or node.tag == .flow_enum_member;
         const is_flow_component_wrapper = node.tag == .flow_component_wrapper;
-        if (std.mem.startsWith(u8, tag_name, "flow_") and
+        const is_flow_tag = switch (node.tag) {
+            inline else => |tag| comptime std.mem.startsWith(u8, @tagName(tag), "flow_"),
+        };
+        if (is_flow_tag and
             !is_flow_enum_tag and !is_flow_component_wrapper and
             !isTypeErasureTag(node.tag)) return false;
         if (isTypeErasureTag(node.tag)) {
