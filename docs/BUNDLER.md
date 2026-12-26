@@ -558,6 +558,7 @@ pub const ModuleStmtInfos = struct {
 - **객체/배열/템플릿/콤마**: 원소 모두 순수 (computed key 도 key+value 둘 다). 배열 spread 는 iterator 를 돌리므로 배열·문자열 리터럴만
 - **멤버 읽기**(객체 spread 포함): 객체와 computed key 가 순수하면 순수. getter 는 무시한다. esbuild · Rolldown · Rspack 은 쓰지 않는 `x.y` 도 남긴다
 - **타입 표기**: `as`, `satisfies`, `!`, Flow cast 는 안쪽 표현식과 같다
+- **낮춘 모양**: ES5 로 낮춘 템플릿(`"a".concat(b)`)과 computed key 객체(`(_a = {}, __publicField(_a, key, value), _a)`)는 원래 모양과 같다
 - **`@__PURE__` 호출**: 인자가 순수하면 순수. 표시는 호출에 대한 것이고, 인자는 그 전에 평가된다
 - **Builtin pure constructor** (unresolved global 컨텍스트만):
   - `Set/Map/WeakSet/WeakMap`: `new` 전용, 인자는 무인자/null/undefined/ArrayExpression 만 (iterator protocol side-effect 회피)
@@ -622,6 +623,10 @@ pub const CjsExportFact = struct {
 ```
 
 증명 가능한 패턴만 fact 로 등록되고, dynamic property (`exports[k]`) / runtime branch (`if (cond) exports.foo = ...`) / getter side-effect 는 제외돼 보수적으로 보존된다.
+
+### Runtime helper
+
+변환이 부르는 helper(`__classCallCheck`, `__async` 등)는 살아 있는 문장이 부를 때만 남는다. Bundler 가 직접 이름을 쓰는 helper(`__esm`, `__toESM`, `__export` 등)는 AST 에 읽는 곳이 없으므로 import 가 있으면 남긴다. 구분은 `runtime_helper_modules.zig` 의 `only_called_in_tree` 이다.
 
 ### `this` 로 넘어가는 이름공간 (`export_reads_this.zig`)
 

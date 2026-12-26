@@ -1127,6 +1127,10 @@ pub fn keyName(self: anytype, key: ast_mod.NodeIndex, object_literal: bool) std.
             else => null,
         };
         if (canonical) |text| return try self.ast.addString(text);
+        if (es_helpers.wellKnownSymbol(self, literal)) |symbol| {
+            var text: [32]u8 = undefined;
+            return try self.ast.addString(std.fmt.bufPrint(&text, "[Symbol.{s}]", .{symbol}) catch unreachable);
+        }
         if (node.tag == .numeric_literal or node.tag == .bigint_literal) return null;
     }
     const text = try self.ast.staticKeyName(self.allocator, key) orelse return null;
@@ -1406,9 +1410,7 @@ pub fn captureRuntimeKey(self: anytype, key_expr: ast_mod.NodeIndex, span: @impo
     // Object-literal key evaluation performs ToPropertyKey before evaluating
     // the value. Store that primitive in the temp so both the later property
     // write and inferred function name reuse the same conversion result.
-    self.runtime_helpers.to_property_key = true;
-    const to_property_key = try es_helpers.makeRuntimeHelperRef(self, "__toPropertyKey");
-    const converted_key = try es_helpers.makeCallExpr(self, to_property_key, &.{key_expr}, span);
+    const converted_key = try es_helpers.makePropertyKeyValue(self, key_expr, span);
     const assign = try self.ast.addNode(.{
         .tag = .assignment_expression,
         .span = span,
@@ -1620,7 +1622,11 @@ pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexe
     }
     self.runtime_helpers.keep_names = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__name");
-    return es_helpers.makeCallExpr(self, callee, &.{ value, string }, span);
+    const call = try es_helpers.makeCallExpr(self, callee, &.{ value, string }, span);
+    // Around a value, the call can go with it. As a statement it names a variable or the class
+    // that a static block belongs to.
+    if (out.tag != .identifier_reference and out.tag != .this_expression) self.ast.extra_data.items[self.ast.getNode(call).data.extra + 3] |= ast_mod.CallFlags.is_pure;
+    return call;
 }
 
 /// Restore the anonymous constructor's inferred name before its static

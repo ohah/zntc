@@ -307,6 +307,8 @@ fn isCallOrNewPure(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
         return allArgsPure(ast, ast.readExtra(extra, 1), ast.readExtra(extra, 2), unresolved_globals, depth);
     }
 
+    if (node.tag == .call_expression and isTemplateText(ast, node, unresolved_globals, depth)) return true;
+
     // (2) 빌트인 화이트리스트 — unresolved_globals 컨텍스트 + identifier_reference callee
     const globals = unresolved_globals orelse return false;
     if (!ast.hasExtra(node.data.extra, 2)) return false;
@@ -349,6 +351,37 @@ fn isCallOrNewPure(ast: *const Ast, node: Node, unresolved_globals: ?*const Glob
 /// evaluated before. Those of the call itself are for the caller to look at.
 pub fn isMarkedCallRemovable(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet) bool {
     return isMarkedCall(ast, node, unresolved_globals, 0);
+}
+
+/// `"a".concat(b, "c")` is what `a${b}c` becomes for ES5, and as pure as that.
+fn isTemplateText(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
+    if (depth >= max_depth) return false;
+    switch (node.tag) {
+        .string_literal => return true,
+        .parenthesized_expression => return isTemplateText(ast, ast.getNode(node.data.unary.operand), unresolved_globals, depth + 1),
+        .binary_expression => {
+            const left = node.data.binary.left;
+            return node.data.binary.flags == @backingInt(Token.Kind.plus) and !left.isNone() and
+                isTemplateText(ast, ast.getNode(left), unresolved_globals, depth + 1) and
+                isExprPureDepth(ast, node.data.binary.right, unresolved_globals, depth + 1);
+        },
+        .call_expression => {},
+        else => return false,
+    }
+    const extra = node.data.extra;
+    if (!ast.hasExtra(extra, 3)) return false;
+    const callee_idx = ast.readExtraNode(extra, 0);
+    if (callee_idx.isNone()) return false;
+    const callee = ast.getNode(callee_idx);
+    if (callee.tag != .static_member_expression or !ast.hasExtra(callee.data.extra, 2) or ast.readExtra(callee.data.extra, 2) != 0) return false;
+    const text = ast.readExtraNode(callee.data.extra, 0);
+    const method = ast.readExtraNode(callee.data.extra, 1);
+    if (text.isNone() or method.isNone() or !std.mem.eql(u8, ast.getText(ast.getNode(method).span), "concat")) return false;
+    var args = ast.iterateExtraList(.{ .start = ast.readExtra(extra, 1), .len = ast.readExtra(extra, 2) });
+    // The text of an object comes from its "toString", which can be written right here.
+    while (args.next()) |arg| if (!arg.isNone() and ast.getNode(arg).tag == .object_expression) return false;
+    return isTemplateText(ast, ast.getNode(text), unresolved_globals, depth + 1) and
+        allArgsPure(ast, ast.readExtra(extra, 1), ast.readExtra(extra, 2), unresolved_globals, depth);
 }
 
 fn isMarkedCall(ast: *const Ast, node: Node, unresolved_globals: ?*const GlobalRefSet, depth: u32) bool {
@@ -818,6 +851,9 @@ fn isLocalBindingUpdate(ast: *const Ast, init_idx: NodeIndex, unresolved_globals
             const operator = item.data.binary.flags;
             // The transformer writes a plain `=` as 0.
             if ((operator != 0 and operator != @backingInt(Token.Kind.eq)) or assignmentHasSideEffects(ast, item, globals)) return false;
+        } else if (item.tag == .call_expression and ast.hasExtra(item.data.extra, 3) and ast.readExtra(item.data.extra, 3) & CallFlags.defines_own != 0) {
+            // The object is made right here, and only its reader needs the property.
+            if (!allArgsPure(ast, ast.readExtra(item.data.extra, 1), ast.readExtra(item.data.extra, 2), globals, 0)) return false;
         } else if (!isExprPureDepth(ast, idx, globals, 0)) return false;
     }
     return true;

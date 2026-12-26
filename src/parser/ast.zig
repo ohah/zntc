@@ -2155,6 +2155,10 @@ pub const CallFlags = struct {
     /// 검사하는 postfix 루프가 같은 new 에 대해 623 을 또 보고하지 않도록 하는 데 쓴다 (#4048).
     /// parse-time 전용; codegen/transformer 는 미사용.
     pub const callee_optional_chain: u32 = 0x08;
+    /// transformer 전용: 바로 앞에서 만든 객체에 자기 속성 하나를 정의하는 호출
+    /// (`(_a = {}, __publicField(_a, key, value), _a)`). 그 객체를 아무도 읽지 않으면 필요 없다.
+    /// `is_pure` 와 달리 이 호출만 따로 지울 수는 없다.
+    pub const defines_own: u32 = 0x10;
 };
 
 /// static_member_expression / computed_member_expression / private_field_expression의 flags (D082).

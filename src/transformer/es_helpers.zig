@@ -1522,8 +1522,26 @@ pub fn isPlainPrimitive(self: anytype, index: NodeIndex) bool {
         .logical_expression => isPlainPrimitive(self, node.data.binary.left) and isPlainPrimitive(self, node.data.binary.right),
         .conditional_expression => isPlainPrimitive(self, node.data.ternary.b) and isPlainPrimitive(self, node.data.ternary.c),
         .identifier_reference => if (fixedSymbol(self, index)) |symbol| symbol.const_kind != .none else false,
+        .static_member_expression => wellKnownSymbol(self, index) != null,
         else => false,
     };
+}
+
+/// `Symbol.iterator` and the others that every engine with symbols has. Returns "iterator".
+pub fn wellKnownSymbol(self: anytype, index: NodeIndex) ?[]const u8 {
+    const node = self.ast.getNode(index);
+    if (node.tag != .static_member_expression or self.readU32(node.data.extra, 2) != 0) return null;
+    const object = self.readNodeIdx(node.data.extra, 0);
+    const property = self.readNodeIdx(node.data.extra, 1);
+    if (object.isNone() or property.isNone() or !isSimpleIdentifier(self, object) or self.getSymbolIdAt(object) != null or
+        !std.mem.eql(u8, self.ast.getText(self.ast.getNode(object).span), "Symbol")) return null;
+    const name = self.ast.getText(self.ast.getNode(property).span);
+    for ([_][]const u8{
+        "asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match",       "matchAll",
+        "replace",       "search",      "species",            "split",    "toPrimitive", "toStringTag",
+        "unscopables",
+    }) |known| if (std.mem.eql(u8, name, known)) return known;
+    return null;
 }
 
 /// Whether reading the value has no effect and always gives the same.

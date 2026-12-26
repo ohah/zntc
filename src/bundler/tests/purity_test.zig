@@ -1436,3 +1436,23 @@ test "what a class extends is as pure as anywhere else" {
         try std.testing.expectEqual(case.pure, purity.isExprPure(&ctx.ast, initOfDecl(&ctx, 0), &ctx.analyzer.unresolved_references));
     }
 }
+
+test "a template that became a call is as pure as the template" {
+    const cases = [_]struct { source: []const u8, pure: bool }{
+        .{ .source = "const t='a'.concat(b);", .pure = true },
+        .{ .source = "const t=''.concat(b,'c').concat(d);", .pure = true },
+        .{ .source = "const t=('a'+b).concat(c);", .pure = true },
+        .{ .source = "const t='a'.concat(f());", .pure = false },
+        .{ .source = "const t='a'.concat(...f());", .pure = false },
+        .{ .source = "const t='a'.concat({toString(){f()}});", .pure = false },
+        .{ .source = "const t='a'.other(b);", .pure = false },
+        .{ .source = "const t=a.concat(b);", .pure = false },
+        .{ .source = "const t=(a+'b').concat(c);", .pure = false },
+        .{ .source = "const t='a'?.concat(b);", .pure = false },
+    };
+    for (cases) |case| {
+        var ctx = try setup(std.testing.allocator, case.source);
+        defer ctx.deinit();
+        try std.testing.expectEqual(case.pure, purity.isExprPure(&ctx.ast, initOfDecl(&ctx, 0), &ctx.analyzer.unresolved_references));
+    }
+}

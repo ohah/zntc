@@ -357,6 +357,7 @@ pub fn ES2015Computed(comptime Transformer: type) type {
             self.runtime_helpers.public_field = true;
             const callee = try es_helpers.makeRuntimeHelperRef(self, "__publicField");
             const call = try es_helpers.makeCallExpr(self, callee, &.{ object, key, value }, span);
+            self.ast.extra_data.items[self.ast.getNode(call).data.extra + 3] = ast_mod.CallFlags.defines_own;
             try @import("computed_object_helper_authority.zig").record(self, call, callee, .{ object, key, value }, capture);
             return call;
         }

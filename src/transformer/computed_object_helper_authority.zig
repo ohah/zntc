@@ -125,7 +125,7 @@ fn validate(self: anytype, sem: *const module.ModuleSemanticData, root: NodeInde
         if (call.tag != .call_expression or call.data.extra > self.ast.extra_data.items.len or
             self.ast.extra_data.items.len - call.data.extra < 4) return false;
         const start = self.ast.readExtra(call.data.extra, 1);
-        if (self.ast.readExtra(call.data.extra, 2) != 3 or self.ast.readExtra(call.data.extra, 3) != 0 or
+        if (self.ast.readExtra(call.data.extra, 2) != 3 or self.ast.readExtra(call.data.extra, 3) != ast_mod.CallFlags.defines_own or
             start > self.ast.extra_data.items.len or self.ast.extra_data.items.len - start < 3) return false;
     }
     const nodes = try walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
@@ -159,7 +159,8 @@ fn validate(self: anytype, sem: *const module.ModuleSemanticData, root: NodeInde
         if (call.tag != .call_expression or call.data.extra > self.ast.extra_data.items.len or self.ast.extra_data.items.len - call.data.extra < 4) return false;
         if (self.ast.getNode(application.callee).tag != .identifier_reference or
             self.ast.readExtraNode(call.data.extra, 0) != application.callee or
-            self.ast.readExtra(call.data.extra, 2) != 3 or self.ast.readExtra(call.data.extra, 3) != 0) return false;
+            self.ast.readExtra(call.data.extra, 2) != 3 or
+            self.ast.readExtra(call.data.extra, 3) != ast_mod.CallFlags.defines_own) return false;
         const args_start = self.ast.readExtra(call.data.extra, 1);
         if (args_start > self.ast.extra_data.items.len or self.ast.extra_data.items.len - args_start < 3) return false;
         for (application.args, 0..) |arg, i| {

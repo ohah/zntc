@@ -519,7 +519,7 @@ pub const TreeShaker = struct {
                     m.side_effects_user_defined = false;
                 };
                 // What such a helper does while loading, it does for the code that calls it.
-                if (isReadHelper(m)) m.side_effects = false;
+                if (self.isOnlyCalledInTree(m)) m.side_effects = false;
                 if (!m.side_effects) continue;
                 if (m.side_effects_user_defined) continue;
                 if (self.entry_set.isSet(i)) continue;
@@ -2802,6 +2802,15 @@ pub const TreeShaker = struct {
         return semantic.symbols.items[sid].reference_count == 0;
     }
 
+    /// Whether a file needs this helper only while one of its live statements calls it.
+    fn isOnlyCalledInTree(self: *const TreeShaker, helper: *const Module) bool {
+        if (!runtime_helper_modules.isOnlyCalledInTree(helper.path)) return false;
+        // Files of `--preserve-modules` in CommonJS are generators of their own, written after this.
+        const writer_calls = self.graph.pm_generator_demanded and
+            std.mem.eql(u8, helper.path, @import("../emission/runtime/pm_generator_builtin.zig").id);
+        return !writer_calls;
+    }
+
     /// A helper of which every use is a read in the tree.
     fn isReadHelper(module: *const Module) bool {
         const helper = module.runtime_helper_source orelse return false;
@@ -2828,10 +2837,10 @@ pub const TreeShaker = struct {
             const target_module = self.graph.getModule(rec.resolved) orelse continue;
 
             if (live_mod_idx) |idx| {
-                // Transformer 가 graph parse 단계에서 inject 한 runtime helper import 는
-                // source semantic binding이 없으므로 captured-ID liveness가 보수적으로 live를
-                // 돌려야 한다. Helper 주입 자체가 필요성을 증명하므로 여기서도 명시적으로 유지.
-                const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and !isReadHelper(target_module);
+                // Bundler 가 직접 이름을 쓰는 runtime helper 는 AST 에 읽는 곳이 없으므로 항상 유지한다.
+                // Transformer 만 부르는 helper 는 다른 import 처럼 살아 있는 문장이 부를 때만 필요하다.
+                const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and
+                    !self.isOnlyCalledInTree(target_module);
                 if (!is_runtime_helper and !self.isImportBindingLive(idx, ib)) continue;
             } else if (self.isUnusedHelper(m, ib)) continue;
 

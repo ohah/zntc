@@ -91,6 +91,8 @@ const HelperModule = struct {
     helpers: []const []const u8,
     /// helper 정의 string 의 variant 모음.
     body: BodyVariants,
+    /// Whether only calls in the tree need it. The writer of bundles names other helpers, too.
+    only_called_in_tree: bool = false,
     /// Base exports imported before the initial parse, using their literal template names.
     dependencies: []const []const u8 = &.{},
     /// The template chooses dependency locals explicitly, independently of its exports.
@@ -101,11 +103,13 @@ const MODULES = [_]HelperModule{
     // ES2015+ 다운레벨링 (transformer 가 emit)
     .{
         .short = "generator",
+        .only_called_in_tree = true,
         .helpers = &.{"__generator"},
         .body = .{ .plain = rt.GENERATOR_RUNTIME, .min = rt.GENERATOR_RUNTIME_MIN },
     },
     .{
         .short = "async",
+        .only_called_in_tree = true,
         .helpers = &.{"__async"},
         .body = .{
             .plain = rt.ASYNC_RUNTIME,
@@ -116,17 +120,20 @@ const MODULES = [_]HelperModule{
     },
     .{
         .short = "await",
+        .only_called_in_tree = true,
         .helpers = &.{"__await"},
         .body = .{ .plain = rt.AWAIT_RUNTIME, .min = rt.AWAIT_RUNTIME_MIN },
     },
     .{
         .short = "async-values",
+        .only_called_in_tree = true,
         .dependencies = &.{"__values"},
         .helpers = &.{"__asyncValues"},
         .body = .{ .plain = rt.ASYNC_VALUES_RUNTIME, .min = rt.ASYNC_VALUES_RUNTIME_MIN },
     },
     .{
         .short = "async-generator",
+        .only_called_in_tree = true,
         .dependencies = &.{"__await"},
         .helpers = &.{"__asyncGenerator"},
         .body = .{ .plain = rt.ASYNC_GENERATOR_RUNTIME, .min = rt.ASYNC_GENERATOR_RUNTIME_MIN },
@@ -135,6 +142,7 @@ const MODULES = [_]HelperModule{
         // async generator 안 `yield* X` 위임 (#4628 · #4700). __await 에 의존한다 —
         // 최초 parse 전에 dependency import를 포함해 참조 identity를 부여한다.
         .short = "yield-star",
+        .only_called_in_tree = true,
         .dependencies = &.{"__await"},
         .helpers = &.{"__yieldStar"},
         .body = .{
@@ -144,31 +152,37 @@ const MODULES = [_]HelperModule{
     },
     .{
         .short = "public-field",
+        .only_called_in_tree = true,
         .helpers = &.{"__publicField"},
         .body = .{ .plain = rt.PUBLIC_FIELD_RUNTIME, .min = rt.PUBLIC_FIELD_RUNTIME_MIN },
     },
     .{
         .short = "to-property-key",
+        .only_called_in_tree = true,
         .helpers = &.{"__toPropertyKey"},
         .body = .{ .plain = rt.TO_PROPERTY_KEY_RUNTIME, .min = rt.TO_PROPERTY_KEY_RUNTIME_MIN },
     },
     .{
         .short = "pow",
+        .only_called_in_tree = true,
         .helpers = &.{"__pow"},
         .body = .{ .plain = rt.POW_RUNTIME, .min = rt.POW_RUNTIME_MIN },
     },
     .{
         .short = "values",
+        .only_called_in_tree = true,
         .helpers = &.{"__values"},
         .body = .{ .plain = rt.VALUES_RUNTIME, .min = rt.VALUES_RUNTIME_MIN },
     },
     .{
         .short = "extends",
+        .only_called_in_tree = true,
         .helpers = &.{"__extends"},
         .body = .{ .plain = rt.EXTENDS_RUNTIME, .min = rt.EXTENDS_RUNTIME_MIN },
     },
     .{
         .short = "class-call-check",
+        .only_called_in_tree = true,
         .helpers = &.{"__classCallCheck"},
         .body = .{ .plain = rt.CLASS_CALL_CHECK_RUNTIME, .min = rt.CLASS_CALL_CHECK_RUNTIME_MIN },
     },
@@ -198,36 +212,43 @@ const MODULES = [_]HelperModule{
     },
     .{
         .short = "spread-props",
+        .only_called_in_tree = true,
         .helpers = &.{"__spreadProps"},
         .body = .{ .plain = rt.SPREAD_PROPS_RUNTIME, .min = rt.SPREAD_PROPS_RUNTIME_MIN },
     },
     .{
         .short = "spread-values",
+        .only_called_in_tree = true,
         .helpers = &.{"__spreadValues"},
         .body = .{ .plain = rt.SPREAD_VALUES_RUNTIME, .min = rt.SPREAD_VALUES_RUNTIME_MIN },
     },
     .{
         .short = "class-define-property",
+        .only_called_in_tree = true,
         .helpers = &.{"__classDefineProperty"},
         .body = .{ .plain = rt.CLASS_DEFINE_PROPERTY_RUNTIME, .min = rt.CLASS_DEFINE_PROPERTY_RUNTIME_MIN },
     },
     .{
         .short = "class-methods",
+        .only_called_in_tree = true,
         .helpers = &.{"__classMethods"},
         .body = .{ .plain = rt.CLASS_METHODS_RUNTIME, .min = rt.CLASS_METHODS_RUNTIME_MIN },
     },
     .{
         .short = "call-super",
+        .only_called_in_tree = true,
         .helpers = &.{"__callSuper"},
         .body = .{ .plain = rt.CALL_SUPER_RUNTIME, .min = rt.CALL_SUPER_RUNTIME_MIN },
     },
     .{
         .short = "super-get",
+        .only_called_in_tree = true,
         .helpers = &.{"__superGet"},
         .body = .{ .plain = rt.SUPER_GET_RUNTIME, .min = rt.SUPER_GET_RUNTIME_MIN },
     },
     .{
         .short = "super-set",
+        .only_called_in_tree = true,
         .helpers = &.{"__superSet"},
         .body = .{ .plain = rt.SUPER_SET_RUNTIME, .min = rt.SUPER_SET_RUNTIME_MIN },
     },
@@ -248,6 +269,7 @@ const MODULES = [_]HelperModule{
     },
     .{
         .short = "tdz",
+        .only_called_in_tree = true,
         .helpers = &.{"__tdz"},
         .body = .{
             .plain = rt.TDZ_RUNTIME,
@@ -258,16 +280,19 @@ const MODULES = [_]HelperModule{
     },
     .{
         .short = "read",
+        .only_called_in_tree = true,
         .helpers = &.{"__read"},
         .body = .{ .plain = rt.READ_RUNTIME, .min = rt.READ_RUNTIME_MIN },
     },
     .{
         .short = "rest",
+        .only_called_in_tree = true,
         .helpers = &.{"__rest"},
         .body = .{ .plain = rt.REST_RUNTIME, .min = rt.REST_RUNTIME_MIN },
     },
     .{
         .short = "tagged-template",
+        .only_called_in_tree = true,
         .helpers = &.{"__taggedTemplateLiteral"},
         .body = .{ .plain = rt.TAGGED_TEMPLATE_RUNTIME, .min = rt.TAGGED_TEMPLATE_RUNTIME_MIN },
     },
@@ -275,11 +300,13 @@ const MODULES = [_]HelperModule{
     // Decorator (TypeScript experimental — `experimentalDecorators`)
     .{
         .short = "decorator",
+        .only_called_in_tree = true,
         .helpers = &.{ "__decorateClass", "__decorateParam", "__defProp2" },
         .body = .{ .plain = rt.DECORATOR_RUNTIME, .min = rt.DECORATOR_RUNTIME_MIN },
     },
     .{
         .short = "metadata",
+        .only_called_in_tree = true,
         .helpers = &.{"__metadata"},
         .body = .{ .plain = rt.METADATA_RUNTIME, .min = rt.METADATA_RUNTIME_MIN },
     },
@@ -287,6 +314,7 @@ const MODULES = [_]HelperModule{
     // TC39 Stage 3 decorator (TypeScript 5.0+)
     .{
         .short = "es-decorator",
+        .only_called_in_tree = true,
         .helpers = &.{ "__esDecorate", "__runInitializers", "__setFunctionName", "__propKey" },
         .body = .{ .plain = rt.ES_DECORATOR_RUNTIME, .min = rt.ES_DECORATOR_RUNTIME_MIN },
     },
@@ -367,12 +395,14 @@ const MODULES = [_]HelperModule{
     // 모듈 내 closure-internal (export 불필요, tree-shake 단순화 위해 미노출).
     .{
         .short = "spread-array",
+        .only_called_in_tree = true,
         .helpers = &.{"__toConsumableArray"},
         .body = .{ .plain = rt.SPREAD_ARRAY_RUNTIME, .min = rt.SPREAD_ARRAY_RUNTIME_MIN },
     },
 
     .{
         .short = "native-setter",
+        .only_called_in_tree = true,
         .helpers = &.{"__nativeSetter"},
         .body = .{ .plain = rt.NATIVE_SETTER_RUNTIME, .min = rt.NATIVE_SETTER_RUNTIME_MIN },
     },
@@ -380,11 +410,13 @@ const MODULES = [_]HelperModule{
     // --keep-names + binary loader
     .{
         .short = "keep-names",
+        .only_called_in_tree = true,
         .helpers = &.{"__name"},
         .body = .{ .plain = rt.KEEP_NAMES_RUNTIME, .min = rt.KEEP_NAMES_RUNTIME_MIN },
     },
     .{
         .short = "named-property",
+        .only_called_in_tree = true,
         .helpers = &.{"__namedProperty"},
         .body = .{ .plain = rt.NAMED_PROPERTY_MODULE, .min = rt.NAMED_PROPERTY_MODULE_MIN },
     },
@@ -397,21 +429,25 @@ const MODULES = [_]HelperModule{
     // ES2022 private field/method downlevel
     .{
         .short = "class-private-method-init",
+        .only_called_in_tree = true,
         .helpers = &.{"__classPrivateMethodInit"},
         .body = .{ .plain = rt.PRIVATE_METHOD_INIT_RUNTIME, .min = rt.PRIVATE_METHOD_INIT_RUNTIME_MIN },
     },
     .{
         .short = "class-private-method-get",
+        .only_called_in_tree = true,
         .helpers = &.{"__classPrivateMethodGet"},
         .body = .{ .plain = rt.PRIVATE_METHOD_GET_RUNTIME, .min = rt.PRIVATE_METHOD_GET_RUNTIME_MIN },
     },
     .{
         .short = "class-private-field-set",
+        .only_called_in_tree = true,
         .helpers = &.{"__classPrivateFieldSet"},
         .body = .{ .plain = rt.PRIVATE_FIELD_SET_RUNTIME, .min = rt.PRIVATE_FIELD_SET_RUNTIME_MIN },
     },
     .{
         .short = "class-static-private-field",
+        .only_called_in_tree = true,
         .helpers = &.{
             "__classCheckPrivateStaticAccess",
             "__classCheckPrivateStaticFieldDescriptor",
@@ -424,6 +460,7 @@ const MODULES = [_]HelperModule{
     // ES2025 explicit resource management (`using` / `await using`)
     .{
         .short = "using",
+        .only_called_in_tree = true,
         .helpers = &.{ "__using", "__callDispose" },
         .body = .{
             .plain = rt.USING_RUNTIME,
@@ -436,6 +473,7 @@ const MODULES = [_]HelperModule{
     // RegExp named capture group downlevel — Hermes/ES5 호환.
     .{
         .short = "wrap-regex",
+        .only_called_in_tree = true,
         .helpers = &.{"__wrapRegExp"},
         .body = .{ .plain = rt.WRAP_REGEXP_RUNTIME, .min = rt.WRAP_REGEXP_RUNTIME_MIN },
     },
@@ -521,6 +559,13 @@ pub fn sanitizeId(allocator: std.mem.Allocator, id: []const u8) ![]const u8 {
 /// internal ID 인지 검사.
 pub fn isVirtualId(id: []const u8) bool {
     return std.mem.startsWith(u8, id, ID_PREFIX);
+}
+
+/// Whether a file needs this helper only while one of its live statements calls it.
+pub fn isOnlyCalledInTree(id: []const u8) bool {
+    if (!isVirtualId(id)) return false;
+    const module = findModule(id[ID_PREFIX.len..]) orelse return false;
+    return module.only_called_in_tree;
 }
 
 /// builtin runtime helper plugin 을 생성. graph 가 plugin slice 에 prepend.
