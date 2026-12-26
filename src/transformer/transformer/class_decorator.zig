@@ -172,6 +172,22 @@ fn appendStaticStatements(
         try out.insert(self.allocator, capture_position, capture);
 }
 
+/// `(_a = key(), class {…})`. JavaScript names a class after what it is assigned to only when it
+/// stands there directly, so a class without a name gets the inferred one here.
+fn classBehindKeys(self: *Transformer, source_idx: NodeIndex, span: Span, keys: *std.ArrayListUnmanaged(NodeIndex), class: NodeIndex) Error!NodeIndex {
+    const names = @import("../parameter_environment.zig");
+    const output = self.ast.getNode(class);
+    var value = class;
+    if (output.tag == .class_expression and self.readNodeIdx(output.data.extra, ast_mod.ClassExtra.name).isNone()) {
+        if (names.takeAnonymousClassName(self, source_idx)) |name| {
+            if (name.end > name.start and !try names.definesStaticName(self, source_idx)) value = try names.nameValue(self, class, name, span);
+        }
+    }
+    try keys.append(self.allocator, value);
+    const seq = try self.ast.addListNode(.sequence_expression, span, try self.ast.addNodeList(keys.items));
+    return self.ast.addNode(.{ .tag = .parenthesized_expression, .span = span, .data = .{ .unary = .{ .operand = seq, .flags = 0 } } });
+}
+
 /// useDefineForClassFields=false / experimentalDecorators 처리.
 /// 멤버를 개별 분류하여 instance field를 constructor로 이동하고,
 /// experimental decorator를 __decorateClass 호출로 변환한다.
@@ -184,10 +200,7 @@ pub fn visitClassWithAssignSemantics(self: *Transformer, source_idx: NodeIndex, 
     defer key_assigns.deinit(self.allocator);
     const result = try visitClassWithAssignSemanticsInner(self, source_idx, node, &key_assigns);
     if (key_assigns.items.len == 0 or result.isNone()) return result;
-    try key_assigns.append(self.allocator, result);
-    const list = try self.ast.addNodeList(key_assigns.items);
-    const seq = try self.ast.addListNode(.sequence_expression, node.span, list);
-    return self.ast.addNode(.{ .tag = .parenthesized_expression, .span = node.span, .data = .{ .unary = .{ .operand = seq, .flags = 0 } } });
+    return classBehindKeys(self, source_idx, node.span, &key_assigns, result);
 }
 
 fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex, node: Node, key_assigns: *std.ArrayListUnmanaged(NodeIndex)) Error!NodeIndex {
@@ -1422,10 +1435,7 @@ pub fn lowerClassWithPrehoistedKeys(
     const result = try lower(self, source_idx, .{ .tag = node.tag, .span = node.span, .data = .{ .extra = new_extra } });
 
     if (key_assigns.items.len == 0 or result.isNone()) return result;
-    try key_assigns.append(self.allocator, result);
-    const list = try self.ast.addNodeList(key_assigns.items);
-    const seq = try self.ast.addListNode(.sequence_expression, node.span, list);
-    return self.ast.addNode(.{ .tag = .parenthesized_expression, .span = node.span, .data = .{ .unary = .{ .operand = seq, .flags = 0 } } });
+    return classBehindKeys(self, source_idx, node.span, &key_assigns, result);
 }
 
 test "#4819 class computed-key read retains its producer handle after lookup loss" {

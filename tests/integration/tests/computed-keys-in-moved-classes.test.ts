@@ -19,6 +19,11 @@ const members = [
 ];
 const places: Record<string, (made: string) => string> = {
   statement: (made) => `report(${made});`,
+  // 키가 앞에 놓여도 클래스는 대입되는 이름을 받는다.
+  assignment: (made) => `let Named; Named = ${made}; report(Named);`,
+  'object property': (made) => `report({ inObject: ${made} }.inObject);`,
+  'computed property': (made) => `report({ ['in' + n]: ${made} }.in1);`,
+  'destructuring default': (made) => `const { inPattern = ${made} } = {}; report(inPattern);`,
   'static block': (made) => `class K { static { report(${made}); } }`,
   'static block of a class expression': (made) =>
     `const K = class { static { report(${made}); } };`,
@@ -32,7 +37,7 @@ const places: Record<string, (made: string) => string> = {
 };
 const lines = [
   'const n = 1, mixin = (B) => class extends B {}, holder = { Base: class { b = 4; } };',
-  'const report = (C) => { const one = new C(); console.log(JSON.stringify([typeof one.a1, Object.keys(one).join(), C.s1, one instanceof Map])); };',
+  'const report = (C) => { const one = new C(); console.log(JSON.stringify([typeof one.a1, Object.keys(one).join(), C.s1, one instanceof Map, C.name])); };',
 ];
 for (const place of Object.values(places))
   for (const base of bases)
