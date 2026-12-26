@@ -496,12 +496,14 @@ test "#4819 downleveled class accessors keep exact this and arguments capture sy
 }
 
 test "#4819 class field arrows share their exact constructor capture binding" {
+    // Source, reads and writes of `_this`. Behind super() it is read without checks, and fields that
+    // follow each other are defined by one call.
     const cases = .{
         .{ "class C{field=()=>this.x;constructor(){this.x=2;this.body=()=>this.x}} new C().field();", @as(u32, 2), @as(u32, 0) },
         .{ "class C{field=()=>this.x;constructor(x=2){this.x=x}} new C().field();", @as(u32, 1), @as(u32, 0) },
         .{ "class C{field=()=>this.x;x=2} new C().field();", @as(u32, 1), @as(u32, 0) },
-        .{ "class B{} class C extends B{field=()=>this.x;constructor(){super();this.x=2;this.body=()=>this.x}} new C().field();", @as(u32, 8), @as(u32, 1) },
-        .{ "class B{} class C extends B{field=()=>this.x;x=2} new C().field();", @as(u32, 4), @as(u32, 0) },
+        .{ "class B{} class C extends B{field=()=>this.x;constructor(){super();this.x=2;this.body=()=>this.x}} new C().field();", @as(u32, 6), @as(u32, 1) },
+        .{ "class B{} class C extends B{field=()=>this.x;x=2} new C().field();", @as(u32, 3), @as(u32, 0) },
         .{ "const C=class{field=()=>this.x;constructor(){this.x=2;this.body=()=>this.x}}; new C().field();", @as(u32, 2), @as(u32, 0) },
     };
     inline for (cases) |case| {
