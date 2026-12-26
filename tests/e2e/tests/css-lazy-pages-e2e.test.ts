@@ -75,7 +75,8 @@ const bundle = (...args: string[]) =>
     '--splitting',
     '--format=esm',
     '--platform=browser',
-    '--outdir', 'dist',
+    '--outdir',
+    'dist',
     ...args,
   ]);
 

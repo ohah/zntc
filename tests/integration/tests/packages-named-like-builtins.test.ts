@@ -16,8 +16,7 @@ describe('packages named like modules of Node', () => {
       'node_modules/events/package.json': '{ "main": "./events.js" }',
       'node_modules/events/events.js': "exports.from = 'package';",
       'node_modules/buffer/package.json': '{ "main": "./index.js" }',
-      'node_modules/buffer/index.js':
-        "exports.from = 'package'; exports.max = 'package';",
+      'node_modules/buffer/index.js': "exports.from = 'package'; exports.max = 'package';",
       'main.cjs': `console.log(require('events/').from, require('events/events.js').from, require('buffer/').max,
         typeof require('events').once, typeof require('fs/promises').readFile, typeof require('path/posix').join);`,
       'main.mjs': `import { from } from 'events/events.js'; import * as buffer from 'buffer/index.js'; import { max } from 'buffer/';
