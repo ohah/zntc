@@ -273,8 +273,9 @@ pub const ResolveCache = struct {
         return switch (kind) {
             .require => switch (platform) {
                 .node => &.{ c.require, c.node, c.default },
-                .browser => &.{ c.require, c.browser, c.default },
-                .neutral => &.{ c.require, c.default },
+                // `module` as for `import`: two conditions would bring a package in twice.
+                .browser => &.{ c.require, c.browser, c.module, c.default },
+                .neutral => &.{ c.require, c.module, c.default },
                 // Metro: `unstable_conditionNames: ["react-native"]` + 리졸버가
                 // importer 시점에 `require` / `default` 를 자동 추가
                 // (`references/metro/packages/metro-resolver/src/utils/matchSubpathFromExportsLike.js`).

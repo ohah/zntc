@@ -654,11 +654,16 @@ react-native   : "react-native" → "browser" → "main"
 
 기본값:
 
-```
-"import" → "module" → "browser" → "default"
-```
+| 플랫폼         | `import` / `import()`                 | `require()`                            |
+| -------------- | ------------------------------------- | -------------------------------------- |
+| `browser`      | `browser` `import` `module` `default` | `require` `browser` `module` `default` |
+| `node`         | `node` `import` `module` `default`    | `require` `node` `default`             |
+| `neutral`      | `import` `module` `default`           | `require` `module` `default`           |
+| `react-native` | `react-native` `import` `default`     | `react-native` `require` `default`     |
 
-코드: `src/bundler/domain/dependency/resolver.zig` `conditions` 기본값. `--conditions=source,...` 로 추가 condition 만 받고, `module` 등 기본값을 자동 제거하지 않는다 (esbuild 의 "커스텀 조건 시 module 자동 제거" 함정 회피 — `DECISIONS.md` D064).
+표의 순서는 뜻이 없다. 패키지의 `exports` 에 먼저 적힌 조건이 이긴다. `browser` 와 `neutral` 에서는 `module` 이 양쪽에 있으므로, `module` 이 있는 패키지는 `import` 와 `require()` 가 같은 파일을 가져와 한 벌만 들어간다. 이때 `require('x')` 는 ES 모듈의 namespace 를 주므로 기본값은 `require('x').default` 에 있다.
+
+코드: `src/bundler/domain/dependency/resolve_cache.zig` `baseConditionsFor`. `--conditions=source,...` 로 추가 condition 만 받고, `module` 등 기본값을 자동 제거하지 않는다 (esbuild 의 "커스텀 조건 시 module 자동 제거" 함정 회피 — `DECISIONS.md` D064).
 
 ### platform=node 에서도 ESM 우선 — esbuild 와 차이
 

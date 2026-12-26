@@ -344,6 +344,15 @@
       "reason": "Its CommonJS file for browsers has no version."
     },
     {
+      "packages": ["mitt", "tslib"],
+      "kinds": ["require"],
+      "mode": {
+        "platform": "browser"
+      },
+      "message": "default is",
+      "reason": "Bundlers take the module condition for require() too, and that gives a namespace."
+    },
+    {
       "packages": ["styled-components"],
       "kinds": ["static", "dynamic"],
       "message": "default is function",

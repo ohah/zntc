@@ -396,8 +396,10 @@
 - **비교**: esbuild(3개 맵, 커스텀 조건 시 `module` 자동 제거 함정) vs webpack(기본값 없이 전체 대체, DX 나쁨) vs SWC(exports 미흡, main/module/browser 필드 중심) vs Rolldown/oxc_resolver(kind별 인스턴스, 조건 고정)
 - **이유**: resolver 생성 시 조건 세트를 고정하면 resolve 호출마다 분기 없음(성능). ESM/CJS/CSS 각각 다른 조건 필요한 건 스펙상 사실. Zig에서도 구조체 3~4개로 자연스럽게 구현.
 - **설계**:
-  - `resolver_import`: `["import", "module", "browser"(플랫폼별), "default"]`
-  - `resolver_require`: `["require", "node"(플랫폼별), "default"]`
+  - `resolver_import`: `["import", "module", "browser"|"node"(플랫폼별), "default"]`
+  - `resolver_require`: `browser`/`neutral` 은 `["require", "module", "browser"(플랫폼별), "default"]`, `node` 는 `["require", "node", "default"]`
+  - `react_native` 는 양쪽 모두 `module` 없이 `react-native` 와 `import`/`require` 만 (Metro 와 같게)
+  - **`require()` 에도 `module` 을 넣은 이유 (현행화 2026-12-26)**: 같은 패키지를 한쪽은 `import`, 다른 쪽은 `require()` 로 가져오면 조건이 다를 때 ES 모듈 파일과 CommonJS 파일이 둘 다 들어간다. 크기가 두 배가 되고, 상태를 가진 패키지는 둘로 갈라진다(`instanceof`·Context·전역 저장소가 서로 모름). `module` 은 번들러만 읽는 조건이라 `import` 와 `require()` 를 한 파일로 모으는 용도다. 대신 이런 패키지의 `require('x')` 는 `module.exports` 가 아니라 ES 모듈의 namespace(`{ __esModule: true, default, … }`)를 준다. esbuild·Rolldown·Rspack 도 같다
   - `resolver_css`: prefer_relative=true
   - 커스텀 조건은 추가 방식 (Rollup처럼), `module` 절대 자동 제거 안 함
   - TS 확장자 매핑: `.js`→`[.js, .ts, .tsx]` (Rolldown 방식)
