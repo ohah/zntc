@@ -289,6 +289,9 @@ pub fn remove(allocator: std.mem.Allocator, modules: []const *const Module, resu
         try search.visit(try values.definitionOf(result.exports_object.?.name.of(result.code.?)));
     }
 
+    // The names and the getters above are parts of this code, also for the modules that follow.
+    var replaced: std.ArrayList([]const u8) = try .initCapacity(arena.allocator(), results.len);
+    defer for (replaced.items) |code| allocator.free(code);
     var edits: TextEdits = .{};
     defer edits.deinit(allocator);
     for (results) |*result| {
@@ -297,11 +300,14 @@ pub fn remove(allocator: std.mem.Allocator, modules: []const *const Module, resu
         const name = object.name.of(code);
         const unread = search.unread.contains(name);
         const definition = if (unread) "" else try values.definitionOf(name);
-        if (unread or definition.ptr != object.definition.of(code).ptr)
+        if (unread or definition.ptr != object.definition.of(code).ptr) {
             try rewriteObject(allocator, result, &edits, if (unread) "" else object.declaration.of(code), definition);
+            replaced.appendAssumeCapacity(code);
+        }
     }
 }
 
+/// The old code of the module belongs to the caller afterwards.
 fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *TextEdits, declaration: []const u8, definition: []const u8) !void {
     const code = result.code.?;
     const object = result.exports_object.?;
@@ -327,7 +333,6 @@ fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *
         result.mappings = try allocator.realloc(kept, count);
         allocator.free(mappings);
     }
-    allocator.free(code);
     result.code = rewritten;
     result.exports_object = null;
 }
@@ -364,4 +369,36 @@ test "two modules that only pass on each other's name" {
         .{ "a", "$x(a,{x:()=>b.x});" },
         .{ "b", "$x(b,{x:()=>a.x});" },
     }, "a", "$x(a,{x:()=>a.x});");
+}
+
+test "a new definition takes the values from modules that have new code already" {
+    const allocator = std.testing.allocator;
+    const texts = [_]struct { name: []const u8, definition: []const u8, body: []const u8, expected: []const u8 }{
+        // Nobody but the getter of b reads a, and a loses its object before b is written.
+        .{ .name = "a", .definition = "$x(a,{x:()=>one,\"y-z\":()=>(init_a(),two)});\n", .body = "one=1;", .expected = "one=1;" },
+        .{ .name = "b", .definition = "$x(b,{x:()=>a.x,y:()=>a[\"y-z\"],own:()=>three});\n", .body = "three=3;", .expected = "var b={};\n$x(b,{x:()=>one,y:()=>(init_a(),two),own:()=>three});\nthree=3;" },
+        .{ .name = "c", .definition = "$x(c,{x:()=>b.x,y:()=>b.y});\n", .body = "", .expected = "var c={};\n$x(c,{x:()=>one,y:()=>(init_a(),two)});\n" },
+        .{ .name = "d", .definition = "$x(d,{x:()=>c.x});\n", .body = "call(b,c);", .expected = "call(b,c);" },
+        .{ .name = "e", .definition = "$x(e,{own:()=>c.y,x:()=>b.own});\n", .body = "call(e);", .expected = "var e={};\n$x(e,{own:()=>(init_a(),two),x:()=>three});\ncall(e);" },
+    };
+    var modules: [texts.len]Module = undefined;
+    var list: [texts.len]*const Module = undefined;
+    var results: [texts.len]CompiledModule = @splat(.{});
+    defer for (results) |result| result.deinit(allocator);
+    for (texts, &modules, &list, &results, 0..) |text, *module, *item, *result, index| {
+        module.* = .init(@fromBackingInt(@intCast(index)), text.name);
+        item.* = module;
+        const declaration = try std.fmt.allocPrint(allocator, "var {s}={{}};\n", .{text.name});
+        defer allocator.free(declaration);
+        result.code = try std.mem.concat(allocator, u8, &.{ declaration, text.definition, text.body });
+        const start: u32 = @intCast(declaration.len);
+        result.exports_object = .{
+            .declaration = .{ .end = start },
+            .definition = .{ .start = start, .end = start + @as(u32, @intCast(text.definition.len)) },
+            .name = .{ .start = 4, .end = 5 },
+        };
+        result.mappings = try allocator.dupe(Mapping, &.{});
+    }
+    try remove(allocator, &list, &results, "");
+    for (texts, results) |text, result| try std.testing.expectEqualStrings(text.expected, result.code.?);
 }
