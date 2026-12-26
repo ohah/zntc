@@ -649,6 +649,8 @@ pub const Transformer = struct {
     /// The head variables of loops that became functions, by symbol. Loops next to each other
     /// share the `var`, and with it the symbol.
     loop_head_bindings: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(NodeIndex)) = .empty,
+    /// The parameter of the `catch` around a `var` of the same name, by the binding of the `var`.
+    caught_variables: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty,
     loop_annex_b_setters: std.AutoHashMapUnmanaged(u32, struct { binding: NodeIndex, value: NodeIndex, symbol: SymbolId, owner: ScopeId }) = .empty,
     generator_function_storage_changed: bool = false,
     generator_function_storage_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty,

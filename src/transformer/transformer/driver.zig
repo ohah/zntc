@@ -130,6 +130,7 @@ fn lowerProgram(self: anytype) Error!NodeIndex {
     try @import("../parameter_environment.zig").collectClassInferredNames(self);
     try @import("../native_parameter_cells.zig").normalize(self);
     try @import("../loop_state.zig").normalize(self);
+    try @import("../catch_variables.zig").collect(self);
 
     // 파서의 마지막 노드가 루트 (program). parser_node_count - 1.
     const root_idx: NodeIndex = @fromBackingInt(@intCast(self.parser_node_count - 1));

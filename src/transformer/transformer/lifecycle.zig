@@ -250,6 +250,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     var loop_heads = self.loop_head_bindings.valueIterator();
     while (loop_heads.next()) |bindings| bindings.deinit(self.allocator);
     self.loop_head_bindings.deinit(self.allocator);
+    self.caught_variables.deinit(self.allocator);
     self.loop_annex_b_setters.deinit(self.allocator);
     self.generator_function_storage_scopes.deinit(self.allocator);
     self.generator_function_statement_value_nodes.deinit(self.allocator);

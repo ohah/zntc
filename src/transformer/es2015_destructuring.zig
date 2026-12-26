@@ -1245,7 +1245,8 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             }
             if (node.tag == .binding_identifier) {
                 const initialized_rhs = if (comptime @hasDecl(Transformer, "moduleBindingInitialized")) try self.moduleBindingInitialized(binding, rhs) else rhs;
-                const target = try makeTrackedBindingWriteRefAt(self, binding, node.data.string_ref, span);
+                const variable = @import("catch_variables.zig").written(self, binding);
+                const target = try makeTrackedBindingWriteRefAt(self, variable, self.ast.getNode(variable).data.string_ref, span);
                 if (self.semantic_edit_enabled) {
                     const editor = &self.semantic_editor.?;
                     const row = (editor.referenceForNode(target) catch |err| switch (err) {

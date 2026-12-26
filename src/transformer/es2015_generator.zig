@@ -1156,8 +1156,11 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             var node = self.ast.getNode(binding);
             switch (node.tag) {
                 .binding_identifier => {
-                    const ref = try self.makeIdentifierRefWithSymbol(node.data.string_ref, binding);
-                    try self.trackUserWriteFromBinding(ref, binding, scope);
+                    const variable = @import("catch_variables.zig").written(self, binding);
+                    const renamed = if (variable == binding) null else self.tableRenameOf(variable);
+                    const name = if (renamed) |selected| try self.ast.addString(selected) else node.data.string_ref;
+                    const ref = try self.makeIdentifierRefWithSymbol(name, variable);
+                    try self.trackUserWriteFromBinding(ref, variable, scope);
                     return ref;
                 },
                 .array_pattern, .object_pattern => {
@@ -2831,7 +2834,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         /// `var` 선언만 리네임되고 좌변만 원래 이름으로 남아 `ReferenceError`.
         /// 구조분해 패턴은 여기서 재구성하지 않는다. 선언/catch 준비 단계의 공통
         /// pattern builder가 단순 대입 AST를 완성하고 수집기는 suspension만 스케줄한다.
-        fn bindingToAssignTarget(self: *Transformer, binding: NodeIndex) Transformer.Error!NodeIndex {
+        fn bindingToAssignTarget(self: *Transformer, declared: NodeIndex) Transformer.Error!NodeIndex {
+            const binding = @import("catch_variables.zig").written(self, declared);
             if (binding.isNone()) return binding;
             const node = self.ast.getNode(binding);
             if (node.tag != .binding_identifier) return binding;
