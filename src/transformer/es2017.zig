@@ -633,6 +633,7 @@ pub fn ES2017(comptime Transformer: type) type {
             self.ast.extra_data.items[self.ast.getNode(gen_func).data.extra + 2] = @backingInt(gen_body);
             try self.bindGeneratedFunctionTemps(source_scope, gen_scope, gen_body, body_temps.items, node.span);
             try self.moveGeneratedFunctionBodyBindings(source_scope, gen_scope, gen_body);
+            try @import("transformer/semantic_edit.zig").moveAnnexBStorage(self, source_scope, gen_scope);
             try @import("async_parameter_var_cells.zig").moveBodyReferences(self, source_owner, gen_func, gen_body);
 
             const parameter_temp_start = self.temp_var_counter;
@@ -764,6 +765,7 @@ pub fn ES2017(comptime Transformer: type) type {
             self.ast.extra_data.items[self.ast.getNode(gen_func).data.extra + 2] = @backingInt(hoisted_body);
             try self.bindGeneratedFunctionTemps(source_scope, gen_scope, hoisted_body, body_temps.items, node.span);
             try self.moveGeneratedFunctionBodyBindings(source_scope, gen_scope, hoisted_body);
+            try @import("transformer/semantic_edit.zig").moveAnnexBStorage(self, source_scope, gen_scope);
             try @import("async_parameter_var_cells.zig").moveBodyReferences(self, source_owner, gen_func, hoisted_body);
             const async_call = try es_helpers.buildAsyncHelperCall(self, gen_func, node.span);
 

@@ -1295,6 +1295,8 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             await_driver: bool,
         ) Transformer.Error!LoopClosureResult {
             const is_generator = delegates_yield or await_driver;
+            // The call stands in its final place at once, unless a state machine takes it apart later.
+            const is_placed = !is_generator or (delegates_yield and !self.options.unsupported.generator);
             std.debug.assert(lexical_bindings.len == lexical_names.len);
             std.debug.assert(hoist_bindings.len == hoist_vars.len);
             // --- _loop 함수명 생성 ---
@@ -1452,7 +1454,10 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 try @import("class_strict_context.zig").moveSourceReferences(self, transformed_body, call_scope, call_scope, function_scope);
                 transformed_body = try lowerExtractedNativeAnnexB(self, transformed_body, call_scope, function_scope);
                 self.ast.extra_data.items[func_extra + 2] = @backingInt(transformed_body);
-            }
+            } else if (!self.options.unsupported.generator) if (generator_function_scope) |function_scope| {
+                transformed_body = try lowerExtractedNativeAnnexB(self, transformed_body, call_scope, function_scope);
+                self.ast.extra_data.items[func_extra + 2] = @backingInt(transformed_body);
+            };
 
             // The body temps were allocated before this extracted function
             // had an AST owner or ScopeId. Bind them now, after the exact
@@ -1523,12 +1528,12 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             // before its argument/helper reads are born, rather than letting
             // final binding introduce a new scope around existing rows.
             const call_block = try self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });
-            const callsite_scope = if (!is_generator and self.semantic_edit_enabled)
+            const callsite_scope = if (is_placed and self.semantic_edit_enabled)
                 try self.addGeneratedScope(call_scope, call_block, .block)
             else
                 call_scope;
 
-            const control_block = if (needs_ret_var and !is_generator and !await_driver and self.semantic_edit_enabled)
+            const control_block = if (needs_ret_var and is_placed and self.semantic_edit_enabled)
                 try self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(&.{}) } })
             else
                 NodeIndex.none;
@@ -1561,7 +1566,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     loop_ref_scope = self.current_scope;
                 }
                 try self.addSyntheticRefInScope(loop_ref, symbol, loop_ref_scope, .{ .read = true });
-                if (is_generator) try self.trackGeneratorStateReference(loop_ref, symbol, loop_ref_scope, .{ .read = true });
+                if (!is_placed) try self.trackGeneratorStateReference(loop_ref, symbol, loop_ref_scope, .{ .read = true });
             } else {
                 try self.addSyntheticRefInScope(loop_ref, null, loop_ref_scope, .{ .read = true });
             }

@@ -2716,6 +2716,27 @@ pub fn moveGeneratedFunctionBodyBindings(self: *Transformer, source_scope: Scope
     try reparentLiveSourceScopes(self, source_scope, function_scope, &nested_scopes);
 }
 
+/// A block function in a loop body that became a function has no declaration left. The variable
+/// that it sets, and the function that sets it, belong to the function that has the loop now.
+pub fn moveAnnexBStorage(self: *Transformer, source_scope: ScopeId, function_scope: ScopeId) Transformer.Error!void {
+    // A state machine keeps its variables outside of the function that runs its steps.
+    if (!self.semantic_edit_enabled or self.options.unsupported.generator) return;
+    var bindings = self.generator_annex_b_var_bindings.iterator();
+    while (bindings.next()) |entry| {
+        if ((try editorFor(self)).symbols.items[entry.key_ptr.*].scope_id != source_scope) continue;
+        try relocateOutputSymbolAs(self, entry.key_ptr.*, function_scope, entry.value_ptr.*);
+        try self.generator_function_storage_scopes.put(self.allocator, @backingInt(function_scope), {});
+    }
+    var setters = self.loop_annex_b_setters.valueIterator();
+    while (setters.next()) |setter| {
+        if (setter.owner != source_scope) continue;
+        try relocateOutputSymbolAs(self, @backingInt(setter.symbol), function_scope, setter.binding);
+        const value_scope = self.outputOwnedScope(setter.value) orelse std.debug.panic("Annex B setter has no function scope", .{});
+        try reparentGeneratedScope(self, value_scope, function_scope);
+        setter.owner = function_scope;
+    }
+}
+
 /// A sloppy block function also creates a `var` of its function. That binding
 /// has no node of its own to follow, so it moves together with the declaration.
 pub fn moveImplicitAnnexBVariable(self: *Transformer, declaration: NodeIndex, source_scope: ScopeId, function_scope: ScopeId) Transformer.Error!void {

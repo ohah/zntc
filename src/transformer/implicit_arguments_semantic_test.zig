@@ -118,7 +118,7 @@ test "live arguments static writes share the original cell across sixteen inputs
         const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", source }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         try std.testing.expectEqual(@as(u8, 0), native.term.exited);
         for ([_]bool{ false, true }) |rn| for ([_]bool{ false, true }) |minify| {
-            var unsupported = if (rn) Options.compat.fromReactNativeVersion(0, 84) else Options.compat.fromESTarget(.es2022);
+            var unsupported = if (rn) Options.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) else Options.compat.fromESTarget(.es2022);
             unsupported.arrow = true;
             const output = try @import("../transpile.zig").transpile(a, source, "input.cjs", .{ .unsupported = unsupported, .minify_identifiers = minify, .minify_syntax = minify, .minify_whitespace = minify });
             const actual = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", output.code }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
@@ -145,7 +145,7 @@ test "live arguments cell has exact binding engine and reference scopes before o
         var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
         analyzer.enable_exact_declaration_anchors = true;
         try analyzer.analyze();
-        var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = Options.compat.fromReactNativeVersion(0, 84) });
+        var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = Options.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) });
         try t.initSymbolIds(analyzer.symbol_ids.items);
         t.symbols = analyzer.symbols.items;
         t.references = analyzer.references.items;
