@@ -579,14 +579,13 @@ pub fn registerNamespaceRewrites(
         // 글로벌 패스로 확정)을 써 provider·consumer 양쪽 일치. 배럴 재-export·renamed re-export·
         // synthetic 는 crossChunkNsMemberName 이 canonical 해석으로 커버. 없으면 exp.local (#4564).
         const getter = try selectedNamespaceGetter(self, importer_mod_idx, read.source, exp);
-        // A chunk has no variable for a value of a wrapped module in another chunk.
-        if (getter == null and self.usesCjsLiveWrapperNamespaces()) if (self.resolveExportChain(@fromBackingInt(@intCast(read.source)), exp.exported, 0)) |canonical| {
-            const owner_index = canonical.module_index.toU32();
-            if (self.exportsAreNamespace(owner_index) and self.isCrossChunkConsumer(importer_mod_idx, owner_index)) {
-                const object = try ownExportsNamespace(self, owner_index, owned_rewrite_values);
-                try mapToExportsMember(self, &inner_map, exp.exported, object, canonical.export_name, owned_rewrite_values);
-                continue;
-            }
+        if (getter == null) if (try wrappedMemberOfOtherChunk(self, importer_mod_idx, read.source, exp.exported)) |member| {
+            owned_rewrite_values.append(self.allocator, member) catch |err| {
+                self.allocator.free(member);
+                return err;
+            };
+            try inner_map.put(self.allocator, read.key, member);
+            continue;
         };
         const member_name = if (getter) |selected| owned_getter: {
             // Metadata outlives the current consumer ledger's emission window.
@@ -811,6 +810,22 @@ fn mapToExportsMember(
     errdefer self.allocator.free(text);
     try owned.append(self.allocator, text);
     try map.put(self.allocator, name, text);
+}
+
+/// How the chunk of `reader` reads the export `name` of `target` when a wrapped module of another chunk
+/// has it. There is no variable for it here, or one that nobody has set, but the exports of that module.
+/// The caller owns the text.
+pub fn wrappedMemberOfOtherChunk(self: *const Linker, reader: u32, target: u32, name: []const u8) WrapperNameError!?[]const u8 {
+    if (self.format == .esm or self.useDevModuleRegistry()) return null;
+    const canonical = self.resolveExportChain(@fromBackingInt(@intCast(target)), name, 0) orelse return null;
+    const owner = canonical.module_index.toU32();
+    const provider = self.getModule(owner) orelse return null;
+    if (provider.wrap_kind != .esm or !self.isCrossChunkConsumer(reader, owner)) return null;
+    const object = try self.allocExportsNamespace(owner);
+    defer self.allocator.free(object);
+    const key = try std.json.Stringify.valueAlloc(self.allocator, canonical.export_name, .{});
+    defer self.allocator.free(key);
+    return try std.fmt.allocPrint(self.allocator, "{s}[{s}]", .{ object, key });
 }
 
 fn ownExportsNamespace(self: *const Linker, target: u32, owned: *std.ArrayListUnmanaged([]const u8)) WrapperNameError![]const u8 {
@@ -1564,10 +1579,14 @@ pub fn buildInlineObjectStr(
                 self.allocator.free(expression);
                 return err;
             };
-            const gmember = commonjs orelse (try selectedNamespaceGetter(self, emitter_mod_idx, target_mod_idx, exp)) orelse
+            const selected = commonjs orelse try selectedNamespaceGetter(self, emitter_mod_idx, target_mod_idx, exp);
+            const wrapped = if (selected == null) try wrappedMemberOfOtherChunk(self, emitter_mod_idx, target_mod_idx, exp.exported) else null;
+            defer if (wrapped) |text| self.allocator.free(text);
+            const gmember = selected orelse wrapped orelse
                 (try crossChunkNsMemberName(self, emitter_mod_idx, target_mod_idx, exp.exported, &owned_member_exprs)) orelse
                 (try cjsDefaultMember(self, exp, &owned_member_exprs)) orelse exp.local;
-            if (try allocNamespaceGetterValue(self, exp, gmember)) |value| {
+            // The exports of a wrapped module come with the call that runs it.
+            if (if (wrapped == null) try allocNamespaceGetterValue(self, exp, gmember) else null) |value| {
                 defer self.allocator.free(value);
                 try buf.appendSlice(self.allocator, value);
             } else {

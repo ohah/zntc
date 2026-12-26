@@ -2754,6 +2754,12 @@ pub fn buildFinalExports(
                 continue;
             }
         }
+        if (try @import("shared_namespace.zig").wrappedMemberOfOtherChunk(self, module_index, module_index, p.exported)) |member| {
+            errdefer self.allocator.free(member);
+            try owned_strings.append(self.allocator, member);
+            entries.appendAssumeCapacity(.{ .local = member, .exported = p.exported });
+            continue;
+        }
         if (try self.selectedFinalImportLocal(module_index, p.*)) |local| {
             entries.appendAssumeCapacity(.{ .local = local, .exported = p.exported });
             continue;
