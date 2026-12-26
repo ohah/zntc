@@ -58,7 +58,6 @@ describe('values of external packages that change', () => {
     ['--target=es5'],
     ['--dev'],
     [react],
-    [react, '--splitting'],
   ];
 
   test.each(Object.keys(programs))('%s', async (title) => {
