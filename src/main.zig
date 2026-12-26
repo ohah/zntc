@@ -116,7 +116,7 @@ fn transpileFile(
         // 콜백에서 이미 상세 에러를 출력했으므로, 파싱/시맨틱 에러는 추가 메시지 불필요
         switch (err) {
             error.ParseError, error.SemanticError, error.ClassHeritageEval, error.ArrowPrivateDynamicScope, error.LoopDynamicScope, error.GeneratorNativeLexicalResume, error.GeneratorNativeLexicalNesting => {},
-            error.StaticInitializerDynamicScope => {
+            error.StaticInitializerDynamicScope, error.OutputExportsConflict => {
                 try stderr.print("zntc: {s}: {s}\n", .{ file_path, error_report.failure(err) });
             },
             else => {
@@ -527,6 +527,7 @@ fn runCliSession(
     opts.emit_decorator_metadata = merged.emit_decorator_metadata;
     opts.use_define_for_class_fields = merged.use_define_for_class_fields;
     opts.verbatim_module_syntax = merged.verbatim_module_syntax;
+    opts.es_module_interop = merged.es_module_interop;
     opts.sourcemap = merged.sourcemap;
     opts.es_target = merged.es_target;
     opts.unsupported = merged.unsupported;
@@ -866,7 +867,7 @@ fn runCliSession(
             .drop_labels = opts.drop_labels_list.items,
             .drop_console = opts.drop_console,
             .drop_debugger = opts.drop_debugger,
-            .output_exports = opts.output_exports,
+            .output_exports = opts.output_exports orelse .auto,
             .pure = opts.pure_list.items,
             .tsconfig_raw = opts.tsconfig_raw,
             .node_paths = opts.node_paths_list.items,
@@ -978,6 +979,8 @@ fn runCliSession(
             .experimental_decorators = opts.experimental_decorators orelse false,
             .emit_decorator_metadata = opts.emit_decorator_metadata,
             .verbatim_module_syntax = opts.verbatim_module_syntax orelse false,
+            .es_module_interop = opts.es_module_interop,
+            .output_exports = opts.output_exports,
             .unsupported = opts.unsupported,
             .es_target = opts.es_target,
             .source_root = opts.source_root orelse "",

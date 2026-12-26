@@ -114,6 +114,12 @@ export interface TranspileOptions {
   tsconfigRaw?: string;
   /** Module format. Default: by the extension of `outfile`, otherwise `esm`. */
   format?: 'esm' | 'cjs';
+  /**
+   * The form of the exports with `format: 'cjs'`, as in a bundle: `'auto'` writes
+   * `module.exports = value` when a default is the only export. Without this option a default is
+   * `exports.default`, and a file with `import` or `export` is marked with `__esModule`.
+   */
+  outputExports?: 'auto' | 'named' | 'default' | 'none';
   /** Name of the file that the code is for. Nothing is written. `.mjs` and `.cjs` decide the format. */
   outfile?: string;
   /** String quote style. */
@@ -305,6 +311,7 @@ export function buildOptionsJson(
   if (opts.tsconfigPath) payload.tsconfigPath = opts.tsconfigPath;
   if (opts.tsconfigRaw) payload.tsconfigRaw = opts.tsconfigRaw;
   if (opts.format) payload.format = opts.format;
+  if (opts.outputExports) payload.outputExports = opts.outputExports;
   if (opts.outfile) payload.outfile = opts.outfile;
   if (opts.quotes) payload.quotes = opts.quotes;
   if (opts.platform === 'react-native') payload.platform = 'react_native';

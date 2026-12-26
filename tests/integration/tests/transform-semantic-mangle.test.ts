@@ -1763,7 +1763,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
       expect(identity).toMatch(new RegExp(`${counter}=0(?:\\s|$)`));
     }
     const emitted = readFileSync(output, 'utf8');
-    expect(emitted).toMatch(/exports\.result/);
+    expect(emitted).toMatch(/exports,"result"/);
     expect(emitted).not.toMatch(/\bvar exports\s*=/);
     const reference = await runNode(join(fixture.dir, 'reference.mjs'));
     const transformed = await runNode(output);

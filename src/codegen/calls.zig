@@ -84,6 +84,22 @@ fn calleeIsBareFunctionExpr(self: anytype, idx: NodeIndex) bool {
     };
 }
 
+/// An imported name that is written as a member of its module.
+pub fn isImportedMember(self: anytype, idx: NodeIndex) bool {
+    const metadata = self.options.linking_metadata orelse return false;
+    if (metadata.member_imports.count() == 0) return false;
+    const name = skipWrappers(self, idx, true);
+    if (name.isNone() or @backingInt(name) >= self.ast.nodes.items.len or self.ast.getNode(name).tag != .identifier_reference) return false;
+    return metadata.member_imports.contains(self.resolveSymbolId(name, metadata) orelse return false);
+}
+
+/// Writes `import_pkg.name` so that a call does not get the module as `this`.
+pub fn emitImportedCallee(self: anytype, callee: NodeIndex) !void {
+    try self.write(if (self.options.minify_whitespace) "(0," else "(0, ");
+    try self.emitExpr(callee, .comma, .{});
+    try self.writeByte(')');
+}
+
 pub fn emitCall(self: anytype, node: Node, level: Level, flags: ExprFlags) !void {
     _ = level; // wrap(level>=.new | forbid_call | optional-chain | pure) 은 exprNeedsParens 중앙 처리.
     _ = flags; // callee 의 has_non_optional_chain_parent 는 call 자신의 optional-ness 로 계산
@@ -122,7 +138,7 @@ pub fn emitCall(self: anytype, node: Node, level: Level, flags: ExprFlags) !void
     // 보존(이중괄호 회피). arrow 는 .postfix(call-target) level 로 exprNeedsParens 가 이미 wrap.
     const iife_wrap = calleeIsBareFunctionExpr(self, callee);
     if (iife_wrap) try self.writeByte('(');
-    try self.emitExpr(callee, Level.postfix, callee_flags);
+    if (isImportedMember(self, callee)) try emitImportedCallee(self, callee) else try self.emitExpr(callee, Level.postfix, callee_flags);
     if (iife_wrap) try self.writeByte(')');
     if (is_optional) try self.write("?.");
     try self.writeByte('(');

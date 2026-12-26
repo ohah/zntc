@@ -1339,6 +1339,7 @@ async function runTranspile(opts) {
     charsetUtf8: opts.charsetUtf8,
     quotes: opts.quotes,
     format: opts.format,
+    outputExports: opts.outputExports,
     outfile: opts.outfile,
     platform: opts.platform,
     dropConsole: opts.drop.includes('console'),

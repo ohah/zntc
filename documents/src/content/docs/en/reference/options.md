@@ -139,6 +139,8 @@ Detection is based on the static graph AST. Local bindings/imports that shadow `
 
 `outputExports` is ignored for ESM output.
 
+`transpile()` and `zntc file.ts`, which do not bundle, take the same values. Without one, a file whose only export is the default is written as `exports.default` with `__esModule`, because a single file is read with `require("./file").default`.
+
 ### Minify
 
 | Option | Type | Default | Description |

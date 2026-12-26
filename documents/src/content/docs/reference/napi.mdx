@@ -86,6 +86,7 @@ console.log(r.map);     // 소스맵 JSON
 
 **핵심 옵션** (전체: [Transpile 옵션](/zntc/reference/options/)):
 - `target` — `es5` / `es2015`–`es2025` / `esnext`
+- `format` — `esm` / `cjs`. `cjs` 는 `import` 를 `require()` 로, `export` 를 `exports` 의 getter 로 바꿉니다. import 대상 파일은 읽지 않습니다
 - `jsx` — `classic` / `automatic` / `automatic-dev`
 - `flow` — Flow 타입 스트리핑
 - `experimentalDecorators` / `emitDecoratorMetadata`

@@ -125,7 +125,7 @@ describe('the extension of the output file', () => {
     ]);
 
     const source = 'export const own = 1;';
-    expect(transpile(source, { outfile: 'a.cjs' }).code).toContain('exports.own');
+    expect(transpile(source, { outfile: 'a.cjs' }).code).toContain('(exports,"own"');
     expect(transpile(source, { outfile: 'a.cjs', format: 'esm' }).code).toContain(
       'export const own',
     );

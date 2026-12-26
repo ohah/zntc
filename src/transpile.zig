@@ -128,6 +128,7 @@ pub const TranspileError = error{
     ClassHeritageEval,
     ArrowPrivateDynamicScope,
     LoopDynamicScope,
+    OutputExportsConflict,
     ParseError,
     SemanticError,
     TransformError,
@@ -147,6 +148,7 @@ pub fn transpileErrorMessage(err: TranspileError) [:0]const u8 {
         error.GeneratorNativeLexicalResume,
         error.GeneratorNativeLexicalNesting,
         error.ArrowPrivateDynamicScope,
+        error.OutputExportsConflict,
         => @import("rich_diagnostic.zig").describeFailure(err),
         error.CodegenError => "CodegenError",
         error.OutOfMemory => "OutOfMemory",
@@ -5008,6 +5010,9 @@ fn transpileConfigured(
         parser.is_jsx = true;
     }
     parser.moves_function_code = options.unsupported.movesFunctionCode();
+    parser.writes_module_this = options.module_format == .cjs;
+    const extension = std.fs.path.extension(file_path);
+    parser.is_known_module = std.mem.eql(u8, extension, ".mjs") or std.mem.eql(u8, extension, ".mts");
     const source_root = parser.parse() catch return error.ParseError;
     mem_profile.snap(&arena, "parse");
     // Ast 가 arena 안에 살아 Ast.deinit() 가 호출되지 않으므로, intern stats dump 를
@@ -5022,6 +5027,17 @@ fn transpileConfigured(
         return .{ .code = try allocator.dupe(u8, "") };
     }
 
+    // The transformer removes what only TypeScript needs, and the file is still a module.
+    var converts_module = false;
+    var replaces_exports = false;
+    if (options.module_format == .cjs) {
+        const list = parser.ast.getNode(source_root).data.list;
+        for (parser.ast.extra_data.items[list.start..][0..list.len]) |raw| switch (parser.ast.nodes.items[raw].tag) {
+            .import_declaration, .export_named_declaration, .export_default_declaration, .export_all_declaration, .ts_import_equals_declaration => converts_module = true,
+            .ts_export_assignment => replaces_exports = true,
+            else => {},
+        };
+    }
     const transform_plan = try buildTransformPlan(arena_alloc, options, &parser, &parser.ast, snapshot.flags.transpile_fast_path_disabled);
     // 포맷 문자열을 변경하면 `tests/benchmark/profile.ts` 의 `tracePlan` 정규식도
     // 함께 갱신해야 한다 — `semantic=...`, `reason=...` 키 이름을 그대로 유지.
@@ -6028,7 +6044,7 @@ fn transpileConfigured(
     // helpers and user statements unless the emitted directive already exists.
     const needs_cjs_source_strict = options.module_format == .cjs and parser.is_strict_mode and
         !hasProgramUseStrictDirective(transformer.ast, root);
-    const program_preamble = if (needs_cjs_source_strict) blk: {
+    var program_preamble: []const u8 = if (needs_cjs_source_strict) blk: {
         var buf: std.ArrayList(u8) = .empty;
         try buf.appendSlice(arena_alloc, "\"use strict\";");
         if (!options.minify_whitespace) try buf.append(arena_alloc, '\n');
@@ -6062,6 +6078,32 @@ fn transpileConfigured(
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
         // JSX: Transformer가 이미 call_expression으로 lowering 완료. codegen에 JSX 옵션 불필요.
     });
+    var commonjs_metadata: LinkingMetadata = undefined;
+    var commonjs_tail: []const u8 = "";
+    if (converts_module) {
+        const unresolved = &analyzer_storage.?.unresolved_references;
+        const globals = try arena_alloc.alloc([]const u8, unresolved.count());
+        var names = unresolved.keyIterator();
+        for (globals) |*name| name.* = names.next().?.*;
+        const converted = @import("transpile/commonjs.zig").convert(arena_alloc, &cg, root, .{
+            .node_mode = parser.is_known_module,
+            .interop = options.es_module_interop,
+            .exports = if (replaces_exports) .none else options.output_exports,
+            .globals = globals,
+            .shorten_names = options.minify_identifiers,
+            .es5 = options.unsupported.arrow,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory, error.OutputExportsConflict => |known| known,
+            else => error.CodegenError,
+        };
+        commonjs_metadata = converted.metadata;
+        commonjs_tail = converted.tail;
+        program_preamble = try std.mem.concat(arena_alloc, u8, &.{ program_preamble, converted.head });
+        cg.options.program_preamble = program_preamble;
+        cg.options.linking_metadata = &commonjs_metadata;
+        cg.options.module_format = .esm;
+        cg.options.replace_import_meta = true;
+    }
     cg.comments = scanner.comments.items;
     if (options.sourcemap) {
         cg.addSourceFile(file_path) catch {};
@@ -6089,6 +6131,10 @@ fn transpileConfigured(
         output = cg.generate(root) catch return error.CodegenError;
         transformer.runtime_helpers.keep_names = true;
         has_helpers = true;
+    }
+    if (commonjs_tail.len > 0) {
+        const separator = if (options.minify_whitespace or std.mem.endsWith(u8, output, "\n")) "" else "\n";
+        output = try std.mem.concat(arena_alloc, u8, &.{ output, separator, commonjs_tail });
     }
     if (options.ascii_only and !options.charset_utf8) {
         const rewritten = @import("codegen/output_text.zig").rewrite(arena_alloc, output, 0, .{

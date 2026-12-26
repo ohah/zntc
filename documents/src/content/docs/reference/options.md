@@ -139,6 +139,8 @@ runtimePolyfills: {
 
 ESM 출력에서는 `outputExports` 가 무시됩니다.
 
+번들하지 않는 `transpile()` 과 `zntc file.ts` 에도 같은 값을 쓸 수 있습니다. 값을 적지 않으면 default 만 있는 파일도 `exports.default` 로 쓰고 `__esModule` 을 붙입니다. 파일 하나는 `require("./file").default` 로 읽히기 때문입니다.
+
 ### Minify
 
 | 옵션 | 타입 | 기본값 | 설명 |

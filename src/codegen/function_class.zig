@@ -70,7 +70,9 @@ pub fn emitTaggedTemplate(self: anytype, node: Node, flags: ExprFlags) !void {
     // ECMAScript 상 tagged template tag 로 불가(`a?.b`x`` = SyntaxError) → 괄호로 감싼다
     // (esbuild `IsOptionalChain(tag)` 분기). 투명 paren 이 사라져도 체인이 끊긴 채 보존된다.
     const tag: NodeIndex = @fromBackingInt(@intCast(extras[e]));
-    if (call_emit.isOptionalChainExpr(self, tag)) {
+    if (call_emit.isImportedMember(self, tag)) {
+        try call_emit.emitImportedCallee(self, tag);
+    } else if (call_emit.isOptionalChainExpr(self, tag)) {
         try self.writeByte('(');
         try self.emitExpr(tag, .lowest, .{});
         try self.writeByte(')');

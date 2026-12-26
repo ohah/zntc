@@ -361,6 +361,16 @@ ESM의 청크 분할 또는 모듈 보존 출력에서 타깃이 top-level await
 이 반환 계약은 타깃의 기존 지원·진단 정책을 바꾸지 않는다. 예를 들어 async를
 지원하지 않는 타깃의 일부 `export const x = await ...` 입력은 계속 오류다.
 
+### 파일 하나를 CommonJS로
+
+`transpile(code, { format: 'cjs' })`과 `zntc a.ts --format=cjs`는 번들 없이 파일 하나를 CommonJS로 바꾼다. `import` 대상은 읽지 않고 `require("쓴 그대로")`로 남긴다.
+
+- 이름 있는 export와 default를 함께 쓸 수 있다. `exports`의 값은 getter라서 나중에 바뀐 값도 보인다. 가져온 이름도 쓸 때마다 모듈에서 읽는다(`import_Pkg.name`).
+- `import`는 코드보다 먼저 실행된다. `export *`는 default를 넘기지 않고, 파일 자신의 이름이 우선한다.
+- `import`나 `export`가 있는 파일에는 `__esModule`이 붙는다. `require()`로 읽는 쪽에서는 default가 `exports.default`다. 번들은 default만 있으면 `module.exports = value`로 쓴다. `outputExports`(`--output-exports=auto`)를 직접 쓰면 두 출력이 같다. 이유는 [DECISIONS D090](./DECISIONS.md)
+- default import는 `__esModule`이 있는 패키지에서는 `exports.default`, 그 밖에는 `module.exports`다(`.mjs`와 `.mts`는 언제나 `module.exports`). `tsconfig.json`에 `"esModuleInterop": false`가 있으면 TypeScript처럼 언제나 `exports.default`를 읽는다.
+- 최상위 `await`가 있는 파일은 CommonJS로 바꿀 수 없다(오류).
+
 ### 출력 포맷의 기본값
 
 `format`을 쓰지 않으면 출력 파일의 확장자를 따르고(`.mjs`는 `esm`, `.cjs`는 `cjs`), 그 밖에는 `esm`이다. 파일이 하나인 React Native 번들만 `iife`다.

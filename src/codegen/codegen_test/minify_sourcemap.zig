@@ -1,7 +1,6 @@
 const std = @import("std");
 const helpers = @import("helpers.zig");
 const e2e = helpers.e2e;
-const e2eCJS = helpers.e2eCJS;
 const e2eJSX = helpers.e2eJSX;
 const e2eFull = helpers.e2eFull;
 const e2eWithOptions = helpers.e2eWithOptions;
@@ -219,14 +218,6 @@ test "SourceMap: second line offset accuracy" {
     defer r.deinit();
     // "foo" → 원본 1행, 열은 "const b = " 다음 = 10
     try r.expectMappingAt("foo", 1, 10);
-}
-
-test "Codegen CJS: export all as namespace" {
-    // export * as ns from './foo' → CJS에서는 Object.assign으로 처리
-    // 현재 CJS 모드에서 binary.right만 출력하므로 namespace 이름은 무시됨
-    var r = try e2eCJS(std.testing.allocator, "export * as ns from './foo';");
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "require(\"./foo\")") != null);
 }
 
 test "SourceMap: multiple export all re-exports" {

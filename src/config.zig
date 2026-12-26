@@ -51,6 +51,9 @@ pub const TsConfig = struct {
     /// "verbatimModuleSyntax" (TS 5.0+): true면 값 import를 elide하지 않는다.
     /// esbuild/vite/swc(isolatedModules) 의 표준 동작과 동일.
     verbatim_module_syntax: bool = false,
+    /// "esModuleInterop". TypeScript 6 부터 기본값이 true 다. false 면 단일 파일의 CommonJS 출력이
+    /// default import 를 `require()` 결과의 `default` 로만 읽는다.
+    es_module_interop: bool = true,
 
     /// "baseUrl": paths 해석의 기준 경로 (tsconfig.json 위치 기준 상대, 물려받은 값은 절대 경로).
     /// null 이면 tsconfig 디렉토리 자체가 기본.
@@ -465,6 +468,7 @@ pub const TsConfig = struct {
         applyJsonBool(co, "emitDecoratorMetadata", &config.emit_decorator_metadata);
         applyJsonBool(co, "useDefineForClassFields", &config.use_define_for_class_fields);
         applyJsonBool(co, "verbatimModuleSyntax", &config.verbatim_module_syntax);
+        applyJsonBool(co, "esModuleInterop", &config.es_module_interop);
     }
 };
 

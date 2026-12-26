@@ -190,6 +190,7 @@ pub fn describeFailure(err: anyerror) [:0]const u8 {
         error.GeneratorNativeLexicalResume => coded(.generator_native_lexical_resume, texts.generator_native_lexical_resume_msg),
         error.GeneratorNativeLexicalNesting => coded(.generator_native_lexical_nesting, texts.generator_native_lexical_nesting_msg),
         error.ClassHeritageEval => coded(.class_heritage_eval, texts.class_heritage_eval_msg),
+        error.OutputExportsConflict => coded(.output_exports_conflict, "outputExports \"default\" needs a file with a default export and nothing else (use \"auto\" or \"named\" instead)"),
         else => @errorName(err),
     };
 }

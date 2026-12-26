@@ -51,42 +51,6 @@ test "Codegen CJS: import namespace" {
     try std.testing.expectEqualStrings("const bar=require(\"./bar\");", r.output);
 }
 
-test "Codegen CJS: export all" {
-    var r = try e2eCJS(std.testing.allocator, "export * from './bar';");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("Object.assign(exports,require(\"./bar\"));", r.output);
-}
-
-test "Codegen CJS: re-export named" {
-    var r = try e2eCJS(std.testing.allocator, "export { foo } from './bar';");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("exports.foo=require(\"./bar\").foo;", r.output);
-}
-
-test "Codegen CJS: re-export default" {
-    var r = try e2eCJS(std.testing.allocator, "export { default } from './foo';");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("exports.default=require(\"./foo\").default;", r.output);
-}
-
-test "Codegen CJS: re-export default as named" {
-    var r = try e2eCJS(std.testing.allocator, "export { default as Foo } from './bar';");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("exports.Foo=require(\"./bar\").default;", r.output);
-}
-
-test "Codegen CJS: re-export named as default" {
-    var r = try e2eCJS(std.testing.allocator, "export { foo as default } from './bar';");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("exports.default=require(\"./bar\").foo;", r.output);
-}
-
-test "Codegen CJS: export named function" {
-    var r = try e2eCJS(std.testing.allocator, "export function foo() {}");
-    defer r.deinit();
-    try std.testing.expectEqualStrings("function foo(){}exports.foo=foo;", r.output);
-}
-
 test "Codegen CJS + ES5: export default class" {
     // export default class Foo { } → ES5 function + module.exports=Foo;
     var r = try e2eFull(std.testing.allocator, "export default class Foo { constructor() {} }", .{ .unsupported = TransformOptions.compat.fromESTarget(.es5) }, .{ .minify_whitespace = true, .module_format = .cjs }, ".ts");

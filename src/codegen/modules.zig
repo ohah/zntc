@@ -301,7 +301,7 @@ pub fn emitExportNamed(self: anytype, node: Node) !void {
     const x = module_parser.readExportNamedExtras(self.ast, node.data.extra);
 
     if (self.options.module_format == .cjs) {
-        return emitExportNamedCJS(self, x.decl, x.specs_start, x.specs_len, x.source);
+        return emitExportNamedCJS(self, x.decl);
     }
 
     // 번들 모드: export 키워드 생략, declaration만 출력.
@@ -353,7 +353,7 @@ fn namespaceIsDeclared(self: anytype, declaration: NodeIndex) bool {
     return name.tag == .assignment_target_identifier or self.declared_names.contains(self.ast.getText(name.span));
 }
 
-fn sourceExportBindingName(self: anytype, binding: NodeIndex) []const u8 {
+pub fn sourceExportBindingName(self: anytype, binding: NodeIndex) []const u8 {
     if (self.sourceSymbolId(binding)) |sid| {
         if (self.options.semantic_symbols.len != 0) {
             if (sid >= self.options.semantic_symbols.len)
@@ -380,7 +380,7 @@ fn isSourceNamedExportBinding(self: anytype, binding: NodeIndex) bool {
     return true;
 }
 
-fn collectExportDeclarationBindings(self: anytype, declaration: NodeIndex, bindings: *std.ArrayList(NodeIndex)) !void {
+pub fn collectExportDeclarationBindings(self: anytype, declaration: NodeIndex, bindings: *std.ArrayList(NodeIndex)) !void {
     const node = self.ast.getNode(declaration);
     switch (node.tag) {
         .variable_declaration => {
@@ -458,81 +458,15 @@ pub fn emitExportSpecifier(self: anytype, node: Node) !void {
     }
 }
 
-/// CJS: export const x = 1 → const x=1;exports.x=x;
-/// CJS: export { foo } → exports.foo=foo;
-/// CJS: export { foo, default as Bar } from './bar' → exports.foo=require("./bar").foo;exports.Bar=require("./bar").default;
-pub fn emitExportNamedCJS(self: anytype, decl: NodeIndex, specs_start: u32, specs_len: u32, source: NodeIndex) !void {
-    if (self.options.skip_cjs_named_export_decls) return;
-
-    if (!decl.isNone() and @backingInt(decl) < self.ast.nodes.items.len) {
-        // export const x = 1 → const x=1; (+ exports.x=x; unless __esm)
-        try self.emitNode(decl);
-        if (!self.options.skip_cjs_exports)
-            try emitCJSExportBinding(self, decl);
-        return;
-    } else if (self.options.skip_cjs_exports) {
-        // __esm 모듈: export { } 구문은 __export()가 처리하므로 생략
-        return;
-    } else {
-        const has_source = !source.isNone() and @backingInt(source) < self.ast.nodes.items.len;
-        const spec_indices = self.ast.extra_data.items[specs_start .. specs_start + specs_len];
-        for (spec_indices) |raw_idx| {
-            const spec = self.ast.getNode(@fromBackingInt(@intCast(raw_idx)));
-            if (spec.tag != .export_specifier) continue;
-
-            // export_specifier: { left=local/imported, right=exported }
-            // alias 없으면 exported == local (파서가 동일 인덱스 할당)
-            const local_idx = spec.data.binary.left;
-            const exported_idx = spec.data.binary.right;
-            const exported_text = self.ast.getText(self.ast.getNode(exported_idx).span);
-            const local_text = self.ast.getText(self.ast.getNode(local_idx).span);
-            // Re-export local은 원격 property key이므로 원문을 보존하고,
-            // 현재 모듈 export는 source binding의 exact 최종 이름을 쓴다.
-            const output_local_text = if (has_source)
-                local_text
-            else
-                outputNameForSymbol(self, local_idx, local_text);
-
-            try self.write(self.options.cjs_exports_name);
-            try self.writeByte('.');
-            try self.write(exported_text);
-            try self.writeByte('=');
-            if (has_source) {
-                try self.write("require(");
-                try self.emitNode(source);
-                try self.write(").");
-            }
-            if (std.mem.eql(u8, output_local_text, local_text)) {
-                try self.write(local_text);
-            } else {
-                try self.writeIdentifierText(output_local_text);
-            }
-            try self.writeByte(';');
-        }
-    }
+/// A wrapped module declares its exports next to its factory, so only the declaration is left.
+fn emitExportNamedCJS(self: anytype, decl: NodeIndex) !void {
+    if (self.options.skip_cjs_named_export_decls or decl.isNone()) return;
+    try self.emitNode(decl);
 }
 
 fn outputNameForSymbol(self: anytype, idx: NodeIndex, source_name: []const u8) []const u8 {
     const sid = self.sourceSymbolId(idx) orelse return source_name;
     return self.finalSymbolName(sid) orelse source_name;
-}
-
-/// 변수/함수/클래스 선언에서 이름을 추출하여 exports.name=name; 출력.
-/// variable_declarator의 이름은 span 텍스트에서 직접 추출 (extra 경유 불필요).
-pub fn emitCJSExportBinding(self: anytype, decl_idx: NodeIndex) !void {
-    var bindings: std.ArrayList(NodeIndex) = .empty;
-    defer bindings.deinit(self.allocator);
-    try collectExportDeclarationBindings(self, decl_idx, &bindings);
-    for (bindings.items) |binding| {
-        const name = sourceExportBindingName(self, binding);
-        const ref_name = outputNameForSymbol(self, binding, name);
-        try self.write(self.options.cjs_exports_name);
-        try self.writeByte('.');
-        try self.write(name);
-        try self.writeByte('=');
-        try self.writeIdentifierText(ref_name);
-        try self.writeByte(';');
-    }
 }
 
 pub fn emitExportDefault(self: anytype, node_index: NodeIndex, node: Node) !void {
@@ -604,23 +538,7 @@ pub fn emitExportDefault(self: anytype, node_index: NodeIndex, node: Node) !void
             }
             return;
         }
-        const source_value = node.data.unary.operand;
-        const value_node = self.ast.getNode(source_value);
-        if (value_node.tag == .function_declaration or value_node.tag == .class_declaration) {
-            const binding = self.ast.readExtraNode(value_node.data.extra, 0);
-            if (!binding.isNone()) if (self.sourceSymbolId(binding)) |sid| {
-                if (self.options.source_binding_aliases) |aliases| if (aliases.contains(sid)) {
-                    // The original named default declaration owns a module
-                    // binding. Its hoisted name-restoration call reads it.
-                    try self.emitNode(source_value);
-                    try self.write(self.options.cjs_module_name);
-                    try self.write(".exports=");
-                    try self.emitNode(binding);
-                    try self.writeByte(';');
-                    return;
-                };
-            };
-        }
+        // A JSON file is an object.
         try self.write(self.options.cjs_module_name);
         try self.write(".exports=");
         try self.emitExpr(node.data.unary.operand, .comma, .{});
@@ -764,15 +682,6 @@ pub fn emitDefaultVarAssignment(self: anytype, name: []const u8, inner: NodeInde
 pub fn emitExportAll(self: anytype, node: Node) !void {
     try self.addSourceMapping(node.span);
     const x = module_parser.readExportAllExtras(self.ast, node.data.extra);
-    if (self.options.module_format == .cjs) {
-        // export * from './bar' → Object.assign(exports,require('./bar'));
-        try self.write("Object.assign(");
-        try self.write(self.options.cjs_exports_name);
-        try self.write(",require(");
-        try self.emitNode(x.source);
-        try self.write("));");
-        return;
-    }
     // export * as ns from './foo' / export * from './foo'
     if (!x.exported_name.isNone()) {
         try self.write("export * as ");

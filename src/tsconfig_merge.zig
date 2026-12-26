@@ -45,6 +45,7 @@ pub const MergedFlags = struct {
     emit_decorator_metadata: bool,
     use_define_for_class_fields: bool,
     verbatim_module_syntax: bool,
+    es_module_interop: bool,
     sourcemap: bool,
     es_target: ?compat.ESTarget,
     unsupported: compat.UnsupportedFeatures,
@@ -105,6 +106,7 @@ pub fn merge(ts: *const TsConfig, explicit: ExplicitFlags) MergedFlags {
         .use_define_for_class_fields = explicit.use_define_for_class_fields orelse
             (ts.use_define_for_class_fields orelse true),
         .verbatim_module_syntax = explicit.verbatim_module_syntax orelse ts.verbatim_module_syntax,
+        .es_module_interop = ts.es_module_interop,
         .sourcemap = explicit.sourcemap orelse ts.source_map,
         .es_target = es_target,
         .unsupported = explicit.unsupported orelse blk: {

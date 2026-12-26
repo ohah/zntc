@@ -66,6 +66,9 @@ pub const LinkingMetadata = struct {
     /// symbol_id → ConstValue. 크로스-모듈 상수 인라인용.
     /// import symbol이 canonical export의 const_value를 가지면 codegen이 리터럴로 대체.
     const_values: std.AutoHashMapUnmanaged(u32, ConstValue) = .empty,
+    /// Imported names that are written as members of their module (`import_pkg.name`). A call would
+    /// hand the module to the function as `this`, so it is written `(0, import_pkg.name)()`.
+    member_imports: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// nested mangling에서 소유권을 이전받은 문자열. deinit에서 해제.
     owned_rename_values: std.ArrayListUnmanaged([]const u8) = .empty,
     /// dev 모드 namespace import 변수명. esm_wrap에서 __esm 바깥으로 호이스팅.
@@ -163,6 +166,7 @@ pub const LinkingMetadata = struct {
         if (self.final_export_entries) |entries| self.allocator.free(entries);
         if (self.cjs_import_preamble) |p| self.allocator.free(p);
         self.const_values.deinit(self.allocator);
+        self.member_imports.deinit(self.allocator);
         // require_rewrites 해제 (keys는 import record 소유, values만 해제)
         {
             var vit = self.require_rewrites.valueIterator();

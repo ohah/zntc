@@ -3815,7 +3815,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           'const shape: Shape = { answer: value };',
           'process.stdout.write(String(shape.answer));',
         ].join('\n'),
-        files: { 'value.js': 'exports.default = 42;\n' },
+        files: { 'value.js': 'exports.__esModule = true; exports.default = 42;\n' },
       },
       {
         name: 'default-and-named-in-one-runtime-import',
@@ -3827,7 +3827,9 @@ describe('symbol identity coverage gate (#4819)', () => {
           'const shape: Shape = { answer: value + extra };',
           'process.stdout.write(String(shape.answer));',
         ].join('\n'),
-        files: { 'values.js': 'exports.default = 35; exports.extra = 7;\n' },
+        files: {
+          'values.js': 'exports.__esModule = true; exports.default = 35; exports.extra = 7;\n',
+        },
       },
       {
         name: 'namespace-runtime-import',
@@ -3853,7 +3855,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           'process.stdout.write(`${shape.answer}:${values.extra}`);',
         ].join('\n'),
         files: {
-          'value.js': 'exports.default = 35;\n',
+          'value.js': 'exports.__esModule = true; exports.default = 35;\n',
           'values.js': 'exports.extra = 7;\n',
         },
       },
@@ -3903,7 +3905,7 @@ describe('symbol identity coverage gate (#4819)', () => {
           'const shape: Shape = data;',
           "process.stdout.write(`${shape.value}:${require.cache[require.resolve('./values.cjs')] ? 'loaded' : 'missing'}`);",
         ].join('\n'),
-        files: { 'values.cjs': 'exports.default = { value: 42 };\n' },
+        files: { 'values.cjs': 'exports.__esModule = true; exports.default = { value: 42 };\n' },
       },
       {
         name: 'attributed-named-runtime-binding-keeps-exact-runtime-import-graph',

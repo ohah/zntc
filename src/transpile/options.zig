@@ -71,6 +71,11 @@ pub const TranspileOptions = struct {
 
     // --- 코드 생성 ---
     module_format: codegen.ModuleFormat = .esm,
+    /// `esModuleInterop` of TypeScript: a default import of a CommonJS module is `module.exports`.
+    es_module_interop: bool = true,
+    /// The form of the exports in CommonJS output, as in a bundle. Null is `exports.default` with
+    /// `__esModule`, which is what the importers of a single file expect.
+    output_exports: ?@import("../bundler/domain/types.zig").OutputExports = null,
     minify_whitespace: bool = false,
     minify_identifiers: bool = false,
     keep_names: bool = false,
@@ -408,6 +413,9 @@ pub fn applyTranspileSharedFields(
     if (dto.emitDecoratorMetadata) |v| target.emit_decorator_metadata = v;
     if (dto.useDefineForClassFields) |v| target.use_define_for_class_fields = v;
     if (dto.verbatimModuleSyntax) |v| target.verbatim_module_syntax = v;
+    if (@hasField(@TypeOf(target.*), "output_exports")) if (dto.outputExports) |v| {
+        target.output_exports = @import("../bundler/domain/types.zig").OutputExports.fromString(v) orelse return error.InvalidOptions;
+    };
     if (dto.tsconfigPath) |s| if (s.len > 0) {
         const dup = if (dupe_strings) try allocator.dupe(u8, s) else s;
         // CliOptions 는 historical 이유로 같은 의미 필드를 `project_path` 로 보유 (`-p` /
@@ -527,6 +535,7 @@ pub fn optionsFromJson(
     opts.emit_decorator_metadata = merged.emit_decorator_metadata;
     opts.use_define_for_class_fields = merged.use_define_for_class_fields;
     opts.verbatim_module_syntax = merged.verbatim_module_syntax;
+    opts.es_module_interop = merged.es_module_interop;
     opts.sourcemap = merged.sourcemap;
     opts.es_target = merged.es_target;
     opts.unsupported = merged.unsupported;

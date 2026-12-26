@@ -48,7 +48,8 @@ pub const CliOptions = struct {
     /// 소스맵 출력 형식 (#2152) — esbuild/rolldown 호환.
     sourcemap_mode: lib.codegen.sourcemap.SourceMapMode = .linked,
     /// CJS / UMD entry export 형식 (#2159) — Rollup output.exports 호환.
-    output_exports: lib.bundler.OutputExports = .auto,
+    /// Null without the flag: a bundle takes `auto` then, one file `exports.default` (D090).
+    output_exports: ?lib.bundler.OutputExports = null,
     /// Sentry Debug ID (--sourcemap-debug-ids). 소스맵 + JS에 동일 UUID를 삽입.
     sourcemap_debug_ids: bool = false,
     /// Metro x_facebook_sources function map (--sourcemap-function-map).
@@ -87,6 +88,7 @@ pub const CliOptions = struct {
     emit_decorator_metadata: bool = false,
     /// --verbatim-module-syntax: null이면 tsconfig 값 사용, 명시적으로 설정되면 override.
     verbatim_module_syntax: ?bool = null,
+    es_module_interop: bool = true,
     unsupported: lib.transformer.TransformOptions.compat.UnsupportedFeatures = .{},
     /// --target에서 파싱한 ES 타겟. top-level await 등 타겟 제한 검증에 사용.
     es_target: ?lib.transformer.TransformOptions.compat.ESTarget = null,

@@ -297,6 +297,7 @@ pub const Code = enum(u16) {
             error.GeneratorNativeLexicalResume => .generator_native_lexical_resume,
             error.GeneratorNativeLexicalNesting => .generator_native_lexical_nesting,
             error.ClassHeritageEval => .class_heritage_eval,
+            error.OutputExportsConflict => .output_exports_conflict,
             error.CodeSplittingRequiresESM => .splitting_requires_esm_format,
             error.PreserveModulesRequiresESM => .preserve_modules_requires_esm_format,
             error.InvalidEntryModule, error.InvalidPath => .invalid_entry_path,

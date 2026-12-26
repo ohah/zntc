@@ -32,7 +32,7 @@ fn appendCjsNamedExportAnnotation(out: *std.ArrayListUnmanaged(u8), allocator: s
     try out.appendSlice(allocator, "]=0);\n");
 }
 
-fn appendOrdinaryCjsExport(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, entry: FinalExportEntry, def_prop_name: ?[]const u8, configurable_exports: bool) !void {
+pub fn appendCjsExport(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, entry: FinalExportEntry, def_prop_name: ?[]const u8, configurable_exports: bool) !void {
     const def_prop = def_prop_name orelse return error.MissingCjsEntryDescriptorIdentity;
     try out.print(allocator, "{s}(exports,", .{def_prop});
     try appendEntryKey(out, allocator, entry);
@@ -323,27 +323,41 @@ pub fn emitReadyNamespaceExports(
 pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sources: []const Source, target: []const u8, configurable_exports: bool) ![]const u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
-    for (sources, 0..) |source, i| {
-        try out.append(allocator, if (i == 0) '[' else ',');
-        switch (source) {
-            .external => |record| if (try @import("../linking/external_reexport.zig").read(linker, record, null, .none)) |package| {
+    var modules: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (modules.items) |text| allocator.free(text);
+        modules.deinit(allocator);
+    }
+    for (sources) |source| {
+        try modules.ensureUnusedCapacity(allocator, 1);
+        modules.appendAssumeCapacity(switch (source) {
+            .external => |record| if (try @import("../linking/external_reexport.zig").read(linker, record, null, .none)) |package| copy: {
                 defer linker.allocator.free(package);
-                try out.appendSlice(allocator, package);
-            } else try out.appendSlice(allocator, "void 0"),
-            .commonjs => |module| {
+                break :copy try allocator.dupe(u8, package);
+            } else try allocator.dupe(u8, "void 0"),
+            .commonjs => |module| call: {
                 const name = try module.allocRequireName(allocator, &linker.rename_table);
                 defer allocator.free(name);
-                try out.print(allocator, "{s}()", .{name});
+                break :call try std.fmt.allocPrint(allocator, "{s}()", .{name});
             },
-        }
+        });
     }
+    try appendStarCopies(&out, allocator, modules.items, target, configurable_exports);
+    if (std.mem.eql(u8, target, "exports")) for (sources) |source| if (source == .external)
+        try appendStarHint(&out, allocator, source.external.externalName());
+    return out.toOwnedSlice(allocator);
+}
+
+pub fn appendStarCopies(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, modules: []const []const u8, target: []const u8, configurable_exports: bool) !void {
+    for (modules, 0..) |module, i| try out.print(allocator, "{s}{s}", .{ if (i == 0) "[" else ",", module });
     try out.print(allocator, "].forEach(function(m){{Object.keys(Object(m)).forEach(function(k){{" ++
         "if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call({s},k))" ++
         "Object.defineProperty({s},k,{{enumerable:true{s},get:function(){{return m[k];}}}});}});}});\n", .{ target, target, if (configurable_exports) ",configurable:true" else "" });
-    // Node looks for this call to tell the names to `import`. It never runs.
-    if (std.mem.eql(u8, target, "exports")) for (sources) |source| if (source == .external)
-        try out.print(allocator, "0&&__exportStar(require({f}),exports);\n", .{std.json.fmt(source.external.externalName(), .{})});
-    return out.toOwnedSlice(allocator);
+}
+
+/// Node looks for this call to tell the names to `import`. It never runs.
+pub fn appendStarHint(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, specifier: []const u8) !void {
+    try out.print(allocator, "0&&__exportStar(require({f}),exports);\n", .{std.json.fmt(specifier, .{})});
 }
 
 pub fn emitCjsEntryExports(
@@ -392,7 +406,7 @@ pub fn emitCjsEntryExports(
         .named => {
             for (entries) |e| {
                 if (skip(skip_hoisted, e)) continue;
-                try appendOrdinaryCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
+                try appendCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
             }
             if (try readyNamespaceNeedsMarker(allocator, entries, true, mode)) {
                 const def_prop = def_prop_name orelse return error.MissingCjsEntryDescriptorIdentity;
@@ -408,7 +422,7 @@ pub fn emitCjsEntryExports(
                     // mixed — named 형태 + esModule flag
                     for (entries) |e| {
                         if (skip(skip_hoisted, e)) continue;
-                        try appendOrdinaryCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
+                        try appendCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
                     }
                     if (try readyNamespaceNeedsMarker(allocator, entries, true, mode)) {
                         const def_prop = def_prop_name orelse return error.MissingCjsEntryDescriptorIdentity;
@@ -419,7 +433,7 @@ pub fn emitCjsEntryExports(
                 // named-only — esModule flag 없음 (Rollup 기본 auto 동작)
                 for (entries) |e| {
                     if (skip(skip_hoisted, e)) continue;
-                    try appendOrdinaryCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
+                    try appendCjsExport(&out, allocator, e, def_prop_name, configurable_exports);
                 }
             }
         },
