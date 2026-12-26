@@ -47,7 +47,8 @@ pub const InputSet = struct {
     /// which resolver worker entered the critical section first.
     pub fn ordered(self: *InputSet) ![]const []const u8 {
         if (self.incomplete) return error.OutOfMemory;
-        self.paths.sort(struct {
+        // `sort` of the map is an insertion sort, too slow for the files of a large app.
+        self.paths.sortUnstable(struct {
             keys: []const []const u8,
             pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
                 return std.mem.lessThan(u8, ctx.keys[i], ctx.keys[j]);

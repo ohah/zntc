@@ -95,7 +95,7 @@ pub fn reportBrokenManifests(self: *ModuleGraph) !void {
     const broken = &self.resolve_cache.inputs.broken;
     if (broken.count() == 0) return;
     // Workers find the files in any order.
-    broken.sort(struct {
+    broken.sortUnstable(struct {
         keys: []const []const u8,
         pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
             return std.mem.lessThan(u8, ctx.keys[i], ctx.keys[j]);
