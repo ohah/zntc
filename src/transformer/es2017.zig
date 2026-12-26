@@ -510,10 +510,8 @@ pub fn ES2017(comptime Transformer: type) type {
                     }
                 }
             }
-            const source_arguments_engine = if (source_arguments_parameter)
-                try self.makeLoweredArityArgumentsRef(.{ .ast_owner = self.ast, .function_node = source_owner, .params_node = params_idx, .body_scope = state_parent_scope }, span)
-            else
-                null;
+            const own_arguments: es2015_params.RestArgumentsOwner = .{ .ast_owner = self.ast, .function_node = source_owner, .params_node = params_idx, .body_scope = state_parent_scope };
+            const source_arguments_engine = if (source_arguments_parameter) try self.makeLoweredArityArgumentsRef(own_arguments, span) else null;
             const args_ref = if (source_arguments_engine) |reference| reference else if ((native_owner == state_parent_scope and arguments_plan.hasAvailableEngineSlot(self, native_owner)) or
                 arguments_plan.hasRetainedParameterEngine(self, params_idx, state_parent_scope) or parameter_handoff)
                 try self.makeNativeArgumentsRef(native_owner, state_parent_scope, span)
@@ -524,7 +522,7 @@ pub fn ES2017(comptime Transformer: type) type {
                     else => @panic("async generator source arguments reference lost its exact parameter engine"),
                 };
                 break :blk reference;
-            } else try es_helpers.makeGlobalRef(self, "arguments");
+            } else (if (native_params_retained) null else try self.makeLoweredArityArgumentsRef(own_arguments, span)) orelse try es_helpers.makeGlobalRef(self, "arguments");
             const helper_call = try es_helpers.makeCallExpr(self, helper_ref, &.{ this_arg, args_ref, lowered_inner }, span);
 
             // outer wrapper: function name(<params>) { return __asyncGenerator(...); }

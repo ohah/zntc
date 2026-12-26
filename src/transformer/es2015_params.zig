@@ -1042,7 +1042,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                         // `...[c, d = c]`: the slice goes to a temp and the pattern
                         // reads it, like a destructured parameter. A pattern left on
                         // the `var` stayed ES2015 syntax (#5668).
-                        try buildRestPatternParam(self, rest_binding, param_index, &body_stmts, span, rest_owner, unlinked_engine, if (arity_cutoff != null) function_owner else null, if (arity_cutoff != null) &rest_snapshots else null);
+                        try buildRestPatternParam(self, rest_binding, param_index, &body_stmts, span, rest_owner, unlinked_engine, function_owner, if (arity_cutoff != null) &rest_snapshots else null);
                         continue;
                     }
                     const rest_stmt = if (arity_cutoff != null) snapshot: {
@@ -1053,7 +1053,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                         try rest_snapshots.append(self.allocator, try buildRestSlice(self, temp_binding, param_index, span, rest_owner, unlinked_engine, function_owner));
                         const input = try es_helpers.makeTempRefFromIdentity(self, identity, span, .{ .read = true });
                         break :snapshot try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, rest_binding, input, span)}, .@"var", span);
-                    } else try buildRestSlice(self, rest_binding, param_index, span, rest_owner, unlinked_engine, null);
+                    } else try buildRestSlice(self, rest_binding, param_index, span, rest_owner, unlinked_engine, function_owner);
                     try body_stmts.append(self.allocator, rest_stmt);
                     // rest를 params에 넣지 않음
                     continue;
@@ -1699,7 +1699,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             span: Span,
             rest_owner: ?RestArgumentsOwner,
             unlinked_engine: ?@import("../semantic/symbol.zig").SymbolId,
-            arity_owner: ?RestArgumentsOwner,
+            function_owner: ?RestArgumentsOwner,
             rest_snapshots: ?*std.ArrayList(NodeIndex),
         ) Transformer.Error!void {
             const temp_span = try es_helpers.makeTempVarSpan(self);
@@ -1713,7 +1713,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             );
             es_helpers.consumeTempVarSpan(self, temp_span);
             const input_target = rest_snapshots orelse body_stmts;
-            try input_target.append(self.allocator, try buildRestSlice(self, temp_binding, start_index, span, rest_owner, unlinked_engine, arity_owner));
+            try input_target.append(self.allocator, try buildRestSlice(self, temp_binding, start_index, span, rest_owner, unlinked_engine, function_owner));
 
             const scratch_top = self.scratch.items.len;
             defer self.scratch.shrinkRetainingCapacity(scratch_top);
@@ -1748,7 +1748,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             span: Span,
             rest_owner: ?RestArgumentsOwner,
             unlinked_engine: ?@import("../semantic/symbol.zig").SymbolId,
-            arity_owner: ?RestArgumentsOwner,
+            function_owner: ?RestArgumentsOwner,
         ) Transformer.Error!NodeIndex {
             // [] (empty array)
             const empty_arr_list = try self.ast.addNodeList(&.{});
@@ -1766,10 +1766,10 @@ pub fn ES2015Params(comptime Transformer: type) type {
             const call_prop = try es_helpers.makePropertyName(self, "call");
             const slice_call = try es_helpers.makeStaticMember(self, slice_member, call_prop, span);
 
-            // arguments
-            const args_ref = if (arity_owner) |owner|
-                (try arityArgumentsReference(self, owner, span)).?
-            else if (rest_owner) |owner|
+            // The function's own `arguments`. As the name of a global it would have the uses in the
+            // body renamed, so that they do not hide it.
+            const own_arguments = if (function_owner) |owner| try arityArgumentsReference(self, owner, span) else null;
+            const args_ref = own_arguments orelse if (rest_owner) |owner|
                 try self.makeNativeArgumentsRef(owner.body_scope, owner.body_scope, span)
             else if (unlinked_engine) |id|
                 try makeArgumentsEngineReference(self, id)
