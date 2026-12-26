@@ -347,7 +347,7 @@ test "Integration: lazy barrel does not skip side-effectful re-export module" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "barrel.ts") != null);
 }
 
-test "Integration: lazy barrel does not skip namespace re-export module" {
+test "Integration: lazy barrel skips namespace re-export module" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
@@ -372,10 +372,10 @@ test "Integration: lazy barrel does not skip namespace re-export module" {
 
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "LAZY_BARREL_NAMESPACE") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "barrel.ts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "barrel.ts") == null);
 }
 
-test "Integration: lazy barrel does not skip local namespace re-export module" {
+test "Integration: lazy barrel skips local namespace re-export module" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
@@ -403,7 +403,7 @@ test "Integration: lazy barrel does not skip local namespace re-export module" {
 
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "LAZY_BARREL_LOCAL_NAMESPACE") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "barrel.ts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "barrel.ts") == null);
 }
 
 test "Integration: lazy barrel skips auto-pure package-default re-export module" {

@@ -1163,7 +1163,7 @@ pub fn emitWithTreeShaking(
 
     for (sorted.items, 0..) |m, i| {
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
-        if (!shouldSkipLazyBarrelEmit(m, options, shaker, is_entry)) continue;
+        if (!writesNothing(graph, m, options, shaker, is_entry)) continue;
         hit_mask[i] = true;
     }
 
@@ -2425,7 +2425,10 @@ pub fn requireContextInitRefs(
     return refs;
 }
 
-fn shouldSkipLazyBarrelEmit(
+/// Whether nothing of a file is in the output. What it passes on is read from the file that has it, so
+/// nobody reads the names and namespace objects that writing it would ask for.
+pub fn writesNothing(
+    graph: *const @import("../graph/graph.zig").ModuleGraph,
     module: *const Module,
     options: *const EmitOptions,
     shaker: ?*const Reachability,
@@ -2447,17 +2450,21 @@ fn shouldSkipLazyBarrelEmit(
         if (rec.is_external or rec.resolved == .none) return false;
     }
 
+    // The variable of a namespace whose names are only known when it runs is in the file that imports it.
+    const known = @import("../chunk/chunk.zig").hasKnownExports;
     for (module.import_bindings) |binding| {
-        if (binding.kind == .namespace) return false;
+        if (binding.kind == .namespace and (binding.import_record_index >= module.import_records.len or
+            !known(graph, module.import_records[binding.import_record_index].resolved, 0))) return false;
         // helper marker binding (JSX runtime / runtime helper import) 이 있으면 단순
         // re-export barrel 이 아니다 — elide 대상에서 제외.
         if (binding.is_helper) return false;
     }
 
     for (module.export_bindings) |binding| {
-        if (binding.kind != .re_export and binding.kind != .re_export_star) return false;
+        if (binding.kind == .local) continue;
         const rec_idx = binding.import_record_index orelse return false;
         if (rec_idx >= module.import_records.len) return false;
+        if (binding.kind == .re_export_namespace and !known(graph, module.import_records[rec_idx].resolved, 0)) return false;
     }
 
     return true;

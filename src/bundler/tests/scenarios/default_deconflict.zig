@@ -996,7 +996,7 @@ test "Default: shared namespace preamble has no runtime helper overhead (#1940)"
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.js",
         \\import Pkg from './mod.js';
-        \\console.log(Pkg.foo);
+        \\console.log(Pkg.foo, Object.keys(Pkg).join());
     );
     try writeFile(tmp.dir, "mod.js",
         \\import * as X from './lib.js';
@@ -1023,8 +1023,8 @@ test "Default: shared namespace preamble has no runtime helper overhead (#1940)"
     // Namespace keys are sorted (#5633): `bar` comes before `foo`.
     try std.testing.expect(std.mem.startsWith(u8, result.output, "var lib_ns = {get bar()"));
     try std.testing.expect(std.mem.count(u8, result.output, "var lib_ns = {get bar()") == 1);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "console.log(_default.foo)") != null);
-    try expectDefaultRuntimeOutput(result.output, "1\n");
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "Object.keys(lib_ns)") != null);
+    try expectDefaultRuntimeOutput(result.output, "1 bar,foo\n");
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__export") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__defProp") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm") == null);

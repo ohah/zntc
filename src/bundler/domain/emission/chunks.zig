@@ -746,6 +746,7 @@ fn emitChunkModuleRange(
         const module = graph.getModule(mod_idx) orelse continue;
         if (@import("runtime/runtime_entry_guard_calls.zig").isArtifact(graph, mod_idx)) continue;
         const is_entry = if (entry_mod_idx) |ei| mi == ei else false;
+        if (parent.writesNothing(graph, module, options, shaker, is_entry)) continue;
         const used_names: ?[]const []const u8 = if (mi < used_names_by_modidx.len and !used_names_by_modidx[mi].all_used)
             used_names_by_modidx[mi].names
         else

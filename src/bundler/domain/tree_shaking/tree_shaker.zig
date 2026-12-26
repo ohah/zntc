@@ -2825,17 +2825,8 @@ pub const TreeShaker = struct {
 
     /// Whether an export belongs to another file: `export ... from`, or `export { ns }` of `import * as ns`.
     fn passesOn(self: *const TreeShaker, m: *const Module, eb: @import("../symbol/binding_scanner.zig").ExportBinding) bool {
-        if (eb.kind.isAnyReExport()) return true;
-        if (eb.kind != .local) return false;
-        const index = m.index.toU32();
-        // `export default ns` has a value of its own.
-        if (index >= self.module_stmt_infos.len) return false;
-        const infos = self.module_stmt_infos[index] orelse return false;
-        if (infos.default_name_stmt != null and std.mem.eql(u8, eb.exported_name, "default")) return false;
-        for (m.import_bindings) |ib| {
-            if (ib.kind == .namespace and @import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, eb, ib)) return true;
-        }
-        return false;
+        return eb.kind.isAnyReExport() or
+            @import("../chunk/chunk.zig").nsReExportTarget(self.graph, m.index, eb.exported_name) != null;
     }
 
     /// Whether anything but `import` and `export ... from` is needed in a file.
@@ -2850,6 +2841,9 @@ pub const TreeShaker = struct {
             switch (node.tag) {
                 .import_declaration, .export_all_declaration, .empty_statement, .directive => {},
                 .export_named_declaration => if (!ast.readExtraNode(node.data.extra, 0).isNone()) return true,
+                // `export default x` that only gives `x` another name (default_export_alias.zig).
+                .export_default_declaration => if (node.data.unary.flags & @import("../../../parser/module.zig").EXPORT_DEFAULT_NAMED_DECLARATION == 0 or
+                    ast.getNode(node.data.unary.operand).tag != .identifier_reference) return true,
                 else => return true,
             }
         }

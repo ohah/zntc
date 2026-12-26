@@ -104,7 +104,9 @@ fn publish(module: *Module, editor: anytype) !void {
 fn keepsValue(semantic: anytype, tree: *const ast_mod.Ast, read: NodeIndex, at: NodeIndex) ?u32 {
     const source = symbolAt(semantic.symbol_ids, read) orelse return null;
     const symbol = semantic.symbols.items[source];
-    if (symbol.scope_id.toIndex() != 0 or symbol.write_count != 0 or symbol.synthetic_kind != null or symbol.kind == .import_binding) return null;
+    if (symbol.scope_id.toIndex() != 0 or symbol.write_count != 0 or symbol.synthetic_kind != null) return null;
+    // A namespace is the same object from the start. Another import can change.
+    if (symbol.kind == .import_binding) return if (symbol.decl_flags.is_namespace_import) source else null;
     return if (hasValueBefore(tree, semantic, at, source)) source else null;
 }
 

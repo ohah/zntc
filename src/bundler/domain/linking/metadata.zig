@@ -160,6 +160,25 @@ fn passesOnObject(self: *const Linker, module_index: u32, target: u32) bool {
         !@import("../chunk/chunk.zig").hasKnownExports(self.graph, @fromBackingInt(target), 0);
 }
 
+/// Whether nothing in the output but `export { ns }` names an import.
+fn onlyExported(self: *const Linker, module: *const Module, semantic: *const ModuleSemanticData, sym_id: u32) bool {
+    const tree = if (module.ast) |*value| value else return false;
+    const view = self.reachability orelse return false;
+    const infos = view.getModuleStmtInfos(module.index.toU32()) orelse return false;
+    for (infos.referencingStmts(sym_id)) |statement| {
+        if (statement >= infos.stmts.len) return false;
+        if (!view.isStmtReachable(module.index.toU32(), statement)) continue;
+        const node = tree.nodes.items[infos.stmts[statement].node_idx];
+        switch (node.tag) {
+            .import_declaration => {},
+            .export_named_declaration => if (!tree.readExtraNode(node.data.extra, 0).isNone()) return false,
+            .export_default_declaration => if (node.data.unary.flags & @import("../../../parser/module.zig").EXPORT_DEFAULT_NAMED_DECLARATION == 0) return false,
+            else => return false,
+        }
+    }
+    return semantic.symbols.items.len > sym_id;
+}
+
 /// Whether the module passes this import on to somebody. Every name counts as used in an entry, also
 /// one that it does not export.
 fn exportsLocal(self: *const Linker, module_index: u32, local_name: []const u8) bool {
@@ -1634,8 +1653,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                 // 안 하면 그 X_ns 는 dead — linker.isNamespaceExportConsumed 로
                 // cross-module 사용 여부 확인 (effect 의 60 X_ns 중 34 dead 케이스).
                 // shadow 충돌은 registerNamespaceRewrites 가 자체 감지해 ns_inline_list 활성화.
-                const is_read = outputReadsNamespace(self, module_index, ns_sym_id, local_name);
-                const force_inline = nsForceInline(self, ast, effective_syms, ns_sym_id, module_index, local_name, @intCast(canonical_mod));
+                const only_passed_on = !passesOnObject(self, module_index, @intCast(canonical_mod)) and onlyExported(self, m, &sem, ns_sym_id);
+                const is_read = !only_passed_on and outputReadsNamespace(self, module_index, ns_sym_id, local_name);
+                const force_inline = !only_passed_on and nsForceInline(self, ast, effective_syms, ns_sym_id, module_index, local_name, @intCast(canonical_mod));
                 const inline_name = try self.registerNamespaceRewrites(
                     &ns_rewrite_list,
                     &ns_inline_list,

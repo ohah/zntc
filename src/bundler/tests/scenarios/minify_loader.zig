@@ -652,11 +652,9 @@ test "TreeShaking: namespace barrel re-export — import * as z; export { z }" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // foo 함수 정의가 포함
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "function foo") != null);
-    // namespace getter 객체가 생성
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "get foo()") != null or
-        std.mem.indexOf(u8, result.output, "foo:") != null);
+    try @import("../test_helpers.zig").expectOutputRuntime(result.output, "ok\n");
+    // 멤버만 읽으므로 namespace 객체는 없다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "get foo()") == null);
 }
 
 test "Codegen: else if (false) chain — no syntax error" {

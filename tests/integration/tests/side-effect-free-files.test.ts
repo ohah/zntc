@@ -87,6 +87,11 @@ const cases: Record<string, Case> = {
     entry: useAll,
     runs: false,
   },
+  'a statement of its own, and the default is a namespace': {
+    index: `import * as all from 'pure';\nexport default all;\n${own}`,
+    entry: "import all from 'barrel';\nconsole.log(Object.keys(all).join());",
+    runs: false,
+  },
   'a statement of its own in a barrel behind a barrel': {
     index: "export * from 'inner';",
     more: {
@@ -187,11 +192,6 @@ export var E;\n(function (E) { E[(E.A = b)] = 'A'; })(E || (E = {}));`,
   'the statement of its own is used': {
     index: `export { a } from 'pure';\n${own}`,
     entry: "import { a, own } from 'barrel';\nconsole.log(a() + own);",
-    runs: true,
-  },
-  'the default is a namespace': {
-    index: `import * as all from 'pure';\nexport default all;\n${own}`,
-    entry: "import all from 'barrel';\nconsole.log(Object.keys(all).join());",
     runs: true,
   },
   'the namespace is a value': {
