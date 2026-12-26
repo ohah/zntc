@@ -301,6 +301,24 @@ describe('code-splitting 런타임 스모크', () => {
     }
   });
 
+  for (const { name, minify } of MATRIX) {
+    test(`${name}: 다른 청크의 CJS 이름을 import 만 하고 쓰지 않아도 실행된다`, async () => {
+      const stdout = await buildAndRun(
+        {
+          'package.json': '{ "type": "module" }',
+          'old.cjs': 'globalThis.runs = (globalThis.runs ?? 0) + 1; exports.x = 1;',
+          'unused.js': "import { x as unused } from './old.cjs'; export const next = 2;",
+          'page.js': "import { next } from './unused.js'; console.log(next, globalThis.runs);",
+          'other.js':
+            "import * as all from './old.cjs'; console.log(Object.keys(all).includes('x'));",
+          'entry.js': "await import('./page.js'); await import('./other.js');",
+        },
+        { minify },
+      );
+      expect(stdout.trim()).toBe('2 1\ntrue');
+    });
+  }
+
   test('#4522 code-split 된 동적 CJS import 도 named 멤버를 노출한다 (인라인과 같은 값)', async () => {
     // CJS 는 정적 export 가 없어 named 멤버를 ESM `export` 문법으로 표현할 수 없다. 그래서
     // 동적 CJS entry 청크는 **namespace 통째**를 `default` 슬롯에 실어 보내고, 소비자가

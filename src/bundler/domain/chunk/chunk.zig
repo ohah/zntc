@@ -2400,9 +2400,7 @@ fn cjsDirectCrossChunkCanonical(
     if (chunk_graph.preserve_modules) return null;
     if (ib.kind == .namespace or ib.is_helper) return null;
     if (std.mem.eql(u8, ib.imported_name, linker_mod.CJS_NS_EXPORT_NAME)) return null;
-    if (m.semantic) |*sem| {
-        if (import_usage.isImportBindingTypeOnly(m, sem, ib)) return null;
-    }
+    if (isElided(lnk, m, ib)) return null;
     const canon = lnk.cjsDirectCanonical(m, ib) orelse return null;
     return cjsCrossChunkProviderOk(lnk, chunk_graph, canon);
 }
@@ -2422,9 +2420,7 @@ fn cjsNsCrossChunkCanonical(
 ) ?SymbolRef {
     if (chunk_graph.preserve_modules) return null;
     if (ib.kind != .namespace or ib.is_helper) return null;
-    if (m.semantic) |*sem| {
-        if (import_usage.isImportBindingTypeOnly(m, sem, ib)) return null;
-    }
+    if (isElided(lnk, m, ib)) return null;
     const canon = lnk.cjsNamespaceCanonical(m, ib) orelse return null;
     return cjsCrossChunkProviderOk(lnk, chunk_graph, canon);
 }
@@ -2451,9 +2447,10 @@ fn cjsChunkSharesValues(lnk: *const Linker, chunk_graph: *const ChunkGraph, inde
     return lnk.format == .esm or chunk_graph.getChunk(index).kind != .entry_point;
 }
 
-fn isTypeOnly(module: *const Module, binding: @import("../symbol/binding_scanner.zig").ImportBinding) bool {
+/// The import that a file does not use still runs the other file, unless it is a type of TypeScript.
+fn isElided(lnk: *const Linker, module: *const Module, binding: @import("../symbol/binding_scanner.zig").ImportBinding) bool {
     const semantic = &(module.semantic orelse return false);
-    return import_usage.isImportBindingTypeOnly(module, semantic, binding);
+    return !lnk.verbatim_module_syntax and import_usage.isImportElided(module, semantic, binding);
 }
 
 /// 각 청크의 크로스 청크 의존성을 계산한다.
@@ -2600,7 +2597,7 @@ pub fn computeCrossChunkLinks(
                             // An import that the compiler added, such as `jsx` of the automatic JSX runtime,
                             // is read by a call in this chunk (`require_x().jsx`), so it needs the thunk.
                             if (provider.wrap_kind == .cjs and !source_chunk.isNone() and source_chunk != chunk.index and
-                                (ib.is_helper or (!chunk_graph.preserve_modules and !cjsChunkSharesValues(lnk, chunk_graph, source_chunk) and !isTypeOnly(m, ib))))
+                                (ib.is_helper or (!chunk_graph.preserve_modules and !cjsChunkSharesValues(lnk, chunk_graph, source_chunk) and !isElided(lnk, m, ib))))
                                 try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
                         };
                     }
