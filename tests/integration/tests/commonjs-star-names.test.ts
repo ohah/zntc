@@ -114,4 +114,33 @@ describe('names of CommonJS files behind export *', () => {
       }
     }
   });
+
+  // 이름공간 안에 CommonJS 이름공간이 있고 복사할 이름은 없는 파일.
+  test('a file whose only export is the namespace of a CommonJS file', async () => {
+    const fixture = await createFixture({
+      ...files,
+      'inner.js': "export * as inner from './plain.cjs';",
+      'beside.js': "export * as inner from './plain.cjs'; export const own = 'own';",
+      'both.js': "export * as inner from './plain.cjs'; export * from './code.cjs';",
+      ...Object.fromEntries(
+        ['inner', 'beside', 'both'].map((file) => [
+          `${file}-main.js`,
+          `${show} import * as all from './${file}.js'; const o = Object(all); console.log('a' in o, 'default' in o, s(o.inner), o.inner.p, o.own, o.a);`,
+        ]),
+      ),
+    });
+    cleanup = fixture.cleanup;
+    for (const file of ['inner', 'beside', 'both']) {
+      const main = join(fixture.dir, `${file}-main.js`);
+      const out = join(fixture.dir, 'out.cjs');
+      const expected = (await runNode(main)).stdout;
+      for (const format of ['cjs', 'iife']) {
+        for (const args of [[], ['--minify'], ['--target=es5']]) {
+          const built = await runZntc(['--bundle', main, `--format=${format}`, '-o', out, ...args]);
+          expect(built.exitCode, built.stderr).toBe(0);
+          expect((await runNode(out)).stdout, [file, format, ...args].join(' ')).toBe(expected);
+        }
+      }
+    }
+  });
 });

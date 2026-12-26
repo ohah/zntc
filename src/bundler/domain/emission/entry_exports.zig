@@ -353,6 +353,7 @@ pub fn emitStarCopies(allocator: std.mem.Allocator, linker: *const Linker, sourc
 }
 
 pub fn appendStarCopies(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, modules: []const []const u8, target: []const u8, configurable_exports: bool) !void {
+    if (modules.len == 0) return;
     for (modules, 0..) |module, i| try out.print(allocator, "{s}{s}", .{ if (i == 0) "[" else ",", module });
     try out.print(allocator, "].forEach(function(m){{Object.keys(Object(m)).forEach(function(k){{" ++
         "if(k!==\"default\"&&k!==\"__esModule\"&&!Object.prototype.hasOwnProperty.call({s},k))" ++

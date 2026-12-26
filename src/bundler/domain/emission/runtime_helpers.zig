@@ -403,6 +403,19 @@ fn namespaceTargetHasCjsStar(target: *const Module, graph: *const ModuleGraph) b
     return false;
 }
 
+/// Whether `target` has an `export * as name` of a CommonJS file, whose object the helper makes.
+fn namesCjsNamespace(target: *const Module, graph: *const ModuleGraph) bool {
+    if (target.wrap_kind == .cjs) return false;
+    for (target.export_bindings) |eb| {
+        if (eb.kind != .re_export_namespace) continue;
+        const index = eb.import_record_index orelse continue;
+        if (index >= target.import_records.len) continue;
+        const source = graph.getModule(target.import_records[index].resolved) orelse continue;
+        if (source.wrap_kind == .cjs) return true;
+    }
+    return false;
+}
+
 fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) !bool {
     if (linker) |l| if (try @import("../linking/external_default.zig").fileNeedsInterop(l, module)) return true;
     for (module.import_bindings) |ib| {
@@ -428,6 +441,7 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
             // (#3975) 혼합/다중/inner: per-module preamble 이 `__copyProps(ns, require())`
             // (+ inner 는 __toESM) 를 emit → 헬퍼 필요.
             if (!exact and namespaceTargetHasCjsStar(target, graph)) return true;
+            if (namesCjsNamespace(target, graph)) return true;
             // The getters of the namespace object read the defaults that the target re-exports.
             if (graph.preserve_modules and try moduleReExportsCjsDefaultNeedsToEsm(allocator, target, graph, linker)) return true;
             if (linker) |l| if (namespaceReadsCjsDefault(l, target)) return true;
