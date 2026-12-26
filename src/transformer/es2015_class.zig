@@ -229,9 +229,25 @@ pub fn ES2015Class(comptime Transformer: type) type {
         /// 반환: function_declaration. 나머지 prototype assignment는 pending_nodes에 추가.
         fn captureClassHeritage(self: *Transformer, owner: NodeIndex, class_scope: ScopeId, heritage: NodeIndex, parent: ScopeId) ?@import("../semantic/source_external_origin.zig").ClassHeritageTransfer {
             if (!self.semantic_edit_enabled or heritage.isNone() or self.getSymbolIdAt(heritage) != null or self.ast.getNode(heritage).tag != .identifier_reference) return null;
-            const captured = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, owner) catch return null) orelse return null;
+            const captured = (if (@backingInt(owner) < self.parser_node_count)
+                @import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, owner) catch return null
+            else if (sourceHeritage(self, class_scope)) |source| source.owner else null) orelse return null;
             const epoch: u32 = if (self.semantic_editor) |*editor| editor.scope_history.epoch() else @intCast(self.scope_history.events.len);
             return .{ .owner = captured, .class_scope = class_scope, .heritage = heritage, .evaluation_scope = parent, .capture_epoch = epoch };
+        }
+
+        /// The class of the source that `class_scope` belongs to. What is lowered can be a copy of it:
+        /// `const X = class extends Map {}` becomes a class with the name `X` first.
+        fn sourceHeritage(self: *const Transformer, class_scope: ScopeId) ?struct { owner: @import("../semantic/scope_frame_history.zig").Owner, heritage: NodeIndex } {
+            const owners = if (self.semantic_editor) |*editor| editor.scope_history.source_owners else self.scope_history.source_owners;
+            var known: ?usize = null;
+            for (owners, 0..) |binding, at| {
+                if (binding.scope != class_scope or binding.edges.heritage.isNone() or
+                    (binding.owner.tag != .class_declaration and binding.owner.tag != .class_expression)) continue;
+                if (known != null) std.debug.panic("class heritage expression has duplicate initial owners", .{});
+                known = at;
+            }
+            return if (known) |at| .{ .owner = owners[at].owner, .heritage = owners[at].edges.heritage } else null;
         }
 
         fn recordClassHeritage(self: *Transformer, target: NodeIndex, source: NodeIndex, known: ?@import("../semantic/source_external_origin.zig").ClassHeritageTransfer) Transformer.Error!void {
@@ -271,13 +287,10 @@ pub fn ES2015Class(comptime Transformer: type) type {
         fn recordExpressionHeritage(self: *Transformer, output: NodeIndex, class_scope: ScopeId, parent: ScopeId, capture_epoch: u32) Transformer.Error!void {
             if (!self.semantic_edit_enabled) return;
             const editor = if (self.semantic_editor) |*value| value else return;
-            var known: ?@import("../semantic/source_external_origin.zig").ClassHeritageTransfer = null;
-            for (editor.scope_history.source_owners) |binding| {
-                if (binding.scope != class_scope or binding.edges.heritage.isNone() or
-                    (binding.owner.tag != .class_declaration and binding.owner.tag != .class_expression)) continue;
-                if (known != null) std.debug.panic("class heritage expression has duplicate initial owners", .{});
-                known = .{ .owner = binding.owner, .class_scope = class_scope, .heritage = binding.edges.heritage, .evaluation_scope = parent, .capture_epoch = capture_epoch };
-            }
+            const known: ?@import("../semantic/source_external_origin.zig").ClassHeritageTransfer = if (sourceHeritage(self, class_scope)) |source|
+                .{ .owner = source.owner, .class_scope = class_scope, .heritage = source.heritage, .evaluation_scope = parent, .capture_epoch = capture_epoch }
+            else
+                null;
             // Moving the evaluated expression also moves its directly nested
             // lexical owners (not the execution scopes inside their bodies).
             var owners: std.ArrayList(NodeIndex) = .empty;
