@@ -1755,7 +1755,11 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
 
             // 빈 괄호: () → arrow function의 빈 파라미터 리스트 (operand 없음).
             if (self.current() == .r_paren) {
+                // Only the parameters of an arrow function can be empty.
+                const end = self.currentSpan();
                 try self.advance(); // skip )
+                if (self.current() != .arrow and self.current() != .colon)
+                    try self.addErrorCode(end, "Expression expected", .expression_expected);
                 return try self.ast.addUnaryNode(
                     .parenthesized_expression,
                     .{ .start = span.start, .end = self.currentSpan().start },

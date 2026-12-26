@@ -747,6 +747,25 @@ test "Parser: export default function" {
     try std.testing.expect(parser.errors.items.len == 0);
 }
 
+test "Parser: a statement in parentheses after a default function" {
+    for ([_][]const u8{
+        "export default function () {}\n(function () {})();",
+        "export default function named() {} (1);",
+        "export default async function* () {}\n(1, 2);",
+        "export default function () {}();",
+        "export default async function () {}();",
+    }, 0..) |source, index| {
+        var scanner = try Scanner.init(std.testing.allocator, source);
+        defer scanner.deinit();
+        var parser = Parser.init(std.testing.allocator, &scanner);
+        parser.is_module = true;
+        defer parser.deinit();
+        _ = try parser.parse();
+        // Empty parentheses are no expression, so the last two stay errors.
+        try std.testing.expectEqual(index < 3, parser.errors.items.len == 0);
+    }
+}
+
 test "Parser: dynamic import expression" {
     var scanner = try Scanner.init(std.testing.allocator, "const m = import('module');");
     defer scanner.deinit();

@@ -65,7 +65,6 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 
 | Code | Message |
 |------|--------|
-| [`ZNTC0400`](/zntc/en/reference/errors/zntc0400) | Anonymous function declaration cannot be invoked |
 | [`ZNTC0401`](/zntc/en/reference/errors/zntc0401) | Function declaration is not allowed in statement position |
 | [`ZNTC0402`](/zntc/en/reference/errors/zntc0402) | Function declaration is not allowed in statement position in strict mode |
 | [`ZNTC0403`](/zntc/en/reference/errors/zntc0403) | Generator declaration is not allowed in statement position |

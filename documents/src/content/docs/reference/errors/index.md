@@ -65,7 +65,6 @@ ZNTC는 모든 에러에 고유 코드를 부여합니다. 에러 코드를 클�
 
 | 코드 | 메시지 |
 |------|--------|
-| [`ZNTC0400`](/zntc/reference/errors/zntc0400) | Anonymous function declaration cannot be invoked |
 | [`ZNTC0401`](/zntc/reference/errors/zntc0401) | Function declaration is not allowed in statement position |
 | [`ZNTC0402`](/zntc/reference/errors/zntc0402) | Function declaration is not allowed in statement position in strict mode |
 | [`ZNTC0403`](/zntc/reference/errors/zntc0403) | Generator declaration is not allowed in statement position |

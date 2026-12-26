@@ -672,15 +672,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
         }
         const decl = switch (self.current()) {
             // export default function / export default function* — 이름 선택적
-            .kw_function => blk: {
-                const fn_decl = try self.parseFunctionDeclarationDefaultExport();
-                // anonymous function declaration은 호출 불가 (IIFE가 아님)
-                // export default function() {}() → SyntaxError
-                if (self.current() == .l_paren) {
-                    try self.addErrorCode(self.currentSpan(), "Anonymous function declaration cannot be invoked", .anon_function_invoked);
-                }
-                break :blk fn_decl;
-            },
+            .kw_function => try self.parseFunctionDeclarationDefaultExport(),
             .kw_class => try self.parseDefaultExportClass(decorators),
             // `export default @dec class Named {}` is a class declaration too (the
             // decorators proposal allows decorators after `export default`), so
@@ -731,11 +723,7 @@ pub fn parseExportDeclarationWithDecorators(self: *Parser, decorators: ast_mod.N
                 if (self.current() == .kw_async) {
                     const peek = try self.peekNext();
                     if (peek.kind == .kw_function and !peek.has_newline_before) {
-                        const fn_decl = try self.parseAsyncFunctionDeclarationDefaultExport();
-                        if (self.current() == .l_paren) {
-                            try self.addErrorCode(self.currentSpan(), "Anonymous function declaration cannot be invoked", .anon_function_invoked);
-                        }
-                        break :blk fn_decl;
+                        break :blk try self.parseAsyncFunctionDeclarationDefaultExport();
                     }
                 }
                 const annotated = self.scanner.token.has_no_side_effects_comment;

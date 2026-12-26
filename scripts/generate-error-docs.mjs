@@ -80,7 +80,6 @@ const examples = {
   export_not_top_level: { code: 'function f() { export const x = 1; }', opts: {}, cliOpts: "" },
   import_cannot_new: { code: 'const m = new import("./mod");', opts: {}, cliOpts: "" },
   import_meta_in_script: { code: 'console.log(import.meta.url);', opts: {}, cliOpts: "" },
-  anon_function_invoked: { code: 'export default function() {}()', opts: {}, cliOpts: "" },
   function_in_statement: { code: 'if (true) function foo() {}', opts: {}, cliOpts: "" },
   class_in_statement: { code: 'if (true) class Foo {}', opts: {}, cliOpts: "" },
   class_constructor_invalid: { code: 'class Foo { async constructor() {} }', opts: {}, cliOpts: "" },

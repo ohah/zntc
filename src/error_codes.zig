@@ -88,7 +88,6 @@ pub const Code = enum(u16) {
     // ═══════════════════════════════════════════════════════
     // 0400-0499: 파서 — 선언/클래스
     // ═══════════════════════════════════════════════════════
-    anon_function_invoked = 400,
     function_in_statement = 401,
     function_in_statement_strict = 402,
     generator_in_statement = 403,
@@ -406,7 +405,6 @@ pub const Code = enum(u16) {
             .import_meta_expected => "Expected 'import.meta', 'import.source', or 'import.defer'",
             .import_source_requires_args => "'import.source'/'import.defer' requires arguments",
             // 파서: 선언/클래스
-            .anon_function_invoked => "Anonymous function declaration cannot be invoked",
             .function_in_statement => "Function declaration is not allowed in statement position",
             .function_in_statement_strict => "Function declaration is not allowed in statement position in strict mode",
             .generator_in_statement => "Generator declaration is not allowed in statement position",
