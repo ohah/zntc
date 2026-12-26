@@ -384,6 +384,7 @@ pub const CliOptions = struct {
                 // CLI 빌드는 eager 유지 — lazy 는 NAPI watch 세션 전용 (Issue #1727).
             },
             .output_filename = if (self.output_file) |of| std.fs.path.basename(of) else "bundle.js",
+            .outdir = if (self.output_file) |of| std.fs.path.dirname(of) orelse "" else self.output_dir orelse "",
             .outbase = self.outbase,
             .packages_external = self.packages_external,
             .ignore_annotations = self.ignore_annotations,

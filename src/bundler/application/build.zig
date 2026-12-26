@@ -653,12 +653,41 @@ fn dumpModuleStats(graph: *ModuleGraph) void {
     diagnostics.emit(.raw, "\n", .{});
 }
 
+/// metafile 의 모든 경로는 작업 폴더에서 시작한다. 번들러가 아는 출력 이름은 출력 폴더에서 시작한다.
+const MetafilePaths = struct {
+    arena: std.mem.Allocator,
+    cwd: []const u8,
+    outdir: []const u8,
+
+    /// 플러그인이나 헬퍼의 모듈처럼 파일이 아닌 이름은 그대로 둔다.
+    fn source(self: MetafilePaths, path: []const u8) ![]const u8 {
+        return @import("../domain/symbol/build_path.zig").fromRoot(self.arena, self.cwd, path);
+    }
+
+    fn output(self: MetafilePaths, name: []const u8) ![]const u8 {
+        return self.source(try std.fs.path.resolve(self.arena, &.{ self.cwd, self.outdir, name }));
+    }
+};
+
+/// 링크를 푼 폴더 이름. 아직 없는 폴더는 있는 곳까지만 푼다.
+fn realFolder(filesystem: fs.FileSystem, io: std.Io, arena: std.mem.Allocator, folder: []const u8) ![]const u8 {
+    var known = folder;
+    while (true) {
+        if (filesystem.realpath(io, arena, known)) |real| {
+            const rest = std.mem.trimStart(u8, folder[known.len..], "/\\");
+            return std.fs.path.resolve(arena, &.{ real, rest });
+        } else |_| known = std.fs.path.dirname(known) orelse return folder;
+    }
+}
+
 /// metafile JSON을 생성한다 (esbuild 호환 형식).
 /// inputs: 각 모듈의 경로, 바이트 수, import 목록
 /// outputs: 출력 파일의 경로, 바이트 수, 포함된 입력 모듈
 fn generateMetafileJson(
     allocator: std.mem.Allocator,
+    paths: MetafilePaths,
     graph: *const @import("../domain/graph/graph.zig").ModuleGraph,
+    single_name: []const u8,
     single_output: []const u8,
     multi_outputs: ?[]const OutputFile,
     mf: ?*const MfBundleConfig,
@@ -677,20 +706,21 @@ fn generateMetafileJson(
         if (!first_input) try buf.appendSlice(allocator, ",");
         first_input = false;
         try buf.appendSlice(allocator, "\n    ");
-        try appendJsonString(&buf, allocator, m.path);
+        try appendJsonString(&buf, allocator, try paths.source(m.path));
         try buf.appendSlice(allocator, ": { \"bytes\": ");
         try appendInt(&buf, allocator, m.ownSource().len);
         // imports
         try buf.appendSlice(allocator, ", \"imports\": [");
         var first_imp = true;
         for (m.import_records) |rec| {
-            if (rec.is_external) continue;
+            // What linking adds for its own code is no import of the source.
+            if (rec.is_external or rec.added_by_linker) continue;
             if (rec.resolved.isNone()) continue;
             const dep = graph.getModule(rec.resolved) orelse continue;
             if (!first_imp) try buf.appendSlice(allocator, ", ");
             first_imp = false;
             try buf.appendSlice(allocator, "{ \"path\": ");
-            try appendJsonString(&buf, allocator, dep.path);
+            try appendJsonString(&buf, allocator, try paths.source(dep.path));
             try buf.appendSlice(allocator, ", \"kind\": ");
             try appendJsonString(&buf, allocator, @tagName(rec.kind));
             try buf.appendSlice(allocator, " }");
@@ -707,17 +737,17 @@ fn generateMetafileJson(
             if (!first_out) try buf.appendSlice(allocator, ",");
             first_out = false;
             try buf.appendSlice(allocator, "\n    ");
-            try appendJsonString(&buf, allocator, o.path);
+            try appendJsonString(&buf, allocator, try paths.output(o.path));
             try buf.appendSlice(allocator, ": { \"bytes\": ");
             try appendInt(&buf, allocator, o.contents.len);
             if (o.public_entry_facade) |facade| {
                 try buf.appendSlice(allocator, ", \"entryPoint\": ");
-                try appendJsonString(&buf, allocator, facade.source_path);
+                try appendJsonString(&buf, allocator, try paths.source(facade.source_path));
                 try buf.appendSlice(allocator, ", \"imports\": [");
                 for (o.imports, 0..) |path, index| {
                     if (index != 0) try buf.appendSlice(allocator, ", ");
                     try buf.appendSlice(allocator, "{\"path\":");
-                    try appendJsonString(&buf, allocator, path);
+                    try appendJsonString(&buf, allocator, try paths.output(path));
                     try buf.appendSlice(allocator, ",\"kind\":\"require-call\"}");
                 }
                 try buf.appendSlice(allocator, "]");
@@ -725,7 +755,9 @@ fn generateMetafileJson(
             try buf.appendSlice(allocator, " }");
         }
     } else if (single_output.len > 0) {
-        try buf.appendSlice(allocator, "\n    \"bundle.js\": { \"bytes\": ");
+        try buf.appendSlice(allocator, "\n    ");
+        try appendJsonString(&buf, allocator, try paths.output(single_name));
+        try buf.appendSlice(allocator, ": { \"bytes\": ");
         try appendInt(&buf, allocator, single_output.len);
         try buf.appendSlice(allocator, " }");
     }
@@ -980,7 +1012,7 @@ pub fn Build(comptime Host: type) type {
             /// 받아도 outdir 정보가 없으면 cwd 기준 fallback — JS 측 caller 가 명시한 outdir 와
             /// 어긋날 위험. 기본 빈 문자열 = "디렉터리 명시 없음". bundler 자체는 path 생성 시
             /// 이 필드를 보지 않고 (entry-relative 그대로), `watch.zig` 의 createFile 호출에서
-            /// outdir 와 join 한다.
+            /// outdir 와 join 한다. metafile 에 적는 출력 경로도 여기서 시작한다.
             outdir: []const u8 = "",
             /// UTF-8 문자를 이스케이프하지 않고 그대로 출력 (--charset=utf8)
             charset_utf8: bool = false,
@@ -2657,17 +2689,28 @@ pub fn Build(comptime Host: type) type {
 
                 // 7. Metafile JSON 생성 (--metafile / --analyze)
                 var metafile_scope = profile.begin(.emit_metafile);
-                const metafile_json: ?[]const u8 = if (self.options.metafile or self.options.analyze)
-                    try generateMetafileJson(
+                const metafile_json: ?[]const u8 = if (self.options.metafile or self.options.analyze) json: {
+                    var names = std.heap.ArenaAllocator.init(self.allocator);
+                    defer names.deinit();
+                    const cwd = @import("../domain/federation/federation.zig").cwdRealpath(self.options.filesystem, io, names.allocator()) orelse "";
+                    break :json try generateMetafileJson(
                         self.allocator,
+                        .{
+                            .arena = names.allocator(),
+                            .cwd = if (std.fs.path.isAbsolute(cwd)) cwd else "",
+                            .outdir = if (std.fs.path.isAbsolute(self.options.outdir))
+                                try realFolder(self.options.filesystem, io, names.allocator(), self.options.outdir)
+                            else
+                                self.options.outdir,
+                        },
                         graph,
+                        self.options.output_filename,
                         output,
                         outputs,
                         if (self.options.mf) |*mf| mf else null,
                         self.options.mf_sign_key_path != null,
-                    )
-                else
-                    null;
+                    );
+                } else null;
                 metafile_scope.end();
 
                 // 5.6. CSS 번들 수집 (엔트리별 CSS 모듈 연결)

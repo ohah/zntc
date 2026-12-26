@@ -320,7 +320,7 @@ zntc --bundle entry.ts -o bundle.js --metafile=meta.json
 zntc --bundle entry.ts -o bundle.js --analyze
 ```
 
-Upload `meta.json` to [Metafile Analyze](/zntc/analyze/) to inspect output sizes, input sizes, and the import graph.
+Upload `meta.json` to [Metafile Analyze](/zntc/analyze/) to inspect output sizes, input sizes, and the import graph. All paths start at the directory the command runs in (`src/index.ts`, `dist/index.js`).
 
 ### Which metric to look at, and what to do about it
 

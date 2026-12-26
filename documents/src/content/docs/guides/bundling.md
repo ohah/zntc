@@ -210,7 +210,7 @@ zntc --bundle entry.ts -o bundle.js --metafile=meta.json
 zntc --bundle entry.ts -o bundle.js --analyze
 ```
 
-`meta.json`은 [Metafile 분석](/zntc/analyze/) 페이지에 업로드해 output 크기, input 크기, import graph를 확인할 수 있습니다.
+`meta.json`은 [Metafile 분석](/zntc/analyze/) 페이지에 업로드해 output 크기, input 크기, import graph를 확인할 수 있습니다. 모든 경로는 명령을 실행한 폴더에서 시작합니다 (`src/index.ts`, `dist/index.js`).
 
 ### 어떤 메트릭을 보고 무엇을 결정하나
 

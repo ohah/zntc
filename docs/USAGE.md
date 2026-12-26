@@ -744,6 +744,12 @@ zntc --bundle src/index.js --preserve-modules --preserve-modules-root=src --outd
 파일과 밖의 파일이 같은 이름이 될 때 겹친다. `--entry-names`, `--chunk-names`, `--asset-names`에서 `[hash]`를 뺐다면 다시
 넣는다.
 
+### Metafile
+
+`--metafile=meta.json`(API 는 `metafile: true`)은 어떤 파일이 들어가 어떤 파일이 나왔는지 JSON 으로 적는다. `inputs` 와
+`outputs` 의 경로는 모두 명령을 실행한 폴더에서 시작한다. `src/index.ts`, `../shared/a.ts`, `dist/index.js` 처럼 적히므로
+다른 컴퓨터에서 만든 결과와도 비교할 수 있다. 플러그인이 만든 모듈처럼 파일이 아닌 것은 원래 이름 그대로다.
+
 ### Resolver Conditions
 
 `package.json` `exports` 조건에 사용자 조건을 추가한다. 플랫폼 기본 조건은 유지되고,

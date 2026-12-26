@@ -3025,7 +3025,8 @@ function prepareNapiOptions(options: BuildOptions): {
   const define = withDefaultBuildDefines(options);
   if (define) napiOptions.define = define;
   delete napiOptions.write;
-  delete napiOptions.outdir;
+  // `outfile` 은 작업 폴더에서 시작한다. metafile 이 출력 폴더를 그 앞에 붙이지 않게 한다.
+  if (options.outfile != null) delete napiOptions.outdir;
   delete napiOptions.plugins;
   // Array 형태 alias 는 plugin 으로 위임. NAPI 로 전달하면 Zig 가
   // Record 형태만 받으므로 type mismatch — 명시 삭제.
@@ -4185,8 +4186,8 @@ export function watch(options: BuildOptions): WatchHandle {
   const n = diskNative();
 
   const { napiOptions: nativeOpts, cleanup } = prepareNapiOptions(options);
-  // #3795 — `prepareNapiOptions` 가 `outdir` 를 delete 함 (build/buildSync 케이스는 JS-side
-  // writeOutputFiles 가 outdir 처리). 그러나 watch worker thread 는 NAPI 안에서 직접
+  // #3795 — `outfile` 이 있으면 `prepareNapiOptions` 가 `outdir` 를 delete 함 (build/buildSync 케이스는
+  // JS-side writeOutputFiles 가 outdir 처리). 그러나 watch worker thread 는 NAPI 안에서 직접
   // `o.path` (bundler 가 outdir-relative 로 생성) 로 createFile/writeAll 수행하므로 outdir
   // 정보가 필요. 사용자가 명시한 outdir 를 watch path 에 한해 다시 주입.
   if (options.outdir !== undefined) nativeOpts.outdir = options.outdir;

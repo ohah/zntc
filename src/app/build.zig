@@ -370,6 +370,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     bundle_options.page_links_css = true;
     bundle_options.output_filename = try SingleScript.nameWithoutHash(arena.allocator(), root, entry_points[0], &opts.bundle);
     bundle_options.root_dir = root;
+    bundle_options.outdir = outdir;
     project.flags.apply(&bundle_options);
     var bundler = Bundler.init(allocator, bundle_options);
     defer bundler.deinit();
@@ -385,7 +386,10 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         if (opts.failure) |w| try bundler_mod.report.write(w, &result, .@"error", .{ .place_below = true });
         return error.BundleFailed;
     }
-    if (opts.inspector) |inspector| try inspector.call(inspector.context, &result);
+    var single: ?SingleScript = null;
+    if (result.outputs == null) single = try SingleScript.init(arena.allocator(), &result, bundle_options.output_filename);
+    const published = if (single) |*script| &script.result else &result;
+    if (opts.inspector) |inspector| try inspector.call(inspector.context, published);
 
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     defer reserved.deinit(allocator);
@@ -417,9 +421,6 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .reserved_keys = &reserved_keys,
         .emitted_css = &emitted_css,
     };
-    var single: ?SingleScript = null;
-    if (result.outputs == null) single = try SingleScript.init(arena.allocator(), &result, bundle_options.output_filename);
-    const published = if (single) |*script| &script.result else &result;
     const single_path = if (single) |script| script.path else null;
     const stats = try bundler_mod.publication.publish(allocator, published, .{ .single_path = single_path }, &sink);
     var output_count = stats.files;
@@ -1175,6 +1176,7 @@ const SingleScript = struct {
         var named = result.*;
         named.output = try std.mem.replaceOwned(u8, allocator, result.output, placeholder, &hash);
         if (result.sourcemap) |map| named.sourcemap = try std.mem.replaceOwned(u8, allocator, map, placeholder, &hash);
+        if (result.metafile_json) |json| named.metafile_json = try std.mem.replaceOwned(u8, allocator, json, placeholder, &hash);
         if (result.asset_outputs) |files| {
             const assets = try allocator.dupe(bundler_mod.emitter.OutputFile, files);
             for (assets) |*asset| asset.path = try std.mem.replaceOwned(u8, allocator, asset.path, placeholder, &hash);
