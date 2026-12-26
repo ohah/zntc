@@ -21826,6 +21826,7 @@ fn genericPreparedOutputHasNormalForm(
     source_unresolved: *const std.AutoHashMapUnmanaged(u32, void),
     published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport,
     known_reachable: ?*const std.DynamicBitSet,
+    folded: bool,
 ) !bool {
     const ast = if (module.ast) |*value| value else return false;
     const semantic = if (module.semantic) |*value| value else return false;
@@ -21918,7 +21919,8 @@ fn genericPreparedOutputHasNormalForm(
         &transformer.reference_origin_map,
         .{
             .require_declaration_anchors = true,
-            .minified = transformer.options.minify_syntax,
+            // Dead code is folded without `--minify` as well.
+            .minified = transformer.options.minify_syntax or folded,
             .known_output_names = if (transformer.block_rename_map) |*names| names else null,
             .erased_const_enum_external_origins = &transformer.erased_const_enum_external_reference_origins,
             .pre_transform_scope_count = pre_transform_scope_count,
@@ -22041,6 +22043,7 @@ fn completeGenericPrepassCandidate(
     source_unresolved: *const std.AutoHashMapUnmanaged(u32, void),
     published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport,
     known_reachable: ?*const std.DynamicBitSet,
+    folded: bool,
 ) void {
     const has_normal_form = genericPreparedOutputHasNormalForm(
         work,
@@ -22057,6 +22060,7 @@ fn completeGenericPrepassCandidate(
         source_unresolved,
         published_exact,
         known_reachable,
+        folded,
     ) catch |err| {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass identity validation failed", @errorName(err));
         module.state = .ready;
@@ -23431,6 +23435,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             &unresolved_nodes,
             published_exact,
             if (knows_output) &output_nodes else null,
+            minified,
         );
         if (candidate_completed.*) {
             if (plugin_output_self_tla) |uses_tla| {
