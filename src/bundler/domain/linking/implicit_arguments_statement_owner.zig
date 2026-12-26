@@ -123,6 +123,7 @@ pub fn collect(
     defer if (!published) result.deinit(allocator);
     var wanted: std.AutoHashMapUnmanaged(u32, Slots) = .empty;
     defer wanted.deinit(allocator);
+    var has_creator = false;
     for (references) |reference| {
         if (!reference.flags.declare or !reference.declaration_node_index.isNone()) continue;
         const sid = @backingInt(reference.symbol_id);
@@ -139,10 +140,11 @@ pub fn collect(
         const slot = group.value_ptr.slot(role);
         if (slot.* != null) return null;
         slot.* = sid;
+        if (role != .engine) has_creator = true;
     }
     var declaration_authorities: std.AutoHashMapUnmanaged(u32, DeclarationAuthority) = .empty;
     defer declaration_authorities.deinit(allocator);
-    for (references) |reference| {
+    if (has_creator) for (references) |reference| {
         const sid = @backingInt(reference.symbol_id);
         if (sid >= symbols.len) continue;
         const symbol = symbols[sid];
@@ -160,11 +162,11 @@ pub fn collect(
         if (authority.value_ptr.scope) |previous| {
             if (previous != reference.scope_id.toIndex()) authority.value_ptr.valid = false;
         } else authority.value_ptr.scope = reference.scope_id.toIndex();
-    }
+    };
     // A reachable non-ambient TS creator is itself the authority that an
     // IIFE entry parameter must exist, even if its role and declaration rows
     // were both lost. Erased owners have no current statement context.
-    for (contexts, 0..) |context, raw| {
+    if (ast.is_typescript or ast.has_ts_namespace_or_enum) for (contexts, 0..) |context, raw| {
         if (context == null or raw >= ast.nodes.items.len) continue;
         const node = ast.nodes.items[raw];
         if (node.tag == .ts_module_declaration) {
@@ -176,7 +178,7 @@ pub fn collect(
         const scope = owners.get(@intCast(raw)) orelse return null;
         const group = try wanted.getOrPut(allocator, scope);
         if (!group.found_existing) group.value_ptr.* = .{};
-    }
+    };
     if (wanted.count() == 0) {
         published = true;
         return result;
