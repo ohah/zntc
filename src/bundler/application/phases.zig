@@ -60,6 +60,7 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.emotion_extra_css_sources = options.emotion_extra_css_sources;
     graph.emotion_extra_styled_sources = options.emotion_extra_styled_sources;
     graph.code_splitting = options.code_splitting;
+    graph.module_numbers = options.module_numbers;
     graph.emitted_chunks = options.emitted_chunks;
     graph.preserve_modules = options.preserve_modules;
     graph.output_strictness = if (options.format == .esm) .always else if (options.polyfills.len == 0) .when_all_modules_are else .never;

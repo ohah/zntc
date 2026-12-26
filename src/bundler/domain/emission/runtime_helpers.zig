@@ -337,13 +337,13 @@ pub fn emitBundleRuntimeHelpers(
     }
     // entry_error_guard: Metro `guardedLoadModule` 동등 mechanism 의 helper 주입.
     // 실제 wrap 은 emit 단계에서 module init 호출 site 별로 `__zntc_guarded(fn)` 으로 emit.
-    if (options.entry_error_guard and options.entry_guard_runtime_name == null) {
-        try output.appendSlice(allocator, rt.guardedRuntime(options.minify_whitespace, options.code_splitting));
-        // The code of an update runs as a script of its own and calls it, too.
+    if (options.entry_error_guard) {
+        if (options.entry_guard_runtime_name == null) try output.appendSlice(allocator, rt.guardedRuntime(options.minify_whitespace, options.code_splitting));
+        // The runtime starts the modules of a development bundle and of its updates. The guard can
+        // stand in a module behind it.
         if (options.useDevModuleRegistry()) {
-            const guard = rt.guardFunctionName(options.minify_whitespace, options.code_splitting);
             const names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
-            for ([_][]const u8{ names.global, ".", guard, "=", guard, ";\n" }) |part| try output.appendSlice(allocator, part);
+            try output.print(allocator, "{s}.guard=function(fn){{return {s}(fn)}};\n", .{ names.make_hot, options.guardFunctionName() });
         }
     }
     // silent_console_error_patterns: 패턴 비어있으면 emit X — vanilla RN 등 trigger 없는

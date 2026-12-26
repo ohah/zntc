@@ -2094,8 +2094,8 @@ test "Bundler: dev mode ESM→CJS named import uses HMR-safe property access" {
     try std.testing.expect(std.mem.indexOf(u8, output, "useEffect = require_react().useEffect;") == null);
     try std.testing.expect(std.mem.indexOf(u8, output, "require_react().useState(") == null);
     try std.testing.expect(std.mem.indexOf(u8, output, "require_react().useEffect(") == null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"].fn().useState(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "\"].fn().useEffect(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().useState(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().useEffect(") != null);
     // 구조분해 패턴 없음 (({useState:...} = ...) 형태가 아님)
     try std.testing.expect(std.mem.indexOf(u8, output, "{useState") == null);
     try std.testing.expect(std.mem.indexOf(u8, output, "({useState") == null);
@@ -2134,8 +2134,7 @@ test "Bundler: dev mode HMR module code rewrites CJS require to registry lookup"
         if (std.mem.indexOf(u8, c.id, "LogBox.js") == null) continue;
         saw_logbox = true;
         try std.testing.expect(std.mem.indexOf(u8, c.code, "require_react()") == null);
-        try std.testing.expect(std.mem.indexOf(u8, c.code, "__zntc_modules[") != null);
-        try std.testing.expect(std.mem.indexOf(u8, c.code, "\"].fn())") != null);
+        try std.testing.expect(std.mem.indexOf(u8, c.code, "(__zntc_fn(") != null);
     }
     try std.testing.expect(saw_logbox);
 }
@@ -2172,8 +2171,8 @@ test "Bundler: dev mode HMR registry uses stable ids for disabled CJS shims" {
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(disabled):stream\"()") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(optional-missing):missing-peer\"()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_modules[\"(disabled):stream\"].fn()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_modules[\"(optional-missing):missing-peer\"].fn()") != null);
+    try std.testing.expect(try test_helpers.hasDevCode(result.output, "__zntc_fn({d})()", "(disabled):stream"));
+    try std.testing.expect(try test_helpers.hasDevCode(result.output, "__zntc_fn({d})()", "(optional-missing):missing-peer"));
 
     const codes = result.module_dev_codes orelse return error.TestUnexpectedResult;
     var saw_entry = false;
@@ -2182,8 +2181,8 @@ test "Bundler: dev mode HMR registry uses stable ids for disabled CJS shims" {
         saw_entry = true;
         try std.testing.expect(std.mem.indexOf(u8, c.code, "require__disabled") == null);
         try std.testing.expect(std.mem.indexOf(u8, c.code, "require__optional_missing") == null);
-        try std.testing.expect(std.mem.indexOf(u8, c.code, "__zntc_modules[\"(disabled):stream\"].fn()") != null);
-        try std.testing.expect(std.mem.indexOf(u8, c.code, "__zntc_modules[\"(optional-missing):missing-peer\"].fn()") != null);
+        try std.testing.expect(std.mem.indexOf(u8, c.code, ":\"(disabled):stream\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, c.code, ":\"(optional-missing):missing-peer\"") != null);
     }
     try std.testing.expect(saw_entry);
 }
@@ -2230,7 +2229,7 @@ test "Bundler: dev mode CJS named import does not allocate colliding hoisted bin
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "].fn().Text;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().Text;") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "NativeText = require_rn().Text;") == null);
 }
 
@@ -2460,9 +2459,9 @@ test "Bundler: dev mode new expression wraps renamed CJS member callee" {
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_modules[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "].fn().Animated.Value)(0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_modules[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_fn(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().Animated.Value)(0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_fn(") == null);
 }
 
 test "Bundler: dev mode new expression wraps renamed CJS deep member callee" {
@@ -2495,9 +2494,9 @@ test "Bundler: dev mode new expression wraps renamed CJS deep member callee" {
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_modules[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "].fn().Animated.nodes.Value)(0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_modules[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_fn(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().Animated.nodes.Value)(0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_fn(") == null);
 }
 
 test "Bundler: dev mode new expression wraps renamed CJS computed member callee" {
@@ -2529,9 +2528,9 @@ test "Bundler: dev mode new expression wraps renamed CJS computed member callee"
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_modules[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "].fn().Animated[\"Value\"])(0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_modules[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_fn(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().Animated[\"Value\"])(0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_fn(") == null);
 }
 
 test "Bundler: dev mode new expression constructs an ESM import read from its exports" {
@@ -2562,7 +2561,7 @@ test "Bundler: dev mode new expression constructs an ESM import read from its ex
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (0,exports_dep.Value)(0)") != null);
+    try std.testing.expect(try test_helpers.hasDevCode(output, "new (0,$_{d}.Value)(0)", "dep."));
 }
 
 test "Bundler: dev mode new expression keeps parens after minify syntax strips original parens" {
@@ -2596,9 +2595,9 @@ test "Bundler: dev mode new expression keeps parens after minify syntax strips o
 
     try std.testing.expect(!result.hasErrors());
     const output = result.output;
-    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_modules[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "].fn().Animated.Value)(0)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_modules[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new (__zntc_fn(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ")().Animated.Value)(0)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "new __zntc_fn(") == null);
 }
 
 test "Profile: pipeline stage timing (dev only, not for CI)" {

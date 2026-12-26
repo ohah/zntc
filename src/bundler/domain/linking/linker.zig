@@ -3517,6 +3517,8 @@ pub const Linker = struct {
             .original_commonjs = ids[11] orelse unreachable,
             .original_esm = ids[12] orelse unreachable,
             .apply_update = ids[13] orelse unreachable,
+            .module_function = ids[14] orelse unreachable,
+            .run_module = ids[15] orelse unreachable,
         };
     }
 

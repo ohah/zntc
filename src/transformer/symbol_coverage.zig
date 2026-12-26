@@ -1074,7 +1074,9 @@ fn exactDetachedOutputSymbolShape(symbol: *const Symbol) bool {
                 std.mem.eql(u8, symbol.synthetic_name, "hmr.reload") or
                 std.mem.eql(u8, symbol.synthetic_name, "hmr.refresh_timer") or
                 std.mem.eql(u8, symbol.synthetic_name, "hmr.original_commonjs") or
-                std.mem.eql(u8, symbol.synthetic_name, "hmr.original_esm"),
+                std.mem.eql(u8, symbol.synthetic_name, "hmr.original_esm") or
+                std.mem.eql(u8, symbol.synthetic_name, "hmr.module_function") or
+                std.mem.eql(u8, symbol.synthetic_name, "hmr.run_module"),
             .function_decl => std.mem.eql(u8, symbol.synthetic_name, "hmr.schedule") or
                 std.mem.eql(u8, symbol.synthetic_name, "hmr.resolve_refresh") or
                 std.mem.eql(u8, symbol.synthetic_name, "hmr.refresh_boundary") or

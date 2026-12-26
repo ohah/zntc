@@ -80,7 +80,7 @@ fn getOrCreateCjsRequireRef(
     if (cache.get(mod_idx)) |cached| return cached;
 
     const target_mod = self.getModule(mod_idx).?;
-    const ref = try types.fmtDevRequireRefNamed(self.allocator, target_mod.dev_id, self.currentHmrRuntimeInternalNames().modules);
+    const ref = try target_mod.allocDevFunction(self.allocator, self.currentHmrRuntimeInternalNames());
     try cache.put(self.allocator, mod_idx, ref);
     return ref;
 }
@@ -1091,7 +1091,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (provider.dev_id.len == 0 or !ib.symbol.eql(target.symbol.toRef()) or
                         ib.local_role != .import_binding or !m.importBindingOwnsSource(ib, ast) or
                         (ib.local_symbol.isValid() and !ib.local_symbol.eql(local))) return error.InvalidCallsiteBinding;
-                    owned_dev_init = try types.fmtDevRequireRefNamed(self.allocator, provider.dev_id, self.currentHmrRuntimeInternalNames().modules);
+                    owned_dev_init = try provider.allocDevFunction(self.allocator, self.currentHmrRuntimeInternalNames());
                     break :dev_initializer owned_dev_init.?;
                 } else try self.callsiteTargetName(target);
                 try putOwnedRename(self, &renames, &owned_nested_renames, raw, name);
@@ -2258,23 +2258,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const is_tla = target_mod.uses_top_level_await;
                     const guard = self.writesGuard(target_mod);
                     if (is_tla) try preamble.write("await ");
-                    if (guard) {
-                        try preamble.write(rt.guardFunctionName(self.minify_whitespace, self.code_splitting));
-                        try preamble.write("(");
-                    }
-                    if (self.dev_mode and !self.code_splitting) {
-                        if (guard) try preamble.write("function(){return ");
-                        try preamble.write(self.currentHmrRuntimeInternalNames().modules);
-                        try preamble.write("[\"");
-                        try preamble.write(target_mod.dev_id);
-                        try preamble.write("\"].fn()");
-                        if (guard) try preamble.write("})");
-                    } else {
-                        const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);
-                        defer self.allocator.free(init_name);
-                        try preamble.write(init_name);
-                        try preamble.write(if (guard) ")" else "()");
-                    }
+                    try writeEsmInitExpr(self, &preamble, target_mod, guard);
                     try preamble.writeEnd();
                 },
             }
@@ -2498,10 +2482,11 @@ pub fn buildRequireRewrites(self: *const Linker, m: *const Module, format: types
             if (require_rewrites.get(rec.specifier)) |old| {
                 self.allocator.free(old);
             }
-            const req_ref = if (self.useDevModuleRegistry())
-                try types.fmtDevRequireCallExprNamed(self.allocator, target_mod.dev_id, self.currentHmrRuntimeInternalNames().modules)
-            else
-                try target_mod.allocRequireName(self.allocator, &self.rename_table);
+            const req_ref = if (self.useDevModuleRegistry()) call: {
+                const start = try target_mod.allocDevStart(self.allocator, self.currentHmrRuntimeInternalNames(), null);
+                defer self.allocator.free(start);
+                break :call try std.fmt.allocPrint(self.allocator, "({s})", .{start});
+            } else try target_mod.allocRequireName(self.allocator, &self.rename_table);
             try require_rewrites.put(self.allocator, rec.specifier, req_ref);
         } else if (target_mod.wrap_kind == .esm) {
             // ESM 타겟: require("spec") → (init_xxx(), __toCommonJS(exports_xxx))
@@ -2509,13 +2494,11 @@ pub fn buildRequireRewrites(self: *const Linker, m: *const Module, format: types
                 self.allocator.free(old);
             }
             if (self.useDevModuleRegistry()) {
-                const to_cjs_name = try self.esmInteropRuntimeHelperName(.to_common_js);
-                const call_expr = try types.fmtDevRequireExprNamed(
-                    self.allocator,
-                    target_mod.dev_id,
-                    self.currentHmrRuntimeInternalNames().modules,
-                    to_cjs_name,
-                );
+                const start = try target_mod.allocDevStart(self.allocator, self.currentHmrRuntimeInternalNames(), null);
+                defer self.allocator.free(start);
+                const exports = try self.allocDevExports(target_mod);
+                defer self.allocator.free(exports);
+                const call_expr = try std.fmt.allocPrint(self.allocator, "({s}, {s}({s}))", .{ start, try self.esmInteropRuntimeHelperName(.to_common_js), exports });
                 try require_rewrites.put(self.allocator, rec.specifier, call_expr);
             } else {
                 const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);

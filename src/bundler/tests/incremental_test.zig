@@ -215,10 +215,10 @@ test "IncrementalBundler: changed module code keeps bundle require rewrites" {
                 try std.testing.expect(std.mem.indexOf(u8, m.code, "require('./dep')") == null);
                 try std.testing.expect(std.mem.indexOf(u8, m.code, "require(\"./dep\")") == null);
                 // dev 모드 HMR module code 는 bundle-local `require_icon` 가 보이지 않으므로
-                // CJS require rewrite 도 `__zntc_modules["..."].fn()` registry lookup 형태.
+                // CJS require rewrite 도 registry 에서 찾고, 번호가 가리키는 ID 를 함께 보낸다.
                 try std.testing.expect(std.mem.indexOf(u8, m.code, "require_icon()") == null);
-                try std.testing.expect(std.mem.indexOf(u8, m.code, "__zntc_modules[") != null);
-                try std.testing.expect(std.mem.indexOf(u8, m.code, "icon.png\"].fn()") != null);
+                try std.testing.expect(std.mem.indexOf(u8, m.code, "(__zntc_fn(") != null);
+                try std.testing.expect(std.mem.indexOf(u8, m.code, "icon.png\"") != null);
             }
             try std.testing.expect(saw_index);
         },
@@ -316,7 +316,7 @@ test "IncrementalBundler: changed HMR module rewrites mixed alias imports" {
                 saw_app = true;
                 try std.testing.expect(std.mem.indexOf(u8, m.code, "require(\"~/") == null);
                 try std.testing.expect(std.mem.indexOf(u8, m.code, "require('~/") == null);
-                try std.testing.expect(std.mem.indexOf(u8, m.code, "__zntc_modules[") != null);
+                try std.testing.expect(std.mem.indexOf(u8, m.code, "__zntc_fn(") != null);
             }
             try std.testing.expect(saw_app);
         },
@@ -436,7 +436,7 @@ test "Bundler watch path: changed HMR module rewrites mixed alias imports" {
         saw_app = true;
         try std.testing.expect(std.mem.indexOf(u8, m.code, "require(\"~/") == null);
         try std.testing.expect(std.mem.indexOf(u8, m.code, "require('~/") == null);
-        try std.testing.expect(std.mem.indexOf(u8, m.code, "__zntc_modules[") != null);
+        try std.testing.expect(std.mem.indexOf(u8, m.code, "__zntc_fn(") != null);
     }
     try std.testing.expect(saw_app);
 }
@@ -2953,10 +2953,12 @@ fn preservedBuildPoly(
     return try b.bundle(std.testing.io);
 }
 
-fn freshFullPoly(entry: []const u8, plan: ?rp_t.Plan, rbm: []const []const u8) !BundleResult {
+/// Calls modules as the builds of `graph` do.
+fn freshFullPoly(graph: *ModuleGraph_t, entry: []const u8, plan: ?rp_t.Plan, rbm: []const []const u8) !BundleResult {
     var fresh = Bundler.init(std.testing.allocator, .{
         .entry_points = &.{entry},
         .dev_mode = true,
+        .module_numbers = &graph.own_module_numbers,
         .runtime_polyfills = plan,
         .run_before_main = rbm,
     });
@@ -3012,7 +3014,7 @@ test "PR-2: usage polyfill body-only(feature 불변) → 보존 + prelude == fre
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFullPoly(entry, plan, &.{});
+    var fresh = try freshFullPoly(&graph, entry, plan, &.{});
     defer fresh.deinit(std.testing.allocator);
     try std.testing.expect(!fresh.hasErrors());
 
@@ -3074,7 +3076,7 @@ test "PR-2: usage polyfill feature 추가(새 core-js API) → fallback + byte-i
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFullPoly(entry, plan, &.{});
+    var fresh = try freshFullPoly(&graph, entry, plan, &.{});
     defer fresh.deinit(std.testing.allocator);
     try std.testing.expect(!fresh.hasErrors());
 
@@ -3127,7 +3129,7 @@ test "PR-2: entry mode polyfill → feature 변해도 항상 보존 + byte-ident
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFullPoly(entry, plan, &.{});
+    var fresh = try freshFullPoly(&graph, entry, plan, &.{});
     defer fresh.deinit(std.testing.allocator);
     try std.testing.expect(!fresh.hasErrors());
 
@@ -3176,7 +3178,7 @@ test "PR-2: run_before_main 고정 → body-only edit 보존 + prelude(rbm) == f
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFullPoly(entry, null, &rbm_list);
+    var fresh = try freshFullPoly(&graph, entry, null, &rbm_list);
     defer fresh.deinit(std.testing.allocator);
     try std.testing.expect(!fresh.hasErrors());
 
@@ -3231,7 +3233,7 @@ test "PR-2: polyfill 스텁 자체 변경 → 보존 reparse(is_context_dep 복�
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFullPoly(entry, plan, &.{});
+    var fresh = try freshFullPoly(&graph, entry, plan, &.{});
     defer fresh.deinit(std.testing.allocator);
     try std.testing.expect(!fresh.hasErrors());
 

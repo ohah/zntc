@@ -36,6 +36,7 @@ pub const WrapperSyntax = struct {
             .factory = factory,
             .params = params,
             .id = if (self.named) module.wrapperId() else null,
+            .number = module.dev_number,
             .arrow = self.arrow,
             .shorthand = self.shorthand,
             .minify = minify,
@@ -69,7 +70,7 @@ pub fn emitDisabledModuleWithFactoryName(
         if (!minify) try buf.append(allocator, '\t');
         try appendOptionalMissingThrow(allocator, &buf, optionalMissingSpecifier(module), minify);
     }
-    try wrapper.close(&buf, allocator, &.{});
+    try wrapper.close(&buf, allocator, null);
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -184,6 +185,6 @@ pub fn emitCjsWrapperWithFactoryName(
     try buf.appendSlice(allocator, "module.exports=");
     try buf.appendSlice(allocator, source);
     if (!minify) try buf.append(allocator, ';');
-    try wrapper.close(&buf, allocator, &.{});
+    try wrapper.close(&buf, allocator, null);
     return try buf.toOwnedSlice(allocator);
 }

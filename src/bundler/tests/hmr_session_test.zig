@@ -56,7 +56,9 @@ const Session = struct {
         const delivery = try self.ib.deliver(result, .{ .reparsed_only = true });
         defer delivery.deinit(allocator);
         const updates = delivery.updates orelse return error.UnexpectedReload;
-        var fresh = Bundler.init(allocator, self.ib.options);
+        var options = self.ib.options;
+        options.module_numbers = &self.ib.module_numbers;
+        var fresh = Bundler.init(allocator, options);
         defer fresh.deinit();
         var expected = try fresh.bundle(std.testing.io);
         defer expected.deinit(allocator);
@@ -147,6 +149,35 @@ test "saving one file leaves the modules it does not reach as they were" {
     }
 }
 
+test "an update holds the saved file, also when it comes after many others or brings a file along" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSessionFiles(tmp.dir);
+    try writeFile(tmp.dir, "added.js", "export const added = () => 1;");
+    const entry = try absPath(&tmp, "index.js");
+    defer allocator.free(entry);
+    var session = Session.init(&tmp, &.{entry}, &.{});
+    defer session.ib.deinit();
+    // The caches start over after every save, but not what the code calls modules.
+    session.ib.rebuild_reset_interval = 1;
+    try session.start();
+    for ([_]struct { source: []const u8, updates: usize }{
+        .{ .source = "export const label = () => 2;", .updates = 1 },
+        .{ .source = "import { added } from './added'; export const label = () => added();", .updates = 2 },
+        .{ .source = "export const label = () => 3;", .updates = 1 },
+        .{ .source = "import { added } from './added'; export const label = () => added() + 1;", .updates = 2 },
+    }) |case| {
+        var result = try session.save("label.js", case.source);
+        defer result.deinit(allocator);
+        const delivery = try session.ib.deliver(&result, .{});
+        defer delivery.deinit(allocator);
+        const updates = delivery.updates orelse return error.UnexpectedReload;
+        try std.testing.expectEqual(case.updates, updates.len);
+        session.ib.settle(&result, true);
+    }
+}
+
 test "a saved file reaches the client whatever its edit declares or imports" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -203,6 +234,7 @@ test "both versions of the update runtime behave the same" {
     }
     defer for (printed) |text| a.free(text);
     try std.testing.expectEqualStrings(printed[0], printed[1]);
+    try std.testing.expect(std.mem.indexOf(u8, printed[0], "\neleven of ten\n-- numbers of another server\nguarded\nten\nnew eleven of ten\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, printed[0], "ready\nwaited w=w2,late=late\n"));
 }
 

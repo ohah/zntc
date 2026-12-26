@@ -1603,24 +1603,21 @@ pub fn writeEsmInitExpr(
     target_mod: *const Module,
     guard: bool,
 ) !void {
-    if (guard) {
-        const known = self.classicEntryGuardRuntimeName() catch |err| return outputError(err);
-        try writer.write(known orelse rt.guardFunctionName(self.minify_whitespace, self.code_splitting));
+    const guard_name: ?[]const u8 = if (!guard) null else (self.classicEntryGuardRuntimeName() catch |err| return outputError(err)) orelse
+        rt.guardFunctionName(self.minify_whitespace, self.code_splitting);
+    if (self.dev_mode) {
+        const start = try target_mod.allocDevStart(self.allocator, self.currentHmrRuntimeInternalNames(), guard_name);
+        defer self.allocator.free(start);
+        return writer.write(start);
+    }
+    const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);
+    defer self.allocator.free(init_name);
+    if (guard_name) |name| {
+        try writer.write(name);
         try writer.write("(");
     }
-    if (self.dev_mode) {
-        if (guard) try writer.write("function(){return ");
-        try writer.write(self.currentHmrRuntimeInternalNames().modules);
-        try writer.write("[\"");
-        try writer.write(target_mod.dev_id);
-        try writer.write("\"].fn()");
-        if (guard) try writer.write("})");
-    } else {
-        const init_name = try target_mod.allocInitName(self.allocator, &self.rename_table);
-        defer self.allocator.free(init_name);
-        try writer.write(init_name);
-        try writer.write(if (guard) ")" else "()");
-    }
+    try writer.write(init_name);
+    try writer.write(if (guard) ")" else "()");
 }
 
 /// anytype 슬롯 어댑터 — PreambleWriter 와 동일한 `.write([]const u8) !void` 인터페이스로

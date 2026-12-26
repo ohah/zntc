@@ -24,12 +24,11 @@ const native: Partial<WatchOptions> = {
   strictExecutionOrder: true,
 };
 
-let stop: (() => Promise<void>) | undefined;
+const stop: (() => Promise<void>)[] = [];
 beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
 afterAll(() => close());
 afterEach(async () => {
-  await stop?.();
-  stop = undefined;
+  for (const end of stop.splice(0)) await end();
 });
 
 /** Runs the bundle of `main.js` and applies every edit to it, as a dev server and its client do. */
@@ -48,10 +47,10 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
     onReady: ready.resolve,
     onRebuild: (event) => next.resolve(event),
   });
-  stop = async () => {
+  stop.push(async () => {
     handle.stop();
     await fixture.cleanup();
-  };
+  });
   expect((await ready.promise).errors ?? []).toEqual([]);
 
   const problems: string[] = [];
@@ -64,6 +63,7 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
   runInContext(options.platform === 'react-native' ? code : `(function () {${code}\n})()`, page);
 
   return {
+    code,
     show: () => runInContext('show()', page) as string,
     run: (code: string) => runInContext(code, page),
     write: (name: string, text: string) => writeFileSync(join(dir, name), text),
@@ -79,7 +79,9 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
       text: string | null,
       { otherModules = false, accept = [] as string[] } = {},
     ) {
-      problems.length = 0;
+      return this.apply(await this.save(name, text, otherModules), accept);
+    },
+    async save(name: string, text: string | null, otherModules = false) {
       next = Promise.withResolvers();
       if (text === null) unlinkSync(join(dir, name));
       else writeFileSync(join(dir, name), text);
@@ -89,7 +91,11 @@ async function session(files: Record<string, string>, options: Partial<WatchOpti
         [],
         otherModules,
       ]);
-      page.updates = event.updates;
+      return event.updates;
+    },
+    apply(updates: WatchRebuildEvent['updates'], accept: string[] = []) {
+      problems.length = 0;
+      page.updates = updates;
       page.accept = accept;
       runInContext(
         `for (var id in __zntc_modules)
@@ -194,6 +200,63 @@ describe.each([
     expect(app.show()).toBe(shown('v2', 2, 'WORD'));
     expect(await app.edit('named.js', imports['named.js'])).toEqual([]);
     expect(app.show()).toBe(shown('v2', 3));
+  }, 30000);
+
+  test('the bundle comes from an earlier server', async () => {
+    const files = {
+      'main.js': "import './screen';",
+      'word.js': "export const word = 'word';",
+      'common.cjs': "exports.common = 'common';",
+      'screen.js': `import { word } from './word'; import { common } from './common.cjs';
+        globalThis.show = () => ['v1', word, common].join(' ');`,
+    };
+    const app = await session(files, options);
+    // The files of the next server are the same, but it finds them in another order.
+    const next = await session(
+      {
+        ...files,
+        'main.js': "import './first'; import './common.cjs'; import './screen';",
+        'first.js': "globalThis.first = 'first';",
+      },
+      options,
+    );
+    const updates = await next.save('screen.js', files['screen.js'].replace('v1', 'v2'));
+    expect(app.apply(updates)).toEqual([]);
+    expect(app.show()).toBe('v2 word common');
+  }, 30000);
+
+  test('a new file in front of the others', async () => {
+    const files = {
+      'main.js': "import './screen';",
+      'word.js': "export const word = 'word';",
+      'common.cjs': "exports.common = 'common';",
+      'screen.js': `import { word } from './word'; import { common } from './common.cjs';
+        globalThis.show = () => ['v1', word, common, globalThis.first].join(' ');`,
+    };
+    const app = await session(files, options);
+    app.write('first.js', "globalThis.first = 'first';");
+    const main = "import './first'; import './screen';";
+    expect(await app.edit('main.js', main, { otherModules: true })).toEqual([]);
+    expect(app.show()).toBe('v1 word common first');
+    // These two were printed before the file came.
+    expect(await app.edit('word.js', "export const word = 'WORD';")).toEqual([]);
+    expect(app.show()).toBe('v1 WORD common first');
+    expect(await app.edit('screen.js', files['screen.js'].replace('v1', 'v2'))).toEqual([]);
+    expect(app.show()).toBe('v2 WORD common first');
+  }, 30000);
+
+  test('the bundle names the path of a file once', async () => {
+    const files = {
+      'main.js': "import './one'; import './two';",
+      'a/long/way/down/value.js': 'export const value = 1;',
+      'one.js': "import { value } from './a/long/way/down/value'; globalThis.one = () => value;",
+      'two.js': `import * as all from './a/long/way/down/value';
+        globalThis.show = () =>
+          [all.value, one(), require('./a/long/way/down/value').value].join(' ');`,
+    };
+    const app = await session(files, options);
+    expect(app.show()).toBe('1 1 1');
+    expect(app.code.split('a/long/way/down/value.js').length - 1).toBe(1);
   }, 30000);
 
   test('constants of another file are not copied', async () => {

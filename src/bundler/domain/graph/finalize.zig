@@ -389,6 +389,10 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
     var it = self.modules.iterator(0);
     while (it.next()) |m| {
         if (m.wrap_kind == .none) continue;
+        // Chunks find each other's modules by id. A stylesheet has no wrapper: the registry
+        // answers for it, also by id.
+        if (self.dev_mode and !self.code_splitting and m.dev_number == 0 and !std.mem.endsWith(u8, m.path, ".css"))
+            m.dev_number = try (self.module_numbers orelse &self.own_module_numbers).of(self.allocator, m.path);
         // Runtime helpers are graph-owned symbols too. Establish the semantic
         // shell before registering them for AST-less wrappers, and reject an
         // AST-bearing module whose analysis data disappeared.
@@ -421,7 +425,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         const sem_ptr = if (m.semantic) |*s| s else return error.MissingSemantic;
 
         if (needs_init) {
-            const init_base = try types.makeInitVarName(arena, m.path);
+            const init_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "init_{d}", .{m.dev_number}) else try types.makeInitVarName(arena, m.path);
             const init_name = try uniqueName(arena, init_base, &used_names, self.allocator);
             m.init_symbol = semantic_symbol.extendSymbol(
                 arena,
@@ -434,7 +438,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         }
 
         if (needs_exports) {
-            const exports_base = try types.makeExportsVarName(arena, m.path);
+            const exports_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "$_{d}", .{m.dev_number}) else try types.makeExportsVarName(arena, m.path);
             const exports_name = try uniqueName(arena, exports_base, &used_names, self.allocator);
             m.exports_symbol = semantic_symbol.extendSymbol(
                 arena,
@@ -447,7 +451,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         }
 
         if (needs_require) {
-            const require_base = try types.makeRequireVarName(arena, m.path);
+            const require_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "require_{d}", .{m.dev_number}) else try types.makeRequireVarName(arena, m.path);
             const require_name = try uniqueName(arena, require_base, &used_names, self.allocator);
             m.require_symbol = semantic_symbol.extendSymbol(
                 arena,

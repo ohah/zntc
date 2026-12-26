@@ -43,7 +43,8 @@ pub const MAGIC: u32 = 0x5A53454D; // "ZSEM"
 // v49: class-key, Worklet, enum-member and explicit-drop proofs share one wire layout.
 // v55: class-key sources also record decorator reads and the slot of their key.
 // v56: a generator's class header reads name the expression that holds them.
-pub const FORMAT_VERSION: u32 = 57;
+// v58: the development runtime calls modules by number.
+pub const FORMAT_VERSION: u32 = 58;
 const HEADER_LEN: usize = 16;
 
 /// `?u32`(symbol_ids) 의 null 표식. 값은 symbols 배열 인덱스라 maxInt 에 도달하지 않으므로
@@ -55,7 +56,7 @@ const ESM_RUNTIME_FIELDS = [_][]const u8{ "factory_parameter", "result_parameter
 const INTEROP_HELPER_FIELDS = [_][]const u8{ "create", "get_proto_of", "def_prop", "get_own_prop_names", "get_own_prop_desc", "has_own", "copy_props", "to_esm", "export_helper", "to_common_js" };
 const INTEROP_INTERNAL_FIELDS = [_][]const u8{ "copy_props_to", "copy_props_from", "copy_props_desc", "copy_props_keys", "copy_props_index", "copy_props_key", "copy_props_closure_key", "to_esm_module", "to_esm_node_mode", "to_esm_target", "export_target", "export_all", "export_name", "to_common_js_module" };
 
-const HMR_RUNTIME_FIELDS = [_][]const u8{ "global", "modules", "hot_callbacks", "hot_data", "schedule", "reload", "resolve_refresh", "refresh_boundary", "refresh_timer", "enqueue_update", "make_hot", "original_commonjs", "original_esm", "apply_update" };
+const HMR_RUNTIME_FIELDS = [_][]const u8{ "global", "modules", "hot_callbacks", "hot_data", "schedule", "reload", "resolve_refresh", "refresh_boundary", "refresh_timer", "enqueue_update", "make_hot", "original_commonjs", "original_esm", "apply_update", "module_function", "run_module" };
 
 comptime {
     if (@typeInfo(module.RuntimeIdentitySnapshot).@"struct".field_names.len != 8 or
@@ -151,6 +152,8 @@ fn validRuntimeIdentityLayout(snapshot: module.RuntimeIdentitySnapshot, symbols_
         if (snapshot.hmr_internal) |x| x.original_commonjs else null,
         if (snapshot.hmr_internal) |x| x.original_esm else null,
         if (snapshot.hmr_internal) |x| x.apply_update else null,
+        if (snapshot.hmr_internal) |x| x.module_function else null,
+        if (snapshot.hmr_internal) |x| x.run_module else null,
     };
     for (ids, 0..) |id, i| {
         if (id == null) continue;

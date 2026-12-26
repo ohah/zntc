@@ -1135,6 +1135,8 @@ pub fn Build(comptime Host: type) type {
             /// — cached mtime 을 신뢰. 수백 모듈 규모에서 graphDiscover 주 병목이었음.
             /// null 이면 initial build / CLI / 변경 정보 없음 → 전체 stat (기존 동작).
             changed_files: ?*const std.StringHashMapUnmanaged(void) = null,
+            /// The numbers of modules in development bundles. IncrementalBundler owns them.
+            module_numbers: ?*@import("../domain/graph/module_numbers.zig").ModuleNumbers = null,
             /// Compiled output cache. HMR/watch 에서 변경 안 된 모듈의 emit 을 스킵.
             /// IncrementalBundler 가 소유.
             compiled_cache: ?*@import("../domain/cache/compiled_cache.zig").CompiledOutputCache = null,

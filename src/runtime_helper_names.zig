@@ -217,6 +217,9 @@ pub const HmrRuntimeInternalNames = struct {
     original_commonjs: []const u8 = "__zntc_orig_commonJS",
     original_esm: []const u8 = "__zntc_orig_esm",
     apply_update: []const u8 = "__zntc_apply_update",
+    /// The function that starts the module with a number, and a call of it under the guard.
+    module_function: []const u8 = "__zntc_fn",
+    run_module: []const u8 = "__zntc_run",
 };
 
 /// 모든 runtime helper 의 `(base_name, short_name)` 단일 소스 테이블.

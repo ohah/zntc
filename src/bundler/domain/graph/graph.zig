@@ -250,6 +250,9 @@ pub const ModuleGraph = struct {
     suppress_edge_link: bool = false,
     /// dev mode: HMR을 위해 모든 모듈을 강제 래핑 (__esm).
     dev_mode: bool = false,
+    /// Those of the watch session. A single build has its own.
+    module_numbers: ?*@import("module_numbers.zig").ModuleNumbers = null,
+    own_module_numbers: @import("module_numbers.zig").ModuleNumbers = .{},
     /// `output.inlineDynamicImports` 런타임 부분. true 면 dynamic-import target 모듈을
     /// `__esm` 래핑해서 lazy 평가 + 모듈 namespace 동일성 보존. emitter 가 `import("./x")`
     /// 호출을 래퍼 init/exports 호출로 재작성한다.

@@ -8,15 +8,18 @@ const rt = @import("../../domain/emission/runtime/runtime_helpers.zig");
 const test_helpers = @import("../test_helpers.zig");
 const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
+const devNumber = test_helpers.devNumber;
+const hasDevCode = test_helpers.hasDevCode;
 const compat = @import("../../../transformer/transformer.zig").TransformOptions.compat;
 
 // In dev a read goes through the exports object of its module, which it initializes in place.
 fn expectDevLazyRead(output: []const u8, provider_path: []const u8, public_import: []const u8) !void {
     const allocator = std.testing.allocator;
-    const eager = try std.fmt.allocPrint(allocator, "__zntc_modules[\"{s}\"].fn()}});", .{provider_path});
+    const provider = try devNumber(output, provider_path);
+    const eager = try std.fmt.allocPrint(allocator, "__zntc_run({d});", .{provider});
     defer allocator.free(eager);
     try std.testing.expect(std.mem.indexOf(u8, output, eager) == null);
-    const in_place = try std.fmt.allocPrint(allocator, "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), ", .{provider_path});
+    const in_place = try std.fmt.allocPrint(allocator, "(__zntc_run({d}), ", .{provider});
     defer allocator.free(in_place);
     const start = std.mem.indexOf(u8, output, in_place) orelse return error.MissingLazyRead;
     const end = std.mem.indexOfPos(u8, output, start, "))") orelse return error.MissingLazyRead;
@@ -4128,9 +4131,9 @@ test "entry_error_guard #18: silent swallow/debug toggle 제거 — Metro ErrorU
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_guard_global.ErrorUtils.reportFatalError") != null);
 }
 
-test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"...\"].fn() 도 중첩 wrap" {
-    // dev_mode 에서는 init 호출이 `__zntc_modules["id"].fn()` 형식이다. entry import
-    // chain도 entry factory 내부에 남기되 동일한 guard lambda 형식을 유지해야 한다.
+test "entry_error_guard #19: dev_mode + entry import chain — __zntc_run(번호) 도 entry 안에 남는다" {
+    // dev_mode 에서는 의존성을 `__zntc_run(번호)` 로 시작한다. runtime 이 guard 를 거쳐 registry 의
+    // 함수를 부른다. entry import chain 은 entry factory 내부에 남아야 한다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "dep.js", "export const d = getD();\nfunction getD() { return 1; }\nexport function late() { return d; }\n");
@@ -4193,7 +4196,7 @@ test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"
     defer names.deinit();
     names.dev_mode = options.dev_mode;
     try names.prepareHmrRuntimeInternalNames();
-    const registry_name = names.currentHmrRuntimeInternalNames().modules;
+    const run_name = names.currentHmrRuntimeInternalNames().run_module;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -4214,45 +4217,24 @@ test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"
         const node = parser.ast.getNode(work.node);
         if (node.tag == .call_expression) inspect_call: {
             const callee = parser.ast.getNode(parser.ast.readExtraNode(node.data.extra, 0));
-            if (callee.tag != .identifier_reference or !std.mem.eql(u8, parser.ast.getText(callee.data.string_ref), guard_name)) break :inspect_call;
+            if (callee.tag != .identifier_reference) break :inspect_call;
+            const called = parser.ast.getText(callee.data.string_ref);
+            const is_guard = std.mem.eql(u8, called, guard_name);
+            if (!is_guard and !std.mem.eql(u8, called, run_name)) break :inspect_call;
             try std.testing.expectEqual(@as(u32, 1), parser.ast.readExtra(node.data.extra, 2));
-            var argument = parser.ast.readExtraNode(parser.ast.readExtra(node.data.extra, 1), 0);
-            if (parser.ast.getNode(argument).tag == .function_expression) {
-                const body = parser.ast.getNode(parser.ast.readExtraNode(parser.ast.getNode(argument).data.extra, 2));
-                try std.testing.expectEqual(@as(u32, 1), body.data.list.len);
-                const returned = parser.ast.getNode(parser.ast.readExtraNode(body.data.list.start, 0));
-                try std.testing.expectEqual(@TypeOf(returned.tag).return_statement, returned.tag);
-                const call = parser.ast.getNode(returned.data.unary.operand);
-                try std.testing.expectEqual(@TypeOf(call.tag).call_expression, call.tag);
-                try std.testing.expectEqual(@as(u32, 0), parser.ast.readExtra(call.data.extra, 2));
-                argument = parser.ast.readExtraNode(call.data.extra, 0);
-            }
-            const member = parser.ast.getNode(argument);
-            if (member.tag == .identifier_reference) {
-                // The initial entry trigger is an exact output initializer;
-                // provider dependencies must retain the live registry lookup.
+            const argument = parser.ast.getNode(parser.ast.readExtraNode(parser.ast.readExtra(node.data.extra, 1), 0));
+            if (is_guard) {
+                // The runtime hands functions on, and the end of the bundle starts the entry.
+                try std.testing.expectEqual(@TypeOf(argument.tag).identifier_reference, argument.tag);
                 const entry_init = try entry_module.esmInitSymbol();
-                try std.testing.expectEqualStrings(entry_module.symbolName(entry_init.inner).?, parser.ast.getText(member.data.string_ref));
+                if (!std.mem.eql(u8, entry_module.symbolName(entry_init.inner).?, parser.ast.getText(argument.data.string_ref))) break :inspect_call;
                 entry_depth = work.depth;
                 entry_calls += 1;
-                break :inspect_call;
-            }
-            try std.testing.expectEqual(@TypeOf(member.tag).static_member_expression, member.tag);
-            const key = parser.ast.readExtraNode(member.data.extra, 1);
-            try std.testing.expectEqualStrings("fn", (try parser.ast.staticKeyName(allocator, key)).?);
-            const lookup = parser.ast.getNode(parser.ast.readExtraNode(member.data.extra, 0));
-            try std.testing.expectEqual(@TypeOf(lookup.tag).computed_member_expression, lookup.tag);
-            const registry = parser.ast.getNode(parser.ast.readExtraNode(lookup.data.extra, 0));
-            try std.testing.expectEqual(@TypeOf(registry.tag).identifier_reference, registry.tag);
-            try std.testing.expectEqualStrings(registry_name, parser.ast.getText(registry.data.string_ref));
-            const module_key = (try parser.ast.staticKeyName(allocator, parser.ast.readExtraNode(lookup.data.extra, 1))).?;
-            if (std.mem.eql(u8, module_key, provider.dev_id)) {
+            } else {
+                try std.testing.expectEqual(@TypeOf(argument.tag).numeric_literal, argument.tag);
+                try std.testing.expectEqual(provider.dev_number, try std.fmt.parseInt(u32, parser.ast.getText(argument.span), 10));
                 provider_depth = @min(provider_depth, work.depth);
                 provider_calls += 1;
-            } else {
-                try std.testing.expectEqualStrings(entry_module.dev_id, module_key);
-                entry_depth = work.depth;
-                entry_calls += 1;
             }
         }
         const child_depth = work.depth + @as(usize, if (node.tag == .function_expression or node.tag == .function_declaration or node.tag == .function or node.tag == .method_definition or node.tag == .arrow_function_expression) 1 else 0);
@@ -4397,21 +4379,9 @@ test "react_native re-export getters defer ESM source initialization" {
 
     try std.testing.expect(!result.hasErrors());
 
-    const eager_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "{s}__zntc_modules[\"{s}\"].fn()}});\n",
-        .{ "__zntc_guarded(function(){return ", feedback_async },
-    );
-    defer std.testing.allocator.free(eager_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, eager_init) == null);
+    try std.testing.expect(!try hasDevCode(result.output, "__zntc_run({0d});\n", feedback_async));
 
-    const lazy_getter = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "({s}__zntc_modules[\"{s}\"].fn()}}), exports_",
-        .{ "__zntc_guarded(function(){return ", feedback_async },
-    );
-    defer std.testing.allocator.free(lazy_getter);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, lazy_getter) != null);
+    try std.testing.expect(try hasDevCode(result.output, "(__zntc_run({0d}), $_{0d}.", feedback_async));
     try std.testing.expect(std.mem.indexOf(u8, result.output, "feedbackAsyncIntegration") != null);
 }
 
@@ -4517,7 +4487,7 @@ test "react_native inlineRequires: defer function-only ESM imports across select
     defer dev_result.deinit(std.testing.allocator);
 
     try std.testing.expect(!dev_result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, dev_result.output, "__zntc_modules[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_result.output, "__zntc_run(") != null);
     try std.testing.expect(std.mem.indexOf(u8, dev_result.output, "sellerInitialState.ready") == null);
     try expectRnObservedValue(dev_result.output, "globalThis.__zntcInlineRequiresResult", "[true,\"READY_MARKER\"]");
     try expectSourceLazyRead(&graph_dev_b, dev_result.output, lazy_consumer, lazy_provider, "sellerInitialState", true, true);
@@ -4640,8 +4610,8 @@ test "react_native inlineRequires: package sideEffects pattern keeps static ESM 
 
     const eager_runtime_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
-        .{runtime_kind},
+        "__zntc_run({d});",
+        .{try devNumber(result.output, runtime_kind)},
     );
     defer std.testing.allocator.free(eager_runtime_init);
 
@@ -4651,7 +4621,7 @@ test "react_native inlineRequires: package sideEffects pattern keeps static ESM 
     const compare_pos = std.mem.indexOf(u8, specs_tail, "globalThis.__RUNTIME_KIND ===") orelse return error.RuntimeKindCompareMissing;
 
     try std.testing.expect(eager_pos < compare_pos);
-    try std.testing.expect(std.mem.indexOf(u8, specs_tail, "globalThis.__RUNTIME_KIND === (__zntc_guarded") == null);
+    try std.testing.expect(std.mem.indexOf(u8, specs_tail, "globalThis.__RUNTIME_KIND === (__zntc_run") == null);
 }
 
 test "react_native inlineRequires: strict order still defers named CJS imports" {
@@ -4693,21 +4663,9 @@ test "react_native inlineRequires: strict order still defers named CJS imports" 
 
     try std.testing.expect(!result.hasErrors());
 
-    const eager_ui_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "__zntc_modules[\"{s}\"].fn();",
-        .{ui},
-    );
-    defer std.testing.allocator.free(eager_ui_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, eager_ui_init) == null);
+    try std.testing.expect(!try hasDevCode(result.output, "__zntc_fn({0d})();", ui));
 
-    const lazy_widget = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "__zntc_modules[\"{s}\"].fn().Widget",
-        .{ui},
-    );
-    defer std.testing.allocator.free(lazy_widget);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, lazy_widget) != null);
+    try std.testing.expect(try hasDevCode(result.output, "__zntc_fn({0d})().Widget", ui));
 }
 
 test "react_native inlineRequires: named re-export initializes canonical source at use site" {
@@ -4754,8 +4712,8 @@ test "react_native inlineRequires: named re-export initializes canonical source 
 
     const chained_lazy_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_createStackNavigator.default))",
-        .{ barrel, source },
+        "(__zntc_run({d}), __zntc_run({[1]d}), (0,$_{[1]d}.default))",
+        .{ try devNumber(result.output, barrel), try devNumber(result.output, source) },
     );
     defer std.testing.allocator.free(chained_lazy_init);
     try std.testing.expect(std.mem.indexOf(u8, result.output, chained_lazy_init) != null);
@@ -4822,8 +4780,8 @@ test "react_native inlineRequires: named re-export preserves package entry side 
 
     const chained_lazy_init = try std.fmt.allocPrint(
         std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), __zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_modular.getPerformance))",
-        .{ package_entry, modular },
+        "(__zntc_run({d}), __zntc_run({[1]d}), (0,$_{[1]d}.getPerformance))",
+        .{ try devNumber(result.output, package_entry), try devNumber(result.output, modular) },
     );
     defer std.testing.allocator.free(chained_lazy_init);
     try std.testing.expect(std.mem.indexOf(u8, result.output, chained_lazy_init) != null);
@@ -4887,13 +4845,7 @@ test "react_native inlineRequires: export-star source side effects stay eager" {
 
     try std.testing.expect(!result.hasErrors());
 
-    const eager_namespaced_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
-        .{namespaced},
-    );
-    defer std.testing.allocator.free(eager_namespaced_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, eager_namespaced_init) != null);
+    try std.testing.expect(try hasDevCode(result.output, "__zntc_run({0d});", namespaced));
 }
 
 test "react_native inlineRequires: namespace member rewrite initializes source modules" {
@@ -4947,25 +4899,13 @@ test "react_native inlineRequires: namespace member rewrite initializes source m
 
     try std.testing.expect(!result.hasErrors());
 
-    const source_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "init: function() {{ return (__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), exports_sdk.init); }}",
-        .{sdk},
-    );
-    defer std.testing.allocator.free(source_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, source_init) != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_index.init()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_selectors.getVisible") != null);
+    try std.testing.expect(try hasDevCode(result.output, "init: function() {{ return (__zntc_run({0d}), $_{0d}.init); }}", sdk));
+    try std.testing.expect(try hasDevCode(result.output, "$_{0d}.init()", package_entry));
+    try std.testing.expect(try hasDevCode(result.output, "$_{0d}.getVisible", selectors));
     // The variable of the namespace stays the one of its own module.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "exports_selectors=") == null);
+    try std.testing.expect(!try hasDevCode(result.output, "$_{0d}=", selectors));
     for ([_][]const u8{ package_entry, selectors }) |path| {
-        const entry_init = try std.fmt.allocPrint(
-            std.testing.allocator,
-            "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
-            .{path},
-        );
-        defer std.testing.allocator.free(entry_init);
-        try std.testing.expect(std.mem.indexOf(u8, result.output, entry_init) != null);
+        try std.testing.expect(try hasDevCode(result.output, "__zntc_run({0d});", path));
     }
 }
 
@@ -5053,14 +4993,8 @@ test "react_native inlineRequires: namespace import from export-star barrel init
 
     try std.testing.expect(!result.hasErrors());
 
-    const getter_with_source_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "fadeIn: function() {{ return (__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), exports_fading.fadeIn); }}",
-        .{fading},
-    );
-    defer std.testing.allocator.free(getter_with_source_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, getter_with_source_init) != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "Object.keys(exports_index)") != null);
+    try std.testing.expect(try hasDevCode(result.output, "fadeIn: function() {{ return (__zntc_run({0d}), $_{0d}.fadeIn); }}", fading));
+    try std.testing.expect(try hasDevCode(result.output, "Object.keys($_{0d})", "definitions/index.js"));
 }
 
 test "react_native inlineRequires: named import of namespace re-export stays eager" {
@@ -5185,21 +5119,9 @@ test "react_native inlineRequires: keeps default ESM imports eager for provider 
 
     try std.testing.expect(!result.hasErrors());
 
-    const eager_query_init = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}});",
-        .{query},
-    );
-    defer std.testing.allocator.free(eager_query_init);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, eager_query_init) != null);
+    try std.testing.expect(try hasDevCode(result.output, "__zntc_run({0d});", query));
 
-    const lazy_query_value = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "(__zntc_guarded(function(){{return __zntc_modules[\"{s}\"].fn()}}), (0,exports_FirestoreQuery.default))",
-        .{query},
-    );
-    defer std.testing.allocator.free(lazy_query_value);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, lazy_query_value) == null);
+    try std.testing.expect(!try hasDevCode(result.output, "(__zntc_run({0d}), (0,$_{0d}.default))", query));
 }
 
 test "react_native inlineRequires: object parameter default visits ESM value import" {

@@ -1237,17 +1237,11 @@ pub fn emitEsmWrappedModule(
                         // 레지스트리로 크로스청크 default re-export 해석(lexical init_X/exports_X 는
                         // 정의자 청크 스코프라 크로스청크 ReferenceError).
                         if (options.useDevModuleRegistry()) {
-                            const to_cjs_name = esm_interop_names.get(.to_common_js);
-                            try reexport_buf.appendSlice(allocator, hmr_names.modules);
-                            try reexport_buf.appendSlice(allocator, "[\"");
-                            try reexport_buf.appendSlice(allocator, source_mod.dev_id);
-                            try reexport_buf.appendSlice(allocator, "\"].fn(), ");
-                            try reexport_buf.appendSlice(allocator, to_cjs_name);
-                            try reexport_buf.appendSlice(allocator, "(");
-                            try reexport_buf.appendSlice(allocator, hmr_names.modules);
-                            try reexport_buf.appendSlice(allocator, "[\"");
-                            try reexport_buf.appendSlice(allocator, source_mod.dev_id);
-                            try reexport_buf.appendSlice(allocator, "\"].exports))");
+                            const start = try source_mod.allocDevStart(allocator, hmr_names, null);
+                            defer allocator.free(start);
+                            const exports = try l.allocDevExports(source_mod);
+                            defer l.allocator.free(exports);
+                            try reexport_buf.print(allocator, "{s}, {s}({s}))", .{ start, esm_interop_names.get(.to_common_js), exports });
                         } else {
                             const iv = try source_mod.allocInitName(allocator, rename_tbl);
                             defer allocator.free(iv);
@@ -1281,10 +1275,9 @@ pub fn emitEsmWrappedModule(
                             try reexport_buf.appendSlice(allocator, to_esm_name);
                             try reexport_buf.appendSlice(allocator, "(");
                             if (options.useDevModuleRegistry()) {
-                                try reexport_buf.appendSlice(allocator, hmr_names.modules);
-                                try reexport_buf.appendSlice(allocator, "[\"");
-                                try reexport_buf.appendSlice(allocator, source_mod.dev_id);
-                                try reexport_buf.appendSlice(allocator, "\"].fn()");
+                                const start = try source_mod.allocDevStart(allocator, hmr_names, null);
+                                defer allocator.free(start);
+                                try reexport_buf.appendSlice(allocator, start);
                             } else {
                                 const rv = try source_mod.allocRequireName(allocator, rename_tbl);
                                 defer allocator.free(rv);
@@ -1435,6 +1428,7 @@ pub fn emitEsmWrappedModule(
         .factory = esm_factory_name,
         .is_async = is_async,
         .id = if (options.dev_mode) module.wrapperId() else null,
+        .number = module.dev_number,
         .arrow = !options.unsupported.arrow,
         .shorthand = !options.unsupported.object_extensions,
         .minify = options.minify_whitespace,
@@ -1519,7 +1513,7 @@ pub fn emitEsmWrappedModule(
             try wrapped.appendSlice(allocator, "\t});\n");
         }
     }
-    try wrapper.close(&wrapped, allocator, if (options.dev_mode) &.{ "void 0", exports_name } else &.{});
+    try wrapper.close(&wrapped, allocator, if (options.dev_mode) exports_name else null);
 
     // 소스맵 매핑 수집: hoisted + body 매핑을 병합하여 단일 슬라이스로 할당.
     // hoist/func/body 각 codegen builder 의 names 도 concat — 각 partition 의 mapping
@@ -1650,19 +1644,13 @@ fn appendWrappedInitCall(
     if (src_mod.wrap_kind == .esm and
         @import("../graph/module.zig").isAwaitableInit(src_mod, importer, &options.transform_options_base))
         try buf.appendSlice(allocator, "await ");
-    if (guard) {
-        try buf.appendSlice(allocator, options.guardFunctionName());
-        try buf.append(allocator, '(');
-    }
     // .cjs 는 require_xxx, .esm 은 init_xxx. 둘 다 인자를 받지 않으므로 guard 에 그대로 넘긴다.
     if (options.useDevModuleRegistry()) {
-        if (guard) try buf.appendSlice(allocator, "function(){return ");
-        try buf.appendSlice(allocator, hmr_names.modules);
-        try buf.appendSlice(allocator, "[\"");
-        try buf.appendSlice(allocator, src_mod.dev_id);
-        try buf.appendSlice(allocator, "\"].fn()");
-        if (guard) try buf.appendSlice(allocator, "})");
+        const start = try src_mod.allocDevStart(allocator, hmr_names, if (guard) options.guardFunctionName() else null);
+        defer allocator.free(start);
+        try buf.appendSlice(allocator, start);
     } else {
+        if (guard) try buf.print(allocator, "{s}(", .{options.guardFunctionName()});
         const name = if (src_mod.wrap_kind == .esm)
             try src_mod.allocInitName(allocator, rename_tbl)
         else
@@ -1806,10 +1794,10 @@ fn shouldLazyReExportInit(options: *const EmitOptions, src_mod: *const Module) b
 // 볼 수 없고, 갱신된 모듈은 registry 에만 있다. `exports_X` 는 갱신 코드가 직접 선언하므로
 // (`UpdateImports`) 단일번들 dev 는 이름 그대로 쓴다.
 
-/// CJS require 호출식. dev: `__zntc_modules["id"].fn()`, else: `require_X()`. =module.exports.
+/// CJS require 호출식. dev: `Module.allocDevStart`, else: `require_X()`. =module.exports.
 fn allocCjsRequireCall(allocator: std.mem.Allocator, mod: *const Module, options: *const EmitOptions, rename_tbl: ?*const RenameTable, hmr_names: rt_names.HmrRuntimeInternalNames) ![]const u8 {
     if (options.useDevModuleRegistry()) {
-        return std.fmt.allocPrint(allocator, "{s}[\"{s}\"].fn()", .{ hmr_names.modules, mod.dev_id });
+        return mod.allocDevStart(allocator, hmr_names, null);
     }
     const rv = try mod.allocRequireName(allocator, rename_tbl);
     defer allocator.free(rv);
@@ -1836,21 +1824,17 @@ fn makeLazyEsmGetterValue(
         return try allocator.dupe(u8, target);
     }
 
-    // RN 전용(shouldLazyReExportInit=react_native) — dev_split(web) 미경유(web 은 위 early-return).
-    // 원래 게이트(`dev_mode and !code_splitting`)·구조 그대로 유지 → RN/단일번들 dev byte-identical.
-    const init_call = if (options.dev_mode and !options.code_splitting) blk: {
-        break :blk try std.fmt.allocPrint(allocator, "{s}[\"{s}\"].fn()", .{ hmr_names.modules, src_mod.dev_id });
-    } else blk: {
+    const guard = if (src_mod.shouldGuard(options.entry_error_guard)) options.guardFunctionName() else null;
+    const init_expr = if (options.dev_mode and !options.code_splitting)
+        try src_mod.allocDevStart(allocator, hmr_names, guard)
+    else blk: {
         const iv = try src_mod.allocInitName(allocator, rename_tbl);
         defer allocator.free(iv);
-        break :blk try std.fmt.allocPrint(allocator, "{s}()", .{iv});
+        break :blk if (guard) |name|
+            try std.fmt.allocPrint(allocator, "{s}({s})", .{ name, iv })
+        else
+            try std.fmt.allocPrint(allocator, "{s}()", .{iv});
     };
-    defer allocator.free(init_call);
-
-    const init_expr = if (src_mod.shouldGuard(options.entry_error_guard)) blk: {
-        const guard_name = options.guardFunctionName();
-        break :blk try std.fmt.allocPrint(allocator, "{s}(function(){{return {s}}})", .{ guard_name, init_call });
-    } else try allocator.dupe(u8, init_call);
     defer allocator.free(init_expr);
 
     return try std.fmt.allocPrint(allocator, "({s}, {s})", .{ init_expr, target });

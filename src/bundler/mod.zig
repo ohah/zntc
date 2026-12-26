@@ -204,6 +204,7 @@ test {
     _ = @import("tests/graph_test.zig");
     _ = @import("domain/graph/transform_prepass.zig"); // const materialization semantic graph retention
     _ = @import("domain/graph/project_root.zig");
+    _ = @import("domain/graph/module_numbers.zig");
     _ = @import("domain/graph/glob.zig");
     _ = @import("tests/resolver_test.zig");
     _ = @import("tests/package_json_test.zig");

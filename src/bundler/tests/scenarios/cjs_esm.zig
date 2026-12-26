@@ -7,6 +7,8 @@ const ModuleGraph = @import("../../domain/graph/graph.zig").ModuleGraph;
 const test_helpers = @import("../test_helpers.zig");
 const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
+const devNumber = test_helpers.devNumber;
+const hasDevCode = test_helpers.hasDevCode;
 
 fn cjsEntryExportLocalName(output: []const u8, export_name: []const u8) ![]const u8 {
     var marker_buf: [160]u8 = undefined;
@@ -329,10 +331,11 @@ test "CJS: dev mode namespace of export*-from-CJS — wrapped exports 에 __copy
 
     try std.testing.expect(!result.hasErrors());
     // wrapped exports 객체에 CJS 멤버를 런타임 복사.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__copyProps(exports_mid, __zntc_modules[\"") != null);
     // 갱신 코드도 부를 수 있도록 registry 로 부른다.
     // `export *` 는 `default` 를 넘기지 않는다.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn(), \"default\");") != null);
+    const copy = try std.fmt.allocPrint(std.testing.allocator, "__copyProps($_{d}, __zntc_fn({d})(), \"default\");", .{ try devNumber(result.output, "mid.ts"), try devNumber(result.output, "lib.cjs") });
+    defer std.testing.allocator.free(copy);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, copy) != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require_lib()") == null);
 }
 
@@ -355,8 +358,7 @@ test "CJS: dev mode namespace of export*-as-inner from CJS — __toESM 표현식
 
     try std.testing.expect(!result.hasErrors());
     // 빈 객체 namespace 가 아니라 __toESM(<CJS 호출>) 표현식으로 접근.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(__zntc_modules[\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "lib.cjs\"].fn())") != null);
+    try std.testing.expect(try hasDevCode(result.output, "__toESM(__zntc_fn({0d})())", "lib.cjs"));
 }
 
 test "CJS: RN strict order defers named CJS import with inlineRequires" {
@@ -2765,9 +2767,8 @@ test "CJS: ESM-wrapped named import from CJS — namespace rename must survive c
     try std.testing.expect(std.mem.indexOf(u8, result.output, "({Registry}=") == null);
 
     // 올바른 형태: dev 모드 CJS named import는 별도 top-level var를 만들지 않고
-    // HMR-safe registry lookup (`__zntc_modules["..."].fn()`) 의 property access 를 직접 참조한다.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"].fn().Registry.getEnforcing(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "Registry.getEnforcing(") != null);
+    // 부를 때마다 registry 에서 찾은 값의 property access 를 직접 참조한다.
+    try std.testing.expect(try hasDevCode(result.output, "__zntc_fn({0d})().Registry.getEnforcing(", "lib.cjs"));
 }
 
 test "CJS: ESM-wrapped named import from CJS barrel with getter re-exports stays direct" {
@@ -2808,10 +2809,10 @@ test "CJS: ESM-wrapped named import from CJS barrel with getter re-exports stays
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // dev 모드 CJS named import 는 HMR-safe `__zntc_modules["..."].fn().Stack.Screen` 형태.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"].fn().Stack.Screen") != null);
+    // dev 모드 CJS named import 는 부를 때마다 registry 에서 찾는다.
+    try std.testing.expect(try hasDevCode(result.output, "__zntc_fn({0d})().Stack.Screen", "index.js"));
     try std.testing.expect(std.mem.indexOf(u8, result.output, "Stack = require_index().Stack;") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "Stack = __zntc_modules[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "Stack = __zntc_fn(") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_index()).Stack") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "({Stack}") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__ns_") == null);
@@ -2838,9 +2839,8 @@ test "CJS: ESM-wrapped default import from CJS gets preamble assignment" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // dev 모드 ESM-wrapped default import 는 `value = __zntc_modules["..."].fn();` 형태.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "value = __zntc_modules[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"].fn();") != null);
+    // dev 모드 ESM-wrapped default import 는 registry 에서 찾아 부른다.
+    try std.testing.expect(try hasDevCode(result.output, "value = __zntc_fn({0d})();", "lib.cjs"));
     try std.testing.expect(std.mem.indexOf(u8, result.output, "value = __toESM(require_lib()).default;") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "({value}") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "value;") != null);
@@ -3161,7 +3161,7 @@ test "ESM wrap: RN non-inlined CJS named import is deconflicted with wrapped loc
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_modules[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_fn(") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "useEffect") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "Q$") != null);
 }

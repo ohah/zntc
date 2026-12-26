@@ -25,6 +25,7 @@ const SemanticScopeId = @import("../../../semantic/scope.zig").ScopeId;
 const RnAssetMetadata = @import("assets.zig").RnAssetMetadata;
 const Scale = @import("assets.zig").Scale;
 const binding_scanner = @import("../symbol/binding_scanner.zig");
+const HmrRuntimeInternalNames = @import("../../../runtime_helper_names.zig").HmrRuntimeInternalNames;
 pub const ImportBinding = binding_scanner.ImportBinding;
 pub const ExportBinding = binding_scanner.ExportBinding;
 
@@ -186,6 +187,8 @@ pub const HmrRuntimeInternalSymbolIds = struct {
     original_commonjs: SemanticSymbolId,
     original_esm: SemanticSymbolId,
     apply_update: SemanticSymbolId,
+    module_function: SemanticSymbolId,
+    run_module: SemanticSymbolId,
 };
 pub const HmrRuntimeInternalRow = struct {
     field_name: []const u8,
@@ -209,6 +212,8 @@ pub const HMR_RUNTIME_INTERNAL_ROWS = [_]HmrRuntimeInternalRow{
     .{ .field_name = "original_commonjs", .identity = "hmr.original_commonjs", .emitted_name = "__zntc_orig_commonJS", .kind = .variable_var },
     .{ .field_name = "original_esm", .identity = "hmr.original_esm", .emitted_name = "__zntc_orig_esm", .kind = .variable_var },
     .{ .field_name = "apply_update", .identity = "hmr.apply_update", .emitted_name = "__zntc_apply_update", .kind = .function_decl },
+    .{ .field_name = "module_function", .identity = "hmr.module_function", .emitted_name = "__zntc_fn", .kind = .variable_var },
+    .{ .field_name = "run_module", .identity = "hmr.run_module", .emitted_name = "__zntc_run", .kind = .variable_var },
 };
 
 pub fn hasHmrRuntimeRows(symbols: []const Symbol) bool {
@@ -682,6 +687,8 @@ pub const Module = struct {
     resolve_dir: ?[]const u8 = null,
     /// dev mode 모듈 ID. bundler에서 한 번 계산 (path의 서브슬라이스, 할당 없음).
     dev_id: []const u8 = "",
+    /// What the code of a development bundle calls this module, 0 where that is its id.
+    dev_number: u32 = 0,
     /// 소스 코드. parse_arena에서 할당 (Module.arena가 소유).
     source: []const u8,
     /// `source` came from a load hook, so no loader may read the file. It can be empty.
@@ -1954,6 +1961,23 @@ pub const Module = struct {
         dep_index: ModuleIndex,
     ) !void {
         try self.dynamic_imports.append(allocator, dep_index);
+    }
+
+    /// The function that starts this module, as development code reads it from the registry. It is
+    /// looked up at every call, because updates replace it.
+    pub fn allocDevFunction(self: *const Module, allocator: std.mem.Allocator, names: HmrRuntimeInternalNames) std.mem.Allocator.Error![]const u8 {
+        if (self.dev_number == 0) return std.fmt.allocPrint(allocator, "{s}[\"{s}\"].fn", .{ names.modules, self.dev_id });
+        return std.fmt.allocPrint(allocator, "{s}({d})", .{ names.module_function, self.dev_number });
+    }
+
+    /// The call that starts this module in development code, through `guard` if there is one.
+    pub fn allocDevStart(self: *const Module, allocator: std.mem.Allocator, names: HmrRuntimeInternalNames, guard: ?[]const u8) std.mem.Allocator.Error![]const u8 {
+        if (guard != null and self.dev_number != 0)
+            return std.fmt.allocPrint(allocator, "{s}({d})", .{ names.run_module, self.dev_number });
+        const function = try self.allocDevFunction(allocator, names);
+        defer allocator.free(function);
+        if (guard) |name| return std.fmt.allocPrint(allocator, "{s}(function(){{return {s}()}})", .{ name, function });
+        return std.fmt.allocPrint(allocator, "{s}()", .{function});
     }
 
     /// 래퍼 키: dev_id가 있으면 사용, 없으면 basename.

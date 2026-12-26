@@ -798,12 +798,13 @@ test "HMR codec preserves independent canonical roles and rejects corrupt role h
     inline for (@typeInfo(module.HmrRuntimeInternalSymbolIds).@"struct".field_names, module.HMR_RUNTIME_INTERNAL_ROWS) |field, row| {
         @field(ids, field) = try semantic_symbol.extendSymbol(alloc, &symbols, row.kind, .hmr_runtime_internal_local, row.identity, .EMPTY);
     }
+    const rows: u32 = module.HMR_RUNTIME_INTERNAL_ROWS.len;
     // Dev snapshots contain CJS and HMR together; check all role slots.
     for (0..5) |_| try symbols.append(alloc, std.mem.zeroInit(Symbol, .{ .synthetic_name = @as([]const u8, "") }));
     var roles: module.RuntimeIdentitySnapshot = .{
         .hmr_internal = ids,
-        .cjs_factory = @fromBackingInt(14),
-        .cjs_internal = .{ .callback_parameter = @fromBackingInt(15), .module_parameter = @fromBackingInt(16), .catch_parameter = @fromBackingInt(17), .require_function = @fromBackingInt(18) },
+        .cjs_factory = @fromBackingInt(rows),
+        .cjs_internal = .{ .callback_parameter = @fromBackingInt(rows + 1), .module_parameter = @fromBackingInt(rows + 2), .catch_parameter = @fromBackingInt(rows + 3), .require_function = @fromBackingInt(rows + 4) },
     };
     const sem: ModuleSemanticData = .{ .symbols = symbols, .scopes = &.{}, .scope_maps = &.{}, .exported_names = .empty, .symbol_ids = &.{}, .unresolved_references = .empty, .runtime_identities = &roles };
     var bytes: std.ArrayList(u8) = .empty;
@@ -811,14 +812,14 @@ test "HMR codec preserves independent canonical roles and rejects corrupt role h
     const decoded = try codec.deserialize(bytes.items, alloc);
     try testing.expectEqualDeep(ids, decoded.runtime_identities.?.hmr_internal.?);
     try testing.expect(module.validHmrRuntimeIds(decoded.runtime_identities.?.hmr_internal.?, decoded.symbols.items));
-    // HMR is the last group: its presence and all fourteen IDs are checksummed.
-    const tail = bytes.items.len - 18 * 4; // Exclude the following empty strict-role count and two context anchors.
+    // HMR is the last group: its presence and all IDs are checksummed.
+    const tail = bytes.items.len - (rows + 4) * 4; // Exclude the following empty strict-role count and two context anchors.
     const invalid = [_]struct { word: usize, value: u32 }{
         .{ .word = 0, .value = 2 },
-        .{ .word = 1, .value = 19 },
+        .{ .word = 1, .value = rows + 5 },
         .{ .word = 2, .value = 0 },
-        .{ .word = 2, .value = 14 },
-        .{ .word = 14, .value = 0xffffffff },
+        .{ .word = 2, .value = rows },
+        .{ .word = rows, .value = 0xffffffff },
     };
     for (invalid) |bad| {
         const copy = try alloc.dupe(u8, bytes.items);

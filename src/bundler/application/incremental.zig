@@ -38,6 +38,8 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// Compiled output cache — 변경 안 된 모듈의 emit 결과를 빌드 간 보존.
         /// 첫 빌드 시엔 mtime 이 아직 Module 에 주입되지 않아 miss 만 발생 (B3 에서 확장).
         compiled_cache: CompiledOutputCache,
+        /// Outlives the caches: the code of the last build is compared with the next one.
+        module_numbers: @import("../domain/graph/module_numbers.zig").ModuleNumbers = .{},
 
         /// (#3751) `rebuild_reset_interval` 마다 `resolve_cache` 를 deinit + 재생성.
         /// `PathInternPool.arena` 가 monotonic — file rename / 임시 .ts→.tsx / dynamic
@@ -106,6 +108,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             self.dropGraphAndResolver();
             self.persistent_store.deinit();
             self.compiled_cache.deinit();
+            self.module_numbers.deinit(self.allocator);
             if (self.preserved_renames) |*pr| pr.deinit();
         }
 
@@ -326,6 +329,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             }
             opts.reuse_renames = self.allow_delta and opts.dev_mode and opts.collect_module_codes;
             opts.skip_bundle_output = opts.reuse_renames and !self.full_reload;
+            opts.module_numbers = &self.module_numbers;
             opts.preserved_renames = if (self.preserved_renames) |*pr| pr else null;
             opts.changed_files = if (cold or periodic) null else request.changed_files;
             opts.module_store = if (!cold or self.enable_persistence) &self.persistent_store else null;

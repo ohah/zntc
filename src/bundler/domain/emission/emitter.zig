@@ -2018,19 +2018,23 @@ fn tdzName(linker: *const Linker) ?[]const u8 {
 /// reads, whoever wrote the reference.
 pub const UpdateImports = struct {
     by_name: std.StringHashMapUnmanaged(*const Module) = .empty,
-    /// What all of these names start with. Short names have nothing in common.
-    prefix: []const u8 = "exports_",
+    /// The wrapped modules by `Module.dev_number`.
+    by_number: std.AutoHashMapUnmanaged(u32, *const Module) = .empty,
+    /// What all of these names start with. Minified names have nothing in common.
+    prefix: []const u8 = "$_",
 
     pub fn deinit(self: *UpdateImports, allocator: std.mem.Allocator) void {
         var names = self.by_name.keyIterator();
         while (names.next()) |name| allocator.free(name.*);
         self.by_name.deinit(allocator);
+        self.by_number.deinit(allocator);
     }
 
     fn fill(self: *UpdateImports, allocator: std.mem.Allocator, linker: *const Linker) !void {
-        if (self.by_name.count() > 0) return;
+        if (self.by_number.count() > 0) return;
         for (0..linker.graph.moduleCount()) |index| {
             const module = linker.graph.getModule(ModuleIndex.fromUsize(index)) orelse continue;
+            if (module.dev_number != 0 and module.wrap_kind != .none) try self.by_number.put(allocator, module.dev_number, module);
             if (!linker.readsThroughDevExports(module)) continue;
             const name = try module.allocExportsName(allocator, &linker.rename_table);
             errdefer allocator.free(name);
@@ -2083,8 +2087,34 @@ pub const UpdateImports = struct {
             try out.writer.print(",{s}", .{read.name});
             try lookups.writer.print("{s}={s}[\"{s}\"].exports;", .{ read.name, hmr_names.modules, read.owner.dev_id });
         }
+        // The bundle can come from an earlier server, so the numbers of the code are only good
+        // together with this table.
+        var started: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        defer started.deinit(allocator);
+        for ([_][]const u8{ hmr_names.module_function, hmr_names.run_module }) |name| try self.collectCalls(allocator, code, name, &started);
+        if (started.count() > 0) {
+            try out.writer.print(",{s}={s}.fn({{", .{ hmr_names.module_function, hmr_names.make_hot });
+            for (started.keys(), 0..) |number, i| {
+                if (i > 0) try out.writer.writeByte(',');
+                try out.writer.print("{d}:", .{number});
+                try std.json.Stringify.value(self.by_number.get(number).?.dev_id, .{}, &out.writer);
+            }
+            try out.writer.print("}}),{s}={s}.run({s})", .{ hmr_names.run_module, hmr_names.make_hot, hmr_names.module_function });
+        }
         if (lookups.written().len > 0) try out.writer.print(";{s}.link(function(){{{s}}})", .{ hmr_names.make_hot, lookups.written() });
         return out.toOwnedSlice();
+    }
+
+    /// Adds the numbers that `code` calls `name` with.
+    fn collectCalls(self: *const UpdateImports, allocator: std.mem.Allocator, code: []const u8, name: []const u8, numbers: *std.AutoArrayHashMapUnmanaged(u32, void)) !void {
+        var at: usize = 0;
+        while (find(code, at, name)) |start| {
+            at = start + name.len;
+            if (at == code.len or code[at] != '(') continue;
+            const end = std.mem.indexOfScalarPos(u8, code, at, ')') orelse return;
+            const number = std.fmt.parseInt(u32, code[at + 1 .. end], 10) catch continue;
+            if (self.by_number.contains(number)) try numbers.put(allocator, number, {});
+        }
     }
 
     /// The first line of a function around a module of the bundle, which the caller closes with
@@ -2101,25 +2131,19 @@ pub const UpdateImports = struct {
         make_hot: []const u8,
     ) !?[]const u8 {
         try self.fill(allocator, linker);
-        var parameter: std.ArrayList(u8) = .empty;
-        defer parameter.deinit(allocator);
-        try parameter.appendSlice(allocator, "__zntc_exports");
-        while (reads(code, parameter.items)) try parameter.append(allocator, '$');
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
-        try out.writer.print("{s}.scope(function({s}) {{", .{ make_hot, parameter.items });
+        var numbers: std.ArrayList(u8) = .empty;
+        defer numbers.deinit(allocator);
+        var names: std.ArrayList(u8) = .empty;
+        defer names.deinit(allocator);
         var found: Reads = .{ .imports = self, .code = code };
         defer found.seen.deinit(allocator);
         while (try found.next(allocator)) |read| {
-            const before = if (found.seen.count() == 1) " var" else ",";
-            try out.writer.print("{s} {s} = {s}({d})", .{ before, read.name, parameter.items, read.owner.index.toU32() });
+            const comma = if (names.items.len > 0) "," else "";
+            try numbers.print(allocator, "{s}{d}", .{ comma, read.owner.dev_number });
+            try names.print(allocator, "{s}{s}", .{ comma, read.name });
         }
-        if (found.seen.count() == 0 and module.wrap_kind == .cjs) {
-            out.deinit();
-            return null;
-        }
-        try out.writer.writeAll(if (found.seen.count() > 0) ";\n" else "\n");
-        return try out.toOwnedSlice();
+        if (names.items.len == 0 and module.wrap_kind == .cjs) return null;
+        return try std.fmt.allocPrint(allocator, "{s}.scope([{s}], function({s}) {{\n", .{ make_hot, numbers.items, names.items });
     }
 
     /// The exports objects of the bundle that `code` reads, each once.
@@ -3854,6 +3878,7 @@ pub fn emitModuleWithHolderReservations(
             // kill-switch OFF 면 default `exports`/`module` (Node/Metro 호환 유지).
             .params = &.{ cjs_ex_name, cjs_mod_name },
             .id = if (options.dev_mode) module.wrapperId() else null,
+            .number = module.dev_number,
             .arrow = factory_is_arrow,
             .shorthand = !options.unsupported.object_extensions,
             .minify = options.minify_whitespace,
@@ -3874,7 +3899,7 @@ pub fn emitModuleWithHolderReservations(
             try wrapped.appendSlice(allocator, code);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
         }
-        try wrapper.close(&wrapped, allocator, &.{});
+        try wrapper.close(&wrapped, allocator, null);
 
         return try allocator.dupe(u8, wrapped.items);
     }

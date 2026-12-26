@@ -34,11 +34,15 @@ Dev 서버 + Hot Module Replacement 상세 설계 문서.
   2000개를 넘으면 거기서 끊어 full-reload 한다.
 - 갱신 코드는 번들과 따로 평가되므로 번들의 변수를 볼 수 없다. 웹 번들은 module script이고,
   React Native에서는 편집 뒤에 변수 번호가 달라진다. 그래서 dev 코드는 다른 모듈의 값을 레지스트리로만 읽는다.
-  - ES 모듈: 그 모듈의 exports 객체 (`(0,exports_x.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
+  - ES 모듈: 그 모듈의 exports 객체 (`(0,$_12.name)`). 갱신 코드는 쓰는 객체를 맨 앞에서 선언한다.
     `--splitting --lazy`에서는 `__zntc_modules["id"].exports`를 바로 읽는다.
     React Native 번들에서는 모듈마다 함수가 따로 있고, 그 맨 앞에서 쓰는 객체를 번호로 받는다(`__zntc_make_hot.scope`).
     Hermes는 함수를 처음 부를 때 컴파일하는데, 그 시간이 둘레에 보이는 변수의 수에 비례하기 때문이다.
-  - CommonJS 모듈: `__zntc_modules["id"].fn()`
+  - 모듈을 시작하는 호출: `__zntc_run(12)`, CommonJS 모듈이면 `__zntc_fn(12)()`. `--splitting --lazy`에서는
+    `__zntc_modules["id"].fn()`이다.
+  - 12는 모듈의 번호다(`Module.dev_number`). 한 감시 세션에서 경로마다 하나이고 다시 쓰지 않는다. 앞선 빌드의 코드를
+    다시 쓰고 비교하기 때문이다. 번호는 그 번들 안에서만 통한다. 서버를 다시 띄우면 달라지므로, 갱신 코드는 자기가 쓰는
+    번호와 모듈 ID의 표를 가지고 온다.
   - `import()`: 호출할 때 레지스트리에서 대상을 찾아 실행하고 그 exports 객체를 준다. 한 파일로 만드는 dev 번들에는
     따로 불러올 파일이 없다. `--splitting --lazy`에서는 청크를 불러온다.
 - 새로 import한 파일의 모듈은 갱신에 함께 담긴다. 한 번도 실행된 적이 없으므로 등록만 하고, import하는 쪽이 처음

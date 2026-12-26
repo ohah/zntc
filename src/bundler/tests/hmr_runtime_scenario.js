@@ -116,12 +116,23 @@ log.push(
   __zntc_url,
 );
 // Modules of a bundle in one file take exports objects by number, in any order.
-__zntc_make_hot.scope((object) => {
-  const later = object(7);
-  globalThis.readLater = () => [show(later), later === object(7), object(8) === later].join();
+__zntc_make_hot.scope([8, 7], (other, later) => {
+  globalThis.readLater = () => show(later) + ',' + show(other);
 });
-__zntc_make_hot.scope((object) => __export(object(7), { a: () => 'later' }));
+__zntc_make_hot.scope([7], (later) => __export(later, { a: () => 'later' }));
 log.push(readLater());
+// Its code calls modules by number, too. An update brings a table for its own numbers, because the
+// bundle can come from an earlier server.
+__commonJS({ ten: (exports) => (exports.from = 'ten') }, 10);
+__commonJS({ eleven: (exports) => (exports.from = 'eleven of ' + __zntc_run(10).from) }, 11);
+__zntc_make_hot.guard = (fn) => (log.push('guarded'), fn());
+log.push(__zntc_fn(11)().from);
+__zntc_make_hot('eleven').accept();
+const swapped = `(function () {
+  var __zntc_fn = __zntc_make_hot.fn({ 11: 'ten' }), __zntc_run = __zntc_make_hot.run(__zntc_fn);
+  __commonJS({ eleven: (exports) => (exports.from = 'new eleven of ' + __zntc_run(11).from) }, 10); })();`;
+update('numbers of another server', {}, { id: 'eleven', code: swapped });
+log.push(__zntc_fn(10)().from, __zntc_fn(11)().from);
 // Names that a module gets while it runs, as from `export * from './names.cjs'`.
 const star = (version) =>
   esm(

@@ -172,14 +172,13 @@ describe('RN react-refresh prelude', () => {
     // InitializeCore의 require/init 호출이 엔트리 호출보다 앞에 있어야 함
     // (모듈 정의 순서가 아닌 호출 순서가 중요)
     // run_before_main 호출은 엔트리 init 호출 직전에 삽입됨
-    const lines = bundle.split('\n');
-    const initCallLine = lines.findIndex(
-      (l) =>
-        /(?:require|init)_.*InitializeCore/.test(l) || /(?:require|init)_.*initialize_core/.test(l),
-    );
-    // 번들 끝부분의 엔트리 호출 직전에 InitializeCore 호출이 있어야 함
-    // (또는 __esm body 안에서 호출)
-    expect(initCallLine).toBeGreaterThan(-1);
+    const calls = [...bundle.matchAll(/__zntc_guarded\(((?:require|init)_\d+)\);/g)];
+    const started = calls.map(([, name]) => {
+      const variable = bundle.slice(bundle.lastIndexOf(`var ${name} = `));
+      return /"([^"]+)"/.exec(variable)![1];
+    });
+    expect(started).toHaveLength(2);
+    expect(started[0]).toContain('InitializeCore');
   });
 
   test('$RefreshReg$가 __ReactRefresh 설정 후 정상 호출된다', async () => {

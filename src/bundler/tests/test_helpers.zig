@@ -69,6 +69,22 @@ pub fn writeFile(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
 }
 
 /// 테스트용 헬퍼: tmpDir 상대 경로를 절대 경로로 변환 (caller가 free 해야 함)
+/// What the code of a development bundle calls the module with this id.
+pub fn devNumber(output: []const u8, id: []const u8) !u32 {
+    const close = "\n}, ";
+    const name = std.mem.indexOf(u8, output, id) orelse return error.MissingModule;
+    const at = (std.mem.indexOfPos(u8, output, name, close) orelse return error.MissingModule) + close.len;
+    const end = std.mem.indexOfNonePos(u8, output, at, "0123456789") orelse output.len;
+    return std.fmt.parseInt(u32, output[at..end], 10);
+}
+
+/// Whether the bundle has `format` with the number of the module, as in "$_{0d}.name".
+pub fn hasDevCode(output: []const u8, comptime format: []const u8, id: []const u8) !bool {
+    const code = try std.fmt.allocPrint(std.testing.allocator, format, .{try devNumber(output, id)});
+    defer std.testing.allocator.free(code);
+    return std.mem.indexOf(u8, output, code) != null;
+}
+
 pub fn absPath(tmp: *std.testing.TmpDir, rel: []const u8) ![]const u8 {
     const dp = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dp);
