@@ -20,9 +20,9 @@ const findPackageDirPath = resolve_cache_mod.findPackageDirPath;
 /// double-check put (race 시 내 값 폐기). patterns 메모리 소유권은
 /// 캐시가 보유하며 Linker deinit 에서 일괄 해제.
 pub fn lookupPkgInfo(self: *ModuleGraph, io: std.Io, pkg_dir_path: []const u8) PkgInfo {
-    self.pkg_info_cache_mutex.lock();
+    self.pkg_info_cache_mutex.lockShared();
     const cached = self.pkg_info_cache.get(pkg_dir_path);
-    self.pkg_info_cache_mutex.unlock();
+    self.pkg_info_cache_mutex.unlockShared();
     if (cached) |c| return c;
 
     var info: PkgInfo = .{ .is_module = false, .side_effects = .unknown, .found = false };
@@ -69,17 +69,33 @@ pub fn applySideEffectsFromPackageJson(self: *ModuleGraph, io: std.Io, module: *
 }
 
 /// node_modules 밖에서 가장 가까운 package.json 이 있는 디렉토리. 처음 만난 package.json 에서
-/// 멈춘다(`nearestPackageTypeIsModule` 과 같은 탐색, 같은 `pkg_info_cache`).
+/// 멈춘다. Every thread asks this for every file, so the answer is kept for the folder of the file:
+/// looking at each folder above it again means waiting for the lock each time.
 fn nearestPackageDirPath(self: *ModuleGraph, io: std.Io, module_path: []const u8) ?[]const u8 {
+    const folder = std.fs.path.dirname(module_path) orelse return null;
+    {
+        self.pkg_info_cache_mutex.lockShared();
+        defer self.pkg_info_cache_mutex.unlockShared();
+        if (self.nearest_packages.get(folder)) |known| return known;
+    }
+    const found = findNearestPackageDirPath(self, io, folder);
+    self.pkg_info_cache_mutex.lock();
+    defer self.pkg_info_cache_mutex.unlock();
+    // Without memory for it the next file of the folder looks again.
+    self.nearest_packages.put(self.allocator, folder, found) catch {};
+    return found;
+}
+
+fn findNearestPackageDirPath(self: *ModuleGraph, io: std.Io, folder: []const u8) ?[]const u8 {
+    // 경로 깊이 상한 — 심볼릭 루프나 비정상 경로에서 무한 순회 방지.
     const max_hops = 64;
-    var dir_opt = std.fs.path.dirname(module_path);
-    var hops: usize = 0;
-    while (dir_opt) |dir| : (hops += 1) {
-        if (hops >= max_hops) return null;
+    var dir = folder;
+    for (0..max_hops) |_| {
         if (self.lookupPkgInfo(io, dir).found) return dir;
         const parent = std.fs.path.dirname(dir) orelse return null;
+        // 루트(`/`)에서 dirname 이 자기 자신을 돌려주면 전진이 멈춘다 — 그때 종료.
         if (std.mem.eql(u8, parent, dir)) return null;
-        dir_opt = parent;
+        dir = parent;
     }
     return null;
 }
@@ -109,22 +125,8 @@ pub fn isPackageTypeModule(self: *ModuleGraph, io: std.Io, module_path: []const 
 /// node_modules 밖에서 가장 가까운 package.json 을 위로 찾아 `"type"` 을 본다.
 /// **처음 만난 package.json 에서 멈춘다** — 있으면 그 답이 최종이다(Node 규칙).
 fn nearestPackageTypeIsModule(self: *ModuleGraph, io: std.Io, module_path: []const u8) bool {
-    // 경로 깊이 상한 — 심볼릭 루프나 비정상 경로에서 무한 순회 방지.
-    const max_hops = 64;
-    var dir_opt = std.fs.path.dirname(module_path);
-    var hops: usize = 0;
-    while (dir_opt) |dir| : (hops += 1) {
-        if (hops >= max_hops) return false;
-        // `lookupPkgInfo` 경유 — 같은 디렉토리의 형제 파일들이 캐시를 공유한다.
-        // 직접 parse 하면 모듈 수 × 깊이만큼 같은 파일을 다시 읽는다.
-        const info = self.lookupPkgInfo(io, dir);
-        if (info.found) return info.is_module;
-        const parent = std.fs.path.dirname(dir) orelse return false;
-        // 루트(`/`)에서 dirname 이 자기 자신을 돌려주면 전진이 멈춘다 — 그때 종료.
-        if (std.mem.eql(u8, parent, dir)) return false;
-        dir_opt = parent;
-    }
-    return false;
+    const dir = nearestPackageDirPath(self, io, module_path) orelse return false;
+    return self.lookupPkgInfo(io, dir).is_module;
 }
 
 /// 모듈의 `def_format` 을 파일 확장자 + package.json 에서 파생한다.

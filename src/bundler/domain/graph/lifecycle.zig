@@ -184,6 +184,7 @@ pub fn prepareForPreservedRebuild(self: *ModuleGraph) void {
     var pi_it = self.pkg_info_cache.valueIterator();
     while (pi_it.next()) |info| info.side_effects.deinit(self.allocator);
     self.pkg_info_cache.clearRetainingCapacity();
+    self.nearest_packages.clearRetainingCapacity();
 
     // 3) path_arena 논리적 비움 + capacity 보존 (위 doc: 더 이상 참조 없음).
     _ = self.path_arena.reset(.retain_capacity);
@@ -226,6 +227,7 @@ pub fn deinit(self: *ModuleGraph) void {
     var pi_it = self.pkg_info_cache.valueIterator();
     while (pi_it.next()) |info| info.side_effects.deinit(self.allocator);
     self.pkg_info_cache.deinit(self.allocator);
+    self.nearest_packages.deinit(self.allocator);
     if (self.source_read_cache) |cache| cache.deinit(self.allocator);
     for (self.owned_diagnostic_strings.items) |s| self.allocator.free(s);
     self.owned_diagnostic_strings.deinit(self.allocator);

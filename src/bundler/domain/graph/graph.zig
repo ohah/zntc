@@ -169,7 +169,10 @@ pub const ModuleGraph = struct {
     /// scanWorker 병렬 호출 대응으로 Mutex 보호 + double-check pattern.
     pkg_info_cache: std.StringHashMapUnmanaged(PkgInfo) = .empty,
     /// pkg_info_cache 병렬 접근 보호.
-    pkg_info_cache_mutex: spin.SpinLock = .{},
+    pkg_info_cache_mutex: spin.SpinRwLock = .{},
+    /// The folder of the closest package.json for each folder with a module, null without one.
+    /// Same lock and same owner of the keys as `pkg_info_cache`, and emptied together with it.
+    nearest_packages: std.StringHashMapUnmanaged(?[]const u8) = .empty,
 
     // DFS 상태
     exec_counter: u32 = 0,
