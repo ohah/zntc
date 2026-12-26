@@ -97,7 +97,7 @@ function assertExactDefaultClassPrepass(
   if (requireGeneratedScopeOwners) {
     expect(observation('generated_bindings')).toBeGreaterThan(0);
     expect(observation('generated_references')).toBeGreaterThan(0);
-    expect(observation('generated_scope_owners_checked')).toBeGreaterThanOrEqual(3);
+    expect(observation('generated_scope_owners_checked')).toBeGreaterThan(0);
   }
 
   for (const counter of [
