@@ -2762,6 +2762,21 @@ function* dispatchHook(
   return null;
 }
 
+const SLOW_HOOK_MS = 30_000;
+
+/** The build waits for a hook however long it takes. After a while it says for which one. */
+async function awaitHook(call: HookCall, answer: PromiseLike<unknown>): Promise<unknown> {
+  const timer = setTimeout(() => {
+    const file = call.fallbackFile ? ` (${call.fallbackFile})` : '';
+    console.warn(`Plugin "${call.pluginName}" is still running ${call.hookName}${file}`);
+  }, SLOW_HOOK_MS);
+  try {
+    return await answer;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** async runner — callback 을 await 하고 throw 는 normalize 한다. */
 async function driveDispatchAsync(
   gen: Generator<HookCall, unknown, DispatchedHookResult>,
@@ -2773,7 +2788,8 @@ async function driveDispatchAsync(
     const scope: HookScope = { ports };
     let value: DispatchedHookResult;
     try {
-      value = await hookScope.run(scope, call.callback);
+      const answer = hookScope.run(scope, call.callback);
+      value = await (isPromiseLike(answer) ? awaitHook(call, answer) : answer);
     } catch (err) {
       value = normalizePluginFailure(call.pluginName, call.hookName, err, call.fallbackFile);
     } finally {

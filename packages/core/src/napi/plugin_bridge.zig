@@ -73,7 +73,7 @@ const Handoff = struct {
         answered,
         /// 시작하지 않았고 이제 시작하지도 않는다. JS 스레드가 해제한다.
         abandoned,
-        /// 시작했지만 끝나지 않는다. 답이 뒤늦게 올 수 있어 아무도 해제하지 않는다.
+        /// 시작했지만 멈추라는 신호가 온 뒤에도 끝나지 않는다. 답이 뒤늦게 올 수 있어 아무도 해제하지 않는다.
         unanswered,
     };
 
@@ -82,21 +82,25 @@ const Handoff = struct {
         return self.state.cmpxchgStrong(.queued, .running, .acq_rel, .acquire) == null;
     }
 
-    fn leave(self: *Handoff) Outcome {
-        return if (self.state.cmpxchgStrong(.queued, .abandoned, .acq_rel, .acquire) == null) .abandoned else .unanswered;
+    /// 이미 시작한 호출은 포기할 수 없다.
+    fn abandon(self: *Handoff) bool {
+        return self.state.cmpxchgStrong(.queued, .abandoned, .acq_rel, .acquire) == null;
     }
 
-    fn wait(self: *Handoff, interrupt: *Interrupt, limit: ?std.Io.Duration) Outcome {
+    /// 멈추라는 신호가 오기 전에는 끝없이 기다린다. 답 없이 돌아가면 훅의 결과가 조용히 빠진 출력이 나온다.
+    fn wait(self: *Handoff, interrupt: *Interrupt) Outcome {
         const io = common.io();
-        const started = std.Io.Timestamp.now(io, .awake);
+        var stopping: ?std.Io.Timestamp = null;
         while (true) {
             self.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {
                 if (interrupt.refuses()) {
-                    if (self.leave() == .abandoned) return .abandoned;
+                    if (self.abandon()) return .abandoned;
                     // 이미 시작한 비동기 호출은 stop() 이 돌아가야 끝난다.
                     if (interrupt.stopped) |event| event.set(io);
+                    const since = stopping orelse std.Io.Timestamp.now(io, .awake);
+                    stopping = since;
+                    if (since.untilNow(io, .awake).toSeconds() >= 30) return .unanswered;
                 }
-                if (limit) |max| if (started.untilNow(io, .awake).nanoseconds >= max.nanoseconds) return self.leave();
                 continue;
             };
             return .answered;
@@ -697,14 +701,12 @@ pub const NapiPlugin = struct {
             return null;
         }
 
-        // 30초 타임아웃: Promise가 resolve/reject되지 않는 경우 hang 방지.
-        return switch (ctx.handoff.wait(&self.interrupt, .fromSeconds(30))) {
+        return switch (ctx.handoff.wait(&self.interrupt)) {
             .answered => {
                 defer native_alloc.destroy(ctx);
                 return ctx.response;
             },
-            .abandoned => if (self.interrupt.refuses()) .{ .is_failure = true } else null,
-            .unanswered => null,
+            .abandoned, .unanswered => .{ .is_failure = true },
         };
     }
 
@@ -1478,7 +1480,7 @@ pub const NapiManualChunksResolver = struct {
             return null;
         }
 
-        if (ctx.handoff.wait(&self.interrupt, null) != .answered) return null;
+        if (ctx.handoff.wait(&self.interrupt) != .answered) return null;
         defer native_alloc.destroy(ctx);
         if (ctx.exception) |exception| return refused(exception, id, hook_ctx);
         return ctx.result;

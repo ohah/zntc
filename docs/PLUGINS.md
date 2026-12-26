@@ -229,6 +229,9 @@ errors[0].stack; // 훅이 예외를 던진 위치
 - `buildStart`가 실패하면 파일을 읽기 전에 빌드를 끝낸다. `buildEnd`는 그 오류를 인자로 받는다.
 - 옵션의 `manualChunks` 함수가 예외를 던져도 빌드가 실패한다.
 
+빌드는 훅이 끝날 때까지 시간 제한 없이 기다린다. Promise를 돌려준 훅이 30초 안에 끝나지 않으면 어느 플러그인의 어느 훅인지
+콘솔에 한 번 출력한다.
+
 ## Builtin 처리 (Zig 구현)
 
 > 아래는 독립 `Plugin` struct 가 아니라 graph 의 **loader/codegen 경로**로
