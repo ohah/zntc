@@ -98,7 +98,7 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       'n.cjs': `Object.defineProperty(exports, 'N', { enumerable: true, ${rest}`,
     })),
   },
-  'a barrel with code of its own in a package without side effects': {
+  'a barrel with code of its own between files without side effects': {
     modes: [
       ['--format=cjs'],
       ['--format=cjs', '--minify'],
@@ -118,7 +118,7 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
         "globalThis.log=[];const {read}=require('./user.mjs');console.log(read(),log.join());\n",
       'user.mjs': "import {a} from 'pkg';export const read=()=>a;\n",
       'node_modules/pkg/package.json':
-        '{"name":"pkg","type":"module","main":"index.js","sideEffects":false}',
+        '{"name":"pkg","type":"module","main":"index.js","sideEffects":["index.js"]}',
       'node_modules/pkg/index.js': `import {f, C} from './f.js';\n${code}\nexport {a} from './a.js';\n`,
       'node_modules/pkg/f.js': "export function f(){log.push('f')}export class C{}\n",
       'node_modules/pkg/a.js': 'export const a=1;\n',
