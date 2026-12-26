@@ -6,6 +6,9 @@
 //     [--kinds static,dynamic,require,named]
 //     [--core packages/core] [--addon <file>] [--max-growth 2%] [--details] [--keep <dir>]
 //     [--packages <folder with package.json and node_modules>]
+//     [--behaviour]      runs small programs and compares what they print, see behaviour.mjs.
+//                        Without --packages it takes what is installed for this repository.
+//                        --only takes a part of a program's name, e.g. --only moment
 //     [--bundlers <folder with node_modules>]     also builds with those of esbuild, Rolldown, Rspack
 //                                                and Bun that are in it, and prints a table
 //     [--against <folder of another @zntc/core>] [--against-addon <file>]
@@ -27,6 +30,15 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
+import {
+  entryOf,
+  idOf,
+  openPackages,
+  reportBehaviour,
+  reportBehaviourOfAll,
+  runProgram,
+  writePrograms,
+} from './compare-packages/behaviour.mjs';
 import {
   BUNDLERS,
   entryName,
@@ -74,11 +86,13 @@ const { values: options } = parseArgs({
     json: { type: 'string' },
     from: { type: 'string' },
     bundlers: { type: 'string' },
-    packages: { type: 'string', default: join(import.meta.dirname, 'compare-packages') },
+    packages: { type: 'string' },
+    behaviour: { type: 'boolean', default: false },
     // One share of the packages for one version, in a process of its own.
     worker: { type: 'string' },
   },
 });
+const installed = options.packages ?? join(import.meta.dirname, 'compare-packages');
 const MODES = allModes().filter(
   (mode) => options.modes?.split(',').includes(modeName(mode)) ?? true,
 );
@@ -91,7 +105,8 @@ function runEngine(engine, jobs, work) {
   const shards = Array.from({ length: jobs }, async (_, shard) => {
     const log = join(work, `${engine.name}.${shard}.jsonl`);
     const job = JSON.stringify({ ...engine, work, shard, jobs, log, node: process.execPath });
-    const args = [import.meta.filename, '--worker', job, '--packages', options.packages];
+    const args = [import.meta.filename, '--worker', job, '--packages', installed];
+    if (options.behaviour) args.push('--behaviour');
     const program = engine.bundlers ? programOf(engine.name, engine.bundlers) : process.execPath;
     if (options.modes) args.push('--modes', options.modes);
     if (options.keep) args.push('--keep', options.keep);
@@ -142,7 +157,9 @@ async function work(job) {
     fs.writeFileSync(join(folder, `${engine}.loaded`), loaded.join());
   }
 
-  const undeclared = build && openUndeclared(options.packages);
+  if (options.behaviour) return workOnPrograms(job, build, packages, known, put);
+
+  const undeclared = build && openUndeclared(installed);
 
   const running = new Set();
   const later = async (id, { main, ...more }, cwd, then) => {
@@ -182,6 +199,33 @@ async function work(job) {
     }
   }
   await Promise.all(running);
+}
+
+async function workOnPrograms(job, build, programs, known, put) {
+  const { name: engine, node, work: folder, shard, jobs, log } = job;
+  const { jsdom } = JSON.parse(fs.readFileSync(join(folder, 'environment.json'), 'utf8'));
+  for (let index = shard; index < programs.length; index += jobs) {
+    const program = programs[index];
+    const dom = program.dom && jsdom;
+    for (const mode of build ? program.forms : [undefined]) {
+      const id = idOf(program.name, mode);
+      const entry = entryOf(program, mode);
+      if (known.has(id) || program.missing.length) continue;
+      if (!build) {
+        put(id, await runProgram(folder, entry, mode, dom, node));
+        continue;
+      }
+      fs.writeFileSync(`${log}.now`, id);
+      const out = join(folder, 'out', [engine, program.index, modeName(mode)].join('-'));
+      fs.mkdirSync(out, { recursive: true });
+      const failure = await build(entry, out, mode, program.dir);
+      const output = failure.build ? failure : outputOf(entry, out, mode, () => []);
+      if (output.build) put(id, output);
+      else
+        put(id, { ...(await runProgram(folder, output.main, mode, dom, node)), size: output.size });
+      if (!options.keep) fs.rmSync(out, { recursive: true, force: true });
+    }
+  }
 }
 
 function buildOurs(core, entry, outdir, mode) {
@@ -228,29 +272,8 @@ function outputOf(entry, outdir, mode, undeclared) {
   return { main: join(outdir, main), size, gzip, undeclared: [...names] };
 }
 
-async function main() {
-  const wantedKinds = options.kinds.split(',');
-  const unknownKind = wantedKinds.find((kind) => !KINDS.includes(kind));
-  if (unknownKind) throw new Error(`no kind "${unknownKind}", there are ${KINDS.join(', ')}`);
-  const unknown = options.modes
-    ?.split(',')
-    .find((name) => !allModes().some((mode) => modeName(mode) === name));
-  if (unknown) {
-    throw new Error(`no mode "${unknown}", there are ${allModes().map(modeName).join(', ')}`);
-  }
-  const list = JSON.parse(
-    fs.readFileSync(join(import.meta.dirname, 'compare-packages.json'), 'utf8'),
-  );
-  const only = options.only?.split(',');
-  const wanted = ({ name }) => !only || only.includes(name);
-  const missingName = only?.find((name) => !list.packages.includes(name));
-  if (missingName) throw new Error(`${missingName} is not in compare-packages.json`);
-  if (options.from) {
-    const { packages, nodes, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
-    const good = report(packages.filter(wanted), nodes, results, list);
-    reportBundlers(packages.filter(wanted), nodes, results, list);
-    process.exit(good ? 0 : 1);
-  }
+/** This version and the one to compare it with. */
+function chooseVersions() {
   const core = resolve(options.core);
   const ours = { core, addon: options.addon && resolve(options.addon) };
   const other = {
@@ -270,10 +293,78 @@ async function main() {
       throw new Error('no published version is installed: name one with --against-addon');
     other.addon = join(store, newest, 'node_modules', published.replace('+', '/'), 'zntc.node');
   }
+  return { ours, other };
+}
 
+function checkEngines(folder) {
+  const loaded = (name) => fs.readFileSync(join(folder, `${name}.loaded`), 'utf8');
+  if (loaded('ours') === loaded('other')) throw new Error(`both versions use ${loaded('ours')}`);
+  return `compared ${loaded('ours')}\nwith     ${loaded('other')}`;
+}
+
+async function compareBehaviour(list) {
+  if (options.from) {
+    const { all, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
+    const good = reportBehaviour(all, results, list, options.details);
+    reportBehaviourOfAll(all, results);
+    process.exit(good ? 0 : 1);
+  }
+  const { ours, other } = chooseVersions();
+  const bundlers = options.bundlers ? installedBundlers(options.bundlers) : {};
+  const folder = fs.mkdtempSync(join(options.keep ? resolve(options.keep) : tmpdir(), 'programs-'));
+  try {
+    const find = openPackages(options.packages, root);
+    const all = writePrograms(folder, find, options.only?.split(','));
+    const [[, jsdom]] = openPackages(undefined, root)(['jsdom']);
+    fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(all));
+    fs.writeFileSync(join(folder, 'environment.json'), JSON.stringify({ jsdom }));
+    const engine = (name, more) =>
+      runEngine({ name, ...more }, Math.max(1, Number(options.jobs)), folder);
+    const results = { node: await engine('node', {}) };
+    results.other = await engine('other', other);
+    results.ours = await engine('ours', ours);
+    const engines = checkEngines(folder);
+    for (const name of Object.keys(bundlers))
+      results[name] = await engine(name, { bundlers: options.bundlers });
+    results.bundlers = bundlers;
+    if (options.json) fs.writeFileSync(options.json, JSON.stringify({ all, ...results }));
+    process.exitCode = reportBehaviour(all, results, list, options.details) ? 0 : 1;
+    reportBehaviourOfAll(all, results);
+    console.log(engines);
+  } finally {
+    if (options.keep) console.log(`The outputs are in ${folder}`);
+    else fs.rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const wantedKinds = options.kinds.split(',');
+  const unknownKind = wantedKinds.find((kind) => !KINDS.includes(kind));
+  if (unknownKind) throw new Error(`no kind "${unknownKind}", there are ${KINDS.join(', ')}`);
+  const unknown = options.modes
+    ?.split(',')
+    .find((name) => !allModes().some((mode) => modeName(mode) === name));
+  if (unknown) {
+    throw new Error(`no mode "${unknown}", there are ${allModes().map(modeName).join(', ')}`);
+  }
+  const list = JSON.parse(
+    fs.readFileSync(join(import.meta.dirname, 'compare-packages.json'), 'utf8'),
+  );
+  if (options.behaviour) return compareBehaviour(list.behaviour);
+  const only = options.only?.split(',');
+  const wanted = ({ name }) => !only || only.includes(name);
+  const missingName = only?.find((name) => !list.packages.includes(name));
+  if (missingName) throw new Error(`${missingName} is not in compare-packages.json`);
+  if (options.from) {
+    const { packages, nodes, ...results } = JSON.parse(fs.readFileSync(options.from, 'utf8'));
+    const good = report(packages.filter(wanted), nodes, results, list);
+    reportBundlers(packages.filter(wanted), nodes, results, list);
+    process.exit(good ? 0 : 1);
+  }
+  const { ours, other } = chooseVersions();
   const bundlers = options.bundlers ? installedBundlers(options.bundlers) : {};
   const names = list.packages.filter((name) => wanted({ name }));
-  const versions = checkVersions(names, options.packages);
+  const versions = checkVersions(names, installed);
   let packages = names.map((name) => ({ name, version: versions[packageOf(name)] }));
   const save = (kinds) => {
     packages = packages.map((entry) => ({ ...entry, kinds: kindsOf(entry).filter(kinds(entry)) }));
@@ -281,7 +372,7 @@ async function main() {
   };
   const folder = fs.mkdtempSync(join(options.keep ? resolve(options.keep) : tmpdir(), 'packages-'));
   try {
-    writeEntries(folder, packages, options.packages);
+    writeEntries(folder, packages, installed);
     const engine = (name, more) =>
       runEngine({ name, ...more }, Math.max(1, Number(options.jobs)), folder);
     // What the first run has shown is not repeated in the second one.
@@ -306,8 +397,7 @@ async function main() {
           wantedKinds.includes(groupOf(kind)) && references(nodes, name, kind).length > 0,
     );
     const results = { other: await engine('other', other), ours: await engine('ours', ours) };
-    const loaded = (name) => fs.readFileSync(join(folder, `${name}.loaded`), 'utf8');
-    if (loaded('ours') === loaded('other')) throw new Error(`both versions use ${loaded('ours')}`);
+    const engines = checkEngines(folder);
     for (const name of Object.keys(bundlers))
       results[name] = await engine(name, { bundlers: options.bundlers });
     results.bundlers = bundlers;
@@ -316,7 +406,7 @@ async function main() {
     }
     process.exitCode = report(packages, nodes, results, list) ? 0 : 1;
     reportBundlers(packages, nodes, results, list);
-    console.log(`compared ${loaded('ours')}\nwith     ${loaded('other')}`);
+    console.log(engines);
   } finally {
     if (options.keep) console.log(`The outputs are in ${folder}`);
     else fs.rmSync(folder, { recursive: true, force: true });

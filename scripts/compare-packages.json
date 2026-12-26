@@ -1,4 +1,29 @@
 {
+  "behaviour": {
+    "expected": [
+      {
+        "packages": ["arktype"],
+        "mode": { "target": "es5" },
+        "message": ".apply is not a function",
+        "reason": "It calls a function that has no methods, with a spread. Without a spread that is a call of its apply."
+      },
+      {
+        "packages": ["arktype", "preact"],
+        "mode": { "platform": "react-native" },
+        "reason": "Files run when something of them is used, there. These have to run before that. The same in Metro."
+      },
+      {
+        "packages": ["echarts, parts of it", "echarts, all of it"],
+        "mode": { "platform": "react-native" },
+        "reason": "Its tslib 2.3 reads a default export that Babel's rules do not give. The same in Metro."
+      },
+      {
+        "packages": ["firebase, auth"],
+        "mode": { "platform": "react-native" },
+        "reason": "The two ways to import firebase give two copies of @firebase/app. The same in Metro."
+      }
+    ]
+  },
   "packages": [
     "@angular/core",
     "@apollo/client",

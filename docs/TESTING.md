@@ -221,6 +221,31 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
   `"lru-cache-5": "npm:lru-cache@5.1.1"`처럼 다른 이름으로 함께 둔다.
 - 무엇을 만들고 어떻게 실행하고 무엇을 맞다고 보는지는 `scripts/compare-packages/check.mjs`에 있다. 다른 번들러를 잴 때도 이 파일을 쓴다.
 
+### 패키지의 동작 비교
+
+위의 비교는 이름과 값의 종류만 본다. 메시지가 빈 문자열이 되거나 로케일이 등록되지 않아도 이름은 그대로라서 드러나지 않는다. `--behaviour`는
+패키지를 실제로 쓰는 짧은 프로그램을 번들하고, 출력이 찍은 글자를 번들하지 않은 프로그램이 Node에서 찍은 것과 비교한다. **릴리스 전과 트리 셰이킹, CommonJS,
+해석 규칙을 바꾼 뒤에 직접 실행한다.**
+
+```bash
+node scripts/compare-packages.mjs --behaviour                                 # 전부, 마지막으로 배포된 버전과 비교
+node scripts/compare-packages.mjs --behaviour --only moment,zod --details     # 이름에 이 글자가 있는 프로그램만
+node scripts/compare-packages.mjs --behaviour --bundlers <폴더>               # 다른 번들러도 같은 프로그램으로
+```
+
+- 프로그램은 `scripts/compare-packages/programs.md`에 있다. 제목이 이름이고 코드 블록이 프로그램이다. 새로 넣을 때 지킬 것도 그 파일 앞에 있다.
+- 패키지는 이 저장소에 이미 설치된 것(`node_modules/.bun`, 버전은 `bun.lock`)을 쓰므로 따로 설치하지 않는다. 다른 폴더는 `--packages`로 고른다.
+- 프로그램마다 browser의 esm · esm+minify · cjs+minify · iife+minify+es5, node의 esm · cjs, React Native로 만들고, `splitting`에서는 프로그램을
+  `import()` 뒤에 둔다. 출력은 `node_modules`가 보이지 않는 폴더에서 실행한다. Node에서만 도는 프로그램은 iife로 만들지 않는다.
+- 두 버전에 3~5분, 다른 번들러 넷까지 10분쯤 걸린다.
+- `react-dom`은 버전이 다른 `react`를 거부하는데, 이 저장소에는 React Native가 고른 `react`를 보는 라이브러리가 있다. 그런 라이브러리는 작업 폴더에
+  복사해서 프로그램과 같은 React를 보게 한다.
+- `iife`는 `require`가 없는 곳에서 실행한다. Node로 바로 실행하면 `require`가 있어서, 브라우저에서만 틀리는 것이 맞아 보인다.
+- 문서가 필요한 프로그램에는 jsdom을 준다. 번들에는 들어가지 않는다.
+- React Native에서만 틀리면 Metro로도 만들어 본다. Metro도 같으면 `behaviour.expected`에 적을 것이지 고칠 것이 아니다.
+- `FAIL`은 이전 버전에서 되던 것이 지금 안 되거나, 프로그램이 Node에서 실행되지 않는다는 뜻이고 종료 코드가 1이다. 두 버전에서 모두 틀린 것은
+  `--details`로 본다. 실패가 당연한 것은 `compare-packages.json`의 `behaviour.expected`에 이유와 함께 적는다.
+
 ## 파일 하나씩 변환
 
 실제 패키지의 ES 모듈 파일을 하나도 빠짐없이 따로따로 CommonJS로 바꾸고(Jest 같은 도구가 하는 일이다), `require()`로 불러와서 Node에서 원래 패키지를

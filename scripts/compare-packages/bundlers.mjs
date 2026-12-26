@@ -52,6 +52,7 @@ export async function openBundler(name, folder) {
   const load = () => import(pathToFileURL(from.resolve(BUNDLERS[name])).href);
   const build = await { esbuild, rolldown, rspack, bun }[name](load);
   return async (entry, outdir, mode, cwd) => {
+    if (mode.platform === 'react-native') return { build: NO_OPTION };
     try {
       await build(entry, outdir, mode, cwd);
       return {};
