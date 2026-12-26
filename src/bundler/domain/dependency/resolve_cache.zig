@@ -488,7 +488,8 @@ pub const ResolveCache = struct {
         }
     }
 
-    /// specifier를 해석한다. 캐시 히트 시 캐시에서 반환.
+    /// specifier를 해석한다. 캐시 히트 시 캐시에서 반환하고, 없으면 디스크를 새로 본다.
+    /// 다른 스레드가 스캔하는 동안에도 불린다 (늦게 해석하는 barrel 의 import).
     /// 결과는 `ResolvedModule` (union(enum)) — caller 가 variant 분기 처리.
     /// Phase 1 단계에선 file/disabled variant 만 반환.
     pub fn resolve(
@@ -498,10 +499,10 @@ pub const ResolveCache = struct {
         specifier: []const u8,
         kind: ImportKind,
     ) ResolveError!?ResolvedModule {
-        return self.resolveInner(false, io, source_dir, specifier, kind);
+        return self.resolveInner(.new, io, source_dir, specifier, kind);
     }
 
-    /// 스레드 안전 resolve. 병렬 resolve 의 union 직접 사용.
+    /// 스캔 스레드용. 디렉터리 목록과 package.json 도 이 빌드의 캐시에서 읽는다.
     pub fn resolveThreadSafe(
         self: *ResolveCache,
         io: std.Io,
@@ -509,10 +510,11 @@ pub const ResolveCache = struct {
         specifier: []const u8,
         kind: ImportKind,
     ) ResolveError!?ResolvedModule {
-        return self.resolveInner(true, io, source_dir, specifier, kind);
+        return self.resolveInner(.cached, io, source_dir, specifier, kind);
     }
 
-    /// resolve 공통 구현. thread_safe=true이면 mutex로 캐시 접근 보호 + resolver 스택 복사.
+    /// resolve 공통 구현. 결과 캐시는 언제나 샤드의 mutex 로 보호한다. `stats` 는 파일이 있는지를
+    /// 새로 볼지 빌드의 캐시에서 읽을지를 정한다.
     ///
     /// URL 상대 참조(worker #4483 / CSS `url()` #4485)는 지정자 철자를 **바꾸지 않고**
     /// `Resolver.url_relative` 플래그로 처리한다 (#4604). 이전엔 `"./" ++ spec` 을 만들어
@@ -525,7 +527,7 @@ pub const ResolveCache = struct {
     /// 원문 구간을 치환한다.
     fn resolveInner(
         self: *ResolveCache,
-        comptime thread_safe: bool,
+        comptime stats: enum { new, cached },
         io: std.Io,
         source_dir: []const u8,
         specifier: []const u8,
@@ -578,8 +580,8 @@ pub const ResolveCache = struct {
         {
             var lookup_scope = profile.begin(.resolve_cache_lookup);
             defer lookup_scope.end();
-            if (thread_safe) cache_shard.mutex.lock();
-            defer if (thread_safe) cache_shard.mutex.unlock();
+            cache_shard.mutex.lock();
+            defer cache_shard.mutex.unlock();
             if (cache_shard.map.get(cache_key)) |cached| {
                 switch (cached) {
                     // PR resolve interning: cache 의 path/resolve_dir 는 *interned* — caller 가
@@ -619,8 +621,8 @@ pub const ResolveCache = struct {
                             const result = try self.internDisabled(disabled_path, .js, .owned);
                             var store_scope = profile.begin(.resolve_cache_store);
                             defer store_scope.end();
-                            if (thread_safe) cache_shard.mutex.lock();
-                            defer if (thread_safe) cache_shard.mutex.unlock();
+                            cache_shard.mutex.lock();
+                            defer cache_shard.mutex.unlock();
                             self.putCache(cache_key, .{ .resolved = result }) catch {};
                             return result;
                         },
@@ -635,7 +637,7 @@ pub const ResolveCache = struct {
             }
         }
 
-        // 실제 resolve — thread_safe 모드에서는 resolver를 스택 복사하여 conditions 수정 방지
+        // 실제 resolve — resolver를 스택 복사하여 conditions 수정 방지
         var local_resolver = self.resolver;
         local_resolver.conditions = self.conditionsFor(kind);
         // 지정자가 모듈 이름이 아니라 URL 상대 참조인지 (#4604) — resolver 가 형제 파일을
@@ -658,7 +660,7 @@ pub const ResolveCache = struct {
         // stats, but every read must be attributed to the same cache owner.
         local_resolver.inputs = &self.inputs;
         if (self.dir_cache.keeps_absent) local_resolver.absent = &self.dir_cache;
-        if (thread_safe or retry_worker_negative) {
+        if (stats == .cached or retry_worker_negative) {
             if (!retry_worker_negative) local_resolver.dir_cache = &self.dir_cache;
             local_resolver.realpath_cache = &self.realpath_cache;
             local_resolver.pkg_json_cache = &self.pkg_json_cache;
@@ -685,8 +687,8 @@ pub const ResolveCache = struct {
                     }
                     var store_scope = profile.begin(.resolve_cache_store);
                     defer store_scope.end();
-                    if (thread_safe) cache_shard.mutex.lock();
-                    defer if (thread_safe) cache_shard.mutex.unlock();
+                    cache_shard.mutex.lock();
+                    defer cache_shard.mutex.unlock();
                     self.putCache(cache_key, if (err == error.MappedTargetNotFound) .mapped_not_found else .not_found) catch {};
                     return err;
                 },
@@ -695,8 +697,8 @@ pub const ResolveCache = struct {
         };
 
         // browser override 체크 + 캐시 저장 (disabled / remap / normal).
-        if (thread_safe) cache_shard.mutex.lock();
-        defer if (thread_safe) cache_shard.mutex.unlock();
+        cache_shard.mutex.lock();
+        defer cache_shard.mutex.unlock();
 
         // resolver 가 `--fallback:NAME=false` (또는 다른 disabled 경로) 로 빈 모듈을
         // 반환한 경우 — disabled variant 로 캐싱 + 반환. 이 분기 없이는 `.file` 로
@@ -737,12 +739,12 @@ pub const ResolveCache = struct {
                             return file_result;
                         };
                         defer self.allocator.free(spec_buf);
-                        if (thread_safe) cache_shard.mutex.unlock();
+                        cache_shard.mutex.unlock();
                         // 0.16: resolve() 진입부가 self.io 를 쓰므로, 공유 self.resolver 대신
                         // worker-local 사본(resolve_ptr)을 써 동시쓰기 data race 제거(+ dir/
                         // realpath/pkg_json 캐시가 wired 된 사본이라 비캐시 fallback 도 제거).
                         const maybe_replaced = resolve_ptr.resolve(io, pkg_root, spec_buf);
-                        if (thread_safe) cache_shard.mutex.lock();
+                        cache_shard.mutex.lock();
                         if (maybe_replaced) |replaced| {
                             // 원본 result free — replaced 가 새 owner.
                             self.allocator.free(result.path);

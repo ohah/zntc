@@ -71,6 +71,43 @@ test "isExternal: node builtins when platform=node" {
     try std.testing.expect(!cache.isExternal("/project/fs"));
 }
 
+test "both ways to resolve wait while another thread writes a result" {
+    // The linking thread resolves what a barrel is asked for late, and other files are still
+    // scanned then. It once read the results without their lock, and the table grew below it.
+    const Ask = struct {
+        cache: *ResolveCache,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), comptime way: enum { linking, scanning }) void {
+            const answer = switch (way) {
+                .linking => self.cache.resolve(std.testing.io, "/nowhere", "./missing", .static_import),
+                .scanning => self.cache.resolveThreadSafe(std.testing.io, "/nowhere", "./missing", .static_import),
+            };
+            std.debug.assert(answer == error.ModuleNotFound);
+            self.done.store(true, .release);
+        }
+    };
+    var cache = ResolveCache.init(std.testing.allocator, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    // The answer is known, so nothing but the lock can hold up the threads.
+    try std.testing.expectError(error.ModuleNotFound, cache.resolve(std.testing.io, "/nowhere", "./missing", .static_import));
+
+    inline for (.{ .linking, .scanning }) |way| {
+        var ask: Ask = .{ .cache = &cache };
+        for (&cache.cache_shards) |*shard| shard.mutex.lock();
+        const thread = std.Thread.spawn(.{}, Ask.run, .{ &ask, way }) catch |err| {
+            for (&cache.cache_shards) |*shard| shard.mutex.unlock();
+            return err;
+        };
+        std.testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+        const waited = !ask.done.load(.acquire);
+        for (&cache.cache_shards) |*shard| shard.mutex.unlock();
+        thread.join();
+        try std.testing.expect(waited);
+        try std.testing.expect(ask.done.load(.acquire));
+    }
+}
+
 test "isNodeBuiltin" {
     try std.testing.expect(isNodeBuiltin("util"));
     try std.testing.expect(isNodeBuiltin("fs"));
