@@ -9,6 +9,7 @@ const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const module_parser = @import("../parser/module.zig");
 const Codegen = @import("../codegen/codegen.zig").Codegen;
+const Scanner = @import("../lexer/scanner.zig").Scanner;
 const mangler = @import("../codegen/mangler.zig");
 const modules = @import("../codegen/modules.zig");
 const LinkingMetadata = @import("../bundler/domain/linking/metadata_types.zig").LinkingMetadata;
@@ -104,12 +105,17 @@ const Converter = struct {
         return name;
     }
 
+    fn symbolName(self: *Converter, symbol: u32) ![]const u8 {
+        if (self.cg.finalSymbolName(symbol)) |name| return name;
+        return Scanner.decodeIdentifierEscapesAlloc(self.a, self.cg.ast.getText(self.cg.options.semantic_symbols[symbol].name));
+    }
+
     fn collectNames(self: *Converter) !void {
         const symbols = self.cg.options.semantic_symbols;
         for (symbols, 0..) |symbol, id| {
             // The place of `export default value`, which gets its name below.
             if (symbol.kind == .variable_const and symbol.decl_flags.is_default_export) continue;
-            try self.taken.put(self.a, self.cg.finalSymbolName(@intCast(id)) orelse self.cg.ast.getText(symbol.name), {});
+            try self.taken.put(self.a, try self.symbolName(@intCast(id)), {});
         }
         for (self.options.globals) |name| try self.taken.put(self.a, name, {});
         // The text of the interop helper has variables of its own.
@@ -124,7 +130,7 @@ const Converter = struct {
             var top_level = self.cg.options.semantic_scope_maps[0].iterator();
             while (top_level.next()) |entry| {
                 const symbol: u32 = @intCast(entry.value_ptr.*);
-                const current = self.renames.get(symbol) orelse self.cg.finalSymbolName(symbol) orelse self.cg.ast.getText(symbols[symbol].name);
+                const current = self.renames.get(symbol) orelse try self.symbolName(symbol);
                 if (std.mem.eql(u8, current, name)) try self.renames.put(self.a, symbol, try self.freshName(name));
             }
         }
@@ -137,8 +143,15 @@ const Converter = struct {
         return slot.value_ptr;
     }
 
-    /// The expression that reads `name` of a module.
-    fn member(self: *Converter, module: *Imported, name: []const u8) ![]const u8 {
+    /// A name that other modules use: an identifier without its escapes, or a string with quotes.
+    fn publicName(self: *Converter, raw: []const u8) ![]const u8 {
+        if (raw[0] == '"' or raw[0] == '\'') return raw;
+        return Scanner.decodeIdentifierEscapesAlloc(self.a, raw);
+    }
+
+    /// The expression that reads `raw` of a module.
+    fn member(self: *Converter, module: *Imported, raw: []const u8) ![]const u8 {
+        const name = try self.publicName(raw);
         const specifier = preamble.unquoteName(module.literal);
         const variable = module.variable orelse name: {
             const base = try specifierToParamName(self.a, specifier);
@@ -174,7 +187,8 @@ const Converter = struct {
         }
     }
 
-    fn addExport(self: *Converter, exported: []const u8, local: []const u8) !void {
+    fn addExport(self: *Converter, raw: []const u8, local: []const u8) !void {
+        const exported = try self.publicName(raw);
         try self.exports.append(self.a, .{ .local = local, .exported = exported, .public_key_literal = if (exported[0] == '"' or exported[0] == '\'') exported else null });
     }
 
@@ -185,7 +199,8 @@ const Converter = struct {
             if (declaration.tag == .ts_module_declaration) {
                 const name = declaration.data.binary.left;
                 // A namespace can have several blocks.
-                for (self.exports.items) |entry| if (std.mem.eql(u8, entry.exported, self.text(name))) return;
+                const public = try self.publicName(self.text(name));
+                for (self.exports.items) |entry| if (std.mem.eql(u8, entry.exported, public)) return;
                 return self.addExport(self.text(name), self.finalName(name));
             }
             var bindings: std.ArrayList(NodeIndex) = .empty;

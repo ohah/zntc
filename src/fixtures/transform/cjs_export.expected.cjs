@@ -1,1 +1,1 @@
-const x=1;exports.x=x;module.exports=42;
+"use strict";var $dp=Object.defineProperty;$dp(exports,"__esModule",{value:true});$dp(exports,"x",{enumerable:true,get:function(){return x;}});0&&(exports["x"]=0);$dp(exports,"default",{enumerable:true,get:function(){return _default;}});0&&(exports["default"]=0);const x=1;var _default=42;

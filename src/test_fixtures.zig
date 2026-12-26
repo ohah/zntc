@@ -11,10 +11,17 @@ const helpers = @import("codegen/codegen_test/helpers.zig");
 
 fn expectFixture(comptime name: []const u8, comptime format: enum { esm, cjs }) !void {
     const path = "fixtures/transform/" ++ name;
-    const run = if (format == .esm) helpers.e2e else helpers.e2eCJS;
-    var r = try run(std.testing.allocator, @embedFile(path ++ ".input.ts"));
+    const input = @embedFile(path ++ ".input.ts");
+    if (format == .cjs) {
+        // CommonJS 출력은 코드젠만으로 나오지 않는다. 명령과 같은 길로 변환한다.
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const result = try @import("transpile.zig").transpile(arena.allocator(), input, name ++ ".ts", .{ .module_format = .cjs, .minify_whitespace = true });
+        return std.testing.expectEqualStrings(@embedFile(path ++ ".expected.cjs"), result.code);
+    }
+    var r = try helpers.e2e(std.testing.allocator, input);
     defer r.deinit();
-    try std.testing.expectEqualStrings(@embedFile(path ++ if (format == .esm) ".expected.js" else ".expected.cjs"), r.output);
+    try std.testing.expectEqualStrings(@embedFile(path ++ ".expected.js"), r.output);
 }
 
 test "fixture: basic_variable - TS 타입 어노테이션 제거" {
