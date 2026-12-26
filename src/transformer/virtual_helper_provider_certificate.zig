@@ -57,7 +57,7 @@ fn nearestOwner(a: std.mem.Allocator, tree: *const ast.Ast, root: NodeIndex, tar
             const valid = switch (tree.nodes.items[raw].tag) {
                 .program => kind == .module,
                 .function_expression, .function_declaration, .function => kind == .function,
-                .block_statement, .while_statement => kind == .block,
+                .block_statement, .while_statement, .for_statement => kind == .block,
                 else => false,
             };
             if (!valid) return null;
@@ -156,6 +156,7 @@ fn eligible(tree: *const ast.Ast, nodes: []const u32, options: @import("transfor
             .export_specifier,
             => {},
             .while_statement => if (catalog != .super_get and catalog != .super_set and catalog != .wrap_regex) return false,
+            .for_statement => if (catalog != .public_field) return false,
             .throw_statement, .new_expression => if (catalog != .super_set and catalog != .wrap_regex) return false,
             .regexp_literal => {
                 const text = tree.getText(node.data.string_ref);
