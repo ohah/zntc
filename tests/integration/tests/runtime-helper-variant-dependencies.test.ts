@@ -165,7 +165,7 @@ describe('commonjs virtual module exposes only its real factory', () => {
       for (const minify of [false, true]) {
         test(`factory cached identity, ${target}, split=${split}, minify=${minify}`, async () => {
           const source =
-            'import {__commonJS as makeCommon} from "\\x00zntc:runtime/commonjs";let calls=0;const load=makeCommon({"value.cjs":function(exports,module){calls++;module.exports={value:42};}});const first=load();console.log(JSON.stringify([first.value,first===load(),calls]));';
+            'import {__commonJS as makeCommon} from "\\x00zntc:runtime/commonjs";let calls=0;const load=makeCommon(function(exports,module){calls++;module.exports={value:42};});const first=load();console.log(JSON.stringify([first.value,first===load(),calls]));';
           const fixture = await createFixture({
             'package.json': '{"type":"module"}',
             'entry.mjs': source,

@@ -533,7 +533,7 @@ test "static named callsites initialize after the source directive prologue" {
         const result = try bundler.bundle(std.testing.io);
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(!result.hasErrors());
-        const execution = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "node", "-e", result.output }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
+        const execution = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "node", "--input-type=module", "-e", result.output }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         defer std.testing.allocator.free(execution.stdout);
         defer std.testing.allocator.free(execution.stderr);
         try std.testing.expectEqualStrings("[\"strict\",42]\n", execution.stdout);
