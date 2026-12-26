@@ -124,8 +124,7 @@ describe('manualChunks NAPI bridge', () => {
     for (const count of seen.values()) expect(count).toBe(1);
   });
 
-  test('resolver 가 throw 하면 번들이 중단되지 않고 null 로 처리', async () => {
-    // JS function throw 는 TSFN 경로에서 catch — 해당 모듈을 null 취급 (auto 분배).
+  test('resolver 가 throw 하면 빌드가 실패한다', async () => {
     const fixture = await createFixture({
       'entry.ts': 'import { x } from "./lib"; console.log(x);',
       'lib.ts': 'export const x = "LIB_MARKER";',
@@ -141,10 +140,10 @@ describe('manualChunks NAPI bridge', () => {
       },
     });
 
-    // throw 된 모듈도 null 처리라 auto 분배 — 단일 청크 유지, 번들 성공
-    const outs = result.outputFiles!;
-    expect(outs.length).toBe(1);
-    expect(outs[0].text).toContain('LIB_MARKER');
+    expect(result.errors.map((error) => error.text)).toEqual([
+      expect.stringMatching(/^manualChunks failed: nope \(.*lib\.ts\)$/),
+    ]);
+    expect(result.outputFiles ?? []).toEqual([]);
   });
 
   test('Non-string 반환 (undefined, 0, false) 는 null 동일 취급', async () => {
@@ -339,7 +338,8 @@ describe('manualChunks NAPI bridge', () => {
       });
       expect(retained.every((get) => get() === null)).toBe(true);
     }
-    expect(retained.length).toBeGreaterThanOrEqual(4);
+    // The build ends with the first module whose assignment throws.
+    expect(retained.length).toBe(3);
     expect(observations.every(Boolean)).toBe(true);
   });
 
