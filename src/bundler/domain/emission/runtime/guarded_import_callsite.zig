@@ -85,6 +85,15 @@ const Initializers = struct { direct: SymbolID, value: SymbolID };
 const Call = struct { node: NodeIndex, callee: NodeIndex, symbol: SymbolId, scope: ScopeId, direct_call: bool, shorthand_property: ?NodeIndex };
 const Plan = struct { binding: usize, calls: []const Call, targets: Initializers, classic: bool = false };
 
+/// Whether reads of the import ask first if the variable has its value. The provider has to start in
+/// front of that question, and only a plan puts it there.
+fn testsFlag(module: *const Module, sid: u32) bool {
+    for (module.legacy_lexical_reads) |receipt| {
+        if (@backingInt(receipt.source_local) == sid and receipt.guarded_projection == null) return true;
+    }
+    return false;
+}
+
 fn hasLiveLocalExport(module: *const Module, sid: u32) bool {
     const ast = &module.ast.?;
     const sem = module.semantic.?;
@@ -109,11 +118,11 @@ fn exportsOwnLocal(module: *const Module, sid: u32) bool {
     return false;
 }
 
-fn targetsFor(graph: anytype, linker: anytype, module: *const Module, binding: Binding, sid: u32) !?Initializers {
-    return targetsForPolicy(graph, linker, module, binding, sid, false);
+fn targetsFor(graph: anytype, linker: anytype, module: *const Module, binding: Binding, sid: u32, tests_flag: bool) !?Initializers {
+    return targetsForPolicy(graph, linker, module, binding, sid, false, tests_flag);
 }
 
-fn targetsForPolicy(graph: anytype, linker: anytype, module: *const Module, binding: Binding, sid: u32, allow_eager_export: bool) !?Initializers {
+fn targetsForPolicy(graph: anytype, linker: anytype, module: *const Module, binding: Binding, sid: u32, allow_eager_export: bool, tests_flag: bool) !?Initializers {
     if (binding.kind != .named or binding.importsDefault() or binding.is_helper or binding.source_type_only == true or binding.callsite_target != null or binding.guarded_lazy_calls_lowered) return null;
     if (binding.import_record_index >= module.import_records.len) return error.InvalidGuardedImportBinding;
     const record = module.import_records[binding.import_record_index];
@@ -121,11 +130,16 @@ fn targetsForPolicy(graph: anytype, linker: anytype, module: *const Module, bind
     const direct = graph.getModule(record.resolved) orelse return error.InvalidGuardedImportBinding;
     if (direct.wrap_kind != .esm or !direct.shouldGuard(true) or direct.isUserDeclaredSideEffectful() or (linker.tree_shaker_active and !direct.is_included)) return null;
     const canonical = linker.getResolvedBinding(module.index.toU32(), binding.local_span) orelse return null;
-    if (canonical.canonical.synthetic_member != null or !binding.symbol.isValid()) return null;
+    if (canonical.canonical.synthetic_member != null) return null;
+    // A name behind `export *` has no symbol in the barrel.
+    const behind_star = !binding.symbol.isValid();
+    if (behind_star and !tests_flag) return null;
     const value = graph.getModule(canonical.canonical.module_index) orelse return error.InvalidGuardedImportBinding;
     if (!linker.entry_error_guard and (direct.in_async_cone or value.in_async_cone)) return null;
     if (value.wrap_kind != .esm or !value.shouldGuard(true) or value.isUserDeclaredSideEffectful() or (linker.tree_shaker_active and !value.is_included)) return null;
-    if (binding.symbol == .alias) {
+    if (behind_star) {
+        if (!preservedEagerTarget(graph, linker, module, direct) or !preservedEagerTarget(graph, linker, module, value)) return null;
+    } else if (binding.symbol == .alias) {
         if (!try validForwardingAlias(graph, linker, module, binding, direct)) return null;
         if (!preservedEagerTarget(graph, linker, module, value)) return null;
     } else {
@@ -330,7 +344,7 @@ fn eagerHelpers(graph: anytype, linker: anytype, module: *const Module, root: No
                 }
                 const local = @import("../../symbol/binding_scanner.zig").resolveImportLocalSymbol(binding, .{ .module_index = module.index, .ast = &module.ast.?, .symbol_ids = module.semantic.?.symbol_ids, .symbols = module.semantic.?.symbols.items });
                 const sid = local.semanticIndex() orelse return &.{};
-                if (try targetsFor(graph, linker, module, binding, sid) == null) {
+                if (try targetsFor(graph, linker, module, binding, sid, testsFlag(module, sid)) == null) {
                     const targets = try preservedEagerBindingTargets(graph, linker, module, binding, sid) orelse return &.{};
                     try eager_bindings.append(a, index);
                     try eager_targets.append(a, targets.direct);
@@ -668,10 +682,7 @@ fn planModule(graph: *ModuleGraph, linker: *Linker, module: *Module, a: std.mem.
         for (module.import_bindings, 0..) |binding, index| {
             const local = @import("../../symbol/binding_scanner.zig").resolveImportLocalSymbol(binding, .{ .module_index = module.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
             const sid = local.semanticIndex() orelse continue;
-            var checked = false;
-            for (module.legacy_lexical_reads) |receipt| {
-                if (@backingInt(receipt.source_local) == sid and receipt.guarded_projection == null) checked = true;
-            }
+            const checked = testsFlag(module, sid);
             if (classic and !checked) continue;
             const selected_classic = if (classic_output and checked)
                 try @import("../../linking/metadata.zig").checkedClassicLazyTargets(linker, module, index, sid, exportsOwnLocal(module, sid))
@@ -679,7 +690,7 @@ fn planModule(graph: *ModuleGraph, linker: *Linker, module: *Module, a: std.mem.
                 null;
             const targets: Initializers = if (selected_classic) |actual|
                 .{ .direct = actual.direct, .value = actual.value }
-            else if (classic) continue else try targetsFor(graph, linker, module, binding, sid) orelse continue;
+            else if (classic) continue else try targetsFor(graph, linker, module, binding, sid, checked) orelse continue;
             try reads.append(a, .{ .binding = index, .symbol = sid, .targets = targets, .classic = selected_classic != null });
         }
     }
@@ -716,7 +727,7 @@ const Work = struct {
         // owns its provider. Another unsupported record may veto that plan.
         var plans: std.ArrayList(Plan) = .empty;
         for (try planCalls(scratch, module, root, planned.reads)) |plan| {
-            if (!plan.classic and module.import_bindings[plan.binding].symbol == .alias) {
+            if (!plan.classic and module.import_bindings[plan.binding].symbol == .alias and !testsFlag(module, @backingInt(plan.calls[0].symbol))) {
                 const provider_owned = for (eager) |owned| {
                     if (owned.target.eql(plan.targets.direct)) break true;
                 } else false;
@@ -1399,7 +1410,7 @@ test "mixed record forwarding aliases keep values while owning known provider ev
             try std.testing.expect(binding.symbol.semanticIndex() == null);
             try std.testing.expectEqual(direct.index, binding.symbol.moduleIndex());
             try std.testing.expect(direct.index != resolved.canonical.module_index);
-            try std.testing.expect(try targetsFor(&graph, &linker, module, binding, binding.local_symbol.semanticIndex().?) != null);
+            try std.testing.expect(try targetsFor(&graph, &linker, module, binding, binding.local_symbol.semanticIndex().?, false) != null);
         }
     }
     try lower(&graph, &linker, null);
@@ -1541,14 +1552,14 @@ test "guarded lazy import recognizes namespace exports from exact source identit
     try std.testing.expect(namespace_binding.local_symbol.eql(exact.symbol));
     try std.testing.expectEqual(import_binding.symbol.semanticIndex(), exact.symbol.semanticIndex());
     try std.testing.expect(decoy_binding.local_symbol.semanticIndex() != exact.symbol.semanticIndex());
-    try std.testing.expect((try targetsFor(&graph, &linker, entry_module, import_binding, local_sid)) == null);
+    try std.testing.expect((try targetsFor(&graph, &linker, entry_module, import_binding, local_sid, false)) == null);
 
     namespace_binding.local_symbol = .invalid;
-    try std.testing.expect((try targetsFor(&graph, &linker, entry_module, import_binding, local_sid)) == null);
+    try std.testing.expect((try targetsFor(&graph, &linker, entry_module, import_binding, local_sid, false)) == null);
     try std.testing.expect(!namespace_binding.local_symbol.isValid());
 
     namespace_binding.local_symbol = decoy_binding.local_symbol;
-    try std.testing.expectError(error.InvalidGuardedImportBinding, targetsFor(&graph, &linker, entry_module, import_binding, local_sid));
+    try std.testing.expectError(error.InvalidGuardedImportBinding, targetsFor(&graph, &linker, entry_module, import_binding, local_sid, false));
     try std.testing.expect(namespace_binding.local_symbol.eql(decoy_binding.local_symbol));
 }
 
