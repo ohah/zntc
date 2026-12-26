@@ -60,7 +60,9 @@ describe('names between chunks with --minify', () => {
           if (!name.startsWith('chunk-') || !name.endsWith('.js')) continue;
           const [, list] = readFileSync(join(out, name), 'utf8').match(/export ?\{([^}]*)\}/)!;
           for (const item of list.split(','))
-            expect(item.split(' as ').at(-1)!.trim()).toMatch(/^([\w$]{1,3}|\$\w+(\$\d)?|shared_ns)$/);
+            expect(item.split(' as ').at(-1)!.trim()).toMatch(
+              /^([\w$]{1,3}|\$\w+(\$\d)?|shared_ns)$/,
+            );
         }
       });
 
