@@ -1457,7 +1457,7 @@ fn checkNativeArgumentsPublicationNegatives(t: *@import("transformer.zig").Trans
     }
 }
 
-test "async generator kept parameter engines survive private initializer clones" {
+test "async generator keeps its parameter engine in a private initializer of several super calls" {
     const source = "class P{}class C extends P{#read=async function*inner(value=7){yield value};constructor(flag){if(flag)super();else super()}read(){return this.#read()}}(async()=>console.log((await new C(true).read().next()).value,(await new C(false).read().next()).value))();";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1479,7 +1479,8 @@ test "async generator kept parameter engines survive private initializer clones"
             try std.testing.expect(actual.term == .exited and actual.term.exited == 0);
             try std.testing.expectEqualStrings(native.stdout, actual.stdout);
         }
-        try checkKeptParameterEngineBirth(a, source, target, false, 2, false);
+        // The fields stand in one function that both super() calls run.
+        try checkKeptParameterEngineBirth(a, source, target, false, 1, false);
     }
 }
 

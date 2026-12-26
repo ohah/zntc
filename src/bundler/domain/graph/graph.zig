@@ -5862,7 +5862,8 @@ test "graph ES5 base and derived constructor defaults preserve every binding ide
     };
     try expectES5DefaultParameterGraphCacheIdentity(&cases, "class-constructor", .{
         .minify_whitespace = true,
-        .expected_additional_graph_modules = 4,
+        // `this` right behind super() needs no check, so the module with that helper is not loaded.
+        .expected_additional_graph_modules = 3,
     });
 }
 

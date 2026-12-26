@@ -16321,7 +16321,10 @@ test "function name elision scope boundary rejects overstatement with journal hi
     const Retirement = @import("semantic/source_owned_retirement.zig");
     const Editor = @import("semantic/editor.zig").SemanticEditor;
     const source = "class P{}class C extends P{#read=async function*inner(value=7){yield value};constructor(flag){if(flag)super();else super()}read(){return this.#read()}}(async()=>console.log((await new C(true).read().next()).value,(await new C(false).read().next()).value))();";
-    const unsupported = TransformOptions.compat.fromESTarget(.es5);
+    // Native classes without arrows: the field is copied to the second super(), and only the copy
+    // has scopes that the transform created.
+    var unsupported = TransformOptions.compat.fromESTarget(.es5);
+    unsupported.class = false;
     var scanner = try Scanner.init(a, source);
     var parser = Parser.init(a, &scanner);
     parser.configureFromExtension(".ts");
