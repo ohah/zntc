@@ -138,6 +138,60 @@ pub fn classLowersPrivateFields(self: anytype, members: ast.NodeList) bool {
     return false;
 }
 
+/// `this` and `super()` of a derived class are variables of the lowered constructor, which its
+/// parameter list cannot see.
+pub fn parametersUseInstance(self: anytype, params: ast.NodeList) !bool {
+    const Arrow = @import("es2015_arrow.zig").ES2015Arrow(@TypeOf(self.*));
+    for (self.ast.extra_data.items[params.start .. params.start + params.len]) |raw| {
+        const captures = try Arrow.lexicalCaptures(self, @fromBackingInt(raw));
+        if (captures.this_value or captures.super_value) return true;
+    }
+    return false;
+}
+
+/// Whether evaluating a parameter default can run code or read `this`. The order of
+/// anything else relative to the field initializers cannot be observed.
+pub fn defaultsCanObserveFields(self: anytype, params: ast.NodeList) !bool {
+    const Work = struct { node: NodeIndex, in_default: bool };
+    var stack: std.ArrayList(Work) = .empty;
+    defer stack.deinit(self.allocator);
+    for (self.ast.extra_data.items[params.start .. params.start + params.len]) |raw|
+        try stack.append(self.allocator, .{ .node = @fromBackingInt(raw), .in_default = false });
+    while (stack.pop()) |work| {
+        if (work.node.isNone()) continue;
+        const node = self.ast.getNode(work.node);
+        switch (node.tag) {
+            .function_expression, .function, .arrow_function_expression, .method_definition => continue,
+            .this_expression, .call_expression, .new_expression, .static_member_expression, .computed_member_expression, .private_field_expression, .assignment_expression, .update_expression, .tagged_template_expression, .class_expression, .import_expression, .spread_element => if (work.in_default) return true,
+            else => {},
+        }
+        const default: NodeIndex = switch (node.tag) {
+            .assignment_pattern => node.data.binary.right,
+            .formal_parameter => self.ast.readExtraNode(node.data.extra, ast.FormalParameterExtra.default),
+            else => .none,
+        };
+        var children = walk.children(self.ast, node);
+        while (children.next()) |child|
+            try stack.append(self.allocator, .{ .node = child, .in_default = work.in_default or (!default.isNone() and child == default) });
+    }
+    return false;
+}
+
+/// Whether `owner` is the constructor of a lowered class that evaluates its defaults in the
+/// body although the target has defaults. Names of the body must not reach them there.
+pub fn movesConstructorDefaults(self: anytype, owner: NodeIndex) !bool {
+    if (!self.semantic_edit_enabled or !self.options.unsupported.class or self.options.unsupported.default_params) return false;
+    const node = self.ast.getNode(owner);
+    if (node.tag != .method_definition or !helpers.isConstructorKey(self, self.ast.readExtraNode(node.data.extra, ast.MethodExtra.key)) or
+        self.ast.readExtra(node.data.extra, ast.MethodExtra.flags) & ast.MethodFlags.is_static != 0) return false;
+    const params = self.ast.functionParamsList(node);
+    const uses_instance = try parametersUseInstance(self, params);
+    if (!uses_instance and !try defaultsCanObserveFields(self, params)) return false;
+    const class_owner = classOwnerForMethod(self, owner) orelse return false;
+    const derived = !self.ast.readExtraNode(self.ast.getNode(class_owner).data.extra, ast.ClassExtra.super).isNone();
+    return if (derived) uses_instance else classMovesInstanceInitialization(self, class_owner);
+}
+
 pub fn applies(self: anytype, owner: NodeIndex) !bool {
     if (!self.semantic_edit_enabled or self.options.unsupported.default_params or self.options.unsupported.block_scoping or
         (!self.options.unsupported.object_spread and !hasPotentialClassWork(self))) return false;

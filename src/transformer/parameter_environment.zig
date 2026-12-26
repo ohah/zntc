@@ -231,7 +231,7 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
     var split_parameters: Table = .empty;
     errdefer split_parameters.deinit(self.allocator);
     if ((!self.options.unsupported.default_params and !self.options.unsupported.object_spread and
-        !self.options.unsupported.async_await and !self.options.unsupported.async_generator and
+        !self.options.unsupported.async_await and !self.options.unsupported.async_generator and !self.options.unsupported.class and
         !@import("native_parameter_cells.zig").hasPotentialClassWork(self)) or
         !self.semantic_edit_enabled or self.scopes.len == 0) return split_parameters;
 
@@ -270,7 +270,7 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
         const params = self.ast.functionParamsList(function);
         if (params.len == 0) continue;
         const function_flags = functionFlags(self, function);
-        const native_cells_apply = try @import("native_parameter_cells.zig").applies(self, @fromBackingInt(@intCast(function_raw)));
+        const native_cells_apply = try movesParametersIntoBody(self, @fromBackingInt(@intCast(function_raw)));
         const lowering = try loweringOf(self, function, params, native_cells_apply);
         const separates_body = lowering.separates_body;
         const non_simple = lowering.non_simple;
@@ -467,6 +467,12 @@ const Lowering = struct {
     separates_body: bool,
     non_simple: bool,
 };
+
+/// All parameters of `owner` become variables of its body for a target with native defaults.
+fn movesParametersIntoBody(self: anytype, owner: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+    const cells = @import("native_parameter_cells.zig");
+    return try cells.applies(self, owner) or try cells.movesConstructorDefaults(self, owner);
+}
 
 fn loweringOf(self: anytype, function: ast_mod.Node, params: ast_mod.NodeList, native_cells_apply: bool) std.mem.Allocator.Error!Lowering {
     const Params = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
@@ -820,7 +826,7 @@ pub fn collectRenames(self: anytype) std.mem.Allocator.Error!Table {
     errdefer result.deinit(self.allocator);
     const lower_defaults = self.options.unsupported.default_params;
     const lower_object_rest_only = !lower_defaults and
-        (self.options.unsupported.object_spread or @import("native_parameter_cells.zig").hasPotentialClassWork(self));
+        (self.options.unsupported.object_spread or self.options.unsupported.class or @import("native_parameter_cells.zig").hasPotentialClassWork(self));
     if (!lower_defaults and !lower_object_rest_only) return result;
     const params_mod = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
     const symbols = symbolsOf(self);
@@ -830,7 +836,7 @@ pub fn collectRenames(self: anytype) std.mem.Allocator.Error!Table {
     for (self.ast.nodes.items, 0..) |node, raw| {
         const params = self.ast.functionParamsList(node);
         if (params.len == 0 or !params_mod.hasDefaultOrRest(self, params)) continue;
-        const native_cells_apply = try @import("native_parameter_cells.zig").applies(self, @fromBackingInt(@intCast(raw)));
+        const native_cells_apply = try movesParametersIntoBody(self, @fromBackingInt(@intCast(raw)));
         if (!lower_defaults and !self.options.unsupported.object_spread and !native_cells_apply) continue;
         const scope_raw = scope_owners.get(@intCast(raw)) orelse continue;
         if (scope_raw >= scopes.len or scope_raw >= scope_maps.len) continue;
@@ -1593,7 +1599,7 @@ pub fn preserveInferredName(self: anytype, source: ast_mod.NodeIndex, output: as
     return nameValue(self, output, name, self.ast.getNode(source).span);
 }
 
-fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
     if (self.runtime_key_class_names.getPtr(name.start)) |entry| {
         entry.named = true;
         return nameByRuntimeKeyWithProducerId(self, value, entry.key, null, self.current_scope, span, entry.temp_producer_id);

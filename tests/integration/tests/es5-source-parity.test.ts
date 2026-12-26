@@ -428,6 +428,35 @@ const cases: Record<string, string> = {
     await later();
     R([...each()], kept.map((read) => read()));
   `,
+  'super and this in the parameter defaults of a constructor': `
+    const seen = [];
+    class Base { constructor(x) { this.x = x; } get() { return this.x; } }
+    class First extends Base { constructor(a = (() => super(3))()) { seen.push(a === this, this.x); } }
+    class Second extends Base { constructor(self = () => this, get = () => super.get()) { super(4); seen.push(self() === this, get()); } }
+    class Third extends Base { field = this.x; constructor({ a } = { a: super(5) }, ...rest) { seen.push(a === this, this.field, rest); } }
+    class Fourth extends Base { #own = 6; constructor(read = () => this.#own, early = () => this) { try { early(); } catch (error) { seen.push(error.name); } super(7); seen.push(read()); } }
+    new First(); new Second(); new Third(undefined, 1, 2); new Fourth();
+    R(seen, First.length);
+  `,
+  'this, super and arguments in arrows in parameter defaults': `
+    const seen = [], five = () => 5;
+    function count(a = () => arguments.length, b = () => () => arguments[1]) { return [a(), b()()]; }
+    class Base { get() { return this.x; } static get() { return this.x; } }
+    class Sub extends Base {
+      x = 1; static x = 2;
+      own(a = () => super.get(), ...rest) { return a() + rest.length; }
+      static own({ a } = { a: () => super.get() }) { return a(); }
+      *each(a = () => super.get()) { yield a(); }
+      async later(a = () => super.get()) { await 0; return a(); }
+    }
+    class Fields { x = 3; constructor(a = five(), b = () => a) { var a; seen.push(a, this.x); a = 4; seen.push(b()); } }
+    var outer = 6;
+    class Hidden extends Base { constructor(a = () => this, b = () => outer) { super(); let outer = 7; seen.push(b(), outer, a() === this); } }
+    class Same extends Base { constructor(a = () => this, b = () => a) { super(); function a() { return 8; } seen.push(a(), b()() === this); } }
+    const plain = { __proto__: { get() { return this.x; } }, x: 9, own(a = () => super.get()) { return a(); } };
+    new Fields(); new Hidden(); new Same();
+    R(seen, count(undefined, undefined, 1), new Sub().own(undefined, 1, 2), Sub.own(), [...new Sub().each()], await new Sub().later(), plain.own());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

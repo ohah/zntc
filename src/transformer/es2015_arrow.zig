@@ -607,7 +607,8 @@ fn findLexicalParameterCaptureNode(
         try seen.put(self.allocator, raw, {});
         const node = self.ast.getNode(idx);
         switch (kind) {
-            .this_value => if (node.tag == .this_expression) return idx,
+            // `super.x` reads the property for the current `this`.
+            .this_value => if (node.tag == .this_expression or node.tag == .super_expression) return idx,
             .new_target_value => if (node.tag == .meta_property and node.data.none == 1) return idx,
             .arguments_value => if (node.tag == .identifier_reference and readsNativeArguments(self, idx)) return idx,
         }
@@ -682,10 +683,12 @@ pub fn enterNativeParameterArrow(self: anytype, source_owner: NodeIndex, span: @
         self.capture_frame == 0 or self.native_parameter_initializer_frame != self.capture_frame) return state;
     const target_node = try findLexicalParameterCaptureNode(self, source_owner, .new_target_value);
     const target_span = if (target_node) |target| self.ast.getNode(target).span else null;
-    const this_source = if (self.native_parameter_this_snapshot_allowed and !self.super_call_this_alias)
+    var this_source = if (self.native_parameter_this_snapshot_allowed and !self.super_call_this_alias)
         (try findLexicalParameterCaptureNode(self, source_owner, .this_value)) orelse NodeIndex.none
     else
         NodeIndex.none;
+    if (!this_source.isNone() and self.ast.getNode(this_source).tag == .super_expression)
+        this_source = try self.ast.addNode(.{ .tag = .this_expression, .span = self.ast.getNode(this_source).span, .data = .{ .none = 0 } });
     const arguments_source = (try findLexicalParameterCaptureNode(self, source_owner, .arguments_value)) orelse NodeIndex.none;
     if (target_span != null or !this_source.isNone() or !arguments_source.isNone()) {
         state.plan = try prepareNativeParameterArrow(self, source_owner, span, target_span, this_source, arguments_source);

@@ -18847,15 +18847,14 @@ fn isPostGraphOutputBindingKind(synthetic_kind: SemanticSyntheticKind, kind: Sem
         .stage3_metadata_binding,
         .stage3_class_decorator_binding,
         .stage3_member_decorator_binding,
-        .arguments_capture_binding,
         => switch (kind) {
             .variable_var, .variable_let, .variable_const => true,
             else => false,
         },
-        .this_capture_binding => switch (kind) {
+        .this_capture_binding, .arguments_capture_binding => switch (kind) {
             // Native-parameter arrows use their generated IIFE's parameter
-            // as the exact `_this` capture binding. Other arrow lowerings use
-            // a variable declaration for the same synthetic role.
+            // as the exact `_this` or `_arguments` capture binding. Other arrow
+            // lowerings use a variable declaration for the same synthetic role.
             .variable_var, .variable_let, .variable_const, .parameter => true,
             else => false,
         },
@@ -18876,6 +18875,7 @@ test "post-graph output bindings validate their exact producer kinds" {
     try std.testing.expect(isPostGraphOutputBindingKind(.this_capture_binding, .variable_var));
     try std.testing.expect(isPostGraphOutputBindingKind(.this_capture_binding, .parameter));
     try std.testing.expect(!isPostGraphOutputBindingKind(.this_capture_binding, .function_decl));
+    try std.testing.expect(isPostGraphOutputBindingKind(.arguments_capture_binding, .parameter));
 }
 
 /// Preserve exact producer binding nodes for names selected by

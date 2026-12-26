@@ -1833,7 +1833,7 @@ pub const Linker = struct {
                             return error.InvalidThisCaptureOutputBinding;
                     },
                     .arguments_capture_binding => {
-                        if (!is_variable_local or symbol.scope_id.isNone() or
+                        if ((!is_variable_local and symbol.kind != .parameter) or symbol.scope_id.isNone() or
                             !std.mem.eql(u8, symbol.output_name_hint, "_arguments"))
                             return error.InvalidArgumentsCaptureOutputBinding;
                     },

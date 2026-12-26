@@ -4677,13 +4677,15 @@ pub fn bindHoistedTempWithProducerIdentity(
     const temp_key = syntheticTempSymbolKey(name_span, expected_scope);
     const known_temp_id = self.synthetic_temp_symbol_ids.get(temp_key);
     const bound_temp_id = self.bound_temp_symbols.get(temp_key);
+    // A producer that needed the symbol early has reserved it already.
+    const reserved_temp_id = if (temp_producer_id) |producer| self.temp_symbols_by_producer_id.get(producer) else null;
     if (producer_symbol_id) |producer_id| {
         const raw_producer_id = @backingInt(producer_id);
         if ((known_temp_id != null and known_temp_id.? != raw_producer_id) or
             (bound_temp_id != null and bound_temp_id.? != raw_producer_id))
             std.debug.panic("hoisted temp producer changed its exact SymbolId", .{});
     }
-    if (chain == null and known_temp_id == null and bound_temp_id == null and producer_symbol_id == null and
+    if (chain == null and known_temp_id == null and bound_temp_id == null and reserved_temp_id == null and producer_symbol_id == null and
         (temp_producer_id == null or !hasPendingTempProducerReferences(self, temp_producer_id.?))) return;
     if (known_temp_id != null and bound_temp_id != null and known_temp_id.? != bound_temp_id.?)
         std.debug.panic("hoisted temp allocation has conflicting exact SymbolIds", .{});
@@ -4694,7 +4696,7 @@ pub fn bindHoistedTempWithProducerIdentity(
         declaration_span,
         target_scope,
         expected_scope,
-        if (producer_symbol_id) |producer_id| @backingInt(producer_id) else known_temp_id orelse bound_temp_id,
+        if (producer_symbol_id) |producer_id| @backingInt(producer_id) else known_temp_id orelse bound_temp_id orelse reserved_temp_id,
     ) catch |err| return editError(err);
     try recordTempProducerSymbolId(self, temp_producer_id, id);
     const bound = try self.bound_temp_symbols.getOrPut(self.allocator, temp_key);
