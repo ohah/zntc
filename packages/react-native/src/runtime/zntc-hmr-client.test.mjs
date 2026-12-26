@@ -101,10 +101,9 @@ beforeEach(() => {
     error: mock(() => {}),
     debug: mock(() => {}),
   };
-  mockPrettyFormat = {
-    format: mock((item) => `formatted:${item && item.message ? item.message : String(item)}`),
-    plugins: { ReactElement: {} },
-  };
+  // As the package itself: `default` is the function, not another object with `format`.
+  const format = mock((item) => `formatted:${item && item.message ? item.message : String(item)}`);
+  mockPrettyFormat = { default: format, format, plugins: { ReactElement: {} } };
   originalConsole = { ...mockConsole };
   modules = {
     'pretty-format': mockPrettyFormat,

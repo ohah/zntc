@@ -10,7 +10,6 @@ var REFRESH_TEXT_COLOR = 0xffffffff; // #ffffff
 var REFRESH_BACKGROUND_COLOR = 0xff2584e8; // #2584e8
 var BUFFER_LIMIT = 1024 * 1024;
 var prettyFormat = require('pretty-format');
-var prettyFormatImpl = prettyFormat && (prettyFormat.default || prettyFormat);
 
 function getRoot() {
   return (
@@ -113,12 +112,12 @@ function getDevLoadingView() {
 
 function formatLogItem(item) {
   if (typeof item === 'string') return item;
-  return prettyFormatImpl.format(item, {
+  return prettyFormat.format(item, {
     escapeString: true,
     highlight: true,
     maxDepth: 3,
     min: true,
-    plugins: [prettyFormatImpl.plugins.ReactElement],
+    plugins: [prettyFormat.plugins.ReactElement],
   });
 }
 
