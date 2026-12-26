@@ -7689,10 +7689,55 @@ pub fn collectParentTraces(
     return traces;
 }
 
-const ScopePath = struct {
+pub const ScopePath = struct {
     scope_id: ?u32 = null,
     valid: bool = true,
+
+    /// The scope inside of a node that has a scope of its own.
+    pub fn entering(owner_scope: u32, scopes: []const Scope) ScopePath {
+        if (@as(usize, owner_scope) >= scopes.len) return .{ .valid = false };
+        return .{ .scope_id = owner_scope };
+    }
 };
+
+/// The scope that the root of a program is in.
+pub fn outermostScope(scopes: []const Scope) ScopePath {
+    var root_scope: ?u32 = null;
+    for (scopes, 0..) |scope, index| {
+        if (!scope.parent.isNone()) continue;
+        if (root_scope != null) return .{ .valid = false };
+        root_scope = @intCast(index);
+    }
+    return if (root_scope) |scope| .{ .scope_id = scope } else .{ .valid = false };
+}
+
+/// The scope of `child` in `raw`, which stands in the scope `incoming` and has `effective` inside.
+pub fn childScope(
+    ast: *const Ast,
+    symbol_ids: []const ?u32,
+    symbols: []const Symbol,
+    scopes: []const Scope,
+    scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
+    raw: u32,
+    child: NodeIndex,
+    incoming: ScopePath,
+    effective: ScopePath,
+) ScopePath {
+    // Some owner nodes enter their body scope after evaluating
+    // selected children: switch discriminants, method keys and
+    // decorators, and declaration names all belong to the enclosing
+    // scope. Keep strict traces aligned with the analyzer's order.
+    if (ast.nodes.items[raw].tag == .function_expression and
+        ast.nodes.items[raw].data.extra < ast.extra_data.items.len and
+        ast.extra_data.items[ast.nodes.items[raw].data.extra] == @backingInt(child))
+    {
+        if (functionExpressionNameScopeFromNameBinding(ast, scope_owner_map, scopes, symbol_ids, symbols, raw)) |name_scope|
+            return .{ .scope_id = name_scope };
+    }
+    if (functionExpressionNameScope(ast, scope_owner_map, scopes, raw, @backingInt(child))) |name_scope|
+        return .{ .scope_id = name_scope };
+    return if (childSkipsScopeOwner(ast, raw, @backingInt(child))) incoming else effective;
+}
 
 const ScopeVisit = struct {
     node: NodeIndex,
@@ -7864,29 +7909,13 @@ fn collectTraces(
     defer stack.deinit(allocator);
     var children: std.ArrayList(NodeIndex) = .empty;
     defer children.deinit(allocator);
-    var root_scope: ?u32 = null;
-    var multiple_root_scopes = false;
-    for (scopes, 0..) |scope, index| {
-        if (!scope.parent.isNone()) continue;
-        if (root_scope != null) multiple_root_scopes = true else root_scope = @intCast(index);
-    }
-    const initial_scope: ScopePath = if (multiple_root_scopes)
-        .{ .valid = false }
-    else if (root_scope) |scope|
-        .{ .scope_id = scope }
-    else
-        .{ .valid = false };
-    try stack.append(allocator, .{ .node = root, .incoming = initial_scope });
+    try stack.append(allocator, .{ .node = root, .incoming = outermostScope(scopes) });
     while (stack.pop()) |scope_visit| {
         if (scope_visit.node.isNone() or @as(usize, @backingInt(scope_visit.node)) >= ast.nodes.items.len) continue;
         const raw = @backingInt(scope_visit.node);
         var effective = scope_visit.incoming;
         if (if (scope_owners.contains(raw)) scope_owner_map.get(raw) else null) |owner_scope| {
-            if (@as(usize, owner_scope) >= scopes.len) {
-                effective = .{ .valid = false };
-            } else {
-                effective = .{ .scope_id = owner_scope, .valid = true };
-            }
+            effective = .entering(owner_scope, scopes);
         }
         const known = try traces.getOrPut(allocator, raw);
         const parent = ast.nodes.items[raw];
@@ -7912,37 +7941,7 @@ fn collectTraces(
         // The last child comes first here, and first on the stack.
         try ast_walk.pushChildren(allocator, ast, parent, &children);
         for (children.items) |child| {
-            // Some owner nodes enter their body scope after evaluating
-            // selected children: switch discriminants, method keys and
-            // decorators, and declaration names all belong to the enclosing
-            // scope. Keep strict traces aligned with the analyzer's order.
-            const exact_function_name_scope = if (raw < ast.nodes.items.len and ast.nodes.items[raw].tag == .function_expression and
-                ast.nodes.items[raw].data.extra < ast.extra_data.items.len and
-                ast.extra_data.items[ast.nodes.items[raw].data.extra] == @backingInt(child))
-                functionExpressionNameScopeFromNameBinding(
-                    ast,
-                    scope_owner_map,
-                    scopes,
-                    symbol_ids,
-                    symbols,
-                    raw,
-                )
-            else
-                null;
-            const child_scope = if (exact_function_name_scope) |name_scope|
-                ScopePath{ .scope_id = name_scope, .valid = true }
-            else if (functionExpressionNameScope(
-                ast,
-                scope_owner_map,
-                scopes,
-                raw,
-                @backingInt(child),
-            )) |name_scope|
-                ScopePath{ .scope_id = name_scope, .valid = true }
-            else if (childSkipsScopeOwner(ast, raw, @backingInt(child)))
-                scope_visit.incoming
-            else
-                effective;
+            const child_scope = childScope(ast, symbol_ids, symbols, scopes, scope_owner_map, raw, child, scope_visit.incoming, effective);
             try stack.append(allocator, .{ .node = child, .incoming = child_scope });
         }
     }

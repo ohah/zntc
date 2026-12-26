@@ -7,6 +7,7 @@ const module_mod = @import("../bundler/domain/graph/module.zig");
 const symbol_mod = @import("symbol.zig");
 const scope_mod = @import("scope.zig");
 const coverage = @import("../transformer/symbol_coverage.zig");
+const reference_walk = @import("reference_walk.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const SymbolId = symbol_mod.SymbolId;
 const ScopeId = scope_mod.ScopeId;
@@ -38,21 +39,140 @@ pub fn captureReferenceContexts(a: std.mem.Allocator, ast: *const ast_mod.Ast, r
         const trace = traces.get(raw) orelse return null;
         if (!trace.valid or trace.ambiguous or trace.scope_id == null or trace.scope_id.? >= scopes.len) return null;
         const coords = coordinates[raw] orelse return null;
-        const item = ast.getNode(node);
-        var flags: symbol_mod.ReferenceFlags = if (item.tag == .assignment_target_identifier) .{ .write = true } else .{ .read = true };
-        if (parents.get(raw)) |parent| {
+        const parent: ?ast_mod.Node = if (parents.get(raw)) |parent| known: {
             if (parent.ambiguous or parent.parent >= ast.nodes.items.len) return null;
-            const p = ast.nodes.items[parent.parent];
-            if (p.tag == .update_expression and p.data.unary.operand == node) {
-                flags = .{ .read = true, .write = true };
-            } else if (p.tag == .assignment_expression and p.data.binary.left == node) {
-                const op: @import("../lexer/token.zig").Kind = @fromBackingInt(@intCast(p.data.binary.flags));
-                flags = .{ .read = op.isCompoundAssignment(), .write = true };
-            }
-        }
+            break :known ast.nodes.items[parent.parent];
+        } else null;
+        const flags = accessOf(ast.getNode(node), node, parent);
         try result.append(a, .{ .node = node, .scope = @fromBackingInt(trace.scope_id.?), .flags = flags, .stmt_idx = coords.stmt_idx, .scope_stmt_idx = coords.scope_stmt_idx });
     }
     return try result.toOwnedSlice(a);
+}
+
+/// What `captureReferenceContexts` says about the references by these names. They are few, so this
+/// goes from each of them up to the root instead of finding the context of every node first.
+/// Null: the structure around one of them proves nothing.
+pub fn captureNamedReferenceContexts(
+    a: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    root: NodeIndex,
+    names: []const []const u8,
+    ids: []const ?u32,
+    symbols: []const symbol_mod.Symbol,
+    scopes: []const scope_mod.Scope,
+    owners: *const std.AutoHashMapUnmanaged(u32, u32),
+) !?[]ReferenceContext {
+    var ways: reference_walk.WaysUp = try .init(a, ast.nodes.items.len);
+    defer ways.deinit(a);
+    const nodes = try reference_walk.collectNamedReferences(a, ast, root, names, &ways);
+    defer a.free(nodes);
+    var result: std.ArrayList(ReferenceContext) = .empty;
+    defer result.deinit(a);
+    var path: std.ArrayList(NodeIndex) = .empty;
+    defer path.deinit(a);
+    for (nodes) |node| {
+        const context = try contextAlong(a, ast, root, node, &ways, &path, ids, symbols, scopes, owners) orelse
+            return namedAmongAll(a, ast, root, names, ids, symbols, scopes, owners);
+        try result.append(a, context);
+    }
+    if (std.debug.runtime_safety) if (try namedAmongAll(a, ast, root, names, ids, symbols, scopes, owners)) |expected| {
+        defer a.free(expected);
+        std.debug.assert(expected.len == result.items.len);
+        for (expected, result.items) |all, one| std.debug.assert(std.meta.eql(all, one));
+    };
+    return try result.toOwnedSlice(a);
+}
+
+fn namedAmongAll(
+    a: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    root: NodeIndex,
+    names: []const []const u8,
+    ids: []const ?u32,
+    symbols: []const symbol_mod.Symbol,
+    scopes: []const scope_mod.Scope,
+    owners: *const std.AutoHashMapUnmanaged(u32, u32),
+) !?[]ReferenceContext {
+    const all = try captureReferenceContexts(a, ast, root, ids, symbols, scopes, owners) orelse return null;
+    defer a.free(all);
+    var result: std.ArrayList(ReferenceContext) = .empty;
+    defer result.deinit(a);
+    for (all) |context| {
+        const name = ast.getText(ast.getNode(context.node).data.string_ref);
+        for (names) |wanted| if (std.mem.eql(u8, name, wanted)) {
+            try result.append(a, context);
+            break;
+        };
+    }
+    return try result.toOwnedSlice(a);
+}
+
+/// Null: there is no single way up, or it goes through something that only the full walks know.
+fn contextAlong(
+    a: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    root: NodeIndex,
+    node: NodeIndex,
+    ways: *const reference_walk.WaysUp,
+    path: *std.ArrayList(NodeIndex),
+    ids: []const ?u32,
+    symbols: []const symbol_mod.Symbol,
+    scopes: []const scope_mod.Scope,
+    owners: *const std.AutoHashMapUnmanaged(u32, u32),
+) !?ReferenceContext {
+    // The root has no parent, unless the tree has a cycle.
+    if (ways.parents[@backingInt(root)] != reference_walk.WaysUp.unknown) return null;
+    path.clearRetainingCapacity();
+    var cursor = node;
+    while (cursor != root) {
+        if (path.items.len >= ast.nodes.items.len) return null;
+        try path.append(a, cursor);
+        const parent = ways.parents[@backingInt(cursor)];
+        if (parent >= ast.nodes.items.len) return null;
+        cursor = @fromBackingInt(parent);
+    }
+    try path.append(a, root);
+
+    var scope = coverage.outermostScope(scopes);
+    var statement: @import("statement_coordinates.zig").Context = .{};
+    var depth = path.items.len;
+    while (depth > 1) {
+        depth -= 1;
+        const raw = @backingInt(path.items[depth]);
+        const child = path.items[depth - 1];
+        const inside = if (owners.get(raw)) |own| coverage.ScopePath.entering(own, scopes) else scope;
+        scope = coverage.childScope(ast, ids, symbols, scopes, owners, raw, child, scope, inside);
+        switch (ast.nodes.items[raw].tag) {
+            .program, .block_statement => |tag| {
+                const place = ways.places[@backingInt(child)];
+                if (tag == .program) statement.stmt_idx = place;
+                statement.scope_stmt_idx = place;
+            },
+            .ts_enum_declaration => return null,
+            else => {},
+        }
+    }
+    if (owners.get(@backingInt(node))) |own| scope = .entering(own, scopes);
+    if (!scope.valid or scope.scope_id == null or scope.scope_id.? >= scopes.len) return null;
+    const parent = if (path.items.len > 1) ast.getNode(path.items[1]) else null;
+    return .{
+        .node = node,
+        .scope = @fromBackingInt(scope.scope_id.?),
+        .flags = accessOf(ast.getNode(node), node, parent),
+        .stmt_idx = statement.stmt_idx,
+        .scope_stmt_idx = statement.scope_stmt_idx,
+    };
+}
+
+fn accessOf(item: ast_mod.Node, node: NodeIndex, parent: ?ast_mod.Node) symbol_mod.ReferenceFlags {
+    if (parent) |p| {
+        if (p.tag == .update_expression and p.data.unary.operand == node) return .{ .read = true, .write = true };
+        if (p.tag == .assignment_expression and p.data.binary.left == node) {
+            const op: @import("../lexer/token.zig").Kind = @fromBackingInt(@intCast(p.data.binary.flags));
+            return .{ .read = op.isCompoundAssignment(), .write = true };
+        }
+    }
+    return if (item.tag == .assignment_target_identifier) .{ .write = true } else .{ .read = true };
 }
 
 pub const Role = enum(u32) {
@@ -410,4 +530,46 @@ pub fn capture(a: std.mem.Allocator, graph: *const @import("../bundler/domain/gr
         .callback = callbackAbi(options.minify_whitespace, options.unsupported.arrow, options.unsupported.object_extensions),
         .loader = if (!options.minify_whitespace or options.unsupported.arrow) .ordinary_function else .arrow,
     } };
+}
+
+test "the context of a reference on its way up is the one that the walks through everything find" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\exports.a = 1; exports.b ??= module; module.exports.c += exports.d++; exports++;
+        \\function f(p = exports, { q = module } = exports) {
+        \\  if (p) return () => { for (const k in exports) { delete module[k]; } };
+        \\  label: { try { throw module; } catch (e) { exports.e = e; } finally { module; } }
+        \\}
+        \\const named = function inner(r = exports) { return exports.inner = inner; };
+        \\class K extends module.K { [exports.key]() { return exports; } static x = module; static { exports.s = 1; } }
+        \\switch (module) { case exports: { let y = { exports, module: exports.z }; break; } default: module.parent; }
+        \\({ x: exports.x, ...module.rest } = exports); [module.q = exports] = []; exports = module = 1;
+    ;
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, source);
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".cjs");
+    const root = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    var analyzer = @import("analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+    analyzer.is_module = false;
+    try analyzer.analyze();
+    const ids = analyzer.symbol_ids.items;
+    const symbols = analyzer.symbols.items;
+    const scopes = analyzer.scopes.items;
+    const owners = &analyzer.scope_owner_map;
+    const names: []const []const u8 = &.{ "exports", "module" };
+
+    const expected = (try namedAmongAll(a, &parser.ast, root, names, ids, symbols, scopes, owners)).?;
+    try std.testing.expect(expected.len > 30);
+    var ways: reference_walk.WaysUp = try .init(a, parser.ast.nodes.items.len);
+    const nodes = try reference_walk.collectNamedReferences(a, &parser.ast, root, names, &ways);
+    try std.testing.expectEqual(expected.len, nodes.len);
+    var path: std.ArrayList(NodeIndex) = .empty;
+    for (nodes, expected) |node, context| {
+        // None of them takes the long way round.
+        const found = (try contextAlong(a, &parser.ast, root, node, &ways, &path, ids, symbols, scopes, owners)).?;
+        try std.testing.expectEqual(context, found);
+    }
 }

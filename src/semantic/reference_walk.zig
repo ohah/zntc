@@ -54,16 +54,83 @@ fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIn
         var visited: ast_walk.NodeMap(void) = .empty;
         defer visited.deinit(allocator);
         try visited.ensureNodes(allocator, ast.nodes.items.len);
-        return collectUnvisited(allocator, ast, root, boundaries, &visited);
+        return collectUnvisited(allocator, ast, root, boundaries, &visited, .{});
     }
     // Only subtree nodes enter this map. Repeating this walk for many loops
     // must not clear arrays proportional to the entire transformed AST.
     var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer visited.deinit(allocator);
-    return collectUnvisited(allocator, ast, root, boundaries, &visited);
+    return collectUnvisited(allocator, ast, root, boundaries, &visited, .{});
 }
 
-fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries, visited: anytype) error{OutOfMemory}![]NodeIndex {
+/// How to get from a node to the root of the walk that has met it.
+pub const WaysUp = struct {
+    /// By node: its parent, or one of the two marks.
+    parents: []u32,
+    /// By node: its place in the program or block that is its parent.
+    places: []u32,
+
+    /// The walk has not met the node.
+    pub const unknown = std.math.maxInt(u32);
+    /// The node has several parents, or hangs on one by an edge that other walks do not know.
+    pub const unclear = unknown - 1;
+
+    pub fn init(allocator: std.mem.Allocator, node_count: usize) error{OutOfMemory}!WaysUp {
+        const parents = try allocator.alloc(u32, node_count);
+        errdefer allocator.free(parents);
+        @memset(parents, unknown);
+        return .{ .parents = parents, .places = try allocator.alloc(u32, node_count) };
+    }
+
+    pub fn deinit(self: *WaysUp, allocator: std.mem.Allocator) void {
+        allocator.free(self.parents);
+        allocator.free(self.places);
+    }
+
+    fn note(self: *WaysUp, child: NodeIndex, parent: u32) void {
+        const raw = @backingInt(child);
+        if (raw >= self.parents.len) return;
+        const known = &self.parents[raw];
+        known.* = if (known.* == unknown or known.* == parent) parent else unclear;
+    }
+
+    fn noteStatements(self: *WaysUp, statements: []const u32, parent: u32) void {
+        for (statements, 0..) |raw, place| {
+            if (raw >= self.parents.len) continue;
+            // The same statement twice in a list has no single place.
+            self.parents[raw] = if (self.parents[raw] == unknown) parent else unclear;
+            self.places[raw] = @intCast(place);
+        }
+    }
+};
+
+/// The references by one of these names, in the order of `collectIdentifierReferences`.
+pub fn collectNamedReferences(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: NodeIndex,
+    names: []const []const u8,
+    ways: *WaysUp,
+) error{OutOfMemory}![]NodeIndex {
+    var visited: ast_walk.NodeMap(void) = .empty;
+    defer visited.deinit(allocator);
+    try visited.ensureNodes(allocator, ast.nodes.items.len);
+    return collectUnvisited(allocator, ast, root, .all, &visited, .{ .names = names, .ways = ways });
+}
+
+const Request = struct {
+    /// Null: all of them.
+    names: ?[]const []const u8 = null,
+    ways: ?*WaysUp = null,
+
+    fn wants(self: Request, ast: *const Ast, node: Node) bool {
+        const name = ast.getText(node.data.string_ref);
+        for (self.names orelse return true) |wanted| if (std.mem.eql(u8, name, wanted)) return true;
+        return false;
+    }
+};
+
+fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries, visited: anytype, request: Request) error{OutOfMemory}![]NodeIndex {
     var result: std.ArrayList(NodeIndex) = .empty;
     errdefer result.deinit(allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;
@@ -86,7 +153,7 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
             else => {},
         };
         if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier) {
-            try result.append(allocator, idx);
+            if (request.wants(ast, node)) try result.append(allocator, idx);
             continue;
         }
         if (isTypeOnly(node.tag) or node.tag == .import_declaration or
@@ -100,8 +167,17 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
             if (extra + 3 >= ast.extra_data.items.len or ast.extra_data.items[extra + 3] != 0) continue;
         }
 
+        const has_statements = node.tag == .program or node.tag == .block_statement;
+        if (request.ways) |ways| if (has_statements) {
+            const list = node.data.list;
+            const extras = ast.extra_data.items;
+            const start = @min(list.start, extras.len);
+            ways.noteStatements(extras[start..@min(@as(usize, start) + list.len, extras.len)], raw);
+        };
         if (hasOnlyUses(node.tag)) {
+            const first = stack.items.len;
             try ast_walk.pushChildren(allocator, ast, node, &stack);
+            if (request.ways) |ways| if (!has_statements) for (stack.items[first..]) |child| ways.note(child, raw);
             continue;
         }
         children.clearRetainingCapacity();
@@ -110,7 +186,12 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
             const slot = it.cursor - 1;
             if (acceptChild(ast, node, slot, child)) try children.append(allocator, child);
         }
+        if (request.ways) |ways| if (!has_statements) for (children.items) |child| ways.note(child, raw);
+        const own = children.items.len;
         try appendExtraEdges(ast, node, &children, allocator);
+        if (request.ways) |ways| for (children.items[own..]) |child| {
+            if (@backingInt(child) < ways.parents.len) ways.parents[@backingInt(child)] = WaysUp.unclear;
+        };
         var i = children.items.len;
         while (i > 0) {
             i -= 1;

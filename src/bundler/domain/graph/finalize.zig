@@ -1474,7 +1474,7 @@ const PreparedCjsReferences = struct {
     fn init(kept: std.mem.Allocator, a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
         if (ast.nodes.items.len == 0) return null;
         const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
-        const contexts = (try @import("../../../semantic/output_runtime_witness.zig").captureReferenceContexts(a, ast, root, sem.symbol_ids, sem.symbols.items, sem.scopes, &sem.scope_owner_map)) orelse return null;
+        const contexts = (try @import("../../../semantic/output_runtime_witness.zig").captureNamedReferenceContexts(a, ast, root, &.{ "exports", "module" }, sem.symbol_ids, sem.symbols.items, sem.scopes, &sem.scope_owner_map)) orelse return null;
         const changed = try a.alloc(bool, sem.symbol_ids.len);
         @memset(changed, false);
         var rows: std.AutoHashMapUnmanaged(NodeIndex, Row) = .empty;
