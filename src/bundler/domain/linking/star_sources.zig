@@ -28,6 +28,31 @@ pub fn passesCommonJs(graph: *const @import("../graph/graph.zig").ModuleGraph) b
     return false;
 }
 
+/// Whether a file has `export * as ns` of a CommonJS file, or `import * as ns; export { ns }`.
+pub fn exportsCommonJsNamespace(graph: *const @import("../graph/graph.zig").ModuleGraph) bool {
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| {
+        if (module.wrap_kind == .cjs) continue;
+        for (module.export_bindings) |binding| {
+            if (binding.kind == .re_export_namespace and isCommonJs(graph, module, binding.import_record_index)) return true;
+        }
+        for (module.import_bindings) |imported| {
+            if (imported.kind != .namespace or !isCommonJs(graph, module, imported.import_record_index)) continue;
+            for (module.export_bindings) |binding| {
+                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, binding, imported)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn isCommonJs(graph: *const @import("../graph/graph.zig").ModuleGraph, module: *const Module, record: ?u32) bool {
+    const index = record orelse return false;
+    if (index >= module.import_records.len) return false;
+    const source = graph.getModule(module.import_records[index].resolved) orelse return false;
+    return source.wrap_kind == .cjs;
+}
+
 /// The ES modules whose namespace gets names of CommonJS files while the program runs.
 pub fn passing(a: std.mem.Allocator, graph: *const @import("../graph/graph.zig").ModuleGraph) !std.AutoHashMapUnmanaged(ModuleIndex, void) {
     var found: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty;

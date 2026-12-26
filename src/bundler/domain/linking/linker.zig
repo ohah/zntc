@@ -503,6 +503,8 @@ pub const Linker = struct {
     ns_object_copies: std.AutoHashMapUnmanaged(NamespaceReader, void) = .empty,
     /// The files whose namespace gets names of CommonJS files while the program runs.
     commonjs_names: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
+    /// Whether any file exports the namespace of a CommonJS file.
+    exports_commonjs_namespace: bool = false,
     /// While the chunks are linked: the names that no new namespace object can have. Collecting
     /// them goes through the whole program, and an app can have an object for every file.
     ns_occupied_names: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = null,
@@ -833,6 +835,7 @@ pub const Linker = struct {
         self.commonjs_names.deinit(self.allocator);
         self.commonjs_names = .empty;
         self.commonjs_names = try @import("star_sources.zig").passing(self.allocator, self.graph);
+        self.exports_commonjs_namespace = @import("star_sources.zig").exportsCommonJsNamespace(self.graph);
         try self.buildExportMap();
 
         // re-export chain이 있으면 resolveExportChain 캐시 활성화.

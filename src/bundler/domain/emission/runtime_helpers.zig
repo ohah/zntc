@@ -414,9 +414,10 @@ fn namesCjsNamespace(target: *const Module, graph: *const ModuleGraph) bool {
     return false;
 }
 
-/// Whether `module` exports the namespace of a CommonJS module, itself or through other files.
+/// Whether `module` exports the namespace of a CommonJS module, itself, through other files, or as a member
+/// of a namespace that it exports.
 fn passesCjsNamespace(l: *const Linker, module: *const Module, depth: u32) bool {
-    if (module.wrap_kind == .cjs or depth > 100) return false;
+    if (!l.exports_commonjs_namespace or module.wrap_kind == .cjs or depth > 16) return false;
     for (module.export_bindings) |eb| {
         if (eb.kind == .re_export_star) {
             const index = eb.import_record_index orelse continue;
@@ -427,6 +428,8 @@ fn passesCjsNamespace(l: *const Linker, module: *const Module, depth: u32) bool 
         }
         const target = l.resolveExportChain(module.index, eb.exported_name, 0) orelse continue;
         if (std.mem.eql(u8, target.export_name, linker_mod.CJS_NS_EXPORT_NAME)) return true;
+        const inner = l.getModule((l.exportedNamespace(module.index, eb.exported_name) orelse continue).toU32()) orelse continue;
+        if (inner != module and passesCjsNamespace(l, inner, depth + 1)) return true;
     }
     return false;
 }
@@ -478,6 +481,9 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
                 {
                     return true;
                 }
+                if (l.exports_commonjs_namespace) if (l.exportedNamespace(rb.canonical.module_index, rb.canonical.export_name)) |namespace| {
+                    if (passesCjsNamespace(l, l.getModule(namespace.toU32()) orelse continue, 0)) return true;
+                };
                 continue;
             }
         }

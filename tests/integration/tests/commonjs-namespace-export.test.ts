@@ -69,4 +69,40 @@ describe('the namespace of a CommonJS file, exported by another file', () => {
       }
     });
   }
+
+  // `all.z.code`: 이름공간 안의 이름공간 안에 CommonJS 이름공간이 있다. 바깥에도 `code` 라는 이름이 있다.
+  test('inside of another namespace', async () => {
+    const mains = {
+      members:
+        "import * as all from './mid.js'; console.log(all.z.code.f(), all.z.code.default.c, all.code, all.z.own());",
+      name: "import { z } from './mid.js'; z.up(); console.log(z.code.f(), z.n, z.own());",
+      hidden:
+        "import * as all from './mid.js'; const run = (code, z) => code + z + all.z.code.f() + all.code; console.log(run(1, 2));",
+      both: "import * as all from './both.js'; console.log(all.z.code.f(), all.code.f(), all.z.code.c === all.code.c);",
+      value: `${show} import * as all from './mid.js'; console.log(s(all.z.code), all.z.code.f());`,
+      'import()':
+        "import * as all from './mid.js'; import('./parts.js').then((p) => { p.up(); console.log(p.n, all.z.n, p.code.f(), all.z.code.f()); });",
+    };
+    const fixture = await createFixture({
+      ...files,
+      'parts.js':
+        "export * as code from './code.cjs'; export const own = () => 'own'; export let n = 0; export const up = () => { n++; };",
+      'mid.js': "export * as z from './parts.js'; export const code = 'text';",
+      'both.js':
+        "import * as code from './code.cjs'; import * as z from './parts.js'; export { z, code };",
+      ...Object.fromEntries(Object.values(mains).map((code, i) => [`main${i}.js`, code])),
+    });
+    cleanup = fixture.cleanup;
+    for (const [i, use] of Object.keys(mains).entries()) {
+      const expected = (await runNode(join(fixture.dir, `main${i}.js`))).stdout;
+      for (const [layout, format] of OUTPUT_LAYOUTS) {
+        for (const args of [[], ['--minify']]) {
+          expect(
+            await buildAndRunEntries(fixture.dir, [`main${i}.js`], [layout, format], args),
+            [use, layout, format, ...args].join(' '),
+          ).toEqual([expected]);
+        }
+      }
+    }
+  }, 60_000);
 });
