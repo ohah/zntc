@@ -7,7 +7,7 @@ const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const coordinates = @import("../semantic/statement_coordinates.zig");
 const params = @import("es2015_params.zig");
 const Publication = @import("transformer.zig").StatementPublication;
-pub const Error = std.mem.Allocator.Error || error{InvalidNativeArrowStatementPublication};
+pub const Error = @import("failure.zig").Error || error{InvalidNativeArrowStatementPublication};
 pub const Handle = struct {
     node: ast.NodeIndex,
     id: symbol.SymbolId,

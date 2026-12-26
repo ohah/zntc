@@ -1,6 +1,7 @@
 //! Class body member classification and field emission helpers for ES2015 class lowering.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_walk = @import("../../parser/ast_walk.zig");
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
@@ -200,17 +201,17 @@ pub fn Members(comptime Transformer: type) type {
                                 const identity = self.stage3_metadata_binding_ids.fetchRemove(@backingInt(binding)) orelse continue;
                                 const sid = @backingInt(identity.value);
                                 if (self.getSymbolIdAt(binding) != sid)
-                                    std.debug.panic("flattened Stage 3 metadata lost its producer identity", .{});
+                                    return giveUp(self, "flattened Stage 3 metadata lost its producer identity", .{});
                                 try self.relocateOutputSymbolAs(sid, output_scope, binding);
                             }
                         }
                         if (self.semantic_edit_enabled and self.ast.getNode(raw).tag == .block_statement) {
-                            const body_scope = self.outputOwnedScope(raw) orelse @panic("retained static body has no source owner");
+                            const body_scope = self.outputOwnedScope(raw) orelse return giveUp(self, "retained static body has no source owner", .{});
                             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
                             const old_parent = scopes[body_scope.toIndex()].parent;
                             try self.reparentGeneratedBodyScopes(old_parent, output_scope, raw);
                         } else if (self.semantic_edit_enabled) {
-                            const source_scope = self.outputOwnedScope(source_class) orelse @panic("flattened static block has no source class owner");
+                            const source_scope = self.outputOwnedScope(source_class) orelse return giveUp(self, "flattened static block has no source class owner", .{});
                             const strict_context = @import("../class_strict_context.zig");
                             try strict_context.moveInitializerScopes(self, raw, source_scope, source_scope, output_scope);
                             try strict_context.moveSourceReferences(self, raw, source_scope, source_scope, output_scope);
@@ -454,7 +455,7 @@ pub fn Members(comptime Transformer: type) type {
                 if (self.semantic_edit_enabled) {
                     const binding = try es_helpers.makeExactSyntheticBinding(self, pf.name);
                     const id = try self.declareSyntheticInScope(binding, declaration_span, .variable_var, helper_scope) orelse
-                        std.debug.panic("private field helper has no direct SymbolId", .{});
+                        return giveUp(self, "private field helper has no direct SymbolId", .{});
                     pf.binding_node = binding;
                     pf.symbol_id = @backingInt(id);
                     try self.private_helper_symbol_ids.put(self.allocator, @backingInt(id), {});
@@ -475,7 +476,7 @@ pub fn Members(comptime Transformer: type) type {
                 if (self.semantic_edit_enabled) {
                     const binding = try es_helpers.makeExactSyntheticBinding(self, pf.name);
                     const id = try self.declareSyntheticInScope(binding, declaration_span, .variable_var, helper_scope) orelse
-                        std.debug.panic("static private field helper has no direct SymbolId", .{});
+                        return giveUp(self, "static private field helper has no direct SymbolId", .{});
                     pf.binding_node = binding;
                     pf.symbol_id = @backingInt(id);
                     try self.private_helper_symbol_ids.put(self.allocator, @backingInt(id), {});
@@ -689,7 +690,7 @@ pub fn Members(comptime Transformer: type) type {
                 } else if (member.tag == .accessor_property) {
                     try classifyAccessorProperty(self, &cm, &private_names, member, span);
                 } else {
-                    std.debug.panic("classifyMembers: unexpected member tag {s}", .{@tagName(member.tag)});
+                    return giveUp(self, "classifyMembers: unexpected member tag {s}", .{@tagName(member.tag)});
                 }
             }
 
@@ -705,8 +706,8 @@ pub fn Members(comptime Transformer: type) type {
                 try @import("../worklet_class_clone.zig").moveHoistedKeyReferences(self, source_class, fragment, scope);
                 if (self.semantic_edit_enabled) {
                     const source_scope = self.outputOwnedScope(source_class) orelse
-                        @panic("computed class key lost its actual source class owner");
-                    if (scope.isNone()) @panic("computed class key lost its reserved IIFE owner");
+                        return giveUp(self, "computed class key lost its actual source class owner", .{});
+                    if (scope.isNone()) return giveUp(self, "computed class key lost its reserved IIFE owner", .{});
                     // These exact memo declarations execute inside the class
                     // IIFE. Move only their source-scope reads/provenance, not
                     // method bodies, heritage arguments, or outer prehoists.
@@ -724,14 +725,14 @@ pub fn Members(comptime Transformer: type) type {
             if (!self.semantic_edit_enabled) return;
             if (scope.isNone() and (cm.computed_key_temp_bindings.items.len > 0 or
                 cm.computed_accessor_key_bindings.items.len > 0 or cm.computed_key_temp_reads.items.len > 0))
-                std.debug.panic("computed class keys have no exact output IIFE scope", .{});
+                return giveUp(self, "computed class keys have no exact output IIFE scope", .{});
 
             for (cm.computed_key_temp_reads.items) |ref|
                 _ = try es_helpers.trackKnownHoistedTempRef(self, ref, scope, .{ .read = true });
 
             for (cm.computed_key_temp_bindings.items) |memo| {
                 const symbol = (try self.declareSyntheticTempInScope(memo.binding, span, scope)) orelse
-                    std.debug.panic("computed class key temp binding has no exact SymbolId", .{});
+                    return giveUp(self, "computed class key temp binding has no exact SymbolId", .{});
                 try self.recordTempProducerSymbolId(memo.temp_producer_id, symbol);
                 try self.registerHoistedTempProducerBinding(memo.binding, memo.temp_producer_id);
                 try self.bindPendingTempProducerReferencesInScope(
@@ -746,7 +747,7 @@ pub fn Members(comptime Transformer: type) type {
 
             for (cm.computed_accessor_key_bindings.items) |memo| {
                 const symbol = (try self.declareSyntheticInScope(memo.binding, span, .variable_var, scope)) orelse
-                    std.debug.panic("computed auto-accessor key has no direct SymbolId", .{});
+                    return giveUp(self, "computed auto-accessor key has no direct SymbolId", .{});
                 for (memo.references) |reference|
                     try self.addSyntheticRefInScope(reference, symbol, scope, .{ .read = true });
             }
@@ -760,11 +761,11 @@ pub fn Members(comptime Transformer: type) type {
             if (!self.semantic_edit_enabled) return;
             for (cm.computed_key_temp_bindings.items) |memo| {
                 const producer_id = memo.temp_producer_id orelse
-                    std.debug.panic("computed class key temp has no producer ID", .{});
+                    return giveUp(self, "computed class key temp has no producer ID", .{});
                 const raw_symbol = self.getSymbolIdAt(memo.binding) orelse
-                    std.debug.panic("computed class key temp binding has no exact SymbolId", .{});
+                    return giveUp(self, "computed class key temp binding has no exact SymbolId", .{});
                 if (self.temp_symbols_by_producer_id.get(producer_id) != raw_symbol)
-                    std.debug.panic("computed class key temp producer changed its exact SymbolId", .{});
+                    return giveUp(self, "computed class key temp producer changed its exact SymbolId", .{});
                 try self.bindPendingTempProducerReferencesInScope(
                     producer_id,
                     @fromBackingInt(@intCast(raw_symbol)),
@@ -901,7 +902,7 @@ pub fn Members(comptime Transformer: type) type {
                     parameter_node.span,
                     .parameter,
                     setter_scope,
-                )) orelse std.debug.panic("private accessor setter parameter has no direct SymbolId", .{});
+                )) orelse return giveUp(self, "private accessor setter parameter has no direct SymbolId", .{});
                 try self.addSyntheticRefInScope(setter.value_reference, value_symbol, setter_scope, .{ .read = true });
             }
 

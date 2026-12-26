@@ -1,4 +1,5 @@
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const token_mod = @import("../../lexer/token.zig");
 const es_helpers = @import("../es_helpers.zig");
@@ -7,7 +8,7 @@ const es2022 = @import("../es2022.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const Span = token_mod.Span;
-const Error = std.mem.Allocator.Error;
+const Error = @import("../failure.zig").Error;
 const ScopeId = @import("../../semantic/scope.zig").ScopeId;
 
 /// ClassName.key = value; 할당문을 생성한다.
@@ -77,7 +78,7 @@ fn buildPublicFieldCall(self: anytype, obj: NodeIndex, field: FieldAssignment, r
     // Only an explicitly registered constructor-placement producer grants
     // this origin; static field/block helpers keep their existing contract.
     if (self.semantic_edit_enabled and self.native_constructor_placement_scopes.contains(@backingInt(reference_scope))) {
-        const id = self.getSymbolIdAt(callee) orelse @panic("public field callee has no exact helper identity");
+        const id = self.getSymbolIdAt(callee) orelse return giveUp(self, "public field callee has no exact helper identity", .{});
         try @import("../native_constructor_guard.zig").recordReference(self, callee, @fromBackingInt(id), .{ .read = true });
     }
     const value = try namedFieldValue(self, field, reference_scope);
@@ -111,7 +112,7 @@ fn buildStaticFieldBlock(self: anytype, source_class: NodeIndex, source_field: N
     const block_scope = block.scope;
     const publication = @import("../class_initializer_publication.zig").begin(self, source_class, source_field, init_idx, class_scope, block.node, body, block_scope) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("invalid class initializer creation"),
+        else => return giveUp(self, "invalid class initializer creation", .{}),
     };
     if (self.semantic_edit_enabled) {
         const initializer = @import("../class_strict_context.zig");
@@ -139,7 +140,7 @@ fn buildStaticFieldBlock(self: anytype, source_class: NodeIndex, source_field: N
     self.ast.nodes.items[@backingInt(body)].data = .{ .list = try self.ast.addNodeList(&.{stmt}) };
     if (publication) |pending| @import("../class_initializer_publication.zig").seal(self, pending, new_key, new_init, stmt) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("invalid class initializer assembly"),
+        else => return giveUp(self, "invalid class initializer assembly", .{}),
     };
     return block.node;
 }
@@ -221,7 +222,7 @@ pub fn prepareFieldInitializerPlan(self: anytype, body: NodeIndex, class_scope: 
     if (!needs_constructor) return .{};
     if (!constructor.isNone()) {
         const scope = self.outputOwnedScope(constructor) orelse
-            @panic("field initializer source constructor has no exact scope");
+            return giveUp(self, "field initializer source constructor has no exact scope", .{});
         return .{ .scope = scope };
     }
     const zero = Span{ .start = 0, .end = 0 };
@@ -828,8 +829,8 @@ pub fn insertFieldAssignmentsIntoConstructor(
     if (self.ast.getNode(body_idx).tag != .block_statement) return ctor_idx;
 
     if (self.semantic_edit_enabled) {
-        const owner = self.outputOwnedScope(ctor_idx) orelse @panic("public initializer constructor has no actual owner");
-        if (owner != self.current_scope) @panic("public initializer lost its selected constructor scope");
+        const owner = self.outputOwnedScope(ctor_idx) orelse return giveUp(self, "public initializer constructor has no actual owner", .{});
+        if (owner != self.current_scope) return giveUp(self, "public initializer lost its selected constructor scope", .{});
         try @import("../native_constructor_timing.zig").registerPlacementOwner(self, owner);
     }
 
@@ -1000,7 +1001,7 @@ pub fn bindSuperSpreadArgs(
 ) Error!void {
     if (!self.semantic_edit_enabled) return;
     if (owner.isNone() or self.ast.getNode(owner).tag != .method_definition or parent_scope.isNone())
-        @panic("invalid generated super constructor semantic owner");
+        return giveUp(self, "invalid generated super constructor semantic owner", .{});
     const function_scope = try self.addGeneratedFunctionScope(parent_scope, owner);
     const binding_span = self.ast.getNode(binding).span;
     const symbol = try self.declareSyntheticInScope(binding, binding_span, .parameter, function_scope);

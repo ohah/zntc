@@ -1,6 +1,7 @@
 //! Preserve the strict evaluation context of class code moved into a script.
 //! Class headers can suspend and deliberately do not use this initializer API.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const es = @import("es_helpers.zig");
 const NodeIndex = ast_mod.NodeIndex;
@@ -8,7 +9,7 @@ const ScopeId = @import("../semantic/scope.zig").ScopeId;
 
 pub fn prependDirective(self: anytype, body_idx: NodeIndex) !void {
     const body = self.ast.getNode(body_idx);
-    if (body.tag != .block_statement) std.debug.panic("strict class context has no block body", .{});
+    if (body.tag != .block_statement) return giveUp(self, "strict class context has no block body", .{});
     const list = body.data.list;
     if (list.len != 0) {
         const first = self.ast.getNode(@fromBackingInt(@intCast(self.ast.extra_data.items[list.start])));
@@ -93,7 +94,7 @@ fn carryDynamicEffects(self: anytype, source: ScopeId, target: ScopeId) !void {
     completed.subtree_has_with = completed.subtree_has_with or original.subtree_has_with;
     editor.scope_history.recordOwnedFrame(self.allocator, self.ast, editor.scopes.items, &editor.scope_owner_map, target, completed, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("strict initializer lost its actual dynamic frame"),
+        else => return giveUp(self, "strict initializer lost its actual dynamic frame", .{}),
     };
     editor.scopes.items[target.toIndex()] = completed;
 }
@@ -116,9 +117,9 @@ pub fn completeReservedOwner(self: anytype, scope: ScopeId, owner: NodeIndex) !v
             index += 1;
             continue;
         }
-        if (editor.node_scope_provenance.get(pending.node) == null) @panic("class initializer lost its pending exact source carrier");
+        if (editor.node_scope_provenance.get(pending.node) == null) return giveUp(self, "class initializer lost its pending exact source carrier", .{});
         const function = self.ast.getNode(owner);
-        if (function.tag != .function_expression) @panic("class initializer has no actual class IIFE owner");
+        if (function.tag != .function_expression) return giveUp(self, "class initializer has no actual class IIFE owner", .{});
         const ScopeMove = @import("../semantic/source_external_origin.zig").ScopeMove;
         var completed = false;
         // A lowering that reads the name twice (`zz ?? 1`, `zz **= 2`) copied this
@@ -133,13 +134,13 @@ pub fn completeReservedOwner(self: anytype, scope: ScopeId, owner: NodeIndex) !v
                 recorded.from != pending.from or recorded.to != pending.to) continue;
             const moves = try self.allocator.dupe(ScopeMove, origin.scope_moves);
             moves[pending.move_index].reason = .class_initializer_environment_transfer;
-            moves[pending.move_index].class_initializer = .{ .source_index = pending.source_index, .target_owner = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, owner) catch @panic("class IIFE has an invalid actual owner")).?, .parameters = self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.params), .body = self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.body), .owner_epoch = editor.scope_history.epoch() };
+            moves[pending.move_index].class_initializer = .{ .source_index = pending.source_index, .target_owner = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, owner) catch return giveUp(self, "class IIFE has an invalid actual owner", .{})).?, .parameters = self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.params), .body = self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.body), .owner_epoch = editor.scope_history.epoch() };
             origin.scope_moves = moves;
             entry.source_external = origin;
             try self.transformed_node_scope_provenance.put(self.allocator, carrier.key_ptr.*, entry.*);
             if (carrier.key_ptr.* == pending.node) completed = true;
         }
-        if (!completed) @panic("class initializer pending move changed its actual producer");
+        if (!completed) return giveUp(self, "class initializer pending move changed its actual producer", .{});
         self.node_scope_provenance_changed = true;
         _ = self.pending_static_initializer_transfers.orderedRemove(index);
     }
@@ -162,10 +163,10 @@ fn moveSourceReferencesIntoFactory(self: anytype, root: NodeIndex, source: Scope
                         // The read names its field by itself. `root` can be a copy here: a class
                         // decorator rebuilds its members before they are lowered.
                         if (entry.scope != source or entry.leaf.node != previous.source_node) continue;
-                        if (known != null) @panic("static initializer has duplicate original source carriers");
+                        if (known != null) return giveUp(self, "static initializer has duplicate original source carriers", .{});
                         known = @intCast(index);
                     }
-                    const source_index = known orelse @panic("static initializer lost its original field carrier");
+                    const source_index = known orelse return giveUp(self, "static initializer lost its original field carrier", .{});
                     var moved = previous;
                     moved.scope = target;
                     const External = @import("../semantic/source_external_origin.zig");
@@ -174,7 +175,7 @@ fn moveSourceReferencesIntoFactory(self: anytype, root: NodeIndex, source: Scope
                         try self.pending_static_initializer_transfers.append(self.allocator, .{ .node = idx, .source_node = previous.source_node, .source_index = source_index, .from = source, .to = target, .move_index = moved.source_external.?.scope_moves.len - 1 });
                     } else moved.source_external = try External.transferredClassInitializer(self.allocator, origin, idx, previous.source_node, source, target, editor.scopes.items, editor.scope_history.epoch(), .{
                         .source_index = source_index,
-                        .target_owner = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, actual.owner) catch @panic("strict initializer factory has an invalid actual owner")).?,
+                        .target_owner = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, actual.owner) catch return giveUp(self, "strict initializer factory has an invalid actual owner", .{})).?,
                         .parameters = actual.parameters,
                         .body = actual.body,
                         .owner_epoch = actual.epoch,
@@ -190,7 +191,7 @@ fn moveSourceReferencesIntoFactory(self: anytype, root: NodeIndex, source: Scope
         if (previous_output != source) try self.relocateNodeScopeProvenance(idx, previous_output, target);
         const existing = editor.referenceForNode(idx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("strict initializer cannot inspect its source reference: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "strict initializer cannot inspect its source reference: {s}", .{@errorName(err)}),
         };
         if (existing) |reference| {
             // The class's own name is only visible inside the class. Visiting the moved
@@ -198,16 +199,16 @@ fn moveSourceReferencesIntoFactory(self: anytype, root: NodeIndex, source: Scope
             const replaced = @import("static_class_capture.zig").replacesClassSelfReference(self, idx);
             if (!replaced and !reference.flags.declare and (reference.scope_id == source or reference.scope_id == previous_output)) {
                 const worklet_move = @import("worklet_class_clone.zig").prepareReferenceScopeMove(self, idx, reference, target) catch |err|
-                    std.debug.panic("initializer lost its worklet creation identity: {s}", .{@errorName(err)});
+                    return giveUp(self, "initializer lost its worklet creation identity: {s}", .{@errorName(err)});
                 if (self.tracked_runtime_helper_ref_index.contains(@backingInt(idx))) {
                     try self.relocateRuntimeHelperRef(idx, target);
                 } else editor.moveReference(idx, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("strict initializer lost its exact source reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "strict initializer lost its exact source reference: {s}", .{@errorName(err)}),
                 };
                 if (worklet_move) |move| @import("worklet_class_clone.zig").completeReferenceScopeMove(self, move) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("initializer lost its worklet scope handoff: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "initializer lost its worklet scope handoff: {s}", .{@errorName(err)}),
                 };
             }
         }

@@ -25,6 +25,7 @@
 //!     추출되며 그 안에 선언돼 반복마다 새로 생기고, 추출되지 않는 루프에서만 공유된다.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const Node = ast_mod.Node;
@@ -404,7 +405,7 @@ pub fn prepareHome(self: *Transformer, producer_node: NodeIndex, allow_late_outp
                 defer arguments_refs.deinit(self.allocator);
                 try collectLexicalArgumentsReferences(self, producer_node, &arguments_refs);
                 if (arguments_refs.items.len == 0)
-                    std.debug.panic("object-super arguments wrapper has no source arguments references", .{});
+                    return giveUp(self, "object-super arguments wrapper has no source arguments references", .{});
                 const parent_scope = homeObjectWrapperParentScope(self, producer_node, self.current_scope);
                 const arguments_origin = arguments_refs.items[0];
                 created.arguments_outer_ref = if (self.getSymbolIdAt(arguments_origin) != null)
@@ -556,7 +557,7 @@ pub fn wrapWithHome(self: *Transformer, home: Home, obj: NodeIndex, span: Span) 
 /// object subtree. Keep those actual roots in the home producer's scope walk.
 pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex, span: Span, prefix_roots: []const NodeIndex) Transformer.Error!NodeIndex {
     if (prefix_roots.len != 0 and home.wrap != .assign)
-        std.debug.panic("detached object home prefix requires its exact hoisted binding", .{});
+        return giveUp(self, "detached object home prefix requires its exact hoisted binding", .{});
     const assign = try self.ast.addNode(.{ .tag = .assignment_expression, .span = span, .data = .{ .binary = .{
         .left = try es_helpers.makeTempVarRef(self, home.identity.span, home.identity.span),
         .right = obj,
@@ -565,7 +566,7 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
     if (home.wrap == .assign) {
         const parent_scope = homeObjectParentScope(self, obj, self.current_scope);
         if (self.semantic_edit_enabled) {
-            if (parent_scope.isNone()) std.debug.panic("function-scoped object home temp has no output scope", .{});
+            if (parent_scope.isNone()) return giveUp(self, "function-scoped object home temp has no output scope", .{});
             const parameter_output_scope = self.loweredParameterEnvironmentOutputScope(parent_scope);
             const output_scope = parameter_output_scope orelse parent_scope;
             const deferred_output_scope = parameter_output_scope == null and
@@ -576,28 +577,28 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
                 .none;
             if (!callback_binding.isNone())
                 try self.registerGeneratedCallbackTempBinding(
-                    home.temp_counter_index orelse std.debug.panic("deferred object home has no allocator slot", .{}),
+                    home.temp_counter_index orelse return giveUp(self, "deferred object home has no allocator slot", .{}),
                     callback_binding,
                 );
             const deferred_temp_producer_id: ?u64 = if (deferred_output_scope and callback_binding.isNone()) blk: {
                 const counter_index = home.temp_counter_index orelse
-                    std.debug.panic("deferred object home has no allocator slot", .{});
+                    return giveUp(self, "deferred object home has no allocator slot", .{});
                 const producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                    std.debug.panic("deferred object home has no producer identity", .{});
-                if (producer_id == 0) std.debug.panic("deferred object home has an invalid producer identity", .{});
+                    return giveUp(self, "deferred object home has no producer identity", .{});
+                if (producer_id == 0) return giveUp(self, "deferred object home has an invalid producer identity", .{});
                 break :blk producer_id;
             } else null;
             const symbol_id: ?SymbolId = if (parameter_output_scope != null) blk: {
                 const id = (try self.reserveSyntheticTempSymbolInScope(home.identity.span, span, output_scope)) orelse
-                    std.debug.panic("lowered parameter object home temp has no SymbolId", .{});
+                    return giveUp(self, "lowered parameter object home temp has no SymbolId", .{});
                 const counter_index = home.temp_counter_index orelse
-                    std.debug.panic("lowered parameter object home temp has no allocator slot", .{});
+                    return giveUp(self, "lowered parameter object home temp has no allocator slot", .{});
                 const producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                    std.debug.panic("lowered parameter object home temp has no producer identity", .{});
-                if (producer_id == 0) std.debug.panic("lowered parameter object home temp has an invalid producer identity", .{});
+                    return giveUp(self, "lowered parameter object home temp has no producer identity", .{});
+                if (producer_id == 0) return giveUp(self, "lowered parameter object home temp has an invalid producer identity", .{});
                 const producer_symbol = try self.temp_symbol_ids_by_counter.getOrPut(self.allocator, counter_index);
                 if (producer_symbol.found_existing and producer_symbol.value_ptr.* != @backingInt(id))
-                    std.debug.panic("lowered parameter object home producer changed its exact SymbolId", .{});
+                    return giveUp(self, "lowered parameter object home producer changed its exact SymbolId", .{});
                 producer_symbol.value_ptr.* = @backingInt(id);
                 break :blk id;
             } else if (deferred_output_scope)
@@ -606,7 +607,7 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
                 const owner_scope = self.nearestVarScope(output_scope);
                 const binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, home.identity.span);
                 break :blk (try self.declareSyntheticTempInScope(binding, span, owner_scope)) orelse
-                    std.debug.panic("function-scoped object home temp has no SymbolId", .{});
+                    return giveUp(self, "function-scoped object home temp has no SymbolId", .{});
             };
             try trackHoistedHomeReferences(
                 self,
@@ -635,7 +636,7 @@ pub fn wrapWithHomeAndPrefixRoots(self: *Transformer, home: Home, obj: NodeIndex
     const parent_scope = homeObjectWrapperParentScope(self, obj, self.current_scope);
     const arguments_ref = home.arguments_outer_ref;
     if (home.arguments_alias_span != null and arguments_ref.isNone())
-        std.debug.panic("object-super arguments wrapper lost its outer reference", .{});
+        return giveUp(self, "object-super arguments wrapper lost its outer reference", .{});
 
     const param_binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, home.identity.span);
     const none = @backingInt(NodeIndex.none);
@@ -834,7 +835,7 @@ fn trackHoistedHomeReferences(
     else if (deferred_temp_producer_id) |producer_id|
         try self.trackDeferredTempProducerReference(producer_id, name_span, write_ref, root_scope, .{ .write = true })
     else
-        std.debug.panic("deferred object home has no exact producer identity", .{});
+        return giveUp(self, "deferred object home has no exact producer identity", .{});
     const Work = struct { node: NodeIndex, scope: ScopeId };
     var queue: std.ArrayList(Work) = .empty;
     defer queue.deinit(self.allocator);
@@ -868,7 +869,7 @@ fn trackHoistedHomeReferences(
             else if (deferred_temp_producer_id) |producer_id|
                 try self.trackDeferredTempProducerReference(producer_id, name_span, work.node, scope, .{ .read = true })
             else
-                std.debug.panic("deferred object home has no exact producer identity", .{});
+                return giveUp(self, "deferred object home has no exact producer identity", .{});
         }
         var it = ast_walk.children(self.ast, node);
         while (it.next()) |child| try queue.append(self.allocator, .{ .node = child, .scope = scope });
@@ -916,7 +917,7 @@ fn bindWrappedHomeParameter(
                 "_obj",
             );
         } else {
-            std.debug.panic("late object-super home parameter lost its eligible scope", .{});
+            return giveUp(self, "late object-super home parameter lost its eligible scope", .{});
         }
     }
     const write_ref = self.ast.getNode(assignment).data.binary.left;
@@ -993,7 +994,7 @@ fn bindWrappedHomeParameter(
             try self.addSyntheticRefInScope(work.node, id, scope, flags);
         } else if (arguments_ref_set.fetchRemove(raw) != null) {
             const arguments_symbol = arguments_id orelse
-                std.debug.panic("object-super arguments alias has references but no parameter SymbolId", .{});
+                return giveUp(self, "object-super arguments alias has references but no parameter SymbolId", .{});
             try self.addSyntheticRefInScope(work.node, arguments_symbol, scope, .{ .read = true });
         }
         var it = ast_walk.children(self.ast, node);
@@ -1093,11 +1094,11 @@ pub fn leaveMethod(self: *Transformer, saved: Saved) void {
 /// `Object.getPrototypeOf(<home>)` — 호출 시점의 home object 프로토타입.
 pub fn buildHomeProto(self: *Transformer, home: ObjectSuperHomeIdentity, span: Span) Transformer.Error!NodeIndex {
     const builtin = @import("object_builtin_reference.zig");
-    const context = builtin.captureHome(self, home) catch |err| return builtin.productionFailure(err);
+    const context = builtin.captureHome(self, home) catch |err| return builtin.productionFailure(self, err);
     const object_ref = if (self.spread_intrinsics_isolated) blk: {
         self.spread_props_used = true;
         break :blk try es_helpers.makeRuntimeHelperRef(self, "__spreadProps");
-    } else builtin.makeReference(self, context) catch |err| return builtin.productionFailure(err);
+    } else builtin.makeReference(self, context) catch |err| return builtin.productionFailure(self, err);
     const get_proto = try es_helpers.makePropertyName(self, "getPrototypeOf");
     const callee = try es_helpers.makeStaticMember(self, object_ref, get_proto, span);
     const home_ref = try es_helpers.makeTempVarRef(self, home.span, home.span);

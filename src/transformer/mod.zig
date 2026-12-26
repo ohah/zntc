@@ -214,3 +214,7 @@ test {
 test {
     _ = @import("private_field_primordial_test.zig");
 }
+
+test {
+    _ = @import("failure.zig");
+}

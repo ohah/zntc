@@ -2,6 +2,7 @@
 //! Records live only for this Transformer invocation; no identity is inferred
 //! from a generated spelling or reconstructed after the declaration moves.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -36,37 +37,37 @@ pub fn record(self: anytype, source_owner: NodeIndex, source_scope: ScopeId, dec
     if (!self.semantic_edit_enabled) return;
     const source_origin: NodeIndex = @fromBackingInt(self.scope_owner_origins.get(@backingInt(source_owner)) orelse @backingInt(source_owner));
     if (self.scope_owner_map.get(@backingInt(source_origin)) != @as(?u32, @backingInt(source_scope)))
-        @panic("stable for-of declaration lost its actual source owner");
+        return giveUp(self, "stable for-of declaration lost its actual source owner", .{});
     const owner = self.ast.getNode(source_origin);
-    if (owner.tag != .for_of_statement) @panic("stable for-of declaration has a foreign source role");
+    if (owner.tag != .for_of_statement) return giveUp(self, "stable for-of declaration has a foreign source role", .{});
     const node = self.ast.getNode(declaration);
     if (node.tag != .variable_declaration or self.ast.variableDeclarationKind(node) != .@"var")
-        @panic("stable for-of producer did not create a var declaration");
+        return giveUp(self, "stable for-of producer did not create a var declaration", .{});
     const start = self.ast.extra_data.items[node.data.extra + 1];
     const count = self.ast.extra_data.items[node.data.extra + 2];
-    if (roles.len != count or count == 0) @panic("stable for-of declaration roles disagree with its actual bindings");
+    if (roles.len != count or count == 0) return giveUp(self, "stable for-of declaration roles disagree with its actual bindings", .{});
     const editor = &self.semantic_editor.?;
     for (0..count) |i| {
         const declarator: NodeIndex = @fromBackingInt(self.ast.extra_data.items[start + i]);
         const item = self.ast.getNode(declarator);
-        if (item.tag != .variable_declarator) @panic("stable for-of producer has an invalid declarator");
+        if (item.tag != .variable_declarator) return giveUp(self, "stable for-of producer has an invalid declarator", .{});
         const binding: NodeIndex = @fromBackingInt(self.ast.extra_data.items[item.data.extra]);
         const payload = self.ast.getNode(binding);
-        const id = self.getSymbolIdAt(binding) orelse @panic("stable for-of binding has no exact SID");
+        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "stable for-of binding has no exact SID", .{});
         if (payload.tag != .binding_identifier or id >= editor.symbols.items.len or
             @backingInt(binding) >= editor.symbol_ids.items.len or editor.symbol_ids.items[@backingInt(binding)] != id)
-            @panic("stable for-of declaration changed its actual binding identity");
+            return giveUp(self, "stable for-of declaration changed its actual binding identity", .{});
         if (roles[i] == .loop_value) {
             const source_left = self.ast.getNode(owner.data.ternary.a);
             if (source_left.tag != .variable_declaration or self.ast.variableDeclarationKind(source_left) != .@"var" or
                 self.ast.extra_data.items[source_left.data.extra + 2] != 1)
-                @panic("loop value birth has no source var header");
+                return giveUp(self, "loop value birth has no source var header", .{});
             const source_item = self.ast.getNode(@fromBackingInt(self.ast.extra_data.items[self.ast.extra_data.items[source_left.data.extra + 1]]));
             if (source_item.tag != .variable_declarator or self.ast.extra_data.items[source_item.data.extra] != @backingInt(binding))
-                @panic("loop value birth changed the actual source binding");
+                return giveUp(self, "loop value birth changed the actual source binding", .{});
         }
         const symbol = editor.symbols.items[id];
-        if (!acceptableStorageKind(roles[i], symbol.kind)) @panic("stable for-of producer has a non-var storage role");
+        if (!acceptableStorageKind(roles[i], symbol.kind)) return giveUp(self, "stable for-of producer has a non-var storage role", .{});
         const known: Birth = .{
             .source_owner = source_origin,
             .source_scope = source_scope,
@@ -81,7 +82,7 @@ pub fn record(self: anytype, source_owner: NodeIndex, source_scope: ScopeId, dec
             .count = count,
         };
         const slot = try self.loop_declaration_births.getOrPut(self.allocator, @backingInt(binding));
-        if (slot.found_existing) @panic("stable for-of binding was born twice");
+        if (slot.found_existing) return giveUp(self, "stable for-of binding was born twice", .{});
         slot.value_ptr.* = known;
     }
 }

@@ -12,6 +12,7 @@
 //! - oxc: crates/oxc_transformer/src/es2017/
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const es_helpers = @import("es_helpers.zig");
@@ -73,7 +74,7 @@ pub fn ES2017(comptime Transformer: type) type {
         /// node was overwritten by the analyzer's catch-body scope.
         fn moveAsyncGeneratorBodyScopes(self: *Transformer, body: NodeIndex, source: ScopeId, inner: ScopeId) Transformer.Error!void {
             if (!self.semantic_edit_enabled) return;
-            const editor = if (self.semantic_editor) |*e| e else std.debug.panic("missing semantic editor for async generator body", .{});
+            const editor = if (self.semantic_editor) |*e| e else return giveUp(self, "missing semantic editor for async generator body", .{});
             var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer seen.deinit(self.allocator);
             var frontier: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -92,13 +93,13 @@ pub fn ES2017(comptime Transformer: type) type {
                 // moved into its storage; renamed copies must already see it.
                 const body_reference = editor.referenceForNode(idx) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    std.debug.panic("invalid async generator body reference: {s}", .{@errorName(err)});
+                    return giveUp(self, "invalid async generator body reference: {s}", .{@errorName(err)});
                 };
                 if (body_reference) |ref| {
                     if (!ref.flags.declare and ref.scope_id == source) {
                         editor.moveReference(idx, inner, ref.stmt_idx, ref.scope_stmt_idx) catch |err| {
                             if (err == error.OutOfMemory) return error.OutOfMemory;
-                            std.debug.panic("invalid async generator body reference placement: {s}", .{@errorName(err)});
+                            return giveUp(self, "invalid async generator body reference placement: {s}", .{@errorName(err)});
                         };
                         if (self.tracked_runtime_helper_ref_index.get(raw)) |index|
                             self.tracked_runtime_helper_refs.items[index].scope = inner;
@@ -108,7 +109,7 @@ pub fn ES2017(comptime Transformer: type) type {
                     editor.scope_owner_map.get(raw) orelse self.scope_owner_map.get(raw);
                 if (owner) |scope_raw| {
                     if (scope_raw != @backingInt(source)) {
-                        if (scope_raw >= editor.scopes.items.len) std.debug.panic("invalid async generator body scope", .{});
+                        if (scope_raw >= editor.scopes.items.len) return giveUp(self, "invalid async generator body scope", .{});
                         var cursor: ScopeId = @fromBackingInt(@intCast(scope_raw));
                         var steps: usize = 0;
                         while (!cursor.isNone() and cursor != source and steps < editor.scopes.items.len) : (steps += 1) {
@@ -148,7 +149,7 @@ pub fn ES2017(comptime Transformer: type) type {
             while (roots.next()) |raw| {
                 editor.reparentScope(@fromBackingInt(@intCast(raw.*)), inner) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    std.debug.panic("invalid async generator body scope frontier: {s}", .{@errorName(err)});
+                    return giveUp(self, "invalid async generator body scope frontier: {s}", .{@errorName(err)});
                 };
             }
         }
@@ -519,7 +520,7 @@ pub fn ES2017(comptime Transformer: type) type {
                 const reference = try self.makeSyntheticRefForSymbol(id, state_parent_scope, .{ .read = true });
                 arguments_plan.recordParameterReference(self, reference, id, native_owner, state_parent_scope) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => @panic("async generator source arguments reference lost its exact parameter engine"),
+                    else => return giveUp(self, "async generator source arguments reference lost its exact parameter engine", .{}),
                 };
                 break :blk reference;
             } else (if (native_params_retained) null else try self.makeLoweredArityArgumentsRef(own_arguments, span)) orelse try es_helpers.makeGlobalRef(self, "arguments");
@@ -562,7 +563,7 @@ pub fn ES2017(comptime Transformer: type) type {
             try self.remapCopiedScopeOwner(params_idx, outer_params_node);
             if (parameter_handoff) arguments_plan.recordParameterHandoff(self, args_ref, outer_params_node, state_parent_scope) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.debug.panic("native parameter handoff creation failed: {s}", .{@errorName(err)}),
+                else => return giveUp(self, "native parameter handoff creation failed: {s}", .{@errorName(err)}),
             };
             const outer_flags = flags & ~(@as(u32, ast_mod.FunctionFlags.is_async) | @as(u32, ast_mod.FunctionFlags.is_generator));
             const outer_extra = try self.ast.addExtras(&.{

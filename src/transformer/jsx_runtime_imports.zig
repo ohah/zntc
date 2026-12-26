@@ -11,6 +11,7 @@
 //! 충돌을 회피. `jsx_lowering` 의 ref 생성도 같은 marker 를 거친다.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Span = @import("../lexer/token.zig").Span;
@@ -123,7 +124,7 @@ fn emitImportDeclaration(
         if (p.symbol_id) |symbol_id| {
             try self.bindRuntimeHelperImportById(local_node, p.local, symbol_id, anchor);
         } else if (self.semantic_edit_enabled) {
-            std.debug.panic("JSX runtime import is missing its reserved helper SymbolId", .{});
+            return giveUp(self, "JSX runtime import is missing its reserved helper SymbolId", .{});
         } else {
             try self.bindRuntimeHelperImport(local_node, p.local, anchor);
         }

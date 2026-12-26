@@ -1,4 +1,5 @@
 //! Scope birth for generated static syntax that can remain native.
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const Span = @import("../lexer/token.zig").Span;
@@ -20,12 +21,12 @@ pub fn create(self: anytype, parent: ScopeId, body: ast.NodeIndex, span: Span) !
     if (retained) {
         const environment = self.semantic_editor.?.scopes.items[scope.toIndex()];
         if (environment.kind != .class_static_block or !environment.kind.isVarScope() or !environment.is_strict)
-            @panic("generated native static block has no strict var boundary");
+            return giveUp(self, "generated native static block has no strict var boundary", .{});
         if (self.ast.getNode(body).tag != .block_statement or self.outputOwnedScope(body) != null)
-            @panic("generated native static block lost its unowned canonical body");
+            return giveUp(self, "generated native static block lost its unowned canonical body", .{});
         self.semantic_editor.?.putScopeOwner(body, scope) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            @panic("invalid generated scope owner publication");
+            return giveUp(self, "invalid generated scope owner publication", .{});
         };
         try self.transformed_scope_owner_map.put(self.allocator, @backingInt(body), @backingInt(scope));
         try self.scope_owner_origins.put(self.allocator, @backingInt(body), @backingInt(body));

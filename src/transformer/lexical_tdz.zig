@@ -6,6 +6,7 @@
 //! Dynamic eval/with and cross-module namespace publication remain separate
 //! environment contracts; local program admission does not certify them.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const scope_mod = @import("../semantic/scope.zig");
 const helpers = @import("es_helpers.zig");
@@ -342,7 +343,7 @@ pub const Plan = struct {
                 const binding = bindings.get(sid) orelse continue;
                 const role: IterableReference = .{ .symbol = sid, .binding = binding };
                 const entry = try plan.iterable_references.getOrPut(allocator, node_raw);
-                if (entry.found_existing and !std.meta.eql(entry.value_ptr.*, role)) @panic("iterable TDZ reference has conflicting source owners");
+                if (entry.found_existing and !std.meta.eql(entry.value_ptr.*, role)) return giveUp(self, "iterable TDZ reference has conflicting source owners", .{});
                 entry.value_ptr.* = role;
             }
         }
@@ -437,7 +438,7 @@ pub const Plan = struct {
             if (!plan.bodies.contains(header.key_ptr.*)) continue;
             // A destructuring head has no single NamedEvaluation name.
             if (self.ast.getNode(header.value_ptr.*).tag == .binding_identifier) {
-                const sid = self.getSymbolIdAt(header.value_ptr.*) orelse @panic("TDZ first header binding lost identity");
+                const sid = self.getSymbolIdAt(header.value_ptr.*) orelse return giveUp(self, "TDZ first header binding lost identity", .{});
                 try inferred_names.put(allocator, sid, {});
             }
         }
@@ -555,7 +556,7 @@ pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex
         return try self.ast.addNode(.{ .tag = .sequence_expression, .span = node.span, .data = .{ .list = try self.ast.addNodeList(&.{ value, failure }) } });
     }
     if (!plan.writes.contains(@backingInt(source_target))) return null;
-    const sid = self.getSymbolIdAt(source_target) orelse @panic("pattern PutValue lost its original source SymbolId");
+    const sid = self.getSymbolIdAt(source_target) orelse return giveUp(self, "pattern PutValue lost its original source SymbolId", .{});
     const cell = plan.cells.get(sid) orelse return null;
     if (!cell.demand or cell.written) return null;
     const use_scope = own_scope orelse try self.sourceWriteUseScope(source_target, sid);
@@ -991,7 +992,7 @@ pub fn appendBodyBindings(self: anytype, source_body: NodeIndex, output: *std.Ar
     for (body_cells.items) |sid| {
         const cell = plan.cells.get(sid).?;
         if (self.getSymbolIdAt(cell.binding) != sid)
-            @panic("lexical TDZ entry lost its source binding identity");
+            return giveUp(self, "lexical TDZ entry lost its source binding identity", .{});
         try output.append(self.allocator, cell.binding);
     }
 }
@@ -1025,7 +1026,7 @@ pub fn prependState(self: anytype, source_body: NodeIndex, statements: ast.NodeL
     const plan = self.lexical_tdz_plan orelse return statements;
     if (!plan.bodies.contains(@backingInt(plan.sourceOf(source_body)))) return statements;
     if (wrapper.isNone() or execution_scope.isNone())
-        @panic("selected lexical TDZ state entry has no actual output owner");
+        return giveUp(self, "selected lexical TDZ state entry has no actual output owner", .{});
     return prependImpl(self, source_body, statements, entries, wrapper, execution_scope);
 }
 
@@ -1050,22 +1051,22 @@ fn prependImpl(self: anytype, source_body: NodeIndex, statements: ast.NodeList, 
     for (cells) |sid| {
         const cell = plan.cells.get(sid).?;
         if (self.getSymbolIdAt(cell.binding) != sid)
-            @panic("lexical TDZ reset changed its exact source SymbolId");
+            return giveUp(self, "lexical TDZ reset changed its exact source SymbolId", .{});
         const binding_node = self.ast.getNode(cell.binding);
         var name = if (self.tableRenameOf(cell.binding)) |selected| try self.ast.addString(selected) else binding_node.data.string_ref;
         var reference_scope = cell.scope;
         if (!wrapper.isNone()) {
             if (wrapper != self.generator_state_machine_scope or execution_scope.isNone())
-                @panic("lexical TDZ reset has no actual state execution owner");
+                return giveUp(self, "lexical TDZ reset has no actual state execution owner", .{});
             var matches: usize = 0;
             for (entries) |storage| {
                 if (storage.binding != cell.binding) continue;
                 if (storage.symbol != sid or storage.wrapper_scope != wrapper)
-                    @panic("lexical TDZ state storage receipt changed its source or owner");
+                    return giveUp(self, "lexical TDZ state storage receipt changed its source or owner", .{});
                 matches += 1;
                 name = storage.span;
             }
-            if (matches != 1) @panic("lexical TDZ reset requires one exact state storage receipt");
+            if (matches != 1) return giveUp(self, "lexical TDZ reset requires one exact state storage receipt", .{});
             reference_scope = execution_scope;
         }
         const anchor = @import("../lexer/token.zig").Span{ .start = self.ast.getNode(source_body).span.start, .end = self.ast.getNode(source_body).span.start };
@@ -1137,9 +1138,9 @@ pub fn entryInitialization(self: anytype, source_header: NodeIndex, value: NodeI
     defer expressions.deinit(self.allocator);
     const span = self.ast.getNode(source_header).span;
     for (cells.items) |sid| {
-        const cell = plan.cells.get(sid) orelse @panic("header cell receipt missing");
+        const cell = plan.cells.get(sid) orelse return giveUp(self, "header cell receipt missing", .{});
         if (cell.body != source_header or self.getSymbolIdAt(cell.binding) != sid)
-            @panic("header entry changed its source binding identity");
+            return giveUp(self, "header entry changed its source binding identity", .{});
         const original = self.ast.getNode(cell.binding);
         const name = if (self.tableRenameOf(cell.binding)) |selected|
             try self.ast.addString(selected)
@@ -1178,14 +1179,14 @@ pub fn headerDeclaration(self: anytype, source: NodeIndex, visited: NodeIndex) !
     const plan = self.lexical_tdz_plan orelse return visited;
     if (!plan.bodies.contains(@backingInt(source))) return visited;
     const declaration = self.ast.getNode(visited);
-    if (declaration.tag != .variable_declaration) @panic("TDZ header lost declaration");
+    if (declaration.tag != .variable_declaration) return giveUp(self, "TDZ header lost declaration", .{});
     const start = self.readU32(declaration.data.extra, 1);
     const len = self.readU32(declaration.data.extra, 2);
-    if (len == 0) @panic("TDZ header lost first declarator");
+    if (len == 0) return giveUp(self, "TDZ header lost first declarator", .{});
     const first = self.ast.getNode(self.ast.readExtraNode(start, 0));
-    if (first.tag != .variable_declarator) @panic("TDZ header lost simple initializer");
+    if (first.tag != .variable_declarator) return giveUp(self, "TDZ header lost simple initializer", .{});
     const initializer = self.ast.readExtraNode(first.data.extra, 2);
-    if (initializer.isNone()) @panic("lowered lexical header has no initialization");
+    if (initializer.isNone()) return giveUp(self, "lowered lexical header has no initialization", .{});
     const replaced = try self.addExtraNode(.variable_declarator, first.span, &.{
         self.readU32(first.data.extra, 0),                               self.readU32(first.data.extra, 1),
         @backingInt(try entryInitialization(self, source, initializer)),
@@ -1284,34 +1285,34 @@ pub fn recordIterationDeclaration(self: anytype, loop_node: NodeIndex, body_scop
     const selected = plan.bodies.get(@backingInt(source_for)) orelse return;
     if (selected.items.len == 0) return;
     if (source_for.isNone() or @backingInt(source_for) >= self.parser_node_count or body_scope.isNone() or body_scope.toIndex() >= scopes.len)
-        @panic("iteration TDZ declaration has no actual source or body scope");
+        return giveUp(self, "iteration TDZ declaration has no actual source or body scope", .{});
     const loop = self.ast.getNode(source_for);
     if (loop.tag != .for_in_statement and loop.tag != .for_of_statement and loop.tag != .for_await_of_statement)
-        @panic("iteration TDZ declaration changed its source loop role");
+        return giveUp(self, "iteration TDZ declaration changed its source loop role", .{});
     const node = self.ast.getNode(declaration);
-    if (node.tag != .variable_declaration) @panic("iteration TDZ declaration has no physical variable declaration");
+    if (node.tag != .variable_declaration) return giveUp(self, "iteration TDZ declaration has no physical variable declaration", .{});
     var present: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const allocator = plan.arena.allocator();
     const start = self.readU32(node.data.extra, 1);
     const count = self.readU32(node.data.extra, 2);
     for (0..count) |index| {
         const item = self.ast.getNode(self.ast.readExtraNode(start, @intCast(index)));
-        if (item.tag != .variable_declarator) @panic("iteration TDZ declaration lost its declarator");
+        if (item.tag != .variable_declarator) return giveUp(self, "iteration TDZ declaration lost its declarator", .{});
         const pattern = self.ast.readExtraNode(item.data.extra, 0);
         var leaves = try @import("../parser/ast_walk.zig").bindingIdentifiers(allocator, self.ast, pattern, .{});
         defer leaves.deinit();
         while (try leaves.next()) |leaf| {
-            const sid = self.getSymbolIdAt(leaf) orelse @panic("iteration TDZ physical binding lost identity");
+            const sid = self.getSymbolIdAt(leaf) orelse return giveUp(self, "iteration TDZ physical binding lost identity", .{});
             try present.put(allocator, sid, {});
         }
     }
     for (selected.items) |sid| {
-        const cell = plan.cells.get(sid) orelse @panic("iteration TDZ source cell disappeared");
+        const cell = plan.cells.get(sid) orelse return giveUp(self, "iteration TDZ source cell disappeared", .{});
         if (cell.body != source_for or self.getSymbolIdAt(cell.binding) != sid or !present.contains(sid))
-            @panic("iteration TDZ physical declaration changed its exact source cell");
+            return giveUp(self, "iteration TDZ physical declaration changed its exact source cell", .{});
     }
     const entry = try plan.iteration_declarations.getOrPut(allocator, @backingInt(declaration));
-    if (entry.found_existing) @panic("iteration TDZ physical declaration was published twice");
+    if (entry.found_existing) return giveUp(self, "iteration TDZ physical declaration was published twice", .{});
     entry.value_ptr.* = .{ .source_for = source_for, .body_scope = body_scope };
 }
 
@@ -1335,18 +1336,18 @@ pub fn iterationInitialization(self: anytype, declaration: NodeIndex, ready_root
         ready_root.isNone() or self.ast.getNode(ready_root).tag != .block_statement or
         self.outputOwnedScope(ready_root) != ready_scope or
         scopes[ready_scope.toIndex()].kind != .block or out.items.len != 1)
-        @panic("iteration TDZ initialization changed its actual ready frontier");
+        return giveUp(self, "iteration TDZ initialization changed its actual ready frontier", .{});
     // The declaration adapter owns one region block; the binding plan owns
     // its direct child. No function/header frontier may be crossed here.
     const region = scopes[ready_scope.toIndex()].parent;
     if (region.isNone() or region.toIndex() >= scopes.len or
         scopes[region.toIndex()].kind != .block or scopes[region.toIndex()].parent != receipt.body_scope)
-        @panic("iteration TDZ initialization lost its declaration region");
-    const cells = plan.bodies.get(@backingInt(receipt.source_for)) orelse @panic("iteration TDZ initialization lost its source cells");
+        return giveUp(self, "iteration TDZ initialization lost its declaration region", .{});
+    const cells = plan.bodies.get(@backingInt(receipt.source_for)) orelse return giveUp(self, "iteration TDZ initialization lost its source cells", .{});
     const span = self.ast.getNode(declaration).span;
     for (cells.items) |sid| {
         const cell = plan.cells.get(sid).?;
-        if (self.getSymbolIdAt(cell.binding) != sid) @panic("iteration TDZ reset changed source identity");
+        if (self.getSymbolIdAt(cell.binding) != sid) return giveUp(self, "iteration TDZ reset changed source identity", .{});
         const binding = self.ast.getNode(cell.binding);
         const name = if (self.tableRenameOf(cell.binding)) |selected| try self.ast.addString(selected) else binding.data.string_ref;
         const target = try self.makeIdentifierRefWithSymbolAt(name, span, cell.binding);
@@ -1362,7 +1363,7 @@ pub fn headerInitializerForBinding(self: anytype, binding: NodeIndex, value: Nod
     const plan = self.lexical_tdz_plan orelse return value;
     const header = plan.header_by_first_binding.get(@backingInt(binding)) orelse return value;
     if (plan.header_first_bindings.get(@backingInt(header)) != binding)
-        @panic("TDZ header first-binding receipt changed");
+        return giveUp(self, "TDZ header first-binding receipt changed", .{});
     return entryInitialization(self, header, value);
 }
 
@@ -1465,7 +1466,7 @@ test "legacy lexical TDZ switch entry preserves discriminant case search and ski
 
 fn consumeIterableReference(self: anytype, source: NodeIndex, role: IterableReference) !void {
     if (self.getSymbolIdAt(role.binding) != role.symbol or self.getSymbolIdAt(source) != role.symbol)
-        @panic("iterable TDZ use changed its exact source binding identity");
+        return giveUp(self, "iterable TDZ use changed its exact source binding identity", .{});
     // This source GetValue/PutValue cannot reach an iteration cell. Consume
     // that exact source edge; the replacement helper retains its own identity.
     try self.removeSemanticReference(source);
@@ -1629,7 +1630,7 @@ pub fn ordinaryCatch(self: anytype, source: NodeIndex, node: ast.Node) !?NodeInd
     const clause = @backingInt(plan.sourceOf(source));
     const pattern = plan.catch_patterns.get(clause) orelse return null;
     if (!plan.bodies.contains(clause)) return null;
-    if (pattern != node.data.binary.left) @panic("catch TDZ pattern changed its source receipt");
+    if (pattern != node.data.binary.left) return giveUp(self, "catch TDZ pattern changed its source receipt", .{});
     return try @import("lexical_tdz_catch.zig").lower(self, source, node);
 }
 

@@ -31,6 +31,7 @@
 //! - `keyframes` / `Global` / `injectGlobal`
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const define_mod = @import("define.zig");
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
@@ -386,13 +387,13 @@ fn ensureCssPropAlias(self: *Transformer) Error!NodeIndex {
     const program_span = self.ast.getNode(program_idx).span;
     const anchor: Span = .{ .start = program_span.start, .end = program_span.start };
     const imported_source = self.plugins.emotion.css_import_source_node orelse
-        @panic("Emotion css alias has no exact source-module node");
+        return giveUp(self, "Emotion css alias has no exact source-module node", .{});
     // The original import can remain live under verbatimModuleSyntax. Its
     // source literal has a different statement owner from this new import.
     const alias_source = try self.ast.addNode(self.ast.getNode(imported_source));
     if (self.semantic_edit_enabled) {
         const symbol = try self.declareSyntheticInScope(binding, anchor, .import_binding, self.programScope()) orelse
-            @panic("Emotion css alias has no exact SymbolId");
+            return giveUp(self, "Emotion css alias has no exact SymbolId", .{});
         if (output_name.late)
             es_helpers.markStandaloneLateSyntheticSymbol(self, symbol, .runtime_helper_import);
     }
@@ -425,7 +426,7 @@ fn ensureCssPropAlias(self: *Transformer) Error!NodeIndex {
 fn wrapCssPropInCssCall(self: *Transformer, value_idx: NodeIndex, label: []const u8) Error!NodeIndex {
     _ = self.plugins.emotion.css_binding orelse return value_idx;
     const css_binding_node = self.plugins.emotion.css_binding_node orelse
-        @panic("Emotion css binding name has no exact import-local NodeIndex");
+        return giveUp(self, "Emotion css binding name has no exact import-local NodeIndex", .{});
     const value_node = self.ast.getNode(value_idx);
 
     // A same-named nested binding would capture a direct generated call. In
@@ -436,7 +437,7 @@ fn wrapCssPropInCssCall(self: *Transformer, value_idx: NodeIndex, label: []const
     else
         css_binding_node;
     const callee_symbol_id = self.getSymbolIdAt(callee_binding) orelse if (self.semantic_edit_enabled)
-        @panic("Emotion css call target has no exact SymbolId")
+        return giveUp(self, "Emotion css call target has no exact SymbolId", .{})
     else
         0;
     const callee = try es_helpers.identifierRefNode(

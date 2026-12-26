@@ -41,6 +41,7 @@
 //! - oxc: 미구현 (TLA 는 ES2022 이상 타겟에서만 사용한다는 전제).
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 
 /// #4598: TLA IIFE 의 promise 를 담는 변수명. emitter 가 `return <이 이름>;` 으로 돌려준다.
 pub const TLA_PROMISE_VAR = "__zntc_tla";
@@ -597,12 +598,12 @@ fn moveWrappedReferenceScopes(comptime Transformer: type, self: *Transformer, bo
         const editor = &self.semantic_editor.?;
         const reference = editor.referenceForNode(work.node) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("TLA body reference lookup failed: {s}", .{@errorName(err)});
+            return giveUp(self, "TLA body reference lookup failed: {s}", .{@errorName(err)});
         };
         if (reference) |row| {
             if (row.scope_id != output_scope) editor.moveReference(work.node, output_scope, row.stmt_idx, row.scope_stmt_idx) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                std.debug.panic("TLA body reference scope handoff failed: {s}", .{@errorName(err)});
+                return giveUp(self, "TLA body reference scope handoff failed: {s}", .{@errorName(err)});
             };
         }
         var children = ast_walk.children(self.ast, self.ast.getNode(work.node));

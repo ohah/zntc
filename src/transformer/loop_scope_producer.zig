@@ -1,5 +1,6 @@
 //! Real loop output owners and exact relocation of their input expressions.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const NodeIndex = ast.NodeIndex;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -25,12 +26,12 @@ pub fn moveExpression(self: anytype, root: NodeIndex, source: ScopeId, target: S
         const editor = &self.semantic_editor.?;
         const reference = editor.referenceForNode(node) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("generated loop iterable lost source reference: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "generated loop iterable lost source reference: {s}", .{@errorName(err)}),
         };
         if (reference) |ref| {
             if (ref.scope_id == source) editor.moveReference(node, target, ref.stmt_idx, ref.scope_stmt_idx) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.debug.panic("generated loop iterable cannot move exact reference: {s}", .{@errorName(err)}),
+                else => return giveUp(self, "generated loop iterable cannot move exact reference: {s}", .{@errorName(err)}),
             };
         }
     }

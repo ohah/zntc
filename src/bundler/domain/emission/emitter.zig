@@ -3033,7 +3033,22 @@ pub fn emitModuleWithHolderReservations(
     }
     // jsxDEV source info 계산용 line offsets
     transformer.line_offsets = module.line_offsets;
-    const root = try transformer.transform();
+    const root = transformer.transform() catch |err| {
+        const failure = transformer.failure orelse return err;
+        const l = @constCast(linker orelse return err);
+        const message = try failure.message(l.allocator);
+        l.diagnostics_mutex.lock();
+        defer l.diagnostics_mutex.unlock();
+        try l.fatal_diagnostics.append(l.allocator, .{
+            .code = .parse_error,
+            .severity = .@"error",
+            .message = message,
+            .file_path = module.path,
+            .span = failure.span orelse .{ .start = 0, .end = 0 },
+            .step = .emit,
+        });
+        return null;
+    };
     if (transformer.unsupported_class_heritage_eval_span != null) {
         if (linker) |l| for (l.graph.diagnostics.items) |diagnostic| {
             if (diagnostic.code == .class_heritage_eval and diagnostic.severity == .@"error" and std.mem.eql(u8, diagnostic.file_path, module.path)) return null;

@@ -2,14 +2,15 @@
 //! Native simple catch parameters supply fresh mutable environments without
 //! extracting the source body across a function/control-flow boundary.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const NodeIndex = ast.NodeIndex;
 const helpers = @import("es_helpers.zig");
 const blocks = @import("loop_scope_producer.zig");
 
 pub fn lower(self: anytype, source: NodeIndex, node: ast.Node) !NodeIndex {
-    const source_scope = self.outputOwnedScope(source) orelse @panic("catch pattern has no source owner");
-    if (source_scope != self.current_scope) @panic("catch pattern changed its source execution owner");
+    const source_scope = self.outputOwnedScope(source) orelse return giveUp(self, "catch pattern has no source owner", .{});
+    if (source_scope != self.current_scope) return giveUp(self, "catch pattern changed its source execution owner", .{});
     const saved_scope = self.current_scope;
     defer self.current_scope = saved_scope;
     const pattern = node.data.binary.left;
@@ -19,7 +20,7 @@ pub fn lower(self: anytype, source: NodeIndex, node: ast.Node) !NodeIndex {
     const temp_span = try self.ast.addString(temp_name);
     const temp_binding = try helpers.makeExactSyntheticBindingFromSpan(self, temp_span);
     _ = (try self.declareSyntheticInScope(temp_binding, node.span, .catch_binding, source_scope)) orelse
-        @panic("catch value parameter has no compiler-owned SymbolId");
+        return giveUp(self, "catch value parameter has no compiler-owned SymbolId", .{});
 
     const outer_body = try blocks.createBlock(self, source_scope, node.span);
     var innermost = outer_body;
@@ -27,10 +28,10 @@ pub fn lower(self: anytype, source: NodeIndex, node: ast.Node) !NodeIndex {
     defer bindings.deinit();
     while (try bindings.next()) |binding| {
         if (self.ast.getNode(binding).tag != .binding_identifier) continue;
-        const sid = self.getSymbolIdAt(binding) orelse @panic("catch pattern leaf has no source SymbolId");
+        const sid = self.getSymbolIdAt(binding) orelse return giveUp(self, "catch pattern leaf has no source SymbolId", .{});
         const symbol = self.semantic_editor.?.symbols.items[sid];
         if (symbol.kind != .catch_binding or symbol.scope_id != source_scope)
-            @panic("catch pattern leaf changed its source declaration owner");
+            return giveUp(self, "catch pattern leaf changed its source declaration owner", .{});
         const binding_node = self.ast.getNode(binding);
         const name = if (self.tableRenameOf(binding)) |selected|
             try self.ast.addString(selected)

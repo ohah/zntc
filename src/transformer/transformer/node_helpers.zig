@@ -1,4 +1,6 @@
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
+const lost = @import("../failure.zig").lost;
 const ast_mod = @import("../../parser/ast.zig");
 const token_mod = @import("../../lexer/token.zig");
 const es_helpers = @import("../es_helpers.zig");
@@ -12,13 +14,13 @@ const Node = ast_mod.Node;
 const Tag = Node.Tag;
 const NodeIndex = ast_mod.NodeIndex;
 const Span = token_mod.Span;
-const Error = std.mem.Allocator.Error;
+const Error = @import("../failure.zig").Error;
 
 fn reanchorCopiedBinding(self: anytype, source: NodeIndex, node: NodeIndex, raw_symbol_id: u32) Error!void {
     if (self.semantic_editor) |*editor| {
         editor.attachCopiedBinding(source, node, @fromBackingInt(@intCast(raw_symbol_id))) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("copied binding lost exact declaration identity: {s}", .{@errorName(err)});
+            return giveUp(self, "copied binding lost exact declaration identity: {s}", .{@errorName(err)});
         };
     }
 }
@@ -67,7 +69,7 @@ pub fn tryRenameIdentifierLike(
     if (tag == .identifier_reference or tag == .assignment_target_identifier) {
         _ = self.replaceUserReferenceWithCopy(idx, new_idx) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("renamed reference lost semantic evidence: {s}", .{@errorName(err)});
+            return giveUp(self, "renamed reference lost semantic evidence: {s}", .{@errorName(err)});
         };
     }
     return new_idx;
@@ -245,7 +247,7 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
     // 심볼 번호 순서로 이름을 매겨 결정적으로 만든다.
     for (symbols, 0..) |sym, i| {
         const annex_role = @import("../../semantic/annex_b_function.zig").forSymbol(symbols, @fromBackingInt(@as(u32, @intCast(i)))) catch
-            std.debug.panic("invalid native Annex B name allocation role", .{});
+            return giveUp(self, "invalid native Annex B name allocation role", .{});
         if (annex_role) |role| if (role.state == .native) {
             // Source syntax still performs V=L. Only a previously allocated
             // exact V alias may change this group's spelling; L never receives
@@ -360,13 +362,13 @@ fn recordReferenceOrigin(self: anytype, source: NodeIndex, clone: NodeIndex) Err
     if (self.capture_ref_by_origin.contains(key)) return;
     if (self.reference_origin_map.get(key)) |existing| {
         if (existing == key and @import("../static_class_capture.zig").validOwnReferenceOrigin(self, clone)) return;
-        if (existing != origin) std.debug.panic("reference clone has conflicting origins", .{});
+        if (existing != origin) return giveUp(self, "reference clone has conflicting origins", .{});
         return;
     }
     try self.reference_origin_map.put(self.allocator, key, origin);
     if (tracked_helper) |tracked_index| {
         if (tracked_index >= self.tracked_runtime_helper_refs.items.len)
-            std.debug.panic("runtime helper clone lost its exact source record", .{});
+            return giveUp(self, "runtime helper clone lost its exact source record", .{});
         const symbol_id = self.tracked_runtime_helper_refs.items[tracked_index].symbol_id;
         try self.markRuntimeHelperRef(clone);
         try self.trackRuntimeHelperRefWithId(clone, @fromBackingInt(@intCast(symbol_id)));
@@ -386,7 +388,7 @@ fn copyExpressionScopeProvenance(self: anytype, src_idx: NodeIndex, dst_idx: Nod
         self.node_scope_provenance_changed = true;
         if (self.semantic_editor) |*editor| editor.copyNodeScopeProvenance(src_idx, dst_idx) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("copied expression lost its exact scope provenance", .{});
+            return giveUp(self, "copied expression lost its exact scope provenance", .{});
         };
     }
 }
@@ -395,12 +397,12 @@ fn copyDeferredGeneratorForInReference(self: anytype, src_raw: u32, dst_idx: Nod
     if (src_raw == @backingInt(dst_idx)) return;
     const owner = self.deferred_generator_for_in_body_ref_scopes.get(src_raw) orelse return;
     const symbol_id = self.exact_output_ref_symbol_ids.get(src_raw) orelse
-        std.debug.panic("deferred generator for-in reference lost its exact SymbolId before copy", .{});
+        return giveUp(self, "deferred generator for-in reference lost its exact SymbolId before copy", .{});
     try self.trackExactOutputReference(dst_idx, symbol_id);
     const dst_raw = @backingInt(dst_idx);
     if (self.deferred_generator_for_in_body_ref_scopes.get(dst_raw)) |existing| {
         if (existing != owner)
-            std.debug.panic("copied generator for-in reference changed its deferred owner", .{});
+            return giveUp(self, "copied generator for-in reference changed its deferred owner", .{});
     } else {
         try self.deferred_generator_for_in_body_ref_scopes.put(self.allocator, dst_raw, owner);
     }
@@ -449,11 +451,11 @@ pub fn propagateSymbolId(self: anytype, old_idx: NodeIndex, new_idx: NodeIndex) 
 
     const class_replacement = @import("../worklet_class_clone.zig").isClassSelfReplacement(self, old_idx, new_idx);
     if (self.plugins.worklet.class_reference_replacements.contains(new_i) and !class_replacement)
-        @panic("worklet class-self replacement lost its exact creator pair");
+        return giveUp(self, "worklet class-self replacement lost its exact creator pair", .{});
     if (!class_replacement) if (self.exact_output_ref_scope_ids.get(old_i)) |planned_scope| {
         if (self.exact_output_ref_scope_ids.get(new_i)) |existing_scope| {
             if (existing_scope != planned_scope)
-                std.debug.panic("copied generated reference changed its producer-selected output ScopeId", .{});
+                return giveUp(self, "copied generated reference changed its producer-selected output ScopeId", .{});
         } else {
             try self.exact_output_ref_scope_ids.put(self.allocator, new_i, planned_scope);
         }
@@ -550,7 +552,7 @@ pub fn makeUserRefNamedAtScope(self: anytype, name: []const u8, origin: NodeInde
         if (output_scope) |lookup_scope| if (outputScopeResolvesCurrentClass(self, name, lookup_scope)) {
             const ref = try makeLexicalScopeRefAtScope(self, name, lookup_scope);
             const symbol_id = self.getSymbolIdAt(ref) orelse
-                std.debug.panic("generated class-name read has no output binding", .{});
+                return giveUp(self, "generated class-name read has no output binding", .{});
             try self.trackExactOutputReference(ref, symbol_id);
             return ref;
         };
@@ -594,7 +596,7 @@ pub fn lexicalSymbolIdAtScope(self: anytype, name: []const u8, scope: ScopeId) ?
             switch (scopeSymbolIdByName(self, symbols, cursor, name)) {
                 .none => {},
                 .unique => |symbol_id| return symbol_id,
-                .ambiguous => std.debug.panic("lexical scope has multiple owners for one spelling", .{}),
+                .ambiguous => return lost(self, @as(?u32, null), "lexical scope has multiple owners for one spelling", .{}),
             }
         }
         cursor = scopes[scope_index].parent;
@@ -649,7 +651,7 @@ pub fn makeLexicalScopeRefAtScope(
             if (self.symbol_ids.items.len <= raw_node)
                 try self.symbol_ids.appendNTimes(self.allocator, null, raw_node + 1 - self.symbol_ids.items.len);
             if (self.symbol_ids.items[raw_node]) |existing| {
-                if (existing != symbol_id) std.debug.panic("lexical generated reference changed SymbolId", .{});
+                if (existing != symbol_id) return giveUp(self, "lexical generated reference changed SymbolId", .{});
             } else self.symbol_ids.items[raw_node] = symbol_id;
         }
         return ref;
@@ -676,10 +678,10 @@ pub fn makeCurrentClassRefAtScope(self: anytype, name_span: Span, scope: @import
         // IIFE. Both handles are already known; never select one by spelling.
         const output_id = if (self.options.unsupported.class)
             self.current_class_self_symbol_id orelse
-                std.debug.panic("generated static class-name read has no implementation SymbolId", .{})
+                return giveUp(self, "generated static class-name read has no implementation SymbolId", .{})
         else
             self.getSymbolIdAt(cls) orelse
-                std.debug.panic("generated static class-name read has no declaration SymbolId", .{});
+                return giveUp(self, "generated static class-name read has no declaration SymbolId", .{});
         const ref = try es_helpers.makeIdentifierRefFromSpan(self, name_span);
         try self.addSyntheticRefInScope(ref, @fromBackingInt(@intCast(output_id)), scope, .{ .read = true });
         try self.trackExactOutputReference(ref, output_id);
@@ -707,14 +709,14 @@ pub fn makeCurrentClassRefAtScope(self: anytype, name_span: Span, scope: @import
             if (self.semantic_edit_enabled) {
                 self.addSyntheticRefInScope(ref, @fromBackingInt(@intCast(raw_id)), scope, .{ .read = true }) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    std.debug.panic("generated class-self read lost semantic evidence: {s}", .{@errorName(err)});
+                    return giveUp(self, "generated class-self read lost semantic evidence: {s}", .{@errorName(err)});
                 };
             } else {
                 const slot = @backingInt(ref);
                 if (self.symbol_ids.items.len <= slot)
                     try self.symbol_ids.appendNTimes(self.allocator, null, slot + 1 - self.symbol_ids.items.len);
                 if (self.symbol_ids.items[slot]) |existing| {
-                    if (existing != raw_id) std.debug.panic("generated class-self read has another SymbolId", .{});
+                    if (existing != raw_id) return giveUp(self, "generated class-self read has another SymbolId", .{});
                 } else self.symbol_ids.items[slot] = raw_id;
             }
             return ref;
@@ -724,7 +726,7 @@ pub fn makeCurrentClassRefAtScope(self: anytype, name_span: Span, scope: @import
     if (same) if (self.getSymbolIdAt(cls) != null) {
         self.trackUserReadFromBinding(ref, cls, scope) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("generated class-name read lost semantic evidence: {s}", .{@errorName(err)});
+            return giveUp(self, "generated class-name read lost semantic evidence: {s}", .{@errorName(err)});
         };
     };
     return ref;

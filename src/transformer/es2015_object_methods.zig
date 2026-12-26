@@ -168,7 +168,7 @@ pub fn ES2015ObjectMethods(comptime Transformer: type) type {
                     self.ast.extra_data.items[before.data.extra + ast_mod.MethodExtra.flags] & (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0;
                 const new_m = try lowerObjectMember(self, source_member);
                 if (origins) |batch| {
-                    if (is_accessor and !new_m.isNone()) batch.record(self, source_member, new_m) catch |err| return @import("object_builtin_reference.zig").productionFailure(err);
+                    if (is_accessor and !new_m.isNone()) batch.record(self, source_member, new_m) catch |err| return @import("object_builtin_reference.zig").productionFailure(self, err);
                 }
                 if (!new_m.isNone()) try self.scratch.append(self.allocator, new_m);
             }

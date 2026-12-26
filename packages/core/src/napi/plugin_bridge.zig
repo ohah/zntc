@@ -1020,10 +1020,7 @@ fn NapiPluginAdapter(comptime Self: type) type {
                 var statements: std.ArrayList(zntc_lib.parser.ast.NodeIndex) = .empty;
                 defer statements.deinit(alloc);
                 for (codes) |code_str| {
-                    const parsed = api.parseAndInjectStatements(code_str) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.PluginFailed => return error.PluginFailed,
-                    };
+                    const parsed = try api.parseAndInjectStatements(code_str);
                     statements.appendSlice(alloc, parsed) catch {
                         alloc.free(parsed);
                         return error.OutOfMemory;

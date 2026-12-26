@@ -19,7 +19,7 @@ pub fn dispatchVisitor(self: *Transformer, comptime kind: VisitorHookKind, node_
         const v = p.visitor orelse continue;
         const hook = @field(v, @tagName(kind)) orelse continue;
         const result = hook(p.context, &api, node_idx) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory, error.LoweringFailed => |known| return known,
             error.PluginFailed => continue,
         };
         if (result) |r| return r;
@@ -39,7 +39,7 @@ pub fn dispatchFunctionPlugins(self: *Transformer, result: NodeIndex, func_info:
     for (self.options.plugins) |p| {
         if (p.onFunction) |hook| {
             hook(p.context, &api, func_info) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory, error.LoweringFailed => |known| return known,
                 error.PluginFailed => {},
             };
         }

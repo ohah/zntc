@@ -15,6 +15,7 @@
 //! - oxc: crates/oxc_transformer/src/jsx/
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -479,9 +480,9 @@ pub fn JsxLowering(comptime Transformer: type) type {
                 if (origin.tag != .jsx_identifier or input.tag != .jsx_identifier or origin.jsx_reference != null or
                     !origin.flags.read or origin.flags.write or origin.flags.declare or origin.flags.type_context or origin.flags.value_as_type or
                     !std.meta.eql(input.span, origin.span) or !std.meta.eql(input.data.string_ref, origin.name))
-                    @panic("JSX component conversion lost its exact source lookup");
+                    return giveUp(self, "JSX component conversion lost its exact source lookup", .{});
                 var entry = before;
-                entry.source_external.?.jsx_reference = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, before.source_node) catch @panic("JSX source lookup has no parser owner")) orelse @panic("JSX source lookup has no parser owner");
+                entry.source_external.?.jsx_reference = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, before.source_node) catch return giveUp(self, "JSX source lookup has no parser owner", .{})) orelse return giveUp(self, "JSX source lookup has no parser owner", .{});
                 try self.transformed_node_scope_provenance.put(self.allocator, ref, entry);
                 if (self.semantic_editor) |*editor| try editor.node_scope_provenance.put(self.allocator, ref, entry);
                 self.node_scope_provenance_changed = true;
@@ -846,7 +847,7 @@ pub fn JsxLowering(comptime Transformer: type) type {
             while (j < len) : (j += 1) {
                 const raw_idx = self.ast.extra_data.items[start + j];
                 if (raw_idx >= self.ast.nodes.items.len)
-                    std.debug.panic("JSX children list contains an out-of-range node index", .{});
+                    return giveUp(self, "JSX children list contains an out-of-range node index", .{});
                 const child_idx: NodeIndex = @fromBackingInt(@intCast(raw_idx));
                 const child = self.ast.getNode(child_idx);
                 switch (child.tag) {

@@ -1,5 +1,7 @@
 //! 변환 중 합성 바인딩과 참조를 원래 semantic SymbolId 공간에 추가한다 (#4819).
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
+const lost = @import("../failure.zig").lost;
 const Scanner = @import("../../lexer/scanner.zig").Scanner;
 const Transformer = @import("../transformer.zig").Transformer;
 const ast_mod = @import("../../parser/ast.zig");
@@ -32,14 +34,15 @@ pub const SyntheticBinding = struct {
     symbol_id: ?SymbolId,
 };
 
-fn editError(err: EditorError) Transformer.Error {
+fn editError(self: anytype, err: (EditorError || Transformer.Error)) Transformer.Error {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    std.debug.panic("invalid transform semantic edit: {s}", .{@errorName(err)});
+    if (err == error.LoweringFailed) return error.LoweringFailed;
+    return @import("../failure.zig").giveUp(self, "invalid transform semantic edit: {s}", .{@errorName(err)});
 }
 
 pub fn editorFor(self: *Transformer) Transformer.Error!*SemanticEditor {
     if (self.scopes.len == 0 or self.symbol_ids.items.len == 0)
-        std.debug.panic("missing transform semantic scope", .{});
+        return giveUp(self, "missing transform semantic scope", .{});
     if (self.semantic_editor == null) {
         self.semantic_editor = SemanticEditor.init(
             self.allocator,
@@ -51,11 +54,11 @@ pub fn editorFor(self: *Transformer) Transformer.Error!*SemanticEditor {
             self.references,
             self.symbol_ids.items,
             self.helper_scope_map,
-        ) catch |err| return editError(err);
-        self.semantic_editor.?.importScopeHistory(self.scope_history) catch |err| return editError(err);
-        self.semantic_editor.?.importSourceOwnedRetirements(self.source_owned_retirements) catch |err| return editError(err);
-        self.semantic_editor.?.importNodeScopeProvenance(self.node_scope_provenance) catch |err| return editError(err);
-        self.semantic_editor.?.importNodeScopeProvenance(self.transformed_node_scope_provenance) catch |err| return editError(err);
+        ) catch |err| return editError(self, err);
+        self.semantic_editor.?.importScopeHistory(self.scope_history) catch |err| return editError(self, err);
+        self.semantic_editor.?.importSourceOwnedRetirements(self.source_owned_retirements) catch |err| return editError(self, err);
+        self.semantic_editor.?.importNodeScopeProvenance(self.node_scope_provenance) catch |err| return editError(self, err);
+        self.semantic_editor.?.importNodeScopeProvenance(self.transformed_node_scope_provenance) catch |err| return editError(self, err);
     }
     return &self.semantic_editor.?;
 }
@@ -65,7 +68,7 @@ pub fn editorFor(self: *Transformer) Transformer.Error!*SemanticEditor {
 /// ensures the new function scope participates in the same identity journal.
 pub fn addInjectedFunctionScope(self: *Transformer, parent: ScopeId, owner: NodeIndex) Transformer.Error!ScopeId {
     const editor = try editorFor(self);
-    return editor.addScope(parent, owner, .function, false) catch |err| return editError(err);
+    return editor.addScope(parent, owner, .function, false) catch |err| return editError(self, err);
 }
 
 pub fn selectDroppedStatement(self: *Transformer, statement: NodeIndex) Transformer.Error!void {
@@ -77,10 +80,10 @@ fn setSymbolId(self: *Transformer, node: NodeIndex, id: SymbolId) Transformer.Er
     const index = @backingInt(node);
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
-    if (self.symbol_ids.items[index] != null) std.debug.panic("generated identifier already has a symbol", .{});
+    if (self.symbol_ids.items[index] != null) return giveUp(self, "generated identifier already has a symbol", .{});
     if (self.semantic_editor) |*editor| {
         if (self.ast.getNode(node).tag == .binding_identifier) {
-            editor.attachExistingBinding(node, id) catch |err| return editError(err);
+            editor.attachExistingBinding(node, id) catch |err| return editError(self, err);
             self.symbol_ids.items[index] = @backingInt(id);
             return;
         }
@@ -98,12 +101,12 @@ pub fn bindSyntheticVarRedeclaration(
     lexical_scope: ScopeId,
 ) Transformer.Error!void {
     const editor = try editorFor(self);
-    editor.attachVarRedeclaration(binding, id, lexical_scope) catch |err| return editError(err);
+    editor.attachVarRedeclaration(binding, id, lexical_scope) catch |err| return editError(self, err);
     const index = @backingInt(binding);
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
     if (self.symbol_ids.items[index]) |existing| {
-        if (existing != @backingInt(id)) std.debug.panic("generated var redeclaration changed SymbolId", .{});
+        if (existing != @backingInt(id)) return giveUp(self, "generated var redeclaration changed SymbolId", .{});
     } else {
         self.symbol_ids.items[index] = @backingInt(id);
     }
@@ -121,17 +124,17 @@ fn outputSymbolIdAt(self: *Transformer, editor: *SemanticEditor, node: NodeIndex
 pub fn bindClassSelfStorage(self: *Transformer, source_class: NodeIndex, binding: NodeIndex, storage_scope: ScopeId) Transformer.Error!bool {
     // Bare Transformer callers can intentionally omit semantic analysis.
     if (self.symbol_ids.items.len == 0) {
-        if (self.semantic_edit_enabled) std.debug.panic("class self edit has no semantic input", .{});
+        if (self.semantic_edit_enabled) return giveUp(self, "class self edit has no semantic input", .{});
         return false;
     }
     const raw = @backingInt(source_class);
     if (self.generated_class_self_relocated_to_wrapper.contains(raw)) return false;
     if (self.generated_class_without_source_anchor.contains(raw) and !self.class_self_symbol_map.contains(raw)) {
         if (self.semantic_edit_enabled)
-            std.debug.panic("generated worklet class needs a fresh self scope and SymbolId", .{});
+            return giveUp(self, "generated worklet class needs a fresh self scope and SymbolId", .{});
         return false;
     }
-    const origin = self.scope_owner_origins.get(raw) orelse if (raw < self.parser_node_count) raw else std.debug.panic("generated class has no exact source owner", .{});
+    const origin = self.scope_owner_origins.get(raw) orelse if (raw < self.parser_node_count) raw else return giveUp(self, "generated class has no exact source owner", .{});
     // Transforms such as inferred-name class cloning can assign a distinct
     // class-self entry to the emitted node while retaining the original node
     // as its scope-owner origin. Prefer that exact output-node identity, then
@@ -140,11 +143,11 @@ pub fn bindClassSelfStorage(self: *Transformer, source_class: NodeIndex, binding
         const source_node = self.ast.getNode(@fromBackingInt(@intCast(origin)));
         const source_name = self.ast.extra_data.items[source_node.data.extra + @import("../../parser/ast.zig").ClassExtra.name];
         if (source_name == @backingInt(NodeIndex.none)) return false;
-        std.debug.panic("named source class has no inner self SymbolId", .{});
+        return giveUp(self, "named source class has no inner self SymbolId", .{});
     };
     const inner: SymbolId = @fromBackingInt(@intCast(inner_raw));
     if (self.getSymbolIdAt(binding)) |existing| {
-        if (existing != inner_raw) std.debug.panic("generated class self binding changed SymbolId", .{});
+        if (existing != inner_raw) return giveUp(self, "generated class self binding changed SymbolId", .{});
     }
     if (!self.semantic_edit_enabled) {
         if (self.getSymbolIdAt(binding) == null) try setSymbolId(self, binding, inner);
@@ -155,27 +158,27 @@ pub fn bindClassSelfStorage(self: *Transformer, source_class: NodeIndex, binding
     const class_name = self.ast.readExtraNode(self.ast.getNode(source_class).data.extra, @import("../../parser/ast.zig").ClassExtra.name);
     const move = worklet.prepareClassSelfStorageMove(self, source_class, class_name, inner, storage_scope) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("lowered worklet class storage preflight rejected: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "lowered worklet class storage preflight rejected: {s}", .{@errorName(err)}),
     };
     defer if (move) |known| self.allocator.free(known.origins);
     if (move) |known| {
         // The registered class clone keeps the same source-derived self cell.
         // Move its emitted storage while preserving that cell's birth origin,
         // exactly as the ordinary class-declaration lowering does before here.
-        editor.moveSymbolToScope(inner, storage_scope) catch |err| return editError(err);
+        editor.moveSymbolToScope(inner, storage_scope) catch |err| return editError(self, err);
         worklet.completeClassSelfStorageMove(self, known) catch |err|
-            std.debug.panic("lowered worklet class storage handoff rejected: {s}", .{@errorName(err)});
+            return giveUp(self, "lowered worklet class storage handoff rejected: {s}", .{@errorName(err)});
     } else {
-        editor.relocateSymbol(inner, storage_scope) catch |err| return editError(err);
+        editor.relocateSymbol(inner, storage_scope) catch |err| return editError(self, err);
     }
-    editor.attachExistingBinding(binding, inner) catch |err| return editError(err);
+    editor.attachExistingBinding(binding, inner) catch |err| return editError(self, err);
     if (self.getSymbolIdAt(binding) == null) try setSymbolId(self, binding, inner);
     return true;
 }
 
 pub fn programScope(self: *Transformer) ScopeId {
     return @fromBackingInt(@intCast(self.scope_owner_map.get(self.parser_node_count - 1) orelse
-        std.debug.panic("missing program scope for generated declaration", .{})));
+        return lost(self, @as(ScopeId, .none), "missing program scope for generated declaration", .{})));
 }
 
 /// An opaque define replacement can contain lexical names that are absent
@@ -191,7 +194,7 @@ pub fn markOpaqueDefineScopeChain(self: *Transformer, start: ScopeId) Transforme
     var hops: usize = 0;
     while (!scope.isNone()) : (hops += 1) {
         if (hops >= prepared.len or scope.toIndex() >= prepared.len)
-            std.debug.panic("opaque define expression has an invalid lexical scope chain", .{});
+            return giveUp(self, "opaque define expression has an invalid lexical scope chain", .{});
         const current = &prepared[scope.toIndex()];
         current.subtree_has_direct_eval = true;
         current.subtree_has_with = true;
@@ -200,7 +203,7 @@ pub fn markOpaqueDefineScopeChain(self: *Transformer, start: ScopeId) Transforme
     const parent = prepared[start.toIndex()].parent;
     editor.scope_history.recordFrames(self.allocator, self.ast, editor.scopes.items, prepared, &editor.scope_owner_map, start, if (parent.isNone()) start else parent, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("opaque define dynamic lookup lost its scope-frame history"),
+        else => return giveUp(self, "opaque define dynamic lookup lost its scope-frame history", .{}),
     };
     @memcpy(editor.scopes.items, prepared);
 }
@@ -216,16 +219,16 @@ pub fn markInjectedDirectEvalScopeChain(self: *Transformer, start: ScopeId) Tran
     var hops: usize = 0;
     while (!scope.isNone()) : (hops += 1) {
         if (hops >= prepared.len or scope.toIndex() >= prepared.len)
-            std.debug.panic("injected dynamic expression has an invalid lexical scope chain", .{});
+            return giveUp(self, "injected dynamic expression has an invalid lexical scope chain", .{});
         const frame = &prepared[scope.toIndex()];
         frame.subtree_has_direct_eval = true;
         scope = frame.parent;
     }
-    if (start.isNone()) std.debug.panic("injected dynamic expression has no insertion scope", .{});
+    if (start.isNone()) return giveUp(self, "injected dynamic expression has no insertion scope", .{});
     const parent = prepared[start.toIndex()].parent;
     editor.scope_history.recordFrames(self.allocator, self.ast, editor.scopes.items, prepared, &editor.scope_owner_map, start, if (parent.isNone()) start else parent, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("injected direct eval lost its actual insertion scope owner"),
+        else => return giveUp(self, "injected direct eval lost its actual insertion scope owner", .{}),
     };
     @memcpy(editor.scopes.items, prepared);
 }
@@ -236,11 +239,11 @@ pub fn nearestVarScope(self: *Transformer, scope: ScopeId) ScopeId {
     var cursor = scope;
     var hops: usize = 0;
     while (!cursor.isNone() and hops < scopes.len) : (hops += 1) {
-        if (cursor.toIndex() >= scopes.len) std.debug.panic("invalid scope while finding var scope", .{});
+        if (cursor.toIndex() >= scopes.len) return lost(self, @as(ScopeId, .none), "invalid scope while finding var scope", .{});
         if (scopes[cursor.toIndex()].kind.isVarScope()) return cursor;
         cursor = scopes[cursor.toIndex()].parent;
     }
-    std.debug.panic("scope has no var scope", .{});
+    return lost(self, @as(ScopeId, .none), "scope has no var scope", .{});
 }
 
 /// Whether a source temp's final output var scope will be created by async or
@@ -468,7 +471,7 @@ fn reparentLoweredDefault(self: *Transformer, scope: ScopeId, body: ScopeId, edi
     var root = scope;
     while (!root.isNone() and root != body and root.toIndex() < scopes.len) : (root = scopes[root.toIndex()].parent) {
         if (scopes[root.toIndex()].parent != parameters) continue;
-        editor.reparentScope(root, body) catch |err| return editError(err);
+        editor.reparentScope(root, body) catch |err| return editError(self, err);
         return;
     }
 }
@@ -515,7 +518,7 @@ fn reparentLoweredGeneratorParameterScope(
     // the output function scope so all its reads remain visible to the hoisted
     // temp. Final output-scope binding will reconcile AST-owned scopes later.
     if (root == output_scope) return null;
-    editor.reparentScope(root, output_scope) catch |err| return editError(err);
+    editor.reparentScope(root, output_scope) catch |err| return editError(self, err);
     return reference_scope;
 }
 
@@ -632,7 +635,7 @@ pub fn originalFunctionScope(self: *Transformer, owner: NodeIndex) ScopeId {
     if (self.transformed_scope_owner_map.get(raw) orelse self.scope_owner_map.get(raw)) |scope| {
         const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
         if (scope >= scopes.len or scopes[scope].kind != .function)
-            std.debug.panic("state machine owner {d} has no function scope", .{raw});
+            return lost(self, @as(ScopeId, .none), "state machine owner {d} has no function scope", .{raw});
         return @fromBackingInt(@intCast(scope));
     }
     // This exact owner was produced by generator loop extraction before the
@@ -641,14 +644,14 @@ pub fn originalFunctionScope(self: *Transformer, owner: NodeIndex) ScopeId {
     // silently treated as a generated loop.
     if (self.deferred_generator_loop_owners.get(raw)) |deferred_owner| {
         const function_scope = deferred_owner.function_scope orelse
-            std.debug.panic("deferred generator loop owner has no exact function ScopeId", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner has no exact function ScopeId", .{});
         const migration = self.deferred_generator_loop_migrations.get(@backingInt(function_scope)) orelse
-            std.debug.panic("deferred generator loop owner has no exact migration", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner has no exact migration", .{});
         if (migration.loop_function != owner)
-            std.debug.panic("deferred generator loop owner and migration disagree", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner and migration disagree", .{});
         return .none;
     }
-    std.debug.panic("missing source function scope for state machine", .{});
+    return lost(self, @as(ScopeId, .none), "missing source function scope for state machine", .{});
 }
 
 /// Return the exact function scope that owns state-machine wrapper temps.
@@ -660,35 +663,35 @@ pub fn stateMachineOwnerScope(self: *Transformer, owner: NodeIndex) ScopeId {
     if (self.transformed_scope_owner_map.get(raw) orelse self.scope_owner_map.get(raw)) |scope| {
         const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
         if (scope >= scopes.len or scopes[scope].kind != .function)
-            std.debug.panic("state machine owner {d} has no function scope", .{raw});
+            return lost(self, @as(ScopeId, .none), "state machine owner {d} has no function scope", .{raw});
         return @fromBackingInt(@intCast(scope));
     }
     if (self.deferred_generator_loop_owners.get(raw)) |deferred_owner| {
         const function_scope = deferred_owner.function_scope orelse
-            std.debug.panic("deferred generator loop owner has no exact function ScopeId", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner has no exact function ScopeId", .{});
         const migration = self.deferred_generator_loop_migrations.get(@backingInt(function_scope)) orelse
-            std.debug.panic("deferred generator loop owner has no exact migration", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner has no exact migration", .{});
         if (migration.loop_function != owner)
-            std.debug.panic("deferred generator loop owner and migration disagree", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner and migration disagree", .{});
         const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
         if (function_scope.toIndex() >= scopes.len or scopes[function_scope.toIndex()].kind != .function)
-            std.debug.panic("deferred generator loop owner ScopeId is not a function scope", .{});
+            return lost(self, @as(ScopeId, .none), "deferred generator loop owner ScopeId is not a function scope", .{});
         return function_scope;
     }
-    std.debug.panic("missing exact wrapper function scope for state machine", .{});
+    return lost(self, @as(ScopeId, .none), "missing exact wrapper function scope for state machine", .{});
 }
 
 /// Register one state machine callback and its exact pending `_state` uses.
 pub fn bindGeneratedState(self: *Transformer, parent: ScopeId, source_scope: ScopeId, callback: NodeIndex, parameter: NodeIndex, ref_start: usize, wrapper_temps: []const @import("lists.zig").HoistedStateTemp, callback_temps: []const @import("lists.zig").HoistedStateTemp, span: Span) Transformer.Error!void {
     if (self.unsupported_generator_native_lexical != null) return;
-    if (ref_start > self.generator_state_refs.items.len) std.debug.panic("invalid state machine frame", .{});
+    if (ref_start > self.generator_state_refs.items.len) return giveUp(self, "invalid state machine frame", .{});
     if (self.semantic_edit_enabled) {
         if (parent.isNone() or source_scope.isNone() or callback.isNone() or parameter.isNone())
-            std.debug.panic("state callback has no exact owner scope or binding nodes", .{});
+            return giveUp(self, "state callback has no exact owner scope or binding nodes", .{});
         const editor = try editorFor(self);
         const scope = try addGeneratedFunctionScope(self, parent, callback);
         const symbol = (try declareSyntheticInScope(self, parameter, span, .parameter, scope)) orelse
-            std.debug.panic("generator state binding is missing its exact SymbolId", .{});
+            return giveUp(self, "generator state binding is missing its exact SymbolId", .{});
         if (es_helpers.canUseLateStandaloneOutputName(self, scope) or
             es_helpers.canUseLateGraphOutputName(self, scope))
         {
@@ -725,9 +728,9 @@ pub fn bindGeneratedState(self: *Transformer, parent: ScopeId, source_scope: Sco
         defer callback_traces.deinit(self.allocator);
         for (wrapper_temps) |temp| {
             if (temp.owner_scope.isNone() or temp.symbol_id == null)
-                std.debug.panic("generated wrapper temp has no exact owner or SymbolId", .{});
+                return giveUp(self, "generated wrapper temp has no exact owner or SymbolId", .{});
             if (!scopeWithin(editor.scopes.items, temp.owner_scope, source_scope))
-                std.debug.panic("generated wrapper temp owner is outside its source function", .{});
+                return giveUp(self, "generated wrapper temp owner is outside its source function", .{});
             try bindStateCallbackTemp(self, temp, span, source_scope, temp.owner_scope, scope, &seen, &live_scopes, &callback_traces);
             if (self.unsupported_generator_native_lexical != null) return;
         }
@@ -737,18 +740,18 @@ pub fn bindGeneratedState(self: *Transformer, parent: ScopeId, source_scope: Sco
             else if (!temp.owner_scope.isNone())
                 temp.owner_scope
             else
-                std.debug.panic("generated wrapper temp has no exact owner ScopeId", .{});
+                return giveUp(self, "generated wrapper temp has no exact owner ScopeId", .{});
             if (!temp.callback_local and temp.symbol_id == null)
-                std.debug.panic("generated wrapper temp has an owner but no exact SymbolId", .{});
+                return giveUp(self, "generated wrapper temp has an owner but no exact SymbolId", .{});
             if (!temp.callback_local and !scopeWithin(editor.scopes.items, binding_scope, source_scope))
-                std.debug.panic("generated wrapper temp owner is outside its source function", .{});
+                return giveUp(self, "generated wrapper temp owner is outside its source function", .{});
             if (temp.symbol_id != null) {
                 try bindStateCallbackTemp(self, temp, span, source_scope, binding_scope, scope, &seen, &live_scopes, &callback_traces);
                 if (self.unsupported_generator_native_lexical != null) return;
             } else if (temp.callback_local) {
                 try bindTrackedCallbackTemp(self, temp, span, source_scope, scope, &seen, &live_scopes);
             } else {
-                std.debug.panic("generator wrapper temp has no exact SymbolId", .{});
+                return giveUp(self, "generator wrapper temp has no exact SymbolId", .{});
             }
         }
         for (callback_temps) |temp| {
@@ -760,7 +763,7 @@ pub fn bindGeneratedState(self: *Transformer, parent: ScopeId, source_scope: Sco
         while (migrations.next()) |entry| {
             const migration = entry.value_ptr;
             if (entry.key_ptr.* != @backingInt(source_scope)) continue;
-            if (!migration.state_callback.isNone()) std.debug.panic("generator loop state callback registered twice", .{});
+            if (!migration.state_callback.isNone()) return giveUp(self, "generator loop state callback registered twice", .{});
             migration.state_callback = callback;
             migration.state_callback_scope = scope;
         }
@@ -787,7 +790,7 @@ fn reparentDeferredGeneratorLoops(self: *Transformer, source_scope: ScopeId, cal
         const migration = self.deferred_generator_loop_migrations.getPtr(function_scope_raw) orelse continue;
         const function_scope: ScopeId = @fromBackingInt(@intCast(function_scope_raw));
         if (!scopeWithin(editor.scopes.items, function_scope, callback_scope))
-            editor.reparentScope(function_scope, callback_scope) catch |err| return editError(err);
+            editor.reparentScope(function_scope, callback_scope) catch |err| return editError(self, err);
         migration.function_reparented = true;
         try discardCompletedGeneratorLoopMigration(self, function_scope_raw);
     }
@@ -826,9 +829,9 @@ fn discardCompletedGeneratorLoopMigration(self: *Transformer, function_scope_raw
     const migration = self.deferred_generator_loop_migrations.get(function_scope_raw) orelse return;
     if (!migration.function_reparented or !migration.body_migrated) return;
     const owner = self.deferred_generator_loop_owners.getPtr(@backingInt(migration.loop_function)) orelse
-        std.debug.panic("completed generator loop migration has no deferred owner", .{});
+        return giveUp(self, "completed generator loop migration has no deferred owner", .{});
     if (owner.function_scope == null or @backingInt(owner.function_scope.?) != function_scope_raw or owner.migration_complete)
-        std.debug.panic("completed generator loop migration changed exact owner", .{});
+        return giveUp(self, "completed generator loop migration changed exact owner", .{});
     owner.migration_complete = true;
     const removed = self.deferred_generator_loop_migrations.fetchRemove(function_scope_raw) orelse return;
     self.allocator.free(removed.value.header_symbol_ids);
@@ -1038,7 +1041,7 @@ fn collectOutputNonSimpleParameterScopes(
         // constructor's function scope can sit directly under its class body.
         if (editor.scopes.items[parameter_scope.toIndex()].kind != .function) continue;
         if (owned.contains(parameter_scope.toIndex())) continue;
-        editor.putScopeOwner(params_idx, parameter_scope) catch |err| return editError(err);
+        editor.putScopeOwner(params_idx, parameter_scope) catch |err| return editError(self, err);
         try scope_owners.put(self.allocator, @backingInt(params_idx), {});
         try owned.put(self.allocator, parameter_scope.toIndex(), {});
     }
@@ -1088,6 +1091,7 @@ fn isNamedFunctionExpressionBinding(self: *Transformer, parent: NodeIndex, bindi
 }
 
 fn bridgeOutputParentToSourceParent(
+    self: *Transformer,
     editor: *SemanticEditor,
     output_parent: ScopeId,
     source_parent: ScopeId,
@@ -1103,20 +1107,20 @@ fn bridgeOutputParentToSourceParent(
     var common = output_parent;
     var hops: usize = 0;
     while (!common.isNone() and hops < scopes.len and !scopeWithin(scopes, source_parent, common)) : (hops += 1) {
-        if (common.toIndex() >= scopes.len) std.debug.panic("invalid output scope while finding common parent", .{});
+        if (common.toIndex() >= scopes.len) return giveUp(self, "invalid output scope while finding common parent", .{});
         common = scopes[common.toIndex()].parent;
     }
-    if (common.isNone()) std.debug.panic("output and source scope trees have no common parent", .{});
+    if (common.isNone()) return giveUp(self, "output and source scope trees have no common parent", .{});
 
     var frontier = output_parent;
     var frontier_parent = scopes[frontier.toIndex()].parent;
     while (frontier_parent != common) {
         if (frontier_parent.isNone() or frontier_parent.toIndex() >= scopes.len)
-            std.debug.panic("invalid output scope frontier", .{});
+            return giveUp(self, "invalid output scope frontier", .{});
         frontier = frontier_parent;
         frontier_parent = scopes[frontier.toIndex()].parent;
     }
-    editor.reparentScope(frontier, source_parent) catch |err| return editError(err);
+    editor.reparentScope(frontier, source_parent) catch |err| return editError(self, err);
 }
 
 /// Complete lexical boundaries for the emitted callback tree and move only
@@ -1125,7 +1129,7 @@ fn bridgeOutputParentToSourceParent(
 /// state-machine switch and references copied from the generator body need an
 /// explicit output owner before their IDs can pass the exact audit.
 pub fn bindOutputScopesAndReferences(self: *Transformer, root: NodeIndex, root_scope: ScopeId) Transformer.Error!void {
-    bindOutputScopesAndReferencesChecked(self, root, root_scope) catch |err| return editError(err);
+    bindOutputScopesAndReferencesChecked(self, root, root_scope) catch |err| return editError(self, err);
 }
 
 /// Producers must select storage identities before final output placement.
@@ -1161,15 +1165,15 @@ fn functionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.
 
 /// It belongs where the function stands in the output, also when the block around it in the
 /// source is gone.
-fn placeFunctionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node, function_scope: ScopeId, outer: ScopeId) EditorError!void {
+fn placeFunctionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node, function_scope: ScopeId, outer: ScopeId) (EditorError || Transformer.Error)!void {
     const name_scope = functionNameScope(self, editor, node) orelse return;
     if (outer.isNone()) return;
     const scopes = editor.scopes.items;
     if (scopes[name_scope.toIndex()].parent == outer or !scopeWithin(scopes, function_scope, name_scope) or scopeWithin(scopes, outer, name_scope)) return;
-    editor.reparentScope(name_scope, outer) catch |err| return editError(err);
+    editor.reparentScope(name_scope, outer) catch |err| return editError(self, err);
 }
 
-pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex, root_scope: ScopeId) EditorError!void {
+pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex, root_scope: ScopeId) (EditorError || Transformer.Error)!void {
     if (self.native_arrow_statement_batch) |batch| {
         @import("../native_arrow_statement_publication.zig").validateCommitted(self, batch, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1182,7 +1186,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
     };
     const editor = try editorFor(self);
     if (self.outputOwnedScope(root) == null) {
-        editor.putScopeOwner(root, root_scope) catch |err| return editError(err);
+        editor.putScopeOwner(root, root_scope) catch |err| return editError(self, err);
     }
     var non_simple_parameter_scopes: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer non_simple_parameter_scopes.deinit(self.allocator);
@@ -1247,14 +1251,14 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             !scopeWithin(editor.scopes.items, scope, work.scope) and !scopeWithin(editor.scopes.items, work.scope, scope))
         {
             const source_parent = editor.scopes.items[scope.toIndex()].parent;
-            try bridgeOutputParentToSourceParent(editor, work.scope, source_parent);
-            editor.reparentScope(scope, work.scope) catch |err| return editError(err);
+            try bridgeOutputParentToSourceParent(self, editor, work.scope, source_parent);
+            editor.reparentScope(scope, work.scope) catch |err| return editError(self, err);
         }
         if (node.tag == .catch_clause and owned == null) {
             scope = try self.addGeneratedCatchScope(work.scope, work.node);
         } else if (node.tag == .catch_clause and !scopeWithin(editor.scopes.items, scope, work.scope)) {
-            if (scopeWithin(editor.scopes.items, work.scope, scope)) std.debug.panic("output catch scope encloses its AST parent scope", .{});
-            editor.reparentScope(scope, work.scope) catch |err| return editError(err);
+            if (scopeWithin(editor.scopes.items, work.scope, scope)) return giveUp(self, "output catch scope encloses its AST parent scope", .{});
+            editor.reparentScope(scope, work.scope) catch |err| return editError(self, err);
         }
         if (node.tag == .catch_clause) {
             const param = node.data.binary.left;
@@ -1262,7 +1266,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                 // A generated catch binding must arrive with its producer-owned
                 // identity. Finalization must not repair missing identities.
                 if (self.getSymbolIdAt(param) == null)
-                    std.debug.panic("generated catch binding has no producer SymbolId", .{});
+                    return giveUp(self, "generated catch binding has no producer SymbolId", .{});
             }
         }
         if ((node.tag == .for_statement or node.tag == .for_in_statement or node.tag == .for_of_statement or node.tag == .for_await_of_statement) and
@@ -1273,8 +1277,8 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             // into a sibling generated-function branch.
             if (!scopeWithin(editor.scopes.items, work.scope, scope)) {
                 const source_parent = editor.scopes.items[scope.toIndex()].parent;
-                try bridgeOutputParentToSourceParent(editor, work.scope, source_parent);
-                editor.reparentScope(scope, work.scope) catch |err| return editError(err);
+                try bridgeOutputParentToSourceParent(self, editor, work.scope, source_parent);
+                editor.reparentScope(scope, work.scope) catch |err| return editError(self, err);
             }
         }
         if (node.tag == .switch_statement and owned == null) {
@@ -1286,8 +1290,8 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             !scopeWithin(editor.scopes.items, scope, work.scope) and !scopeWithin(editor.scopes.items, work.scope, scope))
         {
             const source_parent = editor.scopes.items[scope.toIndex()].parent;
-            try bridgeOutputParentToSourceParent(editor, work.scope, source_parent);
-            editor.reparentScope(scope, work.scope) catch |err| return editError(err);
+            try bridgeOutputParentToSourceParent(self, editor, work.scope, source_parent);
+            editor.reparentScope(scope, work.scope) catch |err| return editError(self, err);
         }
         if (node.tag == .function_expression) try placeFunctionNameScope(self, editor, node, scope, work.scope);
         // A namespace name node denotes the outer namespace object. Codegen's
@@ -1300,9 +1304,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             !isEnumDeclarationNameBinding(self.ast, @backingInt(work.parent), raw))
         {
             if (self.generated_body_binding_moves.fetchRemove(raw)) |move| {
-                const id = outputSymbolIdAt(self, editor, work.node) orelse std.debug.panic("moved source binding lost its SymbolId", .{});
+                const id = outputSymbolIdAt(self, editor, work.node) orelse return giveUp(self, "moved source binding lost its SymbolId", .{});
                 if (id != move.value or id >= editor.symbols.items.len)
-                    std.debug.panic("moved source binding changed its SymbolId", .{});
+                    return giveUp(self, "moved source binding changed its SymbolId", .{});
                 const symbol = editor.symbols.items[id];
                 const is_declaration_name = !work.parent.isNone() and
                     self.ast.getNode(work.parent).tag == .function_declaration and
@@ -1312,9 +1316,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                     symbol.scope_id
                 else
                     outputBindingTargetScope(self, editor, &non_simple_parameter_scopes, scope, symbol, is_declaration_name, output_var);
-                if (target_scope.isNone()) std.debug.panic("moved source binding has no emitted scope", .{});
+                if (target_scope.isNone()) return giveUp(self, "moved source binding has no emitted scope", .{});
                 if (symbol.scope_id != target_scope)
-                    editor.relocateSymbolAs(@fromBackingInt(@intCast(id)), target_scope, work.node) catch |err| return editError(err);
+                    editor.relocateSymbolAs(@fromBackingInt(@intCast(id)), target_scope, work.node) catch |err| return editError(self, err);
             }
             if (outputSymbolIdAt(self, editor, work.node)) |id| {
                 if (id < editor.symbols.items.len) {
@@ -1359,17 +1363,17 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier or node.tag == .jsx_identifier) {
             if (self.native_constructor_statement_nodes.contains(raw) and !self.native_constructor_statement_handoffs.contains(raw)) return error.InvalidNode;
             if (self.deferred_generator_for_in_body_ref_scopes.contains(raw))
-                std.debug.panic("live generator for-in body reference reached output binding without a reserved ScopeId", .{});
+                return giveUp(self, "live generator for-in body reference reached output binding without a reserved ScopeId", .{});
             if (self.tracked_runtime_helper_ref_index.get(raw)) |tracked_index| {
                 // The helper call already owns its exact SymbolId. Lowering
                 // may move it under generated blocks/functions, so update the
                 // reference scope from this final AST walk.
                 if (scope.isNone() or tracked_index >= self.tracked_runtime_helper_refs.items.len)
-                    std.debug.panic("runtime helper reference has no exact output scope", .{});
+                    return giveUp(self, "runtime helper reference has no exact output scope", .{});
                 const flags: ReferenceFlags = if (work.parent.isNone()) .{ .read = true } else generatedReferenceFlags(self.ast.getNode(work.parent), work.node, node.tag);
                 const publication = try @import("../native_arrow_statement_publication.zig").agree(self, raw, try @import("../class_initializer_publication.zig").agree(self, raw, try @import("../worklet_class_clone.zig").agreePublication(self, raw, @import("../native_constructor_timing.zig").publication(self, raw), flags), flags), flags);
                 if (publication == null and self.generator_function_statement_value_nodes.contains(raw) and try generatorStatementScopeParticipates(self, scope)) return error.InvalidNode;
-                const produced = editor.referenceForNode(work.node) catch |err| return editError(err);
+                const produced = editor.referenceForNode(work.node) catch |err| return editError(self, err);
                 if (publication) |known| {
                     const row = produced orelse return error.ReferenceNotFound;
                     if (row.scope_id != known.scope) return error.InvalidScope;
@@ -1382,20 +1386,20 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                     scope,
                     if (publication) |known| known.stmt else Reference.NO_STMT,
                     if (publication) |known| known.scope_stmt else Reference.NO_STMT,
-                ) catch |err| return editError(err);
+                ) catch |err| return editError(self, err);
                 self.tracked_runtime_helper_refs.items[tracked_index].scope = scope;
             } else if (self.exact_output_ref_symbol_ids.get(raw)) |exact_id| {
                 if (scope.isNone() or exact_id >= editor.symbols.items.len)
-                    std.debug.panic("generated reference has no exact output owner", .{});
+                    return giveUp(self, "generated reference has no exact output owner", .{});
                 const output_scope = if (self.exact_output_ref_scope_ids.get(raw)) |planned_scope| blk: {
                     const expected: ScopeId = @fromBackingInt(@intCast(planned_scope));
                     if (expected.isNone() or expected.toIndex() >= editor.scopes.items.len)
-                        std.debug.panic("generated reference has an invalid producer-selected output ScopeId", .{});
+                        return giveUp(self, "generated reference has an invalid producer-selected output ScopeId", .{});
                     if (expected != scope) {
                         const expected_scope_node = editor.scopes.items[expected.toIndex()];
                         const actual_scope_node = editor.scopes.items[scope.toIndex()];
                         const parent_tag = if (work.parent.isNone()) "none" else @tagName(self.ast.getNode(work.parent).tag);
-                        std.debug.panic("generated reference changed its producer-selected output ScopeId: node={d} name={s} parent={s} symbol={d} planned={d}({s},parent={d}) actual={d}({s},parent={d})", .{
+                        return giveUp(self, "generated reference changed its producer-selected output ScopeId: node={d} name={s} parent={s} symbol={d} planned={d}({s},parent={d}) actual={d}({s},parent={d})", .{
                             raw,
                             self.ast.getText(node.data.string_ref),
                             parent_tag,
@@ -1415,7 +1419,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             } else {
                 var raw_id = outputSymbolIdAt(self, editor, work.node);
                 if (raw_id == null) {
-                    if (editor.referenceForNode(work.node) catch |err| return editError(err)) |reference| {
+                    if (editor.referenceForNode(work.node) catch |err| return editError(self, err)) |reference| {
                         raw_id = @backingInt(reference.symbol_id);
                     }
                 }
@@ -1484,7 +1488,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         const raw_id = binding_groups.items[group_cursor].raw_id;
         var group_end = group_cursor + 1;
         while (group_end < binding_groups.items.len and binding_groups.items[group_end].raw_id == raw_id) : (group_end += 1) {}
-        if (raw_id >= editor.symbols.items.len) std.debug.panic("synthetic output binding has invalid SymbolId", .{});
+        if (raw_id >= editor.symbols.items.len) return giveUp(self, "synthetic output binding has invalid SymbolId", .{});
         if (group_end - group_cursor != 1) return error.InvalidSymbol;
         if (!binding_groups.items[group_cursor].needs_placement) {
             group_cursor = group_end;
@@ -1495,8 +1499,8 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         else
             self.ast.getText(editor.symbols.items[raw_id].name);
         const primary_binding = binding_groups.items[group_cursor];
-        const editor_binding_id = outputSymbolIdAt(self, editor, primary_binding.first_node) orelse std.debug.panic("primary synthetic binding lost its SymbolId", .{});
-        if (editor_binding_id != raw_id) std.debug.panic("primary synthetic binding changed SymbolId", .{});
+        const editor_binding_id = outputSymbolIdAt(self, editor, primary_binding.first_node) orelse return giveUp(self, "primary synthetic binding lost its SymbolId", .{});
+        if (editor_binding_id != raw_id) return giveUp(self, "primary synthetic binding changed SymbolId", .{});
         const existing_target_identity = primary_binding.target_scope.toIndex() < editor.scope_maps.items.len and
             editor.scope_maps.items[primary_binding.target_scope.toIndex()].get(primary_binding.name) == @as(?usize, raw_id) and
             std.mem.eql(u8, original_name, primary_binding.name);
@@ -1517,7 +1521,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             (editor.symbols.items[raw_id].scope_id != primary_binding.target_scope or
                 !std.mem.eql(u8, original_name, primary_binding.name)))
         {
-            editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id)), primary_binding.target_scope, primary_binding.first_node) catch |err| return editError(err);
+            editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id)), primary_binding.target_scope, primary_binding.first_node) catch |err| return editError(self, err);
         }
         group_cursor = group_end;
     }
@@ -1526,9 +1530,9 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         if (reference.raw_id >= editor.symbols.items.len) continue;
         if (reference.exact) {
             if (!scopeVisibleFrom(editor.scopes.items, editor.symbols.items[reference.raw_id].scope_id, reference.scope))
-                std.debug.panic("exact generated SymbolId is not visible from its output scope", .{});
+                return giveUp(self, "exact generated SymbolId is not visible from its output scope", .{});
             const symbol: SymbolId = @fromBackingInt(@intCast(reference.raw_id));
-            const maybe_reference = editor.referenceForNode(reference.node) catch |err| return editError(err);
+            const maybe_reference = editor.referenceForNode(reference.node) catch |err| return editError(self, err);
             const constructor_publication = @import("../native_constructor_timing.zig").publication(self, @backingInt(reference.node));
             const arguments_publication = try @import("../native_arguments.zig").publication(self, @backingInt(reference.node));
             if (constructor_publication != null and arguments_publication != null) {
@@ -1556,8 +1560,8 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                     symbol,
                     if (publication) |known| known.stmt else Reference.NO_STMT,
                     if (publication) |known| known.scope_stmt else Reference.NO_STMT,
-                ) catch |err| return editError(err);
-                editor.updateReferenceFlags(reference.node, reference.flags) catch |err| return editError(err);
+                ) catch |err| return editError(self, err);
+                editor.updateReferenceFlags(reference.node, reference.flags) catch |err| return editError(self, err);
             } else {
                 const raw = @backingInt(reference.node);
                 if (raw < editor.symbol_ids.items.len and editor.symbol_ids.items[raw] != null and
@@ -1573,7 +1577,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                         reference.flags,
                         Reference.NO_STMT,
                         Reference.NO_STMT,
-                    ) catch |err| return editError(err);
+                    ) catch |err| return editError(self, err);
                 } else {
                     editor.addReference(
                         reference.node,
@@ -1582,7 +1586,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
                         reference.flags,
                         Reference.NO_STMT,
                         Reference.NO_STMT,
-                    ) catch |err| return editError(err);
+                    ) catch |err| return editError(self, err);
                 }
             }
             const raw = @backingInt(reference.node);
@@ -1609,12 +1613,12 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
         if (only_group != null and only_group.?.needs_placement and
             !scopeVisibleFrom(editor.scopes.items, editor.symbols.items[only_group.?.raw_id].scope_id, reference.scope))
         {
-            try bridgeOutputReferenceScopeToBinding(editor, editor.symbols.items[only_group.?.raw_id].scope_id, reference.scope);
+            try bridgeOutputReferenceScopeToBinding(self, editor, editor.symbols.items[only_group.?.raw_id].scope_id, reference.scope);
         }
         // The storage identity was selected by its producer, including any
         // explicit producer split. Placement never creates or adopts an ID.
         const resolved_id = reference.raw_id;
-        const maybe_reference = editor.referenceForNode(reference.node) catch |err| return editError(err);
+        const maybe_reference = editor.referenceForNode(reference.node) catch |err| return editError(self, err);
         const constructor_publication = @import("../native_constructor_timing.zig").publication(self, @backingInt(reference.node));
         const arguments_publication = try @import("../native_arguments.zig").publication(self, @backingInt(reference.node));
         if (constructor_publication != null and arguments_publication != null) {
@@ -1659,7 +1663,7 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             if (publication) |known| known.stmt else Reference.NO_STMT,
             if (publication) |known| known.scope_stmt else Reference.NO_STMT,
         ) catch |err| {
-            if (err != error.ReferenceNotFound) return editError(err);
+            if (err != error.ReferenceNotFound) return editError(self, err);
         };
         const raw = @backingInt(reference.node);
         if (self.symbol_ids.items.len <= raw)
@@ -1716,7 +1720,7 @@ fn nearestOutputSymbolBySpelling(editor: *SemanticEditor, spelling: []const u8, 
 /// that owns a binding, even though the callback still closes over that exact
 /// binding. Reattach only a sibling output branch when one source identity has
 /// a single emitted binding; genuine out-of-scope references stay invalid.
-fn bridgeOutputReferenceScopeToBinding(editor: *SemanticEditor, binding_scope: ScopeId, reference_scope: ScopeId) Transformer.Error!void {
+fn bridgeOutputReferenceScopeToBinding(self: *Transformer, editor: *SemanticEditor, binding_scope: ScopeId, reference_scope: ScopeId) Transformer.Error!void {
     const scopes = editor.scopes.items;
     if (binding_scope.isNone() or reference_scope.isNone() or binding_scope.toIndex() >= scopes.len or reference_scope.toIndex() >= scopes.len)
         return;
@@ -1734,7 +1738,7 @@ fn bridgeOutputReferenceScopeToBinding(editor: *SemanticEditor, binding_scope: S
         branch = scopes[branch.toIndex()].parent;
         if (branch.isNone() or branch.toIndex() >= scopes.len) return;
     }
-    editor.reparentScope(branch, binding_scope) catch |err| return editError(err);
+    editor.reparentScope(branch, binding_scope) catch |err| return editError(self, err);
 }
 
 fn detachInvisibleOutputReferenceAsExternal(
@@ -1746,7 +1750,7 @@ fn detachInvisibleOutputReferenceAsExternal(
     const raw = @backingInt(node);
     if (has_reference) {
         editor.removeReference(node) catch |err| {
-            if (err != error.ReferenceNotFound) return editError(err);
+            if (err != error.ReferenceNotFound) return editError(self, err);
         };
     } else if (raw < editor.symbol_ids.items.len) {
         editor.symbol_ids.items[raw] = null;
@@ -1815,7 +1819,7 @@ fn collectGeneratedNodeTraces(self: *Transformer, root: NodeIndex, root_scope: S
             if (self.semantic_editor) |*editor| editor.scope_owner_map.get(raw) else null;
         if (owner_scope) |owner_scope_id| {
             if (owner_scope_id >= (if (self.semantic_editor) |*editor| editor.scopes.items.len else self.scopes.len))
-                std.debug.panic("generated reference scope owner is invalid", .{});
+                return giveUp(self, "generated reference scope owner is invalid", .{});
             scope = @fromBackingInt(@intCast(owner_scope_id));
         }
         const trace = try traces.getOrPut(self.allocator, raw);
@@ -1902,7 +1906,7 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
     while (owners.next()) |raw| {
         const owner_scope = self.transformed_scope_owner_map.get(raw.*) orelse editor.scope_owner_map.get(raw.*) orelse self.scope_owner_map.get(raw.*) orelse continue;
         const scope: ScopeId = @fromBackingInt(@intCast(owner_scope));
-        if (scope.isNone() or scope.toIndex() >= editor.scopes.items.len) std.debug.panic("generated loop scope owner is invalid", .{});
+        if (scope.isNone() or scope.toIndex() >= editor.scopes.items.len) return giveUp(self, "generated loop scope owner is invalid", .{});
         try live_scopes.put(self.allocator, owner_scope, {});
         const origin = self.scope_owner_origins.get(raw.*) orelse raw.*;
         if (scope == new_parent or !source_nodes.contains(origin)) continue;
@@ -1923,14 +1927,14 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
         // Preserve actual intermediate owners, including generated loop bodies,
         // while dropping only parents which have no node in this exact region.
         while (parent != new_parent and !parent.isNone() and !live_scopes.contains(@backingInt(parent))) {
-            if (hops >= editor.scopes.items.len) std.debug.panic("generator body scope parent cycle", .{});
+            if (hops >= editor.scopes.items.len) return giveUp(self, "generator body scope parent cycle", .{});
             hops += 1;
             parent = editor.scopes.items[parent.toIndex()].parent;
         }
         if (parent.isNone()) parent = new_parent;
         if (parent == original_parent) continue;
         try frontiers.put(self.allocator, raw.*, {});
-        editor.reparentScope(@fromBackingInt(@intCast(raw.*)), parent) catch |err| return editError(err);
+        editor.reparentScope(@fromBackingInt(@intCast(raw.*)), parent) catch |err| return editError(self, err);
     }
     return frontiers;
 }
@@ -1941,7 +1945,7 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
 pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, final_body: NodeIndex, output_function_scope: ScopeId, output_body_scope: ScopeId, header_scope: ScopeId, header_symbol_ids: []const u32, parameter_symbol_ids: []const u32) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     if (header_symbol_ids.len != parameter_symbol_ids.len)
-        std.debug.panic("generator loop parameter migration arity mismatch", .{});
+        return giveUp(self, "generator loop parameter migration arity mismatch", .{});
     const editor = try editorFor(self);
 
     var source_nodes = try collectGeneratedLoopNodes(self, original_body);
@@ -1997,8 +2001,8 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
             const raw = @backingInt(node);
             const origin = self.reference_origin_map.get(raw) orelse raw;
             if (!source_nodes.contains(origin) and !source_binding_ids.contains(raw_id.*)) continue;
-            const trace = traces.get(raw) orelse std.debug.panic("generator loop reference has no final scope trace", .{});
-            if (trace.ambiguous_scope) std.debug.panic("generator loop reference has ambiguous output scopes", .{});
+            const trace = traces.get(raw) orelse return giveUp(self, "generator loop reference has no final scope trace", .{});
+            if (trace.ambiguous_scope) return giveUp(self, "generator loop reference has ambiguous output scopes", .{});
             if (!scopeWithin(editor.scopes.items, trace.scope, symbol.scope_id)) needs_move = true;
             if (!scopeWithin(editor.scopes.items, trace.scope, output_function_scope)) all_uses_in_output = false;
         }
@@ -2012,8 +2016,8 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
             binding_node = candidate;
             if (final_nodes.contains(@intCast(node_raw))) break;
         }
-        const binding = binding_node orelse std.debug.panic("live extracted loop temp has no output binding node", .{});
-        editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id.*)), output_function_scope, binding) catch |err| return editError(err);
+        const binding = binding_node orelse return giveUp(self, "live extracted loop temp has no output binding node", .{});
+        editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id.*)), output_function_scope, binding) catch |err| return editError(self, err);
     }
 
     var moved_bindings: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -2023,12 +2027,12 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
         const node: NodeIndex = @fromBackingInt(@intCast(raw.*));
         if (self.ast.getNode(node).tag != .binding_identifier) continue;
         const id_raw = self.getSymbolIdAt(node) orelse continue;
-        if (id_raw >= editor.symbols.items.len) std.debug.panic("generator loop binding has an invalid SymbolId", .{});
+        if (id_raw >= editor.symbols.items.len) return giveUp(self, "generator loop binding has an invalid SymbolId", .{});
         if (!live_symbol_ids.contains(id_raw)) continue;
         if (std.mem.indexOfScalar(u32, header_symbol_ids, id_raw) != null) continue;
         const traced_binding_scope = if (final_nodes.contains(raw.*)) blk: {
-            const trace = traces.get(raw.*) orelse std.debug.panic("generator loop binding has no final scope trace", .{});
-            if (trace.ambiguous_scope) std.debug.panic("generator loop binding has ambiguous output scopes", .{});
+            const trace = traces.get(raw.*) orelse return giveUp(self, "generator loop binding has no final scope trace", .{});
+            if (trace.ambiguous_scope) return giveUp(self, "generator loop binding has ambiguous output scopes", .{});
             break :blk trace.scope;
         } else blk: {
             // A nested function keeps its own bindings even when lowering
@@ -2048,13 +2052,13 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
             traced_binding_scope;
         if (moved_bindings.get(id_raw)) |prior_scope| {
             if (prior_scope != @backingInt(binding_scope))
-                std.debug.panic("one generator loop binding has multiple output scopes", .{});
+                return giveUp(self, "one generator loop binding has multiple output scopes", .{});
             continue;
         }
         try moved_bindings.put(self.allocator, id_raw, @backingInt(binding_scope));
         const id: SymbolId = @fromBackingInt(@intCast(id_raw));
         if (editor.symbols.items[id_raw].scope_id != binding_scope)
-            editor.relocateSymbolAs(id, binding_scope, node) catch |err| return editError(err);
+            editor.relocateSymbolAs(id, binding_scope, node) catch |err| return editError(self, err);
     }
     var original_references: std.AutoHashMapUnmanaged(u32, Reference) = .empty;
     defer original_references.deinit(self.allocator);
@@ -2071,7 +2075,7 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
         const current_id = self.getSymbolIdAt(node) orelse continue;
         if (!source_nodes.contains(origin) and !source_binding_ids.contains(current_id)) continue;
         try live_refs.put(self.allocator, raw, {});
-        if (current_id >= editor.symbols.items.len) std.debug.panic("generator loop reference has an invalid SymbolId", .{});
+        if (current_id >= editor.symbols.items.len) return giveUp(self, "generator loop reference has an invalid SymbolId", .{});
         var target_id = current_id;
         for (header_symbol_ids, parameter_symbol_ids) |header_id, parameter_id| {
             if (current_id == header_id) {
@@ -2079,17 +2083,17 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
                 break;
             }
         }
-        const trace = traces.get(raw) orelse std.debug.panic("generator loop reference has no final scope trace", .{});
-        if (trace.ambiguous_scope) std.debug.panic("generator loop reference has ambiguous output scopes", .{});
+        const trace = traces.get(raw) orelse return giveUp(self, "generator loop reference has no final scope trace", .{});
+        if (trace.ambiguous_scope) return giveUp(self, "generator loop reference has ambiguous output scopes", .{});
         const output_scope = trace.scope;
         const target: SymbolId = @fromBackingInt(@intCast(target_id));
-        const maybe_reference = editor.referenceForNode(node) catch |err| return editError(err);
+        const maybe_reference = editor.referenceForNode(node) catch |err| return editError(self, err);
         if (maybe_reference) |reference| {
             // The source Reference can still carry a pre-extraction scope that
             // remains an ancestor of the binding, yet no longer matches the
             // final AST owner (for example, a nested arrow inside a moved catch).
             if (reference.scope_id != output_scope or reference.symbol_id != target) {
-                editor.relocateReference(node, output_scope, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(err);
+                editor.relocateReference(node, output_scope, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(self, err);
             }
         } else {
             const metadata = original_references.get(origin);
@@ -2099,10 +2103,10 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
                 metadata.?.scope_id
             else
                 output_scope;
-            if (!flags.read and !flags.write) std.debug.panic("generated loop reference has no access-mode evidence", .{});
+            if (!flags.read and !flags.write) return giveUp(self, "generated loop reference has no access-mode evidence", .{});
             if (raw < editor.symbol_ids.items.len and editor.symbol_ids.items[raw] != null and editor.symbol_ids.items[raw] != target_id)
                 editor.symbol_ids.items[raw] = null;
-            editor.addCopiedReference(node, target, reference_scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            editor.addCopiedReference(node, target, reference_scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         }
         if (self.symbol_ids.items.len <= raw)
             try self.symbol_ids.appendNTimes(self.allocator, null, raw + 1 - self.symbol_ids.items.len);
@@ -2113,9 +2117,9 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
     while (old_nodes.next()) |raw| {
         if (live_refs.contains(raw.*)) continue;
         const node: NodeIndex = @fromBackingInt(@intCast(raw.*));
-        const reference = editor.referenceForNode(node) catch |err| return editError(err);
+        const reference = editor.referenceForNode(node) catch |err| return editError(self, err);
         if (reference == null) continue;
-        editor.removeReference(node) catch |err| return editError(err);
+        editor.removeReference(node) catch |err| return editError(self, err);
         if (raw.* < self.symbol_ids.items.len) self.symbol_ids.items[raw.*] = null;
     }
 
@@ -2144,8 +2148,8 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
             }
         }
         if (binding_node_is_in_source and !is_header_binding) continue;
-        const binding = binding_node orelse std.debug.panic("live extracted loop binding has no output binding node", .{});
-        editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id.*)), output_function_scope, binding) catch |err| return editError(err);
+        const binding = binding_node orelse return giveUp(self, "live extracted loop binding has no output binding node", .{});
+        editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id.*)), output_function_scope, binding) catch |err| return editError(self, err);
     }
 }
 
@@ -2182,17 +2186,17 @@ fn bindGeneratorStateReferences(self: *Transformer, source_scope: ScopeId, callb
         if (raw >= self.symbol_ids.items.len) continue;
         if (!ids.contains(self.symbol_ids.items[raw] orelse continue)) continue;
         const trace = entry.value_ptr.*;
-        if (trace.ambiguous_scope) std.debug.panic("generated state reference has ambiguous output scopes", .{});
+        if (trace.ambiguous_scope) return giveUp(self, "generated state reference has ambiguous output scopes", .{});
         const node: NodeIndex = @fromBackingInt(@intCast(raw));
         const node_tag = self.ast.getNode(node).tag;
         if (node_tag != .identifier_reference and node_tag != .assignment_target_identifier) continue;
-        if (!trace.flags.read and !trace.flags.write) std.debug.panic("generated state reference has no access mode", .{});
+        if (!trace.flags.read and !trace.flags.write) return giveUp(self, "generated state reference has no access mode", .{});
         const id: SymbolId = @fromBackingInt(@intCast(self.symbol_ids.items[raw].?));
-        const maybe_reference = editor.referenceForNode(node) catch |err| return editError(err);
+        const maybe_reference = editor.referenceForNode(node) catch |err| return editError(self, err);
         if (maybe_reference) |reference| {
-            editor.relocateReference(node, trace.scope, id, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(err);
+            editor.relocateReference(node, trace.scope, id, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(self, err);
         } else {
-            editor.addCopiedReference(node, id, trace.scope, trace.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            editor.addCopiedReference(node, id, trace.scope, trace.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         }
     }
 
@@ -2277,7 +2281,7 @@ pub fn completeGeneratedStateSymbols(self: *Transformer, root: NodeIndex, root_s
                     const name: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[extra]));
                     if (!name.isNone() and @backingInt(name) >= self.parser_node_count and
                         self.ast.getNode(name).tag == .binding_identifier and self.getSymbolIdAt(name) == null)
-                        std.debug.panic("generated function name has no producer SymbolId", .{});
+                        return giveUp(self, "generated function name has no producer SymbolId", .{});
                 }
             }
             if (self.deferred_generator_helper_refs.fetchRemove(raw)) |deferred| {
@@ -2337,7 +2341,7 @@ fn generatedTempRefScope(self: *Transformer, source_scope: ScopeId, target_scope
                     if (!has_live_scope or frontier.isNone()) return target_scope;
                     if (scopeWithin(editor.scopes.items, target_scope, frontier)) return target_scope;
                     if (!scopeWithin(editor.scopes.items, frontier, target_scope))
-                        editor.reparentScope(frontier, target_scope) catch |err| return editError(err);
+                        editor.reparentScope(frontier, target_scope) catch |err| return editError(self, err);
                     return old_scope;
                 }
             }
@@ -2353,7 +2357,7 @@ fn generatedTempRefScope(self: *Transformer, source_scope: ScopeId, target_scope
         // Route that reference there without moving the ancestor scope itself.
         // Sibling scopes, including parameter-default arrows, remain invalid.
         if (scopeWithin(editor.scopes.items, source_scope, old_scope)) return target_scope;
-        std.debug.panic("generated temp reference has unrelated source scope", .{});
+        return giveUp(self, "generated temp reference has unrelated source scope", .{});
     }
 
     // The state machine can flatten a source block away. A live copied block or
@@ -2371,7 +2375,7 @@ fn generatedTempRefScope(self: *Transformer, source_scope: ScopeId, target_scope
         cursor = editor.scopes.items[cursor.toIndex()].parent;
     }
     if (!has_live_scope) return target_scope;
-    editor.reparentScope(frontier, target_scope) catch |err| return editError(err);
+    editor.reparentScope(frontier, target_scope) catch |err| return editError(self, err);
     return old_scope;
 }
 
@@ -2382,7 +2386,7 @@ fn stateTempOutputScope(self: *Transformer, source_scope: ScopeId, target_scope:
         return generatedTempRefScope(self, source_scope, target_scope, old_scope, live_scopes);
     if (scopeWithin(editor.scopes.items, traced_scope, binding_scope)) return traced_scope;
     if (scopeWithin(editor.scopes.items, target_scope, binding_scope)) return target_scope;
-    std.debug.panic("generated state temp has no visible output scope", .{});
+    return giveUp(self, "generated state temp has no visible output scope", .{});
 }
 
 fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedStateTemp, declaration_span: Span, source_scope: ScopeId, binding_scope: ScopeId, callback_scope: ScopeId, live: *const std.AutoHashMapUnmanaged(u32, void), live_scopes: *const std.AutoHashMapUnmanaged(u32, void), traces: *const std.AutoHashMapUnmanaged(u32, GeneratedNodeTrace)) Transformer.Error!void {
@@ -2395,17 +2399,17 @@ fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedS
         syntheticTempSymbolKey(temp.name_span, variableScope(self, binding_scope)),
     );
     if (source_bound_id != null and target_bound_id != null and source_bound_id.? != target_bound_id.?)
-        std.debug.panic("state temp source and target registries disagree on SymbolId", .{});
+        return giveUp(self, "state temp source and target registries disagree on SymbolId", .{});
     const registered_id = source_bound_id orelse target_bound_id;
     if (temp.symbol_id != null and binding_id != null and temp.symbol_id.? != binding_id.?)
-        std.debug.panic("state temp producer and binding node disagree on SymbolId", .{});
+        return giveUp(self, "state temp producer and binding node disagree on SymbolId", .{});
     if (temp.symbol_id != null and registered_id != null and temp.symbol_id.? != registered_id.?)
-        std.debug.panic("state temp producer and exact allocation registry disagree on SymbolId", .{});
+        return giveUp(self, "state temp producer and exact allocation registry disagree on SymbolId", .{});
     if (binding_id != null and registered_id != null and binding_id.? != registered_id.?)
-        std.debug.panic("state temp binding and exact allocation registry disagree on SymbolId", .{});
+        return giveUp(self, "state temp binding and exact allocation registry disagree on SymbolId", .{});
     const exact_id = temp.symbol_id orelse binding_id orelse registered_id;
     if (registered_id) |raw_id| {
-        if (raw_id >= editor.symbols.items.len) std.debug.panic("state temp allocation SymbolId is out of range", .{});
+        if (raw_id >= editor.symbols.items.len) return giveUp(self, "state temp allocation SymbolId is out of range", .{});
         const symbol = editor.symbols.items[raw_id];
         const source_var_scope = if (source_scope.isNone()) binding_scope else variableScope(self, source_scope);
         const target_var_scope = if (binding_scope.isNone()) source_var_scope else variableScope(self, binding_scope);
@@ -2413,7 +2417,7 @@ fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedS
             symbol.kind != .variable_var or symbol.name.start != temp.name_span.start or
             symbol.name.end != temp.name_span.end or
             !std.mem.eql(u8, symbol.synthetic_name, self.ast.getText(temp.name_span)))
-            std.debug.panic("state temp allocation registry points to an unrelated symbol", .{});
+            return giveUp(self, "state temp allocation registry points to an unrelated symbol", .{});
     }
     const id: SymbolId = if (exact_id) |raw_id| blk: {
         const existing: SymbolId = @fromBackingInt(@intCast(raw_id));
@@ -2435,10 +2439,10 @@ fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedS
                 self.ast.nodes.items[@backingInt(temp.binding)].data.string_ref = cooked_span;
             }
         }
-        editor.relocateSymbolAs(existing, binding_scope, temp.binding) catch |err| return editError(err);
+        editor.relocateSymbolAs(existing, binding_scope, temp.binding) catch |err| return editError(self, err);
         break :blk existing;
     } else blk: {
-        const declared = editor.declare(temp.binding, temp.name_span, declaration_span, binding_scope, .variable_var, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+        const declared = editor.declare(temp.binding, temp.name_span, declaration_span, binding_scope, .variable_var, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         try setSymbolId(self, temp.binding, declared);
         break :blk declared;
     };
@@ -2448,17 +2452,17 @@ fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedS
     // the transform's parallel table in sync as well; later output and
     // coverage passes read that table directly.
     if (self.getSymbolIdAt(temp.binding)) |existing| {
-        if (existing != @backingInt(id)) std.debug.panic("state callback temp binding changed SymbolId", .{});
+        if (existing != @backingInt(id)) return giveUp(self, "state callback temp binding changed SymbolId", .{});
     } else try setSymbolId(self, temp.binding, id);
     for (self.generator_state_temp_refs.items) |pending| {
         if (pending.binding != temp.binding or !live.contains(@backingInt(pending.reference))) continue;
         const reference_scope = try generatedTempRefScope(self, source_scope, callback_scope, pending.scope, live_scopes);
-        if (editor.referenceForNode(pending.reference) catch |err| return editError(err)) |existing| {
+        if (editor.referenceForNode(pending.reference) catch |err| return editError(self, err)) |existing| {
             if (existing.symbol_id != id or existing.scope_id != reference_scope or
                 existing.flags.read != pending.flags.read or existing.flags.write != pending.flags.write)
-                std.debug.panic("generated callback temp reference already has a different identity", .{});
+                return giveUp(self, "generated callback temp reference already has a different identity", .{});
         } else {
-            editor.addReference(pending.reference, id, reference_scope, pending.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            editor.addReference(pending.reference, id, reference_scope, pending.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         }
         try setSymbolId(self, pending.reference, id);
     }
@@ -2488,13 +2492,13 @@ fn bindStateCallbackTemp(self: *Transformer, temp: @import("lists.zig").HoistedS
                 .identifier_reference, .assignment_target_identifier => {},
                 else => continue,
             }
-            const maybe_reference = editor.referenceForNode(node) catch |err| return editError(err);
+            const maybe_reference = editor.referenceForNode(node) catch |err| return editError(self, err);
             const reference = maybe_reference orelse continue;
-            const trace = traces.get(raw_node) orelse std.debug.panic("generated temp reference has no final scope trace", .{});
-            if (trace.ambiguous_scope) std.debug.panic("generated temp reference has ambiguous output scopes", .{});
+            const trace = traces.get(raw_node) orelse return giveUp(self, "generated temp reference has no final scope trace", .{});
+            if (trace.ambiguous_scope) return giveUp(self, "generated temp reference has ambiguous output scopes", .{});
             const target = try stateTempOutputScope(self, source_scope, callback_scope, binding_scope, reference.scope_id, trace.scope, live_scopes);
             if (target != reference.scope_id) {
-                editor.relocateReference(node, target, id, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(err);
+                editor.relocateReference(node, target, id, reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(self, err);
             }
         }
     }
@@ -2516,9 +2520,9 @@ fn reparentLiveSourceScopes(self: *Transformer, source_scope: ScopeId, target_sc
             cursor = editor.scopes.items[cursor.toIndex()].parent;
         }
         if (cursor != source_scope or frontier.isNone())
-            std.debug.panic("live generated scope is detached from its source function", .{});
+            return giveUp(self, "live generated scope is detached from its source function", .{});
         if (scopeWithin(editor.scopes.items, frontier, target_scope)) continue;
-        editor.reparentScope(frontier, target_scope) catch |err| return editError(err);
+        editor.reparentScope(frontier, target_scope) catch |err| return editError(self, err);
     }
 }
 
@@ -2532,11 +2536,11 @@ pub fn relocateNodeScopeProvenance(self: *Transformer, node: NodeIndex, source: 
     }
     const previous = editor.node_scope_provenance.get(node) orelse {
         if (self.ast.getNode(node).tag == .import_expression)
-            std.debug.panic("moved import expression lost its creation scope provenance", .{});
+            return giveUp(self, "moved import expression lost its creation scope provenance", .{});
         return;
     };
     if (previous.scope != source) return;
-    editor.recordNodeScopeProvenance(node, target) catch |err| return editError(err);
+    editor.recordNodeScopeProvenance(node, target) catch |err| return editError(self, err);
     try self.transformed_node_scope_provenance.put(self.allocator, node, editor.node_scope_provenance.get(node).?);
     self.node_scope_provenance_changed = true;
 }
@@ -2548,7 +2552,7 @@ pub fn recordCopiedRead(self: *Transformer, node: NodeIndex, scope: ScopeId) Tra
     const editor = try editorFor(self);
     const previous = editor.node_scope_provenance.get(node) orelse return;
     if (previous.source_external == null or previous.scope == scope) return;
-    editor.recordCopiedRead(node, scope) catch |err| return editError(err);
+    editor.recordCopiedRead(node, scope) catch |err| return editError(self, err);
     try self.transformed_node_scope_provenance.put(self.allocator, node, editor.node_scope_provenance.get(node).?);
     self.node_scope_provenance_changed = true;
 }
@@ -2614,11 +2618,11 @@ fn bindTrackedCallbackTemp(self: *Transformer, temp: @import("lists.zig").Hoiste
     const registered_id = self.synthetic_temp_symbol_ids.get(temp_key);
     const bound_id = self.bound_temp_symbols.get(temp_key);
     if (registered_id != null and bound_id != null and registered_id.? != bound_id.?)
-        std.debug.panic("callback temp allocation has conflicting exact SymbolIds", .{});
+        return giveUp(self, "callback temp allocation has conflicting exact SymbolIds", .{});
     if (temp.symbol_id) |producer_id| {
         if ((registered_id != null and registered_id.? != producer_id) or
             (bound_id != null and bound_id.? != producer_id))
-            std.debug.panic("callback temp producer disagrees with its exact SymbolId registry", .{});
+            return giveUp(self, "callback temp producer disagrees with its exact SymbolId registry", .{});
     }
     const known_id = temp.symbol_id orelse registered_id orelse bound_id;
     const id = bindGeneratedTempByIdentity(
@@ -2629,28 +2633,28 @@ fn bindTrackedCallbackTemp(self: *Transformer, temp: @import("lists.zig").Hoiste
         callback_scope,
         owner_scope,
         known_id,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try recordTempProducerSymbolId(self, temp.temp_producer_id, id);
     const bound = try self.bound_temp_symbols.getOrPut(self.allocator, temp_key);
     if (bound.found_existing and bound.value_ptr.* != @backingInt(id))
-        std.debug.panic("callback temp allocation changed its exact SymbolId", .{});
+        return giveUp(self, "callback temp allocation changed its exact SymbolId", .{});
     bound.value_ptr.* = @backingInt(id);
     es_helpers.markStandaloneLateSyntheticTemp(self, id, callback_scope);
     const temp_slot = @backingInt(temp.binding);
     if (temp_slot < self.symbol_ids.items.len) {
         if (self.symbol_ids.items[temp_slot]) |existing| {
-            if (existing != @backingInt(id)) std.debug.panic("callback temp binding already has a different symbol", .{});
+            if (existing != @backingInt(id)) return giveUp(self, "callback temp binding already has a different symbol", .{});
         } else try setSymbolId(self, temp.binding, id);
     } else try setSymbolId(self, temp.binding, id);
     for (self.generator_state_temp_refs.items) |pending| {
         if (pending.binding != temp.binding or !live.contains(@backingInt(pending.reference))) continue;
         const scope = try generatedTempRefScope(self, source_scope, callback_scope, pending.scope, live_scopes);
-        if (editor.referenceForNode(pending.reference) catch |err| return editError(err)) |existing| {
+        if (editor.referenceForNode(pending.reference) catch |err| return editError(self, err)) |existing| {
             if (existing.symbol_id != id or existing.scope_id != scope or
                 existing.flags.read != pending.flags.read or existing.flags.write != pending.flags.write)
-                std.debug.panic("generated callback temp reference already has a different identity", .{});
+                return giveUp(self, "generated callback temp reference already has a different identity", .{});
         } else {
-            editor.addReference(pending.reference, id, scope, pending.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            editor.addReference(pending.reference, id, scope, pending.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         }
         try setSymbolId(self, pending.reference, id);
     }
@@ -2699,7 +2703,7 @@ pub fn moveGeneratedFunctionBodyBindings(self: *Transformer, source_scope: Scope
                     if (symbol.scope_id == source_scope and symbol.kind != .parameter and symbol.synthetic_name.len == 0) {
                         const gop = try self.generated_body_binding_moves.getOrPut(self.allocator, raw);
                         if (gop.found_existing and gop.value_ptr.* != raw_id)
-                            std.debug.panic("generated binding migration changed its exact SymbolId", .{});
+                            return giveUp(self, "generated binding migration changed its exact SymbolId", .{});
                         gop.value_ptr.* = raw_id;
                     }
                 }
@@ -2723,10 +2727,10 @@ pub fn moveImplicitAnnexBVariable(self: *Transformer, declaration: NodeIndex, so
     const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
     if (name.isNone() or self.getSymbolIdAt(name) == null) return;
     const role = (@import("../../semantic/annex_b_function.zig").forDeclaration(self.ast, self.symbol_ids.items, editor.symbols.items, declaration) catch
-        @panic("moved block function has an invalid Annex B role")) orelse return;
+        return giveUp(self, "moved block function has an invalid Annex B role", .{})) orelse return;
     const variable = @backingInt(role.variable);
     if (role.state != .native or editor.symbols.items[variable].scope_id != source_scope or hasExplicitBinding(self, editor, variable)) return;
-    editor.relocateSymbol(role.variable, function_scope) catch |err| return editError(err);
+    editor.relocateSymbol(role.variable, function_scope) catch |err| return editError(self, err);
 }
 
 /// Production analysis can omit declaration rows, so an exact parser binding
@@ -2776,10 +2780,10 @@ pub fn bindEnumOuterStorage(self: *Transformer, source: NodeIndex, binding: Node
         if (reference.declaration_node_index == source) source_rows += 1 else if (reference.declaration_node_index == binding) output_rows += 1 else other_rows += 1;
     }
     if (source_rows != 0) {
-        _ = editor.reanchorDeclarationFromNode(self.ast, source, binding, id) catch |err| return editError(err);
-    } else if (output_rows == 0 and other_rows != 0) @panic("enum storage lost its exact first declaration anchor");
-    editor.relocateSymbolAsPreservingAnchors(id, scope, binding) catch |err| return editError(err);
-    editor.ensureDeclarationAtNode(id, scope, binding) catch |err| return editError(err);
+        _ = editor.reanchorDeclarationFromNode(self.ast, source, binding, id) catch |err| return editError(self, err);
+    } else if (output_rows == 0 and other_rows != 0) return giveUp(self, "enum storage lost its exact first declaration anchor", .{});
+    editor.relocateSymbolAsPreservingAnchors(id, scope, binding) catch |err| return editError(self, err);
+    editor.ensureDeclarationAtNode(id, scope, binding) catch |err| return editError(self, err);
 }
 
 /// The explicit outer declaration owns its existing source binding. A merged
@@ -2788,10 +2792,10 @@ pub fn discardMergedEnumDeclaration(self: *Transformer, source: NodeIndex, id: S
     const editor = try editorFor(self);
     var anchored = false;
     for (editor.references.items) |reference| if (reference.flags.declare and reference.declaration_node_index == source) {
-        if (reference.symbol_id != id) @panic("merged enum declaration changed source identity");
+        if (reference.symbol_id != id) return giveUp(self, "merged enum declaration changed source identity", .{});
         anchored = true;
     };
-    if (anchored) _ = editor.removeDeclarationAtNode(source, id) catch |err| return editError(err);
+    if (anchored) _ = editor.removeDeclarationAtNode(source, id) catch |err| return editError(self, err);
     // Keep the parser-node identity available to enum constant/member
     // evaluation; this unreachable binding has no live declaration row.
 
@@ -2800,9 +2804,9 @@ pub fn discardMergedEnumDeclaration(self: *Transformer, source: NodeIndex, id: S
 pub fn makeEnumOuterWrite(self: *Transformer, binding: NodeIndex, id: SymbolId, scope: ScopeId, source_span: Span) Transformer.Error!NodeIndex {
     const editor = try editorFor(self);
     if (@backingInt(id) >= editor.symbols.items.len or !scopeWithin(editor.scopes.items, scope, editor.symbols.items[@backingInt(id)].scope_id))
-        @panic("enum write cannot see its exact storage owner");
+        return giveUp(self, "enum write cannot see its exact storage owner", .{});
     if (self.ast.getNode(binding).tag != .binding_identifier or self.getSymbolIdAt(binding) != @backingInt(id))
-        @panic("enum outer write has no exact storage binding");
+        return giveUp(self, "enum outer write has no exact storage binding", .{});
     const target = try es_helpers.makeExactSyntheticRefFromSpan(self, self.ast.getNode(binding).data.string_ref);
     self.ast.nodes.items[@backingInt(target)].tag = .assignment_target_identifier;
     self.ast.nodes.items[@backingInt(target)].span = source_span;
@@ -2819,24 +2823,24 @@ pub fn bindNamespaceBodyOwner(self: *Transformer, primary: NodeIndex, body: Node
     if (primary.isNone() or body.isNone() or scope.isNone() or
         @backingInt(primary) >= self.ast.nodes.items.len or @backingInt(body) >= self.ast.nodes.items.len or
         scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[scope.toIndex()].kind != .function)
-        @panic("namespace body has no exact ordinary IIFE owner");
+        return giveUp(self, "namespace body has no exact ordinary IIFE owner", .{});
     const owner = self.ast.getNode(primary);
     const body_tag = self.ast.getNode(body).tag;
     if (owner.tag != .ts_module_declaration or owner.data.binary.flags != 0 or
         owner.data.binary.right != body or self.outputOwnedScope(primary) != scope or
         (body_tag != .block_statement and body_tag != .ts_module_block))
-        @panic("namespace body is not the exact primary body edge");
+        return giveUp(self, "namespace body is not the exact primary body edge", .{});
     if (self.outputOwnedScope(body)) |existing| {
-        if (existing != scope) @panic("namespace body already has a foreign owner");
+        if (existing != scope) return giveUp(self, "namespace body already has a foreign owner", .{});
     }
     var parameters: usize = 0;
     for (editor.symbols.items) |symbol| {
         if (symbol.scope_id != scope or symbol.synthetic_kind != .namespace_iife_parameter) continue;
-        if (symbol.kind != .parameter) @panic("namespace IIFE parameter has an invalid typed role");
+        if (symbol.kind != .parameter) return giveUp(self, "namespace IIFE parameter has an invalid typed role", .{});
         parameters += 1;
     }
-    if (parameters != 1) @panic("namespace body has no unique typed IIFE parameter");
-    editor.putScopeOwner(body, scope) catch |err| return editError(err);
+    if (parameters != 1) return giveUp(self, "namespace body has no unique typed IIFE parameter", .{});
+    editor.putScopeOwner(body, scope) catch |err| return editError(self, err);
     try self.transformed_scope_owner_map.put(self.allocator, @backingInt(body), @backingInt(scope));
     const origin = try self.scope_owner_origins.getOrPut(self.allocator, @backingInt(body));
     if (!origin.found_existing) origin.value_ptr.* = @backingInt(body);
@@ -2850,8 +2854,8 @@ pub fn bindEnumPreludeOwner(self: *Transformer, body: NodeIndex, scope: ScopeId)
     const editor = try editorFor(self);
     if (body.isNone() or self.ast.getNode(body).tag != .block_statement or scope.isNone() or
         scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[scope.toIndex()].kind != .function)
-        @panic("enum prelude has no actual ordinary IIFE owner");
-    editor.putScopeOwner(body, scope) catch |err| return editError(err);
+        return giveUp(self, "enum prelude has no actual ordinary IIFE owner", .{});
+    editor.putScopeOwner(body, scope) catch |err| return editError(self, err);
     try self.transformed_scope_owner_map.put(self.allocator, @backingInt(body), @backingInt(scope));
 }
 
@@ -2866,37 +2870,37 @@ pub fn publishCapturedLoopWrapper(
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
     if (call_scope.isNone() or call_scope != self.current_scope or call_scope.toIndex() >= editor.scopes.items.len)
-        return editError(error.InvalidScope);
+        return editError(self, error.InvalidScope);
     const outer = self.ast.getNode(wrapper);
     const declaration = self.ast.getNode(helper);
     if (outer.tag != .block_statement or outer.data.list.len != 2 or
         self.ast.readExtraNode(outer.data.list.start, 0) != helper or self.ast.readExtraNode(outer.data.list.start, 1) != loop or
         declaration.tag != .variable_declaration or self.ast.variableDeclarationKind(declaration) != .@"var")
-        return editError(error.InvalidNode);
+        return editError(self, error.InvalidNode);
     const loop_node = self.ast.getNode(loop);
     const body = switch (loop_node.tag) {
         .while_statement, .do_while_statement => loop_node.data.binary.right,
         .for_statement => self.ast.readExtraNode(loop_node.data.extra, 3),
         .for_in_statement, .for_of_statement, .for_await_of_statement => loop_node.data.ternary.c,
-        else => return editError(error.InvalidNode),
+        else => return editError(self, error.InvalidNode),
     };
     if (self.outputOwnedScope(body)) |callsite| {
         if (callsite.toIndex() >= editor.scopes.items.len or editor.scopes.items[callsite.toIndex()].parent != call_scope)
-            return editError(error.InvalidScope);
+            return editError(self, error.InvalidScope);
     }
     // A syntactic block owns a real block scope, never an alias of its
     // surrounding function. Register that boundary before output statement
     // projection so source condition/header uses acquire the actual use scope.
-    if (self.outputOwnedScope(wrapper) != null) return editError(error.InvalidScope);
+    if (self.outputOwnedScope(wrapper) != null) return editError(self, error.InvalidScope);
     // A traditional for already owns the header's lexical scope. The new
     // syntactic wrapper is outside that owner; its loop body must remain a
     // child of the header, not be flattened directly under the wrapper.
     const loop_scope = self.outputOwnedScope(loop);
     const wrapper_parent = if (loop_scope) |owned| blk: {
         if (owned != call_scope or owned.toIndex() >= editor.scopes.items.len)
-            return editError(error.InvalidScope);
+            return editError(self, error.InvalidScope);
         const parent = editor.scopes.items[owned.toIndex()].parent;
-        if (parent.isNone()) return editError(error.InvalidScope);
+        if (parent.isNone()) return editError(self, error.InvalidScope);
         break :blk parent;
     } else call_scope;
     const wrapper_scope = try addGeneratedScope(self, wrapper_parent, wrapper, .block);
@@ -2906,7 +2910,7 @@ pub fn publishCapturedLoopWrapper(
     // already contained and hide the helper's distinct output placement.
     try reparentGeneratedBodyScopes(self, call_scope, wrapper_scope, moved_uses);
     if (loop_scope) |owned| {
-        editor.reparentScope(owned, wrapper_scope) catch |err| return editError(err);
+        editor.reparentScope(owned, wrapper_scope) catch |err| return editError(self, err);
     }
     var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer live.deinit(self.allocator);
@@ -2926,18 +2930,18 @@ pub fn publishCapturedLoopWrapper(
         }
         const tag = self.ast.getNode(node).tag;
         if (tag == .identifier_reference or tag == .assignment_target_identifier) {
-            const reference = editor.referenceForNode(node) catch |err| return editError(err);
+            const reference = editor.referenceForNode(node) catch |err| return editError(self, err);
             if (reference) |before| if (!before.flags.declare and before.scope_id == call_scope) {
                 // The storage SID stays unchanged. Only this physically moved
                 // use crosses the newly created lexical boundary.
-                if (self.getSymbolIdAt(node) != @backingInt(before.symbol_id)) return editError(error.InvalidSymbol);
+                if (self.getSymbolIdAt(node) != @backingInt(before.symbol_id)) return editError(self, error.InvalidSymbol);
                 if (self.generator_function_coordinate_handoffs.getPtr(raw)) |publication| {
                     if (publication.scope != before.scope_id or publication.symbol_id != before.symbol_id or
                         publication.stmt != before.stmt_idx or publication.scope_stmt != before.scope_stmt_idx)
-                        return editError(error.InvalidScope);
+                        return editError(self, error.InvalidScope);
                     publication.scope = wrapper_scope;
                 }
-                editor.relocateReference(node, wrapper_scope, before.symbol_id, before.stmt_idx, before.scope_stmt_idx) catch |err| return editError(err);
+                editor.relocateReference(node, wrapper_scope, before.symbol_id, before.stmt_idx, before.scope_stmt_idx) catch |err| return editError(self, err);
             };
         }
         var children = ast_walk.children(self.ast, self.ast.getNode(node));
@@ -2948,7 +2952,7 @@ pub fn publishCapturedLoopWrapper(
 pub fn addGeneratedFunctionScope(self: *Transformer, parent: ScopeId, owner: NodeIndex) Transformer.Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     const editor = try editorFor(self);
-    const scope = editor.addScope(parent, owner, .function, false) catch |err| return editError(err);
+    const scope = editor.addScope(parent, owner, .function, false) catch |err| return editError(self, err);
     const key = @backingInt(owner);
     try self.transformed_scope_owner_map.put(self.allocator, key, @backingInt(scope));
     try self.scope_owner_origins.put(self.allocator, key, key);
@@ -2958,7 +2962,7 @@ pub fn addGeneratedFunctionScope(self: *Transformer, parent: ScopeId, owner: Nod
 pub fn addGeneratedScope(self: *Transformer, parent: ScopeId, owner: NodeIndex, kind: @import("../../semantic/scope.zig").ScopeKind) Transformer.Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     const editor = try editorFor(self);
-    const scope = editor.addScope(parent, owner, kind, false) catch |err| return editError(err);
+    const scope = editor.addScope(parent, owner, kind, false) catch |err| return editError(self, err);
     const key = @backingInt(owner);
     try self.transformed_scope_owner_map.put(self.allocator, key, @backingInt(scope));
     try self.scope_owner_origins.put(self.allocator, key, key);
@@ -2971,14 +2975,14 @@ pub fn addGeneratedScope(self: *Transformer, parent: ScopeId, owner: NodeIndex, 
 pub fn addGeneratedCatchScope(self: *Transformer, parent: ScopeId, owner: NodeIndex) Transformer.Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     if (owner.isNone() or self.ast.getNode(owner).tag != .catch_clause)
-        std.debug.panic("invalid generated catch scope owner", .{});
+        return giveUp(self, "invalid generated catch scope owner", .{});
     return addGeneratedScope(self, parent, owner, .catch_clause);
 }
 
 pub fn reserveGeneratedFunctionScope(self: *Transformer, parent: ScopeId) Transformer.Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     const editor = try editorFor(self);
-    return editor.addScope(parent, .none, .function, true) catch |err| return editError(err);
+    return editor.addScope(parent, .none, .function, true) catch |err| return editError(self, err);
 }
 
 /// A named function expression's immutable name environment has no AST
@@ -2988,7 +2992,7 @@ pub fn reserveGeneratedFunctionScope(self: *Transformer, parent: ScopeId) Transf
 pub fn reserveGeneratedNameScope(self: *Transformer, parent: ScopeId) Transformer.Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     const editor = try editorFor(self);
-    return editor.addScope(parent, .none, .block, false) catch |err| return editError(err);
+    return editor.addScope(parent, .none, .block, false) catch |err| return editError(self, err);
 }
 
 pub fn bindReservedFunctionOwner(self: *Transformer, scope: ScopeId, owner: NodeIndex) Transformer.Error!void {
@@ -2998,11 +3002,11 @@ pub fn bindReservedFunctionOwner(self: *Transformer, scope: ScopeId, owner: Node
         @backingInt(owner) >= self.ast.nodes.items.len or
         (self.ast.getNode(owner).tag != .function_expression and self.ast.getNode(owner).tag != .function_declaration and
             self.ast.getNode(owner).tag != .method_definition and self.ast.getNode(owner).tag != .arrow_function_expression))
-        std.debug.panic("invalid reserved function scope owner", .{});
+        return giveUp(self, "invalid reserved function scope owner", .{});
     const raw = @backingInt(owner);
     if (editor.scope_owner_map.contains(raw) or self.transformed_scope_owner_map.contains(raw))
-        std.debug.panic("reserved function scope owner already bound", .{});
-    editor.putScopeOwner(@fromBackingInt(raw), scope) catch |err| return editError(err);
+        return giveUp(self, "reserved function scope owner already bound", .{});
+    editor.putScopeOwner(@fromBackingInt(raw), scope) catch |err| return editError(self, err);
     try self.transformed_scope_owner_map.put(self.allocator, raw, @backingInt(scope));
     try self.scope_owner_origins.put(self.allocator, raw, raw);
     try @import("../class_strict_context.zig").completeReservedOwner(self, scope, owner);
@@ -3021,21 +3025,21 @@ pub fn addFunctionExpressionNameScope(self: *Transformer, func: NodeIndex) Trans
         if (params_scope == editor.scopes.items[inner.toIndex()].parent) inner = params_scope;
     };
     const outer = editor.scopes.items[inner.toIndex()];
-    const block = editor.addScope(outer.parent, .none, .block, outer.is_strict) catch |err| return editError(err);
-    editor.reparentScope(inner, block) catch |err| return editError(err);
+    const block = editor.addScope(outer.parent, .none, .block, outer.is_strict) catch |err| return editError(self, err);
+    editor.reparentScope(inner, block) catch |err| return editError(self, err);
     return block;
 }
 
 pub fn reparentGeneratedScope(self: *Transformer, source: ScopeId, parent: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.reparentScope(source, parent) catch |err| return editError(err);
+    editor.reparentScope(source, parent) catch |err| return editError(self, err);
 }
 
 pub fn outputScopeParent(self: *Transformer, source: ScopeId) ScopeId {
     if (source.isNone()) return .none;
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
-    if (source.toIndex() >= scopes.len) std.debug.panic("invalid output source scope", .{});
+    if (source.toIndex() >= scopes.len) return lost(self, @as(ScopeId, .none), "invalid output source scope", .{});
     return scopes[source.toIndex()].parent;
 }
 
@@ -3050,7 +3054,7 @@ pub fn reparentMovedStaticInitializerScopes(
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     if (root.isNone() or source_class_scope.isNone() or output_scope.isNone())
-        std.debug.panic("moved static initializer has incomplete output scope evidence", .{});
+        return giveUp(self, "moved static initializer has incomplete output scope evidence", .{});
     const editor = try editorFor(self);
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
@@ -3156,7 +3160,7 @@ pub fn remapCopiedScopeOwner(self: *Transformer, old: NodeIndex, new: NodeIndex)
     const new_key = @backingInt(new);
     const scope = self.outputOwnedScope(old) orelse return;
     if (self.outputOwnedScope(new)) |existing| {
-        if (existing != scope) std.debug.panic("copied scope owner has conflicting scopes", .{});
+        if (existing != scope) return giveUp(self, "copied scope owner has conflicting scopes", .{});
     }
     const editor_has_old_owner = if (self.semantic_editor) |*editor| editor.scope_owner_map.contains(old_key) else false;
     const origin = self.scope_owner_origins.get(old_key) orelse
@@ -3185,7 +3189,7 @@ fn resolveReachableScopeOwners(self: *Transformer, reachable: *const ast_walk.No
         if (!reachable.contains(node) or self.scope_owner_removed.contains(node)) continue;
         const origin = self.scope_owner_origins.get(node) orelse node;
         if (final_by_origin.get(origin)) |existing| {
-            if (existing != node) std.debug.panic("one scope owner {d} has reachable copies {d}:{s}(removed={any}) and {d}:{s}(removed={any})", .{
+            if (existing != node) return giveUp(self, "one scope owner {d} has reachable copies {d}:{s}(removed={any}) and {d}:{s}(removed={any})", .{
                 origin,
                 existing,
                 @tagName(self.ast.nodes.items[existing].tag),
@@ -3219,11 +3223,11 @@ fn variableScope(self: *Transformer, start: ScopeId) ScopeId {
     var scope = start;
     var hops: usize = 0;
     while (!scope.isNone() and hops < scopes.len) : (hops += 1) {
-        if (scope.toIndex() >= scopes.len) std.debug.panic("invalid synthetic binding scope", .{});
+        if (scope.toIndex() >= scopes.len) return lost(self, @as(ScopeId, .none), "invalid synthetic binding scope", .{});
         if (scopes[scope.toIndex()].kind.isVarScope()) return scope;
         scope = scopes[scope.toIndex()].parent;
     }
-    std.debug.panic("synthetic var has no enclosing var scope", .{});
+    return lost(self, @as(ScopeId, .none), "synthetic var has no enclosing var scope", .{});
 }
 
 fn syntheticTempSymbolKey(name_span: Span, scope: ScopeId) u64 {
@@ -3234,10 +3238,10 @@ fn syntheticTempSymbolKey(name_span: Span, scope: ScopeId) u64 {
 /// source was const. Preserve source binding identity and discard only the
 /// materializable value fact in the editor-owned output symbol table.
 pub fn prepareLexicalTDZStorage(self: *Transformer, binding: NodeIndex, scope: ScopeId) Transformer.Error!void {
-    const sid = self.getSymbolIdAt(binding) orelse return editError(error.InvalidSymbol);
+    const sid = self.getSymbolIdAt(binding) orelse return editError(self, error.InvalidSymbol);
     const editor = try editorFor(self);
     if (sid >= editor.symbols.items.len or editor.symbols.items[sid].scope_id != scope)
-        return editError(error.InvalidScope);
+        return editError(self, error.InvalidScope);
     editor.symbols.items[sid].const_kind = .none;
 }
 
@@ -3253,7 +3257,7 @@ pub fn declareSyntheticInScope(self: *Transformer, binding: NodeIndex, declarati
         kind,
         Reference.NO_STMT,
         Reference.NO_STMT,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try setSymbolId(self, binding, id);
     return id;
 }
@@ -3265,7 +3269,7 @@ pub fn declareSyntheticTempInScope(self: *Transformer, binding: NodeIndex, decla
     const editor = try editorFor(self);
     const name_span = self.ast.getNode(binding).data.string_ref;
     const id = (try reserveSyntheticTempSymbolInScope(self, name_span, declaration_span, scope)) orelse return null;
-    editor.attachExistingBinding(binding, id) catch |err| return editError(err);
+    editor.attachExistingBinding(binding, id) catch |err| return editError(self, err);
     try setSymbolId(self, binding, id);
     es_helpers.markStandaloneLateSyntheticTemp(self, id, scope);
     return id;
@@ -3284,7 +3288,7 @@ pub fn reserveSyntheticTempSymbolInScope(
     const owner_scope = variableScope(self, lexical_scope);
     const key = syntheticTempSymbolKey(name_span, owner_scope);
     if (self.synthetic_temp_symbol_ids.get(key)) |raw_id| {
-        if (raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+        if (raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
         const id: SymbolId = @fromBackingInt(@intCast(raw_id));
         const symbol = editor.symbols.items[raw_id];
         // State-machine construction can reparent the source var scope before
@@ -3294,10 +3298,10 @@ pub fn reserveSyntheticTempSymbolInScope(
         if ((scope_mismatch and self.state_machine_depth == 0) or symbol.kind != .variable_var or
             symbol.name.start != name_span.start or symbol.name.end != name_span.end or
             !std.mem.eql(u8, symbol.synthetic_name, self.ast.getText(name_span)))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         return id;
     }
-    const id = editor.reserveSyntheticTempSymbol(name_span, declaration_span, lexical_scope) catch |err| return editError(err);
+    const id = editor.reserveSyntheticTempSymbol(name_span, declaration_span, lexical_scope) catch |err| return editError(self, err);
     try self.synthetic_temp_symbol_ids.put(self.allocator, key, @backingInt(id));
     return id;
 }
@@ -3314,22 +3318,22 @@ pub fn reserveSyntheticTempSymbolForProducerInScope(
     lexical_scope: ScopeId,
 ) Transformer.Error!?SymbolId {
     if (!self.semantic_edit_enabled) return null;
-    if (temp_producer_id == 0 or lexical_scope.isNone()) return editError(error.InvalidSymbol);
+    if (temp_producer_id == 0 or lexical_scope.isNone()) return editError(self, error.InvalidSymbol);
 
     const editor = try editorFor(self);
     const owner_scope = variableScope(self, lexical_scope);
     if (self.temp_symbols_by_producer_id.get(temp_producer_id)) |raw_id| {
-        if (raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+        if (raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
         const id: SymbolId = @fromBackingInt(@intCast(raw_id));
         const symbol = editor.symbols.items[raw_id];
         if (symbol.scope_id != owner_scope or symbol.kind != .variable_var or
             symbol.name.start != name_span.start or symbol.name.end != name_span.end or
             !std.mem.eql(u8, symbol.synthetic_name, self.ast.getText(name_span)))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         return id;
     }
 
-    const id = editor.reserveSyntheticTempSymbol(name_span, declaration_span, lexical_scope) catch |err| return editError(err);
+    const id = editor.reserveSyntheticTempSymbol(name_span, declaration_span, lexical_scope) catch |err| return editError(self, err);
     try recordTempProducerSymbolId(self, temp_producer_id, id);
     return id;
 }
@@ -3411,14 +3415,14 @@ pub fn createSyntheticTempBindingWithIdentity(
     const name_span = self.ast.getNode(node).data.string_ref;
     const editor = try editorFor(self);
     const raw_id = @backingInt(symbol_id);
-    if (raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+    if (raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
     const owner_scope = variableScope(self, scope);
     const symbol = editor.symbols.items[raw_id];
     const scope_mismatch = symbol.scope_id != owner_scope;
     if ((scope_mismatch and self.state_machine_depth == 0) or symbol.kind != .variable_var or
         symbol.name.start != requested_name.start or symbol.name.end != requested_name.end or
         !std.mem.eql(u8, symbol.synthetic_name, self.ast.getText(name_span)))
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     try setSymbolId(self, node, symbol_id);
     es_helpers.markStandaloneLateSyntheticTemp(self, symbol_id, owner_scope);
     return .{ .node = node, .name_span = name_span, .symbol_id = symbol_id };
@@ -3426,16 +3430,16 @@ pub fn createSyntheticTempBindingWithIdentity(
 
 pub fn registerGeneratedWrapperTemp(self: *Transformer, binding: NodeIndex, name_span: Span, declaration_span: Span, owner_scope: ScopeId) Transformer.Error!?SymbolId {
     if (!self.semantic_edit_enabled) return null;
-    if (self.state_machine_depth == 0) std.debug.panic("generated wrapper temp registered outside state-machine lowering", .{});
+    if (self.state_machine_depth == 0) return giveUp(self, "generated wrapper temp registered outside state-machine lowering", .{});
     if (owner_scope.isNone() or variableScope(self, owner_scope) != owner_scope)
-        std.debug.panic("generated wrapper temp has no exact var owner", .{});
+        return giveUp(self, "generated wrapper temp has no exact var owner", .{});
     const symbol = try declareSyntheticTempInScope(self, binding, declaration_span, owner_scope);
-    const id = symbol orelse std.debug.panic("generated wrapper temp registration lost its SymbolId", .{});
+    const id = symbol orelse return giveUp(self, "generated wrapper temp registration lost its SymbolId", .{});
     for (self.generator_state_bindings.items) |existing| {
         if (existing.binding != binding) continue;
         if (existing.name_span.start != name_span.start or existing.name_span.end != name_span.end or
             existing.symbol_id != @backingInt(id) or existing.owner_scope != owner_scope or existing.callback_local)
-            std.debug.panic("generated wrapper temp was registered with conflicting identity", .{});
+            return giveUp(self, "generated wrapper temp was registered with conflicting identity", .{});
         return id;
     }
     try self.generator_state_bindings.append(self.allocator, .{
@@ -3466,7 +3470,7 @@ pub fn declareSyntheticCatch(
 ) Transformer.Error!void {
     const id = try declareSynthetic(self, binding, declaration_span, .catch_binding);
     if (late_output_name) {
-        const symbol_id = id orelse std.debug.panic("late-named catch binding has no SymbolId", .{});
+        const symbol_id = id orelse return giveUp(self, "late-named catch binding has no SymbolId", .{});
         const editor = try editorFor(self);
         const symbol = &editor.symbols.items[@backingInt(symbol_id)];
         symbol.synthetic_kind = .optional_catch_binding;
@@ -3485,10 +3489,10 @@ pub fn addSyntheticRef(self: *Transformer, node: NodeIndex, id: ?SymbolId) Trans
 /// graph edge in one operation. The symbol's selected spelling is authoritative;
 /// do not run the source-name collision resolver on it again.
 pub fn makeSyntheticRefForSymbol(self: *Transformer, id: SymbolId, scope: ScopeId, flags: ReferenceFlags) Transformer.Error!NodeIndex {
-    if (!self.semantic_edit_enabled) std.debug.panic("exact synthetic reference has no semantic editor", .{});
+    if (!self.semantic_edit_enabled) return giveUp(self, "exact synthetic reference has no semantic editor", .{});
     const editor = try editorFor(self);
     const raw_id = @backingInt(id);
-    if (raw_id >= editor.symbols.items.len) std.debug.panic("exact synthetic reference has an invalid SymbolId", .{});
+    if (raw_id >= editor.symbols.items.len) return giveUp(self, "exact synthetic reference has an invalid SymbolId", .{});
     const node = try es_helpers.makeExactSyntheticRefFromSpan(self, editor.symbols.items[raw_id].name);
     try addSyntheticRefInScope(self, node, id, scope, flags);
     return node;
@@ -3504,7 +3508,7 @@ pub fn addSyntheticRefInScope(self: *Transformer, node: NodeIndex, id: ?SymbolId
         flags,
         Reference.NO_STMT,
         Reference.NO_STMT,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try setSymbolId(self, node, symbol);
 }
 
@@ -3516,15 +3520,15 @@ pub fn recordPendingExactSymbolRef(self: *Transformer, node: NodeIndex, raw_symb
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
     if (node.isNone() or @backingInt(node) >= self.ast.nodes.items.len or raw_symbol_id >= editor.symbols.items.len)
-        std.debug.panic("pending exact SymbolId reference has invalid node or identity", .{});
+        return giveUp(self, "pending exact SymbolId reference has invalid node or identity", .{});
     const tag = self.ast.getNode(node).tag;
     if (tag != .identifier_reference and tag != .assignment_target_identifier)
-        std.debug.panic("pending exact SymbolId reference has a non-reference node", .{});
+        return giveUp(self, "pending exact SymbolId reference has a non-reference node", .{});
     for (self.pending_exact_symbol_refs.items) |pending| {
         if (pending.node != node) continue;
         if (pending.symbol_id != raw_symbol_id)
-            std.debug.panic("generated reference was assigned multiple exact SymbolIds", .{});
-        std.debug.panic("generated reference was queued twice for exact SymbolId finalization", .{});
+            return giveUp(self, "generated reference was assigned multiple exact SymbolIds", .{});
+        return giveUp(self, "generated reference was queued twice for exact SymbolId finalization", .{});
     }
     try self.pending_exact_symbol_refs.append(self.allocator, .{ .node = node, .symbol_id = raw_symbol_id });
 }
@@ -3541,7 +3545,7 @@ pub fn removeSemanticReference(self: *Transformer, node: NodeIndex) Transformer.
             self.node_scope_provenance_changed = true;
         }
     }
-    const existing = editor.referenceForNode(node) catch |err| return editError(err);
+    const existing = editor.referenceForNode(node) catch |err| return editError(self, err);
     if (existing != null) {
         try removeReference(self, editor, node);
         return;
@@ -3552,7 +3556,7 @@ pub fn removeSemanticReference(self: *Transformer, node: NodeIndex) Transformer.
 }
 
 fn removeReference(self: *Transformer, editor: *SemanticEditor, node: NodeIndex) Transformer.Error!void {
-    editor.removeReference(node) catch |err| return editError(err);
+    editor.removeReference(node) catch |err| return editError(self, err);
     const raw = @backingInt(node);
     if (raw < self.symbol_ids.items.len) self.symbol_ids.items[raw] = null;
 }
@@ -3569,7 +3573,7 @@ pub fn hasLexicalCapture(self: *const Transformer, frame: u32, kind: LexicalCapt
 }
 
 pub fn hasLexicalCaptureSince(self: *const Transformer, start: usize, frame: u32, kind: LexicalCaptureKind) bool {
-    if (start > self.lexical_capture_uses.items.len) std.debug.panic("lexical capture use marker is out of bounds", .{});
+    if (start > self.lexical_capture_uses.items.len) return lost(self, false, "lexical capture use marker is out of bounds", .{});
     for (self.lexical_capture_uses.items[start..]) |use| {
         if (use.frame == frame and use.kind == kind) return true;
     }
@@ -3592,7 +3596,7 @@ pub fn shouldCaptureArguments(self: *Transformer, source: NodeIndex) bool {
     if (!self.semantic_edit_enabled or self.outermost_lowered_arrow_scope.isNone()) return true;
     const raw_id = self.getSymbolIdAt(source) orelse return true;
     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
-    if (raw_id >= symbols.len) std.debug.panic("arguments source symbol is absent", .{});
+    if (raw_id >= symbols.len) return lost(self, false, "arguments source symbol is absent", .{});
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     var cursor = symbols[raw_id].scope_id;
     while (!cursor.isNone()) {
@@ -3617,11 +3621,11 @@ pub fn makeNativeArgumentsRef(self: *Transformer, owner_scope: ScopeId, use_scop
 }
 
 pub fn makeLoweredArityArgumentsRef(self: *Transformer, owner: @import("../es2015_params.zig").RestArgumentsOwner, span: Span) Transformer.Error!?NodeIndex {
-    if (owner.ast_owner != self.ast) @panic("lowered arity arguments has a foreign AST owner");
+    if (owner.ast_owner != self.ast) return giveUp(self, "lowered arity arguments has a foreign AST owner", .{});
     if (self.semantic_edit_enabled) _ = try editorFor(self);
     return @import("../native_arguments.zig").loweredArityEngineReference(self, owner.function_node, owner.params_node, owner.body_scope, span) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("lowered arity lost its exact arguments producer"),
+        else => return giveUp(self, "lowered arity lost its exact arguments producer", .{}),
     };
 }
 
@@ -3633,17 +3637,17 @@ fn ensureNativeArgumentsSymbol(self: *Transformer, owner_scope: ScopeId, span: S
     const editor = try editorFor(self);
     if (owner_scope.isNone() or owner_scope.toIndex() >= editor.scopes.items.len or
         editor.scopes.items[owner_scope.toIndex()].kind != .function)
-        @panic("native arguments producer has no actual function scope");
+        return giveUp(self, "native arguments producer has no actual function scope", .{});
     var selected: ?SymbolId = null;
     for (editor.symbols.items, 0..) |symbol, raw| {
         if (symbol.scope_id != owner_scope or symbol.synthetic_kind != .implicit_arguments) continue;
         if (selected != null or symbol.kind != .parameter)
-            @panic("native arguments producer has ambiguous engine storage");
+            return giveUp(self, "native arguments producer has ambiguous engine storage", .{});
         selected = @fromBackingInt(@as(u32, @intCast(raw)));
     }
     if (selected == null) {
         if (editor.scope_maps.items[owner_scope.toIndex()].contains("arguments"))
-            @panic("native arguments producer would replace a source binding");
+            return giveUp(self, "native arguments producer would replace a source binding", .{});
         const name = try self.ast.addString("arguments");
         selected = @fromBackingInt(@as(u32, @intCast(editor.symbols.items.len)));
         try editor.symbols.append(self.allocator, .{
@@ -3659,9 +3663,9 @@ fn ensureNativeArgumentsSymbol(self: *Transformer, owner_scope: ScopeId, span: S
         editor.scopes.items[owner_scope.toIndex()].symbol_count += 1;
         try editor.scope_maps.items[owner_scope.toIndex()].put(self.allocator, "arguments", @backingInt(selected.?));
     } else if (editor.scope_maps.items[owner_scope.toIndex()].get("arguments") != @as(?usize, @backingInt(selected.?))) {
-        @panic("native arguments engine lost its exact scope entry");
+        return giveUp(self, "native arguments engine lost its exact scope entry", .{});
     }
-    editor.ensureDeclarationAtNode(selected.?, owner_scope, .none) catch |err| return editError(err);
+    editor.ensureDeclarationAtNode(selected.?, owner_scope, .none) catch |err| return editError(self, err);
     try @import("../native_arguments.zig").record(self, selected.?, owner_scope);
     return selected.?;
 }
@@ -3678,14 +3682,14 @@ pub fn makeCapturedArgumentsInit(self: *Transformer) Transformer.Error!NodeIndex
         if (pending.frame != self.capture_frame or pending.kind != .arguments_value or pending.source.isNone()) continue;
         const id = self.getSymbolIdAt(pending.source) orelse continue;
         if (source_id) |existing| {
-            if (existing != id) std.debug.panic("one arguments capture frame has multiple source bindings", .{});
+            if (existing != id) return giveUp(self, "one arguments capture frame has multiple source bindings", .{});
         } else {
             source_id = id;
             origin = pending.source;
         }
     }
     if (self.capture_frame == self.program_capture_frame) {
-        if (source_id != null) std.debug.panic("a program cannot own native arguments", .{});
+        if (source_id != null) return giveUp(self, "a program cannot own native arguments", .{});
         return helpers.makeProgramArguments(self);
     }
     const id = source_id orelse return helpers.makeGlobalRef(self, "arguments");
@@ -3697,7 +3701,7 @@ pub fn makeCapturedArgumentsInit(self: *Transformer) Transformer.Error!NodeIndex
         return self.makeNativeArgumentsRef(self.capture_scope, self.capture_scope, self.ast.getNode(origin).span);
     }
     const initializer = try self.makeUserRefNamedAtScope("arguments", origin, self.capture_scope);
-    if (self.getSymbolIdAt(initializer) != id) std.debug.panic("captured arguments read lost its source binding", .{});
+    if (self.getSymbolIdAt(initializer) != id) return giveUp(self, "captured arguments read lost its source binding", .{});
     return initializer;
 }
 
@@ -3721,7 +3725,7 @@ pub fn ensureNativeConstructorCaptureBinding(self: *Transformer, plan: *@import(
         plan.this_declaration = try self.buildVarDecl("_this", initializer, span);
         try self.bindLexicalCapture(plan.this_declaration, .this_value);
         plan.symbol_id = self.capture_binding_ids.get(captureKey(self.capture_frame, .this_value)) orelse
-            std.debug.panic("constructor capture declaration has no exact identity", .{});
+            return giveUp(self, "constructor capture declaration has no exact identity", .{});
     } else if (plan.initialize_on_super) {
         const declaration = self.ast.getNode(plan.this_declaration);
         const start = self.readU32(declaration.data.extra, 1);
@@ -3745,7 +3749,7 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
                 self.ast.nodes.items[@backingInt(node)].data.string_ref = capture.identity.span;
                 self.needs_this_var = capture.needs_this_before;
                 if (self.semantic_edit_enabled) {
-                    const id = capture.identity.symbol_id orelse @panic("native parameter this has no exact binding");
+                    const id = capture.identity.symbol_id orelse return giveUp(self, "native parameter this has no exact binding", .{});
                     try addSyntheticRefInScope(self, node, id, self.current_scope, flags);
                 }
                 return;
@@ -3754,16 +3758,16 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
     }
     if (self.enum_capture_plan) |plan| {
         if (kind == .this_value and self.semantic_edit_enabled and plan.frame == self.capture_frame) {
-            if (plan.scope != self.capture_scope) @panic("enum capture escaped its actual IIFE frame");
+            if (plan.scope != self.capture_scope) return giveUp(self, "enum capture escaped its actual IIFE frame", .{});
             if (plan.this_declaration.isNone()) {
                 const previous = self.current_scope;
                 self.current_scope = plan.scope;
                 defer self.current_scope = previous;
                 plan.this_declaration = try self.buildVarDecl("_this", try es_helpers.makeThisExpr(self, source_span), source_span);
                 try self.bindLexicalCapture(plan.this_declaration, .this_value);
-                plan.symbol_id = self.capture_binding_ids.get(captureKey(plan.frame, .this_value)) orelse @panic("enum this storage has no exact SID");
+                plan.symbol_id = self.capture_binding_ids.get(captureKey(plan.frame, .this_value)) orelse return giveUp(self, "enum this storage has no exact SID", .{});
             }
-            const id = plan.symbol_id orelse @panic("enum this capture has no exact binding");
+            const id = plan.symbol_id orelse return giveUp(self, "enum this capture has no exact binding", .{});
             try addSyntheticRefInScope(self, node, @fromBackingInt(id), self.current_scope, flags);
             self.needs_this_var = false;
             try self.lexical_capture_uses.append(self.allocator, .{ .frame = plan.frame, .kind = kind, .span = source_span });
@@ -3772,9 +3776,9 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
     }
     if (nativeFieldCaptureOwner(self)) |plan| {
         if (kind == .this_value) {
-            if (plan.scope != self.capture_scope) std.debug.panic("field capture lost its actual constructor scope", .{});
+            if (plan.scope != self.capture_scope) return giveUp(self, "field capture lost its actual constructor scope", .{});
             try ensureNativeConstructorCaptureBinding(self, plan, source_span);
-            const id = plan.symbol_id orelse std.debug.panic("field capture lost its declaration identity", .{});
+            const id = plan.symbol_id orelse return giveUp(self, "field capture lost its declaration identity", .{});
             try self.bindLexicalCaptureToExistingSymbol(.this_value, @fromBackingInt(id));
             try addSyntheticRefInScope(self, node, @fromBackingInt(id), self.current_scope, flags);
             try self.lexical_capture_uses.append(self.allocator, .{ .frame = self.capture_frame, .kind = kind, .span = source_span });
@@ -3791,7 +3795,7 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
         return;
     }
     if ((self.capture_frame != 0 and self.capture_scope.isNone()) or self.current_scope.isNone())
-        std.debug.panic("lexical capture has no source function scope", .{});
+        return giveUp(self, "lexical capture has no source function scope", .{});
     const index = self.capture_refs.items.len;
     try self.capture_refs.append(self.allocator, .{
         .node = node,
@@ -3802,7 +3806,7 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
         .flags = flags,
     });
     const raw = @backingInt(node);
-    if (self.capture_ref_by_origin.contains(raw)) std.debug.panic("lexical capture node tracked twice", .{});
+    if (self.capture_ref_by_origin.contains(raw)) return giveUp(self, "lexical capture node tracked twice", .{});
     try self.lexical_capture_uses.append(self.allocator, .{ .frame = frame, .kind = kind, .span = source_span });
     try self.capture_ref_by_origin.put(self.allocator, raw, index);
     // A later copy can precede declaration binding; preserve exact origin even
@@ -3832,10 +3836,10 @@ pub fn bindLexicalCaptureWithSyntheticKind(
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled or self.capture_frame == 0) return;
     const decl = self.ast.getNode(declaration);
-    if (decl.tag != .variable_declaration) std.debug.panic("lexical capture is not a variable declaration", .{});
+    if (decl.tag != .variable_declaration) return giveUp(self, "lexical capture is not a variable declaration", .{});
     const start = self.readU32(decl.data.extra, 1);
     const len = self.readU32(decl.data.extra, 2);
-    if (len != 1) std.debug.panic("lexical capture has multiple declarators", .{});
+    if (len != 1) return giveUp(self, "lexical capture has multiple declarators", .{});
     const item: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[start]));
     const binding = self.readNodeIdx(self.ast.getNode(item).data.extra, 0);
     const id = (try declareSyntheticInScope(self, binding, decl.span, .variable_var, self.capture_scope)).?;
@@ -3858,7 +3862,7 @@ pub fn bindLexicalCaptureWithSyntheticKind(
         const editor = try editorFor(self);
         const symbol = &editor.symbols.items[@backingInt(id)];
         if (symbol.synthetic_kind) |existing_kind| {
-            if (existing_kind != synthetic) std.debug.panic("lexical capture SymbolId has conflicting SyntheticKind", .{});
+            if (existing_kind != synthetic) return giveUp(self, "lexical capture SymbolId has conflicting SyntheticKind", .{});
         }
         symbol.synthetic_kind = synthetic;
         if (late_graph) {
@@ -3866,17 +3870,17 @@ pub fn bindLexicalCaptureWithSyntheticKind(
                 .this_capture_binding => "_this",
                 .arguments_capture_binding => "_arguments",
                 .new_target_capture_binding => "_newTarget",
-                else => std.debug.panic("unsupported late graph lexical capture kind", .{}),
+                else => return giveUp(self, "unsupported late graph lexical capture kind", .{}),
             };
             const staging = try es_helpers.deferSyntheticOutputName(self, hint);
             const emitted_name = self.ast.getText(self.ast.getNode(binding).data.string_ref);
             if (!std.mem.eql(u8, staging, emitted_name))
-                std.debug.panic("late graph lexical capture binding differs from its producer staging name", .{});
+                return giveUp(self, "late graph lexical capture binding differs from its producer staging name", .{});
             symbol.output_name_hint = hint;
         }
     }
     const key = captureKey(self.capture_frame, kind);
-    if (self.capture_binding_ids.contains(key)) std.debug.panic("duplicate lexical capture binding", .{});
+    if (self.capture_binding_ids.contains(key)) return giveUp(self, "duplicate lexical capture binding", .{});
     try self.capture_binding_ids.put(self.allocator, key, @backingInt(id));
 }
 
@@ -3887,7 +3891,7 @@ pub fn bindLexicalCaptureToExistingSymbol(self: *Transformer, kind: LexicalCaptu
     if (!self.semantic_edit_enabled or self.capture_frame == 0) return;
     const key = captureKey(self.capture_frame, kind);
     if (self.capture_binding_ids.get(key)) |existing| {
-        if (existing != @backingInt(id)) std.debug.panic("lexical capture frame was assigned conflicting SymbolIds", .{});
+        if (existing != @backingInt(id)) return giveUp(self, "lexical capture frame was assigned conflicting SymbolIds", .{});
         return;
     }
     try self.capture_binding_ids.put(self.allocator, key, @backingInt(id));
@@ -3897,7 +3901,7 @@ fn bindReachableLexicalCaptures(self: *Transformer) Transformer.Error!void {
     if (self.capture_refs.items.len == 0) return;
     const reachable = @import("../../parser/ast_walk.zig").collectReachableNodeIndices(self.allocator, self.ast) catch return error.OutOfMemory;
     defer self.allocator.free(reachable);
-    const root = self.ast.transformed_root orelse std.debug.panic("lexical capture binding has no transformed root", .{});
+    const root = self.ast.transformed_root orelse return giveUp(self, "lexical capture binding has no transformed root", .{});
     var traces = try collectGeneratedNodeTraces(self, root, self.programScope());
     defer traces.deinit(self.allocator);
     var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -3910,26 +3914,26 @@ fn bindReachableLexicalCaptures(self: *Transformer) Transformer.Error!void {
         const index = self.capture_ref_by_origin.get(origin) orelse continue;
         const pending = self.capture_refs.items[index];
         const id = self.capture_binding_ids.get(captureKey(pending.frame, pending.kind)) orelse
-            std.debug.panic("live lexical capture has no declaration", .{});
+            return giveUp(self, "live lexical capture has no declaration", .{});
         const ref_node: NodeIndex = @fromBackingInt(@intCast(raw));
-        const trace = traces.get(raw) orelse std.debug.panic("live lexical capture has no output scope trace: node={d}", .{raw});
-        if (trace.ambiguous_scope) std.debug.panic("live lexical capture has ambiguous output scope: node={d}", .{raw});
+        const trace = traces.get(raw) orelse return giveUp(self, "live lexical capture has no output scope trace: node={d}", .{raw});
+        if (trace.ambiguous_scope) return giveUp(self, "live lexical capture has ambiguous output scope: node={d}", .{raw});
         const output_scope = trace.scope;
         if (self.getSymbolIdAt(ref_node)) |existing| {
             if (existing != id) {
-                const maybe_reference = editor.referenceForNode(ref_node) catch |err| return editError(err);
-                const reference = maybe_reference orelse std.debug.panic("rebound lexical capture has no reference record: node={d} existing={d} expected={d}", .{ raw, existing, id });
-                editor.relocateReference(ref_node, output_scope, @fromBackingInt(@intCast(id)), reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(err);
+                const maybe_reference = editor.referenceForNode(ref_node) catch |err| return editError(self, err);
+                const reference = maybe_reference orelse return giveUp(self, "rebound lexical capture has no reference record: node={d} existing={d} expected={d}", .{ raw, existing, id });
+                editor.relocateReference(ref_node, output_scope, @fromBackingInt(@intCast(id)), reference.stmt_idx, reference.scope_stmt_idx) catch |err| return editError(self, err);
                 self.symbol_ids.items[raw] = id;
             }
             const reference_index = editor.reference_index.get(raw) orelse
-                std.debug.panic("bound lexical capture has no reference record: node={d} name={s} symbol={d} frame={d} kind={s}", .{ raw, self.ast.getText(self.ast.getNode(ref_node).data.string_ref), existing, pending.frame, @tagName(pending.kind) });
+                return giveUp(self, "bound lexical capture has no reference record: node={d} name={s} symbol={d} frame={d} kind={s}", .{ raw, self.ast.getText(self.ast.getNode(ref_node).data.string_ref), existing, pending.frame, @tagName(pending.kind) });
             const reference = editor.references.items[reference_index];
             if (@backingInt(reference.symbol_id) != id or !std.meta.eql(reference.flags, pending.flags)) {
-                std.debug.panic("bound lexical capture reference has inconsistent identity: node={d} name={s} ref_symbol={d} expected_symbol={d} ref_scope={d} output_scope={d} read={any} write={any} frame={d} kind={s}", .{ raw, self.ast.getText(self.ast.getNode(ref_node).data.string_ref), @backingInt(reference.symbol_id), id, reference.scope_id.toIndex(), output_scope.toIndex(), reference.flags.read, reference.flags.write, pending.frame, @tagName(pending.kind) });
+                return giveUp(self, "bound lexical capture reference has inconsistent identity: node={d} name={s} ref_symbol={d} expected_symbol={d} ref_scope={d} output_scope={d} read={any} write={any} frame={d} kind={s}", .{ raw, self.ast.getText(self.ast.getNode(ref_node).data.string_ref), @backingInt(reference.symbol_id), id, reference.scope_id.toIndex(), output_scope.toIndex(), reference.flags.read, reference.flags.write, pending.frame, @tagName(pending.kind) });
             }
             if (reference.scope_id != output_scope) {
-                editor.moveReference(ref_node, output_scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+                editor.moveReference(ref_node, output_scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
             }
             continue;
         }
@@ -3959,24 +3963,24 @@ pub fn ensureStandaloneRuntimeHelperPreambleSymbol(
     minify: bool,
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled or self.options.emit_runtime_helper_imports) return;
-    if (base_name.len == 0) std.debug.panic("standalone runtime helper preamble has an empty canonical name", .{});
+    if (base_name.len == 0) return giveUp(self, "standalone runtime helper preamble has an empty canonical name", .{});
 
     const helper_name = runtime_helper_names.helperName(base_name, minify);
     const local_name = es_helpers.resolveRuntimeHelperName(self, helper_name) catch return error.OutOfMemory;
     const editor = try editorFor(self);
     if (self.runtime_helper_symbol_ids.get(base_name)) |symbol_id| {
         const raw_id = @backingInt(symbol_id);
-        if (raw_id >= editor.symbols.items.len) std.debug.panic("standalone runtime helper preamble has an out-of-range SymbolId", .{});
+        if (raw_id >= editor.symbols.items.len) return giveUp(self, "standalone runtime helper preamble has an out-of-range SymbolId", .{});
         const symbol = editor.symbols.items[raw_id];
         if (symbol.scope_id != self.programScope() or symbol.kind != .import_binding or
             symbol.synthetic_kind != .runtime_helper_preamble or
             !std.mem.eql(u8, symbol.synthetic_name, local_name))
-            std.debug.panic("standalone runtime helper preamble disagrees with its exact SymbolId", .{});
+            return giveUp(self, "standalone runtime helper preamble disagrees with its exact SymbolId", .{});
         return;
     }
 
     const name_span = try self.ast.addString(local_name);
-    const symbol_id = editor.declareRuntimeHelperPreamble(name_span, Span.EMPTY, self.programScope()) catch |err| return editError(err);
+    const symbol_id = editor.declareRuntimeHelperPreamble(name_span, Span.EMPTY, self.programScope()) catch |err| return editError(self, err);
     if (self.name_arena == null) self.name_arena = std.heap.ArenaAllocator.init(self.allocator);
     const stable_base = self.name_arena.?.allocator().dupe(u8, base_name) catch return error.OutOfMemory;
     try self.runtime_helper_symbol_ids.put(self.allocator, stable_base, symbol_id);
@@ -4002,14 +4006,14 @@ pub fn trackJsxRuntimeImportRef(self: *Transformer, node: NodeIndex, local_name:
 
 fn trackRuntimeHelperRefKind(self: *Transformer, node: NodeIndex, local_name: []const u8, is_import: bool, defer_import_name: bool) Transformer.Error!?SymbolId {
     if (!self.semantic_edit_enabled) return null;
-    if (self.current_scope.isNone()) std.debug.panic("runtime helper {s} created without scope", .{local_name});
+    if (self.current_scope.isNone()) return giveUp(self, "runtime helper {s} created without scope", .{local_name});
     if (node.isNone() or @backingInt(node) >= self.ast.nodes.items.len)
-        std.debug.panic("runtime helper reference has an invalid node", .{});
+        return giveUp(self, "runtime helper reference has an invalid node", .{});
     const helper_node = self.ast.getNode(node);
     if (helper_node.tag != .identifier_reference and helper_node.tag != .assignment_target_identifier and helper_node.tag != .jsx_identifier)
-        std.debug.panic("runtime helper reference has a non-reference node", .{});
+        return giveUp(self, "runtime helper reference has a non-reference node", .{});
     if (!std.mem.eql(u8, self.ast.getText(helper_node.data.string_ref), local_name))
-        std.debug.panic("runtime helper reference spelling changed before identity registration", .{});
+        return giveUp(self, "runtime helper reference spelling changed before identity registration", .{});
     const editor = try editorFor(self);
     const id = editor.reserveRuntimeHelperSymbol(
         helper_node.data.string_ref,
@@ -4017,7 +4021,7 @@ fn trackRuntimeHelperRefKind(self: *Transformer, node: NodeIndex, local_name: []
         self.programScope(),
         !is_import,
         defer_import_name,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try trackRuntimeHelperRefWithId(self, node, id);
     return id;
 }
@@ -4025,27 +4029,27 @@ fn trackRuntimeHelperRefKind(self: *Transformer, node: NodeIndex, local_name: []
 /// Bind a cloned helper reference using its already established helper SID.
 pub fn trackRuntimeHelperRefWithId(self: *Transformer, node: NodeIndex, id: SymbolId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
-    if (self.current_scope.isNone()) std.debug.panic("runtime helper reference created without scope", .{});
+    if (self.current_scope.isNone()) return giveUp(self, "runtime helper reference created without scope", .{});
     const editor = try editorFor(self);
-    if (@backingInt(id) >= editor.symbols.items.len) std.debug.panic("runtime helper SymbolId is out of range", .{});
+    if (@backingInt(id) >= editor.symbols.items.len) return giveUp(self, "runtime helper SymbolId is out of range", .{});
     const symbol = editor.symbols.items[@backingInt(id)];
     if (symbol.kind != .import_binding or symbol.scope_id != self.programScope())
-        std.debug.panic("runtime helper SymbolId has an invalid owner or kind", .{});
+        return giveUp(self, "runtime helper SymbolId has an invalid owner or kind", .{});
     if (node.isNone() or @backingInt(node) >= self.ast.nodes.items.len)
-        std.debug.panic("runtime helper reference has an invalid node", .{});
+        return giveUp(self, "runtime helper reference has an invalid node", .{});
     const node_name = self.ast.getText(self.ast.getNode(node).data.string_ref);
     if (!std.mem.eql(u8, symbol.synthetic_name, node_name) or
         editor.helper_scope_map.get(node_name) != @as(?usize, @backingInt(id)))
-        std.debug.panic("runtime helper reference does not match its exact helper SymbolId", .{});
+        return giveUp(self, "runtime helper reference does not match its exact helper SymbolId", .{});
     const raw = @backingInt(node);
     if (self.tracked_runtime_helper_ref_index.get(raw)) |existing_index| {
         if (existing_index >= self.tracked_runtime_helper_refs.items.len or
             self.tracked_runtime_helper_refs.items[existing_index].symbol_id != @backingInt(id))
-            std.debug.panic("runtime helper reference was tracked with a different SymbolId", .{});
+            return giveUp(self, "runtime helper reference was tracked with a different SymbolId", .{});
         return;
     }
-    if (self.getSymbolIdAt(node) != null) std.debug.panic("runtime helper reference already has a SymbolId", .{});
-    editor.addReference(node, id, self.current_scope, .{ .read = true }, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+    if (self.getSymbolIdAt(node) != null) return giveUp(self, "runtime helper reference already has a SymbolId", .{});
+    editor.addReference(node, id, self.current_scope, .{ .read = true }, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
     try setSymbolId(self, node, id);
     const index = self.tracked_runtime_helper_refs.items.len;
     try self.tracked_runtime_helper_refs.append(self.allocator, .{
@@ -4060,13 +4064,13 @@ pub fn trackRuntimeHelperRefWithId(self: *Transformer, node: NodeIndex, id: Symb
 /// Retarget only that exact helper node after the wrapper is created.
 pub fn relocateRuntimeHelperRef(self: *Transformer, node: NodeIndex, scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
-    if (scope.isNone()) std.debug.panic("runtime helper relocation has no scope", .{});
+    if (scope.isNone()) return giveUp(self, "runtime helper relocation has no scope", .{});
     if (self.tracked_runtime_helper_ref_index.get(@backingInt(node))) |index| {
         const editor = try editorFor(self);
         const tracked = self.tracked_runtime_helper_refs.items[index];
         if (!@import("../computed_object_helper_authority.zig").relocate(self, node, tracked.symbol_id, tracked.scope, scope, false))
-            return editError(error.InvalidScope);
-        editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            return editError(self, error.InvalidScope);
+        editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         std.debug.assert(@import("../computed_object_helper_authority.zig").relocate(self, node, tracked.symbol_id, tracked.scope, scope, true));
         self.tracked_runtime_helper_refs.items[index].scope = scope;
         return;
@@ -4074,7 +4078,7 @@ pub fn relocateRuntimeHelperRef(self: *Transformer, node: NodeIndex, scope: Scop
     // The final output-scope walk can have removed the tracking record already.
     if (self.semantic_editor) |*editor| {
         if (!@import("../computed_object_helper_authority.zig").contains(self, node)) {
-            editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
             return;
         }
         var count: usize = 0;
@@ -4086,13 +4090,13 @@ pub fn relocateRuntimeHelperRef(self: *Transformer, node: NodeIndex, scope: Scop
             old_scope = row.scope_id;
             known_sid = @backingInt(row.symbol_id);
         }
-        if (count != 1) return editError(error.InvalidNode);
+        if (count != 1) return editError(self, error.InvalidNode);
         if (!@import("../computed_object_helper_authority.zig").relocate(self, node, known_sid, old_scope, scope, false))
-            return editError(error.InvalidScope);
-        editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+            return editError(self, error.InvalidScope);
+        editor.moveReference(node, scope, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         std.debug.assert(@import("../computed_object_helper_authority.zig").relocate(self, node, known_sid, old_scope, scope, true));
     } else {
-        std.debug.panic("runtime helper reference was not pending or bound", .{});
+        return giveUp(self, "runtime helper reference was not pending or bound", .{});
     }
 }
 
@@ -4103,14 +4107,14 @@ pub fn bindRuntimeHelperImport(self: *Transformer, local: NodeIndex, local_name:
     const local_node = self.ast.getNode(local);
     const local_span = switch (local_node.tag) {
         .identifier_reference, .import_default_specifier => local_node.data.string_ref,
-        else => return editError(error.InvalidNode),
+        else => return editError(self, error.InvalidNode),
     };
     if (!std.mem.eql(u8, self.ast.getText(local_span), local_name))
-        std.debug.panic("runtime helper import local name disagrees with its binding node", .{});
+        return giveUp(self, "runtime helper import local name disagrees with its binding node", .{});
     const raw_id: u32 = if (editor.helper_scope_map.get(local_name)) |mapped|
         @intCast(mapped)
     else
-        @backingInt(editor.declareHelperImport(local, local_span, declaration_span, self.programScope()) catch |err| return editError(err));
+        @backingInt(editor.declareHelperImport(local, local_span, declaration_span, self.programScope()) catch |err| return editError(self, err));
     return bindRuntimeHelperImportWithId(self, editor, local, @fromBackingInt(@intCast(raw_id)), declaration_span);
 }
 
@@ -4125,16 +4129,16 @@ pub fn declareRuntimeHelperImportId(
     declaration_span: Span,
 ) Transformer.Error!SymbolId {
     if (!self.semantic_edit_enabled)
-        std.debug.panic("cannot declare a semantic runtime helper import without semantic editing", .{});
+        return giveUp(self, "cannot declare a semantic runtime helper import without semantic editing", .{});
     const editor = try editorFor(self);
     const local_node = self.ast.getNode(local);
     const local_span = switch (local_node.tag) {
         .identifier_reference, .import_default_specifier => local_node.data.string_ref,
-        else => return editError(error.InvalidNode),
+        else => return editError(self, error.InvalidNode),
     };
     if (!std.mem.eql(u8, self.ast.getText(local_span), local_name))
-        std.debug.panic("runtime helper import local name disagrees with its binding node", .{});
-    return editor.declareHelperImport(local, local_span, declaration_span, self.programScope()) catch |err| return editError(err);
+        return giveUp(self, "runtime helper import local name disagrees with its binding node", .{});
+    return editor.declareHelperImport(local, local_span, declaration_span, self.programScope()) catch |err| return editError(self, err);
 }
 
 /// Bind the generated import node to the exact helper ID reserved by its
@@ -4152,16 +4156,16 @@ pub fn bindRuntimeHelperImportById(
     const local_node = self.ast.getNode(local);
     const local_span = switch (local_node.tag) {
         .identifier_reference, .import_default_specifier => local_node.data.string_ref,
-        else => return editError(error.InvalidNode),
+        else => return editError(self, error.InvalidNode),
     };
     if (!std.mem.eql(u8, self.ast.getText(local_span), local_name))
-        std.debug.panic("runtime helper import local name disagrees with its binding node", .{});
+        return giveUp(self, "runtime helper import local name disagrees with its binding node", .{});
     const raw_id = @backingInt(symbol_id);
-    if (raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+    if (raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
     const symbol = editor.symbols.items[raw_id];
     if (symbol.kind != .import_binding or symbol.scope_id != self.programScope() or
         !std.mem.eql(u8, symbol.synthetic_name, local_name) or
-        editor.helper_scope_map.get(local_name) != @as(?usize, raw_id)) return editError(error.InvalidSymbol);
+        editor.helper_scope_map.get(local_name) != @as(?usize, raw_id)) return editError(self, error.InvalidSymbol);
     return bindRuntimeHelperImportWithId(self, editor, local, symbol_id, declaration_span);
 }
 
@@ -4173,13 +4177,13 @@ fn bindRuntimeHelperImportWithId(
     declaration_span: Span,
 ) Transformer.Error!void {
     const raw_id = @backingInt(id);
-    if (self.runtime_helper_import_bindings.contains(raw_id)) return editError(error.DuplicateBinding);
+    if (self.runtime_helper_import_bindings.contains(raw_id)) return editError(self, error.DuplicateBinding);
     const local_raw = @backingInt(local);
     const editor_local_id = if (local_raw < editor.symbol_ids.items.len) editor.symbol_ids.items[local_raw] else null;
     if (editor_local_id == null) {
-        editor.attachRuntimeHelperImport(local, id, declaration_span) catch |err| return editError(err);
+        editor.attachRuntimeHelperImport(local, id, declaration_span) catch |err| return editError(self, err);
     } else if (editor_local_id != raw_id) {
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     }
     if (self.getSymbolIdAt(local) == null) try setSymbolId(self, local, id);
     try self.runtime_helper_import_bindings.put(self.allocator, raw_id, @backingInt(local));
@@ -4192,13 +4196,13 @@ pub fn trackGeneratorStateReference(self: *Transformer, node: NodeIndex, id: ?Sy
     const symbol = id orelse return;
     const raw_node = @backingInt(node);
     if (node.isNone() or raw_node >= self.ast.nodes.items.len)
-        std.debug.panic("generator state reference has an invalid producer node", .{});
+        return giveUp(self, "generator state reference has an invalid producer node", .{});
     const tag = self.ast.getNode(node).tag;
     if (tag != .identifier_reference and tag != .assignment_target_identifier)
-        std.debug.panic("generator state reference producer is not an identifier reference", .{});
+        return giveUp(self, "generator state reference producer is not an identifier reference", .{});
     if (self.getSymbolIdAt(node)) |existing| {
         if (existing != @backingInt(symbol))
-            std.debug.panic("generator state reference disagrees with its producer SymbolId", .{});
+            return giveUp(self, "generator state reference disagrees with its producer SymbolId", .{});
     } else try setSymbolId(self, node, symbol);
     try self.generator_state_semantic_refs.append(self.allocator, .{
         .node = node,
@@ -4219,16 +4223,16 @@ pub fn trackGeneratedCallbackTempReference(
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     if (self.state_machine_depth == 0 or binding.isNone() or reference.isNone() or scope.isNone())
-        std.debug.panic("generated callback temp reference has no exact producer context", .{});
+        return giveUp(self, "generated callback temp reference has no exact producer context", .{});
     if (@backingInt(binding) >= self.ast.nodes.items.len or @backingInt(reference) >= self.ast.nodes.items.len)
-        std.debug.panic("generated callback temp reference has an invalid node", .{});
+        return giveUp(self, "generated callback temp reference has an invalid node", .{});
     const binding_node = self.ast.getNode(binding);
     const reference_node = self.ast.getNode(reference);
     if (binding_node.tag != .binding_identifier or
         (reference_node.tag != .identifier_reference and reference_node.tag != .assignment_target_identifier))
-        std.debug.panic("generated callback temp handle has an unexpected AST node kind", .{});
+        return giveUp(self, "generated callback temp handle has an unexpected AST node kind", .{});
     if (!std.mem.eql(u8, self.ast.getText(binding_node.data.string_ref), self.ast.getText(reference_node.data.string_ref)))
-        std.debug.panic("generated callback temp reference spelling disagrees with its binding handle", .{});
+        return giveUp(self, "generated callback temp reference spelling disagrees with its binding handle", .{});
     try self.generator_state_temp_refs.append(self.allocator, .{
         .binding = binding,
         .reference = reference,
@@ -4242,18 +4246,18 @@ pub fn trackGeneratedCallbackTempReference(
 /// without reconstructing the producer from its spelling span.
 pub fn registerGeneratedCallbackTempBinding(self: *Transformer, counter_index: u32, binding: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled or self.state_machine_depth == 0 or binding.isNone())
-        std.debug.panic("generated callback temp binding has no exact producer context", .{});
+        return giveUp(self, "generated callback temp binding has no exact producer context", .{});
     if (counter_index >= self.temp_var_counter or @backingInt(binding) >= self.ast.nodes.items.len)
-        std.debug.panic("generated callback temp binding has an invalid allocator slot or node", .{});
+        return giveUp(self, "generated callback temp binding has an invalid allocator slot or node", .{});
     const name_span = self.temp_span_by_counter.get(counter_index) orelse
-        std.debug.panic("generated callback temp binding has no allocator span", .{});
+        return giveUp(self, "generated callback temp binding has no allocator span", .{});
     const node = self.ast.getNode(binding);
     if (node.tag != .binding_identifier or node.data.string_ref.start != name_span.start or
         node.data.string_ref.end != name_span.end)
-        std.debug.panic("generated callback temp binding disagrees with its allocator slot", .{});
+        return giveUp(self, "generated callback temp binding disagrees with its allocator slot", .{});
     if (self.callback_temp_bindings_by_counter.get(counter_index)) |existing| {
         if (existing != binding)
-            std.debug.panic("callback temp allocator slot has multiple producer bindings", .{});
+            return giveUp(self, "callback temp allocator slot has multiple producer bindings", .{});
         return;
     }
     try self.callback_temp_bindings_by_counter.put(self.allocator, counter_index, binding);
@@ -4263,7 +4267,7 @@ pub fn registerGeneratedCallbackTempBinding(self: *Transformer, counter_index: u
 /// The spelling span is checked as metadata and never used to choose a producer.
 pub fn pendingTempProducerIdForReference(self: *Transformer, node: NodeIndex) Transformer.Error!?u64 {
     if (!self.semantic_edit_enabled or node.isNone()) return null;
-    if (@backingInt(node) >= self.ast.nodes.items.len) return editError(error.InvalidSymbol);
+    if (@backingInt(node) >= self.ast.nodes.items.len) return editError(self, error.InvalidSymbol);
     const reference = self.ast.getNode(node);
     if (reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) return null;
     var found: ?u64 = null;
@@ -4272,9 +4276,9 @@ pub fn pendingTempProducerIdForReference(self: *Transformer, node: NodeIndex) Tr
         if (pending.temp_producer_id == 0 or pending.scope.isNone() or
             pending.name_span.start != reference.data.string_ref.start or
             pending.name_span.end != reference.data.string_ref.end)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         if (found) |existing| {
-            if (existing != pending.temp_producer_id) return editError(error.InvalidSymbol);
+            if (existing != pending.temp_producer_id) return editError(self, error.InvalidSymbol);
         } else found = pending.temp_producer_id;
     }
     return found;
@@ -4291,9 +4295,9 @@ pub fn registerHoistedTempProducerBinding(
     const producer_id = temp_producer_id orelse return;
     if (producer_id == 0 or binding.isNone() or @backingInt(binding) >= self.ast.nodes.items.len or
         self.ast.getNode(binding).tag != .binding_identifier)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     const entry = try self.hoisted_temp_producer_by_binding.getOrPut(self.allocator, @backingInt(binding));
-    if (entry.found_existing and entry.value_ptr.* != producer_id) return editError(error.InvalidSymbol);
+    if (entry.found_existing and entry.value_ptr.* != producer_id) return editError(self, error.InvalidSymbol);
     entry.value_ptr.* = producer_id;
 }
 
@@ -4328,22 +4332,22 @@ pub fn trackHoistedTempRefByProducerIdInScope(
     if (!self.semantic_edit_enabled) return;
     if (temp_producer_id == 0 or node.isNone() or scope.isNone() or
         @backingInt(node) >= self.ast.nodes.items.len)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     const reference = self.ast.getNode(node);
     if ((reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) or
         reference.data.string_ref.start != name_span.start or reference.data.string_ref.end != name_span.end)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     if (try pendingTempProducerIdForReference(self, node)) |existing| {
-        if (existing != temp_producer_id) return editError(error.InvalidSymbol);
+        if (existing != temp_producer_id) return editError(self, error.InvalidSymbol);
         if (!try trackPendingTempProducerReferenceInScope(self, node, scope, flags))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         return;
     }
     if (self.getSymbolIdAt(node)) |raw_id| {
         if (self.temp_symbols_by_producer_id.get(temp_producer_id)) |producer_symbol_id| {
-            if (raw_id != producer_symbol_id) return editError(error.InvalidSymbol);
+            if (raw_id != producer_symbol_id) return editError(self, error.InvalidSymbol);
         }
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     }
     if (!knownSyntheticTempOutputScopeIsDeferred(self, scope)) {
         if (self.temp_symbols_by_producer_id.get(temp_producer_id)) |raw_id| {
@@ -4365,15 +4369,15 @@ pub fn trackHoistedTempRef(self: *Transformer, name_span: Span, node: NodeIndex,
 
 pub fn trackHoistedTempRefInScope(self: *Transformer, name_span: Span, node: NodeIndex, scope: ScopeId, flags: ReferenceFlags) Transformer.Error!void {
     if (!self.semantic_edit_enabled or scope.isNone()) return;
-    if (node.isNone() or @backingInt(node) >= self.ast.nodes.items.len) return editError(error.InvalidSymbol);
+    if (node.isNone() or @backingInt(node) >= self.ast.nodes.items.len) return editError(self, error.InvalidSymbol);
     const reference = self.ast.getNode(node);
     if ((reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) or
         reference.data.string_ref.start != name_span.start or reference.data.string_ref.end != name_span.end)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     if (try pendingTempProducerIdForReference(self, node)) |producer_id| {
         if (!try trackPendingTempProducerReferenceInScope(self, node, scope, flags))
-            return editError(error.InvalidSymbol);
-        if (producer_id == 0) return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
+        if (producer_id == 0) return editError(self, error.InvalidSymbol);
         return;
     }
     if (self.static_field_initializer_depth == 0) {
@@ -4389,10 +4393,10 @@ pub fn trackHoistedTempRefInScope(self: *Transformer, name_span: Span, node: Nod
                     flags,
                 );
             }
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         }
     }
-    if (es_helpers.hasTempAllocatorSpan(self, name_span)) return editError(error.InvalidSymbol);
+    if (es_helpers.hasTempAllocatorSpan(self, name_span)) return editError(self, error.InvalidSymbol);
     const chain_key = self.currentPendingTempRefKey(name_span);
     try self.generated_temp_spans.append(self.allocator, name_span);
     const index = self.pending_temp_refs.items.len;
@@ -4425,15 +4429,15 @@ pub fn trackDeferredTempProducerReference(
     if (!self.semantic_edit_enabled) return;
     if (temp_producer_id == 0 or node.isNone() or scope.isNone() or
         @backingInt(node) >= self.ast.nodes.items.len)
-        std.debug.panic("captured temp reference has no stable producer context", .{});
+        return giveUp(self, "captured temp reference has no stable producer context", .{});
     const reference = self.ast.getNode(node);
     if ((reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) or
         reference.data.string_ref.start != name_span.start or reference.data.string_ref.end != name_span.end)
-        std.debug.panic("captured temp reference disagrees with its producer name span", .{});
+        return giveUp(self, "captured temp reference disagrees with its producer name span", .{});
     for (self.pending_temp_producer_refs.items) |existing| {
         if (existing.temp_producer_id != temp_producer_id or existing.node != node) continue;
         if (existing.scope != scope or !std.meta.eql(existing.flags, flags))
-            std.debug.panic("captured temp reference was registered with conflicting metadata", .{});
+            return giveUp(self, "captured temp reference was registered with conflicting metadata", .{});
         return;
     }
     try self.pending_temp_producer_refs.append(self.allocator, .{
@@ -4467,9 +4471,9 @@ pub fn trackPendingTempProducerReferenceInScope(
     flags: ReferenceFlags,
 ) Transformer.Error!bool {
     if (!self.semantic_edit_enabled or node.isNone() or scope.isNone()) return false;
-    if (@backingInt(node) >= self.ast.nodes.items.len) return editError(error.InvalidSymbol);
+    if (@backingInt(node) >= self.ast.nodes.items.len) return editError(self, error.InvalidSymbol);
     const editor = try editorFor(self);
-    if (@backingInt(scope) >= editor.scopes.items.len) return editError(error.InvalidSymbol);
+    if (@backingInt(scope) >= editor.scopes.items.len) return editError(self, error.InvalidSymbol);
     const reference = self.ast.getNode(node);
     if (reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) return false;
 
@@ -4481,8 +4485,8 @@ pub fn trackPendingTempProducerReferenceInScope(
             pending.name_span.start != reference.data.string_ref.start or
             pending.name_span.end != reference.data.string_ref.end or
             !std.meta.eql(pending.flags, flags))
-            return editError(error.InvalidSymbol);
-        if (found != null) return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
+        if (found != null) return editError(self, error.InvalidSymbol);
         found = index;
     }
     const index = found orelse return false;
@@ -4541,12 +4545,12 @@ pub fn trackKnownSyntheticTempReferenceInScope(
 
     const symbol_id = try lookupVisibleSyntheticTempSymbol(self, name_span, scope) orelse return false;
     if (self.getSymbolIdAt(node)) |raw_id| {
-        if (raw_id != @backingInt(symbol_id)) return editError(error.InvalidSymbol);
+        if (raw_id != @backingInt(symbol_id)) return editError(self, error.InvalidSymbol);
         const editor = try editorFor(self);
-        const existing = (editor.referenceForNode(node) catch |err| return editError(err)) orelse
-            return editError(error.InvalidSymbol);
+        const existing = (editor.referenceForNode(node) catch |err| return editError(self, err)) orelse
+            return editError(self, error.InvalidSymbol);
         if (existing.symbol_id != symbol_id or !std.meta.eql(existing.flags, flags))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         if (existing.scope_id != scope) {
             editor.relocateReference(
                 node,
@@ -4554,7 +4558,7 @@ pub fn trackKnownSyntheticTempReferenceInScope(
                 symbol_id,
                 existing.stmt_idx,
                 existing.scope_stmt_idx,
-            ) catch |err| return editError(err);
+            ) catch |err| return editError(self, err);
         }
         return true;
     }
@@ -4577,24 +4581,24 @@ pub fn trackKnownSyntheticTempReferenceByIdInScope(
     const editor = try editorFor(self);
     const output_scope_deferred = knownSyntheticTempOutputScopeIsDeferred(self, scope);
     const raw_id = @backingInt(symbol_id);
-    if (raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+    if (raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
     const reference = self.ast.getNode(node);
     if (reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     const name_span = reference.data.string_ref;
     const producer_name = editor.symbols.items[raw_id].name;
     if (producer_name.start != name_span.start or producer_name.end != name_span.end or
-        !editor.symbolVisibleFrom(symbol_id, scope)) return editError(error.InvalidSymbol);
+        !editor.symbolVisibleFrom(symbol_id, scope)) return editError(self, error.InvalidSymbol);
 
     if (self.getSymbolIdAt(node)) |existing_id| {
-        if (existing_id != raw_id) return editError(error.InvalidSymbol);
-        const maybe_existing = editor.referenceForNode(node) catch |err| return editError(err);
+        if (existing_id != raw_id) return editError(self, error.InvalidSymbol);
+        const maybe_existing = editor.referenceForNode(node) catch |err| return editError(self, err);
         const existing = maybe_existing orelse {
             if (output_scope_deferred) return false;
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         };
         if (existing.symbol_id != symbol_id or !std.meta.eql(existing.flags, flags))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         if (existing.scope_id != scope) {
             editor.relocateReference(
                 node,
@@ -4602,7 +4606,7 @@ pub fn trackKnownSyntheticTempReferenceByIdInScope(
                 symbol_id,
                 existing.stmt_idx,
                 existing.scope_stmt_idx,
-            ) catch |err| return editError(err);
+            ) catch |err| return editError(self, err);
         }
         return true;
     }
@@ -4695,7 +4699,7 @@ pub fn bindHoistedTempWithProducerIdentity(
         return;
     const pending_key = self.currentPendingTempRefKey(name_span);
     if (temp_producer_id != null and self.pending_temp_ref_chains.contains(pending_key))
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     // State-machine operations are assembled before the generated callback
     // scope exists. Leave exact refs and duplicate var declarations pending;
     // bindGeneratedState will attach them to the callback's temp declaration.
@@ -4719,7 +4723,7 @@ pub fn bindHoistedTempWithProducerIdentity(
         null;
     const target_scope = if (binding_scope.isNone())
         @as(@import("../../semantic/scope.zig").ScopeId, @fromBackingInt(@intCast(
-            self.scope_owner_map.get(self.parser_node_count - 1) orelse std.debug.panic("missing program scope for hoisted temp", .{}),
+            self.scope_owner_map.get(self.parser_node_count - 1) orelse return giveUp(self, "missing program scope for hoisted temp", .{}),
         )))
     else
         binding_scope;
@@ -4734,12 +4738,12 @@ pub fn bindHoistedTempWithProducerIdentity(
         const raw_producer_id = @backingInt(producer_id);
         if ((known_temp_id != null and known_temp_id.? != raw_producer_id) or
             (bound_temp_id != null and bound_temp_id.? != raw_producer_id))
-            std.debug.panic("hoisted temp producer changed its exact SymbolId", .{});
+            return giveUp(self, "hoisted temp producer changed its exact SymbolId", .{});
     }
     if (chain == null and known_temp_id == null and bound_temp_id == null and reserved_temp_id == null and producer_symbol_id == null and
         (temp_producer_id == null or !hasPendingTempProducerReferences(self, temp_producer_id.?))) return;
     if (known_temp_id != null and bound_temp_id != null and known_temp_id.? != bound_temp_id.?)
-        std.debug.panic("hoisted temp allocation has conflicting exact SymbolIds", .{});
+        return giveUp(self, "hoisted temp allocation has conflicting exact SymbolIds", .{});
     const id = bindGeneratedTempByIdentity(
         editor,
         binding,
@@ -4748,14 +4752,14 @@ pub fn bindHoistedTempWithProducerIdentity(
         target_scope,
         expected_scope,
         if (producer_symbol_id) |producer_id| @backingInt(producer_id) else known_temp_id orelse bound_temp_id orelse reserved_temp_id,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try recordTempProducerSymbolId(self, temp_producer_id, id);
     const bound = try self.bound_temp_symbols.getOrPut(self.allocator, temp_key);
     if (bound.found_existing and bound.value_ptr.* != @backingInt(id))
-        std.debug.panic("hoisted temp allocation changed its exact SymbolId", .{});
+        return giveUp(self, "hoisted temp allocation changed its exact SymbolId", .{});
     bound.value_ptr.* = @backingInt(id);
     if (self.getSymbolIdAt(binding)) |existing| {
-        if (existing != @backingInt(id)) std.debug.panic("hoisted temp binding changed its exact SymbolId", .{});
+        if (existing != @backingInt(id)) return giveUp(self, "hoisted temp binding changed its exact SymbolId", .{});
     } else try setSymbolId(self, binding, id);
     es_helpers.markStandaloneLateSyntheticTemp(self, id, expected_scope);
     try bindPendingTempProducerReferencesInScope(self, temp_producer_id, id, name_span, expected_scope);
@@ -4801,14 +4805,14 @@ fn bindPendingHoistedTempReference(
     else
         null;
     if (transformer_symbol != null and editor_symbol != null and transformer_symbol.? != editor_symbol.?)
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     const known_symbol = transformer_symbol orelse editor_symbol;
     if (known_symbol != null and known_symbol.? != @backingInt(symbol))
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
 
-    if (editor.referenceForNode(node) catch |err| return editError(err)) |existing| {
+    if (editor.referenceForNode(node) catch |err| return editError(self, err)) |existing| {
         if (existing.symbol_id != symbol or !std.meta.eql(existing.flags, flags))
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         if (existing.scope_id != scope) {
             editor.relocateReference(
                 node,
@@ -4816,12 +4820,12 @@ fn bindPendingHoistedTempReference(
                 symbol,
                 existing.stmt_idx,
                 existing.scope_stmt_idx,
-            ) catch |err| return editError(err);
+            ) catch |err| return editError(self, err);
         }
     } else if (known_symbol != null) {
-        editor.addCopiedReference(node, symbol, scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+        editor.addCopiedReference(node, symbol, scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
     } else {
-        editor.addReference(node, symbol, scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+        editor.addReference(node, symbol, scope, flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
     }
 
     if (transformer_symbol == null) try setSymbolId(self, node, symbol);
@@ -4846,10 +4850,10 @@ fn hasPendingTempProducerReferences(self: *Transformer, temp_producer_id: u64) b
 
 pub fn recordTempProducerSymbolId(self: *Transformer, temp_producer_id: ?u64, symbol_id: SymbolId) Transformer.Error!void {
     const producer_id = temp_producer_id orelse return;
-    if (producer_id == 0) return editError(error.InvalidSymbol);
+    if (producer_id == 0) return editError(self, error.InvalidSymbol);
     const entry = try self.temp_symbols_by_producer_id.getOrPut(self.allocator, producer_id);
     if (entry.found_existing and entry.value_ptr.* != @backingInt(symbol_id))
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     entry.value_ptr.* = @backingInt(symbol_id);
 }
 
@@ -4867,11 +4871,11 @@ pub fn bindPendingTempProducerReferencesInScope(
         if (pending.node.isNone() or @backingInt(pending.node) >= self.ast.nodes.items.len or
             pending.scope.isNone() or @backingInt(pending.scope) >= editor.scopes.items.len or
             pending.name_span.start != name_span.start or pending.name_span.end != name_span.end)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         const reference = self.ast.getNode(pending.node);
         if ((reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) or
             reference.data.string_ref.start != name_span.start or reference.data.string_ref.end != name_span.end)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         var reference_scope = pending.scope;
         if (self.options.unsupported.default_params and !reference_scope.isNone() and
             !target_scope.isNone() and target_scope.toIndex() < editor.scopes.items.len and
@@ -4907,16 +4911,16 @@ fn bindPendingTempProducerReferencesInCallback(
         if (pending.node.isNone() or @backingInt(pending.node) >= self.ast.nodes.items.len or
             pending.scope.isNone() or @backingInt(pending.scope) >= editor.scopes.items.len or
             pending.name_span.start != name_span.start or pending.name_span.end != name_span.end)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         const reference = self.ast.getNode(pending.node);
         if ((reference.tag != .identifier_reference and reference.tag != .assignment_target_identifier) or
             reference.data.string_ref.start != name_span.start or reference.data.string_ref.end != name_span.end)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
         const reference_scope = if (traces) |trace_map| blk: {
             const trace = trace_map.get(@backingInt(pending.node)) orelse
-                std.debug.panic("captured temp reference has no final scope trace", .{});
+                return giveUp(self, "captured temp reference has no final scope trace", .{});
             if (trace.ambiguous_scope)
-                std.debug.panic("captured temp reference has ambiguous output scopes", .{});
+                return giveUp(self, "captured temp reference has ambiguous output scopes", .{});
             break :blk try stateTempOutputScope(
                 self,
                 source_scope,
@@ -4976,7 +4980,7 @@ pub fn bindSyntheticTempWithProducerIdentityInScope(
         );
     const pending_key = self.currentPendingTempRefKey(name_span);
     if (temp_producer_id != null and self.pending_temp_ref_chains.contains(pending_key))
-        return editError(error.InvalidSymbol);
+        return editError(self, error.InvalidSymbol);
     if (temp_producer_id == null and es_helpers.hasTempAllocatorSpan(self, name_span)) return;
     const chain = self.pending_temp_ref_chains.fetchRemove(self.currentPendingTempRefKey(name_span));
     const id = (try declareSyntheticInScope(self, binding, declaration_span, kind, scope)) orelse return;
@@ -4988,7 +4992,7 @@ pub fn bindSyntheticTempWithProducerIdentityInScope(
         const ref = self.pending_temp_refs.items[index];
         std.debug.assert(ref.name_start == name_span.start and ref.name_end == name_span.end);
         const editor = try editorFor(self);
-        editor.addReference(ref.node, id, ref.scope, ref.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(err);
+        editor.addReference(ref.node, id, ref.scope, ref.flags, Reference.NO_STMT, Reference.NO_STMT) catch |err| return editError(self, err);
         try setSymbolId(self, ref.node, id);
         i = ref.next;
     }
@@ -5003,7 +5007,7 @@ pub fn trackNullishIdentifierCopies(self: *Transformer, test_ref: NodeIndex, val
     const test_i = @backingInt(test_ref);
     if (test_i >= self.symbol_ids.items.len or self.symbol_ids.items[test_i] == null) return;
     const editor = try editorFor(self);
-    editor.cloneReferenceAtSameLocation(test_ref, value_ref) catch |err| return editError(err);
+    editor.cloneReferenceAtSameLocation(test_ref, value_ref) catch |err| return editError(self, err);
 }
 
 /// Replacing an identifier with a renamed copy must move its exact semantic
@@ -5013,7 +5017,7 @@ pub fn replaceUserReferenceWithCopy(self: *Transformer, source: NodeIndex, clone
     const editor = try editorFor(self);
     editor.cloneReferenceAtSameLocation(source, clone) catch |err| {
         if (err == error.ReferenceNotFound) return false;
-        return editError(err);
+        return editError(self, err);
     };
     try removeReference(self, editor, source);
     return true;
@@ -5035,7 +5039,7 @@ pub fn duplicateUserReference(self: *Transformer, source: NodeIndex, clone: Node
     const editor = try editorFor(self);
     editor.cloneReferenceAtSameLocation(source, clone) catch |err| {
         if (err == error.ReferenceNotFound and try duplicateDeferredReference(self, &self.generator_state_semantic_refs, source, clone)) return;
-        return editError(err);
+        return editError(self, err);
     };
 }
 
@@ -5080,13 +5084,13 @@ pub fn splitCompoundAssignmentIdentifierReference(
         try narrowSplitExternalUse(self, value_read, .{ .read = true });
         return narrowSplitExternalUse(self, write_target, .{ .write = true });
     };
-    if (self.getSymbolIdAt(value_read) != raw_id) return editError(error.InvalidSymbol);
+    if (self.getSymbolIdAt(value_read) != raw_id) return editError(self, error.InvalidSymbol);
 
     const editor = try editorFor(self);
-    const source_reference = (editor.referenceForNode(write_target) catch |err| return editError(err)) orelse
-        return editError(error.ReferenceNotFound);
+    const source_reference = (editor.referenceForNode(write_target) catch |err| return editError(self, err)) orelse
+        return editError(self, error.ReferenceNotFound);
     if (source_reference.flags.declare or !source_reference.flags.read or !source_reference.flags.write)
-        return editError(error.InvalidNode);
+        return editError(self, error.InvalidNode);
 
     const symbol: SymbolId = @fromBackingInt(@intCast(raw_id));
     editor.addCopiedReference(
@@ -5096,8 +5100,8 @@ pub fn splitCompoundAssignmentIdentifierReference(
         .{ .read = true },
         source_reference.stmt_idx,
         source_reference.scope_stmt_idx,
-    ) catch |err| return editError(err);
-    editor.updateReferenceFlags(write_target, .{ .write = true }) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
+    editor.updateReferenceFlags(write_target, .{ .write = true }) catch |err| return editError(self, err);
 }
 
 /// Split a logical assignment's source reference into the emitted read(s) and write.
@@ -5114,17 +5118,17 @@ pub fn splitLogicalAssignmentIdentifierReferences(
         if (value_read) |read| try narrowSplitExternalUse(self, read, .{ .read = true });
         return narrowSplitExternalUse(self, read_target, .{ .read = true });
     };
-    if (self.getSymbolIdAt(write_target) != raw_id) return editError(error.InvalidSymbol);
+    if (self.getSymbolIdAt(write_target) != raw_id) return editError(self, error.InvalidSymbol);
     if (value_read) |read| {
         if (self.getSymbolIdAt(read) != raw_id or read == read_target or read == write_target)
-            return editError(error.InvalidSymbol);
+            return editError(self, error.InvalidSymbol);
     }
 
     const editor = try editorFor(self);
-    const source_reference = (editor.referenceForNode(read_target) catch |err| return editError(err)) orelse
-        return editError(error.ReferenceNotFound);
+    const source_reference = (editor.referenceForNode(read_target) catch |err| return editError(self, err)) orelse
+        return editError(self, error.ReferenceNotFound);
     if (source_reference.flags.declare or !source_reference.flags.read or !source_reference.flags.write)
-        return editError(error.InvalidNode);
+        return editError(self, error.InvalidNode);
 
     const symbol: SymbolId = @fromBackingInt(@intCast(raw_id));
     if (value_read) |read| {
@@ -5135,7 +5139,7 @@ pub fn splitLogicalAssignmentIdentifierReferences(
             .{ .read = true },
             source_reference.stmt_idx,
             source_reference.scope_stmt_idx,
-        ) catch |err| return editError(err);
+        ) catch |err| return editError(self, err);
     }
     editor.addCopiedReference(
         write_target,
@@ -5144,29 +5148,29 @@ pub fn splitLogicalAssignmentIdentifierReferences(
         .{ .write = true },
         source_reference.stmt_idx,
         source_reference.scope_stmt_idx,
-    ) catch |err| return editError(err);
-    editor.updateReferenceFlags(read_target, .{ .read = true }) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
+    editor.updateReferenceFlags(read_target, .{ .read = true }) catch |err| return editError(self, err);
 }
 
 /// Isolate a worklet factory copy of a class-self reference from its source
 /// AST node and bind it to the reconstructed class identity in the output
 /// scope. The parser reference remains owned by the original class body.
 pub fn cloneGeneratedClassSelfReference(self: *Transformer, source: NodeIndex) Transformer.Error!NodeIndex {
-    if (!self.semantic_edit_enabled) std.debug.panic("worklet class-self copy needs semantic editing", .{});
+    if (!self.semantic_edit_enabled) return giveUp(self, "worklet class-self copy needs semantic editing", .{});
     const source_id = self.generated_class_copy_source_self_symbol orelse
-        std.debug.panic("worklet class-self copy has no source SymbolId", .{});
+        return giveUp(self, "worklet class-self copy has no source SymbolId", .{});
     const target_id = self.generated_class_copy_target_self_symbol orelse
-        std.debug.panic("worklet class-self copy has no reconstructed SymbolId", .{});
+        return giveUp(self, "worklet class-self copy has no reconstructed SymbolId", .{});
     if (self.getSymbolIdAt(source) != source_id)
-        std.debug.panic("worklet class-self copy source identity changed", .{});
+        return giveUp(self, "worklet class-self copy source identity changed", .{});
     const source_node = self.ast.getNode(source);
     if (source_node.tag != .identifier_reference and source_node.tag != .assignment_target_identifier)
-        std.debug.panic("worklet class-self copy is not a reference node", .{});
+        return giveUp(self, "worklet class-self copy is not a reference node", .{});
 
     const editor = try editorFor(self);
-    const maybe_reference = editor.referenceForNode(source) catch |err| return editError(err);
+    const maybe_reference = editor.referenceForNode(source) catch |err| return editError(self, err);
     const source_reference = maybe_reference orelse
-        std.debug.panic("worklet class-self source has no Reference", .{});
+        return giveUp(self, "worklet class-self source has no Reference", .{});
     const clone = try self.ast.addNode(source_node);
     editor.addCopiedReference(
         clone,
@@ -5175,7 +5179,7 @@ pub fn cloneGeneratedClassSelfReference(self: *Transformer, source: NodeIndex) T
         source_reference.flags,
         source_reference.stmt_idx,
         source_reference.scope_stmt_idx,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try self.trackExactOutputReference(clone, target_id);
     return clone;
 }
@@ -5185,7 +5189,7 @@ pub fn cloneGeneratedClassSelfReference(self: *Transformer, source: NodeIndex) T
 pub fn trackUserArgumentFromBinding(self: *Transformer, argument: NodeIndex, binding: NodeIndex, scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const raw_id = self.getSymbolIdAt(binding) orelse return;
-    if (self.getSymbolIdAt(argument) != raw_id) std.debug.panic("loop argument lost header symbol", .{});
+    if (self.getSymbolIdAt(argument) != raw_id) return giveUp(self, "loop argument lost header symbol", .{});
     const editor = try editorFor(self);
     editor.addCopiedReference(
         argument,
@@ -5194,7 +5198,7 @@ pub fn trackUserArgumentFromBinding(self: *Transformer, argument: NodeIndex, bin
         .{ .read = true },
         Reference.NO_STMT,
         Reference.NO_STMT,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     try self.trackGeneratorStateReference(argument, @fromBackingInt(@intCast(raw_id)), scope, .{ .read = true });
 }
 
@@ -5205,7 +5209,7 @@ pub fn trackUserArgumentFromBinding(self: *Transformer, argument: NodeIndex, bin
 pub fn trackUserWriteFromBinding(self: *Transformer, target: NodeIndex, binding: NodeIndex, scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const raw_id = self.getSymbolIdAt(binding) orelse return;
-    if (self.getSymbolIdAt(target) != raw_id) std.debug.panic("hoisted var write lost source symbol", .{});
+    if (self.getSymbolIdAt(target) != raw_id) return giveUp(self, "hoisted var write lost source symbol", .{});
     const editor = try editorFor(self);
     editor.addCopiedReference(
         target,
@@ -5214,7 +5218,7 @@ pub fn trackUserWriteFromBinding(self: *Transformer, target: NodeIndex, binding:
         .{ .write = true },
         Reference.NO_STMT,
         Reference.NO_STMT,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
 }
 
 /// When a transform replaces a user reference with a fresh identifier node,
@@ -5223,9 +5227,9 @@ pub fn trackUserWriteFromBinding(self: *Transformer, target: NodeIndex, binding:
 pub fn replaceUserReference(self: *Transformer, source: NodeIndex, replacement: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled or self.getSymbolIdAt(source) == null) return;
     const editor = try editorFor(self);
-    const source_ref = editor.referenceForNode(source) catch |err| return editError(err);
+    const source_ref = editor.referenceForNode(source) catch |err| return editError(self, err);
     if (source_ref == null) return;
-    editor.cloneReferenceAtSameLocation(source, replacement) catch |err| return editError(err);
+    editor.cloneReferenceAtSameLocation(source, replacement) catch |err| return editError(self, err);
     try removeReference(self, editor, source);
 }
 
@@ -5244,7 +5248,7 @@ pub fn trackUserReadFromBinding(self: *Transformer, target: NodeIndex, binding: 
         // SymbolId; name-based lookup would be ambiguous across callbacks.
         if (hoistedTempProducerIdForBinding(self, binding)) |producer_id| {
             if (!try es_helpers.trackKnownHoistedTempRefByProducerId(self, producer_id, target, scope, .{ .read = true }))
-                return editError(error.InvalidSymbol);
+                return editError(self, error.InvalidSymbol);
             return;
         }
         // The variable can still wait for the scope that declares it. The copy waits along.
@@ -5255,7 +5259,7 @@ pub fn trackUserReadFromBinding(self: *Transformer, target: NodeIndex, binding: 
         _ = try es_helpers.trackKnownHoistedTempRef(self, target, scope, .{ .read = true });
         return;
     };
-    if (self.getSymbolIdAt(target) != raw_id) std.debug.panic("generated read lost source binding symbol", .{});
+    if (self.getSymbolIdAt(target) != raw_id) return giveUp(self, "generated read lost source binding symbol", .{});
     const editor = try editorFor(self);
     editor.addCopiedReference(
         target,
@@ -5264,7 +5268,7 @@ pub fn trackUserReadFromBinding(self: *Transformer, target: NodeIndex, binding: 
         .{ .read = true },
         Reference.NO_STMT,
         Reference.NO_STMT,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
 }
 
 /// Defer attaching a generated read until the final AST walk supplies its
@@ -5279,17 +5283,17 @@ pub fn trackExactOutputRead(self: *Transformer, target: NodeIndex, symbol_id: u3
 pub fn trackExactOutputReference(self: *Transformer, target: NodeIndex, symbol_id: u32) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     if (target.isNone() or @backingInt(target) >= self.ast.nodes.items.len)
-        std.debug.panic("exact generated reference has an invalid AST node", .{});
+        return giveUp(self, "exact generated reference has an invalid AST node", .{});
     const node = self.ast.getNode(target);
     if (node.tag != .identifier_reference and node.tag != .assignment_target_identifier and node.tag != .jsx_identifier)
-        std.debug.panic("exact generated reference has a non-reference AST node", .{});
+        return giveUp(self, "exact generated reference has a non-reference AST node", .{});
     const editor = try editorFor(self);
     if (symbol_id >= editor.symbols.items.len)
-        std.debug.panic("exact generated reference has an out-of-range SymbolId", .{});
+        return giveUp(self, "exact generated reference has an out-of-range SymbolId", .{});
     const raw = @backingInt(target);
     if (self.exact_output_ref_symbol_ids.get(raw)) |existing| {
         if (existing != symbol_id)
-            std.debug.panic("generated reference was assigned multiple exact SymbolIds", .{});
+            return giveUp(self, "generated reference was assigned multiple exact SymbolIds", .{});
         return;
     }
     try self.exact_output_ref_symbol_ids.put(self.allocator, raw, symbol_id);
@@ -5305,16 +5309,16 @@ pub fn trackExactOutputReferenceInScope(
     scope: ScopeId,
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
-    if (scope.isNone()) std.debug.panic("exact generated reference has no producer-selected output ScopeId", .{});
+    if (scope.isNone()) return giveUp(self, "exact generated reference has no producer-selected output ScopeId", .{});
     const editor = try editorFor(self);
     if (scope.toIndex() >= editor.scopes.items.len)
-        std.debug.panic("exact generated reference has an out-of-range output ScopeId", .{});
+        return giveUp(self, "exact generated reference has an out-of-range output ScopeId", .{});
     try trackExactOutputReference(self, target, symbol_id);
     const raw = @backingInt(target);
     const raw_scope = @backingInt(scope);
     if (self.exact_output_ref_scope_ids.get(raw)) |existing| {
         if (existing != raw_scope)
-            std.debug.panic("generated reference was assigned multiple exact output ScopeIds", .{});
+            return giveUp(self, "generated reference was assigned multiple exact output ScopeIds", .{});
         return;
     }
     try self.exact_output_ref_scope_ids.put(self.allocator, raw, raw_scope);
@@ -5330,13 +5334,13 @@ pub fn trackDeferredGeneratorForInBodyReference(
     owner_scope: ScopeId,
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
-    if (owner_scope.isNone()) std.debug.panic("deferred generator for-in reference has no owner ScopeId", .{});
+    if (owner_scope.isNone()) return giveUp(self, "deferred generator for-in reference has no owner ScopeId", .{});
     try trackExactOutputReference(self, target, symbol_id);
     const raw = @backingInt(target);
     const raw_owner = @backingInt(owner_scope);
     if (self.deferred_generator_for_in_body_ref_scopes.get(raw)) |existing| {
         if (existing != raw_owner)
-            std.debug.panic("generator for-in body reference has conflicting deferred owners", .{});
+            return giveUp(self, "generator for-in body reference has conflicting deferred owners", .{});
         return;
     }
     try self.deferred_generator_for_in_body_ref_scopes.put(self.allocator, raw, raw_owner);
@@ -5353,7 +5357,7 @@ pub fn retargetDeferredGeneratorForInBodyReferences(
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled or body.isNone()) return;
     if (source_owner.isNone() or target_owner.isNone())
-        std.debug.panic("deferred generator for-in body retarget has no exact owner", .{});
+        return giveUp(self, "deferred generator for-in body retarget has no exact owner", .{});
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -5367,7 +5371,7 @@ pub fn retargetDeferredGeneratorForInBodyReferences(
         if (self.deferred_generator_for_in_body_ref_scopes.get(raw)) |owner| {
             if (owner == @backingInt(source_owner)) {
                 if (!self.exact_output_ref_symbol_ids.contains(raw))
-                    std.debug.panic("deferred generator for-in reference lost its exact SymbolId", .{});
+                    return giveUp(self, "deferred generator for-in reference lost its exact SymbolId", .{});
                 try self.deferred_generator_for_in_body_ref_scopes.put(self.allocator, raw, @backingInt(target_owner));
             }
         }
@@ -5386,7 +5390,7 @@ pub fn bindDeferredGeneratorForInBodyReferences(
 ) Transformer.Error!void {
     if (!self.semantic_edit_enabled or switch_root.isNone()) return;
     if (owner_scope.isNone() or output_scope.isNone())
-        std.debug.panic("deferred generator for-in reference has no final switch owner", .{});
+        return giveUp(self, "deferred generator for-in reference has no final switch owner", .{});
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -5400,7 +5404,7 @@ pub fn bindDeferredGeneratorForInBodyReferences(
         if (self.deferred_generator_for_in_body_ref_scopes.get(raw)) |owner| {
             if (owner == @backingInt(owner_scope)) {
                 const symbol_id = self.exact_output_ref_symbol_ids.get(raw) orelse
-                    std.debug.panic("deferred generator for-in reference lost its exact SymbolId", .{});
+                    return giveUp(self, "deferred generator for-in reference lost its exact SymbolId", .{});
                 try trackExactOutputReferenceInScope(self, node_idx, symbol_id, output_scope);
                 _ = self.deferred_generator_for_in_body_ref_scopes.remove(raw);
             }
@@ -5416,19 +5420,19 @@ pub fn moveBindingToOutputScope(self: *Transformer, binding: NodeIndex, scope: S
     if (!self.semantic_edit_enabled or binding.isNone() or scope.isNone()) return;
     const raw_id = self.getSymbolIdAt(binding) orelse return;
     const editor = try editorFor(self);
-    editor.moveSymbolToScope(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(err);
+    editor.moveSymbolToScope(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(self, err);
 }
 
 pub fn moveSymbolToOutputScope(self: *Transformer, raw_id: u32, scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled or scope.isNone()) return;
     const editor = try editorFor(self);
-    editor.moveSymbolToScope(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(err);
+    editor.moveSymbolToScope(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(self, err);
 }
 
 /// Rebind a newly generated declaration node to the exact existing class-self
 /// SymbolId selected by the transform's class owner.
 pub fn setGeneratedSymbolId(self: *Transformer, node: NodeIndex, raw_id: u32) Transformer.Error!void {
-    if (node.isNone() or @backingInt(node) < self.parser_node_count) std.debug.panic("cannot replace a parser-owned SymbolId", .{});
+    if (node.isNone() or @backingInt(node) < self.parser_node_count) return giveUp(self, "cannot replace a parser-owned SymbolId", .{});
     const index = @backingInt(node);
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
@@ -5436,8 +5440,8 @@ pub fn setGeneratedSymbolId(self: *Transformer, node: NodeIndex, raw_id: u32) Tr
         if (editor.symbol_ids.items.len <= index)
             try editor.symbol_ids.appendNTimes(self.allocator, null, index + 1 - editor.symbol_ids.items.len);
         if (self.ast.getNode(node).tag == .binding_identifier) {
-            if (raw_id >= editor.symbols.items.len) std.debug.panic("generated binding SymbolId is out of range", .{});
-            editor.rebindBinding(node, @fromBackingInt(@intCast(raw_id))) catch |err| return editError(err);
+            if (raw_id >= editor.symbols.items.len) return giveUp(self, "generated binding SymbolId is out of range", .{});
+            editor.rebindBinding(node, @fromBackingInt(@intCast(raw_id))) catch |err| return editError(self, err);
         } else {
             editor.symbol_ids.items[index] = raw_id;
         }
@@ -5446,13 +5450,13 @@ pub fn setGeneratedSymbolId(self: *Transformer, node: NodeIndex, raw_id: u32) Tr
 }
 
 pub fn rebindOutputBinding(self: *Transformer, node: NodeIndex, raw_id: u32) Transformer.Error!void {
-    if (node.isNone()) std.debug.panic("invalid output binding rebind", .{});
+    if (node.isNone()) return giveUp(self, "invalid output binding rebind", .{});
     if (self.semantic_edit_enabled) {
         const editor = try editorFor(self);
-        if (raw_id >= editor.symbols.items.len) std.debug.panic("invalid output binding rebind", .{});
-        editor.rebindBinding(node, @fromBackingInt(@intCast(raw_id))) catch |err| return editError(err);
+        if (raw_id >= editor.symbols.items.len) return giveUp(self, "invalid output binding rebind", .{});
+        editor.rebindBinding(node, @fromBackingInt(@intCast(raw_id))) catch |err| return editError(self, err);
     } else if (self.symbols.len != 0 and raw_id >= self.symbols.len) {
-        std.debug.panic("invalid output binding rebind", .{});
+        return giveUp(self, "invalid output binding rebind", .{});
     }
     const index = @backingInt(node);
     if (self.symbol_ids.items.len <= index)
@@ -5469,7 +5473,7 @@ pub fn splitOutputBindingAsVar(self: *Transformer, node: NodeIndex, expected_raw
         scope,
         .variable_var,
         declaration_span,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     const index = @backingInt(node);
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
@@ -5480,7 +5484,7 @@ pub fn splitOutputBindingAsVar(self: *Transformer, node: NodeIndex, expected_raw
 pub fn relocateOutputSymbolAs(self: *Transformer, raw_id: u32, scope: ScopeId, binding: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id)), scope, binding) catch |err| return editError(err);
+    editor.relocateSymbolAs(@fromBackingInt(@intCast(raw_id)), scope, binding) catch |err| return editError(self, err);
 }
 
 /// An Annex B block function's variable-side identity has no source binding
@@ -5493,9 +5497,9 @@ pub fn ensureAnnexBVariableStorage(self: *Transformer, variable: u32, project_ow
     // An explicit source var/function already has a real declaration node.
     // Only the initial anchorless Annex B var needs a generated binding.
     if (hasExplicitBinding(self, editor, variable)) return;
-    if (variable >= editor.symbols.items.len) std.debug.panic("invalid implicit Annex B var storage SymbolId", .{});
+    if (variable >= editor.symbols.items.len) return giveUp(self, "invalid implicit Annex B var storage SymbolId", .{});
     const symbol = editor.symbols.items[variable];
-    if (symbol.kind != .variable_var or symbol.scope_id.isNone()) std.debug.panic("invalid implicit Annex B var storage owner", .{});
+    if (symbol.kind != .variable_var or symbol.scope_id.isNone()) return giveUp(self, "invalid implicit Annex B var storage owner", .{});
     const binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, symbol.name);
     try self.setGeneratedSymbolId(binding, variable);
     try self.relocateOutputSymbolAs(variable, symbol.scope_id, binding);
@@ -5523,7 +5527,7 @@ pub fn splitParameterBodyVarBinding(
     if (binding.isNone() or @backingInt(binding) >= self.ast.nodes.items.len or
         @backingInt(binding) >= editor.symbol_ids.items.len or
         @backingInt(binding) >= self.symbol_ids.items.len)
-        std.debug.panic("invalid parameter binding for body-var identity split", .{});
+        return giveUp(self, "invalid parameter binding for body-var identity split", .{});
     // A plain arrow parameter (`x => ...`) keeps the ambiguous cover-grammar
     // node it was parsed as; this walk already treats it as a binding.
     switch (self.ast.getNode(binding).tag) {
@@ -5532,33 +5536,33 @@ pub fn splitParameterBodyVarBinding(
     }
     const binding_node = self.ast.getNode(binding);
     if (binding_node.tag != .binding_identifier or alias_span.start & ast_mod.Ast.STRING_TABLE_BIT == 0)
-        std.debug.panic("invalid parameter binding shape for body-var identity split", .{});
+        return giveUp(self, "invalid parameter binding shape for body-var identity split", .{});
     if (editor.symbol_ids.items[@backingInt(binding)] != body_var_id or
         self.symbol_ids.items[@backingInt(binding)] != body_var_id)
-        std.debug.panic("parameter/body-var split no longer points at the shared SymbolId", .{});
-    if (body_var_id >= editor.symbols.items.len) std.debug.panic("parameter/body-var SymbolId is out of range", .{});
+        return giveUp(self, "parameter/body-var split no longer points at the shared SymbolId", .{});
+    if (body_var_id >= editor.symbols.items.len) return giveUp(self, "parameter/body-var SymbolId is out of range", .{});
     const original = editor.symbols.items[body_var_id];
     if (original.kind != .parameter and original.kind != .variable_var)
-        std.debug.panic("parameter/body-var split found an unexpected source SymbolKind", .{});
+        return giveUp(self, "parameter/body-var split found an unexpected source SymbolKind", .{});
     if (original.scope_id.isNone() or original.scope_id.toIndex() >= editor.scopes.items.len or
         editor.scopes.items[original.scope_id.toIndex()].kind != .function)
-        std.debug.panic("parameter/body-var split found a non-function var scope", .{});
+        return giveUp(self, "parameter/body-var split found a non-function var scope", .{});
     const source_name = if (original.synthetic_name.len > 0) original.synthetic_name else self.ast.getText(original.name);
     if (editor.scope_maps.items[original.scope_id.toIndex()].get(source_name) != body_var_id)
-        std.debug.panic("parameter/body-var source scope map lost the shared SymbolId", .{});
+        return giveUp(self, "parameter/body-var source scope map lost the shared SymbolId", .{});
 
     const alias_name = self.ast.getText(alias_span);
     if (alias_name.len == 0 or editor.scope_maps.items[original.scope_id.toIndex()].contains(alias_name))
-        std.debug.panic("parameter/body-var alias is empty or already bound", .{});
+        return giveUp(self, "parameter/body-var alias is empty or already bound", .{});
 
     // The body function has its own declaration row, so the row at the
     // parameter leaves the shared binding together with the parameter.
     if (body_function_flags != null) _ = editor.removeDeclarationAtNode(binding, @fromBackingInt(body_var_id)) catch |err| switch (err) {
         error.ReferenceNotFound => 0,
-        else => return editError(err),
+        else => return editError(self, err),
     } else _ = editor.reanchorDeclarationFromNode(self.ast, binding, body_declaration, @fromBackingInt(body_var_id)) catch |err| switch (err) {
         error.ReferenceNotFound => 0,
-        else => return editError(err),
+        else => return editError(self, err),
     };
     const slot = @backingInt(binding);
     editor.symbol_ids.items[slot] = null;
@@ -5576,10 +5580,10 @@ pub fn splitParameterBodyVarBinding(
     ) catch |err| {
         editor.symbol_ids.items[slot] = body_var_id;
         self.symbol_ids.items[slot] = body_var_id;
-        return editError(err);
+        return editError(self, err);
     };
     editor.symbols.items[@backingInt(parameter_id)].name = original.name;
-    editor.attachExistingBinding(binding, parameter_id) catch |err| return editError(err);
+    editor.attachExistingBinding(binding, parameter_id) catch |err| return editError(self, err);
     if (original.kind == .parameter) {
         const kind = if (body_function_flags) |flags|
             @import("../../semantic/analyzer.zig").SemanticAnalyzer.functionSymbolKind(flags)
@@ -5598,7 +5602,7 @@ pub fn splitParameterBodyVarBinding(
 pub fn rebindParameterBodyVarReference(self: *Transformer, reference: NodeIndex, parameter_id: SymbolId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.rebindReference(reference, parameter_id) catch |err| return editError(err);
+    editor.rebindReference(reference, parameter_id) catch |err| return editError(self, err);
     const slot = @backingInt(reference);
     if (self.symbol_ids.items.len <= slot)
         try self.symbol_ids.appendNTimes(self.allocator, null, slot + 1 - self.symbol_ids.items.len);
@@ -5608,42 +5612,42 @@ pub fn rebindParameterBodyVarReference(self: *Transformer, reference: NodeIndex,
 pub fn renameParameterEnvironmentBinding(self: *Transformer, raw_id: u32, name: []const u8) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.renameParameterEnvironmentBinding(@fromBackingInt(@intCast(raw_id)), name) catch |err| return editError(err);
+    editor.renameParameterEnvironmentBinding(@fromBackingInt(@intCast(raw_id)), name) catch |err| return editError(self, err);
 }
 
 pub fn renameParameterEnvironmentBindingForDynamicBody(self: *Transformer, raw_id: u32, name: []const u8) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.renameParameterEnvironmentBindingForDynamicBody(@fromBackingInt(@intCast(raw_id)), name) catch |err| return editError(err);
+    editor.renameParameterEnvironmentBindingForDynamicBody(@fromBackingInt(@intCast(raw_id)), name) catch |err| return editError(self, err);
 }
 
 /// A source plan selects this exact write; prior physical-region producers
 /// may already have moved its reference before the TDZ consumer runs.
 pub fn sourceWriteUseScope(self: *Transformer, node: NodeIndex, raw_id: u32) Transformer.Error!ScopeId {
     const editor = try editorFor(self);
-    const reference = (editor.referenceForNode(node) catch |err| return editError(err)) orelse
-        return editError(error.ReferenceNotFound);
+    const reference = (editor.referenceForNode(node) catch |err| return editError(self, err)) orelse
+        return editError(self, error.ReferenceNotFound);
     if (reference.flags.declare or !reference.flags.write or reference.node_index != node or
         @backingInt(reference.symbol_id) != raw_id or self.getSymbolIdAt(node) != @as(?u32, raw_id) or
-        raw_id >= editor.symbols.items.len) return editError(error.InvalidSymbol);
+        raw_id >= editor.symbols.items.len) return editError(self, error.InvalidSymbol);
     if (!scopeVisibleFrom(editor.scopes.items, editor.symbols.items[raw_id].scope_id, reference.scope_id))
-        return editError(error.InvalidScope);
+        return editError(self, error.InvalidScope);
     return reference.scope_id;
 }
 
 pub fn rebindOutputReference(self: *Transformer, node: NodeIndex, raw_id: u32) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    const maybe_reference = editor.referenceForNode(node) catch |err| return editError(err);
-    const reference = maybe_reference orelse std.debug.panic("captured loop output reference has no semantic record", .{});
-    if (reference.flags.declare) std.debug.panic("captured loop output reference is a declaration", .{});
+    const maybe_reference = editor.referenceForNode(node) catch |err| return editError(self, err);
+    const reference = maybe_reference orelse return giveUp(self, "captured loop output reference has no semantic record", .{});
+    if (reference.flags.declare) return giveUp(self, "captured loop output reference is a declaration", .{});
     editor.relocateReference(
         node,
         reference.scope_id,
         @fromBackingInt(@intCast(raw_id)),
         reference.stmt_idx,
         reference.scope_stmt_idx,
-    ) catch |err| return editError(err);
+    ) catch |err| return editError(self, err);
     const index = @backingInt(node);
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
@@ -5657,13 +5661,13 @@ pub fn rebindOutputReference(self: *Transformer, node: NodeIndex, raw_id: u32) T
 pub fn ensureSymbolDeclaration(self: *Transformer, raw_id: u32, scope: ScopeId) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.ensureDeclaration(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(err);
+    editor.ensureDeclaration(@fromBackingInt(@intCast(raw_id)), scope) catch |err| return editError(self, err);
 }
 
 pub fn materializeDefaultExportFacade(self: *Transformer, source: NodeIndex, binding: NodeIndex, scope: ScopeId) Transformer.Error!void {
     const editor = try editorFor(self);
-    editor.materializeDefaultExportFacade(source, binding, scope) catch |err| return editError(err);
-    const raw = editor.symbol_ids.items[@backingInt(source)] orelse std.debug.panic("materialized default facade lost its source identity", .{});
+    editor.materializeDefaultExportFacade(source, binding, scope) catch |err| return editError(self, err);
+    const raw = editor.symbol_ids.items[@backingInt(source)] orelse return giveUp(self, "materialized default facade lost its source identity", .{});
     try setSymbolId(self, binding, @fromBackingInt(@intCast(raw)));
 }
 
@@ -5672,10 +5676,10 @@ pub fn materializeDefaultExportFacade(self: *Transformer, source: NodeIndex, bin
 /// the producer; a later reachability scan cannot infer its declaration role.
 pub fn reanchorRenamedSourceBinding(self: *Transformer, source: NodeIndex, output: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled or source == output) return;
-    const id = self.getSymbolIdAt(source) orelse @panic("renamed source binding has no SymbolId");
+    const id = self.getSymbolIdAt(source) orelse return giveUp(self, "renamed source binding has no SymbolId", .{});
     if (self.getSymbolIdAt(output) != id or self.ast.getNode(source).tag != .binding_identifier or
         self.ast.getNode(output).tag != .binding_identifier)
-        @panic("renamed declaration changed its exact binding identity");
+        return giveUp(self, "renamed declaration changed its exact binding identity", .{});
     // Anchorless Analyzer domains have no declaration-edge handoff for this
     // producer. Do not introduce an Editor or synthesize an anchor there.
     const references = if (self.semantic_editor) |*editor| editor.references.items else self.references;
@@ -5684,20 +5688,20 @@ pub fn reanchorRenamedSourceBinding(self: *Transformer, source: NodeIndex, outpu
     for (references) |reference| {
         if (!reference.flags.declare) continue;
         if (reference.declaration_node_index != source and reference.declaration_node_index != output) continue;
-        if (@backingInt(reference.symbol_id) != id) @panic("renamed declaration anchor changed SymbolId");
+        if (@backingInt(reference.symbol_id) != id) return giveUp(self, "renamed declaration anchor changed SymbolId", .{});
         if (reference.declaration_node_index == source) source_rows += 1 else output_rows += 1;
     }
     if (source_rows == 0 and output_rows == 0) return;
     const editor = try editorFor(self);
     if (source_rows != 0) {
-        _ = editor.reanchorDeclarationFromNode(self.ast, source, output, @fromBackingInt(id)) catch |err| return editError(err);
+        _ = editor.reanchorDeclarationFromNode(self.ast, source, output, @fromBackingInt(id)) catch |err| return editError(self, err);
     }
 }
 
 pub fn ensureSymbolDeclarationAtNode(self: *Transformer, raw_id: u32, scope: ScopeId, binding: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    editor.ensureDeclarationAtNode(@fromBackingInt(@intCast(raw_id)), scope, binding) catch |err| return editError(err);
+    editor.ensureDeclarationAtNode(@fromBackingInt(@intCast(raw_id)), scope, binding) catch |err| return editError(self, err);
 }
 
 /// State-machine collection can flatten an empty generated block while keeping
@@ -5719,7 +5723,7 @@ fn elideUnreachableEmptyGeneratedScopes(
         try candidates.append(self.allocator, @fromBackingInt(@intCast(owner_raw)));
     }
     for (candidates.items) |owner| {
-        _ = editor.elideEmptyGeneratedScopeOwner(owner) catch |err| return editError(err);
+        _ = editor.elideEmptyGeneratedScopeOwner(owner) catch |err| return editError(self, err);
     }
 }
 
@@ -5803,7 +5807,7 @@ fn reanchorDetachedDeclarations(
         reference.declaration_node_index = @fromBackingInt(@intCast(candidate.node));
     }
     for (merged.items) |declaration|
-        _ = editor.removeDeclarationAtNode(declaration.binding, declaration.symbol) catch |err| return editError(err);
+        _ = editor.removeDeclarationAtNode(declaration.binding, declaration.symbol) catch |err| return editError(self, err);
 }
 
 /// Check that deferred temp handoffs which survived into the emitted AST now
@@ -6155,14 +6159,14 @@ fn detachErasedConstEnumExternalReads(
     try self.erased_const_enum_external_reference_origins.ensureUnusedCapacity(self.allocator, external_reference_count);
 
     for (references.items) |reference| {
-        const existing = editor.referenceForNode(reference.node) catch |err| return editError(err);
+        const existing = editor.referenceForNode(reference.node) catch |err| return editError(self, err);
         if (existing) |row| {
-            if (@backingInt(row.symbol_id) != reference.symbol_id) return editError(error.InvalidSymbol);
+            if (@backingInt(row.symbol_id) != reference.symbol_id) return editError(self, error.InvalidSymbol);
             try removeReference(self, editor, reference.node);
         } else {
             const raw = @backingInt(reference.node);
             if (raw < editor.symbol_ids.items.len and editor.symbol_ids.items[raw] != null and
-                editor.symbol_ids.items[raw] != @as(?u32, reference.symbol_id)) return editError(error.InvalidSymbol);
+                editor.symbol_ids.items[raw] != @as(?u32, reference.symbol_id)) return editError(self, error.InvalidSymbol);
             if (raw < editor.symbol_ids.items.len) editor.symbol_ids.items[raw] = null;
             if (raw < self.symbol_ids.items.len) self.symbol_ids.items[raw] = null;
         }
@@ -6206,7 +6210,7 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
             }
             const slot = try parents.getOrPut(self.allocator, @backingInt(child));
             if (slot.found_existing and slot.value_ptr.* != raw.*)
-                std.debug.panic("erased import output has ambiguous lexical parent", .{});
+                return giveUp(self, "erased import output has ambiguous lexical parent", .{});
             slot.value_ptr.* = raw.*;
         }
     }
@@ -6214,10 +6218,10 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
     while (pending.next()) |entry| {
         const sid = entry.key_ptr.*;
         const witness = entry.value_ptr.*;
-        const binding = witness.erased_import orelse std.debug.panic("import retirement lost its producer witness", .{});
+        const binding = witness.erased_import orelse return giveUp(self, "import retirement lost its producer witness", .{});
         if (!@import("../../semantic/import_erasure.zig").validatesBinding(self.ast, binding) or
             live.contains(@backingInt(binding.local)) or live.contains(@backingInt(binding.specifier)))
-            std.debug.panic("erased import witness valid={any} local-live={any} specifier-live={any} declaration-tag={s}/{s} specifier-tag={s}/{s} local-tag={s}/{s}", .{
+            return giveUp(self, "erased import witness valid={any} local-live={any} specifier-live={any} declaration-tag={s}/{s} specifier-tag={s}/{s} local-tag={s}/{s}", .{
                 @import("../../semantic/import_erasure.zig").validatesBinding(self.ast, binding), live.contains(@backingInt(binding.local)),     live.contains(@backingInt(binding.specifier)),
                 @tagName(self.ast.getNode(binding.declaration).tag),                              @tagName(binding.declaration_node.tag),        @tagName(self.ast.getNode(binding.specifier).tag),
                 @tagName(binding.specifier_node.tag),                                             @tagName(self.ast.getNode(binding.local).tag), @tagName(binding.local_node.tag),
@@ -6232,21 +6236,21 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
                 const node = self.ast.getNode(row.node_index);
                 switch (node.tag) {
                     .identifier_reference, .assignment_target_identifier, .jsx_identifier => {},
-                    else => std.debug.panic("erased import has an unsupported actual value edge", .{}),
+                    else => return giveUp(self, "erased import has an unsupported actual value edge", .{}),
                 }
                 if (raw >= editor.symbol_ids.items.len or editor.symbol_ids.items[raw] != sid)
-                    std.debug.panic("erased import value row has no matching physical identity", .{});
+                    return giveUp(self, "erased import value row has no matching physical identity", .{});
                 var child = raw;
                 var hops: usize = 0;
                 var in_with = false;
                 while (parents.get(child)) |parent| : (hops += 1) {
-                    if (hops >= self.ast.nodes.items.len) std.debug.panic("erased import parent cycle", .{});
+                    if (hops >= self.ast.nodes.items.len) return giveUp(self, "erased import parent cycle", .{});
                     const ancestor = self.ast.nodes.items[parent];
                     if (ancestor.tag == .with_statement and @backingInt(ancestor.data.binary.right) == child) in_with = true;
                     child = parent;
                 }
                 if (editor.node_scope_provenance.contains(row.node_index))
-                    std.debug.panic("erased import value already has a different producer origin", .{});
+                    return giveUp(self, "erased import value already has a different producer origin", .{});
                 try editor.node_scope_provenance.put(self.allocator, row.node_index, .{
                     .scope = row.scope_id,
                     .source_node = row.node_index,
@@ -6261,14 +6265,14 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
         for (editor.references.items) |row| {
             if (@backingInt(row.symbol_id) == sid) {
                 if (!row.flags.declare or row.declaration_node_index != binding.local)
-                    std.debug.panic("erased import retains a foreign declaration edge", .{});
+                    return giveUp(self, "erased import retains a foreign declaration edge", .{});
                 declarations += 1;
                 continue;
             }
             editor.references.items[write] = row;
             write += 1;
         }
-        if (declarations != 1) std.debug.panic("erased import lost its unique source declaration", .{});
+        if (declarations != 1) return giveUp(self, "erased import lost its unique source declaration", .{});
         editor.references.shrinkRetainingCapacity(write);
         editor.reference_index.clearRetainingCapacity();
         editor.reference_index_built = false;
@@ -6281,15 +6285,15 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
             for (keys.items) |key| _ = map.remove(key);
         }
         for (editor.symbol_ids.items, 0..) |id, raw| if (id == sid) {
-            if (live.contains(@intCast(raw))) std.debug.panic("erased import has an unrecorded live identity", .{});
+            if (live.contains(@intCast(raw))) return giveUp(self, "erased import has an unrecorded live identity", .{});
             editor.symbol_ids.items[raw] = null;
         };
         for (self.symbol_ids.items) |*id| if (id.* == sid) {
             id.* = null;
         };
         if (editor.symbols.items[sid].reference_count != 0 or editor.symbols.items[sid].write_count != 0)
-            std.debug.panic("erased import has unaccounted semantic counts", .{});
-        if (editor.source_owned_retirements.contains(sid)) std.debug.panic("import identity retired twice", .{});
+            return giveUp(self, "erased import has unaccounted semantic counts", .{});
+        if (editor.source_owned_retirements.contains(sid)) return giveUp(self, "import identity retired twice", .{});
         try editor.source_owned_retirements.put(self.allocator, sid, witness);
     }
 }
@@ -6302,9 +6306,9 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     if ((self.detach_erased_const_enum_external_reads or self.erased_const_enum_declaration_sources.items.len != 0) and self.semantic_editor == null)
         _ = try editorFor(self);
     if (self.static_class_contexts.items.len != 0 or self.static_class_captures.count() != 0)
-        std.debug.panic("static class capture has no completed output owner", .{});
+        return giveUp(self, "static class capture has no completed output owner", .{});
     if (self.pending_static_initializer_transfers.items.len != 0)
-        std.debug.panic("static initializer has no completed class IIFE owner", .{});
+        return giveUp(self, "static initializer has no completed class IIFE owner", .{});
     const output_root = self.ast.transformed_root orelse if (self.ast.nodes.items.len == 0)
         NodeIndex.none
     else
@@ -6327,38 +6331,38 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     // require the same reachable-output cleanup.
     const editor = try editorFor(self);
     if (self.pending_exact_symbol_refs.items.len != 0)
-        std.debug.panic("semantic edit finished with unresolved producer-owned SymbolId references", .{});
+        return giveUp(self, "semantic edit finished with unresolved producer-owned SymbolId references", .{});
     if (self.deferred_generator_loop_migrations.count() != 0)
-        std.debug.panic("semantic edit finished with unresolved generator loop migrations", .{});
+        return giveUp(self, "semantic edit finished with unresolved generator loop migrations", .{});
     var deferred_loop_owners = self.deferred_generator_loop_owners.iterator();
     while (deferred_loop_owners.next()) |entry| {
         const function_scope = entry.value_ptr.function_scope orelse
-            std.debug.panic("deferred generator loop owner has no exact function ScopeId", .{});
+            return giveUp(self, "deferred generator loop owner has no exact function ScopeId", .{});
         if (!entry.value_ptr.migration_complete)
-            std.debug.panic("semantic edit finished with an incomplete generator loop owner", .{});
+            return giveUp(self, "semantic edit finished with an incomplete generator loop owner", .{});
         if (self.transformed_scope_owner_map.get(entry.key_ptr.*) orelse
             self.scope_owner_map.get(entry.key_ptr.*) orelse
             editor.scope_owner_map.get(entry.key_ptr.*)) |owner_scope_raw|
         {
             if (owner_scope_raw != @backingInt(function_scope))
-                std.debug.panic("deferred generator loop owner changed its exact ScopeId", .{});
+                return giveUp(self, "deferred generator loop owner changed its exact ScopeId", .{});
         }
     }
     if (self.tracked_runtime_helper_refs.items.len > 0) {
         for (self.tracked_runtime_helper_refs.items) |reference| {
             if (reference.symbol_id >= editor.symbols.items.len)
-                std.debug.panic("generated runtime helper reference has an out-of-range SymbolId", .{});
+                return giveUp(self, "generated runtime helper reference has an out-of-range SymbolId", .{});
             if (editor.symbols.items[reference.symbol_id].synthetic_kind == null and
                 !self.runtime_helper_import_bindings.contains(reference.symbol_id))
-                std.debug.panic("generated runtime helper reference has no import binding", .{});
+                return giveUp(self, "generated runtime helper reference has no import binding", .{});
         }
     }
     var remaps = self.scope_owner_remaps.iterator();
     while (remaps.next()) |entry| {
         if (self.scope_owner_removed.contains(entry.key_ptr.*)) {
-            editor.remapScopeOwnerAfterInPlaceRewrite(@fromBackingInt(@intCast(entry.key_ptr.*)), @fromBackingInt(@intCast(entry.value_ptr.*))) catch |err| return editError(err);
+            editor.remapScopeOwnerAfterInPlaceRewrite(@fromBackingInt(@intCast(entry.key_ptr.*)), @fromBackingInt(@intCast(entry.value_ptr.*))) catch |err| return editError(self, err);
         } else {
-            editor.remapScopeOwner(@fromBackingInt(@intCast(entry.key_ptr.*)), @fromBackingInt(@intCast(entry.value_ptr.*))) catch |err| return editError(err);
+            editor.remapScopeOwner(@fromBackingInt(@intCast(entry.key_ptr.*)), @fromBackingInt(@intCast(entry.value_ptr.*))) catch |err| return editError(self, err);
         }
     }
     try bindReachableLexicalCaptures(self);
@@ -6368,7 +6372,7 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     for (self.symbol_ids.items, 0..) |maybe_id, i| {
         const id = maybe_id orelse continue;
         if (editor.symbol_ids.items[i]) |existing| {
-            if (existing != id) std.debug.panic("generated symbol changed during transform", .{});
+            if (existing != id) return giveUp(self, "generated symbol changed during transform", .{});
         } else editor.symbol_ids.items[i] = id;
     }
     // Lowering can discard source identifiers while retaining their semantic
@@ -6378,14 +6382,14 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     if (self.ast.transformed_root) |root| {
         if (!root.isNone()) {
             if (!validateDeferredGeneratedTempHandoffs(self, editor, live))
-                std.debug.panic("semantic edit finished with unresolved deferred generated temp handoffs", .{});
+                return giveUp(self, "semantic edit finished with unresolved deferred generated temp handoffs", .{});
             try retireErasedImportBindings(self, editor, live);
             var gone: std.ArrayList(NodeIndex) = .empty;
             defer gone.deinit(self.allocator);
             for (editor.references.items) |ref| {
                 if (!ref.node_index.isNone() and !live.contains(@backingInt(ref.node_index))) try gone.append(self.allocator, ref.node_index);
             }
-            editor.removeReferences(gone.items) catch |err| return editError(err);
+            editor.removeReferences(gone.items) catch |err| return editError(self, err);
             for (gone.items) |node| if (@backingInt(node) < self.symbol_ids.items.len) {
                 self.symbol_ids.items[@backingInt(node)] = null;
             };
@@ -6395,15 +6399,15 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
             while (uses.next()) |node| if (!live.contains(@backingInt(node.*))) try stale_uses.append(self.allocator, node.*);
             for (stale_uses.items) |node| _ = editor.node_scope_provenance.remove(node);
             try elideUnreachableEmptyGeneratedScopes(self, editor, live);
-            @import("../erased_const_enum_handoff.zig").detachErasedUses(self, editor, live) catch |err| return editError(err);
-            @import("../erased_const_enum_handoff.zig").retireDeclarations(self, editor, live) catch |err| return editError(err);
-            @import("../drop_statement_retirement.zig").consume(self, editor, live) catch |err| return editError(err);
-            @import("../erased_const_enum_handoff.zig").apply(self, editor, live) catch |err| return editError(err);
+            @import("../erased_const_enum_handoff.zig").detachErasedUses(self, editor, live) catch |err| return editError(self, err);
+            @import("../erased_const_enum_handoff.zig").retireDeclarations(self, editor, live) catch |err| return editError(self, err);
+            @import("../drop_statement_retirement.zig").consume(self, editor, live) catch |err| return editError(self, err);
+            @import("../erased_const_enum_handoff.zig").apply(self, editor, live) catch |err| return editError(self, err);
             try detachErasedConstEnumExternalReads(self, editor, live, root);
             try reanchorDetachedDeclarations(self, editor, live);
         }
     }
-    const result = editor.finishTrusted() catch |err| return editError(err);
+    const result = editor.finishTrusted() catch |err| return editError(self, err);
     editor.deinit();
     self.semantic_editor = null;
     self.tracked_runtime_helper_refs.clearRetainingCapacity();
@@ -6879,36 +6883,36 @@ test "hostile SymbolId 6029 rejects import creation scope healing" {
 pub fn transferStaticBlockStorage(self: *Transformer, source: NodeIndex, function_scope: ScopeId, body: NodeIndex, function: NodeIndex) Transformer.Error!void {
     if (!self.semantic_edit_enabled) return;
     const editor = try editorFor(self);
-    const source_scope = self.outputOwnedScope(source) orelse @panic("static block lost its source environment");
+    const source_scope = self.outputOwnedScope(source) orelse return giveUp(self, "static block lost its source environment", .{});
     const environment = editor.scopes.items[source_scope.toIndex()];
     if (self.ast.getNode(source).tag != .static_block or environment.kind != .class_static_block or
         editor.scopes.items[function_scope.toIndex()].kind != .function)
-        @panic("static block storage transfer has the wrong owner role");
+        return giveUp(self, "static block storage transfer has the wrong owner role", .{});
     var completed_frame = editor.scopes.items[function_scope.toIndex()];
     completed_frame.is_strict = true;
     completed_frame.subtree_has_direct_eval = environment.subtree_has_direct_eval;
     completed_frame.subtree_has_with = environment.subtree_has_with;
     editor.scope_history.recordOwnedFrame(self.allocator, self.ast, editor.scopes.items, &editor.scope_owner_map, function_scope, completed_frame, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("static block frame lost its actual owner"),
+        else => return giveUp(self, "static block frame lost its actual owner", .{}),
     };
     editor.scopes.items[function_scope.toIndex()] = completed_frame;
     for (0..editor.symbols.items.len) |sid| {
         if (editor.symbols.items[sid].scope_id != source_scope) continue;
-        editor.relocateSymbol(@fromBackingInt(@intCast(sid)), function_scope) catch |err| return editError(err);
+        editor.relocateSymbol(@fromBackingInt(@intCast(sid)), function_scope) catch |err| return editError(self, err);
     }
     try moveStaticBlockSourceReferences(self, body, source_scope, function_scope, source, function);
     try reparentGeneratedBodyScopes(self, source_scope, function_scope, body);
     // This exact body was a source environment alias, and is now the actual
     // generated function body. No unrelated block receives that owner.
     if (self.ast.getNode(source).data.unary.operand != body or self.outputOwnedScope(body) != source_scope)
-        @panic("static block body lost its canonical source owner");
+        return giveUp(self, "static block body lost its canonical source owner", .{});
     // The source alias is consumed before visitation. The actual ordinary
     // function owns this body implicitly; in particular, the Worklet source
     // owner copier must not mistake the container for a second function.
     const origin = self.scope_owner_origins.get(@backingInt(body)) orelse @backingInt(body);
     _ = self.scope_owner_remaps.remove(origin);
-    _ = editor.removeScopeOwner(body) catch |err| return editError(err);
+    _ = editor.removeScopeOwner(body) catch |err| return editError(self, err);
     _ = self.transformed_scope_owner_map.remove(@backingInt(body));
     _ = self.scope_owner_origins.remove(@backingInt(body));
     try self.scope_owner_removed.put(self.allocator, @backingInt(body), {});
@@ -6928,14 +6932,14 @@ pub fn completeStaticBlockBody(self: *Transformer, source: NodeIndex, source_bod
         editor.scope_owner_map.contains(@backingInt(output_body)) or
         self.transformed_scope_owner_map.contains(@backingInt(output_body)) or
         editor.scopes.items[scope.toIndex()].kind != .function)
-        @panic("static block output body lost its actual function environment");
+        return giveUp(self, "static block output body lost its actual function environment", .{});
     const source_origin = self.scope_owner_origins.get(@backingInt(source_body)) orelse @backingInt(source_body);
     if (self.scope_owner_origins.get(@backingInt(output_body))) |output_origin| {
-        if (output_origin != source_origin) @panic("static body alias has a foreign source origin");
+        if (output_origin != source_origin) return giveUp(self, "static body alias has a foreign source origin", .{});
     }
     _ = self.scope_owner_remaps.remove(source_origin);
     for ([_]NodeIndex{ source_body, output_body }) |body| {
-        _ = editor.removeScopeOwner(body) catch |err| return editError(err);
+        _ = editor.removeScopeOwner(body) catch |err| return editError(self, err);
         _ = self.transformed_scope_owner_map.remove(@backingInt(body));
         _ = self.scope_owner_origins.remove(@backingInt(body));
     }
@@ -6958,16 +6962,16 @@ fn moveStaticBlockSourceReferences(self: *Transformer, body: NodeIndex, source: 
             const copied = self.ast.getNode(source_owner);
             if (old.tag != .static_block or copied.tag != .static_block or copied.data.unary.operand != body or
                 (self.scope_owner_origins.get(@backingInt(body)) orelse @backingInt(body)) != @backingInt(old.data.unary.operand))
-                @panic("static block input copy lost its actual owner/body lineage");
+                return giveUp(self, "static block input copy lost its actual owner/body lineage", .{});
             if (editor.scope_owner_map.get(original)) |known| {
-                if (known != @backingInt(source)) @panic("static block input copy changed source scope");
-                editor.remapScopeOwner(input, source_owner) catch |err| return editError(err);
+                if (known != @backingInt(source)) return giveUp(self, "static block input copy changed source scope", .{});
+                editor.remapScopeOwner(input, source_owner) catch |err| return editError(self, err);
                 if (self.scope_owner_remaps.get(original)) |pending| {
-                    if (pending != @backingInt(source_owner)) @panic("static block input copy conflicts with its pending remap");
+                    if (pending != @backingInt(source_owner)) return giveUp(self, "static block input copy conflicts with its pending remap", .{});
                     _ = self.scope_owner_remaps.remove(original);
                 }
             } else if (editor.scope_owner_map.get(@backingInt(source_owner)) != @as(?u32, @backingInt(source)))
-                @panic("static block input copy has no installed owner");
+                return giveUp(self, "static block input copy has no installed owner", .{});
         }
     }
     var temporary = std.heap.ArenaAllocator.init(self.allocator);
@@ -6980,26 +6984,26 @@ fn moveStaticBlockSourceReferences(self: *Transformer, body: NodeIndex, source: 
         if (editor.node_scope_provenance.get(node)) |previous| {
             if (previous.scope == source and previous.source_external != null) {
                 const History = @import("../../semantic/scope_frame_history.zig");
-                const source_witness = (History.Owner.capture(self.ast, source_owner) catch @panic("static block source owner snapshot is invalid")).?;
-                const target_witness = (History.Owner.capture(self.ast, target_owner) catch @panic("static block target owner snapshot is invalid")).?;
+                const source_witness = (History.Owner.capture(self.ast, source_owner) catch return giveUp(self, "static block source owner snapshot is invalid", .{})).?;
+                const target_witness = (History.Owner.capture(self.ast, target_owner) catch return giveUp(self, "static block target owner snapshot is invalid", .{})).?;
                 var birth_epoch: ?u32 = null;
                 for (editor.scope_history.events.items, 0..) |event, index| {
                     if (event.kind != .birth or event.scope != target) continue;
                     if (birth_epoch != null or event.owner_after == null or !std.meta.eql(event.owner_after.?, target_witness))
-                        @panic("static block transfer lost its unique actual function birth");
+                        return giveUp(self, "static block transfer lost its unique actual function birth", .{});
                     birth_epoch = @intCast(index + 1);
                 }
                 const function_node = self.ast.getNode(target_owner);
                 if (source_witness.tag != .static_block or source_witness.words[0] != @backingInt(body) or
                     function_node.tag != .function_expression or self.ast.readExtraNode(function_node.data.extra, ast_mod.FunctionExtra.body) != body)
-                    @panic("static block transfer lost its actual source body edge");
+                    return giveUp(self, "static block transfer lost its actual source body edge", .{});
                 var moved = previous;
                 moved.source_external = try @import("../../semantic/source_external_origin.zig").transferredStaticBlock(self.allocator, previous.source_external.?, node, previous.source_node, source, target, editor.scopes.items, editor.scope_history.epoch(), .{
                     .source_owner = source_witness,
                     .target_owner = target_witness,
                     .source_body = body,
                     .parameters = self.ast.readExtraNode(function_node.data.extra, ast_mod.FunctionExtra.params),
-                    .birth_epoch = birth_epoch orelse @panic("static block function has no recorded birth"),
+                    .birth_epoch = birth_epoch orelse return giveUp(self, "static block function has no recorded birth", .{}),
                 });
                 moved.scope = target;
                 try editor.node_scope_provenance.put(self.allocator, node, moved);
@@ -7008,7 +7012,7 @@ fn moveStaticBlockSourceReferences(self: *Transformer, body: NodeIndex, source: 
             } else try self.relocateNodeScopeProvenance(node, source, target);
         }
 
-        const reference = editor.referenceForNode(node) catch |err| return editError(err);
+        const reference = editor.referenceForNode(node) catch |err| return editError(self, err);
         if (reference) |ref| {
             if (!ref.flags.declare and ref.scope_id == source) {
                 // The exact class-self reader/writer producer replaces this
@@ -7019,7 +7023,7 @@ fn moveStaticBlockSourceReferences(self: *Transformer, body: NodeIndex, source: 
                     if (self.tracked_runtime_helper_ref_index.contains(@backingInt(node)))
                         try self.relocateRuntimeHelperRef(node, target)
                     else
-                        editor.moveReference(node, target, ref.stmt_idx, ref.scope_stmt_idx) catch |err| return editError(err);
+                        editor.moveReference(node, target, ref.stmt_idx, ref.scope_stmt_idx) catch |err| return editError(self, err);
                 }
             }
         }
@@ -7030,7 +7034,7 @@ fn moveStaticBlockSourceReferences(self: *Transformer, body: NodeIndex, source: 
 
 fn retireStaticBlockClassSelfSources(self: *Transformer, source: NodeIndex, output_body: NodeIndex) Transformer.Error!void {
     const editor = try editorFor(self);
-    const source_scope = self.outputOwnedScope(source) orelse @panic("static class-self lifecycle lost its source environment");
+    const source_scope = self.outputOwnedScope(source) orelse return giveUp(self, "static class-self lifecycle lost its source environment", .{});
     var pending = false;
     for (editor.references.items) |ref| {
         if (!ref.flags.declare and ref.scope_id == source_scope and staticBlockCapturesSelf(self, ref.symbol_id)) {
@@ -7050,10 +7054,10 @@ fn retireStaticBlockClassSelfSources(self: *Transformer, source: NodeIndex, outp
             continue;
         }
         if (std.mem.indexOfScalar(u32, live, @backingInt(ref.node_index)) != null)
-            @panic("static class-self source escaped its exact capture producer");
+            return giveUp(self, "static class-self source escaped its exact capture producer", .{});
         // Retire the output row/index while retaining the parser-node ID in
         // Transformer's source staging array for later intentional revisits.
-        editor.removeReference(ref.node_index) catch |err| return editError(err);
+        editor.removeReference(ref.node_index) catch |err| return editError(self, err);
     }
 }
 
@@ -7064,7 +7068,7 @@ pub fn completeStaticBlockExternalHandoff(self: *Transformer, source: NodeIndex,
     const editor = try editorFor(self);
     const target = self.ast.getNode(function);
     if (target.tag != .function_expression or self.ast.readExtraNode(target.data.extra, ast_mod.FunctionExtra.body) != body)
-        @panic("static block handoff has no actual final body");
+        return giveUp(self, "static block handoff has no actual final body", .{});
     var entries = editor.node_scope_provenance.iterator();
     while (entries.next()) |entry| {
         var origin = entry.value_ptr.source_external orelse continue;
@@ -7073,7 +7077,7 @@ pub fn completeStaticBlockExternalHandoff(self: *Transformer, source: NodeIndex,
             const transfer = move.static_block orelse continue;
             if (transfer.source_owner.node != source or transfer.target_owner.node != function) continue;
             if (selected != null or move.to != scope or !transfer.output_body.isNone())
-                @panic("static block handoff was replayed or crossed owners");
+                return giveUp(self, "static block handoff was replayed or crossed owners", .{});
             selected = index;
         }
         const index = selected orelse continue;

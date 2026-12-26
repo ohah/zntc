@@ -1,6 +1,7 @@
 //! Flow syntax lowering helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -113,7 +114,7 @@ pub fn visitFlowComponentWrapper(self: *Transformer, node: Node) Error!NodeIndex
                     if (generated_name.late)
                         es_helpers.markStandaloneLateSyntheticSymbol(
                             self,
-                            symbol orelse std.debug.panic("Flow component helper has no exact SymbolId", .{}),
+                            symbol orelse return giveUp(self, "Flow component helper has no exact SymbolId", .{}),
                             .standalone_generated_binding,
                         );
                 }

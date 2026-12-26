@@ -1,6 +1,8 @@
 //! Stage 3 decorator transform for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
+const lost = @import("../failure.zig").lost;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -47,7 +49,7 @@ fn markStandaloneLateStage3Symbol(
     const editor = if (self.semantic_editor) |*semantic_editor|
         semantic_editor
     else
-        std.debug.panic("late-named Stage 3 binding has no semantic editor", .{});
+        return lost(self, {}, "late-named Stage 3 binding has no semantic editor", .{});
     editor.symbols.items[@backingInt(symbol_id)].synthetic_kind = kind;
 }
 
@@ -63,9 +65,9 @@ fn markLateStage3OutputSymbol(
     const editor = if (self.semantic_editor) |*semantic_editor|
         semantic_editor
     else
-        std.debug.panic("late-named Stage 3 output binding has no semantic editor", .{});
+        return giveUp(self, "late-named Stage 3 output binding has no semantic editor", .{});
     const raw = @backingInt(symbol_id);
-    if (raw >= editor.symbols.items.len) std.debug.panic("late-named Stage 3 output binding has an invalid SymbolId", .{});
+    if (raw >= editor.symbols.items.len) return giveUp(self, "late-named Stage 3 output binding has an invalid SymbolId", .{});
     const symbol = &editor.symbols.items[raw];
     symbol.synthetic_kind = kind;
     if (graph_output_name) symbol.output_name_hint = try editor.allocator.dupe(u8, output_name_hint);
@@ -76,13 +78,13 @@ fn markLateStage3OutputSymbol(
 // visits or moves them. No output walk is needed to create their rows.
 fn attachClassNameWrite(self: *Transformer, node: NodeIndex, raw_id: u32, scope: ScopeId) Error!void {
     if (self.getSymbolIdAt(node)) |existing| {
-        if (existing != raw_id) std.debug.panic("Stage 3 class write changed its source identity", .{});
+        if (existing != raw_id) return giveUp(self, "Stage 3 class write changed its source identity", .{});
     } else try self.setGeneratedSymbolId(node, raw_id);
     self.ast.nodes.items[@backingInt(node)].tag = .assignment_target_identifier;
     const no_stmt = @import("../../semantic/symbol.zig").Reference.NO_STMT;
     self.semantic_editor.?.addCopiedReference(node, @fromBackingInt(raw_id), scope, .{ .write = true }, no_stmt, no_stmt) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        std.debug.panic("invalid Stage 3 class write: {s}", .{@errorName(err)});
+        return giveUp(self, "invalid Stage 3 class write: {s}", .{@errorName(err)});
     };
 }
 
@@ -96,7 +98,7 @@ fn rebindReferences(self: *Transformer, root: NodeIndex, from: u32, to: u32) Err
         const idx: NodeIndex = @fromBackingInt(raw);
         const found = self.semantic_editor.?.referenceForNode(idx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("class decorator lost its source Reference: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "class decorator lost its source Reference: {s}", .{@errorName(err)}),
         };
         const reference = found orelse continue;
         if (reference.flags.declare or @backingInt(reference.symbol_id) != from) continue;
@@ -107,14 +109,14 @@ fn rebindReferences(self: *Transformer, root: NodeIndex, from: u32, to: u32) Err
 
 fn generatedLetBinding(self: *Transformer, declaration_idx: NodeIndex) NodeIndex {
     const declaration = self.ast.getNode(declaration_idx);
-    if (declaration.tag != .variable_declaration) std.debug.panic("Stage 3 generated local is not a variable declaration", .{});
+    if (declaration.tag != .variable_declaration) return lost(self, @as(NodeIndex, .none), "Stage 3 generated local is not a variable declaration", .{});
     const declaration_extra = declaration.data.extra;
     const list_start = self.ast.extra_data.items[declaration_extra + 1];
     const list_len = self.ast.extra_data.items[declaration_extra + 2];
-    if (list_len != 1) std.debug.panic("Stage 3 generated local declaration must have one declarator", .{});
+    if (list_len != 1) return lost(self, @as(NodeIndex, .none), "Stage 3 generated local declaration must have one declarator", .{});
     const declarator_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[list_start]));
     const declarator = self.ast.getNode(declarator_idx);
-    if (declarator.tag != .variable_declarator) std.debug.panic("Stage 3 generated local has no declarator", .{});
+    if (declarator.tag != .variable_declarator) return lost(self, @as(NodeIndex, .none), "Stage 3 generated local has no declarator", .{});
     return @fromBackingInt(@intCast(self.ast.extra_data.items[declarator.data.extra]));
 }
 
@@ -192,7 +194,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
     const super_idx = self.readNodeIdx(e, ast_mod.ClassExtra.super);
     const body_idx = self.readNodeIdx(e, ast_mod.ClassExtra.body);
     const class_parent_scope = if (self.semantic_edit_enabled)
-        self.outputOwnedScope(source_idx) orelse @panic("Stage 3 class has no source scope owner")
+        self.outputOwnedScope(source_idx) orelse return giveUp(self, "Stage 3 class has no source scope owner", .{})
     else
         self.current_scope;
     const late_standalone_output_names = es_helpers.canUseLateStandaloneOutputName(self, class_parent_scope);
@@ -708,7 +710,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                                 parameter_span,
                                 .parameter,
                                 setter_scope,
-                            )) orelse std.debug.panic("Stage 3 accessor setter has no exact parameter SymbolId", .{});
+                            )) orelse return giveUp(self, "Stage 3 accessor setter has no exact parameter SymbolId", .{});
                             try self.addSyntheticRefInScope(setter.value_reference, parameter_symbol, setter_scope, .{ .read = true });
                         }
                         try new_members.append(self.allocator, setter.method);
@@ -1002,7 +1004,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
     // parameter and key references were attached to their exact function
     // scopes when each callback was created.
     if (self.semantic_edit_enabled) {
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 member decorators have no metadata block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 member decorators have no metadata block scope", .{});
         for (member_infos.items) |*info| {
             if (!info.name_temp_context_ref.isNone()) {
                 try stage3_helpers.attachNameTempReference(
@@ -1035,13 +1037,13 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
     // Metadata references are recorded as exact nodes by their builders. Once
     // the generated static-block scope is known, bind those handles directly.
     if (self.semantic_edit_enabled) {
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 metadata has no output block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 metadata has no output block scope", .{});
         const metadata_symbol = (try self.declareSyntheticInScope(
             metadata_binding,
             self.ast.getNode(metadata_binding).span,
             .variable_const,
             metadata_block_scope,
-        )) orelse std.debug.panic("Stage 3 metadata binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 metadata binding has no SymbolId", .{});
         try self.stage3_metadata_binding_ids.put(self.allocator, @backingInt(metadata_binding), metadata_symbol);
         try markLateStage3OutputSymbol(
             self,
@@ -1115,12 +1117,12 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 if (self.semantic_edit_enabled and std.mem.eql(u8, ctor_init_name, "_instanceExtraInitializers")) {
                     instance_extra_initializer_constructor_ref = run_init_reference;
                     instance_extra_initializer_constructor_scope = self.outputOwnedScope(new_ctor_method) orelse
-                        std.debug.panic("Stage 3 instance extra initializer constructor has no output scope", .{});
+                        return giveUp(self, "Stage 3 instance extra initializer constructor has no output scope", .{});
                 } else if (self.semantic_edit_enabled) {
                     if (last_instance_field_info_index) |member_info_index| {
                         member_infos.items[member_info_index].extra_initializers_chain_constructor_ref = run_init_reference;
                         member_infos.items[member_info_index].extra_initializers_constructor_scope = self.outputOwnedScope(new_ctor_method) orelse
-                            std.debug.panic("Stage 3 member extra initializer constructor has no output scope", .{});
+                            return giveUp(self, "Stage 3 member extra initializer constructor has no output scope", .{});
                     }
                 }
                 break;
@@ -1167,11 +1169,11 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 if (std.mem.eql(u8, ctor_init_name, "_instanceExtraInitializers")) {
                     instance_extra_initializer_constructor_ref = run_init_reference;
                     instance_extra_initializer_constructor_scope = self.outputOwnedScope(ctor_method) orelse
-                        std.debug.panic("Stage 3 instance extra initializer constructor has no output scope", .{});
+                        return giveUp(self, "Stage 3 instance extra initializer constructor has no output scope", .{});
                 } else if (last_instance_field_info_index) |member_info_index| {
                     member_infos.items[member_info_index].extra_initializers_chain_constructor_ref = run_init_reference;
                     member_infos.items[member_info_index].extra_initializers_constructor_scope = self.outputOwnedScope(ctor_method) orelse
-                        std.debug.panic("Stage 3 member extra initializer constructor has no output scope", .{});
+                        return giveUp(self, "Stage 3 member extra initializer constructor has no output scope", .{});
                 }
             }
             try new_members.append(self.allocator, ctor_method);
@@ -1285,7 +1287,8 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
     self.allocator.free(let_decls);
     if (self.semantic_edit_enabled and unregistered_stage3_let_bindings.items.len != 0) {
         const binding = unregistered_stage3_let_bindings.items[0];
-        std.debug.panic(
+        return giveUp(
+            self,
             "Stage 3 generated local {s} has no direct SymbolId registration",
             .{self.ast.getText(self.ast.getNode(binding).data.string_ref)},
         );
@@ -1326,18 +1329,18 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
         // wrapper storage at its actual output scope before attaching writes.
         if (class_name_origin.isNone()) {
             const wrapper_id = try self.declareSyntheticInScope(inner_binding, node.span, .variable_var, arrow_scope) orelse
-                std.debug.panic("Stage 3 anonymous class wrapper binding has no SymbolId", .{});
+                return giveUp(self, "Stage 3 anonymous class wrapper binding has no SymbolId", .{});
             markStandaloneLateStage3Symbol(self, anonymous_late_name, wrapper_id, .anonymous_class_export_binding);
         }
         const inner_symbol_id = self.getSymbolIdAt(inner_binding) orelse
-            std.debug.panic("Stage 3 class wrapper binding has no exact SymbolId", .{});
+            return giveUp(self, "Stage 3 class wrapper binding has no exact SymbolId", .{});
         try attachClassNameWrite(self, return_name, inner_symbol_id, arrow_scope);
         if (!class_name_origin.isNone() and !class_decorators_declaration.isNone()) {
             if (self.getSymbolIdAt(class_name_origin)) |outer_symbol_id|
                 try rebindReferences(self, class_decorators_declaration, outer_symbol_id, inner_symbol_id);
         }
         if (class_name_write_refs.items.len > 0) {
-            if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 class reassign has no output scope", .{});
+            if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 class reassign has no output scope", .{});
             for (class_name_write_refs.items) |reference| {
                 try attachClassNameWrite(self, reference, inner_symbol_id, metadata_block_scope);
             }
@@ -1352,7 +1355,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(class_decorators_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 class decorators binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 class decorators binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             late_standalone_output_names or late_graph_output_names,
@@ -1361,7 +1364,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_class_decorator_binding,
             "_classDecorators",
         );
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 class decorator has no output static block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 class decorator has no output static block scope", .{});
         for (class_decorator_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, class_decorators_symbol, metadata_block_scope, .{ .read = true });
         }
@@ -1372,7 +1375,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(class_descriptor_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 class descriptor binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 class descriptor binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             late_standalone_output_names or late_graph_output_names,
@@ -1381,7 +1384,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_class_decorator_binding,
             "_classDescriptor",
         );
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 class descriptor has no output static block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 class descriptor has no output static block scope", .{});
         for (class_descriptor_write_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, class_descriptor_symbol, metadata_block_scope, .{ .write = true });
         }
@@ -1395,7 +1398,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(class_extra_initializers_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 class extra initializers binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 class extra initializers binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             late_standalone_output_names or late_graph_output_names,
@@ -1404,7 +1407,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_class_decorator_binding,
             "_classExtraInitializers",
         );
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 class extra initializers has no output static block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 class extra initializers has no output static block scope", .{});
         for (class_extra_initializers_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, class_extra_initializers_symbol, metadata_block_scope, .{ .read = true });
         }
@@ -1418,7 +1421,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(class_this_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 class this binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 class this binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             class_this_late_output_name,
@@ -1427,7 +1430,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_class_this_binding,
             "_classThis",
         );
-        if (class_this_initialization_scope.isNone()) std.debug.panic("Stage 3 class this has no initialization block scope", .{});
+        if (class_this_initialization_scope.isNone()) return giveUp(self, "Stage 3 class this has no initialization block scope", .{});
         for (class_this_initialization_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, class_this_symbol, class_this_initialization_scope, .{ .write = true });
         }
@@ -1453,7 +1456,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(static_extra_initializers_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 static extra initializers binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 static extra initializers binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             late_standalone_output_names or late_graph_output_names,
@@ -1462,7 +1465,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_member_decorator_binding,
             "_staticExtraInitializers",
         );
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 static extra initializers has no output static block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 static extra initializers has no output static block scope", .{});
         for (static_extra_initializer_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, static_extra_initializers_symbol, metadata_block_scope, .{ .read = true });
         }
@@ -1477,7 +1480,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             self.ast.getNode(instance_extra_initializers_binding).span,
             .variable_let,
             arrow_scope,
-        )) orelse std.debug.panic("Stage 3 instance extra initializers binding has no SymbolId", .{});
+        )) orelse return giveUp(self, "Stage 3 instance extra initializers binding has no SymbolId", .{});
         try markLateStage3OutputSymbol(
             self,
             late_standalone_output_names or late_graph_output_names,
@@ -1486,7 +1489,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             .stage3_member_decorator_binding,
             "_instanceExtraInitializers",
         );
-        if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 instance extra initializers has no output metadata block scope", .{});
+        if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 instance extra initializers has no output metadata block scope", .{});
         for (instance_extra_initializer_block_refs.items) |reference| {
             try self.addSyntheticRefInScope(reference, instance_extra_initializers_symbol, metadata_block_scope, .{ .read = true });
         }
@@ -1495,7 +1498,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
         }
         if (!instance_extra_initializer_constructor_ref.isNone()) {
             if (instance_extra_initializer_constructor_scope.isNone())
-                std.debug.panic("Stage 3 instance extra initializer constructor has no exact scope", .{});
+                return giveUp(self, "Stage 3 instance extra initializer constructor has no exact scope", .{});
             try self.addSyntheticRefInScope(
                 instance_extra_initializer_constructor_ref,
                 instance_extra_initializers_symbol,
@@ -1512,17 +1515,17 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 self.ast.getNode(info.initializers_binding).span,
                 .variable_let,
                 arrow_scope,
-            )) orelse std.debug.panic("Stage 3 member initializers binding has no SymbolId", .{});
+            )) orelse return giveUp(self, "Stage 3 member initializers binding has no SymbolId", .{});
             try markLateStage3OutputSymbol(
                 self,
                 late_standalone_output_names or late_graph_output_names,
                 late_graph_output_names,
                 initializers_symbol,
                 .stage3_member_decorator_binding,
-                info.initializers_name orelse std.debug.panic("Stage 3 member initializers have no output name", .{}),
+                info.initializers_name orelse return giveUp(self, "Stage 3 member initializers have no output name", .{}),
             );
             if (info.initializers_decorate_ref.isNone() or metadata_block_scope.isNone())
-                std.debug.panic("Stage 3 member initializers has no exact decorator reference or output block scope", .{});
+                return giveUp(self, "Stage 3 member initializers has no exact decorator reference or output block scope", .{});
             try self.addSyntheticRefInScope(info.initializers_decorate_ref, initializers_symbol, metadata_block_scope, .{ .read = true });
             if (!info.initializers_field_ref.isNone()) {
                 try self.addSyntheticRefInScope(info.initializers_field_ref, initializers_symbol, class_parent_scope, .{ .read = true });
@@ -1537,17 +1540,17 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 self.ast.getNode(info.extra_initializers_binding).span,
                 .variable_let,
                 arrow_scope,
-            )) orelse std.debug.panic("Stage 3 member extra initializers binding has no SymbolId", .{});
+            )) orelse return giveUp(self, "Stage 3 member extra initializers binding has no SymbolId", .{});
             try markLateStage3OutputSymbol(
                 self,
                 late_standalone_output_names or late_graph_output_names,
                 late_graph_output_names,
                 extra_initializers_symbol,
                 .stage3_member_decorator_binding,
-                info.extra_initializers_name orelse std.debug.panic("Stage 3 member extra initializers have no output name", .{}),
+                info.extra_initializers_name orelse return giveUp(self, "Stage 3 member extra initializers have no output name", .{}),
             );
             if (info.extra_initializers_decorate_ref.isNone() or metadata_block_scope.isNone())
-                std.debug.panic("Stage 3 member extra initializers has no exact decorator reference or output block scope", .{});
+                return giveUp(self, "Stage 3 member extra initializers has no exact decorator reference or output block scope", .{});
             try self.addSyntheticRefInScope(info.extra_initializers_decorate_ref, extra_initializers_symbol, metadata_block_scope, .{ .read = true });
             for (static_extra_refs.items) |reference| {
                 if (reference.info_index != info_index) continue;
@@ -1558,7 +1561,7 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
             }
             if (!info.extra_initializers_chain_constructor_ref.isNone()) {
                 if (info.extra_initializers_constructor_scope.isNone())
-                    std.debug.panic("Stage 3 member extra initializer constructor has no exact scope", .{});
+                    return giveUp(self, "Stage 3 member extra initializer constructor has no exact scope", .{});
                 try self.addSyntheticRefInScope(
                     info.extra_initializers_chain_constructor_ref,
                     extra_initializers_symbol,
@@ -1576,18 +1579,18 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 self.ast.getNode(info.deco_binding).span,
                 .variable_let,
                 arrow_scope,
-            )) orelse std.debug.panic("Stage 3 member decorator binding has no SymbolId", .{});
+            )) orelse return giveUp(self, "Stage 3 member decorator binding has no SymbolId", .{});
             try markLateStage3OutputSymbol(
                 self,
                 late_standalone_output_names or late_graph_output_names,
                 late_graph_output_names,
                 decorator_symbol,
                 .stage3_member_decorator_binding,
-                info.deco_var_name orelse std.debug.panic("Stage 3 member decorators have no output name", .{}),
+                info.deco_var_name orelse return giveUp(self, "Stage 3 member decorators have no output name", .{}),
             );
-            if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 member decorator has no output static block scope", .{});
+            if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 member decorator has no output static block scope", .{});
             if (info.deco_assignment_ref.isNone() or info.deco_apply_ref.isNone())
-                std.debug.panic("Stage 3 member decorator has missing exact reference handle", .{});
+                return giveUp(self, "Stage 3 member decorator has missing exact reference handle", .{});
             try self.addSyntheticRefInScope(info.deco_assignment_ref, decorator_symbol, metadata_block_scope, .{ .write = true });
             try self.addSyntheticRefInScope(info.deco_apply_ref, decorator_symbol, metadata_block_scope, .{ .read = true });
         }
@@ -1600,18 +1603,18 @@ pub fn transformStage3Decorators(self: *Transformer, source_idx: NodeIndex, node
                 self.ast.getNode(info.descriptor_binding).span,
                 .variable_let,
                 arrow_scope,
-            )) orelse std.debug.panic("Stage 3 private descriptor binding has no SymbolId", .{});
+            )) orelse return giveUp(self, "Stage 3 private descriptor binding has no SymbolId", .{});
             try markLateStage3OutputSymbol(
                 self,
                 late_standalone_output_names or late_graph_output_names,
                 late_graph_output_names,
                 descriptor_symbol,
                 .stage3_member_decorator_binding,
-                info.descriptor_name orelse std.debug.panic("Stage 3 private descriptor has no output name", .{}),
+                info.descriptor_name orelse return giveUp(self, "Stage 3 private descriptor has no output name", .{}),
             );
-            if (metadata_block_scope.isNone()) std.debug.panic("Stage 3 private descriptor has no output static block scope", .{});
+            if (metadata_block_scope.isNone()) return giveUp(self, "Stage 3 private descriptor has no output static block scope", .{});
             if (info.descriptor_assignment_ref.isNone() or info.descriptor_getter_ref.isNone() or info.descriptor_getter_scope.isNone())
-                std.debug.panic("Stage 3 private descriptor has missing exact reference or getter scope handle", .{});
+                return giveUp(self, "Stage 3 private descriptor has missing exact reference or getter scope handle", .{});
             try self.addSyntheticRefInScope(info.descriptor_assignment_ref, descriptor_symbol, metadata_block_scope, .{ .write = true });
             try self.addSyntheticRefInScope(info.descriptor_getter_ref, descriptor_symbol, info.descriptor_getter_scope, .{ .read = true });
             if (!info.descriptor_setter_ref.isNone())
@@ -1774,7 +1777,7 @@ fn valueParam(self: *Transformer) Error!ValueParam {
 
 fn bindValueParam(self: *Transformer, param: ValueParam, scope: ScopeId) Error!void {
     const symbol = (try self.declareSyntheticInScope(param.binding, self.ast.getNode(param.binding).span, .parameter, scope)) orelse
-        std.debug.panic("Stage 3 private accessor has no exact parameter SymbolId", .{});
+        return giveUp(self, "Stage 3 private accessor has no exact parameter SymbolId", .{});
     try self.addSyntheticRefInScope(param.reference, symbol, scope, .{ .read = true });
 }
 
@@ -2094,7 +2097,7 @@ pub fn prepareRuntimeClass(self: *Transformer, class_idx: NodeIndex, source_idx:
                 self.ast.getNode(setter.parameter).span,
                 .parameter,
                 setter_scope,
-            )) orelse std.debug.panic("auto-accessor setter has no exact parameter SymbolId", .{});
+            )) orelse return giveUp(self, "auto-accessor setter has no exact parameter SymbolId", .{});
             try self.addSyntheticRefInScope(setter.value_reference, parameter_symbol, setter_scope, .{ .read = true });
         }
         try members.append(self.allocator, setter.method);

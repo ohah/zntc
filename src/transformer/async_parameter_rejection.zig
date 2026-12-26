@@ -9,6 +9,7 @@
 //! keeps its node, because other passes describe it by that node.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Ast = ast_mod.Ast;
 const Node = ast_mod.Node;
@@ -39,7 +40,7 @@ pub fn apply(self: *Transformer, root: NodeIndex) Error!void {
     for (functions.items) |function| {
         const parent = parents.get(@backingInt(function)) orelse continue;
         const outer = try moveInsideAsync(self, function, enclosingScope(self, &parents, function));
-        if (!ast_walk.replaceChild(self.ast, parent, function, outer)) std.debug.panic("lowered async function lost its parent slot", .{});
+        if (!ast_walk.replaceChild(self.ast, parent, function, outer)) return giveUp(self, "lowered async function lost its parent slot", .{});
         if (self.semantic_edit_enabled)
             try self.async_parameter_wrappers.put(self.allocator, @backingInt(outer), @import("eval_arguments.zig").isLoweredArrow(self, function));
         // A nested function's parent can be the function that just moved.
@@ -175,7 +176,7 @@ fn moveInsideAsync(self: *Transformer, inner: NodeIndex, enclosing: ScopeId) Err
     const outer = try self.ast.addNode(source);
 
     const scope = if (self.semantic_edit_enabled) blk: {
-        const body_scope = self.outputOwnedScope(inner) orelse std.debug.panic("lowered async function has no scope", .{});
+        const body_scope = self.outputOwnedScope(inner) orelse return giveUp(self, "lowered async function has no scope", .{});
         const parameter_node = self.ast.readExtraNode(source.data.extra, if (source.tag == .arrow_function_expression) 0 else 1);
         const top = self.outputOwnedScope(parameter_node) orelse body_scope;
         // A function expression's name lives in a block of its own.

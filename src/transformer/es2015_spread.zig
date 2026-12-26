@@ -20,6 +20,7 @@
 //! - SWC: crates/swc_ecma_compat_es2015/src/spread.rs (~545줄)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -108,7 +109,7 @@ pub fn ES2015Spread(comptime Transformer: type) type {
                     try self.addSyntheticRefInScope(receiver_ref, symbol_id, receiver_capture.reference_scope, .{ .read = true });
                 } else {
                     const producer_id = receiver_capture.temp_producer_id orelse
-                        std.debug.panic("spread receiver temp has no allocator producer identity", .{});
+                        return giveUp(self, "spread receiver temp has no allocator producer identity", .{});
                     const assignment = self.ast.getNode(receiver_capture.paren_assign);
                     try self.trackCapturedTempReference(
                         producer_id,
@@ -198,7 +199,7 @@ pub fn ES2015Spread(comptime Transformer: type) type {
                         try self.addSyntheticRefInScope(ref, symbol_id, cap.reference_scope, .{ .read = true });
                     } else {
                         const producer_id = cap.temp_producer_id orelse
-                            std.debug.panic("spread constructor temp has no allocator producer identity", .{});
+                            return giveUp(self, "spread constructor temp has no allocator producer identity", .{});
                         try self.trackCapturedTempReference(
                             producer_id,
                             cap.span,

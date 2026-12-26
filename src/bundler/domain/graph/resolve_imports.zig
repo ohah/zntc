@@ -796,7 +796,7 @@ pub fn resolveModuleImports(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) !v
                         self.addPluginFailureDiag(hook_ctx.failure, module_path, record.span, .resolve);
                         return;
                     },
-                    error.OutOfMemory => return error.OutOfMemory,
+                    error.OutOfMemory, error.LoweringFailed => |known| return known,
                 };
                 // non-null이면 플러그인이 resolve 완료 → 기본 resolver 건너뜀.
                 // PR resolve interning: plugin 결과를 cache 의 path_pool 로 intern (caller borrow 일관).

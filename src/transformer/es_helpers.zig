@@ -7,6 +7,8 @@
 //! - `== null` vs `=== null`: JS에서 `x == null`은 null과 undefined 모두 체크 (loose equality)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -224,7 +226,7 @@ pub fn splitPrivateDescriptorStorage(self: anytype, descriptor: NodeIndex, name:
 /// Getter and setter mappings intentionally share the same binding identity.
 pub fn reservePrivateMethodWeakSetSymbols(self: anytype, mappings: anytype, scope: ScopeId, span: Span) !void {
     if (!self.semantic_edit_enabled or mappings.len == 0) return;
-    if (scope.isNone()) std.debug.panic("private method helper has no planned output scope", .{});
+    if (scope.isNone()) return giveUp(self, "private method helper has no planned output scope", .{});
 
     for (mappings, 0..) |*mapping, i| {
         if (mapping.weakset_symbol_id != null) continue;
@@ -240,13 +242,13 @@ pub fn reservePrivateMethodWeakSetSymbols(self: anytype, mappings: anytype, scop
         if (!shared_binding.isNone()) {
             mapping.weakset_binding_node = shared_binding;
             mapping.weakset_symbol_id = shared_symbol_id orelse
-                std.debug.panic("shared private method helper has no SymbolId", .{});
+                return giveUp(self, "shared private method helper has no SymbolId", .{});
             continue;
         }
 
         const binding = try makeExactSyntheticBinding(self, mapping.weakset_name);
         const symbol_id = try self.declareSyntheticInScope(binding, span, privateStorageSymbolKind(self), scope) orelse
-            std.debug.panic("private method helper has no direct SymbolId", .{});
+            return giveUp(self, "private method helper has no direct SymbolId", .{});
         mapping.weakset_binding_node = binding;
         mapping.weakset_symbol_id = @backingInt(symbol_id);
         try self.private_helper_symbol_ids.put(self.allocator, @backingInt(symbol_id), {});
@@ -259,7 +261,7 @@ pub fn reservePrivateMethodWeakSetSymbols(self: anytype, mappings: anytype, scop
 /// by references in the class helper scope.
 pub fn reservePrivateMethodFunctionSymbols(self: anytype, mappings: anytype, field_mappings: anytype, scope: ScopeId, span: Span) !void {
     if (!self.semantic_edit_enabled or mappings.len == 0) return;
-    if (scope.isNone()) std.debug.panic("private method function has no planned output scope", .{});
+    if (scope.isNone()) return giveUp(self, "private method function has no planned output scope", .{});
 
     for (mappings) |*mapping| {
         const capture_class_self_id = try privateMethodNeedsClassSelfCapture(self, mapping.*, mappings, field_mappings);
@@ -271,7 +273,7 @@ pub fn reservePrivateMethodFunctionSymbols(self: anytype, mappings: anytype, fie
             scope;
         const binding = try makeExactSyntheticBinding(self, mapping.func_name);
         const symbol_id = try self.declareSyntheticInScope(binding, span, .function_decl, function_scope) orelse
-            std.debug.panic("private method function has no direct SymbolId", .{});
+            return giveUp(self, "private method function has no direct SymbolId", .{});
         mapping.func_binding_node = binding;
         mapping.func_symbol_id = @backingInt(symbol_id);
         try self.private_helper_symbol_ids.put(self.allocator, @backingInt(symbol_id), {});
@@ -280,7 +282,7 @@ pub fn reservePrivateMethodFunctionSymbols(self: anytype, mappings: anytype, fie
             if (mapping.class_name == null) {
                 const outer_binding = try makeExactSyntheticBinding(self, mapping.func_name);
                 const outer_symbol_id = try self.declareSyntheticInScope(outer_binding, span, privateStorageSymbolKind(self), scope) orelse
-                    std.debug.panic("captured private method function has no outer SymbolId", .{});
+                    return giveUp(self, "captured private method function has no outer SymbolId", .{});
                 mapping.func_outer_binding_node = outer_binding;
                 mapping.func_outer_symbol_id = @backingInt(outer_symbol_id);
                 try self.private_helper_symbol_ids.put(self.allocator, @backingInt(outer_symbol_id), {});
@@ -382,7 +384,7 @@ pub fn makePrivateMethodFunctionRef(self: anytype, mapping: anytype) !NodeIndex 
     if (mapping.func_symbol_id) |symbol_id|
         return makePrivateExactSyntheticRef(self, mapping.func_name, symbol_id);
     if (self.semantic_edit_enabled)
-        std.debug.panic("private method function reference has no producer-selected SymbolId", .{});
+        return giveUp(self, "private method function reference has no producer-selected SymbolId", .{});
     return makeExactSyntheticRef(self, mapping.func_name);
 }
 
@@ -450,7 +452,7 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         self.getSymbolIdAt(class_name_node) orelse
         return null;
     const function_scope = self.outputOwnedScope(function_node) orelse
-        std.debug.panic("static private method has no output function scope", .{});
+        return giveUp(self, "static private method has no output function scope", .{});
     if (self.options.unsupported.class and try privateFactorySourceHasUnsafeEval(self, pm, class_self_id))
         self.used_unsupported_static_initializer_dynamic_scope = true;
 
@@ -495,25 +497,25 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
     // can legitimately have no references to the original class-self SymbolId.
     if (pm.func_factory_scope.isNone()) {
         if (references.items.len != 0 or has_direct_eval)
-            std.debug.panic("private method capture was not reserved before exact function emission: {s}", .{pm.func_name});
+            return giveUp(self, "private method capture was not reserved before exact function emission: {s}", .{pm.func_name});
         return null;
     }
     if (pm.func_symbol_id == null)
-        std.debug.panic("captured private method has no reserved inner function identity", .{});
+        return giveUp(self, "captured private method has no reserved inner function identity", .{});
 
     const class_name_span = self.ast.getNode(class_name_node).data.string_ref;
     const class_name = pm.class_name orelse self.ast.getText(class_name_span);
     if (!std.mem.eql(u8, self.ast.getText(class_name_span), class_name))
-        std.debug.panic("static private method class name lost its source binding", .{});
+        return giveUp(self, "static private method class name lost its source binding", .{});
     const function_parent = self.outputScopeParent(function_scope);
     const parameter_scope = if (isParameterEnvironmentScope(self, function_parent)) function_parent else ScopeId.none;
     const output_scope = if (parameter_scope.isNone()) function_parent else self.outputScopeParent(parameter_scope);
-    if (output_scope.isNone()) std.debug.panic("static private method has no emitted parent scope", .{});
+    if (output_scope.isNone()) return giveUp(self, "static private method has no emitted parent scope", .{});
     const factory_scope = pm.func_factory_scope;
     if (self.outputScopeParent(factory_scope) != output_scope)
-        std.debug.panic("captured private method factory scope has the wrong parent", .{});
+        return giveUp(self, "captured private method factory scope has the wrong parent", .{});
     if (pm.class_name == null and (pm.func_outer_binding_node.isNone() or pm.func_outer_symbol_id == null))
-        std.debug.panic("captured private instance method has no outer closure identity", .{});
+        return giveUp(self, "captured private instance method has no outer closure identity", .{});
 
     try self.reparentGeneratedScope(if (parameter_scope.isNone()) function_scope else parameter_scope, factory_scope);
     if (!own_read.isNone()) try self.trackUserReadFromBinding(own_read, pm.func_binding_node, function_scope);
@@ -531,12 +533,12 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         const capture_name_span = try self.ast.addString(capture_name);
         capture_binding = try makeExactSyntheticBindingFromSpan(self, capture_name_span);
         const capture_symbol = try self.declareSyntheticInScope(capture_binding, span, .parameter, factory_scope) orelse
-            std.debug.panic("static private method capture parameter has no SymbolId", .{});
+            return giveUp(self, "static private method capture parameter has no SymbolId", .{});
 
         const class_alias_name_span = try self.ast.addString(self.ast.getText(class_name_span));
         const class_alias_binding = try makeExactSyntheticBindingFromSpan(self, class_alias_name_span);
         const class_alias_symbol = try self.declareSyntheticInScope(class_alias_binding, span, if (self.options.unsupported.class) .variable_var else .variable_const, factory_scope) orelse
-            std.debug.panic("static private method class alias has no SymbolId", .{});
+            return giveUp(self, "static private method class alias has no SymbolId", .{});
         const capture_ref = try makeExactSyntheticRefFromSpan(self, capture_name_span);
         try self.addSyntheticRefInScope(capture_ref, capture_symbol, factory_scope, .{ .read = true });
         class_alias_decl = try makeVarDeclaration(
@@ -679,7 +681,7 @@ pub fn makeTempVarSpan(self: anytype) !Span {
         const span = try self.ast.addUniqueString(name);
         try self.temp_span_by_counter.put(self.allocator, idx, span);
         if (self.next_temp_producer_id == 0 or self.next_temp_producer_id == std.math.maxInt(u64))
-            std.debug.panic("synthetic temp producer identity space exhausted", .{});
+            return giveUp(self, "synthetic temp producer identity space exhausted", .{});
         try self.temp_producer_id_by_counter.put(self.allocator, idx, self.next_temp_producer_id);
         self.next_temp_producer_id += 1;
         try self.generated_temp_spans.append(self.allocator, span);
@@ -726,7 +728,7 @@ fn hasTrackedGeneratorStateReference(
     for (self.generator_state_semantic_refs.items) |pending| {
         if (pending.node != node) continue;
         if (pending.symbol_id != @backingInt(symbol_id) or !std.meta.eql(pending.flags, flags))
-            std.debug.panic("generator state reference changed its exact identity or access mode", .{});
+            return lost(self, false, "generator state reference changed its exact identity or access mode", .{});
         found = true;
     }
     return found;
@@ -762,13 +764,13 @@ pub fn trackKnownHoistedTempRef(
             return true;
         }
         if (hasTempAllocatorSpan(self, name_span))
-            std.debug.panic("generated temp reference has no allocator producer ID", .{});
+            return giveUp(self, "generated temp reference has no allocator producer ID", .{});
     }
     if (has_pending_producer) return true;
     if (hasTempAllocatorSpan(self, name_span)) {
         // The span identifies a generated spelling but cannot distinguish
         // allocator slots after counter restoration or string interning.
-        std.debug.panic("generated temp reference has no exact allocator producer ID", .{});
+        return giveUp(self, "generated temp reference has no exact allocator producer ID", .{});
     }
     return false;
 }
@@ -869,19 +871,19 @@ pub fn consumeTempVarSpan(self: anytype, span: Span) void {
 /// ambiguous when reused counters or string interning give two producers the
 /// same name span.
 pub fn consumeTempVarProducer(self: anytype, temp_producer_id: u64, expected_span: Span) void {
-    if (temp_producer_id == 0) std.debug.panic("cannot consume an invalid temp producer ID", .{});
+    if (temp_producer_id == 0) return lost(self, {}, "cannot consume an invalid temp producer ID", .{});
     var counter_index: ?u32 = null;
     var iter = self.temp_producer_id_by_counter.iterator();
     while (iter.next()) |entry| {
         if (entry.value_ptr.* != temp_producer_id) continue;
-        if (counter_index != null) std.debug.panic("temp producer ID belongs to multiple allocator slots", .{});
+        if (counter_index != null) return lost(self, {}, "temp producer ID belongs to multiple allocator slots", .{});
         counter_index = entry.key_ptr.*;
     }
     const counter = counter_index orelse return;
     const span = self.temp_span_by_counter.get(counter) orelse
-        std.debug.panic("temp producer ID has no allocator span", .{});
+        return lost(self, {}, "temp producer ID has no allocator span", .{});
     if (span.start != expected_span.start or span.end != expected_span.end)
-        std.debug.panic("temp producer ID disagrees with its allocator span", .{});
+        return lost(self, {}, "temp producer ID disagrees with its allocator span", .{});
     _ = self.temp_span_by_counter.remove(counter);
     _ = self.temp_symbol_ids_by_counter.remove(counter);
     _ = self.temp_producer_id_by_counter.remove(counter);
@@ -1430,7 +1432,7 @@ pub fn makeLegacyDecoratorComputedKeyRef(self: anytype, key: NodeIndex) !?NodeIn
     const read_ref = try makeTempVarRef(self, candidate.data.string_ref, candidate.span);
     if (self.semantic_edit_enabled) {
         if (self.current_scope.isNone())
-            std.debug.panic("legacy decorator computed key has no output reference scope", .{});
+            return giveUp(self, "legacy decorator computed key has no output reference scope", .{});
         const tracked = try trackKnownHoistedTempRefFromProducerReference(
             self,
             candidate_idx,
@@ -1438,7 +1440,7 @@ pub fn makeLegacyDecoratorComputedKeyRef(self: anytype, key: NodeIndex) !?NodeIn
             self.current_scope,
             .{ .read = true },
         );
-        if (!tracked) std.debug.panic("legacy decorator computed key lost its exact temp identity", .{});
+        if (!tracked) return giveUp(self, "legacy decorator computed key lost its exact temp identity", .{});
     }
     return try self.ast.addNode(.{
         .tag = .computed_property_key,
@@ -1465,7 +1467,7 @@ pub fn memoizeComputedKey(self: anytype, key_expr: NodeIndex, span: Span, field_
     const temp_span = try makeTempVarSpan(self);
     const counter_index = self.temp_var_counter - 1;
     const temp_producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-        std.debug.panic("computed-key memo has no allocator producer ID", .{});
+        return giveUp(self, "computed-key memo has no allocator producer ID", .{});
     const temp_binding = try makeSyntheticBinding(self, temp_span);
     const visited = try self.visitNode(key_expr);
     const temp_init = if (field_key) try makeToPropertyKey(self, visited, span) else visited;
@@ -1677,9 +1679,9 @@ pub fn makeExactSyntheticRef(self: anytype, name: []const u8) !NodeIndex {
 /// AST owner, but must not create the reference or guess its owner by spelling.
 pub fn makePrivateExactSyntheticRefAtScope(self: anytype, name: []const u8, raw_symbol_id: ?u32, scope: ScopeId) !NodeIndex {
     if (!self.semantic_edit_enabled) return makeExactSyntheticRef(self, name);
-    const symbol_id = raw_symbol_id orelse std.debug.panic("generated private helper reference has no SymbolId", .{});
+    const symbol_id = raw_symbol_id orelse return giveUp(self, "generated private helper reference has no SymbolId", .{});
     try self.private_helper_symbol_ids.put(self.allocator, symbol_id, {});
-    if (scope.isNone()) std.debug.panic("generated private helper reference has no planned ScopeId", .{});
+    if (scope.isNone()) return giveUp(self, "generated private helper reference has no planned ScopeId", .{});
     const node = try makeExactSyntheticRef(self, name);
     try self.addSyntheticRefInScope(node, @fromBackingInt(@intCast(symbol_id)), scope, .{ .read = true });
     try self.trackExactOutputReference(node, symbol_id);
@@ -1710,14 +1712,14 @@ pub fn relocatePrivateReferences(self: anytype, root: NodeIndex, output_scope: S
                 if (self.private_helper_symbol_ids.contains(id)) {
                     const reference = (editor.referenceForNode(work.node) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("private reference scope lookup failed: {s}", .{@errorName(err)}),
-                    }) orelse std.debug.panic("private reference was not created by its producer", .{});
+                        else => return giveUp(self, "private reference scope lookup failed: {s}", .{@errorName(err)}),
+                    }) orelse return giveUp(self, "private reference was not created by its producer", .{});
                     if (@backingInt(reference.symbol_id) != id)
-                        std.debug.panic("private reference changed its producer SymbolId", .{});
+                        return giveUp(self, "private reference changed its producer SymbolId", .{});
                     if (reference.scope_id != scope)
                         editor.moveReference(work.node, scope, reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => std.debug.panic("private reference scope handoff failed: {s}", .{@errorName(err)}),
+                            else => return giveUp(self, "private reference scope handoff failed: {s}", .{@errorName(err)}),
                         };
                 }
             }
@@ -1745,22 +1747,22 @@ pub fn makeExactUserWriteTargetAtScope(
     node_span: Span,
 ) !NodeIndex {
     if (!self.semantic_edit_enabled)
-        std.debug.panic("exact user write target has no semantic editor", .{});
+        return giveUp(self, "exact user write target has no semantic editor", .{});
     const raw_symbol_id = @backingInt(symbol_id);
     const editor = self.semantic_editor orelse
-        std.debug.panic("exact user write target lost its semantic editor", .{});
+        return giveUp(self, "exact user write target lost its semantic editor", .{});
     if (raw_symbol_id >= editor.symbols.items.len or scope.isNone() or
         scope.toIndex() >= editor.scopes.items.len)
-        std.debug.panic("exact user write target has an invalid SymbolId or ScopeId", .{});
+        return giveUp(self, "exact user write target has an invalid SymbolId or ScopeId", .{});
 
     const symbol = editor.symbols.items[raw_symbol_id];
     if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() >= editor.scopes.items.len)
-        std.debug.panic("exact user write target has no declaration ScopeId", .{});
+        return giveUp(self, "exact user write target has no declaration ScopeId", .{});
     const name = if (symbol.synthetic_name.len > 0)
         symbol.synthetic_name
     else
         self.ast.getText(symbol.name);
-    if (name.len == 0) std.debug.panic("exact user write target has no binding spelling", .{});
+    if (name.len == 0) return giveUp(self, "exact user write target has no binding spelling", .{});
 
     const name_span = try self.ast.addString(name);
     const target = try self.ast.addNode(.{
@@ -1809,7 +1811,7 @@ pub const CapturedFunctionAssignment = struct { declaration: NodeIndex, assignme
 /// closure after the class binding has a value.
 pub fn buildCapturedFunctionAssignment(self: anytype, name: []const u8, value: NodeIndex, span: Span, binding_node: NodeIndex, raw_symbol_id: ?u32) !CapturedFunctionAssignment {
     if (self.semantic_edit_enabled and (binding_node.isNone() or raw_symbol_id == null))
-        std.debug.panic("captured private method assignment has no exact outer binding", .{});
+        return giveUp(self, "captured private method assignment has no exact outer binding", .{});
     const binding = if (binding_node.isNone())
         try makeExactSyntheticBindingFromSpan(self, try self.ast.addString(name))
     else
@@ -2115,7 +2117,7 @@ pub fn deferGeneratedOutputName(self: anytype, name: []const u8) ![]const u8 {
 fn recordLateOutputNameBase(self: anytype, staging: []const u8, base_name: []const u8) !void {
     if (self.late_output_name_bases.get(staging)) |existing| {
         if (!std.mem.eql(u8, existing, base_name))
-            std.debug.panic("late output staging name was assigned conflicting output bases", .{});
+            return giveUp(self, "late output staging name was assigned conflicting output bases", .{});
         return;
     }
     if (self.name_arena == null) self.name_arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -2177,9 +2179,9 @@ pub fn resolveScopedGeneratedOutputName(self: anytype, name: []const u8, scope_i
 
 /// Mark an exact generated binding for the standalone final-name pass.
 pub fn markStandaloneLateSyntheticSymbol(self: anytype, symbol_id: symbol_mod.SymbolId, kind: symbol_mod.SyntheticKind) void {
-    const editor = if (self.semantic_editor) |*existing| existing else std.debug.panic("late synthetic output name has no semantic editor", .{});
+    const editor = if (self.semantic_editor) |*existing| existing else return lost(self, {}, "late synthetic output name has no semantic editor", .{});
     const raw = @backingInt(symbol_id);
-    if (raw >= editor.symbols.items.len) std.debug.panic("late synthetic output name has an invalid SymbolId", .{});
+    if (raw >= editor.symbols.items.len) return lost(self, {}, "late synthetic output name has an invalid SymbolId", .{});
     editor.symbols.items[raw].synthetic_kind = kind;
 }
 
@@ -2192,17 +2194,17 @@ pub fn markLateGraphSyntheticSymbol(
     kind: symbol_mod.SyntheticKind,
     output_name_hint: []const u8,
 ) void {
-    const editor = if (self.semantic_editor) |*existing| existing else std.debug.panic("late graph output name has no semantic editor", .{});
+    const editor = if (self.semantic_editor) |*existing| existing else return lost(self, {}, "late graph output name has no semantic editor", .{});
     const raw = @backingInt(symbol_id);
-    if (raw >= editor.symbols.items.len) std.debug.panic("late graph output name has an invalid SymbolId", .{});
-    if (output_name_hint.len == 0) std.debug.panic("late graph output name has an empty hint", .{});
+    if (raw >= editor.symbols.items.len) return lost(self, {}, "late graph output name has an invalid SymbolId", .{});
+    if (output_name_hint.len == 0) return lost(self, {}, "late graph output name has an empty hint", .{});
     const symbol = &editor.symbols.items[raw];
-    if (symbol.scope_id.isNone()) std.debug.panic("late graph output name has no owner scope", .{});
+    if (symbol.scope_id.isNone()) return lost(self, {}, "late graph output name has no owner scope", .{});
     if (symbol.synthetic_kind) |existing_kind| {
-        if (existing_kind != kind) std.debug.panic("late graph output name has a conflicting SyntheticKind", .{});
+        if (existing_kind != kind) return lost(self, {}, "late graph output name has a conflicting SyntheticKind", .{});
     }
     if (symbol.output_name_hint.len > 0 and !std.mem.eql(u8, symbol.output_name_hint, output_name_hint))
-        std.debug.panic("late graph output name has a conflicting hint", .{});
+        return lost(self, {}, "late graph output name has a conflicting hint", .{});
     symbol.synthetic_kind = kind;
     symbol.output_name_hint = output_name_hint;
 }
@@ -2220,7 +2222,7 @@ pub fn markScopedLateSyntheticSymbol(
     } else if (canUseLateStandaloneOutputName(self, scope_id)) {
         markStandaloneLateSyntheticSymbol(self, symbol_id, kind);
     } else {
-        std.debug.panic("late synthetic output name lost its eligible scope", .{});
+        return lost(self, {}, "late synthetic output name lost its eligible scope", .{});
     }
 }
 
@@ -2228,10 +2230,10 @@ pub fn markScopedLateSyntheticSymbol(
 /// exact output scope permits renaming. Dynamic scopes keep their staging name.
 pub fn markStandaloneLateSyntheticTemp(self: anytype, symbol_id: ?symbol_mod.SymbolId, scope_id: ScopeId) void {
     if (!canUseLateStandaloneOutputName(self, scope_id)) return;
-    const id = symbol_id orelse std.debug.panic("late standalone temp has no exact SymbolId", .{});
-    const editor = if (self.semantic_editor) |*existing| existing else std.debug.panic("late standalone temp has no semantic editor", .{});
+    const id = symbol_id orelse return lost(self, {}, "late standalone temp has no exact SymbolId", .{});
+    const editor = if (self.semantic_editor) |*existing| existing else return lost(self, {}, "late standalone temp has no semantic editor", .{});
     const raw = @backingInt(id);
-    if (raw >= editor.symbols.items.len) std.debug.panic("late standalone temp has an invalid SymbolId", .{});
+    if (raw >= editor.symbols.items.len) return lost(self, {}, "late standalone temp has an invalid SymbolId", .{});
     if (editor.symbols.items[raw].synthetic_kind == null)
         editor.symbols.items[raw].synthetic_kind = .standalone_temp_binding;
 }
@@ -2245,12 +2247,12 @@ pub fn markStandaloneLateSyntheticOutputName(
     kind: symbol_mod.SyntheticKind,
     output_name_hint: []const u8,
 ) void {
-    const editor = if (self.semantic_editor) |*existing| existing else std.debug.panic("late synthetic output name has no semantic editor", .{});
+    const editor = if (self.semantic_editor) |*existing| existing else return lost(self, {}, "late synthetic output name has no semantic editor", .{});
     const raw = @backingInt(symbol_id);
-    if (raw >= editor.symbols.items.len) std.debug.panic("late synthetic output name has an invalid SymbolId", .{});
+    if (raw >= editor.symbols.items.len) return lost(self, {}, "late synthetic output name has an invalid SymbolId", .{});
     const generated = &editor.symbols.items[raw];
     if (!std.mem.eql(u8, generated.synthetic_name, expected_staging_name))
-        std.debug.panic("late synthetic output name lost its staging spelling", .{});
+        return lost(self, {}, "late synthetic output name lost its staging spelling", .{});
     generated.synthetic_kind = kind;
     generated.output_name_hint = output_name_hint;
 }
@@ -2445,10 +2447,10 @@ pub fn freshClassNameText(self: anytype, stored: []const u8, node: NodeIndex) []
 pub fn makeRuntimeHelperRef(self: anytype, base_name: []const u8) !NodeIndex {
     if (self.semantic_edit_enabled) {
         if (self.runtime_helper_symbol_ids.get(base_name)) |symbol_id| {
-            const editor = self.semantic_editor orelse std.debug.panic("runtime helper SymbolId has no semantic editor", .{});
+            const editor = self.semantic_editor orelse return giveUp(self, "runtime helper SymbolId has no semantic editor", .{});
             const raw_id = @backingInt(symbol_id);
             if (raw_id >= editor.symbols.items.len)
-                std.debug.panic("runtime helper SymbolId is out of range", .{});
+                return giveUp(self, "runtime helper SymbolId is out of range", .{});
             // Once the first callsite has selected the helper identity, later
             // callsites reuse its exact spelling and graph edge. Name resolution
             // is only needed to reserve the first callsite's SymbolId.
@@ -2470,7 +2472,7 @@ pub fn makeRuntimeHelperRef(self: anytype, base_name: []const u8) !NodeIndex {
     if (try self.trackRuntimeHelperRef(idx, resolved)) |symbol_id| {
         if (self.runtime_helper_symbol_ids.get(base_name)) |existing| {
             if (existing != symbol_id)
-                std.debug.panic("runtime helper {s} changed SymbolId within one transform", .{base_name});
+                return giveUp(self, "runtime helper {s} changed SymbolId within one transform", .{base_name});
         } else {
             if (self.name_arena == null) self.name_arena = std.heap.ArenaAllocator.init(self.allocator);
             const stable_base = try self.name_arena.?.allocator().dupe(u8, base_name);
@@ -2997,7 +2999,7 @@ pub fn trackDeferredTempIdentityReference(
 ) !void {
     if (!self.semantic_edit_enabled) return;
     const producer_id = capture.temp_producer_id orelse
-        std.debug.panic("deferred temp identity has no stable producer ID", .{});
+        return giveUp(self, "deferred temp identity has no stable producer ID", .{});
     try self.trackCapturedTempReference(producer_id, capture.span, node, scope, flags);
 }
 
@@ -3040,12 +3042,12 @@ pub fn reserveTrackedTempIdentityInOutputScope(
         .temp_producer_id = self.temp_producer_id_by_counter.get(counter_index),
     };
     if (output_scope.isNone() or reference_scope.isNone())
-        std.debug.panic("state-machine temp producer has no exact owner or reference scope", .{});
+        return giveUp(self, "state-machine temp producer has no exact owner or reference scope", .{});
     const symbol_id = (try self.reserveSyntheticTempSymbolInScope(
         temp_span,
         declaration_span,
         output_scope,
-    )) orelse std.debug.panic("state-machine temp producer did not reserve a SymbolId", .{});
+    )) orelse return giveUp(self, "state-machine temp producer did not reserve a SymbolId", .{});
     try self.temp_symbol_ids_by_counter.put(self.allocator, counter_index, @backingInt(symbol_id));
     try self.recordTempProducerSymbolId(self.temp_producer_id_by_counter.get(counter_index), symbol_id);
     return .{
@@ -3079,7 +3081,7 @@ pub fn captureToTempWithIdentity(self: anytype, value: NodeIndex, span: Span) !T
     const temp_span = try makeTempVarSpan(self);
     const counter_index = self.temp_var_counter - 1;
     const temp_producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-        std.debug.panic("captured temp has no stable producer identity", .{});
+        return giveUp(self, "captured temp has no stable producer identity", .{});
     const identity = try self.reserveSyntheticTempIdentityForReference(
         temp_span,
         span,
@@ -3092,7 +3094,7 @@ pub fn captureToTempWithIdentity(self: anytype, value: NodeIndex, span: Span) !T
         try self.temp_symbol_ids_by_counter.put(self.allocator, counter_index, @backingInt(exact.symbol_id));
         const producer = try self.temp_symbols_by_producer_id.getOrPut(self.allocator, temp_producer_id);
         if (producer.found_existing and producer.value_ptr.* != @backingInt(exact.symbol_id))
-            std.debug.panic("captured temp producer changed its exact SymbolId", .{});
+            return giveUp(self, "captured temp producer changed its exact SymbolId", .{});
         producer.value_ptr.* = @backingInt(exact.symbol_id);
     }
     return .{
@@ -3114,7 +3116,7 @@ pub fn captureToTrackedTemp(self: anytype, value: NodeIndex, span: Span) !TempCa
     if (captured.symbol_id == null) {
         const assignment = self.ast.getNode(captured.paren_assign);
         const producer_id = captured.temp_producer_id orelse
-            std.debug.panic("captured temp has no stable producer identity", .{});
+            return giveUp(self, "captured temp has no stable producer identity", .{});
         try self.trackCapturedTempReference(producer_id, captured.span, assignment.data.binary.left, self.current_scope, .{ .write = true });
     }
     return captured;
@@ -3160,13 +3162,13 @@ pub fn makeCapturedTempRef(
     const ref = try makeTempVarRef(self, capture.span, node_span);
     if (capture.symbol_id) |symbol_id| {
         if (capture.reference_scope.isNone())
-            std.debug.panic("captured temp SymbolId has no reference scope", .{});
+            return giveUp(self, "captured temp SymbolId has no reference scope", .{});
         try self.addSyntheticRefInScope(ref, symbol_id, capture.reference_scope, flags);
     } else {
         if (capture.temp_producer_id) |producer_id| {
             try self.trackCapturedTempReference(producer_id, capture.span, ref, self.current_scope, flags);
         } else if (self.semantic_edit_enabled) {
-            std.debug.panic("captured temp reference has no stable producer identity", .{});
+            return giveUp(self, "captured temp reference has no stable producer identity", .{});
         }
     }
     return ref;
@@ -3183,7 +3185,7 @@ pub fn makeTempRefFromIdentity(
     const ref = try makeTempVarRef(self, capture.span, node_span);
     if (capture.symbol_id) |symbol_id| {
         if (capture.reference_scope.isNone())
-            std.debug.panic("reserved temp SymbolId has no reference scope", .{});
+            return giveUp(self, "reserved temp SymbolId has no reference scope", .{});
         try self.addSyntheticRefInScope(ref, symbol_id, capture.reference_scope, flags);
     } else {
         try trackDeferredTempIdentityReference(self, capture, ref, self.current_scope, flags);
@@ -3652,14 +3654,14 @@ pub fn buildForOfLoopVarAssign(self: anytype, left: NodeIndex, elem: NodeIndex, 
             const temp_span = try makeTempVarSpan(self);
             const temp_counter_index = self.temp_var_counter - 1;
             const temp_producer_id = self.temp_producer_id_by_counter.get(temp_counter_index) orelse
-                std.debug.panic("for-of destructuring temp has no allocator producer ID", .{});
+                return giveUp(self, "for-of destructuring temp has no allocator producer ID", .{});
             const temp = try self.createSyntheticTempBinding(
                 temp_span,
                 span,
                 if (self.current_scope.isNone()) null else self.current_scope,
             );
             if (self.semantic_edit_enabled and !self.current_scope.isNone() and temp.symbol_id == null)
-                std.debug.panic("known-owner for-of destructuring temp did not receive a SymbolId", .{});
+                return giveUp(self, "known-owner for-of destructuring temp did not receive a SymbolId", .{});
             const temp_identity = TempIdentityCapture{
                 .span = temp.name_span,
                 .symbol_id = temp.symbol_id,
@@ -4307,7 +4309,7 @@ pub fn buildNewTargetCapture(self: anytype, span: Span) !NodeIndex {
     if (self.capture_frame != 0) if (self.active_derived_constructor_new_target) |new_target| {
         if (new_target.capture_frame == self.capture_frame) {
             if (self.semantic_edit_enabled) {
-                const symbol = new_target.symbol_id orelse std.debug.panic("derived constructor _newTarget has no SymbolId", .{});
+                const symbol = new_target.symbol_id orelse return giveUp(self, "derived constructor _newTarget has no SymbolId", .{});
                 try self.bindLexicalCaptureToExistingSymbol(.new_target_value, symbol);
             }
             return .none;
@@ -4390,13 +4392,13 @@ pub fn recordParameterCapturesWithPresence(self: anytype, captures: []NodeIndex,
 fn reparentExtractedFunctionScope(self: anytype, owner: NodeIndex) !void {
     if (!self.semantic_edit_enabled) return;
     const function_scope = self.outputOwnedScope(owner) orelse
-        std.debug.panic("extracted function has no exact output ScopeId", .{});
+        return giveUp(self, "extracted function has no exact output ScopeId", .{});
     const function_parent = self.outputScopeParent(function_scope);
     const parameter_scope = if (isParameterEnvironmentScope(self, function_parent)) function_parent else ScopeId.none;
     const class_scope = if (parameter_scope.isNone()) function_parent else self.outputScopeParent(parameter_scope);
-    if (class_scope.isNone()) std.debug.panic("extracted class method has no class scope", .{});
+    if (class_scope.isNone()) return giveUp(self, "extracted class method has no class scope", .{});
     const output_scope = self.outputScopeParent(class_scope);
-    if (output_scope.isNone()) std.debug.panic("extracted class method has no emitted parent scope", .{});
+    if (output_scope.isNone()) return giveUp(self, "extracted class method has no emitted parent scope", .{});
     if (parameter_scope.isNone()) {
         if (function_parent != output_scope) try self.reparentGeneratedScope(function_scope, output_scope);
     } else if (self.outputScopeParent(parameter_scope) != output_scope) {
@@ -4424,11 +4426,11 @@ pub fn buildStandaloneFunc(
 ) !NodeIndex {
     if (self.semantic_edit_enabled) {
         if (binding_node.isNone())
-            std.debug.panic("extracted private function has no producer binding NodeIndex", .{});
+            return giveUp(self, "extracted private function has no producer binding NodeIndex", .{});
         const actual_symbol_id = self.getSymbolIdAt(binding_node) orelse
-            std.debug.panic("extracted private function binding has no producer SymbolId", .{});
+            return giveUp(self, "extracted private function binding has no producer SymbolId", .{});
         if (expected_symbol_id == null or expected_symbol_id.? != actual_symbol_id)
-            std.debug.panic("extracted private function binding SymbolId does not match its mapping", .{});
+            return giveUp(self, "extracted private function binding SymbolId does not match its mapping", .{});
     }
 
     const method_node = self.ast.getNode(method_idx);

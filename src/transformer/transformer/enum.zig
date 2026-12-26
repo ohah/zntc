@@ -1,6 +1,7 @@
 //! TypeScript / Flow enum helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
@@ -32,7 +33,7 @@ pub fn visitFlowEnumDeclaration(self: *Transformer, node: Node) Error!NodeIndex 
 
 pub fn prepareTsIifeOuterStorage(self: *Transformer, source_name: NodeIndex, span: Span) Error!NodeIndex {
     if (!self.semantic_edit_enabled) return self.visitNode(source_name);
-    const source_id = self.getSymbolIdAt(source_name) orelse @panic("TS IIFE outer binding has no initial source SID");
+    const source_id = self.getSymbolIdAt(source_name) orelse return giveUp(self, "TS IIFE outer binding has no initial source SID", .{});
     var binding: NodeIndex = .none;
     if (self.enum_outer_storage_bindings.get(source_id)) |existing| {
         binding = existing;
@@ -130,7 +131,7 @@ pub fn visitEnumDeclaration(self: *Transformer, node: Node) Error!NodeIndex {
         // whole-output projection publishes those after outer assembly.
         const coordinates = @import("../../semantic/statement_coordinates.zig").collect(self.allocator, self.ast, result) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => @panic("enum prelude has ambiguous statement ownership"),
+            else => return giveUp(self, "enum prelude has ambiguous statement ownership", .{}),
         };
         defer self.allocator.free(coordinates);
         for (editor.references.items) |*reference| {

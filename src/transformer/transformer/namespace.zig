@@ -1,6 +1,7 @@
 //! TypeScript namespace and module-assignment helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -116,7 +117,7 @@ pub fn visitNamespaceDeclaration(self: *Transformer, primary: NodeIndex, node: N
     if (self.semantic_edit_enabled) {
         switch (namespaceIifeParameterSymbolId(self, self.current_scope)) {
             .missing => {},
-            .invalid => std.debug.panic("namespace IIFE has ambiguous or invalid parameter SymbolIds", .{}),
+            .invalid => return giveUp(self, "namespace IIFE has ambiguous or invalid parameter SymbolIds", .{}),
             .found => |parameter_sid| {
                 var frame = transformer_mod.NamespaceExportFrame{
                     .parameter_symbol_id = parameter_sid,
@@ -178,7 +179,7 @@ pub fn visitNamespaceDeclaration(self: *Transformer, primary: NodeIndex, node: N
             try self.transformed_scope_owner_map.put(self.allocator, @backingInt(new_body), @backingInt(self.current_scope));
             if (self.semantic_editor) |*editor| editor.putScopeOwner(new_body, self.current_scope) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                @panic("invalid generated scope owner publication");
+                return giveUp(self, "invalid generated scope owner publication", .{});
             };
             // This wrapper is born as this outer IIFE's actual body. Later
             // strict/capture copies must carry that exact creation owner.
@@ -195,7 +196,7 @@ pub fn visitNamespaceDeclaration(self: *Transformer, primary: NodeIndex, node: N
         if (capture_count != 0 or strict_iife) {
             const previous_body = self.ast.getNode(new_body);
             if (previous_body.tag != .block_statement and previous_body.tag != .ts_module_block)
-                @panic("namespace captures require the actual IIFE body");
+                return giveUp(self, "namespace captures require the actual IIFE body", .{});
             var statements: std.ArrayList(NodeIndex) = .empty;
             defer statements.deinit(self.allocator);
             if (strict_iife) {

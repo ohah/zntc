@@ -4,6 +4,7 @@
 //! field assignments, constructor injection 등.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const ast_walk = @import("../../parser/ast_walk.zig");
 const Node = ast_mod.Node;
@@ -106,7 +107,7 @@ fn trackPrivateHelperStatements(
 ) Error!void {
     if (!self.semantic_edit_enabled or (method_mappings.len == 0 and field_mappings.len == 0)) return;
     const class_scope = self.outputOwnedScope(source_idx) orelse
-        std.debug.panic("private helper class has no source scope", .{});
+        return giveUp(self, "private helper class has no source scope", .{});
     const root_scope = self.outputScopeParent(class_scope);
     const root = try self.ast.addNode(.{
         .tag = .block_statement,
@@ -299,7 +300,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         if (!self.options.unsupported.class_static_block) {
             const parameter_environment = @import("../parameter_environment.zig");
             const class_scope = if (self.semantic_edit_enabled)
-                self.outputOwnedScope(source_idx) orelse @panic("anonymous decorated default class has no class scope")
+                self.outputOwnedScope(source_idx) orelse return giveUp(self, "anonymous decorated default class has no class scope", .{})
             else
                 self.current_scope;
             const block_body = try self.ast.addNode(.{
@@ -323,7 +324,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         }
     }
     if (!self.options.unsupported.class_static_block) if (@import("../decorated_class_alias.zig").find(self, source_idx)) |known| {
-        const class_scope = self.outputOwnedScope(source_idx) orelse @panic("decorated class has no class scope");
+        const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "decorated class has no class scope", .{});
         const block_body = try self.ast.addNode(.{ .tag = .block_statement, .span = node.span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });
         const block = try @import("../generated_static_block.zig").create(self, class_scope, block_body, node.span);
         const assignment = try @import("../decorated_class_alias.zig").assign(self, known, try es_helpers.makeThisExpr(self, node.span), block.scope);
@@ -384,7 +385,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             if (self.semantic_edit_enabled) {
                 const class_name_scope = if (legacy_decorator_statement_class) blk: {
                     const class_scope = self.outputOwnedScope(source_idx) orelse
-                        std.debug.panic("anonymous decorated class has no source scope", .{});
+                        return giveUp(self, "anonymous decorated class has no source scope", .{});
                     break :blk if (legacy_decorator_class_expression)
                         class_scope
                     else
@@ -394,7 +395,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                     break :blk prepared_wrapper_scope;
                 };
                 const id = try self.declareSyntheticInScope(new_name, node.span, .class_decl, class_name_scope) orelse
-                    std.debug.panic("anonymous static-private class name has no direct SymbolId", .{});
+                    return giveUp(self, "anonymous static-private class name has no direct SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticTemp(self, id, class_name_scope);
                 self.current_class_name_node = new_name;
                 self.current_class_self_symbol_id = @backingInt(id);
@@ -409,7 +410,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                         .wrapper = .none,
                     }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+                        error.DuplicateSourceClass => return giveUp(self, "fresh class wrapper self source recorded twice", .{}),
                     };
                 }
             }
@@ -432,7 +433,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             prepared_wrapper_scope
         else blk: {
             const class_scope = self.outputOwnedScope(source_idx) orelse
-                std.debug.panic("private helper class has no source scope", .{});
+                return giveUp(self, "private helper class has no source scope", .{});
             break :blk self.outputScopeParent(class_scope);
         };
         const had_any = try es2022.ES2022(Transformer).lowerPrivateMembers(
@@ -508,7 +509,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         (alias != null and self.options.unsupported.class_static_block);
     const lowers_static_blocks = self.options.unsupported.class_static_block;
     const initializer_class_scope = if (self.semantic_edit_enabled)
-        self.outputOwnedScope(source_idx) orelse @panic("field initializer class has no exact scope")
+        self.outputOwnedScope(source_idx) orelse return giveUp(self, "field initializer class has no exact scope", .{})
     else
         self.current_scope;
     const initializer_plan = try class_member_helpers.prepareFieldInitializerPlan(self, body_idx, initializer_class_scope);
@@ -551,7 +552,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         if (self.semantic_edit_enabled) {
             const class_name_scope = if (legacy_decorator_statement_class) blk: {
                 const class_scope = self.outputOwnedScope(source_idx) orelse
-                    std.debug.panic("anonymous decorated class has no source scope", .{});
+                    return giveUp(self, "anonymous decorated class has no source scope", .{});
                 break :blk if (legacy_decorator_class_expression)
                     class_scope
                 else
@@ -563,7 +564,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                 break :blk prepared_wrapper_scope;
             };
             const id = try self.declareSyntheticInScope(new_name, node.span, .class_decl, class_name_scope) orelse
-                std.debug.panic("anonymous class wrapper name has no direct SymbolId", .{});
+                return giveUp(self, "anonymous class wrapper name has no direct SymbolId", .{});
             es_helpers.markStandaloneLateSyntheticTemp(self, id, class_name_scope);
             self.current_class_name_node = new_name;
             self.current_class_self_symbol_id = @backingInt(id);
@@ -578,7 +579,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                     .wrapper = .none,
                 }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+                    error.DuplicateSourceClass => return giveUp(self, "fresh class wrapper self source recorded twice", .{}),
                 };
             }
         }
@@ -641,7 +642,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             existing_constructor_pos,
             has_super,
             if (self.semantic_edit_enabled)
-                self.outputOwnedScope(source_idx) orelse @panic("class field lowering has no source scope")
+                self.outputOwnedScope(source_idx) orelse return giveUp(self, "class field lowering has no source scope", .{})
             else
                 self.current_scope,
             ctx.field_initializer_plan,
@@ -687,7 +688,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         if (has_any_decorator) {
             const static_field_ref_scope = if (self.semantic_edit_enabled) blk: {
                 const class_scope = self.outputOwnedScope(source_idx) orelse
-                    std.debug.panic("static class field has no source class scope", .{});
+                    return giveUp(self, "static class field has no source class scope", .{});
                 break :blk self.outputScopeParent(class_scope);
             } else self.current_scope;
             const is_anonymous_default_export = source_idx == self.default_export_operand and raw_name_idx.isNone();
@@ -713,7 +714,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                         node.span,
                         .variable_let,
                         generated_export_scope,
-                    ) orelse std.debug.panic("anonymous default decorator wrapper has no direct SymbolId", .{});
+                    ) orelse return giveUp(self, "anonymous default decorator wrapper has no direct SymbolId", .{});
                     if (es_helpers.canUseLateStandaloneOutputName(self, generated_export_scope))
                         es_helpers.markStandaloneLateSyntheticSymbol(self, symbol_id, .anonymous_class_export_binding);
                 }
@@ -740,11 +741,11 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
                         generated_export_scope,
                     ) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => @panic("anonymous default class lost its exact static capture value handoff"),
+                        else => return giveUp(self, "anonymous default class lost its exact static capture value handoff", .{}),
                     };
                     self.current_class_name_node = anonymous_default_export_binding;
                     self.current_class_self_symbol_id = self.getSymbolIdAt(anonymous_default_export_binding) orelse
-                        std.debug.panic("anonymous default decorator wrapper has no exact class reference SymbolId", .{});
+                        return giveUp(self, "anonymous default decorator wrapper has no exact class reference SymbolId", .{});
                     if (self.options.unsupported.class_static_block) {
                         if (legacy_default_class_inferred_name) |name| {
                             const value = try self.makeUserRefNamedAtScope(
@@ -829,7 +830,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         }
         const static_field_ref_scope = if (!prepared_wrapper_scope.isNone()) prepared_wrapper_scope else if (self.semantic_edit_enabled) blk: {
             const class_scope = self.outputOwnedScope(source_idx) orelse
-                std.debug.panic("static class field has no source class scope", .{});
+                return giveUp(self, "static class field has no source class scope", .{});
             break :blk self.outputScopeParent(class_scope);
         } else self.current_scope;
         const class_result = try self.addExtraNode(node.tag, node.span, &.{
@@ -1360,7 +1361,7 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
         const captured = try captureHoistedClassComputedKey(self, value, key_node.span);
         const assign = captured.paren_assign;
         if (self.semantic_edit_enabled) {
-            const class_scope = self.outputOwnedScope(source_idx) orelse @panic("prehoisted class key has no source environment");
+            const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
             try @import("../../semantic/class_key_evaluation.zig").apply(self, source_idx, assign, self.outputScopeParent(class_scope));
         }
         if (tag == .class_expression) {
@@ -1422,7 +1423,7 @@ pub fn lowerClassWithPrehoistedKeys(
     // These expression fragments are emitted before the reconstructed class.
     // Their exact cloned reads now execute in the known enclosing scope.
     if (self.semantic_edit_enabled) {
-        const class_scope = self.outputOwnedScope(source_idx) orelse @panic("prehoisted class key has no source environment");
+        const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
         const output_scope = self.outputScopeParent(class_scope);
         for (key_assigns.items) |fragment| try @import("../worklet_class_clone.zig").moveHoistedKeyReferences(self, source_idx, fragment, output_scope);
     }

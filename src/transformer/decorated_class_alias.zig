@@ -5,6 +5,7 @@
 //! holds the class while its static elements run and the replacement afterwards.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Node = ast_mod.Node;
@@ -34,7 +35,7 @@ pub fn begin(self: *Transformer, source: NodeIndex, node: Node) Error!bool {
     if (!hasClassDecorator(self, node, body) or !try readsName(self, body, inner)) return false;
 
     const span = node.span;
-    const class_scope = self.outputOwnedScope(source) orelse std.debug.panic("decorated class has no source scope", .{});
+    const class_scope = self.outputOwnedScope(source) orelse return giveUp(self, "decorated class has no source scope", .{});
     const kind: ast_mod.VariableDeclarationKind = if (self.options.unsupported.block_scoping) .@"var" else .let;
     var scope = self.outputScopeParent(class_scope);
     if (kind == .@"var") scope = self.nearestVarScope(scope);
@@ -42,7 +43,7 @@ pub fn begin(self: *Transformer, source: NodeIndex, node: Node) Error!bool {
     const binding = try es_helpers.makeSyntheticBinding(self, name);
     es_helpers.consumeTempVarSpan(self, name);
     const symbol = try self.declareSyntheticInScope(binding, span, if (kind == .@"var") .variable_var else .variable_let, scope) orelse
-        std.debug.panic("decorated class alias has no SymbolId", .{});
+        return giveUp(self, "decorated class alias has no SymbolId", .{});
     es_helpers.markStandaloneLateSyntheticTemp(self, symbol, scope);
     try self.pending_nodes.append(self.allocator, try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, binding, .none, span)}, kind, span));
     try self.decorated_class_aliases.append(self.allocator, .{ .source = source, .inner = inner, .name = name, .symbol = symbol });

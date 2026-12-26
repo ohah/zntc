@@ -1,6 +1,7 @@
 //! Declaration and function visitor helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -160,7 +161,7 @@ pub fn visitVariableDeclaration(self: *Transformer, node: Node) Error!NodeIndex 
     if (self.native_module_using_declaration_extras.get(e)) |expected_kind| {
         // The native resource producer owns this exact declaration payload;
         // carry its lexical storage requirement across this actual AST copy.
-        if (kind != expected_kind) std.debug.panic("native module resource lost its producer declaration kind", .{});
+        if (kind != expected_kind) return giveUp(self, "native module resource lost its producer declaration kind", .{});
         try self.ast.preserve_lexical_declaration_indices.append(self.allocator, @backingInt(output));
         try self.native_module_using_declaration_extras.put(self.allocator, self.ast.getNode(output).data.extra, expected_kind);
     }
@@ -481,7 +482,7 @@ pub fn buildParameterPropertyStatements(self: *Transformer, prop_names: []const 
         });
         const key = try es_helpers.makePropertyName(self, self.ast.getText(name_node.data.string_ref));
         const value = if (self.semantic_edit_enabled) blk: {
-            const id = self.getSymbolIdAt(name_idx) orelse @panic("parameter property lost its source binding SID");
+            const id = self.getSymbolIdAt(name_idx) orelse return giveUp(self, "parameter property lost its source binding SID", .{});
             const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
             break :blk try es_helpers.makeTempRefFromIdentity(self, .{ .span = name_node.data.string_ref, .symbol_id = @fromBackingInt(id), .owner_scope = symbols[id].scope_id, .reference_scope = self.current_scope }, name_node.span, .{ .read = true });
         } else try es_helpers.makeIdentifierRefFromSpan(self, name_node.data.string_ref);
@@ -593,9 +594,9 @@ fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeI
         if (index.isNone()) continue;
         const raw = @backingInt(index);
         if (self.native_constructor_reference_origins.get(raw)) |origin| {
-            const row = (editor.referenceForNode(index) catch @panic("initializer reference index is invalid")) orelse @panic("initializer origin lost its reference");
+            const row = (editor.referenceForNode(index) catch return giveUp(self, "initializer reference index is invalid", .{})) orelse return giveUp(self, "initializer origin lost its reference", .{});
             if (row.symbol_id != origin.symbol_id or !std.meta.eql(row.flags, origin.flags))
-                @panic("initializer placement changed its creation identity");
+                return giveUp(self, "initializer placement changed its creation identity", .{});
             try origins.append(self.allocator, .{ .node = index, .scope = row.scope_id, .origin = origin });
         }
         if (self.exact_output_ref_scope_ids.getPtr(raw)) |scope| {
@@ -608,9 +609,9 @@ fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeI
     try self.reparentGeneratedBodyScopes(from, to, statement);
     for (origins.items) |saved| {
         const expected = if (saved.scope == from) to else saved.scope;
-        const row = (editor.referenceForNode(saved.node) catch @panic("initializer moved reference index is invalid")) orelse @panic("initializer placement dropped its reference");
+        const row = (editor.referenceForNode(saved.node) catch return giveUp(self, "initializer moved reference index is invalid", .{})) orelse return giveUp(self, "initializer placement dropped its reference", .{});
         if (row.symbol_id != saved.origin.symbol_id or row.scope_id != expected or !std.meta.eql(row.flags, saved.origin.flags))
-            @panic("initializer placement lost its exact identity");
+            return giveUp(self, "initializer placement lost its exact identity", .{});
     }
 }
 
@@ -773,9 +774,9 @@ pub fn validateLoweredSuperSiteInGraph(ast: *const ast_mod.Ast, index: NodeIndex
 /// are candidates. Traversal supplies actual use scopes, never binding IDs.
 pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, statements: []const NodeIndex) Error!NodeIndex {
     if (statements.len == 0) return body;
-    const owner = self.active_derived_constructor_new_target orelse @panic("lowered initializer has no constructor handle");
+    const owner = self.active_derived_constructor_new_target orelse return giveUp(self, "lowered initializer has no constructor handle", .{});
     if (owner.capture_frame != self.capture_frame or owner.owner_scope != self.current_scope)
-        @panic("lowered initializer lost its exact constructor frame");
+        return giveUp(self, "lowered initializer lost its exact constructor frame", .{});
     const Work = struct { node: NodeIndex, scope: ScopeId };
     var stack: std.ArrayList(Work) = .empty;
     defer stack.deinit(self.allocator);
@@ -796,14 +797,14 @@ pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, state
                     // the allocator handle, never its spelling, selects storage.
                     if (marker.constructor_frame != owner.capture_frame or marker.constructor_scope != owner.owner_scope or
                         marker.use_scope != scope or marker.pending_result_producer_id == 0 or marker.result_assignment.isNone())
-                        @panic("lowered super result lost its deferred producer");
+                        return giveUp(self, "lowered super result lost its deferred producer", .{});
                     const result_assignment = self.ast.getNode(marker.result_assignment);
                     if (result_assignment.tag != .assignment_expression or node.tag != .assignment_expression)
-                        @panic("lowered super result lost its assignment anchors");
+                        return giveUp(self, "lowered super result lost its assignment anchors", .{});
                     const result_lhs = result_assignment.data.binary.left;
                     const name_span = self.ast.getNode(result_lhs).data.string_ref;
                     const id = try self.reserveSyntheticTempSymbolForProducerInScope(marker.pending_result_producer_id, name_span, node.span, scope) orelse
-                        @panic("lowered super result has no actual owner");
+                        return giveUp(self, "lowered super result has no actual owner", .{});
                     for ([_]struct { node: NodeIndex, flags: ReferenceFlags }{
                         .{ .node = result_lhs, .flags = .{ .write = true } },
                         .{ .node = node.data.binary.right, .flags = .{ .read = true } },
@@ -811,11 +812,11 @@ pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, state
                         if (self.getSymbolIdAt(use.node)) |existing| {
                             const row = (self.semantic_editor.?.referenceForNode(use.node) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
-                                else => @panic("lowered super temp has an invalid existing reference"),
+                                else => return giveUp(self, "lowered super temp has an invalid existing reference", .{}),
                             }) orelse
-                                @panic("lowered super temp has no existing reference");
+                                return giveUp(self, "lowered super temp has no existing reference", .{});
                             if (existing != @backingInt(id) or row.symbol_id != id or row.scope_id != scope or !std.meta.eql(row.flags, use.flags))
-                                @panic("lowered super temp changed its producer reference");
+                                return giveUp(self, "lowered super temp changed its producer reference", .{});
                         } else try self.addSyntheticRefInScope(use.node, id, scope, use.flags);
                     }
                     marker.result_symbol = id;
@@ -825,7 +826,7 @@ pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, state
                 }
                 validateLoweredSuperSite(self, work.node, marker, .{ .frame = owner.capture_frame, .scope = owner.owner_scope, .target = owner.this_symbol_id }, scope) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("lowered super changed its creator contract: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "lowered super changed its creator contract: {s}", .{@errorName(err)}),
                 };
                 try sites.append(self.allocator, .{ .node = work.node, .scope = scope, .constructor_scope = owner.owner_scope, .alias = node.data.binary.left, .value_unused = direct });
             }
@@ -953,7 +954,7 @@ fn shareInitializers(self: *Transformer, body: NodeIndex, statements: []const No
 /// Runs the initializers right behind the `super()` of `site`: `statements` themselves or a call of
 /// the function that has them.
 fn completeSuperSite(self: *Transformer, site: SuperSite, statements: []const NodeIndex, shared: ?es_helpers.TempIdentityCapture) Error!void {
-    if (site.constructor_scope != self.current_scope) @panic("native super initializer lost its constructor owner");
+    if (site.constructor_scope != self.current_scope) return giveUp(self, "native super initializer lost its constructor owner", .{});
     const original = self.ast.getNode(site.node);
     const operation = try self.ast.addNode(original);
     if (!site.alias.isNone()) {
@@ -974,11 +975,11 @@ fn completeSuperSite(self: *Transformer, site: SuperSite, statements: []const No
     }
     if (!site.value_unused) {
         const result = if (site.alias.isNone()) try self.ast.addNode(.{ .tag = .this_expression, .span = original.span, .data = .{ .none = 0 } }) else blk: {
-            const id = self.getSymbolIdAt(site.alias) orelse @panic("native super producer alias lost its exact SID");
+            const id = self.getSymbolIdAt(site.alias) orelse return giveUp(self, "native super producer alias lost its exact SID", .{});
             const editor = &self.semantic_editor.?;
-            const row = (editor.referenceForNode(site.alias) catch @panic("native super alias reference index is invalid")) orelse @panic("native super alias has no write reference");
+            const row = (editor.referenceForNode(site.alias) catch return giveUp(self, "native super alias reference index is invalid", .{})) orelse return giveUp(self, "native super alias has no write reference", .{});
             if (@backingInt(row.symbol_id) != id or !row.flags.write or row.scope_id != site.scope or editor.symbols.items[id].scope_id != self.current_scope)
-                @panic("native super alias changed its actual constructor role");
+                return giveUp(self, "native super alias changed its actual constructor role", .{});
             const read = try es_helpers.makeTempRefFromIdentity(self, .{ .span = self.ast.getNode(site.alias).data.string_ref, .symbol_id = @fromBackingInt(id), .owner_scope = self.current_scope, .reference_scope = site.scope }, original.span, .{ .read = true });
             try @import("../native_constructor_guard.zig").recordReference(self, read, @fromBackingInt(id), .{ .read = true });
             break :blk read;
@@ -1202,13 +1203,13 @@ fn nameAnonymousConstClass(self: *Transformer, binding_idx: NodeIndex, init_idx:
     if (self.pure_classes.contains(@backingInt(init_idx))) try self.pure_classes.put(self.allocator, @backingInt(named), {});
     if (self.semantic_edit_enabled) {
         const class_scope = self.outputOwnedScope(named) orelse
-            std.debug.panic("inferred class name has no class scope", .{});
+            return giveUp(self, "inferred class name has no class scope", .{});
         const id = (try self.declareSyntheticInScope(
             synthetic_name,
             name_span,
             .class_decl,
             class_scope,
-        )) orelse std.debug.panic("inferred class name did not receive a SymbolId", .{});
+        )) orelse return giveUp(self, "inferred class name did not receive a SymbolId", .{});
         // This name is visible to static initializers before any post-class
         // naming helper can run. Preserve it on the producer's exact SID.
         self.semantic_editor.?.symbols.items[@backingInt(id)].decl_flags.preserve_class_name = true;

@@ -10,6 +10,7 @@
 //! still require an explicit parameter/body scope model.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -91,7 +92,7 @@ fn hasFunctionBinding(
     return false;
 }
 
-fn addSourceBindingRenames(self: anytype, result: *Table, symbols: []const Symbol, scope: ScopeId, name: []const u8) std.mem.Allocator.Error!void {
+fn addSourceBindingRenames(self: anytype, result: *Table, symbols: []const Symbol, scope: ScopeId, name: []const u8) @import("failure.zig").Error!void {
     for (self.ast.nodes.items, 0..) |node, raw| {
         if (node.tag != .binding_identifier) continue;
         const binding: ast_mod.NodeIndex = @fromBackingInt(@intCast(raw));
@@ -112,7 +113,7 @@ fn addSourceBindingRenames(self: anytype, result: *Table, symbols: []const Symbo
 
 /// Dynamic lookup in a parameter expression is distinct from a body `eval`:
 /// the analyzer propagates body flags to the parameter scope's ancestors.
-pub fn parameterListHasDynamicLookup(self: anytype, params: ast_mod.NodeList) std.mem.Allocator.Error!bool {
+pub fn parameterListHasDynamicLookup(self: anytype, params: ast_mod.NodeList) @import("failure.zig").Error!bool {
     for (self.ast.extra_data.items[params.start .. params.start + params.len]) |raw_param| {
         if (try nodeHasDynamicLookup(self, @fromBackingInt(@intCast(raw_param)))) return true;
     }
@@ -122,7 +123,7 @@ pub fn parameterListHasDynamicLookup(self: anytype, params: ast_mod.NodeList) st
 /// Find dynamic lookup without relying on the optional semantic graph. This is
 /// also used to fail closed in semantic-less transformer entry points, where a
 /// moved parameter initializer cannot be isolated from body `var` bindings.
-pub fn nodeHasDynamicLookup(self: anytype, root: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn nodeHasDynamicLookup(self: anytype, root: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     if (root.isNone() or @backingInt(root) >= self.ast.nodes.items.len) return false;
     const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
     defer self.allocator.free(reachable);
@@ -152,7 +153,7 @@ pub fn nodeHasDynamicLookup(self: anytype, root: ast_mod.NodeIndex) std.mem.Allo
     return false;
 }
 
-pub fn functionBodyHasDynamicLookup(self: anytype, function_scope: ScopeId, body: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn functionBodyHasDynamicLookup(self: anytype, function_scope: ScopeId, body: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     const scopes = scopesOf(self);
     if (!function_scope.isNone() and function_scope.toIndex() < scopes.len) {
         const scope = scopes[function_scope.toIndex()];
@@ -164,7 +165,7 @@ pub fn functionBodyHasDynamicLookup(self: anytype, function_scope: ScopeId, body
 /// Whether this function's default parameters stay native because `eval` or
 /// `with` could observe the difference. Arrows in such defaults cannot use the
 /// aliases declared in the function body.
-pub fn retainsNativeParameters(self: anytype, params: ast_mod.NodeList, function_scope: ScopeId, body: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn retainsNativeParameters(self: anytype, params: ast_mod.NodeList, function_scope: ScopeId, body: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     if (!self.options.unsupported.arrow or !self.options.unsupported.default_params or params.len == 0) return false;
     const Params = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
     if (!Params.hasDefaultOrRest(self, params)) return false;
@@ -189,7 +190,7 @@ fn functionParamsNode(self: anytype, function_raw: u32) ?u32 {
 /// parameter list owns a scope of its own (a non-simple parameter list).
 /// ES5 lowering moves those parameter expressions into the body, so a block
 /// binding hoisted to the body sees what the parameter expressions read (#5648).
-pub fn parameterScopesByBody(self: anytype) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, u32) {
+pub fn parameterScopesByBody(self: anytype) @import("failure.zig").Error!std.AutoHashMapUnmanaged(u32, u32) {
     var result: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     errdefer result.deinit(self.allocator);
     const scope_owners = scopeOwnersOf(self);
@@ -210,7 +211,7 @@ pub fn parameterScopesByBody(self: anytype) std.mem.Allocator.Error!std.AutoHash
 /// `var` on the source identity and give the parameter side a fresh SID.
 /// Native expression-free object-rest parameters and body vars share one
 /// actual environment. Do not invent a split parameter identity or body wrapper.
-pub fn sharedNativeParameterEnvironment(self: anytype, owner: ast_mod.NodeIndex, params_node: ast_mod.NodeIndex, body_scope: ScopeId) std.mem.Allocator.Error!bool {
+pub fn sharedNativeParameterEnvironment(self: anytype, owner: ast_mod.NodeIndex, params_node: ast_mod.NodeIndex, body_scope: ScopeId) @import("failure.zig").Error!bool {
     if (!self.semantic_edit_enabled or self.options.unsupported.default_params) return false;
     const node = self.ast.getNode(owner);
     switch (node.tag) {
@@ -227,7 +228,7 @@ pub fn sharedNativeParameterEnvironment(self: anytype, owner: ast_mod.NodeIndex,
     return @import("es2015_params.zig").ES2015Params(@TypeOf(self.*)).hasObjectRestParam(self, params.data.list);
 }
 
-pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table {
+pub fn splitMergedParameterBodyVars(self: anytype) @import("failure.zig").Error!Table {
     var split_parameters: Table = .empty;
     errdefer split_parameters.deinit(self.allocator);
     if ((!self.options.unsupported.default_params and !self.options.unsupported.object_spread and
@@ -242,10 +243,10 @@ pub fn splitMergedParameterBodyVars(self: anytype) std.mem.Allocator.Error!Table
     defer copies_by_parameter.deinit(self.allocator);
     for (source_symbols, 0..) |_, index| {
         const role = (@import("../semantic/parameter_body_var.zig").forSymbol(source_symbols, @fromBackingInt(@as(u32, @intCast(index)))) catch
-            std.debug.panic("invalid initial parameter/body-var copy role", .{})) orelse continue;
+            return giveUp(self, "invalid initial parameter/body-var copy role", .{})) orelse continue;
         const entry = try copies_by_parameter.getOrPut(self.allocator, .{ .scope = source_symbols[index].scope_id, .parameter = @backingInt(role.parameter) });
         if (entry.found_existing and entry.value_ptr.* != @backingInt(role.variable))
-            std.debug.panic("one parameter has conflicting body variable identities", .{});
+            return giveUp(self, "one parameter has conflicting body variable identities", .{});
         entry.value_ptr.* = @backingInt(role.variable);
     }
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
@@ -469,12 +470,12 @@ const Lowering = struct {
 };
 
 /// All parameters of `owner` become variables of its body for a target with native defaults.
-fn movesParametersIntoBody(self: anytype, owner: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+fn movesParametersIntoBody(self: anytype, owner: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     const cells = @import("native_parameter_cells.zig");
     return try cells.applies(self, owner) or try cells.movesConstructorDefaults(self, owner);
 }
 
-fn loweringOf(self: anytype, function: ast_mod.Node, params: ast_mod.NodeList, native_cells_apply: bool) std.mem.Allocator.Error!Lowering {
+fn loweringOf(self: anytype, function: ast_mod.Node, params: ast_mod.NodeList, native_cells_apply: bool) @import("failure.zig").Error!Lowering {
     const Params = @import("es2015_params.zig").ES2015Params(@TypeOf(self.*));
     const unsupported = self.options.unsupported;
     const flags = functionFlags(self, function);
@@ -497,7 +498,7 @@ fn loweringOf(self: anytype, function: ast_mod.Node, params: ast_mod.NodeList, n
 }
 
 /// Body-level functions that share a parameter's binding, by SymbolId.
-fn collectParameterFunctions(self: anytype, body: ast_mod.NodeIndex, function_scope: ScopeId, out: *std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex)) std.mem.Allocator.Error!void {
+fn collectParameterFunctions(self: anytype, body: ast_mod.NodeIndex, function_scope: ScopeId, out: *std.AutoHashMapUnmanaged(u32, ast_mod.NodeIndex)) @import("failure.zig").Error!void {
     const symbols = symbolsOf(self);
     const block = self.ast.getNode(body);
     // An arrow's expression body declares nothing.
@@ -517,7 +518,7 @@ fn collectParameterFunctions(self: anytype, body: ast_mod.NodeIndex, function_sc
 /// A sloppy block function never becomes a `var` of its function when a
 /// parameter already has that name. The function that takes over a lowered body
 /// has no parameters, so there it would: give the parameter another name.
-fn collectParametersHiddenByBlockFunctions(self: anytype, params: ast_mod.NodeList, body_nodes: []const u32, function_scope: ScopeId, out: *Table) std.mem.Allocator.Error!void {
+fn collectParametersHiddenByBlockFunctions(self: anytype, params: ast_mod.NodeList, body_nodes: []const u32, function_scope: ScopeId, out: *Table) @import("failure.zig").Error!void {
     const symbols = symbolsOf(self);
     const scopes = scopesOf(self);
     for (0..params.len) |offset| {
@@ -545,7 +546,7 @@ fn collectParametersHiddenByBlockFunctions(self: anytype, params: ast_mod.NodeLi
 /// names, so the parameter only needs another spelling. Every use in the body
 /// belongs to the function; no parameter expression can read the parameter,
 /// or it would have an environment of its own.
-pub fn renameParametersHiddenByFunctions(self: anytype) std.mem.Allocator.Error!void {
+pub fn renameParametersHiddenByFunctions(self: anytype) @import("failure.zig").Error!void {
     if (self.semantic_edit_enabled or self.scopes.len == 0) return;
     const helpers = @import("es_helpers.zig");
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
@@ -613,14 +614,14 @@ pub fn renameParametersHiddenByFunctions(self: anytype) std.mem.Allocator.Error!
     }
 }
 
-fn functionReference(self: anytype, declaration: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_mod.NodeIndex {
+fn functionReference(self: anytype, declaration: ast_mod.NodeIndex) @import("failure.zig").Error!ast_mod.NodeIndex {
     const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
     return self.makeIdentifierRefWithSymbol(self.ast.getNode(name).data.string_ref, name);
 }
 
 /// `parameter = bodyFunction;` as the first statement after the directives:
 /// a mapped `arguments` object can still see the parameter's own cell.
-fn prependMappedParameterWrite(self: anytype, body: ast_mod.NodeIndex, scope: ScopeId, parameter: @import("../semantic/symbol.zig").SymbolId, declaration: ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+fn prependMappedParameterWrite(self: anytype, body: ast_mod.NodeIndex, scope: ScopeId, parameter: @import("../semantic/symbol.zig").SymbolId, declaration: ast_mod.NodeIndex) @import("failure.zig").Error!void {
     const alias = symbolsOf(self)[@backingInt(parameter)].synthetic_name;
     const target = try @import("es_helpers.zig").makeIdentifierRefFromSpan(self, try self.ast.addString(alias));
     const name = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
@@ -630,7 +631,7 @@ fn prependMappedParameterWrite(self: anytype, body: ast_mod.NodeIndex, scope: Sc
     try prependParameterWrite(self, body, target, value);
 }
 
-fn prependParameterWrite(self: anytype, body: ast_mod.NodeIndex, target: ast_mod.NodeIndex, value: ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+fn prependParameterWrite(self: anytype, body: ast_mod.NodeIndex, target: ast_mod.NodeIndex, value: ast_mod.NodeIndex) @import("failure.zig").Error!void {
     self.ast.nodes.items[@backingInt(target)].tag = .assignment_target_identifier;
     const statement = try @import("es_helpers.zig").makeAssignStmt(self, target, value, self.ast.getNode(body).span, 0);
     const list = self.ast.getNode(body).data.list;
@@ -658,12 +659,12 @@ fn functionFlags(self: anytype, function: ast_mod.Node) u32 {
     };
 }
 
-fn reserveIdentifier(self: anytype, reserved: *std.StringHashMapUnmanaged(void), name: []const u8) std.mem.Allocator.Error!void {
+fn reserveIdentifier(self: anytype, reserved: *std.StringHashMapUnmanaged(void), name: []const u8) @import("failure.zig").Error!void {
     const canonical = try canonicalIdentifier(self.allocator, name);
     try reserved.put(self.allocator, canonical, {});
 }
 
-fn freshParameterAlias(self: anytype, reserved: *std.StringHashMapUnmanaged(void)) std.mem.Allocator.Error![]const u8 {
+fn freshParameterAlias(self: anytype, reserved: *std.StringHashMapUnmanaged(void)) @import("failure.zig").Error![]const u8 {
     var suffix: usize = 0;
     while (true) : (suffix += 1) {
         const candidate = try std.fmt.allocPrint(self.allocator, "__zntc_param_env_{d}", .{suffix});
@@ -695,7 +696,7 @@ fn canonicalIdentifier(allocator: std.mem.Allocator, name: []const u8) std.mem.A
 ///
 /// The variables of a block, which move to the top of the constructor when blocks are lowered,
 /// go to `block_bindings`.
-pub fn collectFieldCaptureRenames(self: anytype, block_bindings: *Table) std.mem.Allocator.Error!Table {
+pub fn collectFieldCaptureRenames(self: anytype, block_bindings: *Table) @import("failure.zig").Error!Table {
     var result: Table = .empty;
     errdefer result.deinit(self.allocator);
     const lowers_public_fields = self.options.unsupported.class_field or self.options.unsupported.class or
@@ -764,7 +765,7 @@ pub fn collectFieldCaptureRenames(self: anytype, block_bindings: *Table) std.mem
 }
 
 /// Variables with one of these names in the blocks of a function, but not in functions inside of it.
-fn collectBlockBindings(self: anytype, function: ast_mod.NodeIndex, names: *const std.StringHashMapUnmanaged(void), out: *Table) std.mem.Allocator.Error!void {
+fn collectBlockBindings(self: anytype, function: ast_mod.NodeIndex, names: *const std.StringHashMapUnmanaged(void), out: *Table) @import("failure.zig").Error!void {
     const symbols = symbolsOf(self);
     const scopes = scopesOf(self);
     const scope_maps = scopeMapsOf(self);
@@ -800,7 +801,7 @@ fn collectBlockBindings(self: anytype, function: ast_mod.NodeIndex, names: *cons
 }
 
 /// The names that `root` reads: not those of properties, but the tags of JSX, which become calls.
-fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.StringHashMapUnmanaged(void)) std.mem.Allocator.Error!void {
+fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.StringHashMapUnmanaged(void)) @import("failure.zig").Error!void {
     const references = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, root);
     defer self.allocator.free(references);
     for (references) |reference| try names.put(self.allocator, self.ast.identifierNameText(self.ast.getNode(reference)), {});
@@ -825,7 +826,7 @@ fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.Str
     if (ctx.oom) return error.OutOfMemory;
 }
 
-pub fn collectRenames(self: anytype) std.mem.Allocator.Error!Table {
+pub fn collectRenames(self: anytype) @import("failure.zig").Error!Table {
     var result: Table = .empty;
     errdefer result.deinit(self.allocator);
     const lower_defaults = self.options.unsupported.default_params;
@@ -944,7 +945,7 @@ pub fn collectRenames(self: anytype) std.mem.Allocator.Error!Table {
 /// NamedEvaluation uses the source binding spelling, not its emitted alias.
 /// Record the exact RHS roots before visiting; this also covers destructuring
 /// defaults and logical assignments whose visitors lower the parent directly.
-pub fn collectInferredNames(self: anytype, renames: *const Table) std.mem.Allocator.Error!void {
+pub fn collectInferredNames(self: anytype, renames: *const Table) @import("failure.zig").Error!void {
     const symbols = symbolsOf(self);
     for (self.ast.nodes.items) |node| {
         const pair: [2]ast_mod.NodeIndex = switch (node.tag) {
@@ -1009,7 +1010,7 @@ pub fn collectInferredNames(self: anytype, renames: *const Table) std.mem.Alloca
 
 /// Class lowering may bind an anonymous class to a generated name; record the
 /// name NamedEvaluation gives each anonymous class instead (#5519).
-pub fn collectClassInferredNames(self: anytype) std.mem.Allocator.Error!void {
+pub fn collectClassInferredNames(self: anytype) @import("failure.zig").Error!void {
     const u = self.options.unsupported;
     // Stage 3 decorators rewrite a class into an anonymous class expression
     // that needs its NamedEvaluation name too (#4811).
@@ -1113,7 +1114,7 @@ fn bindingName(self: anytype, binding: ast_mod.NodeIndex) ?@import("../lexer/tok
     };
 }
 
-pub fn keyName(self: anytype, key: ast_mod.NodeIndex, object_literal: bool) std.mem.Allocator.Error!?@import("../lexer/token.zig").Span {
+pub fn keyName(self: anytype, key: ast_mod.NodeIndex, object_literal: bool) @import("failure.zig").Error!?@import("../lexer/token.zig").Span {
     if (key.isNone()) return null;
     // A numeric key names the class with its canonical ToString form.
     var literal = key;
@@ -1194,7 +1195,7 @@ pub fn takeAnonymousClassName(self: anytype, source: ast_mod.NodeIndex) ?@import
 /// An anonymous class bound to a generated name keeps static blocks in its
 /// body: restore its name at the top of the first one, which runs before the
 /// others. The name then is not restored again after the declaration.
-pub fn nameInFirstStaticBlock(self: anytype, source: ast_mod.NodeIndex, members: []const ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+pub fn nameInFirstStaticBlock(self: anytype, source: ast_mod.NodeIndex, members: []const ast_mod.NodeIndex) @import("failure.zig").Error!void {
     for (members) |member_idx| {
         const member = self.ast.getNode(member_idx);
         if (member.tag != .static_block) continue;
@@ -1223,7 +1224,7 @@ pub fn nameInFirstStaticBlock(self: anytype, source: ast_mod.NodeIndex, members:
 /// Name it after the source member (`prefix` is "get "/"set " for accessors).
 /// A runtime computed key names it through `lowered_key`, the emitted key
 /// (a hoisted temp) (#5527).
-pub fn nameLoweredMember(self: anytype, func: ast_mod.NodeIndex, member: ast_mod.NodeIndex, lowered_key: ast_mod.NodeIndex, prefix: []const u8, scope: ScopeId, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameLoweredMember(self: anytype, func: ast_mod.NodeIndex, member: ast_mod.NodeIndex, lowered_key: ast_mod.NodeIndex, prefix: []const u8, scope: ScopeId, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     if (func.isNone() or member.isNone()) return func;
     const key = self.ast.readExtraNode(self.ast.getNode(member).data.extra, ast_mod.MethodExtra.key);
     const key_name = (try keyName(self, key, false)) orelse
@@ -1246,7 +1247,7 @@ pub fn nameLoweredMember(self: anytype, func: ast_mod.NodeIndex, member: ast_mod
 /// Give an anonymous function expression its own name binding when that
 /// binding cannot shadow anything the body reads (no identifier of that
 /// spelling outside property-name positions, no direct eval).
-fn nameFunctionExpression(self: anytype, func: ast_mod.NodeIndex, name: []const u8) std.mem.Allocator.Error!bool {
+fn nameFunctionExpression(self: anytype, func: ast_mod.NodeIndex, name: []const u8) @import("failure.zig").Error!bool {
     const node = self.ast.getNode(func);
     if (node.tag != .function_expression) return false;
     if (!self.ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name).isNone()) return false;
@@ -1316,7 +1317,7 @@ fn isPlainBindingName(name: []const u8) bool {
 /// held in a hoisted temp (`[k]() {}` → key temp `_a`): `__name(value, _a)`,
 /// with "get"/"set" for accessors. The key is not evaluated again; a key that
 /// is not a known temp leaves the value unnamed (#5527).
-pub fn nameByRuntimeKey(self: anytype, value: ast_mod.NodeIndex, key: ast_mod.NodeIndex, prefix: ?[]const u8, scope: ScopeId, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameByRuntimeKey(self: anytype, value: ast_mod.NodeIndex, key: ast_mod.NodeIndex, prefix: ?[]const u8, scope: ScopeId, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     return nameByRuntimeKeyWithProducerId(self, value, key, prefix, scope, span, null);
 }
 
@@ -1332,7 +1333,7 @@ pub fn nameByRuntimeKeyWithProducerId(
     scope: ScopeId,
     span: @import("../lexer/token.zig").Span,
     temp_producer_id: ?u64,
-) std.mem.Allocator.Error!ast_mod.NodeIndex {
+) @import("failure.zig").Error!ast_mod.NodeIndex {
     if (value.isNone() or key.isNone()) return value;
     const key_node = self.ast.getNode(key);
     const temp = if (key_node.tag == .computed_property_key) key_node.data.unary.operand else key;
@@ -1348,9 +1349,9 @@ pub fn nameByRuntimeKeyWithProducerId(
         if (producer_symbol_id) |symbol_id| {
             if (temp_producer_id) |producer_id| {
                 const expected_raw_id = self.temp_symbols_by_producer_id.get(producer_id) orelse
-                    std.debug.panic("runtime computed-key producer has no SymbolId mapping", .{});
+                    return giveUp(self, "runtime computed-key producer has no SymbolId mapping", .{});
                 if (expected_raw_id != @backingInt(symbol_id))
-                    std.debug.panic("runtime computed-key producer changed its exact SymbolId", .{});
+                    return giveUp(self, "runtime computed-key producer changed its exact SymbolId", .{});
             }
             if (try self.trackKnownSyntheticTempReferenceByIdInScope(symbol_id, hoisted, scope, .{ .read = true }))
                 break :blk hoisted;
@@ -1366,15 +1367,15 @@ pub fn nameByRuntimeKeyWithProducerId(
         if (tracked_by_producer_id or tracked_from_reference) {
             if (self.semantic_edit_enabled and !self.syntheticTempOutputScopeIsDeferred(scope)) {
                 const hoisted_symbol_id = self.getSymbolIdAt(hoisted) orelse
-                    std.debug.panic("runtime computed-key name reference has no producer SymbolId", .{});
+                    return giveUp(self, "runtime computed-key name reference has no producer SymbolId", .{});
                 if (temp_producer_id) |producer_id| {
                     if (self.temp_symbols_by_producer_id.get(producer_id)) |expected_raw_id| {
                         if (expected_raw_id != hoisted_symbol_id)
-                            std.debug.panic("runtime computed-key name reference changed its producer SymbolId", .{});
+                            return giveUp(self, "runtime computed-key name reference changed its producer SymbolId", .{});
                     }
                 } else if (self.getSymbolIdAt(temp)) |key_symbol_id| {
                     if (key_symbol_id != hoisted_symbol_id)
-                        std.debug.panic("runtime computed-key name reference changed its producer SymbolId", .{});
+                        return giveUp(self, "runtime computed-key name reference changed its producer SymbolId", .{});
                 }
             }
             break :blk hoisted;
@@ -1390,7 +1391,7 @@ pub fn nameByRuntimeKeyWithProducerId(
 }
 
 /// `__name(value, key_ref[, prefix])`.
-fn runtimeNameCall(self: anytype, value: ast_mod.NodeIndex, key_ref: ast_mod.NodeIndex, prefix: ?[]const u8, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+fn runtimeNameCall(self: anytype, value: ast_mod.NodeIndex, key_ref: ast_mod.NodeIndex, prefix: ?[]const u8, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     self.runtime_helpers.keep_names = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__name");
     const call = if (prefix) |text| blk: {
@@ -1413,7 +1414,7 @@ pub const CapturedKey = struct { key: ast_mod.NodeIndex, temp: es_helpers.TempId
 
 /// `_t = key`: evaluate a runtime computed key once into a temp so the value
 /// can be named after it (#5527).
-pub fn captureRuntimeKey(self: anytype, key_expr: ast_mod.NodeIndex, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!CapturedKey {
+pub fn captureRuntimeKey(self: anytype, key_expr: ast_mod.NodeIndex, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!CapturedKey {
     const temp = try es_helpers.reserveTrackedTempIdentity(self, span);
     const target = try es_helpers.makeTempRefFromIdentity(self, temp, temp.span, .{ .write = true });
     // Object-literal key evaluation performs ToPropertyKey before evaluating
@@ -1429,14 +1430,14 @@ pub fn captureRuntimeKey(self: anytype, key_expr: ast_mod.NodeIndex, span: @impo
 }
 
 /// `__name(value, _t[, prefix])` for a key captured by `captureRuntimeKey`.
-pub fn nameByTemp(self: anytype, value: ast_mod.NodeIndex, temp: es_helpers.TempIdentityCapture, prefix: ?[]const u8, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameByTemp(self: anytype, value: ast_mod.NodeIndex, temp: es_helpers.TempIdentityCapture, prefix: ?[]const u8, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     return runtimeNameCall(self, value, try es_helpers.makeTempRefFromIdentity(self, temp, temp.span, .{ .read = true }), prefix, span);
 }
 
 /// Whether a field or property value takes its name from a runtime computed
 /// key: an anonymous function or class under a computed key with no static
 /// spelling (a literal computed key is named statically).
-pub fn needsRuntimeKeyName(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn needsRuntimeKeyName(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     if (key.isNone() or source_value.isNone()) return false;
     if (self.ast.getNode(key).tag != .computed_property_key) return false;
     // A literal key hoisted into a temp is already named statically.
@@ -1449,7 +1450,7 @@ pub fn needsRuntimeKeyName(self: anytype, key: ast_mod.NodeIndex, source_value: 
 /// lowering before its static elements run, like a static key: bind its
 /// inferred name to the lowered key (`key_ref`, an identifier) (#5527).
 /// Returns the class to pass to `finishRuntimeKeyClass`, or null.
-pub fn bindRuntimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex, key_ref: ast_mod.NodeIndex) std.mem.Allocator.Error!?u32 {
+pub fn bindRuntimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex, key_ref: ast_mod.NodeIndex) @import("failure.zig").Error!?u32 {
     return bindRuntimeKeyClassWithProducerId(self, key, source_value, key_ref, null);
 }
 
@@ -1462,7 +1463,7 @@ pub fn bindRuntimeKeyClassWithProducerId(
     source_value: ast_mod.NodeIndex,
     key_ref: ast_mod.NodeIndex,
     temp_producer_id: ?u64,
-) std.mem.Allocator.Error!?u32 {
+) @import("failure.zig").Error!?u32 {
     if (!(try runtimeKeyClass(self, key, source_value))) return null;
     const class_raw = anonymousClassRoot(self, source_value).?;
     const producer_id = temp_producer_id orelse try runtimeKeyTempProducerId(self, key_ref);
@@ -1477,7 +1478,7 @@ pub fn bindRuntimeKeyClassWithProducerId(
     return sentinel.start;
 }
 
-fn runtimeKeyTempProducerId(self: anytype, key_ref: ast_mod.NodeIndex) std.mem.Allocator.Error!?u64 {
+fn runtimeKeyTempProducerId(self: anytype, key_ref: ast_mod.NodeIndex) @import("failure.zig").Error!?u64 {
     if (key_ref.isNone()) return null;
     const key_node = self.ast.getNode(key_ref);
     const temp_ref = if (key_node.tag == .computed_property_key) key_node.data.unary.operand else key_ref;
@@ -1489,17 +1490,17 @@ fn runtimeKeyTempProducerId(self: anytype, key_ref: ast_mod.NodeIndex) std.mem.A
 }
 
 /// Whether a class has its own static `name` member.
-pub fn definesStaticName(self: anytype, class_idx: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn definesStaticName(self: anytype, class_idx: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     return definesStaticNameAtPhase(self, class_idx, false);
 }
 
 /// Methods/accessors already own `name` before static field initializers run.
 /// A static field named `name` has not overwritten the inferred name yet.
-pub fn definesStaticNameBeforeFields(self: anytype, class_idx: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn definesStaticNameBeforeFields(self: anytype, class_idx: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     return definesStaticNameAtPhase(self, class_idx, true);
 }
 
-fn definesStaticNameAtPhase(self: anytype, class_idx: ast_mod.NodeIndex, before_fields: bool) std.mem.Allocator.Error!bool {
+fn definesStaticNameAtPhase(self: anytype, class_idx: ast_mod.NodeIndex, before_fields: bool) @import("failure.zig").Error!bool {
     var source = @backingInt(class_idx);
     var depth: usize = 0;
     while (self.scope_owner_origins.get(source)) |origin| {
@@ -1534,7 +1535,7 @@ fn definesStaticNameAtPhase(self: anytype, class_idx: ast_mod.NodeIndex, before_
 
 /// Whether `bindRuntimeKeyClass` applies: an anonymous class that class
 /// lowering may rename, under a runtime computed key.
-pub fn runtimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn runtimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex) @import("failure.zig").Error!bool {
     if (key.isNone() or source_value.isNone()) return false;
     if (self.ast.getNode(key).tag != .computed_property_key) return false;
     // A parameter initializer cannot read a temp hoisted into the body.
@@ -1551,7 +1552,7 @@ pub fn runtimeKeyClass(self: anytype, key: ast_mod.NodeIndex, source_value: ast_
 /// otherwise a class that did not consume the name is named here.
 /// Without a binding, a native class moved out of NamedEvaluation (a lowered
 /// field's value) still takes its static key name.
-pub fn finishRuntimeKeyClass(self: anytype, bound: ?u32, source_value: ast_mod.NodeIndex, output: ast_mod.NodeIndex, native_named: bool, scope: ScopeId, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn finishRuntimeKeyClass(self: anytype, bound: ?u32, source_value: ast_mod.NodeIndex, output: ast_mod.NodeIndex, native_named: bool, scope: ScopeId, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     const start = bound orelse {
         if (native_named or output.isNone()) return output;
         // A moved static initializer can already sit inside its strict wrapper.
@@ -1583,7 +1584,7 @@ pub fn finishRuntimeKeyClass(self: anytype, bound: ?u32, source_value: ast_mod.N
 /// An object literal lowered to `_a.k = function () {}` assignments loses the
 /// property's NamedEvaluation; name an anonymous function or arrow value after
 /// its static key. (Anonymous classes are named by class lowering.)
-pub fn nameLoweredProperty(self: anytype, value: ast_mod.NodeIndex, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameLoweredProperty(self: anytype, value: ast_mod.NodeIndex, key: ast_mod.NodeIndex, source_value: ast_mod.NodeIndex, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     if (value.isNone() or functionRoot(self, source_value) == null) return value;
     const name = (try keyName(self, key, true)) orelse return value;
     if (try nameFunctionExpression(self, value, self.ast.getText(name))) return value;
@@ -1591,7 +1592,7 @@ pub fn nameLoweredProperty(self: anytype, value: ast_mod.NodeIndex, key: ast_mod
 }
 
 /// `__name(<class ref>, "<name>");` evaluated in `scope`.
-pub fn classNameStatement(self: anytype, ref: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, scope: ScopeId, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn classNameStatement(self: anytype, ref: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, scope: ScopeId, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     const saved_scope = self.current_scope;
     self.current_scope = scope;
     defer self.current_scope = saved_scope;
@@ -1602,7 +1603,7 @@ pub fn classNameStatement(self: anytype, ref: ast_mod.NodeIndex, name: @import("
 /// binding (which would intercept recursive outer reads). A helper call does so
 /// for `__proto__` and for functions/classes that lowered to a capture-factory
 /// call or class IIFE.
-pub fn preserveInferredName(self: anytype, source: ast_mod.NodeIndex, output: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn preserveInferredName(self: anytype, source: ast_mod.NodeIndex, output: ast_mod.NodeIndex) @import("failure.zig").Error!ast_mod.NodeIndex {
     if (output.isNone()) return output;
     const name = self.parameter_inferred_names.get(@backingInt(source)) orelse return output;
     // A lowered class that became `function f() {}` already has the name.
@@ -1614,7 +1615,7 @@ pub fn preserveInferredName(self: anytype, source: ast_mod.NodeIndex, output: as
     return nameValue(self, output, name, self.ast.getNode(source).span);
 }
 
-pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
+pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexer/token.zig").Span, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!ast_mod.NodeIndex {
     if (self.runtime_key_class_names.getPtr(name.start)) |entry| {
         entry.named = true;
         return nameByRuntimeKeyWithProducerId(self, value, entry.key, null, self.current_scope, span, entry.temp_producer_id);
@@ -1639,7 +1640,7 @@ pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexe
 /// Restore the anonymous constructor's inferred name before its static
 /// elements execute. Consuming the hint prevents an outer wrapper from
 /// overwriting a user-defined static `name` field/getter/block afterwards.
-pub fn takeClassNameStatement(self: anytype, source: ast_mod.NodeIndex, binding: ast_mod.NodeIndex, constructor: ast_mod.NodeIndex, scope: ScopeId) std.mem.Allocator.Error!?ast_mod.NodeIndex {
+pub fn takeClassNameStatement(self: anytype, source: ast_mod.NodeIndex, binding: ast_mod.NodeIndex, constructor: ast_mod.NodeIndex, scope: ScopeId) @import("failure.zig").Error!?ast_mod.NodeIndex {
     const raw = @backingInt(source);
     const key = if (self.parameter_inferred_names.contains(raw)) raw else self.scope_owner_origins.get(raw);
     const hinted = if (key) |k| self.parameter_inferred_names.get(k) else null;
@@ -1664,7 +1665,7 @@ pub fn takeClassNameStatement(self: anytype, source: ast_mod.NodeIndex, binding:
 /// A hoisted function can be read before its textual declaration, including
 /// from an early return. Restore its source name at body entry. This runs
 /// before Pass 2, so parameter initializers will still execute first.
-pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) std.mem.Allocator.Error!void {
+pub fn prependBodyFunctionNames(self: anytype, root: ast_mod.NodeIndex) @import("failure.zig").Error!void {
     const renames = if (self.block_rename_map) |*map| map else return;
     if (renames.count() == 0) return;
     const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);

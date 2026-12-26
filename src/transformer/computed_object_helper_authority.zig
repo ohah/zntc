@@ -1,6 +1,7 @@
 //! Birth-time authority for computed object own-data helper applications.
 //! This ledger never repairs identities or copies late reference coordinates.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const module = @import("../bundler/domain/graph/module.zig");
@@ -48,7 +49,7 @@ pub fn candidate(a: std.mem.Allocator, ast: *const ast_mod.Ast, root: NodeIndex)
 pub fn record(self: anytype, call: NodeIndex, callee: NodeIndex, args: [3]NodeIndex, capture: Capture) !void {
     if (self.computed_object_helper_source == null or !self.semantic_edit_enabled) return;
     const helper = self.runtime_helper_symbol_ids.get("__publicField") orelse
-        std.debug.panic("computed own-data helper has no birth identity", .{});
+        return giveUp(self, "computed own-data helper has no birth identity", .{});
     try self.computed_object_helper_applications.append(self.allocator, .{
         .source = self.computed_object_helper_source.?,
         .call = call,

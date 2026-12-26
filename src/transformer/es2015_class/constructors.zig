@@ -1,6 +1,7 @@
 //! Constructor function helpers for ES2015 class lowering.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const token_mod = @import("../../lexer/token.zig");
@@ -87,7 +88,7 @@ pub fn Constructors(comptime Transformer: type) type {
                     self.current_scope,
                 );
                 if (output_name.late) {
-                    const symbol_id = new_target_symbol orelse std.debug.panic("late class _newTarget binding has no SymbolId", .{});
+                    const symbol_id = new_target_symbol orelse return giveUp(self, "late class _newTarget binding has no SymbolId", .{});
                     es_helpers.markScopedLateSyntheticSymbol(
                         self,
                         symbol_id,
@@ -101,12 +102,12 @@ pub fn Constructors(comptime Transformer: type) type {
                 const this_declaration = try self.buildVarDecl("_this", .none, span);
                 try self.bindLexicalCapture(this_declaration, .this_value);
                 const this_symbol: ?@import("../../semantic/symbol.zig").SymbolId = if (self.semantic_edit_enabled)
-                    @fromBackingInt(self.capture_binding_ids.get((@as(u64, self.capture_frame) << 2) | @backingInt(@import("../transformer.zig").LexicalCaptureKind.this_value)) orelse @panic("derived constructor has no reserved this binding"))
+                    @fromBackingInt(self.capture_binding_ids.get((@as(u64, self.capture_frame) << 2) | @backingInt(@import("../transformer.zig").LexicalCaptureKind.this_value)) orelse return giveUp(self, "derived constructor has no reserved this binding", .{}))
                 else
                     null;
                 if (self.semantic_edit_enabled) {
                     if (self.semantic_editor.?.symbols.items[@backingInt(this_symbol.?)].scope_id != self.current_scope)
-                        @panic("derived this reservation lost its actual constructor scope");
+                        return giveUp(self, "derived this reservation lost its actual constructor scope", .{});
                     try @import("../native_constructor_timing.zig").registerPlacementOwner(self, self.current_scope);
                 }
                 self.active_derived_constructor_new_target = .{

@@ -18,6 +18,7 @@
 //! - esbuild: pkg/js_parser/js_parser_lower.go (lowerFunction)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const Node = ast_mod.Node;
@@ -116,24 +117,24 @@ pub fn ES2015Params(comptime Transformer: type) type {
             if (!self.semantic_edit_enabled) return .{ .span = name_span };
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             if (scope.isNone() or scope.toIndex() >= scopes.len or scopes[scope.toIndex()].kind != ScopeKind.function)
-                std.debug.panic("destructuring parameter temp requires an active function scope", .{});
+                return giveUp(self, "destructuring parameter temp requires an active function scope", .{});
             const id = if (kind == .variable_var)
                 try self.declareSyntheticTempInScope(binding, declaration_span, scope)
             else
                 try self.declareSyntheticInScope(binding, declaration_span, kind, scope);
-            const symbol_id = id orelse std.debug.panic("destructuring parameter temp has no creation SymbolId", .{});
+            const symbol_id = id orelse return giveUp(self, "destructuring parameter temp has no creation SymbolId", .{});
             if (kind == .parameter) es_helpers.markStandaloneLateSyntheticTemp(self, symbol_id, scope);
             const raw_id = @backingInt(symbol_id);
             const binding_id = self.getSymbolIdAt(binding) orelse
-                std.debug.panic("destructuring parameter temp binding missed its creation SymbolId", .{});
+                return giveUp(self, "destructuring parameter temp binding missed its creation SymbolId", .{});
             if (binding_id != raw_id)
-                std.debug.panic("destructuring parameter temp binding missed its creation SymbolId", .{});
-            const editor = if (self.semantic_editor) |*editor| editor else std.debug.panic("destructuring parameter temp was not registered in the semantic editor", .{});
+                return giveUp(self, "destructuring parameter temp binding missed its creation SymbolId", .{});
+            const editor = if (self.semantic_editor) |*editor| editor else return giveUp(self, "destructuring parameter temp was not registered in the semantic editor", .{});
             if (raw_id >= editor.symbols.items.len)
-                std.debug.panic("destructuring parameter temp SymbolId is outside the semantic editor", .{});
+                return giveUp(self, "destructuring parameter temp SymbolId is outside the semantic editor", .{});
             const symbol = editor.symbols.items[raw_id];
             if (symbol.scope_id != scope or symbol.kind != kind)
-                std.debug.panic("destructuring parameter temp SymbolId has the wrong owner", .{});
+                return giveUp(self, "destructuring parameter temp SymbolId has the wrong owner", .{});
             self.forgetSyntheticTempSymbolLookup(name_span, scope);
             return .{ .span = name_span, .symbol_id = symbol_id, .reference_scope = scope };
         }
@@ -193,7 +194,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                         // until its FDI value is emitted or explicitly retired.
                         self.semantic_editor.?.relocateSymbolAsPreservingAnchors(@fromBackingInt(@as(u32, @intCast(id))), self.current_scope, leaf) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => std.debug.panic("parameter pattern lost its exact storage/anchor handoff: {s}", .{@errorName(err)}),
+                            else => return giveUp(self, "parameter pattern lost its exact storage/anchor handoff: {s}", .{@errorName(err)}),
                         };
                     }
                 }
@@ -364,7 +365,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             // unbound name is refused where a direct eval could shadow it.
             const formals = self.ast.getNode(owner.params_node).data.list;
             const rest_owner = restArgumentsOwner(self, formals, owner) catch
-                @panic("constructor parameter producer has invalid actual function ownership");
+                return giveUp(self, "constructor parameter producer has invalid actual function ownership", .{});
             return lowerParamsImpl(self, params, span, true, rest_owner, null, null, owner);
         }
 
@@ -435,20 +436,20 @@ pub fn ES2015Params(comptime Transformer: type) type {
 
         pub fn lowerParamsPass2ForFunction(self: *Transformer, params: NodeList, span: Span, owner: RestArgumentsOwner) Transformer.Error!LowerResult {
             const native_owner = restArgumentsOwner(self, params, owner) catch
-                @panic("rest parameter producer has invalid actual function ownership");
+                return giveUp(self, "rest parameter producer has invalid actual function ownership", .{});
             const shape = try planNativeArgumentsShape(self, params, owner);
             const native_formal_scope = try plannedNativeFormalScope(self, params, owner, shape);
             const arity = if (shape == null) try planRetainedExpressionArity(self, params, owner) else null;
             var result = try lowerParamsImpl(self, params, span, true, native_owner, native_formal_scope, shape, owner);
             if (arity) |plan| {
-                if (result.new_params.len != params.len) @panic("retained arity changed input slot count");
+                if (result.new_params.len != params.len) return giveUp(self, "retained arity changed input slot count", .{});
                 for (plan.proof.nodes, 0..) |original, i| {
                     if (self.ast.readExtraNode(result.new_params.start, @intCast(i)) != original)
-                        @panic("retained arity changed native prefix");
+                        return giveUp(self, "retained arity changed native prefix", .{});
                 }
                 const raw = self.ast.readExtraNode(result.new_params.start, plan.cutoff);
                 if (@import("native_constructor_timing.zig").simpleFormalBinding(self, raw) == null)
-                    @panic("retained arity requires an existing simple raw slot");
+                    return giveUp(self, "retained arity requires an existing simple raw slot", .{});
                 const old = self.ast.getNode(raw);
                 const empty = try es_helpers.makeVoidZero(self, span);
                 const replacement = if (old.tag == .formal_parameter) formal: {
@@ -465,7 +466,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 } else try self.ast.addNode(.{ .tag = .assignment_pattern, .span = old.span, .data = .{ .binary = .{ .left = raw, .right = empty, .flags = 0 } } });
                 self.ast.extra_data.items[result.new_params.start + plan.cutoff] = @backingInt(replacement);
                 if (!try ast_walk.parameterListHasExpressions(self.allocator, self.ast, result.new_params))
-                    @panic("retained arity lost its native expression environment");
+                    return giveUp(self, "retained arity lost its native expression environment", .{});
                 result.retained_prefix = plan.proof;
             }
             return result;
@@ -520,15 +521,15 @@ pub fn ES2015Params(comptime Transformer: type) type {
 
         pub fn lowerParamsPass2ForNativeArrow(self: *Transformer, params: NodeList, span: Span, owner: RestArgumentsOwner) Transformer.Error!LowerResult {
             const plan = planNativeArrowFormals(self, params, owner) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidNativeArrowParameterOwner => @panic("native arrow parameter producer lost its actual owner"),
+                error.OutOfMemory, error.LoweringFailed => |known| return known,
+                error.InvalidNativeArrowParameterOwner => return giveUp(self, "native arrow parameter producer lost its actual owner", .{}),
             };
             // A native arrow inherits arguments; do not create an ordinary
             // engine or route it through ordinary-function argument shaping.
             const statements = @import("native_arrow_statement_publication.zig");
             const prefix_rows = if (plan != null and self.native_arrow_statement_batch != null) statements.capturePrefix(self, plan.?) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => @panic("native arrow prefix has invalid creation rows"),
+                else => return giveUp(self, "native arrow prefix has invalid creation rows", .{}),
             } else null;
             errdefer if (prefix_rows) |rows| self.allocator.free(rows);
             var result = try lowerParamsImpl(self, params, span, true, null, if (plan) |value| value.prefix.parameter_scope else null, null, null);
@@ -536,7 +537,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             result.native_arrow_formals = plan;
             if (prefix_rows) |rows| result.native_arrow_statements = statements.capture(self, plan.?, result.new_params, rows) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => @panic("native arrow statements lost their creation identity"),
+                else => return giveUp(self, "native arrow statements lost their creation identity", .{}),
             };
             return result;
         }
@@ -686,7 +687,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             if (!prefix_has_expressions or d < first) return null;
             const parameter = self.outputOwnedScope(owner.params_node) orelse return null;
             if (parameter == owner.body_scope or parameter.toIndex() >= scopes.len or scopes[parameter.toIndex()].kind != .function or scopes[owner.body_scope.toIndex()].parent != parameter)
-                @panic("retained arity lost its actual split parameter environment");
+                return giveUp(self, "retained arity lost its actual split parameter environment", .{});
             var proof = try snapshotRetainedPrefix(self, params, owner, @intCast(first));
             proof.has_expressions = true;
             return .{ .cutoff = d, .proof = proof };
@@ -702,7 +703,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 var walker = try ast_walk.bindingIdentifiers(self.allocator, self.ast, node.*, .{});
                 defer walker.deinit();
                 while (try walker.next()) |binding| {
-                    const id = self.getSymbolIdAt(binding) orelse @panic("retained native prefix binding has no exact SID");
+                    const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "retained native prefix binding has no exact SID", .{});
                     const symbol = symbols[id];
                     try bindings.append(self.allocator, .{ .node = binding, .symbol = id, .scope = symbol.scope_id, .kind = symbol.kind, .flags = symbol.decl_flags });
                 }
@@ -756,17 +757,17 @@ pub fn ES2015Params(comptime Transformer: type) type {
             };
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             if (owner.body_scope.isNone() or owner.body_scope.toIndex() >= scopes.len or scopes[owner.body_scope.toIndex()].kind != .function)
-                @panic("native argument shape has no ordinary body scope");
+                return giveUp(self, "native argument shape has no ordinary body scope", .{});
             const observes_mapping = ordinary and !scopes[owner.body_scope.toIndex()].is_strict;
             const expressions = try ast_walk.parameterListHasExpressions(self.allocator, self.ast, params);
             const old_scope = self.outputOwnedScope(owner.params_node);
             if (expressions) {
-                const parameter_scope = old_scope orelse @panic("native argument shape lost its split parameter environment");
+                const parameter_scope = old_scope orelse return giveUp(self, "native argument shape lost its split parameter environment", .{});
                 if (parameter_scope.isNone() or parameter_scope == owner.body_scope or parameter_scope.toIndex() >= scopes.len or
                     scopes[parameter_scope.toIndex()].kind != .function or scopes[owner.body_scope.toIndex()].parent != parameter_scope)
-                    @panic("native argument shape has an invalid parameter/body scope pair");
+                    return giveUp(self, "native argument shape has an invalid parameter/body scope pair", .{});
             } else if (old_scope) |scope| {
-                if (scope != owner.body_scope) @panic("expression-free native parameters unexpectedly have a split environment");
+                if (scope != owner.body_scope) return giveUp(self, "expression-free native parameters unexpectedly have a split environment", .{});
             }
             var cutoff = params.len;
             for (0..params.len) |offset| {
@@ -790,16 +791,16 @@ pub fn ES2015Params(comptime Transformer: type) type {
                     const pattern = self.ast.nodes.items[raw];
                     if (pattern.tag != .object_pattern) continue;
                     const binding = self.ast.nodeListSplitRest(pattern.data.list).rest_operand orelse continue;
-                    if (self.ast.getNode(binding).tag != .binding_identifier) @panic("object rest tail has no exact source binding");
-                    const id = self.getSymbolIdAt(binding) orelse @panic("object rest tail has no source identity");
+                    if (self.ast.getNode(binding).tag != .binding_identifier) return giveUp(self, "object rest tail has no exact source binding", .{});
+                    const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "object rest tail has no source identity", .{});
                     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
                     const expected_scope = if (expressions) old_scope.? else owner.body_scope;
-                    if (symbols[id].kind != .parameter or symbols[id].scope_id != expected_scope) @panic("native tail cannot reuse another parameter environment");
+                    if (symbols[id].kind != .parameter or symbols[id].scope_id != expected_scope) return giveUp(self, "native tail cannot reuse another parameter environment", .{});
                     source_tail = binding;
                     source_tail_id = id;
                     break :find_rest;
                 }
-                if (source_tail_id == null) @panic("expression-free object rest has no native tail carrier");
+                if (source_tail_id == null) return giveUp(self, "expression-free object rest has no native tail carrier", .{});
             }
             return .{ .owner = owner, .has_expressions = expressions, .first_default = cutoff, .retained_prefix_len = retained_prefix_len, .prefix_proof = if (retained_prefix_len > 0) try snapshotRetainedPrefix(self, params, owner, retained_prefix_len) else null, .source_tail_binding = source_tail, .source_tail_id = source_tail_id };
         }
@@ -811,23 +812,23 @@ pub fn ES2015Params(comptime Transformer: type) type {
             if (!(try retainsNativeNonSimpleSyntax(self, params)) and !(if (shape) |plan| plan.has_expressions else false)) return null;
             if (owner.ast_owner != self.ast or owner.function_node.isNone() or owner.params_node.isNone() or
                 self.outputOwnedScope(owner.function_node) != owner.body_scope)
-                @panic("native formal planner has no exact ordinary function owner");
+                return giveUp(self, "native formal planner has no exact ordinary function owner", .{});
             const function = self.ast.getNode(owner.function_node);
             switch (function.tag) {
                 .function, .function_expression, .function_declaration, .method_definition => {},
-                else => @panic("native formal planner requires an ordinary function"),
+                else => return giveUp(self, "native formal planner requires an ordinary function", .{}),
             }
             const formals = self.ast.getNode(owner.params_node);
             if (self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.params) != owner.params_node or
                 formals.tag != .formal_parameters or formals.data.list.start != params.start or formals.data.list.len != params.len)
-                @panic("native formal planner lost its actual parameter edge");
+                return giveUp(self, "native formal planner lost its actual parameter edge", .{});
             // Rest-only lists have no separate source parameter environment.
             // This API only transfers an existing, exact split carrier.
             const scope = self.outputOwnedScope(owner.params_node) orelse return null;
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             if (scope.isNone() or owner.body_scope.isNone() or scope.toIndex() >= scopes.len or owner.body_scope.toIndex() >= scopes.len or
                 scopes[scope.toIndex()].kind != .function or scopes[owner.body_scope.toIndex()].kind != .function or scopes[owner.body_scope.toIndex()].parent != scope)
-                @panic("native formal planner has no exact parameter/body scope pair");
+                return giveUp(self, "native formal planner has no exact parameter/body scope pair", .{});
             return scope;
         }
 
@@ -899,7 +900,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                     self.current_scope,
                 ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => @panic("lowered arguments read lost its exact source parameter engine"),
+                    else => return giveUp(self, "lowered arguments read lost its exact source parameter engine", .{}),
                 };
             }
             return reference;
@@ -912,11 +913,11 @@ pub fn ES2015Params(comptime Transformer: type) type {
             // an identifier-reference payload. Publish a real output binding,
             // never infer its identity from the spelling or source position.
             if (node.tag != .identifier_reference and node.tag != .assignment_target_identifier)
-                @panic("lowered arity requires an actual simple input slot");
-            const id = self.getSymbolIdAt(formal) orelse @panic("lowered arrow input has no source identity");
+                return giveUp(self, "lowered arity requires an actual simple input slot", .{});
+            const id = self.getSymbolIdAt(formal) orelse return giveUp(self, "lowered arrow input has no source identity", .{});
             const symbol = self.semantic_editor.?.symbols.items[id];
             if (symbol.kind != .parameter or !symbol.decl_flags.is_parameter)
-                @panic("lowered arrow input is not an actual parameter");
+                return giveUp(self, "lowered arrow input is not an actual parameter", .{});
             const name = if (symbol.synthetic_name.len != 0) try self.ast.addString(symbol.synthetic_name) else node.data.string_ref;
             const binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, name);
             try self.setGeneratedSymbolId(binding, id);
@@ -969,14 +970,14 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 break :capture function.tag == .function_expression and !self.ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.name).isNone();
             } else false;
             const unlinked_engine = if (self.unlinked_parameter_bindings != null and function_owner != null)
-                unlinkedArgumentsOwner(self, params, function_owner.?) catch @panic("unlinked parameter lost its native arguments handoff")
+                unlinkedArgumentsOwner(self, params, function_owner.?) catch return giveUp(self, "unlinked parameter lost its native arguments handoff", .{})
             else
                 null;
             var argument_shadow: ?NativeArgumentShadow = null;
             if (argument_shape) |shape| if (shape.has_expressions and shape.first_default == params.len) {
-                if (shape.owner.ast_owner != self.ast or shape.owner.body_scope != self.current_scope or self.outputOwnedScope(shape.owner.function_node) != self.current_scope) @panic("native parameter shadow lost its actual source owner");
-                var plan: NativeArgumentShadow = .{ .ast_owner = self.ast, .function_owner = shape.owner.function_node, .body_scope = self.current_scope, .scope = self.current_scope, .source_symbol = shape.source_tail_id orelse @panic("native parameter shadow has no source rest cell") };
-                const body = self.ast.functionBodyBlock(self.ast.getNode(shape.owner.function_node)) orelse @panic("native parameter shadow has no actual source body");
+                if (shape.owner.ast_owner != self.ast or shape.owner.body_scope != self.current_scope or self.outputOwnedScope(shape.owner.function_node) != self.current_scope) return giveUp(self, "native parameter shadow lost its actual source owner", .{});
+                var plan: NativeArgumentShadow = .{ .ast_owner = self.ast, .function_owner = shape.owner.function_node, .body_scope = self.current_scope, .scope = self.current_scope, .source_symbol = shape.source_tail_id orelse return giveUp(self, "native parameter shadow has no source rest cell", .{}) };
+                const body = self.ast.functionBodyBlock(self.ast.getNode(shape.owner.function_node)) orelse return giveUp(self, "native parameter shadow has no actual source body", .{});
                 const needs_body_wrapper = !self.options.unsupported.arrow and try @import("parameter_environment.zig").functionBodyHasDynamicLookup(self, self.current_scope, body);
                 if (!self.options.unsupported.block_scoping and needs_body_wrapper) {
                     plan.block = try self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });
@@ -988,7 +989,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                     completed_frame.subtree_has_with = source.subtree_has_with;
                     editor.scope_history.recordOwnedFrame(self.allocator, self.ast, editor.scopes.items, &editor.scope_owner_map, plan.scope, completed_frame, .{}) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => @panic("native parameter shadow lost its actual frame owner"),
+                        else => return giveUp(self, "native parameter shadow lost its actual frame owner", .{}),
                     };
                     editor.scopes.items[plan.scope.toIndex()] = completed_frame;
                 }
@@ -1245,16 +1246,16 @@ pub fn ES2015Params(comptime Transformer: type) type {
 
             if (argument_shape) |shape| {
                 if (self.scratch.items.len - param_scratch_top != params.len)
-                    @panic("native argument shape changed its one-to-one input slots");
+                    return giveUp(self, "native argument shape changed its one-to-one input slots", .{});
                 if (shape.retained_prefix_len > params.len or shape.first_default < shape.retained_prefix_len)
-                    @panic("native argument shape moved its native prefix boundary");
+                    return giveUp(self, "native argument shape moved its native prefix boundary", .{});
                 for (self.scratch.items[param_scratch_top..], 0..) |formal, offset| {
                     if (offset < shape.retained_prefix_len) {
                         if (formal != self.ast.readExtraNode(params.start, @intCast(offset)) or
                             try ast_walk.parameterHasExpressions(self.allocator, self.ast, formal))
-                            @panic("native argument shape changed its actual expression-free prefix");
+                            return giveUp(self, "native argument shape changed its actual expression-free prefix", .{});
                     } else if (@import("native_constructor_timing.zig").simpleFormalBinding(self, formal) == null)
-                        @panic("native argument shape expected simple lowered slots");
+                        return giveUp(self, "native argument shape expected simple lowered slots", .{});
                 }
                 if (shape.has_expressions and shape.first_default < params.len) {
                     const slot = param_scratch_top + shape.first_default;
@@ -1276,24 +1277,24 @@ pub fn ES2015Params(comptime Transformer: type) type {
                     }
                 } else {
                     const binding = if (!shape.has_expressions) source_binding: {
-                        const id = shape.source_tail_id orelse @panic("native rest tail lost its source cell");
-                        if (shape.source_tail_binding.isNone() or self.getSymbolIdAt(shape.source_tail_binding) != @as(?u32, id)) @panic("native rest tail changed its exact source binding");
+                        const id = shape.source_tail_id orelse return giveUp(self, "native rest tail lost its source cell", .{});
+                        if (shape.source_tail_binding.isNone() or self.getSymbolIdAt(shape.source_tail_binding) != @as(?u32, id)) return giveUp(self, "native rest tail changed its exact source binding", .{});
                         const editor = if (self.semantic_editor) |*value| value else unreachable;
                         const symbol = editor.symbols.items[id];
-                        if (symbol.scope_id != self.current_scope or symbol.kind != .parameter) @panic("native rest tail changed its shared storage owner");
+                        if (symbol.scope_id != self.current_scope or symbol.kind != .parameter) return giveUp(self, "native rest tail changed its shared storage owner", .{});
                         const name = if (symbol.synthetic_name.len > 0) symbol.synthetic_name else self.ast.getText(symbol.name);
                         const output = try es_helpers.makeExactSyntheticBindingFromSpan(self, try self.ast.addString(name));
-                        editor.attachVarRedeclaration(output, @fromBackingInt(id), self.current_scope) catch @panic("native rest formal cannot claim its source cell");
+                        editor.attachVarRedeclaration(output, @fromBackingInt(id), self.current_scope) catch return giveUp(self, "native rest formal cannot claim its source cell", .{});
                         try self.setGeneratedSymbolId(output, id);
                         break :source_binding output;
                     } else new_binding: {
                         const plan = &argument_shadow.?;
                         const editor = if (self.semantic_editor) |*value| value else unreachable;
                         const source = editor.symbols.items[plan.source_symbol];
-                        if (source.kind != .parameter or source.scope_id != self.current_scope) @panic("native parameter shadow lost its moved source cell");
+                        if (source.kind != .parameter or source.scope_id != self.current_scope) return giveUp(self, "native parameter shadow lost its moved source cell", .{});
                         const name = if (source.synthetic_name.len > 0) source.synthetic_name else self.ast.getText(source.name);
                         const output = try es_helpers.makeExactSyntheticBindingFromSpan(self, try self.ast.addString(name));
-                        const id = (try self.declareSyntheticInScope(output, span, .parameter, native_formal_scope orelse @panic("native parameter shadow has no real parameter environment"))) orelse unreachable;
+                        const id = (try self.declareSyntheticInScope(output, span, .parameter, native_formal_scope orelse return giveUp(self, "native parameter shadow has no real parameter environment", .{}))) orelse unreachable;
                         plan.native_symbol = @intCast(@backingInt(id));
                         break :new_binding output;
                     };
@@ -1307,7 +1308,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
             if (arity_cutoff) |cutoff| {
                 const slots = try self.allocator.dupe(NodeIndex, self.scratch.items[param_scratch_top..]);
                 defer self.allocator.free(slots);
-                if (slots.len < cutoff) @panic("lowered arity lost its actual input prefix");
+                if (slots.len < cutoff) return giveUp(self, "lowered arity lost its actual input prefix", .{});
                 var snapshots: std.ArrayList(NodeIndex) = .empty;
                 defer snapshots.deinit(self.allocator);
                 for (slots[cutoff..], cutoff..) |formal, index| {
@@ -1333,7 +1334,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                         .c = try es_helpers.makeVoidZero(self, span),
                     } } });
                     if (self.semantic_edit_enabled) {
-                        const id = self.getSymbolIdAt(binding) orelse @panic("lowered arity slot lost its creation identity");
+                        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "lowered arity slot lost its creation identity", .{});
                         const output_name = self.semantic_editor.?.symbols.items[id].synthetic_name;
                         if (output_name.len != 0 and !std.mem.eql(u8, output_name, self.ast.getText(self.ast.getNode(binding).data.string_ref))) {
                             // The argument-engine producer may have separated
@@ -1345,17 +1346,17 @@ pub fn ES2015Params(comptime Transformer: type) type {
                         }
                         const worklet_move = @import("worklet_class_clone.zig").prepareArityParameterStorageMove(self, owner.function_node, owner.params_node, binding, @fromBackingInt(id), self.current_scope) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => @panic("lowered arity lost its exact worklet parameter origin"),
+                            else => return giveUp(self, "lowered arity lost its exact worklet parameter origin", .{}),
                         };
                         defer if (worklet_move) |move| self.allocator.free(move.origins);
                         self.semantic_editor.?.relocateSymbolAsPreservingAnchors(@fromBackingInt(id), self.current_scope, binding) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => @panic("lowered arity slot cannot enter its actual body storage"),
+                            else => return giveUp(self, "lowered arity slot cannot enter its actual body storage", .{}),
                         };
                         self.semantic_editor.?.symbols.items[id].kind = .variable_var;
                         self.semantic_editor.?.symbols.items[id].decl_flags = SymbolKind.variable_var.declFlags();
                         if (worklet_move) |move| @import("worklet_class_clone.zig").completeArityParameterStorageMove(self, move) catch
-                            @panic("lowered arity cannot publish its worklet parameter storage");
+                            return giveUp(self, "lowered arity cannot publish its worklet parameter storage", .{});
                     }
                     const snapshot = try es_helpers.makeDeclarator(self, binding, input, span);
                     try snapshots.append(self.allocator, try es_helpers.makeVarDeclaration(self, &.{snapshot}, .@"var", span));
@@ -1377,10 +1378,10 @@ pub fn ES2015Params(comptime Transformer: type) type {
 
             if (argument_shape) |shape| {
                 if (try ast_walk.parameterListHasExpressions(self.allocator, self.ast, new_params) != shape.has_expressions)
-                    @panic("native argument shape changed its actual parameter expressions");
+                    return giveUp(self, "native argument shape changed its actual parameter expressions", .{});
             }
             if (argument_shadow) |plan| {
-                if (plan.native_symbol == null) @panic("native parameter shadow has no actual formal binding");
+                if (plan.native_symbol == null) return giveUp(self, "native parameter shadow has no actual formal binding", .{});
                 argument_shadow.?.source_declaration = try finalizeArgumentShadow(self, plan, &body_stmts, span);
             }
             return .{
@@ -1404,7 +1405,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
         fn finalizeArgumentShadow(self: *Transformer, plan: NativeArgumentShadow, statements: *std.ArrayList(NodeIndex), span: Span) Transformer.Error!NodeIndex {
             const editor = &self.semantic_editor.?;
             const source_id: @import("../semantic/symbol.zig").SymbolId = @fromBackingInt(plan.source_symbol);
-            if (editor.symbols.items[plan.source_symbol].scope_id != plan.body_scope) @panic("native shadow cell left its planned body storage");
+            if (editor.symbols.items[plan.source_symbol].scope_id != plan.body_scope) return giveUp(self, "native shadow cell left its planned body storage", .{});
             if (plan.block.isNone()) {
                 // This mixed target already lowers lexical TDZ. Keep its old
                 // undefined entry value rather than exposing ignored extra N.
@@ -1415,8 +1416,8 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 try statements.insert(self.allocator, 0, reset);
                 return reset;
             }
-            if (self.outputOwnedScope(plan.block) != plan.scope or editor.scopes.items[plan.scope.toIndex()].parent != plan.body_scope) @panic("native shadow cell has no actual lexical block");
-            editor.relocateSymbol(source_id, plan.scope) catch @panic("native shadow cell cannot enter its lexical owner");
+            if (self.outputOwnedScope(plan.block) != plan.scope or editor.scopes.items[plan.scope.toIndex()].parent != plan.body_scope) return giveUp(self, "native shadow cell has no actual lexical block", .{});
+            editor.relocateSymbol(source_id, plan.scope) catch return giveUp(self, "native shadow cell cannot enter its lexical owner", .{});
             editor.symbols.items[plan.source_symbol].kind = .variable_let;
             editor.symbols.items[plan.source_symbol].decl_flags = SymbolKind.variable_let.declFlags();
             var output: std.ArrayList(NodeIndex) = .empty;
@@ -1448,7 +1449,7 @@ pub fn ES2015Params(comptime Transformer: type) type {
                 }
                 if (!has_source) try output.append(self.allocator, statement);
             }
-            if (declarations != 1) @panic("native shadow cell must initialize at its one actual source binding point");
+            if (declarations != 1) return giveUp(self, "native shadow cell must initialize at its one actual source binding point", .{});
             statements.deinit(self.allocator);
             statements.* = output;
             for (statements.items) |statement| {

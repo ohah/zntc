@@ -4,6 +4,7 @@
 //! Its local specifier and generated css-prop references share a helper SymbolId.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Span = @import("../lexer/token.zig").Span;
@@ -51,7 +52,7 @@ pub fn appendStyledComponentsImport(
     if (symbol_id) |id| {
         try self.bindRuntimeHelperImportById(local, local_name, id, anchor);
     } else if (self.semantic_edit_enabled) {
-        std.debug.panic("styled-components css-prop import is missing its reserved helper SymbolId", .{});
+        return giveUp(self, "styled-components css-prop import is missing its reserved helper SymbolId", .{});
     } else {
         try self.bindRuntimeHelperImport(local, local_name, anchor);
     }

@@ -8,7 +8,7 @@ const NodeIndex = ast_mod.NodeIndex;
 
 pub const Set = std.AutoHashMapUnmanaged(u32, void);
 
-pub fn collect(self: anytype) std.mem.Allocator.Error!void {
+pub fn collect(self: anytype) @import("failure.zig").Error!void {
     if (!self.options.unsupported.class) return;
     for (self.ast.nodes.items[0..self.parser_node_count], 0..) |node, raw| {
         if (node.tag != .class_declaration and node.tag != .class_expression) continue;

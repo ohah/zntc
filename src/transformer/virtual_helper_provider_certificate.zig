@@ -535,7 +535,7 @@ fn validate(self: anytype, source: Source, view: View, root: NodeIndex) Error!vo
     }
 }
 
-pub fn beforeBinder(self: anytype, root: NodeIndex) std.mem.Allocator.Error!void {
+pub fn beforeBinder(self: anytype, root: NodeIndex) @import("failure.zig").Error!void {
     const source = self.virtual_provider_source orelse return;
     self.virtual_provider_before_binder_root = .none;
     // A container-only transform need not create an Editor before the output

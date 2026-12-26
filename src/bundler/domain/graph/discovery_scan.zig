@@ -150,7 +150,7 @@ pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
                     // this.emitFile (PR5): resolveId hook 에 EmitStore 전달.
                     var hook_ctx: plugin_mod.HookContext = .{ .resolve_cache = @ptrCast(self.resolve_cache), .emit_store = self.emit_store };
                     const resolve_result = runner.runResolveId(record.specifier, module_path, self.allocator, &hook_ctx) catch |err| switch (err) {
-                        error.PluginFailed => {
+                        error.PluginFailed, error.LoweringFailed => {
                             self.addPluginFailureDiag(hook_ctx.failure, module_path, record.span, .resolve);
                             results[rec_i] = .{ .is_error = true, .skipped = !should_link };
                             continue;

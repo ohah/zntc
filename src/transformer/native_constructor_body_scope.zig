@@ -2,18 +2,19 @@
 //! The caller must materialize function-declaration cells before moving their
 //! statements into the try body; this module does not change their FDI policy.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const edit = @import("transformer/semantic_edit.zig");
 
 fn moveBinding(self: anytype, binding: ast.NodeIndex, source: ScopeId, target: ScopeId) !void {
     if (binding.isNone()) return;
-    const id = self.getSymbolIdAt(binding) orelse @panic("constructor lexical binding has no source identity");
+    const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "constructor lexical binding has no source identity", .{});
     const editor = &self.semantic_editor.?;
     if (editor.symbols.items[id].scope_id != source) return;
     editor.relocateSymbol(@fromBackingInt(@intCast(id)), target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("constructor lexical storage handoff failed: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "constructor lexical storage handoff failed: {s}", .{@errorName(err)}),
     };
 }
 
@@ -23,12 +24,12 @@ fn moveBinding(self: anytype, binding: ast.NodeIndex, source: ScopeId, target: S
 pub fn prepare(self: anytype, body: ast.NodeIndex, constructor_scope: ScopeId) !ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     if (body.isNone() or self.ast.getNode(body).tag != .block_statement)
-        @panic("constructor body scope requires its actual block");
+        return giveUp(self, "constructor body scope requires its actual block", .{});
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     if (constructor_scope.isNone() or constructor_scope.toIndex() >= scopes.len or scopes[constructor_scope.toIndex()].kind != .function)
-        @panic("constructor body scope has no actual function owner");
+        return giveUp(self, "constructor body scope has no actual function owner", .{});
     if (self.outputOwnedScope(body)) |existing| {
-        if (existing != constructor_scope) @panic("constructor body already has a distinct scope owner");
+        if (existing != constructor_scope) return giveUp(self, "constructor body already has a distinct scope owner", .{});
     }
     const scope = try self.addGeneratedScope(constructor_scope, body, .block);
     var stack: std.ArrayList(ast.NodeIndex) = .empty;

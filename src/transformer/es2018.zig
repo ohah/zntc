@@ -53,7 +53,7 @@ pub fn ES2018(comptime Transformer: type) type {
                         self.ast.readExtra(member.data.extra, @import("../parser/ast.zig").MethodExtra.flags) &
                             (@import("../parser/ast.zig").MethodFlags.is_getter | @import("../parser/ast.zig").MethodFlags.is_setter) != 0)
                     {
-                        origins = builtin.AccessorOrigins.init(self, source_object) catch |err| return builtin.productionFailure(err);
+                        origins = builtin.AccessorOrigins.init(self, source_object) catch |err| return builtin.productionFailure(self, err);
                         break;
                     }
                 }
@@ -85,7 +85,7 @@ pub fn ES2018(comptime Transformer: type) type {
                             (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0;
                     const new_child = try @import("es2015_object_methods.zig").ES2015ObjectMethods(Transformer).lowerObjectMember(self, @fromBackingInt(@intCast(raw_idx)));
                     if (origins) |*batch| {
-                        if (is_accessor and !new_child.isNone()) batch.record(self, source_member, new_child) catch |err| return builtin.productionFailure(err);
+                        if (is_accessor and !new_child.isNone()) batch.record(self, source_member, new_child) catch |err| return builtin.productionFailure(self, err);
                     }
                     if (!new_child.isNone()) {
                         try self.scratch.append(self.allocator, new_child);

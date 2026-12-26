@@ -1,5 +1,6 @@
 //! Capture storage born at the actual retained-field arrow creation site.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const helpers = @import("es_helpers.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -78,7 +79,7 @@ fn prepareOwnedArrow(self: anytype, source_owner: ast.NodeIndex, span: @import("
         return null;
     }
     const arrow_scope = if (self.semantic_edit_enabled)
-        self.outputOwnedScope(source_owner) orelse @panic("retained field arrow has no exact source scope")
+        self.outputOwnedScope(source_owner) orelse return giveUp(self, "retained field arrow has no exact source scope", .{})
     else
         self.current_scope;
     const source = self.ast.getNode(source_owner);
@@ -111,7 +112,7 @@ fn prepareOwnedArrow(self: anytype, source_owner: ast.NodeIndex, span: @import("
         .owner_scope = scope,
     };
     if (name_output) |selected| if (selected.late) helpers.markStandaloneLateSyntheticTemp(self, name_capture.?.symbol_id.?, scope);
-    if (output.late) helpers.markScopedLateSyntheticSymbol(self, symbol orelse @panic("field capture has no SID"), arrow_scope, .this_capture_binding, "_this");
+    if (output.late) helpers.markScopedLateSyntheticSymbol(self, symbol orelse return giveUp(self, "field capture has no SID", .{}), arrow_scope, .this_capture_binding, "_this");
     return .{ .name_cell = name_cell, .name_capture = name_capture, .callsite_scope = parent, .has_super = has_super, .home_symbol = self.current_class_self_symbol_id, .static_home = self.retained_field_initializer_static, .source_owner = source_owner, .source_this = nodes, .wrapper = wrapper, .extra = extra, .capture = .{ .span = self.ast.getNode(binding).data.string_ref, .symbol_id = symbol, .owner_scope = scope } };
 }
 

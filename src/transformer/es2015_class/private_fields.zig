@@ -1,6 +1,7 @@
 //! Private field/accessor lowering for ES2015 class transforms.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -58,7 +59,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
                     self.current_scope;
                 const symbol_id = if (self.semantic_edit_enabled) blk: {
                     break :blk (try self.declareSyntheticInScope(binding, span, .parameter, scope)) orelse
-                        @panic("private-in isolated receiver has no exact SymbolId");
+                        return giveUp(self, "private-in isolated receiver has no exact SymbolId", .{});
                 } else null;
                 return .{ .function = function, .scope = scope, .symbol_id = symbol_id, .name = name };
             }
@@ -407,7 +408,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
                     try self.scratch.append(self.allocator, function_values[i]);
                 } else if (pm.class_name == null) {
                     const post_class = post_class_out orelse
-                        std.debug.panic("captured instance private method has no post-class emission list", .{});
+                        return giveUp(self, "captured instance private method has no post-class emission list", .{});
                     const assignment = try es_helpers.buildCapturedFunctionAssignment(
                         self,
                         pm.func_name,
@@ -428,18 +429,18 @@ pub fn PrivateFields(comptime Transformer: type) type {
         pub fn trackPrivateMethodSymbols(self: *Transformer, root: NodeIndex, pms: []const Transformer.PrivateMethodMapping, pfs: []const Transformer.PrivateFieldMapping, root_scope: ScopeId) Transformer.Error!void {
             if (!self.semantic_edit_enabled or (pms.len == 0 and pfs.len == 0)) return;
             if (self.pending_exact_symbol_refs.items.len != 0)
-                std.debug.panic("private producer returned a deferred exact reference", .{});
+                return giveUp(self, "private producer returned a deferred exact reference", .{});
             const editor = &self.semantic_editor.?;
             var ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer ids.deinit(self.allocator);
             for (pms) |pm| {
-                const weakset = pm.weakset_symbol_id orelse std.debug.panic("private method has no direct WeakSet SymbolId", .{});
-                const function = pm.func_symbol_id orelse std.debug.panic("private method has no direct function SymbolId", .{});
+                const weakset = pm.weakset_symbol_id orelse return giveUp(self, "private method has no direct WeakSet SymbolId", .{});
+                const function = pm.func_symbol_id orelse return giveUp(self, "private method has no direct function SymbolId", .{});
                 try ids.put(self.allocator, weakset, {});
                 try ids.put(self.allocator, function, {});
                 if (pm.func_outer_symbol_id) |outer| try ids.put(self.allocator, outer, {});
             }
-            for (pfs) |pf| try ids.put(self.allocator, pf.symbol_id orelse std.debug.panic("private field has no direct SymbolId", .{}), {});
+            for (pfs) |pf| try ids.put(self.allocator, pf.symbol_id orelse return giveUp(self, "private field has no direct SymbolId", .{}), {});
             const Work = struct { node: NodeIndex, scope: ScopeId };
             var stack: std.ArrayList(Work) = .empty;
             defer stack.deinit(self.allocator);
@@ -458,12 +459,12 @@ pub fn PrivateFields(comptime Transformer: type) type {
                         if (ids.contains(id)) {
                             const reference = (editor.referenceForNode(work.node) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
-                                else => std.debug.panic("private reference lookup failed: {s}", .{@errorName(err)}),
-                            }) orelse std.debug.panic("private reference was not created by its producer", .{});
+                                else => return giveUp(self, "private reference lookup failed: {s}", .{@errorName(err)}),
+                            }) orelse return giveUp(self, "private reference was not created by its producer", .{});
                             if (@backingInt(reference.symbol_id) != id or reference.scope_id != scope)
-                                std.debug.panic("private reference node={d} actual={d}@{d} expected={d}@{d}", .{ raw, @backingInt(reference.symbol_id), @backingInt(reference.scope_id), id, @backingInt(scope) });
+                                return giveUp(self, "private reference node={d} actual={d}@{d} expected={d}@{d}", .{ raw, @backingInt(reference.symbol_id), @backingInt(reference.scope_id), id, @backingInt(scope) });
                             if (reference.flags.read != (node.tag == .identifier_reference) or reference.flags.write != (node.tag == .assignment_target_identifier))
-                                std.debug.panic("private reference disagrees with its producer access flags", .{});
+                                return giveUp(self, "private reference disagrees with its producer access flags", .{});
                         }
                     }
                 }
@@ -659,7 +660,7 @@ pub fn PrivateFields(comptime Transformer: type) type {
         fn buildWeakMapCall(self: *Transformer, mapping: Transformer.PrivateFieldMapping, method: []const u8, obj_idx: NodeIndex, extra_arg_indices: []const NodeIndex, span: Span) Transformer.Error!NodeIndex {
             const wm_ref = try es_helpers.makePrivateExactSyntheticRef(self, mapping.var_name, mapping.symbol_id);
             if (self.semantic_edit_enabled and !self.isClassLowered()) {
-                const id = mapping.symbol_id orelse @panic("private collection reference lost its producer SID");
+                const id = mapping.symbol_id orelse return giveUp(self, "private collection reference lost its producer SID", .{});
                 try @import("../native_constructor_guard.zig").recordReference(self, wm_ref, @fromBackingInt(id), .{ .read = true });
             }
             return buildWeakCollectionCall(self, wm_ref, method, obj_idx, extra_arg_indices, span);

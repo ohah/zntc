@@ -10,6 +10,7 @@
 //!                      https://github.com/tc39/proposal-logical-assignment
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -59,7 +60,7 @@ pub fn ES2021(comptime Transformer: type) type {
                 std.debug.assert(captured_assign.tag == .assignment_expression);
                 if (captured.symbol_id == null) {
                     const producer_id = captured.temp_producer_id orelse
-                        std.debug.panic("ES2021 captured temp has no allocator producer identity", .{});
+                        return giveUp(self, "ES2021 captured temp has no allocator producer identity", .{});
                     try self.trackCapturedTempReference(
                         producer_id,
                         captured.span,
@@ -73,7 +74,7 @@ pub fn ES2021(comptime Transformer: type) type {
                     try self.addSyntheticRefInScope(captured_value, symbol_id, captured.reference_scope, .{ .read = true });
                 } else {
                     const producer_id = captured.temp_producer_id orelse
-                        std.debug.panic("ES2021 captured temp has no allocator producer identity", .{});
+                        return giveUp(self, "ES2021 captured temp has no allocator producer identity", .{});
                     try self.trackCapturedTempReference(
                         producer_id,
                         captured.span,

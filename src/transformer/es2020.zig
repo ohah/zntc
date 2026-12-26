@@ -15,6 +15,7 @@
 //! - oxc: crates/oxc_transformer/src/es2020/
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -64,10 +65,10 @@ pub fn ES2020(comptime Transformer: type) type {
                 declaration_span,
                 scopes.reservation_scope,
             ) orelse
-                std.debug.panic("known-scope ES2020 temp identity reservation returned no SymbolId", .{});
+                return giveUp(self, "known-scope ES2020 temp identity reservation returned no SymbolId", .{});
             const slot = try self.temp_symbol_ids_by_counter.getOrPut(self.allocator, counter_index);
             if (slot.found_existing and slot.value_ptr.* != @backingInt(symbol_id))
-                std.debug.panic("known-scope ES2020 producer changed its exact SymbolId", .{});
+                return giveUp(self, "known-scope ES2020 producer changed its exact SymbolId", .{});
             slot.value_ptr.* = @backingInt(symbol_id);
             return .{ .symbol_id = symbol_id, .reference_scope = scopes.reference_scope };
         }
@@ -196,12 +197,12 @@ pub fn ES2020(comptime Transformer: type) type {
                 return self.addSyntheticRefInScope(ref, exact.symbol_id, exact.reference_scope, flags);
             }
             if (knownTempIdentityScopes(self) != null)
-                std.debug.panic("known-scope ES2020 temp reference is missing its producer SymbolId", .{});
+                return giveUp(self, "known-scope ES2020 temp reference is missing its producer SymbolId", .{});
             const deferred = self.static_field_initializer_depth > 0 or
                 (!self.current_scope.isNone() and self.syntheticTempOutputScopeIsDeferred(self.current_scope));
             if (deferred) {
                 if (producer_id == 0)
-                    std.debug.panic("deferred ES2020 temp reference has no producer identity", .{});
+                    return giveUp(self, "deferred ES2020 temp reference has no producer identity", .{});
                 try self.trackCapturedTempReference(producer_id, name_span, ref, self.current_scope, flags);
             } else {
                 try self.trackHoistedTempRefByProducerIdInScope(
@@ -218,7 +219,7 @@ pub fn ES2020(comptime Transformer: type) type {
             const name_span = try helpers.makeTempVarSpan(self);
             const counter_index = self.temp_var_counter - 1;
             const producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                std.debug.panic("ES2020 temp allocator did not retain its producer identity", .{});
+                return giveUp(self, "ES2020 temp allocator did not retain its producer identity", .{});
             const identity = try reserveTempIdentity(self, name_span, span, counter_index, producer_id);
             const left = try helpers.makeTempVarRef(self, name_span, span);
             const assignment = try helpers.makeAssignExpr(self, left, value, span, @backingInt(token_mod.Kind.eq));
@@ -302,7 +303,7 @@ pub fn ES2020(comptime Transformer: type) type {
                 const temp_span = try helpers.makeTempVarSpan(self);
                 const counter_index = self.temp_var_counter - 1;
                 const producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                    std.debug.panic("ES2020 temp allocator did not retain its producer identity", .{});
+                    return giveUp(self, "ES2020 temp allocator did not retain its producer identity", .{});
                 const identity = try reserveTempIdentity(self, temp_span, node.span, counter_index, producer_id);
                 const temp_ref1 = try helpers.makeTempVarRef(self, temp_span, node.span);
                 try trackTempReference(self, temp_span, node.span, temp_ref1, .{ .write = true }, identity, producer_id);

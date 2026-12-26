@@ -14,6 +14,7 @@
 //! `eval` in an arrow can also read `this`. A lowered arrow is bound to it.
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const ast_walk = @import("../parser/ast_walk.zig");
@@ -146,7 +147,7 @@ fn bindThis(self: *Transformer, parents: *Parents, arrow: NodeIndex) Error!void 
     const span = self.ast.getNode(arrow).span;
     const member = try es_helpers.makeStaticMember(self, arrow, try es_helpers.makePropertyName(self, "bind"), span);
     const bound = try es_helpers.makeCallExpr(self, member, &.{try es_helpers.makeThisExpr(self, span)}, span);
-    if (!ast_walk.replaceChild(self.ast, parent, arrow, bound)) std.debug.panic("lowered arrow lost its parent slot", .{});
+    if (!ast_walk.replaceChild(self.ast, parent, arrow, bound)) return giveUp(self, "lowered arrow lost its parent slot", .{});
     try parents.put(self.allocator, @backingInt(arrow), member);
     try parents.put(self.allocator, @backingInt(member), bound);
     try parents.put(self.allocator, @backingInt(bound), parent);
@@ -204,7 +205,7 @@ fn runsAsyncBody(self: *Transformer, parents: *const Parents, function: NodeInde
 /// `var _a = arguments` at the start of the source function.
 fn nameArguments(self: *Transformer, function: NodeIndex) Error!Alias {
     const span = self.ast.getNode(function).span;
-    const scope = self.outputOwnedScope(function) orelse std.debug.panic("function with a moved body has no scope", .{});
+    const scope = self.outputOwnedScope(function) orelse return giveUp(self, "function with a moved body has no scope", .{});
     const name = try unusedNameWithin(self, scope);
     const binding = try es_helpers.makeSyntheticBinding(self, name);
     const symbol = (try self.declareSyntheticInScope(binding, span, .variable_var, scope)).?;
@@ -246,7 +247,7 @@ fn declareArguments(self: *Transformer, function: NodeIndex, scope: ScopeId, ali
 
 fn prependVariable(self: *Transformer, function: NodeIndex, binding: NodeIndex, value: NodeIndex, span: Span) Error!void {
     const declaration = try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, binding, value, span)}, .@"var", span);
-    const body = self.ast.functionBodyBlock(self.ast.getNode(function)) orelse std.debug.panic("function with a moved body has no block", .{});
+    const body = self.ast.functionBodyBlock(self.ast.getNode(function)) orelse return giveUp(self, "function with a moved body has no block", .{});
     const list = self.ast.getNode(body).data.list;
     var statements: std.ArrayList(NodeIndex) = .empty;
     defer statements.deinit(self.allocator);

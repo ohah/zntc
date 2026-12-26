@@ -1,6 +1,7 @@
 //! Node dispatch visitor for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const module_parser = @import("../../parser/module.zig");
@@ -134,7 +135,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             // prologue and before any source statements can execute.
             if (self.plugins.emotion.css_prop_alias_import) |alias_import| {
                 const result_node = self.ast.getNode(output);
-                if (result_node.tag != .program) std.debug.panic("Emotion css alias was attached to a non-program root", .{});
+                if (result_node.tag != .program) return giveUp(self, "Emotion css alias was attached to a non-program root", .{});
                 const old_list = result_node.data.list;
                 const top = self.scratch.items.len;
                 defer self.scratch.shrinkRetainingCapacity(top);
@@ -228,7 +229,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
 
             // Plugin visitor 훅 — 기본 방문 전 선취권 (null 반환 시 default 진행)
             if (try self.dispatchVisitor(.on_object_expression, idx)) |replacement| return replacement;
-            if (@import("../object_descriptor_helper.zig").retainsNativeAccessor(self, idx) catch |err| return @import("../object_builtin_reference.zig").productionFailure(err)) |reason| {
+            if (@import("../object_descriptor_helper.zig").retainsNativeAccessor(self, idx) catch |err| return @import("../object_builtin_reference.zig").productionFailure(self, err)) |reason| {
                 switch (reason) {
                     .with_scope => self.used_unsupported_object_accessor_with = true,
                     .opaque_eval => self.used_unsupported_object_accessor_eval = true,
@@ -954,7 +955,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                 self.native_parameter_initializer_frame == self.capture_frame)
             {
                 var capture = self.native_parameter_arrow_capture orelse
-                    std.debug.panic("native parameter new.target has no prepared wrapper", .{});
+                    return giveUp(self, "native parameter new.target has no prepared wrapper", .{});
                 capture.reference_scope = self.current_scope;
                 return es_helpers.makeTempRefFromIdentity(self, capture, node.span, .{ .read = true });
             }
@@ -1419,7 +1420,7 @@ fn visitObjectExpressionLowering(self: *Transformer, idx: NodeIndex, node: ast_m
             while (members.next()) |member_idx| {
                 const member = self.ast.getNode(member_idx);
                 if (member.tag == .method_definition and self.ast.extra_data.items[member.data.extra + ast_mod.MethodExtra.flags] & (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0) {
-                    origins = builtin.AccessorOrigins.init(self, idx) catch |err| return builtin.productionFailure(err);
+                    origins = builtin.AccessorOrigins.init(self, idx) catch |err| return builtin.productionFailure(self, err);
                     break;
                 }
             }

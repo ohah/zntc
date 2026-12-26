@@ -1,6 +1,7 @@
 //! Import/export helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Ast = ast_mod.Ast;
 const Node = ast_mod.Node;
@@ -46,7 +47,8 @@ pub fn visitExportDefaultDeclaration(self: *Transformer, source_idx: NodeIndex, 
             // anonymous class → lowerClassDeclaration이 "_Class"로 합성 (addString)
             const generated_export_binding: NodeIndex = if (operand_node.tag == .class_declaration and name_idx.isNone()) blk: {
                 break :blk resolveLoweredAnonymousDefaultClassBinding(self, operand_idx) catch |err| switch (err) {
-                    error.MissingExactAnonymousDefaultClassBinding => std.debug.panic(
+                    error.MissingExactAnonymousDefaultClassBinding => return giveUp(
+                        self,
                         "anonymous default class export lost its exact generated binding",
                         .{},
                     ),
@@ -60,7 +62,7 @@ pub fn visitExportDefaultDeclaration(self: *Transformer, source_idx: NodeIndex, 
                 try self.ast.addString(try es_helpers.resolveSyntheticName(self, "_Class"));
             const name_ref = if (!generated_export_binding.isNone() and self.semantic_edit_enabled) blk: {
                 const symbol_id = self.getSymbolIdAt(generated_export_binding) orelse
-                    std.debug.panic("anonymous default class export reference lost its exact binding SymbolId", .{});
+                    return giveUp(self, "anonymous default class export reference lost its exact binding SymbolId", .{});
                 const ref = try es_helpers.makeExactSyntheticRefFromSpan(self, name_span);
                 try self.addSyntheticRefInScope(ref, @fromBackingInt(@intCast(symbol_id)), self.current_scope, .{ .read = true });
                 try self.trackExactOutputRead(ref, symbol_id);
@@ -99,28 +101,28 @@ pub fn captureImportErasureBindings(self: *Transformer, declaration: NodeIndex) 
         const local = switch (spec.tag) {
             .import_specifier => spec.data.binary.right,
             .import_default_specifier, .import_namespace_specifier => specifier,
-            else => std.debug.panic("import erasure has no source specifier role", .{}),
+            else => return giveUp(self, "import erasure has no source specifier role", .{}),
         };
         if (local.isNone() or @backingInt(local) >= self.symbol_ids.items.len)
-            std.debug.panic("import erasure has no physical source binding slot", .{});
+            return giveUp(self, "import erasure has no physical source binding slot", .{});
         const inline_type = spec.tag == .import_specifier and (spec.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) != 0;
         const sid = self.symbol_ids.items[@backingInt(local)] orelse {
             // A value declared earlier owns the name, so the type import has no symbol.
             if (x.is_type_only or inline_type) continue;
-            std.debug.panic("import erasure has no attached source binding", .{});
+            return giveUp(self, "import erasure has no attached source binding", .{});
         };
-        if (sid >= symbols.len) std.debug.panic("import erasure binding is out of range", .{});
+        if (sid >= symbols.len) return giveUp(self, "import erasure binding is out of range", .{});
         const before = symbols[sid];
         if (before.kind != .import_binding or before.isSynthetic() or before.scope_id.isNone() or before.scope_id.toIndex() >= scopes.len)
-            std.debug.panic("import erasure binding has no source import authority", .{});
+            return giveUp(self, "import erasure binding has no source import authority", .{});
         var declaration_row: ?@import("../../semantic/symbol.zig").Reference = null;
         for (rows) |row| {
             if (!row.flags.declare or row.declaration_node_index != local) continue;
             if (declaration_row != null or @backingInt(row.symbol_id) != sid or row.scope_id != before.scope_id)
-                std.debug.panic("import erasure has ambiguous declaration authority", .{});
+                return giveUp(self, "import erasure has ambiguous declaration authority", .{});
             declaration_row = row;
         }
-        const row = declaration_row orelse std.debug.panic("import erasure has no birth declaration row", .{});
+        const row = declaration_row orelse return giveUp(self, "import erasure has no birth declaration row", .{});
         try captured.append(self.allocator, .{
             .symbol_id = @fromBackingInt(sid),
             .before = before,
@@ -191,7 +193,7 @@ pub fn recordImportErasureBindings(
     for (captured) |witness| {
         if (surviving_symbols.contains(@backingInt(witness.symbol_id))) continue;
         if (self.pending_erased_import_bindings.contains(@backingInt(witness.symbol_id)))
-            std.debug.panic("import erasure source binding was recorded twice", .{});
+            return giveUp(self, "import erasure source binding was recorded twice", .{});
         try self.pending_erased_import_bindings.put(self.allocator, @backingInt(witness.symbol_id), witness);
     }
 }
@@ -283,9 +285,9 @@ pub fn visitExportNamedDeclaration(self: *Transformer, node: Node) Error!NodeInd
         const module_level = !self.current_scope.isNone() and
             (scopes[self.current_scope.toIndex()].kind == .global or scopes[self.current_scope.toIndex()].kind == .module);
         if (module_level and self.ast.getNode(enum_name).tag == .assignment_target_identifier) {
-            const id = self.getSymbolIdAt(enum_name) orelse @panic("exported enum assignment lost its exact identity");
+            const id = self.getSymbolIdAt(enum_name) orelse return giveUp(self, "exported enum assignment lost its exact identity", .{});
             if (!self.enum_outer_exported_ids.contains(id)) {
-                const storage = self.enum_outer_storage_bindings.get(id) orelse @panic("exported enum has no actual declaration");
+                const storage = self.enum_outer_storage_bindings.get(id) orelse return giveUp(self, "exported enum has no actual declaration", .{});
                 const local = try es_helpers.makeExactSyntheticRefFromSpan(self, self.ast.getNode(storage).data.string_ref);
                 try self.addSyntheticRefInScope(local, @fromBackingInt(id), self.current_scope, .{ .read = true });
                 const original_name = runtimeDeclarationName(self, x.decl);
@@ -391,7 +393,7 @@ fn rewriteImportToPathSplits(
         // alias 없는지: imported == local (NodeIndex 동일성)
         if (spec_node.data.binary.left != spec_node.data.binary.right) return null;
         validateMappedImportBinding(self, spec_node.data.binary.right) catch
-            std.debug.panic("mapped import lost its exact source binding", .{});
+            return giveUp(self, "mapped import lost its exact source binding", .{});
     }
 
     var first_result: ?NodeIndex = null;

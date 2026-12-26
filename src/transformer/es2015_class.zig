@@ -31,6 +31,8 @@
 //! - esbuild: pkg/js_parser/js_parser_lower_class.go (~2578줄)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const Node = ast_mod.Node;
@@ -69,9 +71,9 @@ pub fn ES2015Class(comptime Transformer: type) type {
         }
 
         fn markLateClassSuperParameter(self: *Transformer, symbol_id: @import("../semantic/symbol.zig").SymbolId) void {
-            const editor = if (self.semantic_editor) |*existing| existing else std.debug.panic("late class super parameter has no semantic editor", .{});
+            const editor = if (self.semantic_editor) |*existing| existing else return lost(self, {}, "late class super parameter has no semantic editor", .{});
             const raw = @backingInt(symbol_id);
-            if (raw >= editor.symbols.items.len) std.debug.panic("late class super parameter has an invalid SymbolId", .{});
+            if (raw >= editor.symbols.items.len) return lost(self, {}, "late class super parameter has an invalid SymbolId", .{});
             const symbol = &editor.symbols.items[raw];
             symbol.synthetic_kind = .class_super_parameter;
             if (self.options.emit_runtime_helper_imports) symbol.output_name_hint = "_super";
@@ -112,7 +114,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const binding = try es_helpers.makeExactSyntheticBinding(self, output_name.name);
             const target_id = try self.declareSyntheticInScope(binding, span, .variable_var, scope);
             if (output_name.late) {
-                es_helpers.markStandaloneLateSyntheticSymbol(self, target_id orelse std.debug.panic("late class-self write target has no SymbolId", .{}), .class_self_write_binding);
+                es_helpers.markStandaloneLateSyntheticSymbol(self, target_id orelse return giveUp(self, "late class-self write target has no SymbolId", .{}), .class_self_write_binding);
             }
             context.* = .{ .inner_id = inner.?, .target_name = output_name.name, .target_id = target_id, .previous = self.active_class_self_write_target };
             self.active_class_self_write_target = context;
@@ -131,7 +133,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const getter = try self.ast.addNode(.{ .tag = .method_definition, .span = span, .data = .{ .extra = getter_extra } });
             if (self.semantic_edit_enabled) try self.bindReservedFunctionOwner(getter_scope, getter);
             if (self.semantic_edit_enabled) {
-                const storage_raw = self.getSymbolIdAt(storage_binding) orelse std.debug.panic("class self storage has no SymbolId", .{});
+                const storage_raw = self.getSymbolIdAt(storage_binding) orelse return giveUp(self, "class self storage has no SymbolId", .{});
                 try self.addSyntheticRefInScope(storage_ref, @fromBackingInt(@intCast(storage_raw)), getter_scope, .{ .read = true });
             } else try self.propagateSymbolId(storage_binding, storage_ref);
             // A named function expression has an immutable self binding. An
@@ -150,7 +152,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             else
                 null;
             if (setter_output_name.late) {
-                es_helpers.markStandaloneLateSyntheticSymbol(self, setter_id orelse std.debug.panic("late class-self readonly binding has no SymbolId", .{}), .class_self_write_binding);
+                es_helpers.markStandaloneLateSyntheticSymbol(self, setter_id orelse return giveUp(self, "late class-self readonly binding has no SymbolId", .{}), .class_self_write_binding);
             }
             if (self.semantic_edit_enabled)
                 try self.addSyntheticRefInScope(setter_ref, setter_id, setter_scope, .{ .write = true });
@@ -174,7 +176,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             else
                 null;
             if (setter_param_output_name.late) {
-                es_helpers.markStandaloneLateSyntheticSymbol(self, setter_param_id orelse std.debug.panic("late class-self setter parameter has no SymbolId", .{}), .class_self_write_binding);
+                es_helpers.markStandaloneLateSyntheticSymbol(self, setter_param_id orelse return giveUp(self, "late class-self setter parameter has no SymbolId", .{}), .class_self_write_binding);
             }
             const accessor_key = try es_helpers.makePropertyName(self, "value");
             const accessor_extra = try self.ast.addExtras(&.{ @backingInt(accessor_key), @backingInt(accessor_params), @backingInt(accessor_body), ast_mod.MethodFlags.is_setter, 0, 0 });
@@ -193,7 +195,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const original: NodeIndex = @fromBackingInt(@intCast(self.scope_owner_origins.get(raw) orelse raw));
             if (self.outputOwnedScope(original) != null) return original;
             if (raw < self.parser_node_count)
-                std.debug.panic("source ES5 constructor lost its scope owner", .{});
+                return lost(self, @as(?NodeIndex, null), "source ES5 constructor lost its scope owner", .{});
             return null;
         }
 
@@ -253,7 +255,10 @@ pub fn ES2015Class(comptime Transformer: type) type {
             for (owners, 0..) |binding, at| {
                 if (binding.scope != class_scope or binding.edges.heritage.isNone() or
                     (binding.owner.tag != .class_declaration and binding.owner.tag != .class_expression)) continue;
-                if (known != null) std.debug.panic("class heritage expression has duplicate initial owners", .{});
+                if (known != null) {
+                    lost(self, {}, "class heritage expression has duplicate initial owners", .{});
+                    return null;
+                }
                 known = at;
             }
             return if (known) |at| .{ .owner = owners[at].owner, .heritage = owners[at].edges.heritage } else null;
@@ -266,7 +271,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const external = entry.source_external orelse return;
             entry.source_external = @import("../semantic/source_external_origin.zig").classHeritage(self.allocator, external, transfer, target, source) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.debug.panic("class heritage lost its exact source handoff: {s}", .{@errorName(err)}),
+                else => return giveUp(self, "class heritage lost its exact source handoff: {s}", .{@errorName(err)}),
             };
             try editor.node_scope_provenance.put(self.allocator, target, entry);
             try self.transformed_node_scope_provenance.put(self.allocator, target, entry);
@@ -334,12 +339,12 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 }
                 const reference = editor.referenceForNode(read) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("class heritage expression lost its exact reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "class heritage expression lost its exact reference: {s}", .{@errorName(err)}),
                 };
                 if (reference) |actual| if (!actual.flags.declare and actual.scope_id == class_scope)
                     editor.moveReference(read, parent, actual.stmt_idx, actual.scope_stmt_idx) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("class heritage expression cannot move its exact reference: {s}", .{@errorName(err)}),
+                        else => return giveUp(self, "class heritage expression cannot move its exact reference: {s}", .{@errorName(err)}),
                     };
             }
         }
@@ -364,7 +369,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
         /// Visit a heritage expression for output beside the class instead of in it.
         pub fn evaluateHeritageOutside(self: *Transformer, source_idx: NodeIndex, heritage: NodeIndex) Transformer.Error!NodeIndex {
             if (!self.semantic_edit_enabled) return self.visitNode(heritage);
-            const class_scope = self.outputOwnedScope(source_idx) orelse std.debug.panic("class heritage has no source scope owner", .{});
+            const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "class heritage has no source scope owner", .{});
             const parent = self.outputScopeParent(class_scope);
             const epoch = (try @import("transformer/semantic_edit.zig").editorFor(self)).scope_history.epoch();
             const value = try visitHeritage(self, heritage, class_scope, parent);
@@ -408,7 +413,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 if (self.semantic_edit_enabled) {
                     const output_scope = self.nearestVarScope(self.current_scope);
                     const symbol_id = try self.declareSyntheticInScope(new_name, span, .variable_var, output_scope) orelse
-                        std.debug.panic("anonymous default class export binding has no direct SymbolId", .{});
+                        return giveUp(self, "anonymous default class export binding has no direct SymbolId", .{});
                     try self.lowered_anonymous_class_export_bindings.put(
                         self.allocator,
                         @backingInt(source_idx),
@@ -430,7 +435,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             defer self.leaveClassName();
 
             const source_class_scope = self.outputOwnedScope(source_idx) orelse if (self.semantic_edit_enabled)
-                std.debug.panic("ES5 class declaration has no source scope owner", .{})
+                return giveUp(self, "ES5 class declaration has no source scope owner", .{})
             else
                 self.current_scope;
             const iife_parent = if (self.semantic_edit_enabled) self.outputScopeParent(source_class_scope) else self.current_scope;
@@ -503,7 +508,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 super_span = exact_name_span;
                 const symbol_id = try self.declareSyntheticInScope(super_param_binding, span, .parameter, iife_scope);
                 if (late_super_parameter) {
-                    const exact_symbol_id = symbol_id orelse std.debug.panic("late class super parameter is missing its exact SymbolId", .{});
+                    const exact_symbol_id = symbol_id orelse return giveUp(self, "late class super parameter is missing its exact SymbolId", .{});
                     markLateClassSuperParameter(self, exact_symbol_id);
                 }
                 self.active_class_super_parameter = .{ .binding = super_param_binding, .name_span = exact_name_span, .symbol_id = symbol_id };
@@ -545,7 +550,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (self.pending_deferred_super_class_plan) |plan| {
                 if (plan.class_node != source_idx or plan.class_scope != source_class_scope or
                     cm.constructor_idx != plan.constructor_node or self.outputOwnedScope(plan.constructor_node) != plan.constructor_scope)
-                    @panic("deferred super class lost its exact source owner");
+                    return giveUp(self, "deferred super class lost its exact source owner", .{});
             }
             try es_helpers.reservePrivateMethodWeakSetSymbols(self, cm.private_methods.items, iife_scope, span);
             try bindComputedKeyTemps(self, &cm, iife_scope, span, source_idx);
@@ -568,7 +573,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             else
                 null;
             if (alias_output_name.late) {
-                es_helpers.markStandaloneLateSyntheticSymbol(self, alias_id orelse std.debug.panic("late class-self alias has no SymbolId", .{}), .class_self_alias_binding);
+                es_helpers.markStandaloneLateSyntheticSymbol(self, alias_id orelse return giveUp(self, "late class-self alias has no SymbolId", .{}), .class_self_alias_binding);
             }
 
             // IIFE 내부 함수 바인딩은 원본 class self SymbolId를 사용한다.
@@ -587,7 +592,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 try self.propagateSymbolId(new_name, fresh_name);
             if (self.semantic_edit_enabled and name_idx.isNone()) {
                 const class_self_id = try self.declareSyntheticInScope(fresh_name, span, .function_decl, iife_scope) orelse
-                    std.debug.panic("anonymous ES5 class declaration has no exact class-self SymbolId", .{});
+                    return giveUp(self, "anonymous ES5 class declaration has no exact class-self SymbolId", .{});
                 self.current_class_self_symbol_id = @backingInt(class_self_id);
                 // The inner constructor shares the deferred `_Class` spelling of
                 // the outer export binding; it needs its own late-name identity
@@ -712,7 +717,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (has_self_alias) {
                 const self_ref = if (self.semantic_edit_enabled) blk: {
                     const ref = try es_helpers.makeIdentifierRefFromSpan(self, name_span);
-                    const self_raw = self.getSymbolIdAt(fresh_name) orelse std.debug.panic("class IIFE self alias has no source SymbolId", .{});
+                    const self_raw = self.getSymbolIdAt(fresh_name) orelse return giveUp(self, "class IIFE self alias has no source SymbolId", .{});
                     const self_id: @import("../semantic/symbol.zig").SymbolId = @fromBackingInt(@intCast(self_raw));
                     try self.addSyntheticRefInScope(ref, self_id, iife_scope, .{ .read = true });
                     break :blk ref;
@@ -882,7 +887,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const super_idx: NodeIndex = self.readNodeIdx(e, ast_mod.ClassExtra.super);
             const body_idx: NodeIndex = self.readNodeIdx(e, ast_mod.ClassExtra.body);
             const source_class_scope = self.outputOwnedScope(source_idx) orelse if (self.semantic_edit_enabled)
-                std.debug.panic("ES5 class expression has no source scope owner", .{})
+                return giveUp(self, "ES5 class expression has no source scope owner", .{})
             else
                 self.current_scope;
 
@@ -998,7 +1003,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (self.pending_deferred_super_class_plan) |plan| {
                 if (plan.class_node != source_idx or plan.class_scope != source_class_scope or
                     cm.constructor_idx != plan.constructor_node or self.outputOwnedScope(plan.constructor_node) != plan.constructor_scope)
-                    @panic("deferred super class lost its exact source owner");
+                    return giveUp(self, "deferred super class lost its exact source owner", .{});
             }
 
             // 매핑은 모든 private field 가 모인 뒤 단일 지점에서 build — 이후 deferred visit 들이 이 매핑으로 lowering.
@@ -1048,7 +1053,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 self.current_super_class = exact_name_span;
                 const symbol_id = try self.declareSyntheticInScope(expr_super_param_binding, span, .parameter, iife_scope);
                 if (late_super_parameter) {
-                    const exact_symbol_id = symbol_id orelse std.debug.panic("late class expression super parameter is missing its exact SymbolId", .{});
+                    const exact_symbol_id = symbol_id orelse return giveUp(self, "late class expression super parameter is missing its exact SymbolId", .{});
                     markLateClassSuperParameter(self, exact_symbol_id);
                 }
                 self.active_class_super_parameter = .{ .binding = expr_super_param_binding, .name_span = exact_name_span, .symbol_id = symbol_id };
@@ -1070,7 +1075,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             else
                 null;
             if (self.semantic_edit_enabled and name_idx.isNone() and has_extra and !class_self_storage_bound and generated_class_name_id == null)
-                std.debug.panic("anonymous ES5 class name has no direct SymbolId", .{});
+                return giveUp(self, "anonymous ES5 class name has no direct SymbolId", .{});
             if (generated_class_name_id) |id| {
                 self.current_class_self_symbol_id = @backingInt(id);
                 if (generated_class_output_name) |output_name| {
@@ -1096,7 +1101,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             else
                 null;
             if (alias_output_name.late) {
-                es_helpers.markStandaloneLateSyntheticSymbol(self, alias_id orelse std.debug.panic("late class-self alias has no SymbolId", .{}), .class_self_alias_binding);
+                es_helpers.markStandaloneLateSyntheticSymbol(self, alias_id orelse return giveUp(self, "late class-self alias has no SymbolId", .{}), .class_self_alias_binding);
             }
 
             const source_ctor = originalConstructorOwner(self, cm.constructor_idx);
@@ -1156,7 +1161,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     @as(@import("../semantic/symbol.zig").SymbolId, @fromBackingInt(self.getSymbolIdAt(func_name).?))
                 else
                     try self.declareSyntheticInScope(func_name, span, .function_decl, name_scope) orelse
-                        std.debug.panic("anonymous ES5 class name has no direct SymbolId", .{});
+                        return giveUp(self, "anonymous ES5 class name has no direct SymbolId", .{});
                 // Inferred class clones can already own this exact ID as a
                 // class binding. It now realizes a function expression's own
                 // name environment, without creating a new source class self.
@@ -1242,7 +1247,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 if (!wrap_self_alias) return func_expr;
                 if (self.semantic_edit_enabled) {
                     const constructor_scope = self.outputOwnedScope(func_expr) orelse
-                        std.debug.panic("simple class constructor has no output scope", .{});
+                        return giveUp(self, "simple class constructor has no output scope", .{});
                     try self.addSyntheticRefInScope(alias_check_ref, alias_id, constructor_scope, .{ .read = true });
                 }
                 const alias_decl = try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, alias_binding, func_expr, span)}, .@"var", span);
@@ -1300,7 +1305,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 // shadow that check.
                 const self_ref = if (self.semantic_edit_enabled) blk: {
                     const ref = try es_helpers.makeIdentifierRefFromSpan(self, name_span);
-                    const self_raw = self.getSymbolIdAt(func_name) orelse std.debug.panic("class IIFE self alias has no source SymbolId", .{});
+                    const self_raw = self.getSymbolIdAt(func_name) orelse return giveUp(self, "class IIFE self alias has no source SymbolId", .{});
                     const self_id: @import("../semantic/symbol.zig").SymbolId = @fromBackingInt(@intCast(self_raw));
                     try self.addSyntheticRefInScope(ref, self_id, iife_scope, .{ .read = true });
                     break :blk ref;

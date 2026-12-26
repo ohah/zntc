@@ -8,6 +8,7 @@
 //!   var t = Transformer.init(alloc, ast, .{ .plugins = &plugins });
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
@@ -33,6 +34,8 @@ const Error = Transformer.Error;
 /// rejection without importing the bundler facade that re-exports it.
 pub const PluginError = error{
     PluginFailed,
+    /// `Transformer.failure` has the reason.
+    LoweringFailed,
     OutOfMemory,
 };
 
@@ -254,15 +257,15 @@ pub const AstTransformCtx = struct {
         const transformer = self.transformer;
         if (!transformer.semantic_edit_enabled) return null;
         if (self.insertion_scope.isNone())
-            std.debug.panic("plugin-generated binding has no exact insertion ScopeId", .{});
+            return giveUp(self.transformer, "plugin-generated binding has no exact insertion ScopeId", .{});
 
         const node = transformer.ast.getNode(binding);
         if (node.tag != .binding_identifier)
-            std.debug.panic("plugin-generated binding registration requires an identifier node", .{});
+            return giveUp(self.transformer, "plugin-generated binding registration requires an identifier node", .{});
 
         switch (kind) {
             .variable_var, .variable_let, .variable_const => {},
-            else => std.debug.panic("plugin trailing binding has an unsupported SymbolKind", .{}),
+            else => return giveUp(self.transformer, "plugin trailing binding has an unsupported SymbolKind", .{}),
         }
 
         // The parsed plugin snippet may use an escaped spelling such as
@@ -293,22 +296,22 @@ pub const AstTransformCtx = struct {
                 const scope_maps = if (transformer.semantic_editor) |*editor| editor.scope_maps.items else transformer.scope_maps;
                 const symbols = if (transformer.semantic_editor) |*editor| editor.symbols.items else transformer.symbols;
                 if (expected_owner.toIndex() >= scopes.len or expected_owner.toIndex() >= scope_maps.len)
-                    std.debug.panic("plugin-generated var has an invalid owner ScopeId", .{});
+                    return giveUp(self.transformer, "plugin-generated var has an invalid owner ScopeId", .{});
                 if (scope_maps[expected_owner.toIndex()].get(name)) |raw_id| {
-                    if (raw_id >= symbols.len) std.debug.panic("plugin-generated var found an invalid SymbolId", .{});
+                    if (raw_id >= symbols.len) return giveUp(self.transformer, "plugin-generated var found an invalid SymbolId", .{});
                     const symbol = symbols[raw_id];
                     if (symbol.scope_id != expected_owner)
-                        std.debug.panic("plugin-generated var scope map points outside its owner", .{});
+                        return giveUp(self.transformer, "plugin-generated var scope map points outside its owner", .{});
                     const existing_name = if (symbol.synthetic_name.len > 0)
                         symbol.synthetic_name
                     else
                         transformer.ast.getText(symbol.name);
                     if (!Scanner.identifierNamesEqual(existing_name, name))
-                        std.debug.panic("plugin-generated var scope map name does not match its SymbolId", .{});
+                        return giveUp(self.transformer, "plugin-generated var scope map name does not match its SymbolId", .{});
                     const can_redeclare = symbol.kind == .parameter or symbol.kind == .variable_var or symbol.kind.isFunctionLike();
                     if (can_redeclare) {
                         if (raw_id > std.math.maxInt(u32))
-                            std.debug.panic("plugin-generated var SymbolId exceeds its representation", .{});
+                            return giveUp(self.transformer, "plugin-generated var SymbolId exceeds its representation", .{});
                         const existing_id: SymbolId = @fromBackingInt(@intCast(raw_id));
                         try transformer.bindSyntheticVarRedeclaration(binding, existing_id, self.insertion_scope);
                         reused_var_symbol = true;
@@ -318,13 +321,13 @@ pub const AstTransformCtx = struct {
             }
             break :blk (try transformer.declareSyntheticInScope(binding, node.span, kind, self.insertion_scope)) orelse return null;
         };
-        const editor = if (transformer.semantic_editor) |*semantic_editor| semantic_editor else std.debug.panic("plugin-generated binding lost its semantic editor", .{});
+        const editor = if (transformer.semantic_editor) |*semantic_editor| semantic_editor else return giveUp(self.transformer, "plugin-generated binding lost its semantic editor", .{});
         const raw_symbol_id: usize = @intCast(@backingInt(symbol_id));
         if (raw_symbol_id >= editor.symbols.items.len)
-            std.debug.panic("plugin-generated binding has an invalid SymbolId", .{});
+            return giveUp(self.transformer, "plugin-generated binding has an invalid SymbolId", .{});
         const symbol = editor.symbols.items[raw_symbol_id];
         if (symbol.scope_id != expected_owner or (!reused_var_symbol and symbol.origin_scope != self.insertion_scope))
-            std.debug.panic("plugin-generated binding has an inexact producer ScopeId", .{});
+            return giveUp(self.transformer, "plugin-generated binding has an inexact producer ScopeId", .{});
         return symbol_id;
     }
 
@@ -335,7 +338,7 @@ pub const AstTransformCtx = struct {
         const tag = self.transformer.ast.getNode(reference).tag;
         switch (tag) {
             .identifier_reference, .assignment_target_identifier, .jsx_identifier => {},
-            else => std.debug.panic("plugin exact reference registration requires an identifier reference", .{}),
+            else => return giveUp(self.transformer, "plugin exact reference registration requires an identifier reference", .{}),
         }
         try self.transformer.trackExactOutputReference(reference, @backingInt(symbol_id));
     }
@@ -614,7 +617,7 @@ pub const AstTransformCtx = struct {
         const transformer = self.transformer;
         if (!transformer.semantic_edit_enabled) return;
         if (self.insertion_scope.isNone())
-            std.debug.panic("injected arrow scope has no exact insertion ScopeId", .{});
+            return giveUp(self.transformer, "injected arrow scope has no exact insertion ScopeId", .{});
 
         const Work = struct { node: NodeIndex, scope: ScopeId };
         const allocator = transformer.allocator;
@@ -677,7 +680,7 @@ pub const AstTransformCtx = struct {
     ) PluginError!void {
         if (!self.transformer.semantic_edit_enabled) return;
         if (self.insertion_scope.isNone())
-            std.debug.panic("plugin trailing code has no exact insertion ScopeId", .{});
+            return giveUp(self.transformer, "plugin trailing code has no exact insertion ScopeId", .{});
 
         const reachable = try ast_walk.collectReachableNodeIndicesFrom(self.transformer.allocator, self.transformer.ast, root);
         defer self.transformer.allocator.free(reachable);
@@ -691,7 +694,7 @@ pub const AstTransformCtx = struct {
                 .@"var" => .variable_var,
                 .let => .variable_let,
                 .@"const" => .variable_const,
-                .using, .await_using => std.debug.panic("using declarations are unsupported in plugin trailing code", .{}),
+                .using, .await_using => return giveUp(self.transformer, "using declarations are unsupported in plugin trailing code", .{}),
             };
             const extra = declaration.data.extra;
             const start = self.transformer.ast.extra_data.items[extra + 1];
@@ -700,13 +703,13 @@ pub const AstTransformCtx = struct {
             while (i < len) : (i += 1) {
                 const declarator_raw = self.transformer.ast.extra_data.items[start + i];
                 if (declarator_raw >= self.transformer.ast.nodes.items.len)
-                    std.debug.panic("plugin trailing declaration has an invalid declarator", .{});
+                    return giveUp(self.transformer, "plugin trailing declaration has an invalid declarator", .{});
                 const declarator = self.transformer.ast.nodes.items[declarator_raw];
                 if (declarator.tag != .variable_declarator)
-                    std.debug.panic("plugin trailing declaration has an unsupported declarator", .{});
+                    return giveUp(self.transformer, "plugin trailing declaration has an unsupported declarator", .{});
                 const binding = self.transformer.ast.readExtraNode(declarator.data.extra, 0);
                 const symbol_id = (try self.registerSyntheticBinding(binding, symbol_kind)) orelse
-                    std.debug.panic("plugin trailing declaration lost its exact SymbolId", .{});
+                    return giveUp(self.transformer, "plugin trailing declaration lost its exact SymbolId", .{});
                 const name = self.transformer.ast.getText(self.transformer.ast.getNode(binding).data.string_ref);
                 const stable_name = try self.transformer.allocator.dupe(u8, name);
                 generated_symbol_names.append(self.transformer.allocator, stable_name) catch {
@@ -783,9 +786,9 @@ pub const AstTransformCtx = struct {
             var child_scope = work.scope;
             if (node.tag == .arrow_function_expression and transformer.semantic_edit_enabled) {
                 const editor = transformer.semantic_editor orelse
-                    std.debug.panic("injected arrow scope has no semantic editor", .{});
+                    return giveUp(self.transformer, "injected arrow scope has no semantic editor", .{});
                 const scope_raw = editor.scope_owner_map.get(raw) orelse
-                    std.debug.panic("injected arrow has no exact function scope owner", .{});
+                    return giveUp(self.transformer, "injected arrow has no exact function scope owner", .{});
                 child_scope = @fromBackingInt(scope_raw);
             }
             var children = ast_walk.children(ast, node);
@@ -811,14 +814,14 @@ pub const AstTransformCtx = struct {
             // Graphless transformer calls have no lexical identity contract.
             // A semantic edit, however, cannot silently lose this owner.
             if (transformer.semantic_edit_enabled)
-                std.debug.panic("plugin trailing code has no exact insertion ScopeId", .{});
+                return giveUp(self.transformer, "plugin trailing code has no exact insertion ScopeId", .{});
             return;
         }
 
         const scopes = if (transformer.semantic_editor) |*editor| editor.scopes.items else transformer.scopes;
         const scope_maps = if (transformer.semantic_editor) |*editor| editor.scope_maps.items else transformer.scope_maps;
         if (self.insertion_scope.toIndex() >= scopes.len or self.insertion_scope.toIndex() >= scope_maps.len)
-            std.debug.panic("plugin trailing code has an invalid insertion ScopeId", .{});
+            return giveUp(self.transformer, "plugin trailing code has an invalid insertion ScopeId", .{});
 
         const references = try self.collectInjectedReferenceNodeIndices(root);
         defer transformer.allocator.free(references);
@@ -849,7 +852,7 @@ pub const AstTransformCtx = struct {
                     if (transformer.symbol_ids.items.len <= raw)
                         try transformer.symbol_ids.appendNTimes(transformer.allocator, null, raw + 1 - transformer.symbol_ids.items.len);
                     if (transformer.symbol_ids.items[raw]) |existing| {
-                        if (existing != raw_id) std.debug.panic("plugin trailing reference changed SymbolId", .{});
+                        if (existing != raw_id) return giveUp(self.transformer, "plugin trailing reference changed SymbolId", .{});
                     } else transformer.symbol_ids.items[raw] = raw_id;
                 }
             } else {

@@ -6,6 +6,7 @@
 //! Dynamic environments, metadata/property formals and async/generator timing
 //! retain their existing paths until their separate handoffs are available.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const helpers = @import("es_helpers.zig");
@@ -296,7 +297,7 @@ pub fn normalize(self: anytype) !void {
             non_simple = non_simple or rest or !default.isNone();
             const binding = try helpers.makeSyntheticBinding(self, temp_name);
             const sid = (try self.declareSyntheticInScope(binding, param.span, .parameter, parameter_scope)) orelse
-                std.debug.panic("native raw parameter has no creation identity", .{});
+                return giveUp(self, "native raw parameter has no creation identity", .{});
             helpers.consumeTempVarSpan(self, temp_name);
             self.forgetSyntheticTempSymbolLookup(temp_name, parameter_scope);
             const capture: helpers.TempIdentityCapture = .{ .span = temp_name, .symbol_id = sid, .reference_scope = output_scope };
@@ -326,7 +327,7 @@ pub fn normalize(self: anytype) !void {
             var bindings = try walk.bindingIdentifiers(self.allocator, self.ast, pattern, .{});
             defer bindings.deinit();
             while (try bindings.next()) |leaf| {
-                const id = self.getSymbolIdAt(leaf) orelse std.debug.panic("native parameter cell lost source identity", .{});
+                const id = self.getSymbolIdAt(leaf) orelse return giveUp(self, "native parameter cell lost source identity", .{});
                 const alias = self.semantic_editor.?.symbols.items[id].synthetic_name;
                 if (alias.len > 0 and !std.mem.eql(u8, alias, self.ast.identifierNameText(self.ast.getNode(leaf)))) {
                     // A shorthand key and binding can share the source node.
@@ -354,7 +355,7 @@ pub fn normalize(self: anytype) !void {
                 // alias instead of selecting a name again from source text.
                 self.semantic_editor.?.relocateSymbol(@fromBackingInt(id), output_scope) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("native parameter cell cannot retain its exact alias: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "native parameter cell cannot retain its exact alias: {s}", .{@errorName(err)}),
                 };
                 self.semantic_editor.?.symbols.items[id].kind = .variable_let;
                 self.semantic_editor.?.symbols.items[id].decl_flags = @import("../semantic/symbol.zig").SymbolKind.variable_let.declFlags();
@@ -372,7 +373,7 @@ pub fn normalize(self: anytype) !void {
             const name = try helpers.makeTempVarSpan(self);
             const binding = try helpers.makeSyntheticBinding(self, name);
             _ = (try self.declareSyntheticInScope(binding, function.span, .parameter, parameter_scope)) orelse
-                std.debug.panic("unmapped-arguments tail has no creation identity", .{});
+                return giveUp(self, "unmapped-arguments tail has no creation identity", .{});
             helpers.consumeTempVarSpan(self, name);
             self.forgetSyntheticTempSymbolLookup(name, parameter_scope);
             try formals.append(self.allocator, try self.ast.addNode(.{ .tag = .rest_element, .span = function.span, .data = .{ .unary = .{ .operand = binding, .flags = 0 } } }));

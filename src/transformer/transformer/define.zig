@@ -1,6 +1,7 @@
 //! Define replacement helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const es_helpers = @import("../es_helpers.zig");
 const ast_mod = @import("../../parser/ast.zig");
 const Ast = ast_mod.Ast;
@@ -693,7 +694,7 @@ fn parseLexicalDefineExpression(
                     const editor = if (self.semantic_editor) |*semantic_editor|
                         semantic_editor
                     else
-                        std.debug.panic("define assignment reference has no semantic editor", .{});
+                        return giveUp(self, "define assignment reference has no semantic editor", .{});
                     const flags: ReferenceFlags = if (operator == .eq)
                         .{ .write = true }
                     else
@@ -704,7 +705,7 @@ fn parseLexicalDefineExpression(
                         editor.updateReferenceFlags(output, flags);
                     updated catch |err| {
                         if (err == error.OutOfMemory) return Error.OutOfMemory;
-                        std.debug.panic("define assignment reference lost its SymbolId: {s}", .{@errorName(err)});
+                        return giveUp(self, "define assignment reference lost its SymbolId: {s}", .{@errorName(err)});
                     };
                 }
                 self.ast.setTag(output, .assignment_target_identifier);

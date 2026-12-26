@@ -1,5 +1,7 @@
 //! Eligibility and creation-site handoffs for the native constructor bridge.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const helpers = @import("es_helpers.zig");
@@ -16,7 +18,7 @@ pub fn registerPlacementOwner(self: anytype, scope: ScopeId) !void {
     if (!self.semantic_edit_enabled) return;
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     if (scope.isNone() or scope.toIndex() >= scopes.len or scopes[scope.toIndex()].kind != .function)
-        @panic("constructor placement producer has no actual function scope");
+        return giveUp(self, "constructor placement producer has no actual function scope", .{});
     try self.native_constructor_placement_scopes.put(self.allocator, @backingInt(scope), {});
 }
 
@@ -24,7 +26,7 @@ pub fn publication(self: anytype, raw: u32) ?@import("transformer.zig").Statemen
     const native = self.native_constructor_statement_handoffs.get(raw);
     const generator = self.generator_function_coordinate_handoffs.get(raw);
     if (native != null and generator != null and !std.meta.eql(native.?, generator.?))
-        @panic("constructor and generator statement publications disagree");
+        return lost(self, @as(?@import("transformer.zig").StatementPublication, null), "constructor and generator statement publications disagree", .{});
     return native orelse generator;
 }
 
@@ -65,7 +67,7 @@ pub fn projectCoordinates(self: anytype, root: ast.NodeIndex) !void {
         (self.native_constructor_timing_plans.count() == 0 and self.native_constructor_placement_scopes.count() == 0 and self.native_constructor_reference_origins.count() == 0)) return;
     const coordinates = @import("../semantic/statement_coordinates.zig").collect(self.allocator, self.ast, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("native constructor statement ownership is invalid: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "native constructor statement ownership is invalid: {s}", .{@errorName(err)}),
     };
     defer self.allocator.free(coordinates);
     const editor = &self.semantic_editor.?;
@@ -85,17 +87,17 @@ pub fn projectCoordinates(self: anytype, root: ast.NodeIndex) !void {
     while (generated.next()) |entry| {
         const raw = entry.key_ptr.*;
         if (raw >= coordinates.len or coordinates[raw] == null) continue;
-        const row = (editor.referenceForNode(@fromBackingInt(raw)) catch @panic("native constructor reference index is invalid")) orelse @panic("native constructor producer reference is missing");
+        const row = (editor.referenceForNode(@fromBackingInt(raw)) catch return giveUp(self, "native constructor reference index is invalid", .{})) orelse return giveUp(self, "native constructor producer reference is missing", .{});
         const known = entry.value_ptr.*;
         if (row.symbol_id != known.symbol_id or !std.meta.eql(row.flags, known.flags))
-            @panic("native constructor reference changed its creation identity");
+            return giveUp(self, "native constructor reference changed its creation identity", .{});
     }
     for (editor.references.items) |*row| {
         var selected = !row.node_index.isNone() and self.native_constructor_reference_origins.contains(@backingInt(row.node_index));
         var scope = row.scope_id;
         var hops: usize = 0;
         while (!selected and !scope.isNone() and hops < editor.scopes.items.len) : (hops += 1) {
-            if (scope.toIndex() >= editor.scopes.items.len) @panic("native constructor coordinate row has an invalid scope");
+            if (scope.toIndex() >= editor.scopes.items.len) return giveUp(self, "native constructor coordinate row has an invalid scope", .{});
             if (self.native_constructor_timing_plans.contains(@backingInt(scope)) or self.native_constructor_placement_scopes.contains(@backingInt(scope))) {
                 selected = true;
                 break;
@@ -217,7 +219,7 @@ pub fn prepareClass(self: anytype, class: ast.Node) !void {
 
 pub fn fieldValue(self: anytype, source: ast.NodeIndex, key: ast.NodeIndex, value: ast.NodeIndex, key_identity: ?helpers.TempIdentityCapture, span: @import("../lexer/token.zig").Span) !ast.NodeIndex {
     const owner = self.native_constructor_timing_fields.get(@backingInt(source)) orelse return value;
-    const plan = self.native_constructor_timing_plans.get(owner) orelse @panic("native field lost its constructor timing producer");
+    const plan = self.native_constructor_timing_plans.get(owner) orelse return giveUp(self, "native field lost its constructor timing producer", .{});
     var result = value;
     if (plan.named_value) {
         const property_key = if (key_identity) |identity| blk: {

@@ -24,6 +24,7 @@
 //! - ZNTC ES2017: es2017.zig lowerAsyncArrow
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const Scanner = @import("../lexer/scanner.zig").Scanner;
@@ -51,7 +52,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         /// Dynamic `with` lookup can intercept generated lexical-capture aliases.
         /// Scan nested arrows and class expressions in outer-evaluated positions,
         /// while skipping ordinary functions and method bodies with their own values.
-        pub fn lexicalCaptures(self: *Transformer, source_owner: NodeIndex) std.mem.Allocator.Error!LexicalCaptureInfo {
+        pub fn lexicalCaptures(self: *Transformer, source_owner: NodeIndex) @import("failure.zig").Error!LexicalCaptureInfo {
             var stack: std.ArrayList(NodeIndex) = .empty;
             defer stack.deinit(self.allocator);
             var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -116,7 +117,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         /// Retention is intentional, but the private-lowering output contract
         /// still forbids raw private syntax for this target. Diagnose the exact
         /// retained subtree rather than weakening the codegen invariant.
-        pub fn noteRetainedPrivateSyntax(self: *Transformer, root: NodeIndex) std.mem.Allocator.Error!void {
+        pub fn noteRetainedPrivateSyntax(self: *Transformer, root: NodeIndex) @import("failure.zig").Error!void {
             if (!self.options.unsupported.requiresPrivateDownlevel() or self.unsupported_arrow_private_scope_span != null) return;
             const live = try ast_walk.collectReachableNodeIndicesFrom(self.allocator, self.ast, root);
             defer self.allocator.free(live);
@@ -156,7 +157,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
             return true;
         }
 
-        fn pushWithDecorators(self: *Transformer, stack: *std.ArrayList(WithCaptureWork), work: WithCaptureWork, extra: u32, start_slot: u32, len_slot: u32) std.mem.Allocator.Error!void {
+        fn pushWithDecorators(self: *Transformer, stack: *std.ArrayList(WithCaptureWork), work: WithCaptureWork, extra: u32, start_slot: u32, len_slot: u32) @import("failure.zig").Error!void {
             const start = self.readU32(extra, start_slot);
             const len = self.readU32(extra, len_slot);
             for (self.ast.extra_data.items[start .. start + len]) |raw| {
@@ -169,7 +170,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         /// Only captures evaluated in an arrow's inner with-body can have
         /// generated aliases intercepted. Its object expression, ordinary
         /// function bodies, and class-owned initializers use other contexts.
-        pub fn lexicalCapturesInWith(self: *Transformer, source_owner: NodeIndex) std.mem.Allocator.Error!LexicalCaptureInfo {
+        pub fn lexicalCapturesInWith(self: *Transformer, source_owner: NodeIndex) @import("failure.zig").Error!LexicalCaptureInfo {
             if (self.outputOwnedScope(source_owner)) |scope| {
                 const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
                 if (scope.toIndex() < scopes.len and !scopes[scope.toIndex()].subtree_has_with) return .{};
@@ -247,7 +248,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         /// closure. Preserve the arrow instead of guessing synthetic names.
         /// Scan through nested functions too: their eval calls can see aliases
         /// created by an enclosing lowered arrow.
-        pub fn hasDynamicEvalArgument(self: *Transformer, root: NodeIndex) std.mem.Allocator.Error!bool {
+        pub fn hasDynamicEvalArgument(self: *Transformer, root: NodeIndex) @import("failure.zig").Error!bool {
             if (root.isNone() or @backingInt(root) >= self.ast.nodes.items.len) return false;
 
             // The analyzer propagates direct-eval presence through ancestor
@@ -297,15 +298,15 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
         /// Downleveling a class erases the method home-object context required
         /// by a preserved arrow's lexical `super`. Keep the whole class when a
         /// `with` body can make that preservation necessary.
-        pub fn hasLexicalSuperArrow(self: *Transformer, root: NodeIndex) std.mem.Allocator.Error!bool {
+        pub fn hasLexicalSuperArrow(self: *Transformer, root: NodeIndex) @import("failure.zig").Error!bool {
             return hasLexicalSuperArrowMode(self, root, false);
         }
 
-        pub fn hasLexicalSuperArrowInWith(self: *Transformer, root: NodeIndex) std.mem.Allocator.Error!bool {
+        pub fn hasLexicalSuperArrowInWith(self: *Transformer, root: NodeIndex) @import("failure.zig").Error!bool {
             return hasLexicalSuperArrowMode(self, root, true);
         }
 
-        fn hasLexicalSuperArrowMode(self: *Transformer, root: NodeIndex, inner_with_only: bool) std.mem.Allocator.Error!bool {
+        fn hasLexicalSuperArrowMode(self: *Transformer, root: NodeIndex, inner_with_only: bool) @import("failure.zig").Error!bool {
             var stack: std.ArrayList(NodeIndex) = .empty;
             defer stack.deinit(self.allocator);
             var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -494,16 +495,16 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
             if (node.tag == .assignment_target_identifier or node.tag == .identifier_reference) {
                 const binding = try self.makeUserBinding(node.data.string_ref, idx);
                 if (self.semantic_edit_enabled) {
-                    const sid = self.getSymbolIdAt(idx) orelse @panic("arrow formal lost its source SID");
+                    const sid = self.getSymbolIdAt(idx) orelse return giveUp(self, "arrow formal lost its source SID", .{});
                     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
                     if (sid >= symbols.len or symbols[sid].kind != .parameter or symbols[sid].scope_id != formals)
-                        @panic("arrow formal has no exact parameter environment");
+                        return giveUp(self, "arrow formal has no exact parameter environment", .{});
                     const owner_scope = symbols[sid].scope_id;
                     // The public rebind operation initializes a lazy editor
                     // while preserving the already selected source identity.
                     try self.rebindOutputBinding(binding, sid);
                     const editor = &self.semantic_editor.?;
-                    editor.ensureDeclarationAtNode(@fromBackingInt(sid), owner_scope, binding) catch @panic("arrow formal declaration handoff failed");
+                    editor.ensureDeclarationAtNode(@fromBackingInt(sid), owner_scope, binding) catch return giveUp(self, "arrow formal declaration handoff failed", .{});
                 }
                 return self.visitParameterNode(binding);
             }
@@ -570,7 +571,7 @@ fn isDirectEvalCallee(ast: *const ast_mod.Ast, source: NodeIndex) bool {
     return false;
 }
 
-fn pushDecorators(self: anytype, stack: *std.ArrayList(NodeIndex), extra: u32, start_offset: u32, len_offset: u32) std.mem.Allocator.Error!void {
+fn pushDecorators(self: anytype, stack: *std.ArrayList(NodeIndex), extra: u32, start_offset: u32, len_offset: u32) @import("failure.zig").Error!void {
     const list = ast_mod.NodeList{
         .start = self.readU32(extra, start_offset),
         .len = self.readU32(extra, len_offset),
@@ -594,7 +595,7 @@ fn findLexicalParameterCaptureNode(
     self: anytype,
     root: NodeIndex,
     comptime kind: enum { this_value, new_target_value, arguments_value },
-) std.mem.Allocator.Error!?NodeIndex {
+) @import("failure.zig").Error!?NodeIndex {
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -749,7 +750,7 @@ fn prepareNativeParameterArrow(self: anytype, source_owner: NodeIndex, span: @im
         if (!present[i]) continue;
         const symbol = try self.declareSyntheticInScope(bindings[i], span, .parameter, wrapper_scope);
         if (output_names[i].late) {
-            es_helpers.markScopedLateSyntheticSymbol(self, symbol orelse @panic("native parameter capture has no SymbolId"), arrow_scope, kinds[i], name);
+            es_helpers.markScopedLateSyntheticSymbol(self, symbol orelse return giveUp(self, "native parameter capture has no SymbolId", .{}), arrow_scope, kinds[i], name);
         }
         identities[i] = .{ .span = self.ast.getNode(bindings[i]).data.string_ref, .symbol_id = symbol, .owner_scope = wrapper_scope };
     }

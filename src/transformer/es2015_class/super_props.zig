@@ -1,6 +1,7 @@
 //! Super call and super property helpers for ES2015 class lowering.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -32,11 +33,11 @@ pub fn SuperProps(comptime Transformer: type) type {
             temp_counter_index: u32,
         ) Transformer.Error!SuperTemp {
             const allocated_span = self.temp_span_by_counter.get(temp_counter_index) orelse
-                std.debug.panic("super temp has no allocator span", .{});
+                return giveUp(self, "super temp has no allocator span", .{});
             if (allocated_span.start != name_span.start or allocated_span.end != name_span.end)
-                std.debug.panic("super temp disagrees with its allocator slot", .{});
+                return giveUp(self, "super temp disagrees with its allocator slot", .{});
             const temp_producer_id = self.temp_producer_id_by_counter.get(temp_counter_index) orelse
-                std.debug.panic("super temp has no allocator producer ID", .{});
+                return giveUp(self, "super temp has no allocator producer ID", .{});
             const binding = if (self.semantic_edit_enabled and self.state_machine_depth == 0) blk: {
                 const owner_scope = @import("../class_strict_context.zig").temporaryScope(self);
                 const symbol_id = producer_symbol_id orelse
@@ -45,11 +46,11 @@ pub fn SuperProps(comptime Transformer: type) type {
                         name_span,
                         declaration_span,
                         owner_scope,
-                    )) orelse std.debug.panic("super temp producer did not reserve a SymbolId", .{});
+                    )) orelse return giveUp(self, "super temp producer did not reserve a SymbolId", .{});
                 try self.recordTempProducerSymbolId(temp_producer_id, symbol_id);
                 const slot_id = try self.temp_symbol_ids_by_counter.getOrPut(self.allocator, temp_counter_index);
                 if (slot_id.found_existing and slot_id.value_ptr.* != @backingInt(symbol_id))
-                    std.debug.panic("super temp allocator slot changed SymbolId", .{});
+                    return giveUp(self, "super temp allocator slot changed SymbolId", .{});
                 slot_id.value_ptr.* = @backingInt(symbol_id);
                 break :blk try self.createSyntheticTempBindingWithIdentity(name_span, owner_scope, symbol_id);
             } else null;
@@ -69,7 +70,7 @@ pub fn SuperProps(comptime Transformer: type) type {
         fn registerSuperTempRef(self: *Transformer, temp: SuperTemp, ref: NodeIndex, flags: ReferenceFlags) Transformer.Error!void {
             if (!self.semantic_edit_enabled) return;
             if (temp.binding) |binding| {
-                const symbol_id = binding.symbol_id orelse std.debug.panic("computed super temp has no exact SymbolId", .{});
+                const symbol_id = binding.symbol_id orelse return giveUp(self, "computed super temp has no exact SymbolId", .{});
                 try self.addSyntheticRefInScope(ref, symbol_id, self.current_scope, flags);
             } else if (!temp.callback_binding.isNone()) {
                 try self.trackGeneratedCallbackTempReference(temp.callback_binding, ref, self.current_scope, flags);
@@ -103,8 +104,8 @@ pub fn SuperProps(comptime Transformer: type) type {
                 try self.trackLexicalCaptureRefWithFlags(ref, .none, .this_value, flags);
                 if (self.active_derived_constructor_new_target) |owner| {
                     if (owner.capture_frame == self.capture_frame) {
-                        const id = owner.this_symbol_id orelse @panic("lowered super has no reserved this SID");
-                        if (self.getSymbolIdAt(ref) != @as(u32, @backingInt(id))) @panic("reserved super capture lost its exact SID");
+                        const id = owner.this_symbol_id orelse return giveUp(self, "lowered super has no reserved this SID", .{});
+                        if (self.getSymbolIdAt(ref) != @as(u32, @backingInt(id))) return giveUp(self, "reserved super capture lost its exact SID", .{});
                     }
                 }
             }
@@ -220,7 +221,7 @@ pub fn SuperProps(comptime Transformer: type) type {
                 .result_scope = if (result.symbol_id) |id| self.semantic_editor.?.symbols.items[@backingInt(id)].scope_id else .none,
                 .native = false,
             } else legacy: {
-                if (self.semantic_edit_enabled) @panic("lowered super lost its constructor owner");
+                if (self.semantic_edit_enabled) return giveUp(self, "lowered super lost its constructor owner", .{});
                 break :legacy .{ .constructor_frame = 0, .constructor_scope = .none, .use_scope = .none, .target_symbol = null, .result_assignment = result.paren_assign, .native = false };
             };
             const assert_uninit = try es_helpers.makeRuntimeHelperRef(self, "__assertThisUninitialized");
@@ -481,7 +482,7 @@ pub fn SuperProps(comptime Transformer: type) type {
             const reference = try es_helpers.makeSyntheticRefFromSpan(self, alias_name_span);
             if (self.semantic_edit_enabled) {
                 const symbol_id = self.current_super_proto_chain_symbol_id orelse
-                    std.debug.panic("super proto-chain alias read has no producer SymbolId", .{});
+                    return giveUp(self, "super proto-chain alias read has no producer SymbolId", .{});
                 try self.addSyntheticRefInScope(reference, symbol_id, self.current_scope, .{ .read = true });
             }
             return reference;
@@ -700,7 +701,7 @@ pub fn SuperProps(comptime Transformer: type) type {
                         read_capture.span,
                         span,
                         read_capture.symbol_id,
-                        read_capture.temp_counter_index orelse std.debug.panic("super capture has no allocator slot", .{}),
+                        read_capture.temp_counter_index orelse return giveUp(self, "super capture has no allocator slot", .{}),
                     );
                     if (read_capture.symbol_id == null) {
                         const capture_assignment = self.ast.getNode(read_capture.paren_assign);

@@ -39,6 +39,7 @@
 //! - TS cast: `(styled.div\`\` as any)` / `... satisfies T`
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -1555,7 +1556,7 @@ fn bindCssPropCallbackSymbols(
         self.ast.getNode(parameter).span,
         .parameter,
         scope,
-    )) orelse std.debug.panic("styled CSS prop callback parameter has no SymbolId", .{});
+    )) orelse return giveUp(self, "styled CSS prop callback parameter has no SymbolId", .{});
     for (references) |reference| {
         try self.addSyntheticRefInScope(reference, symbol, scope, .{ .read = true });
     }
@@ -1822,7 +1823,7 @@ pub fn maybeExtractCssProp(self: *Transformer, jsx_node: ast_mod.Node) Error!?as
         if (try self.trackRuntimeHelperImportRef(ref, resolved)) |symbol_id| {
             if (state.css_prop_inject_symbol_id) |existing| {
                 if (existing != symbol_id)
-                    std.debug.panic("styled-components css-prop helper changed SymbolId within one module", .{});
+                    return giveUp(self, "styled-components css-prop helper changed SymbolId within one module", .{});
             } else {
                 state.css_prop_inject_symbol_id = symbol_id;
             }

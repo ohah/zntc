@@ -2,6 +2,7 @@
 //! The source preflight proposes one owner; only the completed factory producer
 //! can certify that owner's output. No target capability is changed here.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -29,18 +30,18 @@ pub const Applied = struct {
     super_call: GeneratedSuperCall,
 };
 
-pub fn record(self: anytype, plan: Plan, factory: NodeIndex, factory_scope: ScopeId, constructor: NodeIndex, constructor_scope: ScopeId, source_constructor: NodeIndex, binding: NodeIndex, constructor_binding: NodeIndex, super_binding: NodeIndex) std.mem.Allocator.Error!void {
+pub fn record(self: anytype, plan: Plan, factory: NodeIndex, factory_scope: ScopeId, constructor: NodeIndex, constructor_scope: ScopeId, source_constructor: NodeIndex, binding: NodeIndex, constructor_binding: NodeIndex, super_binding: NodeIndex) @import("failure.zig").Error!void {
     const requested = self.selective_class_candidate orelse return;
     if (!samePlan(requested.plan, plan)) return;
     if (requested.owner_token == .unassigned or self.semantic_source_ast != requested.source_ast)
-        @panic("selective class application has no exact source owner");
+        return giveUp(self, "selective class application has no exact source owner", .{});
     if (!self.semantic_edit_enabled or source_constructor != plan.constructor_node or plan.constructor_scope != constructor_scope or
         self.outputOwnedScope(factory) != factory_scope or self.outputOwnedScope(constructor) != constructor_scope)
-        @panic("invalid selective class owner");
-    if (@backingInt(binding) >= self.symbol_ids.items.len) @panic("invalid selective class binding");
-    const symbol = self.symbol_ids.items[@backingInt(binding)] orelse @panic("invalid selective class binding");
-    const constructor_symbol = self.getSymbolIdAt(constructor_binding) orelse @panic("selective constructor binding has no SymbolId");
-    const super_symbol = self.getSymbolIdAt(super_binding) orelse @panic("selective heritage parameter has no SymbolId");
+        return giveUp(self, "invalid selective class owner", .{});
+    if (@backingInt(binding) >= self.symbol_ids.items.len) return giveUp(self, "invalid selective class binding", .{});
+    const symbol = self.symbol_ids.items[@backingInt(binding)] orelse return giveUp(self, "invalid selective class binding", .{});
+    const constructor_symbol = self.getSymbolIdAt(constructor_binding) orelse return giveUp(self, "selective constructor binding has no SymbolId", .{});
+    const super_symbol = self.getSymbolIdAt(super_binding) orelse return giveUp(self, "selective heritage parameter has no SymbolId", .{});
     const factory_nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, factory);
     defer self.allocator.free(factory_nodes);
     var factory_live: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -66,7 +67,7 @@ pub fn record(self: anytype, plan: Plan, factory: NodeIndex, factory_scope: Scop
     }
     const site = selected orelse return;
     for (self.selective_class_applications.items) |previous| {
-        if (previous.source.class_node == plan.class_node) @panic("duplicate selective class application");
+        if (previous.source.class_node == plan.class_node) return giveUp(self, "duplicate selective class application", .{});
     }
     try self.selective_class_applications.append(self.allocator, .{
         .source = plan,

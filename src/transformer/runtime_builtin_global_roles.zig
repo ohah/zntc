@@ -1,6 +1,7 @@
 //! Globals read by compiler-owned raw helper output. A spelling identifies a
 //! fixed builtin protocol role, never a source SymbolId. Source selections are
 //! made from actual Symbol records and validated against their owner map.
+const giveUp = @import("failure.zig").giveUp;
 const Scanner = @import("../lexer/scanner.zig").Scanner;
 const Table = @import("block_rename_table.zig").Table;
 
@@ -40,7 +41,7 @@ pub fn inspectRootSourceBindings(self: anytype, roles: []const Role, selected: *
         if (symbol.synthetic_kind != null or symbol.scope_id.isNone()) continue;
         const owner = symbol.scope_id.toIndex();
         if (owner >= scopes.len or owner >= maps.len)
-            @panic("runtime builtin source binding has no valid owner scope");
+            return giveUp(self, "runtime builtin source binding has no valid owner scope", .{});
         const scope = scopes[owner];
         if (!scope.parent.isNone() or (scope.kind != .global and scope.kind != .module)) continue;
         const name = self.ast.getText(symbol.name);
@@ -51,10 +52,10 @@ pub fn inspectRootSourceBindings(self: anytype, roles: []const Role, selected: *
             while (bindings.next()) |binding| {
                 if (binding.value_ptr.* != sid) continue;
                 if (!Scanner.identifierValueEquals(binding.key_ptr.*, role.globalName()))
-                    @panic("runtime builtin source binding changed its exact owner map");
+                    return giveUp(self, "runtime builtin source binding changed its exact owner map", .{});
                 found = true;
             }
-            if (!found) @panic("runtime builtin source binding has no exact owner map row");
+            if (!found) return giveUp(self, "runtime builtin source binding has no exact owner map row", .{});
             try selected.put(self.allocator, @intCast(sid), {});
         }
     }

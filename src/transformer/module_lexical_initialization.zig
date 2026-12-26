@@ -1,5 +1,6 @@
 //! Producer-owned module initialization state, independent of publication names.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const helpers = @import("es_helpers.zig");
 const NodeIndex = ast.NodeIndex;
@@ -54,7 +55,7 @@ pub fn projectNativeDefaultFunction(self: anytype, metadata: anytype) !void {
 fn hasLiveEsmExport(self: anytype, sid: u32) !bool {
     if (!self.ast.has_ts_export_equals) return true;
     const root = self.ast.getNode(@fromBackingInt(self.parser_node_count - 1));
-    if (root.tag != .program) @panic("module initialization lost its exact source export layout");
+    if (root.tag != .program) return giveUp(self, "module initialization lost its exact source export layout", .{});
     for (0..root.data.list.len) |offset| {
         const index = self.ast.readExtraNode(root.data.list.start, @intCast(offset));
         const statement = self.ast.getNode(index);
@@ -63,7 +64,7 @@ fn hasLiveEsmExport(self: anytype, sid: u32) !bool {
             if (self.getSymbolIdAt(index) == sid) return true;
             declaration = statement.data.unary.operand;
         } else if (statement.tag == .export_named_declaration) {
-            if (!self.ast.hasExtra(statement.data.extra, 4)) @panic("module initialization lost its exact source export layout");
+            if (!self.ast.hasExtra(statement.data.extra, 4)) return giveUp(self, "module initialization lost its exact source export layout", .{});
             declaration = self.ast.readExtraNode(statement.data.extra, 0);
             if (self.ast.readExtraNode(statement.data.extra, 3).isNone()) {
                 const start = self.ast.readExtra(statement.data.extra, 1);
@@ -101,23 +102,23 @@ pub fn prepare(self: anytype, binding: NodeIndex, holds_marker: bool) !?NodeInde
     if (self.options.early_export_reads_undefined and !holds_marker) return null;
     const sid = self.getSymbolIdAt(binding) orelse return null;
     const symbols = if (self.semantic_editor) |*value| value.symbols.items else self.symbols;
-    if (sid >= symbols.len) @panic("module initialization source lost its SymbolId");
+    if (sid >= symbols.len) return giveUp(self, "module initialization source lost its SymbolId", .{});
     const source = symbols[sid];
     if (source.scope_id != self.programScope() or !source.isExported()) return null;
     if (!try hasLiveEsmExport(self, sid)) return null;
     if (source.kind != .variable_let and source.kind != .variable_const and source.kind != .class_decl) return null;
     if (source.lexical_initialization.state != .native or !source.lexical_initialization.flag.isNone())
-        @panic("module initialization source was prepared twice");
+        return giveUp(self, "module initialization source was prepared twice", .{});
     const name = try helpers.makeTempVarSpan(self);
     const flag_binding = try helpers.makeExactSyntheticBindingFromSpan(self, name);
     const flag = (try self.declareSyntheticInScope(flag_binding, self.ast.getNode(binding).span, .variable_var, source.scope_id)) orelse
-        @panic("module initialization flag has no direct SymbolId");
+        return giveUp(self, "module initialization flag has no direct SymbolId", .{});
     // Direct eval in the module does not matter here: the staging name already
     // avoids every name eval can spell, and the linker still owns this flag.
     helpers.markLateGraphSyntheticSymbol(self, flag, .lexical_initialization_flag, "__initialized");
     // The exact producer creates the editor through declareSynthetic when no
     // prior local TDZ demand needed it. Do not require an unrelated edit.
-    const editor = if (self.semantic_editor) |*value| value else @panic("module initialization flag lost its created editor");
+    const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "module initialization flag lost its created editor", .{});
     // declareSynthetic may grow the symbol array. Reacquire both rows now.
     editor.symbols.items[@backingInt(flag)].synthetic_owner_id = @as(SymbolId, @fromBackingInt(sid));
     editor.symbols.items[sid].lexical_initialization = .{ .state = .lowered_module, .flag = flag };
@@ -175,7 +176,7 @@ pub fn prepareFacades(self: anytype, plan: anytype) !void {
         }
         const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
         const sid = (@import("../bundler/domain/symbol/default_facade_identity.zig").symbolAt(self.ast, source, self.symbol_ids.items, symbols) catch
-            @panic("module initialization default facade lost its exact source role")) orelse continue;
+            return giveUp(self, "module initialization default facade lost its exact source role", .{})) orelse continue;
         if (@import("parameter_environment.zig").functionRoot(self, declaration.data.unary.operand)) |function| {
             // The new physical facade assignment must not infer its private
             // staging name for the original anonymous default function value.
@@ -300,13 +301,13 @@ pub fn initializedValue(self: anytype, binding: NodeIndex, rhs: NodeIndex) !Node
     const sid = self.getSymbolIdAt(binding) orelse return rhs;
     const flag_binding = plan.module_flags.get(sid) orelse return rhs;
     if (plan.module_initialized_values.get(@backingInt(rhs))) |owner| {
-        if (owner != sid) @panic("module initialization result crossed source bindings");
+        if (owner != sid) return giveUp(self, "module initialization result crossed source bindings", .{});
         return rhs;
     }
-    const editor = if (self.semantic_editor) |*value| value else @panic("module initialization lost its editor");
+    const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "module initialization lost its editor", .{});
     const role = editor.symbols.items[sid].lexical_initialization;
     if (role.state != .lowered_module or self.getSymbolIdAt(flag_binding) != @backingInt(role.flag))
-        @panic("module initialization changed its exact private flag");
+        return giveUp(self, "module initialization changed its exact private flag", .{});
     const span = self.ast.getNode(binding).span;
     const original = self.ast.getNode(binding);
     const name = if (self.tableRenameOf(binding)) |selected| try self.ast.addString(selected) else original.data.string_ref;

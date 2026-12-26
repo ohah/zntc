@@ -1,6 +1,7 @@
 //! Class/object member visitor helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -31,7 +32,7 @@ fn visitMethodComputedKey(self: *Transformer, key: NodeIndex, scope: ScopeId) Er
     if (key.isNone() or self.ast.getNode(key).tag != .computed_property_key) return key;
     const saved_scope = self.current_scope;
     if (self.semantic_edit_enabled) {
-        if (scope.isNone()) @panic("computed method key has no actual environment");
+        if (scope.isNone()) return giveUp(self, "computed method key has no actual environment", .{});
         self.current_scope = scope;
     }
     defer self.current_scope = saved_scope;
@@ -651,7 +652,7 @@ pub fn visitObjectProperty(self: *Transformer, idx: NodeIndex, node: Node) Error
             const key = if (!new_key.isNone() and self.ast.getNode(new_key).tag == .computed_property_key)
                 self.ast.getNode(new_key).data.unary.operand
             else
-                @panic("computed native-parameter property lost its key node");
+                return giveUp(self, "computed native-parameter property lost its key node", .{});
             self.runtime_helpers.to_property_key = true;
             const to_property_key_ref = try es_helpers.makeRuntimeHelperRef(self, "__toPropertyKey");
             const converted_key = try es_helpers.makeCallExpr(self, to_property_key_ref, &.{key}, node.span);

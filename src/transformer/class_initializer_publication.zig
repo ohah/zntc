@@ -1,5 +1,6 @@
 //! Ephemeral placement authority for exact native static-field initializer uses.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const sym = @import("../semantic/symbol.zig");
@@ -236,7 +237,7 @@ pub fn publishChecked(self: anytype, root: ast.NodeIndex) Error!void {
 pub fn publish(self: anytype, root: ast.NodeIndex) !void {
     publishChecked(self, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("class initializer publication rejected: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "class initializer publication rejected: {s}", .{@errorName(err)}),
     };
 }
 

@@ -121,6 +121,7 @@ const AstFacts = struct {
 };
 
 pub const TranspileError = error{
+    LoweringFailed,
     InvalidArtifactGeneratorRuntime,
     StaticInitializerDynamicScope,
     GeneratorNativeLexicalResume,
@@ -141,7 +142,7 @@ pub fn transpileErrorMessage(err: TranspileError) [:0]const u8 {
     return switch (err) {
         error.ParseError => "ParseError",
         error.SemanticError => "SemanticError",
-        error.TransformError, error.InvalidArtifactGeneratorRuntime => "TransformError",
+        error.TransformError, error.LoweringFailed, error.InvalidArtifactGeneratorRuntime => "TransformError",
         error.StaticInitializerDynamicScope,
         error.ClassHeritageEval,
         error.LoopDynamicScope,
@@ -3845,6 +3846,18 @@ fn findStandaloneScopeSymbol(transformer: *const Transformer, scope: ScopeId, na
 /// A stale map row may point at an outer same-name symbol, so recover a bad row
 /// only from one existing local Symbol record. This never creates or reanalyzes
 /// identities; ambiguity and contradictory map state fail closed.
+/// Reports why the transformer gave up.
+fn loweringError(transformer: *const Transformer, err: Transformer.Error, allocator: std.mem.Allocator, on_error: anytype, source: []const u8, file_path: []const u8, scanner: *const Scanner) TranspileError {
+    const failure = transformer.failure orelse return if (err == error.OutOfMemory) error.OutOfMemory else error.TransformError;
+    const message = failure.message(allocator) catch return error.OutOfMemory;
+    if (on_error) |cb| cb(source, file_path, scanner, &.{.{
+        .span = failure.span orelse .{ .start = 0, .end = 0 },
+        .message = message,
+        .kind = .semantic,
+    }});
+    return error.LoweringFailed;
+}
+
 fn standaloneScopeSymbolId(transformer: *const Transformer, scope: ScopeId, name: []const u8) error{TransformError}!?u32 {
     if (scope.isNone() or scope.toIndex() >= transformer.scope_maps.len or
         scope.toIndex() >= transformer.scopes.len) return error.TransformError;
@@ -5242,7 +5255,7 @@ fn transpileConfigured(
             snapshot.diagnostics.audit(.source_scope_owners, file_path, &source_scope_owner_audit);
         }
     }
-    const root = transformer.transform() catch return error.TransformError;
+    const root = transformer.transform() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner);
     if (transformer.unsupported_class_heritage_eval_span) |span| {
         if (on_error) |cb| cb(source, file_path, &scanner, &.{.{
             .code = .class_heritage_eval,
@@ -5354,7 +5367,7 @@ fn transpileConfigured(
         // copying the stale header over it (#5757).
         analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
         if (options.minify_syntax) transformer.output_program = &output_program;
-        if (transformer.finishSemanticEdit() catch return error.TransformError) |edited| {
+        if (transformer.finishSemanticEdit() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner)) |edited| {
             analyzer.applyEdit(edited);
             transformer.symbols = analyzer.symbols.items;
             transformer.references = analyzer.references.items;

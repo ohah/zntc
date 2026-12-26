@@ -1,6 +1,7 @@
 //! Control-flow visitor helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -182,7 +183,7 @@ fn splitCapturedLoopHeaderSymbols(
     try self.reparentGeneratedBodyScopes(self.current_scope, function_scope, loop_function);
     if (lexical_bindings.len == 0) return;
     const storage_scope = self.nearestVarScope(parent_scope);
-    if (storage_scope.isNone()) std.debug.panic("captured loop storage has no output var scope", .{});
+    if (storage_scope.isNone()) return giveUp(self, "captured loop storage has no output var scope", .{});
 
     for (lexical_bindings) |source_binding| {
         const source_id = self.getSymbolIdAt(source_binding) orelse continue;
@@ -612,18 +613,18 @@ fn publishIteratorForInitializer(self: *Transformer, source: NodeIndex, initiali
     const loop = self.ast.getNode(emitted_for);
     if (source_node.tag != .for_statement or loop.tag != .for_statement or
         self.readNodeIdx(source_node.data.extra, 0) != initializer or !self.readNodeIdx(loop.data.extra, 0).isNone())
-        @panic("iterator initializer publication lost its exact source/loop edges");
+        return giveUp(self, "iterator initializer publication lost its exact source/loop edges", .{});
     const source_scope = self.outputOwnedScope(source) orelse self.current_scope;
     const region = try self.ast.addNode(.{ .tag = .block_statement, .span = source_node.span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });
     const output_for = try self.ast.addNode(loop);
     const loop_scope = if (self.semantic_edit_enabled) try self.addGeneratedScope(source_scope, output_for, .block) else source_scope;
     if (self.semantic_edit_enabled) {
-        if (source_scope.isNone()) @panic("iterator initializer publication has no source loop scope");
-        const ready_scope = self.outputOwnedScope(ready) orelse @panic("iterator initializer publication lost its ready block scope");
-        if (self.outputScopeParent(ready_scope) != source_scope) @panic("iterator initializer ready block has a foreign parent");
+        if (source_scope.isNone()) return giveUp(self, "iterator initializer publication has no source loop scope", .{});
+        const ready_scope = self.outputOwnedScope(ready) orelse return giveUp(self, "iterator initializer publication lost its ready block scope", .{});
+        if (self.outputScopeParent(ready_scope) != source_scope) return giveUp(self, "iterator initializer ready block has a foreign parent", .{});
         const origin = self.scope_owner_origins.get(@backingInt(source)) orelse @backingInt(source);
         if (origin >= self.parser_node_count or self.ast.getNode(@fromBackingInt(origin)).tag != .for_statement)
-            @panic("iterator initializer publication has no immutable source for owner");
+            return giveUp(self, "iterator initializer publication has no immutable source for owner", .{});
         // Unlike generic copied-owner publication, this producer proves the
         // source header's exact ready region and its unique emitted loop.
         _ = self.scope_owner_remaps.remove(origin);
@@ -644,12 +645,12 @@ fn publishIteratorForInitializer(self: *Transformer, source: NodeIndex, initiali
     if (self.semantic_edit_enabled) {
         self.semantic_editor.?.publishIteratorForRegion(source, initializer, region, ready, output_for, source_scope) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("invalid typed iterator for region: {s}", .{@errorName(err)});
+            return giveUp(self, "invalid typed iterator for region: {s}", .{@errorName(err)});
         };
     }
     if (ordinary == emitted_for) return region;
     const wrapper = self.ast.getNode(ordinary);
-    if (wrapper.tag != .block_statement) @panic("iterator initializer publication has an unexpected loop wrapper");
+    if (wrapper.tag != .block_statement) return giveUp(self, "iterator initializer publication has an unexpected loop wrapper", .{});
     var children: std.ArrayList(NodeIndex) = .empty;
     defer children.deinit(self.allocator);
     var replaced: usize = 0;
@@ -660,7 +661,7 @@ fn publishIteratorForInitializer(self: *Transformer, source: NodeIndex, initiali
             try children.append(self.allocator, region);
         } else try children.append(self.allocator, child);
     }
-    if (replaced != 1) @panic("iterator initializer publication did not select one actual loop child");
+    if (replaced != 1) return giveUp(self, "iterator initializer publication did not select one actual loop child", .{});
     const replacement = try self.ast.addNode(.{ .tag = .block_statement, .span = wrapper.span, .data = .{ .list = try self.ast.addNodeList(children.items) } });
     try self.remapCopiedScopeOwner(ordinary, replacement);
     return replacement;
@@ -834,7 +835,7 @@ pub fn visitSwitchStatement(self: *Transformer, source: NodeIndex, node: Node) E
         if (self.outputOwnedScope(source)) |owned| {
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             const parent = switchDiscriminantParent(scopes, switch_scope, owned) catch
-                std.debug.panic("switch discriminant requires its exact switch owner and enclosing scope", .{});
+                return giveUp(self, "switch discriminant requires its exact switch owner and enclosing scope", .{});
             self.current_scope = parent;
         }
         defer self.current_scope = switch_scope;

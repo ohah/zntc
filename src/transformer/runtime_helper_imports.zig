@@ -21,6 +21,7 @@
 //! 호출은 false 유지 (그래프 통합 없이 helper specifier 만 출력에 들어가는 사고 방지).
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Span = @import("../lexer/token.zig").Span;
@@ -215,13 +216,13 @@ fn emitOne(
     for (bases) |base| {
         const callsite_symbol_id = self.runtime_helper_symbol_ids.get(base);
         const callsite_symbol_name_span = if (callsite_symbol_id) |symbol_id| blk: {
-            const editor = self.semantic_editor orelse std.debug.panic("runtime helper import has a SymbolId without a semantic editor", .{});
+            const editor = self.semantic_editor orelse return giveUp(self, "runtime helper import has a SymbolId without a semantic editor", .{});
             const raw_id = @backingInt(symbol_id);
             if (raw_id >= editor.symbols.items.len)
-                std.debug.panic("runtime helper import has an out-of-range callsite SymbolId", .{});
+                return giveUp(self, "runtime helper import has an out-of-range callsite SymbolId", .{});
             const symbol = editor.symbols.items[raw_id];
             if (symbol.kind != .import_binding or symbol.scope_id != self.programScope())
-                std.debug.panic("runtime helper import callsite SymbolId has an invalid owner", .{});
+                return giveUp(self, "runtime helper import callsite SymbolId has an invalid owner", .{});
             break :blk symbol.name;
         } else null;
         // `Ast.getText` returns a slice into its string table, which later
@@ -267,7 +268,7 @@ fn emitOne(
                 const import_symbol_id = try self.declareRuntimeHelperImportId(local_node, local, anchor);
                 if (self.runtime_helper_symbol_ids.get(base)) |existing| {
                     if (existing != import_symbol_id)
-                        std.debug.panic("runtime helper import {s} changed SymbolId while registering its import", .{base});
+                        return giveUp(self, "runtime helper import {s} changed SymbolId while registering its import", .{base});
                     break :blk existing;
                 }
 
@@ -282,9 +283,9 @@ fn emitOne(
             };
             if (self.runtime_helper_symbol_ids.get(base)) |registered| {
                 if (registered != symbol_id)
-                    std.debug.panic("runtime helper import {s} disagrees with its registered SymbolId", .{base});
+                    return giveUp(self, "runtime helper import {s} disagrees with its registered SymbolId", .{base});
             } else {
-                std.debug.panic("runtime helper import {s} was not registered by its canonical base", .{base});
+                return giveUp(self, "runtime helper import {s} was not registered by its canonical base", .{base});
             }
             try self.bindRuntimeHelperImportById(local_node, local, symbol_id, anchor);
         } else {

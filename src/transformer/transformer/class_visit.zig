@@ -1,6 +1,7 @@
 //! Primary class visitor fast path helpers.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
@@ -29,7 +30,7 @@ fn trackPrivateHelperPrelude(
 ) Error!void {
     if (!self.semantic_edit_enabled or (method_mappings.len == 0 and field_mappings.len == 0)) return;
     const class_scope = self.outputOwnedScope(source_idx) orelse
-        std.debug.panic("private helper class has no source scope", .{});
+        return giveUp(self, "private helper class has no source scope", .{});
     const root_scope = self.outputScopeParent(class_scope);
     var statements: std.ArrayList(NodeIndex) = .empty;
     defer statements.deinit(self.allocator);
@@ -90,7 +91,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
             if (self.semantic_edit_enabled) {
                 prepared_wrapper_scope = try prepareClassExprWrapperScope(self, source_idx, new_name);
                 const id = try self.declareSyntheticInScope(new_name, node.span, .class_decl, prepared_wrapper_scope) orelse
-                    std.debug.panic("anonymous static-private class name has no direct SymbolId", .{});
+                    return giveUp(self, "anonymous static-private class name has no direct SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticTemp(self, id, prepared_wrapper_scope);
                 generated_class_self_symbol_id = @backingInt(id);
                 try self.class_self_symbol_map.put(self.allocator, @backingInt(source_idx), @backingInt(id));
@@ -103,7 +104,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                     .wrapper = .none,
                 }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+                    error.DuplicateSourceClass => return giveUp(self, "fresh class wrapper self source recorded twice", .{}),
                 };
             }
         }
@@ -116,7 +117,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
             if (self.semantic_edit_enabled) {
                 prepared_wrapper_scope = try prepareClassExprWrapperScope(self, source_idx, new_name);
                 const id = try self.declareSyntheticInScope(new_name, node.span, .class_decl, prepared_wrapper_scope) orelse
-                    std.debug.panic("anonymous static-block class name has no direct SymbolId", .{});
+                    return giveUp(self, "anonymous static-block class name has no direct SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticTemp(self, id, prepared_wrapper_scope);
                 generated_class_self_symbol_id = @backingInt(id);
                 try self.class_self_symbol_map.put(self.allocator, @backingInt(source_idx), @backingInt(id));
@@ -129,7 +130,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                     .wrapper = .none,
                 }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+                    error.DuplicateSourceClass => return giveUp(self, "fresh class wrapper self source recorded twice", .{}),
                 };
             }
         }
@@ -214,11 +215,11 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                         prepared_wrapper_scope
                     else blk: {
                         const class_scope = self.outputOwnedScope(source_idx) orelse
-                            std.debug.panic("super proto-chain alias class has no source scope", .{});
+                            return giveUp(self, "super proto-chain alias class has no source scope", .{});
                         break :blk self.outputScopeParent(class_scope);
                     };
                     const alias_symbol_id = try self.declareSyntheticTempInScope(alias_binding, node.span, alias_scope) orelse
-                        std.debug.panic("super proto-chain alias has no SymbolId", .{});
+                        return giveUp(self, "super proto-chain alias has no SymbolId", .{});
                     self.current_super_proto_chain_symbol_id = alias_symbol_id;
                     self.forgetSyntheticTempSymbolLookup(alias_span, alias_scope);
                 }
@@ -334,7 +335,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                 prepared_wrapper_scope
             else blk: {
                 const class_scope = self.outputOwnedScope(source_idx) orelse
-                    std.debug.panic("private helper class has no source scope", .{});
+                    return giveUp(self, "private helper class has no source scope", .{});
                 break :blk self.outputScopeParent(class_scope);
             };
             const had_any = try es2022.ES2022(Transformer).lowerPrivateMembers(
@@ -374,11 +375,11 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
                 .none
             else if (as_expression) blk: {
                 if (classBodyHasStaticBlockComputedKey(self, _anon_body_idx) and prepared_wrapper_scope.isNone())
-                    std.debug.panic("static-block computed-key class expression has no reserved wrapper scope", .{});
+                    return giveUp(self, "static-block computed-key class expression has no reserved wrapper scope", .{});
                 break :blk prepared_wrapper_scope;
             } else blk: {
                 const class_scope = self.outputOwnedScope(source_idx) orelse
-                    std.debug.panic("static-block class has no source scope", .{});
+                    return giveUp(self, "static-block class has no source scope", .{});
                 break :blk self.outputScopeParent(class_scope);
             };
             const class_name_span = self.getClassNameSpan(new_name);
@@ -725,13 +726,13 @@ pub fn wrapClassExprInIIFE(
     const class_binding_symbol_id: ?u32 = if (self.semantic_edit_enabled) blk: {
         if (self.getSymbolIdAt(decl_name)) |id| break :blk id;
         const id = try self.declareSyntheticInScope(decl_name, span, .class_decl, wrapper_scope) orelse
-            std.debug.panic("generated class wrapper name has no direct SymbolId", .{});
+            return giveUp(self, "generated class wrapper name has no direct SymbolId", .{});
         break :blk @backingInt(id);
     } else null;
     if (generated_ret_name and self.semantic_edit_enabled) {
         es_helpers.markStandaloneLateSyntheticTemp(
             self,
-            @fromBackingInt(@intCast(class_binding_symbol_id orelse std.debug.panic("generated class wrapper has no exact SymbolId", .{}))),
+            @fromBackingInt(@intCast(class_binding_symbol_id orelse return giveUp(self, "generated class wrapper has no exact SymbolId", .{}))),
             wrapper_scope,
         );
         // The source class may have had a name that was dropped before wrapping.
@@ -746,7 +747,7 @@ pub fn wrapClassExprInIIFE(
             .wrapper = .none,
         }).insert(self.allocator, &self.wrapper_class_self_bindings) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DuplicateSourceClass => std.debug.panic("fresh class wrapper self source recorded twice", .{}),
+            error.DuplicateSourceClass => return giveUp(self, "fresh class wrapper self source recorded twice", .{}),
         };
     }
     // Callers pass a slice of scratch, which the appends below can reallocate.
@@ -794,7 +795,7 @@ pub fn wrapClassExprInIIFE(
         if (self.wrapper_class_self_bindings.getPtr(source_idx)) |birth| {
             if (birth.source_class != source_idx or birth.symbol != class_binding_symbol_id or birth.binding != decl_name or
                 birth.wrapper_scope != wrapper_scope or !birth.declaration.isNone() or !birth.wrapper.isNone())
-                std.debug.panic("fresh class wrapper self receipt changed during construction", .{});
+                return giveUp(self, "fresh class wrapper self receipt changed during construction", .{});
             birth.declaration = class_decl;
             birth.wrapper = arrow;
         }
@@ -829,7 +830,7 @@ fn wrapperClassRef(self: *Transformer, class_binding_symbol_id: ?u32, name_span:
 pub fn prepareClassExprWrapperScope(self: *Transformer, source_idx: NodeIndex, selected_name: NodeIndex) Error!ScopeId {
     if (!self.semantic_edit_enabled) return .none;
     const class_scope = self.outputOwnedScope(source_idx) orelse
-        std.debug.panic("private helper class expression has no source scope", .{});
+        return giveUp(self, "private helper class expression has no source scope", .{});
     const parent = self.outputScopeParent(class_scope);
     const wrapper_scope = try self.reserveGeneratedFunctionScope(parent);
     // The helper variables of the class are declared around the wrapper.
@@ -854,12 +855,12 @@ pub fn prepareClassExprWrapperScope(self: *Transformer, source_idx: NodeIndex, s
         const worklet = @import("../worklet_class_clone.zig");
         const move = worklet.prepareClassSelfStorageMove(self, source_idx, class_binding, @fromBackingInt(id), wrapper_scope) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("class expression worklet storage preflight rejected: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "class expression worklet storage preflight rejected: {s}", .{@errorName(err)}),
         };
         defer if (move) |known| self.allocator.free(known.origins);
         try self.moveSymbolToOutputScope(id, wrapper_scope);
         if (move) |known| worklet.completeClassSelfStorageMove(self, known) catch |err|
-            std.debug.panic("class expression worklet storage handoff rejected: {s}", .{@errorName(err)});
+            return giveUp(self, "class expression worklet storage handoff rejected: {s}", .{@errorName(err)});
     }
     return wrapper_scope;
 }

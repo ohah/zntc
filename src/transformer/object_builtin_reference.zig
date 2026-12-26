@@ -10,10 +10,10 @@ const helpers = @import("es_helpers.zig");
 
 pub const Error = Transformer.Error || error{InvalidNode};
 
-pub fn productionFailure(err: Error) Transformer.Error {
+pub fn productionFailure(self: anytype, err: Error) Transformer.Error {
     return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.InvalidNode => std.debug.panic("invalid object builtin producer context", .{}),
+        error.OutOfMemory, error.LoweringFailed => |known| known,
+        error.InvalidNode => @import("failure.zig").giveUp(self, "invalid object builtin producer context", .{}),
     };
 }
 

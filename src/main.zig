@@ -114,7 +114,7 @@ fn transpileFile(
     var result = transpile_mod.transpileWithCallback(allocator, source, file_path, core_opts, &printErrors) catch |err| {
         // 콜백에서 이미 상세 에러를 출력했으므로, 파싱/시맨틱 에러는 추가 메시지 불필요
         switch (err) {
-            error.ParseError, error.SemanticError, error.ClassHeritageEval, error.ArrowPrivateDynamicScope, error.LoopDynamicScope, error.GeneratorNativeLexicalResume, error.GeneratorNativeLexicalNesting => {},
+            error.ParseError, error.SemanticError, error.LoweringFailed, error.ClassHeritageEval, error.ArrowPrivateDynamicScope, error.LoopDynamicScope, error.GeneratorNativeLexicalResume, error.GeneratorNativeLexicalNesting => {},
             error.StaticInitializerDynamicScope, error.OutputExportsConflict => {
                 try stderr.print("zntc: {s}: {s}\n", .{ file_path, error_report.failure(err) });
             },

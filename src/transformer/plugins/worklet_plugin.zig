@@ -183,7 +183,7 @@ fn onFunction(ctx: ?*anyopaque, api: *AstTransformCtx, info: FunctionInfo) Plugi
         @backingInt(info.original_body_idx),
     );
     if (display_name != null and !has_directive)
-        std.debug.panic("class factory worklet lost its directive", .{});
+        return @import("../failure.zig").giveUp(api.transformer, "class factory worklet lost its directive", .{});
     if (!has_directive and !info.is_auto_worklet) return;
 
     // 두 body를 별도 strip해야 함 (각각 다른 AST):
@@ -436,13 +436,13 @@ fn buildFactoryBody(
 /// function_expression worklet을 IIFE factory로 감싼다.
 /// The wrapper evaluates outside the original function. Its named-expression
 /// frame and separate parameter environment move with that exact function.
-fn workletFunctionBoundary(t: *Transformer, function: NodeIndex) @import("../../semantic/scope.zig").ScopeId {
-    const scope = t.outputOwnedScope(function) orelse @panic("worklet function has no published source owner");
+fn workletFunctionBoundary(t: *Transformer, function: NodeIndex) Transformer.Error!@import("../../semantic/scope.zig").ScopeId {
+    const scope = t.outputOwnedScope(function) orelse return @import("../failure.zig").giveUp(t, "worklet function has no published source owner", .{});
     const scopes = if (t.semantic_editor) |*editor| editor.scopes.items else t.scopes;
     const symbols = if (t.semantic_editor) |*editor| editor.symbols.items else t.symbols;
     const maps = if (t.semantic_editor) |*editor| editor.scope_maps.items else t.scope_maps;
     if (scope.isNone() or scope.toIndex() >= scopes.len or scopes[scope.toIndex()].kind != .function)
-        @panic("worklet function has an invalid source frame");
+        return @import("../failure.zig").giveUp(t, "worklet function has an invalid source frame", .{});
     const node = t.ast.getNode(function);
     const params = t.ast.readExtraNode(node.data.extra, if (node.tag == .arrow_function_expression) 0 else ast_mod.FunctionExtra.params);
     var boundary = scope;
@@ -450,15 +450,15 @@ fn workletFunctionBoundary(t: *Transformer, function: NodeIndex) @import("../../
         if (parameters != scope) {
             if (parameters.isNone() or parameters.toIndex() >= scopes.len or
                 scopes[parameters.toIndex()].kind != .function or scopes[scope.toIndex()].parent != parameters)
-                @panic("worklet parameters lost their actual function frame");
+                return @import("../failure.zig").giveUp(t, "worklet parameters lost their actual function frame", .{});
             boundary = parameters;
         }
     }
     if (node.tag != .arrow_function_expression) {
         const name = t.ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name);
         if (!name.isNone()) {
-            const sid = t.getSymbolIdAt(name) orelse @panic("worklet function name lost its attached SID");
-            if (sid >= symbols.len) @panic("worklet function name has an invalid SID");
+            const sid = t.getSymbolIdAt(name) orelse return @import("../failure.zig").giveUp(t, "worklet function name lost its attached SID", .{});
+            if (sid >= symbols.len) return @import("../failure.zig").giveUp(t, "worklet function name has an invalid SID", .{});
             const name_scope = symbols[sid].scope_id;
             if (name_scope != boundary) {
                 if (name_scope.isNone() or name_scope.toIndex() >= scopes.len or
@@ -466,11 +466,11 @@ fn workletFunctionBoundary(t: *Transformer, function: NodeIndex) @import("../../
                     symbols[sid].origin_scope != name_scope or
                     scopes[name_scope.toIndex()].kind != .block or
                     scopes[name_scope.toIndex()].symbol_count != 1)
-                    @panic("worklet name lost its source self frame");
+                    return @import("../failure.zig").giveUp(t, "worklet name lost its source self frame", .{});
                 const map = &maps[name_scope.toIndex()];
-                if (map.count() == 0) @panic("worklet name frame has no source binding");
+                if (map.count() == 0) return @import("../failure.zig").giveUp(t, "worklet name frame has no source binding", .{});
                 var names = map.valueIterator();
-                while (names.next()) |known| if (known.* != sid) @panic("worklet name frame contains a foreign binding");
+                while (names.next()) |known| if (known.* != sid) return @import("../failure.zig").giveUp(t, "worklet name frame contains a foreign binding", .{});
                 boundary = name_scope;
             }
         }
@@ -501,7 +501,7 @@ fn buildWorkletIIFE(
         0, // flags
         none, // return type
     });
-    const source_boundary = if (t.semantic_edit_enabled) workletFunctionBoundary(t, func_node) else .none;
+    const source_boundary = if (t.semantic_edit_enabled) try workletFunctionBoundary(t, func_node) else .none;
     const evaluation_scope = if (t.semantic_edit_enabled) t.outputScopeParent(source_boundary) else t.current_scope;
     const wrapper_scope = if (t.semantic_edit_enabled)
         try t.addGeneratedFunctionScope(evaluation_scope, wrapper_func)
@@ -957,7 +957,7 @@ fn onClassDeclaration(ctx: ?*anyopaque, api: *AstTransformCtx, node_idx: NodeInd
     const stripped_body = try stripWorkletClassMarker(t, body_idx);
     const source_class_self = t.class_self_symbol_map.get(@backingInt(node_idx));
     const source_class_scope = t.outputOwnedScope(node_idx) orelse if (t.semantic_edit_enabled)
-        @panic("worklet source class has no exact scope owner")
+        return @import("../failure.zig").giveUp(t, "worklet source class has no exact scope owner", .{})
     else
         @as(@import("../../semantic/scope.zig").ScopeId, .none);
     // 원본 class extra를 복사하여 body만 교체한 새 class 노드.
@@ -1131,8 +1131,8 @@ fn buildClassFactoryBody(
     }
     const BoundaryBinding = @import("../../semantic/runtime_subtree_clone.zig").BoundaryBinding;
     const mappings: []const BoundaryBinding = if (t.semantic_edit_enabled) &.{.{
-        .source = @fromBackingInt(source_class_self orelse @panic("worklet class copy has no source self SID")),
-        .target = class_self_symbol orelse @panic("worklet class copy has no target self SID"),
+        .source = @fromBackingInt(source_class_self orelse return @import("../failure.zig").giveUp(t, "worklet class copy has no source self SID", .{})),
+        .target = class_self_symbol orelse return @import("../failure.zig").giveUp(t, "worklet class copy has no target self SID", .{}),
     }} else &.{};
     var cloned = try @import("../initializer_clone.zig").cloneWithBindings(
         t,
@@ -1148,7 +1148,7 @@ fn buildClassFactoryBody(
         .ast_owner = t.ast,
         .function = factory_function,
         .binding = factory_binding,
-        .symbol = factory_function_symbol orelse @panic("worklet factory has no known declaration SID"),
+        .symbol = factory_function_symbol orelse return @import("../failure.zig").giveUp(t, "worklet factory has no known declaration SID", .{}),
         .scope = factory_scope,
         .parent = wrapper_scope,
         .source_class = source_class,
@@ -1254,7 +1254,7 @@ fn buildClassFactoryAssignment(
     t.ast.extra_data.items[t.ast.getNode(inner_fn).data.extra + ast_mod.FunctionExtra.body] = @backingInt(factory_body.node);
     const body_raw = @backingInt(factory_body.node);
     if (t.plugins.worklet.class_factory_display_names.contains(body_raw))
-        std.debug.panic("class factory display name was registered twice", .{});
+        return @import("../failure.zig").giveUp(t, "class factory display name was registered twice", .{});
     try t.plugins.worklet.class_factory_display_names.put(t.allocator, body_raw, factory_name_span);
 
     // IIFE: (function() { function <fn>(){...} return <fn>; })()

@@ -123,7 +123,7 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
     // this.emitFile (PR5): load hook 에 EmitStore 전달.
     var hook_ctx: plugin_mod.HookContext = .{ .resolve_cache = @ptrCast(self.resolve_cache), .emit_store = self.emit_store };
     const load_result = plugin_runner.runLoadWithOrigin(module.path, tmp_arena.allocator(), &hook_ctx) catch |err| switch (err) {
-        error.PluginFailed => {
+        error.PluginFailed, error.LoweringFailed => {
             graph_diagnostics.addPluginFailureDiag(self, hook_ctx.failure, module.path, Span.EMPTY, .resolve);
             module_mod.destroyParseArena(self.allocator, tmp_arena);
             module.state = .ready;
@@ -235,7 +235,7 @@ pub fn runTransformForModule(
     // plugin_meta 는 worker 가 load 단계에서 이미 확정해 안전하게 읽을 수 있다.
     var hook_ctx: plugin_mod.HookContext = .{ .current_module = @ptrCast(module), .resolve_cache = @ptrCast(self.resolve_cache), .emit_store = self.emit_store };
     const transform_result = plugin_runner.runTransform(module.source, module.path, arena_alloc, &hook_ctx) catch |err| switch (err) {
-        error.PluginFailed => {
+        error.PluginFailed, error.LoweringFailed => {
             graph_diagnostics.addPluginFailureDiag(self, hook_ctx.failure, module.path, Span.EMPTY, .transform);
             module.state = .ready;
             return .done;

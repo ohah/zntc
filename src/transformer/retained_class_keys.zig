@@ -1,5 +1,6 @@
 //! Per-evaluation lexical cells for retained native field names.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const helpers = @import("es_helpers.zig");
 const Span = @import("../lexer/token.zig").Span;
@@ -72,8 +73,8 @@ fn singleEvaluationOwner(self: anytype, source: ast.NodeIndex, parent: @import("
 fn reserveHoistedCell(self: anytype, anchor: Span, owner: @import("../semantic/scope.zig").ScopeId) !helpers.TempIdentityCapture {
     const name = try helpers.makeTempVarSpan(self);
     const counter = self.temp_var_counter - 1;
-    const producer = self.temp_producer_id_by_counter.get(counter) orelse @panic("field key has no temp producer");
-    const id = (try self.reserveSyntheticTempSymbolForProducerInScope(producer, name, anchor, owner)) orelse @panic("field key has no exact temp SID");
+    const producer = self.temp_producer_id_by_counter.get(counter) orelse return giveUp(self, "field key has no temp producer", .{});
+    const id = (try self.reserveSyntheticTempSymbolForProducerInScope(producer, name, anchor, owner)) orelse return giveUp(self, "field key has no exact temp SID", .{});
     try self.temp_symbol_ids_by_counter.put(self.allocator, counter, @backingInt(id));
     return .{ .span = name, .symbol_id = id, .owner_scope = owner, .temp_producer_id = producer };
 }
@@ -182,7 +183,7 @@ pub fn maybeWrap(self: anytype, source: ast.NodeIndex, original: ast.Node) !?ast
     }
     try collectCells(self, original, &cells);
     if (cells.items.len == 0) return null;
-    const class_scope = self.outputOwnedScope(source) orelse @panic("retained class key has no exact source scope");
+    const class_scope = self.outputOwnedScope(source) orelse return giveUp(self, "retained class key has no exact source scope", .{});
     const parent = self.outputScopeParent(class_scope);
     const span = original.span;
     const params = try self.ast.addFormalParameters(try self.ast.addNodeList(&.{}), span);

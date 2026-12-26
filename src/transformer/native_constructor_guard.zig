@@ -3,6 +3,7 @@
 //! probes and final statement-coordinate publication. This builder does not
 //! admit a transform or rediscover a binding from a spelling.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const Span = @import("../lexer/token.zig").Span;
@@ -25,7 +26,7 @@ fn block(self: anytype, statements: []const ast.NodeIndex, span: Span) !ast.Node
 
 pub fn reference(self: anytype, identity: helpers.TempIdentityCapture, scope: ScopeId, write: bool, span: Span) !ast.NodeIndex {
     if (!self.semantic_edit_enabled or identity.symbol_id == null or identity.owner_scope.isNone() or scope.isNone())
-        @panic("native constructor guard reference lacks its exact producer identity");
+        return giveUp(self, "native constructor guard reference lacks its exact producer identity", .{});
     var use = identity;
     use.reference_scope = scope;
     const node = try helpers.makeTempRefFromIdentity(self, use, span, if (write) .{ .write = true } else .{ .read = true });
@@ -38,7 +39,7 @@ pub fn binding(self: anytype, name: []const u8, scope: ScopeId, kind: @import(".
     var counter: u32 = 0;
     const selected = try self.buildUniqueNameAvoidingDynamicEval(name, &counter, scope);
     const node = try helpers.makeExactSyntheticBinding(self, selected);
-    const id = (try self.declareSyntheticInScope(node, span, kind, scope)) orelse @panic("native constructor guard has no exact binding");
+    const id = (try self.declareSyntheticInScope(node, span, kind, scope)) orelse return giveUp(self, "native constructor guard has no exact binding", .{});
     return .{ .node = node, .identity = .{ .span = self.ast.getNode(node).data.string_ref, .symbol_id = id, .owner_scope = scope } };
 }
 
@@ -48,7 +49,7 @@ fn operation(self: anytype, code: u32, value: ast.NodeIndex, scope: ScopeId, spa
     defer self.current_scope = saved;
     self.runtime_helpers.derived_constructor = true;
     const callee = try helpers.makeRuntimeHelperRef(self, "__nativeCtorThis");
-    try recordReference(self, callee, @fromBackingInt(self.getSymbolIdAt(callee) orelse @panic("native constructor runtime call has no exact SID")), .{ .read = true });
+    try recordReference(self, callee, @fromBackingInt(self.getSymbolIdAt(callee) orelse return giveUp(self, "native constructor runtime call has no exact SID", .{})), .{ .read = true });
     const number = try helpers.makeNumericLiteral(self, code);
     return helpers.makeCallExpr(self, callee, &.{ number, value }, span);
 }
@@ -98,7 +99,7 @@ pub fn instrumentSourceTries(self: anytype, body: ast.NodeIndex, alias: helpers.
     defer stack.deinit(self.allocator);
     var attempts: std.ArrayList(Work) = .empty;
     defer attempts.deinit(self.allocator);
-    try stack.append(self.allocator, .{ .node = body, .scope = self.outputOwnedScope(body) orelse @panic("native constructor source body has no owner") });
+    try stack.append(self.allocator, .{ .node = body, .scope = self.outputOwnedScope(body) orelse return giveUp(self, "native constructor source body has no owner", .{}) });
     while (stack.pop()) |work| {
         if (work.node.isNone()) continue;
         const node = self.ast.getNode(work.node);
@@ -122,7 +123,7 @@ pub fn instrumentSourceTries(self: anytype, body: ast.NodeIndex, alias: helpers.
         const outer = try block(self, &.{}, original.span);
         const outer_scope = try self.addGeneratedScope(work.scope, outer, .block);
         if (self.outputOwnedScope(original_body)) |owned| {
-            if (owned == work.scope) @panic("native constructor try body aliases its enclosing scope");
+            if (owned == work.scope) return giveUp(self, "native constructor try body aliases its enclosing scope", .{});
             try self.reparentGeneratedScope(owned, outer_scope);
         } else {
             const inner_scope = try self.addGeneratedScope(outer_scope, original_body, .block);
@@ -143,10 +144,10 @@ pub fn instrumentSourceTries(self: anytype, body: ast.NodeIndex, alias: helpers.
 /// have already been materialized by the exact function-cell producer.
 pub fn wrap(self: anytype, body: ast.NodeIndex, storage: ast.NodeList, alias: helpers.TempIdentityCapture, constructor_scope: ScopeId, span: Span) !ast.NodeIndex {
     if (!self.semantic_edit_enabled or alias.symbol_id == null or alias.owner_scope != constructor_scope)
-        @panic("native constructor guard requires its existing exact this cell");
-    const own = self.outputOwnedScope(body) orelse @panic("guarded constructor body has no lexical owner");
+        return giveUp(self, "native constructor guard requires its existing exact this cell", .{});
+    const own = self.outputOwnedScope(body) orelse return giveUp(self, "guarded constructor body has no lexical owner", .{});
     if (own == constructor_scope or self.outputScopeParent(own) != constructor_scope)
-        @panic("guarded constructor body lost its actual try boundary");
+        return giveUp(self, "guarded constructor body lost its actual try boundary", .{});
     const frame = try binding(self, "_ctorFrame", constructor_scope, .variable_var, span);
     const begin = try operation(self, 0, try setter(self, alias, constructor_scope, span), constructor_scope, span);
     const declaration = try helpers.makeDeclarator(self, frame.node, begin, span);

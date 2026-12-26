@@ -32,6 +32,8 @@
 //! - esbuild: 미지원
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_walk = @import("../parser/ast_walk.zig");
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
@@ -218,7 +220,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const gen = try buildGeneratorHelperCallWithProto(self, sm_body, genFn_ref, span);
             try self.bindGeneratedState(source_scope, source_scope, gen.callback, gen.state_param, frame.state_ref_start, sm_result.hoisted_temps.items, frame.callback_temps.items, span);
             if (self.unsupported_generator_native_lexical != null) return source_owner;
-            if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse @panic("generator callback has no actual ScopeId"), generatorTransfer(self, source_boundary, gen));
+            if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse return giveUp(self, "generator callback has no actual ScopeId", .{}), generatorTransfer(self, source_boundary, gen));
             const gen_call = gen.call;
 
             // return __generator(...) 문
@@ -387,7 +389,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
                     if (body_scope.isNone() or body_scope.toIndex() >= scopes.len or
                         scopes[body_scope.toIndex()].kind != .block or scopes[body_scope.toIndex()].parent != wrapper_scope)
-                        @panic("generator body lost its exact lexical evaluation owner");
+                        return giveUp(self, "generator body lost its exact lexical evaluation owner", .{});
                     // Extracted loop bodies can retain a real lexical block
                     // below the function. Evaluation stays in that block;
                     // state temps and the native switch still use the wrapper.
@@ -491,7 +493,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
 
         pub fn appendGeneratorTempSpan(self: *Transformer, span: Span) Transformer.Error!void {
             if (self.generator_temp_var_spans.items.len != self.generator_temp_producer_identities.items.len)
-                std.debug.panic("generator temp spans and producer identities are out of sync", .{});
+                return giveUp(self, "generator temp spans and producer identities are out of sync", .{});
             try self.generator_temp_producer_identities.append(self.allocator, .{});
             errdefer self.generator_temp_producer_identities.shrinkRetainingCapacity(
                 self.generator_temp_producer_identities.items.len - 1,
@@ -509,18 +511,18 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             owner_scope: ScopeId,
         ) Transformer.Error!void {
             if (self.generator_temp_var_spans.items.len != self.generator_temp_producer_identities.items.len)
-                std.debug.panic("generator temp spans and producer identities are out of sync", .{});
+                return giveUp(self, "generator temp spans and producer identities are out of sync", .{});
             var identity: GeneratorTempProducerIdentity = .{};
             if (self.semantic_edit_enabled and self.state_machine_depth > 0) {
                 const symbol = symbol_id orelse
-                    std.debug.panic("generator loop temp has no exact producer SymbolId", .{});
+                    return giveUp(self, "generator loop temp has no exact producer SymbolId", .{});
                 if (owner_scope.isNone() or self.generator_state_machine_scope.isNone() or
                     owner_scope != self.generator_state_machine_scope)
-                    std.debug.panic("generator loop temp has no exact wrapper owner ScopeId", .{});
+                    return giveUp(self, "generator loop temp has no exact wrapper owner ScopeId", .{});
                 const raw_id = @backingInt(symbol);
                 const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
                 if (raw_id >= symbols.len or symbols[raw_id].scope_id != owner_scope)
-                    std.debug.panic("generator loop temp SymbolId changed its exact wrapper owner", .{});
+                    return giveUp(self, "generator loop temp SymbolId changed its exact wrapper owner", .{});
                 identity.symbol_id = raw_id;
                 identity.owner_scope = owner_scope;
             }
@@ -543,17 +545,17 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             wrapper_scope: ScopeId,
         ) Transformer.Error!void {
             if (!self.semantic_edit_enabled or self.state_machine_depth == 0)
-                std.debug.panic("deferred generator temp identity has no active semantic state machine", .{});
+                return giveUp(self, "deferred generator temp identity has no active semantic state machine", .{});
             if (self.generator_state_machine_scope.isNone() or wrapper_scope != self.generator_state_machine_scope or
                 source_scope.isNone())
-                std.debug.panic("deferred generator temp has no exact source or wrapper owner", .{});
+                return giveUp(self, "deferred generator temp has no exact source or wrapper owner", .{});
             if (self.generator_temp_var_spans.items.len != self.generator_temp_producer_identities.items.len)
-                std.debug.panic("generator temp spans and producer identities are out of sync", .{});
+                return giveUp(self, "generator temp spans and producer identities are out of sync", .{});
 
-            const editor = if (self.semantic_editor) |*value| value else std.debug.panic("deferred generator temp identity has no semantic editor", .{});
+            const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "deferred generator temp identity has no semantic editor", .{});
             const raw_id: usize = @intCast(@backingInt(symbol_id));
             if (raw_id >= editor.symbols.items.len or editor.symbols.items[raw_id].scope_id != source_scope)
-                std.debug.panic("deferred generator temp SymbolId changed its exact source owner", .{});
+                return giveUp(self, "deferred generator temp SymbolId changed its exact source owner", .{});
             var cursor = wrapper_scope;
             var source_is_ancestor = false;
             for (0..editor.scopes.items.len) |_| {
@@ -565,7 +567,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 cursor = editor.scopes.items[cursor.toIndex()].parent;
             }
             if (!source_is_ancestor)
-                std.debug.panic("deferred generator temp wrapper is outside its exact source owner", .{});
+                return giveUp(self, "deferred generator temp wrapper is outside its exact source owner", .{});
 
             try self.generator_temp_producer_identities.append(self.allocator, .{
                 .symbol_id = @backingInt(symbol_id),
@@ -585,21 +587,21 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn attachGeneratorTempProducerBinding(self: *Transformer, binding: NodeIndex, name_span: Span, symbol_id: SymbolId) void {
             if (self.generator_temp_var_spans.items.len != self.generator_temp_producer_identities.items.len or
                 self.generator_temp_producer_identities.items.len == 0)
-                std.debug.panic("generator temp binding has no matching producer record", .{});
+                return lost(self, {}, "generator temp binding has no matching producer record", .{});
             const node = self.ast.getNode(binding);
             if (node.tag != .binding_identifier or
                 !std.mem.eql(u8, self.ast.getText(node.data.string_ref), self.ast.getText(name_span)))
-                std.debug.panic("generator temp binding handle disagrees with its exact name", .{});
+                return lost(self, {}, "generator temp binding handle disagrees with its exact name", .{});
             const raw_symbol_id = @backingInt(symbol_id);
             if (self.getSymbolIdAt(binding) != raw_symbol_id)
-                std.debug.panic("generator temp binding handle disagrees with its exact SymbolId", .{});
+                return lost(self, {}, "generator temp binding handle disagrees with its exact SymbolId", .{});
             const producer = &self.generator_temp_producer_identities.items[
                 self.generator_temp_producer_identities.items.len - 1
             ];
             if (producer.symbol_id != raw_symbol_id)
-                std.debug.panic("generator temp producer record changed its exact SymbolId", .{});
+                return lost(self, {}, "generator temp producer record changed its exact SymbolId", .{});
             if (!producer.binding.isNone() and producer.binding != binding)
-                std.debug.panic("generator temp producer record changed its binding handle", .{});
+                return lost(self, {}, "generator temp producer record changed its binding handle", .{});
             producer.binding = binding;
         }
 
@@ -618,46 +620,46 @@ pub fn ES2015Generator(comptime Transformer: type) type {
 
         fn requireCallbackLocalGeneratorTempBinding(self: *Transformer, binding: NodeIndex, name_span: Span) void {
             if (!hasExactCallbackLocalGeneratorTempBinding(self, binding, name_span))
-                std.debug.panic("deferred generator temp has no exact callback-local binding handoff", .{});
+                return lost(self, {}, "deferred generator temp has no exact callback-local binding handoff", .{});
         }
 
         fn recordGeneratorStateBinding(self: *Transformer, binding: NodeIndex, name_span: Span, owner_scope: ScopeId, declaration_span: Span) Transformer.Error!void {
             var symbol_id = self.getSymbolIdAt(binding);
             if (self.semantic_edit_enabled) {
-                if (owner_scope.isNone()) std.debug.panic("generator wrapper binding has no exact owner ScopeId", .{});
+                if (owner_scope.isNone()) return giveUp(self, "generator wrapper binding has no exact owner ScopeId", .{});
                 if (@backingInt(binding) >= self.parser_node_count) {
                     if (symbol_id) |existing| {
-                        const editor = if (self.semantic_editor) |*value| value else std.debug.panic("generated generator wrapper binding has no semantic editor", .{});
+                        const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "generated generator wrapper binding has no semantic editor", .{});
                         if (existing >= editor.symbols.items.len)
-                            std.debug.panic("generated generator wrapper binding has an invalid SymbolId", .{});
+                            return giveUp(self, "generated generator wrapper binding has an invalid SymbolId", .{});
                         const symbol = editor.symbols.items[existing];
                         if (symbol.scope_id != owner_scope or symbol.kind != .variable_var or
                             symbol.name.start != name_span.start or symbol.name.end != name_span.end or
                             !std.mem.eql(u8, symbol.synthetic_name, self.ast.getText(name_span)))
-                            std.debug.panic("generated generator wrapper binding changed its exact identity", .{});
+                            return giveUp(self, "generated generator wrapper binding changed its exact identity", .{});
                     } else {
                         const registered = try self.registerGeneratedWrapperTemp(binding, name_span, declaration_span, owner_scope) orelse
-                            std.debug.panic("generated generator wrapper binding lost its SymbolId", .{});
+                            return giveUp(self, "generated generator wrapper binding lost its SymbolId", .{});
                         symbol_id = @backingInt(registered);
                     }
                 } else {
-                    const raw_id = symbol_id orelse std.debug.panic("source generator wrapper binding has no exact SymbolId", .{});
+                    const raw_id = symbol_id orelse return giveUp(self, "source generator wrapper binding has no exact SymbolId", .{});
                     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
                     if (raw_id >= symbols.len or symbols[raw_id].scope_id != owner_scope)
-                        std.debug.panic("source generator wrapper binding has no exact owner scope", .{});
+                        return giveUp(self, "source generator wrapper binding has no exact owner scope", .{});
                 }
             }
             for (self.generator_state_bindings.items) |existing| {
                 if (existing.binding != binding) continue;
                 if (self.semantic_edit_enabled) {
                     if (existing.name_span.start != name_span.start or existing.name_span.end != name_span.end)
-                        std.debug.panic("generator state binding was recorded with two temp spans", .{});
+                        return giveUp(self, "generator state binding was recorded with two temp spans", .{});
                     if (existing.symbol_id != symbol_id)
-                        std.debug.panic("generator state binding changed its exact SymbolId", .{});
+                        return giveUp(self, "generator state binding changed its exact SymbolId", .{});
                     if (existing.callback_local)
-                        std.debug.panic("callback-local binding was also hoisted to the generator wrapper", .{});
+                        return giveUp(self, "callback-local binding was also hoisted to the generator wrapper", .{});
                     if (existing.owner_scope != owner_scope)
-                        std.debug.panic("generator state binding changed its exact owner ScopeId", .{});
+                        return giveUp(self, "generator state binding changed its exact owner ScopeId", .{});
                 }
                 return;
             }
@@ -676,36 +678,36 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn captureGeneratorTempProducer(self: *Transformer, name_span: Span, declaration_span: Span) Transformer.Error!HoistedStateTemp {
             var producer = HoistedStateTemp{ .binding = .none, .name_span = name_span };
             if (self.temp_var_counter == 0)
-                std.debug.panic("generator temp producer has no allocator counter slot", .{});
+                return giveUp(self, "generator temp producer has no allocator counter slot", .{});
             const counter_index = self.temp_var_counter - 1;
             const allocated_span = self.temp_span_by_counter.get(counter_index) orelse
-                std.debug.panic("generator temp producer has no allocator span", .{});
+                return giveUp(self, "generator temp producer has no allocator span", .{});
             if (allocated_span.start != name_span.start or allocated_span.end != name_span.end)
-                std.debug.panic("generator temp producer span disagrees with its allocator slot", .{});
+                return giveUp(self, "generator temp producer span disagrees with its allocator slot", .{});
             const temp_producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                std.debug.panic("generator temp producer has no allocator producer ID", .{});
+                return giveUp(self, "generator temp producer has no allocator producer ID", .{});
             if (temp_producer_id == 0)
-                std.debug.panic("generator temp producer has an invalid allocator producer ID", .{});
+                return giveUp(self, "generator temp producer has an invalid allocator producer ID", .{});
             producer.temp_producer_id = temp_producer_id;
             try appendGeneratorTempSpan(self, name_span);
             const identity = &self.generator_temp_producer_identities.items[self.generator_temp_var_spans.items.len - 1];
             identity.temp_producer_id = temp_producer_id;
             if (self.semantic_edit_enabled) {
                 if (self.state_machine_depth == 0)
-                    std.debug.panic("generator temp producer was captured outside its state machine", .{});
+                    return giveUp(self, "generator temp producer was captured outside its state machine", .{});
                 const owner_scope = self.generator_state_machine_scope;
                 if (owner_scope.isNone())
-                    std.debug.panic("generator temp producer has no exact wrapper ScopeId", .{});
+                    return giveUp(self, "generator temp producer has no exact wrapper ScopeId", .{});
                 const symbol = (try self.reserveSyntheticTempSymbolForProducerInScope(
                     temp_producer_id,
                     name_span,
                     declaration_span,
                     owner_scope,
                 )) orelse
-                    std.debug.panic("generator temp producer has no exact SymbolId", .{});
+                    return giveUp(self, "generator temp producer has no exact SymbolId", .{});
                 const slot = try self.temp_symbol_ids_by_counter.getOrPut(self.allocator, counter_index);
                 if (slot.found_existing and slot.value_ptr.* != @backingInt(symbol))
-                    std.debug.panic("generator temp allocator slot changed its exact SymbolId", .{});
+                    return giveUp(self, "generator temp allocator slot changed its exact SymbolId", .{});
                 slot.value_ptr.* = @backingInt(symbol);
                 producer.symbol_id = @backingInt(symbol);
                 producer.owner_scope = owner_scope;
@@ -727,7 +729,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             flags: @import("../semantic/symbol.zig").ReferenceFlags,
         ) Transformer.Error!NodeIndex {
             if (!self.semantic_edit_enabled or self.state_machine_depth == 0)
-                std.debug.panic("producer-owned generator temp reference escaped its semantic state machine", .{});
+                return giveUp(self, "producer-owned generator temp reference escaped its semantic state machine", .{});
             const ref = try es_helpers.makeTempVarRef(self, name_span, node_span);
             try self.trackGeneratorStateReference(ref, symbol_id, self.current_scope, flags);
             return ref;
@@ -736,7 +738,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn makeGeneratorTempRefForProducer(self: *Transformer, producer: HoistedStateTemp, node_span: Span, flags: @import("../semantic/symbol.zig").ReferenceFlags) Transformer.Error!NodeIndex {
             if (self.semantic_edit_enabled) {
                 const raw_id = producer.symbol_id orelse
-                    std.debug.panic("generator temp reference lost its producer SymbolId", .{});
+                    return giveUp(self, "generator temp reference lost its producer SymbolId", .{});
                 return makeGeneratorTempRefWithProducerSymbol(
                     self,
                     producer.name_span,
@@ -767,7 +769,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         /// 콜백 안에 두면 매 호출마다 재선언되어 상태가 리셋된다. 합칠 변수가 없으면 `.none`.
         fn buildHoistedVarDecl(self: *Transformer, hoisted_vars: []const NodeIndex, span: Span, state_temps: *std.ArrayListUnmanaged(HoistedStateTemp), wrapper_scope: ScopeId) Transformer.Error!NodeIndex {
             if (self.generator_temp_var_spans.items.len != self.generator_temp_producer_identities.items.len)
-                std.debug.panic("generator temp spans and producer identities are out of sync", .{});
+                return giveUp(self, "generator temp spans and producer identities are out of sync", .{});
             if (hoisted_vars.len == 0 and self.generator_temp_var_spans.items.len == 0) return .none;
             const scratch_top = self.scratch.items.len;
             defer self.scratch.shrinkRetainingCapacity(scratch_top);
@@ -792,7 +794,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         (source_id == null or self.getSymbolIdAt(producer.source_binding) != source_id)) continue;
                     if (self.semantic_edit_enabled and
                         (producer.symbol_id != self.getSymbolIdAt(binding) or producer.owner_scope != wrapper_scope))
-                        @panic("prepared lexical storage lost its exact source SymbolId or wrapper owner");
+                        return giveUp(self, "prepared lexical storage lost its exact source SymbolId or wrapper owner", .{});
                     continue :source_hoist;
                 }
                 const bnode = self.ast.getNode(binding);
@@ -819,7 +821,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                             binding_symbol == null and
                             bnode.data.string_ref.start == temp_span.start)
                         {
-                            std.debug.panic("generator hoist producer matched a binding span without an exact identity", .{});
+                            return giveUp(self, "generator hoist producer matched a binding span without an exact identity", .{});
                         }
                         if (!self.semantic_edit_enabled and bnode.data.string_ref.start == temp_span.start) {
                             try recordGeneratorStateBinding(self, binding, temp_span, wrapper_scope, span);
@@ -828,7 +830,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     }
                 }
                 if (self.semantic_edit_enabled) {
-                    const id = self.getSymbolIdAt(binding) orelse std.debug.panic("hoisted source storage has no SymbolId", .{});
+                    const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "hoisted source storage has no SymbolId", .{});
                     const symbol = self.semantic_editor.?.symbols.items[id];
                     if (symbol.kind != .variable_var and symbol.kind != .parameter) {
                         try state_temps.append(self.allocator, .{
@@ -853,43 +855,43 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     if (producer.symbol_id) |producer_id| {
                         const source_id = self.getSymbolIdAt(source) orelse
                             if (self.semantic_edit_enabled)
-                                std.debug.panic("generator source binding lost its exact SymbolId", .{})
+                                return giveUp(self, "generator source binding lost its exact SymbolId", .{})
                             else
                                 producer_id;
                         if (producer_id != source_id)
-                            std.debug.panic("generator producer and source binding disagree on SymbolId", .{});
+                            return giveUp(self, "generator producer and source binding disagree on SymbolId", .{});
                         if (self.semantic_edit_enabled and producer.owner_scope != wrapper_scope)
-                            std.debug.panic("generator source binding producer changed its exact owner ScopeId", .{});
+                            return giveUp(self, "generator source binding producer changed its exact owner ScopeId", .{});
                     }
                 }
                 const binding = if (origin) |source| blk: {
                     if (!producer.binding.isNone() and producer.binding != source) {
                         if (self.getSymbolIdAt(producer.binding) != self.getSymbolIdAt(source))
-                            std.debug.panic("generator source cell changed its exact binding", .{});
+                            return giveUp(self, "generator source cell changed its exact binding", .{});
                         break :blk producer.binding;
                     }
                     break :blk try self.makeUserBinding(temp_span, source);
                 } else if (producer.symbol_id) |raw_id| blk: {
                     if (self.semantic_edit_enabled and producer.owner_scope != wrapper_scope)
-                        std.debug.panic("generator temp producer owner changed before hoisting", .{});
+                        return giveUp(self, "generator temp producer owner changed before hoisting", .{});
                     const captured = try self.createSyntheticTempBindingWithIdentity(
                         temp_span,
                         wrapper_scope,
                         @fromBackingInt(@intCast(raw_id)),
                     );
                     if (captured.symbol_id == null or @backingInt(captured.symbol_id.?) != raw_id)
-                        std.debug.panic("generator temp hoist changed its producer SymbolId", .{});
+                        return giveUp(self, "generator temp hoist changed its producer SymbolId", .{});
                     break :blk captured.node;
                 } else try es_helpers.makeExactSyntheticBindingFromSpan(self, temp_span);
                 if (origin == null) try self.generated_temp_spans.append(self.allocator, temp_span);
                 const symbol_id: ?u32 = if (origin) |source| blk: {
                     const id = self.getSymbolIdAt(source);
                     if (self.semantic_edit_enabled and id == null)
-                        std.debug.panic("source generator var temp has no exact SymbolId", .{});
+                        return giveUp(self, "source generator var temp has no exact SymbolId", .{});
                     break :blk id;
                 } else if (producer.symbol_id) |raw_id| raw_id else if (self.semantic_edit_enabled) blk: {
                     const id = try self.declareSyntheticTempInScope(binding, span, wrapper_scope) orelse
-                        std.debug.panic("generated generator wrapper temp lost its SymbolId", .{});
+                        return giveUp(self, "generated generator wrapper temp lost its SymbolId", .{});
                     break :blk @backingInt(id);
                 } else null;
                 try state_temps.append(self.allocator, .{
@@ -1268,7 +1270,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             if (!isRegisteredGeneratorBinding(self, name)) return index;
             const class_scope = self.outputOwnedScope(index) orelse return index;
             const origin = self.scope_owner_origins.get(@backingInt(index)) orelse @backingInt(index);
-            const self_id = self.class_self_symbol_map.get(@backingInt(index)) orelse self.class_self_symbol_map.get(origin) orelse std.debug.panic("collected class has no exact self SID", .{});
+            const self_id = self.class_self_symbol_map.get(@backingInt(index)) orelse self.class_self_symbol_map.get(origin) orelse return giveUp(self, "collected class has no exact self SID", .{});
             const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
             const inner_binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, symbols[self_id].name);
             _ = try self.bindClassSelfStorage(index, inner_binding, class_scope);
@@ -1567,7 +1569,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const loop_fn_node = self.ast.getNode(result.loop_fn);
             const loop_binding_node = self.ast.getNode(result.loop_binding);
             if (loop_binding_node.tag != .binding_identifier)
-                std.debug.panic("extracted generator loop result lost its exact binding node", .{});
+                return giveUp(self, "extracted generator loop result lost its exact binding node", .{});
             const loop_name_span = loop_binding_node.data.string_ref;
             // ⚠️ 등록은 **collectPreparedDeclaration 뒤**에 해야 한다. 그 안에서 `_loopN` 의
             // generator 본문이 낮아지며 자기 상태 기계를 만드는데, 먼저 넣어 두면 그
@@ -1584,29 +1586,29 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             if (self.unsupported_generator_native_lexical != null) return .none;
             if (self.semantic_edit_enabled) {
                 const loop_symbol_id = result.loop_symbol_id orelse
-                    std.debug.panic("extracted generator loop lost its producer SymbolId", .{});
+                    return giveUp(self, "extracted generator loop lost its producer SymbolId", .{});
                 const loop_owner_scope = result.loop_owner_scope;
                 if (loop_owner_scope.isNone() or loop_owner_scope != self.generator_state_machine_scope)
-                    std.debug.panic("extracted generator loop binding owner changed before state-machine hoisting", .{});
+                    return giveUp(self, "extracted generator loop binding owner changed before state-machine hoisting", .{});
                 const index = loop_producer_index orelse
-                    std.debug.panic("extracted generator loop binding lost its producer handle", .{});
+                    return giveUp(self, "extracted generator loop binding lost its producer handle", .{});
                 if (index >= self.generator_temp_producer_identities.items.len or
                     index >= self.generator_temp_var_spans.items.len)
-                    std.debug.panic("extracted generator loop producer handle is out of range", .{});
+                    return giveUp(self, "extracted generator loop producer handle is out of range", .{});
                 const producer = &self.generator_temp_producer_identities.items[index];
                 if (producer.source_binding != result.loop_binding)
-                    std.debug.panic("extracted generator loop producer handle changed its binding", .{});
+                    return giveUp(self, "extracted generator loop producer handle changed its binding", .{});
                 const producer_span = self.generator_temp_var_spans.items[index];
                 if (producer_span.start != loop_name_span.start or producer_span.end != loop_name_span.end)
-                    std.debug.panic("extracted generator loop producer handle changed its name span", .{});
+                    return giveUp(self, "extracted generator loop producer handle changed its name span", .{});
                 if (self.getSymbolIdAt(result.loop_binding) != @as(?u32, @backingInt(loop_symbol_id)))
-                    std.debug.panic("extracted generator loop AST handoff disagrees with its producer identity", .{});
+                    return giveUp(self, "extracted generator loop AST handoff disagrees with its producer identity", .{});
                 if (producer.symbol_id) |existing_id| {
                     if (existing_id != @backingInt(loop_symbol_id))
-                        std.debug.panic("extracted generator loop producer record changed its SymbolId", .{});
+                        return giveUp(self, "extracted generator loop producer record changed its SymbolId", .{});
                 }
                 if (!producer.owner_scope.isNone() and producer.owner_scope != loop_owner_scope)
-                    std.debug.panic("extracted generator loop producer record changed its owner ScopeId", .{});
+                    return giveUp(self, "extracted generator loop producer record changed its owner ScopeId", .{});
                 producer.symbol_id = @backingInt(loop_symbol_id);
                 producer.owner_scope = loop_owner_scope;
                 producer.producer_owned = true;
@@ -1616,13 +1618,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             // break/continue/return 신호를 받는 `_ret` 도 같은 이유로 등록한다.
             if (flow.needsRetVar()) {
                 const ret_temp_span = result.ret_temp_span orelse
-                    std.debug.panic("extracted generator control-flow check lost its exact return-temp span", .{});
+                    return giveUp(self, "extracted generator control-flow check lost its exact return-temp span", .{});
                 const ret_temp_binding = result.ret_temp_binding orelse
-                    std.debug.panic("extracted generator control-flow check lost its exact return-temp binding", .{});
+                    return giveUp(self, "extracted generator control-flow check lost its exact return-temp binding", .{});
                 const ret_binding_node = self.ast.getNode(ret_temp_binding);
                 if (ret_binding_node.tag != .binding_identifier or
                     !std.mem.eql(u8, self.ast.getText(ret_binding_node.data.string_ref), self.ast.getText(ret_temp_span)))
-                    std.debug.panic("extracted generator control-flow binding disagrees with its name span", .{});
+                    return giveUp(self, "extracted generator control-flow binding disagrees with its name span", .{});
                 if (result.ret_temp_symbol_id) |symbol_id| {
                     if (result.ret_temp_owner_scope == self.generator_state_machine_scope and
                         !result.ret_temp_owner_scope.isNone())
@@ -1716,11 +1718,11 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             // exact insertion parent; walking to its parent would detach outer
             // lexical bindings such as a captured generator parameter.
             if (!has_exact_loop_owner) return call_scope;
-            if (call_scope.isNone()) std.debug.panic("generator loop call has no source scope", .{});
+            if (call_scope.isNone()) return lost(self, @as(@import("../semantic/scope.zig").ScopeId, .none), "generator loop call has no source scope", .{});
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
-            if (call_scope.toIndex() >= scopes.len) std.debug.panic("generator loop call scope is invalid", .{});
+            if (call_scope.toIndex() >= scopes.len) return lost(self, @as(@import("../semantic/scope.zig").ScopeId, .none), "generator loop call scope is invalid", .{});
             const parent = scopes[call_scope.toIndex()].parent;
-            if (parent.isNone()) std.debug.panic("generator loop has no output function parent", .{});
+            if (parent.isNone()) return lost(self, @as(@import("../semantic/scope.zig").ScopeId, .none), "generator loop has no output function parent", .{});
             return parent;
         }
 
@@ -2397,7 +2399,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 try consumeStateMachineBindingPlan(self, &catch_plan);
 
                 if (catch_initialization.wrapper_scope != self.generator_state_machine_scope)
-                    @panic("prepared catch initialization changed its exact wrapper owner");
+                    return giveUp(self, "prepared catch initialization changed its exact wrapper owner", .{});
                 if (!catch_initialization.statement.isNone()) {
                     const statements = try self.ast.addNodeList(&.{catch_initialization.statement});
                     const initialized = try @import("lexical_tdz.zig").prependState(self, catch_clause, statements, catch_plan.entries.items, self.generator_state_machine_scope, self.generator_state_machine_scope);
@@ -2780,12 +2782,12 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         /// and exact wrapper temp producers were completed by the ready plan.
         fn collectPreparedDeclaration(self: *Transformer, plan: *const PreparedDeclarationPlan, ops: *std.ArrayList(Operation), next_label: *u32, capture_binding: ?NodeIndex) Transformer.Error!?usize {
             if (plan.wrapper_scope != self.generator_state_machine_scope)
-                @panic("prepared declaration changed its exact wrapper owner");
+                return giveUp(self, "prepared declaration changed its exact wrapper owner", .{});
             var captured_producer_index: ?usize = null;
             for (plan.entries.items) |entry| {
                 const binding = entry.binding;
                 if (self.getSymbolIdAt(binding) != entry.symbol)
-                    @panic("prepared declaration changed its exact source SymbolId");
+                    return giveUp(self, "prepared declaration changed its exact source SymbolId", .{});
                 if (!entry.statement.isNone()) {
                     try collectOperations(self, entry.statement, ops, next_label);
                     if (self.unsupported_generator_native_lexical != null) return null;
@@ -2810,7 +2812,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     if (capture_binding) |expected_binding| {
                         if (binding == expected_binding) {
                             if (captured_producer_index != null)
-                                std.debug.panic("generator binding producer handle was returned more than once", .{});
+                                return giveUp(self, "generator binding producer handle was returned more than once", .{});
                             captured_producer_index = producer_index;
                         }
                     }
@@ -2841,7 +2843,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const target = try self.makeIdentifierRefWithSymbolAt(target_span, node.span, binding);
             if (self.getSymbolIdAt(binding)) |raw_id| {
                 const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
-                if (raw_id >= symbols.len) std.debug.panic("generator assignment binding id is out of range", .{});
+                if (raw_id >= symbols.len) return giveUp(self, "generator assignment binding id is out of range", .{});
                 try self.trackUserWriteFromBinding(target, binding, symbols[raw_id].scope_id);
             } else if (self.semantic_edit_enabled and @backingInt(binding) >= self.parser_node_count) {
                 // Lowering-created var bindings become assignment targets in
@@ -2849,12 +2851,12 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 // binding before creating its assignment reference.
                 if (self.state_machine_depth > 0) {
                     if (self.generator_state_machine_scope.isNone())
-                        std.debug.panic("generator assignment temp has no exact wrapper ScopeId", .{});
+                        return giveUp(self, "generator assignment temp has no exact wrapper ScopeId", .{});
                     const symbol = (try self.declareSyntheticTempInScope(
                         binding,
                         node.span,
                         self.generator_state_machine_scope,
-                    )) orelse std.debug.panic("generator assignment temp has no producer SymbolId", .{});
+                    )) orelse return giveUp(self, "generator assignment temp has no producer SymbolId", .{});
                     try self.trackGeneratorStateReference(target, symbol, self.current_scope, .{ .write = true });
                 } else if (self.hoistedTempProducerIdForBinding(binding)) |producer_id| {
                     try self.trackHoistedTempRefByProducerIdInScope(
@@ -3719,7 +3721,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     while (members.next()) |member| {
                         const m = self.ast.getNode(member);
                         if (m.tag == .method_definition and self.readU32(m.data.extra, ast_mod.MethodExtra.flags) & (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0) {
-                            accessor_origins = builtin.AccessorOrigins.init(self, expr_idx) catch |err| return builtin.productionFailure(err);
+                            accessor_origins = builtin.AccessorOrigins.init(self, expr_idx) catch |err| return builtin.productionFailure(self, err);
                             break;
                         }
                     }
@@ -3748,7 +3750,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     if (accessor_origins) |*origins| {
                         const source_member = self.ast.getNode(elem_idx);
                         if (source_member.tag == .method_definition and self.readU32(source_member.data.extra, ast_mod.MethodExtra.flags) & (ast_mod.MethodFlags.is_getter | ast_mod.MethodFlags.is_setter) != 0)
-                            origins.record(self, elem_idx, new_elem) catch |err| return builtin.productionFailure(err);
+                            origins.record(self, elem_idx, new_elem) catch |err| return builtin.productionFailure(self, err);
                     }
                     if (node.tag == .template_literal and !new_elem.isNone() and self.ast.getNode(new_elem).tag != .template_element)
                         new_elem = try @import("es2015_template.zig").coerceTemplateSubstitution(self, new_elem, self.ast.getNode(elem_idx).span);
@@ -4039,7 +4041,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         var computed: ?u32 = null;
                         for (editor.scope_history.source_computed_awaits, 0..) |key, index| {
                             if (key.leaf.node != origin.source_node or key.scope != origin.source_external.?.execution_scope) continue;
-                            if (computed != null) @panic("generator key read has duplicate actual source carriers");
+                            if (computed != null) return giveUp(self, "generator key read has duplicate actual source carriers", .{});
                             computed = @intCast(index);
                         }
                         proof.computed_await_source = computed;
@@ -4064,7 +4066,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier or node.tag == .jsx_identifier) {
                     const reference = editor.referenceForNode(work.node) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("generator case lost its reference row: {s}", .{@errorName(err)}),
+                        else => return giveUp(self, "generator case lost its reference row: {s}", .{@errorName(err)}),
                     };
                     // The default of a lowered parameter moves into the function body. Its temps
                     // were declared there, while the walk still sees the parameter scope around it.
@@ -4083,13 +4085,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                             editor.moveReference(work.node, scope, ref.stmt_idx, ref.scope_stmt_idx) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 else => {
-                                    std.debug.panic("generator case cannot move exact reference: {s} node={d} name={s} sid={d} oldscope={d} target={d} declscope={d} targetparent={d} declkind={s} rootScope={d}", .{ @errorName(err), raw, self.ast.identifierNameText(node), @backingInt(ref.symbol_id), ref.scope_id.toIndex(), scope.toIndex(), editor.symbols.items[@backingInt(ref.symbol_id)].scope_id.toIndex(), editor.scopes.items[scope.toIndex()].parent.toIndex(), @tagName(editor.scopes.items[editor.symbols.items[@backingInt(ref.symbol_id)].scope_id.toIndex()].kind), target.toIndex() });
+                                    return giveUp(self, "generator case cannot move exact reference: {s} node={d} name={s} sid={d} oldscope={d} target={d} declscope={d} targetparent={d} declkind={s} rootScope={d}", .{ @errorName(err), raw, self.ast.identifierNameText(node), @backingInt(ref.symbol_id), ref.scope_id.toIndex(), scope.toIndex(), editor.symbols.items[@backingInt(ref.symbol_id)].scope_id.toIndex(), editor.scopes.items[scope.toIndex()].parent.toIndex(), @tagName(editor.scopes.items[editor.symbols.items[@backingInt(ref.symbol_id)].scope_id.toIndex()].kind), target.toIndex() });
                                 },
                             };
                         if (self.tracked_runtime_helper_ref_index.get(raw)) |index| {
                             const tracked = &self.tracked_runtime_helper_refs.items[index];
                             if (tracked.node != work.node or tracked.symbol_id != @backingInt(ref.symbol_id))
-                                std.debug.panic("generator helper tracker changed its exact reference identity", .{});
+                                return giveUp(self, "generator helper tracker changed its exact reference identity", .{});
                             tracked.scope = scope;
                         }
                     };
@@ -4240,7 +4242,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 return result;
             }
             if (self.semantic_edit_enabled) {
-                const scope = if (reserved.isNone()) try self.addGeneratedScope(wrapper_scope, result, .switch_block) else self.outputOwnedScope(reserved) orelse std.debug.panic("reserved generator switch lost its ScopeId", .{});
+                const scope = if (reserved.isNone()) try self.addGeneratedScope(wrapper_scope, result, .switch_block) else self.outputOwnedScope(reserved) orelse return giveUp(self, "reserved generator switch lost its ScopeId", .{});
                 // Native lexical declarations and classes inside the cases
                 // belong to this switch environment, not its future callback
                 // parent. Claim it before callback assembly or finalization.
@@ -4265,7 +4267,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn collectRewrittenUsingStatement(self: *Transformer, statement: NodeIndex, disposal_try: NodeIndex, ops: *std.ArrayList(Operation), next_label: *u32) Transformer.Error!void {
             if (!disposal_try.isNone() and statement == disposal_try) {
                 const node = self.ast.getNode(statement);
-                if (node.tag != .try_statement) std.debug.panic("using cleanup owner is not its generated try", .{});
+                if (node.tag != .try_statement) return giveUp(self, "using cleanup owner is not its generated try", .{});
                 // The constructor moved the list into this exact disposal try.
                 // Its declarations already have wrapper storage, so collect
                 // them as assignments instead of cloning native declarations.
@@ -4354,7 +4356,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn consumeStateMachineBindingPlan(self: *Transformer, plan: *const es2015_block_scoping.ES2015BlockScoping(Transformer).StateMachineBindingPlan) Transformer.Error!void {
             for (plan.entries.items) |entry| {
                 if (entry.wrapper_scope != self.generator_state_machine_scope or self.getSymbolIdAt(entry.binding) != entry.symbol)
-                    @panic("prepared state binding changed its exact producer or storage owner");
+                    return giveUp(self, "prepared state binding changed its exact producer or storage owner", .{});
                 const index = try registerGeneratorVar(self, entry.span, entry.binding);
                 self.generator_temp_producer_identities.items[index].symbol_id = entry.symbol;
                 self.generator_temp_producer_identities.items[index].owner_scope = entry.wrapper_scope;
@@ -4380,8 +4382,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         fn appendCollectedFunctionAlias(self: *Transformer, statement: NodeIndex, lexical: u32, ops: *std.ArrayList(Operation)) Transformer.Error!void {
             if (!self.semantic_edit_enabled or lexical == std.math.maxInt(u32)) return;
             const editor = &self.semantic_editor.?;
-            const role = (@import("../semantic/annex_b_function.zig").forSymbol(editor.symbols.items, @fromBackingInt(lexical)) catch @panic("invalid lowered generator Annex B role")) orelse return;
-            if (role.state != .lowered) @panic("generator function storage retained native Annex B affinity");
+            const role = (@import("../semantic/annex_b_function.zig").forSymbol(editor.symbols.items, @fromBackingInt(lexical)) catch return giveUp(self, "invalid lowered generator Annex B role", .{})) orelse return;
+            if (role.state != .lowered) return giveUp(self, "generator function storage retained native Annex B affinity", .{});
             const scope = self.generator_operation_scope;
             const span = self.ast.getNode(statement).span;
             const variable = editor.symbols.items[@backingInt(role.variable)];
@@ -4431,19 +4433,19 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const scope = self.outputOwnedScope(index) orelse work.scope;
                 switch (node.tag) {
                     .program => {
-                        if (scope != self.programScope()) @panic("Annex B program storage changed owner");
+                        if (scope != self.programScope()) return giveUp(self, "Annex B program storage changed owner", .{});
                         try owners.put(self.allocator, @backingInt(scope), index);
                     },
                     .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => {
                         const slot = try owners.getOrPut(self.allocator, @backingInt(scope));
-                        if (slot.found_existing and slot.value_ptr.* != index) @panic("entry storage has ambiguous live function owner");
+                        if (slot.found_existing and slot.value_ptr.* != index) return giveUp(self, "entry storage has ambiguous live function owner", .{});
                         slot.value_ptr.* = index;
                         const parameters = self.readNodeIdx(node.data.extra, if (node.tag == .arrow_function_expression) 0 else 1);
                         var leaves = try ast_walk.bindingIdentifiers(self.allocator, self.ast, parameters, .{});
                         defer leaves.deinit();
                         while (try leaves.next()) |binding| if (self.getSymbolIdAt(binding)) |sid| {
                             const owner = try parameter_owners.getOrPut(self.allocator, sid);
-                            if (owner.found_existing and owner.value_ptr.* != scope) @panic("FDI parameter has ambiguous function owner");
+                            if (owner.found_existing and owner.value_ptr.* != scope) return giveUp(self, "FDI parameter has ambiguous function owner", .{});
                             owner.value_ptr.* = scope;
                         };
                     },
@@ -4470,22 +4472,22 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 };
             }
             for (declarations.items) |declaration| {
-                const role = (@import("../semantic/parameter_body_var.zig").forSymbol(editor.symbols.items, @fromBackingInt(declaration.symbol)) catch @panic("invalid FDI storage role")) orelse @panic("FDI declaration lost its source role");
+                const role = (@import("../semantic/parameter_body_var.zig").forSymbol(editor.symbols.items, @fromBackingInt(declaration.symbol)) catch return giveUp(self, "invalid FDI storage role", .{})) orelse return giveUp(self, "FDI declaration lost its source role", .{});
                 var owner_scope = parameter_owners.get(@backingInt(role.parameter));
                 for (self.parameter_body_var_copies.items) |copy| if (copy.native_fdi_role and copy.body_var_symbol_id == declaration.symbol) {
-                    if (copy.parameter_symbol_id != @backingInt(role.parameter)) @panic("FDI storage copy changed parameter identity");
-                    if (owner_scope) |known| if (known != copy.function_scope) @panic("FDI parameter and copy disagree on function owner");
+                    if (copy.parameter_symbol_id != @backingInt(role.parameter)) return giveUp(self, "FDI storage copy changed parameter identity", .{});
+                    if (owner_scope) |known| if (known != copy.function_scope) return giveUp(self, "FDI parameter and copy disagree on function owner", .{});
                     owner_scope = copy.function_scope;
                 };
                 // `var arguments` pairs with the engine, which has no binding node.
                 if (owner_scope == null) owner_scope = argumentsOwnerScope(editor.scopes.items, editor.symbols.items, &owners, role.parameter, declaration.scope);
-                const owner = owner_scope orelse @panic("FDI storage has no actual parameter function owner");
+                const owner = owner_scope orelse return giveUp(self, "FDI storage has no actual parameter function owner", .{});
                 if (declaration.scope == owner) continue;
                 self.generator_function_storage_changed = true;
                 try self.generator_function_storage_scopes.put(self.allocator, @backingInt(owner), {});
                 const declarator = self.ast.getNode(declaration.declarator);
                 if (self.readNodeIdx(declarator.data.extra, 0) != declaration.binding or !self.readNodeIdx(declarator.data.extra, 2).isNone())
-                    @panic("FDI storage move requires its separate initializer operation");
+                    return giveUp(self, "FDI storage move requires its separate initializer operation", .{});
                 const node = self.ast.getNode(declaration.node);
                 const start = self.readU32(node.data.extra, 1);
                 const count = self.readU32(node.data.extra, 2);
@@ -4509,7 +4511,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             var bindings = self.generator_annex_b_var_bindings.iterator();
             while (bindings.next()) |entry| {
                 const symbol = editor.symbols.items[entry.key_ptr.*];
-                const function = owners.get(@backingInt(symbol.scope_id)) orelse @panic("entry var lost its owning function");
+                const function = owners.get(@backingInt(symbol.scope_id)) orelse return giveUp(self, "entry var lost its owning function", .{});
                 const node = self.ast.getNode(function);
                 const declarator = try es_helpers.makeDeclarator(self, entry.value_ptr.*, .none, node.span);
                 const declaration = try es_helpers.makeVarDeclaration(self, &.{declarator}, .@"var", node.span);
@@ -4524,10 +4526,10 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                     editor.symbols.items[variable].scope_id != setter.owner or
                     editor.symbols.items[@backingInt(setter.symbol)].scope_id != setter.owner or
                     self.getSymbolIdAt(setter.binding) != @as(?u32, @backingInt(setter.symbol)) or
-                    self.ast.getNode(setter.value).tag != .function_expression) @panic("Annex B setter lost its actual owner or identity");
-                const function_scope = self.outputOwnedScope(setter.value) orelse @panic("Annex B setter has no actual function owner");
-                if (editor.scopes.items[function_scope.toIndex()].parent != setter.owner) @panic("Annex B setter moved into a foreign frame");
-                const owner = owners.get(@backingInt(setter.owner)) orelse @panic("Annex B setter lost its live outer owner");
+                    self.ast.getNode(setter.value).tag != .function_expression) return giveUp(self, "Annex B setter lost its actual owner or identity", .{});
+                const function_scope = self.outputOwnedScope(setter.value) orelse return giveUp(self, "Annex B setter has no actual function owner", .{});
+                if (editor.scopes.items[function_scope.toIndex()].parent != setter.owner) return giveUp(self, "Annex B setter moved into a foreign frame", .{});
+                const owner = owners.get(@backingInt(setter.owner)) orelse return giveUp(self, "Annex B setter lost its live outer owner", .{});
                 const declarator = try es_helpers.makeDeclarator(self, setter.binding, setter.value, self.ast.getNode(owner).span);
                 const declaration = try es_helpers.makeVarDeclaration(self, &.{declarator}, .@"var", self.ast.getNode(owner).span);
                 try prependAnnexBStorage(self, owner, declaration);
@@ -4550,7 +4552,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const body_slot: u32 = if (node.tag == .arrow_function_expression) 1 else 2;
                 const body = self.readNodeIdx(node.data.extra, body_slot);
                 const body_node = self.ast.getNode(body);
-                if (body_node.tag != .block_statement and body_node.tag != .function_body) @panic("entry var has no actual function body");
+                if (body_node.tag != .block_statement and body_node.tag != .function_body) return giveUp(self, "entry var has no actual function body", .{});
                 const replacement = try self.prependStatementsToBody(body, &.{declaration});
                 self.ast.extra_data.items[node.data.extra + body_slot] = @backingInt(replacement);
             }
@@ -4578,7 +4580,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const projection = @import("../bundler/domain/linking/statement_owner_projection.zig");
             const contexts = projection.collect(self.allocator, self.ast, root) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                @panic("generator storage has ambiguous statement containment");
+                return giveUp(self, "generator storage has ambiguous statement containment", .{});
             };
             var classes: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer classes.deinit(self.allocator);
@@ -4593,7 +4595,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 var participates = self.generator_function_coordinate_program_changed;
                 var hops: usize = 0;
                 while (!current.isNone() and hops < editor.scopes.items.len) : (hops += 1) {
-                    if (current.toIndex() >= editor.scopes.items.len) @panic("generator statement reference has an invalid owner");
+                    if (current.toIndex() >= editor.scopes.items.len) return giveUp(self, "generator statement reference has an invalid owner", .{});
                     if (self.generator_function_storage_scopes.contains(@backingInt(current))) {
                         participates = true;
                         break;
@@ -4603,7 +4605,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 if (!participates) continue;
                 const node = if (reference.flags.declare) reference.declaration_node_index else reference.node_index;
                 const sid = @backingInt(reference.symbol_id);
-                if (sid >= editor.symbols.items.len) @panic("generator storage reference lost its exact SID");
+                if (sid >= editor.symbols.items.len) return giveUp(self, "generator storage reference lost its exact SID", .{});
                 const symbol = editor.symbols.items[sid];
                 const live_anchor = !node.isNone() and @backingInt(node) < contexts.len and contexts[@backingInt(node)] != null;
                 const owned_anchorless = reference.flags.declare and node.isNone() and
@@ -4637,15 +4639,15 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             };
             const projected = (projection.project(self.allocator, self.ast, root, &view) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                @panic("generator storage has an invalid statement role");
-            }) orelse @panic("generator storage lost an exact statement owner");
+                return giveUp(self, "generator storage has an invalid statement role", .{});
+            }) orelse return giveUp(self, "generator storage lost an exact statement owner", .{});
             for (projected, indices.items) |reference, index| {
                 editor.references.items[index].stmt_idx = reference.stmt_idx;
                 editor.references.items[index].scope_stmt_idx = reference.scope_stmt_idx;
                 if (!reference.flags.declare and !reference.node_index.isNone()) {
                     const slot = try self.generator_function_coordinate_handoffs.getOrPut(self.allocator, @backingInt(reference.node_index));
                     const value: @TypeOf(slot.value_ptr.*) = .{ .symbol_id = reference.symbol_id, .scope = reference.scope_id, .stmt = reference.stmt_idx, .scope_stmt = reference.scope_stmt_idx };
-                    if (slot.found_existing and !std.meta.eql(slot.value_ptr.*, value)) @panic("generator statement node has conflicting producer rows");
+                    if (slot.found_existing and !std.meta.eql(slot.value_ptr.*, value)) return giveUp(self, "generator statement node has conflicting producer rows", .{});
                     slot.value_ptr.* = value;
                 }
             }
@@ -4672,7 +4674,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const origin = self.readNodeIdx(source.data.extra, ast_mod.FunctionExtra.name);
                 if (origin.isNone()) continue;
                 const sid = self.getSymbolIdAt(origin);
-                if (self.semantic_edit_enabled and sid == null) @panic("generator function declaration lost its initial binding SID");
+                if (self.semantic_edit_enabled and sid == null) return giveUp(self, "generator function declaration lost its initial binding SID", .{});
                 try self.generator_collected_function_declarations.put(self.allocator, @backingInt(statement), sid orelse std.math.maxInt(u32));
                 if (sid) |id| {
                     if (selected.get(id)) |old| {
@@ -4700,11 +4702,11 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 if (entry.symbol) |sid| if (self.semantic_edit_enabled) {
                     const editor = &self.semantic_editor.?;
                     const annex = @import("../semantic/annex_b_function.zig");
-                    if ((annex.forDeclaration(self.ast, self.symbol_ids.items, editor.symbols.items, entry.node) catch @panic("invalid initial generator Annex B role"))) |role| {
-                        _ = annex.markLowered(editor.symbols.items, role.lexical, entry.count) catch @panic("generator Annex B declaration count changed");
+                    if ((annex.forDeclaration(self.ast, self.symbol_ids.items, editor.symbols.items, entry.node) catch return giveUp(self, "invalid initial generator Annex B role", .{}))) |role| {
+                        _ = annex.markLowered(editor.symbols.items, role.lexical, entry.count) catch return giveUp(self, "generator Annex B declaration count changed", .{});
                         try ensureAnnexBVariableStorage(self, @backingInt(role.variable));
                     }
-                    if (sid >= editor.symbols.items.len) @panic("invalid generator function SID");
+                    if (sid >= editor.symbols.items.len) return giveUp(self, "invalid generator function SID", .{});
                 };
                 if (entry.symbol) |sid| if (self.semantic_edit_enabled) {
                     // Repeated source declarations share a SID, but only the
@@ -4716,18 +4718,18 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         var selected_rows: usize = 0;
                         for (editor.references.items) |reference| {
                             if (reference.flags.declare and reference.declaration_node_index == entry.binding) {
-                                if (@backingInt(reference.symbol_id) != sid) @panic("generator selected declaration changed identity");
+                                if (@backingInt(reference.symbol_id) != sid) return giveUp(self, "generator selected declaration changed identity", .{});
                                 selected_rows += 1;
                             }
                         }
-                        if (selected_rows != 1) @panic("generator selected function lost its exact declaration row");
+                        if (selected_rows != 1) return giveUp(self, "generator selected function lost its exact declaration row", .{});
                     }
                     for (discarded_declarations.items) |discarded| {
                         if (discarded.symbol != sid) continue;
                         if (discarded.binding == entry.binding or self.getSymbolIdAt(discarded.binding) != sid)
-                            @panic("generator discarded function declaration changed identity");
+                            return giveUp(self, "generator discarded function declaration changed identity", .{});
                         _ = editor.removeDeclarationAtNode(discarded.binding, @fromBackingInt(sid)) catch
-                            @panic("generator discarded function lost its exact declaration row");
+                            return giveUp(self, "generator discarded function lost its exact declaration row", .{});
                     }
                 };
                 var binding_plan = try prepareStateMachineBindingPlan(self, &.{entry.binding}, true);
@@ -4750,7 +4752,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 });
                 try self.remapCopiedScopeOwner(visited, expression);
                 if (self.semantic_edit_enabled) {
-                    const scope = self.outputOwnedScope(expression) orelse @panic("collected function lost its source ScopeId");
+                    const scope = self.outputOwnedScope(expression) orelse return giveUp(self, "collected function lost its source ScopeId", .{});
                     const params = self.readNodeIdx(self.ast.getNode(expression).data.extra, 1);
                     try self.generator_collected_function_roots.put(self.allocator, @backingInt(expression), self.outputOwnedScope(params) orelse scope);
                 }
@@ -4980,13 +4982,13 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const parent = self.stateMachineOwnerScope(source_owner);
             if (parent.isNone()) {
                 try self.bindGeneratedState(.none, .none, gen.callback, gen.state_param, frame.state_ref_start, wrapper_temps, frame.callback_temps.items, span);
-                if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse @panic("generator callback has no actual ScopeId"), generatorTransfer(self, source_boundary, gen));
+                if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse return giveUp(self, "generator callback has no actual ScopeId", .{}), generatorTransfer(self, source_boundary, gen));
                 return;
             }
             const wrapper_scope = try self.addGeneratedFunctionScope(parent, wrapper);
             try self.relocateRuntimeHelperRef(gen.helper_ref, wrapper_scope);
             try self.bindGeneratedState(wrapper_scope, parent, gen.callback, gen.state_param, frame.state_ref_start, wrapper_temps, frame.callback_temps.items, span);
-            if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse @panic("generator callback has no actual ScopeId"), generatorTransfer(self, source_boundary, gen));
+            if (self.semantic_edit_enabled) try moveCaseReferences(self, gen.callback, self.outputOwnedScope(gen.callback) orelse return giveUp(self, "generator callback has no actual ScopeId", .{}), generatorTransfer(self, source_boundary, gen));
         }
 
         /// __generator(function(_state) { ... }) 호출 생성.
@@ -6363,7 +6365,7 @@ test "#4819 class-header generator temps carry producer IDs across hostile sourc
 
 test "generator state name handoff survives nested cache invalidation" {
     const Mock = struct {
-        pub const Error = std.mem.Allocator.Error;
+        pub const Error = @import("failure.zig").Error;
         allocator: std.mem.Allocator,
         ast: *ast_mod.Ast,
         symbols: []const @import("../semantic/symbol.zig").Symbol = &.{},
@@ -6442,7 +6444,7 @@ test "generator state name handoff survives nested cache invalidation" {
 
 test "generator deferred loop return handoff requires one exact binding node" {
     const Mock = struct {
-        pub const Error = std.mem.Allocator.Error;
+        pub const Error = @import("failure.zig").Error;
         generator_state_bindings: std.ArrayListUnmanaged(@import("transformer/lists.zig").HoistedStateTemp) = .empty,
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

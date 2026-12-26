@@ -465,6 +465,15 @@ fn hasExplicitGlobalReferenceNamed(
     return false;
 }
 
+/// Reports why the transformer gave up on the file, if it did.
+fn reportFailure(self: anytype, module: *const Module, transformer: anytype) bool {
+    const failure = transformer.failure orelse return false;
+    const arena = module.parse_arena orelse return false;
+    const message = failure.message(arena.allocator()) catch return false;
+    self.addDiag(.parse_error, .@"error", module.path, failure.span orelse Span.EMPTY, .parse, message, null);
+    return true;
+}
+
 fn failRetainedGraphRefresh(self: anytype, module: *Module, detail: []const u8) void {
     self.addDiag(
         .parse_error,
@@ -476,6 +485,29 @@ fn failRetainedGraphRefresh(self: anytype, module: *Module, detail: []const u8) 
         detail,
     );
     module.state = .ready;
+}
+
+test "a file that cannot be lowered is reported with its position" {
+    const Graph = struct {
+        said: ?struct { path: []const u8, span: Span, message: []const u8 } = null,
+
+        fn addDiag(self: *@This(), _: anytype, _: anytype, path: []const u8, span: Span, _: anytype, message: []const u8, _: ?[]const u8) void {
+            self.said = .{ .path = path, .span = span, .message = message };
+        }
+    };
+    const Failure = @import("../../../transformer/failure.zig").Failure;
+    var graph: Graph = .{};
+    var module = Module.init(@fromBackingInt(0), "deep/file.js");
+    defer module.deinit(std.testing.allocator);
+    module.parse_arena = @import("module.zig").createParseArena(std.testing.allocator);
+    var transformer: struct { failure: ?Failure = null } = .{};
+    try std.testing.expect(!reportFailure(&graph, &module, &transformer));
+    try std.testing.expect(graph.said == null);
+    transformer.failure = .{ .reason = "InvalidScope", .span = .{ .start = 4, .end = 9 } };
+    try std.testing.expect(reportFailure(&graph, &module, &transformer));
+    try std.testing.expectEqualStrings("deep/file.js", graph.said.?.path);
+    try std.testing.expectEqual(@as(u32, 4), graph.said.?.span.start);
+    try std.testing.expect(std.mem.indexOf(u8, graph.said.?.message, "InvalidScope") != null);
 }
 
 test "retained graph refresh failure diagnoses and stops the module" {
@@ -22633,7 +22665,10 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         }
     }
 
-    const root = transformer.transform() catch return;
+    const root = transformer.transform() catch {
+        candidate_diagnosed.* = reportFailure(self, module, &transformer);
+        return;
+    };
     if (transformer.plugin_failure) |failure| {
         self.addPluginFailureDiag(failure, module.path, Span.EMPTY, .parse);
         candidate_diagnosed.* = true;
@@ -22722,7 +22757,14 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     }
     var output_program: reference_walk.Program = .{};
     transformer.output_program = &output_program;
-    const semantic_edit = transformer.finishSemanticEdit() catch return;
+    const semantic_edit = transformer.finishSemanticEdit() catch {
+        candidate_diagnosed.* = reportFailure(self, module, &transformer);
+        return;
+    };
+    if (reportFailure(self, module, &transformer)) {
+        candidate_diagnosed.* = true;
+        return;
+    }
     var plugin_output_self_tla: ?bool = null;
     if (has_ast_plugin_hooks) {
         const eval_scope_facts_present = if (semantic_edit) |candidate| blk: {

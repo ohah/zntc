@@ -26,6 +26,8 @@
 //! - Babel: @babel/plugin-transform-block-scoping
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_mod = @import("../parser/ast.zig");
 const Scanner = @import("../lexer/scanner.zig").Scanner;
 const ast_walk = @import("../parser/ast_walk.zig");
@@ -803,7 +805,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             // with. It takes the name first, and a block variable of the same name shares it.
             for ([_]bool{ true, false }) |without_block| {
                 for (declared.items) |binding| {
-                    const id = self.getSymbolIdAt(binding) orelse std.debug.panic("extracted body var has no producer SID: node={d} name={s}", .{ @backingInt(binding), self.ast.getText(self.ast.getNode(binding).span) });
+                    const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "extracted body var has no producer SID: node={d} name={s}", .{ @backingInt(binding), self.ast.getText(self.ast.getNode(binding).span) });
                     const editor = &self.semantic_editor.?;
                     const existing = editor.symbols.items[id];
                     const in_block = !existing.scope_id.isNone() and !editor.scopes.items[existing.scope_id.toIndex()].kind.isVarScope();
@@ -834,7 +836,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 const editor = &self.semantic_editor.?;
                 const maybe_ref = editor.referenceForNode(node) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("extracted body lost a source reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "extracted body lost a source reference: {s}", .{@errorName(err)}),
                 };
                 if (maybe_ref) |reference| {
                     if (!reference.flags.declare) {
@@ -849,7 +851,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                         if (scope != reference.scope_id or id != @backingInt(reference.symbol_id)) {
                             editor.relocateReference(node, scope, @fromBackingInt(id), reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
-                                else => std.debug.panic("extracted body cannot move a source reference: {s}", .{@errorName(err)}),
+                                else => return giveUp(self, "extracted body cannot move a source reference: {s}", .{@errorName(err)}),
                             };
                             const raw = @backingInt(node);
                             if (self.symbol_ids.items.len <= raw) try self.symbol_ids.appendNTimes(self.allocator, null, raw + 1 - self.symbol_ids.items.len);
@@ -919,7 +921,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     }
                 },
             }
-            if (matches != 1) @panic("Annex B carrier has no unique actual parent edge");
+            if (matches != 1) return lost(self, {}, "Annex B carrier has no unique actual parent edge", .{});
         }
 
         fn annexEmptyCompletion(self: *Transformer, value: NodeIndex, owner: ScopeId, span: Span) Transformer.Error!NodeIndex {
@@ -1000,15 +1002,15 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             completed_frame.subtree_has_with = editor.scopes.items[lexical_scope.toIndex()].subtree_has_with;
             editor.scope_history.recordOwnedFrame(self.allocator, self.ast, editor.scopes.items, &editor.scope_owner_map, scope, completed_frame, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => @panic("Annex B catch lost its actual frame owner"),
+                else => return giveUp(self, "Annex B catch lost its actual frame owner", .{}),
             };
             editor.scopes.items[scope.toIndex()] = completed_frame;
-            editor.reparentScope(lexical_scope, handler_body_scope) catch @panic("Annex B source block lost its exact catch parent");
-            editor.relocateSymbolAsPreservingAnchors(lexical, scope, binding) catch @panic("Annex B catch binding changed identity");
+            editor.reparentScope(lexical_scope, handler_body_scope) catch return giveUp(self, "Annex B source block lost its exact catch parent", .{});
+            editor.relocateSymbolAsPreservingAnchors(lexical, scope, binding) catch return giveUp(self, "Annex B catch binding changed identity", .{});
             editor.symbols.items[@backingInt(lexical)].kind = .catch_binding;
             editor.symbols.items[@backingInt(lexical)].decl_flags = @import("../semantic/symbol.zig").SymbolKind.catch_binding.declFlags();
             editor.symbols.items[@backingInt(lexical)].annex_b_alias.state = .lowered_catch;
-            editor.ensureDeclarationAtNode(lexical, scope, binding) catch @panic("Annex B catch declaration birth failed");
+            editor.ensureDeclarationAtNode(lexical, scope, binding) catch return giveUp(self, "Annex B catch declaration birth failed", .{});
             if (self.symbol_ids.items.len <= @backingInt(binding)) try self.symbol_ids.appendNTimes(self.allocator, null, @backingInt(binding) + 1 - self.symbol_ids.items.len);
             self.symbol_ids.items[@backingInt(binding)] = @backingInt(lexical);
             return .{ .wrapper = wrapper, .handler = handler, .entry_parent = if (is_switch) handler_body else handler, .scope = scope, .binding = binding };
@@ -1047,11 +1049,11 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 const node = self.ast.getNode(work.node);
                 if (node.tag == .function_declaration) {
                     const role = (annex.forDeclaration(self.ast, self.symbol_ids.items, self.semantic_editor.?.symbols.items, work.node) catch
-                        @panic("extracted block function lost its typed Annex B pair")) orelse continue;
+                        return giveUp(self, "extracted block function lost its typed Annex B pair", .{})) orelse continue;
                     if (role.state != .native) continue;
                     const lexical_scope = self.semantic_editor.?.symbols.items[@backingInt(role.lexical)].scope_id;
                     if (work.block.isNone() or lexical_scope != work.scope)
-                        @panic("extracted Annex B declaration has no exact lexical entry owner");
+                        return giveUp(self, "extracted Annex B declaration has no exact lexical entry owner", .{});
                     const slot = try by_symbol.getOrPut(self.allocator, @backingInt(role.lexical));
                     if (!slot.found_existing) {
                         slot.value_ptr.* = groups.items.len;
@@ -1059,7 +1061,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     }
                     const group = &groups.items[slot.value_ptr.*];
                     if (group.variable != role.variable or group.block != work.block or group.lexical_scope != lexical_scope)
-                        @panic("extracted Annex B group changed its source owner");
+                        return giveUp(self, "extracted Annex B group changed its source owner", .{});
                     try declaration_parents.put(self.allocator, @backingInt(work.node), work.parent);
                     try group.declarations.append(self.allocator, work.node);
                     continue;
@@ -1097,26 +1099,26 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             // Validate all complete groups before moving any binding storage.
             for (groups.items) |group| {
                 const role = (annex.forSymbol(self.semantic_editor.?.symbols.items, group.lexical) catch
-                    @panic("invalid extracted Annex B group")) orelse @panic("missing extracted Annex B group");
+                    return giveUp(self, "invalid extracted Annex B group", .{})) orelse return giveUp(self, "missing extracted Annex B group", .{});
                 if (role.source_assignment_count != group.declarations.items.len)
-                    @panic("extracted Annex B declaration group is incomplete");
+                    return giveUp(self, "extracted Annex B declaration group is incomplete", .{});
                 for (group.declarations.items) |declaration| {
                     const binding = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
                     var anchors: usize = 0;
                     for (self.semantic_editor.?.references.items) |reference| {
                         if (!reference.flags.declare or reference.declaration_node_index != binding) continue;
                         if (reference.symbol_id != group.lexical or reference.scope_id != group.lexical_scope)
-                            @panic("extracted Annex B declaration changed identity or storage");
+                            return giveUp(self, "extracted Annex B declaration changed identity or storage", .{});
                         anchors += 1;
                     }
-                    if (anchors > 1 or (source_anchors and anchors != 1)) @panic("extracted Annex B declaration has no unique exact anchor");
+                    if (anchors > 1 or (source_anchors and anchors != 1)) return giveUp(self, "extracted Annex B declaration has no unique exact anchor", .{});
                 }
             }
             var block_parents: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty;
             defer block_parents.deinit(self.allocator);
             for (groups.items) |*group| {
                 _ = annex.markLowered(self.semantic_editor.?.symbols.items, group.lexical, @intCast(group.declarations.items.len)) catch
-                    @panic("extracted Annex B implicit operation count changed");
+                    return giveUp(self, "extracted Annex B implicit operation count changed", .{});
                 try @import("es2015_generator.zig").ES2015Generator(Transformer).ensureAnnexBVariableStorage(self, @backingInt(group.variable));
                 const saved_scope = self.current_scope;
                 self.current_scope = group.lexical_scope;
@@ -1133,12 +1135,12 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     setter = try annexSetter(self, group.variable, self.ast.getNode(group.block).span);
                     if (source_anchors) for (group.declarations.items) |declaration| {
                         const old_binding = self.ast.readExtraNode(self.ast.getNode(declaration).data.extra, ast_mod.FunctionExtra.name);
-                        _ = self.semantic_editor.?.removeDeclarationAtNode(old_binding, group.lexical) catch @panic("Annex B catch lost its source declaration row");
+                        _ = self.semantic_editor.?.removeDeclarationAtNode(old_binding, group.lexical) catch return giveUp(self, "Annex B catch lost its source declaration row", .{});
                     };
                     const carrier = try annexCatch(self, group.block, group.lexical_scope, group.lexical, group.output_name, callback);
                     const parent = block_parents.get(@backingInt(group.block)) orelse group.parent;
                     if (parent.isNone()) {
-                        if (output_body != group.block) @panic("Annex B root block changed its owner edge");
+                        if (output_body != group.block) return giveUp(self, "Annex B root block changed its owner edge", .{});
                         output_body = carrier.wrapper;
                     } else replaceAnnexBlockEdge(self, parent, group.block, carrier.wrapper);
                     try block_parents.put(self.allocator, @backingInt(group.block), carrier.entry_parent);
@@ -1174,11 +1176,11 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     } else {
                         const binding = try es_helpers.makeExactSyntheticBinding(self, group.output_name);
                         const editor = &self.semantic_editor.?;
-                        editor.relocateSymbolAsPreservingAnchors(group.lexical, callback, binding) catch @panic("extracted Annex B storage collision");
+                        editor.relocateSymbolAsPreservingAnchors(group.lexical, callback, binding) catch return giveUp(self, "extracted Annex B storage collision", .{});
                         if (self.symbol_ids.items.len <= @backingInt(binding)) try self.symbol_ids.appendNTimes(self.allocator, null, @backingInt(binding) + 1 - self.symbol_ids.items.len);
                         self.symbol_ids.items[@backingInt(binding)] = @backingInt(group.lexical);
                         if (source_anchors) {
-                            _ = editor.reanchorDeclarationFromNode(self.ast, old_binding, binding, group.lexical) catch @panic("extracted Annex B exact declaration handoff failed");
+                            _ = editor.reanchorDeclarationFromNode(self.ast, old_binding, binding, group.lexical) catch return giveUp(self, "extracted Annex B exact declaration handoff failed", .{});
                         } else {
                             try editor.references.append(self.allocator, .{ .node_index = .none, .declaration_node_index = binding, .scope_id = callback, .symbol_id = group.lexical, .flags = .{ .declare = true } });
                         }
@@ -1210,7 +1212,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                         break :blk try es_helpers.makeAssignExpr(self, target, read, source.span, 0);
                     };
                     const assignment = try annexEmptyCompletion(self, operation, callback, source.span);
-                    const parent = declaration_parents.get(@backingInt(declaration)) orelse @panic("Annex B function lost its actual source position");
+                    const parent = declaration_parents.get(@backingInt(declaration)) orelse return giveUp(self, "Annex B function lost its actual source position", .{});
                     replaceAnnexBlockEdge(self, parent, declaration, assignment);
                 }
                 if (switch_entry) {
@@ -1396,7 +1398,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             var generator_function_scope: ?ScopeId = null;
             if (is_generator and self.semantic_edit_enabled) {
                 if ((!await_driver and generator_parent_scope.isNone()) or call_scope.isNone())
-                    std.debug.panic("extracted generator loop has no exact insertion scope", .{});
+                    return giveUp(self, "extracted generator loop has no exact insertion scope", .{});
                 const function_scope = try self.addGeneratedFunctionScope(if (await_driver) call_scope else generator_parent_scope, func_expr);
                 generator_function_scope = function_scope;
                 var header_symbol_ids: std.ArrayList(u32) = .empty;
@@ -1405,10 +1407,10 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 defer parameter_symbol_ids.deinit(self.allocator);
                 for (lexical_bindings, param_bindings.items) |source_binding, parameter_binding| {
                     const source_id = self.getSymbolIdAt(source_binding) orelse
-                        std.debug.panic("extracted generator loop header has no source SymbolId", .{});
+                        return giveUp(self, "extracted generator loop header has no source SymbolId", .{});
                     _ = try self.declareSyntheticInScope(parameter_binding, span, .parameter, function_scope);
                     const parameter_id = self.getSymbolIdAt(parameter_binding) orelse
-                        std.debug.panic("extracted generator loop parameter has no generated SymbolId", .{});
+                        return giveUp(self, "extracted generator loop parameter has no generated SymbolId", .{});
                     try header_symbol_ids.append(self.allocator, source_id);
                     try parameter_symbol_ids.append(self.allocator, parameter_id);
                     // References are rebound before their ordinary visit. Carry
@@ -1460,7 +1462,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             // move together into the emitted `_loop` function.
             if (body_temp_bindings.items.len > 0 and self.semantic_edit_enabled) {
                 if (call_scope.isNone())
-                    std.debug.panic("extracted loop body temps have no exact source scope", .{});
+                    return giveUp(self, "extracted loop body temps have no exact source scope", .{});
                 const function_scope = generator_function_scope orelse self.outputOwnedScope(func_expr) orelse
                     try self.addGeneratedFunctionScope(call_scope, func_expr);
                 try self.bindGeneratedFunctionTemps(
@@ -1473,7 +1475,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             }
 
             if (self.semantic_edit_enabled and !call_scope.isNone()) {
-                const function_scope = self.outputOwnedScope(func_expr) orelse @panic("extracted body has no exact function owner");
+                const function_scope = self.outputOwnedScope(func_expr) orelse return giveUp(self, "extracted body has no exact function owner", .{});
                 try bindExtractedBodyVarStorage(self, transformed_body, function_scope);
             }
 
@@ -1485,27 +1487,27 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
                 const raw_id = @backingInt(symbol);
                 if (raw_id >= symbols.len)
-                    std.debug.panic("extracted loop binding has an invalid exact SymbolId", .{});
+                    return giveUp(self, "extracted loop binding has an invalid exact SymbolId", .{});
                 break :blk symbols[raw_id].scope_id;
             } else .none;
             if (late_loop_output_name) {
                 const symbol = loop_symbol orelse
-                    std.debug.panic("late-named extracted loop has no exact SymbolId", .{});
+                    return giveUp(self, "late-named extracted loop has no exact SymbolId", .{});
                 const editor = if (self.semantic_editor) |*existing|
                     existing
                 else
-                    std.debug.panic("late-named extracted loop has no semantic editor", .{});
+                    return giveUp(self, "late-named extracted loop has no semantic editor", .{});
                 const generated = &editor.symbols.items[@backingInt(symbol)];
                 if (!std.mem.eql(u8, generated.synthetic_name, loop_name))
-                    std.debug.panic("extracted loop binding lost its staging spelling", .{});
+                    return giveUp(self, "extracted loop binding lost its staging spelling", .{});
                 generated.synthetic_kind = .block_scoping_loop_binding;
                 generated.output_name_hint = "_loop";
             }
             if (await_driver and self.options.unsupported.generator and self.semantic_edit_enabled) {
                 const editor = &self.semantic_editor.?;
-                const function_scope = generator_function_scope orelse @panic("await loop has no actual generator function scope");
+                const function_scope = generator_function_scope orelse return giveUp(self, "await loop has no actual generator function scope", .{});
                 const source = @import("../semantic/generator_environment_transfer.zig").captureExtractedLoop(self.ast, source_loop, func_expr, function_scope, call_scope, self.scope_history, editor.scopeHistoryView()) orelse
-                    @panic("await loop lost its actual source loop-to-function handoff");
+                    return giveUp(self, "await loop lost its actual source loop-to-function handoff", .{});
                 try self.generator_source_owners.put(self.allocator, @backingInt(func_expr), source);
             }
             const output_function = if (await_driver or (is_generator and !self.options.unsupported.generator)) try self.visitNode(func_expr) else func_expr;
@@ -1557,7 +1559,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     cursor = scopes[cursor.toIndex()].parent;
                 }
                 if (!visible_from_call_scope) {
-                    if (self.current_scope.isNone()) std.debug.panic("extracted loop reference has no provisional scope", .{});
+                    if (self.current_scope.isNone()) return giveUp(self, "extracted loop reference has no provisional scope", .{});
                     loop_ref_scope = self.current_scope;
                 }
                 try self.addSyntheticRefInScope(loop_ref, symbol, loop_ref_scope, .{ .read = true });
@@ -2120,7 +2122,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 try self.addSyntheticRefInScope(ref, id, reference_scope, .{ .read = true });
             } else if (self.semantic_edit_enabled and self.state_machine_depth > 0) {
                 if (!call_scope.isNone())
-                    std.debug.panic("loop control-flow temp has an output scope but no producer SymbolId", .{});
+                    return giveUp(self, "loop control-flow temp has an output scope but no producer SymbolId", .{});
                 try self.trackGeneratedCallbackTempReference(binding, ref, self.current_scope, .{ .read = true });
             }
             return ref;
@@ -2165,7 +2167,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 break :blk try self.declareSyntheticTempInScope(ret_binding, span, binding_scope);
             };
             if (late_ret_output_name) {
-                const symbol = ret_symbol orelse std.debug.panic("late-named loop control-flow result has no exact SymbolId", .{});
+                const symbol = ret_symbol orelse return giveUp(self, "late-named loop control-flow result has no exact SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticOutputName(self, symbol, self.ast.getText(ret_name_span), .block_scoping_loop_ret_binding, "_ret");
             }
             try self.scratch.append(self.allocator, ret_decl);

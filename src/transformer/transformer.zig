@@ -17,6 +17,7 @@
 //!   - source는 원본과 같은 슬라이스를 참조 (zero-copy)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -527,6 +528,8 @@ pub const Transformer = struct {
     plugin_injection_failed: bool = false,
     /// What the first `onFunction` hook that threw said. The graph reports it.
     plugin_failure: ?@import("ast_plugin.zig").PluginFailure = null,
+    /// Why `LoweringFailed` was returned.
+    failure: ?@import("failure.zig").Failure = null,
     semantic_editor: ?SemanticEditor = null,
     /// 선언보다 먼저 만들어진 nullish temp 참조. 생성 Span으로 hoist와 연결한다.
     pending_temp_refs: std.ArrayListUnmanaged(struct {
@@ -1243,7 +1246,7 @@ pub const Transformer = struct {
     ///   - .none이면 이 노드를 삭제(스킵)한다는 뜻
     /// 에러 타입. ArrayList의 append/ensureCapacity가 반환하는 에러.
     /// 재귀 함수에서 Zig가 에러 셋을 추론할 수 없으므로 명시적으로 선언.
-    pub const Error = std.mem.Allocator.Error;
+    pub const Error = @import("failure.zig").Error;
 
     /// `super` 낮추기가 읽는 문맥 필드 묶음 (#4735). 클래스 진입이 이 필드들을 바꾸므로,
     /// 계산된 키를 바깥 문맥으로 방문할 때 통째로 저장·복원한다. static 문맥의 receiver 는
@@ -1315,6 +1318,9 @@ pub const Transformer = struct {
 
     pub fn visitNode(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         if (idx.isNone()) return .none;
+        errdefer @import("failure.zig").locate(self, idx);
+        // A function that cannot return the error left it here.
+        if (self.failure != null) return error.LoweringFailed;
         if (self.finished_nodes.count() != 0 and self.finished_nodes.contains(@backingInt(idx))) return idx;
         if (self.class_key_super_contexts.count() != 0) {
             if (self.class_key_super_contexts.get(@backingInt(idx))) |outer| {
@@ -1336,7 +1342,7 @@ pub const Transformer = struct {
             if (self.outputOwnedScope(idx)) |source_scope| {
                 const source_scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
                 if (source_scope.toIndex() >= source_scopes.len)
-                    std.debug.panic("copied worklet class owner has an invalid source scope", .{});
+                    return giveUp(self, "copied worklet class owner has an invalid source scope", .{});
                 const source_info = source_scopes[source_scope.toIndex()];
                 const copied_owner = try self.ast.addNode(self.ast.getNode(idx));
                 const copied_scope = try self.addGeneratedScope(self.current_scope, copied_owner, source_info.kind);
@@ -1383,7 +1389,7 @@ pub const Transformer = struct {
         const final_result = try @import("parameter_environment.zig").preserveInferredName(self, idx, new_idx);
         @import("virtual_helper_provider_certificate.zig").recordVisit(self, idx, final_result) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => @panic("provider visit lost its exact source/result domain"),
+            else => return giveUp(self, "provider visit lost its exact source/result domain", .{}),
         };
         try @import("native_noop_graph.zig").record(self, idx, final_result);
         try @import("sideeffect_entry_graph.zig").recordVisit(self, idx, final_result);

@@ -1,6 +1,7 @@
 //! Method, prototype, and accessor emission helpers for ES2015 class lowering.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const token_mod = @import("../../lexer/token.zig");
@@ -46,7 +47,7 @@ pub fn Methods(comptime Transformer: type) type {
                     const editor = &self.semantic_editor.?;
                     if (scope.isNone() or scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[scope.toIndex()].kind != .function or
                         (scope != saved_scope and (saved_scope.isNone() or saved_scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[saved_scope.toIndex()].parent != scope)))
-                        @panic("lowered method parameters lost their known source environment");
+                        return giveUp(self, "lowered method parameters lost their known source environment", .{});
                     self.current_scope = scope;
                 }
             }
@@ -96,21 +97,21 @@ pub fn Methods(comptime Transformer: type) type {
             // finished function for a matching spelling/span.
             if (is_generated_setter and !generated_scope.isNone()) {
                 if (generated_setter_parameter.isNone() or generated_setter_value_reference.isNone())
-                    std.debug.panic("generated accessor setter lost its exact value handles", .{});
+                    return giveUp(self, "generated accessor setter lost its exact value handles", .{});
                 if (params_len != 1 or @as(NodeIndex, @fromBackingInt(@intCast(self.ast.extra_data.items[params_start]))) != generated_setter_parameter)
-                    std.debug.panic("generated accessor setter parameter handle does not match its method", .{});
+                    return giveUp(self, "generated accessor setter parameter handle does not match its method", .{});
                 const parameter_node = self.ast.getNode(generated_setter_parameter);
                 const value_reference_node = self.ast.getNode(generated_setter_value_reference);
                 if (parameter_node.tag != .binding_identifier or value_reference_node.tag != .identifier_reference or
                     parameter_node.data.string_ref.start != value_reference_node.data.string_ref.start or
                     parameter_node.data.string_ref.end != value_reference_node.data.string_ref.end)
-                    std.debug.panic("generated accessor setter value handles are inconsistent", .{});
+                    return giveUp(self, "generated accessor setter value handles are inconsistent", .{});
                 const value_symbol = (try self.declareSyntheticInScope(
                     generated_setter_parameter,
                     parameter_node.span,
                     .parameter,
                     generated_scope,
-                )) orelse std.debug.panic("generated accessor setter parameter did not receive a SymbolId", .{});
+                )) orelse return giveUp(self, "generated accessor setter parameter did not receive a SymbolId", .{});
                 try self.addSyntheticRefInScope(generated_setter_value_reference, value_symbol, generated_scope, .{ .read = true });
             }
 

@@ -10,7 +10,7 @@ const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const Span = token_mod.Span;
 const Kind = token_mod.Kind;
-const Error = std.mem.Allocator.Error;
+const Error = @import("../failure.zig").Error;
 
 /// TS 타입 어노테이션 AST 태그를 런타임 값으로 직렬화한다 (SWC 호환).
 /// - 기본 타입: Number, String, Boolean

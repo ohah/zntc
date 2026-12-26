@@ -1,6 +1,7 @@
 //! A class-key producer moves the undeclared names of a key to its enclosing
 //! evaluation scope. This permission does not cover class self/TDZ.
 const std = @import("std");
+const giveUp = @import("../transformer/failure.zig").giveUp;
 const Ast = @import("../parser/ast.zig");
 const H = @import("scope_frame_history.zig");
 const Scope = @import("scope.zig");
@@ -191,11 +192,11 @@ fn parameterBodyReparent(tree: *const Ast.Ast, history: *const H.Index, target: 
 /// Called only after the actual reserved IIFE function and its completed body
 /// have been published. Replace exactly the provisional class-key scope move,
 /// not unrelated relocation history or a field-initializer permission.
-pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.NodeIndex, target: Scope.ScopeId, owner: Ast.NodeIndex) std.mem.Allocator.Error!void {
+pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.NodeIndex, target: Scope.ScopeId, owner: Ast.NodeIndex) @import("../transformer/failure.zig").Error!void {
     if (!self.semantic_edit_enabled or fragments.len == 0) return;
     const editor = &self.semantic_editor.?;
-    const source_scope = self.outputOwnedScope(class) orelse @panic("class-key completion lost source owner");
-    if (self.outputOwnedScope(owner) != target or self.ast.getNode(owner).tag != .function_expression) @panic("class-key completion lost actual IIFE owner");
+    const source_scope = self.outputOwnedScope(class) orelse return giveUp(self, "class-key completion lost source owner", .{});
+    if (self.outputOwnedScope(owner) != target or self.ast.getNode(owner).tag != .function_expression) return giveUp(self, "class-key completion lost actual IIFE owner", .{});
     const body = self.ast.readExtraNode(self.ast.getNode(owner).data.extra, Ast.FunctionExtra.body);
     // One bounded iterative walk proves that each exact memo fragment is in
     // this completed body. Allocation failure propagates through the transaction.
@@ -206,14 +207,14 @@ pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.
     try stack.append(self.allocator, body);
     while (stack.pop()) |node| {
         if (node.isNone()) continue;
-        if (@backingInt(node) >= self.ast.nodes.items.len) @panic("class-key completion invalid body node");
+        if (@backingInt(node) >= self.ast.nodes.items.len) return giveUp(self, "class-key completion invalid body node", .{});
         const slot = try reachable.getOrPut(self.allocator, node);
         if (slot.found_existing) continue;
         var children = @import("../parser/ast_walk.zig").children(self.ast, self.ast.getNode(node));
         while (children.next()) |child| try stack.append(self.allocator, child);
     }
     for (fragments) |fragment| {
-        if (!reachable.contains(fragment)) @panic("class-key memo is outside actual IIFE body");
+        if (!reachable.contains(fragment)) return giveUp(self, "class-key memo is outside actual IIFE body", .{});
         const reads = try @import("reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, fragment);
         defer self.allocator.free(reads);
         for (reads) |read| {
@@ -230,32 +231,32 @@ pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.
             // immutable initial class identity used by source_class_keys.
             const class_raw = @backingInt(class);
             const initial_raw = if (cloned) |clone| @backingInt(clone.source_owner.node) else self.scope_owner_origins.get(class_raw) orelse
-                if (class_raw < self.parser_node_count) class_raw else @panic("class-key completion lost source class lineage");
+                if (class_raw < self.parser_node_count) class_raw else return giveUp(self, "class-key completion lost source class lineage", .{});
             if (cloned) |clone| {
-                if (clone.creator_index >= editor.scope_history.worklet_class_creators.items.len) @panic("class-key clone lost creator");
+                if (clone.creator_index >= editor.scope_history.worklet_class_creators.items.len) return giveUp(self, "class-key clone lost creator", .{});
                 const creator = editor.scope_history.worklet_class_creators.items[clone.creator_index];
                 if (creator.source.node != clone.source_owner.node or creator.source.scope != origin.source_scope or
                     creator.target.node != class or creator.target.scope != source_scope or clone.target_owner.node != class or
-                    creator.epoch != origin.scope_moves[0].frame_epoch) @panic("class-key clone has foreign creator");
+                    creator.epoch != origin.scope_moves[0].frame_epoch) return giveUp(self, "class-key clone has foreign creator", .{});
             }
             if (initial_raw >= self.parser_node_count or self.scope_owner_map.get(initial_raw) != @backingInt(origin.source_scope))
-                @panic("class-key completion has a foreign initial class owner");
+                return giveUp(self, "class-key completion has a foreign initial class owner", .{});
             if (cloned == null and initial_raw != class_raw and self.scope_owner_remaps.get(initial_raw) != class_raw)
-                @panic("class-key completion lost its exact copied class owner");
+                return giveUp(self, "class-key completion lost its exact copied class owner", .{});
             const initial_class: Ast.NodeIndex = @fromBackingInt(initial_raw);
 
-            if (origin.scope_moves.len == 0) @panic("class-key completion lost provisional move");
+            if (origin.scope_moves.len == 0) return giveUp(self, "class-key completion lost provisional move", .{});
             const last = origin.scope_moves[origin.scope_moves.len - 1];
-            if (last.reason != .lowerer_scope_relocation or last.from != source_scope or last.to != target or last.node != read or last.source_node != entry.source_node) @panic("class-key completion has foreign relocation");
+            if (last.reason != .lowerer_scope_relocation or last.from != source_scope or last.to != target or last.node != read or last.source_node != entry.source_node) return giveUp(self, "class-key completion has foreign relocation", .{});
             var selected: ?u32 = null;
             for (editor.scope_history.source_class_keys, 0..) |source, index| {
                 if (source.scope != origin.source_scope or source.class_owner.node != initial_class or source.leaf.node != entry.source_node) continue;
-                if (selected != null) @panic("class-key completion has ambiguous source membership");
+                if (selected != null) return giveUp(self, "class-key completion has ambiguous source membership", .{});
                 selected = @intCast(index);
             }
-            const index = selected orelse @panic("class-key completion lost source membership");
+            const index = selected orelse return giveUp(self, "class-key completion lost source membership", .{});
             if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or
-                !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) @panic("class-key completion lost read authority");
+                !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) return giveUp(self, "class-key completion lost read authority", .{});
             origin.scope_moves = origin.scope_moves[0 .. origin.scope_moves.len - 1];
             const epoch = editor.scope_history.epoch();
             entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, epoch, .{ .source_index = index, .evaluation_scope = target, .capture_epoch = epoch });
@@ -266,9 +267,9 @@ pub fn completeIife(self: anytype, class: Ast.NodeIndex, fragments: []const Ast.
     }
 }
 
-pub fn apply(self: anytype, class: Ast.NodeIndex, fragment: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
+pub fn apply(self: anytype, class: Ast.NodeIndex, fragment: Ast.NodeIndex, target: Scope.ScopeId) @import("../transformer/failure.zig").Error!void {
     if (!self.semantic_edit_enabled) return;
-    const source_scope = self.outputOwnedScope(class) orelse @panic("class-key hoist lost its exact source authority");
+    const source_scope = self.outputOwnedScope(class) orelse return giveUp(self, "class-key hoist lost its exact source authority", .{});
     const reads = try @import("reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, fragment);
     defer self.allocator.free(reads);
     for (reads) |read| {
@@ -279,37 +280,37 @@ pub fn apply(self: anytype, class: Ast.NodeIndex, fragment: Ast.NodeIndex, targe
 
 /// A key can read a private name of a class around this one. The class that declares the name
 /// checks the scope of these reads before the final walk sets all scopes.
-fn movePrivateStorageRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
+fn movePrivateStorageRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) @import("../transformer/failure.zig").Error!void {
     const id = self.getSymbolIdAt(read) orelse return;
     if (!self.private_helper_symbol_ids.contains(id)) return;
     const editor = &self.semantic_editor.?;
     const row = (editor.referenceForNode(read) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("class-key hoist cannot read its private storage reference"),
+        else => return giveUp(self, "class-key hoist cannot read its private storage reference", .{}),
     }) orelse return;
     if (row.scope_id != source_scope) return;
     editor.moveReference(read, target, row.stmt_idx, row.scope_stmt_idx) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => @panic("class-key hoist moved private storage out of its scope"),
+        else => return giveUp(self, "class-key hoist moved private storage out of its scope", .{}),
     };
 }
 
 /// Move one read of a computed key or a member decorator out of `source_scope`,
 /// its class scope. Reads that belong to other scopes stay where they are.
-pub fn moveRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) std.mem.Allocator.Error!void {
+pub fn moveRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) @import("../transformer/failure.zig").Error!void {
     const editor = try @import("../transformer/transformer/semantic_edit.zig").editorFor(self);
     var entry = editor.node_scope_provenance.get(read) orelse return;
     const origin = entry.source_external orelse return;
     if (entry.scope != source_scope or origin.source_scope != source_scope) return;
     if (self.getSymbolIdAt(read) != null or entry.external_import != null or entry.with_environment or
-        !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) @panic("class-key hoist lost its exact source authority");
+        !@import("source_external_origin.zig").movesWithEvaluation(self.ast, self.parser_node_count, origin, entry.source_node)) return giveUp(self, "class-key hoist lost its exact source authority", .{});
     var selected: ?u32 = null;
     for (editor.scope_history.source_class_keys, 0..) |source, index| {
         if (source.scope != source_scope or source.leaf.node != entry.source_node) continue;
-        if (selected != null) @panic("class-key hoist lost its exact source authority");
+        if (selected != null) return giveUp(self, "class-key hoist lost its exact source authority", .{});
         selected = @intCast(index);
     }
-    const index = selected orelse @panic("class-key hoist lost its exact source authority");
+    const index = selected orelse return giveUp(self, "class-key hoist lost its exact source authority", .{});
     entry.scope = target;
     entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, editor.scope_history.epoch(), .{ .source_index = index, .evaluation_scope = target, .capture_epoch = editor.scope_history.epoch() });
     try editor.node_scope_provenance.put(self.allocator, read, entry);

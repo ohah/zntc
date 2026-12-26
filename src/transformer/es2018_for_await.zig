@@ -34,6 +34,8 @@
 //! - tslib: __asyncValues
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -133,7 +135,7 @@ pub fn ES2018ForAwait(comptime Transformer: type) type {
             const iter_temp = try self.createSyntheticTempBinding(iter, span, semantic_scope);
             const step_temp = try self.createSyntheticTempBinding(step, span, semantic_scope);
             if (late_step_output_name) {
-                const symbol = step_temp.symbol_id orelse std.debug.panic("late-named for-await step has no exact SymbolId", .{});
+                const symbol = step_temp.symbol_id orelse return giveUp(self, "late-named for-await step has no exact SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticOutputName(self, symbol, self.ast.getText(step_temp.name_span), .for_of_step_binding, "_step");
             }
             const ret_temp = try self.createSyntheticTempBinding(ret, span, semantic_scope);
@@ -250,17 +252,17 @@ pub fn ES2018ForAwait(comptime Transformer: type) type {
             var scope = start;
             var hops: usize = 0;
             while (!scope.isNone() and hops < scopes.len) : (hops += 1) {
-                if (scope.toIndex() >= scopes.len) std.debug.panic("invalid for-await source scope", .{});
+                if (scope.toIndex() >= scopes.len) return lost(self, @as(ScopeId, .none), "invalid for-await source scope", .{});
                 if (scopes[scope.toIndex()].kind.isVarScope()) return scope;
                 scope = scopes[scope.toIndex()].parent;
             }
-            std.debug.panic("for-await has no enclosing var scope", .{});
+            return lost(self, @as(ScopeId, .none), "for-await has no enclosing var scope", .{});
         }
 
         fn makeRef(self: *Transformer, binding: Transformer.SyntheticBinding, scope: ScopeId, flags: ReferenceFlags, register_semantics: bool, register_sm_temps: bool) Transformer.Error!NodeIndex {
             const node = try es_helpers.makeExactSyntheticRefFromSpan(self, binding.name_span);
             if (self.semantic_edit_enabled) {
-                const symbol_id = binding.symbol_id orelse std.debug.panic("for-await reference has no creation SymbolId", .{});
+                const symbol_id = binding.symbol_id orelse return giveUp(self, "for-await reference has no creation SymbolId", .{});
                 try self.addSyntheticRefInScope(node, symbol_id, scope, flags);
                 if (register_semantics) try self.trackGeneratorStateReference(node, symbol_id, scope, flags);
             }
@@ -298,7 +300,7 @@ pub fn ES2018ForAwait(comptime Transformer: type) type {
                     // The block owns the scope of the iterable, so this very node goes into the tree.
                     const rewritten = try rewriteForAwait(self, loop, self.ast.getNode(loop), label, register_semantics, false);
                     if (!ast_walk.replaceChild(self.ast, visit.parent, idx, rewritten))
-                        std.debug.panic("for-await is not a child of its parent", .{});
+                        return giveUp(self, "for-await is not a child of its parent", .{});
                     idx = rewritten;
                 }
                 // 풀이 **뒤의** 노드에서 자식을 모은다(풀이 결과 안의 원래 본문으로 내려간다).

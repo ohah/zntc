@@ -2,6 +2,8 @@
 //! ordinary functions. Native engine storage and the output cell have distinct
 //! exact identities; copying only captured reads cannot preserve source writes.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast_mod = @import("../parser/ast.zig");
 const symbols = @import("../semantic/symbol.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
@@ -22,7 +24,7 @@ pub const CaptureScopes = struct {
 /// Collect source owners whose generated ordinary functions can change the
 /// lexical path to `arguments`. A plain function's own native `arguments`
 /// reads need no synthetic live cell.
-pub fn collectCaptureScopes(self: anytype, allocator: std.mem.Allocator, result: *CaptureScopes) std.mem.Allocator.Error!bool {
+pub fn collectCaptureScopes(self: anytype, allocator: std.mem.Allocator, result: *CaptureScopes) @import("failure.zig").Error!bool {
     const source = self.semantic_source_ast orelse return false;
     const owners = if (self.semantic_editor) |*editor| &editor.scope_owner_map else &self.scope_owner_map;
     const symbols_table = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
@@ -132,15 +134,15 @@ fn unsplitOwner(self: anytype, scope: ScopeId) ?NodeIndex {
                 var parameters: usize = 0;
                 for (table) |symbol| {
                     if (symbol.scope_id == scope and symbol.synthetic_kind == (if (self.ast.nodes.items[raw].tag == .ts_enum_declaration) symbols.SyntheticKind.enum_iife_parameter else symbols.SyntheticKind.namespace_iife_parameter)) {
-                        if (symbol.kind != .parameter) @panic("namespace IIFE parameter has no native parameter role");
+                        if (symbol.kind != .parameter) return lost(self, @as(?NodeIndex, null), "namespace IIFE parameter has no native parameter role", .{});
                         parameters += 1;
                     }
                 }
-                if (parameters != 1) @panic("namespace arguments owner has no unique actual IIFE parameter");
+                if (parameters != 1) return lost(self, @as(?NodeIndex, null), "namespace arguments owner has no unique actual IIFE parameter", .{});
             },
             else => continue,
         }
-        if (owner != null) std.debug.panic("arguments source scope has multiple ordinary owners", .{});
+        if (owner != null) return lost(self, @as(?NodeIndex, null), "arguments source scope has multiple ordinary owners", .{});
         owner = @fromBackingInt(raw);
     }
     return owner;
@@ -194,13 +196,13 @@ pub fn isArrowLocal(self: anytype, scope: ScopeId) bool {
     return false;
 }
 
-pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: Owner) std.mem.Allocator.Error!void {
+pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: Owner) @import("failure.zig").Error!void {
     try @import("transformer/semantic_edit.zig").renameParameterEnvironmentBinding(self, source_id, name);
     const editor = &self.semantic_editor.?;
     const scope = editor.symbols.items[source_id].scope_id;
     const source_has_binding = editor.symbols.items[source_id].kind == .variable_var;
     if (editor.scope_maps.items[scope.toIndex()].contains("arguments"))
-        std.debug.panic("live arguments cell did not release its native engine name", .{});
+        return giveUp(self, "live arguments cell did not release its native engine name", .{});
     const engine_name = try self.ast.addString("arguments");
     const engine_id: symbols.SymbolId = @fromBackingInt(@as(u32, @intCast(editor.symbols.items.len)));
     try editor.symbols.append(self.allocator, .{
@@ -217,7 +219,7 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: Owner) st
     try editor.scope_maps.items[scope.toIndex()].put(self.allocator, "arguments", @backingInt(engine_id));
     editor.ensureDeclarationAtNode(engine_id, scope, .none) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("native arguments engine declaration lost its exact scope: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "native arguments engine declaration lost its exact scope: {s}", .{@errorName(err)}),
     };
     try @import("native_arguments.zig").record(self, engine_id, scope);
     if (owner.body != scope) try moveIntoBody(self, @fromBackingInt(source_id), engine_id, owner.body);
@@ -232,20 +234,20 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: Owner) st
 }
 
 /// The defaults run before the body declares its cell, so what they read is the engine's `arguments`.
-fn moveIntoBody(self: anytype, cell: symbols.SymbolId, engine: symbols.SymbolId, body: ScopeId) std.mem.Allocator.Error!void {
+fn moveIntoBody(self: anytype, cell: symbols.SymbolId, engine: symbols.SymbolId, body: ScopeId) @import("failure.zig").Error!void {
     const editor = &self.semantic_editor.?;
     for (0..editor.references.items.len) |index| {
         const row = editor.references.items[index];
         if (row.symbol_id != cell or row.flags.declare or isInside(editor.scopes.items, row.scope_id, body)) continue;
         editor.rebindReference(row.node_index, engine) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("a default lost its arguments: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "a default lost its arguments: {s}", .{@errorName(err)}),
         };
         self.symbol_ids.items[@backingInt(row.node_index)] = @backingInt(engine);
     }
     editor.relocateSymbol(cell, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("the cell for arguments cannot enter its body: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "the cell for arguments cannot enter its body: {s}", .{@errorName(err)}),
     };
 }
 
@@ -268,7 +270,7 @@ pub fn ownerCell(self: anytype) ?OwnedCell {
     var iter = self.live_arguments_cells.iterator();
     while (iter.next()) |entry| {
         if (entry.value_ptr.scope != self.capture_scope) continue;
-        if (found != null) std.debug.panic("one ordinary owner has multiple live arguments cells", .{});
+        if (found != null) return lost(self, @as(?OwnedCell, null), "one ordinary owner has multiple live arguments cells", .{});
         found = .{ .id = @fromBackingInt(entry.key_ptr.*), .cell = entry.value_ptr };
     }
     return found;
@@ -282,9 +284,9 @@ pub fn owesDeclaration(self: anytype) bool {
     return owner.cell.declaration.isNone();
 }
 
-pub fn makeDeclaration(self: anytype, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!?NodeIndex {
+pub fn makeDeclaration(self: anytype, span: @import("../lexer/token.zig").Span) @import("failure.zig").Error!?NodeIndex {
     const plan = ownerCell(self) orelse return null;
-    if (!plan.cell.declaration.isNone()) std.debug.panic("live arguments cell emitted more than once", .{});
+    if (!plan.cell.declaration.isNone()) return giveUp(self, "live arguments cell emitted more than once", .{});
     const init = try self.makeSyntheticRefForSymbol(plan.cell.engine_id, plan.cell.scope, .{ .read = true });
     const declaration = try self.buildVarDecl(plan.cell.name, init, span);
     const decl = self.ast.getNode(declaration);
@@ -293,11 +295,11 @@ pub fn makeDeclaration(self: anytype, span: @import("../lexer/token.zig").Span) 
     const binding = self.readNodeIdx(self.ast.getNode(item).data.extra, 0);
     const editor = &self.semantic_editor.?;
     if (editor.symbols.items[@backingInt(plan.id)].scope_id != plan.cell.scope)
-        std.debug.panic("live arguments storage moved away from its ordinary owner", .{});
+        return giveUp(self, "live arguments storage moved away from its ordinary owner", .{});
     if (plan.cell.source_has_binding) {
         editor.attachVarRedeclaration(binding, plan.id, plan.cell.scope) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("live arguments redeclaration lost exact identity: {s}", .{@errorName(err)});
+            return giveUp(self, "live arguments redeclaration lost exact identity: {s}", .{@errorName(err)});
         };
         // A same-name var redeclaration is a second declaration anchor. Do
         // not reanchor the original initializer through the shared interned
@@ -311,7 +313,7 @@ pub fn makeDeclaration(self: anytype, span: @import("../lexer/token.zig").Span) 
     }
     editor.ensureDeclarationAtNode(plan.id, plan.cell.scope, binding) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        std.debug.panic("live arguments declaration lost exact identity: {s}", .{@errorName(err)});
+        return giveUp(self, "live arguments declaration lost exact identity: {s}", .{@errorName(err)});
     };
     plan.cell.declaration = declaration;
     return declaration;

@@ -1,5 +1,6 @@
 //! Producer-owned snapshots for static initializers moved outside their class.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Span = @import("../lexer/token.zig").Span;
@@ -34,19 +35,19 @@ pub fn pushContext(self: anytype, name: ?Span) !void {
     var output_scope: ScopeId = .none;
     if (self.semantic_edit_enabled) {
         const self_id = self.current_class_self_symbol_id orelse
-            std.debug.panic("static class context has no source self SymbolId", .{});
+            return giveUp(self, "static class context has no source self SymbolId", .{});
         const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
         const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
         if (self_id >= symbols.len or output_id == null or output_id.? >= symbols.len)
-            std.debug.panic("static class context has invalid producer identity", .{});
+            return giveUp(self, "static class context has invalid producer identity", .{});
         const self_scope = symbols[self_id].scope_id;
         if (self_scope.isNone() or self_scope.toIndex() >= scopes.len)
-            std.debug.panic("static class context has no source self owner", .{});
+            return giveUp(self, "static class context has no source self owner", .{});
         output_scope = if (scopes[self_scope.toIndex()].kind == .class_body)
             scopes[self_scope.toIndex()].parent
         else
             self_scope;
-        if (output_scope.isNone()) std.debug.panic("static class capture has no planned output scope", .{});
+        if (output_scope.isNone()) return giveUp(self, "static class capture has no planned output scope", .{});
     }
     try self.static_class_contexts.append(self.allocator, .{
         .class_binding = binding,
@@ -60,7 +61,7 @@ pub fn pushContext(self: anytype, name: ?Span) !void {
 fn ensureCapture(self: anytype, frame: Frame) !Capture {
     if (self.static_class_captures.get(@backingInt(frame.class_binding))) |capture| {
         if (capture.frame.class_symbol_id != frame.class_symbol_id or capture.frame.class_self_symbol_id != frame.class_self_symbol_id or capture.frame.output_scope != frame.output_scope)
-            std.debug.panic("static class capture changed its producer identity", .{});
+            return giveUp(self, "static class capture changed its producer identity", .{});
         return capture;
     }
     // Distinct producers must have distinct staging spellings before final
@@ -75,7 +76,7 @@ fn ensureCapture(self: anytype, frame: Frame) !Capture {
     else
         null;
     if (output_name.late) es_helpers.markStandaloneLateSyntheticSymbol(self, symbol orelse
-        std.debug.panic("late static class capture has no SymbolId", .{}), .standalone_generated_binding);
+        return giveUp(self, "late static class capture has no SymbolId", .{}), .standalone_generated_binding);
     const capture: Capture = .{ .frame = frame, .binding = binding, .name = name, .symbol_id = if (symbol) |id| @backingInt(id) else null };
     try self.static_class_captures.put(self.allocator, @backingInt(frame.class_binding), capture);
     return capture;
@@ -143,15 +144,15 @@ pub fn makeClassSelfReference(self: anytype, source: NodeIndex) !?NodeIndex {
                 self.ast.nodes.items[@backingInt(ref)].tag = .assignment_target_identifier;
             // This is a new immutable binding's use, not a copy of the source
             // class-self use. Preserve both identities at the actual creator.
-            const reference = (self.semantic_editor.?.referenceForNode(ref) catch @panic("static class replacement has invalid Reference index")) orelse
-                @panic("static class replacement has no immediate Reference");
+            const reference = (self.semantic_editor.?.referenceForNode(ref) catch return giveUp(self, "static class replacement has invalid Reference index", .{})) orelse
+                return giveUp(self, "static class replacement has no immediate Reference", .{});
             const raw = @backingInt(ref);
             if (raw < self.parser_node_count or @backingInt(reference.symbol_id) == source_id)
-                @panic("static class replacement did not create a fresh identity");
+                return giveUp(self, "static class replacement did not create a fresh identity", .{});
             try self.static_class_reference_origins.put(self.allocator, raw, .{
                 .source = source,
                 .source_symbol_id = source_id,
-                .class_value_symbol_id = frame.class_symbol_id orelse @panic("static class replacement lost its class-value SID"),
+                .class_value_symbol_id = frame.class_symbol_id orelse return giveUp(self, "static class replacement lost its class-value SID", .{}),
                 .class_binding = frame.class_binding,
                 .reference = reference,
             });

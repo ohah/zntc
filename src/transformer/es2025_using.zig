@@ -46,6 +46,7 @@
 //! - oxc: crates/oxc_transformer/src/es2025/
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
@@ -415,7 +416,7 @@ pub fn ES2025Using(comptime Transformer: type) type {
                                 const binding = try es_helpers.makeSyntheticBinding(self, try self.ast.addString(default_name));
                                 const default_symbol: ?SymbolId = if (self.semantic_edit_enabled) blk: {
                                     if (std.mem.eql(u8, default_name, "_default")) {
-                                        const raw_id = self.getSymbolIdAt(stmt) orelse std.debug.panic("default export facade has no SymbolId", .{});
+                                        const raw_id = self.getSymbolIdAt(stmt) orelse return giveUp(self, "default export facade has no SymbolId", .{});
                                         try self.setGeneratedSymbolId(binding, raw_id);
                                         try self.ensureSymbolDeclarationAtNode(raw_id, self.programScope(), binding);
                                         break :blk @fromBackingInt(@intCast(raw_id));
@@ -494,7 +495,7 @@ pub fn ES2025Using(comptime Transformer: type) type {
             // into a generated callback, so keep a relocation record unless
             // the ordinary for-of visitor will retain the owner in place.
             if (self.semantic_edit_enabled) {
-                const loop_scope = self.outputOwnedScope(idx) orelse std.debug.panic("missing using for-of scope", .{});
+                const loop_scope = self.outputOwnedScope(idx) orelse return giveUp(self, "missing using for-of scope", .{});
                 const symbol = try self.declareSyntheticInScope(tmp_binding, ln.span, .variable_const, loop_scope);
                 es_helpers.markStandaloneLateSyntheticTemp(self, symbol, loop_scope);
                 try self.addSyntheticRefInScope(tmp_ref, symbol, loop_scope, .{ .read = true });
@@ -538,9 +539,9 @@ pub fn ES2025Using(comptime Transformer: type) type {
                 slots[ast_mod.ClassExtra.name] = @backingInt(name);
                 if (self_symbol) |sid| {
                     if (self.semantic_edit_enabled) {
-                        const owner = self.outputOwnedScope(source_idx) orelse std.debug.panic("using class expression lost its actual self owner", .{});
+                        const owner = self.outputOwnedScope(source_idx) orelse return giveUp(self, "using class expression lost its actual self owner", .{});
                         if (!try self.bindClassSelfStorage(source_idx, name, owner))
-                            std.debug.panic("using class expression lost its existing self identity", .{});
+                            return giveUp(self, "using class expression lost its existing self identity", .{});
                     } else try self.rebindOutputBinding(name, sid);
                 }
             }
@@ -578,7 +579,7 @@ pub fn ES2025Using(comptime Transformer: type) type {
         fn makeExportSpec(self: *Transformer, local: []const u8, local_origin: NodeIndex, exported: ?[]const u8, local_symbol: ?SymbolId) Transformer.Error!NodeIndex {
             const local_ref = if (local_origin.isNone()) blk: {
                 if (self.semantic_edit_enabled) {
-                    const symbol = local_symbol orelse std.debug.panic("generated default export has no exact SymbolId", .{});
+                    const symbol = local_symbol orelse return giveUp(self, "generated default export has no exact SymbolId", .{});
                     break :blk try self.makeSyntheticRefForSymbol(symbol, self.programScope(), .{ .read = true });
                 }
                 break :blk try es_helpers.makeSyntheticRef(self, local);
@@ -756,10 +757,10 @@ fn registerUsingVar(self: anytype, binding: NodeIndex, name_span: Span, declarat
 
 fn registerUsingRef(self: anytype, ref: NodeIndex, id: ?SymbolId, scope: ScopeId, flags: ReferenceFlags) !void {
     if (!self.semantic_edit_enabled) return;
-    const symbol = id orelse std.debug.panic("using temp reference has no producer SymbolId", .{});
+    const symbol = id orelse return giveUp(self, "using temp reference has no producer SymbolId", .{});
     if (self.state_machine_depth > 0) {
         if (!self.options.unsupported.generator)
-            std.debug.panic("using temp reference entered a state machine without generator lowering", .{});
+            return giveUp(self, "using temp reference entered a state machine without generator lowering", .{});
         try self.trackGeneratorStateReference(ref, symbol, scope, flags);
         return;
     }
@@ -1048,7 +1049,7 @@ fn moveUsingRegionToScope(self: anytype, root: NodeIndex, source: ScopeId, targe
         }
         const maybe = editor.referenceForNode(node) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("using region lost a source reference: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "using region lost a source reference: {s}", .{@errorName(err)}),
         };
         if (maybe) |reference| {
             if (!reference.flags.declare and reference.scope_id == source) {
@@ -1057,7 +1058,7 @@ fn moveUsingRegionToScope(self: anytype, root: NodeIndex, source: ScopeId, targe
                 else
                     editor.moveReference(node, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("using region cannot move a source reference: {s}", .{@errorName(err)}),
+                        else => return giveUp(self, "using region cannot move a source reference: {s}", .{@errorName(err)}),
                     };
             }
         }

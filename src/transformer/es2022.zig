@@ -30,6 +30,7 @@
 //! - oxc: crates/oxc_transformer/src/es2022/
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -190,9 +191,9 @@ pub fn ES2022(comptime Transformer: type) type {
                     const memo = try es_helpers.memoizeComputedKey(self, key_node.data.unary.operand, member.span, member.tag == .property_definition);
                     if (self.semantic_edit_enabled) {
                         if (static_key_memo_scope.isNone())
-                            std.debug.panic("static computed-key memo has no output scope", .{});
+                            return giveUp(self, "static computed-key memo has no output scope", .{});
                         const id = (try self.declareSyntheticInScope(memo.binding, member.span, .variable_var, static_key_memo_scope)) orelse
-                            std.debug.panic("static computed-key memo has no direct SymbolId", .{});
+                            return giveUp(self, "static computed-key memo has no direct SymbolId", .{});
                         try self.recordTempProducerSymbolId(memo.temp_producer_id, id);
                         try self.addSyntheticRefInScope(memo.computed_ref, id, static_key_memo_scope, .{ .read = true });
                         // memoizeComputedKey records this reference before
@@ -348,7 +349,7 @@ pub fn ES2022(comptime Transformer: type) type {
             const saved_scope = self.current_scope;
             if (self.semantic_edit_enabled) {
                 if (self.outputOwnedScope(method_node_idx) != constructor_scope)
-                    @panic("private initializer lost its actual constructor owner");
+                    return giveUp(self, "private initializer lost its actual constructor owner", .{});
                 self.current_scope = constructor_scope;
             }
             defer self.current_scope = saved_scope;
@@ -522,11 +523,11 @@ pub fn ES2022(comptime Transformer: type) type {
             // any initializer or method body that can reference them.
             if (self.semantic_edit_enabled) {
                 if (private_helper_scope.isNone())
-                    std.debug.panic("private field helper has no planned output scope", .{});
+                    return giveUp(self, "private field helper has no planned output scope", .{});
                 for (field_mappings.items) |*mapping| {
                     const binding = try es_helpers.makeExactSyntheticBinding(self, mapping.var_name);
                     const id = try self.declareSyntheticInScope(binding, span, es_helpers.privateStorageSymbolKind(self), private_helper_scope) orelse
-                        std.debug.panic("private field helper has no direct SymbolId", .{});
+                        return giveUp(self, "private field helper has no direct SymbolId", .{});
                     mapping.binding_node = binding;
                     mapping.symbol_id = @backingInt(id);
                     try self.private_helper_symbol_ids.put(self.allocator, @backingInt(id), {});
@@ -777,7 +778,7 @@ pub fn ES2022(comptime Transformer: type) type {
                                     var temp_symbol: ?u32 = null;
                                     if (self.semantic_edit_enabled) {
                                         const id = (try self.declareSyntheticInScope(memo.binding, span, .variable_var, private_helper_scope)) orelse
-                                            std.debug.panic("computed field key temp has no direct SymbolId", .{});
+                                            return giveUp(self, "computed field key temp has no direct SymbolId", .{});
                                         try self.recordTempProducerSymbolId(memo.temp_producer_id, id);
                                         temp_symbol = @backingInt(id);
                                     }
@@ -873,7 +874,7 @@ pub fn ES2022(comptime Transformer: type) type {
                 if (node.tag == .method_definition) {
                     if ((self.readU32(node.data.extra, ast_mod.MethodExtra.flags) & ast_mod.MethodFlags.is_static) == 0 and
                         es_helpers.isConstructorKey(self, self.readNodeIdx(node.data.extra, ast_mod.MethodExtra.key)))
-                        return self.outputOwnedScope(member) orelse std.debug.panic("private initializer constructor has no source ScopeId", .{});
+                        return self.outputOwnedScope(member) orelse return giveUp(self, "private initializer constructor has no source ScopeId", .{});
                 } else if (node.tag == .property_definition) {
                     const flags = self.readU32(node.data.extra, ast_mod.PropertyExtra.flags);
                     if ((flags & ast_mod.PropertyFlags.is_static) == 0 and self.readU32(node.data.extra, ast_mod.PropertyExtra.deco_len) == 0) needed = true;
@@ -1139,10 +1140,10 @@ pub fn ES2022(comptime Transformer: type) type {
                 const static_context = try es_helpers.enterStaticInitContext(self, class_name_span);
                 defer es_helpers.leaveStaticInitContext(self, static_context);
                 const parent = if (self.semantic_edit_enabled) self.outputScopeParent(self.current_scope) else ScopeId.none;
-                return @import("static_block_environment.zig").lower(self, source_idx, parent, class_name_span orelse @panic("source static block lowering has no exact class value"));
+                return @import("static_block_environment.zig").lower(self, source_idx, parent, class_name_span orelse return giveUp(self, "source static block lowering has no exact class value", .{}));
             }
             if (self.semantic_edit_enabled and @backingInt(source_idx) < self.parser_node_count)
-                @panic("source static block has no exact var environment");
+                return giveUp(self, "source static block has no exact var environment", .{});
             // Synthetic metadata blocks retain their separate flattening and
             // binding protocol; they are not source static environments.
             // static block body 는 IIFE 로 빠져 클래스 밖에서 평가된다 — this·super 를 클래스 기준으로
@@ -1179,7 +1180,7 @@ pub fn ES2022(comptime Transformer: type) type {
             // reads resolve against the emitted outer class binding.
             if (self.semantic_edit_enabled) {
                 if (self.current_scope.isNone())
-                    std.debug.panic("static-block IIFE has no output parent scope", .{});
+                    return giveUp(self, "static-block IIFE has no output parent scope", .{});
                 const arrow_scope = try self.addGeneratedFunctionScope(self.outputScopeParent(self.current_scope), arrow);
                 if (self.outputOwnedScope(new_body)) |body_scope|
                     try self.reparentGeneratedScope(body_scope, arrow_scope);

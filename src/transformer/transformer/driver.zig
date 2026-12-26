@@ -1,10 +1,11 @@
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const ast_walk = @import("../../parser/ast_walk.zig");
 const es2015_params = @import("../es2015_params.zig");
 
 const NodeIndex = ast_mod.NodeIndex;
-const Error = std.mem.Allocator.Error;
+const Error = @import("../failure.zig").Error;
 const Span = @import("../../lexer/token.zig").Span;
 const es_helpers = @import("../es_helpers.zig");
 
@@ -72,7 +73,13 @@ const SourceRows = struct {
     }
 };
 
+/// `error.LoweringFailed` leaves the reason in `self.failure`.
 pub fn transform(self: anytype) Error!NodeIndex {
+    const root = try lowerProgram(self);
+    return if (self.failure == null) root else error.LoweringFailed;
+}
+
+fn lowerProgram(self: anytype) Error!NodeIndex {
     const profile = @import("../../profile.zig");
     var scope = profile.begin(.transform);
     defer scope.end();
@@ -264,7 +271,7 @@ pub fn transform(self: anytype) Error!NodeIndex {
         try self.completeGeneratedStateSymbols(root, self.programScope());
         ArrowStatements.publish(self, &arrow_statements, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => @panic("native arrow final statement publication rejected"),
+            else => return giveUp(self, "native arrow final statement publication rejected", .{}),
         };
         try @import("../class_initializer_publication.zig").publish(self, root);
         try @import("../es2015_generator.zig").ES2015Generator(@TypeOf(self.*)).projectFunctionStorageCoordinates(self, root);
@@ -454,7 +461,7 @@ fn moveUnusedParameterEngine(self: anytype, function_owner: NodeIndex, old_param
     }
     const handed_off = @import("../native_arguments.zig").completeParameterHandoff(self, function_owner, old_params, new_params, body_scope) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("native parameter handoff replacement failed: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "native parameter handoff replacement failed: {s}", .{@errorName(err)}),
     };
     if (handed_off) return;
     var selected: ?u32 = null;
@@ -684,9 +691,9 @@ pub fn appendParameterBodyVarCopies(
     for (self.parameter_body_var_copies.items) |copy| {
         if (copy.function_scope != function_scope) continue;
         if (copy.body_var_symbol_id >= symbols.len or copy.parameter_symbol_id >= symbols.len)
-            std.debug.panic("parameter/body-var copy references an invalid SymbolId", .{});
+            return giveUp(self, "parameter/body-var copy references an invalid SymbolId", .{});
         const parameter_name = rename_map.get(copy.parameter_symbol_id) orelse
-            std.debug.panic("split parameter has no emitted name", .{});
+            return giveUp(self, "split parameter has no emitted name", .{});
         const body_symbol = symbols[copy.body_var_symbol_id];
         const body_name = if (body_symbol.synthetic_name.len > 0) body_symbol.synthetic_name else self.ast.getText(body_symbol.name);
         const body_name_span = try self.ast.addString(body_name);
@@ -709,9 +716,9 @@ pub fn appendParameterBodyVarCopies(
         try self.trackExactOutputRead(value, copy.parameter_symbol_id);
         try statements.append(self.allocator, try es_helpers.makeAssignStmt(self, target, value, copy.source_span, 0));
         if (copy.native_fdi_role) {
-            const editor = if (self.semantic_editor) |*current| current else std.debug.panic("parameter/body-var copy has no semantic owner", .{});
+            const editor = if (self.semantic_editor) |*current| current else return giveUp(self, "parameter/body-var copy has no semantic owner", .{});
             @import("../../semantic/parameter_body_var.zig").markLowered(editor.symbols.items, @fromBackingInt(copy.body_var_symbol_id), @fromBackingInt(copy.parameter_symbol_id)) catch
-                std.debug.panic("parameter/body-var copy does not match its initial exact role", .{});
+                return giveUp(self, "parameter/body-var copy does not match its initial exact role", .{});
         }
     }
 }
@@ -862,18 +869,18 @@ fn validImplicitArgumentsShadowWrapper(self: anytype, function_scope: @import(".
 /// an actual wrapper formal. Do not expose a fresh private name to body eval.
 fn appendImplicitArgumentsBodyCopy(self: anytype, function_scope: @import("../../semantic/scope.zig").ScopeId, execution_scope: @import("../../semantic/scope.zig").ScopeId, wrapper_scope: @import("../../semantic/scope.zig").ScopeId, arrow: NodeIndex, inner_body: NodeIndex, span: Span, shadow: ?es2015_params.NativeArgumentShadow) Error!?NodeIndex {
     if (!self.semantic_edit_enabled or self.options.unsupported.default_params) return null;
-    if (!validImplicitArgumentsShadowWrapper(self, function_scope, execution_scope, wrapper_scope, arrow, inner_body, shadow)) @panic("implicit arguments copy has no actual lexical wrapper owner");
+    if (!validImplicitArgumentsShadowWrapper(self, function_scope, execution_scope, wrapper_scope, arrow, inner_body, shadow)) return giveUp(self, "implicit arguments copy has no actual lexical wrapper owner", .{});
     const editor = if (self.semantic_editor) |*value| value else unreachable;
     if (editor.scopes.items[function_scope.toIndex()].is_strict) return null;
     var selected: ?usize = null;
     var parameter_id: @import("../../semantic/symbol.zig").SymbolId = .none;
     for (editor.symbols.items, 0..) |symbol, raw| {
         if (symbol.scope_id != function_scope or symbol.kind != .variable_var) continue;
-        const role = (@import("../../semantic/parameter_body_var.zig").forSymbol(editor.symbols.items, @fromBackingInt(@as(u32, @intCast(raw)))) catch @panic("invalid implicit arguments FDI role")) orelse continue;
+        const role = (@import("../../semantic/parameter_body_var.zig").forSymbol(editor.symbols.items, @fromBackingInt(@as(u32, @intCast(raw)))) catch return giveUp(self, "invalid implicit arguments FDI role", .{})) orelse continue;
         const parameter = editor.symbols.items[@backingInt(role.parameter)];
         if (parameter.synthetic_kind != .implicit_arguments) continue;
         if (role.state != .native or parameter.scope_id != editor.scopes.items[function_scope.toIndex()].parent or parameter.kind != .parameter or selected != null)
-            @panic("implicit arguments body copy lost its exact split environment");
+            return giveUp(self, "implicit arguments body copy lost its exact split environment", .{});
         selected = raw;
         parameter_id = role.parameter;
     }
@@ -883,22 +890,22 @@ fn appendImplicitArgumentsBodyCopy(self: anytype, function_scope: @import("../..
     var actual_bindings: usize = 0;
     for (live) |raw| {
         if (self.ast.nodes.items[raw].tag != .binding_identifier or self.generated_body_binding_moves.get(raw) != @as(?u32, @intCast(body_id))) continue;
-        if (self.getSymbolIdAt(@fromBackingInt(raw)) != @as(?u32, @intCast(body_id))) @panic("implicit arguments body binding changed its identity");
+        if (self.getSymbolIdAt(@fromBackingInt(raw)) != @as(?u32, @intCast(body_id))) return giveUp(self, "implicit arguments body binding changed its identity", .{});
         actual_bindings += 1;
     }
-    if (actual_bindings == 0) @panic("implicit arguments body copy has no actual wrapper binding");
-    editor.relocateSymbol(@fromBackingInt(@as(u32, @intCast(body_id))), wrapper_scope) catch @panic("implicit arguments body cell cannot move to its actual wrapper");
+    if (actual_bindings == 0) return giveUp(self, "implicit arguments body copy has no actual wrapper binding", .{});
+    editor.relocateSymbol(@fromBackingInt(@as(u32, @intCast(body_id))), wrapper_scope) catch return giveUp(self, "implicit arguments body cell cannot move to its actual wrapper", .{});
     const input = try self.makeNativeArgumentsRef(editor.symbols.items[@backingInt(parameter_id)].scope_id, execution_scope, span);
-    if (self.getSymbolIdAt(input) != @as(?u32, @intCast(@backingInt(parameter_id)))) @panic("implicit arguments copy selected another engine");
-    if (!editor.scopes.items[wrapper_scope.toIndex()].blocksMangling()) @panic("implicit arguments carrier requires the actual dynamic body environment");
+    if (self.getSymbolIdAt(input) != @as(?u32, @intCast(@backingInt(parameter_id)))) return giveUp(self, "implicit arguments copy selected another engine", .{});
+    if (!editor.scopes.items[wrapper_scope.toIndex()].blocksMangling()) return giveUp(self, "implicit arguments carrier requires the actual dynamic body environment", .{});
     const body_symbol = editor.symbols.items[body_id];
     const body_name = if (body_symbol.synthetic_name.len > 0) body_symbol.synthetic_name else self.ast.getText(body_symbol.name);
     const binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, try self.ast.addString(body_name));
-    editor.attachVarRedeclaration(binding, @fromBackingInt(@as(u32, @intCast(body_id))), wrapper_scope) catch @panic("implicit arguments formal cannot claim the exact body cell");
+    editor.attachVarRedeclaration(binding, @fromBackingInt(@as(u32, @intCast(body_id))), wrapper_scope) catch return giveUp(self, "implicit arguments formal cannot claim the exact body cell", .{});
     try self.setGeneratedSymbolId(binding, @intCast(body_id));
     const params = try self.ast.addFormalParameters(try self.ast.addNodeList(&.{binding}), span);
     self.ast.extra_data.items[self.ast.getNode(arrow).data.extra + ast_mod.ArrowExtra.params] = @backingInt(params);
-    @import("../../semantic/parameter_body_var.zig").markLowered(editor.symbols.items, @fromBackingInt(@as(u32, @intCast(body_id))), parameter_id) catch @panic("implicit arguments copy changed its source role");
+    @import("../../semantic/parameter_body_var.zig").markLowered(editor.symbols.items, @fromBackingInt(@as(u32, @intCast(body_id))), parameter_id) catch return giveUp(self, "implicit arguments copy changed its source role", .{});
     return input;
 }
 
@@ -916,11 +923,11 @@ fn wrapFunctionBodyForParameterInitializers(
     const execution_scope = if (shadow) |plan| plan.scope else function_scope;
     const body = self.ast.getNode(body_idx);
     if (body.tag != .block_statement and body.tag != .function_body)
-        std.debug.panic("dynamic parameter wrapper requires a block function body", .{});
+        return giveUp(self, "dynamic parameter wrapper requires a block function body", .{});
     const list = body.data.list;
     const extra = self.ast.extra_data.items;
     if (list.start > extra.len or list.len > extra.len - list.start)
-        std.debug.panic("dynamic parameter wrapper received an invalid function body list", .{});
+        return giveUp(self, "dynamic parameter wrapper received an invalid function body list", .{});
     const old = extra[list.start .. list.start + list.len];
 
     // Parameter captures must stay outside the source body wrapper so the
@@ -964,14 +971,14 @@ fn wrapFunctionBodyForParameterInitializers(
     if (self.semantic_edit_enabled) {
         const editor = if (self.semantic_editor) |*value| value else unreachable;
         if (function_scope.isNone() or wrapper_scope.isNone() or wrapper_scope.toIndex() >= editor.scopes.items.len)
-            std.debug.panic("dynamic parameter wrapper lost its generated scope", .{});
+            return giveUp(self, "dynamic parameter wrapper lost its generated scope", .{});
         const source_scope = editor.scopes.items[function_scope.toIndex()];
         var completed_frame = editor.scopes.items[wrapper_scope.toIndex()];
         completed_frame.subtree_has_direct_eval = source_scope.subtree_has_direct_eval;
         completed_frame.subtree_has_with = source_scope.subtree_has_with;
         editor.scope_history.recordOwnedFrame(self.allocator, self.ast, editor.scopes.items, &editor.scope_owner_map, wrapper_scope, completed_frame, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => @panic("dynamic parameter wrapper lost its actual frame owner"),
+            else => return giveUp(self, "dynamic parameter wrapper lost its actual frame owner", .{}),
         };
         editor.scopes.items[wrapper_scope.toIndex()] = completed_frame;
         try self.reparentGeneratedBodyScopes(function_scope, wrapper_scope, inner_body);
@@ -1011,8 +1018,8 @@ fn wrapFunctionBodyForParameterInitializers(
 fn moveParameterShadowFunctions(self: anytype, source_params: NodeIndex, source_body: NodeIndex, body_scope: @import("../../semantic/scope.zig").ScopeId, wrapper_scope: @import("../../semantic/scope.zig").ScopeId) Error!void {
     const parameter_scope = self.outputOwnedScope(source_params) orelse return;
     if (parameter_scope == body_scope) return;
-    const editor = if (self.semantic_editor) |*value| value else @panic("parameter shadow functions require the current semantic owner");
-    if (editor.scopes.items[body_scope.toIndex()].parent != parameter_scope or editor.scopes.items[wrapper_scope.toIndex()].parent != body_scope or editor.scopes.items[wrapper_scope.toIndex()].kind != .function) @panic("parameter shadow function has no planned lexical wrapper");
+    const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "parameter shadow functions require the current semantic owner", .{});
+    if (editor.scopes.items[body_scope.toIndex()].parent != parameter_scope or editor.scopes.items[wrapper_scope.toIndex()].parent != body_scope or editor.scopes.items[wrapper_scope.toIndex()].kind != .function) return giveUp(self, "parameter shadow function has no planned lexical wrapper", .{});
     var parameters = try ast_walk.bindingIdentifiers(self.allocator, self.ast, source_params, .{ .cover_grammar_assignment = true });
     defer parameters.deinit();
     var parameter_ids: std.ArrayList(u32) = .empty;
@@ -1027,17 +1034,17 @@ fn moveParameterShadowFunctions(self: anytype, source_params: NodeIndex, source_
         const node = self.ast.getNode(self.ast.readExtraNode(list.start, @intCast(i)));
         if (node.tag != .function_declaration) continue;
         const binding = self.ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name);
-        const id = self.getSymbolIdAt(binding) orelse @panic("direct body function lost its source identity");
+        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "direct body function lost its source identity", .{});
         const symbol = editor.symbols.items[id];
         if (symbol.scope_id == wrapper_scope) continue; // Last duplicate uses the same exact cell.
-        if (symbol.scope_id != body_scope or !symbol.kind.isFunctionLike()) @panic("direct body function has another storage owner");
+        if (symbol.scope_id != body_scope or !symbol.kind.isFunctionLike()) return giveUp(self, "direct body function has another storage owner", .{});
         const name = if (symbol.synthetic_name.len > 0) symbol.synthetic_name else self.ast.getText(symbol.name);
         for (parameter_ids.items) |parameter_id| {
             const parameter = editor.symbols.items[parameter_id];
             const parameter_name = if (parameter.synthetic_name.len > 0) parameter.synthetic_name else self.ast.getText(parameter.name);
             if (!@import("../../lexer/scanner.zig").Scanner.identifierNamesEqual(name, parameter_name)) continue;
-            if (id == parameter_id or editor.scope_maps.items[body_scope.toIndex()].get(name) != @as(?usize, id) or editor.scope_maps.items[parameter_scope.toIndex()].get(parameter_name) != @as(?usize, parameter_id)) @panic("parameter shadow function collision does not match its exact source maps");
-            editor.relocateSymbol(@fromBackingInt(id), wrapper_scope) catch @panic("parameter shadow function cannot enter its actual wrapper storage");
+            if (id == parameter_id or editor.scope_maps.items[body_scope.toIndex()].get(name) != @as(?usize, id) or editor.scope_maps.items[parameter_scope.toIndex()].get(parameter_name) != @as(?usize, parameter_id)) return giveUp(self, "parameter shadow function collision does not match its exact source maps", .{});
+            editor.relocateSymbol(@fromBackingInt(id), wrapper_scope) catch return giveUp(self, "parameter shadow function cannot enter its actual wrapper storage", .{});
             break;
         }
     }
@@ -1140,8 +1147,8 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                 defer lr.deinit(self.allocator);
                 const parameter_execution_scope = if (lr.argument_shadow) |plan| plan.scope else self.current_scope;
                 if (lr.argument_shadow) |plan| if (!plan.block.isNone()) {
-                    const wrapper_scope = body_wrapper_scope orelse @panic("native lexical shadow requires its planned body wrapper");
-                    self.semantic_editor.?.reparentScope(wrapper_scope, plan.scope) catch @panic("native body wrapper cannot enter its real parameter shadow block");
+                    const wrapper_scope = body_wrapper_scope orelse return giveUp(self, "native lexical shadow requires its planned body wrapper", .{});
+                    self.semantic_editor.?.reparentScope(wrapper_scope, plan.scope) catch return giveUp(self, "native body wrapper cannot enter its real parameter shadow block", .{});
                 };
                 // Parameter initializers now execute in the emitted function
                 // body. Move direct expression provenance and nested lexical
@@ -1168,11 +1175,11 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                 const retained_carrier = try retainNativeParameterCarrier(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope, .{ .live_before = &carrier_live, .pending_initializers = lr.body_stmts.items });
                 if (!retained_carrier) @import("../worklet_class_clone.zig").handoffSimpleParameterDeclarations(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("lowered worklet formals lost their declaration handoff: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "lowered worklet formals lost their declaration handoff: {s}", .{@errorName(err)}),
                 };
                 if (lr.native_formal_scope) |scope| {
                     if (!retained_carrier or self.outputOwnedScope(new_params_node) != scope)
-                        @panic("native formal bindings lost their exact planned parameter carrier");
+                        return giveUp(self, "native formal bindings lost their exact planned parameter carrier", .{});
                 }
                 // Async functions and generators that stay native own their
                 // engine the same way an ordinary function does.
@@ -1209,7 +1216,7 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                         self.ast.extra_data.items[e + 2] = @backingInt(new_body);
                         if (wrapper) |value| {
                             if (!validDynamicParameterEngineOwner(self, @fromBackingInt(@as(u32, @intCast(i))), self.current_scope, body_wrapper_scope.?, value))
-                                @panic("dynamic parameter engine lost its exact lexical wrapper owner");
+                                return giveUp(self, "dynamic parameter engine lost its exact lexical wrapper owner", .{});
                             try moveUnusedParameterEngine(self, @fromBackingInt(@as(u32, @intCast(i))), params_idx, new_params_node, self.current_scope);
                         }
                     }
@@ -1222,11 +1229,11 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                         .body_scope = self.current_scope,
                     }, new_params_node, lr.body_stmts.items, root, lr.arity_owner_completion) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => @panic("lowered arity cannot retire its completed parameter header"),
+                        else => return giveUp(self, "lowered arity cannot retire its completed parameter header", .{}),
                     };
                 }
                 if (lr.retained_prefix) |proof| if (!try es2015_params.ES2015Params(Self).validRetainedPrefix(self, proof, new_params_node))
-                    @panic("retained native prefix lost its exact binding or storage owner");
+                    return giveUp(self, "retained native prefix lost its exact binding or storage owner", .{});
             },
             // #4251: arrow 의 object rest param 은 es2017(arrow 지원, object_spread
             // 미지원)에서 arrow→function 변환 없이(this 보존) param 만 lowering.
@@ -1277,8 +1284,8 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                 self.ast.extra_data.items[e + 0] = @backingInt(new_params_node);
                 if (lr.native_arrow_formals) |plan| {
                     es2015_params.ES2015Params(Self).publishNativeArrowFormals(self, plan, new_params_node) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidNativeArrowParameterOwner => @panic("native arrow formals lost their actual expression environment"),
+                        error.OutOfMemory, error.LoweringFailed => |known| return known,
+                        error.InvalidNativeArrowParameterOwner => return giveUp(self, "native arrow formals lost their actual expression environment", .{}),
                     };
                 }
 
@@ -1309,7 +1316,7 @@ fn lowerAllFunctionParams(self: anytype, root: NodeIndex) Error!void {
                     var assembled = statement_plan;
                     @import("../native_arrow_statement_publication.zig").assemble(self, &assembled, new_params_node, self.ast.readExtraNode(e, ast_mod.ArrowExtra.body), root) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => @panic("native arrow body assembly rejected its creation handles"),
+                        else => return giveUp(self, "native arrow body assembly rejected its creation handles", .{}),
                     };
                     try self.native_arrow_statement_batch.?.plans.append(self.allocator, assembled);
                     lr.native_arrow_statements = null; // The batch now owns both slices.

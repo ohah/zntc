@@ -47,6 +47,7 @@ const es_helpers = @import("es_helpers.zig");
 const loop_scopes = @import("loop_scope_producer.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const SymbolId = @import("../semantic/symbol.zig").SymbolId;
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const es2015_block_scoping = @import("es2015_block_scoping.zig");
@@ -138,7 +139,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             // Labeled for-of lowering enters here without visitNode(source_idx),
             // so the traversal cursor can still be the enclosing scope.
             const loop_scope = if (self.semantic_edit_enabled)
-                self.outputOwnedScope(source_idx) orelse std.debug.panic("missing for-of source scope", .{})
+                self.outputOwnedScope(source_idx) orelse return giveUp(self, "missing for-of source scope", .{})
             else
                 self.current_scope;
             const stable_scope = self.semantic_edit_enabled and !register_sm_temps and self.pending_loop_extraction_depth == 0;
@@ -251,7 +252,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             );
             if (native_state_loop) {
                 const producer_id = self.temp_producer_id_by_counter.get(iter_counter) orelse
-                    std.debug.panic("native generator iterator lost its allocator producer", .{});
+                    return giveUp(self, "native generator iterator lost its allocator producer", .{});
                 es_helpers.consumeTempVarProducer(self, producer_id, iter);
             }
             const step_binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, step);
@@ -268,7 +269,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
                 try recordPendingLoopTempSymbol(self, iter_counter, iter_symbol);
             }
             if (late_step_output_name) {
-                const symbol = step_symbol orelse std.debug.panic("late-named for-of step has no exact SymbolId", .{});
+                const symbol = step_symbol orelse return giveUp(self, "late-named for-of step has no exact SymbolId", .{});
                 es_helpers.markStandaloneLateSyntheticOutputName(self, symbol, self.ast.getText(step), .for_of_step_binding, "_step");
             }
             if (register_sm_temps and !native_state_loop) try @import("es2015_generator.zig").ES2015Generator(Transformer).appendGeneratorTempSpanWithIdentity(
@@ -333,11 +334,11 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             self.ast.nodes.items[@backingInt(catch_clause)].data.binary = .{ .left = catch_binding, .right = catch_body.node, .flags = 0 };
             if (self.semantic_edit_enabled) {
                 const catch_symbol = (try self.declareSyntheticInScope(catch_binding, span, .catch_binding, catch_scope)) orelse
-                    std.debug.panic("generated for-of catch binding has no SymbolId", .{});
+                    return giveUp(self, "generated for-of catch binding has no SymbolId", .{});
                 try self.addSyntheticRefInScope(catch_param_read, catch_symbol, catch_body.scope, .{ .read = true });
                 if (stable_scope or register_sm_temps or self.pending_loop_extraction_depth != 0) {
-                    try self.addSyntheticRefInScope(did_catch_write, did_symbol orelse std.debug.panic("for-of error flag has no SymbolId", .{}), catch_body.scope, .{ .write = true });
-                    try self.addSyntheticRefInScope(err_catch_write, err_symbol orelse std.debug.panic("for-of error value has no SymbolId", .{}), catch_body.scope, .{ .write = true });
+                    try self.addSyntheticRefInScope(did_catch_write, did_symbol orelse return giveUp(self, "for-of error flag has no SymbolId", .{}), catch_body.scope, .{ .write = true });
+                    try self.addSyntheticRefInScope(err_catch_write, err_symbol orelse return giveUp(self, "for-of error value has no SymbolId", .{}), catch_body.scope, .{ .write = true });
                 }
 
                 if (stable_scope) {
@@ -418,7 +419,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             const right = node.data.ternary.b;
             const body = node.data.ternary.c;
             const loop_scope: ScopeId = if (self.semantic_edit_enabled)
-                self.outputOwnedScope(source_idx) orelse std.debug.panic("for-in has no actual source scope", .{})
+                self.outputOwnedScope(source_idx) orelse return giveUp(self, "for-in has no actual source scope", .{})
             else
                 self.current_scope;
             const outer_scope = if (self.semantic_edit_enabled) self.outputScopeParent(loop_scope) else loop_scope;
@@ -528,7 +529,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
 
         pub fn buildLoopBodyWithSource(self: *Transformer, source_owner: NodeIndex, left: NodeIndex, value: NodeIndex, body: NodeIndex, span: Span, loop_scope: @import("../semantic/scope.zig").ScopeId, result: NodeIndex) Transformer.Error!NodeIndex {
             const body_scope = if (self.semantic_edit_enabled)
-                self.outputOwnedScope(result) orelse std.debug.panic("loop body lost its planned scope", .{})
+                self.outputOwnedScope(result) orelse return giveUp(self, "loop body lost its planned scope", .{})
             else
                 loop_scope;
             if (self.semantic_edit_enabled) try validateLoopValueScope(self, value, body_scope);
@@ -573,14 +574,14 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             const refs = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, value);
             defer self.allocator.free(refs);
             for (refs) |node| {
-                const id = self.getSymbolIdAt(node) orelse std.debug.panic("loop value has no creation SymbolId", .{});
+                const id = self.getSymbolIdAt(node) orelse return giveUp(self, "loop value has no creation SymbolId", .{});
                 const maybe = self.semantic_editor.?.referenceForNode(node) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("loop value has an invalid creation reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "loop value has an invalid creation reference: {s}", .{@errorName(err)}),
                 };
-                const actual = maybe orelse std.debug.panic("loop value has no creation reference", .{});
+                const actual = maybe orelse return giveUp(self, "loop value has no creation reference", .{});
                 if (actual.scope_id != target or @backingInt(actual.symbol_id) != id)
-                    std.debug.panic("loop value reference lost its planned creation identity or scope", .{});
+                    return giveUp(self, "loop value reference lost its planned creation identity or scope", .{});
             }
         }
 
@@ -601,7 +602,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
                 }
                 const maybe_ref = editor.referenceForNode(idx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("loop head lost reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "loop head lost reference: {s}", .{@errorName(err)}),
                 };
                 if (maybe_ref) |reference| {
                     if (!reference.flags.declare and reference.scope_id == source) {
@@ -610,7 +611,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
                         else
                             editor.moveReference(idx, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
-                                else => std.debug.panic("loop head cannot move reference: {s}", .{@errorName(err)}),
+                                else => return giveUp(self, "loop head cannot move reference: {s}", .{@errorName(err)}),
                             };
                     }
                 }
@@ -658,7 +659,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
         fn makeLoopBodyTempRead(self: *Transformer, binding: Transformer.SyntheticBinding, scope: ScopeId) Transformer.Error!NodeIndex {
             const ref = try es_helpers.makeExactSyntheticRefFromSpan(self, binding.name_span);
             if (self.semantic_edit_enabled) {
-                const symbol = binding.symbol_id orelse std.debug.panic("loop body temp has no creation identity", .{});
+                const symbol = binding.symbol_id orelse return giveUp(self, "loop body temp has no creation identity", .{});
                 try self.addSyntheticRefInScope(ref, symbol, scope, .{ .read = true });
                 // Per-iteration extraction can move this computed value into
                 // a generated callback whose switch ScopeId does not exist yet.
@@ -676,10 +677,10 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
         fn makeRefForSyntheticBinding(self: *Transformer, binding: Transformer.SyntheticBinding, scope: ScopeId, flags: @import("../semantic/symbol.zig").ReferenceFlags, output_scope: ScopeId) Transformer.Error!NodeIndex {
             const ref = try es_helpers.makeExactSyntheticRefFromSpan(self, binding.name_span);
             if (self.semantic_edit_enabled) {
-                const symbol_id = binding.symbol_id orelse std.debug.panic("for-in temp reference has no exact SymbolId", .{});
+                const symbol_id = binding.symbol_id orelse return giveUp(self, "for-in temp reference has no exact SymbolId", .{});
                 try self.addSyntheticRefInScope(ref, symbol_id, scope, flags);
                 if (self.state_machine_depth > 0) {
-                    if (output_scope.isNone()) std.debug.panic("generator for-in reference has no planned output scope", .{});
+                    if (output_scope.isNone()) return giveUp(self, "generator for-in reference has no planned output scope", .{});
                     try self.trackExactOutputReferenceInScope(ref, @backingInt(symbol_id), output_scope);
                 }
             }
@@ -697,10 +698,10 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
         }
 
         fn recordPendingLoopTempSymbol(self: *Transformer, counter_index: u32, symbol: ?SymbolId) Transformer.Error!void {
-            const id = symbol orelse std.debug.panic("pending extracted for-of temp has no exact SymbolId", .{});
+            const id = symbol orelse return giveUp(self, "pending extracted for-of temp has no exact SymbolId", .{});
             if (self.temp_symbol_ids_by_counter.get(counter_index)) |existing| {
                 if (existing != @backingInt(id))
-                    std.debug.panic("pending extracted for-of temp slot changed its SymbolId", .{});
+                    return giveUp(self, "pending extracted for-of temp slot changed its SymbolId", .{});
                 return;
             }
             try self.temp_symbol_ids_by_counter.put(self.allocator, counter_index, @backingInt(id));

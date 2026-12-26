@@ -386,7 +386,7 @@ fn captureDeclarationSources(self: anytype) !void {
                 owner_witness.declaration = row;
                 break;
             };
-            if (owner_witness.declaration.declaration_node_index != binding) invalidEnvironmentSource();
+            if (owner_witness.declaration.declaration_node_index != binding) return invalidEnvironmentSource(self);
             try captureEnvironment(self, owner_witness);
         }
     }
@@ -469,54 +469,54 @@ pub fn retireDeclarations(self: anytype, editor: anytype, live: *const @import("
     }
 }
 
-fn invalidEnvironmentSource() noreturn {
-    std.debug.panic("const enum environment lacks its exact initial declaration authority", .{});
+fn invalidEnvironmentSource(self: anytype) @import("failure.zig").Error {
+    return @import("failure.zig").giveUp(self, "const enum environment lacks its exact initial declaration authority", .{});
 }
 
-fn captureEnvironment(self: anytype, outer: Retirement.Witness) std.mem.Allocator.Error!void {
+fn captureEnvironment(self: anytype, outer: Retirement.Witness) @import("failure.zig").Error!void {
     const scope_raw = self.scope_owner_map.get(@backingInt(outer.source_owner)) orelse return;
-    if (scope_raw >= self.scopes.len) invalidEnvironmentSource();
+    if (scope_raw >= self.scopes.len) return invalidEnvironmentSource(self);
     const scope = self.scopes[scope_raw];
-    if (scope.kind != .function or scope.parent != outer.source_scope or scope.blocksMangling()) invalidEnvironmentSource();
+    if (scope.kind != .function or scope.parent != outer.source_scope or scope.blocksMangling()) return invalidEnvironmentSource(self);
     var parameter: ?Symbol.SymbolId = null;
     for (self.symbols, 0..) |symbol, raw| if (@backingInt(symbol.scope_id) == scope_raw and symbol.synthetic_kind == .enum_iife_parameter) {
-        if (parameter != null) invalidEnvironmentSource();
+        if (parameter != null) return invalidEnvironmentSource(self);
         parameter = @fromBackingInt(@as(u32, @intCast(raw)));
     };
-    const parameter_sid = parameter orelse invalidEnvironmentSource();
+    const parameter_sid = parameter orelse return invalidEnvironmentSource(self);
     const birth_owner = (@import("../semantic/scope_frame_history.zig").Owner.capture(self.ast, outer.source_owner) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => invalidEnvironmentSource(),
-    }) orelse invalidEnvironmentSource();
+        else => return invalidEnvironmentSource(self),
+    }) orelse return invalidEnvironmentSource(self);
     var members: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer members.deinit(self.allocator);
     for (self.references) |row| {
         const sid = @backingInt(row.symbol_id);
-        if (sid >= self.symbols.len) invalidEnvironmentSource();
+        if (sid >= self.symbols.len) return invalidEnvironmentSource(self);
         const before = self.symbols[sid];
         var member: ?@import("../semantic/enum_environment_retirement.zig").Member = null;
         if (before.synthetic_kind == .enum_iife_member and @backingInt(before.scope_id) == scope_raw) {
-            if (row.flags.declare or row.node_index.isNone() or before.synthetic_owner_id != parameter_sid) invalidEnvironmentSource();
+            if (row.flags.declare or row.node_index.isNone() or before.synthetic_owner_id != parameter_sid) return invalidEnvironmentSource(self);
             const entry = try members.getOrPut(self.allocator, sid);
             if (entry.found_existing) continue;
             const start = self.ast.readExtra(outer.source_owner_node.data.extra, Ast.EnumExtra.members_start);
             const len = self.ast.readExtra(outer.source_owner_node.data.extra, Ast.EnumExtra.members_len);
-            if (start > self.ast.extra_data.items.len or len > self.ast.extra_data.items.len - start) invalidEnvironmentSource();
+            if (start > self.ast.extra_data.items.len or len > self.ast.extra_data.items.len - start) return invalidEnvironmentSource(self);
             for (self.ast.extra_data.items[start..][0..len]) |raw| {
                 const declaration: Ast.NodeIndex = @fromBackingInt(raw);
                 const node = self.ast.getNode(declaration);
                 if (node.tag != .ts_enum_member or node.data.binary.left.isNone()) continue;
                 const key = self.ast.getNode(node.data.binary.left);
                 if (!std.meta.eql(key.span, before.declaration_span)) continue;
-                if (member != null) invalidEnvironmentSource();
+                if (member != null) return invalidEnvironmentSource(self);
                 member = .{ .declaration = declaration, .declaration_node = node, .key = node.data.binary.left, .key_node = key, .read_node = self.ast.getNode(row.node_index) };
             }
-            if (member == null) invalidEnvironmentSource();
+            if (member == null) return invalidEnvironmentSource(self);
         } else {
             if (!row.flags.declare or @backingInt(row.scope_id) != scope_raw) continue;
             if (before.synthetic_kind != .enum_iife_parameter and before.synthetic_kind != .implicit_arguments) continue;
             if (!row.node_index.isNone() or !row.declaration_node_index.isNone() or
-                !std.meta.eql(row.flags, @as(Symbol.ReferenceFlags, .{ .declare = true }))) invalidEnvironmentSource();
+                !std.meta.eql(row.flags, @as(Symbol.ReferenceFlags, .{ .declare = true }))) return invalidEnvironmentSource(self);
         }
         const empty = try self.allocator.alloc(Symbol.Reference, 0);
         errdefer self.allocator.free(empty);
@@ -758,26 +758,26 @@ test "erased const enum member birth rejects foreign keys reads flags and retire
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &decoded, &analyzer.unresolved_reference_nodes, &transformer));
 }
 
-fn captureExposedBindings(self: anytype, erased: Retirement.Witness) std.mem.Allocator.Error![]const Symbol.SymbolId {
+fn captureExposedBindings(self: anytype, erased: Retirement.Witness) @import("failure.zig").Error![]const Symbol.SymbolId {
     var bindings: std.ArrayList(Symbol.SymbolId) = .empty;
     errdefer bindings.deinit(self.allocator);
     const name = self.ast.identifierNameText(erased.declaration_node.?);
     var scope = self.scopes[erased.source_scope.toIndex()].parent;
     var fuel = self.scopes.len;
     while (!scope.isNone() and fuel > 0) : (fuel -= 1) {
-        if (scope.toIndex() >= self.scopes.len or scope.toIndex() >= self.scope_maps.len) invalidEnvironmentSource();
+        if (scope.toIndex() >= self.scopes.len or scope.toIndex() >= self.scope_maps.len) return invalidEnvironmentSource(self);
         if (self.scopes[scope.toIndex()].blocksMangling()) break;
         var entries = self.scope_maps[scope.toIndex()].iterator();
         while (entries.next()) |entry| {
             if (!Scanner.identifierNamesEqual(entry.key_ptr.*, name)) continue;
-            if (entry.value_ptr.* >= self.symbols.len) invalidEnvironmentSource();
+            if (entry.value_ptr.* >= self.symbols.len) return invalidEnvironmentSource(self);
             const sid: Symbol.SymbolId = @fromBackingInt(@as(u32, @intCast(entry.value_ptr.*)));
             if (sid != erased.symbol_id) try bindings.append(self.allocator, sid);
             break;
         }
         scope = self.scopes[scope.toIndex()].parent;
     }
-    if (fuel == 0 and !scope.isNone()) invalidEnvironmentSource();
+    if (fuel == 0 and !scope.isNone()) return invalidEnvironmentSource(self);
     return bindings.toOwnedSlice(self.allocator);
 }
 

@@ -1,6 +1,7 @@
 //! Source facts captured at the actual explicit drop-option decision.
 //! A block is never presented as a source-owned function closure.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const Ast = @import("../parser/ast.zig");
 const Symbol = @import("../semantic/symbol.zig");
 const Scope = @import("../semantic/scope.zig");
@@ -45,7 +46,7 @@ pub const Source = struct {
 
 /// Capture the actual source before the transformer visits any children.
 /// The allocator owns the ledger; the AST and graph remain untouched.
-pub fn capture(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!Source {
+pub fn capture(self: anytype, statement: Ast.NodeIndex) @import("failure.zig").Error!Source {
     const a = self.allocator;
     const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(a, self.ast, statement);
     errdefer a.free(nodes);
@@ -59,14 +60,14 @@ pub fn capture(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!
     while (owner_entries.next()) |entry| {
         if (!selected.contains(entry.key_ptr.*)) continue;
         const scope = entry.value_ptr.*;
-        if (scope >= self.scopes.len) std.debug.panic("dropped source owner has an invalid scope", .{});
+        if (scope >= self.scopes.len) return giveUp(self, "dropped source owner has an invalid scope", .{});
         const owner = History.Owner.capture(self.ast, @fromBackingInt(entry.key_ptr.*)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("dropped source owner lost its original payload", .{}),
+            else => return giveUp(self, "dropped source owner lost its original payload", .{}),
         };
         var history_index: ?u32 = null;
         for (self.scope_history.source_owners, 0..) |source_owner, index| if (source_owner.scope == @as(Scope.ScopeId, @fromBackingInt(scope)) and source_owner.owner.node == owner.?.node) {
-            if (history_index != null) std.debug.panic("drop scope has duplicate initial owner births", .{});
+            if (history_index != null) return giveUp(self, "drop scope has duplicate initial owner births", .{});
             history_index = @intCast(index);
         };
         try owners.append(a, .{ .scope = @fromBackingInt(scope), .frame = self.scopes[scope], .owner = owner orelse unreachable, .history_index = history_index });
@@ -94,7 +95,7 @@ pub fn capture(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!
             }
             if (!selected.contains(@backingInt(row.declaration_node_index))) continue;
             if (sid >= self.symbols.len or @backingInt(row.declaration_node_index) >= self.symbol_ids.items.len)
-                std.debug.panic("dropped source declaration is outside its original graph", .{});
+                return giveUp(self, "dropped source declaration is outside its original graph", .{});
             const binding_node = self.ast.getNode(row.declaration_node_index);
             const exposed = try captureExposed(self, self.symbols[sid].scope_id, row.symbol_id, self.ast.identifierNameText(binding_node));
             errdefer self.allocator.free(exposed);
@@ -106,14 +107,14 @@ pub fn capture(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!
     var edges: std.ArrayList(Registry.Edge) = .empty;
     errdefer edges.deinit(a);
     for (nodes) |raw| {
-        const parent = Registry.Node.captureSource(self.ast, self.symbol_ids.items, @fromBackingInt(raw)) orelse std.debug.panic("drop source has an invalid active payload", .{});
+        const parent = Registry.Node.captureSource(self.ast, self.symbol_ids.items, @fromBackingInt(raw)) orelse return giveUp(self, "drop source has an invalid active payload", .{});
         var count_children = @import("../parser/ast_walk.zig").children(self.ast, self.ast.nodes.items[raw]);
         var count: u32 = 0;
         while (count_children.next() != null) count += 1;
         var children = @import("../parser/ast_walk.zig").children(self.ast, self.ast.nodes.items[raw]);
         var ordinal: u32 = 0;
         while (children.next()) |child| : (ordinal += 1) {
-            const snapshot = if (child.isNone()) null else Registry.Node.captureSource(self.ast, self.symbol_ids.items, child) orelse std.debug.panic("drop source child has an invalid active payload", .{});
+            const snapshot = if (child.isNone()) null else Registry.Node.captureSource(self.ast, self.symbol_ids.items, child) orelse return giveUp(self, "drop source child has an invalid active payload", .{});
             try edges.append(a, .{ .parent = parent, .child = snapshot, .ordinal = ordinal, .child_count = count });
         }
     }
@@ -146,7 +147,7 @@ pub fn capture(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!
     };
 }
 
-pub fn captureInitial(self: anytype) std.mem.Allocator.Error!void {
+pub fn captureInitial(self: anytype) @import("failure.zig").Error!void {
     if (!self.semantic_edit_enabled or (self.options.drop_labels.len == 0 and !self.options.drop_console and !self.options.drop_debugger)) return;
     const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, self.ast, @fromBackingInt(self.parser_node_count - 1));
     defer self.allocator.free(nodes);
@@ -159,14 +160,14 @@ pub fn captureInitial(self: anytype) std.mem.Allocator.Error!void {
     }
 }
 
-pub fn select(self: anytype, editor: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!void {
+pub fn select(self: anytype, editor: anytype, statement: Ast.NodeIndex) @import("failure.zig").Error!void {
     for (self.dropped_statement_sources.items) |*source| {
         if (source.statement != statement) continue;
         if (source.registry_index != null or self.current_scope.isNone() or self.current_scope.toIndex() >= editor.scopes.items.len)
-            std.debug.panic("drop selection lost its actual source scope or ran twice", .{});
+            return giveUp(self, "drop selection lost its actual source scope or ran twice", .{});
         source.registry_index = editor.scope_history.recordDroppedStatement(self.allocator, self.ast, source.original, source.action, source.edges, statement, self.current_scope, editor.scopes.items[self.current_scope.toIndex()], source.entry_epoch) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("drop selection changed its captured source edges", .{}),
+            else => return giveUp(self, "drop selection changed its captured source edges", .{}),
         };
         return;
     }
@@ -176,11 +177,11 @@ pub fn select(self: anytype, editor: anytype, statement: Ast.NodeIndex) std.mem.
     const source = try capture(self, statement);
     defer source.deinit(self.allocator);
     if (source.declarations.len != 0 or source.owners.len != 0)
-        std.debug.panic("dropped output lost its actual source statement birth", .{});
+        return giveUp(self, "dropped output lost its actual source statement birth", .{});
 }
 
 /// Outside strict code `DEV: { function f() {} }` also declares `var f` in the enclosing function.
-pub fn declaresScriptFunction(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!bool {
+pub fn declaresScriptFunction(self: anytype, statement: Ast.NodeIndex) @import("failure.zig").Error!bool {
     var hoisted = try @import("../parser/ast_walk.zig").hoistedNames(self.allocator, self.ast, statement);
     defer hoisted.deinit();
     for (hoisted.functions.items) |name| {
@@ -192,7 +193,7 @@ pub fn declaresScriptFunction(self: anytype, statement: Ast.NodeIndex) std.mem.A
 
 /// `DEV: { var x = 1 }` declares `x` for the whole function. Unless another declaration does so
 /// too, return the `var x;` that has to remain.
-pub fn hoistedDeclaration(self: anytype, statement: Ast.NodeIndex) std.mem.Allocator.Error!Ast.NodeIndex {
+pub fn hoistedDeclaration(self: anytype, statement: Ast.NodeIndex) @import("failure.zig").Error!Ast.NodeIndex {
     var hoisted = try @import("../parser/ast_walk.zig").hoistedNames(self.allocator, self.ast, statement);
     defer hoisted.deinit();
     if (hoisted.variables.items.len == 0) return .none;
@@ -220,7 +221,7 @@ pub fn hoistedDeclaration(self: anytype, statement: Ast.NodeIndex) std.mem.Alloc
     return helpers.makeVarDeclaration(self, declarators.items, .@"var", self.ast.getNode(statement).span);
 }
 
-fn captureExposed(self: anytype, storage: Scope.ScopeId, erased: Symbol.SymbolId, name: []const u8) std.mem.Allocator.Error![]const Symbol.SymbolId {
+fn captureExposed(self: anytype, storage: Scope.ScopeId, erased: Symbol.SymbolId, name: []const u8) @import("failure.zig").Error![]const Symbol.SymbolId {
     var result: std.ArrayList(Symbol.SymbolId) = .empty;
     errdefer result.deinit(self.allocator);
     var scope = self.scopes[storage.toIndex()].parent;

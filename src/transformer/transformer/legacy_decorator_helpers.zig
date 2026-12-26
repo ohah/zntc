@@ -1,4 +1,5 @@
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -68,7 +69,7 @@ fn moveDecoratorExpression(self: *Transformer, source_class: NodeIndex, expressi
         }
         const reference = editor.referenceForNode(idx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.debug.panic("decorator expression lost its source Reference: {s}", .{@errorName(err)}),
+            else => return giveUp(self, "decorator expression lost its source Reference: {s}", .{@errorName(err)}),
         };
         if (reference) |ref| {
             if (!ref.flags.declare) {
@@ -81,7 +82,7 @@ fn moveDecoratorExpression(self: *Transformer, source_class: NodeIndex, expressi
                         try self.relocateRuntimeHelperRef(idx, target_scope);
                     } else editor.moveReference(idx, target_scope, ref.stmt_idx, ref.scope_stmt_idx) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("decorator expression cannot move its source Reference: {s}", .{@errorName(err)}),
+                        else => return giveUp(self, "decorator expression cannot move its source Reference: {s}", .{@errorName(err)}),
                     };
                 }
             }

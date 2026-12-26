@@ -1,6 +1,7 @@
 //! Tagged template lowering helpers for Transformer.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -269,7 +270,7 @@ fn lowerTaggedTemplateImpl(self: *Transformer, tag_idx: NodeIndex, tmpl_idx: Nod
         const inner_scope = try self.addGeneratedFunctionScope(outer_scope, inner_func);
         const fn_id = try self.declareSyntheticInScope(fn_name_binding, span, .function_decl, program_scope);
         if (late_template_output_name) {
-            const symbol = fn_id orelse std.debug.panic("late-named tagged-template cache has no exact SymbolId", .{});
+            const symbol = fn_id orelse return giveUp(self, "late-named tagged-template cache has no exact SymbolId", .{});
             if (es_helpers.canUseLateGraphOutputName(self, program_scope)) {
                 es_helpers.markLateGraphSyntheticSymbol(self, symbol, .tagged_template_function_binding, "_templateObject");
             } else {

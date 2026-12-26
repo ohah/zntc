@@ -1,5 +1,7 @@
 //! Position publication for native engine identities recorded at creation.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
+const lost = @import("failure.zig").lost;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const SymbolId = @import("../semantic/symbol.zig").SymbolId;
@@ -85,7 +87,7 @@ pub fn copyParameterHandoff(self: anytype, old: ast.NodeIndex, new: ast.NodeInde
             self.outputOwnedScope(new) != plan.source_scope or self.ast.getNode(old).tag != .formal_parameters or
             self.ast.getNode(new).tag != .formal_parameters or
             !std.meta.eql(self.ast.getNode(old).data.list, self.ast.getNode(new).data.list))
-            @panic("copied parameter handoff lost its actual formal edge");
+            return lost(self, {}, "copied parameter handoff lost its actual formal edge", .{});
         plan.params = new;
     }
 }
@@ -173,9 +175,9 @@ pub fn completeParameterHandoff(self: anytype, function_owner: ast.NodeIndex, pa
 pub fn recordReference(self: anytype, node: ast.NodeIndex, id: SymbolId, owner_scope: ScopeId, use_scope: ScopeId) !void {
     if (@backingInt(node) < self.parser_node_count or self.getSymbolIdAt(node) != @as(?u32, @backingInt(id)) or
         self.native_arguments_declaration_origins.get(@backingInt(id)) != owner_scope)
-        @panic("native arguments reference lost its exact creator");
+        return giveUp(self, "native arguments reference lost its exact creator", .{});
     const slot = try self.native_arguments_reference_origins.getOrPut(self.allocator, @backingInt(node));
-    if (slot.found_existing) @panic("native arguments reference has duplicate creation origins");
+    if (slot.found_existing) return giveUp(self, "native arguments reference has duplicate creation origins", .{});
     slot.value_ptr.* = .{ .symbol_id = id, .owner_scope = owner_scope, .scope = use_scope };
 }
 
@@ -183,11 +185,11 @@ pub fn recordReference(self: anytype, node: ast.NodeIndex, id: SymbolId, owner_s
 /// produced native engine, this reference does not create a new declaration;
 /// publication only supplies its final statement coordinates.
 pub fn recordParameterReference(self: anytype, node: ast.NodeIndex, id: SymbolId, owner_scope: ScopeId, use_scope: ScopeId) !void {
-    var editor = self.semantic_editor orelse @panic("source parameter arguments reference has no semantic editor");
+    var editor = self.semantic_editor orelse return giveUp(self, "source parameter arguments reference has no semantic editor", .{});
     const raw_id = @backingInt(id);
     if (@backingInt(node) < self.parser_node_count or self.getSymbolIdAt(node) != @as(?u32, raw_id) or
         raw_id >= editor.symbols.items.len or self.native_arguments_declaration_origins.contains(raw_id))
-        @panic("source parameter arguments reference lost its exact source identity");
+        return giveUp(self, "source parameter arguments reference lost its exact source identity", .{});
     if (owner_scope.isNone() or use_scope.isNone() or owner_scope == use_scope or
         owner_scope.toIndex() >= editor.scopes.items.len or use_scope.toIndex() >= editor.scopes.items.len or
         owner_scope.toIndex() >= editor.scope_maps.items.len or use_scope.toIndex() >= editor.scope_maps.items.len or
@@ -195,16 +197,16 @@ pub fn recordParameterReference(self: anytype, node: ast.NodeIndex, id: SymbolId
         editor.scopes.items[use_scope.toIndex()].parent != owner_scope or
         editor.scope_maps.items[owner_scope.toIndex()].get("arguments") != raw_id or
         editor.scope_maps.items[use_scope.toIndex()].get("arguments") != null)
-        @panic("source parameter arguments reference has no exact parameter/body edge");
+        return giveUp(self, "source parameter arguments reference has no exact parameter/body edge", .{});
     const symbol = editor.symbols.items[raw_id];
     if (symbol.scope_id != owner_scope or symbol.kind != .parameter or symbol.synthetic_kind != .implicit_arguments)
-        @panic("source parameter arguments reference selected a non-engine symbol");
-    const row = (try editor.referenceForNode(node)) orelse @panic("source parameter arguments reference lost its graph row");
+        return giveUp(self, "source parameter arguments reference selected a non-engine symbol", .{});
+    const row = (try editor.referenceForNode(node)) orelse return giveUp(self, "source parameter arguments reference lost its graph row", .{});
     if (row.symbol_id != id or row.scope_id != use_scope or
         !std.meta.eql(row.flags, @as(@import("../semantic/symbol.zig").ReferenceFlags, .{ .read = true })))
-        @panic("source parameter arguments reference changed its creation tuple");
+        return giveUp(self, "source parameter arguments reference changed its creation tuple", .{});
     const slot = try self.native_arguments_reference_origins.getOrPut(self.allocator, @backingInt(node));
-    if (slot.found_existing) @panic("source parameter arguments reference has duplicate creation origins");
+    if (slot.found_existing) return giveUp(self, "source parameter arguments reference has duplicate creation origins", .{});
     slot.value_ptr.* = .{ .symbol_id = id, .owner_scope = owner_scope, .scope = use_scope, .source_parameter_engine = true };
 }
 
@@ -340,7 +342,7 @@ pub fn loweredArityEngineReference(
     if (!self.semantic_edit_enabled or !self.options.unsupported.default_params) return null;
     if (function_owner.isNone() or old_params.isNone() or
         @backingInt(function_owner) >= self.ast.nodes.items.len or @backingInt(old_params) >= self.ast.nodes.items.len)
-        @panic("lowered arity arguments lost its actual function/parameter owner");
+        return giveUp(self, "lowered arity arguments lost its actual function/parameter owner", .{});
     const function = self.ast.getNode(function_owner);
     switch (function.tag) {
         .function, .function_expression, .function_declaration, .method_definition => {},
@@ -348,19 +350,19 @@ pub fn loweredArityEngineReference(
     }
     if (self.ast.readExtraNode(function.data.extra, ast.FunctionExtra.params) != old_params or
         self.ast.getNode(old_params).tag != .formal_parameters or self.outputOwnedScope(function_owner) != body_scope)
-        @panic("lowered arity arguments changed its actual formal/body edge");
+        return giveUp(self, "lowered arity arguments changed its actual formal/body edge", .{});
     const parameter_scope = self.outputOwnedScope(old_params) orelse body_scope;
-    const editor = if (self.semantic_editor) |*value| value else @panic("lowered arity arguments has no editor");
+    const editor = if (self.semantic_editor) |*value| value else return giveUp(self, "lowered arity arguments has no editor", .{});
     if (body_scope.isNone() or parameter_scope.isNone() or
         body_scope.toIndex() >= editor.scopes.items.len or parameter_scope.toIndex() >= editor.scopes.items.len or
         body_scope.toIndex() >= editor.scope_maps.items.len or parameter_scope.toIndex() >= editor.scope_maps.items.len or
         editor.scopes.items[body_scope.toIndex()].kind != .function or editor.scopes.items[parameter_scope.toIndex()].kind != .function)
-        @panic("lowered arity arguments has no actual ordinary function scope");
+        return giveUp(self, "lowered arity arguments has no actual ordinary function scope", .{});
     // A Source parameter called arguments owns its own cell, not the engine.
     // Only an actual formal binding can release that spelling; dynamic name
     // lookup and arbitrary body shadows remain outside this producer.
     if (editor.scope_maps.items[parameter_scope.toIndex()].get("arguments")) |source_id| {
-        if (source_id >= editor.symbols.items.len) @panic("lowered arity parameter is outside its symbol table");
+        if (source_id >= editor.symbols.items.len) return giveUp(self, "lowered arity parameter is outside its symbol table", .{});
         const source = editor.symbols.items[source_id];
         if (source.kind == .parameter and source.synthetic_kind == null and source.scope_id == parameter_scope) {
             if (editor.scopes.items[parameter_scope.toIndex()].blocksMangling() or editor.scopes.items[body_scope.toIndex()].blocksMangling()) return null;
@@ -385,7 +387,7 @@ pub fn loweredArityEngineReference(
         return try self.makeNativeArgumentsRef(body_scope, body_scope, span);
     }
     if (editor.scopes.items[body_scope.toIndex()].parent != parameter_scope)
-        @panic("lowered arity arguments changed its actual parameter/body scope pair");
+        return giveUp(self, "lowered arity arguments changed its actual parameter/body scope pair", .{});
     if (editor.scope_maps.items[body_scope.toIndex()].get("arguments")) |body_id| {
         // Repeated snapshot uses share only this producer's actual body engine.
         // An unrelated Source binding cannot acquire native-engine authority.
@@ -400,7 +402,7 @@ pub fn loweredArityEngineReference(
         // their outer identity; the new input snapshot owns this output engine.
         return try self.makeNativeArgumentsRef(body_scope, body_scope, span);
     };
-    if (id >= editor.symbols.items.len) @panic("lowered arity arguments engine is outside its symbol table");
+    if (id >= editor.symbols.items.len) return giveUp(self, "lowered arity arguments engine is outside its symbol table", .{});
     const selected = editor.symbols.items[id];
     if (selected.scope_id != parameter_scope or selected.kind != .parameter or selected.synthetic_kind != .implicit_arguments or selected.write_count != 0) return null;
     for (editor.symbols.items, 0..) |symbol, other| {
@@ -410,11 +412,11 @@ pub fn loweredArityEngineReference(
     const symbol_id: SymbolId = @fromBackingInt(@as(u32, @intCast(id)));
     const reference = try self.makeSyntheticRefForSymbol(symbol_id, body_scope, .{ .read = true });
     if (self.native_arguments_declaration_origins.get(@intCast(id))) |owner| {
-        if (owner != parameter_scope) @panic("lowered arity arguments changed its existing engine owner");
+        if (owner != parameter_scope) return giveUp(self, "lowered arity arguments changed its existing engine owner", .{});
         const handoff = self.native_arguments_parameter_handoffs.get(@intCast(id)) orelse
-            @panic("lowered arity arguments produced engine has no exact parameter handoff");
+            return giveUp(self, "lowered arity arguments produced engine has no exact parameter handoff", .{});
         if (handoff.params != old_params or handoff.source_scope != parameter_scope or handoff.body_scope != body_scope)
-            @panic("lowered arity arguments changed its existing handoff edge");
+            return giveUp(self, "lowered arity arguments changed its existing handoff edge", .{});
         try recordReference(self, reference, symbol_id, parameter_scope, body_scope);
     } else {
         try recordParameterReference(self, reference, symbol_id, parameter_scope, body_scope);
@@ -613,7 +615,7 @@ pub fn completeErasedArityOwner(
 pub fn record(self: anytype, id: SymbolId, scope: ScopeId) !void {
     const slot = try self.native_arguments_declaration_origins.getOrPut(self.allocator, @backingInt(id));
     if (slot.found_existing and slot.value_ptr.* != scope)
-        @panic("native engine changed its creation scope");
+        return giveUp(self, "native engine changed its creation scope", .{});
     slot.value_ptr.* = scope;
 }
 
@@ -623,7 +625,7 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
     const editor = &self.semantic_editor.?;
     const coordinates = @import("../semantic/statement_coordinates.zig").collect(self.allocator, self.ast, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("native arguments have invalid statement ownership: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "native arguments have invalid statement ownership: {s}", .{@errorName(err)}),
     };
     defer self.allocator.free(coordinates);
     var wanted: std.AutoHashMapUnmanaged(ScopeId, void) = .empty;
@@ -634,7 +636,7 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
         const scope = entry.value_ptr.*;
         if (id >= editor.symbols.items.len or editor.symbols.items[id].scope_id != scope or
             editor.symbols.items[id].kind != .parameter or editor.symbols.items[id].synthetic_kind != .implicit_arguments)
-            @panic("native engine lost its exact creation role");
+            return giveUp(self, "native engine lost its exact creation role", .{});
         try wanted.put(self.allocator, scope, {});
     }
     var owners: std.AutoHashMapUnmanaged(ScopeId, Context) = .empty;
@@ -648,7 +650,7 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
         const scope = self.outputOwnedScope(@fromBackingInt(@as(u32, @intCast(raw)))) orelse continue;
         if (wanted.contains(scope)) {
             const slot = try owners.getOrPut(self.allocator, scope);
-            if (slot.found_existing) @panic("native engine has multiple current function owners");
+            if (slot.found_existing) return giveUp(self, "native engine has multiple current function owners", .{});
             slot.value_ptr.* = context;
         }
         switch (self.ast.nodes.items[raw].tag) {
@@ -663,23 +665,23 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
             scope.toIndex() >= editor.scopes.items.len or parameter_scope.toIndex() >= editor.scopes.items.len or
             editor.scopes.items[scope.toIndex()].kind != .function or editor.scopes.items[parameter_scope.toIndex()].kind != .function or
             editor.scopes.items[scope.toIndex()].parent != parameter_scope)
-            @panic("native parameter engine has no exact current parameter carrier");
+            return giveUp(self, "native parameter engine has no exact current parameter carrier", .{});
         const slot = try owners.getOrPut(self.allocator, parameter_scope);
-        if (slot.found_existing) @panic("native parameter engine has multiple current function owners");
+        if (slot.found_existing) return giveUp(self, "native parameter engine has multiple current function owners", .{});
         slot.value_ptr.* = context;
     }
     var reference_origins = self.native_arguments_reference_origins.iterator();
     while (reference_origins.next()) |entry| {
         const raw = entry.key_ptr.*;
-        if (raw >= coordinates.len) @panic("native arguments reference is outside its AST");
+        if (raw >= coordinates.len) return giveUp(self, "native arguments reference is outside its AST", .{});
         const context = coordinates[raw] orelse continue;
         const origin = entry.value_ptr;
-        const row = (editor.referenceForNode(@fromBackingInt(raw)) catch @panic("native arguments reference is ambiguous")) orelse
-            @panic("native arguments reference lost its creation row");
+        const row = (editor.referenceForNode(@fromBackingInt(raw)) catch return giveUp(self, "native arguments reference is ambiguous", .{})) orelse
+            return giveUp(self, "native arguments reference lost its creation row", .{});
         if (origin.source_parameter_engine) {
             if (!validValueAccess(origin.flags) or row.symbol_id != origin.symbol_id or row.scope_id != origin.scope or
                 self.getSymbolIdAt(@fromBackingInt(raw)) != @as(?u32, @backingInt(origin.symbol_id)) or
-                !std.meta.eql(row.flags, origin.flags)) @panic("source parameter arguments reference changed its creation tuple");
+                !std.meta.eql(row.flags, origin.flags)) return giveUp(self, "source parameter arguments reference changed its creation tuple", .{});
             origin.stmt = context.stmt_idx;
             origin.scope_stmt = context.scope_stmt_idx;
             var found = false;
@@ -689,16 +691,16 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
                 reference.scope_stmt_idx = context.scope_stmt_idx;
                 found = true;
             }
-            if (!found) @panic("source parameter arguments reference has no row to publish");
-            _ = (publication(self, raw) catch @panic("source parameter arguments reference lost its publication tuple")) orelse
-                @panic("source parameter arguments reference has no publication record");
+            if (!found) return giveUp(self, "source parameter arguments reference has no row to publish", .{});
+            _ = (publication(self, raw) catch return giveUp(self, "source parameter arguments reference lost its publication tuple", .{})) orelse
+                return giveUp(self, "source parameter arguments reference has no publication record", .{});
             continue;
         }
         if (!validValueAccess(origin.flags) or self.native_arguments_declaration_origins.get(@backingInt(origin.symbol_id)) != origin.owner_scope or
             row.symbol_id != origin.symbol_id or row.scope_id != origin.scope or
             self.getSymbolIdAt(@fromBackingInt(raw)) != @as(?u32, @backingInt(origin.symbol_id)) or
             !std.meta.eql(row.flags, origin.flags))
-            @panic("native arguments reference changed its creation tuple");
+            return giveUp(self, "native arguments reference changed its creation tuple", .{});
         origin.stmt = context.stmt_idx;
         origin.scope_stmt = context.scope_stmt_idx;
     }
@@ -710,10 +712,10 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
         if (row.flags.declare) {
             if (row.scope_id != scope or !row.node_index.isNone() or !row.declaration_node_index.isNone() or
                 !std.meta.eql(row.flags, @as(@import("../semantic/symbol.zig").ReferenceFlags, .{ .declare = true })))
-                @panic("native engine declaration changed its creation identity");
+                return giveUp(self, "native engine declaration changed its creation identity", .{});
             const slot = try declarations.getOrPut(self.allocator, id);
-            if (slot.found_existing) @panic("native engine has duplicate declarations");
-            const context = owners.get(scope) orelse @panic("native engine has no actual function owner");
+            if (slot.found_existing) return giveUp(self, "native engine has duplicate declarations", .{});
+            const context = owners.get(scope) orelse return giveUp(self, "native engine has no actual function owner", .{});
             row.stmt_idx = context.stmt_idx;
             row.scope_stmt_idx = context.scope_stmt_idx;
         } else if (!row.node_index.isNone() and @backingInt(row.node_index) < coordinates.len) {
@@ -726,6 +728,6 @@ pub fn publish(self: anytype, root: ast.NodeIndex) !void {
     }
     origins = self.native_arguments_declaration_origins.iterator();
     while (origins.next()) |entry| {
-        if (!declarations.contains(entry.key_ptr.*)) @panic("native engine is missing its creation declaration");
+        if (!declarations.contains(entry.key_ptr.*)) return giveUp(self, "native engine is missing its creation declaration", .{});
     }
 }

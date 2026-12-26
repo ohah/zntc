@@ -1,6 +1,7 @@
 //! Derived-constructor body and `this` alias helpers for ES2015 class lowering.
 
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
@@ -17,8 +18,8 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
                 try self.trackLexicalCaptureRef(ref, .none, .this_value);
                 if (self.active_derived_constructor_new_target) |owner| {
                     if (owner.capture_frame == self.capture_frame) {
-                        const id = owner.this_symbol_id orelse @panic("derived initializer has no reserved this SID");
-                        if (self.getSymbolIdAt(ref) != @as(u32, @backingInt(id))) @panic("reserved derived capture lost its exact SID");
+                        const id = owner.this_symbol_id orelse return giveUp(self, "derived initializer has no reserved this SID", .{});
+                        if (self.getSymbolIdAt(ref) != @as(u32, @backingInt(id))) return giveUp(self, "reserved derived capture lost its exact SID", .{});
                     }
                 }
             }
@@ -43,7 +44,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
 
         /// `super()` as a statement of the constructor body, if nothing else in the constructor
         /// can call it. It runs once, and `this` is not set before.
-        pub fn onlySuperCall(self: *Transformer, constructor: NodeIndex, body: NodeIndex) std.mem.Allocator.Error!NodeIndex {
+        pub fn onlySuperCall(self: *Transformer, constructor: NodeIndex, body: NodeIndex) @import("../failure.zig").Error!NodeIndex {
             const after = thisReadyAfter(self, body) orelse return .none;
             const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
             const scope = self.outputOwnedScope(constructor) orelse return .none;
@@ -193,7 +194,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
             // constructor body so every lowered super() can carry its SID.
             // Emit that same binding here, before body statements.
             const new_target = self.active_derived_constructor_new_target orelse
-                std.debug.panic("derived constructor body has no _newTarget handle", .{});
+                return giveUp(self, "derived constructor body has no _newTarget handle", .{});
             const new_target_decl = try es_helpers.makeVarDeclaration(
                 self,
                 &.{try es_helpers.makeDeclarator(
@@ -209,7 +210,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
 
             // var _this; (초기화 없는 선언) — extra_data grow 가능
             const this_capture = if (!new_target.this_declaration.isNone()) new_target.this_declaration else legacy: {
-                if (self.semantic_edit_enabled) @panic("derived constructor this declaration was not reserved");
+                if (self.semantic_edit_enabled) return giveUp(self, "derived constructor this declaration was not reserved", .{});
                 break :legacy try self.buildVarDecl("_this", .none, span);
             };
             try self.scratch.append(self.allocator, this_capture);
@@ -654,7 +655,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
                 function_scope,
             );
             if (output_name.late) {
-                const symbol_id = new_target_symbol orelse std.debug.panic("late default class _newTarget binding has no SymbolId", .{});
+                const symbol_id = new_target_symbol orelse return giveUp(self, "late default class _newTarget binding has no SymbolId", .{});
                 es_helpers.markScopedLateSyntheticSymbol(
                     self,
                     symbol_id,
@@ -667,7 +668,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
             const parent_ref = try self.makeCurrentClassSuperRef(super_class_span, self.current_super_class_old_idx, function_scope);
             const args_ref = try self.makeNativeArgumentsRef(function_scope, function_scope, span);
             if (self.semantic_edit_enabled) {
-                const id = self.getSymbolIdAt(args_ref) orelse @panic("default constructor arguments have no engine SID");
+                const id = self.getSymbolIdAt(args_ref) orelse return giveUp(self, "default constructor arguments have no engine SID", .{});
                 try @import("../native_constructor_guard.zig").recordReference(self, args_ref, @fromBackingInt(id), .{ .read = true });
                 try @import("../native_constructor_timing.zig").registerPlacementOwner(self, function_scope);
             }

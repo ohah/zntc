@@ -1,6 +1,7 @@
 //! Worklet class-clone publication. Identity comes from the actual clone
 //! creator; current AST lists supply statement coordinates only.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const symbol = @import("../semantic/symbol.zig");
 const state = @import("plugin_state.zig");
@@ -11,7 +12,7 @@ pub fn register(self: anytype, factory: state.WorkletClassFactory, cloned: anyty
         self.outputOwnedScope(factory.target_class) != factory.target_scope or
         self.class_self_symbol_map.get(@backingInt(factory.source_class)) != @backingInt(factory.source_self) or
         self.class_self_symbol_map.get(@backingInt(factory.target_class)) != @backingInt(factory.target_self))
-        @panic("worklet clone registration lost its exact class creator");
+        return giveUp(self, "worklet clone registration lost its exact class creator", .{});
     const index = self.plugins.worklet.class_factories.items.len;
     var captured = factory;
     captured.source_birth = captureClass(self, factory.source_class, factory.source_scope, factory.source_self);
@@ -109,7 +110,7 @@ fn registerReferences(self: anytype, index: usize, cloned: anytype, self_binding
         const node = if (reference.flags.declare) reference.declaration_node_index else reference.node_index;
         if (node.isNone() or !nodes.contains(@backingInt(node))) continue;
         const entry = try self.plugins.worklet.class_reference_origins.getOrPut(self.allocator, @backingInt(node));
-        if (entry.found_existing) @panic("worklet clone has a duplicate creation reference");
+        if (entry.found_existing) return giveUp(self, "worklet clone has a duplicate creation reference", .{});
         entry.value_ptr.* = .{ .factory = index, .symbol = reference.symbol_id, .scope = reference.scope_id, .flags = reference.flags };
         try self.plugins.worklet.class_reference_nodes.append(self.allocator, node);
     }
@@ -123,7 +124,7 @@ pub fn registerMethod(self: anytype, cloned: anytype) !void {
     while (originals.next()) |raw| {
         const origin = self.plugins.worklet.class_reference_origins.get(raw.*) orelse continue;
         if (factory) |previous| {
-            if (previous != origin.factory) @panic("worklet method copy spans foreign factories");
+            if (previous != origin.factory) return giveUp(self, "worklet method copy spans foreign factories", .{});
         }
         factory = origin.factory;
     }
@@ -266,10 +267,10 @@ pub fn publishChecked(self: anytype, root: ast.NodeIndex) !void {
     self.plugins.worklet.class_publications = next_publications;
 }
 
-pub fn publish(self: anytype, root: ast.NodeIndex) std.mem.Allocator.Error!void {
+pub fn publish(self: anytype, root: ast.NodeIndex) @import("failure.zig").Error!void {
     publishChecked(self, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => std.debug.panic("worklet clone publication rejected: {s}", .{@errorName(err)}),
+        else => return giveUp(self, "worklet clone publication rejected: {s}", .{@errorName(err)}),
     };
 }
 
@@ -278,15 +279,15 @@ pub fn publish(self: anytype, root: ast.NodeIndex) std.mem.Allocator.Error!void 
 /// an ordinary copy that may inherit its source's planned Scope.
 pub fn registerClassSelfReplacement(self: anytype, source: ast.NodeIndex, replacement: ast.NodeIndex, reference: symbol.Reference) !void {
     const source_origin = self.plugins.worklet.class_reference_origins.get(@backingInt(source)) orelse return;
-    const own = self.static_class_reference_origins.get(@backingInt(replacement)) orelse @panic("worklet replacement has no actual capture creator");
+    const own = self.static_class_reference_origins.get(@backingInt(replacement)) orelse return giveUp(self, "worklet replacement has no actual capture creator", .{});
     if (own.source != source or own.source_symbol_id != @backingInt(source_origin.symbol) or
         reference.node_index != replacement or reference.symbol_id == source_origin.symbol or reference.scope_id != self.current_scope or
         !std.meta.eql(reference.flags, source_origin.flags) or source_origin.factory >= self.plugins.worklet.class_factories.items.len or
         self.plugins.worklet.class_factories.items[source_origin.factory].ast_owner != self.ast or
         !@import("static_class_capture.zig").validOwnReferenceOrigin(self, replacement))
-        @panic("worklet replacement changed its exact source capture contract");
+        return giveUp(self, "worklet replacement changed its exact source capture contract", .{});
     const entry = try self.plugins.worklet.class_reference_origins.getOrPut(self.allocator, @backingInt(replacement));
-    if (entry.found_existing) @panic("worklet replacement was registered twice");
+    if (entry.found_existing) return giveUp(self, "worklet replacement was registered twice", .{});
     entry.value_ptr.* = .{ .factory = source_origin.factory, .symbol = reference.symbol_id, .scope = reference.scope_id, .flags = reference.flags };
     try self.plugins.worklet.class_reference_nodes.append(self.allocator, replacement);
     try self.plugins.worklet.class_reference_replacements.put(self.allocator, @backingInt(replacement), source);
@@ -427,14 +428,14 @@ pub fn transferFactoryFunctionOwner(self: anytype, source: ast.NodeIndex, result
             self.ast.readExtraNode(self.ast.getNode(source).data.extra, ast.FunctionExtra.name) != factory.binding or
             self.ast.readExtraNode(self.ast.getNode(result).data.extra, ast.FunctionExtra.name) != factory.binding or
             editor.symbol_ids.items[@backingInt(factory.binding)] != @backingInt(factory.symbol))
-            @panic("worklet factory result lost its exact source function owner");
+            return giveUp(self, "worklet factory result lost its exact source function owner", .{});
         const source_params = self.ast.readExtraNode(self.ast.getNode(source).data.extra, ast.FunctionExtra.params);
         const output_params = self.ast.readExtraNode(self.ast.getNode(result).data.extra, ast.FunctionExtra.params);
         const carrier = self.outputOwnedScope(source_params);
         if (self.ast.getNode(source_params).tag != .formal_parameters or self.ast.getNode(output_params).tag != .formal_parameters or
             self.ast.getNode(source_params).data.list.len != 0 or self.ast.getNode(output_params).data.list.len != 0 or
             carrier != self.outputOwnedScope(output_params) or (carrier != null and carrier.? != factory.scope))
-            @panic("worklet factory result changed its known empty formal carrier");
+            return giveUp(self, "worklet factory result changed its known empty formal carrier", .{});
         try self.remapCopiedScopeOwner(source, result);
         return;
     }
@@ -507,7 +508,7 @@ pub fn moveHoistedKeyReferences(self: anytype, source_class: ast.NodeIndex, frag
         if (factory.target_class != source_class) continue;
         if (factory.ast_owner != self.ast or self.outputOwnedScope(source_class) != factory.target_scope or
             self.class_self_symbol_map.get(@backingInt(source_class)) != @backingInt(factory.target_self))
-            @panic("hoisted worklet key lost its exact class creator");
+            return giveUp(self, "hoisted worklet key lost its exact class creator", .{});
         try @import("class_strict_context.zig").moveSourceReferences(self, fragment, factory.target_scope, factory.target_scope, target);
         return;
     }
@@ -794,18 +795,18 @@ pub fn recordLoweredClass(self: anytype, class: ast.NodeIndex, constructor: ast.
             iife_scope.isNone() or self.outputOwnedScope(iife) != iife_scope or
             editor.scopes.items[iife_scope.toIndex()].parent != factory.scope or
             editor.scopes.items[factory.target_scope.toIndex()].parent != iife_scope)
-            @panic("lowered worklet class lost its actual creator/output frame");
-        const ctor_scope = self.outputOwnedScope(constructor) orelse @panic("lowered worklet class has no actual constructor frame");
+            return giveUp(self, "lowered worklet class lost its actual creator/output frame", .{});
+        const ctor_scope = self.outputOwnedScope(constructor) orelse return giveUp(self, "lowered worklet class has no actual constructor frame", .{});
         const name = self.ast.readExtraNode(self.ast.getNode(constructor).data.extra, ast.FunctionExtra.name);
         if (name.isNone() or editor.symbol_ids.items[@backingInt(name)] != @as(?u32, @backingInt(factory.target_self)))
-            @panic("lowered worklet constructor lost its exact class-self binding");
+            return giveUp(self, "lowered worklet constructor lost its exact class-self binding", .{});
         for (editor.scope_history.lowered_worklet_classes.items) |previous| {
-            if (previous.target.scope == factory.target_scope) @panic("worklet class environment published twice");
+            if (previous.target.scope == factory.target_scope) return giveUp(self, "worklet class environment published twice", .{});
         }
         try editor.scope_history.lowered_worklet_classes.append(self.allocator, .{
-            .creator_index = factory.creator_index orelse @panic("lowered class has no actual creator receipt"),
-            .source = factory.source_birth orelse @panic("worklet class has no source birth"),
-            .target = factory.target_birth orelse @panic("worklet class has no target birth"),
+            .creator_index = factory.creator_index orelse return giveUp(self, "lowered class has no actual creator receipt", .{}),
+            .source = factory.source_birth orelse return giveUp(self, "worklet class has no source birth", .{}),
+            .target = factory.target_birth orelse return giveUp(self, "worklet class has no target birth", .{}),
             .factory = captureFunction(self, factory.function, factory.scope, factory.parent, factory.binding, factory.symbol),
             .wrapper_scope = factory.parent,
             .constructor = captureFunction(self, constructor, ctor_scope, self.outputScopeParent(ctor_scope), name, factory.target_self),

@@ -1,6 +1,7 @@
 //! Strict constructor body declarations keep function storage while their
 //! values are created at entry to the new lexical body block.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const ScopeId = @import("../semantic/scope.zig").ScopeId;
 const helpers = @import("es_helpers.zig");
@@ -24,40 +25,40 @@ pub fn prepare(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
 pub fn prepareSharedParameterBody(self: anytype, owner: ast.NodeIndex, source_params: ast.NodeIndex, actual_params: ast.NodeIndex, body: ast.NodeIndex, scope: ScopeId) !Plan {
     if (!self.semantic_edit_enabled or self.semantic_editor == null or owner.isNone() or source_params.isNone() or actual_params.isNone() or body.isNone() or scope.isNone() or
         @backingInt(owner) >= self.ast.nodes.items.len or @backingInt(source_params) >= self.ast.nodes.items.len or @backingInt(actual_params) >= self.ast.nodes.items.len or @backingInt(body) >= self.ast.nodes.items.len or scope.toIndex() >= self.semantic_editor.?.scopes.items.len)
-        @panic("shared parameter function cells require a current AST and semantic owner");
+        return giveUp(self, "shared parameter function cells require a current AST and semantic owner", .{});
     const function = self.ast.getNode(owner);
     switch (function.tag) {
         .function, .function_declaration, .function_expression => {},
-        else => @panic("shared parameter cells require an ordinary function"),
+        else => return giveUp(self, "shared parameter cells require an ordinary function", .{}),
     }
     const scope_data = self.semantic_editor.?.scopes.items[scope.toIndex()];
     if (self.outputOwnedScope(owner) != scope or scope_data.kind != .function or scope_data.is_strict or self.options.unsupported.default_params or
         self.ast.readExtra(function.data.extra, ast.FunctionExtra.flags) & (ast.FunctionFlags.is_async | ast.FunctionFlags.is_generator) != 0 or
         self.ast.readExtraNode(function.data.extra, ast.FunctionExtra.params) != actual_params or self.ast.readExtraNode(function.data.extra, ast.FunctionExtra.body) != body or
         self.ast.getNode(source_params).tag != .formal_parameters or self.ast.getNode(actual_params).tag != .formal_parameters)
-        @panic("shared parameter function cells lost their actual ordinary function edges");
-    if (self.outputOwnedScope(source_params)) |source_scope| if (source_scope != scope) @panic("shared parameter cells cannot erase a split environment");
-    if (self.outputOwnedScope(actual_params)) |actual_scope| if (actual_scope != scope) @panic("shared parameter cells cannot invent a parameter environment");
+        return giveUp(self, "shared parameter function cells lost their actual ordinary function edges", .{});
+    if (self.outputOwnedScope(source_params)) |source_scope| if (source_scope != scope) return giveUp(self, "shared parameter cells cannot erase a split environment", .{});
+    if (self.outputOwnedScope(actual_params)) |actual_scope| if (actual_scope != scope) return giveUp(self, "shared parameter cells cannot invent a parameter environment", .{});
     if (try @import("../parser/ast_walk.zig").parameterListHasExpressions(self.allocator, self.ast, self.ast.getNode(source_params).data.list) or
         try @import("../parser/ast_walk.zig").parameterListHasExpressions(self.allocator, self.ast, self.ast.getNode(actual_params).data.list))
-        @panic("shared parameter cells cannot change parameter-expression environments");
+        return giveUp(self, "shared parameter cells cannot change parameter-expression environments", .{});
     var groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer groups.deinit(self.allocator);
     var bindings = try @import("../parser/ast_walk.zig").bindingIdentifiers(self.allocator, self.ast, source_params, .{ .cover_grammar_assignment = true });
     defer bindings.deinit();
     while (try bindings.next()) |binding| {
-        const id = self.getSymbolIdAt(binding) orelse @panic("shared parameter lost its exact SID");
-        if (self.semantic_editor.?.symbols.items[id].scope_id != scope) @panic("shared parameter has another storage owner");
+        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "shared parameter lost its exact SID", .{});
+        if (self.semantic_editor.?.symbols.items[id].scope_id != scope) return giveUp(self, "shared parameter has another storage owner", .{});
         try groups.put(self.allocator, id, {});
     }
     return prepareImpl(self, body, .none, scope, scope, &groups);
 }
 
 fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, constructor_scope: ScopeId, try_scope: ScopeId, shared_groups: ?*const std.AutoHashMapUnmanaged(u32, void)) !Plan {
-    if (!self.semantic_edit_enabled) @panic("constructor function cells require the retained semantic graph");
+    if (!self.semantic_edit_enabled) return giveUp(self, "constructor function cells require the retained semantic graph", .{});
     const node = self.ast.getNode(body);
     if ((node.tag != .block_statement and node.tag != .function_body) or (shared_groups == null and self.outputOwnedScope(body) != try_scope))
-        @panic("constructor function cells require the actual lexical body owner");
+        return giveUp(self, "constructor function cells require the actual lexical body owner", .{});
     const Entry = struct { source: ast.NodeIndex, id: u32, source_name: @import("../lexer/token.zig").Span };
     var entries: std.ArrayList(Entry) = .empty;
     defer entries.deinit(self.allocator);
@@ -67,11 +68,11 @@ fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
     defer formal_ids.deinit(self.allocator);
     if (!formals.isNone()) {
         const params = self.ast.getNode(formals);
-        if (params.tag != .formal_parameters) @panic("constructor cells require actual simple formals");
+        if (params.tag != .formal_parameters) return giveUp(self, "constructor cells require actual simple formals", .{});
         for (0..params.data.list.len) |i| {
             const binding = @import("native_constructor_timing.zig").simpleFormalBinding(self, self.ast.readExtraNode(params.data.list.start, @intCast(i))) orelse
-                @panic("constructor cells do not lower non-simple parameters");
-            try formal_ids.put(self.allocator, self.getSymbolIdAt(binding) orelse @panic("formal has no exact SID"), {});
+                return giveUp(self, "constructor cells do not lower non-simple parameters", .{});
+            try formal_ids.put(self.allocator, self.getSymbolIdAt(binding) orelse return giveUp(self, "formal has no exact SID", .{}), {});
         }
     }
     var remaining: std.ArrayList(ast.NodeIndex) = .empty;
@@ -86,17 +87,17 @@ fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
             continue;
         }
         const binding = self.ast.readExtraNode(declaration.data.extra, ast.FunctionExtra.name);
-        const id = self.getSymbolIdAt(binding) orelse @panic("body function has no exact source SID");
+        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "body function has no exact source SID", .{});
         if (shared_groups) |groups| {
             if (!groups.contains(id)) {
                 try remaining.append(self.allocator, statement);
                 continue;
             }
-            if (self.semantic_editor.?.symbols.items[id].kind != .parameter) @panic("shared body function does not reuse its source parameter cell");
+            if (self.semantic_editor.?.symbols.items[id].kind != .parameter) return giveUp(self, "shared body function does not reuse its source parameter cell", .{});
             try formal_ids.put(self.allocator, id, {});
         }
         if (self.semantic_editor.?.symbols.items[id].scope_id != constructor_scope)
-            @panic("body function cell does not own constructor storage");
+            return giveUp(self, "body function cell does not own constructor storage", .{});
         try removed.append(self.allocator, binding);
         if (selected.get(id)) |index| {
             entries.items[index].source = statement;
@@ -121,14 +122,14 @@ fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
     }
     // Remove only discarded declaration nodes, never a shared formal anchor.
     for (removed.items) |binding| {
-        const id = self.getSymbolIdAt(binding) orelse @panic("discarded function binding lost its exact SID");
+        const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "discarded function binding lost its exact SID", .{});
         // Source analysis can merge a declaration into an existing formal or
         // declaration group without recording a row for every name node. Only
         // actual anchored rows have a declaration lifecycle to discard.
         if (discard_anchors.contains(@backingInt(binding))) {
             _ = self.semantic_editor.?.removeDeclarationAtNode(binding, @fromBackingInt(id)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.debug.panic("constructor function declaration discard failed: {s}", .{@errorName(err)}),
+                else => return giveUp(self, "constructor function declaration discard failed: {s}", .{@errorName(err)}),
             };
         }
         try self.removeSemanticReference(binding);
@@ -149,7 +150,7 @@ fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
             const binding = try helpers.makeExactSyntheticBindingFromSpan(self, text);
             self.semantic_editor.?.attachVarRedeclaration(binding, @fromBackingInt(entry.id), constructor_scope) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => std.debug.panic("constructor function storage declaration failed: {s}", .{@errorName(err)}),
+                else => return giveUp(self, "constructor function storage declaration failed: {s}", .{@errorName(err)}),
             };
             // Do not reanchor an existing source var's declaration row.
             const raw = @backingInt(binding);
@@ -167,7 +168,7 @@ fn prepareImpl(self: anytype, body: ast.NodeIndex, formals: ast.NodeIndex, const
         try self.remapCopiedScopeOwner(entry.source, expression);
         self.runtime_helpers.keep_names = true;
         const callee = try helpers.makeRuntimeHelperRef(self, "__name");
-        try @import("native_constructor_guard.zig").recordReference(self, callee, @fromBackingInt(self.getSymbolIdAt(callee) orelse @panic("constructor function name helper has no SID")), .{ .read = true });
+        try @import("native_constructor_guard.zig").recordReference(self, callee, @fromBackingInt(self.getSymbolIdAt(callee) orelse return giveUp(self, "constructor function name helper has no SID", .{})), .{ .read = true });
         const name = try helpers.buildQuotedKeyLiteral(self, entry.source_name);
         const value = try helpers.makeCallExpr(self, callee, &.{ expression, name }, source.span);
         const target = try self.makeSyntheticRefForSymbol(@fromBackingInt(entry.id), try_scope, .{ .write = true });

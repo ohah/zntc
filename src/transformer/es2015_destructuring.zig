@@ -18,6 +18,7 @@
 //! - SWC: crates/swc_ecma_compat_es2015/src/destructuring.rs (~1388줄)
 
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const Node = ast_mod.Node;
@@ -78,14 +79,14 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             decl_kind: ast_mod.VariableDeclarationKind,
         ) Transformer.Error!DestructuringTemp {
             if (self.temp_var_counter == 0)
-                std.debug.panic("destructuring temp binding has no allocator slot", .{});
+                return giveUp(self, "destructuring temp binding has no allocator slot", .{});
             const counter_index = self.temp_var_counter - 1;
             const allocated_span = self.temp_span_by_counter.get(counter_index) orelse
-                std.debug.panic("destructuring temp binding lost its allocator slot", .{});
+                return giveUp(self, "destructuring temp binding lost its allocator slot", .{});
             if (allocated_span.start != name_span.start or allocated_span.end != name_span.end)
-                std.debug.panic("destructuring temp binding disagrees with its allocator slot", .{});
+                return giveUp(self, "destructuring temp binding disagrees with its allocator slot", .{});
             const temp_producer_id = self.temp_producer_id_by_counter.get(counter_index) orelse
-                std.debug.panic("destructuring temp binding has no producer ID", .{});
+                return giveUp(self, "destructuring temp binding has no producer ID", .{});
             const binding = try es_helpers.makeSyntheticBinding(self, name_span);
             var identity: es_helpers.TempIdentityCapture = .{
                 .span = name_span,
@@ -101,7 +102,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                     binding_name,
                     tempSymbolKind(decl_kind),
                     self.current_scope,
-                )) orelse std.debug.panic("semantic destructuring temp did not receive a SymbolId", .{});
+                )) orelse return giveUp(self, "semantic destructuring temp did not receive a SymbolId", .{});
                 try self.recordTempProducerSymbolId(temp_producer_id, id);
                 es_helpers.markStandaloneLateSyntheticTemp(self, id, self.current_scope);
                 identity = .{
@@ -188,9 +189,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             if (self.getSymbolIdAt(binding)) |id| {
                 if (identity.symbol_id) |producer_id| {
                     if (@backingInt(producer_id) != id)
-                        std.debug.panic("destructuring temp binding changed its producer SymbolId", .{});
+                        return giveUp(self, "destructuring temp binding changed its producer SymbolId", .{});
                 } else if (self.semantic_edit_enabled and !self.current_scope.isNone()) {
-                    std.debug.panic("known-owner destructuring temp lost its producer SymbolId", .{});
+                    return giveUp(self, "known-owner destructuring temp lost its producer SymbolId", .{});
                 }
                 return;
             }
@@ -209,11 +210,11 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             );
             if (self.semantic_edit_enabled and !self.current_scope.isNone()) {
                 const producer_id = identity.symbol_id orelse
-                    std.debug.panic("known-owner destructuring temp was not identified at creation", .{});
+                    return giveUp(self, "known-owner destructuring temp was not identified at creation", .{});
                 const binding_id = self.getSymbolIdAt(binding) orelse
-                    std.debug.panic("known-owner destructuring temp failed to bind its producer SymbolId", .{});
+                    return giveUp(self, "known-owner destructuring temp failed to bind its producer SymbolId", .{});
                 if (@backingInt(producer_id) != binding_id)
-                    std.debug.panic("destructuring temp binding changed its producer SymbolId", .{});
+                    return giveUp(self, "destructuring temp binding changed its producer SymbolId", .{});
             }
         }
 
@@ -279,7 +280,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             if (self.getSymbolIdAt(binding)) |raw_id| {
                 if (!try self.replaceUserReferenceWithCopy(binding, target)) {
                     const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
-                    if (raw_id >= symbols.len) std.debug.panic("destructuring write binding symbol is out of range", .{});
+                    if (raw_id >= symbols.len) return giveUp(self, "destructuring write binding symbol is out of range", .{});
                     try self.trackUserWriteFromBinding(target, binding, symbols[raw_id].scope_id);
                 }
             }
@@ -659,7 +660,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                     const emitted = self.ast.getNode(statement);
                     // Nested statement-producing defaults require their own
                     // region bridge; never silently flatten their control flow.
-                    if (emitted.tag != .expression_statement) std.debug.panic("inline iterator expression produced non-expression control flow", .{});
+                    if (emitted.tag != .expression_statement) return giveUp(self, "inline iterator expression produced non-expression control flow", .{});
                     try values.append(self.allocator, emitted.data.unary.operand);
                 }
                 try values.append(self.allocator, try patternTempRef(self, rhs, evaluation_scope, node.span, false));
@@ -675,7 +676,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             else label: {
                 var labeled = self.ast.getNode(source_label);
                 if (labeled.tag != .labeled_statement or labeled.data.binary.right != source_for)
-                    std.debug.panic("iterator Reference label lost its exact source loop", .{});
+                    return giveUp(self, "iterator Reference label lost its exact source loop", .{});
                 labeled.data.binary.right = output_for;
                 break :label try self.ast.addNode(labeled);
             };
@@ -718,7 +719,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             if (!source_for.isNone() and self.semantic_edit_enabled) {
                 self.semantic_editor.?.publishIteratorForReferenceRegion(source_for, source_label, region.node, body.node, output_for, source_scope) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
-                    std.debug.panic("invalid typed iterator for Reference region: {s}", .{@errorName(err)});
+                    return giveUp(self, "invalid typed iterator for Reference region: {s}", .{@errorName(err)});
                 };
             }
             return .{ .statement = region.node, .value = if (result) |identity| try patternTempRef(self, identity, outer.use_scope, span, false) else .none };
@@ -865,7 +866,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                                 const is_void = try self.ast.addNode(.{ .tag = .binary_expression, .span = node.span, .data = .{ .binary = .{ .left = try patternTempRef(self, identity, item.context.use_scope, node.span, false), .right = try es_helpers.makeVoidZero(self, node.span), .flags = @backingInt(token_mod.Kind.eq3) } } });
                                 break :nullish try self.ast.addNode(.{ .tag = .logical_expression, .span = node.span, .data = .{ .binary = .{ .left = is_null, .right = is_void, .flags = @backingInt(token_mod.Kind.pipe2) } } });
                             },
-                            else => std.debug.panic("iterator expression has an invalid logical operator", .{}),
+                            else => return giveUp(self, "iterator expression has an invalid logical operator", .{}),
                         };
                     }
                     const yes = try newPatternBlock(self, item.context.use_scope, node.span);
@@ -904,7 +905,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                     try values.append(self.allocator, try patternTempRef(self, item.identity, item.context.use_scope, item.span, false));
                 },
             };
-            if (values.items.len != 1) std.debug.panic("iterator expression lost its unique value", .{});
+            if (values.items.len != 1) return giveUp(self, "iterator expression lost its unique value", .{});
             return values.items[0];
         }
 
@@ -1019,13 +1020,13 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 const editor = &self.semantic_editor.?;
                 const maybe = editor.referenceForNode(index) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => std.debug.panic("iterator expression lost its source reference: {s}", .{@errorName(err)}),
+                    else => return giveUp(self, "iterator expression lost its source reference: {s}", .{@errorName(err)}),
                 };
                 if (maybe) |reference| {
                     if (!reference.flags.declare and reference.scope_id == source) {
                         if (self.tracked_runtime_helper_ref_index.contains(@backingInt(index))) try self.relocateRuntimeHelperRef(index, target) else editor.moveReference(index, target, reference.stmt_idx, reference.scope_stmt_idx) catch |err| switch (err) {
                             error.OutOfMemory => return error.OutOfMemory,
-                            else => std.debug.panic("iterator expression cannot move its source reference: {s}", .{@errorName(err)}),
+                            else => return giveUp(self, "iterator expression cannot move its source reference: {s}", .{@errorName(err)}),
                         };
                     }
                 }
@@ -1096,7 +1097,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 },
                 .array_pattern, .array_assignment_target => return emitIteratorBindingStatements(self, pattern, rhs, span, context, preparation, out),
                 .object_pattern, .object_assignment_target => return emitObjectBindingStatements(self, pattern, rhs, span, context, preparation, out),
-                else => std.debug.panic("iterator binding plan received a non-binding pattern tag: {s}", .{@tagName(pattern.tag)}),
+                else => return giveUp(self, "iterator binding plan received a non-binding pattern tag: {s}", .{@tagName(pattern.tag)}),
             }
         }
 
@@ -1225,9 +1226,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 } else if (self.semantic_edit_enabled) {
                     const row = (self.semantic_editor.?.referenceForNode(target) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("iterator assignment source write invalid: {s}", .{@errorName(err)}),
+                        else => return giveUp(self, "iterator assignment source write invalid: {s}", .{@errorName(err)}),
                     }) orelse
-                        std.debug.panic("iterator assignment has no exact source write", .{});
+                        return giveUp(self, "iterator assignment has no exact source write", .{});
                     try movePatternExpression(self, target, row.scope_id, context.use_scope);
                 }
                 try appendPatternExpression(self, out, try es_helpers.makeAssignExpr(self, target, rhs, span, 0), span);
@@ -1249,8 +1250,8 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                     const editor = &self.semantic_editor.?;
                     const row = (editor.referenceForNode(target) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => std.debug.panic("iterator binding write lost its source identity: {s}", .{@errorName(err)}),
-                    }) orelse std.debug.panic("iterator binding write has no exact reference row", .{});
+                        else => return giveUp(self, "iterator binding write lost its source identity: {s}", .{@errorName(err)}),
+                    }) orelse return giveUp(self, "iterator binding write has no exact reference row", .{});
                     try movePatternExpression(self, target, row.scope_id, context.use_scope);
                 }
                 try appendPatternExpression(self, out, try es_helpers.makeAssignExpr(self, target, initialized_rhs, span, 0), span);
@@ -1883,9 +1884,9 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
         ) Transformer.Error!void {
             if (self.semantic_edit_enabled and !self.current_scope.isNone()) {
                 const symbol_id = identity.symbol_id orelse
-                    std.debug.panic("known-owner destructuring pattern has no producer SymbolId", .{});
+                    return giveUp(self, "known-owner destructuring pattern has no producer SymbolId", .{});
                 if (symbol_id.isNone() or identity.reference_scope.isNone())
-                    std.debug.panic("known-owner destructuring pattern has an invalid producer identity", .{});
+                    return giveUp(self, "known-owner destructuring pattern has an invalid producer identity", .{});
             }
             return emitPatternDeclaratorsInternal(self, pattern, identity.span, span, decl_kind, identity);
         }
@@ -2194,7 +2195,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             _ = ref_span;
             _ = key_idx;
             if (key_tag == .computed_property_key and computed_key_temp_identity == null)
-                @panic("computed destructuring default lost its captured property key");
+                return giveUp(self, "computed destructuring default lost its captured property key", .{});
             // GetV happens exactly once. A getter can change state or throw;
             // the conditional's defined branch must reuse that same value.
             // Declaration consumers (including Pass 2 parameter prologues)
@@ -2369,7 +2370,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
                 };
                 try self.scratch.append(self.allocator, capture);
                 const key_identity = computed_key_temp_identity orelse
-                    @panic("computed destructuring key lost its producer identity");
+                    return giveUp(self, "computed destructuring key lost its producer identity", .{});
                 if (include_exclude_key) {
                     try exclude_keys.append(self.allocator, try makeDestructuringTempReadWithIdentity(self, span, key_identity));
                 }
@@ -2618,7 +2619,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             }
 
             const known_body_scope = validateIterationBodyOwner(self, source, node) catch
-                @panic("destructuring iteration has no exact source/body owner");
+                return giveUp(self, "destructuring iteration has no exact source/body owner", .{});
 
             // 1) 임시 변수 _ref 생성
             const temp_span = try es_helpers.makeTempVarSpan(self);
@@ -2715,7 +2716,7 @@ pub fn ES2015Destructuring(comptime Transformer: type) type {
             const right = node.data.ternary.b;
             const body = node.data.ternary.c;
             const known_body_scope = validateIterationBodyOwner(self, source, node) catch
-                @panic("destructuring iteration has no exact source/body owner");
+                return giveUp(self, "destructuring iteration has no exact source/body owner", .{});
 
             const temp_span = try es_helpers.makeTempVarSpan(self);
             const out_kind: ast_mod.VariableDeclarationKind = if (self.options.unsupported.block_scoping) .@"var" else .@"const";

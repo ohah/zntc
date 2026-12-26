@@ -1,6 +1,7 @@
 //! Actual state-producer preconditions for unsupported native lexical storage.
 //! These do not predict execution from source offsets or select a SID by name.
 const std = @import("std");
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const walk = @import("../parser/ast_walk.zig");
 const NodeIndex = ast.NodeIndex;
@@ -133,7 +134,7 @@ pub fn publishSameCaseClasses(self: anytype, root: NodeIndex, target: ScopeId) !
     const editor = &self.semantic_editor.?;
     if (self.ast.getNode(root).tag != .switch_statement or self.outputOwnedScope(root) != target or
         target.isNone() or target.toIndex() >= editor.scopes.items.len or editor.scopes.items[target.toIndex()].kind != .switch_block)
-        @panic("retained class has no actual state switch owner");
+        return giveUp(self, "retained class has no actual state switch owner", .{});
     const Work = struct { node: NodeIndex, scope: ScopeId, nested_function: bool = false };
     var stack: std.ArrayList(Work) = .empty;
     defer stack.deinit(self.allocator);
@@ -148,29 +149,29 @@ pub fn publishSameCaseClasses(self: anytype, root: NodeIndex, target: ScopeId) !
         // to the containing lexical scope. Retained nested blocks keep theirs.
         if (!work.nested_function and node.tag == .class_declaration and work.scope == target) {
             const binding = self.ast.readExtraNode(node.data.extra, ast.ClassExtra.name);
-            const id = self.getSymbolIdAt(binding) orelse @panic("retained class declaration lost its outer SID");
+            const id = self.getSymbolIdAt(binding) orelse return giveUp(self, "retained class declaration lost its outer SID", .{});
             if (!nativeSource(self, id) or self.symbols[id].kind != .class_decl or id >= editor.symbols.items.len or
                 editor.symbols.items[id].kind != .class_decl or self.ast.getNode(binding).tag != .binding_identifier)
-                @panic("retained class declaration changed its source role");
+                return giveUp(self, "retained class declaration changed its source role", .{});
             const raw = @backingInt(work.node);
-            const origin = self.scope_owner_origins.get(raw) orelse if (raw < self.parser_node_count) raw else @panic("retained class has no exact source owner");
+            const origin = self.scope_owner_origins.get(raw) orelse if (raw < self.parser_node_count) raw else return giveUp(self, "retained class has no exact source owner", .{});
             const inner = self.class_self_symbol_map.get(raw) orelse blk: {
                 // Ordinary class copies keep the canonical source self entry.
                 // The remap producer must independently connect this output
                 // node, its declaration identity and the same class scope.
-                if (self.scope_owner_remaps.get(origin) != @as(?u32, raw)) @panic("retained class copy lost its exact owner edge");
+                if (self.scope_owner_remaps.get(origin) != @as(?u32, raw)) return giveUp(self, "retained class copy lost its exact owner edge", .{});
                 const source = self.ast.getNode(@fromBackingInt(origin));
                 if (source.tag != .class_declaration or self.getSymbolIdAt(self.ast.readExtraNode(source.data.extra, ast.ClassExtra.name)) != id or
                     self.outputOwnedScope(@fromBackingInt(origin)) != self.outputOwnedScope(work.node))
-                    @panic("retained class copy changed its source declaration");
-                break :blk self.class_self_symbol_map.get(origin) orelse @panic("retained source class has no inner self producer");
+                    return giveUp(self, "retained class copy changed its source declaration", .{});
+                break :blk self.class_self_symbol_map.get(origin) orelse return giveUp(self, "retained source class has no inner self producer", .{});
             };
-            const class_scope = self.outputOwnedScope(work.node) orelse @panic("retained class has no actual class environment");
+            const class_scope = self.outputOwnedScope(work.node) orelse return giveUp(self, "retained class has no actual class environment", .{});
             if (inner == id or inner >= editor.symbols.items.len or editor.symbols.items[inner].scope_id != class_scope or
                 class_scope.toIndex() >= editor.scopes.items.len or editor.scopes.items[class_scope.toIndex()].kind != .class_body)
-                @panic("retained class inner self changed identity");
+                return giveUp(self, "retained class inner self changed identity", .{});
             const entry = try selected.getOrPut(self.allocator, id);
-            if (entry.found_existing and entry.value_ptr.* != binding) @panic("retained class has multiple output declarations");
+            if (entry.found_existing and entry.value_ptr.* != binding) return giveUp(self, "retained class has multiple output declarations", .{});
             entry.value_ptr.* = binding;
         }
         var children = walk.children(self.ast, node);
@@ -193,16 +194,16 @@ pub fn publishSameCaseClasses(self: anytype, root: NodeIndex, target: ScopeId) !
     while (declarations.next()) |entry| {
         const id = entry.key_ptr.*;
         const binding = entry.value_ptr.*;
-        const declaration = anchors.get(id) orelse @panic("retained class declaration has no source anchor");
+        const declaration = anchors.get(id) orelse return giveUp(self, "retained class declaration has no source anchor", .{});
         if (declaration.count != 1 or declaration.binding != binding or declaration.scope != editor.symbols.items[id].scope_id)
-            @panic("retained class outer declaration has a foreign or duplicate anchor");
+            return giveUp(self, "retained class outer declaration has a foreign or duplicate anchor", .{});
         if (try storageCollision(self, binding, id, target)) |finding| {
             self.unsupported_generator_native_lexical = finding;
             return;
         }
         editor.moveSymbolToScope(@fromBackingInt(id), target) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            std.debug.panic("retained class outer cell publication failed: {s}", .{@errorName(err)});
+            return giveUp(self, "retained class outer cell publication failed: {s}", .{@errorName(err)});
         };
     }
 }

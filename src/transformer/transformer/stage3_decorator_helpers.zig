@@ -1,4 +1,5 @@
 const std = @import("std");
+const giveUp = @import("../failure.zig").giveUp;
 const ast_mod = @import("../../parser/ast.zig");
 const token_mod = @import("../../lexer/token.zig");
 const es_helpers = @import("../es_helpers.zig");
@@ -8,7 +9,7 @@ const Tag = ast_mod.Node.Tag;
 const NodeIndex = ast_mod.NodeIndex;
 const Span = token_mod.Span;
 const Kind = token_mod.Kind;
-const Error = std.mem.Allocator.Error;
+const Error = @import("../failure.zig").Error;
 const TempIdentityCapture = es_helpers.TempIdentityCapture;
 
 pub const Stage3MemberInfo = struct {
@@ -415,9 +416,9 @@ pub fn attachNameTempReference(
     scope: @import("../../semantic/scope.zig").ScopeId,
 ) Error!void {
     if (!self.semantic_edit_enabled or name_temp == null or reference.isNone()) return;
-    const capture = identity orelse std.debug.panic("Stage 3 computed key reference lost its producer identity", .{});
+    const capture = identity orelse return giveUp(self, "Stage 3 computed key reference lost its producer identity", .{});
     if (capture.span.start != name_temp.?.start or capture.span.end != name_temp.?.end)
-        std.debug.panic("Stage 3 computed key handle disagrees with its temp span", .{});
+        return giveUp(self, "Stage 3 computed key handle disagrees with its temp span", .{});
     if (capture.symbol_id) |symbol_id| {
         try self.addSyntheticRefInScope(reference, symbol_id, scope, .{ .read = true });
     } else {
@@ -1141,7 +1142,7 @@ pub fn buildSetterMethodWithHandles(self: anytype, key: NodeIndex, assign_target
 
 /// 멤버 이름이 든 지역 변수 이름을 만든다. 문자열·숫자 key 에는 공백이나 따옴표처럼
 /// 식별자에 못 쓰는 문자가 올 수 있으므로 그때는 `_` 로 바꾼다. caller 가 free.
-pub fn memberLocalName(self: anytype, comptime format: []const u8, args: anytype) std.mem.Allocator.Error![]const u8 {
+pub fn memberLocalName(self: anytype, comptime format: []const u8, args: anytype) @import("../failure.zig").Error![]const u8 {
     const unicode = @import("../../lexer/unicode.zig");
     const name = try std.fmt.allocPrint(self.allocator, format, args);
     const valid = valid: {

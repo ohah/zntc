@@ -1,5 +1,6 @@
 //! A native derived constructor's lexical-this cell is initialized by the
 //! successful super call, rather than reading uninitialized this at entry.
+const giveUp = @import("failure.zig").giveUp;
 const ast = @import("../parser/ast.zig");
 const helpers = @import("es_helpers.zig");
 const NodeIndex = ast.NodeIndex;
@@ -64,7 +65,7 @@ pub fn initializeAfterSuper(self: anytype, callee: NodeIndex, call: NodeIndex, s
     if (callee.isNone() or self.ast.getNode(callee).tag != .super_expression) return call;
     const plan = @import("transformer/semantic_edit.zig").nativeFieldCaptureOwner(self) orelse return call;
     if (!plan.initialize_on_super) return call;
-    const symbol = plan.symbol_id orelse @panic("native super cell has no creation identity");
+    const symbol = plan.symbol_id orelse return giveUp(self, "native super cell has no creation identity", .{});
     const declaration = self.ast.getNode(plan.this_declaration);
     const start = self.ast.readExtra(declaration.data.extra, 1);
     const declarator: NodeIndex = @fromBackingInt(self.ast.extra_data.items[start]);
