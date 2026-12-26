@@ -134,7 +134,7 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
     const result = await build({
       entryPoints: [join(dir, 'pages-a', 'index.ts'), join(dir, 'pages-b', 'index.ts')],
       splitting: true,
-      entryNames: '[name]',
+      entryNames: '[name]-[hash]',
       chunkNames: '[name]',
       // 옛 default 시대 시나리오 — cssNames 도 평면 패턴 명시.
       // (PR B-4b sub-2 부터 cssNames default 는 `[dir]/[name]` 으로 변경됐으므로
@@ -192,7 +192,7 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
     const opts = {
       entryPoints: [join(dir, 'det-a', 'index.ts'), join(dir, 'det-b', 'index.ts')],
       splitting: true,
-      entryNames: '[name]',
+      entryNames: '[name]-[hash]',
       chunkNames: '[name]',
       // 옛 default 시대 disambiguator 결정성 검증 — cssNames 도 평면 명시.
       cssNames: '[name]',
@@ -337,29 +337,27 @@ describe('옵션 조합 통합 테스트 - core options - splitting', () => {
   });
 
   // PR B-4b sub-2 회귀 가드: 사용자가 명시적으로 `entryNames: '[name]'` opt-out
-  // 하면 옛 평면 동작이 그대로. 즉 path 에 entry dir prefix 가 *붙지 않음*
-  // (collision 자체는 disambiguator 보호 영역 — 별도 test 가 검증).
+  // 하면 옛 평면 동작이 그대로. 즉 path 에 entry dir prefix 가 *붙지 않음*.
+  // 이름이 같은 두 엔트리는 빌드 오류다(ZNTC0207, output-path-collision.test.ts).
   test('entryNames opt-out — `[name]` 명시 시 path 에 dir prefix 안 붙음', async () => {
     mkdirSync(join(dir, 'optout-a'), { recursive: true });
     mkdirSync(join(dir, 'optout-b'), { recursive: true });
-    writeFileSync(join(dir, 'optout-a', 'index.ts'), 'const a = 1;\nexport { a };\n');
-    writeFileSync(join(dir, 'optout-b', 'index.ts'), 'const b = 2;\nexport { b };\n');
+    writeFileSync(join(dir, 'optout-a', 'first.ts'), 'const a = 1;\nexport { a };\n');
+    writeFileSync(join(dir, 'optout-b', 'second.ts'), 'const b = 2;\nexport { b };\n');
 
     const result = await build({
-      entryPoints: [join(dir, 'optout-a', 'index.ts'), join(dir, 'optout-b', 'index.ts')],
+      entryPoints: [join(dir, 'optout-a', 'first.ts'), join(dir, 'optout-b', 'second.ts')],
       splitting: true,
       entryNames: '[name]', // 옛 평면 default 옵트인.
     });
     expect(result.errors.length).toBe(0);
 
     const js = result.outputFiles.filter((f) => f.path.endsWith('.js'));
-    // 두 entry JS 모두 outputFiles 에 emit (collision 시 in-memory list 엔
-    // 둘 다 유지되고 disk write 단계에서 last-wins — F3 review 강화).
     const aJs = js.find((j) => j.text.includes('const a = 1'));
     const bJs = js.find((j) => j.text.includes('const b = 2'));
     expect(aJs).toBeDefined();
     expect(bJs).toBeDefined();
-    // path 가 `<dir>/index.js` 형태가 아니어야 — opt-out 효과.
+    // path 에 `<dir>/` 가 없어야 — opt-out 효과.
     expect(aJs!.path).not.toMatch(/optout-[ab]\//);
     expect(bJs!.path).not.toMatch(/optout-[ab]\//);
   });
