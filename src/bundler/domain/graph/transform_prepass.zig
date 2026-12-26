@@ -22057,7 +22057,7 @@ fn minifyGenericPrepassGraph(
     parser_node_count: u32,
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     pre_transform_scope_count: usize,
-) !?std.DynamicBitSet {
+) !?reference_walk.Program {
     return minify_transaction: {
         const semantic = &module.semantic.?;
         const minify_mod = @import("../../../transformer/minify.zig");
@@ -22085,8 +22085,8 @@ fn minifyGenericPrepassGraph(
             else => break :minify_transaction null,
         };
         var source_functions: std.ArrayList(KnownFunction) = .empty;
-        const source_nodes = try @import("../../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(work, transformer.ast, root);
-        for (source_nodes) |raw| {
+        const source = try reference_walk.reuseProgram(work, transformer.ast, root, transformer.output_program);
+        for (source.nodes) |raw| {
             const node = transformer.ast.nodes.items[raw];
             const slot: u32 = switch (node.tag) {
                 .function_declaration, .function_expression => @import("../../../parser/ast.zig").FunctionExtra.params,
@@ -22127,7 +22127,7 @@ fn minifyGenericPrepassGraph(
         } else null;
         var candidate_origins = try transformer.reference_origin_map.clone(work);
         var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
-        var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps }) catch |err| switch (err) {
+        var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps, .program = &source }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidReferenceIdentity,
         };
@@ -22136,15 +22136,21 @@ fn minifyGenericPrepassGraph(
         // policy, while publishing mutable IDs only through the private editor.
         ctx.symbol_ids_mut = editor.symbol_ids.items;
         ctx.semantic_journal = &journal;
+        ctx.reachable = &source.reachable;
         ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
         minify_mod.minify(transformer.ast, ctx, work, root);
         // Nothing to shorten: the graph describes this tree already.
         if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
             std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
-        const live = try ast_walk.reachableSet(work, transformer.ast, root);
+        var output = try reference_walk.collectProgram(work, transformer.ast, root);
+        output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :minify_transaction null,
+        };
+        const live = &output.reachable;
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
-        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &live, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
+        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &output, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
@@ -22188,10 +22194,11 @@ fn minifyGenericPrepassGraph(
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
-        journal.retireDeadDeclarationAnchors(&editor, &live) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, live) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
+        editor.output_nodes = &live.present;
         const edited = editor.finish() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
@@ -22254,7 +22261,7 @@ fn minifyGenericPrepassGraph(
         transformer.scope_history = semantic.scope_history;
         transformer.helper_scope_map = semantic.helper_scope_map;
         semantic.class_self_symbol_map = transformer.class_self_symbol_map;
-        break :minify_transaction .{ .allocator = work, .unmanaged = live.present };
+        break :minify_transaction output;
     };
 }
 
@@ -22708,6 +22715,8 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     for (retained_console_object_references) |reference| {
         transformer.removeSemanticReference(reference) catch return;
     }
+    var output_program: reference_walk.Program = .{};
+    transformer.output_program = &output_program;
     const semantic_edit = transformer.finishSemanticEdit() catch return;
     var plugin_output_self_tla: ?bool = null;
     if (has_ast_plugin_hooks) {
@@ -22904,9 +22913,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // below is published as an actual local Reference edit, never a second
     // aggregate decrement against the same semantic counts.
     const prepass_ref_deltas: []u32 = &.{};
-    var minified_live: ?std.DynamicBitSet = null;
+    var minified = false;
     if (self.transform_options_base.minify_syntax) {
-        minified_live = minifyGenericPrepassGraph(
+        const result = minifyGenericPrepassGraph(
             self,
             module,
             &transformer,
@@ -22921,11 +22930,18 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             error.OutOfMemory => return,
             else => return,
         };
+        if (result) |program| {
+            output_program = program;
+            minified = true;
+        }
         if (@import("builtin").is_test)
-            self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, minified_live != null });
-        if (minified_live) |*live| dropMinifiedNodes(arena_alloc, &transformer, live) catch return;
+            self.runtime.diagnostics.emit(.raw, "GENERIC_MINIFY_RECEIPT file={s} published={any}\n", .{ module.path, minified });
     }
-    const live_after_minify: ?*const std.DynamicBitSet = if (minified_live) |*live| live else null;
+    // Nothing below changes the edges of the tree, so what it contains is looked up here only.
+    const output_nodes: std.DynamicBitSet = .{ .allocator = work, .unmanaged = output_program.reachable.present };
+    const knows_output = output_program.root == root and output_nodes.capacity() == transformer.ast.nodes.items.len;
+    if (minified) dropMinifiedNodes(arena_alloc, &transformer, &output_nodes) catch return;
+    const live_after_minify: ?*const std.DynamicBitSet = if (minified) &output_nodes else null;
 
     if (has_ast_plugin_hooks) {
         const output_self_tla = hasTopLevelAwaitInRetainedGraphFromRoot(
@@ -23240,7 +23256,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             );
             return;
         }
-        resyncModuleGraphMetadataAfterAstMutation(self, module, arena_alloc) catch {
+        resyncModuleGraphMetadata(self, module, arena_alloc, .{ .nodes = if (knows_output) output_program.nodes else null }) catch {
             candidate_diagnosed.* = true;
             failRetainedGraphRefresh(
                 self,
@@ -23271,10 +23287,16 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                 // Lowerer-created/copied reads can still carry NO_STMT even
                 // when syntax minification is disabled. Complete their actual
                 // output containment before the tree shaker consumes buckets.
-                const positioned = (statement_owner_projection.project(
+                const known_positions = if (knows_output) output_program.positions else null;
+                const positions = known_positions orelse statement_owner_projection.collect(work, &module.ast.?, root) catch {
+                    candidate_diagnosed.* = true;
+                    failRetainedGraphRefresh(self, module, "Transformed reference statement coordinates could not be completed.");
+                    return;
+                };
+                const positioned = (statement_owner_projection.projectAt(
                     arena_alloc,
                     &module.ast.?,
-                    root,
+                    positions,
                     semantic,
                 ) catch null) orelse {
                     candidate_diagnosed.* = true;
@@ -23337,7 +23359,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             candidate_completed,
             &unresolved_nodes,
             published_exact,
-            live_after_minify,
+            if (knows_output) &output_nodes else null,
         );
         if (candidate_completed.*) {
             if (plugin_output_self_tla) |uses_tla| {
@@ -27682,29 +27704,37 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
     module: *Module,
     arena_alloc: std.mem.Allocator,
 ) !void {
-    return resyncModuleGraphMetadata(self, module, arena_alloc, null);
+    return resyncModuleGraphMetadata(self, module, arena_alloc, .{});
 }
 
-/// `parsed_as_module` is what the parser decided, for a tree that nothing has changed since.
+const KnownOfTree = struct {
+    /// What the parser decided, for a tree that nothing has changed since.
+    is_module: ?bool = null,
+    /// The result of `collectReachableNodeIndices`.
+    nodes: ?[]const u32 = null,
+};
+
 fn resyncModuleGraphMetadata(
     self: anytype,
     module: *Module,
     arena_alloc: std.mem.Allocator,
-    parsed_as_module: ?bool,
+    known: KnownOfTree,
 ) !void {
     const ast = if (module.ast) |*actual| actual else return;
     const previous_import_records = module.import_records;
     const previous_import_bindings = module.import_bindings;
 
-    const reachable = try ast_walk.collectReachableNodeIndices(self.allocator, ast);
-    defer self.allocator.free(reachable);
+    const own: []const u32 = if (known.nodes == null or std.debug.runtime_safety) try ast_walk.collectReachableNodeIndices(self.allocator, ast) else &.{};
+    defer self.allocator.free(own);
+    const reachable = known.nodes orelse own;
+    if (std.debug.runtime_safety) std.debug.assert(std.mem.eql(u32, reachable, own));
     var scan_result: import_scanner.ScanResult = undefined;
     {
         var import_scan_scope = profile.begin(.graph_resync_import_scan);
         defer import_scan_scope.end();
 
         scan_result = try import_scanner.extractImportsAmong(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines, reachable);
-        if (parsed_as_module) |is_module| scan_result.has_esm_syntax = is_module;
+        if (known.is_module) |is_module| scan_result.has_esm_syntax = is_module;
         module.import_records = try mergeImportRecords(arena_alloc, previous_import_records, scan_result.records);
         // specifier dupe — arena 로 owned 화 (#raw-require UAF 회피).
         for (module.import_records) |*r| {
@@ -27850,7 +27880,7 @@ fn resyncModuleGraphMetadata(
     // A compiler-owned import added after parsing does not change the source
     // CJS realm, even after all original writes/calls have been lowered away.
     // Top-level await proves the ESM realm too, and lowering moves it out of sight.
-    const has_refreshed_esm = parsed_as_module orelse (module.exports_kind != .commonjs and
+    const has_refreshed_esm = known.is_module orelse (module.exports_kind != .commonjs and
         (scan_result.has_esm_syntax or module.self_uses_top_level_await or module.tla_iife_stmt != null));
 
     const refreshed_scan_result = import_scanner.ScanResult{
@@ -27982,7 +28012,7 @@ pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std
     } else {
         purity.markUserPureCalls(ast, self.pure);
     }
-    try resyncModuleGraphMetadata(self, module, arena_alloc, ast.is_es_module);
+    try resyncModuleGraphMetadata(self, module, arena_alloc, .{ .is_module = ast.is_es_module });
     try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(module, arena_alloc);
     module.prebuilt_stmt_info = if (ast.nodes.items.len > 0) try stmt_info_mod.buildFromSemantic(
         arena_alloc,

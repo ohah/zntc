@@ -6308,9 +6308,14 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
         NodeIndex.none
     else
         @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(self.ast.nodes.items.len - 1))));
-    var live = try ast_walk.reachableSet(self.allocator, self.ast, output_root);
-    defer live.deinit(self.allocator);
-    try resolveReachableScopeOwners(self, &live);
+    var own: ast_walk.NodeMap(void) = .empty;
+    defer own.deinit(self.allocator);
+    if (self.output_program) |program|
+        program.* = try reference_walk.collectProgram(self.allocator, self.ast, output_root)
+    else
+        own = try ast_walk.reachableSet(self.allocator, self.ast, output_root);
+    const live = if (self.output_program) |program| &program.reachable else &own;
+    try resolveReachableScopeOwners(self, live);
     // Scope-owner remaps are semantic edits even when no binding/reference was
     // synthesized. Arrow-to-function and copied body scopes need a final map.
     if (self.semantic_editor == null and (self.scope_owner_remaps.count() > 0 or self.node_scope_provenance_changed)) {
@@ -6371,9 +6376,9 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     // nodes cannot keep stale scope ownership or inflate symbol use counts.
     if (self.ast.transformed_root) |root| {
         if (!root.isNone()) {
-            if (!validateDeferredGeneratedTempHandoffs(self, editor, &live))
+            if (!validateDeferredGeneratedTempHandoffs(self, editor, live))
                 std.debug.panic("semantic edit finished with unresolved deferred generated temp handoffs", .{});
-            try retireErasedImportBindings(self, editor, &live);
+            try retireErasedImportBindings(self, editor, live);
             var gone: std.ArrayList(NodeIndex) = .empty;
             defer gone.deinit(self.allocator);
             for (editor.references.items) |ref| {
@@ -6388,13 +6393,13 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
             var uses = editor.node_scope_provenance.keyIterator();
             while (uses.next()) |node| if (!live.contains(@backingInt(node.*))) try stale_uses.append(self.allocator, node.*);
             for (stale_uses.items) |node| _ = editor.node_scope_provenance.remove(node);
-            try elideUnreachableEmptyGeneratedScopes(self, editor, &live);
-            @import("../erased_const_enum_handoff.zig").detachErasedUses(self, editor, &live) catch |err| return editError(err);
-            @import("../erased_const_enum_handoff.zig").retireDeclarations(self, editor, &live) catch |err| return editError(err);
-            @import("../drop_statement_retirement.zig").consume(self, editor, &live) catch |err| return editError(err);
-            @import("../erased_const_enum_handoff.zig").apply(self, editor, &live) catch |err| return editError(err);
-            try detachErasedConstEnumExternalReads(self, editor, &live, root);
-            try reanchorDetachedDeclarations(self, editor, &live);
+            try elideUnreachableEmptyGeneratedScopes(self, editor, live);
+            @import("../erased_const_enum_handoff.zig").detachErasedUses(self, editor, live) catch |err| return editError(err);
+            @import("../erased_const_enum_handoff.zig").retireDeclarations(self, editor, live) catch |err| return editError(err);
+            @import("../drop_statement_retirement.zig").consume(self, editor, live) catch |err| return editError(err);
+            @import("../erased_const_enum_handoff.zig").apply(self, editor, live) catch |err| return editError(err);
+            try detachErasedConstEnumExternalReads(self, editor, live, root);
+            try reanchorDetachedDeclarations(self, editor, live);
         }
     }
     const result = editor.finishTrusted() catch |err| return editError(err);

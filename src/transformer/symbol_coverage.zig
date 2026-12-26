@@ -1787,6 +1787,15 @@ fn collectScopeOwnerNodes(allocator: std.mem.Allocator, ast: *const Ast, scope_o
     return owners;
 }
 
+/// Without any the output has no expression whose scope could be wrong.
+fn hasProvenanceUse(ast: *const Ast, provenance: *const @import("../semantic/node_scope_provenance.zig").Map, live: *const std.DynamicBitSetUnmanaged) bool {
+    if (live.bit_length != ast.nodes.items.len) return true;
+    var nodes = provenance.keyIterator();
+    while (nodes.next()) |node| if (!node.isNone() and @backingInt(node.*) < live.bit_length and live.isSet(@backingInt(node.*))) return true;
+    for (ast.nodes.items, 0..) |node, raw| if (node.tag == .import_expression and live.isSet(raw)) return true;
+    return false;
+}
+
 /// Validate expression-use provenance against real AST lexical owners. This
 /// shares the same parameter/body and computed-key boundary rules as the exact
 /// reference audit; expressions never become scope owners to satisfy it.
@@ -1796,7 +1805,9 @@ pub fn validateNodeScopeProvenance(
     root: NodeIndex,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     provenance: *const @import("../semantic/node_scope_provenance.zig").Map,
+    known_reachable: ?*const std.DynamicBitSetUnmanaged,
 ) std.mem.Allocator.Error!bool {
+    if (known_reachable) |live| if (!hasProvenanceUse(ast, provenance, live)) return true;
     var parents: Parents = .empty;
     defer parents.deinit(allocator);
     try parents.ensureNodes(allocator, ast.nodes.items.len);
@@ -4924,7 +4935,7 @@ pub fn checkOutputNormalFormQuiet(
     });
     defer if (lowered_proof) |*proof| proof.deinit(allocator);
     const valid = runtime_valid and frame_index.valid and lowered_proof != null and try @import("../semantic/source_owned_retirement.zig").validateWithIndex(allocator, ast, retirements, &reachable, symbols, symbol_ids, scopes, scope_maps, scope_owner_map, references, helper_scope_map, retirement_roots, &frame_index) and
-        try validateNodeScopeProvenance(allocator, ast, root, scope_owner_map, retirement_roots.node_scope_provenance) and
+        try validateNodeScopeProvenance(allocator, ast, root, scope_owner_map, retirement_roots.node_scope_provenance, &reachable.unmanaged) and
         @import("../semantic/source_external_origin.zig").validate(ast, parser_node_count, symbol_ids, scopes, unresolved_nodes, retirement_roots.node_scope_provenance, &frame_index);
     var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null);
     errdefer strict.deinit(allocator);

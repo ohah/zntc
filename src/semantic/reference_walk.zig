@@ -47,6 +47,111 @@ pub fn collectHeritageEvaluationReferences(allocator: std.mem.Allocator, ast: *c
     return collectReferences(allocator, ast, root, .heritage_evaluation);
 }
 
+/// What a program contains, found in one walk.
+pub const Program = struct {
+    root: NodeIndex = .none,
+    /// Every node, in the order of `ast_walk.collectReachableNodeIndicesFrom`.
+    nodes: []const u32 = &.{},
+    reachable: ast_walk.NodeMap(void) = .empty,
+    /// The nodes that can use a name: those of `collectIdentifierReferences`, and the tags of JSX,
+    /// which are still there when JSX stays as it is.
+    uses: ast_walk.NodeMap(void) = .empty,
+    /// The statement of each node (`statement_coordinates.collect`), when somebody has asked for it.
+    positions: ?[]const ?@import("statement_coordinates.zig").Context = null,
+
+    pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
+        allocator.free(self.nodes);
+        if (self.positions) |positions| allocator.free(positions);
+        self.reachable.deinit(allocator);
+        self.uses.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+/// The two walks differ in few edges, so one stack serves both. These bits of an entry say that the
+/// edge to it belongs to one of them only.
+const no_use: u32 = 1 << 31;
+const only_use: u32 = 1 << 30;
+
+pub fn collectProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) error{OutOfMemory}!Program {
+    const total = ast.nodes.items.len;
+    std.debug.assert(total < only_use);
+    var result: Program = .{ .root = root };
+    errdefer result.deinit(allocator);
+    try result.reachable.ensureNodes(allocator, total);
+    try result.uses.ensureNodes(allocator, total);
+    var nodes: std.ArrayList(u32) = .empty;
+    errdefer nodes.deinit(allocator);
+    var searched = try std.DynamicBitSetUnmanaged.initEmpty(allocator, total);
+    defer searched.deinit(allocator);
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    defer stack.deinit(allocator);
+    var children: std.ArrayList(NodeIndex) = .empty;
+    defer children.deinit(allocator);
+    try stack.append(allocator, root);
+
+    while (stack.pop()) |entry| {
+        if (entry.isNone()) continue;
+        const raw = @backingInt(entry) & ~(no_use | only_use);
+        if (raw >= total) continue;
+        const is_new = @backingInt(entry) & only_use == 0 and !(try result.reachable.getOrPut(allocator, raw)).found_existing;
+        const searches = @backingInt(entry) & no_use == 0 and !searched.isSet(raw);
+        if (!is_new and !searches) continue;
+        const node = ast.nodes.items[raw];
+        if (is_new) {
+            try nodes.append(allocator, raw);
+            if (node.tag == .jsx_identifier) try result.uses.put(allocator, raw, {});
+        }
+        if (searches) {
+            searched.set(raw);
+            if (isUse(node.tag)) try result.uses.put(allocator, raw, {});
+        }
+        const has_uses = searches and !endsSearch(ast, node);
+        if (!is_new and !has_uses) continue;
+        const edges: u32 = (if (has_uses) 0 else no_use) | (if (is_new) 0 else only_use);
+        if (!has_uses or hasOnlyUses(node.tag)) {
+            const first = stack.items.len;
+            try ast_walk.pushChildren(allocator, ast, node, &stack);
+            if (edges != 0) markEdges(stack.items[first..], edges);
+            continue;
+        }
+        const first = stack.items.len;
+        try appendExtraEdges(ast, node, &stack, allocator);
+        markEdges(stack.items[first..], only_use);
+        children.clearRetainingCapacity();
+        var it = ast_walk.children(ast, node);
+        while (it.next()) |child| {
+            if (child.isNone()) continue;
+            const unused: u32 = if (acceptChild(ast, node, it.cursor - 1, child)) 0 else no_use;
+            try children.append(allocator, @fromBackingInt(@backingInt(child) | edges | unused));
+        }
+        var i = children.items.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(allocator, children.items[i]);
+        }
+    }
+    result.nodes = try nodes.toOwnedSlice(allocator);
+    return result;
+}
+
+/// The result of an earlier walk, when it still holds for `root`. Whoever keeps one does not change
+/// the edges of the tree meanwhile, and builds with safety look if that is true.
+pub fn reuseProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, earlier: ?*const Program) error{OutOfMemory}!Program {
+    const program = earlier orelse return collectProgram(allocator, ast, root);
+    if (program.root != root or program.reachable.values.len != ast.nodes.items.len) return collectProgram(allocator, ast, root);
+    if (std.debug.runtime_safety) {
+        var current = try collectProgram(allocator, ast, root);
+        defer current.deinit(allocator);
+        std.debug.assert(std.mem.eql(u32, program.nodes, current.nodes) and program.uses.present.eql(current.uses.present));
+    }
+    return program.*;
+}
+
+fn markEdges(entries: []NodeIndex, bits: u32) void {
+    for (entries) |*entry| entry.* = @fromBackingInt(@backingInt(entry.*) | bits);
+}
+
 const Boundaries = enum { all, heritage_members, heritage_evaluation };
 
 fn collectReferences(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, boundaries: Boundaries) error{OutOfMemory}![]NodeIndex {
@@ -152,20 +257,8 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
             .function_declaration, .function_expression, .arrow_function_expression => continue,
             else => {},
         };
-        if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier) {
-            if (request.wants(ast, node)) try result.append(allocator, idx);
-            continue;
-        }
-        if (isTypeOnly(node.tag) or node.tag == .import_declaration or
-            node.tag == .import_specifier or node.tag == .export_all_declaration)
-        {
-            continue;
-        }
-        if (node.tag == .ts_module_declaration and node.data.binary.flags == 1) continue;
-        if (node.tag == .ts_enum_declaration) {
-            const extra = node.data.extra;
-            if (extra + 3 >= ast.extra_data.items.len or ast.extra_data.items[extra + 3] != 0) continue;
-        }
+        if (isUse(node.tag) and request.wants(ast, node)) try result.append(allocator, idx);
+        if (endsSearch(ast, node)) continue;
 
         const has_statements = node.tag == .program or node.tag == .block_statement;
         if (request.ways) |ways| if (has_statements) {
@@ -199,6 +292,20 @@ fn collectUnvisited(allocator: std.mem.Allocator, ast: *const Ast, root: NodeInd
         }
     }
     return result.toOwnedSlice(allocator);
+}
+
+fn isUse(tag: Node.Tag) bool {
+    return tag == .identifier_reference or tag == .assignment_target_identifier;
+}
+
+/// Nothing below `node` uses a name at run time.
+fn endsSearch(ast: *const Ast, node: Node) bool {
+    return switch (node.tag) {
+        .identifier_reference, .assignment_target_identifier, .import_declaration, .import_specifier, .export_all_declaration => true,
+        .ts_module_declaration => node.data.binary.flags == 1,
+        .ts_enum_declaration => node.data.extra + 3 >= ast.extra_data.items.len or ast.extra_data.items[node.data.extra + 3] != 0,
+        else => isTypeOnly(node.tag),
+    };
 }
 
 pub fn isTypeOnly(tag: Node.Tag) bool {
@@ -361,6 +468,9 @@ test "#4819 reference walk: allocation failures propagate without leaks" {
             const refs = try collectIdentifierReferences(allocator, ast, subtree);
             defer allocator.free(refs);
             try std.testing.expectEqual(@as(usize, 3), refs.len);
+            var program = try collectProgram(allocator, ast, subtree);
+            defer program.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 3), program.uses.count());
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ &parser.ast, root });
@@ -381,6 +491,7 @@ fn expectNamesWithMode(source: []const u8, expected: []const []const u8, flow: b
     const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@intCast(@as(u32, @intCast(ast.nodes.items.len - 1)))));
     const refs = try collectIdentifierReferences(std.testing.allocator, ast, root);
     defer std.testing.allocator.free(refs);
+    try expectOneWalkFindsTheSame(ast, root, refs);
     try std.testing.expectEqual(expected.len, refs.len);
     var found = try std.testing.allocator.alloc(bool, expected.len);
     defer std.testing.allocator.free(found);
@@ -400,6 +511,24 @@ fn expectNamesWithMode(source: []const u8, expected: []const []const u8, flow: b
             return error.UnexpectedReference;
         }
     }
+}
+
+fn expectOneWalkFindsTheSame(ast: *const Ast, root: NodeIndex, refs: []const NodeIndex) !void {
+    const allocator = std.testing.allocator;
+    var program = try collectProgram(allocator, ast, root);
+    defer program.deinit(allocator);
+    const nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
+    defer allocator.free(nodes);
+    try std.testing.expectEqualSlices(u32, nodes, program.nodes);
+    try std.testing.expectEqual(nodes.len, program.reachable.count());
+    for (nodes) |raw| try std.testing.expect(program.reachable.contains(raw));
+    var tags: usize = 0;
+    for (nodes) |raw| if (ast.nodes.items[raw].tag == .jsx_identifier) {
+        try std.testing.expect(program.uses.contains(raw));
+        tags += 1;
+    };
+    for (refs) |node| try std.testing.expect(program.uses.contains(@backingInt(node)));
+    try std.testing.expectEqual(refs.len + tags, program.uses.count());
 }
 
 fn expectNames(source: []const u8, expected: []const []const u8) !void {

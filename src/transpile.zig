@@ -5317,12 +5317,14 @@ fn transpileConfigured(
     }
     if (options.keep_names or has_compiler_class_name_alias)
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__name", options.minify_whitespace);
+    var output_program: reference_walk.Program = .{};
     if (analyzer_storage) |*analyzer| {
         // The transformer took the analyzer's map header by value and kept
         // adding classes to it; a put that grows the map frees the backing the
         // analyzer's copy still points at. Hand the live map back instead of
         // copying the stale header over it (#5757).
         analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
+        if (options.minify_syntax) transformer.output_program = &output_program;
         if (transformer.finishSemanticEdit() catch return error.TransformError) |edited| {
             analyzer.applyEdit(edited);
             transformer.symbols = analyzer.symbols.items;
@@ -5477,8 +5479,8 @@ fn transpileConfigured(
             else => break :minify_transaction,
         };
         var source_functions: std.ArrayList(KnownFunction) = .empty;
-        const source_nodes = try @import("parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, transformer.ast, root);
-        for (source_nodes) |raw| {
+        const source_program = try reference_walk.reuseProgram(arena_alloc, transformer.ast, root, transformer.output_program);
+        for (source_program.nodes) |raw| {
             const node = transformer.ast.nodes.items[raw];
             const slot: u32 = switch (node.tag) {
                 .function_declaration, .function_expression => @import("parser/ast.zig").FunctionExtra.params,
@@ -5509,7 +5511,7 @@ fn transpileConfigured(
         };
         var candidate_origins = try transformer.reference_origin_map.clone(arena_alloc);
         var candidate_class_self = try transformer.class_self_symbol_map.clone(arena_alloc);
-        var journal = minify_mod.SemanticJournal.init(arena_alloc, analyzer.references.items, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &analyzer.scope_owner_map, .expressions = &analyzer.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = analyzer.symbols.items, .scopes = analyzer.scopes.items, .source_scope_count = analyzer.scope_history.source_scopes.len, .source_epoch = @intCast(analyzer.scope_history.events.len), .scope_maps = analyzer.scope_maps.items }) catch |err| switch (err) {
+        var journal = minify_mod.SemanticJournal.init(arena_alloc, analyzer.references.items, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &analyzer.scope_owner_map, .expressions = &analyzer.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = analyzer.symbols.items, .scopes = analyzer.scopes.items, .source_scope_count = analyzer.scope_history.source_scopes.len, .source_epoch = @intCast(analyzer.scope_history.events.len), .scope_maps = analyzer.scope_maps.items, .program = &source_program }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.TransformError,
         };
@@ -5522,6 +5524,7 @@ fn transpileConfigured(
             // publish together below.
             .symbol_ids_mut = editor.symbol_ids.items,
             .semantic_journal = &journal,
+            .reachable = &source_program.reachable,
             .scopes = analyzer.scopes.items,
             .unresolved_globals = null,
             .references = analyzer.references.items,
@@ -5540,8 +5543,9 @@ fn transpileConfigured(
         minify_mod.mergeDeclsWithPolicy(transformer.ast, root, null, &.{}, arena_alloc, !snapshot.flags.decl_coalesce_disabled);
         // Reopen the same producer graph; minification reports exact source/
         // target edges instead of asking an analyzer to rediscover identities.
-        const live = try ast_walk.reachableSet(arena_alloc, transformer.ast, root);
-        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &live, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
+        const minified_program = try reference_walk.collectProgram(arena_alloc, transformer.ast, root);
+        const live = &minified_program.reachable;
+        const receipt = journal.applyReferenceAndOwnerEdits(&editor, root, &minified_program, &candidate_origins, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
@@ -5607,10 +5611,11 @@ fn transpileConfigured(
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
-        journal.retireDeadDeclarationAnchors(&editor, &live) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, live) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
+        editor.output_nodes = &live.present;
         analyzer.applyEdit(editor.finish() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
@@ -15914,7 +15919,7 @@ test "R1 standalone type import erasure externalizes the actual source value rea
             var frame_index = try @import("semantic/scope_frame_history.zig").validateAndIndex(allocator, t.ast, sem.scopes.items, &sem.scope_owner_map, &sem.scope_history, null);
             defer frame_index.deinit(allocator);
             return frame_index.valid and try @import("semantic/source_owned_retirement.zig").validate(allocator, t.ast, &sem.source_owned_retirements, &live, sem.symbols.items, sem.symbol_ids.items, sem.scopes.items, sem.scope_maps.items, &sem.scope_owner_map, sem.references.items, &sem.helper_scope_map, .{ .node_scope_provenance = &sem.node_scope_provenance }) and
-                try @import("transformer/symbol_coverage.zig").validateNodeScopeProvenance(allocator, t.ast, root, &sem.scope_owner_map, &sem.node_scope_provenance) and
+                try @import("transformer/symbol_coverage.zig").validateNodeScopeProvenance(allocator, t.ast, root, &sem.scope_owner_map, &sem.node_scope_provenance, null) and
                 @import("semantic/source_external_origin.zig").validate(t.ast, t.parser_node_count, sem.symbol_ids.items, sem.scopes.items, &sem.unresolved_reference_nodes, &sem.node_scope_provenance, &frame_index);
         }
     };
@@ -16240,7 +16245,7 @@ test "static capture alias retirement consumes actual producer journal and prese
     minify.minify(t.ast, .{ .symbols = editor.symbols.items, .symbol_ids = editor.symbol_ids.items, .symbol_ids_mut = editor.symbol_ids.items, .semantic_journal = &journal, .scopes = editor.scopes.items, .references = editor.references.items, .unresolved_globals = null, .allow_top_level_inline = true, .preserve_inferred_names = false }, a, root);
     var origins = t.reference_origin_map;
     var class_self = analyzer.class_self_symbol_map;
-    const kept = try ast_walk.reachableSet(a, t.ast, root);
+    const kept = try reference_walk.collectProgram(a, t.ast, root);
     const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &kept, &origins, &class_self);
     const before_rows = try a.dupe(SemanticReference, editor.references.items);
     const before_ids = try a.dupe(?u32, editor.symbol_ids.items);
@@ -16386,7 +16391,7 @@ test "function name elision scope boundary rejects overstatement with journal hi
     minify.minify(t.ast, .{ .symbols = editor.symbols.items, .symbol_ids = editor.symbol_ids.items, .symbol_ids_mut = editor.symbol_ids.items, .semantic_journal = &journal, .scopes = editor.scopes.items, .references = editor.references.items, .unresolved_globals = null, .allow_top_level_inline = true, .preserve_inferred_names = false }, a, root);
     var origins = t.reference_origin_map;
     var class_self = analyzer.class_self_symbol_map;
-    const kept = try ast_walk.reachableSet(a, t.ast, root);
+    const kept = try reference_walk.collectProgram(a, t.ast, root);
     const receipt = try journal.applyReferenceAndOwnerEdits(&editor, root, &kept, &origins, &class_self);
     try std.testing.expectEqual(captures.len, receipt.function_name_elisions.len);
     std.debug.print("NAME_ELISION source_count={d} actual_events={d} selected_clone_owner={d} nameSID={d} N={d} P={d} G={d} outer={d}\n", .{ captures.len, receipt.function_name_elisions.len, @backingInt(original.witness.event.owner), sid, @backingInt(original.witness.name_scope), @backingInt(original.witness.parameter_scope), @backingInt(original.witness.body_scope), @backingInt(original.witness.outer_scope) });

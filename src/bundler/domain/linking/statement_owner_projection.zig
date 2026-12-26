@@ -215,6 +215,16 @@ pub fn project(
 ) !?[]SemanticReference {
     const contexts = collect(allocator, ast, root) catch return null;
     defer allocator.free(contexts);
+    return projectAt(allocator, ast, contexts, semantic);
+}
+
+/// `contexts` is the result of `collect` for the root of this tree.
+pub fn projectAt(
+    allocator: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    contexts: []const ?Context,
+    semantic: anytype,
+) !?[]SemanticReference {
     const updated = try allocator.dupe(SemanticReference, semantic.references);
     var updated_transferred = false;
     defer if (!updated_transferred) allocator.free(updated);

@@ -13,21 +13,31 @@ const InlineBinding = @import("../../semantic/inlined_binding_retirement.zig");
 const statement_coordinates = @import("../../semantic/statement_coordinates.zig");
 const ast_walk = @import("../../parser/ast_walk.zig");
 
-/// The nodes of the program that can use a name. `collectIdentifierReferences` leaves out the tags
-/// of JSX, which are still there when JSX stays as it is.
-fn collectUses(allocator: std.mem.Allocator, ast: *const ast_mod.Ast, root: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_walk.NodeMap(void) {
-    var uses: ast_walk.NodeMap(void) = .empty;
-    errdefer uses.deinit(allocator);
-    try uses.ensureNodes(allocator, ast.nodes.items.len);
-    const nodes = try reference_walk.collectIdentifierReferences(allocator, ast, root);
-    defer allocator.free(nodes);
-    for (nodes) |node| try uses.put(allocator, @backingInt(node), {});
-    if (!ast.has_jsx) return uses;
-    const reachable = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
-    defer allocator.free(reachable);
-    for (reachable) |raw| if (ast.nodes.items[raw].tag == .jsx_identifier) try uses.put(allocator, raw, {});
-    return uses;
-}
+/// The reference that each node holds at the moment.
+const LiveReferences = struct {
+    /// `origin` is the row in `source_references` that it goes back to.
+    const Row = struct { reference: Reference, origin: u32 };
+    index: ast_walk.NodeMap(u32) = .empty,
+    rows: std.ArrayList(Row) = .empty,
+
+    fn deinit(self: *LiveReferences, allocator: std.mem.Allocator) void {
+        self.index.deinit(allocator);
+        self.rows.deinit(allocator);
+    }
+
+    fn row(self: *const LiveReferences, node: u32) ?*Row {
+        return &self.rows.items[self.index.get(node) orelse return null];
+    }
+
+    fn get(self: *const LiveReferences, node: u32) ?Reference {
+        return if (self.row(node)) |found| found.reference else null;
+    }
+
+    fn put(self: *LiveReferences, allocator: std.mem.Allocator, node: u32, reference: Reference, origin: u32) std.mem.Allocator.Error!void {
+        try self.rows.append(allocator, .{ .reference = reference, .origin = origin });
+        try self.index.put(allocator, node, @intCast(self.rows.items.len - 1));
+    }
+};
 
 pub const SemanticJournal = struct {
     pub const Error = std.mem.Allocator.Error || error{ InvalidReferenceIdentity, ScopeOwnerConflict };
@@ -49,6 +59,8 @@ pub const SemanticJournal = struct {
         scope_maps: []const std.StringHashMapUnmanaged(usize),
         source_epoch: u32 = 0,
         source_scope_count: ?usize = null,
+        /// What `root` contains, when the caller knows it already.
+        program: ?*const reference_walk.Program = null,
     };
     pub const Event = struct {
         source: u32,
@@ -70,7 +82,8 @@ pub const SemanticJournal = struct {
         owners: []const DiscardedOwner,
         catches: []const DiscardedCatch,
     };
-    declarations: std.AutoHashMapUnmanaged(u32, Reference) = .empty,
+    /// The row in `source_references` that declares a node.
+    declarations: ast_walk.NodeMap(u32) = .empty,
     discarded_branches: std.ArrayList(DiscardedBranch) = .empty,
     allocator: std.mem.Allocator,
     domain: *const ast_mod.Ast,
@@ -78,12 +91,11 @@ pub const SemanticJournal = struct {
     inactive_bindings: std.ArrayList(RetirementReceipt.InactiveBindingAnchor) = .empty,
     identity_baseline: std.ArrayList(Reference) = .empty,
     reference_steps: std.ArrayList(RetirementReceipt.ReferenceStep) = .empty,
-    read_origins: std.AutoHashMapUnmanaged(u32, Reference) = .empty,
     source_expressions: NodeProvenance.Map = .empty,
     baseline_edges: std.ArrayList(BaselineEdge) = .empty,
     events: std.ArrayList(Event) = .empty,
     function_name_elisions: std.ArrayList(@import("../../semantic/function_name_retirement.zig").Elision) = .empty,
-    references: std.AutoHashMapUnmanaged(u32, Reference) = .empty,
+    references: LiveReferences = .{},
     targets: std.AutoHashMapUnmanaged(u32, void) = .empty,
     inlined_bindings: std.ArrayList(InlineBinding.Event) = .empty,
     baseline_scopes: []const Scope = &.{},
@@ -101,17 +113,24 @@ pub const SemanticJournal = struct {
         var self: SemanticJournal = .{ .allocator = allocator, .domain = maps.domain };
         errdefer self.deinit();
         self.source_references = try allocator.dupe(Reference, references);
-        for (references) |row| if (row.flags.declare and !row.declaration_node_index.isNone()) {
+        try self.declarations.ensureNodes(allocator, maps.domain.nodes.items.len);
+        for (references, 0..) |row, i| if (row.flags.declare and !row.declaration_node_index.isNone()) {
             const entry = try self.declarations.getOrPut(allocator, @backingInt(row.declaration_node_index));
             if (entry.found_existing) return error.InvalidReferenceIdentity;
-            entry.value_ptr.* = row;
+            entry.value_ptr.* = @intCast(i);
         };
         self.source_expressions = try maps.expressions.clone(allocator);
-        var runtime = try collectUses(allocator, maps.domain, maps.root);
-        defer runtime.deinit(allocator);
-        try self.references.ensureTotalCapacity(allocator, @intCast(runtime.count()));
-        try self.read_origins.ensureTotalCapacity(allocator, @intCast(runtime.count()));
-        for (references) |reference| {
+        var own: reference_walk.Program = .{};
+        defer own.deinit(allocator);
+        const program = maps.program orelse known: {
+            own = try reference_walk.collectProgram(allocator, maps.domain, maps.root);
+            break :known &own;
+        };
+        const runtime = &program.uses;
+        try self.references.index.ensureNodes(allocator, maps.domain.nodes.items.len);
+        try self.references.rows.ensureTotalCapacity(allocator, runtime.count());
+        try self.identity_baseline.ensureTotalCapacity(allocator, runtime.count());
+        for (references, 0..) |reference, i| {
             if (reference.flags.declare or reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);
             if (raw >= maps.domain.nodes.items.len or raw >= maps.symbol_ids.len) return error.InvalidReferenceIdentity;
@@ -125,22 +144,12 @@ pub const SemanticJournal = struct {
                 });
                 continue;
             }
-            const entry = try self.references.getOrPut(allocator, raw);
-            if (entry.found_existing) return error.InvalidReferenceIdentity;
-            entry.value_ptr.* = reference;
+            if (self.references.index.contains(raw)) return error.InvalidReferenceIdentity;
+            try self.references.put(allocator, raw, reference, @intCast(i));
             try self.identity_baseline.append(allocator, reference);
-            try self.read_origins.put(allocator, raw, reference);
         }
         // Only source declaration-shaped anchors already detached before minify.
         // This is a snapshot, not permission to sweep unrelated inactive IDs.
-        const full_nodes = try @import("../../parser/ast_walk.zig").collectReachableNodeIndicesFrom(allocator, maps.domain, maps.root);
-        defer allocator.free(full_nodes);
-        var full_live = try std.DynamicBitSet.initEmpty(allocator, maps.domain.nodes.items.len);
-        defer full_live.deinit();
-        for (full_nodes) |raw| {
-            if (raw >= maps.domain.nodes.items.len) return error.InvalidReferenceIdentity;
-            full_live.set(raw);
-        }
         var row_nodes = try std.DynamicBitSet.initEmpty(allocator, maps.domain.nodes.items.len);
         defer row_nodes.deinit();
         for (references) |row| {
@@ -148,7 +157,7 @@ pub const SemanticJournal = struct {
             if (!row.declaration_node_index.isNone() and @backingInt(row.declaration_node_index) < maps.domain.nodes.items.len) row_nodes.set(@backingInt(row.declaration_node_index));
         }
         for (maps.domain.nodes.items, 0..) |node, raw| {
-            if (full_live.isSet(raw) or raw >= maps.symbol_ids.len) continue;
+            if (program.reachable.contains(@intCast(raw)) or raw >= maps.symbol_ids.len) continue;
             const sid = maps.symbol_ids[raw] orelse continue;
             if (sid >= maps.symbols.len) continue;
             const symbol = maps.symbols[sid];
@@ -183,7 +192,6 @@ pub const SemanticJournal = struct {
         self.inactive_bindings.deinit(self.allocator);
         self.identity_baseline.deinit(self.allocator);
         self.reference_steps.deinit(self.allocator);
-        self.read_origins.deinit(self.allocator);
         self.inlined_bindings.deinit(self.allocator);
         self.events.deinit(self.allocator);
         self.function_name_elisions.deinit(self.allocator);
@@ -250,7 +258,7 @@ pub const SemanticJournal = struct {
         const source_statement = ast.nodes.items[statement];
         if (source_statement.tag != .variable_declaration or ast.nodes.items[declarator].tag != .variable_declarator or ast.nodes.items[binding].tag != .binding_identifier or !ast.hasExtra(source_statement.data.extra, 2)) return error.InvalidReferenceIdentity;
         try self.inlined_bindings.append(self.allocator, .{
-            .read_origin = self.read_origins.get(read) orelse return error.InvalidReferenceIdentity,
+            .read_origin = self.originOf(read) orelse return error.InvalidReferenceIdentity,
             .read_step_count = self.reference_steps.items.len,
             .domain = ast,
             .symbol_id = @fromBackingInt(sid),
@@ -313,11 +321,11 @@ pub const SemanticJournal = struct {
                 }
                 reference.node_index = @fromBackingInt(target);
                 next = reference;
-            } else if (self.references.contains(source)) return error.InvalidReferenceIdentity;
+            } else if (source_reference != null) return error.InvalidReferenceIdentity;
         }
-        const read_origin = if (source_reference != null) self.read_origins.get(source) orelse return error.InvalidReferenceIdentity else null;
+        const origin = if (source_reference != null) self.references.row(source).?.origin else 0;
+        const read_origin = if (source_reference != null) self.source_references[origin] else null;
         try self.reference_steps.append(self.allocator, .{ .kind = .copy, .source = @fromBackingInt(source), .target = @fromBackingInt(target), .source_reference = source_reference, .target_reference = self.references.get(target), .result_reference = next, .read_origin = read_origin });
-        if (next != null) try self.read_origins.put(self.allocator, target, read_origin.?) else _ = self.read_origins.remove(target);
         const source_owner = self.owners.get(source);
         const target_owner = self.owners.get(target);
         if (target_owner != null and target_owner != source_owner) return error.ScopeOwnerConflict;
@@ -328,7 +336,11 @@ pub const SemanticJournal = struct {
         if (source_expression) |entry| try self.expressions.put(self.allocator, @fromBackingInt(target), entry) else _ = self.expressions.remove(@fromBackingInt(target));
         if (source_class_self) |id| try self.class_self.put(self.allocator, target, id) else _ = self.class_self.remove(target);
         try self.targets.put(self.allocator, target, {});
-        if (next) |reference| try self.references.put(self.allocator, target, reference) else _ = self.references.remove(target);
+        if (next) |reference| try self.references.put(self.allocator, target, reference, origin) else _ = self.references.index.remove(target);
+    }
+
+    fn originOf(self: *const SemanticJournal, node: u32) ?Reference {
+        return if (self.references.row(node)) |found| self.source_references[found.origin] else null;
     }
 
     /// Consume the actual selected read when a compound wrap emits no copy.
@@ -342,11 +354,10 @@ pub const SemanticJournal = struct {
     fn recordReadConsumptionFallible(self: *SemanticJournal, ast: *const ast_mod.Ast, read: u32, ids: []const ?u32) Error!void {
         if (ast != self.domain or read >= ids.len or read >= ast.nodes.items.len) return error.InvalidReferenceIdentity;
         const before = self.references.get(read) orelse return error.InvalidReferenceIdentity;
-        const origin = self.read_origins.get(read) orelse return error.InvalidReferenceIdentity;
+        const origin = self.originOf(read).?;
         if (ids[read] != @as(?u32, @backingInt(before.symbol_id)) or ast.nodes.items[read].tag != .identifier_reference or !before.flags.read or before.flags.write or before.flags.declare) return error.InvalidReferenceIdentity;
         try self.reference_steps.append(self.allocator, .{ .kind = .consume, .source = @fromBackingInt(read), .target = @fromBackingInt(read), .source_reference = before, .target_reference = before, .result_reference = null, .read_origin = origin });
-        _ = self.references.remove(read);
-        _ = self.read_origins.remove(read);
+        _ = self.references.index.remove(read);
     }
 
     /// A parameterless, synchronous, non-dynamic arrow with no own binding
@@ -370,8 +381,9 @@ pub const SemanticJournal = struct {
             self.scope_maps[scope].count() != 0 or
             frame.is_strict != self.scopes.items[frame.parent.toIndex()].is_strict) return false;
         for (self.symbols) |symbol| if (symbol.scope_id.toIndex() == scope) return false;
-        var references = self.references.valueIterator();
-        while (references.next()) |reference| {
+        var references = self.references.index.iterator();
+        while (references.next()) |entry| {
+            const reference = &self.references.rows.items[entry.value_ptr.*].reference;
             if (reference.scope_id.toIndex() != scope) continue;
             if (@backingInt(reference.symbol_id) >= self.symbols.len) return false;
             const binding_scope = self.symbols[@backingInt(reference.symbol_id)].scope_id;
@@ -396,18 +408,18 @@ pub const SemanticJournal = struct {
         for (self.scopes.items) |*child| if (child.parent.toIndex() == scope) {
             child.parent = frame.parent;
         };
-        references = self.references.valueIterator();
-        while (references.next()) |reference| if (reference.scope_id.toIndex() == scope) {
+        references = self.references.index.iterator();
+        while (references.next()) |entry| {
+            const row = &self.references.rows.items[entry.value_ptr.*];
+            const reference = &row.reference;
+            if (reference.scope_id.toIndex() != scope) continue;
             const before = reference.*;
             reference.scope_id = frame.parent;
-            self.reference_steps.append(self.allocator, .{ .kind = .empty_arrow_elide, .source = before.node_index, .target = before.node_index, .source_reference = before, .target_reference = before, .result_reference = reference.*, .read_origin = self.read_origins.get(@backingInt(before.node_index)) orelse {
-                self.failure = error.InvalidReferenceIdentity;
-                return false;
-            }, .scope = @fromBackingInt(scope), .parent = frame.parent }) catch |err| {
+            self.reference_steps.append(self.allocator, .{ .kind = .empty_arrow_elide, .source = before.node_index, .target = before.node_index, .source_reference = before, .target_reference = before, .result_reference = reference.*, .read_origin = self.source_references[row.origin], .scope = @fromBackingInt(scope), .parent = frame.parent }) catch |err| {
                 self.failure = err;
                 return false;
             };
-        };
+        }
         var expressions = self.expressions.valueIterator();
         while (expressions.next()) |entry| if (entry.scope.toIndex() == scope) {
             entry.scope = frame.parent;
@@ -450,7 +462,7 @@ pub const SemanticJournal = struct {
         errdefer catches.deinit(self.allocator);
         for (nodes) |raw| {
             if (self.owners.get(raw)) |scope| try owners.append(self.allocator, .{ .node = @fromBackingInt(raw), .scope = @fromBackingInt(scope) });
-            const declaration = self.declarations.get(raw) orelse continue;
+            const declaration = self.source_references[self.declarations.get(raw) orelse continue];
             const sid = @backingInt(declaration.symbol_id);
             if (sid >= self.symbols.len) return error.InvalidReferenceIdentity;
             const before = self.symbols[sid];
@@ -602,27 +614,27 @@ pub const SemanticJournal = struct {
     /// Drain into the caller's candidate editor. Original inputs remain owned
     /// by the caller. A failure must discard this candidate, never reanalyze it.
     pub fn apply(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !void {
-        var reachable = try ast_walk.reachableSet(self.allocator, editor.ast, root);
-        defer reachable.deinit(self.allocator);
-        const receipt = try self.applyReferenceAndOwnerEdits(editor, root, &reachable, origins, class_self);
+        var program = try reference_walk.collectProgram(self.allocator, editor.ast, root);
+        defer program.deinit(self.allocator);
+        const receipt = try self.applyReferenceAndOwnerEdits(editor, root, &program, origins, class_self);
         defer self.freeApplicationReceipt(receipt);
         try self.retireDiscardedGeneratedBranches(editor, root, receipt);
         try self.retireInlinedBindings(editor, root, receipt);
-        try self.retireDeadDeclarationAnchors(editor, &reachable);
+        try self.retireDeadDeclarationAnchors(editor, &program.reachable);
     }
 
     /// Phase 1 leaves every declaration row intact. A source-owned function
     /// consumer must run between this phase and generic declaration retirement.
-    /// `reachable` is what `root` contains after minification, also for the steps that follow.
-    pub fn applyReferenceAndOwnerEdits(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, reachable: *const ast_walk.NodeMap(void), origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !RetirementReceipt.ApplicationReceipt {
+    /// `program` is what `root` contains after minification, also for the steps that follow.
+    pub fn applyReferenceAndOwnerEdits(self: *const SemanticJournal, editor: *SemanticEditor, root: ast_mod.NodeIndex, program: *const reference_walk.Program, origins: ?*std.AutoHashMapUnmanaged(u32, u32), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !RetirementReceipt.ApplicationReceipt {
         if (self.failure) |err| return err;
         if (editor.ast != self.domain or editor.references.items.len != self.source_references.len) return error.InvalidReferenceIdentity;
         for (editor.references.items, self.source_references) |current, source| {
             if (!std.meta.eql(current, source)) return error.InvalidReferenceIdentity;
         }
         const ast = editor.ast;
-        var live = try collectUses(self.allocator, ast, root);
-        defer live.deinit(self.allocator);
+        const live = &program.uses;
+        const reachable = &program.reachable;
         var gone: std.ArrayList(ast_mod.NodeIndex) = .empty;
         defer gone.deinit(self.allocator);
         for (editor.references.items) |reference| {
@@ -673,8 +685,9 @@ pub const SemanticJournal = struct {
                 if (!reachable.contains(event.source)) _ = map.remove(event.source);
             } else if (event.source_class_self != null) return error.InvalidReferenceIdentity;
         }
-        const positions = try statement_coordinates.collect(self.allocator, ast, root);
-        defer self.allocator.free(positions);
+        const own_positions: []const ?statement_coordinates.Context = if (program.positions == null) try statement_coordinates.collect(self.allocator, ast, root) else &.{};
+        defer self.allocator.free(own_positions);
+        const positions = program.positions orelse own_positions;
         for (editor.references.items) |reference| {
             if (reference.flags.declare or reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);

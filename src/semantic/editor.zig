@@ -90,6 +90,8 @@ pub const SemanticEditor = struct {
     declaration_rows: @import("declaration_rows.zig").DeclarationRows = .{},
     symbol_ids: std.ArrayList(?u32) = .empty,
     scope_reparented: bool = false,
+    /// What the output contains, when the caller of `finish` knows it already.
+    output_nodes: ?*const std.DynamicBitSetUnmanaged = null,
     source_owned_retirements: @import("source_owned_retirement.zig").Map = .empty,
     scope_history: @import("scope_frame_history.zig").Recorder = .{},
 
@@ -189,7 +191,7 @@ pub const SemanticEditor = struct {
         const has_uses = self.node_scope_provenance.count() > 0 or for (self.ast.nodes.items) |node| {
             if (node.tag == .import_expression) break true;
         } else false;
-        if (has_uses and !try @import("../transformer/symbol_coverage.zig").validateNodeScopeProvenance(self.allocator, self.ast, provenance_root, &self.scope_owner_map, &self.node_scope_provenance)) return error.InvalidScope;
+        if (has_uses and !try @import("../transformer/symbol_coverage.zig").validateNodeScopeProvenance(self.allocator, self.ast, provenance_root, &self.scope_owner_map, &self.node_scope_provenance, self.output_nodes)) return error.InvalidScope;
         var uses = self.node_scope_provenance.iterator();
         while (uses.next()) |entry| {
             if (entry.key_ptr.isNone() or @backingInt(entry.key_ptr.*) >= self.ast.nodes.items.len) return error.InvalidNode;

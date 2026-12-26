@@ -89,6 +89,8 @@ pub const MinifyCtx = struct {
     /// codegen/mangler 의 rename 조회가 symbol_id 기준이라(둘 다 `transformer.symbol_ids` 를
     /// 읽음 = 단일 진실의 원천). null 이면 alias inline 자체를 skip (constant inline 무관).
     symbol_ids_mut: ?[]?u32 = null,
+    /// What the program contains before the first change, when the caller knows it already.
+    reachable: ?*const ast_walk.NodeMap(void) = null,
     /// Exact in-place producer events; caller must apply before publishing.
     semantic_journal: ?*SemanticJournal = null,
     scopes: []const scope_mod.Scope,
@@ -360,7 +362,8 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     while (i < max_fixpoint_iterations) : (i += 1) {
         const skip_ptr: ?*const std.DynamicBitSet = if (skip_for_binding) |*b| b else null;
         const protected_ptr: ?*const std.DynamicBitSet = if (protected_sequences) |*b| b else null;
-        const live_ptr: ?*LiveNodes = if (live_nodes) |*live| if (live.refresh(ast, root, scratch)) live else null else null;
+        const known = if (i == 0) ctx.reachable else null;
+        const live_ptr: ?*LiveNodes = if (live_nodes) |*live| if (live.refresh(ast, root, known, scratch)) live else null else null;
         if (!runOnce(ast, ctx, skip_ptr, live_ptr, protected_ptr, root, scratch)) break;
     }
 }
@@ -370,11 +373,15 @@ const LiveNodes = struct {
     set: std.DynamicBitSet,
     queue: std.ArrayList(NodeIndex) = .empty,
 
-    fn refresh(self: *LiveNodes, ast: *const Ast, root: NodeIndex, scratch: std.mem.Allocator) bool {
+    fn refresh(self: *LiveNodes, ast: *const Ast, root: NodeIndex, known: ?*const ast_walk.NodeMap(void), scratch: std.mem.Allocator) bool {
         if (self.set.capacity() < ast.nodes.items.len) {
             self.set.resize(ast.nodes.items.len, false) catch return false;
         }
         clearBitSet(&self.set);
+        if (known) |nodes| if (nodes.present.bit_length == self.set.capacity()) {
+            self.set.unmanaged.setUnion(nodes.present);
+            return true;
+        };
         markReachableNodes(ast, root, &self.set, &self.queue, scratch);
         return true;
     }
@@ -451,7 +458,7 @@ fn runOnce(
     }
     if (ctx.hasSemantic()) {
         // The reads in a branch that was dropped above must not count for what follows.
-        if (changed) if (live) |known| if (!known.refresh(ast, root, scratch)) return true;
+        if (changed) if (live) |known| if (!known.refresh(ast, root, null, scratch)) return true;
         // 순서 고정 (#1631): inlineSingleUse → inlineTopLevelPrimitiveConstants.
         // 뒤집으면 multi-use inline 이 ref_count 를 0 으로 떨궈 single-use declaration 이
         // 잔존 (e.g. `const kn="["; const out=\`<!--${kn}-->\`;` → `const e="["` 잔존).

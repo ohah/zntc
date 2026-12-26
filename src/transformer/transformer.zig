@@ -363,6 +363,8 @@ pub const Transformer = struct {
     erased_const_enum_declaration_sources: std.ArrayList(@import("erased_const_enum_handoff.zig").DeclarationSource) = .empty,
     /// Graph prepass can retain this provenance across a later semantic resync.
     record_explicit_global_references: bool = false,
+    /// Where the end of the transform leaves what the output contains, for a caller that asks for it.
+    output_program: ?*@import("../semantic/reference_walk.zig").Program = null,
     /// Bundler retention must not treat opaque define text as an exact graph
     /// replacement; its lexical references are intentionally not represented
     /// by AST nodes or SymbolIds.
