@@ -57,7 +57,7 @@ pub fn emit(a: std.mem.Allocator, output: *std.ArrayList(u8), holders: *Holders,
         const decoded = try @import("../../../../lexer/scanner.zig").Scanner.decodeIdentifierEscapesAlloc(arena, name.*);
         try names.reserved.put(arena, decoded, {});
     }
-    const selected = try names.makeUniqueName("__zntcWorkerBase");
+    const selected = try names.makeUniqueName(@import("../../symbol/namespace_holder_reservations.zig").worker_base_name);
     try holders.reserveDerived(selected);
     const loaded_by_node = options.format == .cjs or options.format == .umd;
     try output.appendSlice(a, try declare(arena, selected, loaded_by_node, options.minify_whitespace));

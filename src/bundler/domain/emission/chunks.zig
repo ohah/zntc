@@ -2528,6 +2528,12 @@ fn emitChunksWithoutFacades(
         iife_emit_opts.iife_split_factory = true;
     }
 
+    const HolderReservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations;
+    var program_names: ?HolderReservations.ProgramNames = if (linker) |l| (if (graph.native_async_module_members.count() == 0)
+        try .init(allocator, io, l)
+    else
+        null) else null;
+    defer if (program_names) |*names| names.deinit();
     for (sorted_indices) |ci| {
         const chunk = &chunk_graph.chunks.items[ci];
         // PR-3b-i: restrict_to_chunk 면 그 청크 하나만 emit(force — lazy seed skip 우회).
@@ -2802,9 +2808,9 @@ fn emitChunksWithoutFacades(
         //     의 자연명을 침범하지 않도록 skip 판정에 쓴다([0]).
         //   · used_locals: 이 청크에 실제 선언된 로컬명. has_global(전역명 고정)/lazy 는 이름을 못 바꾸니
         //     **먼저** 예약해, 비-global 로컬이 그 이름과 충돌하면 deconflict 되게 한다([1] 순서-의존).
-        var holder_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(allocator);
+        var holder_reservations: HolderReservations = .init(allocator);
         defer holder_reservations.deinit();
-        if (linker) |l| try holder_reservations.seed(l);
+        if (program_names) |*names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
         var natural_bindings: std.StringHashMapUnmanaged(void) = .empty;
         defer natural_bindings.deinit(allocator);
         var used_locals: std.StringHashMapUnmanaged(void) = .empty;
@@ -3656,7 +3662,8 @@ fn emitChunksWithoutFacades(
             try l.computeRenamesForModules(sorted_mods, occupied.items);
         }
 
-        if (linker) |l| try holder_reservations.seed(l);
+        // The names that this chunk has chosen by now.
+        if (program_names) |*names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
         for (occupied.items) |name| try holder_reservations.reserve(name);
 
         var browser_worker_base: ?[]const u8 = null;

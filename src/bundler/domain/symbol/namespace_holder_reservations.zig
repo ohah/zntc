@@ -1,6 +1,9 @@
 //! Emission-owned namespace holder allocation. Keys never borrow canonical names.
 const std = @import("std");
 const SpinLock = @import("../../../util/spin_lock.zig").SpinLock;
+const Module = @import("../graph/module.zig").Module;
+
+pub const worker_base_name = "__zntcWorkerBase";
 
 pub const NamespaceHolderReservations = struct {
     /// `selected` is an output name chosen by the linker, `input` any other name present
@@ -12,7 +15,7 @@ pub const NamespaceHolderReservations = struct {
     /// The folder that holds all entries. Holders are named after paths from here.
     root: []const u8 = "",
     mutex: SpinLock = .{},
-    /// Set by `seedCollisions`: names of another shape are not kept.
+    /// Set by `seedCollisions` and `seedChunk`: a name that nothing here can take is not kept.
     holders_only: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) NamespaceHolderReservations {
@@ -39,7 +42,7 @@ pub const NamespaceHolderReservations = struct {
     }
 
     fn reserveAs(self: *NamespaceHolderReservations, name: []const u8, role: NameRole) std.mem.Allocator.Error!void {
-        if (self.holders_only and !isHolderSpelling(name)) return;
+        if (self.holders_only and !canCollide(name)) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.names.getPtr(name)) |existing| {
@@ -70,7 +73,91 @@ pub const NamespaceHolderReservations = struct {
         try self.seedInputs(linker, .holder_names);
     }
 
+    /// `seedCollisions` for one of many outputs. `program` is the part that is the same for all.
+    pub fn seedChunk(self: *NamespaceHolderReservations, linker: anytype, program: *const ProgramNames) !void {
+        self.holders_only = true;
+        try self.seedSelected(linker);
+        for (program.names) |name| try self.reserve(name);
+    }
+
+    /// What a name in some output can collide with in the source of the whole program. Emission
+    /// does not change it, and a program has many files, so all outputs share one collection.
+    pub const ProgramNames = struct {
+        arena: std.heap.ArenaAllocator,
+        names: []const []const u8,
+
+        pub fn init(allocator: std.mem.Allocator, io: ?std.Io, linker: anytype) !ProgramNames {
+            var arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer arena.deinit();
+            const graph = linker.graph;
+            var modules: std.ArrayList(*Module) = .empty;
+            defer modules.deinit(allocator);
+            var it = graph.modulesIterator();
+            while (it.next()) |module| {
+                const mutable: *Module = @constCast(module);
+                // In the order of the modules, and not on the threads.
+                if (mutable.semantic) |*semantic| _ = semantic.captureOwnerToken();
+                try modules.append(allocator, mutable);
+            }
+            const work: Work = .{ .allocator = allocator, .modules = modules.items };
+            @import("../graph/module_workers.zig").forEach(io, graph.runtime.parallelism(graph.max_threads), modules.items.len, &work, Work.step);
+
+            var unique: std.StringHashMapUnmanaged(void) = .empty;
+            const a = arena.allocator();
+            var globals = linker.reserved_globals.keyIterator();
+            while (globals.next()) |name| if (canCollide(name.*)) try unique.put(a, try a.dupe(u8, name.*), {});
+            var scratch = std.heap.ArenaAllocator.init(allocator);
+            defer scratch.deinit();
+            for (modules.items) |module| {
+                for (try holderNames(module, scratch.allocator())) |name| try unique.put(a, try a.dupe(u8, name), {});
+                for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |name| {
+                    if (name) |value| if (canCollide(value)) try unique.put(a, try a.dupe(u8, value), {});
+                }
+            }
+            const names = try a.alloc([]const u8, unique.count());
+            var keys = unique.keyIterator();
+            for (names) |*name| name.* = keys.next().?.*;
+            return .{ .arena = arena, .names = names };
+        }
+
+        pub fn deinit(self: *ProgramNames) void {
+            self.arena.deinit();
+        }
+
+        /// Lets each module remember its names. What fails here is asked for again afterwards.
+        const Work = struct {
+            allocator: std.mem.Allocator,
+            modules: []const *Module,
+
+            fn step(self: *const Work, index: usize) void {
+                if (self.modules[index].parse_arena == null) return;
+                var scratch = std.heap.ArenaAllocator.init(self.allocator);
+                defer scratch.deinit();
+                _ = holderNames(self.modules[index], scratch.allocator()) catch return;
+            }
+        };
+    };
+
     fn seedInputs(self: *NamespaceHolderReservations, linker: anytype, inputs: enum { every_name, holder_names }) !void {
+        try self.seedSelected(linker);
+        var globals = linker.reserved_globals.keyIterator();
+        while (globals.next()) |name| try self.reserve(name.*);
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        var modules = linker.graph.modulesIterator();
+        while (modules.next()) |module| {
+            switch (inputs) {
+                .every_name => try visitSourceNames(module, scratch.allocator(), self, reserve),
+                .holder_names => for (try holderNames(@constCast(module), scratch.allocator())) |name| try self.reserve(name),
+            }
+            for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |name| {
+                if (name) |value| try self.reserveSelected(value);
+            }
+        }
+    }
+
+    /// The names that the linker has chosen for the output that is written now.
+    fn seedSelected(self: *NamespaceHolderReservations, linker: anytype) !void {
         self.root = linker.graph.entry_dir;
         var selected = linker.rename_table.map.valueIterator();
         while (selected.next()) |name| try self.reserveSelected(name.*);
@@ -86,20 +173,6 @@ pub const NamespaceHolderReservations = struct {
             }
         }
         try self.reserveSharedNamespaces(linker);
-        var globals = linker.reserved_globals.keyIterator();
-        while (globals.next()) |name| try self.reserve(name.*);
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        var modules = linker.graph.modulesIterator();
-        while (modules.next()) |module| {
-            switch (inputs) {
-                .every_name => try visitSourceNames(module, scratch.allocator(), self, reserve),
-                .holder_names => for (try holderNames(@constCast(module), scratch.allocator())) |name| try self.reserve(name),
-            }
-            for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |name| {
-                if (name) |value| try self.reserveSelected(value);
-            }
-        }
     }
 
     /// Every name a module declares, reads or mentions in code it passes to `eval`.
@@ -130,11 +203,12 @@ pub const NamespaceHolderReservations = struct {
         names: std.ArrayList([]const u8) = .empty,
 
         fn add(self: *HolderNameList, name: []const u8) std.mem.Allocator.Error!void {
-            if (isHolderSpelling(name)) try self.names.append(self.allocator, try self.allocator.dupe(u8, name));
+            if (canCollide(name)) try self.names.append(self.allocator, try self.allocator.dupe(u8, name));
         }
     };
 
-    /// The source names of `module` spelled like a holder. The module remembers them.
+    /// The source names of `module` that a name in the output can collide with. The module
+    /// remembers them.
     fn holderNames(module: *@import("../graph/module.zig").Module, scratch: std.mem.Allocator) ![]const []const u8 {
         const HolderNames = @import("../graph/module.zig").HolderNames;
         const state = HolderNames.State.capture(module) orelse return &.{};
@@ -208,6 +282,14 @@ pub const NamespaceHolderReservations = struct {
     /// `sharedOwnerBase` below.
     fn isHolderSpelling(name: []const u8) bool {
         return std.mem.indexOf(u8, name, "_ns") != null or std.mem.startsWith(u8, name, "_zntc_");
+    }
+
+    /// Whether a name can be in the way of one that is taken from here: a holder, or the variable
+    /// for the folder of the workers. That one is compared without escapes, so a name with an
+    /// escape counts, too.
+    fn canCollide(name: []const u8) bool {
+        return isHolderSpelling(name) or std.mem.startsWith(u8, name, worker_base_name) or
+            std.mem.indexOfScalar(u8, name, '\\') != null;
     }
 
     /// Atomically reserves a fresh holder, returning a separate caller-owned name.
