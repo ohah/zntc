@@ -111,7 +111,8 @@ for (const api of ['sync', 'async'] as const)
             };
             const result = api === 'sync' ? buildSync(options) : await build(options);
             expect(result.hasErrors).toBe(failed);
-            expect(result.outputFiles.length).toBeGreaterThan(0);
+            // A file with errors is not linked, so there is nothing that could be written.
+            expect(result.outputFiles.length > 0).toBe(!failed);
             if (logLevel === 'silent') {
               expect(result.errors).toEqual([]);
               expect(result.warnings).toEqual([]);
