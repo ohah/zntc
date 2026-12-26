@@ -1662,7 +1662,7 @@ fn addCrossChunkSymbol(
     if (lnk.getModule(canonical_module)) |m| if (crossChunkExportIsShaken(m, export_name)) return;
 
     // 이름공간의 이름 자체는 아무도 읽지 않는다. 멤버는 하나씩 가져오고, 통째로 쓰는 쪽은 객체를 가져온다.
-    if (hint == .ordinary_export and !chunk_graph.preserve_modules and !lnk.dev_mode) {
+    if (hint == .ordinary_export and knowsAllReaders(chunk_graph, lnk.graph)) {
         if (lnk.exportedNamespace(ModuleIndex.fromUsize(canonical_module), export_name)) |target|
             if (hasKnownExports(lnk.graph, target, 0)) return;
     }
@@ -1844,6 +1844,12 @@ fn fanOutModuleExports(
         try linkReExportName(allocator, chunk_graph, chunk, seen_static, lnk, src_mod, e.exported, module_count);
 }
 
+/// 청크가 내보내는 이름을 읽는 파일이 이 빌드에 모두 있는가. 보존된 파일은 밖에서도 읽고, lazy 빌드는 나중에 청크를
+/// 더한다.
+fn knowsAllReaders(chunk_graph: *const ChunkGraph, graph: *const ModuleGraph) bool {
+    return !chunk_graph.preserve_modules and !graph.dev_mode and !graph.lazy_compilation;
+}
+
 /// `import` 한 namespace 에서 이 청크가 읽는 것만 가져온다. false 면 무엇을 읽는지 빌드가 다 알지 못해 전부 필요하다.
 /// 통째로 쓰는 namespace 는 객체 하나로 충분하다. 그 객체는 `shareNamespaceObjects` 가 가져오고, 멤버도 객체에서
 /// 읽는다 (`registerNamespaceRewrites`).
@@ -1856,7 +1862,7 @@ fn linkReadMembers(
     binding: @import("../symbol/binding_scanner.zig").ImportBinding,
     target: ModuleIndex,
 ) !bool {
-    if (chunk_graph.preserve_modules or lnk.dev_mode or !hasKnownExports(lnk.graph, target, 0)) return false;
+    if (!knowsAllReaders(chunk_graph, lnk.graph) or !hasKnownExports(lnk.graph, target, 0)) return false;
     for (binding.namespace_used_properties orelse return true) |name|
         try linkReExportName(allocator, chunk_graph, chunk, seen_static, lnk, target, name, lnk.graph.moduleCount());
     return true;
@@ -2697,7 +2703,7 @@ pub fn computeCrossChunkLinks(
                     const ns_target = nsReExportTarget(graph, mod_idx, eb.exported_name) orelse continue;
                     // 감싼 모듈의 `exports` 만 그 객체를 읽는다. 엔트리는 linkEntryNamespaces 가, 다른 청크의
                     // 소비자는 자기 import 가 맡는다.
-                    if (!chunk_graph.preserve_modules and !graph.dev_mode and m.wrap_kind == .none) continue;
+                    if (knowsAllReaders(chunk_graph, graph) and m.wrap_kind == .none) continue;
                     try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ns_target, module_count);
                 }
 
