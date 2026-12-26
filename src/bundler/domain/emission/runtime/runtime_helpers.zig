@@ -1066,8 +1066,9 @@ pub const ASYNC_VALUES_RUNTIME_MIN = "var " ++ NAMES.ASYNC_VALUES_MIN ++ "=funct
 /// 잇는다. 이전엔 `for...in` 만 써서 `Object.defineProperty(C, ..., { configurable, writable, value })`
 /// (enumerable 기본값 false) 로 정의된 static 이 누락 — Reanimated 의
 /// `LinearTransition.springify` 같은 케이스. Hermes/V8 모두 setPrototypeOf 지원.
-pub const EXTENDS_RUNTIME = "var __extends = function(d, b) {\n  Object.setPrototypeOf(d, b);\n  function __() { this.constructor = d; }\n  d.prototype = b === null ? Object.create(b) : (__.prototype = b.prototype, new __());\n};\n";
-pub const EXTENDS_RUNTIME_MIN = "var " ++ NAMES.EXTENDS_MIN ++ "=function(d,b){Object.setPrototypeOf(d,b);function __(){this.constructor=d}d.prototype=b===null?Object.create(b):(__.prototype=b.prototype,new __())};";
+/// 네이티브 클래스처럼 `constructor` 는 열거되지 않는다: `for (const key in instance)`.
+pub const EXTENDS_RUNTIME = "var __extends = function(d, b) {\n  if (b !== null) Object.setPrototypeOf(d, b);\n  d.prototype = Object.create(b && b.prototype, { constructor: { value: d, writable: true, configurable: true } });\n};\n";
+pub const EXTENDS_RUNTIME_MIN = "var " ++ NAMES.EXTENDS_MIN ++ "=function(d,b){b!==null&&Object.setPrototypeOf(d,b);d.prototype=Object.create(b&&b.prototype,{constructor:{value:d,writable:true,configurable:true}})};";
 
 /// __generator: generator 상태 머신 (ES2015). TypeScript __generator 호환.
 /// signature: `__generator(thisArg, body, genFn)` — body 안 `this` 가 enclosing function 의

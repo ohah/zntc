@@ -457,6 +457,14 @@ const cases: Record<string, string> = {
     new Fields(); new Hidden(); new Same();
     R(seen, count(undefined, undefined, 1), new Sub().own(undefined, 1, 2), Sub.own(), [...new Sub().each()], await new Sub().later(), plain.own());
   `,
+  'the prototype of a class with a base lists nothing': `
+    class Base { get() { return 1; } } class Sub extends Base { own() { return 2; } } class Bare extends null { static make() { return Object.create(Bare.prototype); } }
+    const listed = (object) => { const names = []; for (const name in object) names.push(name); return names; };
+    const shape = (made) => { const own = Object.getOwnPropertyDescriptor(made.prototype, 'constructor'); return [own.enumerable, own.writable, own.configurable, own.value === made]; };
+    const other = new Sub(); other.constructor = 5;
+    R(listed(new Sub()), Object.keys(Sub.prototype), shape(Sub), shape(Bare), listed(Bare.make()), other.constructor, new Sub().constructor === Sub,
+      Object.getPrototypeOf(Bare) === Function.prototype, Object.getPrototypeOf(Bare.prototype), 'toString' in Bare.make());
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
