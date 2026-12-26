@@ -220,6 +220,23 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
   `"lru-cache-5": "npm:lru-cache@5.1.1"`처럼 다른 이름으로 함께 둔다.
 - 무엇을 만들고 어떻게 실행하고 무엇을 맞다고 보는지는 `scripts/compare-packages/check.mjs`에 있다. 다른 번들러를 잴 때도 이 파일을 쓴다.
 
+## 파일 하나씩 변환
+
+실제 패키지의 ES 모듈 파일을 하나도 빠짐없이 따로따로 CommonJS로 바꾸고(Jest 같은 도구가 하는 일이다), `require()`로 불러와서 Node에서 원래 패키지를
+불러온 결과와 비교한다. 위의 비교는 번들만 보므로 `transpile()`과 `zntc file.js`의 잘못은 여기서 드러난다. **릴리스 전과 변환기나 코드 생성기를
+크게 바꾼 뒤에 직접 실행한다.**
+
+```bash
+bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 위의 비교와 같은 패키지
+node scripts/check-single-files.mjs                                             # 전부
+node scripts/check-single-files.mjs --only date-fns,d3 --forms es2017           # 몇 개만
+```
+
+- `package.json`에 `"type": "module"`이 있는 패키지를 그대로, minify, es5, es2017로 바꾼다(`--forms`).
+- 패키지가 내보내는 이름과 값의 종류를 비교한다. 다르거나, 불러올 수 없거나, 바꾸지 못한 파일이 하나라도 있으면 `FAIL`과 이유를 적고 종료 코드가 1이다.
+- 패키지마다 프로세스를 따로 쓰므로 컴파일러가 죽어도 나머지를 계속한다(`--jobs`, 기본 3개). 다른 애드온은 `--addon`, 다른 `@zntc/core`는 `--core`로 고른다.
+- 비교할 수 없는 패키지는 스크립트의 `SKIPPED`에 이유와 함께 있다.
+
 ## 저장을 되풀이하는 비교
 
 `watch()`로 다시 만든 결과가 처음부터 새로 만든 결과와 같은지 본다. 작은 프로젝트를 무작위로 만들고, 값과 export와 import와 파일을 바꾸고 지우고,
