@@ -1634,7 +1634,7 @@ pub fn emitWithTreeShaking(
 
             // wrap 형식(IIFE + 런타임 alias + sourceURL)은 split 경로와 공유 — 한 곳에서 정의.
             const hmr_names = if (linker) |l| try l.hmrRuntimeInternalNames() else rt_names.HmrRuntimeInternalNames{};
-            const imports = try update_imports.declare(allocator, linker, m, code_after_rewrite, hmr_names);
+            const imports = try update_imports.declare(allocator, linker, m, code_after_rewrite, options.browser_worker_base, hmr_names);
             defer allocator.free(imports);
             const hmr_code = try wrapDevModuleCode(allocator, code_after_rewrite, mod_id, imports, options.sourcemap.enable, hmr_names);
 
@@ -2037,10 +2037,14 @@ pub const UpdateImports = struct {
         linker: ?*const Linker,
         module: *const Module,
         code: []const u8,
+        /// `browser_worker_base` of the code, a variable of the file that the module comes from.
+        address: ?[]const u8,
         hmr_names: rt_names.HmrRuntimeInternalNames,
     ) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
+        if (address) |name| if (reads(code, name))
+            try out.writer.print(",{s}={s}.__zntc_make_hot.urls[\"{s}\"]||{s}.__zntc_url", .{ name, hmr_names.global, module.dev_id, hmr_names.global });
         const linked = linker orelse return out.toOwnedSlice();
         if (tdzName(linked)) |name| if (module.index != linked.graph.lexical_tdz_builtin.?.module_index and reads(code, name))
             try out.writer.print(",{s}={s}.__tdz", .{ name, hmr_names.global });

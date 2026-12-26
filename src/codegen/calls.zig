@@ -491,23 +491,23 @@ fn writeImportMetaUrlWithMode(self: anytype, replace: bool) !void {
 /// 파일이 자기 주소를 읽는지. `import.meta.env` 처럼 다른 이름만 읽으면 아니다.
 pub fn readsImportMetaUrl(ast: *const Ast) bool {
     if (std.mem.indexOf(u8, ast.source, "import.meta") == null) return false;
-    var all: usize = 0;
-    var others: usize = 0;
-    for (ast.nodes.items) |node| switch (node.tag) {
-        .meta_property => all += @intFromBool(node.data.none == 0),
-        .static_member_expression => {
-            if (!ast.hasExtra(node.data.extra, 2)) continue;
-            const object = ast.readExtraNode(node.data.extra, 0);
-            const property = ast.readExtraNode(node.data.extra, 1);
-            if (object.isNone() or property.isNone()) continue;
-            const meta = ast.getNode(object);
-            if (meta.tag != .meta_property or meta.data.none != 0) continue;
-            if (std.mem.eql(u8, ast.getText(ast.getNode(property).span), "url")) return true;
-            others += 1;
-        },
-        else => {},
-    };
-    return all > others;
+    for (ast.nodes.items, 0..) |node, i| {
+        if (node.tag != .meta_property or node.data.none != 0) continue;
+        const name = propertyReadFrom(ast, @fromBackingInt(@intCast(i))) orelse return true;
+        if (std.mem.eql(u8, name, "url")) return true;
+    }
+    return false;
+}
+
+/// `object` 에서 읽는 이름. 객체 자체를 쓰면 null.
+fn propertyReadFrom(ast: *const Ast, object: NodeIndex) ?[]const u8 {
+    for (ast.nodes.items) |node| {
+        if (node.tag != .static_member_expression or !ast.hasExtra(node.data.extra, 2)) continue;
+        if (ast.readExtraNode(node.data.extra, 0) != object) continue;
+        const property = ast.readExtraNode(node.data.extra, 1);
+        if (!property.isNone()) return ast.getText(ast.getNode(property).span);
+    }
+    return null;
 }
 
 /// 노드가 `import.meta.url` 인지 (scan.zig 의 worker 패턴 인식과 같은 판정).
@@ -636,13 +636,13 @@ pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
     }
     const text = self.ast.getText(node.span);
     if (std.mem.eql(u8, text, "import.meta")) {
-        if (shouldReplaceImportMeta(self)) {
+        if (self.options.dev_url != null or shouldReplaceImportMeta(self)) {
             // An object at the start of a statement or an arrow body would be a block.
             const wrap = self.atStmtOrArrowStart();
             if (wrap) try self.writeByte('(');
             if (self.options.platform == .node) {
                 try self.write(IMPORT_META_NODE_OBJECT);
-            } else if (self.options.browser_worker_base) |url| {
+            } else if (self.options.dev_url orelse self.options.browser_worker_base) |url| {
                 try self.write("{url:");
                 try self.write(url);
                 try self.writeByte('}');

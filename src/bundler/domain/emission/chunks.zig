@@ -4134,7 +4134,7 @@ fn emitChunksWithoutFacades(
                     const mod_id = parent.makeModuleId(m.path, options.root_dir);
                     var update_imports: parent.UpdateImports = .{};
                     defer update_imports.deinit(allocator);
-                    const imports = try update_imports.declare(allocator, linker, m, code, hmr_runtime_names);
+                    const imports = try update_imports.declare(allocator, linker, m, code, browser_worker_base, hmr_runtime_names);
                     defer allocator.free(imports);
                     const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_runtime_names);
                     errdefer allocator.free(hmr_code);

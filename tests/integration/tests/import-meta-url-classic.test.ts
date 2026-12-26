@@ -117,6 +117,24 @@ console.log(read(), createRequire(import.meta.url)('./data.json').value, __zntcF
     });
   }
 
+  for (const flags of [[], ['--target=es5']]) {
+    test(`taken apart, next to other names: ${flags.join(' ') || 'plain'}`, async () => {
+      const { dir, cleanup } = await createFixture({
+        'entry.mjs': `const { url } = import.meta;
+console.log(url, import.meta.env?.MODE ?? null, import.meta.env?.OTHER ?? 1);`,
+      });
+      try {
+        const out = join(dir, 'out.cjs');
+        const args = ['--bundle', join(dir, 'entry.mjs'), '--format=cjs', ...flags, '-o', out];
+        const built = await runZntc(args);
+        expect(built.exitCode, built.stderr).toBe(0);
+        expect((await runNode(out)).stdout).toBe(`${pathToFileURL(realpathSync(out)).href} null 1`);
+      } finally {
+        await cleanup();
+      }
+    });
+  }
+
   test('only an output that reads it gets the address', async () => {
     const { dir, cleanup } = await createFixture({
       'entry.mjs': '// import.meta.url\nconsole.log(import.meta.env?.MODE);',

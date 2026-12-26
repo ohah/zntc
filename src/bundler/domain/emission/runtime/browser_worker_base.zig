@@ -27,20 +27,18 @@ const commonjs_source = address ++
 ++ end;
 
 pub fn needed(options: *const Options, modules: []const *const Module) bool {
-    if (options.format == .esm) return false;
+    // An update cannot see a variable of the bundle. It asks the runtime for the address.
+    if (options.format == .esm or @import("../emitter.zig").hasDevUrl(options)) return false;
     switch (options.platform) {
         .browser, .neutral => {},
         .node, .react_native => return false,
     }
     const workers = options.worker_map_per_module;
-    const reads_url = !@import("../emitter.zig").hasDevUrl(options);
     for (modules) |module| {
         if (workers) |maps| if (maps.getPtr(module.path)) |map| {
             if (map.count() != 0) return true;
         };
-        if (reads_url) if (module.ast) |*ast| {
-            if (calls.readsImportMetaUrl(ast)) return true;
-        };
+        if (module.ast) |*ast| if (calls.readsImportMetaUrl(ast)) return true;
     }
     return false;
 }

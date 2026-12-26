@@ -401,7 +401,8 @@ asset Module (loader = .file, inline-limit 무시)
   `document.baseURI`를 쓰고, 문서가 없는 중첩 Worker에서는 `location.href`를 쓴다.
   릴리스 빌드의 `import.meta.url`도 같은 주소다. CommonJS와 UMD를 Node에서 불러오면 출력 파일의 주소다.
   브라우저용 dev 번들과 HMR 갱신 코드는 `import.meta.url`도 이 주소로 읽는다. ES 모듈 번들이면 번들 자신의
-  주소다. `import.meta.url`이 없던 ES 모듈 번들에 갱신으로 처음 생기면 페이지를 다시 읽는다. React Native에는 스크립트 주소가 없어 dev와 release 모두 빈 문자열이다.
+  주소다. `import.meta.url`이 없던 ES 모듈 번들에 갱신으로 처음 생기면 페이지를 다시 읽는다. `const { url } = import.meta`처럼 객체로
+  써도 같다. 청크로 나눈 IIFE 출력의 갱신은 모듈이 들어 있던 청크의 주소를 읽는다. React Native에는 스크립트 주소가 없어 dev와 release 모두 빈 문자열이다.
 
 - **`with { type }`** 은 해석이 끝난 경로에 `?with=<type>` 을 붙여 같은 방식으로 처리한다. 그 파일을
   원래 같은 로더로 읽는다면 붙이지 않는다. 플러그인에는 query 를 뗀 경로와 `with` 를 넘긴다.

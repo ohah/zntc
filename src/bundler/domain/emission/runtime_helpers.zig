@@ -327,7 +327,7 @@ pub fn emitBundleRuntimeHelpers(
         if (options.format == .esm and options.platform == .browser and options.collect_module_codes and !options.code_splitting) {
             var modules = graph.modulesIterator();
             const used = while (modules.next()) |module| {
-                if (std.mem.indexOf(u8, module.source, "import.meta.url") != null) break true;
+                if (module.ast) |*ast| if (@import("../../../codegen/calls.zig").readsImportMetaUrl(ast)) break true;
             } else false;
             try output.print(allocator, "{s}.__zntc_url={s};\n", .{ hmr_names.global, if (used) "import.meta.url" else "null" });
         }

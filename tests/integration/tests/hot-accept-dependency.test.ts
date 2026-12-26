@@ -2,44 +2,63 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createContext, runInContext } from 'node:vm';
-import { close, init, watch, type WatchRebuildEvent } from '../../../packages/core/index';
+import {
+  close,
+  init,
+  watch,
+  type WatchOptions,
+  type WatchRebuildEvent,
+} from '../../../packages/core/index';
 import { createFixture } from './helpers';
 
 beforeAll(() => init(process.env.ZNTC_NAPI_PATH));
 afterAll(() => close());
 
+const script = 'http://host/files/out.js';
+
 /** Runs the bundle in a page of its own and applies every edit to it as a dev server does. */
-async function session(files: Record<string, string>, format: 'esm' | 'iife' = 'esm') {
+async function session(
+  files: Record<string, string>,
+  format: 'esm' | 'iife' | 'umd' | 'cjs' = 'esm',
+  options: Partial<WatchOptions> = {},
+) {
   const fixture = await createFixture({ 'package.json': '{"type":"module"}', ...files });
   const at = (name: string) => join(fixture.dir, name);
   const ready = Promise.withResolvers<unknown>();
   let next = Promise.withResolvers<WatchRebuildEvent>();
   const handle = watch({
     entryPoints: [at('main.js')],
-    outfile: at('out/out.js'),
+    ...(options.splitting ? { outdir: at('out') } : { outfile: at('out/out.js') }),
     format,
+    globalName: format === 'umd' ? 'Lib' : undefined,
     platform: 'browser',
     assetNames: '[name]',
     devMode: true,
     collectModuleCodes: true,
     onReady: ready.resolve,
     onRebuild: (event) => next.resolve(event),
+    ...options,
   });
   await ready.promise;
   const log: string[] = [];
+  const document = { baseURI: 'http://host/page/', currentScript: null as null | { src: string } };
+  if (options.splitting || options.platform) document.currentScript = { src: script };
   const page = createContext({
     log: (...text: unknown[]) => log.push(text.join(' ')),
     location: { reload: () => log.push('reload') },
-    document: { baseURI: 'http://host/page/' },
+    document,
+    module: { exports: {} },
+    exports: {},
     setTimeout: (run: () => void) => run(),
     console,
     URL,
   });
   // As in a module script, an update cannot see the variables of the bundle.
-  const code = readFileSync(at('out/out.js'), 'utf8')
+  const code = readFileSync(at(options.splitting ? 'out/main.js' : 'out/out.js'), 'utf8')
     .split('import.meta.url')
-    .join('"http://host/files/out.js"');
+    .join(`"${script}"`);
   runInContext(`(function () {${code}\n})()`, page);
+  document.currentScript = null;
   return {
     log,
     async edit(name: string, text: string) {
@@ -221,6 +240,36 @@ for (const [format, address] of [
       expect(page.log).toEqual(['first']);
       const edited = 'log(import.meta.url); import.meta.hot.accept();';
       expect(await page.edit('part.js', edited)).toEqual([format === 'esm' ? 'reload' : address]);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
+}
+
+for (const [name, format, address, options] of [
+  ['esm', 'esm', script],
+  ['iife', 'iife', 'http://host/page/'],
+  ['umd', 'umd', 'http://host/page/'],
+  ['cjs', 'cjs', 'http://host/page/'],
+  ['iife for any platform', 'iife', script, { platform: 'neutral' }],
+  ['iife with chunks', 'iife', script, { splitting: true, lazyCompilation: true }],
+] as [string, 'esm' | 'iife' | 'umd' | 'cjs', string, Partial<WatchOptions>?][]) {
+  // An update is evaluated on its own. A variable of the bundle that holds the address is not there.
+  test(`import.meta as an object in a bundle and its updates (${name})`, async () => {
+    const source = (version: number) => `const { url } = import.meta;
+      const read = (meta) => meta.url;
+      log(${version}, url, read(import.meta), { ...import.meta }.url, import.meta.url);
+      log(new URL('./icon.svg', import.meta.url), typeof import.meta, import.meta.env?.MODE);
+      import.meta.hot.accept();`;
+    const files = { 'icon.svg': '<svg/>', 'part.js': source(1), 'main.js': "import './part.js';" };
+    const page = await session(files, format, options);
+    try {
+      const lines = (version: number) => [
+        [version, address, address, address, address].join(' '),
+        `${new URL('icon.svg', address)} object `,
+      ];
+      expect(page.log).toEqual(lines(1));
+      expect(await page.edit('part.js', source(2))).toEqual(lines(2));
     } finally {
       await page.stop();
     }
