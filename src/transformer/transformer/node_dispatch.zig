@@ -437,7 +437,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             {
                 const left_idx = node.data.binary.left;
                 if (!left_idx.isNone()) {
-                    if (needsDestructuringAssignmentLowering(self, left_idx)) {
+                    if (try needsDestructuringAssignmentLowering(self, left_idx)) {
                         return es2015_destructuring.ES2015Destructuring(Transformer).lowerDestructuringAssignment(self, node, idx != self.discarded_expression);
                     }
                 }
@@ -1494,7 +1494,7 @@ fn visitBindingProperty(self: *Transformer, idx: NodeIndex, node: ast_mod.Node) 
 /// Whether `left = …` must lower its assignment pattern here rather than stay
 /// native: the target lacks destructuring, or the pattern holds a lowered
 /// private member, an object rest, or a lowered `super` member.
-pub fn needsDestructuringAssignmentLowering(self: *Transformer, left_idx: NodeIndex) bool {
+pub fn needsDestructuringAssignmentLowering(self: *Transformer, left_idx: NodeIndex) Error!bool {
     if (left_idx.isNone()) return false;
     const left_node = self.ast.getNode(left_idx);
     if (left_node.tag != .object_assignment_target and left_node.tag != .array_assignment_target) return false;
@@ -1513,5 +1513,6 @@ pub fn needsDestructuringAssignmentLowering(self: *Transformer, left_idx: NodeIn
     // super target 실재 시 lowering 강제(trySuperAssignTarget 경로).
     const has_super = self.needsSuperLowering() and
         es2015_class.ES2015Class(Transformer).destructuringTargetHasSuper(self, left_idx);
-    return self.options.unsupported.destructuring or has_private or has_object_rest or has_super;
+    return self.options.unsupported.destructuring or has_private or has_object_rest or has_super or
+        try @import("../lexical_tdz.zig").patternHasCheckedWrite(self, left_idx);
 }

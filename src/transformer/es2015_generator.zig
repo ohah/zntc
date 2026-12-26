@@ -3018,8 +3018,8 @@ pub fn ES2015Generator(comptime Transformer: type) type {
         /// 조건식(if, while, for test) 등에서 yield/await가 중첩된 경우 사용.
         /// An assignment pattern the common assignment lowerer handles,
         /// including suspension in its own computed keys and defaults.
-        fn patternNeedsLowering(self: *Transformer, left_idx: NodeIndex) bool {
-            if (self.needsDestructuringAssignmentLowering(left_idx)) return true;
+        fn patternNeedsLowering(self: *Transformer, left_idx: NodeIndex) Transformer.Error!bool {
+            if (try self.needsDestructuringAssignmentLowering(left_idx)) return true;
             if (left_idx.isNone()) return false;
             return switch (self.ast.getNode(left_idx).tag) {
                 // Native pattern syntax cannot contain raw suspension inside
@@ -3636,7 +3636,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             if (node.tag == .assignment_expression) {
                 // `[this.#y, o.b] = [yield 1, 2]`: the pattern lowers like any other
                 // assignment, with the right side whose yields became temps (#5728).
-                if (patternNeedsLowering(self, node.data.binary.left)) {
+                if (try patternNeedsLowering(self, node.data.binary.left)) {
                     const new_right = try visitExprWithYieldExtraction(self, node.data.binary.right, ops, next_label);
                     const Destructuring = es2015_destructuring.ES2015Destructuring(Transformer);
                     if (Destructuring.assignmentNeedsIteratorStatements(self, node)) {

@@ -301,7 +301,11 @@ pub const Plan = struct {
                 if (item.tag != .variable_declarator) continue;
                 const binding = self.ast.readExtraNode(item.data.extra, 0);
                 const binding_tag = self.ast.getNode(binding).tag;
-                if (binding_tag == .array_pattern or binding_tag == .object_pattern)
+                const written_constant = binding_tag == .binding_identifier and written: {
+                    const sid = self.getSymbolIdAt(binding) orelse break :written false;
+                    break :written sid < self.symbols.len and self.symbols[sid].kind == .variable_const and self.symbols[sid].write_count > 0;
+                };
+                if (binding_tag == .array_pattern or binding_tag == .object_pattern or written_constant)
                     try plan.registerPattern(self, binding, owner, @fromBackingInt(@as(u32, @intCast(raw))), item.span.end, false);
                 var leaves = try @import("../parser/ast_walk.zig").bindingIdentifiers(allocator, self.ast, binding, .{});
                 defer leaves.deinit();
@@ -549,6 +553,21 @@ pub fn patternPutValue(self: anytype, source_target: NodeIndex, value: NodeIndex
     const target = try self.visitNode(source_target);
     const checked = try writeCheck(self, cell, use_scope, value, node.span);
     return try helpers.makeAssignExpr(self, target, checked, node.span, @backingInt(Kind.eq));
+}
+
+/// Does the assignment pattern write a variable whose writes are checked? A native
+/// pattern has no place for the check.
+pub fn patternHasCheckedWrite(self: anytype, pattern: NodeIndex) !bool {
+    const plan = self.lexical_tdz_plan orelse return false;
+    if (plan.writes.count() == 0) return false;
+    var leaves = try @import("../parser/ast_walk.zig").bindingIdentifiers(self.allocator, self.ast, pattern, .{});
+    defer leaves.deinit();
+    while (try leaves.next()) |leaf| {
+        if (!plan.writes.contains(@backingInt(leaf))) continue;
+        const cell = plan.cells.get(self.getSymbolIdAt(leaf) orelse continue) orelse continue;
+        if (cell.demand and !cell.written) return true;
+    }
+    return false;
 }
 
 /// GetValue of `target op= value` when `value` suspends: the state machine reads the

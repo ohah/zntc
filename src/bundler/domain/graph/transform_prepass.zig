@@ -162,6 +162,9 @@ pub fn shouldRun(
     if (self.transform_options_base.unsupported.block_scoping) {
         if (module.semantic) |semantic| {
             for (semantic.symbols.items) |symbol| {
+                // A constant becomes a `var`. Only the transform with a semantic graph
+                // keeps the error of an assignment to it.
+                if (symbol.kind == .variable_const and symbol.write_count > 0) return true;
                 if ((symbol.kind == .variable_let or symbol.kind == .variable_const or
                     (self.transform_options_base.unsupported.class and symbol.kind == .class_decl)) and
                     (symbol.isExported() or self.pm_cjs_module_environments) and !symbol.scope_id.isNone() and
