@@ -2585,17 +2585,17 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
     try std.testing.expectEqual(@as(usize, 0), g2.disk_load_hits.load(.monotonic));
 }
 
-test "graph: load hit 게이트 — import.meta 모듈은 load OFF (#4438 ON==OFF)" {
+test "graph: a file from the disk cache keeps what the parser decided about its kind" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // import.meta 는 cold 에서 has_module_syntax→exports_kind=.esm 로 만들지만, load 의
-    // import_scanner 는 meta_property 를 안 봐 .none 으로 발산(require-target/entry/RN-wrap 에서
-    // wrap_kind 차이). loadUnsafeSource 게이트로 cold parse 유지 → 캐시 있어도 load OFF(hit 0).
-    try writeFile(tmp.dir, "index.mjs", "const u = import.meta.url; console.log(u);");
+    // Neither can be read from the tree: `import.meta` makes a module, `import type` does not.
+    try writeFile(tmp.dir, "index.ts", "import type { A } from './a'; require('./meta'); module.exports = 1 as A;");
+    try writeFile(tmp.dir, "meta.js", "console.log(import.meta.url);");
+    try writeFile(tmp.dir, "a.ts", "export type A = number;");
 
     const dp = try dirPath(&tmp);
     defer std.testing.allocator.free(dp);
-    const entry = try std.fs.path.resolve(std.testing.allocator, &.{ dp, "index.mjs" });
+    const entry = try std.fs.path.resolve(std.testing.allocator, &.{ dp, "index.ts" });
     defer std.testing.allocator.free(entry);
     const cache_root = try std.fs.path.resolve(std.testing.allocator, &.{ dp, "cache" });
     defer std.testing.allocator.free(cache_root);
@@ -2628,7 +2628,12 @@ test "graph: load hit 게이트 — import.meta 모듈은 load OFF (#4438 ON==OF
     g2.disk_load_enabled = true;
     try g2.build(std.testing.io, &.{entry});
 
-    try std.testing.expectEqual(@as(usize, 0), g2.disk_load_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), g2.disk_load_hits.load(.monotonic));
+    var modules = g2.modulesIterator();
+    while (modules.next()) |module| {
+        const is_meta = std.mem.endsWith(u8, module.path, "meta.js");
+        try std.testing.expectEqual(if (is_meta) types.ExportsKind.esm else .commonjs, module.exports_kind);
+    }
 }
 
 test "graph: 진단 낸 모듈은 store skip → cache ON 2nd build 도 진단 재발행 (#4438 ON==OFF)" {

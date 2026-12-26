@@ -165,6 +165,7 @@ fn parseProgram(self: *Parser) !NodeIndex {
     self.ast.jsx_pragma_fragment = self.scanner.jsx_frag_pragma;
     self.ast.jsx_pragma_runtime = self.scanner.jsx_runtime_pragma;
     self.ast.jsx_pragma_import_source = self.scanner.jsx_import_source_pragma;
+    self.ast.is_es_module = self.has_module_syntax or self.scan_result.has_esm_syntax;
 
     if (self.writes_module_this and (self.has_module_syntax or self.is_known_module)) try writeModuleThis(self, stmts.items);
     try @import("arguments_variable.zig").rename(self, &stmts);

@@ -1079,6 +1079,9 @@ pub const Ast = struct {
     /// elision 이 타입으로만 쓴 default/namespace import 를 지우는 범위(#5595) — JS 는 import
     /// 가 모듈을 평가하므로 그대로 둔다.
     is_typescript: bool = false,
+    /// The file has the syntax of an ES module. Only the parser can tell: `import type` is no reason
+    /// for one and `import.meta` is, and imports that are added to a file later change nothing.
+    is_es_module: bool = false,
 
     /// per-file JSX pragma 주석 (D026). lexer 가 주석에서 감지해 채운다. transform
     /// 단계에서 `TransformOptions.withModuleJsxPragmas` 가 module 단위로
@@ -1245,6 +1248,7 @@ pub const Ast = struct {
             // #5608: transformer import elision 범위(TS 만). 빠뜨리면 번들 경로의
             // transformer 가 TS 모듈을 JS 로 보고 타입 전용 named import 를 남긴다.
             .is_typescript = source_ast.is_typescript,
+            .is_es_module = source_ast.is_es_module,
             .jsx_pragma_factory = source_ast.jsx_pragma_factory,
             .jsx_pragma_fragment = source_ast.jsx_pragma_fragment,
             .jsx_pragma_runtime = source_ast.jsx_pragma_runtime,

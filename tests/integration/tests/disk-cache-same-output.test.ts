@@ -124,6 +124,41 @@ test('React Native: a namespace does not make a script a module', async () => {
   }
 });
 
+// Only the parser knows if a file is an ES module. A file with `module.exports` that is taken for one
+// has no `module`.
+const kinds: [name: string, files: Record<string, string>][] = [
+  [
+    'Flow types and module.exports',
+    { 'a.js': "// @flow\nimport type { A } from './t';\nmodule.exports = { five: 5 };\n" },
+  ],
+  [
+    'TypeScript types and module.exports',
+    { 'a.ts': "import type { A } from './t';\nmodule.exports = { five: 5 };\n" },
+  ],
+  ['import.meta', { 'a.js': 'if (import.meta) globalThis.five = 5;\n' }],
+];
+for (const platform of ['node', 'react-native'] as const) {
+  test.each(kinds)(`${platform}, the kind of a file: %s`, async (_, files) => {
+    const fixture = await createFixture({
+      ...files,
+      'entry.js': "console.log(require('./a').five ?? globalThis.five);\n",
+    });
+    try {
+      const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+        entryPoints: [join(fixture.dir, 'entry.js')],
+        platform,
+        format: platform === 'node' ? 'cjs' : undefined,
+      });
+      expect(cold).toBe(without);
+      expect(warm).toBe(without);
+      await Bun.write(join(fixture.dir, 'out.cjs'), warm);
+      expect((await runNode(join(fixture.dir, 'out.cjs'))).stdout.trim()).toBe('5');
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+}
+
 // Both files have the same text, but only one of them is an ES module for sure.
 test('the same text in .js and .mjs', async () => {
   const code = 'globalThis.told = [...(globalThis.told ?? []), this === undefined];\n';

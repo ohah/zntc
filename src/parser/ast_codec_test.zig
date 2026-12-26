@@ -420,7 +420,7 @@ test "function expression owned payload rejects v6 cache" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(alloc);
     try codec.serialize(&parser.ast, &bytes, alloc);
-    try testing.expectEqual(@as(u32, 8), codec.FORMAT_VERSION);
+    try testing.expectEqual(@as(u32, 9), codec.FORMAT_VERSION);
     var previous: [4]u8 = undefined;
     std.mem.writeInt(u32, &previous, 6, .little);
     @memcpy(bytes.items[4..8], &previous);

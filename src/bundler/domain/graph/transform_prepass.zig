@@ -19040,7 +19040,7 @@ fn sameGenericPrepassAstContents(left: *const ast_mod.Ast, right: *const ast_mod
         left.has_ts_import_equals != right.has_ts_import_equals or left.has_ts_export_equals != right.has_ts_export_equals or
         left.has_flow_enum_declaration != right.has_flow_enum_declaration or left.has_flow_runtime_transform != right.has_flow_runtime_transform or
         left.has_object_getter != right.has_object_getter or
-        left.is_typescript != right.is_typescript or left.transform_boundary != right.transform_boundary or
+        left.is_typescript != right.is_typescript or left.is_es_module != right.is_es_module or left.transform_boundary != right.transform_boundary or
         left.transformed_root != right.transformed_root or left.tla_lowered != right.tla_lowered or
         !std.meta.eql(left.jsx_pragma_factory, right.jsx_pragma_factory) or
         !std.meta.eql(left.jsx_pragma_fragment, right.jsx_pragma_fragment) or
@@ -27667,6 +27667,16 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
     module: *Module,
     arena_alloc: std.mem.Allocator,
 ) !void {
+    return resyncModuleGraphMetadata(self, module, arena_alloc, null);
+}
+
+/// `parsed_as_module` is what the parser decided, for a tree that nothing has changed since.
+fn resyncModuleGraphMetadata(
+    self: anytype,
+    module: *Module,
+    arena_alloc: std.mem.Allocator,
+    parsed_as_module: ?bool,
+) !void {
     const ast = if (module.ast) |*actual| actual else return;
     const previous_import_records = module.import_records;
     const previous_import_bindings = module.import_bindings;
@@ -27679,6 +27689,7 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
         defer import_scan_scope.end();
 
         scan_result = try import_scanner.extractImportsAmong(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines, reachable);
+        if (parsed_as_module) |is_module| scan_result.has_esm_syntax = is_module;
         module.import_records = try mergeImportRecords(arena_alloc, previous_import_records, scan_result.records);
         // specifier dupe — arena 로 owned 화 (#raw-require UAF 회피).
         for (module.import_records) |*r| {
@@ -27815,8 +27826,8 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
     // A compiler-owned import added after parsing does not change the source
     // CJS realm, even after all original writes/calls have been lowered away.
     // Top-level await proves the ESM realm too, and lowering moves it out of sight.
-    const has_refreshed_esm = module.exports_kind != .commonjs and
-        (scan_result.has_esm_syntax or module.self_uses_top_level_await or module.tla_iife_stmt != null);
+    const has_refreshed_esm = parsed_as_module orelse (module.exports_kind != .commonjs and
+        (scan_result.has_esm_syntax or module.self_uses_top_level_await or module.tla_iife_stmt != null));
 
     const refreshed_scan_result = import_scanner.ScanResult{
         .records = module.import_records,
@@ -27926,7 +27937,7 @@ pub fn resyncAfterAstMutationForTest(
 ///    (resync 는 transformer 가 enum 을 이미 lower 한 post-transform AST 에서 돌기 때문에 이
 ///    inject 를 skip 하지만, load 는 pre-transform AST 를 복원하므로 materialize 처럼 재현해야 함.)
 ///
-/// `import.meta`, legal comment, Unicode line separator의 scanner 전용 사실은
+/// legal comment, Unicode line separator의 scanner 전용 사실은
 /// `parse_module.loadUnsafeSource`가 cache load를 차단해 cold parse에 맡긴다.
 /// `self` 는 graph(`self.defines` / `self.allocator` 사용), `arena_alloc` 는 모듈 parse_arena.
 pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) !void {
@@ -27947,7 +27958,7 @@ pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std
     } else {
         purity.markUserPureCalls(ast, self.pure);
     }
-    try resyncModuleGraphMetadataAfterAstMutation(self, module, arena_alloc);
+    try resyncModuleGraphMetadata(self, module, arena_alloc, ast.is_es_module);
     try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(module, arena_alloc);
     module.prebuilt_stmt_info = if (ast.nodes.items.len > 0) try stmt_info_mod.buildFromSemantic(
         arena_alloc,

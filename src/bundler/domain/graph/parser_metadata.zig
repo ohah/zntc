@@ -224,7 +224,7 @@ pub fn materialize(
 
     var scan_result = import_scanner.ScanResult{
         .records = module.import_records,
-        .has_esm_syntax = parser.scan_result.has_esm_syntax or parser.has_module_syntax,
+        .has_esm_syntax = parser.ast.is_es_module,
         .has_cjs_require = parser.scan_result.has_cjs_require,
         .has_module_exports = parser.scan_result.has_module_exports,
         .has_exports_dot = parser.scan_result.has_exports_dot,

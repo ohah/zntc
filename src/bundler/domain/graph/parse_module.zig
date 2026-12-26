@@ -621,18 +621,13 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 ///  2) **legal comment(`@license`/`@preserve`/`/*!`/`//!`)** — 출력에 나가는 `module.legal_comments` 를
 ///     load 는 빈 채로 둔다 → 라이선스 누락. `isLegalComment`(scanner.zig)
 ///     의 마커를 보수적으로 검출한다(false positive=load OFF 안전, false negative 없음).
-///  3) **`import.meta`** — cold 은 import.meta 가 has_module_syntax 를 켜 exports_kind=.esm
-///     로 만들지만, load 의 import_scanner 는 import/export 선언만 보고 meta_property 를 무시해
-///     .none 으로 떨어진다(require-target/entry/RN-wrap 에서 wrap_kind·출력 발산). import.meta
-///     substring 을 보수적으로 검출한다(과검출=load OFF 안전).
 fn loadUnsafeSource(source: []const u8) bool {
     return std.mem.indexOf(u8, source, "\xE2\x80\xA8") != null or // U+2028 (LS)
         std.mem.indexOf(u8, source, "\xE2\x80\xA9") != null or // U+2029 (PS)
         std.mem.indexOf(u8, source, "@license") != null or
         std.mem.indexOf(u8, source, "@preserve") != null or
         std.mem.indexOf(u8, source, "/*!") != null or
-        std.mem.indexOf(u8, source, "//!") != null or
-        std.mem.indexOf(u8, source, "import.meta") != null; // #4438 exports_kind 발산 방지
+        std.mem.indexOf(u8, source, "//!") != null;
 }
 
 fn tryDiskLoadHit(
