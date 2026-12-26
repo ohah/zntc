@@ -276,39 +276,35 @@ pub fn ES2018ForAwait(comptime Transformer: type) type {
         /// 중첩 함수·클래스는 자기 문맥이라 들어가지 않는다.
         pub fn lowerInPlace(self: *Transformer, root: NodeIndex, register_semantics: bool) Transformer.Error!void {
             if (root.isNone()) return;
-            var stack: std.ArrayList(NodeIndex) = .empty;
+            const Visit = struct { node: NodeIndex, parent: NodeIndex };
+            var stack: std.ArrayList(Visit) = .empty;
             defer stack.deinit(self.allocator);
             var kids: std.ArrayList(NodeIndex) = .empty;
             defer kids.deinit(self.allocator);
-            try stack.append(self.allocator, root);
-            while (stack.pop()) |idx| {
+            try stack.append(self.allocator, .{ .node = root, .parent = .none });
+            while (stack.pop()) |visit| {
+                var idx = visit.node;
                 if (idx.isNone() or @backingInt(idx) >= self.ast.nodes.items.len) continue;
-                var node = self.ast.getNode(idx);
-                switch (node.tag) {
+                const node = self.ast.getNode(idx);
+                const loop: NodeIndex = switch (node.tag) {
                     .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition, .class_declaration, .class_expression => continue,
-                    .for_await_of_statement => {
-                        _ = try @import("es2025_using.zig").ES2025Using(Transformer).normalizeForOfUsingHead(self, idx, false);
-                        node = self.ast.getNode(idx);
-                        const rewritten = try rewriteForAwait(self, idx, node, .none, register_semantics, false);
-                        self.ast.nodes.items[@backingInt(idx)] = self.ast.getNode(rewritten);
-                        if (register_semantics) try self.removeInPlaceScopeOwner(idx);
-                        node = self.ast.getNode(idx);
-                    },
-                    .labeled_statement => {
-                        const child = node.data.binary.right;
-                        if (!child.isNone() and self.ast.getNode(child).tag == .for_await_of_statement) {
-                            _ = try @import("es2025_using.zig").ES2025Using(Transformer).normalizeForOfUsingHead(self, child, false);
-                            const rewritten = try rewriteForAwait(self, child, self.ast.getNode(child), node.data.binary.left, register_semantics, false);
-                            self.ast.nodes.items[@backingInt(idx)] = self.ast.getNode(rewritten);
-                            node = self.ast.getNode(idx);
-                        }
-                    },
-                    else => {},
+                    .for_await_of_statement => idx,
+                    .labeled_statement => node.data.binary.right,
+                    else => .none,
+                };
+                if (!loop.isNone() and self.ast.getNode(loop).tag == .for_await_of_statement) {
+                    _ = try @import("es2025_using.zig").ES2025Using(Transformer).normalizeForOfUsingHead(self, loop, false);
+                    const label: NodeIndex = if (loop == idx) .none else node.data.binary.left;
+                    // The block owns the scope of the iterable, so this very node goes into the tree.
+                    const rewritten = try rewriteForAwait(self, loop, self.ast.getNode(loop), label, register_semantics, false);
+                    if (!ast_walk.replaceChild(self.ast, visit.parent, idx, rewritten))
+                        std.debug.panic("for-await is not a child of its parent", .{});
+                    idx = rewritten;
                 }
-                // 제자리 풀이 **뒤의** 노드에서 자식을 모은다(풀이 결과 안의 원래 본문으로 내려간다).
+                // 풀이 **뒤의** 노드에서 자식을 모은다(풀이 결과 안의 원래 본문으로 내려간다).
                 kids.clearRetainingCapacity();
-                try ast_walk.collectChildrenInto(self.ast, node, &kids, self.allocator);
-                try stack.appendSlice(self.allocator, kids.items);
+                try ast_walk.collectChildrenInto(self.ast, self.ast.getNode(idx), &kids, self.allocator);
+                for (kids.items) |child| try stack.append(self.allocator, .{ .node = child, .parent = idx });
             }
         }
 
