@@ -193,9 +193,10 @@ pub const TrackedFileSet = struct {
         return self.hashes.keyIterator();
     }
 
-    /// Whatever `path` contains now, it is not what the last build read.
+    /// Whatever `path` contains now, it is not what the last build read. Nor was it missing then,
+    /// which is what 0 stands for.
     pub fn forgetContents(self: *Self, path: []const u8) void {
-        if (self.hashes.getPtr(path)) |hash| hash.* = 0;
+        if (self.hashes.getPtr(path)) |hash| hash.* = 1;
     }
 
     /// 파일의 현재 내용 해시를 캐시와 비교. 내용이 바뀌었으면 캐시 갱신 후 true.

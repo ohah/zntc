@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   close,
@@ -96,6 +96,24 @@ describe('watch() and files that are saved while a build runs', () => {
     );
     writeFileSync(join(app.dir, 'main.js'), "import './added.js'; console.log('main');");
     await app.until('NEW');
+  });
+
+  test('a file is deleted, and another one takes its place', async () => {
+    const files = {
+      'main.js': "import './part'; import './late.js'; console.log('main');",
+      'part.js': "console.log('OLD');",
+      'part/index.js': "console.log('NEW');",
+      'late.js': "console.log('late');",
+    };
+    const remove = (dir: string) => unlinkSync(join(dir, 'part.js'));
+    const first = await start(files, /late\.js$/, remove);
+    await first.until('NEW');
+    expect(first.output()).not.toContain('OLD');
+    await stop?.();
+
+    const later = await start({ ...files, 'main.js': "console.log('main');" }, /late\.js$/, remove);
+    writeFileSync(join(later.dir, 'main.js'), files['main.js']);
+    await later.until('NEW');
   });
 
   test('files that were saved before are no change', async () => {

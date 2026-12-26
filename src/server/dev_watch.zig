@@ -208,7 +208,7 @@ pub const DevWatch = struct {
     /// Takes `path` over, unless it fails.
     fn addStyle(self: *DevWatch, path: []const u8) !void {
         try self.styles.putNoClobber(self.server.allocator, path, {});
-        self.inputs().add(path, std.math.maxInt(i96));
+        self.inputs().add(path, std.math.maxInt(i96), true);
     }
 
     fn rescanStyles(self: *DevWatch) !void {
@@ -390,13 +390,17 @@ pub const DevWatch = struct {
             return self.watch.watched.keyIterator();
         }
 
-        pub fn add(self: Inputs, path: []const u8, since: i96) void {
+        pub fn add(self: Inputs, path: []const u8, since: i96, existed: bool) void {
             const watch = self.watch;
-            if (self.contains(path)) return;
-            watch.watcher.addPath(path) catch return;
-            put(watch.server.allocator, &watch.watched, path);
-            if (watch_scan.writtenSince(watch.server.io, path, @min(since, watch.since)))
+            if (self.follow(path) and watch_scan.changedSince(watch.server.io, path, @min(since, watch.since), existed))
                 put(watch.server.allocator, &watch.written, path);
+        }
+
+        fn follow(self: Inputs, path: []const u8) bool {
+            if (self.contains(path)) return false;
+            self.watch.watcher.addPath(path) catch return false;
+            put(self.watch.server.allocator, &self.watch.watched, path);
+            return true;
         }
 
         fn put(allocator: std.mem.Allocator, paths: *Paths, path: []const u8) void {
@@ -407,7 +411,10 @@ pub const DevWatch = struct {
 
         /// One that came while the build ran is there now.
         pub fn addMissing(self: Inputs, path: []const u8) void {
-            self.add(path, 0);
+            const server = self.watch.server;
+            if (!self.follow(path)) return;
+            std.Io.Dir.cwd().access(server.io, path, .{}) catch return;
+            put(server.allocator, &self.watch.written, path);
         }
 
         pub fn remove(self: Inputs, path: []const u8) void {

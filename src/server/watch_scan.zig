@@ -160,11 +160,18 @@ pub fn scanRoot(
     }
 }
 
-/// Whether `path` was written at `since` or later. In a folder that means that an entry came or went.
-pub fn writtenSince(io: std.Io, path: []const u8, since: i96) bool {
+/// Whether `path` was written at `since` or later, or deleted if it `existed`. In a folder that means
+/// that an entry came or went, so a deleted file has changed its folder. A virtual module has none.
+pub fn changedSince(io: std.Io, path: []const u8, since: i96, existed: bool) bool {
     if (since == std.math.maxInt(i96)) return false;
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return stat.ctime.toNanoseconds() >= since;
+    const folder = if (existed) std.fs.path.dirname(path) else null;
+    const time = changeTime(io, path) orelse changeTime(io, folder orelse return false) orelse return false;
+    return time >= since;
+}
+
+fn changeTime(io: std.Io, path: []const u8) ?i96 {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    return stat.ctime.toNanoseconds();
 }
 
 test "hasSkippedSegment: '/' 경계 매칭" {

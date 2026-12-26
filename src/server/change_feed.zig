@@ -348,9 +348,9 @@ pub const ChangeFeed = struct {
             return self.feed.tracked.keyIterator();
         }
 
-        pub fn add(self: Inputs, path: []const u8, since: i96) void {
+        pub fn add(self: Inputs, path: []const u8, since: i96, existed: bool) void {
             const feed = self.feed;
-            if (!feed.tracked.addPath(path, false) or !watch_scan.writtenSince(feed.io, path, since)) return;
+            if (!feed.tracked.addPath(path, false) or !watch_scan.changedSince(feed.io, path, since, existed)) return;
             feed.tracked.forgetContents(path);
             ChangeFeed.add(feed.allocator, &feed.arrived, path);
         }

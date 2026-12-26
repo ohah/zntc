@@ -81,8 +81,9 @@ fn conclude(session: anytype, host: anytype, io: std.Io, result: *BundleResult, 
 /// Points a set of watched paths at the inputs of the last build.
 ///
 /// A set has contains, remove and keyIterator, and
-///   add(path, since)         an input. Written at `since` or later it is a change already: the
-///                            build may have read it before, and no event will tell
+///   add(path, since, existed) an input. Written at `since` or later it is a change already: the
+///                            build may have read it before, and no event will tell. So is one that
+///                            `existed` and is gone
 ///   addMissing(path)         a name an import did not find, its appearance is a change
 ///   notifyOnRecovery(path)   an input whose return matters although its bytes are the same
 ///   ownedByFolder(path)      it stays although the graph dropped it
@@ -105,9 +106,11 @@ pub fn reconcile(allocator: std.mem.Allocator, set: anytype, entries: []const []
     for (result.missing_inputs) |path| {
         if (!set.contains(path)) set.addMissing(path);
     }
+    // A build also asks for files that need not be there, like a package.json in every folder.
+    for (result.full_reload_inputs) |path| if (!set.contains(path)) set.add(path, result.started, false);
     var inputs = desired.keyIterator();
     while (inputs.next()) |path| {
-        if (!set.contains(path.*)) set.add(path.*, result.started);
+        if (!set.contains(path.*)) set.add(path.*, result.started, true);
     }
     for (result.full_reload_inputs) |path| set.notifyOnRecovery(path);
 }
@@ -241,7 +244,8 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
         fn contains(self: *Self, path: []const u8) bool {
             return self.paths.contains(path);
         }
-        fn add(self: *Self, path: []const u8, since: i96) void {
+        fn add(self: *Self, path: []const u8, since: i96, existed: bool) void {
+            if (!existed) t.expectEqualStrings("/package.json", path) catch unreachable;
             self.since = since;
             self.paths.putNoClobber(t.allocator, path, .added) catch unreachable;
         }
