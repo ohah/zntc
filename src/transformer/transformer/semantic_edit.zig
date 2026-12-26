@@ -1106,16 +1106,24 @@ fn generatorStatementScopeParticipates(self: *Transformer, scope: ScopeId) Edito
 }
 
 /// The name of a function expression has a scope of its own around the function, which no node
-/// owns. It belongs where the function stands in the output, also when the block around it in
-/// the source is gone.
-fn placeFunctionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node, function_scope: ScopeId, outer: ScopeId) EditorError!void {
+/// owns.
+fn functionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node) ?ScopeId {
+    if (node.tag != .function_expression) return null;
     const name = self.readNodeIdx(node.data.extra, ast_mod.FunctionExtra.name);
-    if (name.isNone() or outer.isNone()) return;
-    const id = outputSymbolIdAt(self, editor, name) orelse return;
-    if (id >= editor.symbols.items.len or !editor.symbols.items[id].kind.isFunctionLike()) return;
-    const name_scope = editor.symbols.items[id].scope_id;
+    if (name.isNone()) return null;
+    const id = outputSymbolIdAt(self, editor, name) orelse return null;
+    if (id >= editor.symbols.items.len or !editor.symbols.items[id].kind.isFunctionLike()) return null;
+    const scope = editor.symbols.items[id].scope_id;
+    if (scope.isNone() or editor.scopes.items[scope.toIndex()].kind != .block or editor.scope_maps.items[scope.toIndex()].count() != 1) return null;
+    return scope;
+}
+
+/// It belongs where the function stands in the output, also when the block around it in the
+/// source is gone.
+fn placeFunctionNameScope(self: *Transformer, editor: *SemanticEditor, node: ast_mod.Node, function_scope: ScopeId, outer: ScopeId) EditorError!void {
+    const name_scope = functionNameScope(self, editor, node) orelse return;
+    if (outer.isNone()) return;
     const scopes = editor.scopes.items;
-    if (name_scope.isNone() or scopes[name_scope.toIndex()].kind != .block or editor.scope_maps.items[name_scope.toIndex()].count() != 1) return;
     if (scopes[name_scope.toIndex()].parent == outer or !scopeWithin(scopes, function_scope, name_scope) or scopeWithin(scopes, outer, name_scope)) return;
     editor.reparentScope(name_scope, outer) catch |err| return editError(err);
 }
@@ -1852,7 +1860,12 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
         if (scope.isNone() or scope.toIndex() >= editor.scopes.items.len) std.debug.panic("generated loop scope owner is invalid", .{});
         try live_scopes.put(self.allocator, owner_scope, {});
         const origin = self.scope_owner_origins.get(raw.*) orelse raw.*;
-        if (scope != new_parent and source_nodes.contains(origin)) try candidates.put(self.allocator, owner_scope, {});
+        if (scope == new_parent or !source_nodes.contains(origin)) continue;
+        try candidates.put(self.allocator, owner_scope, {});
+        const name_scope = functionNameScope(self, editor, self.ast.getNode(@fromBackingInt(raw.*))) orelse continue;
+        if (name_scope == new_parent or editor.scopes.items[scope.toIndex()].parent != name_scope) continue;
+        try live_scopes.put(self.allocator, @backingInt(name_scope), {});
+        try candidates.put(self.allocator, @backingInt(name_scope), {});
     }
     var frontiers: GeneratedLoopNodeSet = .empty;
     errdefer frontiers.deinit(self.allocator);

@@ -408,6 +408,26 @@ const cases: Record<string, string> = {
     await vars();
     R(seen, kept.length);
   `,
+  'a class with static fields and methods in a labeled loop of a generator': `
+    const kept = [];
+    function* each() {
+      outer: for (let i = 0; i < 3; i++) {
+        class Local { static value = i; read() { return Local.value; } }
+        kept.push(() => new Local().read());
+        switch (i) { case 1: continue outer; }
+        yield Local.value;
+      }
+    }
+    async function later() {
+      outer: for (let i = 0; i < 2; i++) {
+        class Local { static value = i; read() { return Local.value; } }
+        kept.push(() => new Local().read());
+        switch (i) { case 0: break; }
+      }
+    }
+    await later();
+    R([...each()], kept.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
