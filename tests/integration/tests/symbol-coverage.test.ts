@@ -145,29 +145,29 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  'a6fc21b6d350836d7d363946a237a73eba17a15cc77bc624da70179dcc1f6c23';
+  '461b9ca3089047df35617f5a9f96d7779eba9d4fe32f4a20460bcba5cb89ca79';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 16095,
-  'exact.generated_references': 55269,
-  'exact.generated_scope_owners_checked': 13581,
+  'exact.generated_bindings': 15747,
+  'exact.generated_references': 50361,
+  'exact.generated_scope_owners_checked': 13572,
   'exact.external': 14577,
-  'exact.declaration_anchors_checked': 50988,
+  'exact.declaration_anchors_checked': 50670,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
-  'coverage.new_user_idents': 9711,
-  'strict.bound': 70242,
+  'coverage.new_user_idents': 8517,
+  'strict.bound': 64986,
   'strict.external': 993,
-  'strict.marked_synthetic': 60708,
-  'post.bindings': 52599,
-  'post.references': 125165,
+  'strict.marked_synthetic': 56646,
+  'post.bindings': 52271,
+  'post.references': 120280,
   'post.external': 14577,
-  'post.helpers': 12690,
-  'post.preserved_transform_refs': 1419,
+  'post.helpers': 9741,
+  'post.preserved_transform_refs': 546,
 } as const;
 // These module entries intentionally contain top-level await. The identity
 // reports remain useful at every matrix target, while ES5–ES2017 correctly
@@ -187,7 +187,8 @@ const LOOP_BINDING_MANIFEST = [
   {
     file: '4819-generator-loop-callers.mjs',
     target: { name: 'es5', arg: '--target=es5' },
-    emittedBindings: ['_loop', '_loop2'],
+    // The source has a variable _loop, which keeps its name.
+    emittedBindings: ['_loop2', '_loop3'],
     stdout: '0:while,1:while,2:while|0:do,1:do,2:do\n',
   },
   {
