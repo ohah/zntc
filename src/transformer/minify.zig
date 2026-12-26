@@ -1797,14 +1797,19 @@ fn isConstantExpr(ast: *const Ast, idx: NodeIndex) bool {
 /// svelte-mount-min 에서 `const 168개 → var` 전환 후 단일 `var a=1,b=2,...` 로 압축.
 pub fn downgradeToVar(ast: *Ast) void {
     // program 노드 찾기 (codegen 이 쓰는 최종 program)
-    var prog_idx: ?u32 = null;
-    for (ast.nodes.items, 0..) |n, i| {
-        if (n.tag == .program) prog_idx = @intCast(i);
-    }
-    const prog_ni = prog_idx orelse return;
+    var prog_ni = ast.nodes.items.len;
+    while (prog_ni > 0) {
+        prog_ni -= 1;
+        if (ast.nodes.items[prog_ni].tag == .program) break;
+    } else return;
     const prog = ast.nodes.items[prog_ni];
     const list = prog.data.list;
     if (list.start + list.len > ast.extra_data.items.len) return;
+    // Compiled files often have no other kind than `var`.
+    for (ast.extra_data.items[list.start .. list.start + list.len]) |raw| {
+        if (raw < ast.nodes.items.len and ast.nodes.items[raw].tag == .variable_declaration and
+            ast.variableDeclarationKind(ast.nodes.items[raw]) != .@"var") break;
+    } else return;
 
     // for-loop binding 은 각 iter 새 바인딩 의미 → downgrade 금지.
     var skip_for_binding = std.DynamicBitSet.initEmpty(ast.allocator, ast.nodes.items.len) catch return;
@@ -1854,16 +1859,22 @@ pub fn convertConstToLetPreserving(ast: *Ast, preserved_declarations: []const u3
 /// Collect the complete live walk before editing, so allocation failure leaves
 /// every declaration unchanged.
 pub fn convertConstToLetPreservingFromRoot(ast: *Ast, root: NodeIndex, preserved_declarations: []const u32, scratch: std.mem.Allocator) std.mem.Allocator.Error!void {
+    for (ast.nodes.items) |node| {
+        if (isConstDeclaration(ast, node)) break;
+    } else return;
     const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(scratch, ast, root);
     defer scratch.free(nodes);
     for (nodes) |raw| convertConstDeclaration(ast, raw, preserved_declarations);
 }
 
+fn isConstDeclaration(ast: *const Ast, node: Node) bool {
+    return node.tag == .variable_declaration and node.data.extra < ast.extra_data.items.len and
+        ast.extra_data.items[node.data.extra] == @backingInt(VariableDeclarationKind.@"const");
+}
+
 fn convertConstDeclaration(ast: *Ast, raw: usize, preserved_declarations: []const u32) void {
     const stmt = ast.nodes.items[raw];
-    if (stmt.tag != .variable_declaration) return;
-    const e = stmt.data.extra;
-    if (e >= ast.extra_data.items.len or ast.extra_data.items[e] != @backingInt(VariableDeclarationKind.@"const")) return;
+    if (!isConstDeclaration(ast, stmt)) return;
     for (preserved_declarations) |preserved| if (preserved == raw) return;
     ast.setVariableDeclarationKind(stmt, .let);
 }
