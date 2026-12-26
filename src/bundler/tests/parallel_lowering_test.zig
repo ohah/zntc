@@ -61,7 +61,9 @@ test "workers that lower wrapped modules write what one thread writes" {
             try std.testing.expect(!result.hasErrors());
             output.* = try arena.allocator().dupe(u8, result.output);
         }
-        try std.testing.expect(std.mem.indexOf(u8, outputs[0], "__zntc_guarded(") != null);
+        // The guard has another name in minified output.
+        const guard = if (minify) "$zg(" else "__zntc_guarded(";
+        try std.testing.expect(std.mem.indexOf(u8, outputs[0], guard) != null);
         try std.testing.expectEqualStrings(outputs[0], outputs[1]);
     }
 }
