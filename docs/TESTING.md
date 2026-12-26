@@ -71,7 +71,8 @@ node scripts/thread-sanitizer.mjs --filter "<이름>"    # 이름이 이 글자�
 node scripts/thread-sanitizer.mjs                      # "workers that"으로 시작하는 테스트 모두. 하나에 몇 분씩 걸린다
 ```
 
-같은 경쟁은 한 번만 보여 주고, 하나라도 있으면 종료 코드가 1이다. 테스트용 할당기는 잠금 때문에 경쟁을 가리므로, 이 검사에 쓸 테스트는
+같은 경쟁은 한 번만 보여 주고, 하나라도 있으면 종료 코드가 1이다. 구조체나 배열을 통째로 복사하는 쓰기도 보지만, 40바이트가 넘는
+구조체에 값을 한 번에 채우는 쓰기는 보지 못할 수 있다. 테스트용 할당기는 잠금 때문에 경쟁을 가리므로, 이 검사에 쓸 테스트는
 `builtin.sanitize_thread`일 때 `std.heap.c_allocator`를 쓴다.
 
 ## 통합 테스트 (Bun)

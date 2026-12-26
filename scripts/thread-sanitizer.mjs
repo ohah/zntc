@@ -28,6 +28,26 @@ const { values: options } = parseArgs({
     'cache-dir': { type: 'string' },
   },
 });
+// The runtime that comes with Zig reports no race in a copy of a whole struct or array. These stand
+// in front of its functions and name both ranges.
+const COPIES = `
+typedef unsigned long size;
+void __tsan_read_range(void *address, size length);
+void __tsan_write_range(void *address, size length);
+void *memmove(void *to, const void *from, size length);
+void *memset(void *to, int byte, size length);
+void *__tsan_memmove(void *to, const void *from, size length) {
+  __tsan_read_range((void *)from, length);
+  __tsan_write_range(to, length);
+  return memmove(to, from, length);
+}
+void *__tsan_memcpy(void *to, const void *from, size length) { return __tsan_memmove(to, from, length); }
+void *__tsan_memset(void *to, int byte, size length) {
+  __tsan_write_range(to, length);
+  return memset(to, byte, length);
+}
+`;
+
 const root = resolve(import.meta.dirname, '..');
 const dir = mkdtempSync(join(tmpdir(), 'zntc-tsan-'));
 try {
@@ -43,9 +63,12 @@ function run() {
   const buildOptions = join(cacheDir, 'thread-sanitizer/build_options.zig');
   mkdirSync(dirname(buildOptions), { recursive: true });
   writeFileSync(buildOptions, 'pub const git_sha: []const u8 = "tsan";\n');
+  const copies = join(dirname(buildOptions), 'copies.c');
+  writeFileSync(copies, COPIES);
   const build = ['test', '--test-no-exec', '-fsanitize-thread', '-OReleaseSafe', '-lc'].concat(
     ['--cache-dir', cacheDir],
     [`-femit-bin=${binary}`, '--test-filter', options.filter],
+    ['-cflags', '-fno-sanitize=all', '-fno-builtin', '--', copies],
     ['--dep', 'build_options', '-Mroot=src/root.zig', `-Mbuild_options=${buildOptions}`],
   );
   if (spawnSync('zig', build, { cwd: root, stdio: 'inherit' }).status !== 0) return 1;
