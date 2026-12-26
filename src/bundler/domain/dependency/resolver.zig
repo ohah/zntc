@@ -526,7 +526,7 @@ pub const Resolver = struct {
     /// resolver 가 패턴 매칭 + 파일 존재 확인을 수행해 첫 resolvable 후보를 반환.
     /// 절대 경로로 정규화된 상태를 기대 (`config.resolveTsPaths` 참고).
     ts_paths: []const @import("../../../config.zig").TsConfig.PathEntry = &.{},
-    source_copy: types.SourceCopy = .{},
+    prepared_styles: types.PreparedStyles = .{},
     /// Fallback 엔트리 (webpack `resolve.fallback` / Metro `extraNodeModules` 호환).
     /// alias와 달리 일반 해석이 **실패했을 때만** 적용. 정확 매칭만 지원 (webpack과 동일).
     /// `to == null`이면 빈 모듈(disabled result)로 대체.
@@ -559,6 +559,8 @@ pub const Resolver = struct {
     inputs: ?*InputSet = null,
     /// Only set while a failed lookup is repeated to learn which names it tried.
     missing: ?*InputSet = null,
+    /// Receives where the results of `prepared_styles` will be that are not there yet.
+    unprepared: ?*InputSet = null,
     /// NODE_PATH 추가 탐색 경로 (--node-paths). 상위 디렉토리 탐색 실패 시 폴백.
     node_paths: []const []const u8 = &.{},
     /// React Native asset resolver 호환: `name.ext` base 파일이 없어도
@@ -781,11 +783,6 @@ pub const Resolver = struct {
     /// pnpm symlink package root alias 처럼 file 과 dir 양쪽으로 보이는 경우는
     /// `tryDirectoryIndex` 를 먼저 시도해 package entry(index/main/exports) 로 간다.
     fn tryResolvePathLike(self: *Resolver, abs_path: []const u8) ResolveError!?ResolveResult {
-        // The copy also holds generated files, which the original lacks.
-        if (try self.copiedPath(abs_path)) |copy| {
-            defer self.allocator.free(copy);
-            if (try self.tryResolvePathLike(copy)) |result| return result;
-        }
         const maybe_dir = self.dirExists(abs_path);
         const maybe_file = self.fileExists(abs_path);
 
@@ -818,73 +815,52 @@ pub const Resolver = struct {
         return null;
     }
 
-    /// Where the private copy would keep an original source. Packages are shared
-    /// with the original, so they have no counterpart.
-    fn copiedPath(self: *const Resolver, path: []const u8) error{OutOfMemory}!?[]const u8 {
-        const copy = self.source_copy;
-        if (copy.originals.len == 0 or pathBelow(copy.root, path) != null) return null;
-        for (copy.originals) |original| {
-            const rest = pathBelow(original, path) orelse continue;
-            if (isUnderNodeModules(rest)) return null;
-            return try std.mem.concat(self.allocator, u8, &.{ copy.root, rest });
-        }
-        return null;
-    }
-
-    /// The copy of an original source, or null if the build has to use that one. A stylesheet the
-    /// host has yet to compile is an error, and noted like a missing file.
-    pub fn copyOf(self: *const Resolver, path: []const u8) error{ OutOfMemory, NotPrepared }!?[]const u8 {
-        const copy = blk: {
-            const copy = try self.copiedPath(path) orelse break :blk null;
-            if (self.fileExists(types.stripPathQuery(copy))) break :blk copy;
-            self.allocator.free(copy);
-            break :blk null;
-        };
-        errdefer if (copy) |name| self.allocator.free(name);
-        const prepared = try self.preparedStyle(copy orelse path) orelse return copy;
-        if (copy) |name| self.allocator.free(name);
-        return prepared;
-    }
-
-    /// Sass, CSS Modules and PostCSS run before the build. What to use instead of the stylesheet
-    /// `path`, or null if the host leaves it alone.
-    fn preparedStyle(self: *const Resolver, path: []const u8) error{ OutOfMemory, NotPrepared }!?[]const u8 {
-        const copy = self.source_copy;
-        if (copy.root.len == 0 or (self.url_kind and !self.stylesheet_import)) return null;
-        const file = types.stripPathQuery(path);
-        const is_sass = types.SourceCopy.isSass(file);
-        const is_module = !is_sass and std.mem.endsWith(u8, file, ".module.css");
-        if (!is_sass and !std.mem.endsWith(u8, file, ".css")) return null;
-        // An `@import` of a CSS Module takes the file as it is.
-        if (is_module and self.stylesheet_import) return null;
-        const query = path[file.len..];
-
-        if (pathBelow(copy.root, file)) |rest| if (!isUnderNodeModules(rest)) {
-            if (!is_sass and !is_module) return null;
-            const name = try std.mem.concat(self.allocator, u8, &.{
-                if (is_sass) file[0 .. file.len - ".scss".len] else file,
-                if (is_sass) ".css" else "",
-                if (self.stylesheet_import) "" else ".js",
-                query,
-            });
-            errdefer self.allocator.free(name);
-            if (self.fileExists(types.stripPathQuery(name))) return name;
-            if (self.missing) |set| try set.add(types.stripPathQuery(name));
-            return error.NotPrepared;
-        };
-
-        for ([_][]const u8{ types.SourceCopy.prepared_module, types.SourceCopy.prepared_css }) |suffix| {
-            if (self.stylesheet_import and std.mem.eql(u8, suffix, types.SourceCopy.prepared_module)) continue;
-            const name = try copy.preparedPath(self.allocator, file, suffix) orelse return null;
-            if (!self.fileExists(name)) {
-                self.allocator.free(name);
-                continue;
+    /// What a build uses instead of the stylesheet `path`: the script that stands for a Sass file or a
+    /// CSS Module, for an `@import` the CSS. Null if it is `path` itself, also while the host has yet
+    /// to prepare it. The appearance of the result is a change then.
+    pub fn preparedModule(self: *const Resolver, path: []const u8) error{OutOfMemory}!?[]const u8 {
+        const styles = self.prepared_styles;
+        if (styles.base.len == 0 or (self.url_kind and !self.stylesheet_import)) return null;
+        const source = types.stripPathQuery(path);
+        const query = path[source.len..];
+        if (types.PreparedStyles.isSass(source)) {
+            const names = try types.PreparedStyles.compiledNames(self.allocator, source);
+            defer for (names) |name| self.allocator.free(name);
+            for (names) |name| {
+                const script = try std.mem.concat(self.allocator, u8, &.{ name, ".js" });
+                defer self.allocator.free(script);
+                if (!try self.isPrepared(script)) continue;
+                return try std.mem.concat(self.allocator, u8, &.{ if (self.stylesheet_import) name else script, query });
             }
-            if (query.len == 0) return name;
-            defer self.allocator.free(name);
-            return try std.mem.concat(self.allocator, u8, &.{ name, query });
+            const script = try std.mem.concat(self.allocator, u8, &.{ names[1], ".js" });
+            defer self.allocator.free(script);
+            try self.awaitPrepared(script);
+            return null;
         }
+        if (!std.mem.endsWith(u8, source, ".css")) return null;
+        // An `@import` of a CSS Module takes the file as it is.
+        if (std.mem.endsWith(u8, source, ".module.css") and !self.stylesheet_import) {
+            const script = try std.mem.concat(self.allocator, u8, &.{ source, ".js" });
+            defer self.allocator.free(script);
+            if (try self.isPrepared(script)) return try std.mem.concat(self.allocator, u8, &.{ script, query });
+            try self.awaitPrepared(script);
+        } else if (styles.plain_css and !try self.isPrepared(source)) try self.awaitPrepared(source);
         return null;
+    }
+
+    fn isPrepared(self: *const Resolver, name: []const u8) error{OutOfMemory}!bool {
+        const place = try self.prepared_styles.place(self.allocator, name) orelse return false;
+        defer self.allocator.free(place);
+        const stat = self.filesystem.statFile(self.io, place) catch return false;
+        return stat.kind == .file;
+    }
+
+    fn awaitPrepared(self: *const Resolver, name: []const u8) error{OutOfMemory}!void {
+        const set = self.unprepared orelse return;
+        if (!self.prepared_styles.owns(name)) return;
+        const place = try self.prepared_styles.place(self.allocator, name) orelse return;
+        defer self.allocator.free(place);
+        try set.add(place);
     }
 
     /// Note every name that would have satisfied a failed lookup of `path`.
@@ -1010,9 +986,7 @@ pub const Resolver = struct {
         const has_vite_query = types.ViteQuery.fromPath(specifier) != null;
         const bare_specifier = if (has_vite_query) types.stripPathQuery(specifier) else specifier;
 
-        const original_dir = try self.source_copy.sourceDir(self.allocator, source_dir);
-        defer if (original_dir) |dir| self.allocator.free(dir);
-        var result = try self.resolveInner(original_dir orelse source_dir, bare_specifier);
+        var result = try self.resolveInner(source_dir, bare_specifier);
         if (self.block_list.len > 0 and !result.disabled) {
             const bl = @import("block_list.zig");
             for (self.block_list) |pat| {
@@ -1174,10 +1148,6 @@ pub const Resolver = struct {
     /// 가 차단 후 `ModuleNotFound` 로 끝내 버려, 원래 이기던 paths·node_modules 대상까지
     /// 도달하지 못한다.
     fn trySiblingExact(self: *Resolver, source_dir: []const u8, specifier: []const u8) ResolveError!?ResolveResult {
-        if (try self.copiedPath(source_dir)) |copy| {
-            defer self.allocator.free(copy);
-            if (try self.trySiblingExact(copy, specifier)) |result| return result;
-        }
         const joined = std.fs.path.resolve(self.allocator, &.{ source_dir, specifier }) catch
             return error.OutOfMemory;
         defer self.allocator.free(joined);
@@ -1650,15 +1620,7 @@ pub const Resolver = struct {
                 self.allocator.dupe(u8, path) catch return error.OutOfMemory;
         };
         errdefer self.allocator.free(resolved);
-        // A link, or a package that is the app itself, can lead here as well.
-        const copy = self.copyOf(resolved) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NotPrepared => {
-                self.allocator.free(resolved);
-                return null;
-            },
-        };
-        if (copy) |name| {
+        if (try self.preparedModule(resolved)) |name| {
             self.allocator.free(resolved);
             resolved = name;
         }
@@ -1724,8 +1686,17 @@ pub const Resolver = struct {
             break :blk stat.kind == .file;
         };
         if (!result and self.dir_cache == null) if (self.absent) |cache| cache.keepAbsent(self.io, dir_path, .file, file_name);
+        // `look.css` can also be what the host has made of `look.scss`.
+        const found = result or (std.mem.endsWith(u8, file_name, ".css") and self.isCompiled(dir_path, file_name));
         if (audit.on) self.trace.print(.resolve_audit, "exists cache={d} hit={d} dir_len={d} name_len={d} ns={d}\n", .{ @intFromBool(self.dir_cache != null), @intFromBool(result), dir_path.len, file_name.len, audit.elapsedNs() });
-        return result;
+        return found;
+    }
+
+    fn isCompiled(self: *const Resolver, dir_path: []const u8, file_name: []const u8) bool {
+        if (self.prepared_styles.base.len == 0) return false;
+        const path = std.fs.path.join(self.allocator, &.{ dir_path, file_name }) catch return false;
+        defer self.allocator.free(path);
+        return self.isPrepared(path) catch false;
     }
 
     fn dirExists(self: *const Resolver, path: []const u8) bool {
@@ -1738,13 +1709,6 @@ pub const Resolver = struct {
         return false;
     }
 };
-
-/// What follows `dir` in `path`, starting with a separator unless both are equal.
-fn pathBelow(dir: []const u8, path: []const u8) ?[]const u8 {
-    if (!std.mem.startsWith(u8, path, dir)) return null;
-    const rest = path[dir.len..];
-    return if (rest.len == 0 or std.fs.path.isSep(rest[0])) rest else null;
-}
 
 /// 경로가 `node_modules` **세그먼트** 아래인지 (#4607).
 ///

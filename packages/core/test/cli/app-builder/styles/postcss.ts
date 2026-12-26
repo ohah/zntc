@@ -1,3 +1,4 @@
+import { symlinkSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 import {
@@ -60,8 +61,8 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
   // RFC #3833 v3 D1a'' (caller-side pre-warm): 사용자 explicit `plugins: [css({
   // postcss: { plugins: [...override] } })]` 가 buildAppSync 의 sync dispatcher 와
   // 호환 안 되지만, runAppBuild 가 caller-side 에서 옵션 extract 해
-  // prepareAppCssPipelineRoot 의 PostCSS 단계에 override 직접 전달 → main thread
-  // async pre-warm → tempRoot commit → sync build 가 결과 read. 회귀 가드.
+  // prepareAppStyles 의 PostCSS 단계에 override 직접 전달 → main thread async pre-warm →
+  // sync build 가 결과 read. 회귀 가드.
   test('explicit css({postcss}) override via caller-side pre-warm (D1a)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-postcss-override-'));
     mkdirSync(join(dir, 'src'), { recursive: true });
@@ -289,6 +290,7 @@ describe('CLI: Vite-style app builder > styles > PostCSS', () => {
       join(dir, 'postcss.config.mjs'),
       'export default { plugins: { "@tailwindcss/postcss": {} } };\n',
     );
+    symlinkSync(join(PROJECT_ROOT, 'node_modules'), join(dir, 'node_modules'), 'dir');
 
     const outdir = join(dir, 'dist');
     const { exitCode, stderr } = runCli(['build', dir, '--outdir', outdir], { cwd: dir });

@@ -143,7 +143,7 @@ fn cssFileName(arena: std.mem.Allocator, address: []const u8) []const u8 {
 /// `with { type: "css" }`: the default export is a stylesheet that nobody has applied yet.
 /// Such a sheet cannot load anything relative to its file, and nothing here could rewrite it.
 fn constructStylesheet(self: *ModuleGraph, module: *Module, arena: std.mem.Allocator, css: []const u8) void {
-    const name = std.fs.path.basename(module.diskPath());
+    const name = std.fs.path.basename(module.filePath());
     const imports = css_scanner_mod.extractCssImportsWithPrefixes(arena, css).imports;
     const has_files = for (css_scanner_mod.extractCssUrls(arena, css, 0)) |url| {
         if (url.kind == .relative) break true;
@@ -157,7 +157,7 @@ fn constructStylesheet(self: *ModuleGraph, module: *Module, arena: std.mem.Alloc
     else
         null;
     if (problem) |message| {
-        self.addDiag(.css_import_unsupported, .@"error", module.diskPath(), Span.EMPTY, .parse, message, "Import it without the attribute to add it to the page");
+        self.addDiag(.css_import_unsupported, .@"error", module.filePath(), Span.EMPTY, .parse, message, "Import it without the attribute to add it to the page");
         return;
     }
     module.source = std.fmt.allocPrint(
@@ -192,7 +192,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             // text/base64/binary: 모두 raw bytes → JS 표현식 변환. assetSourceFromBytes
             // 헬퍼가 plugin onLoad 경로와 공유 (#2157).
             const raw = readModuleSourceWithMtime(self, io, module, arena_alloc, 100 * 1024 * 1024, .parse) orelse return;
-            module.source = assetSourceFromBytes(arena_alloc, module.loader, raw, module.diskPath()) orelse {
+            module.source = assetSourceFromBytes(arena_alloc, module.loader, raw, module.filePath()) orelse {
                 module.state = .ready;
                 return;
             };
@@ -202,7 +202,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             // data URL 은 한 번만 만든다 — CSS `url()` 은 따옴표 없는 원문이,
             // JS 는 따옴표로 감싼 문자열이 필요할 뿐이라 base64 를 두 번 돌릴 이유가 없다.
             const raw = readModuleSourceWithMtime(self, io, module, arena_alloc, 100 * 1024 * 1024, .parse) orelse return;
-            const url = dataUrlFromBytes(arena_alloc, raw, module.diskPath()) orelse {
+            const url = dataUrlFromBytes(arena_alloc, raw, module.filePath()) orelse {
                 module.state = .ready;
                 return;
             };
@@ -233,7 +233,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                 self.asset_registry == null and
                 self.asset_inline_limit > 0 and raw.len <= self.asset_inline_limit)
             {
-                if (dataUrlFromBytes(arena_alloc, raw, module.diskPath())) |url| {
+                if (dataUrlFromBytes(arena_alloc, raw, module.filePath())) |url| {
                     module.asset_dataurl = url;
                     module.source = std.fmt.allocPrint(arena_alloc, "\"{s}\"", .{url}) catch {
                         module.state = .ready;
@@ -246,8 +246,8 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             }
 
             const hash = contentHash(raw);
-            const ext = std.fs.path.extension(module.diskPath());
-            const basename = std.fs.path.basename(module.diskPath());
+            const ext = std.fs.path.extension(module.filePath());
+            const basename = std.fs.path.basename(module.filePath());
             const name_without_ext = if (ext.len > 0 and basename.len > ext.len)
                 basename[0 .. basename.len - ext.len]
             else
@@ -257,7 +257,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             const primary_scale = if (scale_info) |info| info.scale else 1;
 
             // [dir]: entry_dir 기준 상대 디렉토리 경로
-            const dir = computeAssetDir(module.diskPath(), self.nameRoot());
+            const dir = computeAssetDir(module.filePath(), self.nameRoot());
 
             const output_name = applyAssetNamingPattern(arena_alloc, self.asset_names, name_without_ext, &hash, ext, dir) catch {
                 module.state = .ready;
@@ -267,7 +267,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             // RN scale variants (@2x, @3x): asset_registry 활성화 시에만 스캔.
             // 기본 URL 출력 모드에서는 variant가 의미 없음 (런타임이 해석 안 함).
             const scales_result = if (self.asset_registry != null)
-                collectScaleVariants(self.filesystem, arena_alloc, io, module.diskPath(), logical_name_without_ext, ext, self.asset_names, dir, primary_scale) catch {
+                collectScaleVariants(self.filesystem, arena_alloc, io, module.filePath(), logical_name_without_ext, ext, self.asset_names, dir, primary_scale) catch {
                     self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, .parse, "Cannot track asset scale inputs", null);
                     module.state = .ready;
                     return;
@@ -446,7 +446,7 @@ pub fn parseWorkerWrapperModule(self: *ModuleGraph, module: *Module, query: type
         return;
     };
 
-    const disk = module.diskPath();
+    const disk = module.filePath();
     const raw_basename = std.fs.path.basename(disk);
     // basename 이 그대로 JS 문자열 리터럴에 들어간다 — `my"odd.worker.js` 처럼 따옴표/
     // 백슬래시가 든 파일명(실제 생성 가능)이면 합성 소스가 깨져 parse error 가 난다.

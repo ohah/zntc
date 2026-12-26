@@ -1,15 +1,6 @@
-import {
-  cpSync,
-  existsSync,
-  readFileSync,
-  realpathSync,
-  rmdirSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import {
   loadEnv,
@@ -23,17 +14,6 @@ import {
 import { createExternalInputFilter, type ExternalInputs } from './external-inputs.ts';
 import { applyHtmlEnvTokens } from './html-env.ts';
 import {
-  cleanupPostcssTempRoot,
-  createPrivateCopyRoot,
-  describePrivateCopy,
-  leavePrivateCopy,
-  link,
-  linkFallbackPackages,
-  linkSurroundings,
-  type SourceCopy,
-} from './private-copy.ts';
-
-import {
   APP_DEV_BUNDLE_CSS,
   injectAppDevCssLinks,
   injectAppDevHmrClient,
@@ -41,42 +21,32 @@ import {
   injectAppDevReactRefreshPreamble,
 } from './inject.ts';
 import { buildReactRefreshPreamble } from './react-refresh-preamble.ts';
-import { SeenFiles } from './seen-files.ts';
-import {
-  cssModuleGeneratedCssPath,
-  cssModuleProxyPath,
-  isCssModuleFile,
-  transformCssModules,
-} from './style/css-modules.ts';
+import { SeenFiles, version } from './seen-files.ts';
+import { isCssModuleFile } from './style/css-modules.ts';
 import {
   findDependentStylesheets,
   isInside,
   type StylesheetGraph,
   toApplicationInputs,
 } from './style/dependencies.ts';
-import { type NodeRequire } from './style/loader.ts';
-import { collectAppFiles, isSkippedDirName } from './style/loader.ts';
+import { collectAppFiles, type NodeRequire } from './style/loader.ts';
 import { isFile, OutsideStyles } from './style/outside.ts';
+import { type PreparedStylesheet, prepareStylesheets } from './style/pipeline.ts';
 import {
   findPostcssConfig,
   isCssFile,
   isPostcssConfigFile,
-  type AppDevPostcssResult,
   loadAppPostcss,
+  type LoadedPostcss,
   type PostcssOverride,
-  processStylesheets,
-  runPostcssForAppDev,
-  type StylesheetUpdate,
 } from './style/postcss.ts';
+import { PreparedStyles, type PreparedStylesPlace } from './style/prepared.ts';
 import {
-  compileSassFile,
-  CSS_PREPROCESSOR_EXTENSIONS,
-  cssPreprocessorOutputPath,
-  cssPreprocessorProxyPath,
+  compiledCssPath,
   isCssModulePreprocessorFile,
   isCssPreprocessorFile,
-  loadSassCompiler,
-  transformCssPreprocessors,
+  sassNamesOf,
+  sassSourceOf,
 } from './style/sass.ts';
 import { joinUrl } from './url.ts';
 
@@ -108,43 +78,31 @@ export interface AppDevControllerOptions {
   logLevel?: string | undefined;
   /** caller-side pre-warm PostCSS override (RFC #3833 v3 D1a'' Phase 2). 사용자
    *  explicit `plugins: [css({postcss:{...override}})]` 의 옵션을 runAppDev 가
-   *  추출해 controller 에 전달. prepare 의 `postcssOverride` + afterBundle 의
-   *  `runPostcssForAppDev` override 둘 다에 동일 값. build path 와 dev path 의
-   *  PostCSS plugin set 일치 (dev/build divergence 해소). */
+   *  추출해 controller 에 전달. build path 와 dev path 의 PostCSS plugin set 일치
+   *  (dev/build divergence 해소). */
   postcssOverride?: PostcssOverride | null;
   /** issue #3857 — css({root}) 단독 명시 시 findPostcssConfig search base.
-   *  controller 가 prepareAppCssPipelineRoot 의 cssAutoDiscoverRoot 옵션으로
-   *  forward. monorepo edge (app 이 sub-package, postcss.config 가 monorepo root). */
+   *  controller 가 prepareAppStyles 의 cssAutoDiscoverRoot 옵션으로 forward. monorepo edge (app 이 sub-package, postcss.config 가 monorepo root). */
   cssAutoDiscoverRoot?: string | null;
 }
 
 export interface AppDevControllerDeps {
   /** dev/build 의 NAPI sync wrapper — core 가 이미 세션에서 init 됐다고 가정. */
   fallbackRequire: NodeRequire;
-  /** zntc CLI 의 node_modules — app 에 node_modules 가 없으면 symlink 대상. */
-  cliNodeModules: string;
 }
 
-interface PipelineCache {
-  sourceInputs: string[];
-  stylePipelineFiles: string[];
-}
-
-export interface PrepareAppCssPipelineRootOptions {
-  /** 이전 prep 의 tempRoot — incremental 재사용. null 이면 새로 mkdtemp. */
-  existingTempRoot?: string | null;
-  /** dirty 파일 path. existingTempRoot 와 함께 — 그 파일들만 sync. */
+export interface PrepareAppStylesOptions {
+  /** Earlier results to bring up to date after an edit of `dirtyPaths`. */
+  previous?: PreparedStyles | null;
   dirtyPaths?: readonly string[] | null;
-  /** 이전 prep 의 stylePipelineFiles — 구조 변화 없으면 재사용. */
-  cache?: PipelineCache | null;
-  /** sass @import reverse-dep 맵(tempRoot 기준 path): dep → 그 dep 을 import 한 파일들. dev 세션이
-   *  소유하고 prep 마다 갱신/조회한다. dirty 한 sass 가 다른 root scss 의 dep 이면 그 root 도 재컴파일
-   *  대상에 transitive 추가 — partial(`_x.scss`) 변경 시 stale CSS 방지 (#71). */
+  /** sass @import reverse-dep 맵: dep → 그 dep 을 import 한 파일들. dev 세션이 소유하고 prep 마다
+   *  갱신/조회한다. dirty 한 sass 가 다른 root scss 의 dep 이면 그 root 도 재컴파일 대상에 transitive
+   *  추가 — partial(`_x.scss`) 변경 시 stale CSS 방지 (#71). */
   sassReverseDep?: Map<string, Set<string>> | null;
   /** caller-side pre-warm 으로 전달되는 PostCSS override (RFC #3833 v3 D1a''). 사용자
    *  explicit `plugins: [css({ postcss: {...override} })]` 의 옵션을 runAppBuild 가
-   *  추출해 prepareAppCssPipelineRoot 로 전달. truthy + plugins.length>0 면 자동 발견
-   *  skip 후 override 직접 사용. sync dispatcher × async onLoad 충돌 회피용 path. */
+   *  추출해 전달. truthy + plugins.length>0 면 자동 발견 skip 후 override 직접 사용.
+   *  sync dispatcher × async onLoad 충돌 회피용 path. */
   postcssOverride?: PostcssOverride | null;
   /** issue #3857 — css({root}) 단독 명시 (postcss override 없이) 시 root 가
    *  auto-discover path 의 findPostcssConfig 시작 base 로 사용되게 caller 가
@@ -155,20 +113,18 @@ export interface PrepareAppCssPipelineRootOptions {
   outsideStyles?: OutsideStyles;
 }
 
-export interface AppCssPipelineResult {
-  /** Original inputs, even when the native graph uses the prepared copies. */
+export interface AppStyles {
+  prepared: PreparedStyles;
+  /** For the bundler. */
+  place: PreparedStylesPlace;
+  /** Every file a build may read, so that its output replaces none of them. */
   sourceInputs: string[];
-  tempRoot: string;
-  /** For the bundler, which is given paths of the original sources too. */
-  sourceCopy: SourceCopy;
-  generatedCssAbsPaths: string[];
-  cache: PipelineCache;
-  /** issue #3850 — PostCSS message 의 deps/dirDeps 보존. afterBundle skipPostcssRun
-   *  path 가 watch trigger 정합 위해 사용 (tailwind `@source` 같은 dir-dep). */
-  postcssDeps?: Set<string>;
-  postcssDirDeps?: Set<string>;
-  /** The same inputs per stylesheet, in application paths. Absent when PostCSS was skipped. */
+  /** The CSS that Sass files and CSS Modules of the application turn into. */
+  generated: string[];
+  /** What the plugins of PostCSS read for each stylesheet, unless none was processed. */
   postcssGraph?: StylesheetGraph;
+  /** Whether `postcssGraph` has every stylesheet of the application. */
+  isComplete: boolean;
   usesPostcss: boolean;
 }
 
@@ -184,143 +140,28 @@ function realPathOr(p: string): string {
   }
 }
 
-/** Sass / CSS Modules 의 generated peer 산출물 path — 삭제된 source 의 stale orphan 정리용. */
-function generatedPeerPaths(srcPath: string): string[] {
-  if (isCssPreprocessorFile(srcPath)) {
-    return [cssPreprocessorOutputPath(srcPath), cssPreprocessorProxyPath(srcPath)];
-  }
-  if (isCssModuleFile(srcPath)) {
-    return [cssModuleGeneratedCssPath(srcPath), cssModuleProxyPath(srcPath)];
-  }
-  return [];
-}
-
 /**
- * Public files are served as they are, so always read the originals. A relative
- * path outside the application means something else in the private copy.
+ * Public files are served as they are. A relative path is below the application.
  */
 export function resolvePublicDir(root: string, publicDir?: string | false): string | false {
   return publicDir === false ? false : resolve(root, publicDir ?? 'public');
 }
 
-/**
- * Incremental: dirty 만 root → tempRoot 로 mirror. 비싼 cpSync 는 변경분만.
- * 삭제된 source 는 tempRoot 의 generated peer (sass/.module.css 산출물) 까지 함께 정리.
- */
-function syncDirtyFilesIntoTempRoot(
-  root: string,
-  tempRoot: string,
-  dirtyPaths: readonly string[],
-): void {
-  // The edit may refer to a neighbour of the application that is new as well.
-  linkSurroundings(tempRoot);
-  const mirrors = [];
-  const removed = [];
-  for (const abs of dirtyPaths) {
-    const rel = relative(root, abs);
-    if (!rel || !isInside(root, abs)) continue;
-    const dst = join(tempRoot, rel);
-    // A copied link leads to the edited file itself.
-    if (realPathOr(dst) === realPathOr(abs)) continue;
-    const source = statSync(abs, { throwIfNoEntry: false });
-    if (source) {
-      if (source.isFile()) mirrors.push({ path: rel, contents: readFileSync(abs) });
-    } else if (existsSync(dst)) {
-      removed.push(dst, ...generatedPeerPaths(dst));
-    }
-  }
-  // Preserve the watched inode on updates (#4682). Check the temporary copies
-  // too, since a symlink copied from the original tree may lead back to it.
-  writeOutputArtifacts(mirrors, { entryPoints: [...dirtyPaths], outdir: tempRoot });
-  for (const dst of removed) rmSync(dst, { force: true, recursive: true });
+/** Directories of the application that hold output or packages rather than its sources. */
+function generatedDirs(root: string, outdir: string): string[] {
+  const names = ['node_modules', '.git', 'dist', '.zntc-dev'];
+  return [resolve(outdir), ...names.map((name) => resolve(root, name))];
 }
 
-/**
- * App root 의 source 트리를 temp dir 로 cp + node_modules 는 symlink. 결과 tempRoot
- * 에서 sass / postcss / css-modules 가 mutable 하게 동작.
- */
-/**
- * (#4674) 파이프라인이 **source 로 보지 않는** 디렉토리 — 단일 소스.
- *
- * 복사(`copyAppRootForPostcss`)와 탐색(`collectAppFiles`)이 **같은 목록**을 써야 한다.
- * 예전엔 복사만 `.zntc-dev` 를 제외하고 탐색은 `outdir` 하나만 제외해서, `zntc dev` 를
- * 한 번 돌린 프로젝트에서 `zntc build` 가 죽었다 — 탐색이 `.zntc-dev/x.module.css` 를
- * CSS Module 로 잡는데 복사본엔 그 파일이 없어 ENOENT.
- */
-export function postcssExcludedDirs(root: string, outdir: string, extra?: string): string[] {
-  const dirs = [
-    outdir,
-    join(root, 'node_modules'),
-    join(root, '.git'),
-    join(root, 'dist'),
-    join(root, '.zntc-dev'),
-  ];
-  if (extra) dirs.push(extra);
-  return dirs.map((d) => resolve(d));
-}
-
-function copyAppRootForPostcss(
-  root: string,
-  outdir: string,
-  phase: string,
-  cliNodeModules: string,
-  sourceInputs: string[],
-): string {
-  const tempRoot = createPrivateCopyRoot(root, phase);
-  const skip = new Set(postcssExcludedDirs(root, outdir, tempRoot));
-  // The application may be opened through a link, which would be copied as such.
-  const realRoot = realpathSync(root);
-  // Packages are read where they are, also those of a part of the application.
-  const packages: string[] = [];
-  cpSync(realRoot, tempRoot, {
-    recursive: true,
-    dereference: false,
-    filter(source: string): boolean {
-      const abs = join(resolve(root), relative(realRoot, source));
-      if (abs === resolve(root)) return true;
-      // (#4678) 탐색(`walkFiles`)과 **같은 이름 규칙**을 쓴다. 복사만 걸러내고 탐색이
-      // 안 걸러내면 탐색만 잡은 파일을 복사본에서 열다 죽는다(#4674 가 그 사고였다).
-      if (isSkippedDirName(basename(abs))) {
-        if (basename(abs) === 'node_modules') packages.push(relative(realRoot, source));
-        return false;
-      }
-      for (const ignored of skip) {
-        if (abs === ignored || abs.startsWith(`${ignored}${sep}`)) return false;
-      }
-      sourceInputs.push(abs);
-      return true;
-    },
-  });
-  for (const place of packages) link(join(realRoot, place), join(tempRoot, place), true);
-  if (!existsSync(join(root, 'node_modules'))) linkFallbackPackages(tempRoot, cliNodeModules);
-  return tempRoot;
-}
-
-/**
- * postcss config + sass / css-modules 처리를 위한 temp root 준비. 입력 source 는
- * tempRoot 로 cp 되어 mutable, 출력 (`.css` / `.module.zntc.css` / `.css.js` proxy)
- * 도 같은 tempRoot 에 emit. 호출자가 generatedCssAbsPaths 를 받아 outdir mirror.
- *
- * Incremental — existingTempRoot + dirtyPaths 가 있으면 그 파일만 cp / 삭제 처리,
- * cache 가 있으면 stylePipelineFiles tree walk 도 skip.
- */
-/** #71: sass `loadedUrls`(전이 @import, 자기 자신 포함)로 reverse-dep 맵(dep → 그것을 import 한
- *  파일들)을 갱신. self/비-file URL 제외. dep 맵은 누적 — 삭제된 import 의 stale entry 는 과잉
- *  재컴파일(느릴 뿐 correctness 안전)이라 정리하지 않는다. `toSource` 는 보고된 경로를 사용자가
- *  수정하는 파일의 경로로 바꾼다. */
+/** #71: 한 파일이 읽은 전이 @import(자기 자신 포함)로 reverse-dep 맵(dep → 그것을 import 한
+ *  파일들)을 갱신. self 제외. dep 맵은 누적 — 삭제된 import 의 stale entry 는 과잉 재컴파일(느릴 뿐
+ *  correctness 안전)이라 정리하지 않는다. */
 export function recordSassReverseDep(
   reverseDep: Map<string, Set<string>>,
   file: string,
-  loadedUrls: readonly URL[],
-  toSource: (path: string) => string = (path) => path,
+  inputs: Iterable<string>,
 ): void {
-  for (const url of loadedUrls) {
-    let dep: string;
-    try {
-      dep = toSource(fileURLToPath(url));
-    } catch {
-      continue;
-    }
+  for (const dep of inputs) {
     if (dep === file) continue;
     let set = reverseDep.get(dep);
     if (!set) {
@@ -331,25 +172,40 @@ export function recordSassReverseDep(
   }
 }
 
-export async function prepareAppCssPipelineRoot(
+/** `paths` and every Sass file that reads one of them, directly or not. */
+function withSassDependents(
+  paths: Iterable<string>,
+  reverseDep: ReadonlyMap<string, ReadonlySet<string>> | null,
+): Set<string> {
+  const all = new Set(paths);
+  // Grows while it is read.
+  for (const path of all) for (const dependent of reverseDep?.get(path) ?? []) all.add(dependent);
+  return all;
+}
+
+/**
+ * Prepare the stylesheets that the bundler cannot read as they are: Sass, CSS Modules, and with
+ * PostCSS every stylesheet. Returns null for an application that has none of that.
+ *
+ * With `previous` only what an edit of `dirtyPaths` changes is prepared again.
+ */
+export async function prepareAppStyles(
   root: string,
   outdir: string,
   configEnv: ConfigEnv,
   logLevel: string | undefined,
   phase: string,
-  deps: AppDevControllerDeps,
-  options: PrepareAppCssPipelineRootOptions = {},
-): Promise<AppCssPipelineResult | null> {
+  { fallbackRequire }: AppDevControllerDeps,
+  options: PrepareAppStylesOptions = {},
+): Promise<AppStyles | null> {
   const {
-    existingTempRoot = null,
-    dirtyPaths: editedPaths = null,
-    cache = null,
+    previous = null,
+    dirtyPaths = null,
     sassReverseDep = null,
     postcssOverride = null,
     cssAutoDiscoverRoot = null,
+    outsideStyles,
   } = options;
-  const { outsideStyles } = options;
-  const { fallbackRequire, cliNodeModules } = deps;
   // configPath 자동 발견은 override 없을 때만 필요. override 가 있으면 자동 발견 skip.
   // issue #3857 — cssAutoDiscoverRoot 가 있으면 그것을 findPostcssConfig 시작 base
   // 로 사용 (monorepo edge: app 이 sub-package, postcss.config 가 monorepo root).
@@ -362,225 +218,113 @@ export async function prepareAppCssPipelineRoot(
       `[postcss] css({root}) 명시 — ${cssAutoDiscoverRoot} 에서 postcss.config.* 발견 못함 — auto-discover skip`,
     );
   }
-  // F1 cache: 이전 prep 의 stylePipelineFiles 를 재사용. 호출자가 구조 변화 (.scss/.module.css
-  // 추가/삭제) 시 cache=null 로 무효화한다. 재사용이면 full tree walk 를 통째 회피.
-  const stylePipelineFiles =
-    cache?.stylePipelineFiles ??
-    collectAppFiles(root, {
-      // (#4674) 복사 제외와 **같은 목록**. 어긋나면 탐색만 잡은 파일을 복사본에서 열다 죽는다.
-      skipDirs: postcssExcludedDirs(root, outdir),
-      predicate: (path) => isCssPreprocessorFile(path) || isCssModuleFile(path),
-    });
-  const preprocessorFiles = stylePipelineFiles.filter(isCssPreprocessorFile);
-  const moduleFiles = stylePipelineFiles.filter(isCssModuleFile);
-  const needsSource = preprocessorFiles.length > 0 || moduleFiles.length > 0;
-
-  // configPath 자동 발견 결과 + needsSource(sass/css-modules) + override 셋 중 하나라도
-  // 있어야 prepare 진행. override 가 있으면 configPath 가 null 이어도 prepare 필요.
-  if (!configPath && !needsSource && !postcssOverride && !outsideStyles?.size) return null;
-  // Incremental 모드에서 dirty 가 모두 non-CSS 면 postcss prep 도 skip — 이미 이전 prep
-  // 결과가 tempRoot 에 살아 있다. CSS / SCSS / postcss config 가 dirty 일 때만 재실행.
-  const postcssRelevant =
-    !(existingTempRoot && editedPaths) ||
-    editedPaths.some((p) => isCssFile(p) || isCssPreprocessorFile(p) || isPostcssConfigFile(p));
-  // PostCSS rewrites the private copies in place. Another pass must start from
-  // the original sources again, or every plugin runs on its own output.
-  const restoresStyles =
-    postcssRelevant &&
-    editedPaths &&
-    (configPath || postcssOverride || editedPaths.some(isPostcssConfigFile));
-  const dirtyPaths = restoresStyles
-    ? Array.from(
-        new Set([
-          ...editedPaths,
-          ...collectAppFiles(root, {
-            skipDirs: postcssExcludedDirs(root, outdir),
-            predicate: (path) => isCssFile(path) || isCssPreprocessorFile(path),
-          }),
-        ]),
-      )
-    : editedPaths;
-  // Incremental: existing tempRoot 가 있으면 dirty 파일만 sync (BACKLOG #70). 초기 빌드는
-  // 전체 cpSync. dirtyPaths 가 null 이면 안전쪽 fallback 으로 간주해 full sync.
-  const sourceInputs = cache?.sourceInputs ?? [];
-  const tempRoot =
-    existingTempRoot ?? copyAppRootForPostcss(root, outdir, phase, cliNodeModules, sourceInputs);
-  if (existingTempRoot && !cache)
-    sourceInputs.push(...collectAppFiles(root, { skipDirs: postcssExcludedDirs(root, outdir) }));
-  if (dirtyPaths?.length) {
-    const known = new Set(sourceInputs);
-    for (const p of dirtyPaths) if (!known.has(p) && existsSync(p)) sourceInputs.push(p);
-  }
-  const outsideInputs = outsideStyles?.inputs().files ?? [];
-  for (const path of configPath ? [configPath, ...outsideInputs] : outsideInputs) {
-    if (!sourceInputs.includes(path)) sourceInputs.push(path);
-  }
-  const isIncremental = existingTempRoot && dirtyPaths;
-  if (isIncremental && dirtyPaths) {
-    syncDirtyFilesIntoTempRoot(root, tempRoot, dirtyPaths);
+  const links: string[] = [];
+  const files = collectAppFiles(root, { skipDirs: generatedDirs(root, outdir), links });
+  const compiled = files.filter((path) => isCssPreprocessorFile(path) || isCssModuleFile(path));
+  if (!configPath && compiled.length === 0 && !postcssOverride && !outsideStyles?.size) {
+    for (const source of previous?.sources() ?? []) previous?.drop(source);
+    return null;
   }
 
-  // Inputs outside the application have no private copy.
-  const toTemp = (path: string): string =>
-    isInside(root, path) ? join(tempRoot, relative(root, path)) : path;
-  // #71: sass 컴파일이 보고한 전이 @import(loadedUrls)로 reverse-dep 맵을 갱신. null 이면 no-op.
-  const recordSassDeps = (file: string, loadedUrls: readonly URL[]): void => {
-    if (sassReverseDep) {
-      recordSassReverseDep(sassReverseDep, file, loadedUrls, (path) =>
-        leavePrivateCopy(tempRoot, path),
-      );
+  const prepared = previous ?? new PreparedStyles(root, phase);
+  const isNew = (path: string): boolean =>
+    !prepared.has(path) ||
+    (isCssPreprocessorFile(path) && !prepared.names(path).includes(compiledCssPath(path)));
+  // A first run prepares everything, and so does one after a change of the configuration.
+  const isUpdate = previous !== null && dirtyPaths !== null;
+  const hasConfig = dirtyPaths?.some(isPostcssConfigFile) ?? false;
+  const isRelevant =
+    !isUpdate ||
+    hasConfig ||
+    dirtyPaths.some((path) => isCssFile(path) || isCssPreprocessorFile(path)) ||
+    compiled.some(isNew);
+  // Any plugin may read any stylesheet.
+  const everything =
+    !isUpdate || hasConfig || (isRelevant && (configPath !== null || postcssOverride !== null));
+  const outsideStale = isUpdate && !hasConfig ? (outsideStyles?.stale(dirtyPaths) ?? []) : null;
+  const processesOutside = outsideStale ? outsideStale.length > 0 : outsideStyles?.size;
+
+  try {
+    const postcss =
+      isRelevant || processesOutside
+        ? await loadAppPostcss(
+            root,
+            configEnv,
+            logLevel,
+            fallbackRequire,
+            postcssOverride,
+            cssAutoDiscoverRoot,
+          )
+        : null;
+    const plain = files.filter((path) => isCssFile(path) && !isCssModuleFile(path));
+    const sources = postcss ? [...compiled, ...plain] : compiled;
+    const stale = withSassDependents(dirtyPaths ?? [], sassReverseDep);
+    const targets = everything
+      ? sources
+      : sources.filter((path) => stale.has(path) || (isRelevant && isNew(path)));
+    const made = isRelevant
+      ? await prepareStylesheets(targets, { root, postcss, logLevel, fallbackRequire })
+      : [];
+
+    const kept = new Set(everything ? sources : [...compiled, ...plain]);
+    for (const source of prepared.sources()) {
+      if (!kept.has(source) && !outsideStyles?.has(source)) prepared.drop(source);
     }
-  };
-  // Incremental 모드에서 transforms 가 다시 계산할 dirty 입력 set 을 미리 만든다.
-  // — sass: dirty `.scss/.sass` 만 컴파일
-  // — css-modules: dirty `.module.css` (또는 dirty `.module.scss` 의 sass 산출물) 만 scoping
-  // 단일 plain CSS 와 그 dependents 는 여기까지 오지 않고 updateStyles 가 처리한다.
-  let dirtySassSet: Set<string> | null = null;
-  let dirtyModuleSet: Set<string> | null = null;
-  if (isIncremental && dirtyPaths) {
-    const dirtyTempPaths = dirtyPaths.map(toTemp);
-    dirtySassSet = new Set(
-      dirtyTempPaths.filter((p) => isCssPreprocessorFile(p) || sassReverseDep?.has(p)),
-    );
-    // #71: dirty sass 를 @import 한 root scss 도 재컴파일 대상에 transitive 추가(reverse-dep).
-    // partial(`_vars.scss`)만 dirty 여도 그것을 쓰는 `style.scss` 가 stale 로 남지 않도록.
-    if (sassReverseDep) {
-      const queue = [...dirtySassSet];
-      while (queue.length > 0) {
-        const dep = queue.pop() as string;
-        const dependents = sassReverseDep.get(dep);
-        if (!dependents) continue;
-        for (const dependent of dependents) {
-          if (!dirtySassSet.has(dependent)) {
-            dirtySassSet.add(dependent);
-            queue.push(dependent);
-          }
-        }
+    const postcssGraph: StylesheetGraph = new Map();
+    for (const { source, name, files: contents, sassInputs, inputs } of made) {
+      prepared.replace(source, contents);
+      if (postcss) postcssGraph.set(name, toApplicationInputs(inputs, root, outdir));
+      if (sassReverseDep) {
+        const read = toApplicationInputs(
+          { files: new Set(sassInputs), dirs: new Set() },
+          root,
+          outdir,
+        );
+        recordSassReverseDep(sassReverseDep, source, read.files);
       }
     }
-    dirtyModuleSet = new Set(dirtyTempPaths.filter((p) => isCssModuleFile(p)));
-    // dirty `.module.scss` → sass 산출물 `.module.css` 도 css-modules dirty 입력에 포함.
-    for (const sassDirty of dirtySassSet) {
-      const cssOut = cssPreprocessorOutputPath(sassDirty);
-      if (isCssModuleFile(cssOut)) dirtyModuleSet.add(cssOut);
-    }
+    await outsideStyles?.process(outsideStale, {
+      root,
+      prepared,
+      outdir,
+      postcss,
+      logLevel,
+      fallbackRequire,
+    });
+    const usesPostcss = postcssOverride ? postcssOverride.plugins.length > 0 : configPath !== null;
+    return {
+      prepared,
+      place: prepared.describe(usesPostcss),
+      sourceInputs: [
+        ...new Set([
+          ...files,
+          ...links,
+          ...(configPath ? [configPath] : []),
+          ...(outsideStyles?.inputs().files ?? []),
+          ...Array.from(postcssGraph.values()).flatMap((inputs) => Array.from(inputs.files)),
+        ]),
+      ],
+      // `card.module.css` is what the generated `card.module.zntc.css` is made of.
+      generated: compiled.flatMap((source) =>
+        prepared.names(source).filter((name) => isCssFile(name) && !isCssModuleFile(name)),
+      ),
+      postcssGraph: isRelevant ? postcssGraph : undefined,
+      isComplete: everything,
+      usesPostcss,
+    };
+  } catch (error) {
+    if (!previous) prepared.dispose();
+    throw error;
   }
-
-  // 파이프라인 순서 (유지 필수):
-  //  1. Sass: `*.scss/.sass` → `*.css` (`.module.scss` 면 `.module.css` 가 새로 생김)
-  //  2. PostCSS: 모든 `*.css` 에 변환 적용 (Tailwind 등이 `@apply` 같은 룰 주입)
-  //  3. CSS Modules: postcss 가 주입한 `.injected` 같은 selector 까지 scoping
-  // 순서가 바뀌면 postcss 가 추가한 selector 가 scoped 안 되거나 sass 미컴파일 상태로
-  // postcss 가 돌아 깨진다 — 통합 테스트 `Sass output flows through PostCSS before CSS Modules scoping` 참고.
-  // A copied link under a generated CSS or proxy name must never redirect a
-  // preprocessor write to the original application.
-  const peers = new Set<string>();
-  for (const file of stylePipelineFiles) {
-    for (const peer of generatedPeerPaths(file)) peers.add(relative(root, peer));
-    if (isCssModulePreprocessorFile(file)) {
-      peers.add(relative(root, cssModuleGeneratedCssPath(cssPreprocessorOutputPath(file))));
-    }
-  }
-  if (peers.size) {
-    validateOutputArtifacts(
-      Array.from(peers, (path) => ({ path, contents: new Uint8Array() })),
-      { entryPoints: sourceInputs, outdir: tempRoot },
-    );
-  }
-  const sassOutputs = transformCssPreprocessors(
-    tempRoot,
-    preprocessorFiles.map(toTemp),
-    logLevel,
-    fallbackRequire,
-    { dirtyOnly: dirtySassSet, onDeps: recordSassDeps },
-  );
-  // issue #3850 — processStylesheets 가 알려 준 입력 보존. afterBundle
-  // 의 skipPostcssRun path 가 tailwind @source 같은 dir-dep watch trigger 정합
-  // 위해 사용. **postcssRelevant=false (incremental dirty=non-CSS)** 면 PostCSS
-  // 호출 skip 후 undefined 반환 — controller 가 이전 prep 의 deps/dirDeps 를
-  // carry-over (회귀 가드: /code-review max #1). prep 마다 빈 set 으로 reset
-  // 하면 .ts 파일 1개 edit 만 해도 tailwind @source dir-dep 손실.
-  let postcssDeps: Set<string> | undefined;
-  let postcssDirDeps: Set<string> | undefined;
-  let postcssGraph: StylesheetGraph | undefined;
-  // A first run processes everything, and so does one after a change of the configuration.
-  const outsideStale =
-    isIncremental && !editedPaths?.some(isPostcssConfigFile)
-      ? (outsideStyles?.stale(editedPaths ?? []) ?? [])
-      : null;
-  const processesOutside = outsideStale ? outsideStale.length > 0 : outsideStyles?.size;
-  const postcss =
-    postcssRelevant || processesOutside
-      ? await loadAppPostcss(
-          tempRoot,
-          configEnv,
-          logLevel,
-          fallbackRequire,
-          postcssOverride,
-          cssAutoDiscoverRoot,
-        )
-      : null;
-  if (postcssRelevant) {
-    const graph: StylesheetGraph = postcss
-      ? await processStylesheets(postcss, tempRoot, logLevel)
-      : new Map();
-    postcssGraph = toApplicationInputs(graph, root, tempRoot, outdir, (path) =>
-      leavePrivateCopy(tempRoot, path),
-    );
-    const inputs = Array.from(postcssGraph.values());
-    postcssDeps = new Set(inputs.flatMap(({ files }) => Array.from(files)));
-    postcssDirDeps = new Set(inputs.flatMap(({ dirs }) => Array.from(dirs)));
-  }
-  // `*.module.scss` 는 위 sass 단계에서 `*.module.css` 가 새로 만들어지므로, 사전 walk
-  // 가 본 모듈 리스트엔 빠져 있다. preprocessor 출력 경로를 재계산해 보강.
-  const generatedModuleFiles = preprocessorFiles
-    .map(cssPreprocessorOutputPath)
-    .filter(isCssModuleFile);
-  const moduleOutputs = transformCssModules(
-    tempRoot,
-    [...moduleFiles, ...generatedModuleFiles].map(toTemp),
-    logLevel,
-    { dirtyOnly: dirtyModuleSet },
-  );
-  await outsideStyles?.process(outsideStale, {
-    copyRoot: tempRoot,
-    outdir,
-    postcss,
-    logLevel,
-    fallbackRequire,
-  });
-  // dev mode 가 brwoser 까지 CSS 를 도달시키도록 outdir mirror 에 사용. build mode 는
-  // bundler 가 entry 의 `import "./generated.css"` 를 따라 CSS chunk 를 emit 하므로
-  // 별도로 mirror 할 필요 없음 (소비자가 결정).
-  // `.module.scss` 의 sass 산출물 (`*.module.css`) 은 그 자체가 CSS Modules 입력으로
-  // 다시 들어가 결국 `*.module.zntc.css` 로 emit 되므로 mirror 대상에서 제외.
-  const moduleInputCssPaths = new Set(
-    generatedModuleFiles.map((p) => join(tempRoot, relative(root, p))),
-  );
-  const generatedCssAbsPaths = [
-    ...sassOutputs.filter((p) => !moduleInputCssPaths.has(p)),
-    ...moduleOutputs,
-  ];
-  return {
-    tempRoot,
-    sourceCopy: describePrivateCopy(root, tempRoot),
-    generatedCssAbsPaths,
-    sourceInputs,
-    cache: { stylePipelineFiles, sourceInputs },
-    postcssDeps,
-    postcssDirDeps,
-    postcssGraph,
-    usesPostcss: postcssOverride ? postcssOverride.plugins.length > 0 : configPath !== null,
-  };
 }
 
 export interface AppDevPrepareResult {
   /** Every module script of the page in document order. */
   entryPaths: string[];
   protectedInputs: string[];
-  /** Set while the application is built from a private copy. */
-  sourceCopy?: SourceCopy;
-  /** Stylesheets from outside the application were prepared that the last bundle used as they are. */
+  /** Where the bundler finds the prepared stylesheets, if there are any. */
+  preparedStyles?: PreparedStylesPlace;
+  /** The bundler has to start over, because it used stylesheets as they are that have results now. */
   stylesAdopted: boolean;
 }
 
@@ -610,18 +354,9 @@ export interface AppDevController {
   readonly base: string;
   prepare(dirtyPaths?: readonly string[] | null): Promise<AppDevPrepareResult>;
   /**
-   * issue #3861 follow-up — drain (fs.watch) 의 CSS incremental path 가 PostCSS
-   * 재실행 없이 tempRoot 만 raw root 와 동기시키기 위한 minimal sync. prepare 가
-   * full pipeline (sync + PostCSS reprocess) 라 단일 CSS modify 시 전체 .css
-   * reprocess 회귀. PostCSS 는 updateStyles 가 incremental 처리 — sync 만 충분.
-   * dirtyPaths 가 modify 면 cpSync, delete 면 rmSync (sync flow 는 prepare 와 동일
-   * invariant).
-   */
-  syncDirty(dirtyPaths: readonly string[]): void;
-  /**
    * Bring stylesheets up to date after `changedPaths` were edited: the plain CSS
    * among them, and every stylesheet whose plugins read one of them (an inlined
-   * partial, a scanned script, a design token file). Call `syncDirty` first.
+   * partial, a scanned script, a design token file).
    */
   updateStyles(changedPaths: readonly string[]): Promise<AppDevStyleUpdate>;
   /**
@@ -630,12 +365,8 @@ export interface AppDevController {
    * The caller must rebuild when the returned entry differs from the served one.
    */
   updatePage(changedPaths: readonly string[]): Promise<AppDevPrepareResult>;
-  afterBundle(): Promise<{
-    deps: Set<string>;
-    dirDeps: Set<string>;
-    primaryHref: string | null;
-    processed: number;
-  }>;
+  /** Copy the stylesheets of the application next to the page, which can link them by name. */
+  publishStyles(): void;
   /**
    * Link the stylesheets the bundler wrote, and only those: they hold everything
    * the scripts import, including packages, in import order. A stylesheet linked
@@ -692,9 +423,8 @@ export interface AppDevController {
 }
 
 /**
- * dev server 의 lifecycle controller — prepare / afterBundle / HMR-related dispatch.
- * runServe 가 watch debounce 후 controller 의 각 method 를 호출. 본 함수는 closure
- * 로 cssDeps / pipelineRoot / pipelineCache 등 state 를 hold.
+ * dev server 의 lifecycle controller — prepare / publishStyles / HMR-related dispatch.
+ * runServe 가 watch debounce 후 controller 의 각 method 를 호출. state 는 closure 가 든다.
  */
 export function createAppDevController(
   opts: AppDevControllerOptions,
@@ -712,35 +442,26 @@ export function createAppDevController(
   // 동일 함수·동일 appRoot 라 결정 일관.
   const reactRefreshInject =
     opts.reactRefresh === true && buildReactRefreshPreamble(opts.appRoot ?? root) != null;
-  let cssDeps = new Set<string>();
-  let cssDirDeps = new Set<string>();
-  // issue #3847 — prepare 가 PostCSS 처리 (auto-discover 또는 override) 한 경우
-  // true. afterBundle 가 그 flag 보고 runPostcssForAppDev 의 redundant PostCSS
-  // pass 차단 (zero-config double-pass 해소). prepare 의 pipeline 결과로 결정.
-  let preparePostcssApplied = false;
-  // issue #3850 — prepare 의 postcssDeps/postcssDirDeps 보존. afterBundle 가
-  // skipPostcssRun path 에서 머지 (tailwind @source 같은 dir-dep watch trigger).
-  let preparePostcssDeps = new Set<string>();
-  let preparePostcssDirDeps = new Set<string>();
   // Which files each stylesheet was built from, as of its last successful run.
   let stylesheetGraph: StylesheetGraph = new Map();
   // A failed run reports no inputs, so nothing tells which edit would fix it.
   // Retry these on every edit until they succeed.
   const failedStylesheets = new Set<string>();
+  // Those that only the full pipeline can process: from a run that failed, or missed until now.
   const failedPipelinePaths = new Set<string>();
   const outsideStyles = new OutsideStyles(root);
-  // #71: sass @import reverse-dep 맵(tempRoot 기준 path). prepare(full pipeline) 와 fast-path
-  // (rebuildScssIncremental) 가 갱신하고, isSassOnlyChange 가 조회해 dep 있는 파일은 fast-path
-  // 박탈 → full pipeline 의 transitive 재컴파일로 dependents 까지 갱신. 세션 내내 누적.
+  // #71: sass @import reverse-dep 맵. prepare(full pipeline) 와 fast-path(rebuildScssIncremental) 가
+  // 갱신하고, isSassOnlyChange 가 조회해 dep 있는 파일은 fast-path 박탈 → full pipeline 의 transitive
+  // 재컴파일로 dependents 까지 갱신. 세션 내내 누적.
   const sassReverseDep = new Map<string, Set<string>>();
   // Stylesheets of the last bundle by href, with a digest of their contents.
   let bundleCss = new Map<string, string>();
-  // Real paths of the stylesheets that went into them.
+  // The stylesheets that went into them, by their names in the application.
   let bundledSources = new Set<string>();
-  let pipelineRoot: string | null = null;
-  // F1+F2 cache (incremental prep 에서 재사용). 구조 변화 (스타일 파일 추가/삭제) 시
-  // 무효화 — `prepareAppCssPipelineRoot` 가 cache miss 일 때 자체적으로 재수집한다.
-  let pipelineCache: PipelineCache | null = null;
+  // Stays for the whole session once there is something to prepare.
+  let prepared: PreparedStyles | null = null;
+  // As the bundler was told last.
+  let place: PreparedStylesPlace | undefined;
   // HTML env (ZNTC_*) cache + warning dedupe. dev 세션 내 envDir 변경은 restartTriggers
   // 가 process 를 재시작하므로 메모이즈 안전. warning 은 같은 key 로 매 rebuild 마다
   // 출력되면 노이즈 — Set 으로 1회 limit.
@@ -772,29 +493,25 @@ export function createAppDevController(
   const isPlainStylesheet = (path: string): boolean =>
     isCssFile(path) && !isCssModuleFile(path) && !isExternal(path);
 
-  // Sass and the native page builder name files in the private tree.
-  const toPrivate = (path: string): string =>
-    pipelineRoot && isInside(root, path) ? join(pipelineRoot, relative(root, path)) : path;
-  const fromPrivate = (path: string): string => {
-    if (!pipelineRoot) return path;
-    if (isInside(pipelineRoot, path)) return join(root, relative(pipelineRoot, path));
-    return leavePrivateCopy(pipelineRoot, path);
-  };
+  // Tools and the bundler know the real path of the application only.
+  const realRoot = realpathSync(root);
+  const nameInApp = (path: string): string =>
+    isInside(realRoot, path) ? join(root, relative(realRoot, path)) : path;
 
   function publishPage(options: AppDevPrepareOptions): ReturnType<typeof prepareAppDevSync> {
     const linked: string[] = [];
     const inputs: string[] = [];
     const copied: string[] = [];
-    const prepared = prepareAppDevSync({
+    const page = prepareAppDevSync({
       ...options,
       _linkedStylesheets: linked,
       _pageInputs: inputs,
       _publicFiles: copied,
     });
     linkedStylesheets = new Set(linked);
-    pageInputs = new Set(inputs.map(fromPrivate));
+    pageInputs = new Set(inputs.map(nameInApp));
     if (options._copyPublic) publicFiles = new Set(copied);
-    return prepared;
+    return page;
   }
 
   // Publishing only adds files. Remove the copies of deleted public files first,
@@ -814,12 +531,6 @@ export function createAppDevController(
     }
   }
 
-  /** The Sass file that generates `cssPath`, if any. */
-  const sassSourceOf = (cssPath: string): string | undefined =>
-    Array.from(CSS_PREPROCESSOR_EXTENSIONS, (ext) => cssPath.replace(/\.css$/, ext)).find((path) =>
-      existsSync(path),
-    );
-
   /** Whether the HTML itself links the stylesheet. */
   const isLinked = (cssPath: string): boolean => linkedStylesheets.has(relative(root, cssPath));
 
@@ -829,57 +540,74 @@ export function createAppDevController(
    * in a way we do not know, and a link the page does not have reloads it.
    */
   const linksShowing = (cssPath: string): string[] =>
-    !isLinked(cssPath) && bundledSources.has(realPathOr(cssPath))
+    !isLinked(cssPath) && bundledSources.has(nameInApp(realPathOr(cssPath)))
       ? []
       : [joinUrl(base, relative(root, cssPath).replaceAll(sep, '/'))];
 
-  async function publishStyles(
-    stylesheets: readonly StylesheetUpdate[] | null,
-  ): Promise<AppDevPostcssResult> {
-    const result = await runPostcssForAppDev({
-      linkedStylesheets,
-      root,
-      protectedInputs: sourceInputs.length > 0 ? sourceInputs : undefined,
-      allowOverwrite: opts.allowOverwrite,
-      outdir,
-      configEnv,
-      logLevel: opts.logLevel,
-      base,
-      stylesheets,
-      fallbackRequire,
-      // RFC #3833 v3 D1a'' Phase 2: prepare 와 동일 override 를 전달.
-      postcssOverride: opts.postcssOverride ?? null,
-      // issue #3847: prepare 가 PostCSS 처리한 경우 redundant pass 차단 (zero-config
-      // double-pass + caller-pre-warm 모두). issue #3861 follow-up — 특정 stylesheet 를
-      // 지정하면 그것만 reprocess, 지정이 없을 때만 (initial / full mirror cycle) skip.
-      skipPostcssRun: preparePostcssApplied && !stylesheets,
-      // issue #3847 — mirror 의 source 가 prepare 의 tempRoot (PostCSS 처리됨)
-      sourceRoot: pipelineRoot ?? root,
-      // issue #3857 — auto-discover path 의 search base forward
-      cssAutoDiscoverRoot: opts.cssAutoDiscoverRoot ?? null,
-    });
-    // A copied source would undo the URL rewrites performed by prepare.
-    // Reuse the updated private PostCSS tree without replacing live HTML.
-    if (
-      preparedOptions &&
-      // A linked stylesheet contains the files it imports.
-      result.updated.some((path) => isLinked(path) || pageInputs.has(path))
-    ) {
+  const contentsOf = (name: string): Buffer => prepared?.read(name) ?? readFileSync(name);
+
+  // The versions of files that `isMissed` was true for. Some never get a result.
+  const missedVersions = new Map<string, string | null>();
+
+  /**
+   * Whether the bundler has reached a stylesheet of the application before we knew of it. When a
+   * folder is renamed, the system may name only the folder.
+   */
+  function isMissed(path: string): boolean {
+    if (isExternal(path) || !(isCssFile(path) || isCssPreprocessorFile(path))) return false;
+    if (path.split(sep).includes('node_modules') || prepared?.has(path) || !isFile(path))
+      return false;
+    const current = version(path);
+    if (missedVersions.get(path) === current) return false;
+    missedVersions.set(path, current);
+    return true;
+  }
+
+  /** Copy stylesheets next to the page. Those it links itself belong to the page builder. */
+  function copyStyles(files: readonly { name: string; contents: Buffer }[]): void {
+    const protectedInputs =
+      sourceInputs.length > 0 ? sourceInputs : collectAppFiles(root, { skipDir: outdir });
+    writeOutputArtifacts(
+      files
+        .map(({ name, contents }) => ({ path: relative(root, name), contents }))
+        .filter(({ path }) => !linkedStylesheets.has(path)),
+      {
+        entryPoints: [...protectedInputs, ...files.map(({ name }) => name)],
+        outdir,
+        allowOverwrite: opts.allowOverwrite,
+      },
+    );
+  }
+
+  /** Put new results in place: next to the page, and where the bundler reads them. */
+  function applyStyles(made: readonly PreparedStylesheet[]): void {
+    copyStyles(
+      made.flatMap(({ name, files }) => {
+        const map = files.get(`${name}.map`);
+        const css = files.get(name);
+        return [
+          { name, contents: css === undefined ? readFileSync(name) : Buffer.from(css) },
+          ...(map === undefined ? [] : [{ name: `${name}.map`, contents: Buffer.from(map) }]),
+        ];
+      }),
+    );
+    for (const { source, files } of made) if (files.size > 0) prepared?.replace(source, files);
+    // A linked stylesheet contains the files it imports.
+    const isOnPage = made.some(({ name }) => isLinked(name) || pageInputs.has(name));
+    if (isOnPage && preparedOptions) {
       publishPage({ ...preparedOptions, clean: false, _stylesOnly: true });
     }
-    for (const [path, inputs] of result.graph) stylesheetGraph.set(path, inputs);
-    cssDeps = result.deps;
-    cssDirDeps = result.dirDeps;
-    // issue #3850 — skipPostcssRun path 의 result.dirDeps 가 빈 set 라
-    // tailwind @source 같은 dir-dep watch trigger 누락. prepare 의 결과를
-    // 머지 (preparePostcssDeps/Dirs) — controller 의 cssDeps/cssDirDeps 가
-    // 양쪽 source 의 union 으로 watch 정합.
-    if (preparePostcssApplied) {
-      for (const d of preparePostcssDeps) cssDeps.add(d);
-      for (const d of preparePostcssDirDeps) cssDirDeps.add(d);
-    }
-    return result;
   }
+
+  const loadPostcss = (): Promise<LoadedPostcss | null> =>
+    loadAppPostcss(
+      root,
+      configEnv,
+      opts.logLevel,
+      fallbackRequire,
+      opts.postcssOverride,
+      opts.cssAutoDiscoverRoot,
+    );
 
   const controller: AppDevController = {
     root,
@@ -887,85 +615,40 @@ export function createAppDevController(
     base,
     async prepare(editedPaths = null) {
       if (!editedPaths || editedPaths.some(isPublicFile)) publicStale = true;
-      // An earlier failure left its files unprocessed in the private tree.
+      // An earlier failure left its files without a result.
       const dirtyPaths = editedPaths && [...new Set([...editedPaths, ...failedPipelinePaths])];
-      const reuseRoot = pipelineRoot && dirtyPaths != null;
-      if (pipelineRoot && !reuseRoot) {
-        cleanupPostcssTempRoot(pipelineRoot);
-        pipelineRoot = null;
-        pipelineCache = null;
-        // #71: 새 tempRoot 가 mkdtemp 되므로 이전 tempRoot 기준의 reverse-dep 키는 모두 dead.
-        // 정리하지 않으면 prepare(null) 가 반복될 때 누적된다(현재 watch 는 단일 tempRoot 라 무해하나
-        // 방어적으로 clear — code-review max).
-        sassReverseDep.clear();
-      }
-      // 구조 변화 — 새 .scss/.module.css 가 추가됐거나 삭제됐을 가능성. cache 무효화.
-      if (
-        reuseRoot &&
-        dirtyPaths &&
-        dirtyPaths.some((p) => isCssPreprocessorFile(p) || isCssModuleFile(p))
-      ) {
-        pipelineCache = null;
-      }
-      // RFC #3833 v3 D1a'' Phase 2: build path (runAppBuild) 와 동일하게 caller
-      // (runAppDev) 의 explicit `css({postcss:{...override}})` 를 prepare 의
-      // PostCSS 단계에 전달. dev/build divergence 해소.
-      const postcssOverride = opts.postcssOverride ?? null;
-      // issue #3857 — controller 가 cssAutoDiscoverRoot 도 prepare 로 forward.
-      const cssAutoDiscoverRoot = opts.cssAutoDiscoverRoot ?? null;
       for (const path of dirtyPaths ?? []) failedPipelinePaths.add(path);
-      const pipeline = await prepareAppCssPipelineRoot(
-        root,
-        outdir,
-        configEnv,
-        opts.logLevel,
-        'dev',
-        deps,
-        reuseRoot
-          ? {
-              existingTempRoot: pipelineRoot,
-              dirtyPaths,
-              cache: pipelineCache,
-              sassReverseDep,
-              postcssOverride,
-              cssAutoDiscoverRoot,
-              outsideStyles,
-            }
-          : { sassReverseDep, postcssOverride, cssAutoDiscoverRoot, outsideStyles },
-      );
-      failedPipelinePaths.clear();
-      if (pipeline?.postcssGraph) {
+      const isUpdate = prepared !== null && dirtyPaths !== null;
+      const styles = await prepareAppStyles(root, outdir, configEnv, opts.logLevel, 'dev', deps, {
+        previous: prepared,
+        dirtyPaths,
+        sassReverseDep,
+        // RFC #3833 v3 D1a'' Phase 2: build path (runAppBuild) 와 동일하게 caller
+        // (runAppDev) 의 explicit `css({postcss:{...override}})` 를 전달. dev/build divergence 해소.
+        postcssOverride: opts.postcssOverride ?? null,
+        // issue #3857 — controller 가 cssAutoDiscoverRoot 도 prepare 로 forward.
+        cssAutoDiscoverRoot: opts.cssAutoDiscoverRoot ?? null,
+        outsideStyles,
+      });
+      // The bundler may have named others in the meantime.
+      for (const path of dirtyPaths ?? failedPipelinePaths) failedPipelinePaths.delete(path);
+      if (styles) prepared = styles.prepared;
+      if (!styles) stylesheetGraph = new Map();
+      else if (styles.postcssGraph) {
         // Every stylesheet was processed again, including those that had failed.
-        stylesheetGraph = pipeline.postcssGraph;
+        if (styles.isComplete) stylesheetGraph = styles.postcssGraph;
+        else for (const [name, inputs] of styles.postcssGraph) stylesheetGraph.set(name, inputs);
         failedStylesheets.clear();
       }
-      pipelineRoot = pipeline?.tempRoot ?? null;
-      pipelineCache = pipeline?.cache ?? null;
-      // issue #3847 — pipeline truthy = prepareAppCssPipelineRoot 진입 →
-      // processStylesheets 호출됨 (override 또는 자동발견 어느 path 든 PostCSS
-      // 처리 가능). afterBundle 가 redundant pass 차단할 수 있도록 flag set.
-      preparePostcssApplied = !!pipeline;
-      // issue #3850 — prepare result 의 postcssDeps/postcssDirDeps 보존.
-      // afterBundle skipPostcssRun path 가 watch trigger 정합 위해 사용.
-      // **carry-over (review #1)**: pipeline.postcssDeps 가 undefined 면
-      // PostCSS 호출 skip (incremental + non-CSS dirty) — 이전 prep 의 dirDeps
-      // 보존. defined 면 새 값으로 overwrite.
-      if (pipeline?.postcssDeps !== undefined) {
-        preparePostcssDeps = pipeline.postcssDeps;
-      }
-      if (pipeline?.postcssDirDeps !== undefined) {
-        preparePostcssDirDeps = pipeline.postcssDirDeps;
-      }
-      const prepareRoot = pipelineRoot ?? root;
-      const envDir = opts.envDir ? resolve(opts.envDir) : prepareRoot;
+      const envDir = resolve(opts.envDir ?? root);
       sourceInputs = [
         ...(opts._configInputs ?? []),
-        ...(pipeline?.sourceInputs ?? collectAppFiles(root, { skipDir: outdir })),
-        ...preparePostcssDeps,
+        ...(styles?.sourceInputs ?? collectAppFiles(root, { skipDir: outdir })),
+        ...Array.from(stylesheetGraph.values()).flatMap(({ files }) => Array.from(files)),
         join(root, opts.entryHtml ?? 'index.html'),
       ];
-      const cssFiles = pipeline?.generatedCssAbsPaths ?? [];
-      const cssRels = cssFiles.map((file) => relative(prepareRoot, file));
+      const cssFiles = styles?.generated ?? [];
+      const cssRels = cssFiles.map((name) => relative(root, name));
       // Check later CSS and bundle destinations before replacing HTML. The
       // initial prepare does not yet have a graph, so include original inputs.
       const bundleNames = ['index.html', 'bundle.js', `${APP_DEV_BUNDLE_CSS}.css`];
@@ -978,8 +661,11 @@ export function createAppDevController(
         Array.from(outputNames, (path) => ({ path, contents: new Uint8Array() })),
         { entryPoints: sourceInputs, outdir, allowOverwrite: opts.allowOverwrite },
       );
+      const nextPlace = prepared?.describe(usesPostcss());
+      const isMoved = JSON.stringify(nextPlace) !== JSON.stringify(place);
+      place = nextPlace;
       const options: AppDevPrepareOptions = {
-        root: prepareRoot,
+        root: styles ? realRoot : root,
         _configInputs: sourceInputs,
         allowOverwrite: opts.allowOverwrite,
         clean: firstPrepare && opts.clean,
@@ -991,16 +677,18 @@ export function createAppDevController(
         envDir,
         _envValues: opts._envValues,
         envPrefixes: opts.envPrefixes ? Array.from(opts.envPrefixes) : undefined,
-        _sourceCopy: pipelineRoot ? describePrivateCopy(root, pipelineRoot) : undefined,
+        _preparedStyles: place,
       };
       if (publicStale) removeDeletedPublicFiles();
-      const prepared = publishPage({ ...options, _copyPublic: publicStale });
+      const page = publishPage({ ...options, _copyPublic: publicStale });
       publicStale = false;
       preparedOptions = options;
       firstPrepare = false;
       // The page itself links one. It was published as it is.
-      const context = { copyRoot: pipelineRoot, usesPostcss: usesPostcss() };
-      if (outsideStyles.adopt(pageInputs, context)) return controller.prepare([]);
+      if (outsideStyles.adopt(pageInputs, usesPostcss())) {
+        const again = await controller.prepare([]);
+        return { ...again, stylesAdopted: again.stylesAdopted || isMoved };
+      }
       const htmlEnv =
         opts._htmlEnv ??
         (htmlEnvCache && htmlEnvCache.mode === configEnv.mode && htmlEnvCache.dir === envDir
@@ -1026,45 +714,18 @@ export function createAppDevController(
       injectAppDevCssLinks(outdir, Array.from(bundleCss.keys()));
       // The HTML can link generated CSS by name, so copy it next to the page. Only
       // needed when a Sass file or a CSS Module changed.
-      if (pipeline && pipeline.generatedCssAbsPaths.length > 0 && pipelineRoot) {
-        const sassOrModuleDirty =
-          !reuseRoot ||
-          (dirtyPaths !== null &&
-            dirtyPaths.some((p) => isCssPreprocessorFile(p) || isCssModuleFile(p)));
-        const rels = cssRels;
-        if (sassOrModuleDirty) {
-          writeOutputArtifacts(
-            cssFiles
-              .map((file, i) => ({ path: rels[i]!, contents: readFileSync(file) }))
-              .filter((file) => !linkedStylesheets.has(file.path)),
-            {
-              entryPoints: [...sourceInputs, ...cssFiles],
-              outdir,
-              allowOverwrite: opts.allowOverwrite,
-            },
-          );
-        }
+      if (
+        cssFiles.length > 0 &&
+        (!isUpdate || dirtyPaths?.some((p) => isCssPreprocessorFile(p) || isCssModuleFile(p)))
+      ) {
+        copyStyles(cssFiles.map((name) => ({ name, contents: contentsOf(name) })));
       }
       return {
-        ...prepared,
+        ...page,
         protectedInputs: sourceInputs,
-        sourceCopy: options._sourceCopy as SourceCopy | undefined,
-        stylesAdopted: outsideStyles.takeAdopted(),
+        preparedStyles: place,
+        stylesAdopted: outsideStyles.takeAdopted() || isMoved,
       };
-    },
-    syncDirty(dirtyPaths) {
-      // issue #3861 follow-up — drain CSS incremental 의 PostCSS 재실행 회피.
-      // prepare 의 syncDirtyFilesIntoTempRoot 와 동일 logic, PostCSS skip.
-      // pipelineRoot 가 null (prepare 미경유) 시 noop — 그 경우 drain 의
-      // updateStyles 의 mirror 만으로 충분.
-      if (!pipelineRoot) return;
-      // updateStyles writes the stylesheets it handles itself. Copying the source
-      // first would let the bundler publish it unprocessed in between.
-      syncDirtyFilesIntoTempRoot(
-        root,
-        pipelineRoot,
-        dirtyPaths.filter((path) => !isPlainStylesheet(path) || !existsSync(path)),
-      );
     },
     async updateStyles(changedPaths) {
       const outside = outsideStyles.stale(changedPaths);
@@ -1074,8 +735,8 @@ export function createAppDevController(
       const edited = changedPaths.filter(isPlainStylesheet);
       const retried = Array.from(failedStylesheets);
       const direct = new Set([...edited, ...retried]);
-      const stylesheets: StylesheetUpdate[] = [];
       const pipeline: string[] = [];
+      const sources: string[] = [];
       const stale = new Set([
         ...direct,
         ...findDependentStylesheets(stylesheetGraph, changedPaths),
@@ -1084,71 +745,54 @@ export function createAppDevController(
       for (const path of stale) failedStylesheets.add(path);
       for (const path of stale) {
         const sass = sassSourceOf(path);
-        if (!sass && !existsSync(path)) {
+        const maker = sassNamesOf(path).find((name) => prepared?.names(name).includes(path));
+        if (maker !== sass) {
+          // A plain stylesheet came or went beside a Sass file, whose CSS gets another name.
+          pipeline.push((maker ?? sass)!);
+        } else if (sass ?? existsSync(path)) {
+          sources.push(sass ?? path);
+        } else {
+          prepared?.drop(path);
           stylesheetGraph.delete(path);
           failedStylesheets.delete(path);
-          continue;
-        }
-        // Generated CSS exists only in the private tree, which holds processed
-        // output between full runs, so a stylesheet cannot be inlined from there.
-        const inputs = stylesheetGraph.get(path)?.files ?? [];
-        const generatedInput = Array.from(inputs).some(
-          (dep) => dep !== path && isCssFile(dep) && !existsSync(dep) && sassSourceOf(dep),
-        );
-        if (generatedInput) {
-          pipeline.push(sass ?? path);
-          continue;
-        }
-        const onlyIfChanged = !direct.has(path);
-        if (sass && pipelineRoot) {
-          const copy = join(pipelineRoot, relative(root, sass));
-          const compiler = loadSassCompiler(root, fallbackRequire);
-          const contents = compileSassFile(compiler, copy, pipelineRoot).css;
-          stylesheets.push({ path, contents, onlyIfChanged });
-        } else {
-          stylesheets.push({ path, onlyIfChanged });
         }
       }
       if (pipeline.length > 0) return { pipeline, hrefs: [], recovered: false };
 
+      const { logLevel } = opts;
+      const postcss = prepared ? await loadPostcss() : null;
+      const context = { root, postcss, logLevel, fallbackRequire };
       const outsideRecovered = outsideStyles.hasFailed(outside);
-      if (outside.length > 0 && pipelineRoot) {
+      if (outside.length > 0 && prepared) {
         // The bundler watches the results, and shows them once it has rebuilt.
-        const { logLevel, postcssOverride, cssAutoDiscoverRoot } = opts;
-        await outsideStyles.process(outside, {
-          copyRoot: pipelineRoot,
-          outdir,
-          postcss: await loadAppPostcss(
-            pipelineRoot,
-            configEnv,
-            logLevel,
-            fallbackRequire,
-            postcssOverride,
-            cssAutoDiscoverRoot,
-          ),
-          logLevel,
-          fallbackRequire,
-        });
+        await outsideStyles.process(outside, { ...context, prepared, outdir });
       }
       const linkedOutside = outside.some((path) => pageInputs.has(path));
       if (linkedOutside && preparedOptions) {
         publishPage({ ...preparedOptions, clean: false, _stylesOnly: true });
       }
-      // Nothing is left to process when the only change removed a stylesheet, but
-      // the page still has to drop its rules.
-      const updated = stylesheets.length > 0 ? (await publishStyles(stylesheets)).updated : [];
+      const made = sources.length > 0 ? await prepareStylesheets(sources, context) : [];
+      // Scripts are edited often, and seldom change a stylesheet that is made from them.
+      const changed = made.filter(
+        ({ name, files }) =>
+          direct.has(name) ||
+          Array.from(files).some(
+            ([file, contents]) => !prepared?.read(file)?.equals(Buffer.from(contents)),
+          ),
+      );
+      const updated = changed.map(({ name }) => name);
       failedStylesheets.clear();
 
       const recovered = retried.length > 0 || outsideRecovered;
       // A CSS Module also defines the class names its importers use.
-      const modules = updated.filter(isCssModuleFile);
+      const modules = changed.filter(({ name }) => isCssModuleFile(name));
       if (modules.length > 0) {
-        return {
-          pipeline: modules.map((path) => sassSourceOf(path) ?? path),
-          hrefs: [],
-          recovered,
-        };
+        return { pipeline: modules.map(({ source }) => source), hrefs: [], recovered };
       }
+      for (const { name, inputs } of made) {
+        if (postcss) stylesheetGraph.set(name, toApplicationInputs(inputs, root, outdir));
+      }
+      if (changed.length > 0) applyStyles(changed);
       if (linkedOutside || edited.some((path) => !isLinked(path) && pageInputs.has(path))) {
         return { pipeline, hrefs: [null], recovered };
       }
@@ -1164,13 +808,18 @@ export function createAppDevController(
       return { pipeline, hrefs: shown.flatMap(linksShowing), recovered };
     },
     async updatePage(changedPaths) {
-      const prepared = await controller.prepare(changedPaths);
-      await publishStyles(null);
-      return prepared;
+      const page = await controller.prepare(changedPaths);
+      controller.publishStyles();
+      return page;
     },
-    async afterBundle() {
-      const result = await publishStyles(null);
-      return { ...result, deps: cssDeps, dirDeps: cssDirDeps };
+    publishStyles() {
+      const skipDirs = place ? generatedDirs(root, outdir) : [outdir];
+      const names = new Set(collectAppFiles(root, { skipDirs, predicate: isCssFile }));
+      for (const source of prepared?.sources() ?? []) {
+        if (outsideStyles.has(source)) continue;
+        for (const name of prepared?.names(source) ?? []) if (isCssFile(name)) names.add(name);
+      }
+      copyStyles(Array.from(names, (name) => ({ name, contents: contentsOf(name) })));
     },
     publishBundleCss(outputs, sources) {
       const next = new Map<string, string>();
@@ -1183,7 +832,7 @@ export function createAppDevController(
       }
       const previous = bundleCss;
       bundleCss = next;
-      bundledSources = new Set(sources.map((path) => realPathOr(fromPrivate(path))));
+      bundledSources = new Set(sources.map(nameInApp));
       const hrefs = Array.from(next.keys());
       const linksChanged =
         hrefs.length !== previous.size || hrefs.some((href) => !previous.has(href));
@@ -1197,11 +846,15 @@ export function createAppDevController(
       };
     },
     adoptStyles(used, unloadable, complete) {
-      const released = complete && outsideStyles.release(used, pipelineRoot);
+      const released = complete && outsideStyles.release(used, prepared);
       // A plugin may have loaded Sass or a CSS Module, which is then none of our business.
       const plain = used.filter((path) => isCssFile(path) && !isCssModuleFile(path));
-      const context = { copyRoot: pipelineRoot, usesPostcss: usesPostcss() };
-      return outsideStyles.adopt([...plain, ...unloadable], context) || released;
+      const missed = [...(usesPostcss() ? plain : []), ...unloadable]
+        .map(nameInApp)
+        .filter(isMissed);
+      for (const path of missed) failedPipelinePaths.add(path);
+      const adopted = outsideStyles.adopt([...plain, ...unloadable], usesPostcss());
+      return adopted || released || missed.length > 0;
     },
     affectsPage(absPath) {
       if (isPublicFile(absPath)) return true;
@@ -1225,7 +878,7 @@ export function createAppDevController(
       return created > startedAt;
     },
     isSassInput(absPath) {
-      if (sassReverseDep.has(toPrivate(absPath))) return true;
+      if (sassReverseDep.has(absPath)) return true;
       return isCssPreprocessorFile(absPath) && !isExternal(absPath);
     },
     startedAt,
@@ -1236,7 +889,7 @@ export function createAppDevController(
         files: selectExternal([
           ...pageInputs,
           ...outsideStyles.inputs().files,
-          ...Array.from(sassReverseDep.keys(), fromPrivate),
+          ...sassReverseDep.keys(),
           ...graph.flatMap(({ files }) => Array.from(files)),
           ...(config && !opts.postcssOverride ? [config] : []),
         ]),
@@ -1269,54 +922,35 @@ export function createAppDevController(
       // CSS-only HMR 로 갈음할 수 없고 full reload 가 안전한 기본값. Sass module
       // variant (`*.module.scss/.sass`) 도 같은 이유로 제외.
       if (isCssModuleFile(absPath) || isCssModulePreprocessorFile(absPath)) return false;
-      if (isCssFile(absPath) || isCssPreprocessorFile(absPath)) return true;
-      if (cssDeps.has(absPath)) return true;
-      for (const dir of cssDirDeps) {
-        if (absPath === dir || absPath.startsWith(`${dir}${sep}`)) return true;
-      }
-      return false;
+      return isCssFile(absPath) || isCssPreprocessorFile(absPath);
     },
     isSassOnlyChange(absPath) {
       // Sass fast-path 자격 — non-module `.scss/.sass` 단일 변경.
       if (!isCssPreprocessorFile(absPath) || isCssModulePreprocessorFile(absPath)) return false;
       // #71: 다른 root scss 가 @import 하는 파일(reverse-dep 보유)은 fast-path 박탈 — 단일 파일만
       // 재컴파일하면 그것을 쓰는 root scss 가 stale 로 남는다. full pipeline 의 transitive 재컴파일로
-      // dependents 까지 갱신하도록 false 반환. (reverseDep 은 tempRoot 기준이라 toTemp 로 조회.)
-      return !isExternal(absPath) && !(pipelineRoot && sassReverseDep.has(toPrivate(absPath)));
+      // dependents 까지 갱신하도록 false 반환.
+      return !isExternal(absPath) && !sassReverseDep.has(absPath);
     },
     async rebuildScssIncremental(absPath) {
-      // pipelineRoot 가 없으면 fast-path 진입 못함 (full reload 로 fallback).
-      if (!pipelineRoot) return null;
+      // A new or deleted file, or one whose CSS gets another name.
+      if (!existsSync(absPath) || !prepared?.names(absPath).includes(compiledCssPath(absPath))) {
+        return null;
+      }
       // PostCSS 가 켜져 있으면 fast-path 가 부정확한 결과 (Tailwind/autoprefixer 등이
       // skip 됨) — full reload 로 fallback.
       if (usesPostcss()) return null;
       // 직전 full pipeline 이 실패했으면 그 파일들까지 함께 다시 처리해야 한다.
       if (failedPipelinePaths.size > 0) return null;
-      const srcTemp = join(pipelineRoot, relative(root, absPath));
-      syncDirtyFilesIntoTempRoot(root, pipelineRoot, [absPath]);
-      const sass = loadSassCompiler(root, fallbackRequire);
-      const result = compileSassFile(sass, srcTemp, pipelineRoot);
-      // #71: 이 파일이 새로 @import 하게 된 partial 을 reverse-dep 에 반영 — 다음 그 partial 변경
-      // 시 fast-path 박탈되어 이 root 가 재컴파일된다.
-      if (result.loadedUrls) {
-        const copyRoot = pipelineRoot;
-        recordSassReverseDep(sassReverseDep, srcTemp, result.loadedUrls, (path) =>
-          leavePrivateCopy(copyRoot, path),
-        );
+      const context = { root, postcss: null, logLevel: 'silent', fallbackRequire };
+      const made = await prepareStylesheets([absPath], context);
+      for (const { source, sassInputs } of made) {
+        // #71: 이 파일이 새로 @import 하게 된 partial 을 reverse-dep 에 반영 — 다음 그 partial 변경
+        // 시 fast-path 박탈되어 이 root 가 재컴파일된다.
+        recordSassReverseDep(sassReverseDep, source, sassInputs.map(nameInApp));
       }
-      const cssTempPath = cssPreprocessorOutputPath(srcTemp);
-      // 컴파일된 CSS 도 outdir 에 mirror 해서 dev server 가 서빙 가능하게.
-      const cssRel = relative(pipelineRoot, cssTempPath);
-      const contents = Buffer.from(result.css);
-      writeOutputArtifacts(
-        [{ path: cssRel, contents }],
-        { entryPoints: [...sourceInputs, absPath], outdir, allowOverwrite: opts.allowOverwrite },
-        'bundle.js',
-        [],
-        undefined,
-        [{ root: pipelineRoot, dest: cssTempPath, contents }],
-      );
-      return linksShowing(join(root, cssRel));
+      applyStyles(made);
+      return made.flatMap(({ name }) => linksShowing(name));
     },
   };
   return controller;

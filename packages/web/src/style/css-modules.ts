@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, relative, sep } from 'node:path';
 
 import {
@@ -165,8 +164,8 @@ export function isValidExportName(name: string): boolean {
 export function buildCssModuleProxy(
   generatedCssPath: string,
   mapping: Record<string, string>,
-  cssImport = `./${basename(generatedCssPath)}`,
 ): string {
+  const cssImport = `./${basename(generatedCssPath)}`;
   const stylesJson = JSON.stringify(mapping);
   const named = Object.keys(mapping)
     .filter(isValidExportName)
@@ -181,11 +180,6 @@ export function buildCssModuleProxy(
   ]
     .filter(Boolean)
     .join('\n');
-}
-
-export interface TransformCssModulesOptions {
-  /** dirty Set — 그 안에 들어있는 파일만 재처리. null 이면 전체. */
-  dirtyOnly?: ReadonlySet<string> | null;
 }
 
 /**
@@ -208,37 +202,6 @@ export function scopeCssModule(
     mapping[token.local] ??= cssModuleLocalNameWithCachedFile(rel, fileName, token.local);
   }
   return { css: rewriteCssModuleClassesWithTokens(css, tokens, mapping), mapping };
-}
-
-/**
- * `moduleFiles` 의 `.module.css` 를 generated `.module.zntc.css` + `.module.css.js`
- * proxy 로 변환. `import "x.module.css"` 는 번들러가 옆에 있는 proxy 로 해석한다.
- *
- * dirtyOnly 가 주어지면 그 안에 든 파일만 재처리하지만 반환은 전체 list —
- * incremental rebuild 시에도 caller 가 일관된 set 을 받도록.
- */
-export function transformCssModules(
-  root: string,
-  moduleFiles: readonly string[],
-  logLevel: string | undefined,
-  options: TransformCssModulesOptions = {},
-): string[] {
-  if (moduleFiles.length === 0) return [];
-  const { dirtyOnly = null } = options;
-  const targets = dirtyOnly ? moduleFiles.filter((f) => dirtyOnly.has(f)) : moduleFiles;
-  if (targets.length === 0) return moduleFiles.map(cssModuleGeneratedCssPath);
-
-  for (const file of targets) {
-    const { css, mapping } = scopeCssModule(root, file, readFileSync(file, 'utf8'));
-    const generatedCssPath = cssModuleGeneratedCssPath(file);
-    writeFileSync(generatedCssPath, css);
-    writeFileSync(cssModuleProxyPath(file), buildCssModuleProxy(generatedCssPath, mapping));
-  }
-
-  if (logLevel !== 'silent') {
-    console.error(`[css-modules] processed ${targets.length} CSS module file(s)`);
-  }
-  return moduleFiles.map(cssModuleGeneratedCssPath);
 }
 
 /**

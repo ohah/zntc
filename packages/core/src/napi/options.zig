@@ -62,39 +62,36 @@ pub fn getAutoLabelMode(env: c.napi_env, obj: c.napi_value, alloc: std.mem.Alloc
     }
 }
 
-/// `_sourceCopy: { originals, root }` of a host that builds from a private copy.
+/// `_preparedStyles: { base, top, root, aliases, plainCss }` of a host that prepares stylesheets.
 /// The strings belong to the lists of the caller.
-pub fn getSourceCopy(
+pub fn getPreparedStyles(
     env: c.napi_env,
     obj: c.napi_value,
     strings: *std.ArrayList([]const u8),
     arrays: *std.ArrayList([]const []const u8),
-) error{OutOfMemory}!bundler_mod.types.SourceCopy {
-    const value = getNamedProperty(env, obj, "_sourceCopy") orelse return .{};
-    const root = getObjectString(env, value, "root", native_alloc) orelse return .{};
-    strings.append(native_alloc, root) catch |err| {
-        native_alloc.free(root);
-        return err;
-    };
-    const originals = getObjectStringArray(env, value, "originals", native_alloc) orelse return .{};
-    arrays.append(native_alloc, originals) catch |err| {
-        for (originals) |name| native_alloc.free(name);
-        native_alloc.free(originals);
-        return err;
-    };
-    for (originals, 0..) |name, i| strings.append(native_alloc, name) catch |err| {
-        for (originals[i..]) |rest| native_alloc.free(rest);
-        return err;
-    };
-    var copy: bundler_mod.types.SourceCopy = .{ .originals = originals, .root = root };
-    inline for (.{ "base", "top" }) |field| if (getObjectString(env, value, field, native_alloc)) |path| {
+) error{OutOfMemory}!bundler_mod.types.PreparedStyles {
+    const value = getNamedProperty(env, obj, "_preparedStyles") orelse return .{};
+    var styles: bundler_mod.types.PreparedStyles = .{ .plain_css = getObjectBool(env, value, "plainCss", false) };
+    inline for (.{ "base", "top", "root" }) |field| {
+        const path = getObjectString(env, value, field, native_alloc) orelse return .{};
         strings.append(native_alloc, path) catch |err| {
             native_alloc.free(path);
             return err;
         };
-        @field(copy, field) = path;
+        @field(styles, field) = path;
+    }
+    const aliases = getObjectStringArray(env, value, "aliases", native_alloc) orelse return styles;
+    arrays.append(native_alloc, aliases) catch |err| {
+        for (aliases) |name| native_alloc.free(name);
+        native_alloc.free(aliases);
+        return err;
     };
-    return copy;
+    for (aliases, 0..) |name, i| strings.append(native_alloc, name) catch |err| {
+        for (aliases[i..]) |rest| native_alloc.free(rest);
+        return err;
+    };
+    styles.aliases = aliases;
+    return styles;
 }
 
 /// `sourcemapMode` 옵션 (#2152) — `"linked"` / `"external"` / `"inline"` 한정.
@@ -977,7 +974,7 @@ pub fn parseOptions(
         .alias = alias_entries,
         .external_alias = external_alias_entries,
         .ts_paths = ts_path_entries,
-        .source_copy = getSourceCopy(env, opts_obj, owned_strings, owned_string_arrays) catch return null,
+        .prepared_styles = getPreparedStyles(env, opts_obj, owned_strings, owned_string_arrays) catch return null,
         .fallback = fallback_entries,
         .block_list = blk: {
             const user = block_list orelse &.{};

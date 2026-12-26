@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { basename, dirname, extname } from 'node:path';
 
 import { type NodeRequire, requireFromAppRoot } from './loader.ts';
@@ -35,8 +35,27 @@ export function cssPreprocessorOutputPath(file: string): string {
   return file.replace(/\.(?:scss|sass)$/, '.css');
 }
 
-export function cssPreprocessorProxyPath(file: string): string {
-  return `${cssPreprocessorOutputPath(file)}.js`;
+/**
+ * The name of the CSS of `file`. A stylesheet of that name that is there already is another one,
+ * and keeps it. The bundler looks for both names.
+ */
+export function compiledCssPath(file: string): string {
+  const usual = cssPreprocessorOutputPath(file);
+  const taken =
+    existsSync(usual) || (file.endsWith('.sass') && existsSync(`${file.slice(0, -5)}.scss`));
+  return taken ? file.replace(/((?:\.module)?)\.(scss|sass)$/, '.$2$1.css') : usual;
+}
+
+/** The Sass files that can turn into `cssPath`, whether they exist or not. */
+export function sassNamesOf(cssPath: string): string[] {
+  const whole = cssPath.slice(0, -'.css'.length);
+  const own = whole.replace(/(\.s[ac]ss)(\.module)$/, '$2$1');
+  return [`${whole}.scss`, `${whole}.sass`, ...(isCssPreprocessorFile(own) ? [own] : [])];
+}
+
+/** The Sass file that turns into `cssPath`, if there is one. */
+export function sassSourceOf(cssPath: string): string | undefined {
+  return sassNamesOf(cssPath).find((path) => existsSync(path) && compiledCssPath(path) === cssPath);
 }
 
 /** Sass compiler 를 app-first / fallback-second 로 require. 모듈 미설치 시 친화 메시지 throw. */
@@ -77,46 +96,4 @@ export function compileSassFile(
 export function buildCssPreprocessorProxy(cssPath: string): string {
   const cssImport = `./${basename(cssPath)}`;
   return `import ${JSON.stringify(cssImport)};\n`;
-}
-
-export interface TransformCssPreprocessorOptions {
-  /** dirty Set — 그 안에 들어있는 파일만 재컴파일. null 이면 전체. */
-  dirtyOnly?: ReadonlySet<string> | null;
-  /** 컴파일한 파일별 전이 @import/@use 의존(loadedUrls)을 보고하는 콜백. dev watch 가
-   *  reverse-dep 맵을 구축해 partial 변경 시 root scss 를 재컴파일하는 데 쓴다 (#71). */
-  onDeps?: (file: string, loadedUrls: readonly URL[]) => void;
-}
-
-/**
- * `files` (Sass/SCSS 입력) 를 컴파일해 같은 path 의 `.css` + `.css.js` proxy 생성.
- * `import "x.scss"` 와 HTML 의 링크는 번들러가 옆에 있는 결과로 해석한다.
- *
- * dirtyOnly 가 주어지면 그 안에 든 파일만 재컴파일하지만 반환 path 는 전체 (outdir
- * mirror 가 stale 안 되도록).
- */
-export function transformCssPreprocessors(
-  root: string,
-  files: readonly string[],
-  logLevel: string | undefined,
-  fallbackRequire: NodeRequire,
-  options: TransformCssPreprocessorOptions = {},
-): string[] {
-  if (files.length === 0) return [];
-  const { dirtyOnly = null, onDeps = null } = options;
-  const targets = dirtyOnly ? files.filter((f) => dirtyOnly.has(f)) : files;
-  if (targets.length === 0) return files.map(cssPreprocessorOutputPath);
-
-  const sass = loadSassCompiler(root, fallbackRequire);
-  for (const file of targets) {
-    const result = compileSassFile(sass, file, root);
-    const cssPath = cssPreprocessorOutputPath(file);
-    writeFileSync(cssPath, result.css);
-    writeFileSync(cssPreprocessorProxyPath(file), buildCssPreprocessorProxy(cssPath));
-    if (onDeps && result.loadedUrls) onDeps(file, result.loadedUrls);
-  }
-
-  if (logLevel !== 'silent') {
-    console.error(`[sass] processed ${targets.length} Sass/SCSS file(s)`);
-  }
-  return files.map(cssPreprocessorOutputPath);
 }

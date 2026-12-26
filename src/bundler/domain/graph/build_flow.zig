@@ -1483,6 +1483,7 @@ pub fn buildIncremental(
                 // Module에 새 필드가 추가되어도 누락 없이 복사됨.
                 const saved_index = mod.index;
                 const saved_path = mod.path;
+                const saved_prepared_path = mod.prepared_path;
                 const saved_deps = mod.dependencies;
                 const saved_importers = mod.importers;
                 const saved_dynamic = mod.dynamic_imports;
@@ -1493,6 +1494,7 @@ pub fn buildIncremental(
                 try cached.module.relocateStoredSourceBindingRefs(saved_index);
                 mod.* = cached.module;
                 mod.path = saved_path;
+                mod.prepared_path = saved_prepared_path;
                 mod.dependencies = saved_deps;
                 mod.importers = saved_importers;
                 mod.dynamic_imports = saved_dynamic;
@@ -2168,6 +2170,7 @@ fn reparseChangedModulePreserveEdges(self: *ModuleGraph, io: std.Io, mod_idx: us
     const m = self.modules.at(mod_idx);
     const saved_index = m.index;
     const saved_path = m.path;
+    const saved_prepared_path = m.prepared_path;
     // edge 리스트 move-out (deinit 가 해제하지 않도록 빈 리스트로 치환).
     const saved_deps = m.dependencies;
     const saved_importers = m.importers;
@@ -2201,6 +2204,7 @@ fn reparseChangedModulePreserveEdges(self: *ModuleGraph, io: std.Io, mod_idx: us
     m.deinit(self.allocator);
     // 같은 index/path 로 빈 Module — edge + file-identity 복원.
     m.* = @import("module.zig").Module.init(saved_index, saved_path);
+    m.prepared_path = saved_prepared_path;
     m.dependencies = saved_deps;
     m.importers = saved_importers;
     m.dynamic_imports = saved_dyn;

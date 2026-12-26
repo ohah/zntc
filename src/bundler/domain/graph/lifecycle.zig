@@ -114,10 +114,12 @@ pub fn invalidateModule(self: *ModuleGraph, idx: ModuleIndex) void {
     std.debug.assert(idx_usize < self.modules.count());
     const mod_ptr = self.modules.at(idx_usize);
     const saved_path = mod_ptr.path;
+    const saved_prepared_path = mod_ptr.prepared_path;
     const saved_index = mod_ptr.index;
     mod_ptr.self_namespace_source_receipt = null;
     mod_ptr.deinit(self.allocator);
     mod_ptr.* = @import("module.zig").Module.init(saved_index, saved_path);
+    mod_ptr.prepared_path = saved_prepared_path;
 }
 
 /// perf/hmr-graph-topology-reuse Phase A — persistent_graph 재사용 빌드 직전 호출.

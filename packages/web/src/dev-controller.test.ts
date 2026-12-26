@@ -3,22 +3,24 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join, relative, sep } from 'node:path';
 
 import {
   createAppDevController,
-  prepareAppCssPipelineRoot,
+  prepareAppStyles,
+  type PrepareAppStylesOptions,
   recordSassReverseDep,
 } from './dev-controller.ts';
-import { cleanupPostcssTempRoot } from './private-copy.ts';
+import { type PreparedStyles } from './style/prepared.ts';
 
 const fallbackRequire = createRequire(import.meta.url);
 
@@ -39,96 +41,116 @@ function touch(rel: string, content = ''): string {
   return path;
 }
 
-function deps(): { fallbackRequire: typeof fallbackRequire; cliNodeModules: string } {
-  // node_modules 가 없는 fixture — symlink 안 만들어지지만 prepareAppCssPipelineRoot
-  // 가 그 path 의 존재만 보고 skip 하므로 빈 string 도 OK.
-  return { fallbackRequire, cliNodeModules: '' };
+const deps = { fallbackRequire };
+
+function prepare(options?: PrepareAppStylesOptions) {
+  const mode = { mode: 'development' };
+  return prepareAppStyles(dir, join(dir, 'dist'), mode, 'silent', 'dev', deps, options);
 }
 
-describe('prepareAppCssPipelineRoot', () => {
+/** Everything below the folder of the results, without the path of the application. */
+function resultsIn(prepared: PreparedStyles): string[] {
+  const place = prepared.place(dir);
+  return readdirSync(place, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(place, join(entry.parentPath, entry.name)).replaceAll(sep, '/'))
+    .sort();
+}
+
+describe('prepareAppStyles', () => {
   test('postcss config 도 없고 .scss/.module.css 도 없으면 null', async () => {
     touch('src/main.ts', 'console.log(1);');
-    const result = await prepareAppCssPipelineRoot(
-      dir,
-      join(dir, 'dist'),
-      { mode: 'development' },
-      'silent',
-      'dev',
-      deps(),
-    );
-    expect(result).toBeNull();
+    expect(await prepare()).toBeNull();
   });
 
-  test('.module.css 가 있으면 generated path 반환', async () => {
-    touch('src/main.ts', `import "./button.module.css";`);
-    touch('src/button.module.css', `.btn { color: red; }`);
-    const result = await prepareAppCssPipelineRoot(
-      dir,
-      join(dir, 'dist'),
-      { mode: 'development' },
-      'silent',
-      'dev',
-      deps(),
-    );
-    expect(result).not.toBeNull();
-    if (!result) return;
-    // tempRoot 안에 .module.zntc.css 가 emit, 절대 path 로 반환.
-    expect(result.generatedCssAbsPaths.some((p) => p.endsWith('.module.zntc.css'))).toBe(true);
-    expect(result.tempRoot).toContain('zntc-postcss-dev-');
-    cleanupPostcssTempRoot(result.tempRoot);
+  test('writes the results and nothing else, neither copies nor links of the application', async () => {
+    touch('src/main.ts', 'import "./button.module.css"; import "./look.scss";');
+    touch('src/button.module.css', '.btn { color: red; }');
+    touch('src/plain.css', '.plain { color: red; }');
+    touch('src/look.scss', '@use "./tokens"; .look { color: tokens.$c; }');
+    touch('src/_tokens.scss', '$c: red;');
+    touch('node_modules/dep/index.js');
+    for (let i = 0; i < 50; i++) touch(`src/data/file${i}.json`, '{}');
+    const { prepared, generated, sourceInputs } = (await prepare())!;
+    try {
+      const made = [
+        'src/_tokens.css',
+        'src/_tokens.css.js',
+        'src/button.module.css.js',
+        'src/button.module.zntc.css',
+        'src/look.css',
+        'src/look.css.js',
+      ];
+      expect(resultsIn(prepared)).toEqual(made);
+      const entries = readdirSync(prepared.base, { recursive: true, withFileTypes: true });
+      expect(entries.filter((entry) => entry.isSymbolicLink())).toEqual([]);
+      expect(entries.filter((entry) => entry.isFile())).toHaveLength(made.length);
+      expect(generated.map((path) => relative(dir, path).replaceAll(sep, '/')).sort()).toEqual([
+        'src/_tokens.css',
+        'src/button.module.zntc.css',
+        'src/look.css',
+      ]);
+      expect(sourceInputs).toContain(join(dir, 'src/data/file7.json'));
+      expect(sourceInputs).not.toContain(join(dir, 'node_modules/dep/index.js'));
+    } finally {
+      prepared.dispose();
+    }
   });
 
-  test('the copy finds the packages of every folder', async () => {
+  test('an update keeps the folder and prepares what an edit changes', async () => {
     touch('src/a.module.css', '.a { color: red; }');
-    touch('node_modules/top/index.js', 'top');
-    touch('src/kit/node_modules/dep/index.js', 'dep');
-    const root = join(dir, 'dist');
-    const mode = { mode: 'production' } as const;
-    const result = await prepareAppCssPipelineRoot(dir, root, mode, 'silent', 'build', deps());
-    const read = (path: string) => readFileSync(join(result!.tempRoot, path), 'utf8');
-    expect(read('node_modules/top/index.js')).toBe('top');
-    expect(read('src/kit/node_modules/dep/index.js')).toBe('dep');
-    // Links, so that a package that is installed later is there as well.
-    touch('src/kit/node_modules/late/index.js', 'late');
-    expect(read('src/kit/node_modules/late/index.js')).toBe('late');
-    cleanupPostcssTempRoot(result!.tempRoot);
-    expect(readFileSync(join(dir, 'src/kit/node_modules/dep/index.js'), 'utf8')).toBe('dep');
+    touch('src/b.scss', '@use "./part"; .b { color: part.$c }');
+    const part = touch('src/_part.scss', '$c: red;');
+    const sassReverseDep = new Map<string, Set<string>>();
+    const { prepared } = (await prepare({ sassReverseDep }))!;
+    try {
+      const update = (...dirtyPaths: string[]) =>
+        prepare({ previous: prepared, dirtyPaths, sassReverseDep });
+      const read = (name: string) => prepared.read(join(dir, name))?.toString();
+      const again = await update();
+      expect(again!.prepared).toBe(prepared);
+
+      touch('src/_part.scss', '$c: blue;');
+      await update(part);
+      expect(read('src/b.css')).toContain('blue');
+
+      // A stylesheet of its own beside a Sass file, which goes again.
+      const beside = touch('src/b.css', '.own {}');
+      await update(beside);
+      expect(read('src/b.css')).toBeUndefined();
+      expect(read('src/b.scss.css')).toContain('blue');
+      rmSync(beside);
+      await update(beside);
+      expect(read('src/b.css')).toContain('blue');
+      expect(read('src/b.scss.css')).toBeUndefined();
+
+      // A folder that was renamed.
+      renameSync(join(dir, 'src'), join(dir, 'lib'));
+      await update(join(dir, 'src'), join(dir, 'lib'));
+      expect(resultsIn(prepared).filter((name) => !name.startsWith('lib/'))).toEqual([]);
+      expect(read('lib/b.css')).toContain('blue');
+
+      rmSync(join(dir, 'lib'), { recursive: true });
+      expect(await update(join(dir, 'lib'))).toBeNull();
+      expect(resultsIn(prepared)).toEqual([]);
+    } finally {
+      prepared.dispose();
+    }
   });
 
-  test('F1+F2 cache 가 두 번째 호출에 재사용', async () => {
-    touch('src/main.ts', `import "./a.module.css";`);
-    touch('src/a.module.css', '.a { color: red; }');
-
-    const first = await prepareAppCssPipelineRoot(
-      dir,
-      join(dir, 'dist'),
-      { mode: 'development' },
-      'silent',
-      'dev',
-      deps(),
-    );
-    expect(first).not.toBeNull();
-    if (!first) return;
-
-    const second = await prepareAppCssPipelineRoot(
-      dir,
-      join(dir, 'dist'),
-      { mode: 'development' },
-      'silent',
-      'dev',
-      deps(),
-      { existingTempRoot: first.tempRoot, dirtyPaths: [], cache: first.cache },
-    );
-    expect(second).not.toBeNull();
-    if (!second) return;
-    expect(second.tempRoot).toBe(first.tempRoot);
-    cleanupPostcssTempRoot(first.tempRoot);
+  test('a failure leaves no folder behind', async () => {
+    const left = () =>
+      readdirSync(tmpdir()).filter((name) => name.startsWith('zntc-styles-broken'));
+    touch('src/a.scss', '.a { color: $missing }');
+    const run = prepareAppStyles(dir, join(dir, 'dist'), { mode: 'x' }, 'silent', 'broken', deps);
+    await expect(run).rejects.toThrow('Undefined variable');
+    expect(left()).toEqual([]);
   });
 });
 
 describe('createAppDevController', () => {
   function controller() {
-    return createAppDevController({ logLevel: 'silent' }, dir, { mode: 'development' }, deps());
+    return createAppDevController({ logLevel: 'silent' }, dir, { mode: 'development' }, deps);
   }
 
   test.skipIf(process.platform === 'win32')(
@@ -140,7 +162,7 @@ describe('createAppDevController', () => {
       const first = touch('.zntc-dev/a.css', 'OLD');
       linkSync(source, join(dir, '.zntc-dev/b.css'));
       const c = controller();
-      await expect(c.afterBundle()).rejects.toThrow('overwrite input');
+      expect(() => c.publishStyles()).toThrow('overwrite input');
       expect(readFileSync(source, 'utf8')).toBe('console.log(42)');
       expect(readFileSync(first, 'utf8')).toBe('OLD');
     },
@@ -161,12 +183,38 @@ describe('createAppDevController', () => {
     },
   );
 
+  // When a folder is renamed, the system may name only the folder.
+  test('a stylesheet that the bundler reaches first is prepared', async () => {
+    touch('index.html', '<script type="module" src="./src/main.ts"></script>');
+    touch('src/main.ts', '');
+    touch('src/old/a.scss', '$c: red; .a { color: $c }');
+    const c = controller();
+    const { preparedStyles } = await c.prepare();
+    renameSync(join(dir, 'src/old'), join(dir, 'src/new'));
+    expect((await c.updateStyles([join(dir, 'src/new')])).pipeline).toEqual([]);
+
+    const { base, top, root } = preparedStyles!;
+    const found = join(root, 'src/new/a.scss');
+    expect(c.adoptStyles([], [found], false)).toBe(true);
+    expect((await c.updateStyles([])).pipeline).toEqual([join(dir, 'src/new/a.scss')]);
+    await c.prepare([]);
+    const result = join(base, relative(top, join(root, 'src/new/a.css')));
+    expect(readFileSync(result, 'utf8')).toContain('color: red');
+    expect(c.adoptStyles([], [found], false)).toBe(false);
+
+    // Nothing is made of a file in such a folder. Asking for it again and again would never end.
+    const generated = touch('.zntc-cache/b.scss', '.b { color: red }');
+    expect(c.adoptStyles([], [generated], false)).toBe(true);
+    await c.prepare([]);
+    expect(c.adoptStyles([], [generated], false)).toBe(false);
+  });
+
   test('base / outdir / root 가 정확히 노출', () => {
     const c = createAppDevController(
       { logLevel: 'silent', base: '/app', outdir: join(dir, '.zntc-dev') },
       dir,
       { mode: 'development' },
-      deps(),
+      deps,
     );
     expect(c.root).toBe(dir);
     expect(c.outdir).toBe(join(dir, '.zntc-dev'));
@@ -230,29 +278,16 @@ describe('createAppDevController', () => {
   });
 
   // #71: 실제 sass @use 컴파일로 reverse-dep 맵이 채워지는지(partial → 그것을 쓰는 root scss).
-  // isSassOnlyChange 는 이 맵을 toTemp 후 조회하므로, 맵이 맞으면 fast-path 라우팅도 정확하다.
-  test('prepareAppCssPipelineRoot — @use partial 의 reverse-dep 을 채운다(#71)', async () => {
-    touch('src/style.scss', "@use './vars';\n.x { color: vars.$c; }\n");
-    touch('src/_vars.scss', '$c: red;\n');
-    const reverseDep = new Map<string, Set<string>>();
-    const result = await prepareAppCssPipelineRoot(
-      dir,
-      join(dir, 'dist'),
-      { mode: 'development' },
-      'silent',
-      'dev',
-      deps(),
-      { sassReverseDep: reverseDep },
-    );
-    expect(result).not.toBeNull();
-    if (!result) return;
-    const varsTemp = join(result.tempRoot, 'src', '_vars.scss');
-    const styleTemp = join(result.tempRoot, 'src', 'style.scss');
+  test('prepareAppStyles — @use partial 의 reverse-dep 을 채운다(#71)', async () => {
+    const style = touch('src/style.scss', "@use './vars';\n.x { color: vars.$c; }\n");
+    const vars = touch('src/_vars.scss', '$c: red;\n');
+    const sassReverseDep = new Map<string, Set<string>>();
+    const result = await prepare({ sassReverseDep });
     // _vars.scss 의 dependent 에 style.scss — partial 변경 시 style 을 재컴파일하도록.
-    expect(reverseDep.get(varsTemp)?.has(styleTemp)).toBe(true);
+    expect(sassReverseDep.get(vars)?.has(style)).toBe(true);
     // self(style)는 reverse 에서 제외.
-    expect(reverseDep.has(styleTemp)).toBe(false);
-    cleanupPostcssTempRoot(result.tempRoot);
+    expect(sassReverseDep.has(style)).toBe(false);
+    result!.prepared.dispose();
   });
 
   test('publishBundleCss links what the bundler wrote and reports changes', () => {
@@ -298,7 +333,7 @@ describe('createAppDevController', () => {
     expect(readFileSync(join(dir, '.zntc-dev/src/bundled.css'), 'utf8')).toBe('.a{}');
   });
 
-  test('rebuildScssIncremental — pipelineRoot 없으면 null', async () => {
+  test('rebuildScssIncremental — 처리된 적 없는 파일이면 null', async () => {
     const c = controller();
     expect(await c.rebuildScssIncremental(join(dir, 'x.scss'))).toBeNull();
   });
@@ -308,14 +343,14 @@ describe('recordSassReverseDep (#71)', () => {
   test('reverse-dep 구축 + self 제외 + 누적', () => {
     const map = new Map<string, Set<string>>();
     const style = '/t/style.scss';
-    // loadedUrls 에 self(style) 도 포함되지만 reverse 에서 제외돼야 한다.
-    recordSassReverseDep(map, style, [pathToFileURL('/t/_vars.scss'), pathToFileURL(style)]);
+    // self(style) 도 포함되지만 reverse 에서 제외돼야 한다.
+    recordSassReverseDep(map, style, ['/t/_vars.scss', style]);
     expect(map.get('/t/_vars.scss')?.has(style)).toBe(true);
     expect(map.has(style)).toBe(false); // self 제외 — style 이 자기 자신의 dep 으로 기록되지 않음
 
     // 다른 root 가 같은 partial 을 import → dependents 누적.
     const theme = '/t/theme.scss';
-    recordSassReverseDep(map, theme, [pathToFileURL('/t/_vars.scss')]);
+    recordSassReverseDep(map, theme, ['/t/_vars.scss']);
     expect(map.get('/t/_vars.scss')?.size).toBe(2);
     expect(map.get('/t/_vars.scss')?.has(theme)).toBe(true);
   });

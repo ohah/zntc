@@ -682,6 +682,9 @@ pub const Module = struct {
     codegen_output_domain: ?*@import("../emission/codegen_output_domain.zig").Domain = null,
     /// 절대 파일 경로. graph의 path_to_module 키와 동일한 메모리를 참조 (빌림).
     path: []const u8,
+    /// The file with the contents, if a host has prepared this stylesheet (`types.PreparedStyles`).
+    /// Lives as long as `path`.
+    prepared_path: ?[]const u8 = null,
     /// dependency lookup 시작 디렉토리. null 이면 dirname(path)를 사용한다.
     /// preserve_symlinks=true 에서는 보통 null 로 두어 logical dirname 이 1차 기준이
     /// 되게 한다. realpath sibling lookup 은 resolver fallback 에서 처리한다.
@@ -1934,13 +1937,18 @@ pub const Module = struct {
         return self.source[0 .. self.source.len - self.appended_source_len];
     }
 
-    /// 파일시스템/파일명 계산에 쓸 경로 — Vite query-suffix 를 뗀 것 (#4467).
+    /// 파일명 계산에 쓸 경로 — Vite query-suffix 를 뗀 것 (#4467).
     ///
     /// `module.path` 는 `/abs/x.png?url` 처럼 query 를 **유지**한다 (같은 파일도
-    /// query 마다 다른 모듈이라 dedup 키로 필요). 하지만 파일을 열거나 basename /
-    /// extension 을 뽑을 때 그대로 쓰면 `x.png?url` 이라는 파일을 찾게 된다.
-    pub fn diskPath(self: *const Module) []const u8 {
+    /// query 마다 다른 모듈이라 dedup 키로 필요). 하지만 basename / extension 을
+    /// 뽑을 때 그대로 쓰면 `x.png?url` 이라는 파일을 찾게 된다.
+    pub fn filePath(self: *const Module) []const u8 {
         return types.stripPathQuery(self.path);
+    }
+
+    /// The file to read and to watch. Its name says nothing: see `filePath`.
+    pub fn diskPath(self: *const Module) []const u8 {
+        return self.prepared_path orelse self.filePath();
     }
 
     pub fn init(index: ModuleIndex, path: []const u8) Module {

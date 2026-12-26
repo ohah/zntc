@@ -106,6 +106,7 @@ pub const PersistentModuleStore = struct {
         cached.module.dynamic_imports.deinit(self.allocator);
         cached.module.dynamic_importers.deinit(self.allocator);
         if (cached.module.resolve_dir) |dir| self.allocator.free(dir);
+        if (cached.module.prepared_path) |path| self.allocator.free(path);
         for (cached.module.resolved_deps.items) |dep| {
             dep.path.deinit(self.allocator);
             if (dep.resolve_dir) |dir| dir.deinit(self.allocator);
@@ -325,6 +326,11 @@ pub const PersistentModuleStore = struct {
             dep.path = new_path;
             dep.resolve_dir = new_rd;
         }
+        if (module.prepared_path) |prepared| cached_module.prepared_path = self.allocator.dupe(u8, prepared) catch {
+            rollbackOomCloned(cached_module.resolved_deps.items, self.allocator);
+            self.abortPutModule(path, had_existing, specs, providers);
+            return;
+        };
         // #3664: implicitlyLoadedAfterOneOf 양방향 관계 리스트도 ModuleIndex ArrayList backing 을
         // graph module 과 공유 → 위 4개와 동일하게 store 복사본은 빈 상태로(graph deinit 이 원본
         // 해제, store 가 dangling 안 되도록). 다음 rebuild 의 injectEmittedChunks 가 재구성.

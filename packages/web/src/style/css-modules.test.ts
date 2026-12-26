@@ -1,7 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { describe, expect, test } from 'bun:test';
 
 import {
   buildCssModuleProxy,
@@ -13,18 +10,8 @@ import {
   isValidExportName,
   rewriteCssModuleClasses,
   scanCssModuleClassTokens,
-  transformCssModules,
+  scopeCssModule,
 } from './css-modules.ts';
-
-let dir: string;
-
-beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'zntc-cssmod-'));
-});
-
-afterEach(() => {
-  rmSync(dir, { recursive: true, force: true });
-});
 
 describe('isCssModuleFile', () => {
   test('.module.css 만 true', () => {
@@ -192,60 +179,38 @@ describe('buildCssModuleProxy', () => {
 // 이 native function 반환 → `if (!mapping[token.local])` truthy → 매핑 누락 +
 // rewrite 가 native fn 을 stringify 해 CSS 에 garbage 삽입.
 // fix: `Object.create(null)` 로 prototype-less mapping. lookup 안전.
-describe('transformCssModules — prototype-shadowing class name (a1-#2 가드)', () => {
-  function makeFixture(filename: string, css: string): { root: string; file: string } {
-    const file = join(dir, filename);
-    writeFileSync(file, css);
-    return { root: dir, file };
-  }
+describe('scopeCssModule — prototype-shadowing class name (a1-#2 가드)', () => {
+  const scope = (name: string, css: string) => scopeCssModule('/app', `/app/${name}`, css);
 
   test('class name `.constructor` 도 정상 scoping (prototype shadowing 회귀 가드)', () => {
-    const { root, file } = makeFixture(
+    const { css, mapping } = scope(
       'a.module.css',
       '.constructor { color: red; }\n.toString { color: blue; }\n.regular { color: green; }',
     );
-    transformCssModules(root, [file], 'silent');
-
-    // generated .module.zntc.css 에 scoped 클래스가 모두 있어야 (native fn stringify 가 아니라)
-    const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
-    expect(generated).toMatch(/\.a_constructor__[A-Za-z0-9_-]{8}/);
-    expect(generated).toMatch(/\.a_toString__[A-Za-z0-9_-]{8}/);
-    expect(generated).toMatch(/\.a_regular__[A-Za-z0-9_-]{8}/);
-    // native fn stringify garbage 없음
-    expect(generated).not.toMatch(/native code|function Object|function toString/);
-
-    // proxy module 의 default mapping 에 prototype-shadowing 키도 own property 로 포함
-    const proxy = readFileSync(`${file}.js`, 'utf8');
-    expect(proxy).toContain('"constructor"');
-    expect(proxy).toContain('"toString"');
-    expect(proxy).toContain('"regular"');
+    // scoped 클래스가 모두 있어야 (native fn stringify 가 아니라)
+    expect(css).toMatch(/\.a_constructor__[A-Za-z0-9_-]{8}/);
+    expect(css).toMatch(/\.a_toString__[A-Za-z0-9_-]{8}/);
+    expect(css).toMatch(/\.a_regular__[A-Za-z0-9_-]{8}/);
+    expect(css).not.toMatch(/native code|function Object|function toString/);
+    // prototype-shadowing 키도 own property 로 포함
+    expect(Object.keys(mapping)).toEqual(['constructor', 'toString', 'regular']);
   });
 
   test('class name `.__proto__` / `.hasOwnProperty` 도 정상 (다른 prototype-shadowing 케이스)', () => {
-    const { root, file } = makeFixture(
+    const { css } = scope(
       'b.module.css',
       '.__proto__ { color: red; }\n.hasOwnProperty { color: blue; }',
     );
-    transformCssModules(root, [file], 'silent');
-
-    const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
-    // __proto__ 는 sha hash 가 다른 형식. SAFE_LOCAL_RE 가 _ 로 치환하지 않음 (alnum + _ 라).
-    // 따라서 fileName_local__hash 가 fileName___proto____hash 가 됨 (4 underscores).
-    expect(generated).toMatch(/\.b___proto____[A-Za-z0-9_-]{8}/);
-    expect(generated).toMatch(/\.b_hasOwnProperty__[A-Za-z0-9_-]{8}/);
-    expect(generated).not.toMatch(/native code|\[object/);
+    // SAFE_LOCAL_RE 가 _ 로 치환하지 않아 fileName___proto____hash 가 된다 (4 underscores).
+    expect(css).toMatch(/\.b___proto____[A-Za-z0-9_-]{8}/);
+    expect(css).toMatch(/\.b_hasOwnProperty__[A-Za-z0-9_-]{8}/);
+    expect(css).not.toMatch(/native code|\[object/);
   });
 
   test('regular class 만 있는 케이스도 회귀 없음 (사전 존재 동작 보존)', () => {
-    const { root, file } = makeFixture(
-      'c.module.css',
-      '.primary { color: red; }\n.danger { color: darkred; }',
-    );
-    transformCssModules(root, [file], 'silent');
-
-    const generated = readFileSync(file.replace(/\.module\.css$/, '.module.zntc.css'), 'utf8');
-    expect(generated).toMatch(/\.c_primary__[A-Za-z0-9_-]{8}/);
-    expect(generated).toMatch(/\.c_danger__[A-Za-z0-9_-]{8}/);
+    const { css } = scope('c.module.css', '.primary { color: red; }\n.danger { color: darkred; }');
+    expect(css).toMatch(/\.c_primary__[A-Za-z0-9_-]{8}/);
+    expect(css).toMatch(/\.c_danger__[A-Za-z0-9_-]{8}/);
   });
 
   // public `rewriteCssModuleClasses` (line 99 export) 가 외부 caller-supplied

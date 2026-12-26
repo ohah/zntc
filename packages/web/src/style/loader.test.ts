@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { collectAppFiles, isSkippedDirName, requireFromAppOrFallback } from './loader.ts';
+import { collectAppFiles, requireFromAppOrFallback } from './loader.ts';
 
 let dir: string;
 
@@ -136,7 +136,7 @@ describe('collectAppFiles', () => {
   });
 });
 
-describe('isSkippedDirName / 깊이 무관 skip (#4678)', () => {
+describe('깊이 무관 skip (#4678)', () => {
   /**
    * #4678 — `zntc dev` 의 산출 디렉토리에는 서빙용으로 **소스 CSS 가 그대로 미러**돼
    * 있다. 루트의 `.zntc-dev` 만 제외하면 하위 앱이 dev 를 돌린 `sub/.zntc-dev` 가
@@ -159,12 +159,18 @@ describe('isSkippedDirName / 깊이 무관 skip (#4678)', () => {
     }
   });
 
-  test('이름 규칙은 복사·탐색이 공유한다', () => {
-    expect(isSkippedDirName('node_modules')).toBe(true);
-    expect(isSkippedDirName('.git')).toBe(true);
-    expect(isSkippedDirName('.zntc-dev')).toBe(true);
-    // ⚠️ `--outdir` 로 이름을 바꾼 dev 산출물은 못 막는다 — 알려진 한계(#4678).
-    expect(isSkippedDirName('.mydev')).toBe(false);
-    expect(isSkippedDirName('src')).toBe(false);
+  test('symbolic links are reported and not followed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-links-'));
+    try {
+      mkdirSync(join(dir, 'real'));
+      writeFileSync(join(dir, 'real', 'a.css'), '');
+      symlinkSync(join(dir, 'real'), join(dir, 'folder'), 'dir');
+      symlinkSync(join(dir, 'real', 'a.css'), join(dir, 'b.css'));
+      const links: string[] = [];
+      expect(collectAppFiles(dir, { links })).toEqual([join(dir, 'real', 'a.css')]);
+      expect(links.sort()).toEqual([join(dir, 'b.css'), join(dir, 'folder')]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

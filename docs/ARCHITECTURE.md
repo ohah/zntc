@@ -86,9 +86,15 @@ Worker가 종료되기 전에 부모가 해당 경로를 복사한다. 모듈과
 같은 경로가 여러 번 나와도 각 위치를 한 번만 치환한다. `preload`나 `srcset`처럼
 이미 해석한 URL과 값이 같은 속성에는 같은 결과를 적용한다. [앱 빌더](../src/app/build.zig)는
 빌드와 개발 서버에서 같은 규칙으로 연결된 스타일시트와 이미지를 출력한다.
-JS 개발 서버는 연결된 CSS를 복사 대상에서 빼고 PostCSS 처리 후 URL을 다시 계산한다.
+JS 개발 서버는 연결된 CSS를 따로 쓰지 않고, PostCSS 처리 후 이 빌더에게 URL을 다시 계산하게 한다.
 이때 HMR 코드가 들어간 HTML은 그대로 유지한다. CSS에 새로 추가한 이미지가 HTML이나
 `public`의 파일과 이름이 같으면 CSS용 파일명에 내용 해시를 붙여 기존 주소를 보호한다.
+
+Sass, PostCSS, CSS Modules는 빌드 전에 JS가 처리한다([pipeline.ts](../packages/web/src/style/pipeline.ts)).
+원본은 있는 자리에서 읽고, 결과만 임시 폴더의 같은 경로에 쓴다([prepared.ts](../packages/web/src/style/prepared.ts)).
+번들러의 모듈은 원본 옆의 이름을 그대로 쓰고(`look.scss` → `look.css.js`와 `look.css`) 내용만 임시 폴더에서 읽는다.
+이름은 `Module.filePath()`, 읽고 감시하는 파일은 `Module.diskPath()`다. 그래서 상대 경로, `package.json`, 소스맵, metafile,
+오류 문구가 따로 바꾸지 않아도 모두 원본 기준이다. 이유는 [D117](./DECISIONS.md)에 있다.
 
 네이티브 개발 서버는 HTML과 환경 파일, HTML에 연결된 스타일시트의 변경을 감시한다.
 감시 대상을 교체하는 동안 발생한 HTML·환경 파일 변경도 마지막으로 읽은 상태와 대조한다.

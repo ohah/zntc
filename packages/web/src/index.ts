@@ -65,8 +65,6 @@ export {
   requireFromAppOrFallback,
 } from './style/loader.ts';
 export {
-  type AppDevPostcssOptions,
-  type AppDevPostcssResult,
   collectPostcssMessages,
   findPostcssConfig,
   isCssFile,
@@ -75,19 +73,15 @@ export {
   logPostcssProcessed,
   type PostcssMessage,
   POSTCSS_CONFIG_NAMES,
-  runPostcssForAppDev,
 } from './style/postcss.ts';
 export {
   buildCssPreprocessorProxy,
   CSS_PREPROCESSOR_EXTENSIONS,
   compileSassFile,
   cssPreprocessorOutputPath,
-  cssPreprocessorProxyPath,
   isCssModulePreprocessorFile,
   isCssPreprocessorFile,
   loadSassCompiler,
-  transformCssPreprocessors,
-  type TransformCssPreprocessorOptions,
 } from './style/sass.ts';
 export {
   buildCssModuleProxy,
@@ -100,21 +94,18 @@ export {
   isValidExportName,
   rewriteCssModuleClasses,
   scanCssModuleClassTokens,
-  transformCssModules,
-  type TransformCssModulesOptions,
 } from './style/css-modules.ts';
 export {
-  type AppCssPipelineResult,
   type AppDevController,
   type AppDevControllerDeps,
   type AppDevControllerOptions,
   type AppDevStyleUpdate,
+  type AppStyles,
   createAppDevController,
-  prepareAppCssPipelineRoot,
-  type PrepareAppCssPipelineRootOptions,
+  prepareAppStyles,
+  type PrepareAppStylesOptions,
   resolvePublicDir,
 } from './dev-controller.ts';
-export { blameOriginals, cleanupPostcssTempRoot } from './private-copy.ts';
 export { OutsideStyles } from './style/outside.ts';
 export {
   type ExternalInputs,

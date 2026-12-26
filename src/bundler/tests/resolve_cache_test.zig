@@ -379,28 +379,30 @@ test "resolveThreadSafe: 동작 검증" {
 // #3759 — internResolvedModule .virtual owns_path discriminator
 // ============================================================
 
-test "internPluginResult: a plugin that names an original source gets its private copy" {
+test "internPluginResult: a plugin that names a Sass file gets what the host has made of it" {
     const allocator = std.testing.allocator;
     const test_helpers = @import("test_helpers.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "app/a.js", "app/only.js", "copy/a.js" }) |path| try test_helpers.writeFile(tmp.dir, path, "");
+    for ([_][]const u8{ "app/a.scss", "app/b.scss", "app/c.js", "base/app/a.css.js" }) |path| try test_helpers.writeFile(tmp.dir, path, "");
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(root);
     const app = try std.fs.path.join(allocator, &.{ root, "app" });
     defer allocator.free(app);
-    const copy = try std.fs.path.join(allocator, &.{ root, "copy" });
-    defer allocator.free(copy);
+    const base = try std.fs.path.join(allocator, &.{ root, "base" });
+    defer allocator.free(base);
+    const top = try std.mem.concat(allocator, u8, &.{ root, std.fs.path.sep_str });
+    defer allocator.free(top);
     var cache = ResolveCache.init(allocator, .{
         .inputs = test_helpers.inputs,
-        .source_copy = .{ .originals = &.{app}, .root = copy },
+        .prepared_styles = .{ .base = base, .top = top, .root = app },
     });
     defer cache.deinit();
 
-    for ([_][2][]const u8{ .{ "a.js", "copy/a.js" }, .{ "only.js", "app/only.js" } }) |case| {
+    for ([_][2][]const u8{ .{ "a.scss", "a.css.js" }, .{ "b.scss", "b.scss" }, .{ "c.js", "c.js" } }) |case| {
         const path = try std.fs.path.join(allocator, &.{ app, case[0] });
         const result = try cache.internPluginResult(std.testing.io, .{ .file = .{ .path = path, .owner = .owned } });
-        const expected = try std.fs.path.join(allocator, &.{ root, case[1] });
+        const expected = try std.fs.path.join(allocator, &.{ app, case[1] });
         defer allocator.free(expected);
         try std.testing.expectEqualStrings(expected, result.file.path);
     }

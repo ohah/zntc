@@ -42,16 +42,12 @@ export function requireFromAppOrFallback(
 export interface CollectAppFilesOptions {
   /** 이 디렉토리 (절대 또는 상대 경로) 와 일치하는 sub-tree 는 walk 안 함. */
   skipDir?: string | null;
-  /**
-   * `skipDir` 의 복수형. 둘 다 주면 합집합.
-   *
-   * (#4674) 탐색 제외와 **복사 제외가 어긋나면** 탐색만 잡은 파일을 나중에 복사본에서
-   * 열다가 ENOENT 로 죽는다. 제외 대상이 여러 개인 호출처는 같은 목록을 그대로 넘겨
-   * 두 판정이 갈리지 않게 한다.
-   */
+  /** `skipDir` 의 복수형. 둘 다 주면 합집합. */
   skipDirs?: readonly string[] | null;
   /** file 마다 호출, true 면 결과에 포함. default: 모든 파일 포함. */
   predicate?: (path: string) => boolean;
+  /** Receives the symbolic links, which are not followed. */
+  links?: string[];
 }
 
 const RETURN_TRUE = (): boolean => true;
@@ -82,25 +78,23 @@ function readEntriesOrEmpty(dir: string): Dirent[] {
  */
 const SKIP_DIR_NAMES = new Set(['node_modules', '.git', '.zntc-dev']);
 
-/** (#4678) 깊이 무관 skip 대상인가. 복사·탐색 두 경로가 같은 규칙을 쓰도록 공개한다. */
-export function isSkippedDirName(name: string): boolean {
-  return SKIP_DIR_NAMES.has(name);
-}
-
 function walkFiles(
   dir: string,
   skipResolved: ReadonlySet<string>,
   predicate: (path: string) => boolean,
   out: string[],
+  links: string[] | undefined,
 ): void {
   for (const entry of readEntriesOrEmpty(dir)) {
-    if (isSkippedDirName(entry.name)) continue;
+    if (SKIP_DIR_NAMES.has(entry.name)) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
       if (skipResolved.has(resolve(path))) continue;
-      walkFiles(path, skipResolved, predicate, out);
+      walkFiles(path, skipResolved, predicate, out, links);
     } else if (entry.isFile() && predicate(path)) {
       out.push(path);
+    } else if (entry.isSymbolicLink()) {
+      links?.push(path);
     }
   }
 }
@@ -117,6 +111,6 @@ export function collectAppFiles(dir: string, options: CollectAppFilesOptions = {
   for (const d of options.skipDirs ?? []) skipResolved.add(resolve(d));
   const predicate = options.predicate ?? RETURN_TRUE;
   const files: string[] = [];
-  walkFiles(dir, skipResolved, predicate, files);
+  walkFiles(dir, skipResolved, predicate, files, options.links);
   return files;
 }

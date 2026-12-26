@@ -105,7 +105,6 @@ const {
 
 export { KNOWN_FLAGS };
 const requireFromCli = createRequire(import.meta.url);
-const cliNodeModules = resolve(dirname(fileURLToPath(import.meta.url)), '../../..', 'node_modules');
 
 // `@zntc/core` 패키지 version — dev server banner 의 v0.x.y 자리에 표시.
 // dev / serve / RN dev 분기에서만 사용되므로 lazy 로 읽어 `zntc <file>` 같은
@@ -859,44 +858,39 @@ async function runAppBuild(opts, config, configEnv) {
   const cssAutoDiscoverRoot = extractCssAutoDiscoverRoot(appPlugins);
   const outsideStyles = new web.OutsideStyles(root);
   const prepareStyles = (previous) =>
-    web.prepareAppCssPipelineRoot(
+    web.prepareAppStyles(
       root,
       outdir,
       configEnv,
       opts.logLevel,
       'build',
-      { fallbackRequire: requireFromCli, cliNodeModules },
+      { fallbackRequire: requireFromCli },
       {
         postcssOverride,
         cssAutoDiscoverRoot,
         outsideStyles,
-        ...(previous && {
-          existingTempRoot: previous.tempRoot,
-          dirtyPaths: [],
-          cache: previous.cache,
-        }),
+        ...(previous && { previous: previous.prepared, dirtyPaths: [] }),
       },
     );
-  const bundle = (pipeline, unpreparedStyles) =>
+  const realRoot = realpathSync(root);
+  const bundle = (styles, unpreparedStyles) =>
     buildAppSync({
       ...options,
-      root: pipeline?.tempRoot ?? root,
-      // The same folder in the private copy of the sources.
+      // Prepared stylesheets are found by the real path of the app.
+      root: styles ? realRoot : root,
       outbase:
-        options.outbase && pipeline
-          ? join(pipeline.tempRoot, relative(root, resolve(options.outbase)))
+        options.outbase && styles
+          ? join(realRoot, relative(root, resolve(options.outbase)))
           : options.outbase,
-      _sourceCopy: pipeline?.sourceCopy,
+      _preparedStyles: styles?.place,
       _unpreparedStyles: unpreparedStyles,
-      _usesPostcss: pipeline?.usesPostcss,
       outdir,
       clean: opts.clean,
       allowOverwrite: opts.allowOverwrite,
       _configInputs: [
         ...(opts._configInputs ?? []),
         join(root, opts.entryHtml ?? 'index.html'),
-        ...(pipeline?.sourceInputs ?? []),
-        ...(pipeline?.postcssDeps ?? []),
+        ...(styles?.sourceInputs ?? []),
       ],
       entryHtml: opts.entryHtml ?? 'index.html',
       publicDir: web.resolvePublicDir(root, opts.publicDir),
@@ -906,22 +900,19 @@ async function runAppBuild(opts, config, configEnv) {
       envPrefixes: opts.envPrefixes,
       _envValues: opts._envValues,
     });
-  let pipeline = null;
+  let styles = null;
   try {
-    pipeline = await prepareStyles(null);
+    styles = await prepareStyles(null);
     // Only the bundler knows which stylesheets the app uses from outside its directory. It
     // writes nothing until all of them are prepared. One that cannot be is an error.
     let result;
     for (let repeat = true; repeat; ) {
       const found = [];
-      result = bundle(pipeline, found);
+      result = bundle(styles, found);
       if (found.length === 0) break;
-      repeat = outsideStyles.adopt(found, {
-        copyRoot: pipeline?.tempRoot ?? null,
-        usesPostcss: pipeline?.usesPostcss ?? false,
-      });
-      if (repeat) pipeline = await prepareStyles(pipeline);
-      else result = bundle(pipeline, undefined);
+      repeat = outsideStyles.adopt(found, styles?.usesPostcss ?? false);
+      if (repeat) styles = await prepareStyles(styles);
+      else result = bundle(styles, undefined);
     }
     printResultDiagnostics(result, opts.logLevel, opts.logLimit);
     reportMetafile(opts, result);
@@ -932,10 +923,8 @@ async function runAppBuild(opts, config, configEnv) {
     }
     printProfile(opts);
     return result;
-  } catch (err) {
-    throw web.blameOriginals(err);
   } finally {
-    if (pipeline) web.cleanupPostcssTempRoot(pipeline.tempRoot);
+    styles?.prepared.dispose();
   }
 }
 
@@ -968,13 +957,11 @@ async function runAppDev(opts, config, configEnv) {
     },
     root,
     configEnv,
-    { fallbackRequire: requireFromCli, cliNodeModules },
+    { fallbackRequire: requireFromCli },
   );
-  const prepared = await appDev.prepare().catch((err) => {
-    throw web.blameOriginals(err);
-  });
+  const prepared = await appDev.prepare();
   opts._protectedInputs = prepared.protectedInputs;
-  opts._sourceCopy = prepared.sourceCopy;
+  opts._preparedStyles = prepared.preparedStyles;
   opts.clean = false; // Only the initial prepare owns directory cleanup.
 
   opts.entryPoints = prepared.entryPaths;
@@ -1793,7 +1780,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
     _configInputs: opts.watch ? undefined : opts._configInputs,
     _restartInputs: opts.watch ? opts._configInputs : undefined,
     _protectedInputs: opts._protectedInputs,
-    _sourceCopy: opts._sourceCopy,
+    _preparedStyles: opts._preparedStyles,
     // #3795/#3796 — watch handle 이 outdir 알아야 worker thread 의 createFile 가 정확한 위치에
     // 출력. `prepareNapiOptions` 가 build/buildSync 케이스에서 outdir 를 delete 하지만 watch()
     // wrapper (index.ts:3358) 가 명시 outdir 받아 NAPI 로 restore. 그러므로 BuildOptions 의
@@ -1933,7 +1920,7 @@ async function buildBundleOptions(opts, config, { filterCallerPreWarmCss = false
   return options;
 }
 
-async function runBundle(opts, config, inspect = (result) => result) {
+async function runBundle(opts, config) {
   const buildOpts = await buildBundleOptions(opts, config);
   // 디스크 기록은 **JS 한 곳**(아래 writeOutputArtifacts)에서만 한다. 네이티브 기본값이
   // `write: true` 라 그대로 두면 아래의 "발행 차단 에러면 산출물 보류" 게이트를 건너뛰고
@@ -1946,7 +1933,7 @@ async function runBundle(opts, config, inspect = (result) => result) {
     (Array.isArray(buildOpts.plugins) && buildOpts.plugins.length > 0) ||
     Array.isArray(buildOpts.alias);
   const result = needsAsync ? await build(buildOpts) : buildSync(buildOpts);
-  return publishBundleResult(opts, inspect(result));
+  return publishBundleResult(opts, result);
 }
 
 function publishBundleResult(opts, result) {
@@ -2739,7 +2726,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (adoptStyles(event)) {
           const prepared = await appDev.prepare([]);
           opts._protectedInputs = prepared.protectedInputs;
-          opts._sourceCopy = prepared.sourceCopy;
+          opts._preparedStyles = prepared.preparedStyles;
           await watchAppEntry(prepared.entryPaths);
           return;
         }
@@ -2749,14 +2736,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (event?.outputError || event?.hasBlockingErrors) {
           // The rebuild that repairs the bundle only links stylesheets. They have
           // to be in place already.
-          await appDev.afterBundle();
+          appDev.publishStyles();
           return;
         }
         captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
         appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? []);
-        await appDev.afterBundle();
+        appDev.publishStyles();
       } catch (err) {
-        web.blameOriginals(err);
         console.error('[serve] initial appDev hooks failed:', err);
         hmr.reportThrownError(err);
       } finally {
@@ -2781,9 +2767,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           captureLazyState(event);
           // issue #3858 — native onRebuild 의 cssChanges 분기는 PR #3859 머지로
           // 도입됐으나, drain (fs.watch) 가 이미 같은 fs event 받아 updateAppDevStyles
-          // (syncDirty + afterBundle, PostCSS incremental) 로 처리. dual watch race
-          // 의 source 였음 + prepare 호출이 PostCSS 를 tempRoot 전체 reprocess →
-          // "processed N" 회귀 (dev-hmr/postcss test fail). drain 단일 처리로 통합.
+          // (PostCSS incremental) 로 처리. dual watch race 의 source 였음 + prepare 호출이
+          // PostCSS 를 전체 reprocess → "processed N" 회귀. drain 단일 처리로 통합.
           // graph 외 .css ADD case (#3858 핵심) 는 drain 의 fs.watch (recursive)
           // 가 신규 add event 받아 처리 — native 의 cssChanges 분기 redundant.
           // issue #3858 — 매 rebuild 마다 outdir reconcile (raw root .css diff
@@ -2854,7 +2839,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       // pass for the first result of the session that replaced it.
       const session = (appWatchSession = Symbol('app watch'));
       const whileCurrent = (handler) => (event) =>
-        session === appWatchSession ? handler(web.blameOriginals(event)) : undefined;
+        session === appWatchSession ? handler(event) : undefined;
       try {
         nativeWatchHandle = watch({
           ...watchBuildOpts,
@@ -2877,7 +2862,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (!options) continue;
         options.entryPoints = entryPaths.map((path) => resolve(path));
         options._protectedInputs = opts._protectedInputs;
-        options._sourceCopy = opts._sourceCopy;
+        options._preparedStyles = opts._preparedStyles;
       }
       const ready = expectWatchReady();
       startAppWatch();
@@ -3091,12 +3076,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
     /** Whether the stale page can already have used one of the files that changed. */
     let pageUsedIt = false;
 
-    // The entry changes with the HTML's script, and when the app starts or stops
-    // needing a private copy (its first Sass file, a new PostCSS config). A running
-    // watcher also keeps the paths it has found for stylesheets outside the app.
+    // The entry changes with the HTML's script. A running watcher also keeps what it has
+    // found for a stylesheet that nobody had prepared: the first Sass file of the app, one
+    // from outside, or plain CSS once there is a PostCSS config.
     async function followAppEntry(prepared) {
       opts._protectedInputs = prepared.protectedInputs;
-      opts._sourceCopy = prepared.sourceCopy;
+      opts._preparedStyles = prepared.preparedStyles;
       const sameEntry = prepared.entryPaths.join('\0') === opts.entryPoints.join('\0');
       if (sameEntry && !prepared.stylesAdopted) return false;
       hmr?.clearError();
@@ -3146,7 +3131,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       pageStale = false;
       pageUsedIt = false;
       if (await followAppEntry(prepared)) return;
-      const bundleResult = await runBundle(opts, config, web.blameOriginals);
+      const bundleResult = await runBundle(opts, config);
       if (bundleResult.errors.length > 0) {
         hmr?.reportError(bundleResult.errors);
         return;
@@ -3156,7 +3141,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
         bundleResult.outputFiles.map((file) => file.path),
         bundleResult.cssModules ?? [],
       );
-      await appDev.afterBundle();
+      appDev.publishStyles();
       hmr?.broadcast({ type: HMR_MSG.FullReload, timestamp: Date.now() });
       if (opts.logLevel !== 'silent') console.error('[serve] rebuilt');
     }
@@ -3184,13 +3169,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
             await rebuildAppDevFull(paths);
             continue;
           }
-          // issue #3861 — tempRoot 가 raw root 와 동기 안 되면 afterBundle 의 mirror 가
-          // stale .css 를 outdir 에 다시 write 한다 (dual watch race). 번들러와 PostCSS
-          // plugin 도 이 복사본을 읽으므로 스타일이 아닌 파일까지 전부 맞춘다.
-          appDev.syncDirty(paths);
           if (paths.some((p) => appDev.isSassInput(p))) {
             // 단일 non-module `.scss/.sass` 변경 → 그 파일만 재컴파일하고 outdir mirror
-            // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild + cpSync 회피.
+            // 후 CssUpdate broadcast (BACKLOG #71). full pipeline rebuild 회피.
             if (styles.length === 1 && appDev.isSassOnlyChange(styles[0])) {
               const hrefs = await appDev.rebuildScssIncremental(styles[0]);
               if (hrefs) {
@@ -3200,14 +3181,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
                 }
                 if (opts.logLevel !== 'silent') console.error('[serve] sass updated');
               } else {
-                // Keep the private tree: the native watcher follows its files.
                 await rebuildAppDevFull(paths);
               }
             } else {
               // #71: sass 변경인데 fast-path 자격 없음(다른 root scss 가 @import 하는 partial,
               // 또는 다중 sass 변경) → full pipeline rebuild 로 dirty 의 transitive dependents 까지
-              // 재컴파일. CSS-only 분기(afterBundle = postcss only)는 sass 를 재컴파일하지 않아
-              // partial 변경 시 root scss 가 stale 로 남는다(code-review max 적발).
+              // 재컴파일한다. CSS-only 분기는 plugin 이 알린 의존만 따라간다.
               await rebuildAppDevFull(paths);
             }
           } else if (!(await updateAppDevStyles(paths, styles))) {
@@ -3227,7 +3206,6 @@ async function runServe(opts, config, { appDev = null } = {}) {
           }
         }
       } catch (err) {
-        web?.blameOriginals(err);
         console.error('[serve] rebuild error:', err);
         hmr?.reportThrownError(err);
       } finally {

@@ -72,7 +72,6 @@ describe('CLI: Vite-style app builder > dev HMR > PostCSS dependencies', () => {
         );
         expect(processedCount(await app.waitFor('/src/main.css', 'MARK_NEW'))).toBe(1);
         expect(processedCount(await app.waitFor('/src/theme.css', 'MARK_NEW'))).toBe(1);
-        // The private copy of the script still imports the generated stylesheet.
         await app.waitFor('/bundle.js', 'MARK_NEW');
       },
     );

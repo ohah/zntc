@@ -1,4 +1,4 @@
-import { symlinkSync } from 'node:fs';
+import { renameSync, symlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import {
@@ -20,6 +20,7 @@ import { type HmrMessage, waitForHmrBroadcast } from './hmr-wait';
 export interface DevApp {
   put(path: string, contents: string): void;
   remove(path: string): void;
+  rename(from: string, to: string): void;
   get(path: string): Promise<string>;
   waitFor(path: string, text: string): Promise<string>;
   /** Edit until a matching message arrives. `attempt` keeps retries distinct. */
@@ -58,6 +59,7 @@ export async function withDevApp(
     await run({
       put,
       remove,
+      rename: (from, to) => renameSync(join(dir, from), join(dir, to)),
       get,
       async waitFor(path, text) {
         const deadline = Date.now() + 5000;

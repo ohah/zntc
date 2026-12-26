@@ -74,7 +74,7 @@ describe('CLI: Vite-style app builder > build HTML/public basics', () => {
         '<script src="/vendor/legacy.js"></script><script src="/config.js"></script>' +
           '<script src="/backend.js"></script><script type="module" src="/main.js"></script>',
       );
-      // Sass makes the build work on a private copy of the app.
+      // With Sass, styles are prepared before the build.
       writeFileSync(join(dir, 'main.js'), 'import "./style.scss";');
       writeFileSync(join(dir, 'style.scss'), '$c: red; .a{color:$c}');
       writeFileSync(join(dir, 'vendor', 'legacy.js'), 'LEGACY');

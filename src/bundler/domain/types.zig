@@ -167,43 +167,52 @@ pub const AliasEntry = struct {
     exact: bool = false,
 };
 
-/// A host may build an app from a private copy whose files it can rewrite. Paths
-/// in the configuration and files outside the app still lead to the originals.
-/// Resolving those to the copy keeps every module in the bundle once.
-pub const SourceCopy = struct {
-    /// Every spelling of the app's root, such as one through a link.
-    originals: []const []const u8 = &.{},
-    /// Real path of the copy.
-    root: []const u8 = "",
-    /// The copy lies below `base`, which stands for `top`, the root of the file system.
+/// A host prepares stylesheets before a build: it compiles Sass, runs PostCSS, and gives the classes of
+/// CSS Modules unique names. The results lie below `base`, each at the path of the file it stands for.
+///
+/// A module keeps the name of that file, whether it exists next to the source or not, and only its
+/// contents come from the host. So its neighbours, its package.json and every message are those of
+/// the source. `look.scss` turns into `look.css.js`, a script that imports `look.css`.
+pub const PreparedStyles = struct {
     base: []const u8 = "",
+    /// The root of the file system the app is on. `base` stands for it.
     top: []const u8 = "",
+    /// Real path of the app, and other names for it, such as one through a link.
+    root: []const u8 = "",
+    aliases: []const []const u8 = &.{},
+    /// Plain CSS of the app has results as well.
+    plain_css: bool = false,
 
-    /// Directory in `base` for what the host makes of stylesheets around the app. Each result
-    /// has the path of its source, followed by one of the suffixes.
-    const prepared_dir = std.fs.path.sep_str ++ ".zntc-prepared" ++ std.fs.path.sep_str;
-    pub const prepared_css = ".zntc.css";
-    pub const prepared_module = ".zntc.js";
-
-    pub fn preparedPath(self: SourceCopy, allocator: std.mem.Allocator, source: []const u8, suffix: []const u8) error{OutOfMemory}!?[]const u8 {
+    /// Where the contents of the file `name` are, if the host has made them. Null if it never does.
+    pub fn place(self: PreparedStyles, allocator: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]const u8 {
         if (self.base.len == 0) return null;
-        // Links around the copy lead out of it, but a path can still be spelled through them.
-        const place = if (!std.mem.startsWith(u8, source, self.base))
-            if (std.mem.startsWith(u8, source, self.top)) source[self.top.len..] else return null
-        else if (std.mem.startsWith(u8, source[self.base.len..], prepared_dir))
-            return null
-        else
-            source[@min(source.len, self.base.len + 1)..];
-        return try std.mem.concat(allocator, u8, &.{ self.base, prepared_dir, place, suffix });
+        if (!std.mem.endsWith(u8, name, ".css") and !std.mem.endsWith(u8, name, ".css.js")) return null;
+        const root, const rest = for (self.aliases) |alias| {
+            if (pathBelow(alias, name)) |rest| break .{ self.root, rest };
+        } else .{ name, "" };
+        if (!std.mem.startsWith(u8, root, self.top)) return null;
+        return try std.mem.concat(allocator, u8, &.{ self.base, std.fs.path.sep_str, root[self.top.len..], rest });
     }
 
-    /// Relative names in a prepared stylesheet mean the neighbours of its source. Null for any
-    /// other directory.
-    pub fn sourceDir(self: SourceCopy, allocator: std.mem.Allocator, dir: []const u8) error{OutOfMemory}!?[]const u8 {
-        if (self.base.len == 0 or !std.mem.startsWith(u8, dir, self.base)) return null;
-        const rest = dir[self.base.len..];
-        if (!std.mem.startsWith(u8, rest, prepared_dir)) return null;
-        return try std.mem.concat(allocator, u8, &.{ self.top, rest[prepared_dir.len..] });
+    /// Whether the host prepares the styles below `path` without being asked.
+    pub fn owns(self: PreparedStyles, path: []const u8) bool {
+        const rest = for (self.aliases) |alias| {
+            if (pathBelow(alias, path)) |rest| break rest;
+        } else pathBelow(self.root, path) orelse return false;
+        return self.root.len > 0 and !@import("../../util/package_path.zig").isUnderNodeModules(rest);
+    }
+
+    /// The names that the CSS of the Sass file `path` can have. The first one is in use if there is
+    /// a `look.css` beside `look.scss`, which is a stylesheet of its own.
+    pub fn compiledNames(allocator: std.mem.Allocator, path: []const u8) error{OutOfMemory}![2][]const u8 {
+        const extension = std.fs.path.extension(path);
+        const module = ".module";
+        const whole = path[0 .. path.len - extension.len];
+        const suffix = if (std.mem.endsWith(u8, whole, module)) module else "";
+        const stem = whole[0 .. whole.len - suffix.len];
+        const own = try std.mem.concat(allocator, u8, &.{ stem, extension, suffix, ".css" });
+        errdefer allocator.free(own);
+        return .{ own, try std.mem.concat(allocator, u8, &.{ whole, ".css" }) };
     }
 
     pub fn isSass(path: []const u8) bool {
@@ -211,6 +220,13 @@ pub const SourceCopy = struct {
         return std.mem.eql(u8, ext, ".scss") or std.mem.eql(u8, ext, ".sass");
     }
 };
+
+/// What follows `dir` in `path`, starting with a separator unless both are equal.
+fn pathBelow(dir: []const u8, path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, path, dir)) return null;
+    const rest = path[dir.len..];
+    return if (rest.len == 0 or std.fs.path.isSep(rest[0])) rest else null;
+}
 
 /// Fallback 엔트리 (webpack `resolve.fallback` / Metro `resolver.extraNodeModules` 호환).
 /// alias와 달리 일반 해석이 **실패했을 때만** 적용된다 — 설치된 실제 패키지가 있으면 그것이 우선.

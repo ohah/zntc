@@ -70,7 +70,7 @@ type CssZntcPlugin = ZntcPlugin & { readonly __cssOptions: CssPluginOptions };
 export function css(options: CssPluginOptions = {}): CssZntcPlugin {
   // RFC #3833 v3 D1a'' (caller-side pre-warm): `__cssOptions` sentinel 로 caller
   // (runAppBuild) 가 사용자 explicit `css({...override})` 의 옵션을 extract 해서
-  // `prepareAppCssPipelineRoot` 의 PostCSS 단계로 전달. sync dispatcher × async
+  // `prepareAppStyles` 의 PostCSS 단계로 전달. sync dispatcher × async
   // onLoad 충돌 회피 — Vite/esbuild 의 main thread pre-process → sync bundle 패턴.
   // dispatcher 는 name/setup 만 사용 — `__cssOptions` 무영향.
   return {

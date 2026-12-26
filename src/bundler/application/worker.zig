@@ -184,7 +184,7 @@ pub fn buildWorkers(self: anytype, io: std.Io, graph: *ModuleGraph, shaker: ?*co
                     return error.InvalidWorkerResolutionFailure;
                 if (shaker) |active| if (!active.isImportRecordLive(module, record_index)) continue;
                 if (std.mem.startsWith(u8, record.specifier, ".") or std.fs.path.isAbsolute(record.specifier)) {
-                    const missing = try std.fs.path.resolve(self.allocator, &.{ std.fs.path.dirname(module.diskPath()) orelse ".", record.specifier });
+                    const missing = try std.fs.path.resolve(self.allocator, &.{ std.fs.path.dirname(module.filePath()) orelse ".", record.specifier });
                     defer self.allocator.free(missing);
                     try state.inputs.add(missing);
                 }
@@ -315,7 +315,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         .alias = self.getResolveCache().resolver.alias,
         .fallback = self.getResolveCache().resolver.fallback,
         .ts_paths = self.getResolveCache().resolver.ts_paths,
-        .source_copy = self.getResolveCache().resolver.source_copy,
+        .prepared_styles = self.getResolveCache().resolver.prepared_styles,
         .main_fields = self.getResolveCache().resolver.main_fields,
         .preserve_symlinks = self.getResolveCache().resolver.preserve_symlinks,
         .resolve_symlink_siblings = self.getResolveCache().resolver.resolve_symlink_siblings,

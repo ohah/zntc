@@ -40,36 +40,26 @@ function realPaths(path: string): string[] {
 }
 
 /**
- * Express plugin-reported inputs as files the user edits.
+ * Express plugin-reported inputs as files the user edits, below `root` as it was given.
  *
- * A pass over the private copy names files in that copy. Plugins that scan the
- * project also name our own earlier output. Treating either as user input would
- * forbid the next update or build from replacing it. `restoreOutside` does the
- * same for files that a plugin reached around the copy.
+ * Plugins that scan the project also name our own earlier output. Treating it as user input would
+ * forbid the next update or build from replacing it.
  */
 export function toApplicationInputs(
-  graph: StylesheetGraph,
+  { files, dirs }: StylesheetInputs,
   root: string,
-  copyRoot: string,
   outdir: string,
-  restoreOutside: (path: string) => string = (path) => path,
-): StylesheetGraph {
+): StylesheetInputs {
   // Resolved links differ in spelling (/var and /private/var on macOS).
-  const bases = [...realPaths(copyRoot), ...realPaths(root)];
-  const restore = (path: string): string => {
-    const base = bases.find((dir) => isInside(dir, path));
-    return base ? join(root, relative(base, path)) : restoreOutside(path);
-  };
+  const bases = realPaths(root);
   // An output directory around the application does not make its sources output.
   const outputs = isInside(outdir, root) ? [] : realPaths(outdir);
   const inputs = (paths: ReadonlySet<string>): Set<string> =>
     new Set(
-      Array.from(paths, restore).filter((path) => !outputs.some((dir) => isInside(dir, path))),
+      Array.from(paths, (path) => {
+        const base = bases.find((dir) => isInside(dir, path));
+        return base ? join(root, relative(base, path)) : path;
+      }).filter((path) => !outputs.some((dir) => isInside(dir, path))),
     );
-  return new Map(
-    Array.from(graph, ([stylesheet, { files, dirs }]) => [
-      restore(stylesheet),
-      { files: inputs(files), dirs: inputs(dirs) },
-    ]),
-  );
+  return { files: inputs(files), dirs: inputs(dirs) };
 }

@@ -963,8 +963,8 @@ pub fn Build(comptime Host: type) type {
             /// tsconfig `paths` (절대 경로로 정규화된 형태). `*` wildcard + 다중 후보 순차 시도.
             /// alias 보다 먼저 매칭되며, resolver 가 파일 존재 확인까지 수행.
             ts_paths: []const @import("../../config.zig").TsConfig.PathEntry = &.{},
-            /// Set by a host that builds from a private copy of the app.
-            source_copy: types.SourceCopy = .{},
+            /// Set by a host that prepares stylesheets.
+            prepared_styles: types.PreparedStyles = .{},
             /// Fallback (webpack resolve.fallback / Metro extraNodeModules). 해석 실패 시에만 적용.
             fallback: []const types.FallbackEntry = &.{},
             /// Metro resolver.blockList 호환 — 매칭되는 절대 경로는 해석 차단.
@@ -1287,7 +1287,7 @@ pub fn Build(comptime Host: type) type {
                     .disable_hierarchical_lookup = options.disable_hierarchical_lookup,
                     .alias = options.alias,
                     .ts_paths = options.ts_paths,
-                    .source_copy = options.source_copy,
+                    .prepared_styles = options.prepared_styles,
                     .fallback = options.fallback,
                     .block_list = options.block_list,
                     .resolve_extensions = options.resolve_extensions,

@@ -308,14 +308,14 @@ import card from "@shared/card.module.css"; console.log(card.card, "keep/this.sc
       message = String(error);
     }
     expect(message).toMatch(/zntc-app-outside-\w+\/apps\/web\/src\/main\.js:1:8/);
-    expect(message).not.toContain('zntc-postcss-');
+    expect(message).not.toContain('zntc-styles-');
     await withDevApp(files, async (app) => {
       const error = await app.edit(
         (n) => app.put('src/main.js', `import "./missing${n}.js";`),
         'error',
       );
       expect(JSON.stringify(error)).toMatch(/app\/src\/main\.js/);
-      expect(JSON.stringify(error)).not.toContain('zntc-postcss-');
+      expect(JSON.stringify(error)).not.toContain('zntc-styles-');
     });
   }, 30000);
 

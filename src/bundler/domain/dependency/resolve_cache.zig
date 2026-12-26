@@ -351,7 +351,7 @@ pub const ResolveCache = struct {
         /// 그 엔트리의 targets 만 순서대로 시도한다. 덜 구체적인 엔트리가 구제하지 않는다.
         /// 상대 specifier 와 의존 패키지 안의 importer 에는 적용되지 않는다.
         ts_paths: []const @import("../../../config.zig").TsConfig.PathEntry = &.{},
-        source_copy: types.SourceCopy = .{},
+        prepared_styles: types.PreparedStyles = .{},
         /// webpack resolve.fallback / Metro extraNodeModules 호환.
         fallback: []const resolver_mod.FallbackEntry = &.{},
         /// Metro resolver.blockList 호환 — 해석 차단 패턴.
@@ -387,7 +387,7 @@ pub const ResolveCache = struct {
         r.disable_hierarchical_lookup = options.disable_hierarchical_lookup;
         r.alias = alias;
         r.ts_paths = options.ts_paths;
-        r.source_copy = options.source_copy;
+        r.prepared_styles = options.prepared_styles;
         r.fallback = options.fallback;
         r.block_list = options.block_list;
         r.custom_extensions = options.resolve_extensions;
@@ -654,6 +654,7 @@ pub const ResolveCache = struct {
         // Use a local resolver even on the linking thread. It must see fresh
         // stats, but every read must be attributed to the same cache owner.
         local_resolver.inputs = &self.inputs;
+        local_resolver.unprepared = &self.missing;
         if (self.dir_cache.keeps_absent) local_resolver.absent = &self.dir_cache;
         if (stats == .cached or retry_worker_negative) {
             if (!retry_worker_negative) local_resolver.dir_cache = &self.dir_cache;
@@ -987,13 +988,11 @@ pub const ResolveCache = struct {
         if (interned != .file) return interned;
         var resolver = self.resolver;
         resolver.io = io;
-        const copy = resolver.copyOf(interned.file.path) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.NotPrepared => return error.ModuleNotFound,
-        } orelse return interned;
-        defer self.allocator.free(copy);
+        resolver.unprepared = &self.missing;
+        const prepared = try resolver.preparedModule(interned.file.path) orelse return interned;
+        defer self.allocator.free(prepared);
         var file = interned.file;
-        file.path = try self.path_pool.intern(copy);
+        file.path = try self.path_pool.intern(prepared);
         return .{ .file = file };
     }
 

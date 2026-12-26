@@ -1963,8 +1963,8 @@ export interface AppBuildOptions extends Omit<BuildOptionsCommon, NotForPage> {
    * Nothing is written while there are any.
    */
   _unpreparedStyles?: string[] | undefined;
-  /** @internal Whether plain CSS from outside the application has to be prepared as well. */
-  _usesPostcss?: boolean | undefined;
+  /** @internal Where a host has put the stylesheets that it prepared. */
+  _preparedStyles?: object | undefined;
   verbatimModuleSyntax?: boolean;
 }
 
@@ -1982,9 +1982,9 @@ export interface AppDevPrepareOptions {
   _stylesOnly?: boolean;
   /** @internal False leaves the public files copied by an earlier call in place. */
   _copyPublic?: boolean;
-  /** @internal The private copy `root` is, for a host that prepares stylesheets in one. */
-  _sourceCopy?: object | undefined;
-  /** @internal Source files behind the web adapter's temporary working tree. */
+  /** @internal Where a host has put the stylesheets that it prepared. */
+  _preparedStyles?: object | undefined;
+  /** @internal Sources that no output may replace. */
   _configInputs?: readonly string[];
   /** Permit intentional replacement of input files. */
   allowOverwrite?: boolean;

@@ -106,6 +106,13 @@ pub fn shouldRunLoad(self: anytype, path: []const u8) bool {
     return self.has_user_load_plugins or runtime_helper_modules.isVirtualId(path) or isPluginVirtualId(path);
 }
 
+/// A load hook reads the file it is given, so it gets the one with the contents.
+fn runLoad(runner: plugin_mod.PluginRunner, module: *const Module, allocator: std.mem.Allocator, context: *plugin_mod.HookContext) plugin_mod.PluginError!?plugin_mod.PluginRunner.LoadOutcome {
+    const query = module.path[module.filePath().len..];
+    const file = if (module.prepared_path) |path| try std.mem.concat(allocator, u8, &.{ path, query }) else module.path;
+    return runner.runLoadWithOrigin(file, allocator, context);
+}
+
 pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.PluginRunner) LoadHookResult {
     module.runtime_helper_source = null;
     module.runtime_helper_constructor = null;
@@ -122,7 +129,7 @@ pub fn runLoadForModule(self: anytype, module: *Module, runner: ?plugin_mod.Plug
     // this.resolve (PR4): load hook 에 ResolveCache 전달 (순수 path resolution, race 없음).
     // this.emitFile (PR5): load hook 에 EmitStore 전달.
     var hook_ctx: plugin_mod.HookContext = .{ .resolve_cache = @ptrCast(self.resolve_cache), .emit_store = self.emit_store };
-    const load_result = plugin_runner.runLoadWithOrigin(module.path, tmp_arena.allocator(), &hook_ctx) catch |err| switch (err) {
+    const load_result = runLoad(plugin_runner, module, tmp_arena.allocator(), &hook_ctx) catch |err| switch (err) {
         error.PluginFailed, error.LoweringFailed => {
             graph_diagnostics.addPluginFailureDiag(self, hook_ctx.failure, module.path, Span.EMPTY, .resolve);
             module_mod.destroyParseArena(self.allocator, tmp_arena);

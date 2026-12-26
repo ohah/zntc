@@ -118,7 +118,7 @@ pub const Inputs = struct {
             // Even a shared worker input can also be a page stylesheet.
             if (module.module_type == .css and module.css_data != null) {
                 try css.ensureUnusedCapacity(a, 1);
-                css.appendAssumeCapacity(try a.dupe(u8, path));
+                css.appendAssumeCapacity(try a.dupe(u8, module.filePath()));
             }
             if (self.reload.contains(path) or self.resolver.contains(path)) continue;
             paths.appendAssumeCapacity(try a.dupe(u8, path));

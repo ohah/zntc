@@ -97,8 +97,9 @@ imported CSS 산출물에 자동 적용한다. Tailwind v4는 `postcss.config.mj
 만들고 새로고침한다. HTML의 진입 스크립트가 바뀌면 서버를 다시 시작하지 않아도 새 스크립트를
 번들하고 감시한다. 아직 없는 파일을 먼저 import한 경우에도 그 파일을 만들면 다시 번들한다. 앱 root 밖에 있어도 스타일이나 페이지가 실제로 쓰는 파일이면(링크로 설치된
 워크스페이스 패키지, Tailwind `@source` 폴더, 앱 밖의 `--public-dir` 등) 같은 방식으로 갱신한다.
-PostCSS·Sass·CSS Modules를 쓰는 앱은 임시 폴더의 복사본에서 처리하고, 앱 밖은 링크로 연결한다. 그래서
-`../../shared/tokens` 같은 상대 경로와 상위 폴더에 설치된 `node_modules`도 그대로 찾는다.
+PostCSS·Sass·CSS Modules를 쓰는 앱도 원본을 있는 자리에서 읽는다. 만든 CSS만 임시 폴더에 쓰고, 끝나면 지운다.
+`look.css`와 `look.scss`가 함께 있으면 서로 다른 스타일이다. `look.scss`만 있을 때는 `look.css`로 불러도 그 결과를 찾지만,
+파일을 직접 읽는 PostCSS 플러그인의 `@import "./look.css"`는 찾지 못한다.
 
 앱 밖의 스타일(공용 폴더, 워크스페이스 패키지)도 JS·CSS·HTML에서 바로 쓸 수 있다. 앱 안의 스타일과 똑같이
 Sass → PostCSS → CSS Modules 순서로 처리하며, 설정은 앱의 것을 쓴다. `node_modules`에 설치된 패키지의 `.scss`와

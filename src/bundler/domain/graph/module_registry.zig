@@ -118,6 +118,7 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     errdefer if (!ownership_transferred) if (resolve_dir_owned) |dir| self.allocator.free(dir);
 
     var module = Module.init(index, path_owned);
+    module.prepared_path = try preparedPath(self, io, types.stripPathQuery(path_owned));
     module.resolve_dir = resolve_dir_owned;
     const ext_for_loader = loaderExtensionFor(abs_path);
     module.module_type = ModuleType.fromExtension(ext_for_loader);
@@ -169,6 +170,13 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
 
     // 파싱은 build()의 배치 루프에서 수행
     return index;
+}
+
+/// Where a host has put the contents of the stylesheet `path`, or null.
+fn preparedPath(self: *ModuleGraph, io: std.Io, path: []const u8) !?[]const u8 {
+    const place = try self.resolve_cache.resolver.prepared_styles.place(self.path_arena.allocator(), path) orelse return null;
+    const stat = self.filesystem.statFile(io, place) catch return null;
+    return if (stat.kind == .file) place else null;
 }
 
 /// platform=browser에서 Node 빌트인 모듈을 빈 CJS 모듈로 등록 (esbuild "(disabled)" 방식).

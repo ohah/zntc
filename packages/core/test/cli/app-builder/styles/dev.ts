@@ -190,12 +190,8 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
   /**
    * #4674 — `zntc dev` 를 한 번 돌린 뒤 `zntc build` 가 실패하던 회귀.
    *
-   * PostCSS temp root 로 프로젝트를 복사할 때는 `.zntc-dev` 를 제외하는데, CSS Module
-   * **탐색**은 `outdir` 하나만 제외해서 `.zntc-dev/x.module.css` 를 잡았다. 복사본엔 그
-   * 파일이 없으니 열다가 ENOENT 로 빌드가 죽는다 — 같은 질문("무엇이 source 인가")에
-   * 두 곳이 다르게 답한 것이다.
-   *
-   * 단위 테스트(`skipDirs`)만으로는 두 목록이 다시 갈리는 걸 못 막으므로 실제 흐름을 고정한다.
+   * 그때는 앱을 복사했고, 복사할 때 빼는 폴더와 스타일을 찾을 때 빼는 폴더의 목록이 달랐다.
+   * `.zntc-dev` 에는 서빙용 CSS 가 들어 있으므로 지금도 소스로 보면 안 된다.
    */
   test('#4674 build succeeds after dev has produced .zntc-dev', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-then-build-'));
@@ -268,9 +264,7 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
    * #4679 — `postcss.config.*` 가 있으면 dev 의 **번들 CSS** 가 첫 편집에
    * PostCSS 변환을 잃고, 그 뒤로 갱신이 멈췄다.
    *
-   * dev 에서 번들러의 입력 트리는 PostCSS temp root 다. CSS 를 고치면 temp root 에
-   * **원본**이 덮여 쓰이는데(watch 동기화), 처리 결과는 outdir 에만 쓰여 temp root 로
-   * 돌아오지 않았다 → 번들 CSS 에서 변환이 빠진다. 멈추는 쪽은 그 덮어쓰기가 파일을
+   * 처리 결과가 번들러가 읽는 파일로 돌아오지 않아 변환이 빠졌고, 멈추는 쪽은 그 파일을
    * 교체(inode 변경)해 macOS 의 파일 감시를 끊어 버린 것이었다 (#4682).
    *
    * 두 편집을 연달아 보는 게 핵심이다 — 한 번만 보면 "멈춤" 을 못 잡는다.
@@ -700,10 +694,8 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
   });
 
   // issue #3847 fix 회귀 가드 — dev 의 zero-config PostCSS 가 **한 번만** 적용
-  // (이전엔 prepare + afterBundle 둘 다 호출되어 마지막 emit 된 css 에 marker
-  // 2번 emit). controller 의 preparePostcssApplied flag + runPostcssForAppDev
-  // 의 skipPostcssRun 분기로 mirror 만 — emit 결과 marker 1번 보장. stderr
-  // capture 가 timing-flaky 이므로 HTTP 응답 의 marker count 만 단언.
+  // (이전엔 준비할 때와 번들한 뒤에 두 번 처리해 marker 가 2번 나왔다). stderr capture 가
+  // timing-flaky 이므로 HTTP 응답 의 marker count 만 단언.
   test('dev zero-config PostCSS 1번만 적용 (#3847 double-pass 해소)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-singlepass-'));
     mkdirSync(join(dir, 'src'), { recursive: true });
@@ -769,9 +761,7 @@ describe('CLI: Vite-style app builder > styles > dev', () => {
 
   // issue #3858 — dev 모드에서 import 없이 raw `.css` 신규 파일 add 시 watcher 가
   // 잡고 outdir 로 mirror 되어야 dev server fetch 가 200 반환. graph-based watch
-  // 의 fundamental gap 검증 — 신규 .css 가 watcher 로 push 되는지 + prepare 의
-  // tempRoot 가 reconcile 되는지. **TDD failing test** — fix 도입 전엔 404 또는
-  // PostCSS 미적용 raw content 반환.
+  // 의 fundamental gap 검증 — 신규 .css 가 watcher 로 push 되고 PostCSS 를 거치는지.
   test('dev: 신규 raw .css add → import 없이 fetch 200 (#3858)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-app-dev-newcss-'));
     mkdirSync(join(dir, 'src'), { recursive: true });

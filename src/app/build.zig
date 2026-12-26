@@ -8,7 +8,7 @@ const transformer_mod = @import("../transformer/transformer.zig");
 
 const Bundler = bundler_mod.Bundler;
 const BundleOptions = bundler_mod.BundleOptions;
-const bundler_types = bundler_mod.types;
+const PreparedStyles = bundler_mod.types.PreparedStyles;
 const css_scanner = bundler_mod.css_scanner;
 const css_emitter = bundler_mod.css_emitter;
 const string_list = @import("../util/string_list.zig");
@@ -92,22 +92,23 @@ pub const UnpreparedStyles = struct {
     }
 
     /// The bundler has no loader for Sass and CSS Modules, unless a plugin provides one.
-    fn addBundled(self: *UnpreparedStyles, root: []const u8, result: *const bundler_mod.BundleResult) !void {
+    fn addBundled(self: *UnpreparedStyles, root: []const u8, prepared: PreparedStyles, result: *const bundler_mod.BundleResult) !void {
         var unloadable = bundler_mod.report.Unloadable.of(result);
         while (unloadable.next()) |path| {
-            if (bundler_types.SourceCopy.isSass(path) or std.mem.endsWith(u8, path, ".css")) try self.add(path);
+            if (PreparedStyles.isSass(path) or std.mem.endsWith(u8, path, ".css")) try self.add(path);
         }
         if (!self.plain_css) return;
         for (result.module_paths orelse &.{}) |path| {
             if (!std.mem.endsWith(u8, path, ".css") or std.mem.endsWith(u8, path, ".module.css")) continue;
-            if (std.mem.endsWith(u8, path, bundler_types.SourceCopy.prepared_css)) continue;
+            // The contents come from the host already.
+            if (prepared.base.len > 0 and !isOutside(prepared.base, path)) continue;
             // The host leaves those of installed packages alone.
             if (isOutside(root, path) and !isUnderNodeModules(path)) try self.add(path);
         }
     }
 
     /// The stylesheets a page links, and those they import.
-    fn addLinked(self: *UnpreparedStyles, io: std.Io, root: []const u8, copy: bundler_types.SourceCopy, html_dir: []const u8, hrefs: []const []const u8) !void {
+    fn addLinked(self: *UnpreparedStyles, io: std.Io, root: []const u8, styles: PreparedStyles, html_dir: []const u8, hrefs: []const []const u8) !void {
         const allocator = self.allocator;
         var found = Names{ .allocator = allocator };
         defer found.deinit();
@@ -115,14 +116,14 @@ pub const UnpreparedStyles = struct {
         var next: usize = 0;
         while (next < found.items.items.len) : (next += 1) {
             const path = found.items.items[next];
-            const prepared = try preparedStylesheet(allocator, io, root, copy, path);
-            defer if (prepared) |name| allocator.free(name);
+            const prepared = try PreparedStylesheet.find(allocator, io, styles, path);
+            defer if (prepared) |sheet| sheet.deinit(allocator);
             if (prepared == null) {
-                const is_sass = bundler_types.SourceCopy.isSass(path);
+                const is_sass = PreparedStyles.isSass(path);
                 if (is_sass or (self.plain_css and isOutside(root, path))) try self.add(path);
                 if (is_sass) continue;
             }
-            const css = std.Io.Dir.cwd().readFileAlloc(io, prepared orelse path, allocator, .limited(10 * 1024 * 1024)) catch continue;
+            const css = std.Io.Dir.cwd().readFileAlloc(io, if (prepared) |sheet| sheet.contents else path, allocator, .limited(10 * 1024 * 1024)) catch continue;
             defer allocator.free(css);
             const imports = css_scanner.extractCssImportsWithPrefixes(allocator, css);
             defer allocator.free(imports.imports);
@@ -140,22 +141,36 @@ pub const UnpreparedStyles = struct {
     }
 };
 
-/// What the host has made of a stylesheet, or null.
-fn preparedStylesheet(allocator: std.mem.Allocator, io: std.Io, root: []const u8, copy: bundler_types.SourceCopy, path: []const u8) !?[]const u8 {
-    const is_sass = bundler_types.SourceCopy.isSass(path);
-    // Sass of the application itself is compiled next to its source.
-    const prepared = if (!isOutside(root, path) and !is_sass)
-        return null
-    else if (!isOutside(root, path))
-        try std.mem.concat(allocator, u8, &.{ path[0 .. path.len - ".scss".len], ".css" })
-    else
-        try copy.preparedPath(allocator, path, bundler_types.SourceCopy.prepared_css) orelse return null;
-    std.Io.Dir.cwd().access(io, prepared, .{}) catch {
-        allocator.free(prepared);
+/// What the host has made of a stylesheet.
+const PreparedStylesheet = struct {
+    /// The name of the CSS, next to the source.
+    name: []const u8,
+    /// The file it is in.
+    contents: []const u8,
+
+    fn find(allocator: std.mem.Allocator, io: std.Io, styles: PreparedStyles, path: []const u8) !?PreparedStylesheet {
+        if (!PreparedStyles.isSass(path)) return named(allocator, io, styles, path);
+        const names = try PreparedStyles.compiledNames(allocator, path);
+        defer for (names) |name| allocator.free(name);
+        for (names) |name| if (try named(allocator, io, styles, name)) |sheet| return sheet;
         return null;
-    };
-    return prepared;
-}
+    }
+
+    fn named(allocator: std.mem.Allocator, io: std.Io, styles: PreparedStyles, name: []const u8) !?PreparedStylesheet {
+        const contents = try styles.place(allocator, name) orelse return null;
+        errdefer allocator.free(contents);
+        std.Io.Dir.cwd().access(io, contents, .{}) catch {
+            allocator.free(contents);
+            return null;
+        };
+        return .{ .name = try allocator.dupe(u8, name), .contents = contents };
+    }
+
+    fn deinit(self: PreparedStylesheet, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.contents);
+    }
+};
 
 /// Whether a file does not belong to the application itself: installed packages do not.
 fn isOutside(root: []const u8, path: []const u8) bool {
@@ -176,7 +191,7 @@ pub const AppDevPrepareOptions = struct {
     /// A server already holding a copy of the public files skips copying all of
     /// them again when only the page changed.
     copy_public: bool = true,
-    source_copy: bundler_types.SourceCopy = .{},
+    prepared_styles: PreparedStyles = .{},
     config_inputs: []const []const u8 = &.{},
     clean: bool = false,
     allow_overwrite: bool = false,
@@ -378,8 +393,8 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     var result = try bundler.bundle(io);
     defer result.deinit(allocator);
     if (opts.unprepared) |styles| {
-        try styles.addBundled(root, &result);
-        try styles.addLinked(io, root, opts.bundle.source_copy, html_dir, html_entry.stylesheets.items);
+        try styles.addBundled(root, opts.bundle.prepared_styles, &result);
+        try styles.addLinked(io, root, opts.bundle.prepared_styles, html_dir, html_entry.stylesheets.items);
         if (styles.paths.items.len > 0) return 0;
     }
     if (result.hasErrors()) {
@@ -464,7 +479,7 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
         .allocator = allocator,
         .io = io,
         .root = root,
-        .source_copy = opts.bundle.source_copy,
+        .prepared_styles = opts.bundle.prepared_styles,
         .html_dir = html_dir,
         .base = base,
         .css_names = opts.bundle.css_names,
@@ -593,7 +608,7 @@ pub fn prepareDev(allocator: std.mem.Allocator, io: std.Io, opts: AppDevPrepareO
         .allocator = allocator,
         .io = io,
         .root = root,
-        .source_copy = opts.source_copy,
+        .prepared_styles = opts.prepared_styles,
         .html_dir = html_dir,
         .base = base,
         .dev = true,
@@ -653,7 +668,7 @@ const PageAssets = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     root: []const u8,
-    source_copy: bundler_types.SourceCopy,
+    prepared_styles: PreparedStyles,
     html_dir: []const u8,
     base: []const u8,
     disk: *DiskOutput,
@@ -683,13 +698,9 @@ const PageAssets = struct {
             if (try resolveHtmlRef(allocator, self.root, self.html_dir, href)) |style_path| {
                 defer allocator.free(style_path);
                 try self.disk.protect(style_path);
-                const prepared = try preparedStylesheet(allocator, self.io, self.root, self.source_copy, style_path);
-                defer if (prepared) |name| allocator.free(name);
-                const is_compiled = prepared != null and bundler_types.SourceCopy.isSass(style_path);
-                const name = if (is_compiled) style_path[0 .. style_path.len - ".scss".len] else style_path;
-                const css_path = try std.mem.concat(allocator, u8, &.{ name, if (is_compiled) ".css" else "" });
-                defer allocator.free(css_path);
-                const rel = try stylesheetRelFromRoot(allocator, self.root, css_path);
+                const prepared = try PreparedStylesheet.find(allocator, self.io, self.prepared_styles, style_path);
+                defer if (prepared) |sheet| sheet.deinit(allocator);
+                const rel = try stylesheetRelFromRoot(allocator, self.root, if (prepared) |sheet| sheet.name else style_path);
                 defer allocator.free(rel);
                 const href_parts = splitUrl(href);
                 const name_of_sheet = names.get(rel) orelse blk: {
@@ -772,9 +783,9 @@ const PageAssets = struct {
         open: *std.ArrayList([]const u8),
     ) !void {
         const allocator = self.allocator;
-        const prepared = try preparedStylesheet(allocator, self.io, self.root, self.source_copy, path);
-        defer if (prepared) |name| allocator.free(name);
-        const css = try std.Io.Dir.cwd().readFileAlloc(self.io, prepared orelse path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
+        const prepared = try PreparedStylesheet.find(allocator, self.io, self.prepared_styles, path);
+        defer if (prepared) |sheet| sheet.deinit(allocator);
+        const css = try std.Io.Dir.cwd().readFileAlloc(self.io, if (prepared) |sheet| sheet.contents else path, allocator, std.Io.Limit.limited(10 * 1024 * 1024));
         defer allocator.free(css);
         const found = css_scanner.extractCssImportsWithPrefixes(allocator, css);
         defer allocator.free(found.imports);
@@ -828,6 +839,11 @@ const PageAssets = struct {
         // Creating a missing file matters too.
         if (self.sources) |list| try list.add(path);
         std.Io.Dir.cwd().access(self.io, path, .{}) catch {
+            // The CSS of a Sass file has a name, too.
+            if (try PreparedStylesheet.find(allocator, self.io, self.prepared_styles, path)) |sheet| {
+                sheet.deinit(allocator);
+                return path;
+            }
             allocator.free(path);
             return null;
         };

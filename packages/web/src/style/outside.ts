@@ -1,29 +1,18 @@
-import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, sep } from 'node:path';
+import { realpathSync, statSync } from 'node:fs';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  leavePrivateCopy,
-  originalPath,
-  PREPARED_CSS,
-  PREPARED_MODULE,
-  preparedPath,
-} from '../private-copy.ts';
-import { buildCssModuleProxy, isCssModuleFile, scopeCssModule } from './css-modules.ts';
+import { isCssModuleFile } from './css-modules.ts';
 import {
   findDependentStylesheets,
   isInside,
   type StylesheetInputs,
   toApplicationInputs,
 } from './dependencies.ts';
-import { type NodeRequire } from './loader.ts';
-import { collectPostcssMessages, isCssFile, type LoadedPostcss } from './postcss.ts';
-import {
-  compileSassFile,
-  cssPreprocessorOutputPath,
-  isCssPreprocessorFile,
-  loadSassCompiler,
-} from './sass.ts';
+import { prepareStylesheets, type StylePipelineContext } from './pipeline.ts';
+import { isCssFile } from './postcss.ts';
+import { type PreparedStyles } from './prepared.ts';
+import { isCssPreprocessorFile } from './sass.ts';
 
 interface OutsideStyle {
   /** What it was made from, as far as that is known. */
@@ -35,12 +24,9 @@ interface OutsideStyle {
 
 const noInputs = (): StylesheetInputs => ({ files: new Set(), dirs: new Set() });
 
-export interface OutsideStylesContext {
-  copyRoot: string;
+export interface OutsideStylesContext extends StylePipelineContext {
+  prepared: PreparedStyles;
   outdir: string;
-  postcss: LoadedPostcss | null;
-  logLevel: string | undefined;
-  fallbackRequire: NodeRequire;
 }
 
 /**
@@ -63,13 +49,10 @@ export class OutsideStyles {
    * Take on those among `paths` that nobody has processed. The plain CSS of installed
    * packages is used as published. Returns whether there are new ones.
    */
-  adopt(
-    paths: Iterable<string>,
-    { copyRoot, usesPostcss }: { copyRoot: string | null; usesPostcss: boolean },
-  ): boolean {
+  adopt(paths: Iterable<string>, usesPostcss: boolean): boolean {
     const known = this.#styles.size;
     for (const path of paths) {
-      const file = copyRoot ? originalPath(copyRoot, path) : path;
+      const file = this.#nameInApp(path);
       if (this.#styles.has(file) || !isFile(file)) continue;
       if (!isCssFile(file) && !isCssPreprocessorFile(file)) continue;
       const real = realpathSync(file);
@@ -85,13 +68,20 @@ export class OutsideStyles {
    * Forget those that cannot be processed once a complete bundle does without them. Returns
    * whether there were any.
    */
-  release(bundled: Iterable<string>, copyRoot: string | null): boolean {
+  release(bundled: Iterable<string>, prepared: PreparedStyles | null): boolean {
     const known = this.#styles.size;
-    const used = new Set(Array.from(bundled, (p) => (copyRoot ? originalPath(copyRoot, p) : p)));
+    const used = new Set(Array.from(bundled, (path) => this.#nameInApp(path)));
     for (const [file, { ready, failed }] of this.#styles) {
-      if ((!ready || failed) && !used.has(file)) this.#styles.delete(file);
+      if (ready && !failed) continue;
+      const names = [file, ...(prepared?.names(file) ?? [])];
+      if (!names.some((name) => used.has(name))) this.#styles.delete(file);
     }
     return this.#styles.size < known;
+  }
+
+  /** The bundler knows the real path of the application only. */
+  #nameInApp(path: string): string {
+    return isInside(this.#realRoot, path) ? join(this.#root, relative(this.#realRoot, path)) : path;
   }
 
   has(path: string): boolean {
@@ -153,21 +143,19 @@ export class OutsideStyles {
   async #process(file: string, context: OutsideStylesContext): Promise<void> {
     const style = this.#styles.get(file);
     if (!style) return;
-    const { copyRoot, outdir } = context;
-    const result = preparedPath(copyRoot, file);
+    const { prepared, outdir } = context;
     if (!isFile(file)) {
-      for (const suffix of [PREPARED_CSS, PREPARED_MODULE])
-        rmSync(result + suffix, { force: true });
+      prepared.drop(file);
       // Follow it until a bundle does without it, because it may come back.
       this.#styles.set(file, { inputs: noInputs(), ready: false, failed: false });
       return;
     }
-    const inputs = noInputs();
+    let inputs = noInputs();
     try {
-      const { css, script } = await this.#transform(file, result, inputs, context);
-      mkdirSync(dirname(result), { recursive: true });
-      if (script !== null) update(result + PREPARED_MODULE, script);
-      update(result + PREPARED_CSS, css);
+      const [made] = await prepareStylesheets([file], { ...context, logLevel: 'silent' });
+      const { files, dirs } = made!.inputs;
+      inputs = { files: new Set([...files, ...made!.sassInputs]), dirs };
+      prepared.replace(file, made!.files);
       if (!style.ready) this.#adopted = true;
       style.ready = true;
       style.failed = false;
@@ -176,54 +164,8 @@ export class OutsideStyles {
       noteCulprit(error, file, inputs);
       throw error;
     } finally {
-      // Plugins can name files in the private copy, which an edit never touches.
-      const [mapped] = toApplicationInputs(
-        new Map([[file, inputs]]),
-        this.#root,
-        copyRoot,
-        outdir,
-        (path) => leavePrivateCopy(copyRoot, path),
-      ).values();
-      style.inputs = mapped!;
+      style.inputs = toApplicationInputs(inputs, this.#root, outdir);
     }
-  }
-
-  async #transform(
-    file: string,
-    result: string,
-    inputs: StylesheetInputs,
-    { postcss, fallbackRequire }: OutsideStylesContext,
-  ): Promise<{ css: string; script: string | null }> {
-    let css: string;
-    if (isCssPreprocessorFile(file)) {
-      const compiled = compileSassFile(
-        loadSassCompiler(this.#root, fallbackRequire),
-        file,
-        this.#root,
-      );
-      css = compiled.css;
-      for (const url of compiled.loadedUrls ?? []) {
-        if (url.protocol === 'file:') inputs.files.add(fileURLToPath(url));
-      }
-    } else {
-      css = readFileSync(file, 'utf8');
-    }
-    const name = cssPreprocessorOutputPath(file);
-    if (postcss) {
-      const processed = await postcss
-        .postcss(postcss.plugins)
-        .process(css, { ...postcss.options, from: name, to: result + PREPARED_CSS });
-      css = processed.css;
-      collectPostcssMessages(processed.messages, inputs.files, inputs.dirs);
-    }
-    if (!isCssModuleFile(name)) return { css, script: null };
-    const scoped = scopeCssModule(this.#root, name, css);
-    const script = buildCssModuleProxy(
-      result + PREPARED_CSS,
-      scoped.mapping,
-      result + PREPARED_CSS,
-    );
-    return { css: scoped.css, script };
   }
 }
 
@@ -237,11 +179,6 @@ function noteCulprit(error: unknown, file: string, { files, dirs }: StylesheetIn
   if (span?.url?.protocol === 'file:') culprit = fileURLToPath(span.url);
   files.add(culprit);
   dirs.add(dirname(culprit));
-}
-
-// The bundler watches these. Writing the same contents again would start a build.
-function update(path: string, contents: string): void {
-  if (!isFile(path) || readFileSync(path, 'utf8') !== contents) writeFileSync(path, contents);
 }
 
 export function isFile(path: string): boolean {

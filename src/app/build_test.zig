@@ -181,6 +181,66 @@ test "app build lists stylesheets that the host has to prepare, and writes nothi
     }
 }
 
+test "app build reads what the host has prepared, under the names of the sources" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = std.testing;
+    for ([_][2][]const u8{
+        .{ "app/index.html", "<link rel=\"stylesheet\" href=\"/src/page.scss\"><script type=\"module\" src=\"/src/m.js\"></script>" },
+        .{ "app/src/page.scss", "RAW" },
+        .{ "app/src/m.js", "import s from './card.module.css'; import './plain.css'; console.log(s); import('../../shared/look.scss');" },
+        .{ "app/src/card.module.css", "RAW" },
+        .{ "app/src/plain.css", "RAW" },
+        .{ "app/src/icon.svg", "<svg/>" },
+        .{ "shared/look.scss", "RAW" },
+        .{ "base/app/src/page.css", "@import './part.css'; .page { background: url(./icon.svg) }" },
+        .{ "base/app/src/page.css.js", "import './page.css';" },
+        .{ "base/app/src/part.css", ".part { color: red }" },
+        .{ "base/app/src/card.module.css.js", "import './card.module.zntc.css'; export default 'CARD';" },
+        .{ "base/app/src/card.module.zntc.css", ".card { color: red }" },
+        .{ "base/app/src/plain.css", ".plain { background: url(./icon.svg) }" },
+        .{ "base/shared/look.css.js", "import './look.css';" },
+        .{ "base/shared/look.css", ".look { color: red }" },
+    }) |file| {
+        try tmp.dir.createDirPath(t.io, std.fs.path.dirname(file[0]).?);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    const top = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(top);
+    const root = try std.fs.path.join(t.allocator, &.{ top, "app" });
+    defer t.allocator.free(root);
+    const base = try std.fs.path.join(t.allocator, &.{ top, "base" });
+    defer t.allocator.free(base);
+    const with_sep = try std.mem.concat(t.allocator, u8, &.{ top, std.fs.path.sep_str });
+    defer t.allocator.free(with_sep);
+
+    var bundle = build.default_bundle;
+    bundle.prepared_styles = .{ .base = base, .top = with_sep, .root = root, .plain_css = true };
+    var unprepared: build.UnpreparedStyles = .{ .allocator = t.allocator, .plain_css = true };
+    defer unprepared.deinit();
+    _ = try build.buildApp(t.allocator, t.io, .{ .root = root, .bundle = bundle, .unprepared = &unprepared });
+    try t.expectEqual(0, unprepared.paths.items.len);
+
+    var dist = try tmp.dir.openDir(t.io, "app/dist", .{ .iterate = true });
+    defer dist.close(t.io);
+    var walker = try dist.walk(t.allocator);
+    defer walker.deinit();
+    var all: std.ArrayList(u8) = .empty;
+    defer all.deinit(t.allocator);
+    while (try walker.next(t.io)) |entry| {
+        if (entry.kind != .file) continue;
+        const text = try dist.readFileAlloc(t.io, entry.path, t.allocator, .limited(1 << 20));
+        defer t.allocator.free(text);
+        try all.appendSlice(t.allocator, entry.path);
+        try all.appendSlice(t.allocator, text);
+    }
+    for ([_][]const u8{ ".page {", ".part {", ".card {", ".plain {", ".look {", "CARD", "data:image/svg", "//#region card.module.css.js" }) |text| {
+        errdefer std.debug.print("{s} is not in\n{s}\n", .{ text, all.items });
+        try t.expect(std.mem.indexOf(u8, all.items, text) != null);
+    }
+    for ([_][]const u8{ "RAW", base }) |text| try t.expect(std.mem.indexOf(u8, all.items, text) == null);
+}
+
 test "app build does not collide when bundler emits CSS that HTML also references" {
     // entry main.ts 가 import './main.css' 하고 HTML 도 같은 파일을 link 로 참조하는 시나리오.
     // bundler 는 entry basename 기반으로 main.css 를 asset_output 으로 emit (splitting=false 이면

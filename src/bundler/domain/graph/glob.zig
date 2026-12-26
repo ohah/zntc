@@ -39,7 +39,7 @@ pub fn expandCalls(self: *ModuleGraph, io: std.Io, module: *Module, parser: *Par
         .arena = arena,
         .dir = module.sourceDir(),
         .root = if (self.project_root.len > 0) self.project_root else module.sourceDir(),
-        .importer = module.diskPath(),
+        .importer = module.filePath(),
     } };
     for (calls.found.items) |call| {
         const problem = try expansion.expand(call) orelse continue;

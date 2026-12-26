@@ -136,7 +136,7 @@ fn nearestPackageTypeIsModule(self: *ModuleGraph, io: std.Io, module_path: []con
 /// (확장자 · package.json 의 `"type"` · `"module"` 필드 해석 여부)다. 그래서 파싱을 건너뛴
 /// 모듈도 매 빌드 다시 구해야 한다 — 안 그러면 `"type"` 을 바꿔도 출력이 옛 값으로 굳는다.
 pub fn deriveDefFormat(self: *ModuleGraph, io: std.Io, module: *const Module) types.ModuleDefFormat {
-    const ext = std.fs.path.extension(module.diskPath());
+    const ext = std.fs.path.extension(module.filePath());
     if (std.mem.eql(u8, ext, ".mjs")) return .esm_mjs;
     if (std.mem.eql(u8, ext, ".mts")) return .esm_mts;
     if (std.mem.eql(u8, ext, ".cjs")) return .cjs;

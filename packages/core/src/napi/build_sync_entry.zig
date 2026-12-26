@@ -168,7 +168,7 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     const io = if (sync_plugin != null) common.callerThreadIo() else common.io();
     // The CLI prepares the stylesheets listed here and builds again.
     const js_unprepared = getNamedProperty(env, opts_obj, "_unpreparedStyles");
-    var unprepared: zntc_lib.app.build.UnpreparedStyles = .{ .allocator = native_alloc, .plain_css = getObjectBool(env, opts_obj, "_usesPostcss", false) };
+    var unprepared: zntc_lib.app.build.UnpreparedStyles = .{ .allocator = native_alloc, .plain_css = bundle.prepared_styles.plain_css };
     defer unprepared.deinit();
     var failure: std.Io.Writer.Allocating = .init(native_alloc);
     defer failure.deinit();
@@ -292,7 +292,7 @@ pub fn napiPrepareAppDevSync(env: c.napi_env, info: c.napi_callback_info) callco
         .emit_defines = false,
         .styles_only = getObjectBool(env, opts_obj, "_stylesOnly", false),
         .copy_public = getObjectBool(env, opts_obj, "_copyPublic", true),
-        .source_copy = options_mod.getSourceCopy(env, opts_obj, &owned_strings, &owned_arrays) catch return throwError(env, "OutOfMemory"),
+        .prepared_styles = options_mod.getPreparedStyles(env, opts_obj, &owned_strings, &owned_arrays) catch return throwError(env, "OutOfMemory"),
         .root = root,
         .outdir = outdir,
         .entry_html = entry_html,

@@ -24,7 +24,13 @@ export function buildWorkspace(
     link,
     links = {},
     args = [],
-  }: { link?: string; links?: Record<string, string>; args?: string[] } = {},
+    env,
+  }: {
+    link?: string;
+    links?: Record<string, string>;
+    args?: string[];
+    env?: NodeJS.ProcessEnv;
+  } = {},
 ): string {
   const workspace = mkdtempSync(join(tmpdir(), 'zntc-app-outside-'));
   try {
@@ -44,6 +50,7 @@ export function buildWorkspace(
     const outdir = join(workspace, 'out');
     const { exitCode, stderr } = runCli(['build', app, '--outdir', outdir, ...args], {
       cwd: workspace,
+      env,
     });
     expect(stderr).not.toContain('error');
     expect(exitCode).toBe(0);
