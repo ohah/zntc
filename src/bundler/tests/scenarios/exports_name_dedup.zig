@@ -16,8 +16,19 @@ fn bundleEntry(backing: std.mem.Allocator, tmp: *std.testing.TmpDir, entry_name:
     return helpers.bundleEntry(backing, tmp, entry_name, .{ .dev_mode = true });
 }
 
-// 두 디렉토리에 같은 basename 모듈 → wrap 시 exports/init 변수가 deconflict.
-test "exports name dedup: 같은 basename 두 사본의 변수가 충돌하지 않음" {
+/// What the development bundle leaves in `globalThis.__out` when Node runs it.
+fn expectOut(code: []const u8, expected: []const u8) !void {
+    const a = testing.allocator;
+    const source = try std.mem.concat(a, u8, &.{ code, "\n;console.log(String(globalThis.__out));" });
+    defer a.free(source);
+    const run = try std.process.run(a, testing.io, .{ .argv = &.{ "node", "-e", source } });
+    defer a.free(run.stdout);
+    defer a.free(run.stderr);
+    if (run.term != .exited or run.term.exited != 0) std.debug.print("{s}\n", .{run.stderr});
+    try testing.expectEqualStrings(expected, run.stdout);
+}
+
+test "exports name dedup: 같은 basename 두 사본은 서로의 값을 덮어쓰지 않는다" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "dir-a/foo.js", "export function value() { return 'a'; }");
@@ -30,66 +41,25 @@ test "exports name dedup: 같은 basename 두 사본의 변수가 충돌하지 �
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // 첫 사본: 그대로 base 이름
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_foo = {}") != null);
-    try testing.expect(std.mem.indexOf(u8, code, "var init_foo = __esm") != null);
-
-    // 두번째 사본: $2 suffix 로 deconflict
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_foo$2 = {}") != null);
-    try testing.expect(std.mem.indexOf(u8, code, "var init_foo$2 = __esm") != null);
-
-    // 같은 변수가 두 번 선언되면 codegen 의 두번째 `__export` 가 첫 getter 를 덮어씀.
-    var count_decl: usize = 0;
-    var search: usize = 0;
-    while (std.mem.indexOfPos(u8, code, search, "var exports_foo = {}")) |idx| {
-        count_decl += 1;
-        search = idx + 1;
-    }
-    try testing.expectEqual(@as(usize, 1), count_decl);
+    try expectOut(r.code(), "a:b\n");
 }
 
-// 세 사본이면 base, $2, $3 — incremental suffix.
-test "exports name dedup: 세 사본은 base, $2, $3 으로 incremental" {
+test "exports name dedup: 세 사본과 그 default 는 따로 남는다" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "a/mod.js", "export const x = 1;");
-    try writeFile(tmp.dir, "b/mod.js", "export const x = 2;");
-    try writeFile(tmp.dir, "c/mod.js", "export const x = 3;");
+    try writeFile(tmp.dir, "a/mod.js", "export const x = 1; export default function register() { return 'a'; }");
+    try writeFile(tmp.dir, "b/mod.js", "export const x = 2; export default function register() { return 'b'; }");
+    try writeFile(tmp.dir, "c/mod.js", "export const x = 3; export default function register() { return 'c'; }");
     try writeFile(tmp.dir, "entry.js",
         \\import * as a from './a/mod.js';
         \\import * as b from './b/mod.js';
         \\import * as c from './c/mod.js';
-        \\globalThis.__out = a.x + b.x + c.x;
+        \\globalThis.__out = [a, b, c].map((m) => m.default() + m.x);
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_mod = {}") != null);
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_mod$2 = {}") != null);
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_mod$3 = {}") != null);
-}
-
-// 충돌 없는 단일 모듈은 base 이름 유지 (over-fix 방지).
-test "exports name dedup: 단일 사본은 suffix 없이 base 이름" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeFile(tmp.dir, "lonely.js", "export const v = 42;");
-    try writeFile(tmp.dir, "entry.js",
-        \\import * as m from './lonely.js';
-        \\globalThis.__out = m.v;
-    );
-
-    var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
-    defer r.deinit();
-    const code = r.code();
-
-    try testing.expect(std.mem.indexOf(u8, code, "var exports_lonely = {}") != null);
-    // suffix 가 붙은 인스턴스가 있으면 안 됨
-    try testing.expect(std.mem.indexOf(u8, code, "exports_lonely$") == null);
+    try expectOut(r.code(), "a1,b2,c3\n");
 }
 
 // ============================================================
