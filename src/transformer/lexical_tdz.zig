@@ -73,6 +73,12 @@ pub const Plan = struct {
     iteration_declarations: std.AutoHashMapUnmanaged(u32, IterationDeclaration) = .empty,
     module_flags: std.AutoHashMapUnmanaged(u32, NodeIndex) = .empty,
     module_initialized_values: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Statements that were copied before their visit, by copy. Cells belong to the source.
+    copies: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    fn sourceOf(self: *const Plan, node: NodeIndex) NodeIndex {
+        return @fromBackingInt(self.copies.get(@backingInt(node)) orelse return node);
+    }
 
     pub fn init(allocator: std.mem.Allocator) Plan {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -953,7 +959,7 @@ test "legacy lexical TDZ hoisted name restoration preserves program directives h
 
 pub fn appendBodyBindings(self: anytype, source_body: NodeIndex, output: *std.ArrayList(NodeIndex)) !void {
     const plan = self.lexical_tdz_plan orelse return;
-    const body_cells = plan.bodies.get(@backingInt(source_body)) orelse return;
+    const body_cells = plan.bodies.get(@backingInt(plan.sourceOf(source_body))) orelse return;
     for (body_cells.items) |sid| {
         const cell = plan.cells.get(sid).?;
         if (self.getSymbolIdAt(cell.binding) != sid)
@@ -966,8 +972,17 @@ pub fn appendBodyBindings(self: anytype, source_body: NodeIndex, output: *std.Ar
 /// holds their declarations.
 pub fn moveBody(self: anytype, source: NodeIndex, target: NodeIndex) !void {
     const plan = self.lexical_tdz_plan orelse return;
-    const moved = plan.bodies.fetchRemove(@backingInt(source)) orelse return;
+    const moved = plan.bodies.fetchRemove(@backingInt(plan.sourceOf(source))) orelse return;
     try plan.bodies.put(plan.arena.allocator(), @backingInt(target), moved.value);
+}
+
+/// Taking `var`, `break` or `return` out of a loop body that becomes a function copies the
+/// statements around it, also those that reset variables when they are entered.
+pub fn copied(self: anytype, source: NodeIndex, copy: NodeIndex) !void {
+    const plan = self.lexical_tdz_plan orelse return;
+    if (source.isNone() or copy.isNone() or source == copy) return;
+    if (self.ast.getNode(source).tag != self.ast.getNode(copy).tag) return;
+    try plan.copies.put(plan.arena.allocator(), @backingInt(copy), @backingInt(plan.sourceOf(source)));
 }
 
 const EmptyStateEntry = struct { binding: NodeIndex, symbol: ?u32, span: @import("../lexer/token.zig").Span, wrapper_scope: ScopeId };
@@ -980,7 +995,7 @@ pub fn prepend(self: anytype, source_body: NodeIndex, statements: ast.NodeList) 
 /// is scheduled at source-body entry, never at every callback resumption.
 pub fn prependState(self: anytype, source_body: NodeIndex, statements: ast.NodeList, entries: anytype, wrapper: ScopeId, execution_scope: ScopeId) !ast.NodeList {
     const plan = self.lexical_tdz_plan orelse return statements;
-    if (!plan.bodies.contains(@backingInt(source_body))) return statements;
+    if (!plan.bodies.contains(@backingInt(plan.sourceOf(source_body)))) return statements;
     if (wrapper.isNone() or execution_scope.isNone())
         @panic("selected lexical TDZ state entry has no actual output owner");
     return prependImpl(self, source_body, statements, entries, wrapper, execution_scope);
@@ -988,7 +1003,7 @@ pub fn prependState(self: anytype, source_body: NodeIndex, statements: ast.NodeL
 
 fn prependImpl(self: anytype, source_body: NodeIndex, statements: ast.NodeList, entries: anytype, wrapper: ScopeId, execution_scope: ScopeId) !ast.NodeList {
     const plan = self.lexical_tdz_plan orelse return statements;
-    const body_cells = plan.bodies.get(@backingInt(source_body));
+    const body_cells = plan.bodies.get(@backingInt(plan.sourceOf(source_body)));
     const module_entry = @backingInt(source_body) == self.parser_node_count - 1 and plan.module_flags.count() != 0;
     if (body_cells == null and !module_entry) return statements;
     var output: std.ArrayList(NodeIndex) = .empty;
@@ -1234,8 +1249,9 @@ test "legacy lexical TDZ first analysis binds later header cells inside earlier 
 /// after the declaration node itself was normalized or copied.
 /// Called by the actual loop producer after selecting the physical iteration
 /// body. The key is the produced declaration node, never a spelling lookup.
-pub fn recordIterationDeclaration(self: anytype, source_for: NodeIndex, body_scope: ScopeId, declaration: NodeIndex) !void {
+pub fn recordIterationDeclaration(self: anytype, loop_node: NodeIndex, body_scope: ScopeId, declaration: NodeIndex) !void {
     const plan = self.lexical_tdz_plan orelse return;
+    const source_for = plan.sourceOf(loop_node);
     const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
     const selected = plan.bodies.get(@backingInt(source_for)) orelse return;
     if (selected.items.len == 0) return;
@@ -1273,7 +1289,7 @@ pub fn recordIterationDeclaration(self: anytype, source_for: NodeIndex, body_sco
 
 pub fn iterationSourceNeedsInitialization(self: anytype, source_for: NodeIndex) bool {
     const plan = self.lexical_tdz_plan orelse return false;
-    return plan.bodies.contains(@backingInt(source_for));
+    return plan.bodies.contains(@backingInt(plan.sourceOf(source_for)));
 }
 
 pub fn iterationDeclarationNeedsInitialization(self: anytype, declaration: NodeIndex) bool {
@@ -1364,13 +1380,13 @@ test "legacy lexical TDZ suspended header entry retains initialization phase and
 /// before case search, even when a default clause precedes it in source.
 pub fn switchCaseTest(self: anytype, source_case: NodeIndex, value: NodeIndex) !NodeIndex {
     const plan = self.lexical_tdz_plan orelse return value;
-    const source_switch = plan.switch_first_test.get(@backingInt(source_case)) orelse return value;
+    const source_switch = plan.switch_first_test.get(@backingInt(plan.sourceOf(source_case))) orelse return value;
     return entryInitialization(self, source_switch, value);
 }
 
 pub fn switchDefaultStatements(self: anytype, source_case: NodeIndex, statements: ast.NodeList) !ast.NodeList {
     const plan = self.lexical_tdz_plan orelse return statements;
-    const source_switch = plan.switch_only_default.get(@backingInt(source_case)) orelse return statements;
+    const source_switch = plan.switch_only_default.get(@backingInt(plan.sourceOf(source_case))) orelse return statements;
     if (!plan.bodies.contains(@backingInt(source_switch))) return statements;
     const span = self.ast.getNode(source_case).span;
     const reset = try entryInitialization(self, source_switch, try helpers.makeVoidZero(self, span));
@@ -1582,8 +1598,9 @@ test "legacy lexical TDZ array default abrupt completion closes before another i
 pub fn ordinaryCatch(self: anytype, source: NodeIndex, node: ast.Node) !?NodeIndex {
     if (!self.options.unsupported.destructuring) return null;
     const plan = self.lexical_tdz_plan orelse return null;
-    const pattern = plan.catch_patterns.get(@backingInt(source)) orelse return null;
-    if (!plan.bodies.contains(@backingInt(source))) return null;
+    const clause = @backingInt(plan.sourceOf(source));
+    const pattern = plan.catch_patterns.get(clause) orelse return null;
+    if (!plan.bodies.contains(clause)) return null;
     if (pattern != node.data.binary.left) @panic("catch TDZ pattern changed its source receipt");
     return try @import("lexical_tdz_catch.zig").lower(self, source, node);
 }

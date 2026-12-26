@@ -485,6 +485,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         fn hoistVarsOutOfBody(self: *Transformer, idx: NodeIndex, names: []const []const u8, inherited_scope: ScopeId) Transformer.Error!NodeIndex {
             const next = try hoistVarsOutOfBodyInner(self, idx, names, inherited_scope);
             try self.remapCopiedScopeOwner(idx, next);
+            try @import("lexical_tdz.zig").copied(self, idx, next);
             return next;
         }
 
@@ -604,6 +605,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                         changed = true;
                         const bl = self.ast.getNode(nb).data.list;
                         try cases.append(self.allocator, try self.addExtraNode(.switch_case, cn.span, &.{ @backingInt(self.readNodeIdx(ce, 0)), bl.start, bl.len }));
+                        try @import("lexical_tdz.zig").copied(self, case_idx, cases.items[i]);
                     }
                     if (!changed) return idx;
                     const list = try self.ast.addNodeList(cases.items);
@@ -1345,6 +1347,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 }
             }
             try self.remapCopiedScopeOwner(before_temp_hoist, transformed_body);
+            try @import("lexical_tdz.zig").copied(self, before_temp_hoist, transformed_body);
 
             // --- function params: 캡처된 변수 ---
             const scratch_top = self.scratch.items.len;
@@ -1773,6 +1776,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         ) Transformer.Error!NodeIndex {
             const next = try transformControlFlowInner(self, body_idx, flow);
             try self.remapCopiedScopeOwner(body_idx, next);
+            try @import("lexical_tdz.zig").copied(self, body_idx, next);
             return next;
         }
 
@@ -1817,6 +1821,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         ) Transformer.Error!NodeIndex {
             const next = try transformStmtFlowInner(self, idx, flow, loop_depth, switch_depth);
             try self.remapCopiedScopeOwner(idx, next);
+            try @import("lexical_tdz.zig").copied(self, idx, next);
             return next;
         }
 
@@ -2060,9 +2065,11 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                         }
                         const new_stmts = try self.ast.addNodeList(self.scratch.items[inner_scratch..]);
                         self.scratch.shrinkRetainingCapacity(inner_scratch);
-                        try self.scratch.append(self.allocator, try self.addExtraNode(.switch_case, case_node.span, &.{
+                        const new_case = try self.addExtraNode(.switch_case, case_node.span, &.{
                             @backingInt(test_node), new_stmts.start, new_stmts.len,
-                        }));
+                        });
+                        try @import("lexical_tdz.zig").copied(self, case_idx, new_case);
+                        try self.scratch.append(self.allocator, new_case);
                     }
                     const new_cases = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
                     return self.addExtraNode(.switch_statement, node.span, &.{

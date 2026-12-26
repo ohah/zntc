@@ -385,6 +385,29 @@ const cases: Record<string, string> = {
     outer: for (const a of [1, 2, 3]) { inner: { for (const b of [1, 2]) { seen.push(() => a + '.' + b); if (a === 2) continue outer; if (b === 1) break inner; } } seen.push(() => a); }
     R(seen.map((read) => read()));
   `,
+  'early reads in a loop body with a pause and a jump or a var': `
+    const seen = [], kept = [];
+    const read = (f) => { try { seen.push(f()); } catch (e) { seen.push(e.name); } };
+    function* jumps() {
+      for (const a of [1, 2]) {
+        kept.push(() => a); yield a; read(() => late);
+        if (a > 5) break;
+        const late = a; kept.push(() => late);
+      }
+    }
+    async function vars() {
+      let n = 0;
+      while (n++ < 2) {
+        await n; var z = n; read(() => late);
+        inner: { read(() => deep); if (n > 1) break inner; const deep = n; kept.push(() => deep); }
+        switch (n) { default: read(() => chosen); let chosen = n; kept.push(() => chosen); }
+        const late = z; kept.push(() => late);
+      }
+    }
+    [...jumps()];
+    await vars();
+    R(seen, kept.length);
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
