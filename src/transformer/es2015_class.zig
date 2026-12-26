@@ -40,6 +40,7 @@ const NodeList = ast_mod.NodeList;
 const token_mod = @import("../lexer/token.zig");
 const Span = token_mod.Span;
 const es_helpers = @import("es_helpers.zig");
+const es2015_params = @import("es2015_params.zig");
 const class_constructors = @import("es2015_class/constructors.zig");
 const class_methods = @import("es2015_class/methods.zig");
 const class_members = @import("es2015_class/members.zig");
@@ -197,6 +198,14 @@ pub fn ES2015Class(comptime Transformer: type) type {
         }
 
         /// An emitted class-call check runs at the top of the constructor.
+        /// `"use strict"` is a syntax error in a function whose parameters have defaults or patterns.
+        /// A constructor that keeps such parameters gets the directive from a function around it.
+        fn constructorKeepsParameters(self: *const Transformer, ctor: ?NodeIndex) bool {
+            if (self.options.unsupported.default_params) return false;
+            const params = self.ast.functionParamsList(self.ast.getNode(ctor orelse return false));
+            return es2015_params.ES2015Params(Transformer).hasDefaultOrRest(self, params);
+        }
+
         /// Inspect exact source binding IDs to decide whether its class-name
         /// spelling may be shadowed. Text only detects the collision; it never
         /// supplies a SymbolId. Scanning the constructor subtree is
@@ -1016,7 +1025,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
             const has_extra = cm.methods.items.len > 0 or cm.static_elements.items.len > 0 or
                 cm.accessors.items.len > 0 or cm.private_fields.items.len > 0 or
                 cm.static_private_fields.items.len > 0 or cm.private_methods.items.len > 0 or
-                (has_super and super_span != null);
+                (has_super and super_span != null) or constructorKeepsParameters(self, cm.constructor_idx);
             // A simple named class needs a private alias for the generated
             // class-call check when a constructor parameter shadows its name.
             const source_origin = self.scope_owner_origins.get(@backingInt(source_idx)) orelse @backingInt(source_idx);
