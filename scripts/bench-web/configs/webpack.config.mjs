@@ -50,5 +50,7 @@ export default {
     filename: '[name].js',
     ...(library && { module: true, chunkFormat: 'module', library: { type: 'module' } }),
   },
-  ...(dev && { devServer: { host: '127.0.0.1', port, hot: true, open: false } }),
+  ...(dev && {
+    devServer: { host: '127.0.0.1', allowedHosts: ['localhost'], port, hot: true, open: false },
+  }),
 };

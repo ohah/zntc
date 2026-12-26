@@ -75,7 +75,8 @@ export function writeReport(out) {
         row.values[name] = samples.map(read).filter((value) => value > 0);
         if (
           title.startsWith('저장') &&
-          (RELOADS.has(name) || samples.some((s) => s.kept === false))
+          (RELOADS.has(name) ||
+            samples.some((s) => s.kept?.[title.includes('CSS') ? 'css' : 'component'] === false))
         )
           row.notes[name] = note('페이지를 통째로 다시 읽어서 화면의 상태가 사라진다.');
         if (title === 'JS 크기' && samples[0]?.copies)

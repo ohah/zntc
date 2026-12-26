@@ -200,7 +200,9 @@ export const UNSUPPORTED = {
   },
   esbuild: { dev: '모듈 교체가 없다. 저장하면 페이지를 다시 읽는다.' },
   rolldown: { dev: '개발 서버가 없다.' },
-  bun: { dev: '개발 서버가 new Worker(new URL(…))를 묶지 않는다.' },
+  bun: {
+    dev: '개발 서버가 CSS Modules를 쓰는 앱에서 멈춘다. new Worker(new URL(…))도 묶지 않는다.',
+  },
   rollup: { dev: '개발 서버가 없다.' },
   parcel3: { rebuild: '알파에 JS API가 없다.', dev: '알파라 재지 않았다.' },
 };

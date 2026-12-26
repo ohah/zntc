@@ -342,8 +342,9 @@ const PARTS = {
     const [program] = bundler === 'bun' ? BUILD.bun(dir, settings) : [process.execPath];
     const [path, from, to] = PROJECTS[name].edits.component;
     const edit = { file: join(settings.root, path), from, to, times: saves };
-    const original = fs.readFileSync(edit.file, 'utf8');
     const busy = await rest();
+    // The script puts the file back itself, unless it is killed.
+    changed.set(edit.file, fs.readFileSync(edit.file, 'utf8'));
     const child = start([program, script, bundler], { ...settings, edit }, settings.root);
     let result;
     child.stdout.on('data', (data) => {
@@ -351,8 +352,7 @@ const PARTS = {
       if (line) result = JSON.parse(line[1]);
     });
     const code = await child.ended;
-    // The script puts the file back itself, unless it was killed.
-    if (fs.readFileSync(edit.file, 'utf8') !== original) fs.writeFileSync(edit.file, original);
+    restore();
     if (code !== 0 || !result) throw new Error(`no rebuild (${code}): ${lastLines(child.text)}`);
     return [{ ...result, busy }];
   },
@@ -366,7 +366,8 @@ const PARTS = {
     const samples = [];
     for (const kept of ['none', 'full']) {
       const settings = settingsOf(name, bundler, { dev: true, minify: false, cache });
-      fs.rmSync(settings.out, { recursive: true, force: true });
+      // Whoever starts a server again has its files still, and Parcel does not write them again.
+      if (kept === 'none') fs.rmSync(settings.out, { recursive: true, force: true });
       const busy = await rest();
       const view = await openDevPage(dir, project.pages[0].ready);
       const started = performance.timeOrigin + performance.now();
@@ -393,20 +394,31 @@ const PARTS = {
           continue;
         }
         sample.memory = await memoryOf(child);
-        await view.page.evaluate(() => (globalThis.__benchKept = true));
+        const ahead = await view.ahead();
         // The first ones also warm up the bundler.
+        sample.kept = {};
         for (const what of ['component', 'css']) {
+          await view.page.evaluate(() => (globalThis.__benchKept = true));
           sample[what] = [];
           for (let i = -2; i < saves; i++) {
             const value = String(1000 + i + (what === 'css' ? 500 : 0));
-            await wait(400);
-            const saved = performance.timeOrigin + performance.now();
-            change(settings.root, project.edits[what], value);
-            const ms = (await view.next(what, value, 30_000)) - saved;
-            if (i >= 0) sample[what].push(ms);
+            // A watcher can miss a save. Whoever works there saves again, and that time does not count.
+            for (let attempt = 1; ; attempt++) {
+              await wait(400);
+              const saved = performance.timeOrigin + performance.now();
+              change(settings.root, project.edits[what], value);
+              try {
+                const ms = (await view.next(what, value, 10_000)) - ahead - saved;
+                if (i >= 0 && attempt === 1) sample[what].push(ms);
+                break;
+              } catch (error) {
+                if (attempt === 3) throw error;
+                sample.missed = (sample.missed ?? 0) + 1;
+              }
+            }
           }
+          sample.kept[what] = await view.page.evaluate(() => globalThis.__benchKept === true);
         }
-        sample.kept = await view.page.evaluate(() => globalThis.__benchKept === true);
         sample.memoryAfter = await memoryOf(child);
         sample.errors = view.errors.length ? view.errors.slice(0, 3) : undefined;
       } finally {
@@ -453,6 +465,7 @@ function entryOf(name, bundler) {
 }
 
 let code = 0;
+const failed = new Set();
 try {
   for (const name of projects) {
     if (!fs.existsSync(projectRoot(dir, name))) fail(`${name} is not installed`);
@@ -487,8 +500,12 @@ try {
             console.log(`${name} ${part} ${round || 'warm-up'} ${bundler}: ${told.join(' ')}`);
           } catch (error) {
             if (error instanceof Busy) throw error;
-            entry.problems[part] = String(error.message ?? error).split('\n')[0];
-            console.log(`${name} ${part} ${bundler}: ${entry.problems[part]}`);
+            const problem = String(error.message ?? error).split('\n')[0];
+            console.log(`${name} ${part} ${bundler}: ${problem}`);
+            // Once may be chance. What fails twice does not work.
+            const key = `${name} ${part} ${bundler}`;
+            if (failed.has(key)) entry.problems[part] = problem;
+            failed.add(key);
           }
           // Up to 100 MB each. --keep is for looking at them.
           if (!options.keep) fs.rmSync(join(dir, 'work', name), { recursive: true, force: true });

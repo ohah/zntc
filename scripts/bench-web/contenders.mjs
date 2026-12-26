@@ -101,7 +101,7 @@ export const PROJECTS = {
     without: ['rsbuild', 'parcel', 'parcel3'],
     entries: ['src/index.ts', 'src/collections.ts', 'src/text.ts', 'src/async.ts'],
     check: 'check.mjs',
-    edits: { component: ['src/shared/invariant.ts', 'RangeError(', 'RangeError("$" && '] },
+    edits: { component: ['src/shared/invariant.ts', 'RangeError(', 'RangeError("$" + '] },
   },
   'app-1000': {
     title: 'rolldown/benchmarks apps/1000',

@@ -145,6 +145,18 @@ export async function openDevPage(dir, ready) {
           done(at);
         });
       }),
+    /** How far the clock of the page is ahead of the one here, in ms. Saves of a few ms need that. */
+    async ahead() {
+      const now = () => performance.timeOrigin + performance.now();
+      let best = { trip: Infinity, ahead: 0 };
+      for (let i = 0; i < 20; i++) {
+        const before = now();
+        const there = await page.evaluate(() => performance.timeOrigin + performance.now());
+        const trip = now() - before;
+        if (trip < best.trip) best = { trip, ahead: there - before - trip / 2 };
+      }
+      return best.ahead;
+    },
     close: () => context.close(),
   };
 }

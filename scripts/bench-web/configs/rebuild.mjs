@@ -178,6 +178,20 @@ async function watching(start) {
   };
 }
 
+/** The time from a change to the end of the build, or null when a watcher missed the first save. */
+async function timed(bundler, value) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const built = bundler.watches && bundler.next();
+    change(value);
+    const started = performance.now();
+    const build = built
+      ? Promise.race([built, wait(60_000).then(() => 'missed')])
+      : bundler.again();
+    if ((await build) !== 'missed') return attempt === 1 ? performance.now() - started : null;
+  }
+  throw new Error('no build after three changes');
+}
+
 const contains = (text) =>
   fs
     .readdirSync(out, { recursive: true })
@@ -188,7 +202,8 @@ const contains = (text) =>
 // Not every watcher keeps the process alive while it builds.
 setInterval(() => {}, 1000);
 try {
-  let started = performance.now();
+  const started = performance.now();
+  let missed = 0;
   const bundler = await BUNDLERS[process.argv[2]]();
   const first = performance.now() - started;
   const again = [];
@@ -196,15 +211,15 @@ try {
   for (let i = -2; i < edit.times; i++) {
     const value = `bench-${i + 2}-`;
     await wait(300);
-    const built = bundler.watches ? bundler.next() : null;
-    change(value);
-    started = performance.now();
-    await (built ?? bundler.again());
-    if (i >= 0) again.push(performance.now() - started);
+    const ms = await timed(bundler, value);
+    if (ms === null) missed++;
+    else if (i >= 0) again.push(ms);
     if (!contains(value)) throw new Error('the output does not have the change');
   }
   fs.writeFileSync(edit.file, original);
-  console.log(`@@${JSON.stringify({ first, again, how: bundler.how })}`);
+  console.log(
+    `@@${JSON.stringify({ first, again, missed: missed || undefined, how: bundler.how })}`,
+  );
   await Promise.race([bundler.close?.(), wait(1000)]);
   process.exit(0);
 } catch (error) {
