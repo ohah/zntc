@@ -11,6 +11,7 @@ const Module = @import("../graph/module.zig").Module;
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const Mapping = @import("../../../codegen/sourcemap.zig").Mapping;
 const TextEdits = @import("../../../codegen/text_moves.zig").TextEdits;
+const module_workers = @import("../graph/module_workers.zig");
 
 /// Where the code of a module creates its exports object.
 pub const ExportsObject = struct {
@@ -44,20 +45,18 @@ pub const ExportsObject = struct {
     }
 };
 
+/// Finds the names of exports objects in code.
 const Search = struct {
-    allocator: std.mem.Allocator,
-    /// The modules with an object that nothing is known to read, by the name of the object.
-    unread: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The modules whose object is only kept if something reads it, by the name of the object.
+    modules: std.StringHashMapUnmanaged(u32) = .empty,
     /// The first and last bytes of these names, and their lengths. Most words of a bundle
     /// need no look-up in the map.
     ends: std.StaticBitSet(1 << 16) = .empty,
     shortest: usize = std.math.maxInt(usize),
     longest: usize = 0,
-    /// Modules with an object that is read. Its getters read other objects.
-    read: std.ArrayListUnmanaged(u32) = .empty,
 
-    fn add(self: *Search, name: []const u8, module: u32) !void {
-        try self.unread.put(self.allocator, name, module);
+    fn add(self: *Search, allocator: std.mem.Allocator, name: []const u8, module: u32) !void {
+        try self.modules.put(allocator, name, module);
         self.ends.set(endsOf(name));
         self.shortest = @min(self.shortest, name.len);
         self.longest = @max(self.longest, name.len);
@@ -67,21 +66,37 @@ const Search = struct {
         return @as(u16, name[0]) << 8 | name[name.len - 1];
     }
 
-    fn visit(self: *Search, text: []const u8) !void {
-        var i: usize = 0;
-        while (i < text.len) {
-            if (!isNamePart(text[i])) {
-                i += 1;
-                continue;
-            }
-            const start = i;
-            while (i < text.len and isNamePart(text[i])) i += 1;
-            const word = text[start..i];
-            if (word.len < self.shortest or word.len > self.longest or !self.ends.isSet(endsOf(word))) continue;
-            const found = self.unread.fetchRemove(word) orelse continue;
-            try self.read.append(self.allocator, found.value);
-        }
+    fn in(self: *const Search, text: []const u8) Finds {
+        return .{ .search = self, .text = text };
     }
+
+    /// The modules whose object `text` names, as often as it does.
+    const Finds = struct {
+        search: *const Search,
+        text: []const u8,
+        at: usize = 0,
+
+        fn next(self: *Finds) ?u32 {
+            const search = self.search;
+            const text = self.text;
+            var i = self.at;
+            while (i < text.len) {
+                if (!isNamePart(text[i])) {
+                    i += 1;
+                    continue;
+                }
+                const start = i;
+                while (i < text.len and isNamePart(text[i])) i += 1;
+                const word = text[start..i];
+                if (word.len < search.shortest or word.len > search.longest or !search.ends.isSet(endsOf(word))) continue;
+                const module = search.modules.get(word) orelse continue;
+                self.at = i;
+                return module;
+            }
+            self.at = i;
+            return null;
+        }
+    };
 
     const name_parts = parts: {
         var set: [256]bool = undefined;
@@ -91,6 +106,31 @@ const Search = struct {
 
     fn isNamePart(byte: u8) bool {
         return name_parts[byte];
+    }
+};
+
+/// The objects that something reads, by module. Several threads look through the code of the
+/// modules, and all they write is that they have found a name.
+const Readers = struct {
+    search: *const Search,
+    results: []const CompiledModule,
+    read: []std.atomic.Value(bool),
+
+    fn visit(self: *const Readers, text: []const u8) void {
+        var finds = self.search.in(text);
+        while (finds.next()) |module| self.read[module].store(true, .monotonic);
+    }
+
+    /// The code of one module apart from the definition of its own object, which only counts
+    /// if the object is read.
+    fn visitModule(self: *const Readers, index: usize) void {
+        const result = self.results[index];
+        const code = result.code orelse return;
+        if (result.entry_chain) |chain| self.visit(chain);
+        const object = result.exports_object orelse return self.visit(code);
+        self.visit(code[0..object.declaration.start]);
+        self.visit(code[object.declaration.end..object.definition.start]);
+        self.visit(code[object.definition.end..]);
     }
 };
 
@@ -255,51 +295,60 @@ const Values = struct {
 };
 
 /// `rest` is the other code of the bundle that can read an exports object.
-pub fn remove(allocator: std.mem.Allocator, modules: []const *const Module, results: []CompiledModule, rest: []const u8) !void {
+pub fn remove(
+    allocator: std.mem.Allocator,
+    io: ?std.Io,
+    parallelism: usize,
+    modules: []const *const Module,
+    results: []CompiledModule,
+    rest: []const u8,
+) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var search: Search = .{ .allocator = arena.allocator() };
-    var values: Values = .{ .allocator = arena.allocator() };
+    const a = arena.allocator();
+    var search: Search = .{};
+    var values: Values = .{ .allocator = a };
+    const read = try a.alloc(std.atomic.Value(bool), results.len);
+    @memset(read, .init(false));
     for (modules, results, 0..) |module, result, index| {
         const object = result.exports_object orelse continue;
         const code = result.code orelse continue;
         try values.add(object.name.of(code), object.definition.of(code));
         // The code for their readers is written later.
-        if (module.is_entry_point or module.dynamic_importers.items.len != 0) continue;
-        try search.add(object.name.of(code), @intCast(index));
+        if (module.is_entry_point or module.dynamic_importers.items.len != 0) {
+            read[index] = .init(true);
+        } else try search.add(a, object.name.of(code), @intCast(index));
     }
     if (values.objects.count() == 0) return;
 
-    try search.visit(rest);
-    for (results) |result| {
-        const code = result.code orelse continue;
-        if (result.entry_chain) |chain| try search.visit(chain);
-        const object = result.exports_object orelse {
-            try search.visit(code);
-            continue;
-        };
-        try search.visit(code[0..object.declaration.start]);
-        try search.visit(code[object.declaration.end..object.definition.start]);
-        try search.visit(code[object.definition.end..]);
-        const name = object.name.of(code);
-        if (!search.unread.contains(name)) try search.visit(try values.definitionOf(name));
-    }
-    while (search.read.pop()) |index| {
+    const readers: Readers = .{ .search = &search, .results = results, .read = read };
+    readers.visit(rest);
+    module_workers.forEach(io, parallelism, results.len, &readers, Readers.visitModule);
+
+    // The getters of an object that is read may read others.
+    var open: std.ArrayList(u32) = .empty;
+    for (results, read, 0..) |result, *is_read, index|
+        if (result.exports_object != null and result.code != null and is_read.raw) try open.append(a, @intCast(index));
+    while (open.pop()) |index| {
         const result = results[index];
-        try search.visit(try values.definitionOf(result.exports_object.?.name.of(result.code.?)));
+        var finds = search.in(try values.definitionOf(result.exports_object.?.name.of(result.code.?)));
+        while (finds.next()) |module| {
+            if (read[module].raw) continue;
+            read[module].raw = true;
+            try open.append(a, module);
+        }
     }
 
     // The names and the getters above are parts of this code, also for the modules that follow.
-    var replaced: std.ArrayList([]const u8) = try .initCapacity(arena.allocator(), results.len);
+    var replaced: std.ArrayList([]const u8) = try .initCapacity(a, results.len);
     defer for (replaced.items) |code| allocator.free(code);
     var edits: TextEdits = .{};
     defer edits.deinit(allocator);
-    for (results) |*result| {
+    for (results, read) |*result, is_read| {
         const object = result.exports_object orelse continue;
         const code = result.code orelse continue;
-        const name = object.name.of(code);
-        const unread = search.unread.contains(name);
-        const definition = if (unread) "" else try values.definitionOf(name);
+        const unread = !is_read.raw;
+        const definition = if (unread) "" else try values.definitionOf(object.name.of(code));
         if (unread or definition.ptr != object.definition.of(code).ptr) {
             try rewriteObject(allocator, result, &edits, if (unread) "" else object.declaration.of(code), definition);
             replaced.appendAssumeCapacity(code);
@@ -399,6 +448,6 @@ test "a new definition takes the values from modules that have new code already"
         };
         result.mappings = try allocator.dupe(Mapping, &.{});
     }
-    try remove(allocator, &list, &results, "");
+    try remove(allocator, std.testing.io, 4, &list, &results, "");
     for (texts, results) |text, result| try std.testing.expectEqualStrings(text.expected, result.code.?);
 }

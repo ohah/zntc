@@ -1336,7 +1336,7 @@ pub fn emitWithTreeShaking(
         var shared: std.ArrayList(u8) = .empty;
         defer shared.deinit(allocator);
         if (linker) |l| if (l.use_shared_ns_preamble) try l.appendSharedNamespacePreamble(&shared);
-        try unused_exports.remove(allocator, sorted.items, results, shared.items);
+        try unused_exports.remove(allocator, io, graph.runtime.parallelism(graph.max_threads), sorted.items, results, shared.items);
     }
 
     module_pass_scope.end();
