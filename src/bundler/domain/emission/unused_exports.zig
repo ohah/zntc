@@ -49,21 +49,32 @@ pub const ExportsObject = struct {
 const Search = struct {
     /// The modules whose object is only kept if something reads it, by the name of the object.
     modules: std.StringHashMapUnmanaged(u32) = .empty,
-    /// The first and last bytes of these names, and their lengths. Most words of a bundle
-    /// need no look-up in the map.
-    ends: std.StaticBitSet(1 << 16) = .empty,
+    /// A bit for each name, by a few of its bytes. In a minified bundle many words are as short
+    /// as these names, and this tells nearly all of them apart without a look-up in the map.
+    marks: [1 << 12]u64 = @splat(0),
     shortest: usize = std.math.maxInt(usize),
     longest: usize = 0,
 
     fn add(self: *Search, allocator: std.mem.Allocator, name: []const u8, module: u32) !void {
         try self.modules.put(allocator, name, module);
-        self.ends.set(endsOf(name));
+        const mark = markOf(name);
+        self.marks[mark >> 6] |= @as(u64, 1) << @truncate(mark);
         self.shortest = @min(self.shortest, name.len);
         self.longest = @max(self.longest, name.len);
     }
 
-    fn endsOf(name: []const u8) u16 {
-        return @as(u16, name[0]) << 8 | name[name.len - 1];
+    /// Of all bytes, for a name of four or fewer.
+    fn markOf(name: []const u8) u18 {
+        const last = name.len - 1;
+        const bytes: u32 = @bitCast([4]u8{ name[0], name[last], name[name.len / 2], name[last / 2] });
+        return @truncate((bytes *% 0x9E3779B1) >> 14);
+    }
+
+    /// The bit sets of the standard library take themselves by value. Asking one of this size
+    /// copies it, and that for every word of the bundle.
+    fn isMarked(self: *const Search, name: []const u8) bool {
+        const mark = markOf(name);
+        return self.marks[mark >> 6] >> @truncate(mark) & 1 != 0;
     }
 
     fn in(self: *const Search, text: []const u8) Finds {
@@ -88,7 +99,7 @@ const Search = struct {
                 const start = i;
                 while (i < text.len and isNamePart(text[i])) i += 1;
                 const word = text[start..i];
-                if (word.len < search.shortest or word.len > search.longest or !search.ends.isSet(endsOf(word))) continue;
+                if (word.len < search.shortest or word.len > search.longest or !search.isMarked(word)) continue;
                 const module = search.modules.get(word) orelse continue;
                 self.at = i;
                 return module;
