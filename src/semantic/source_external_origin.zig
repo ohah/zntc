@@ -190,12 +190,13 @@ pub fn validate(
                     const transfer = move.class_key orelse return false;
                     if (entry.value_ptr.with_environment or move.elision != null or move.static_block != null or move.generator != null or move.class_heritage != null or move.class_initializer != null or
                         !@import("class_key_evaluation.zig").validates(tree, history, parser_node_count, origin, move, transfer)) return false;
-                    current_execution = move.to;
+                    current_execution = enclosingAt(history, move.to, move.frame_epoch, scopes.len) orelse return false;
                 },
                 .class_heritage_evaluation => {
                     const transfer = move.class_heritage orelse return false;
                     if (current_execution != move.from or move.elision != null or move.static_block != null or move.generator != null or !validClassHeritage(tree, history, origin, current_execution, heritage_carrier, move, transfer, parser_node_count)) return false;
-                    current_execution = move.to;
+                    // The base runs in the function or class around the block that holds the class.
+                    current_execution = enclosingAt(history, move.to, move.frame_epoch, scopes.len) orelse return false;
                     heritage_carrier = transfer.owner.node;
                 },
                 .empty_arrow_scope_elision => {
