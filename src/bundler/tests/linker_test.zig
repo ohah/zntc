@@ -8432,7 +8432,7 @@ test "linker: native parameter this capture accepts actual function parameter ow
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.cjs", "function Parent(get=()=>this){return get}const object={};console.log(Parent.call(object)()===object)");
-    var result = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.cjs", .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84) }, false);
+    var result = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.cjs", .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) }, false);
     defer result.linker.deinit();
     defer result.destroyGraph();
     defer result.cache.deinit();
@@ -8452,7 +8452,7 @@ test "linker: native parameter this capture rejects wrong kind scope and hint" {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeFile(tmp.dir, "entry.cjs", "function Parent(get=()=>this){return get}console.log(Parent()());");
-        var result = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.cjs", .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84) }, false);
+        var result = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.cjs", .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) }, false);
         defer result.linker.deinit();
         defer result.destroyGraph();
         defer result.cache.deinit();

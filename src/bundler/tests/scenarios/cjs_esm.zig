@@ -1101,8 +1101,7 @@ test "CJS: React Native mixed import plus module.exports uses Metro CJS wrapper"
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__commonJS(function(exports, module) {") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "var require_AlertAdapter = __commonJS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "var require_AlertAdapter = __commonJS((exports, module) => {") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var init_AlertAdapter = __esm") == null);
 }
 

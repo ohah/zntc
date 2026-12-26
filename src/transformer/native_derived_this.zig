@@ -94,7 +94,7 @@ test "native derived this cell preserves twelve constructor lifetime contexts" {
         try std.testing.expectEqual(@as(u8, 0), native.term.exited);
         for ([_]bool{ false, true }) |define| for ([_]bool{ false, true }) |minify| {
             const result = try @import("../transpile.zig").transpile(alloc, source, "input.cjs", .{
-                .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
+                .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
                 .use_define_for_class_fields = define,
                 .minify_identifiers = minify,
                 .minify_syntax = minify,
@@ -121,7 +121,7 @@ test "native derived this cell has exact read write scope at creation" {
     const root = try parser.parse();
     var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
     try analyzer.analyze();
-    var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84) });
+    var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{ .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) });
     try t.initSymbolIds(analyzer.symbol_ids.items);
     t.symbols = analyzer.symbols.items;
     t.references = analyzer.references.items;
@@ -196,7 +196,7 @@ test "native derived this cell declaration is uninitialized at the binding produ
         var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
         try analyzer.analyze();
         var t = try Transformer.init(a, &parser.ast, .{
-            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
+            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
             .use_define_for_class_fields = false,
         });
         try t.initSymbolIds(analyzer.symbol_ids.items);
