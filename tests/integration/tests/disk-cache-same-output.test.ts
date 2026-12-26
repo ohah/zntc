@@ -1,0 +1,133 @@
+// A build with the disk cache reads a file in one of two ways: with the parser when the cache has
+// nothing, and from the cache when it has. Both have to give the same bundle as a build without it.
+// Otherwise a module runs in one build and is missing in the next.
+//
+// The cache is off in a program that was built with uncommitted changes, so these tests need one that
+// was built from a commit.
+import { expect, test } from 'bun:test';
+import { readdir, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { type BuildOptions, build } from '@zntc/core';
+import { createFixture, runNode } from './helpers';
+
+/** The code of a build without the cache, of the build that fills it and of the one that reads it. */
+async function buildThreeTimes(dir: string, options: BuildOptions) {
+  const cacheDir = join(dir, 'cache');
+  const codes: string[] = [];
+  for (const cache of [{}, { diskCache: true, cacheDir }, { diskCache: true, cacheDir }]) {
+    const result = await build({ ...options, ...cache, write: false, logLevel: 'silent' });
+    expect(result.errors).toEqual([]);
+    codes.push(result.outputFiles!.map((file) => `// ${file.path}\n${file.text}`).join('\n'));
+  }
+  const written = await readdir(cacheDir, { recursive: true }).catch(() => []);
+  expect(written.length, 'nothing in the cache: build the program from a commit').toBeGreaterThan(
+    0,
+  );
+  return codes;
+}
+
+const forms: [
+  name: string,
+  code: string,
+  runs: { ts: boolean; verbatim: boolean; flow: boolean },
+][] = [
+  // Only types: TypeScript drops the import, and with verbatimModuleSyntax it keeps what is
+  // written. Flow always drops it.
+  ['one type', "import { type A } from './t';", { ts: false, verbatim: true, flow: false }],
+  [
+    'two types',
+    "import { type A, type B } from './t';",
+    { ts: false, verbatim: true, flow: false },
+  ],
+  ['import type', "import type { A } from './t';", { ts: false, verbatim: false, flow: false }],
+  [
+    'a type and a value',
+    "import { type A, value } from './t'; value();",
+    { ts: true, verbatim: true, flow: true },
+  ],
+  ['no names', "import {} from './t';", { ts: true, verbatim: true, flow: true }],
+  ['bare', "import './t';", { ts: true, verbatim: true, flow: true }],
+  [
+    'a value that is not used',
+    "import { value } from './t';",
+    { ts: false, verbatim: true, flow: true },
+  ],
+];
+
+for (const language of ['ts', 'verbatim', 'flow'] as const) {
+  for (const minify of [false, true]) {
+    test.each(forms)(`${language}${minify ? ', minified' : ''}: %s`, async (_, code, runs) => {
+      const extension = language === 'flow' ? 'js' : 'ts';
+      const pragma = language === 'flow' ? '/** @flow */\n' : '';
+      const fixture = await createFixture({
+        [`entry.${extension}`]: `${pragma}${code}\nconsole.log('entry');\n`,
+        [`t.${extension}`]: `${pragma}console.log('t');\nexport type A = number;\nexport type B = string;\nexport function value() {}\n`,
+      });
+      try {
+        const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+          entryPoints: [join(fixture.dir, `entry.${extension}`)],
+          platform: 'node',
+          format: 'cjs',
+          minify,
+          flow: language === 'flow',
+          verbatimModuleSyntax: language === 'verbatim',
+        });
+        expect(cold).toBe(without);
+        expect(warm).toBe(without);
+        await Bun.write(join(fixture.dir, 'out.cjs'), warm);
+        const { stdout } = await runNode(join(fixture.dir, 'out.cjs'));
+        expect(stdout.trim()).toBe(runs[language] ? 't\nentry' : 'entry');
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  }
+}
+
+const packages: [name: string, code: string][] = [
+  [
+    'vue',
+    "import { createApp, h, ref } from 'vue'; console.log(createApp({ render: () => h('p', ref(1).value) }) !== null);",
+  ],
+  ['svelte', "import { get, writable } from 'svelte/store'; console.log(get(writable(3)));"],
+  [
+    '@emotion/react',
+    "import { css, jsx } from '@emotion/react'; console.log(typeof jsx, css`color: red`.name);",
+  ],
+  [
+    'stylis and react-is',
+    "import { compile, serialize, stringify } from 'stylis'; import * as is from 'react-is'; console.log(serialize(compile('a{b:c}'), stringify), Object.keys(is).length);",
+  ],
+];
+const optionSets: [name: string, options: BuildOptions][] = [
+  ['minified', { minify: true, format: 'esm' }],
+  ['ES5', { target: 'es5', format: 'cjs' }],
+  ['ES2017, minified', { target: 'es2017', minify: true, format: 'esm' }],
+  ['development', { devMode: true, format: 'esm' }],
+  ['split', { splitting: true, format: 'esm', outdir: 'out' }],
+];
+for (const [name, code] of packages) {
+  test.each(optionSets)(
+    `${name}: %s`,
+    async (_, options) => {
+      const fixture = await createFixture({ 'entry.js': code });
+      try {
+        await symlink(
+          join(import.meta.dir, '../node_modules'),
+          join(fixture.dir, 'node_modules'),
+          'junction',
+        );
+        const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+          entryPoints: [join(fixture.dir, 'entry.js')],
+          platform: 'node',
+          ...options,
+        });
+        expect(cold).toBe(without);
+        expect(warm).toBe(without);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    30_000,
+  );
+}

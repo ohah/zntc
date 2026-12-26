@@ -313,6 +313,7 @@ lockstep 정책상 단일 패키지만 올리는 건 예외 상황 — 올렸으
 
 - [ ] `bun run pre-release-check` 통과 (또는 `release:dry-run` 으로 확인)
 - [ ] `node scripts/check-first-build.mjs` 통과 — 첫 빌드가 배포된 버전보다 느려지거나 메모리를 더 쓰지 않는지 ([TESTING.md](./TESTING.md#첫-빌드-비교))
+- [ ] `node scripts/check-disk-cache.mjs` 통과 — 디스크 캐시가 비어 있을 때와 차 있을 때의 번들이 캐시 없는 빌드와 같은지 ([TESTING.md](./TESTING.md#디스크-캐시-비교))
 - [ ] 누적 changeset 검토 — `bun run changeset:status` 의 bump 종류가 의도와 일치 (특히 minor/major 혼입 여부)
 - [ ] `changeset:version` 결과 diff 검토 — 7개 패키지 version 이 **모두 동일** (lockstep 깨지지 않음), CHANGELOG.md 의 breaking 섹션 정확
 - [ ] `main` 이 머지 완료 상태 + 로컬 `git pull` 으로 최신

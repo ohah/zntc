@@ -319,6 +319,20 @@ node scripts/check-first-build.mjs --against 0.1.10 --app examples/react-native-
 - 배포된 버전은 임시 폴더에 npm으로 설치한다. 이미 설치한 폴더가 있으면 `--against <폴더>`, 다른 애드온은 `--addon`으로 고른다.
 - 릴리스마다 조금씩 나빠지는 것은 최신 버전과만 비교하면 보이지 않는다. `--against`로 오래된 버전과도 비교한다.
 
+## 디스크 캐시 비교
+
+디스크 캐시를 켜면 파일을 두 가지 길로 읽는다. 캐시가 비어 있으면 파서로, 차 있으면 캐시에서 읽는다. 두 길의 결과는 캐시 없이 만든 번들과 같아야 한다. 다르면 첫 빌드에서 실행된 모듈이 다음 빌드에는 없을 수 있다.
+
+```bash
+node scripts/check-disk-cache.mjs                                     # 설치된 패키지와 React Native 예제
+node scripts/check-disk-cache.mjs --app <React Native 앱> --addon <zntc.node>
+```
+
+- 재는 것: `tests/benchmark`에 설치된 패키지를 옵션 네 가지로, React Native 앱을 릴리스·압축한 릴리스·개발로 빌드한다. 저마다 캐시 없이, 빈 캐시로, 찬 캐시로 세 번 빌드해 비교한다.
+- 다른 번들이 있으면 `OTHER`를 붙이고 종료 코드가 1이다.
+- 커밋하지 않은 변경이 있는 채로 빌드한 프로그램은 디스크 캐시를 쓰지 않는다. 그래서 커밋한 상태로 빌드한 애드온으로 돌린다. 캐시에 아무것도 쓰이지 않으면 스크립트가 그렇게 말하고 멈춘다. 파서 뒤의 단계를 바꿨을 때 커밋 전의 프로그램으로만 비교하면 이런 결함은 보이지 않는다.
+- 작은 경우는 통합 테스트 `disk-cache-same-output.test.ts`가 실행 결과까지 본다.
+
 ## React Native 번들러 비교
 
 같은 앱에서 ZNTC, Metro, Re.Pack(Rspack)을 번갈아 잰다. 기본 테스트에는 들어 있지 않다.

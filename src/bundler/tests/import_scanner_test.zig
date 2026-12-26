@@ -171,13 +171,14 @@ test "explicit `import type X from ...` (default) → no record" {
     try std.testing.expectEqual(@as(usize, 0), records.len);
 }
 
-test "all individual type modifiers → no record (#2466)" {
-    // 모든 spec 이 `type` modifier 면 import 자체도 elide 되어야 함.
-    // babel-plugin-transform-typescript 가 statement 통째 제거하는 것과 동등.
+test "all individual type modifiers → the record is there for the module to decide (#2466)" {
+    // TypeScript, Flow and verbatimModuleSyntax answer differently. The scan does not know them, and
+    // the parser reports the import, too.
     const alloc = std.testing.allocator;
     const records = try parseAndExtractExt(alloc, "import { type A, type B } from './foo';", ".ts");
     defer alloc.free(records);
-    try std.testing.expectEqual(@as(usize, 0), records.len);
+    try std.testing.expectEqual(@as(usize, 1), records.len);
+    try std.testing.expect(!records[0].ts_elided);
 }
 
 test "type modifier mixed with value spec → record kept" {

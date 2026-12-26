@@ -32,6 +32,7 @@ const getMtime = @import("build_flow.zig").getMtime;
 /// imports (Emotion css prop, styled-components, decorator metadata) leave the
 /// judgement to the post-transform references.
 pub fn markSourceTypeOnlyImports(self: *ModuleGraph, module: *module_mod.Module, ast: *const @import("../../../parser/ast.zig").Ast, arena_alloc: std.mem.Allocator) void {
+    elideImportsOfTypes(self, module, ast);
     if (!module.module_type.isTypeScript()) return;
     // The pre-pass's per-module options (transform_prepass `run`).
     var base = self.transform_options_base;
@@ -44,7 +45,6 @@ pub fn markSourceTypeOnlyImports(self: *ModuleGraph, module: *module_mod.Module,
     if (((self.emotion or self.styled_components) and is_user_code) or
         (options.emit_decorator_metadata and ast.has_decorator)) return;
     const verbatim_module_syntax = options.verbatim_module_syntax;
-    if (!verbatim_module_syntax) markInlineTypeOnlyImports(module, ast);
     const sem = if (module.semantic) |*s| s else return;
     if (sem.scope_maps.len == 0 or module.import_bindings.len == 0) return;
     var value_used = std.DynamicBitSetUnmanaged.initEmpty(arena_alloc, sem.symbols.items.len) catch return;
@@ -105,27 +105,25 @@ pub fn markSourceTypeOnlyImports(self: *ModuleGraph, module: *module_mod.Module,
     }
 }
 
-/// `import { type T } from './t'` — every specifier an inline type — has no
-/// binding at all, so the check above keeps it; tsc and esbuild drop the
-/// whole import and do not load the module (#5665). `import {} from` and
-/// `import './t'` have no specifier and stay side-effect imports.
-fn markInlineTypeOnlyImports(module: *module_mod.Module, ast: *const @import("../../../parser/ast.zig").Ast) void {
+/// `import { type T } from './t'` names types and nothing else. TypeScript drops the whole import and
+/// does not load the module (#5665), unless verbatimModuleSyntax asks for what is written. Flow
+/// always drops it, and has no such option. `import {} from './t'` and `import './t'` have no name
+/// and stay.
+///
+/// This runs after both ways to read a file, with the parser and from the cache. Two answers would mean
+/// that a module runs in one build and not in the next.
+fn elideImportsOfTypes(self: *const ModuleGraph, module: *module_mod.Module, ast: *const @import("../../../parser/ast.zig").Ast) void {
     const module_parser = @import("../../../parser/module.zig");
-    if (ast.nodes.items.len == 0) return;
+    if (self.transform_options_base.verbatim_module_syntax and module.module_type.isTypeScript()) return;
+    if (module.import_records.len == 0 or ast.nodes.items.len == 0) return;
     const root = ast.nodes.items[ast.nodes.items.len - 1];
     if (root.tag != .program) return;
-    var it = ast.iterateExtraList(root.data.list);
-    while (it.next()) |stmt_idx| {
-        const node = ast.getNode(stmt_idx);
+    var statements = ast.iterateExtraList(root.data.list);
+    while (statements.next()) |statement| {
+        const node = ast.getNode(statement);
         if (node.tag != .import_declaration) continue;
         const x = module_parser.readImportDeclExtras(ast, node.data.extra);
-        if (x.is_type_only or x.specs_len == 0 or x.source.isNone()) continue;
-        const specs = ast.extra_data.items[x.specs_start .. x.specs_start + x.specs_len];
-        const all_types = for (specs) |raw| {
-            const spec = ast.getNode(@fromBackingInt(@intCast(raw)));
-            if (spec.tag != .import_specifier or (spec.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) == 0) break false;
-        } else true;
-        if (!all_types) continue;
+        if (x.is_type_only or x.source.isNone() or !module_parser.namesOnlyTypes(ast, x)) continue;
         const source_start = ast.getNode(x.source).span.start;
         for (module.import_records) |*rec| {
             if (rec.kind == .static_import and rec.span.start == source_start) rec.ts_elided = true;

@@ -586,6 +586,10 @@ pub const ModuleStmtInfos = struct {
 1. `extractImportBindings`: `import_specifier.binary.flags & SPEC_FLAG_TYPE_ONLY != 0` 인 specifier 는 BindingRecord 미생성 — 런타임 바인딩 자체가 없으므로 자연 elide
 2. `shouldElideImportSpecifier` (transformer.zig:4833): `verbatim_module_syntax = false` 가드 + named specifier 한정. symbol table 의 `reference_count` 와 `isValueUse()` 로 "값 위치 참조 0" 인 named import 만 제거 (#1791 Phase D)
 
+`import { type A } from './t'` 처럼 이름이 모두 타입인 import 는 통째로 빠지고 그 모듈은 로드되지 않는다. TypeScript 는
+`verbatimModuleSyntax` 이면 남기고, Flow 는 언제나 뺀다. 이 판정은 한 곳(`parse_module.zig` 의 `elideImportsOfTypes`)에서만 한다.
+파서로 읽은 파일과 디스크 캐시에서 읽은 파일이 같은 답을 얻어야 한다.
+
 default/namespace specifier 는 JSX pragma, CSS-in-JS implicit-use 위험으로 elision 미지원 (#1793 revert 사유).
 
 **트랜스파일 fast-path** (`transpile.zig` BindingLite):

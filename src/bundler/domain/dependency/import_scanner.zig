@@ -570,7 +570,6 @@ fn tryExtractImportDecl(ast: *const Ast, node: Node) ?ImportRecord {
     if (e + 2 >= ast.extra_data.items.len) return null;
 
     const x = @import("../../../parser/module.zig").readImportDeclExtras(ast, e);
-    const specs_start = x.specs_start;
     const specs_len = x.specs_len;
     const source_idx = x.source;
 
@@ -578,10 +577,8 @@ fn tryExtractImportDecl(ast: *const Ast, node: Node) ?ImportRecord {
     // parser 가 AST 를 보존하므로 (semantic 의 export 검증용) scanner 는 record 등록 skip.
     if (x.is_type_only) return null;
 
-    // 모든 spec 이 individual `type` modifier 면 import 자체 elide — `import { type A, type B }
-    // from './foo'` 가 babel typescript preset 이 statement 통째 제거하는 것과 동등.
-    if (specs_len > 0 and allSpecsAreTypeOnly(ast, specs_start, specs_len)) return null;
-
+    // `import { type A } from './t'` gets a record. If it stays depends on the language and its
+    // options, see `elideImportsOfTypes` in graph/parse_module.zig.
     const specifier = getStringLiteralText(ast, source_idx) orelse return null;
     const source_node = ast.getNode(source_idx);
 
@@ -593,24 +590,6 @@ fn tryExtractImportDecl(ast: *const Ast, node: Node) ?ImportRecord {
         .attribute_type = attributeType(ast, x.attrs_start, x.attrs_len),
         .is_deferred = x.phase == .defer_,
     };
-}
-
-fn allSpecsAreTypeOnly(ast: *const Ast, specs_start: u32, specs_len: u32) bool {
-    if (specs_start + specs_len > ast.extra_data.items.len) return false;
-    const spec_indices = ast.extra_data.items[specs_start .. specs_start + specs_len];
-    for (spec_indices) |raw_idx| {
-        const spec_idx: NodeIndex = @fromBackingInt(@intCast(raw_idx));
-        if (spec_idx.isNone()) return false;
-        const spec_node = ast.getNode(spec_idx);
-        // spec-level `type` modifier 는 named `import_specifier` 만 가짐 (module.zig:33-36
-        // SPEC_FLAG_TYPE_ONLY 정의). `import_default_specifier` / `import_namespace_specifier`
-        // 는 `data = .string_ref` 레이아웃이라 `data.binary.flags` 를 읽으면 union punning
-        // 으로 garbage 를 읽고, fast 에서 비결정적으로 type-only 로 오판되어
-        // namespace/default import 의 record 가 누락됐었다.
-        if (spec_node.tag != .import_specifier) return false;
-        if ((spec_node.data.binary.flags & module_parser.SPEC_FLAG_TYPE_ONLY) == 0) return false;
-    }
-    return true;
 }
 
 /// export * from "./foo": binary { left=exported_name, right=source_node }

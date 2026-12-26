@@ -105,6 +105,19 @@ pub inline fn isDeclarationTypeOnly(x: ImportDeclExtras) bool {
     return x.is_type_only;
 }
 
+/// `import { type A, type B } from './t'`: there are names, and all of them are types.
+pub fn namesOnlyTypes(ast: anytype, x: ImportDeclExtras) bool {
+    if (x.specs_len == 0 or x.specs_start + x.specs_len > ast.extra_data.items.len) return false;
+    for (ast.extra_data.items[x.specs_start..][0..x.specs_len]) |raw| {
+        const specifier: NodeIndex = @fromBackingInt(@intCast(raw));
+        if (specifier.isNone()) return false;
+        const node = ast.getNode(specifier);
+        // A default or namespace import has other data in the place of the flags.
+        if (node.tag != .import_specifier or (node.data.binary.flags & SPEC_FLAG_TYPE_ONLY) == 0) return false;
+    }
+    return true;
+}
+
 fn finalizeImportDeclaration(
     self: *Parser,
     first_scan_binding: usize,
