@@ -955,6 +955,11 @@ pub const Transformer = struct {
     /// __callSuper가 Reflect.construct를 사용하면 새 객체를 반환하므로,
     /// super() 이후의 this 참조를 _this로 교체해야 한다.
     super_call_this_alias: bool = false,
+    /// Source position in a derived constructor from which `super()` has certainly returned, 0
+    /// for the value of a field. Only read together with `super_call_this_alias`.
+    this_ready_after: ?u32 = null,
+    /// The one `super()` of the constructor that needs no check, see `onlySuperCall`.
+    only_super_call: NodeIndex = .none,
     /// Exact assignment nodes and creator frame/scope/target roles emitted
     /// for source `super()` calls. Initializer placement consumes these typed
     /// handles instead of rediscovering `_this` or helper spellings.

@@ -261,10 +261,38 @@ pub fn Members(comptime Transformer: type) type {
                 self.super_call_this_alias = true;
             }
             defer self.super_call_this_alias = saved_field_alias;
+            // The fields get their values when `super()` has returned.
+            const saved_ready = self.this_ready_after;
+            self.this_ready_after = 0;
+            defer self.this_ready_after = saved_ready;
             defer self.current_super_is_static = saved_super_is_static;
             defer self.current_method_is_static = saved_method_is_static;
 
+            var group: std.ArrayList(NodeIndex) = .empty;
+            defer group.deinit(self.allocator);
+            var grouped: std.StringHashMapUnmanaged(void) = .empty;
+            defer grouped.deinit(self.allocator);
             for (cm.instance_inits.items) |entry| {
+                if (entry == .public_field) if (try fieldKey(self, entry.public_field.key)) |key| {
+                    if (try hasPlainValue(self, entry.public_field.init)) {
+                        if (grouped.contains(key)) {
+                            try cm.instance_fields.append(self.allocator, try buildFieldGroup(self, group.items, span));
+                            group.clearRetainingCapacity();
+                            grouped.clearRetainingCapacity();
+                        }
+                        const property = try buildFieldProperty(self, key, entry.public_field.init, span);
+                        if (self.needs_this_var and !saved_needs_this) cm.fields_need_this_alias = true;
+                        self.needs_this_var = saved_needs_this;
+                        try group.append(self.allocator, property);
+                        try grouped.put(self.allocator, key, {});
+                        continue;
+                    }
+                };
+                if (group.items.len > 0) {
+                    try cm.instance_fields.append(self.allocator, try buildFieldGroup(self, group.items, span));
+                    group.clearRetainingCapacity();
+                    grouped.clearRetainingCapacity();
+                }
                 const init_stmt = switch (entry) {
                     .private_field => |idx| blk: {
                         const pf = cm.private_fields.items[idx];
@@ -285,6 +313,80 @@ pub fn Members(comptime Transformer: type) type {
                 self.needs_this_var = saved_needs_this;
                 try cm.instance_fields.append(self.allocator, init_stmt);
             }
+            if (group.items.len > 0) try cm.instance_fields.append(self.allocator, try buildFieldGroup(self, group.items, span));
+        }
+
+        /// The name of a field that can be written as the key of an object literal. Keys that
+        /// are numbers change the order there, and `__proto__` is no property.
+        fn fieldKey(self: *Transformer, key: NodeIndex) Transformer.Error!?[]const u8 {
+            if (!self.options.use_define_for_class_fields) return null;
+            const node = self.ast.getNode(key);
+            if (node.tag != .identifier_reference and node.tag != .binding_identifier) return null;
+            const name = self.ast.identifierNameText(node);
+            for (name, 0..) |c, i| if (!std.ascii.isAlphabetic(c) and c != '_' and c != '$' and (i == 0 or !std.ascii.isDigit(c))) return null;
+            if (name.len == 0 or std.mem.eql(u8, name, "__proto__")) return null;
+            return try self.stableName(name);
+        }
+
+        /// Whether nobody can tell when `value` is evaluated: literals, functions, and arrays and
+        /// objects of these.
+        fn hasPlainValue(self: *Transformer, value: NodeIndex) Transformer.Error!bool {
+            var stack: std.ArrayList(NodeIndex) = .empty;
+            defer stack.deinit(self.allocator);
+            try stack.append(self.allocator, value);
+            while (stack.pop()) |index| {
+                if (index.isNone()) continue;
+                const node = self.ast.getNode(index);
+                switch (node.tag) {
+                    .null_literal, .boolean_literal, .numeric_literal, .string_literal => {},
+                    .arrow_function_expression, .function_expression => {},
+                    .parenthesized_expression => try stack.append(self.allocator, node.data.unary.operand),
+                    // `void 0`, `-1`, `!0`
+                    .unary_expression => if (self.ast.getNode(self.readNodeIdx(node.data.extra, 0)).tag != .numeric_literal) return false,
+                    .array_expression => {
+                        var items = self.ast.iterateExtraList(node.data.list);
+                        while (items.next()) |item| try stack.append(self.allocator, item);
+                    },
+                    .object_expression => {
+                        var properties = self.ast.iterateExtraList(node.data.list);
+                        while (properties.next()) |property| {
+                            const entry = self.ast.getNode(property);
+                            if (entry.tag != .object_property or entry.data.binary.right.isNone()) return false;
+                            switch (self.ast.getNode(entry.data.binary.left).tag) {
+                                .identifier_reference, .binding_identifier, .string_literal, .numeric_literal => {},
+                                else => return false,
+                            }
+                            try stack.append(self.allocator, entry.data.binary.right);
+                        }
+                    },
+                    else => return false,
+                }
+            }
+            return true;
+        }
+
+        /// `key: value`. An object literal names a function after its key.
+        fn buildFieldProperty(self: *Transformer, key: []const u8, init: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+            const pe = @import("../parameter_environment.zig");
+            const function = if (init.isNone()) null else pe.functionRoot(self, init);
+            const name = if (function) |raw| self.parameter_inferred_names.fetchRemove(raw) else null;
+            var value = if (init.isNone()) try es_helpers.makeVoidZero(self, span) else try self.visitNode(init);
+            if (name) |entry| if (self.ast.getNode(value).tag != .function_expression) {
+                value = try pe.nameValue(self, value, entry.value, span);
+            };
+            return self.ast.addNode(.{
+                .tag = .object_property,
+                .span = span,
+                .data = .{ .binary = .{ .left = try es_helpers.makePropertyName(self, key), .right = value, .flags = 0 } },
+            });
+        }
+
+        fn buildFieldGroup(self: *Transformer, properties: []const NodeIndex, span: Span) Transformer.Error!NodeIndex {
+            self.runtime_helpers.public_field = true;
+            const object = try self.ast.addNode(.{ .tag = .this_expression, .span = span, .data = .{ .none = 0 } });
+            const fields = try self.ast.addNode(.{ .tag = .object_expression, .span = span, .data = .{ .list = try self.ast.addNodeList(properties) } });
+            const callee = try es_helpers.makeRuntimeHelperRef(self, "__publicField");
+            return es_helpers.makeExprStmt(self, try es_helpers.makeCallExpr(self, callee, &.{ object, fields }, span), span);
         }
 
         /// Field initializers execute in the constructor. Move only scopes

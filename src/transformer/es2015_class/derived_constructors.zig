@@ -25,6 +25,56 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
             return ref;
         }
 
+        /// The end of a `super()` that is a statement of the constructor body itself. What stands
+        /// behind it runs only after it, functions that are made there included.
+        pub fn thisReadyAfter(self: *Transformer, body: NodeIndex) ?u32 {
+            if (body.isNone()) return null;
+            const node = self.ast.getNode(body);
+            if (node.tag != .block_statement and node.tag != .function_body) return null;
+            var statements = self.ast.iterateExtraList(node.data.list);
+            while (statements.next()) |statement| {
+                const expression = self.ast.getNode(statement);
+                if (expression.tag != .expression_statement) continue;
+                const call = self.ast.getNode(es_helpers.unwrapTransparentWrappers(self, expression.data.unary.operand));
+                if (call.tag == .call_expression and @import("super_props.zig").SuperProps(Transformer).isSuperCall(self, call)) return expression.span.end;
+            }
+            return null;
+        }
+
+        /// `super()` as a statement of the constructor body, if nothing else in the constructor
+        /// can call it. It runs once, and `this` is not set before.
+        pub fn onlySuperCall(self: *Transformer, constructor: NodeIndex, body: NodeIndex) std.mem.Allocator.Error!NodeIndex {
+            const after = thisReadyAfter(self, body) orelse return .none;
+            const scopes = if (self.semantic_editor) |*editor| editor.scopes.items else self.scopes;
+            const scope = self.outputOwnedScope(constructor) orelse return .none;
+            if (scope.toIndex() >= scopes.len or scopes[scope.toIndex()].subtree_has_direct_eval) return .none;
+            var found: NodeIndex = .none;
+            var stack: std.ArrayList(NodeIndex) = .empty;
+            defer stack.deinit(self.allocator);
+            try stack.append(self.allocator, constructor);
+            while (stack.pop()) |index| {
+                if (index.isNone()) continue;
+                const node = self.ast.getNode(index);
+                if (node.tag == .call_expression and @import("super_props.zig").SuperProps(Transformer).isSuperCall(self, node)) {
+                    if (!found.isNone()) return .none;
+                    found = index;
+                }
+                var children = @import("../../parser/ast_walk.zig").children(self.ast, node);
+                while (children.next()) |child| try stack.append(self.allocator, child);
+            }
+            return if (!found.isNone() and self.ast.getNode(found).span.end <= after) found else .none;
+        }
+
+        fn thisIsReady(self: *const Transformer, span: Span) bool {
+            const after = self.this_ready_after orelse return false;
+            return after == 0 or (span.start & ast_mod.Ast.STRING_TABLE_BIT == 0 and span.start >= after);
+        }
+
+        /// `this` of a derived constructor or of one of its fields.
+        pub fn buildDerivedThis(self: *Transformer, span: Span) Transformer.Error!NodeIndex {
+            return if (thisIsReady(self, span)) makeThisAliasRef(self) else buildAssertThisInitialized(self, span);
+        }
+
         pub fn buildAssertThisInitialized(self: *Transformer, span: Span) Transformer.Error!NodeIndex {
             const helper = try es_helpers.makeRuntimeHelperRef(self, "__assertThisInitialized");
             const this_ref = try makeThisAliasRef(self);
@@ -62,7 +112,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
                 .return_statement => {
                     const operand = node.data.unary.operand;
                     const replacement = if (operand.isNone())
-                        try buildAssertThisInitialized(self, node.span)
+                        try buildDerivedThis(self, node.span)
                     else
                         try buildPossibleConstructorReturn(self, operand, node.span);
                     self.ast.nodes.items[@backingInt(idx)].data.unary.operand = replacement;
@@ -197,7 +247,7 @@ pub fn DerivedConstructors(comptime Transformer: type) type {
             try self.scratch.append(self.allocator, try self.ast.addNode(.{
                 .tag = .return_statement,
                 .span = span,
-                .data = .{ .unary = .{ .operand = try buildAssertThisInitialized(self, span), .flags = 0 } },
+                .data = .{ .unary = .{ .operand = if (self.this_ready_after != null) try makeThisAliasRef(self) else try buildAssertThisInitialized(self, span), .flags = 0 } },
             }));
 
             const new_list = try self.ast.addNodeList(self.scratch.items[scratch_top..]);

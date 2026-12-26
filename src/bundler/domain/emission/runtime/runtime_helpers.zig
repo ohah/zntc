@@ -1257,12 +1257,18 @@ pub const ASYNC_GENERATOR_RUNTIME =
 /// `class C { n = 7 }` 은 `this.n = 7`(assign)이 아니라 `Object.defineProperty` 로
 /// own property 를 *만든다* — setter 를 가진 상위 클래스가 있으면 둘의 동작이 갈리고,
 /// 초기값 없는 `u;` 도 `'u' in c === true` 여야 한다. `useDefineForClassFields=false`
-/// 일 때는 이 헬퍼를 쓰지 않고 기존 assign 경로를 그대로 탄다.
+/// 일 때는 이 헬퍼를 쓰지 않고 기존 assign 경로를 그대로 탄다. 인자가 둘이면 두 번째는 필드 여러 개를
+/// 담은 객체 리터럴이다.
 pub const PUBLIC_FIELD_RUNTIME =
     \\var __publicField = (function(ObjectConstructor) {
     \\  var defineProperty = ObjectConstructor.defineProperty;
     \\  var create = ObjectConstructor.create;
-    \\  return function(obj, key, value) {
+    \\  var keys = ObjectConstructor.keys;
+    \\  return function define(obj, key, value) {
+    \\    if (arguments.length < 3) {
+    \\      for (var i = 0, names = keys(key); i < names.length; i++) define(obj, names[i], key[names[i]]);
+    \\      return;
+    \\    }
     \\    var descriptor = create(null);
     \\    descriptor.enumerable = true;
     \\    descriptor.configurable = true;
@@ -1317,7 +1323,7 @@ pub const POW_RUNTIME =
     \\
 ;
 pub const POW_RUNTIME_MIN = "var " ++ NAMES.POW_MIN ++ "=function(m,a,b){a=-(-a);b=-(-b);if(typeof a!=\"bigint\"||typeof b!=\"bigint\")return m.pow(a,b);var z=b-b,o=-~z,t=o+o,r=o;if(b<z)return o/z;for(;b>z;b/=t){if(b%t)r*=a;if(b>o)a*=a}return r};";
-pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create;return function(o,k,v){var p=c(null);p.enumerable=true;p.configurable=true;p.writable=true;p.value=v;d(o,typeof k===\"symbol\"?k:k+\"\",p);return v}})(({}).constructor);";
+pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(O){var d=O.defineProperty,c=O.create,e=O.keys;return function f(o,k,v){if(arguments.length<3){for(var i=0,n=e(k);i<n.length;i++)f(o,n[i],k[n[i]]);return}var p=c(null);p.enumerable=true;p.configurable=true;p.writable=true;p.value=v;d(o,typeof k===\"symbol\"?k:k+\"\",p);return v}})(({}).constructor);";
 
 /// __yieldStar: async generator 안의 `yield* X` 를 위임한다 (esbuild 호환).
 ///

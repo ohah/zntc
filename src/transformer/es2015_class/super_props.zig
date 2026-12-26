@@ -17,7 +17,6 @@ const compoundAssignBaseOp = assign_ops.compoundAssignBaseOp;
 pub fn SuperProps(comptime Transformer: type) type {
     return struct {
         const constructors = constructors_mod.Constructors(Transformer);
-        const buildAssertThisInitialized = constructors.buildAssertThisInitialized;
 
         const SuperTemp = struct {
             name_span: Span,
@@ -174,6 +173,26 @@ pub fn SuperProps(comptime Transformer: type) type {
             });
 
             const call = try es_helpers.makeCallExpr(self, callee, &.{ parent_ref, args_array, new_target_ref }, span);
+            if (source_call == self.only_super_call and self.semantic_edit_enabled) if (self.active_derived_constructor_new_target) |owner| {
+                const target = try makeThisAliasRefWithFlags(self, .{ .write = true });
+                const assignment = try self.ast.addNode(.{
+                    .tag = .assignment_expression,
+                    .span = span,
+                    .data = .{ .binary = .{ .left = target, .right = call, .flags = 0 } },
+                });
+                try self.generated_super_call_assignments.put(self.allocator, @backingInt(assignment), .{
+                    .source_call = source_call,
+                    .constructor_frame = self.capture_frame,
+                    .constructor_scope = owner.owner_scope,
+                    .use_scope = self.current_scope,
+                    .target_symbol = owner.this_symbol_id,
+                    .callee_symbol = if (self.getSymbolIdAt(callee)) |id| @fromBackingInt(id) else null,
+                    .native = false,
+                });
+                self.super_call_this_alias = true;
+                self.runtime_helpers.call_super = true;
+                return assignment;
+            };
             // Construct first, then inspect the live constructor binding. A
             // parent constructor may re-enter the same deferred super closure.
             const result = try es_helpers.captureToTrackedTemp(self, call, span);
@@ -521,7 +540,7 @@ pub fn SuperProps(comptime Transformer: type) type {
             // derived constructor body 안에서는 super() lowering 이 인스턴스를 _this 에 저장하므로
             // super.x / super.x = v 의 receiver 도 외부 `this` 가 아닌 _this 여야 한다 (#2022).
             if (self.super_call_this_alias) {
-                return buildAssertThisInitialized(self, span);
+                return constructors.buildDerivedThis(self, span);
             }
             return makeThisOrAlias(self, span);
         }

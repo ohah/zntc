@@ -910,25 +910,16 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
                 self.needs_this_var = true;
                 const native_field_owner = @import("semantic_edit.zig").nativeFieldCaptureOwner(self);
                 const native_derived_capture = if (native_field_owner) |owner| owner.derived else false;
-                if (self.super_call_this_alias or native_derived_capture) {
-                    const helper = try es_helpers.makeRuntimeHelperRef(self, "__assertThisInitialized");
-                    const this_ref = try es_helpers.makeSyntheticRef(self, "_this");
-                    try self.trackLexicalCaptureRef(this_ref, .none, .this_value);
-                    self.runtime_helpers.derived_constructor = true;
-                    return es_helpers.makeCallExpr(self, helper, &.{this_ref}, node.span);
-                }
+                const derived = @import("../es2015_class/derived_constructors.zig").DerivedConstructors(Transformer);
+                if (self.super_call_this_alias) return derived.buildDerivedThis(self, node.span);
+                if (native_derived_capture) return derived.buildAssertThisInitialized(self, node.span);
                 const ref = try es_helpers.makeSyntheticRef(self, "_this");
                 try self.trackLexicalCaptureRef(ref, .none, .this_value);
                 return ref;
             }
             // ES2015 class super() 후 this → _this
-            if (self.super_call_this_alias) {
-                const helper = try es_helpers.makeRuntimeHelperRef(self, "__assertThisInitialized");
-                const this_ref = try es_helpers.makeSyntheticRef(self, "_this");
-                try self.trackLexicalCaptureRef(this_ref, .none, .this_value);
-                self.runtime_helpers.derived_constructor = true;
-                return es_helpers.makeCallExpr(self, helper, &.{this_ref}, node.span);
-            }
+            if (self.super_call_this_alias)
+                return @import("../es2015_class/derived_constructors.zig").DerivedConstructors(Transformer).buildDerivedThis(self, node.span);
             return self.copyNodeDirect(idx);
         },
 

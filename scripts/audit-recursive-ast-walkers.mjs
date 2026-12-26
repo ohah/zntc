@@ -44,6 +44,10 @@ const ALLOWLIST = {
       class: 'iterative_safe',
       note: 'explicit heap node stack with visited set; function bodies are pruned while checking physical program-level async resource statements',
     },
+  'src/transformer/es2015_class/derived_constructors.zig::onlySuperCall': {
+    class: 'iterative_safe',
+    note: 'explicit work stack over one constructor, stops at the second super() call',
+  },
   'src/transformer/runtime_builtin_global_roles.zig::hasPrivateWrite': {
     class: 'iterative_safe',
     note: 'pending node/write-role worklist and per-node two-bit visited mask bound actual private PutValue demand to at most two visits per node',

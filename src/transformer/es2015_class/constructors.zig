@@ -15,6 +15,7 @@ pub fn Constructors(comptime Transformer: type) type {
     return struct {
         const derived = derived_constructors.DerivedConstructors(Transformer);
         pub const buildAssertThisInitialized = derived.buildAssertThisInitialized;
+        pub const buildDerivedThis = derived.buildDerivedThis;
         const transformDerivedConstructorReturns = derived.transformDerivedConstructorReturns;
         const postProcessDerivedConstructorBody = derived.postProcessDerivedConstructorBody;
         pub const buildDefaultSuperConstructor = derived.buildDefaultSuperConstructor;
@@ -133,6 +134,12 @@ pub fn Constructors(comptime Transformer: type) type {
             const saved_super_alias = self.super_call_this_alias;
             self.super_call_this_alias = is_derived;
             defer self.super_call_this_alias = saved_super_alias;
+            const saved_ready = self.this_ready_after;
+            self.this_ready_after = if (is_derived) derived.thisReadyAfter(self, body_idx) else null;
+            defer self.this_ready_after = saved_ready;
+            const saved_only = self.only_super_call;
+            self.only_super_call = if (is_derived) try derived.onlySuperCall(self, ctor_idx, body_idx) else .none;
+            defer self.only_super_call = saved_only;
 
             // Parameter initializers also observe the constructor's new.target.
             // Establish the lowered function context before visiting them.

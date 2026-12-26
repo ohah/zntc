@@ -616,7 +616,7 @@ fn placeNativeInitializer(self: *Transformer, statement: NodeIndex, from: ScopeI
 
 /// Every physical super site owns its initializer AST and owned bindings.
 /// Additional sites are cloned before moving the original fragment.
-const SuperSite = struct { node: NodeIndex, scope: ScopeId, constructor_scope: ScopeId, alias: NodeIndex };
+const SuperSite = struct { node: NodeIndex, scope: ScopeId, constructor_scope: ScopeId, alias: NodeIndex, value_unused: bool = false };
 
 pub const LoweredConstructorOwner = struct {
     frame: u32,
@@ -655,15 +655,20 @@ pub const LoweredSiteGraph = struct {
     }
 };
 
-const LoweredSiteNodes = struct { node: Node, result_assignment: Node, call: Node, check: Node };
+const LoweredSiteNodes = struct { node: Node, result_assignment: ?Node, call: Node, check: ?Node };
 
 fn validateLoweredSuperSyntax(ast: *const ast_mod.Ast, index: NodeIndex, marker: Transformer.GeneratedSuperCall, owner: LoweredConstructorOwner, use_scope: ScopeId) LoweredSiteError!LoweredSiteNodes {
     if (marker.native or index.isNone() or @backingInt(index) >= ast.nodes.items.len) return error.InvalidNode;
     if (marker.constructor_frame != owner.frame or marker.constructor_scope != owner.scope or marker.use_scope != use_scope) return error.InvalidScope;
     if (marker.target_symbol != owner.target or !std.meta.eql(marker.flags, ReferenceFlags{ .write = true })) return error.InvalidSymbol;
     const node = ast.getNode(index);
-    if (node.tag != .assignment_expression or node.data.binary.right.isNone() or
-        marker.result_assignment.isNone() or @backingInt(marker.result_assignment) >= ast.nodes.items.len) return error.InvalidNode;
+    if (node.tag != .assignment_expression or node.data.binary.right.isNone()) return error.InvalidNode;
+    // The only super() of a constructor is assigned directly.
+    if (marker.result_assignment.isNone() and marker.evaluation_sequence.isNone()) {
+        const direct = ast.getNode(node.data.binary.right);
+        return if (direct.tag == .call_expression) .{ .node = node, .result_assignment = null, .call = direct, .check = null } else error.InvalidNode;
+    }
+    if (marker.result_assignment.isNone() or @backingInt(marker.result_assignment) >= ast.nodes.items.len) return error.InvalidNode;
     const result_assignment = ast.getNode(marker.result_assignment);
     if (result_assignment.tag != .assignment_expression or result_assignment.data.binary.right.isNone()) return error.InvalidNode;
     const call = ast.getNode(result_assignment.data.binary.right);
@@ -685,31 +690,31 @@ fn validateLoweredSuperSyntax(ast: *const ast_mod.Ast, index: NodeIndex, marker:
 
 fn validateLoweredSuperSemantics(ast: *const ast_mod.Ast, marker: Transformer.GeneratedSuperCall, owner: LoweredConstructorOwner, use_scope: ScopeId, nodes: LoweredSiteNodes, graph: LoweredSiteGraph) LoweredSiteError!void {
     const node = nodes.node;
-    const result_assignment = nodes.result_assignment;
     const call = nodes.call;
-    const check = nodes.check;
     if (marker.pending_result_producer_id != 0) return error.InvalidSymbol;
     if (owner.scope.isNone() or use_scope.isNone() or owner.scope.toIndex() >= graph.scopes.len or use_scope.toIndex() >= graph.scopes.len or graph.scopes[owner.scope.toIndex()].kind != .function) return error.InvalidScope;
     const target = graph.getSymbolIdAt(node.data.binary.left) orelse return error.InvalidSymbol;
     if (target >= graph.symbols.len or graph.symbols[target].scope_id != owner.scope or graph.symbols[target].kind != .variable_var) return error.InvalidSymbol;
-    const result_id = marker.result_symbol orelse return error.InvalidSymbol;
-    if (@backingInt(result_id) >= graph.symbols.len or marker.result_scope.isNone() or
-        marker.result_scope.toIndex() >= graph.scopes.len or
-        graph.scopes[marker.result_scope.toIndex()].kind != .function or
-        graph.symbols[@backingInt(result_id)].scope_id != marker.result_scope or
-        graph.symbols[@backingInt(result_id)].kind != .variable_var) return error.InvalidSymbol;
-    if (graph.getSymbolIdAt(result_assignment.data.binary.left) != @backingInt(result_id) or
-        graph.getSymbolIdAt(node.data.binary.right) != @backingInt(result_id)) return error.InvalidSymbol;
-    for ([_]struct { node: NodeIndex, flags: ReferenceFlags }{
-        .{ .node = result_assignment.data.binary.left, .flags = .{ .write = true } },
-        .{ .node = node.data.binary.right, .flags = .{ .read = true } },
-    }) |use| {
-        const result_row = (graph.referenceForNode(use.node) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidNode,
-        }) orelse return error.InvalidNode;
-        if (result_row.scope_id != use_scope) return error.InvalidScope;
-        if (result_row.symbol_id != result_id or !std.meta.eql(result_row.flags, use.flags)) return error.InvalidSymbol;
+    if (nodes.result_assignment) |result_assignment| {
+        const result_id = marker.result_symbol orelse return error.InvalidSymbol;
+        if (@backingInt(result_id) >= graph.symbols.len or marker.result_scope.isNone() or
+            marker.result_scope.toIndex() >= graph.scopes.len or
+            graph.scopes[marker.result_scope.toIndex()].kind != .function or
+            graph.symbols[@backingInt(result_id)].scope_id != marker.result_scope or
+            graph.symbols[@backingInt(result_id)].kind != .variable_var) return error.InvalidSymbol;
+        if (graph.getSymbolIdAt(result_assignment.data.binary.left) != @backingInt(result_id) or
+            graph.getSymbolIdAt(node.data.binary.right) != @backingInt(result_id)) return error.InvalidSymbol;
+        for ([_]struct { node: NodeIndex, flags: ReferenceFlags }{
+            .{ .node = result_assignment.data.binary.left, .flags = .{ .write = true } },
+            .{ .node = node.data.binary.right, .flags = .{ .read = true } },
+        }) |use| {
+            const result_row = (graph.referenceForNode(use.node) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidNode,
+            }) orelse return error.InvalidNode;
+            if (result_row.scope_id != use_scope) return error.InvalidScope;
+            if (result_row.symbol_id != result_id or !std.meta.eql(result_row.flags, use.flags)) return error.InvalidSymbol;
+        }
     }
     const callee = ast.readExtraNode(call.data.extra, 0);
     const callee_id = graph.getSymbolIdAt(callee) orelse return error.InvalidSymbol;
@@ -726,6 +731,7 @@ fn validateLoweredSuperSemantics(ast: *const ast_mod.Ast, marker: Transformer.Ge
     }) orelse return error.InvalidNode;
     if (call_row.scope_id != use_scope) return error.InvalidScope;
     if (call_row.symbol_id != marker.callee_symbol.? or !call_row.flags.read) return error.InvalidSymbol;
+    const check = nodes.check orelse return;
     const check_callee = ast.readExtraNode(check.data.extra, 0);
     const live_this = ast.readExtraNode(ast.readExtra(check.data.extra, 1), 0);
     for ([_]struct { node: NodeIndex, id: ?SymbolId }{
@@ -783,7 +789,8 @@ pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, state
         if (self.generated_super_call_assignments.get(@backingInt(work.node))) |source_marker| {
             var marker = source_marker;
             if (!marker.native and (marker.constructor_frame == owner.capture_frame or marker.constructor_scope == owner.owner_scope)) {
-                if (marker.result_symbol == null and self.semantic_edit_enabled) {
+                const direct = marker.result_assignment.isNone();
+                if (!direct and marker.result_symbol == null and self.semantic_edit_enabled) {
                     // A parameter initializer may have deferred its temp owner.
                     // This actual constructor assembly now owns its placement;
                     // the allocator handle, never its spelling, selects storage.
@@ -820,7 +827,7 @@ pub fn insertLoweredSuperInitializers(self: *Transformer, body: NodeIndex, state
                     error.OutOfMemory => return error.OutOfMemory,
                     else => std.debug.panic("lowered super changed its creator contract: {s}", .{@errorName(err)}),
                 };
-                try sites.append(self.allocator, .{ .node = work.node, .scope = scope, .constructor_scope = owner.owner_scope, .alias = node.data.binary.left });
+                try sites.append(self.allocator, .{ .node = work.node, .scope = scope, .constructor_scope = owner.owner_scope, .alias = node.data.binary.left, .value_unused = direct });
             }
         }
         var children = @import("../../parser/ast_walk.zig").children(self.ast, node);
