@@ -274,4 +274,17 @@ for (const [name, format, address, options] of [
       await page.stop();
     }
   }, 30000);
+
+  test(`another name of import.meta does not ask for the address (${name})`, async () => {
+    const source = (version: number) => `log(${version}, import.meta.env?.MODE, import.meta?.other);
+      import.meta.hot.accept();`;
+    const files = { 'part.js': source(1), 'main.js': "import './part.js';" };
+    const page = await session(files, format, options);
+    try {
+      expect(page.log).toEqual(['1  ']);
+      expect(await page.edit('part.js', source(2))).toEqual(['2  ']);
+    } finally {
+      await page.stop();
+    }
+  }, 30000);
 }

@@ -615,6 +615,20 @@ pub fn resolveImportMetaProp(self: anytype, object: NodeIndex, property: NodeInd
     return self.ast.getText(prop_node.data.string_ref);
 }
 
+pub fn writeImportMetaObject(self: anytype, url: ?[]const u8) !void {
+    // An object at the start of a statement or an arrow body would be a block.
+    const wrap = self.atStmtOrArrowStart();
+    if (wrap) try self.writeByte('(');
+    if (self.options.platform == .node) {
+        try self.write(IMPORT_META_NODE_OBJECT);
+    } else if (url) |address| {
+        try self.write("{url:");
+        try self.write(address);
+        try self.writeByte('}');
+    } else try self.write("{}");
+    if (wrap) try self.writeByte(')');
+}
+
 pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
     try self.addSourceMapping(node.span);
     if (node.data.none == 2) {
@@ -637,18 +651,7 @@ pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
     const text = self.ast.getText(node.span);
     if (std.mem.eql(u8, text, "import.meta")) {
         if (self.options.dev_url != null or shouldReplaceImportMeta(self)) {
-            // An object at the start of a statement or an arrow body would be a block.
-            const wrap = self.atStmtOrArrowStart();
-            if (wrap) try self.writeByte('(');
-            if (self.options.platform == .node) {
-                try self.write(IMPORT_META_NODE_OBJECT);
-            } else if (self.options.dev_url orelse self.options.browser_worker_base) |url| {
-                try self.write("{url:");
-                try self.write(url);
-                try self.writeByte('}');
-            } else try self.write("{}");
-            if (wrap) try self.writeByte(')');
-            return;
+            return writeImportMetaObject(self, self.options.dev_url orelse self.options.browser_worker_base);
         }
     }
     try self.writeNodeSpan(node);

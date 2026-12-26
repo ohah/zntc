@@ -817,8 +817,11 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
         }
     }
 
+    // Of the object that takes the place of `import.meta` only `url` has a value for a browser.
+    var from_empty_meta = false;
     if (self.options.import_meta_hot != null or self.options.dev_url != null or calls.shouldReplaceImportMeta(self)) {
         if (self.resolveImportMetaProp(object, property)) |prop_text| {
+            from_empty_meta = self.options.platform != .node and (self.options.dev_url != null or calls.shouldReplaceImportMeta(self));
             if (self.options.dev_url != null and std.mem.eql(u8, prop_text, "url")) return self.writeImportMetaUrl();
             if (self.options.import_meta_hot) |hot| {
                 if (std.mem.eql(u8, prop_text, "hot")) {
@@ -858,7 +861,10 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
         .forbid_call = flags.forbid_call,
         .has_non_optional_chain_parent = !self_in_chain,
     };
-    try self.emitExpr(object, Level.postfix, obj_flags);
+    if (from_empty_meta) {
+        try self.addSourceMapping(self.ast.getNode(object).span);
+        try calls.writeImportMetaObject(self, null);
+    } else try self.emitExpr(object, Level.postfix, obj_flags);
     if (member_flags & MemberFlags.optional_chain != 0) {
         try self.write("?.");
     } else {
