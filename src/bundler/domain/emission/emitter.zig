@@ -1767,13 +1767,11 @@ pub fn emitWithTreeShaking(
                     const symbol = semantic.symbols.items[raw];
                     if (symbol.kind != .function_decl or symbol.synthetic_kind != .cjs_require or
                         !symbol.scope_id.isNone() or !symbol.origin_scope.isNone()) return error.InvalidCjsEntryRequireIdentity;
-                    if (options.output_exports == .named) {
-                        // A CJS factory's complete value is its default export;
-                        // named mode uses the existing public default protocol.
-                        try output.appendSlice(allocator, "Object.defineProperty(exports, \"__esModule\", {value: true});\nexports.default = ");
-                    } else {
-                        try output.appendSlice(allocator, "module.exports = ");
-                    }
+                    try output.appendSlice(allocator, cjsEntryExport(options));
+                } else if (options.format == .esm and em.wrap_kind == .cjs and options.output_exports != .none and
+                    !options.dev_mode and !em.shouldGuard(options.entry_error_guard))
+                {
+                    try output.appendSlice(allocator, cjsEntryExport(options));
                 }
                 try appendGuardedModuleCall(&output, allocator, em, options, if (linker) |l| &l.rename_table else null);
                 break;
@@ -2621,6 +2619,14 @@ pub fn appendGuardedModuleCall(
     try output.append(allocator, '(');
     try output.appendSlice(allocator, call_name);
     try output.appendSlice(allocator, ");\n");
+}
+
+/// What stands in front of the call of a CommonJS entry, so that the file has its value.
+pub fn cjsEntryExport(options: *const EmitOptions) []const u8 {
+    if (options.format == .esm) return "export default ";
+    // The complete value of a CommonJS module is its default export.
+    if (options.output_exports == .named) return "Object.defineProperty(exports, \"__esModule\", {value: true});\nexports.default = ";
+    return "module.exports = ";
 }
 
 /// run-before-main 모듈의 호출 코드를 output에 추가한다.

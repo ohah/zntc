@@ -219,6 +219,8 @@ test "dynamic provider literal eval allocator avoids observed identifiers" {
         const a = arena.allocator();
         var scanner = try @import("../../../../lexer/scanner.zig").Scanner.init(a, result.output);
         var parser = @import("../../../../parser/parser.zig").Parser.init(a, &scanner);
+        parser.is_module = true;
+        scanner.is_module = true;
         const root = try parser.parse();
         try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
         var statements = parser.ast.iterateExtraList(parser.ast.getNode(root).data.list);

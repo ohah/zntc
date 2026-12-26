@@ -3243,6 +3243,13 @@ fn emitChunksWithoutFacades(
                                 if (read.found_existing) return error.InvalidLexicalInitializationRegistry;
                                 read.value_ptr.* = expression;
                             }
+                            if (publicCjsEntry(graph, dep_chunk, options)) |entry| if (entry == publication.binding.owner.index and options.output_exports != .named) {
+                                // Loading the chunk runs the module, so that waits for the call. Its exports are the
+                                // value itself in the end; a file in a circle finds the function there before.
+                                try chunk_output.print(allocator, "var {s}=function(){{var m={s}(\"{s}\");return m&&m.{s}?m.{s}():m}};\n", .{ name, load, bind_arg, name, name });
+                                wrapper_import_emitted = true;
+                                continue;
+                            };
                             // Resolve functions at call time. Copying a partially
                             // evaluated CJS namespace would freeze undefined.
                             if (!required and publication.binding.role == .cjs_require) {
@@ -4680,6 +4687,8 @@ fn emitChunksWithoutFacades(
                     // await = SyntaxError. TLA+reg_split entry 는 이 PR 이전에도 미실행이었으므로
                     // 여기서 제외(회귀 없음 — 무효 JS 생성 방지). 비-TLA wrapped entry 만 호출.
                     const tla_entry = isTlaEsmModule(em);
+                    if (publicCjsEntry(graph, chunk, options) == em.index)
+                        try chunk_output.appendSlice(allocator, parent.cjsEntryExport(options));
                     if (em.wrap_kind.isWrapped() and !tla_entry)
                         try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
@@ -4759,6 +4768,8 @@ fn emitChunksWithoutFacades(
                 if (em.wrap_kind.isWrapped() and !tla_cjs) {
                     // 단일번들과 동일하게 `appendGuardedModuleCall` — entry_error_guard(RN/Metro)
                     // 활성 시 `__zntc_guarded(require_X)` 로 wrap, 아니면 appendModuleCall 과 동등.
+                    if (publicCjsEntry(graph, chunk, options) == em.index)
+                        try chunk_output.appendSlice(allocator, parent.cjsEntryExport(options));
                     try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
             }
@@ -5675,6 +5686,18 @@ fn rewriteDynamicImports(
     }
 
     return result;
+}
+
+/// The CommonJS module whose value a user entry chunk hands out. A guarded call has no value.
+fn publicCjsEntry(graph: *const ModuleGraph, chunk: *const Chunk, options: *const EmitOptions) ?ModuleIndex {
+    const info = switch (chunk.kind) {
+        .entry_point => |info| info,
+        .common, .manual => return null,
+    };
+    if (info.is_dynamic or options.preserve_modules or options.dev_mode or options.output_exports == .none) return null;
+    const module = graph.getModule(info.module) orelse return null;
+    if (module.wrap_kind != .cjs or module.shouldGuard(options.entry_error_guard)) return null;
+    return module.index;
 }
 
 /// Runs a wrapped entry in its own chunk, in the guard if there is one.

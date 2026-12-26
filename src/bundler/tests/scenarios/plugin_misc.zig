@@ -1417,7 +1417,7 @@ test "ESM live binding: function hoisted outside __esm references canonical var"
     const entry = try absPath(&tmp, "entry.js");
     defer std.testing.allocator.free(entry);
 
-    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry} };
+    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .format = .iife };
     var cache = Bundler.initResolveCacheFromOptions(std.testing.allocator, options);
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);

@@ -2628,6 +2628,7 @@ test "ESM re-export: local import alias getter uses source value in RN ESM wrap"
     var b = Bundler.init(std.testing.allocator, .{
         .entry_points = &.{entry},
         .platform = .react_native,
+        .format = .iife,
     });
     defer b.deinit();
     const result = try b.bundle(std.testing.io);

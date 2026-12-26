@@ -630,6 +630,16 @@ fn emitOptionPathHelpers(
     }
 }
 
+/// Whether the chunk gets the function of a CommonJS module from another chunk and reads its value itself.
+fn takesCommonJs(graph: *const ModuleGraph, chunk: *const Chunk) bool {
+    var imports = chunk.wrappers.imports.valueIterator();
+    while (imports.next()) |list| for (list.items) |id| {
+        const owner = graph.getModule(id.module) orelse continue;
+        if (owner.wrap_kind == .cjs) return true;
+    };
+    return false;
+}
+
 /// 청크별 런타임 헬퍼 주입.
 /// emitChunks에서 사용.
 pub fn emitChunkRuntimeHelpers(
@@ -747,7 +757,7 @@ pub fn emitChunkRuntimeHelpers(
             try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, helper_names, internal_names);
             interop_emitted.* = true;
         }
-    } else if ((options.preserve_modules or reads_external_default) and needs_to_esm_runtime and graph.interop_ast_provider == null) {
+    } else if ((options.preserve_modules or reads_external_default or takesCommonJs(graph, chunk)) and needs_to_esm_runtime and graph.interop_ast_provider == null) {
         // (#4524) preserve-modules 의 소비자 청크는 CJS 도 ESM-wrap 도 없는 **순수 ESM 파일**
         // 인데, 다른 파일의 CJS 를 동적 import 하면 자기가 `__toESM(m.default)` 로 namespace 를
         // 합성한다 — 위 게이트만으론 그 청크를 통째로 건너뛰어 `__toESM is not defined` 다.

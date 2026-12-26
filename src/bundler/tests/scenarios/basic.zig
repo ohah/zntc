@@ -2864,6 +2864,7 @@ test "Re-export resolves to canonical local (not global-identifier reserved, #13
     const globals = [_][]const u8{"URLSearchParams"};
     const options: @import("../../composition.zig").BundleOptions = .{
         .entry_points = &.{entry},
+        .format = .iife,
         .platform = .react_native,
         .global_identifiers = &globals,
     };
