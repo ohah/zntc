@@ -126,7 +126,7 @@ describe('RN ES5: ExampleApp 번들 테스트', () => {
     expect(run.exitCode).toBe(0);
   });
 
-  test('bundle --target=es5: React Native decides', { timeout: 120_000 }, async () => {
+  test('bundle --target=es5', { timeout: 120_000 }, async () => {
     const bundle = Bun.spawnSync([
       ZNTC_BIN,
       '--bundle',
@@ -140,12 +140,15 @@ describe('RN ES5: ExampleApp 번들 테스트', () => {
     ]);
     expect(bundle.exitCode).toBe(0);
     expect(bundle.stderr.toString()).not.toContain('panic');
-    expect(bundle.stderr.toString()).toContain('--target ignored when --platform=react-native');
 
     const output = await Bun.file(resolve(EXAMPLE_APP, 'out-es5.js')).text();
-    // Hermes 0.83 까지 거부하는 문법은 남지 않는다. 화살표 함수와 generator 는 그대로 둔다(D113).
-    expect(output).not.toMatch(/(?<!_)async function/);
-    expect(output).toContain('function*');
+    // generator 구문이 남아있으면 안 됨
+    expect(output).not.toContain('function*');
+    expect(output).not.toMatch(/\bfunction\s*\*/);
+    // yield 키워드 체크: 문자열 리터럴 내 "yield" 오탐 방지를 위해
+    // 세미콜론/줄바꿈/공백 뒤에 오는 실제 yield 키워드만 감지
+    expect(output).not.toMatch(/(?:^|[;,=({\n])\s*yield[\s;]/m);
+    // ES5 출력 크기 (100KB+)
     expect(output.length).toBeGreaterThan(100_000);
   });
 

@@ -754,7 +754,11 @@ test "Bundler: RN minified require(JSON) rewrites CJS module param" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "$c((exports,module)=>{module.exports={") != null);
+    // #4630: RN preset 은 `unsupported.arrow` 를 켜므로(Hermes 안전망, #1299) 래퍼도
+    // arrow 가 아닌 function expression 으로 나온다. 이 테스트의 관심사는 **파라미터
+    // 이름**(`exports, module` 유지)이므로 그 부분만 계속 본다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "$c(function(exports,module){module.exports={") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "$c(function(e){module.exports") == null);
 }
 
 test "Bundler: RN minified CJS wrapper keeps Node parameter names" {
@@ -793,7 +797,9 @@ test "Bundler: RN minified CJS wrapper keeps Node parameter names" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "=>{Object.defineProperty(exports") != null);
+    // #4630: arrow 미지원 선언 시 function expression (위 테스트 주석 참고).
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "$c(function(exports,module){Object.defineProperty(exports") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "$c((e)=>{Object.defineProperty(e") == null);
 }
 
 test "Bundler: RN minified keeps computed global assignment side effect" {
@@ -2902,7 +2908,7 @@ test "Re-export resolves to canonical local (not global-identifier reserved, #13
         const key = (try parser.ast.staticKeyName(allocator, node.data.binary.left)) orelse continue;
         if (!std.mem.eql(u8, key, "URLSearchParams")) continue;
         const value = parser.ast.getNode(node.data.binary.right);
-        try std.testing.expectEqual(@TypeOf(value.tag).arrow_function_expression, value.tag);
+        try std.testing.expectEqual(@TypeOf(value.tag).function_expression, value.tag);
         const references = try @import("../../../semantic/reference_walk.zig").collectIdentifierReferences(allocator, &parser.ast, node.data.binary.right);
         var canonical_reads: usize = 0;
         var namespace_reads: usize = 0;
@@ -3125,9 +3131,7 @@ test "Bundler: #1756 generator downlevel + minify genFn rename" {
     var b = Bundler.init(std.testing.allocator, .{
         .entry_points = &.{entry},
         .format = .esm,
-        .platform = .react_native,
-        // __generator 활성
-        .rn_version_matrix = @import("../../../transformer/compat.zig").fromHermesPreset().merge(.{ .arrow = true, .generator = true }),
+        .platform = .react_native, // ES5 downlevel → __generator 활성
         .minify_whitespace = true,
         .minify_identifiers = true,
         .minify_syntax = true,
@@ -3168,7 +3172,6 @@ test "Bundler: #1757 mangler outer fn / inner var shadowing" {
         .entry_points = &.{entry},
         .format = .esm,
         .platform = .react_native,
-        .rn_version_matrix = @import("../../../transformer/compat.zig").fromHermesPreset().merge(.{ .arrow = true, .generator = true }),
         .minify_whitespace = true,
         .minify_identifiers = true,
         .minify_syntax = true,

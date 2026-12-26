@@ -1631,9 +1631,9 @@ test "ESM live binding: RN platform forces __esm wrapping with live binding" {
 
     try std.testing.expect(!result.hasErrors());
     // __esm 래핑이 존재
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(() => {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(function() {") != null);
     // function이 __esm 밖에 호이스팅
-    const esm_pos = std.mem.indexOf(u8, result.output, "__esm(() => {") orelse unreachable;
+    const esm_pos = std.mem.indexOf(u8, result.output, "__esm(function() {") orelse unreachable;
     const fn_pos = std.mem.indexOf(u8, result.output, "function format(") orelse unreachable;
     try std.testing.expect(fn_pos < esm_pos);
     // helper.js의 init에 __toCommonJS 스냅샷 없음
@@ -3149,7 +3149,9 @@ test "RN preset: for-of loop closure preserves method this" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "_loop.call(this") != null);
 }
 
-test "React Native lowers let and const, which no Hermes runs as specified" {
+test "RN preset: #1299 let/const → var 다운레벨 (Hermes block scoping)" {
+    // `for (let q = 0, ...)` 같은 패턴이 object literal 평가를 깨뜨려 후속 prop 누락.
+    // arrow → function 변환만으로 회피되지 않음. Rolldown도 block-scoping 변환.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.js",
@@ -3181,14 +3183,16 @@ test "React Native lowers let and const, which no Hermes runs as specified" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "for (var") != null);
 }
 
-test "React Native keeps arrow functions and generators" {
+test "RN preset: #1299 arrow → function 다운레벨 (Hermes object literal arrow ternary 버그 회피)" {
+    // 이슈 #1299: 큰 arrow function ternary가 object property value 위치에 있을 때
+    // Hermes 런타임이 후속 prop을 누락. Rolldown + @react-native/babel-preset도 사용자 arrow를 사실상 모두
+    // function으로 변환하므로 동일 정책.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.js",
         \\const obj = {
         \\  flushQueue: (true ? () => { return 1; } : () => { return 2; }),
         \\  createNode(tag) { return tag; },
-        \\  *each() { yield 1; },
         \\};
         \\console.log(Object.keys(obj));
     );
@@ -3204,9 +3208,8 @@ test "React Native keeps arrow functions and generators" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    const object = result.output[std.mem.indexOf(u8, result.output, "flushQueue").?..];
-    try std.testing.expect(std.mem.indexOf(u8, object, "() => {").? < std.mem.indexOf(u8, object, "createNode").?);
-    try std.testing.expect(std.mem.indexOf(u8, object, "*each()") != null);
+    // arrow 구문 (` => `)이 출력에 없어야 함 (모두 function으로 변환)
+    try std.testing.expect(std.mem.indexOf(u8, result.output, " => ") == null);
 }
 
 test "RN preset: async/await도 ES5 매트릭스로 다운레벨 (보수적 정책)" {
@@ -3268,7 +3271,7 @@ test "RN preset: --rn-version 0.84 는 class/async/optional-chaining 네이티�
     try std.testing.expect(std.mem.indexOf(u8, result.output, "??") != null);
 }
 
-test "RN preset: --rn-version 0.84 는 문서 미기재 기능과 let 을 다운레벨 (정밀 매트릭스)" {
+test "RN preset: --rn-version 0.84 는 문서 미기재 다운레벨 + #1299 안전망 (정밀 매트릭스)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.js",
@@ -3293,7 +3296,9 @@ test "RN preset: --rn-version 0.84 는 문서 미기재 기능과 let 을 다운
     // 유저 코드 기준 검증 (런타임 헬퍼 스타일은 configurable_exports 소관, 본 기능과 무관).
     // logical assignment (ES2021) — 문서 미기재 → 다운레벨 (||= 사라짐)
     try std.testing.expect(std.mem.indexOf(u8, result.output, "||=") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "fn = () => ") != null);
+    // #1299 안전망: 유저 arrow → function (문서엔 지원이지만 Hermes 런타임 버그로 강제 다운레벨)
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "fn = function") != null);
+    // #1299 안전망: 유저 for-let → for-var
     try std.testing.expect(std.mem.indexOf(u8, result.output, "for (let") == null);
 }
 
@@ -3726,7 +3731,7 @@ test "entry_error_guard #5d: scope-hoisted named import from ESM wrap keeps live
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(() => {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(function() {") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "IS_TEST_ENV = isTestEnv()") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "isTestEnv$") == null);
 }

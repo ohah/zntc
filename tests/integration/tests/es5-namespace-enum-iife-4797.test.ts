@@ -28,6 +28,7 @@ describe('ES5 namespace and enum IIFEs use function expressions (#4797)', () => 
     ['--bundle'],
     ['--bundle', '--minify'],
     ['--bundle', '--format=iife'],
+    ['--bundle', '--platform=react-native'],
   ]) {
     test(args.join(' ') || 'transpile', async () => {
       const created = await createFixture(files);

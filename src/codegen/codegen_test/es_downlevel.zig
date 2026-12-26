@@ -1848,7 +1848,7 @@ test "Hermes: async object method lowers even when object extensions are support
     try std.testing.expect(std.mem.indexOf(u8, r.output, "pull:function") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__async") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "async pull") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "yield iterator.next") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "yield iterator.next") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "cancel(reason)") != null);
 }
 
@@ -1856,7 +1856,7 @@ test "Hermes: async arrow expression body extracts nested await" {
     var r = try e2eFull(
         std.testing.allocator,
         "const encodeText=async (str)=>new Uint8Array(await new Request(str).arrayBuffer());",
-        .{ .unsupported = TransformOptions.compat.fromHermesPreset().merge(.{ .generator = true }) },
+        .{ .unsupported = TransformOptions.compat.fromHermesPreset() },
         .{ .minify_whitespace = true },
         ".js",
     );

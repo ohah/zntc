@@ -4430,15 +4430,6 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const node = self.ast.getNode(index);
                 const scope = self.outputOwnedScope(index) orelse work.scope;
                 switch (node.tag) {
-                    // Reads in a moved loop body, and helpers, get their final scope later, but their statements are
-                    // counted in that scope before. One that cannot move yet is placed with its declaration.
-                    .identifier_reference, .assignment_target_identifier => if (!self.options.unsupported.generator or
-                        self.tracked_runtime_helper_ref_index.contains(@backingInt(index)))
-                    {
-                        const row = editor.referenceForNode(index) catch @panic("reference is ambiguous") orelse continue;
-                        if (row.scope_id != scope) editor.relocateReference(index, scope, row.symbol_id, row.stmt_idx, row.scope_stmt_idx) catch |err|
-                            if (err == error.OutOfMemory) return error.OutOfMemory;
-                    },
                     .program => {
                         if (scope != self.programScope()) @panic("Annex B program storage changed owner");
                         try owners.put(self.allocator, @backingInt(scope), index);

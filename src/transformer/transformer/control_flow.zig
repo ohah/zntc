@@ -41,42 +41,6 @@ fn visitSuspendingLoopBody(self: *Transformer, body: NodeIndex, capture_source_v
     return self.visitNode(body);
 }
 
-/// What a loop body needs that becomes a function of its own.
-const BodySuspension = struct {
-    awaits: bool = false,
-    /// The body becomes a generator, and the loop runs it with `yield*`. An async generator is lowered
-    /// wherever `let` is, and its `await` is a `yield` by then.
-    yields: bool = false,
-
-    fn of(self: *Transformer, body: NodeIndex, head_names: usize) BodySuspension {
-        // 헤더 let 은 리네임될 수 있어 방문 안 한 본문과 이름이 어긋난다 (#4722 → #4746).
-        if ((head_names == 0 or self.semantic_edit_enabled) and bodyHasYield(self, body)) return .{ .yields = true };
-        return .{ .awaits = es2015_block_scoping.ES2015BlockScoping(Transformer).hasAwaitExpression(self, body) };
-    }
-
-    /// Where the function stands: in front of the loop, outside of the scope that the loop itself may have.
-    fn parentScope(s: BodySuspension, self: *Transformer, loop: NodeIndex) ScopeId {
-        if (!s.yields) return .none;
-        return if (self.outputOwnedScope(loop) == self.current_scope) self.outputScopeParent(self.current_scope) else self.current_scope;
-    }
-
-    fn visit(s: BodySuspension, self: *Transformer, body: NodeIndex) Error!NodeIndex {
-        // 이 본문은 `_loop` 클로저로 추출된다 — 안쪽에서 바깥 라벨은 경계 너머다 (#4722).
-        try self.label_scope.append(self.allocator, null);
-        defer _ = self.label_scope.pop();
-        if (s.yields) {
-            // A generator that is lowered later visits the body once, then.
-            if (self.options.unsupported.generator) return body;
-            // Visit in the actual source frame before the implementation
-            // generator creates its own arguments environment.
-            return visitSuspendingLoopBody(self, body, true);
-        }
-        self.pending_loop_extraction_depth += 1;
-        defer self.pending_loop_extraction_depth -= 1;
-        return visitSuspendingLoopBody(self, body, s.awaits);
-    }
-};
-
 pub const LoopCapture = struct {
     names: std.ArrayList([]const u8) = .empty,
     var_names: std.ArrayList([]const u8) = .empty,
@@ -325,15 +289,23 @@ pub fn visitWhileLoop(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
     if (!capture.body_captured) return visitBinaryStatementBody(self, idx);
 
     const BlockScoping = es2015_block_scoping.ES2015BlockScoping(Transformer);
-    const suspension: BodySuspension = .of(self, orig_body, 0);
+    const is_async = BlockScoping.hasAwaitExpression(self, orig_body);
     const preserve_this = BlockScoping.hasLexicalThisReference(self, orig_body);
     var flow = BlockScoping.FlowResult{};
     defer flow.labels.deinit(self.allocator);
     BlockScoping.analyzeControlFlow(self, orig_body, &flow, 0, 0);
 
     const new_test = try self.visitNode(node.data.binary.left);
+    // 이 본문은 `_loop` 클로저로 추출된다 — 안쪽에서 바깥 라벨은 경계 너머다 (#4722).
+    try self.label_scope.append(self.allocator, null);
     const body_temp_start = self.temp_var_counter;
-    const raw_body = try suspension.visit(self, orig_body);
+    self.pending_loop_extraction_depth += 1;
+    const raw_body = visitSuspendingLoopBody(self, orig_body, is_async) catch |err| {
+        self.pending_loop_extraction_depth -= 1;
+        return err;
+    };
+    self.pending_loop_extraction_depth -= 1;
+    _ = self.label_scope.pop();
     const new_body = try ensureStatementBody(self, orig_body, raw_body, node.span);
 
     const result = try BlockScoping.buildLoopClosureWithFlow(
@@ -344,16 +316,16 @@ pub fn visitWhileLoop(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         &flow,
         null,
         node.span,
-        suspension.awaits,
+        is_async,
         preserve_this,
-        suspension.yields,
-        if (suspension.yields) null else body_temp_start,
+        false,
+        body_temp_start,
         capture.var_names.items,
         &.{},
         capture.var_bindings.items,
         self.current_scope,
-        suspension.parentScope(self, idx),
-        suspension.awaits,
+        .none,
+        is_async,
     );
     const loop_node = try self.ast.addNode(.{
         .tag = node.tag,
@@ -393,7 +365,7 @@ pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error
             // body 에 await 가 있으면 _loop 도 async 여야 (호출부도 await wrap).
             // for-await-of 자체는 enclosing async function 보장이지만 body 에 await
             // 가 없으면 sync _loop 으로 충분.
-            const suspension: BodySuspension = if (has_capture) .of(self, orig_body_idx, lexical_names.items.len) else .{};
+            const is_async = if (has_capture) BlockScoping.hasAwaitExpression(self, orig_body_idx) else false;
             const preserve_this = if (has_capture) BlockScoping.hasLexicalThisReference(self, orig_body_idx) else false;
 
             var flow = BlockScoping.FlowResult{};
@@ -408,8 +380,16 @@ pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error
             self.in_for_in_of_header = true;
             const new_a = try self.visitNode(node.data.ternary.a);
             self.in_for_in_of_header = saved;
+            // 이 본문은 `_loop` 클로저로 추출된다 — 안쪽에서 바깥 라벨은 경계 너머다 (#4722).
+            if (has_capture) try self.label_scope.append(self.allocator, null);
             const body_temp_start = self.temp_var_counter;
-            const raw_c = if (has_capture) try suspension.visit(self, orig_body_idx) else try self.visitNode(orig_body_idx);
+            if (has_capture) self.pending_loop_extraction_depth += 1;
+            const raw_c = visitSuspendingLoopBody(self, orig_body_idx, is_async) catch |err| {
+                if (has_capture) self.pending_loop_extraction_depth -= 1;
+                return err;
+            };
+            if (has_capture) self.pending_loop_extraction_depth -= 1;
+            if (has_capture) _ = self.label_scope.pop();
             const new_c = try ensureStatementBody(self, orig_body_idx, raw_c, node.span);
 
             if (has_capture) {
@@ -425,16 +405,16 @@ pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error
                     &flow,
                     null,
                     node.span,
-                    suspension.awaits,
+                    is_async,
                     preserve_this,
-                    suspension.yields,
-                    if (suspension.yields) null else body_temp_start,
+                    false,
+                    body_temp_start,
                     capture.var_names.items,
                     lexical_bindings.items,
                     capture.var_bindings.items,
                     self.current_scope,
-                    suspension.parentScope(self, idx),
-                    suspension.awaits,
+                    .none,
+                    is_async,
                 );
                 try splitCapturedLoopHeaderSymbols(
                     self,
@@ -709,7 +689,7 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
             // 원본 body에서 캡처/제어흐름 분석 (new AST에서는 extra 레이아웃이 변경됨)
             const orig_body_idx = self.readNodeIdx(e, 3);
             const has_capture = capture.retained_key_cells or BlockScoping.hasCapturedClosure(self, orig_body_idx, capture.names.items);
-            const suspension: BodySuspension = if (has_capture) .of(self, orig_body_idx, lexical_names.items.len) else .{};
+            const is_async = if (has_capture) BlockScoping.hasAwaitExpression(self, orig_body_idx) else false;
             const preserve_this = if (has_capture) BlockScoping.hasLexicalThisReference(self, orig_body_idx) else false;
 
             // 제어 흐름 분석도 원본에서 수행
@@ -722,8 +702,30 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
             const new_init: NodeIndex = if (has_ready_initializer) .none else try @import("../lexical_tdz.zig").headerDeclaration(self, init_idx, try self.visitNode(init_idx));
             const new_test = try self.visitNode(self.readNodeIdx(e, 1));
             const new_update = try self.visitNode(self.readNodeIdx(e, 2));
+            // 본문에 `yield` 가 있으면(= 나중에 상태 기계로 접힐 generator 안, 예: 일반 방문되는
+            // for-await 본문) 평범한 함수로 뽑을 수 없다 — generator 로 뽑고 `yield* _loop()` 로
+            // 위임하며, 본문은 방문하지 않고 원본 그대로 둔다(그 generator 가 나중에 한 번 방문).
+            // 헤더 let 은 리네임될 수 있어 방문 안 한 본문과 이름이 어긋나므로 헤더 선언이 없는
+            // 루프(for-of 풀이 결과)에만 쓴다 (#4722 → #4746).
+            const yield_closure = has_capture and (lexical_names.items.len == 0 or self.semantic_edit_enabled) and bodyHasYield(self, orig_body_idx);
+            // 이 본문은 `_loop` 클로저로 추출된다 — 안쪽에서 바깥 라벨은 경계 너머다 (#4722).
+            if (has_capture) try self.label_scope.append(self.allocator, null);
             const body_temp_start = self.temp_var_counter;
-            const raw_body = if (has_capture) try suspension.visit(self, orig_body_idx) else try self.visitNode(orig_body_idx);
+            if (has_capture and !yield_closure) self.pending_loop_extraction_depth += 1;
+            const raw_body = if (yield_closure) native_generator_body: {
+                if (self.options.unsupported.generator) break :native_generator_body orig_body_idx;
+                // Visit in the actual source frame before the implementation
+                // generator creates its own arguments environment.
+                const saved_extracted = self.in_extracted_fn_body;
+                self.in_extracted_fn_body = true;
+                defer self.in_extracted_fn_body = saved_extracted;
+                break :native_generator_body try self.visitNode(orig_body_idx);
+            } else visitSuspendingLoopBody(self, orig_body_idx, is_async) catch |err| {
+                if (has_capture) self.pending_loop_extraction_depth -= 1;
+                return err;
+            };
+            if (has_capture and !yield_closure) self.pending_loop_extraction_depth -= 1;
+            if (has_capture) _ = self.label_scope.pop();
             const new_body = try ensureStatementBody(self, orig_body_idx, raw_body, node.span);
 
             if (has_capture) {
@@ -739,16 +741,16 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
                     &flow,
                     null,
                     node.span,
-                    suspension.awaits,
+                    if (yield_closure) false else is_async,
                     preserve_this,
-                    suspension.yields,
-                    if (suspension.yields) null else body_temp_start,
+                    yield_closure,
+                    if (yield_closure) null else body_temp_start,
                     capture.var_names.items,
                     lexical_bindings.items,
                     capture.var_bindings.items,
                     self.current_scope,
-                    suspension.parentScope(self, idx),
-                    suspension.awaits,
+                    if (yield_closure) self.outputScopeParent(self.current_scope) else .none,
+                    is_async and !yield_closure,
                 );
 
                 var header_roots: std.ArrayList(NodeIndex) = .empty;

@@ -10,7 +10,7 @@ const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
 const compat_mod = @import("../../../transformer/compat.zig");
 
-fn expectPublicCallableGetter(source: []const u8, public_key: []const u8) !void {
+fn expectPublicCallableGetter(source: []const u8, public_key: []const u8, function_only: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -27,7 +27,11 @@ fn expectPublicCallableGetter(source: []const u8, public_key: []const u8) !void 
         const key = (try parser.ast.staticKeyName(a, node.data.binary.left)) orelse continue;
         if (!std.mem.eql(u8, key, public_key)) continue;
         const value = parser.ast.getNode(node.data.binary.right);
-        try std.testing.expect(value.tag == .function_expression or value.tag == .arrow_function_expression);
+        if (function_only) {
+            try std.testing.expectEqual(@TypeOf(value.tag).function_expression, value.tag);
+        } else {
+            try std.testing.expect(value.tag == .function_expression or value.tag == .arrow_function_expression);
+        }
         getters += 1;
     }
     try std.testing.expect(getters != 0);
@@ -291,7 +295,8 @@ test "Default: mixed default + named imports re-exported from single source (#13
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"DEFVAL\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "\"NAMEDVAL\"") != null);
-    try expectPublicCallableGetter(result.output, "named");
+    // #4630: arrow 미지원 선언 시 getter 가 function expression.
+    try expectPublicCallableGetter(result.output, "named", true);
     try expectDefaultRuntimeOutput(result.output, "DEFVAL NAMEDVAL NAMEDVAL\n");
 }
 
@@ -951,7 +956,7 @@ test "Default: export default from namespace import assigns ns var" {
         namespaces += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), namespaces);
-    try expectPublicCallableGetter(result.output, "default");
+    try expectPublicCallableGetter(result.output, "default", false);
     try expectDefaultRuntimeOutput(result.output, "barvalue barvalue\n");
 }
 

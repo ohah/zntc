@@ -990,19 +990,6 @@
 - **크기** (`import()` 를 한 파일로, minify, 전 → 후 / 비교용 esbuild 0.28): `date-fns` 126,018 → 82,364 / 82,186, `lodash-es` 181,318 → 119,847 / 118,843, `rxjs` 101,395 → 77,571 / 73,523, `d3` 407,287 → 334,849 / 299,942. 앞 단계(읽지 않는 exports 객체를 빼는 변경)의 몫이 함께 들어 있다.
 - **지키는 테스트**: `tests/integration/tests/plain-modules.test.ts`, `import-order-in-wrappers.test.ts`.
 
-### D113: React Native 에서 화살표 함수와 generator 는 그대로 두고 `let` · `const` 는 언제나 낮춘다 (2026-12-26)
-- **결정**: `platform: 'react-native'` 는 `rnVersion` 과 상관없이 화살표 함수와 generator 를 다운레벨하지 않는다. `let` · `const` 는 모든 버전에서 `var` 로 바꾼다. 규칙은 `fromHermesPreset` 과 `RN_DOC_SUPPORTED`(`src/transformer/compat.zig`)에 있다.
-- **방법**: 작은 프로그램 60개를 React Native 0.72 · 0.74 · 0.76 · 0.77 · 0.78 · 0.79 · 0.83 · 0.84 · 0.85 · 0.89 에 들어 있는 Hermes 에서 그대로 실행하고 결과를 Node 와 비교했다(2026-12-26).
-
-  | 문법 | 결과 |
-  | --- | --- |
-  | 화살표 함수 · generator | 열 버전 모두 Node 와 같다. 낮춘 코드는 다르다: 화살표 함수에 `new` 가 되고, generator 가 `[object Object]` 다 |
-  | `let` · `const` | 열 버전 모두 다르다. 반복문 안의 클로저가 마지막 값만 보고, 선언 전에 읽어도 `ReferenceError` 가 없다. 0.83 까지는 안쪽 블록의 같은 이름이 바깥 변수를 덮어쓰고 `const` 에 다시 넣을 수 있다 |
-  | `class` · `async` 함수 | 0.83 까지는 `hermesc` 가 거부한다. 0.84 부터는 Node 와 같다. 다만 선언 전에 읽은 클래스가 `ReferenceError` 대신 `undefined` 다 |
-- **이전 결정 (#1299)**: Hermes 가 "객체 안의 화살표 함수 뒤에 오는 속성을 빠뜨린다"고 보고 화살표 함수를 모두 낮췄다. 그때 문제가 된 객체(React Native 의 `NativeAnimatedHelper.js` 의 `API`)를 화살표 함수 그대로 열 버전에서 실행해 보면 메서드 24개가 모두 있다. 원인은 화살표 함수가 아니었다.
-- **크기** (RN 예제 앱, minify): 두 문법을 그대로 두면 JavaScript 가 36,580바이트(1.7%) 작다. 바이트코드는 0.79 · 0.83 에서 8,340바이트, 0.84 · 0.89 에서 1,300바이트 작다.
-- **지키는 테스트**: `tests/integration/tests/react-native-syntax.test.ts`. **`let` · `const` 를 그대로 두려면** 새 엔진이 위의 표를 통과해야 한다.
-
 ### D114: 이름이 지나가는 파일은 선언이 아닌 문장을 실행한다 (2026-12-26)
 - **결정**: `"sideEffects": false` 인 파일에서 남의 이름만 가져다 쓰면 그 파일은 필요 없다. 다만 이름이 지나온 파일마다, 선언이 아니면서 해로울 수 있는(D109) 문장은 실행한다. 그 문장이 읽는 것과 그 파일이 import 하는 것도 함께 실행한다. 판정은 `src/bundler/domain/tree_shaking/passed_files.zig` 한 곳이다.
 - **선언은 이유가 아니다**: `export const { parse } = syntax`, `const own = make()`, 클래스와 함수. 값을 쓰는 곳이 있으면 그때 남는다.
