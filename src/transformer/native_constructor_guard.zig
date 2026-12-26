@@ -23,7 +23,7 @@ fn block(self: anytype, statements: []const ast.NodeIndex, span: Span) !ast.Node
     return self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(statements) } });
 }
 
-fn reference(self: anytype, identity: helpers.TempIdentityCapture, scope: ScopeId, write: bool, span: Span) !ast.NodeIndex {
+pub fn reference(self: anytype, identity: helpers.TempIdentityCapture, scope: ScopeId, write: bool, span: Span) !ast.NodeIndex {
     if (!self.semantic_edit_enabled or identity.symbol_id == null or identity.owner_scope.isNone() or scope.isNone())
         @panic("native constructor guard reference lacks its exact producer identity");
     var use = identity;
@@ -34,7 +34,7 @@ fn reference(self: anytype, identity: helpers.TempIdentityCapture, scope: ScopeI
     return node;
 }
 
-fn binding(self: anytype, name: []const u8, scope: ScopeId, kind: @import("../semantic/symbol.zig").SymbolKind, span: Span) !struct { node: ast.NodeIndex, identity: helpers.TempIdentityCapture } {
+pub fn binding(self: anytype, name: []const u8, scope: ScopeId, kind: @import("../semantic/symbol.zig").SymbolKind, span: Span) !struct { node: ast.NodeIndex, identity: helpers.TempIdentityCapture } {
     var counter: u32 = 0;
     const selected = try self.buildUniqueNameAvoidingDynamicEval(name, &counter, scope);
     const node = try helpers.makeExactSyntheticBinding(self, selected);

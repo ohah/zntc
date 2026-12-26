@@ -904,6 +904,12 @@ fn assembleSuperSites(self: *Transformer, body: NodeIndex, statements: []const N
         try all.appendSlice(self.allocator, statements);
         return self.ast.addNode(.{ .tag = block.tag, .span = block.span, .data = .{ .list = try self.ast.addNodeList(all.items) } });
     }
+    // An arrow keeps the `this` of a native constructor, so it takes both.
+    if (sites.len > 1 and self.semantic_edit_enabled and (self.options.unsupported.class or !self.options.unsupported.arrow)) {
+        const shared = try shareInitializers(self, body, statements);
+        for (sites) |site| try completeSuperSite(self, site, &.{}, shared.identity);
+        return self.prependStatementsToBody(body, &.{shared.declaration});
+    }
     var clones: std.ArrayList(@import("../../semantic/runtime_subtree_clone.zig").Result) = .empty;
     defer {
         for (clones.items) |*copy| copy.deinit(self.allocator);
@@ -916,23 +922,57 @@ fn assembleSuperSites(self: *Transformer, body: NodeIndex, statements: []const N
         errdefer copy.deinit(self.allocator);
         try clones.append(self.allocator, copy);
     }
-    for (sites, 0..) |site, index| {
-        if (site.constructor_scope != self.current_scope) @panic("native super initializer lost its constructor owner");
-        const instance = if (index == 0) statements else clones.items[index - 1].roots;
-        const original = self.ast.getNode(site.node);
-        const operation = try self.ast.addNode(original);
-        if (!site.alias.isNone()) {
-            const owner = self.generated_super_call_assignments.get(@backingInt(site.node)).?;
-            _ = self.generated_super_call_assignments.remove(@backingInt(site.node));
-            try self.generated_super_call_assignments.put(self.allocator, @backingInt(operation), owner);
-        }
-        var expressions: std.ArrayList(NodeIndex) = .empty;
-        defer expressions.deinit(self.allocator);
-        try expressions.append(self.allocator, operation);
-        for (instance) |statement| {
-            try placeNativeInitializer(self, statement, self.current_scope, site.scope);
-            try expressions.append(self.allocator, self.ast.getNode(statement).data.unary.operand);
-        }
+    for (sites, 0..) |site, index| try completeSuperSite(self, site, if (index == 0) statements else clones.items[index - 1].roots, null);
+    return body;
+}
+
+const SharedInitializers = struct { declaration: NodeIndex, identity: es_helpers.TempIdentityCapture };
+
+/// More than one `super()` can run the initializers. They stand once, in a function that each of
+/// these calls: a copy would need scopes and names of its own for every function and class in them.
+fn shareInitializers(self: *Transformer, body: NodeIndex, statements: []const NodeIndex) Error!SharedInitializers {
+    const guard = @import("../native_constructor_guard.zig");
+    const span = self.ast.getNode(body).span;
+    const params = try self.ast.addFormalParameters(try self.ast.addNodeList(&.{}), span);
+    const block = try self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(statements) } });
+    const function = if (self.options.unsupported.class)
+        try self.ast.addNode(.{ .tag = .function_expression, .span = span, .data = .{
+            .extra = try self.ast.addExtras(&.{ @backingInt(NodeIndex.none), @backingInt(params), @backingInt(block), 0, @backingInt(NodeIndex.none) }),
+        } })
+    else
+        try self.ast.addNode(.{ .tag = .arrow_function_expression, .span = span, .data = .{
+            .extra = try self.ast.addExtras(&.{ @backingInt(params), @backingInt(block), 0 }),
+        } });
+    const scope = try self.addGeneratedFunctionScope(self.current_scope, function);
+    for (statements) |statement| try placeNativeInitializer(self, statement, self.current_scope, scope);
+    const name = try guard.binding(self, "_fields", self.current_scope, .variable_var, span);
+    const declarator = try es_helpers.makeDeclarator(self, name.node, function, span);
+    return .{ .declaration = try es_helpers.makeVarDeclaration(self, &.{declarator}, .@"var", span), .identity = name.identity };
+}
+
+/// Runs the initializers right behind the `super()` of `site`: `statements` themselves or a call of
+/// the function that has them.
+fn completeSuperSite(self: *Transformer, site: SuperSite, statements: []const NodeIndex, shared: ?es_helpers.TempIdentityCapture) Error!void {
+    if (site.constructor_scope != self.current_scope) @panic("native super initializer lost its constructor owner");
+    const original = self.ast.getNode(site.node);
+    const operation = try self.ast.addNode(original);
+    if (!site.alias.isNone()) {
+        const owner = self.generated_super_call_assignments.get(@backingInt(site.node)).?;
+        _ = self.generated_super_call_assignments.remove(@backingInt(site.node));
+        try self.generated_super_call_assignments.put(self.allocator, @backingInt(operation), owner);
+    }
+    var expressions: std.ArrayList(NodeIndex) = .empty;
+    defer expressions.deinit(self.allocator);
+    try expressions.append(self.allocator, operation);
+    if (shared) |function| {
+        const callee = try @import("../native_constructor_guard.zig").reference(self, function, site.scope, false, original.span);
+        try expressions.append(self.allocator, try es_helpers.makeCallExpr(self, callee, &.{}, original.span));
+    }
+    for (statements) |statement| {
+        try placeNativeInitializer(self, statement, self.current_scope, site.scope);
+        try expressions.append(self.allocator, self.ast.getNode(statement).data.unary.operand);
+    }
+    if (!site.value_unused) {
         const result = if (site.alias.isNone()) try self.ast.addNode(.{ .tag = .this_expression, .span = original.span, .data = .{ .none = 0 } }) else blk: {
             const id = self.getSymbolIdAt(site.alias) orelse @panic("native super producer alias lost its exact SID");
             const editor = &self.semantic_editor.?;
@@ -944,9 +984,8 @@ fn assembleSuperSites(self: *Transformer, body: NodeIndex, statements: []const N
             break :blk read;
         };
         try expressions.append(self.allocator, result);
-        self.ast.nodes.items[@backingInt(site.node)] = .{ .tag = .sequence_expression, .span = original.span, .data = .{ .list = try self.ast.addNodeList(expressions.items) } };
     }
-    return body;
+    self.ast.nodes.items[@backingInt(site.node)] = .{ .tag = .sequence_expression, .span = original.span, .data = .{ .list = try self.ast.addNodeList(expressions.items) } };
 }
 
 pub fn insertStatementsAfterSuper(self: *Transformer, body_idx: NodeIndex, stmts: []const NodeIndex) Error!NodeIndex {
