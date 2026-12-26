@@ -67,8 +67,8 @@ API 를 오염시키지 말 것).
 들어 있지 않다.
 
 ```bash
-node scripts/thread-sanitizer.mjs --filter "<이름>"    # 이름이 이 글자로 시작하는 테스트
-node scripts/thread-sanitizer.mjs                      # "workers that"으로 시작하는 테스트 모두. 하나에 몇 분씩 걸린다
+node scripts/thread-sanitizer.mjs --filter "<이름>"    # 이름에 이 글자가 들어 있는 테스트
+node scripts/thread-sanitizer.mjs                      # 이름에 "workers that"이 들어 있는 테스트 모두. 하나에 몇 분씩 걸린다
 ```
 
 같은 경쟁은 한 번만 보여 주고, 하나라도 있으면 종료 코드가 1이다. 구조체나 배열을 통째로 복사하는 쓰기도 보지만, 40바이트가 넘는
