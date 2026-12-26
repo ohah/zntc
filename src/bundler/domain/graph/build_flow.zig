@@ -247,6 +247,7 @@ fn materializeLazySeeds(self: *ModuleGraph, io: std.Io) !void {
             if (to_mod.state == .reserved and to_mod.ast == null and !to_mod.is_external) {
                 to_mod.is_lazy_seed = true;
                 to_mod.state = .ready;
+                to_mod.is_scanned = true;
             }
         }
         try self.linkDynamicImport(seed.from, dep_idx);
@@ -851,6 +852,7 @@ fn discoverPendingModulesSequential(self: *ModuleGraph, io: std.Io, start_index:
         }
         for (parse_start..parse_end) |i| {
             const m_ptr = self.modules.at(i);
+            m_ptr.is_scanned = true;
             if (m_ptr.state == .ready) continue;
             self.applySideEffectsFromPackageJson(io, m_ptr);
             m_ptr.state = .ready;
@@ -1532,6 +1534,7 @@ pub fn buildIncremental(
                 // graph-scope Symbol 은 더 이상 rename 포인터를 보유하지 않는다. cross-build
                 // stale 가 구조적으로 불가능해 별도 reset 이 필요 없다.
                 mod.state = .ready;
+                mod.is_scanned = true;
             } else try missed.append(self.allocator, .{ .index = ModuleIndex.fromUsize(i), .mtime = mtime });
         }
 
@@ -1545,6 +1548,7 @@ pub fn buildIncremental(
                 self.applySideEffectsFromPackageJson(io, m_ptr);
                 m_ptr.mtime = miss.mtime;
                 m_ptr.state = .ready;
+                m_ptr.is_scanned = true;
                 try reparsed_paths.append(self.allocator, m_ptr.path);
             }
         }
@@ -2212,6 +2216,7 @@ fn reparseChangedModulePreserveEdges(self: *ModuleGraph, io: std.Io, mod_idx: us
     const m2 = self.modules.at(mod_idx);
     self.applySideEffectsFromPackageJson(io, m2);
     m2.state = .ready;
+    m2.is_scanned = true;
 }
 
 /// 파일의 mtime 을 나노초로 반환. virtual module / embedded null byte / overlong

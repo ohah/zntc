@@ -1060,7 +1060,10 @@ pub const Module = struct {
     only_dynamically_reached: bool = false,
     /// 순환 참조 그룹 ID. 0 = 순환 없음 (D065)
     cycle_group: u32,
+    /// Belongs to the thread that parses the module. The main thread asks `is_scanned` instead.
     state: State,
+    /// Set by the main thread when the module is parsed and its imports may be read.
+    is_scanned: bool = false,
     /// 파일 mtime (나노초). graph.build / store 히트 경로에서 설정.
     /// 0 = 미확인 (가상 모듈, plugin 소스 등). compiled output cache key 구성에 사용.
     mtime: i128 = 0,

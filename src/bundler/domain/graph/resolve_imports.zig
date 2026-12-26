@@ -725,7 +725,7 @@ pub fn resolveDeferredRequestedImportsIfReady(self: *ModuleGraph, io: std.Io, id
     const mod_idx = idx.toUsize();
     if (mod_idx >= self.modules.count()) return;
     const m = self.modules.at(mod_idx);
-    if (m.state != .ready or m.is_external or m.is_disabled) return;
+    if (!m.is_scanned or m.is_external or m.is_disabled) return;
     try propagateRequestedExportsFromResolvedReExports(self, io, idx);
     if (!graph_requested_exports.hasDeferredRequestedImports(self, mod_idx)) return;
     try resolveModuleImports(self, io, idx);

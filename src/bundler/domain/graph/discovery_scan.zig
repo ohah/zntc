@@ -68,6 +68,7 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
     const mod_ptr = self.modules.at(mod_idx);
     self.applySideEffectsFromPackageJson(io, mod_ptr);
     mod_ptr.state = .ready;
+    mod_ptr.is_scanned = true;
 
     const records = mod_ptr.import_records;
     const resolves = result.resolve_outputs;

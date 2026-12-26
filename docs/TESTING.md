@@ -61,6 +61,19 @@ API 를 오염시키지 말 것).
 | 회귀 | `src/test_regression.zig` | 예전에 고친 파서·코드젠 버그. 진단 문구와 출력 전체를 비교 |
 | DTO sync | `src/config_options_dto_test.zig` | Zig DTO ↔ TS BuildOptions 필드 검증 |
 
+### 데이터 경쟁 찾기
+
+모듈은 여러 스레드가 함께 파싱하고 출력한다. 스레드가 같이 읽는 그래프나 링커를 고쳤으면 스레드 검사기(ThreadSanitizer)로 확인한다. 기본 테스트에는
+들어 있지 않다.
+
+```bash
+node scripts/thread-sanitizer.mjs --filter "<이름>"    # 이름이 이 글자로 시작하는 테스트
+node scripts/thread-sanitizer.mjs                      # "workers that"으로 시작하는 테스트 모두. 하나에 몇 분씩 걸린다
+```
+
+같은 경쟁은 한 번만 보여 주고, 하나라도 있으면 종료 코드가 1이다. 테스트용 할당기는 잠금 때문에 경쟁을 가리므로, 이 검사에 쓸 테스트는
+`builtin.sanitize_thread`일 때 `std.heap.c_allocator`를 쓴다.
+
 ## 통합 테스트 (Bun)
 ```bash
 cd tests/integration && bun test         # CLI/NAPI 통합 테스트
