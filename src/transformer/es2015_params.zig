@@ -138,12 +138,40 @@ pub fn ES2015Params(comptime Transformer: type) type {
             return .{ .span = name_span, .symbol_id = symbol_id, .reference_scope = scope };
         }
 
+        /// The parameters are visited before they are taken apart. Notes this for the defaults and
+        /// computed keys of a pattern: visited again, a function in them would be lowered twice.
+        fn finishPatternValues(self: *Transformer, pattern: Node) Transformer.Error!void {
+            var pending: std.ArrayList(Node) = .empty;
+            defer pending.deinit(self.allocator);
+            try pending.append(self.allocator, pattern);
+            while (pending.pop()) |node| switch (node.tag) {
+                .object_pattern, .array_pattern => {
+                    var items = self.ast.iterateExtraList(node.data.list);
+                    while (items.next()) |item| if (!item.isNone()) try pending.append(self.allocator, self.ast.getNode(item));
+                },
+                .binding_property => {
+                    if (!node.data.binary.left.isNone()) {
+                        const key = self.ast.getNode(node.data.binary.left);
+                        if (key.tag == .computed_property_key) try self.finished_nodes.put(self.allocator, @backingInt(key.data.unary.operand), {});
+                    }
+                    if (!node.data.binary.right.isNone()) try pending.append(self.allocator, self.ast.getNode(node.data.binary.right));
+                },
+                .assignment_pattern => {
+                    try self.finished_nodes.put(self.allocator, @backingInt(node.data.binary.right), {});
+                    if (!node.data.binary.left.isNone()) try pending.append(self.allocator, self.ast.getNode(node.data.binary.left));
+                },
+                .rest_element, .spread_element => if (!node.data.unary.operand.isNone()) try pending.append(self.allocator, self.ast.getNode(node.data.unary.operand)),
+                else => {},
+            };
+        }
+
         fn emitParameterPatternDeclarators(
             self: *Transformer,
             pattern: Node,
             read_identity: es_helpers.TempIdentityCapture,
             span: Span,
         ) Transformer.Error!void {
+            try finishPatternValues(self, pattern);
             const es2015_destruct = @import("es2015_destructuring.zig").ES2015Destructuring(Transformer);
             const declaration_start = self.scratch.items.len;
             try es2015_destruct.emitPatternDeclaratorsWithIdentity(self, pattern, read_identity, span, .@"var");

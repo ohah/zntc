@@ -979,6 +979,17 @@ fn collectOutputNonSimpleParameterScopes(
         if (!scope_owners.contains(raw)) continue;
         if (self.outputOwnedScope(@fromBackingInt(@intCast(raw)))) |scope| try owned.put(self.allocator, scope.toIndex(), {});
     }
+    // A list without expressions, like `(...rest)`, has no scope of its own: the parent of its
+    // function is then the function around it, whose parameters may be simple.
+    var environments: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer environments.deinit(self.allocator);
+    for ([_]*const std.AutoHashMapUnmanaged(u32, u32){ &self.scope_owner_map, &self.transformed_scope_owner_map }) |map| {
+        var entries = map.iterator();
+        while (entries.next()) |entry| {
+            if (entry.key_ptr.* < self.ast.nodes.items.len and self.ast.nodes.items[entry.key_ptr.*].tag == .formal_parameters)
+                try environments.put(self.allocator, entry.value_ptr.*, {});
+        }
+    }
     for (reachable) |raw| {
         if (raw >= self.ast.nodes.items.len) continue;
         const function = self.ast.nodes.items[raw];
@@ -994,7 +1005,7 @@ fn collectOutputNonSimpleParameterScopes(
         const function_scope = self.outputOwnedScope(@fromBackingInt(@intCast(raw))) orelse continue;
         if (function_scope.isNone() or function_scope.toIndex() >= editor.scopes.items.len) continue;
         const parameter_scope = editor.scopes.items[function_scope.toIndex()].parent;
-        if (parameter_scope.isNone() or parameter_scope.toIndex() >= editor.scopes.items.len) continue;
+        if (parameter_scope.isNone() or !environments.contains(parameter_scope.toIndex())) continue;
         const params = self.ast.functionParamsList(function);
         if (params.len == 0 or !Params.hasDefaultOrRest(self, params)) continue;
         try scopes.put(self.allocator, parameter_scope.toIndex(), {});
