@@ -721,9 +721,10 @@ fn leftmostTokenStartDepth(self: anytype, idx: NodeIndex, depth: u32) ?u32 {
 pub fn emitNoLineTerminatorOperand(self: anytype, operand: NodeIndex, level: Level) !void {
     if (operand.isNone()) return;
     if (leftmostTokenStartDepth(self, operand, 0)) |leftmost_start| {
-        // 줄 주석은 인라인으로 붙일 수 없다 — 뒤가 전부 주석에 먹힌다. 괄호로 감싸면
+        // 줄 주석은 인라인으로 붙일 수 없다 — 뒤가 전부 주석에 먹힌다. 여러 줄 주석은
+        // `return` 문을 그 자리에서 끝낸다. 괄호로 감싸면
         // 줄바꿈이 안전해져 주석도 살고 ASI 도 안 끊긴다 (swc / babel 과 동형).
-        if (hasPendingLineComment(self, leftmost_start)) {
+        if (hasPendingLineBreak(self, leftmost_start)) {
             try self.writeByte('(');
             try emitComments(self, leftmost_start);
             try self.emitExpr(operand, .lowest, .{});
@@ -735,15 +736,15 @@ pub fn emitNoLineTerminatorOperand(self: anytype, operand: NodeIndex, level: Lev
     try self.emitExpr(operand, level, .{});
 }
 
-/// `pos` 까지의 미소비 leading 주석 중 줄 주석(`//`)이 있는지.
-fn hasPendingLineComment(self: anytype, pos: u32) bool {
+/// `pos` 까지의 미소비 leading 주석이 줄을 바꾸는지. 줄 주석(`//`)과 여러 줄에 걸친 블록 주석이다.
+fn hasPendingLineBreak(self: anytype, pos: u32) bool {
     var i = self.next_comment_idx;
     while (i < self.comments.len) : (i += 1) {
         const c = self.comments[i];
         if (c.start > pos) break;
         if (self.options.minify_whitespace and !c.is_legal) continue;
         const src = self.ast.source[c.start..c.end];
-        if (src.len >= 2 and src[0] == '/' and src[1] == '/') return true;
+        if (isLineComment(src) or std.mem.indexOfAny(u8, src, "\r\n") != null) return true;
     }
     return false;
 }
