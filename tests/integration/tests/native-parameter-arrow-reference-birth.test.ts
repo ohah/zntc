@@ -104,7 +104,11 @@ describe('native parameter arrow reference birth', () => {
     // RN flags affect bundling; standalone currently ignores this target.
     // Classes are lowered before 0.84, and a lowered class reads its own new.target here.
     for (const version of fixture.nativeClass ? ['0.84'] : ['0.80', '0.84']) {
-      for (const mode of [[], ['--minify-identifiers'], ['--minify']]) {
+      for (const mode of [
+        [],
+        ['--minify-identifiers', '--keep-names'],
+        ['--minify', '--keep-names'],
+      ]) {
         test(`${fixture.name} RN${version} ${mode.join(' ') || 'plain'}`, async () => {
           const created = await createFixture({ 'input.cjs': fixture.source });
           cleanup = created.cleanup;
