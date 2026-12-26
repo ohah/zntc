@@ -582,6 +582,18 @@ fn importBindingNameFromMetadataIdentity(
     return importBindingName(self, module_index, anchored_binding, fallback);
 }
 
+/// The chunk of a CommonJS file has run it and exports the values that other chunks import. The wrapper
+/// itself is not there for them.
+fn takesValuesFromChunk(self: *const Linker, m: *const Module, record: usize, target: u32) bool {
+    if (!self.isCrossChunkConsumer(m.index.toU32(), target)) return false;
+    for (m.import_bindings) |binding| {
+        if (binding.import_record_index != record or binding.is_helper) continue;
+        const name = if (binding.kind == .namespace) linker_mod.CJS_NS_EXPORT_NAME else binding.imported_name;
+        if (self.getCrossChunkGlobalName(target, name) != null) return true;
+    }
+    return false;
+}
+
 /// `Linker.unified_result` 에서 현재 모듈의 Phase B (nested) rename 을
 /// `renames` 에 merge. Phase A 심볼 (module_scope_symbols bitset set) 은
 /// 스킵 — self-rename 루프가 canonical_name 경로로 이미 처리했음.
@@ -1014,7 +1026,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         }
                     },
                     .cjs => {
-                        if (cjs_static_init_set.contains(target_idx)) continue;
+                        if (cjs_static_init_set.contains(target_idx) or takesValuesFromChunk(self, m, rec_index, target_idx)) continue;
                         try cjs_static_init_set.put(self.allocator, target_idx, {});
                         const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, target_idx);
                         try preamble.write(req_var);
