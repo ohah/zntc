@@ -1664,7 +1664,11 @@ pub fn relocatePrivateReferences(self: anytype, root: NodeIndex, output_scope: S
             }
         }
         var children = @import("../parser/ast_walk.zig").children(self.ast, node);
-        while (children.next()) |child| try stack.append(self.allocator, .{ .node = child, .scope = scope });
+        while (children.next()) |child| {
+            // The value of a switch and the key of a method are read outside of the scope of their parent.
+            const outside = @import("transformer/semantic_edit.zig").childSkipsOutputScope(self.ast, raw, @backingInt(child));
+            try stack.append(self.allocator, .{ .node = child, .scope = if (outside) work.scope else scope });
+        }
     }
 }
 
