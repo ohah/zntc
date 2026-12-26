@@ -393,6 +393,17 @@ pub fn emitStaticBlock(self: anytype, node: Node) !void {
     try emitNestedExecutionBody(self, node.data.unary.operand);
 }
 
+/// `module() {}` 의 `module` 은 이름일 뿐이다. 노드는 변수를 읽는 것과 같은 태그라서, `emitNode` 는 래퍼의
+/// 짧은 매개변수 이름이나 `void 0` 을 쓴다.
+fn emitMemberKey(self: anytype, key: NodeIndex) !void {
+    if (key.isNone()) return;
+    const node = self.ast.getNode(key);
+    if (node.tag != .identifier_reference) return self.emitNode(key);
+    if (node.span.start & ast_mod.Ast.STRING_TABLE_BIT == 0) try statement_emit.emitComments(self, node.span.start);
+    try self.addSourceMapping(node.span);
+    try self.writeIdentifierSpan(node.data.string_ref);
+}
+
 pub fn emitMethodDef(self: anytype, node: Node) !void {
     try self.addSourceMapping(node.span);
     const e = node.data.extra;
@@ -427,7 +438,7 @@ pub fn emitMethodDef(self: anytype, node: Node) !void {
     }
     if (flags & ast_mod.MethodFlags.is_generator != 0) try self.writeByte('*');
 
-    try self.emitNode(key);
+    try emitMemberKey(self, key);
     try self.writeByte('(');
     const saved_module_await = self.options.module_await_as_yield;
     self.options.module_await_as_yield = false;
@@ -450,7 +461,7 @@ pub fn emitPropertyDef(self: anytype, node: Node) !void {
     try emitMemberDecorators(self, deco_start, deco_len);
 
     if (flags & ast_mod.PropertyFlags.is_static != 0) try self.write("static ");
-    try self.emitNode(key);
+    try emitMemberKey(self, key);
     if (!value.isNone()) {
         const saved_module_await = self.options.module_await_as_yield;
         self.options.module_await_as_yield = false;
@@ -509,7 +520,7 @@ pub fn emitAccessorProp(self: anytype, node: Node) !void {
 
     if (flags & ast_mod.PropertyFlags.is_static != 0) try self.write("static ");
     try self.write("accessor ");
-    try self.emitNode(key);
+    try emitMemberKey(self, key);
     if (!value.isNone()) {
         const saved_module_await = self.options.module_await_as_yield;
         self.options.module_await_as_yield = false;
